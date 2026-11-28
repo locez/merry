@@ -1,4 +1,6 @@
-use crate::CitationCompactionPolicy;
+use crate::{
+    AUTO_COMPACT_THRESHOLD_PERCENT, CitationCompactionPolicy, CompactionError, CompactionPrompt,
+};
 use merry_llm::ReasoningEffort;
 use std::num::{NonZeroU64, NonZeroUsize};
 
@@ -141,12 +143,13 @@ fn default_automatic_compaction_policy() -> CitationCompactionPolicy {
 
 /// Runtime-owned policy for checkpoint compaction.
 ///
-/// `enabled` and `policy` drive automatic compaction before a provider request. Manual
-/// [`crate::Runtime::compact_context_once`] calls still take an explicit
-/// [`CitationCompactionPolicy`] so tests and callers can run one-off compaction
-/// passes without mutating runtime construction policy.
+/// `enabled`, `policy`, and `trigger_threshold_percent` drive automatic compaction before
+/// a provider request. Manual [`crate::Runtime::compact_context`] calls default to this
+/// configured policy (and accept a per-call override), while
+/// [`crate::Runtime::compact_context_once`] always requires an explicit
+/// [`CitationCompactionPolicy`].
 ///
-/// `reasoning_effort` is not path-specific: it applies to every compaction
+/// `reasoning_effort` and `prompt` are not path-specific: they apply to every compaction
 /// request, automatic or manual, which is why this type is named for compaction
 /// rather than for one of its callers.
 ///
@@ -159,6 +162,8 @@ pub struct CompactionConfig {
     enabled: bool,
     policy: CitationCompactionPolicy,
     reasoning_effort: Option<ReasoningEffort>,
+    trigger_threshold_percent: u8,
+    prompt: CompactionPrompt,
 }
 
 impl CompactionConfig {
@@ -169,6 +174,8 @@ impl CompactionConfig {
             enabled: true,
             policy,
             reasoning_effort: None,
+            trigger_threshold_percent: AUTO_COMPACT_THRESHOLD_PERCENT,
+            prompt: CompactionPrompt::default(),
         }
     }
 
@@ -182,6 +189,8 @@ impl CompactionConfig {
             enabled: false,
             policy: default_automatic_compaction_policy(),
             reasoning_effort: None,
+            trigger_threshold_percent: AUTO_COMPACT_THRESHOLD_PERCENT,
+            prompt: CompactionPrompt::default(),
         }
     }
 
@@ -193,6 +202,13 @@ impl CompactionConfig {
     #[must_use]
     pub const fn policy(&self) -> CitationCompactionPolicy {
         self.policy
+    }
+
+    /// Replaces the summary acceptance and retention policy.
+    #[must_use]
+    pub const fn with_policy(mut self, policy: CitationCompactionPolicy) -> Self {
+        self.policy = policy;
+        self
     }
 
     /// Returns a copy configured with a reasoning-effort level for compaction.
@@ -207,10 +223,95 @@ impl CompactionConfig {
     pub fn reasoning_effort(&self) -> Option<&ReasoningEffort> {
         self.reasoning_effort.as_ref()
     }
+
+    /// Sets the dynamic-body usage percentage (`1..=100`) that triggers automatic compaction.
+    ///
+    /// Defaults to [`AUTO_COMPACT_THRESHOLD_PERCENT`] (`85`).
+    pub fn with_trigger_threshold_percent(mut self, percent: u8) -> Result<Self, CompactionError> {
+        if !(1..=100).contains(&percent) {
+            return Err(CompactionError::InvalidTriggerThresholdPercent { percent });
+        }
+        self.trigger_threshold_percent = percent;
+        Ok(self)
+    }
+
+    /// Dynamic-body usage percentage (`1..=100`) that triggers automatic compaction.
+    #[must_use]
+    pub const fn trigger_threshold_percent(&self) -> u8 {
+        self.trigger_threshold_percent
+    }
+
+    /// Sets the prompt configuration applied to both automatic and manual compaction requests.
+    #[must_use]
+    pub fn with_prompt(mut self, prompt: CompactionPrompt) -> Self {
+        self.prompt = prompt;
+        self
+    }
+
+    /// Prompt configuration applied to automatic and manual compaction requests.
+    #[must_use]
+    pub fn prompt(&self) -> &CompactionPrompt {
+        &self.prompt
+    }
 }
 
 impl Default for CompactionConfig {
     fn default() -> Self {
         Self::enabled(default_automatic_compaction_policy())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compaction_config_validates_trigger_threshold_bounds() {
+        assert_eq!(
+            CompactionConfig::default().with_trigger_threshold_percent(0),
+            Err(CompactionError::InvalidTriggerThresholdPercent { percent: 0 })
+        );
+        assert_eq!(
+            CompactionConfig::default().with_trigger_threshold_percent(101),
+            Err(CompactionError::InvalidTriggerThresholdPercent { percent: 101 })
+        );
+        let low = CompactionConfig::default()
+            .with_trigger_threshold_percent(1)
+            .expect("1% should be valid");
+        assert_eq!(low.trigger_threshold_percent(), 1);
+        let high = CompactionConfig::default()
+            .with_trigger_threshold_percent(100)
+            .expect("100% should be valid");
+        assert_eq!(high.trigger_threshold_percent(), 100);
+    }
+
+    #[test]
+    fn compaction_prompt_sanitizes_fields_and_rejects_blank() {
+        assert_eq!(
+            CompactionPrompt::custom("  \r\n\t\x00 "),
+            Err(CompactionError::EmptyPromptField {
+                field: "instructions"
+            })
+        );
+        assert_eq!(
+            CompactionPrompt::default().with_user_context("  \r\n\t\x00 "),
+            Err(CompactionError::EmptyPromptField {
+                field: "user_context"
+            })
+        );
+        let prompt = CompactionPrompt::custom("Line 1\r\nLine\x00 2")
+            .expect("non-blank instructions should sanitize")
+            .with_user_context("Keep\x00 auth\r\ninvariants")
+            .expect("non-blank user context should sanitize");
+        let configured = CompactionConfig::default().with_prompt(prompt);
+        assert_eq!(configured.prompt().instructions(), Some("Line 1\nLine 2"));
+        assert_eq!(
+            configured.prompt().user_context(),
+            Some("Keep auth\ninvariants")
+        );
+
+        let reset = configured.with_prompt(CompactionPrompt::default());
+        assert_eq!(reset.prompt().instructions(), None);
+        assert_eq!(reset.prompt().user_context(), None);
     }
 }

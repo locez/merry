@@ -70,11 +70,35 @@ impl ConfiguredModelProvider {
         }
     }
 
+    /// Overrides the runtime model role assigned to this provider component.
+    #[must_use]
+    pub const fn with_role(mut self, role: RuntimeModelRole) -> Self {
+        self.role = role;
+        self
+    }
+
     /// Sets provider-neutral retry policy for this component.
     #[must_use]
     pub fn with_retry_policy(mut self, retry_policy: ModelRetryPolicy) -> Self {
         self.retry_policy = Some(retry_policy);
         self
+    }
+
+    /// Converts this configured provider into an interactive model selection
+    /// suitable for [`crate::InteractiveSettingsUpdate`].
+    #[must_use]
+    pub fn into_interactive_model(self) -> merry_runtime::InteractivePrimaryModel {
+        let ProviderComponentParts {
+            provider,
+            model,
+            retry_policy,
+            ..
+        } = self.into_parts();
+        merry_runtime::InteractivePrimaryModel::new(
+            provider,
+            model,
+            retry_policy.unwrap_or_default(),
+        )
     }
 
     /// Returns the runtime model role for this provider component.

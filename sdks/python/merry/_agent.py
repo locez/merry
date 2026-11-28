@@ -10,8 +10,8 @@ from typing import TYPE_CHECKING, Literal, Self, TypeVar, overload
 from pydantic import BaseModel
 
 from . import _merry
+from ._compaction import CompactionConfig, CompactionOutcome, CompactionPolicy
 from ._config import (
-    CompactionConfig,
     GenerationConfig,
     HistoryRetention,
     PathInput,
@@ -31,6 +31,7 @@ from ._hooks import Hooks
 from ._interactive import InteractiveSession, ManualHookInteractiveSession
 from ._json import dump_json, require_json_object
 from ._models import RunResult, ToolCallBatch, ToolSubmission
+from ._protocol import decode_optional_compaction_outcome, encode_compact_args
 from ._run import AgentRun, ManualHookAgentRun
 from ._schema import validate_model
 from ._tools import ToolRegistration, ToolRegistry
@@ -96,6 +97,7 @@ class Agent:
         generation: GenerationConfig | None = None,
         context_window_tokens: int | None = None,
         compaction: CompactionConfig | None = None,
+        compaction_provider: Provider | None = None,
         workspace: WorkspaceConfig | None = None,
         session_store: PathInput | None = None,
         session_lock: bool = True,
@@ -113,6 +115,7 @@ class Agent:
             generation=generation,
             context_window_tokens=context_window_tokens,
             compaction=compaction,
+            compaction_provider=compaction_provider,
             workspace=workspace,
             session_store=session_store,
             session_lock=session_lock,
@@ -142,6 +145,7 @@ class Agent:
         generation: GenerationConfig | None = None,
         context_window_tokens: int | None = None,
         compaction: CompactionConfig | None = None,
+        compaction_provider: Provider | None = None,
         workspace: WorkspaceConfig | None = None,
         tools: Sequence[ToolRegistration] = (),
         hooks: Hooks | None = None,
@@ -162,6 +166,7 @@ class Agent:
             generation=generation,
             context_window_tokens=context_window_tokens,
             compaction=compaction,
+            compaction_provider=compaction_provider,
             workspace=workspace,
             session_store=session_store,
             session_lock=session_lock,
@@ -402,6 +407,24 @@ class Agent:
             return
         await self.close()
 
+    async def compact(
+        self,
+        focus: str | None = None,
+        *,
+        policy: CompactionPolicy | None = None,
+    ) -> CompactionOutcome | None:
+        """Manually compact session history outside an active run.
+
+        Returns `None` when no compressible history exists before the retained tail.
+        """
+
+        policy_json = encode_compact_args(focus, policy)
+        try:
+            payload = await self._native_agent.compact(focus, policy_json)
+        except NativeMerryError as error:
+            raise _decode_native_error(error) from error
+        return decode_optional_compaction_outcome(payload, "Agent.compact()")
+
     async def save_session(self) -> None:
         """Persist the current Rust-owned session to its configured store."""
 
@@ -419,6 +442,7 @@ def _configure_builder(
     generation: GenerationConfig | None,
     context_window_tokens: int | None,
     compaction: CompactionConfig | None,
+    compaction_provider: Provider | None,
     workspace: WorkspaceConfig | None,
     session_store: PathInput | None,
     session_lock: bool,
@@ -440,6 +464,8 @@ def _configure_builder(
         builder.context_window_tokens(context_window_tokens)
     if compaction is not None:
         builder.compaction(compaction)
+    if compaction_provider is not None:
+        builder.compaction_provider(compaction_provider)
     if workspace is not None:
         builder.workspace(workspace)
     if session_store is not None:

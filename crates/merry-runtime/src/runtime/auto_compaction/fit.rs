@@ -79,9 +79,12 @@ pub(super) fn compile_fitted_compaction_request(
         compile_citation_compaction_model_request(
             input,
             model,
-            projection.source,
-            projection.mode,
-            projection.user_context,
+            CompactionRequestProjection {
+                source: projection.source,
+                mode: projection.mode,
+                prompt: projection.prompt,
+                user_context: projection.user_context,
+            },
             reasoning_effort,
             output_ceiling_tokens,
         )

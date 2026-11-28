@@ -76,12 +76,13 @@ pub use checkpoint::{
 };
 pub use compaction::{
     CitationCompactionInput, CitationCompactionPolicy, CompactionError, CompactionOutcome,
-    ResolvedCitationCompactionBudget, citation_compaction_tail_directive,
+    CompactionPrompt, ResolvedCitationCompactionBudget, citation_compaction_tail_directive,
 };
 pub use context::{
-    CheckpointDecision, CompactedCheckpoint, CompactedCheckpointSummary, CompiledContext,
-    CompiledContextSection, ContextBudget, ContextCompiler, ContextEntry, ContextError,
-    ContextSummary, DEFAULT_CONTEXT_WINDOW_FALLBACK_TOKENS, ProjectRules, ResolvedContextWindow,
+    AUTO_COMPACT_THRESHOLD_PERCENT, CheckpointDecision, CompactedCheckpoint,
+    CompactedCheckpointSummary, CompiledContext, CompiledContextSection, ContextBudget,
+    ContextCompiler, ContextEntry, ContextError, ContextSummary,
+    DEFAULT_CONTEXT_WINDOW_FALLBACK_TOKENS, ProjectRules, ResolvedContextWindow,
     SessionContextSnapshot, TaskAnchor, bundled_model_context_window, decide_checkpoint,
     resolve_context_window,
 };

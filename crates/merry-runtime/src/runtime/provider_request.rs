@@ -288,11 +288,28 @@ pub(super) fn step_usage_context_snapshot(
     }
 }
 
+#[cfg(test)]
 pub(super) fn request_context_budget(
     capabilities: &merry_llm::ModelCapabilities,
     request: &merry_llm::ModelRequest,
     context_window_override: Option<u64>,
     token_estimate_scale: TokenEstimateScale,
+) -> Result<RequestContextBudget, crate::ContextError> {
+    request_context_budget_with_threshold(
+        capabilities,
+        request,
+        context_window_override,
+        token_estimate_scale,
+        crate::AUTO_COMPACT_THRESHOLD_PERCENT,
+    )
+}
+
+pub(super) fn request_context_budget_with_threshold(
+    capabilities: &merry_llm::ModelCapabilities,
+    request: &merry_llm::ModelRequest,
+    context_window_override: Option<u64>,
+    token_estimate_scale: TokenEstimateScale,
+    compaction_threshold_percent: u8,
 ) -> Result<RequestContextBudget, crate::ContextError> {
     let window =
         resolve_request_context_window(capabilities, request.model(), context_window_override)?;
@@ -307,11 +324,12 @@ pub(super) fn request_context_budget(
             .saturating_add(crate::token_estimate::estimate_request_contract_tokens(
                 request,
             ));
-    let budget = ContextBudget::from_window(
+    let budget = ContextBudget::from_window_with_compaction_threshold(
         window.tokens(),
         DEFAULT_EFFECTIVE_CONTEXT_WINDOW_PERCENT,
         token_estimate_scale.estimate(stable_prefix_estimated_tokens),
         output_reserve_tokens,
+        compaction_threshold_percent,
     )?;
     let dynamic_body_estimated_tokens = token_estimate_scale.estimate(estimate_model_input_tokens(
         request.dynamic_input(),

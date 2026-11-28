@@ -9,36 +9,15 @@ from os import PathLike
 from pathlib import Path
 from typing import Literal, TypeAlias
 
-from ._json import _contains_control, _sanitize_freeform_text
+from ._compaction import CompactionConfig
+from ._json import (
+    JsonObject,
+    require_positive_int,
+    require_text,
+    sanitize_required_text,
+)
 
 PathInput: TypeAlias = str | PathLike[str]
-
-
-def require_positive_int(name: str, value: int) -> None:
-    """Validate an integer bound before it crosses the native boundary."""
-
-    if type(value) is not int:
-        raise TypeError(f"{name} must be an integer")
-    if value < 1:
-        raise ValueError(f"{name} must be greater than zero")
-
-
-def _require_text(name: str, value: str) -> None:
-    if type(value) is not str:
-        raise TypeError(f"{name} must be a string")
-    if not value.strip():
-        raise ValueError(f"{name} must not be blank")
-    if _contains_control(value):
-        raise ValueError(f"{name} must not contain control characters")
-
-
-def _sanitize_required_text(name: str, value: str) -> str:
-    if type(value) is not str:
-        raise TypeError(f"{name} must be a string")
-    cleaned = _sanitize_freeform_text(value)
-    if not cleaned.strip():
-        raise ValueError(f"{name} must not be blank")
-    return cleaned
 
 
 def _paths(value: Sequence[PathInput], label: str) -> tuple[Path, ...]:
@@ -58,10 +37,10 @@ class OpenAICompatible:
     context_window_tokens: int | None = None
 
     def __post_init__(self) -> None:
-        _require_text("api_key", self.api_key)
-        _require_text("model", self.model)
+        require_text("api_key", self.api_key)
+        require_text("model", self.model)
         if self.base_url is not None:
-            _require_text("base_url", self.base_url)
+            require_text("base_url", self.base_url)
         if self.protocol not in {"responses", "chat_completions"}:
             raise ValueError("protocol must be 'responses' or 'chat_completions'")
         if self.context_window_tokens is not None:
@@ -87,10 +66,10 @@ class Anthropic:
     context_window_tokens: int | None = None
 
     def __post_init__(self) -> None:
-        _require_text("api_key", self.api_key)
-        _require_text("model", self.model)
+        require_text("api_key", self.api_key)
+        require_text("model", self.model)
         if self.base_url is not None:
-            _require_text("base_url", self.base_url)
+            require_text("base_url", self.base_url)
         if self.context_window_tokens is not None:
             require_positive_int("context_window_tokens", self.context_window_tokens)
 
@@ -111,7 +90,7 @@ class PromptBlock:
     text: str
 
     def __post_init__(self) -> None:
-        _require_text("prompt block tag", self.tag)
+        require_text("prompt block tag", self.tag)
         if not all(
             ch.isascii() and (ch.isalnum() or ch in {"_", "-"}) for ch in self.tag
         ):
@@ -119,7 +98,7 @@ class PromptBlock:
                 "prompt block tag must contain only ASCII letters, digits, '_' or '-'"
             )
         object.__setattr__(
-            self, "text", _sanitize_required_text("prompt block text", self.text)
+            self, "text", sanitize_required_text("prompt block text", self.text)
         )
 
 
@@ -141,7 +120,7 @@ class PromptProfile:
         stable_blocks: Sequence[PromptBlock] = (),
     ) -> None:
         if base_instructions is not None:
-            base_instructions = _sanitize_required_text(
+            base_instructions = sanitize_required_text(
                 "base_instructions", base_instructions
             )
         if progress_commentary is not None and not isinstance(
@@ -149,7 +128,7 @@ class PromptProfile:
         ):
             raise TypeError("progress_commentary must be a boolean or None")
         if progress_commentary_instructions is not None:
-            progress_commentary_instructions = _sanitize_required_text(
+            progress_commentary_instructions = sanitize_required_text(
                 "progress_commentary_instructions",
                 progress_commentary_instructions,
             )
@@ -206,7 +185,7 @@ class GenerationConfig:
         if not isinstance(self.parallel_tool_calls, ParallelToolCalls):
             raise TypeError("parallel_tool_calls must be a ParallelToolCalls value")
         if self.reasoning_effort is not None:
-            _require_text("reasoning_effort", self.reasoning_effort)
+            require_text("reasoning_effort", self.reasoning_effort)
         if self.service_tier is not None and not isinstance(
             self.service_tier, ServiceTier
         ):
@@ -360,26 +339,6 @@ class HistoryRetention:
 
 
 @dataclass(frozen=True, slots=True)
-class CompactionConfig:
-    """Runtime policy for automatic and manual checkpoint compaction."""
-
-    enabled: bool = True
-    reasoning_effort: str | None = None
-
-    def __post_init__(self) -> None:
-        if type(self.enabled) is not bool:
-            raise TypeError("CompactionConfig.enabled must be a boolean")
-        if self.reasoning_effort is not None:
-            _require_text("reasoning_effort", self.reasoning_effort)
-
-    @classmethod
-    def disabled(cls) -> CompactionConfig:
-        """Disable automatic checkpoint compaction."""
-
-        return cls(enabled=False)
-
-
-@dataclass(frozen=True, slots=True)
 class StructuredOutputRetryPolicy:
     """Retry policy for structured final-output decoding failures."""
 
@@ -416,12 +375,15 @@ class InteractiveSettingsUpdate:
 
     Fields left as `UNSET` remain unchanged. Setting `context_window_tokens=None`
     explicitly clears an existing session override so resolution falls back to
-    provider capabilities or defaults.
+    provider capabilities or defaults. Setting `compaction_provider=None` clears
+    a dedicated compaction provider override so compaction falls back to the
+    primary provider.
     """
 
     context_window_tokens: int | None | _UnsetSentinel = UNSET
     generation: GenerationConfig | None = None
     compaction: CompactionConfig | None = None
+    compaction_provider: Provider | None | _UnsetSentinel = UNSET
     max_parallel_tool_calls: int | None = None
 
     def __post_init__(self) -> None:
@@ -438,20 +400,41 @@ class InteractiveSettingsUpdate:
             self.compaction, CompactionConfig
         ):
             raise TypeError("compaction must be a CompactionConfig or None")
+        if (
+            not isinstance(self.compaction_provider, _UnsetSentinel)
+            and self.compaction_provider is not None
+            and not isinstance(self.compaction_provider, (OpenAICompatible, Anthropic))
+        ):
+            raise TypeError(
+                "compaction_provider must be OpenAICompatible, Anthropic, None, or UNSET"
+            )
         if self.max_parallel_tool_calls is not None:
             require_positive_int(
                 "max_parallel_tool_calls", self.max_parallel_tool_calls
             )
 
 
-@dataclass(frozen=True, slots=True)
-class CompactionOutcome:
-    """Summary returned by a manual interactive compaction that created a checkpoint."""
+def provider_to_wire(provider: Provider) -> JsonObject:
+    """Serialize a typed Provider config into the native JSON wire representation."""
 
-    checkpoint_id: str
-    covered_model_turn_count: int
-    covered_history_item_count: int
-    retained_history_item_count: int
+    if isinstance(provider, OpenAICompatible):
+        return {
+            "kind": "openai_compatible",
+            "api_key": provider.api_key,
+            "model": provider.model,
+            "base_url": provider.base_url,
+            "protocol": provider.protocol,
+            "context_window_tokens": provider.context_window_tokens,
+        }
+    if isinstance(provider, Anthropic):
+        return {
+            "kind": "anthropic",
+            "api_key": provider.api_key,
+            "model": provider.model,
+            "base_url": provider.base_url,
+            "context_window_tokens": provider.context_window_tokens,
+        }
+    raise TypeError("provider must be OpenAICompatible or Anthropic")
 
 
 Provider: TypeAlias = OpenAICompatible | Anthropic

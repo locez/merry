@@ -14,8 +14,8 @@ mod input;
 mod projection;
 
 pub use budget::{
-    CheckpointDecision, ContextBudget, ResolvedContextWindow, bundled_model_context_window,
-    decide_checkpoint, resolve_context_window,
+    AUTO_COMPACT_THRESHOLD_PERCENT, CheckpointDecision, ContextBudget, ResolvedContextWindow,
+    bundled_model_context_window, decide_checkpoint, resolve_context_window,
 };
 pub use input::{
     CompactedCheckpoint, CompactedCheckpointSummary, ContextEntry, ContextSummary, ProjectRules,

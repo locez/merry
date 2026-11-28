@@ -6,7 +6,7 @@ use crate::{
     compaction::CompactionRequestSource,
     runtime::provider_request::{
         compile_step_request_from_inputs, estimate_compaction_fixed_dynamic_tokens,
-        request_context_budget, step_request_inputs_from_session,
+        request_context_budget_with_threshold, step_request_inputs_from_session,
     },
 };
 use merry_llm::GenerationConfig;
@@ -62,7 +62,13 @@ pub(super) async fn manual_compaction_budget(
         .read()
         .await
         .map(std::num::NonZeroU64::get);
-    let request_budget = request_context_budget(
+    let compaction_threshold_percent = inner
+        .models
+        .automatic_compaction
+        .read()
+        .await
+        .trigger_threshold_percent();
+    let request_budget = request_context_budget_with_threshold(
         config.provider().capabilities(),
         &request,
         context_window_override,
@@ -71,6 +77,7 @@ pub(super) async fn manual_compaction_budget(
             .lock()
             .await
             .token_estimate_scale(config.provider().name(), &request),
+        compaction_threshold_percent,
     )?;
     let source = CompactionRequestSource::new(request, &history_ids, 0).map_err(|error| {
         RuntimeError::CompactionModelRequest {

@@ -3,7 +3,7 @@ use super::{
     queue::AcceptedQueuedInput,
     types::{InputRecords, QueuedInputId},
 };
-use crate::{CompactionOutcome, FileSessionStore, UserMessageInput};
+use crate::{CitationCompactionPolicy, CompactionOutcome, FileSessionStore, UserMessageInput};
 use merry_core::PlanId;
 use tokio::sync::oneshot;
 
@@ -49,6 +49,7 @@ pub(super) enum InteractiveCommand {
     },
     CompactContext {
         focus: Option<String>,
+        policy: Option<CitationCompactionPolicy>,
         ack_sender: oneshot::Sender<Result<Option<CompactionOutcome>, InteractiveError>>,
     },
     SetPlanMode {
@@ -86,6 +87,7 @@ pub(super) enum CommandDecision {
     RunPending,
     RunCompaction {
         focus: Option<String>,
+        policy: Option<CitationCompactionPolicy>,
         ack_sender: oneshot::Sender<Result<Option<CompactionOutcome>, InteractiveError>>,
     },
     Close,

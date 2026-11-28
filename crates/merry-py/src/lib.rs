@@ -6,6 +6,7 @@
 
 mod agent;
 mod builder;
+mod config;
 mod error;
 mod interactive;
 mod protocol;

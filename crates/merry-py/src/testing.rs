@@ -16,9 +16,10 @@ use pyo3::{prelude::*, types::PyModule};
 use schemars::Schema;
 use serde::Deserialize;
 use serde_json::Value;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_class::<PyRecordedRequests>()?;
     module.add_function(wrap_pyfunction!(test_agent_with_fake_response, module)?)?;
     module.add_function(wrap_pyfunction!(
         test_agent_with_streamed_text_delta,
@@ -37,6 +38,7 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(test_agent_with_scripted_turns, module)?)?;
     module.add_function(wrap_pyfunction!(test_agent_echoing_request, module)?)?;
     module.add_function(wrap_pyfunction!(test_agent_with_context_and_hooks, module)?)?;
+    module.add_function(wrap_pyfunction!(test_agent_for_compaction, module)?)?;
     Ok(())
 }
 
@@ -601,4 +603,176 @@ impl ModelProvider for EchoRequestProvider {
             Ok(stream)
         })
     }
+}
+
+#[pyclass(name = "RecordedRequests")]
+struct PyRecordedRequests {
+    records: Arc<Mutex<Vec<Value>>>,
+}
+
+#[pymethods]
+impl PyRecordedRequests {
+    fn requests_json(&self) -> PyResult<String> {
+        let guard = self
+            .records
+            .lock()
+            .map_err(|_| error::run_state_message_to_py("recorded requests lock poisoned"))?;
+        serde_json::to_string(&*guard).map_err(error::serialization_error_to_py)
+    }
+}
+
+struct RecordingScriptedProvider {
+    name: ProviderName,
+    role_tag: &'static str,
+    capabilities: ModelCapabilities,
+    responses: Mutex<std::collections::VecDeque<String>>,
+    records: Arc<Mutex<Vec<Value>>>,
+}
+
+impl RecordingScriptedProvider {
+    fn new(
+        provider_name: &str,
+        role_tag: &'static str,
+        context_window_tokens: Option<u64>,
+        responses: Vec<String>,
+        records: Arc<Mutex<Vec<Value>>>,
+    ) -> PyResult<Self> {
+        let mut capabilities = ModelCapabilities::new(true, true, true, true, None, None)
+            .map_err(|error| error::config_message_to_py(error.to_string()))?;
+        if let Some(tokens) = context_window_tokens {
+            let tokens = std::num::NonZeroU64::new(tokens).ok_or_else(|| {
+                error::config_message_to_py("context_window_tokens must be greater than zero")
+            })?;
+            capabilities = capabilities.with_max_input_tokens(tokens);
+        }
+        Ok(Self {
+            name: ProviderName::new(provider_name)
+                .map_err(|error| error::config_message_to_py(error.to_string()))?,
+            role_tag,
+            capabilities,
+            responses: Mutex::new(responses.into()),
+            records,
+        })
+    }
+}
+
+impl ModelProvider for RecordingScriptedProvider {
+    fn name(&self) -> &ProviderName {
+        &self.name
+    }
+
+    fn capabilities(&self) -> &ModelCapabilities {
+        &self.capabilities
+    }
+
+    fn stream_model<'a>(
+        &'a self,
+        request: ModelRequest,
+        _context: ModelStreamContext,
+    ) -> ModelProviderFuture<'a, Result<ModelEventStream, ModelError>> {
+        let role_tag = self.role_tag;
+        let model = request.model().as_str().to_owned();
+        let reasoning_effort = request
+            .generation()
+            .reasoning_effort()
+            .map(|effort| effort.as_str().to_owned());
+        let max_output_tokens = request.generation().max_output_tokens();
+        let last_user_message = request
+            .messages()
+            .iter()
+            .rev()
+            .find(|message| message.role() == merry_llm::ModelMessageRole::User)
+            .map(|message| message.content().as_text().to_owned());
+        let record = serde_json::json!({
+            "role": role_tag,
+            "model": model,
+            "reasoning_effort": reasoning_effort,
+            "max_output_tokens": max_output_tokens,
+            "last_user_message": last_user_message,
+        });
+        if let Ok(mut guard) = self.records.lock() {
+            guard.push(record);
+        }
+        let input_bytes: usize = request
+            .messages()
+            .iter()
+            .map(|message| message.content().as_text().len())
+            .sum();
+        let estimated_input_tokens = ((input_bytes / 4) as u64).max(100);
+        let next_text = self
+            .responses
+            .lock()
+            .ok()
+            .and_then(|mut queue| queue.pop_front())
+            .unwrap_or_else(|| "<summary>\ndefault summary\n</summary>".to_owned());
+        Box::pin(async move {
+            let stream: ModelEventStream = Box::pin(futures_util::stream::iter(vec![Ok(
+                ModelEvent::Completed {
+                    response: ModelResponse::new(
+                        vec![ModelOutput::text(&next_text)],
+                        FinishReason::Stop,
+                        Some(merry_core::ModelUsage::new(estimated_input_tokens, 25)),
+                    ),
+                },
+            )]));
+            Ok(stream)
+        })
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    session_id,
+    primary_responses,
+    compaction_responses=None,
+    compaction_context_window_tokens=None,
+    explicit_context_window_tokens=None,
+    compaction_config_json=None,
+))]
+fn test_agent_for_compaction(
+    session_id: String,
+    primary_responses: Vec<String>,
+    compaction_responses: Option<Vec<String>>,
+    compaction_context_window_tokens: Option<u64>,
+    explicit_context_window_tokens: Option<u64>,
+    compaction_config_json: Option<String>,
+) -> PyResult<(PyAgent, PyRecordedRequests)> {
+    let session_id = SessionId::new(&session_id)
+        .map_err(|error| error::config_message_to_py(error.to_string()))?;
+    let primary_model = ModelName::new("primary-test-model")
+        .map_err(|error| error::config_message_to_py(error.to_string()))?;
+    let records = Arc::new(Mutex::new(Vec::new()));
+    let primary_provider = Arc::new(RecordingScriptedProvider::new(
+        "primary-test-provider",
+        "primary",
+        None,
+        primary_responses,
+        Arc::clone(&records),
+    )?);
+    let mut builder = AgentBuilder::new(session_id).model_provider(primary_provider, primary_model);
+    if let Some(compaction_replies) = compaction_responses {
+        let compaction_model = ModelName::new("compaction-test-model")
+            .map_err(|error| error::config_message_to_py(error.to_string()))?;
+        let compaction_provider = Arc::new(RecordingScriptedProvider::new(
+            "compaction-test-provider",
+            "compaction",
+            compaction_context_window_tokens,
+            compaction_replies,
+            Arc::clone(&records),
+        )?);
+        builder = builder.compaction_model_provider(compaction_provider, compaction_model);
+    }
+    if let Some(tokens) = explicit_context_window_tokens {
+        let tokens = std::num::NonZeroU64::new(tokens).ok_or_else(|| {
+            error::config_message_to_py("explicit_context_window_tokens must be greater than zero")
+        })?;
+        builder = builder.context_window_tokens(tokens);
+    }
+    if let Some(config_json) = compaction_config_json {
+        let config = crate::config::parse_compaction_config(&config_json)
+            .map_err(error::config_message_to_py)?;
+        builder = builder.compaction(config);
+    }
+    let agent = builder.build().map_err(error::agent_build_error_to_py)?;
+    Ok((PyAgent::new(agent, None), PyRecordedRequests { records }))
 }

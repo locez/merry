@@ -7,13 +7,13 @@ from typing import TypeVar
 
 from pydantic import BaseModel
 
+from ._compaction import CompactionOutcome, CompactionPolicy
 from ._config import (
-    CompactionOutcome,
     GenerationConfig,
     ParallelToolCalls,
     ServiceTier,
 )
-from ._errors import output_decode_error
+from ._errors import MerryErrorInfo, MerryInternalError, output_decode_error
 from ._event_parser import parse_event
 from ._event_types import EventDiagnostic, QueuedInput, QueuedInputs
 from ._events import Event
@@ -29,6 +29,7 @@ from ._hooks import (
 )
 from ._json import (
     JsonObject,
+    dump_json,
     require_json_object,
     require_json_value,
     validate_object_keys,
@@ -179,6 +180,45 @@ def parse_interactive_snapshot(payload: str) -> QueuedInputs:
             )
         )
     return QueuedInputs(items=tuple(items), paused=paused)
+
+
+def encode_compact_args(
+    focus: str | None,
+    policy: CompactionPolicy | None,
+) -> str | None:
+    """Validate manual compaction arguments and encode an optional policy override."""
+
+    if focus is not None and not isinstance(focus, str):
+        raise TypeError("focus must be a string or None")
+    if policy is None:
+        return None
+    if not isinstance(policy, CompactionPolicy):
+        raise TypeError("policy must be a CompactionPolicy or None")
+    return dump_json(policy.to_wire(), "compaction policy")
+
+
+def decode_optional_compaction_outcome(
+    payload: str | None,
+    caller: str,
+) -> CompactionOutcome | None:
+    """Decode a native optional compaction outcome JSON payload."""
+
+    if payload is None:
+        return None
+    if not isinstance(payload, str):
+        raise TypeError(f"native {caller} must return str or None")
+    try:
+        return parse_compaction_outcome(payload)
+    except (TypeError, KeyError, ValueError):
+        raise MerryInternalError(
+            MerryErrorInfo(
+                code="protocol.native_compaction_outcome_invalid",
+                domain="internal",
+                message="The native compaction outcome was invalid.",
+                hint="Rebuild the Merry native extension from the matching source.",
+                retryability="not_retryable",
+            )
+        ) from None
 
 
 def parse_compaction_outcome(payload: str) -> CompactionOutcome:

@@ -1,10 +1,9 @@
 //! Strict provider-neutral JSON conversion at the Python boundary.
 
 use merry::{
-    AgentLoopBlockedReason, AgentLoopStatus, CompactionConfig, CompactionOutcome, GenerationConfig,
-    HookDecision, HookInvocation, HookInvocationId, HookPoint, HookSubscriptions,
-    InteractiveInputItem, InteractiveInputSnapshot, InteractiveSettingsUpdate, ParallelToolCalls,
-    ReasoningEffort, RunResult, ServiceTier, ToolHookFilter,
+    AgentLoopBlockedReason, AgentLoopStatus, CompactionOutcome, HookDecision, HookInvocation,
+    HookInvocationId, HookPoint, HookSubscriptions, InteractiveInputItem, InteractiveInputSnapshot,
+    RunResult, ToolHookFilter,
     binding::{
         OwnedAgentRunMessage, OwnedToolInvocationBatch, ToolInvocation, ToolInvocationContent,
         ToolInvocationResult, ToolInvocationSubmission,
@@ -15,11 +14,8 @@ use merry_core::{
     ToolInputSchema, ToolName,
 };
 use schemars::Schema;
-use serde::{Deserialize, Deserializer, Serialize};
-use std::{
-    collections::BTreeSet,
-    num::{NonZeroU64, NonZeroUsize},
-};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -348,107 +344,6 @@ pub(crate) fn compaction_outcome_to_json(
         covered_history_item_count: outcome.covered_history_item_count(),
         retained_history_item_count: outcome.retained_history_item_count(),
     })
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct NativeGenerationConfig {
-    max_output_tokens: Option<u64>,
-    parallel_tool_calls: Option<String>,
-    reasoning_effort: Option<String>,
-    service_tier: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct NativeCompactionConfig {
-    enabled: bool,
-    reasoning_effort: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct NativeInteractiveSettingsUpdate {
-    #[serde(default, deserialize_with = "deserialize_optional_nullable_u64")]
-    context_window_tokens: Option<Option<u64>>,
-    generation: Option<NativeGenerationConfig>,
-    compaction: Option<NativeCompactionConfig>,
-    max_parallel_tool_calls: Option<usize>,
-}
-
-fn deserialize_optional_nullable_u64<'de, D>(
-    deserializer: D,
-) -> Result<Option<Option<u64>>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    Option::<u64>::deserialize(deserializer).map(Some)
-}
-
-pub(crate) fn parse_interactive_settings_update(
-    payload: &str,
-) -> Result<InteractiveSettingsUpdate, String> {
-    let wire = serde_json::from_str::<NativeInteractiveSettingsUpdate>(payload)
-        .map_err(|error| format!("interactive settings payload is invalid: {error}"))?;
-    let mut update = InteractiveSettingsUpdate::default();
-    if let Some(tokens_opt) = wire.context_window_tokens {
-        let parsed = tokens_opt
-            .map(|value| {
-                NonZeroU64::new(value)
-                    .ok_or_else(|| "context_window_tokens must be greater than zero".to_owned())
-            })
-            .transpose()?;
-        update = update.with_context_window_tokens(parsed);
-    }
-    if let Some(generation) = wire.generation {
-        let parallel = match generation.parallel_tool_calls.as_deref() {
-            None | Some("auto") => ParallelToolCalls::Auto,
-            Some("enabled") => ParallelToolCalls::Enabled,
-            Some("disabled") => ParallelToolCalls::Disabled,
-            Some(other) => {
-                return Err(format!("unsupported parallel_tool_calls mode: {other}"));
-            }
-        };
-        let reasoning = generation
-            .reasoning_effort
-            .as_deref()
-            .map(ReasoningEffort::new)
-            .transpose()
-            .map_err(|error| error.to_string())?;
-        let tier = generation
-            .service_tier
-            .as_deref()
-            .map(ServiceTier::new)
-            .transpose()
-            .map_err(|error| error.to_string())?;
-        let config = GenerationConfig::new(generation.max_output_tokens, false)
-            .map_err(|error| error.to_string())?
-            .with_parallel_tool_calls(parallel)
-            .with_reasoning_effort(reasoning)
-            .with_service_tier(tier);
-        update = update.with_generation_config(config);
-    }
-    if let Some(compaction) = wire.compaction {
-        let reasoning = compaction
-            .reasoning_effort
-            .as_deref()
-            .map(ReasoningEffort::new)
-            .transpose()
-            .map_err(|error| error.to_string())?;
-        let config = if compaction.enabled {
-            CompactionConfig::default()
-        } else {
-            CompactionConfig::disabled()
-        }
-        .with_reasoning_effort(reasoning);
-        update = update.with_automatic_compaction(config);
-    }
-    if let Some(limit) = wire.max_parallel_tool_calls {
-        let limit = NonZeroUsize::new(limit)
-            .ok_or_else(|| "max_parallel_tool_calls must be greater than zero".to_owned())?;
-        update = update.with_max_parallel_tool_calls(limit);
-    }
-    Ok(update)
 }
 
 #[derive(Deserialize)]

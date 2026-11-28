@@ -136,6 +136,8 @@ pub(super) struct CompactionRequestBudget {
     pub(super) dynamic_body_estimated_tokens: u64,
     /// Initial coverage, before the measured request chooses a fallback.
     pub(super) shape: CompactionShape,
+    /// Prompt configuration applied to compaction requests.
+    pub(super) prompt: crate::CompactionPrompt,
     /// Optional caller-supplied focus instruction for manual compaction.
     pub(super) user_context: Option<String>,
 }
@@ -174,8 +176,15 @@ impl CompactionRequestBudget {
             primary_window_tokens,
             dynamic_body_estimated_tokens: request_budget.dynamic_body_estimated_tokens,
             shape: CompactionShape::SinglePass,
+            prompt: crate::CompactionPrompt::default(),
             user_context: None,
         })
+    }
+
+    /// Attaches the compaction prompt configuration.
+    pub(super) fn with_prompt(mut self, prompt: crate::CompactionPrompt) -> Self {
+        self.prompt = prompt;
+        self
     }
 
     /// Attaches an optional caller-provided compaction focus instruction.

@@ -48,6 +48,37 @@ def _sanitize_freeform_text(value: str, *, normalize_line_breaks: bool = True) -
     )
 
 
+def require_positive_int(name: str, value: int) -> None:
+    """Validate a positive integer bound before it crosses the native boundary."""
+
+    if type(value) is not int:
+        raise TypeError(f"{name} must be an integer")
+    if value < 1:
+        raise ValueError(f"{name} must be greater than zero")
+
+
+def require_text(name: str, value: str) -> None:
+    """Validate non-blank single-line/control-free text."""
+
+    if type(value) is not str:
+        raise TypeError(f"{name} must be a string")
+    if not value.strip():
+        raise ValueError(f"{name} must not be blank")
+    if _contains_control(value):
+        raise ValueError(f"{name} must not contain control characters")
+
+
+def sanitize_required_text(name: str, value: str) -> str:
+    """Sanitize freeform text and reject blank values."""
+
+    if type(value) is not str:
+        raise TypeError(f"{name} must be a string")
+    cleaned = _sanitize_freeform_text(value)
+    if not cleaned.strip():
+        raise ValueError(f"{name} must not be blank")
+    return cleaned
+
+
 def _sanitize_bounded_text(
     name: str,
     value: str,

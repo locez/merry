@@ -1,8 +1,8 @@
 use merry::{
     AfterModelDecision, AfterToolDecision, AgentBuilder, AgentLoopBlockedReason, AgentLoopConfig,
-    AgentLoopStatus, BeforeModelDecision, BeforeToolDecision, FileSessionStore, GenerationConfig,
-    HookDecision, HookPoint, HookRegistry, HookRequest, HookSubscriptions, ModelName, Tool,
-    ToolHookFilter,
+    AgentLoopStatus, BeforeModelDecision, BeforeToolDecision, CitationCompactionPolicy,
+    CompactionConfig, FileSessionStore, GenerationConfig, HookDecision, HookPoint, HookRegistry,
+    HookRequest, HookSubscriptions, ModelName, ReasoningEffort, Tool, ToolHookFilter,
     binding::{OwnedAgentRunMessage, ToolInvocationContent, ToolInvocationResult},
 };
 use merry_core::{
@@ -507,4 +507,83 @@ async fn unsubscribed_bridge_hooks_emit_zero_hook_invocations_and_filtered_only_
         run.result().await.expect("result").status(),
         &AgentLoopStatus::Completed
     );
+}
+
+#[tokio::test]
+async fn agent_compaction_customization_routes_to_compaction_provider_and_applies_prompt_threshold_and_policy()
+ {
+    let primary = Arc::new(FakeModelProvider::new_turns(vec![
+        text_turn("turn one answer"),
+        text_turn("turn two answer"),
+        text_turn("turn three answer"),
+    ]));
+    let compactor = Arc::new(FakeModelProvider::new_turns(vec![text_turn(
+        "<summary>\ncustom compacted handoff\n</summary>",
+    )]));
+
+    let policy = CitationCompactionPolicy::new(Some(1_024), Some(16_384), 2)
+        .expect("valid policy")
+        .with_one_shot_retained_tool_exchanges(3);
+    let prompt = merry::CompactionPrompt::custom("Produce a concise deployment handoff.")
+        .expect("valid custom prompt")
+        .with_user_context("Always list affected services.")
+        .expect("valid persistent user context");
+    let config = CompactionConfig::enabled(policy)
+        .with_reasoning_effort(Some(ReasoningEffort::new("low").expect("valid effort")))
+        .with_trigger_threshold_percent(40)
+        .expect("valid threshold")
+        .with_prompt(prompt);
+
+    let primary_dyn: Arc<dyn merry::ModelProvider> = primary.clone();
+    let compactor_dyn: Arc<dyn merry::ModelProvider> = compactor.clone();
+    let agent = AgentBuilder::new(SessionId::new("facade-compaction-custom").expect("sid"))
+        .model_provider(primary_dyn, ModelName::new("primary-m").expect("m"))
+        .compaction_model_provider(compactor_dyn, ModelName::new("compactor-m").expect("m"))
+        .context_window_tokens(NonZeroU64::new(64_000).expect("nz"))
+        .compaction(config)
+        .build()
+        .expect("build");
+
+    let first = agent.run("first turn").await.expect("turn 1");
+    let compaction_window = first
+        .session_usage()
+        .and_then(|usage| usage.compaction)
+        .expect("compaction window present");
+    // 40% trigger must sit strictly below half of the body budget (unlike the 85% default).
+    assert!(compaction_window.compact_at_tokens < compaction_window.body_budget_tokens / 2);
+    assert!(compaction_window.compact_at_tokens > compaction_window.body_budget_tokens / 3);
+    let _ = agent.run("second turn").await.expect("turn 2");
+    let _ = agent.run("third turn").await.expect("turn 3");
+
+    // Non-interactive compact with per-call policy override retaining only 1 turn
+    let override_policy = CitationCompactionPolicy::new(Some(768), None, 1).expect("policy");
+    let outcome = agent
+        .compact(
+            Some("preserve release checklist".to_owned()),
+            Some(override_policy),
+        )
+        .await
+        .expect("compact should succeed")
+        .expect("should compact two earlier turns");
+    assert_eq!(outcome.covered_model_turn_count(), 2);
+
+    let compaction_requests = compactor.recorded_requests();
+    assert_eq!(compaction_requests.len(), 1);
+    assert_eq!(compaction_requests[0].model().as_str(), "compactor-m");
+    assert_eq!(
+        compaction_requests[0]
+            .generation()
+            .reasoning_effort()
+            .map(ReasoningEffort::as_str),
+        Some("low")
+    );
+    let directive = compaction_requests[0]
+        .messages()
+        .last()
+        .expect("directive message")
+        .content()
+        .as_text();
+    assert!(directive.contains("Produce a concise deployment handoff."));
+    assert!(directive.contains("Always list affected services.\n\npreserve release checklist"));
+    assert!(directive.contains("Aim for at most 768 tokens."));
 }

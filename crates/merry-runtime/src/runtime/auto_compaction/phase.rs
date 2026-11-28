@@ -39,6 +39,8 @@ pub(in crate::runtime) struct CompactionPhase<'a> {
     pub(crate) policy: CitationCompactionPolicy,
     /// Reasoning level compaction requests use, resolved from the runtime config.
     pub(crate) reasoning_effort: Option<&'a ReasoningEffort>,
+    /// Compaction prompt configuration, resolved from the runtime config.
+    pub(crate) prompt: &'a crate::CompactionPrompt,
     /// Resolved budget of the request that crossed the compaction threshold.
     pub(crate) request_budget: &'a RequestContextBudget,
     /// Current step input.
@@ -80,6 +82,7 @@ pub(in crate::runtime) async fn reduce_context_over_threshold(
     let CompactionPhase {
         policy,
         reasoning_effort,
+        prompt,
         request_budget,
         input,
         request_inputs,
@@ -134,7 +137,7 @@ pub(in crate::runtime) async fn reduce_context_over_threshold(
         request_budget,
         fixed_dynamic_body_tokens,
     ) {
-        Ok(budget) => budget,
+        Ok(budget) => budget.with_prompt(prompt.clone()),
         Err(error) => return abort_with_error(inner, sender, token, error.into()).await,
     };
     let preparation = compaction_preparation_for_budget(inner, &compaction_budget).await;

@@ -14,9 +14,9 @@ use super::memory_activation::{
 use super::model_output::{diagnostic_from_model_error, is_cancelled_model_error};
 use super::model_turn_lifecycle::{InProgressModelTurnGuard, cancel_model_turn, fail_model_turn};
 use super::provider_request::{
-    compile_step_request_from_inputs, request_context_budget, step_request_compile_diagnostic,
-    step_request_inputs_from_session, step_usage_context_snapshot, trace_provider_request,
-    trace_provider_request_budget_unavailable,
+    compile_step_request_from_inputs, request_context_budget_with_threshold,
+    step_request_compile_diagnostic, step_request_inputs_from_session, step_usage_context_snapshot,
+    trace_provider_request, trace_provider_request_budget_unavailable,
 };
 use super::provider_stream::{stream_model_with_retry_policy, wait_for_retrying_stream_setup};
 
@@ -263,6 +263,15 @@ pub(super) async fn run_provider_step(
         }
     };
 
+    // Read the compaction policy once for this step instead of re-locking per
+    // compaction attempt.
+    let compaction_config = inner.models.automatic_compaction.read().await.clone();
+    let automatic_compaction_enabled = compaction_config.is_enabled();
+    let automatic_policy = compaction_config.policy();
+    let compaction_reasoning_effort = compaction_config.reasoning_effort().cloned();
+    let compaction_threshold_percent = compaction_config.trigger_threshold_percent();
+    let compaction_prompt = compaction_config.prompt().clone();
+
     let context_window_override = inner
         .models
         .context_window_tokens
@@ -274,22 +283,13 @@ pub(super) async fn run_provider_step(
         .lock()
         .await
         .token_estimate_scale(provider.name(), &request);
-    let mut request_budget = request_context_budget(
+    let mut request_budget = request_context_budget_with_threshold(
         provider.capabilities(),
         &request,
         context_window_override,
         token_estimate_scale,
+        compaction_threshold_percent,
     );
-    // Read the compaction policy once for this step instead of re-locking per
-    // compaction attempt.
-    let (automatic_compaction_enabled, automatic_policy, compaction_reasoning_effort) = {
-        let config = inner.models.automatic_compaction.read().await;
-        (
-            config.is_enabled(),
-            config.policy(),
-            config.reasoning_effort().cloned(),
-        )
-    };
     if let Err(error) = &request_budget {
         trace_provider_request_budget_unavailable(
             inner.session_id.as_str(),
@@ -331,6 +331,7 @@ pub(super) async fn run_provider_step(
                 CompactionPhase {
                     policy: automatic_policy,
                     reasoning_effort: compaction_reasoning_effort.as_ref(),
+                    prompt: &compaction_prompt,
                     request_budget: &current_budget,
                     input: &input,
                     request_inputs: &request_inputs,
@@ -391,11 +392,12 @@ pub(super) async fn run_provider_step(
                 .lock()
                 .await
                 .token_estimate_scale(provider.name(), &request);
-            request_budget = request_context_budget(
+            request_budget = request_context_budget_with_threshold(
                 provider.capabilities(),
                 &request,
                 context_window_override,
                 token_estimate_scale,
+                compaction_threshold_percent,
             );
             current_budget = match &request_budget {
                 Ok(budget) => *budget,

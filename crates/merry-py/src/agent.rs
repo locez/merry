@@ -1,6 +1,6 @@
 //! PyO3 adapter for the built Rust agent.
 
-use crate::{error, interactive::PyInteractiveRun, protocol, run::PyAgentRun};
+use crate::{config, error, interactive::PyInteractiveRun, protocol, run::PyAgentRun};
 use merry::Agent;
 use pyo3::prelude::*;
 use pyo3_async_runtimes::tokio::future_into_py;
@@ -62,6 +62,32 @@ impl PyAgent {
         result
             .map(|run| PyInteractiveRun::new(run, session_store_path))
             .map_err(error::agent_error_to_py)
+    }
+
+    #[pyo3(signature = (focus=None, policy_json=None))]
+    fn compact<'py>(
+        &self,
+        py: Python<'py>,
+        focus: Option<String>,
+        policy_json: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let policy = policy_json
+            .as_deref()
+            .map(config::parse_compaction_policy)
+            .transpose()
+            .map_err(error::config_message_to_py)?;
+        let agent = Arc::clone(&self.inner);
+        future_into_py(py, async move {
+            let outcome = agent
+                .compact(focus, policy)
+                .await
+                .map_err(error::agent_error_to_py)?;
+            outcome
+                .as_ref()
+                .map(protocol::compaction_outcome_to_json)
+                .transpose()
+                .map_err(error::serialization_error_to_py)
+        })
     }
 
     fn save_session<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {

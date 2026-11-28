@@ -8,11 +8,16 @@ from . import hooks as hooks
 from . import tools as tools
 from ._agent import Agent, PendingAgent
 from ._builder import AgentBuilder
+from ._compaction import (
+    DEFAULT_COMPACTION_TRIGGER_THRESHOLD_PERCENT,
+    CompactionConfig,
+    CompactionOutcome,
+    CompactionPolicy,
+    CompactionPrompt,
+)
 from ._config import (
     UNSET,
     Anthropic,
-    CompactionConfig,
-    CompactionOutcome,
     GenerationConfig,
     HistoryRetention,
     HistoryRetentionMode,
@@ -92,6 +97,7 @@ from ._tools import Tool, ToolHandler, ToolRegistry, tool
 __version__ = _merry.version()
 
 __all__ = [
+    "DEFAULT_COMPACTION_TRIGGER_THRESHOLD_PERCENT",
     "UNSET",
     "AfterModelDecision",
     "AfterModelStepContext",
@@ -108,6 +114,8 @@ __all__ = [
     "BlockedReason",
     "CompactionConfig",
     "CompactionOutcome",
+    "CompactionPolicy",
+    "CompactionPrompt",
     "CompactionUsageWindow",
     "Event",
     "EventType",

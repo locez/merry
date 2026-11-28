@@ -1,6 +1,6 @@
 //! PyO3 adapter for the owned interactive run handle.
 
-use crate::{error, protocol};
+use crate::{config, error, protocol};
 use merry::{
     AgentError, FileSessionStore, InteractiveControl, InteractiveInput, InterruptReason,
     QueuedInputId, binding::OwnedInteractiveRun, binding::OwnedInteractiveStream,
@@ -370,8 +370,8 @@ impl PyInteractiveRun {
         py: Python<'py>,
         settings_json: String,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let update = protocol::parse_interactive_settings_update(&settings_json)
-            .map_err(error::config_message_to_py)?;
+        let update = config::parse_interactive_settings_update(&settings_json)
+            .map_err(config::ProviderBuildError::into_py_err)?;
         let control = self.control.clone();
         future_into_py(py, async move {
             control
@@ -381,12 +381,22 @@ impl PyInteractiveRun {
         })
     }
 
-    #[pyo3(signature = (focus=None))]
-    fn compact<'py>(&self, py: Python<'py>, focus: Option<String>) -> PyResult<Bound<'py, PyAny>> {
+    #[pyo3(signature = (focus=None, policy_json=None))]
+    fn compact<'py>(
+        &self,
+        py: Python<'py>,
+        focus: Option<String>,
+        policy_json: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let policy = policy_json
+            .as_deref()
+            .map(config::parse_compaction_policy)
+            .transpose()
+            .map_err(error::config_message_to_py)?;
         let control = self.control.clone();
         future_into_py(py, async move {
             let outcome = control
-                .compact_context(focus)
+                .compact_context_with_policy(focus, policy)
                 .await
                 .map_err(|err| error::agent_error_to_py(AgentError::from(err)))?;
             outcome

@@ -23,16 +23,40 @@ pub struct ContextBudget {
 }
 
 impl ContextBudget {
-    /// Calculates the dynamic-body budget and its compaction trigger.
+    /// Calculates the dynamic-body budget and its compaction trigger using
+    /// [`AUTO_COMPACT_THRESHOLD_PERCENT`].
     pub fn from_window(
         resolved_context_window_tokens: u64,
         effective_context_window_percent: u8,
         stable_prefix_tokens: u64,
         output_reserve_tokens: u64,
     ) -> Result<Self, ContextError> {
+        Self::from_window_with_compaction_threshold(
+            resolved_context_window_tokens,
+            effective_context_window_percent,
+            stable_prefix_tokens,
+            output_reserve_tokens,
+            AUTO_COMPACT_THRESHOLD_PERCENT,
+        )
+    }
+
+    /// Calculates the dynamic-body budget and its compaction trigger with an
+    /// explicit automatic compaction threshold percentage (`1..=100`).
+    pub fn from_window_with_compaction_threshold(
+        resolved_context_window_tokens: u64,
+        effective_context_window_percent: u8,
+        stable_prefix_tokens: u64,
+        output_reserve_tokens: u64,
+        compaction_threshold_percent: u8,
+    ) -> Result<Self, ContextError> {
         if !(1..=100).contains(&effective_context_window_percent) {
             return Err(ContextError::InvalidBudget {
                 reason: "effective context window percent must be between 1 and 100",
+            });
+        }
+        if !(1..=100).contains(&compaction_threshold_percent) {
+            return Err(ContextError::InvalidBudget {
+                reason: "compaction threshold percent must be between 1 and 100",
             });
         }
 
@@ -58,7 +82,8 @@ impl ContextBudget {
             });
         }
 
-        let compact_at_tokens = compaction_threshold_tokens(body_budget_tokens)?;
+        let compact_at_tokens =
+            compaction_threshold_tokens(body_budget_tokens, compaction_threshold_percent)?;
 
         Ok(Self {
             effective_window_tokens,
@@ -100,9 +125,12 @@ impl ContextBudget {
     }
 }
 
-fn compaction_threshold_tokens(body_budget_tokens: u64) -> Result<u64, ContextError> {
+fn compaction_threshold_tokens(
+    body_budget_tokens: u64,
+    threshold_percent: u8,
+) -> Result<u64, ContextError> {
     let scaled = body_budget_tokens
-        .checked_mul(u64::from(AUTO_COMPACT_THRESHOLD_PERCENT))
+        .checked_mul(u64::from(threshold_percent))
         .ok_or(ContextError::InvalidBudget {
             reason: "compaction threshold calculation overflowed",
         })?;

@@ -1,12 +1,11 @@
 //! PyO3 adapter for typed agent construction.
 
-use crate::{agent::PyAgent, error, protocol};
+use crate::{agent::PyAgent, config, error, protocol};
 use merry::profiles::WorkspaceToolLimits;
-use merry::providers::OpenAiProtocol;
 use merry::{
-    AgentBuilder, AgentLoopConfig, ArchiveConfig, CompactionConfig, FileSessionStore,
-    GenerationConfig, HistoryRetention, ParallelToolCalls, PromptBlock, PromptProfile,
-    ReasoningEffort, ServiceTier, StructuredOutputRetryPolicy,
+    AgentBuilder, AgentLoopConfig, ArchiveConfig, FileSessionStore, GenerationConfig,
+    HistoryRetention, ParallelToolCalls, PromptBlock, PromptProfile, ReasoningEffort, ServiceTier,
+    StructuredOutputRetryPolicy,
 };
 use merry_core::ToolName;
 use pyo3::prelude::*;
@@ -50,28 +49,14 @@ impl PyAgentBuilder {
         protocol: Option<String>,
         context_window_tokens: Option<u64>,
     ) -> PyResult<()> {
-        let mut provider_config = merry::providers::OpenAiProviderConfig::new(&api_key)
-            .map_err(|error| error::provider_message_to_py(error.to_string()))?;
-        if let Some(base_url) = base_url.as_deref() {
-            provider_config = provider_config
-                .with_base_url(base_url)
-                .map_err(|error| error::provider_message_to_py(error.to_string()))?;
-        }
-        if let Some(protocol) = protocol.as_deref() {
-            provider_config = provider_config.with_protocol(parse_openai_protocol(protocol)?);
-        }
-        if let Some(tokens) = context_window_tokens {
-            let tokens = NonZeroU64::new(tokens).ok_or_else(|| {
-                error::config_message_to_py("context_window_tokens must be greater than zero")
-            })?;
-            provider_config = provider_config.with_context_window_tokens(tokens);
-        }
-        let provider = merry::providers::openai_compatible()
-            .provider_config(provider_config)
-            .model_name(&model)
-            .map_err(|error| error::provider_message_to_py(error.to_string()))?
-            .build()
-            .map_err(|error| error::provider_message_to_py(error.to_string()))?;
+        let provider = config::build_openai_compatible_provider(
+            &api_key,
+            &model,
+            base_url.as_deref(),
+            protocol.as_deref(),
+            context_window_tokens,
+        )
+        .map_err(config::ProviderBuildError::into_py_err)?;
         let builder = self.take_builder()?;
         self.inner = Some(builder.provider(provider));
         Ok(())
@@ -85,27 +70,57 @@ impl PyAgentBuilder {
         base_url: Option<String>,
         context_window_tokens: Option<u64>,
     ) -> PyResult<()> {
-        let mut provider_config = merry::providers::AnthropicProviderConfig::new(&api_key)
-            .map_err(|error| error::provider_message_to_py(error.to_string()))?;
-        if let Some(base_url) = base_url.as_deref() {
-            provider_config = provider_config
-                .with_base_url(base_url)
-                .map_err(|error| error::provider_message_to_py(error.to_string()))?;
-        }
-        if let Some(tokens) = context_window_tokens {
-            let tokens = NonZeroU64::new(tokens).ok_or_else(|| {
-                error::config_message_to_py("context_window_tokens must be greater than zero")
-            })?;
-            provider_config = provider_config.with_context_window_tokens(tokens);
-        }
-        let provider = merry::providers::anthropic()
-            .provider_config(provider_config)
-            .model_name(&model)
-            .map_err(|error| error::provider_message_to_py(error.to_string()))?
-            .build()
-            .map_err(|error| error::provider_message_to_py(error.to_string()))?;
+        let provider = config::build_anthropic_provider(
+            &api_key,
+            &model,
+            base_url.as_deref(),
+            context_window_tokens,
+        )
+        .map_err(config::ProviderBuildError::into_py_err)?;
         let builder = self.take_builder()?;
         self.inner = Some(builder.provider(provider));
+        Ok(())
+    }
+
+    #[pyo3(signature = (api_key, model, base_url=None, protocol=None, context_window_tokens=None))]
+    fn with_compaction_openai_compatible(
+        &mut self,
+        api_key: String,
+        model: String,
+        base_url: Option<String>,
+        protocol: Option<String>,
+        context_window_tokens: Option<u64>,
+    ) -> PyResult<()> {
+        let provider = config::build_openai_compatible_provider(
+            &api_key,
+            &model,
+            base_url.as_deref(),
+            protocol.as_deref(),
+            context_window_tokens,
+        )
+        .map_err(config::ProviderBuildError::into_py_err)?;
+        let builder = self.take_builder()?;
+        self.inner = Some(builder.compaction_provider(provider));
+        Ok(())
+    }
+
+    #[pyo3(signature = (api_key, model, base_url=None, context_window_tokens=None))]
+    fn with_compaction_anthropic(
+        &mut self,
+        api_key: String,
+        model: String,
+        base_url: Option<String>,
+        context_window_tokens: Option<u64>,
+    ) -> PyResult<()> {
+        let provider = config::build_anthropic_provider(
+            &api_key,
+            &model,
+            base_url.as_deref(),
+            context_window_tokens,
+        )
+        .map_err(config::ProviderBuildError::into_py_err)?;
+        let builder = self.take_builder()?;
+        self.inner = Some(builder.compaction_provider(provider));
         Ok(())
     }
 
@@ -299,18 +314,9 @@ impl PyAgentBuilder {
         Ok(())
     }
 
-    fn with_compaction(&mut self, enabled: bool, reasoning_effort: Option<String>) -> PyResult<()> {
-        let reasoning = reasoning_effort
-            .as_deref()
-            .map(ReasoningEffort::new)
-            .transpose()
-            .map_err(|error| error::config_message_to_py(error.to_string()))?;
-        let config = if enabled {
-            CompactionConfig::default()
-        } else {
-            CompactionConfig::disabled()
-        }
-        .with_reasoning_effort(reasoning);
+    fn with_compaction(&mut self, config_json: String) -> PyResult<()> {
+        let config =
+            config::parse_compaction_config(&config_json).map_err(error::config_message_to_py)?;
         let builder = self.take_builder()?;
         self.inner = Some(builder.compaction(config));
         Ok(())
@@ -393,16 +399,6 @@ impl PyAgentBuilder {
             builder = builder.structured_output_retry_policy(policy);
         }
         Ok(builder)
-    }
-}
-
-fn parse_openai_protocol(value: &str) -> PyResult<OpenAiProtocol> {
-    match value {
-        "responses" => Ok(OpenAiProtocol::Responses),
-        "chat_completions" | "chat-completions" => Ok(OpenAiProtocol::ChatCompletions),
-        _ => Err(error::config_message_to_py(format!(
-            "unsupported OpenAI-compatible protocol: {value}"
-        ))),
     }
 }
 

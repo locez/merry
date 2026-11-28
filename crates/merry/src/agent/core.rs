@@ -15,9 +15,9 @@ use crate::{
 use merry_core::{SessionId, ToolInputSchema, ToolName, ToolSpec};
 use merry_llm::{GenerationConfig, ModelName, ModelProvider};
 use merry_runtime::{
-    AgentLoopConfig, CompactionConfig, FileSessionStore, FinalOutputContract, HistoryRetention,
-    Runtime, RuntimeBuilder, RuntimeModelRole, RuntimeProfile, StepContext, StepInput,
-    StructuredOutputRetryPolicy,
+    AgentLoopConfig, CitationCompactionPolicy, CompactionConfig, CompactionOutcome,
+    FileSessionStore, FinalOutputContract, HistoryRetention, Runtime, RuntimeBuilder,
+    RuntimeModelRole, RuntimeProfile, StepContext, StepInput, StructuredOutputRetryPolicy,
 };
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
@@ -69,6 +69,27 @@ impl AgentBuilder {
     pub fn model_provider(mut self, provider: Arc<dyn ModelProvider>, model: ModelName) -> Self {
         self.runtime_builder = self.runtime_builder.model_provider(provider, model);
         self.has_primary_provider = true;
+        self
+    }
+
+    /// Installs a dedicated provider component for [`RuntimeModelRole::ContextCompaction`].
+    #[must_use]
+    pub fn compaction_provider(self, provider: ConfiguredModelProvider) -> Self {
+        self.provider(provider.with_role(RuntimeModelRole::ContextCompaction))
+    }
+
+    /// Installs a dedicated compaction provider and model directly through Merry's provider trait.
+    #[must_use]
+    pub fn compaction_model_provider(
+        mut self,
+        provider: Arc<dyn ModelProvider>,
+        model: ModelName,
+    ) -> Self {
+        self.runtime_builder = self.runtime_builder.model_provider_for_role(
+            RuntimeModelRole::ContextCompaction,
+            provider,
+            model,
+        );
         self
     }
 
@@ -470,6 +491,23 @@ impl Agent {
     ) -> Result<crate::binding::OwnedInteractiveRun, AgentError> {
         self.start_interactive()
             .map(crate::binding::OwnedInteractiveRun::new)
+    }
+
+    /// Manually compacts session history outside an active run, optionally
+    /// emphasizing `focus` instructions and overriding the configured
+    /// [`CitationCompactionPolicy`] for this call.
+    ///
+    /// Returns `Ok(None)` when no compressible history exists before the
+    /// retained tail.
+    pub async fn compact(
+        &self,
+        focus: Option<String>,
+        policy: Option<CitationCompactionPolicy>,
+    ) -> Result<Option<CompactionOutcome>, AgentError> {
+        self.runtime
+            .compact_context(policy, focus, StepContext::default())
+            .await
+            .map_err(AgentError::from)
     }
 
     /// Saves the current resume-safe session state to its configured store.

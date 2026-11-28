@@ -38,6 +38,7 @@ The examples use the live OpenAI-compatible provider configured through
 uv run examples/basic_agent.py                # streaming with async with
 uv run examples/tool_decorator.py             # @merry.tool host execution
 uv run examples/lifecycle_hooks.py            # context window + lifecycle hooks
+uv run examples/compaction_customization.py   # custom compaction policy, prompt & provider
 uv run examples/structured_output.py          # two-field typed JSON output
 uv run examples/interactive_session.py        # long-lived interactive loop
 uv run examples/multi_runtime_orchestration.py  # compose independent runtimes
@@ -112,8 +113,8 @@ The Rust runtime resolves the effective context window in deterministic order:
 
 You can inspect the active window and source on `result.session_usage.context`
 (`resolved_model_window_tokens`, `effective_window_tokens`, `source`), and
-configure automatic compaction or structured-output retries on `Agent` /
-`AgentBuilder`:
+customize compaction policy, trigger threshold, summary prompt, dedicated
+compaction provider, or structured-output retries on `Agent` / `AgentBuilder`:
 
 ```python
 agent = merry.Agent(
@@ -122,12 +123,57 @@ agent = merry.Agent(
         model="deepseek-chat",
         context_window_tokens=128_000,
     ),
+    # Optional dedicated model/provider for compaction (RuntimeModelRole::ContextCompaction):
+    compaction_provider=merry.OpenAICompatible(
+        api_key="...",
+        model="gpt-4.1-mini",
+        context_window_tokens=128_000,
+    ),
     # Optional session-level override (takes precedence over provider):
     # context_window_tokens=96_000,
-    compaction=merry.CompactionConfig(),  # or CompactionConfig.disabled()
+    compaction=merry.CompactionConfig(
+        enabled=True,
+        retained_model_turns=3,
+        target_output_tokens=2048,
+        max_accepted_output_bytes=32_768,
+        one_shot_retained_tool_exchanges=3,
+        trigger_threshold_percent=75,  # default: 85 (range: 1..=100)
+        reasoning_effort="low",
+        # Optional: pass a plain string, or use CompactionPrompt for structured control.
+        prompt=merry.CompactionPrompt.custom(
+            "Summarize confirmed decisions, modified files, and open blockers."
+        ).with_user_context("Always preserve auth invariants."),
+    ),  # or CompactionConfig.disabled(...)
     structured_output_retry_policy=merry.StructuredOutputRetryPolicy(max_retries=2),
 )
+
+# Manual compaction is also available directly on Agent (outside an active run)
+# or on InteractiveSession, with optional focus text and per-call CompactionPolicy:
+outcome = await agent.compact(
+    focus="Preserve auth invariants",
+    policy=merry.CompactionPolicy(retained_model_turns=2),
+)
 ```
+
+Compaction configuration options:
+
+- `CompactionConfig` / `CompactionPolicy`:
+  - `enabled`: enable or disable automatic compaction when usage crosses the threshold (`CompactionConfig.disabled(...)` disables auto-compaction while keeping manual compaction defaults).
+  - `trigger_threshold_percent`: percentage (`1..=100`, default `85`) of the dynamic-body budget that triggers automatic compaction.
+  - `retained_model_turns`: preferred number of most-recent model turns kept verbatim after compaction (default `5`).
+  - `target_output_tokens`: soft summary token target given to the compaction model (`None` derives from the window).
+  - `max_accepted_output_bytes`: hard UTF-8 byte ceiling accepted for the summary (`None` uses Rust defaults).
+  - `one_shot_retained_tool_exchanges`: raw tool exchanges retained during one-shot fallback compaction (default `5`).
+  - `reasoning_effort`: optional reasoning effort override applied only to compaction requests.
+- `CompactionPrompt` (all fields optional; `prompt=None` uses Merry's built-in summary prompt):
+  - Plain string shorthand: `CompactionConfig(prompt="Summarize decisions and blockers.")` replaces the summary instructions directly. Plain text or Markdown works — `<summary>...</summary>` tags are **not** required (if a model emits `<analysis>...</analysis>` or `<summary>...</summary>`, Merry strips `<analysis>` and extracts `<summary>`; otherwise non-empty output is kept verbatim).
+  - `CompactionPrompt.default().with_user_context("...")`: keeps Merry's built-in summary instructions and attaches persistent focus guidance to both automatic and manual compactions.
+  - `CompactionPrompt.custom("...").with_user_context("...")`: replaces the summary instructions and attaches persistent focus guidance.
+  - Manual `compact(focus="...")`: merges per-call `focus` automatically after any persistent `user_context` — no manual template placeholders are needed.
+
+In interactive sessions, `await session.update_settings(compaction=..., compaction_provider=...)`
+applies updated compaction settings or swaps/clears (`compaction_provider=None`)
+the dedicated compaction provider at the next model-request boundary.
 
 ## Lifecycle Hooks And Turn Control (`merry.hooks`)
 

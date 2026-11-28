@@ -6,8 +6,8 @@ use super::{
 use crate::bridge::BridgeToolResultCommand;
 use crate::hooks::bridge::HookDecisionCommand;
 use crate::{
-    CompactionOutcome, FileSessionStore, HookDecision, HookInvocation, HookInvocationId,
-    UserMessageInput,
+    CitationCompactionPolicy, CompactionOutcome, FileSessionStore, HookDecision, HookInvocation,
+    HookInvocationId, UserMessageInput,
 };
 use merry_core::{PendingToolCallBatch, PlanId, RuntimeEvent, ToolCallBatchId, ToolCallId};
 use std::sync::{
@@ -782,9 +782,26 @@ impl AgentLoopControl {
         &self,
         focus: Option<String>,
     ) -> Result<Option<CompactionOutcome>, InteractiveError> {
+        self.compact_context_with_policy(focus, None).await
+    }
+
+    /// Manually compacts session history at an idle boundary with optional
+    /// `focus` instructions and an optional per-call [`CitationCompactionPolicy`]
+    /// override.
+    ///
+    /// When `policy` is `None`, the runtime's configured compaction policy is used.
+    pub async fn compact_context_with_policy(
+        &self,
+        focus: Option<String>,
+        policy: Option<CitationCompactionPolicy>,
+    ) -> Result<Option<CompactionOutcome>, InteractiveError> {
         let (ack_sender, ack_receiver) = oneshot::channel();
         self.command_sender
-            .send(InteractiveCommand::CompactContext { focus, ack_sender })
+            .send(InteractiveCommand::CompactContext {
+                focus,
+                policy,
+                ack_sender,
+            })
             .await
             .map_err(|_| InteractiveError::CommandChannelClosed {
                 run_id: self.run_id,

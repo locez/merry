@@ -1,6 +1,8 @@
 //! Provider-neutral compaction requests and their cache-preserving source.
 
-use super::{CitationCompactionInput, citation_compaction_tail_directive};
+use super::{
+    CitationCompactionInput, CompactionPrompt, citation_compaction_tail_directive_with_prompt,
+};
 use merry_llm::{
     GenerationConfig, ModelContent, ModelError, ModelInputItem, ModelMessage, ModelMessageRole,
     ModelName, ModelRequest, ReasoningEffort,
@@ -50,6 +52,7 @@ pub(crate) enum CompactionRequestMode {
 pub(crate) struct CompactionRequestProjection<'a> {
     pub(crate) source: &'a CompactionRequestSource,
     pub(crate) mode: CompactionRequestMode,
+    pub(crate) prompt: &'a CompactionPrompt,
     pub(crate) user_context: Option<&'a str>,
 }
 
@@ -61,12 +64,16 @@ pub(crate) struct CompactionRequestProjection<'a> {
 pub(crate) fn compile_citation_compaction_model_request(
     input: &CitationCompactionInput,
     model: &ModelName,
-    source: &CompactionRequestSource,
-    mode: CompactionRequestMode,
-    user_context: Option<&str>,
+    projection: CompactionRequestProjection<'_>,
     reasoning_effort: Option<&ReasoningEffort>,
     output_ceiling_tokens: u64,
 ) -> Result<ModelRequest, ModelError> {
+    let CompactionRequestProjection {
+        source,
+        mode,
+        prompt,
+        user_context,
+    } = projection;
     let original = source.request();
     let (mut items, history_note) = match mode {
         CompactionRequestMode::Append => (
@@ -87,7 +94,7 @@ pub(crate) fn compile_citation_compaction_model_request(
     let user_context = user_context.map(str::trim).filter(|text| !text.is_empty());
     let directive = format!(
         "{}\n\n{history_note}\nAim for at most {} tokens. That number is guidance for length, not a schema, and a usable summary is installed even when it misses the target.",
-        citation_compaction_tail_directive(user_context),
+        citation_compaction_tail_directive_with_prompt(prompt, user_context),
         input.resolved_budget().target_output_tokens(),
     );
     items.push(ModelInputItem::Message(ModelMessage::new(

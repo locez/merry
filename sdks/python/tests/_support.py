@@ -103,6 +103,25 @@ class _ContextAndHooksFactory(Protocol):
     ) -> _merry.Agent: ...
 
 
+@runtime_checkable
+class _RecordedRequestsProtocol(Protocol):
+    def requests_json(self) -> str: ...
+
+
+@runtime_checkable
+class _CompactionAgentFactory(Protocol):
+    def __call__(
+        self,
+        session_id: str,
+        primary_responses: list[str],
+        compaction_responses: list[str] | None = None,
+        compaction_context_window_tokens: int | None = None,
+        explicit_context_window_tokens: int | None = None,
+        compaction_config_json: str | None = None,
+        /,
+    ) -> tuple[_merry.Agent, _RecordedRequestsProtocol]: ...
+
+
 def _fake_response_native(session_id: str, final_text: str) -> _merry.Agent:
     factory: object = getattr(_merry, "test_agent_with_fake_response", None)
     if not isinstance(factory, _FakeResponseFactory):
@@ -284,3 +303,49 @@ def context_and_hooks_agent(
         max_model_turns,
     )
     return merry.Agent._from_native(native, tools=tuple(tools), hooks=hooks)
+
+
+class CompactionRecorder:
+    """Typed reader for recorded requests emitted by the Rust compaction test provider."""
+
+    def __init__(self, native: _RecordedRequestsProtocol) -> None:
+        self._native = native
+
+    def requests(self) -> list[JsonObject]:
+        raw: object = json.loads(self._native.requests_json())
+        if not isinstance(raw, list):
+            raise TypeError("recorded requests payload must be a list")
+        result: list[JsonObject] = []
+        for item in raw:
+            if not isinstance(item, dict):
+                raise TypeError("recorded request entry must be a dict")
+            result.append(item)
+        return result
+
+
+def compaction_agent(
+    session_id: str,
+    primary_responses: Sequence[str],
+    *,
+    compaction_responses: Sequence[str] | None = None,
+    compaction_context_window_tokens: int | None = None,
+    explicit_context_window_tokens: int | None = None,
+    compaction: merry.CompactionConfig | None = None,
+) -> tuple[merry.Agent, CompactionRecorder]:
+    factory: object = getattr(_merry, "test_agent_for_compaction", None)
+    if not isinstance(factory, _CompactionAgentFactory):
+        raise TypeError("test-utils native extension is required")
+    compaction_json = (
+        None
+        if compaction is None
+        else dump_json(compaction.to_wire(), "compaction config")
+    )
+    native_agent, native_recorder = factory(
+        session_id,
+        list(primary_responses),
+        None if compaction_responses is None else list(compaction_responses),
+        compaction_context_window_tokens,
+        explicit_context_window_tokens,
+        compaction_json,
+    )
+    return merry.Agent._from_native(native_agent), CompactionRecorder(native_recorder)

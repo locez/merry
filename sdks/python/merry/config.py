@@ -1,10 +1,15 @@
 """Public configuration types for the Merry Python SDK."""
 
+from ._compaction import (
+    DEFAULT_COMPACTION_TRIGGER_THRESHOLD_PERCENT,
+    CompactionConfig,
+    CompactionOutcome,
+    CompactionPolicy,
+    CompactionPrompt,
+)
 from ._config import (
     UNSET,
     Anthropic,
-    CompactionConfig,
-    CompactionOutcome,
     GenerationConfig,
     HistoryRetention,
     HistoryRetentionMode,
@@ -23,10 +28,13 @@ from ._config import (
 )
 
 __all__ = [
+    "DEFAULT_COMPACTION_TRIGGER_THRESHOLD_PERCENT",
     "UNSET",
     "Anthropic",
     "CompactionConfig",
     "CompactionOutcome",
+    "CompactionPolicy",
+    "CompactionPrompt",
     "GenerationConfig",
     "HistoryRetention",
     "HistoryRetentionMode",

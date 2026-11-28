@@ -6,6 +6,83 @@
 //! summary that still carries the task is installed, because a failed
 //! compaction would block the next turn.
 
+use crate::{CompactionError, normalize_line_endings, sanitize_freeform_text};
+
+/// Optional prompt customization for automatic and manual compaction requests.
+///
+/// By default, compaction uses Merry's built-in handoff summary instructions.
+/// Callers can:
+/// - Keep the built-in instructions and attach persistent [`Self::with_user_context`]
+///   guidance applied to both automatic and manual compactions.
+/// - Replace the summary instructions with [`Self::custom`] (plain text or Markdown;
+///   `<summary>` tags are optional and never required), optionally adding persistent
+///   [`Self::with_user_context`].
+///
+/// When manual compaction also supplies per-call focus text, the runtime merges it
+/// after any persistent `user_context` so caller focus is never lost.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CompactionPrompt {
+    instructions: Option<String>,
+    user_context: Option<String>,
+}
+
+impl CompactionPrompt {
+    /// Creates a prompt that replaces the built-in summary instructions with custom text.
+    ///
+    /// Line endings are normalized and disallowed control characters are stripped.
+    /// Blank text is rejected.
+    pub fn custom(instructions: impl Into<String>) -> Result<Self, CompactionError> {
+        let cleaned = sanitize_compaction_prompt_text("instructions", instructions.into())?;
+        Ok(Self {
+            instructions: Some(cleaned),
+            user_context: None,
+        })
+    }
+
+    /// Attaches persistent user-context guidance applied to every compaction request.
+    ///
+    /// Works with both the built-in default instructions (`CompactionPrompt::default()`)
+    /// and custom instructions (`CompactionPrompt::custom(...)`). Line endings are
+    /// normalized and disallowed control characters are stripped; blank text is rejected.
+    pub fn with_user_context(
+        mut self,
+        user_context: impl Into<String>,
+    ) -> Result<Self, CompactionError> {
+        let cleaned = sanitize_compaction_prompt_text("user_context", user_context.into())?;
+        self.user_context = Some(cleaned);
+        Ok(self)
+    }
+
+    /// Custom summary instructions, if set (`None` uses the built-in template).
+    #[must_use]
+    pub fn instructions(&self) -> Option<&str> {
+        self.instructions.as_deref()
+    }
+
+    /// Persistent user-context guidance applied to automatic and manual compaction.
+    #[must_use]
+    pub fn user_context(&self) -> Option<&str> {
+        self.user_context.as_deref()
+    }
+}
+
+fn sanitize_compaction_prompt_text(
+    field: &'static str,
+    text: String,
+) -> Result<String, CompactionError> {
+    let cleaned = match normalize_line_endings(&text) {
+        std::borrow::Cow::Borrowed(borrowed) => match sanitize_freeform_text(borrowed) {
+            std::borrow::Cow::Borrowed(_) => text,
+            std::borrow::Cow::Owned(sanitized) => sanitized,
+        },
+        std::borrow::Cow::Owned(normalized) => sanitize_freeform_text(&normalized).into_owned(),
+    };
+    if cleaned.trim().is_empty() {
+        return Err(CompactionError::EmptyPromptField { field });
+    }
+    Ok(cleaned)
+}
+
 /// Instructions appended to a compaction request.
 ///
 /// `user_context` is optional text from an explicit compact request. Automatic
@@ -13,14 +90,50 @@
 /// ahead of this text, or in the passive history block when the full request
 /// does not fit.
 pub fn citation_compaction_tail_directive(user_context: Option<&str>) -> String {
-    let user_context_section = match user_context {
+    citation_compaction_tail_directive_with_prompt(&CompactionPrompt::default(), user_context)
+}
+
+/// Instructions appended to a compaction request using a typed [`CompactionPrompt`].
+///
+/// Persistent `prompt.user_context()` and any per-call `user_context` (from manual
+/// compaction) are merged automatically into a dedicated user-context section. When
+/// `prompt.instructions()` is `None`, the built-in full-replace summary prompt is used;
+/// otherwise the custom instructions are emitted verbatim followed by any active
+/// user-context section.
+pub(crate) fn citation_compaction_tail_directive_with_prompt(
+    prompt: &CompactionPrompt,
+    user_context: Option<&str>,
+) -> String {
+    const USER_CONTEXT_PLACEHOLDER: &str = "{user_context_section}";
+    let persistent_context = prompt
+        .user_context()
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    let call_context = user_context.map(str::trim).filter(|text| !text.is_empty());
+    let combined_context = match (persistent_context, call_context) {
+        (Some(persistent), Some(call)) => Some(format!("{persistent}\n\n{call}")),
+        (Some(persistent), None) => Some(persistent.to_owned()),
+        (None, Some(call)) => Some(call.to_owned()),
+        (None, None) => None,
+    };
+    let user_context_section = match combined_context {
         Some(context) => format!(
             "\n\n**User-provided context for this compaction:**\n{context}\n\nPlease incorporate this context into your summary, ensuring it is prominently addressed in the relevant sections.\n\n"
         ),
         None => String::new(),
     };
-    include_str!("templates/full_replace_summary_prompt.txt")
-        .replace("{user_context_section}", &user_context_section)
+    match prompt.instructions() {
+        Some(instructions) if user_context_section.is_empty() => instructions.to_owned(),
+        Some(instructions) => {
+            format!(
+                "{}{}",
+                instructions.trim_end(),
+                user_context_section.trim_end()
+            )
+        }
+        None => include_str!("templates/full_replace_summary_prompt.txt")
+            .replace(USER_CONTEXT_PLACEHOLDER, &user_context_section),
+    }
 }
 
 /// Cleans model output into the text that seeds the next turn.

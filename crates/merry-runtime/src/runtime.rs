@@ -823,14 +823,35 @@ impl Runtime {
         compact_context_once_inner(&self.inner, policy, focus, token, active_permit, None).await
     }
 
+    /// Reduces history toward the destination budget using either an explicit
+    /// `policy` override or the runtime's configured compaction policy, while
+    /// incorporating optional user-supplied `focus` instructions.
+    pub async fn compact_context(
+        &self,
+        policy: Option<CitationCompactionPolicy>,
+        focus: Option<String>,
+        context: StepContext,
+    ) -> Result<Option<CompactionOutcome>, RuntimeError> {
+        let resolved_policy = match policy {
+            Some(policy) => policy,
+            None => self.inner.models.automatic_compaction.read().await.policy(),
+        };
+        self.compact_context_once_with_focus(resolved_policy, focus, context)
+            .await
+    }
+
     pub(crate) async fn compact_context_with_active_permit(
         &self,
+        policy_override: Option<CitationCompactionPolicy>,
         focus: Option<String>,
         token: CancellationToken,
         active_permit: ActiveStepPermit,
         started_notify: tokio::sync::oneshot::Sender<()>,
     ) -> Result<Option<CompactionOutcome>, RuntimeError> {
-        let policy = self.inner.models.automatic_compaction.read().await.policy();
+        let policy = match policy_override {
+            Some(policy) => policy,
+            None => self.inner.models.automatic_compaction.read().await.policy(),
+        };
         compact_context_once_inner(
             &self.inner,
             policy,

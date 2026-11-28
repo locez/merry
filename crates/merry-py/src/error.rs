@@ -101,6 +101,27 @@ pub(crate) fn agent_error_to_py(error: merry::AgentError) -> PyErr {
             MerryRetryability::NotRetryable,
             "Inspect the terminal run result before retrying structured decoding.",
         ),
+        merry::AgentError::Interactive {
+            source: merry::runtime::InteractiveError::Runtime { source },
+        }
+        | merry::AgentError::Runtime { source }
+            if matches!(
+                source,
+                merry::runtime::RuntimeError::Compaction { .. }
+                    | merry::runtime::RuntimeError::CompactionModelRequest { .. }
+                    | merry::runtime::RuntimeError::CompactionModelWindowTooSmall { .. }
+                    | merry::runtime::RuntimeError::CompactionModelRequestTooLarge { .. }
+                    | merry::runtime::RuntimeError::CompactionModelSetup { .. }
+                    | merry::runtime::RuntimeError::CompactionModelStream { .. }
+                    | merry::runtime::RuntimeError::CompactionModelTruncated { .. }
+            ) =>
+        {
+            (
+                MerryErrorDomain::Compaction,
+                MerryRetryability::Unknown,
+                "Inspect the compaction diagnostic and policy limits before retrying.",
+            )
+        }
         merry::AgentError::Interactive { .. } | merry::AgentError::InteractiveProtocol { .. } => (
             MerryErrorDomain::Runtime,
             MerryRetryability::UserActionRequired,

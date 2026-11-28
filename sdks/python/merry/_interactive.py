@@ -9,14 +9,15 @@ from dataclasses import dataclass
 from types import TracebackType
 from typing import Protocol, Self
 
+from ._compaction import CompactionConfig, CompactionOutcome, CompactionPolicy
 from ._config import (
     UNSET,
-    CompactionConfig,
-    CompactionOutcome,
     GenerationConfig,
     InteractiveSettingsUpdate,
     PathInput,
+    Provider,
     _UnsetSentinel,
+    provider_to_wire,
 )
 from ._errors import (
     MerryError,
@@ -31,7 +32,8 @@ from ._hooks import HookDecision, HookInvocation, Hooks
 from ._json import JsonValue, dump_json
 from ._models import ToolCallBatch, ToolResult, ToolSubmission
 from ._protocol import (
-    parse_compaction_outcome,
+    decode_optional_compaction_outcome,
+    encode_compact_args,
     parse_interactive_input_item,
     parse_interactive_snapshot,
     parse_message,
@@ -75,7 +77,9 @@ class _NativeInteractiveRun(Protocol):
 
     def update_settings(self, settings_json: str) -> Awaitable[None]: ...
 
-    def compact(self, focus: str | None = None) -> Awaitable[str | None]: ...
+    def compact(
+        self, focus: str | None = None, policy_json: str | None = None
+    ) -> Awaitable[str | None]: ...
 
     def close(self) -> Awaitable[None]: ...
 
@@ -316,13 +320,16 @@ class _InteractiveSessionCore:
         context_window_tokens: int | None | _UnsetSentinel = UNSET,
         generation: GenerationConfig | None = None,
         compaction: CompactionConfig | None = None,
+        compaction_provider: Provider | None | _UnsetSentinel = UNSET,
         max_parallel_tool_calls: int | None = None,
     ) -> None:
         """Apply runtime settings at the next model-request boundary.
 
         Accepts either an explicit `InteractiveSettingsUpdate` or keyword
         overrides directly. Passing `context_window_tokens=None` clears an
-        existing session-level override.
+        existing session-level override. Passing `compaction_provider=None`
+        clears a dedicated compaction provider so compaction falls back to the
+        primary provider.
         """
 
         if update is not None:
@@ -332,6 +339,7 @@ class _InteractiveSessionCore:
                 not isinstance(context_window_tokens, _UnsetSentinel)
                 or generation is not None
                 or compaction is not None
+                or not isinstance(compaction_provider, _UnsetSentinel)
                 or max_parallel_tool_calls is not None
             ):
                 raise ValueError(
@@ -343,6 +351,7 @@ class _InteractiveSessionCore:
                 context_window_tokens=context_window_tokens,
                 generation=generation,
                 compaction=compaction,
+                compaction_provider=compaction_provider,
                 max_parallel_tool_calls=max_parallel_tool_calls,
             )
 
@@ -360,11 +369,13 @@ class _InteractiveSessionCore:
                 else gen.service_tier.value,
             }
         if resolved_update.compaction is not None:
-            comp = resolved_update.compaction
-            wire["compaction"] = {
-                "enabled": comp.enabled,
-                "reasoning_effort": comp.reasoning_effort,
-            }
+            wire["compaction"] = resolved_update.compaction.to_wire()
+        if not isinstance(resolved_update.compaction_provider, _UnsetSentinel):
+            wire["compaction_provider"] = (
+                None
+                if resolved_update.compaction_provider is None
+                else provider_to_wire(resolved_update.compaction_provider)
+            )
         if resolved_update.max_parallel_tool_calls is not None:
             wire["max_parallel_tool_calls"] = resolved_update.max_parallel_tool_calls
 
@@ -374,26 +385,20 @@ class _InteractiveSessionCore:
         except NativeMerryError as error:
             raise _decode_native_error(error) from error
 
-    async def compact(self, focus: str | None = None) -> CompactionOutcome | None:
+    async def compact(
+        self,
+        focus: str | None = None,
+        *,
+        policy: CompactionPolicy | None = None,
+    ) -> CompactionOutcome | None:
         """Manually compact session history while the interactive loop is idle."""
 
-        if focus is not None and not isinstance(focus, str):
-            raise TypeError("focus must be a string or None")
+        policy_json = encode_compact_args(focus, policy)
         try:
-            payload = await self._native.compact(focus)
+            payload = await self._native.compact(focus, policy_json)
         except NativeMerryError as error:
             raise _decode_native_error(error) from error
-        if payload is None:
-            return None
-        if not isinstance(payload, str):
-            raise TypeError("native InteractiveRun.compact() must return str or None")
-        try:
-            return parse_compaction_outcome(payload)
-        except (TypeError, KeyError, ValueError):
-            raise _protocol_error(
-                "protocol.native_compaction_outcome_invalid",
-                "The native compaction outcome was invalid.",
-            ) from None
+        return decode_optional_compaction_outcome(payload, "InteractiveRun.compact()")
 
     async def close(self) -> None:
         """Close the interactive session and wait for the Rust producer to shut down."""

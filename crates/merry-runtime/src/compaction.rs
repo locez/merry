@@ -13,6 +13,12 @@ pub enum CompactionError {
     #[error("compaction policy field {field} must be greater than zero")]
     InvalidPolicy { field: &'static str },
 
+    #[error("compaction trigger_threshold_percent {percent} must be between 1 and 100")]
+    InvalidTriggerThresholdPercent { percent: u8 },
+
+    #[error("compaction prompt {field} must not be blank")]
+    EmptyPromptField { field: &'static str },
+
     #[error("summary budget {summary_tokens} exceeds compactor output limit {model_limit_tokens}")]
     OutputBudgetExceedsModelLimit {
         /// Rendered summary ceiling the runtime asked for.
@@ -77,7 +83,7 @@ pub(crate) use runner::{
     compaction_model_window, compaction_request_required_tokens,
     generate_validated_compaction_candidate, validate_compaction_model_window,
 };
-pub use summary::citation_compaction_tail_directive;
+pub use summary::{CompactionPrompt, citation_compaction_tail_directive};
 
 mod budget;
 mod policy;
@@ -91,7 +97,10 @@ pub(crate) use request::{
     CompactionRequestMode, CompactionRequestProjection, CompactionRequestSource,
     compile_citation_compaction_model_request,
 };
-pub(crate) use summary::{format_compact_summary, format_continuation, is_degenerate_summary};
+pub(crate) use summary::{
+    citation_compaction_tail_directive_with_prompt, format_compact_summary, format_continuation,
+    is_degenerate_summary,
+};
 
 pub(crate) use window::{
     ArchiveOnlyCompactionInput, CitationCompactionModelTurn, CitationCompactionToolResult,

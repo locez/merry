@@ -136,6 +136,7 @@ pub(super) async fn fit_compaction_plan(
             CompactionRequestProjection {
                 source: &budget.source,
                 mode,
+                prompt: &budget.prompt,
                 user_context: budget.user_context.as_deref(),
             },
             effective_reasoning_effort,

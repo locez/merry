@@ -65,8 +65,12 @@ impl InteractiveProducer {
                         return self.stop_result();
                     }
                 }
-                CommandDecision::RunCompaction { focus, ack_sender } => {
-                    if !self.run_manual_compaction(focus, ack_sender).await {
+                CommandDecision::RunCompaction {
+                    focus,
+                    policy,
+                    ack_sender,
+                } => {
+                    if !self.run_manual_compaction(focus, policy, ack_sender).await {
                         return self.stop_result();
                     }
                 }
@@ -247,6 +251,7 @@ impl InteractiveProducer {
     pub(super) async fn run_manual_compaction(
         &mut self,
         focus: Option<String>,
+        policy: Option<crate::CitationCompactionPolicy>,
         ack_sender: tokio::sync::oneshot::Sender<
             Result<Option<crate::CompactionOutcome>, InteractiveError>,
         >,
@@ -263,6 +268,7 @@ impl InteractiveProducer {
         let runtime = self.runtime.clone();
         let permit = self.loop_permit.clone();
         let compact_fut = runtime.compact_context_with_active_permit(
+            policy,
             focus,
             phase_token.clone(),
             permit,

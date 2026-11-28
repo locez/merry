@@ -50,6 +50,25 @@ fn context_budget_rejects_invalid_percent_or_reserve() {
     assert!(ContextBudget::from_window(1_000_000, 0, 0, 32_000).is_err());
     assert!(ContextBudget::from_window(1_000, 95, 100, 1_000).is_err());
     assert!(ContextBudget::from_window(1_000, 95, 950, 1).is_err());
+    assert!(
+        ContextBudget::from_window_with_compaction_threshold(100_000, 95, 0, 3_200, 0).is_err()
+    );
+    assert!(
+        ContextBudget::from_window_with_compaction_threshold(100_000, 95, 0, 3_200, 101).is_err()
+    );
+}
+
+#[test]
+fn context_budget_supports_custom_compaction_threshold_percent() {
+    let half = ContextBudget::from_window_with_compaction_threshold(100_000, 90, 8_000, 10_000, 50)
+        .expect("50% threshold should calculate");
+    assert_eq!(half.body_budget_tokens(), 72_000);
+    assert_eq!(half.compact_at_tokens(), 36_000);
+
+    let full =
+        ContextBudget::from_window_with_compaction_threshold(100_000, 90, 8_000, 10_000, 100)
+            .expect("100% threshold should calculate");
+    assert_eq!(full.compact_at_tokens(), 72_000);
 }
 
 #[test]

@@ -22,17 +22,15 @@ pub(in crate::runtime) async fn compact_context_once_inner(
         return Err(compaction_cancelled_before_request());
     }
 
-    // Manual compaction uses the runtime's compaction reasoning level, not the
-    // caller's primary-model generation config, and resolves it once per invocation.
-    let reasoning_effort = inner
-        .models
-        .automatic_compaction
-        .read()
-        .await
-        .reasoning_effort()
-        .cloned();
+    // Manual compaction uses the runtime's compaction reasoning level and prompt config,
+    // not the caller's primary-model generation config, resolved once per invocation.
+    let (reasoning_effort, prompt) = {
+        let config = inner.models.automatic_compaction.read().await;
+        (config.reasoning_effort().cloned(), config.prompt().clone())
+    };
     let mut budget = manual_compaction_budget(inner, policy)
         .await?
+        .with_prompt(prompt.clone())
         .with_user_context(user_context.clone());
     let mut progress = CompactionProgress::new(budget.dynamic_body_estimated_tokens);
     let mut outcome: Option<CompactionOutcome> = None;
@@ -90,6 +88,7 @@ pub(in crate::runtime) async fn compact_context_once_inner(
         });
         budget = manual_compaction_budget(inner, policy)
             .await?
+            .with_prompt(prompt.clone())
             .with_user_context(user_context.clone());
         if progress.observe(
             budget.dynamic_body_estimated_tokens,

@@ -9,9 +9,9 @@ from uuid import uuid4
 from pydantic import BaseModel
 
 from . import _merry
+from ._compaction import CompactionConfig
 from ._config import (
     Anthropic,
-    CompactionConfig,
     GenerationConfig,
     HistoryRetention,
     OpenAICompatible,
@@ -20,7 +20,6 @@ from ._config import (
     Provider,
     StructuredOutputRetryPolicy,
     WorkspaceConfig,
-    require_positive_int,
 )
 from ._errors import (
     MerryConfigError,
@@ -30,7 +29,7 @@ from ._errors import (
     builder_consumed_error,
 )
 from ._hooks import Hooks
-from ._json import dump_json
+from ._json import dump_json, require_positive_int
 from ._tools import Tool, ToolOutputValue, ToolRegistration
 
 if TYPE_CHECKING:
@@ -79,6 +78,34 @@ class AgentBuilder:
         except NativeMerryError as error:
             self._handle_native_error(error)
         self._provider_configured = True
+        return self
+
+    def compaction_provider(self, provider: Provider) -> Self:
+        """Configure a dedicated model provider for context compaction."""
+
+        self._ensure_open()
+        try:
+            if isinstance(provider, OpenAICompatible):
+                self._native.with_compaction_openai_compatible(
+                    provider.api_key,
+                    provider.model,
+                    provider.base_url,
+                    provider.protocol,
+                    provider.context_window_tokens,
+                )
+            elif isinstance(provider, Anthropic):
+                self._native.with_compaction_anthropic(
+                    provider.api_key,
+                    provider.model,
+                    provider.base_url,
+                    provider.context_window_tokens,
+                )
+            else:
+                raise TypeError(
+                    "compaction_provider must be OpenAICompatible or Anthropic"
+                )
+        except NativeMerryError as error:
+            self._handle_native_error(error)
         return self
 
     def system_prompt(self, prompt: str | PromptProfile) -> Self:
@@ -226,13 +253,15 @@ class AgentBuilder:
         return self
 
     def compaction(self, config: CompactionConfig) -> Self:
-        """Configure automatic checkpoint compaction policy for this session."""
+        """Configure automatic and manual checkpoint compaction policy for this session."""
 
         self._ensure_open()
         if not isinstance(config, CompactionConfig):
             raise TypeError("compaction must be a CompactionConfig")
         try:
-            self._native.with_compaction(config.enabled, config.reasoning_effort)
+            self._native.with_compaction(
+                dump_json(config.to_wire(), "compaction config")
+            )
         except NativeMerryError as error:
             self._handle_native_error(error)
         return self
