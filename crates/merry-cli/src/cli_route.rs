@@ -55,6 +55,7 @@ pub(crate) async fn run(
                 sandbox_mode,
                 permission_mode,
                 auto_fallback,
+                explicit_flags,
                 trust_workspace,
             )
             .await,

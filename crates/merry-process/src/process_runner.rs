@@ -4,6 +4,7 @@
 //! execution components while keeping host-process details out of runtime.
 
 mod background;
+mod env_isolation;
 mod environment;
 mod execution;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -14,6 +15,7 @@ mod tokio_runner;
 #[cfg(windows)]
 mod windows_job;
 
+pub use env_isolation::{DEFAULT_REMOVED_ENV_PREFIX, ProcessEnvIsolation};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use environment::WorkspaceProcessEnvironment;
 pub use environment::action_process_path;

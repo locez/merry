@@ -79,7 +79,7 @@ async fn network_config_is_a_ceiling_not_preauthorization() {
         fs::create_dir(&workspace).unwrap();
         let paths = XdgPaths::from_parts(home.path().to_path_buf(), None, None);
         let config = MerryConfig::load_optional_from_text(config_text, &paths).unwrap();
-        let options = action_process_backend_options(config.as_ref()).unwrap();
+        let options = action_process_backend_options(config.as_ref(), &[]).unwrap();
         assert_eq!(options.network_requests_allowed(), allowed);
         let backend =
             LocalProcessBackend::new(&workspace, ProcessBackendMode::Isolated, options).unwrap();

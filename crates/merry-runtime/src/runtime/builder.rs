@@ -28,7 +28,7 @@ use crate::{
     trajectory::RuntimeObservability,
 };
 use merry_core::{SessionId, ToolName};
-use merry_llm::{ModelName, ModelProvider, ModelRetryPolicy};
+use merry_llm::{ModelName, ModelProvider, ModelRetryPolicy, ReasoningEffort};
 use std::{
     collections::{BTreeMap, VecDeque},
     num::{NonZeroU64, NonZeroUsize},
@@ -217,6 +217,26 @@ impl RuntimeBuilder {
     ) -> Self {
         self.model_configs
             .insert(role, provider, model, self.model_retry_policy);
+        self
+    }
+
+    /// Sets the provider, model, and optional reasoning-effort override for a
+    /// runtime model role.
+    #[must_use]
+    pub fn model_provider_for_role_with_reasoning(
+        mut self,
+        role: RuntimeModelRole,
+        provider: Arc<dyn ModelProvider>,
+        model: ModelName,
+        reasoning_effort: Option<ReasoningEffort>,
+    ) -> Self {
+        self.model_configs.insert_with_reasoning_effort(
+            role,
+            provider,
+            model,
+            self.model_retry_policy,
+            reasoning_effort,
+        );
         self
     }
 

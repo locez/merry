@@ -1,5 +1,6 @@
 use super::{
     background::BackgroundSupervisor,
+    env_isolation::ProcessEnvIsolation,
     environment::{process_current_dir, validate_environment_name, validate_os_string},
     execution::run_spawned_process,
 };
@@ -17,7 +18,8 @@ use std::{
 /// Host-process runner backed by [`tokio::process::Command`].
 ///
 /// The runner executes the exact validated argv supplied by
-/// [`ProcessActionIntent`], inherits the current process environment, closes
+/// [`ProcessActionIntent`], inherits the current process environment minus
+/// variables excluded by [`ProcessEnvIsolation`] (`MERRY_*` by default), closes
 /// stdin, captures bounded stdout/stderr through the shared process IO path,
 /// and cooperatively cancels by killing the child process. Permission profiles
 /// and sandbox constraints are selected by the owning backend, not by this
@@ -26,6 +28,7 @@ use std::{
 pub struct TokioProcessRunner {
     cwd_root: Option<PathBuf>,
     environment_overrides: Vec<(OsString, OsString)>,
+    env_isolation: ProcessEnvIsolation,
     background: BackgroundSupervisor,
 }
 
@@ -36,6 +39,7 @@ impl TokioProcessRunner {
         Self {
             cwd_root: None,
             environment_overrides: Vec::new(),
+            env_isolation: ProcessEnvIsolation::default(),
             background: BackgroundSupervisor::new(),
         }
     }
@@ -47,12 +51,24 @@ impl TokioProcessRunner {
         Self {
             cwd_root: Some(root.into()),
             environment_overrides: Vec::new(),
+            env_isolation: ProcessEnvIsolation::default(),
             background: BackgroundSupervisor::new(),
         }
     }
 
+    /// Sets the environment isolation policy applied before spawning child
+    /// processes.
+    pub fn with_env_isolation(
+        mut self,
+        env_isolation: ProcessEnvIsolation,
+    ) -> Result<Self, ProcessRunnerError> {
+        env_isolation.validate_overrides(&self.environment_overrides)?;
+        self.env_isolation = env_isolation;
+        Ok(self)
+    }
+
     /// Validates and applies environment assignments while preserving all
-    /// other variables inherited from the Merry process.
+    /// other non-isolated variables inherited from the Merry process.
     pub fn with_environment_overrides(
         mut self,
         overrides: impl IntoIterator<Item = (OsString, OsString)>,
@@ -69,6 +85,7 @@ impl TokioProcessRunner {
             }
             validated.push((name, value));
         }
+        self.env_isolation.validate_overrides(&validated)?;
         self.environment_overrides = validated;
         Ok(self)
     }
@@ -82,6 +99,7 @@ impl ProcessRunner for TokioProcessRunner {
     ) -> ProcessRunnerFuture<'a> {
         let cwd_root = self.cwd_root.clone();
         let environment_overrides = self.environment_overrides.clone();
+        let env_isolation = self.env_isolation.clone();
         let background = self.background.clone();
         Box::pin(async move {
             run_tokio_process(
@@ -89,6 +107,7 @@ impl ProcessRunner for TokioProcessRunner {
                 context,
                 cwd_root.as_deref(),
                 &environment_overrides,
+                &env_isolation,
                 background,
             )
             .await
@@ -105,6 +124,7 @@ async fn run_tokio_process(
     context: ProcessRunnerContext,
     cwd_root: Option<&Path>,
     environment_overrides: &[(OsString, OsString)],
+    env_isolation: &ProcessEnvIsolation,
     background: BackgroundSupervisor,
 ) -> Result<merry_runtime::ProcessRunnerOutput, ProcessRunnerError> {
     let Some((program, args)) = intent.argv().split_first() else {
@@ -123,6 +143,7 @@ async fn run_tokio_process(
     let mut command = tokio::process::Command::new(&program);
     #[cfg(windows)]
     let args = prepare_windows_spawn_command(&mut command, &program, args);
+    env_isolation.apply_to_tokio_command(&mut command);
     command
         .args(&args)
         .current_dir(process_current_dir(cwd_root, &intent))

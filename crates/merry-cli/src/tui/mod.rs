@@ -137,7 +137,6 @@ pub(crate) async fn run(
         .map_err(crate::cli_error::unexpected)?;
     let startup_sandbox = resolve_effective_sandbox(explicit_flags, &preferences, sandbox_mode);
     if startup_sandbox == SandboxMode::Workspace
-        && sandbox_mode != SandboxMode::Workspace
         && let Err(error) = merry::process::probe_workspace_sandbox()
     {
         return Err(crate::cli_error::unexpected(format!(

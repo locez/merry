@@ -1,32 +1,41 @@
 //! Headless command setup; settlement and durable saving are owned by child modules.
 
 use crate::{
+    cli::ExplicitCliFlags,
     cli_error::{CliError, unexpected, usage_error},
     coding::{
         AutoFallback, CodingPermissionPolicy, HeadlessCodingRuntimeInput, PermissionMode,
         SandboxMode, action_process_runner_for_mode, build_coding_session_builder,
         coding_agent_process_admission,
     },
-    config::{MerryConfig, XdgPaths},
+    config::{EnvProviderConfig, MerryConfig, XdgPaths},
     headless_review::{HeadlessPermissionReviewer, ReviewInputChannel},
     mcp_tools::{discover_configured_mcp_tools, write_startup_warnings},
     provider_config::{
         RuntimePrimaryProviderConfig, RuntimeProviderBundle, build_coding_subagents_config,
-        runtime_provider_bundle_from_config,
     },
     run::persistence::{
         HeadlessRunPersistence, headless_session_metadata, run_agent_loop_with_persistence,
     },
     runtime_config::{
-        automatic_compaction_config, generation_config, host_path_policy,
-        prepared_action_process_backend_options, subagents_config,
+        host_path_policy_with_extra_denied, prepared_action_process_backend_options_with_overrides,
+    },
+    runtime_selection::{
+        ProviderOverrideArgs, ResolvedRuntimeSelection, load_tui_preferences,
+        resolve_runtime_selection,
+    },
+    tui::{
+        preferences::TuiPreferences, resolve_effective_auto_fallback,
+        resolve_effective_permission_mode, resolve_effective_sandbox,
     },
     workspace_trust::{self, TrustWorkspace},
 };
 use merry::coding::{AgentLoopResult, CodingSessionOpenError, CodingSessionOpenMode};
-use merry::events::SessionId;
-use merry::{AgentLoopStatus, FileSessionStore};
+use merry::events::{SessionId, ToolInputSchema};
+use merry::{AgentLoopConfig, AgentLoopStatus, FileSessionStore};
+use std::path::{Path, PathBuf};
 use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio_util::sync::CancellationToken;
 
 mod output;
 
@@ -74,6 +83,37 @@ pub(crate) struct Args {
         help = "Continue the saved session with this id instead of starting a new one"
     )]
     pub(crate) resume: Option<String>,
+
+    #[arg(
+        short = 'C',
+        long = "cwd",
+        value_name = "DIR",
+        help = "Run in this workspace directory instead of the current directory"
+    )]
+    pub(crate) cwd: Option<PathBuf>,
+
+    #[arg(
+        long,
+        value_name = "TURNS",
+        help = "Maximum number of model turns before stopping"
+    )]
+    pub(crate) max_turns: Option<usize>,
+
+    #[arg(
+        long,
+        value_name = "PATH",
+        help = "Path to a JSON Schema file enforcing structured final output"
+    )]
+    pub(crate) output_schema: Option<PathBuf>,
+
+    #[arg(
+        long,
+        help = "Ignore persisted TUI preferences (tui-preferences.toml) for this run"
+    )]
+    pub(crate) no_preferences: bool,
+
+    #[command(flatten)]
+    pub(crate) provider_overrides: ProviderOverrideArgs,
 
     #[arg(
         required = true,
@@ -179,56 +219,218 @@ fn review_input_channel_for_task(task: &str) -> ReviewInputChannel {
     }
 }
 
+async fn load_output_schema_contract(
+    path: &Path,
+) -> Result<merry::runtime::FinalOutputContract, CliError> {
+    let text = tokio::fs::read_to_string(path).await.map_err(|error| {
+        usage_error(format!(
+            "--output-schema failed to read `{}`: {error}",
+            path.display()
+        ))
+    })?;
+    let schema = serde_json::from_str::<ToolInputSchema>(&text).map_err(|error| {
+        usage_error(format!(
+            "--output-schema `{}` is not a valid JSON Schema: {error}",
+            path.display()
+        ))
+    })?;
+    merry::runtime::FinalOutputContract::new(schema).map_err(|error| {
+        usage_error(format!(
+            "--output-schema `{}` is invalid: {error}",
+            path.display()
+        ))
+    })
+}
+
+fn apply_run_loop_overrides(
+    mut loop_config: AgentLoopConfig,
+    max_turns: Option<std::num::NonZeroUsize>,
+    final_output_contract: Option<merry::runtime::FinalOutputContract>,
+) -> Result<AgentLoopConfig, CliError> {
+    if let Some(turns) = max_turns {
+        let retry_policy = loop_config.structured_output_retry_policy();
+        let existing_contract = loop_config.final_output_contract().cloned();
+        loop_config = AgentLoopConfig::new(turns.get())
+            .map_err(|error| usage_error(format!("--max-turns: {error}")))?
+            .with_structured_output_retry_policy(retry_policy);
+        if let Some(contract) = existing_contract {
+            loop_config = loop_config.with_final_output_contract(contract);
+        }
+    }
+    if let Some(contract) = final_output_contract {
+        loop_config = loop_config.with_final_output_contract(contract);
+    }
+    Ok(loop_config)
+}
+
+struct ShutdownSignalGuard {
+    stop: CancellationToken,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl ShutdownSignalGuard {
+    fn spawn(run_cancellation: CancellationToken) -> Self {
+        let stop = CancellationToken::new();
+        let stop_signal = stop.clone();
+        let handle = tokio::spawn(async move {
+            #[cfg(unix)]
+            {
+                let mut sigterm =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+                tokio::select! {
+                    () = stop_signal.cancelled() => {}
+                    result = tokio::signal::ctrl_c() => {
+                        if result.is_ok() {
+                            run_cancellation.cancel();
+                        }
+                    }
+                    _ = async {
+                        if let Some(stream) = sigterm.as_mut() {
+                            stream.recv().await
+                        } else {
+                            std::future::pending::<Option<()>>().await
+                        }
+                    } => {
+                        run_cancellation.cancel();
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                tokio::select! {
+                    () = stop_signal.cancelled() => {}
+                    result = tokio::signal::ctrl_c() => {
+                        if result.is_ok() {
+                            run_cancellation.cancel();
+                        }
+                    }
+                }
+            }
+        });
+        Self { stop, handle }
+    }
+
+    async fn finish(self) {
+        self.stop.cancel();
+        let _ = self.handle.await;
+    }
+}
+
 pub(crate) async fn run(
     args: &Args,
     merry_config: Option<&MerryConfig>,
     sandbox_mode: SandboxMode,
     permission_mode: PermissionMode,
     auto_fallback: AutoFallback,
+    explicit_flags: ExplicitCliFlags,
     trust_workspace: Option<TrustWorkspace>,
 ) -> Result<RunExitStatus, CliError> {
     let paths = XdgPaths::from_env().map_err(unexpected)?;
-    let workspace =
-        match workspace_trust::prepare_product_workspace(sandbox_mode, trust_workspace, &paths)? {
-            workspace_trust::WorkspaceLaunch::Ready(workspace) => workspace,
-            workspace_trust::WorkspaceLaunch::Ask(pending) => {
-                let choice = crate::tui::trust_dialog::prompt_owned(pending.root()).await?;
-                let Some(workspace) = pending.complete(choice)? else {
-                    return Ok(RunExitStatus::Declined);
-                };
-                workspace
-            }
-        };
+    let preferences = if args.no_preferences {
+        TuiPreferences::default()
+    } else {
+        load_tui_preferences(merry_config, &paths).await?
+    };
+    let effective_sandbox = resolve_effective_sandbox(explicit_flags, &preferences, sandbox_mode);
+    let effective_permission_mode =
+        resolve_effective_permission_mode(explicit_flags, &preferences, permission_mode);
+    let effective_auto_fallback =
+        resolve_effective_auto_fallback(explicit_flags, &preferences, auto_fallback);
+    if effective_sandbox == SandboxMode::Workspace
+        && let Err(error) = merry::process::probe_workspace_sandbox()
+    {
+        return Err(unexpected(format!(
+            "{error}\nSee SANDBOX.md (https://github.com/locez/merry/blob/main/SANDBOX.md)."
+        )));
+    }
+
+    let workspace = match workspace_trust::prepare_product_workspace_at(
+        args.cwd.as_deref(),
+        effective_sandbox,
+        trust_workspace,
+        &paths,
+    )? {
+        workspace_trust::WorkspaceLaunch::Ready(workspace) => workspace,
+        workspace_trust::WorkspaceLaunch::Ask(pending) => {
+            let choice = crate::tui::trust_dialog::prompt_owned(pending.root()).await?;
+            let Some(workspace) = pending.complete(choice)? else {
+                return Ok(RunExitStatus::Declined);
+            };
+            workspace
+        }
+    };
+    let root = workspace.root;
+    let env_provider = EnvProviderConfig::from_env(paths.home(), Some(&root))
+        .map_err(|error| usage_error(error.to_string()))?;
+    let final_output_contract = match args.output_schema.as_deref() {
+        Some(path) => Some(load_output_schema_contract(path).await?),
+        None => None,
+    };
+    let max_turns = args
+        .max_turns
+        .map(|turns| {
+            std::num::NonZeroUsize::new(turns).ok_or_else(|| {
+                usage_error("--max-turns: agent loop max_model_turns must be greater than zero")
+            })
+        })
+        .transpose()?;
+
     let session = RunSession::from_args(args)?;
     let session_store = FileSessionStore::default_store().map_err(unexpected)?;
     ensure_new_session_available(&session, &session_store).await?;
-    let task = resolve_task(&args.task, tokio::io::stdin()).await?;
-    let _admission = coding_agent_process_admission(sandbox_mode);
 
-    let RuntimeProviderBundle {
-        primary,
-        context_compaction,
-        approval_review,
-        retry_policy,
-    } = runtime_provider_bundle_from_config(merry_config, usage_error)?;
+    let ResolvedRuntimeSelection {
+        bundle:
+            RuntimeProviderBundle {
+                primary,
+                context_compaction,
+                approval_review,
+                retry_policy,
+            },
+        generation,
+        context_window_tokens,
+        automatic_compaction,
+        history_retention,
+        max_parallel_tool_calls,
+        subagents: subagents_cfg,
+        permission_preferences,
+        denied_secret_paths,
+    } = resolve_runtime_selection(
+        merry_config,
+        (!args.no_preferences).then_some(&preferences),
+        &env_provider,
+        &args.provider_overrides,
+        usage_error,
+    )?;
+
+    let task = resolve_task(&args.task, tokio::io::stdin()).await?;
+    let _admission = coding_agent_process_admission(effective_sandbox);
     let RuntimePrimaryProviderConfig { provider, model } = primary;
-    let root = workspace.root;
-    let mut backend_options =
-        prepared_action_process_backend_options(merry_config, sandbox_mode).await?;
+    let model_label = model.as_str().to_owned();
+    let reasoning_effort_label = generation
+        .reasoning_effort()
+        .map(|effort| effort.as_str().to_owned());
+
+    let mut backend_options = prepared_action_process_backend_options_with_overrides(
+        merry_config,
+        effective_sandbox,
+        &permission_preferences,
+        &denied_secret_paths,
+    )
+    .await?;
     if !workspace.writable {
         backend_options = backend_options.read_only_workspace();
     }
-    let backend = action_process_runner_for_mode(&root, backend_options, sandbox_mode)?;
-    let headless_metadata = headless_session_metadata(&session_store, &session, &root).await?;
+    let backend = action_process_runner_for_mode(&root, backend_options, effective_sandbox)?;
+    let mut headless_metadata = headless_session_metadata(&session_store, &session, &root).await?;
+    headless_metadata.model = Some(model_label);
+    headless_metadata.reasoning_effort = reasoning_effort_label;
     let mcp = discover_configured_mcp_tools(merry_config).await?;
     write_startup_warnings(&mut tokio::io::stderr(), mcp.warnings())
         .await
         .map_err(unexpected)?;
-    let subagents_cfg = subagents_config(merry_config).map_err(unexpected)?;
     let coding_subagents =
         build_coding_subagents_config(merry_config, &subagents_cfg, &root, false, usage_error)?;
-    let history_retention =
-        crate::runtime_config::history_retention_config(merry_config).map_err(unexpected)?;
     let runtime_input = HeadlessCodingRuntimeInput {
         session_id: session.id().as_str(),
         root: &root,
@@ -237,25 +439,27 @@ pub(crate) async fn run(
         process_backend: backend,
         #[cfg(test)]
         extra_tools: Vec::new(),
-        automatic_compaction: automatic_compaction_config(merry_config).map_err(unexpected)?,
+        automatic_compaction,
         history_retention,
         retry_policy,
         context_compaction,
         approval_review,
+        context_window_tokens,
         skill_roots: merry_config
             .map(MerryConfig::skill_roots)
             .transpose()
             .map_err(unexpected)?
             .unwrap_or_default(),
-        host_path_policy: host_path_policy(merry_config).map_err(unexpected)?,
+        host_path_policy: host_path_policy_with_extra_denied(merry_config, &denied_secret_paths)
+            .map_err(unexpected)?,
         subagents: coding_subagents,
         workspace_tool_limits: None,
         workspace_writable: workspace.writable,
     };
     let headless_reviewer = HeadlessPermissionReviewer::new();
     let permission_policy = CodingPermissionPolicy::for_permission_mode(
-        permission_mode.coding_mode(),
-        auto_fallback.coding_fallback(),
+        effective_permission_mode.coding_mode(),
+        effective_auto_fallback.coding_fallback(),
         Some(headless_reviewer.source()),
     )
     .map_err(unexpected)?;
@@ -264,11 +468,6 @@ pub(crate) async fn run(
         .transpose()
         .map_err(unexpected)?
         .unwrap_or_default();
-    let max_parallel_tool_calls = merry_config
-        .map(MerryConfig::max_parallel_tool_calls)
-        .transpose()
-        .map_err(unexpected)?
-        .flatten();
     let open_mode = match &session {
         RunSession::New(_) => CodingSessionOpenMode::New,
         RunSession::Resumed(_) => CodingSessionOpenMode::Resume,
@@ -288,11 +487,16 @@ pub(crate) async fn run(
         }
         other => unexpected(other),
     })?;
-    let loop_config = coding_session.loop_config();
+    let loop_config = apply_run_loop_overrides(
+        coding_session.loop_config(),
+        max_turns,
+        final_output_contract,
+    )?;
     let session_handle = coding_session.handle();
-    let generation = generation_config(merry_config).map_err(unexpected)?;
     let review_task = headless_reviewer.start(review_input_channel_for_task(&args.task));
-    run_agent_loop_with_persistence(
+    let run_cancellation = CancellationToken::new();
+    let signal_guard = ShutdownSignalGuard::spawn(run_cancellation.clone());
+    let result = run_agent_loop_with_persistence(
         &session_handle,
         &task,
         tokio::io::stdout(),
@@ -305,8 +509,11 @@ pub(crate) async fn run(
             session_id: session.id(),
             metadata: headless_metadata,
         },
+        run_cancellation,
     )
-    .await
+    .await;
+    signal_guard.finish().await;
+    result
 }
 
 fn default_run_session_id() -> merry::events::SessionId {

@@ -120,7 +120,6 @@ impl SandboxLaunch {
         &self.env
     }
 
-    #[cfg(test)]
     pub(crate) fn remove_env(&self) -> &[String] {
         &self.remove_env
     }
@@ -198,6 +197,14 @@ pub(crate) fn prepare_launch(
     prepare_writable_directories(&read_write);
 
     let mut remove_env = vec![HELPER_ENV.to_owned(), POLICY_ENV.to_owned()];
+    for name in environment.env_isolation().resolve_removed_names() {
+        if let Some(name) = name.to_str()
+            && !name.contains('\0')
+            && !remove_env.iter().any(|existing| existing == name)
+        {
+            remove_env.push(name.to_owned());
+        }
+    }
     let mut env = vec![
         (
             "PATH".to_owned(),
@@ -217,6 +224,12 @@ pub(crate) fn prepare_launch(
         let name = os_to_string(name, "sandbox process environment name")?;
         let value = os_to_string(value, "sandbox process environment value")?;
         env.retain(|(existing, _)| existing != &name);
+        if !environment
+            .env_isolation()
+            .is_explicitly_removed(std::ffi::OsStr::new(&name))
+        {
+            remove_env.retain(|existing| existing != &name);
+        }
         env.push((name, value));
     }
     append_host_integration_env(environment, &mut env, &mut remove_env)?;

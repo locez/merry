@@ -23,7 +23,9 @@ pub use gpg::GpgAgentSockets;
 pub use host_path::resolve_host_path;
 pub use host_resources::{HostPathKind, HostPathMetadata, ssh_known_hosts};
 
-pub use process_runner::{TokioProcessRunner, action_process_path};
+pub use process_runner::{
+    DEFAULT_REMOVED_ENV_PREFIX, ProcessEnvIsolation, TokioProcessRunner, action_process_path,
+};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use process_runner::{
@@ -301,6 +303,8 @@ pub struct ProcessBackendOptions {
     gpg_agent_sockets: Option<GpgAgentSockets>,
     /// Environment assignments validated and applied by the host backend.
     environment_overrides: Vec<(OsString, OsString)>,
+    /// Environment variable isolation policy stripped from every child process.
+    env_isolation: ProcessEnvIsolation,
 }
 
 impl Default for ProcessBackendOptions {
@@ -312,6 +316,7 @@ impl Default for ProcessBackendOptions {
             host_integrations: Vec::new(),
             gpg_agent_sockets: None,
             environment_overrides: Vec::new(),
+            env_isolation: ProcessEnvIsolation::default(),
         }
     }
 }
@@ -438,6 +443,14 @@ impl ProcessBackendOptions {
         self
     }
 
+    /// Replaces the environment-variable isolation policy enforced across
+    /// both isolated and host process runners.
+    #[must_use]
+    pub fn with_env_isolation(mut self, env_isolation: ProcessEnvIsolation) -> Self {
+        self.env_isolation = env_isolation;
+        self
+    }
+
     /// Returns the trusted filesystem rules installed for isolated actions.
     #[must_use]
     pub fn path_rules(&self) -> &[PathAccessRule] {
@@ -535,8 +548,10 @@ impl LocalProcessBackend {
     ) -> Result<Self, ProcessBackendError> {
         let workspace_root = workspace_root.into();
         let environment_overrides = options.environment_overrides;
+        let env_isolation = options.env_isolation;
         let runner = Arc::new(
             TokioProcessRunner::new_at_workspace_root(workspace_root.clone())
+                .with_env_isolation(env_isolation.clone())?
                 .with_environment_overrides(environment_overrides.clone())?,
         );
         let permissioned_factory = Arc::new(UnrestrictedPermissionedProcessRunnerFactory::new(
@@ -556,6 +571,7 @@ impl LocalProcessBackend {
                 };
                 let runner = Arc::new(
                     TokioProcessRunner::new_at_workspace_root(root_override)
+                        .with_env_isolation(env_isolation.clone())?
                         .with_environment_overrides(environment_overrides.clone())?,
                 );
                 let permissioned_factory =
@@ -591,6 +607,7 @@ impl LocalProcessBackend {
         let workspace_root = workspace_root.into();
         let mut environment = WorkspaceProcessEnvironment::from_current_process()
             .with_host_integrations(options.host_integrations)
+            .with_env_isolation(options.env_isolation)?
             .with_overrides(options.environment_overrides)?
             .validate_for_workspace(&workspace_root)?;
         if let Some(sockets) = options.gpg_agent_sockets {

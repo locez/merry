@@ -85,6 +85,7 @@ async fn writer_prints_final_output_without_event_jsonl() {
         retry_policy: None,
         context_compaction: None,
         approval_review: None,
+        context_window_tokens: None,
         skill_roots: Vec::new(),
         subagents: CodingSubagentsConfig::default(),
         workspace_tool_limits: None,
@@ -155,6 +156,7 @@ async fn writer_streams_progress_commentary_before_final_output() {
         retry_policy: None,
         context_compaction: None,
         approval_review: None,
+        context_window_tokens: None,
         skill_roots: Vec::new(),
         subagents: CodingSubagentsConfig::default(),
         workspace_tool_limits: None,
@@ -216,6 +218,7 @@ async fn jsonl_writer_streams_agent_loop_result() {
         retry_policy: None,
         context_compaction: None,
         approval_review: None,
+        context_window_tokens: None,
         skill_roots: Vec::new(),
         subagents: CodingSubagentsConfig::default(),
         workspace_tool_limits: None,
@@ -243,6 +246,7 @@ async fn jsonl_writer_streams_agent_loop_result() {
     let text = String::from_utf8(output.bytes).expect("output should be utf-8");
     assert!(text.contains("\"type\":\"session_started\""));
     assert!(text.contains("\"type\":\"agent_loop_result\""));
+    assert!(text.contains("\"session_id\":\"run-jsonl-writer-test\""));
     assert!(text.contains("\"status\":\"completed\""));
     assert!(text.contains("done from run"));
 }
@@ -284,6 +288,7 @@ async fn writer_returns_incomplete_when_agent_loop_blocks() {
         retry_policy: None,
         context_compaction: None,
         approval_review: None,
+        context_window_tokens: None,
         skill_roots: Vec::new(),
         subagents: CodingSubagentsConfig::default(),
         workspace_tool_limits: None,

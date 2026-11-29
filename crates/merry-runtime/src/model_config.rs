@@ -96,9 +96,21 @@ impl RuntimeModelConfigs {
         model: ModelName,
         retry_policy: ModelRetryPolicy,
     ) {
+        self.insert_with_reasoning_effort(role, provider, model, retry_policy, None);
+    }
+
+    pub(crate) fn insert_with_reasoning_effort(
+        &mut self,
+        role: RuntimeModelRole,
+        provider: Arc<dyn ModelProvider>,
+        model: ModelName,
+        retry_policy: ModelRetryPolicy,
+        reasoning_effort: Option<ReasoningEffort>,
+    ) {
         self.configs.insert(
             role,
-            ModelProviderConfig::new(provider, model, retry_policy),
+            ModelProviderConfig::new(provider, model, retry_policy)
+                .with_reasoning_effort(reasoning_effort),
         );
     }
 

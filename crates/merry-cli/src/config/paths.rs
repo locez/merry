@@ -222,7 +222,7 @@ pub(super) fn resolve_path_access_rule_path(
     Ok(normalize_path_lexically(&path))
 }
 
-fn normalize_path_lexically(path: &Path) -> PathBuf {
+pub(super) fn normalize_path_lexically(path: &Path) -> PathBuf {
     let mut normalized = PathBuf::new();
     let is_absolute = path.is_absolute();
     for component in path.components() {

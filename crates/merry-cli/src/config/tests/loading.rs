@@ -585,7 +585,10 @@ api_key_file = "managed/secrets/deepseek-1-0.key"
         .expect("relocated provider should resolve");
     match provider {
         crate::config::EffectiveProviderConfig::OpenAiCompatible(openai) => {
-            assert_eq!(openai.api_key_file, expected_secret);
+            assert_eq!(
+                openai.api_key,
+                crate::config::provider::ApiKeySource::File(expected_secret)
+            );
             assert_eq!(
                 openai.resolve_api_key().expect("key should read"),
                 "sk-legacy-secret"

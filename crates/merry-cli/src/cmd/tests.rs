@@ -194,6 +194,7 @@ async fn generate_command_plan_reads_structured_final_output() {
         &runtime,
         "find rust files",
         &CommandGenerationEnvironment::detect(&workspace),
+        merry::providers::GenerationConfig::default(),
     )
     .await
     .expect("command plan should generate");

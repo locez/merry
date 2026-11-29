@@ -12,7 +12,7 @@ use crate::{
     load_root_project_rules,
 };
 use merry_core::{CoreError, HostPathPolicy, SessionId};
-use merry_llm::{ModelName, ModelProvider, ModelRetryPolicy};
+use merry_llm::{ModelName, ModelProvider, ModelRetryPolicy, ReasoningEffort};
 use merry_process::ProcessBackend;
 use merry_runtime::{
     AgentLoopConfig, AgentLoopConfigError, ChildRuntimeFactory, CompactionConfig, DurableMemory,
@@ -38,6 +38,7 @@ pub struct CodingModelRoleConfig {
     role: RuntimeModelRole,
     provider: Arc<dyn ModelProvider>,
     model: ModelName,
+    reasoning_effort: Option<ReasoningEffort>,
 }
 
 impl CodingModelRoleConfig {
@@ -54,7 +55,15 @@ impl CodingModelRoleConfig {
             role,
             provider,
             model,
+            reasoning_effort: None,
         })
+    }
+
+    /// Sets an optional reasoning-effort override for this runtime model role.
+    #[must_use]
+    pub fn with_reasoning_effort(mut self, reasoning_effort: Option<ReasoningEffort>) -> Self {
+        self.reasoning_effort = reasoning_effort;
+        self
     }
 
     /// Returns the runtime role receiving this provider/model pair.
@@ -73,6 +82,12 @@ impl CodingModelRoleConfig {
     #[must_use]
     pub fn model(&self) -> &ModelName {
         &self.model
+    }
+
+    /// Returns the optional reasoning-effort override for this role.
+    #[must_use]
+    pub fn reasoning_effort(&self) -> Option<&ReasoningEffort> {
+        self.reasoning_effort.as_ref()
     }
 }
 
@@ -132,8 +147,12 @@ impl CodingRuntimePolicy {
 
     pub(crate) fn apply_to(&self, mut builder: RuntimeBuilder) -> RuntimeBuilder {
         for role in &self.model_roles {
-            builder =
-                builder.model_provider_for_role(role.role(), role.provider(), role.model().clone());
+            builder = builder.model_provider_for_role_with_reasoning(
+                role.role(),
+                role.provider(),
+                role.model().clone(),
+                role.reasoning_effort().cloned(),
+            );
         }
         if !self.permission_review_rules.is_empty() {
             builder = builder.permission_review_rules(self.permission_review_rules.clone());
@@ -238,6 +257,7 @@ pub struct CodingRuntimeInput {
     durable_memory: Option<Arc<DurableMemory>>,
     permission_review_rules: PermissionReviewRules,
     max_parallel_tool_calls: Option<std::num::NonZeroUsize>,
+    context_window_tokens: Option<std::num::NonZeroU64>,
 }
 
 impl CodingRuntimeInput {
@@ -269,6 +289,7 @@ impl CodingRuntimeInput {
             durable_memory: None,
             permission_review_rules: PermissionReviewRules::default(),
             max_parallel_tool_calls: None,
+            context_window_tokens: None,
         }
     }
 
@@ -319,6 +340,7 @@ impl CodingRuntimeInput {
             durable_memory: None,
             permission_review_rules: PermissionReviewRules::default(),
             max_parallel_tool_calls: None,
+            context_window_tokens: None,
         }
     }
 
@@ -427,6 +449,14 @@ impl CodingRuntimeInput {
     #[must_use]
     pub fn with_max_parallel_tool_calls(mut self, limit: std::num::NonZeroUsize) -> Self {
         self.max_parallel_tool_calls = Some(limit);
+        self
+    }
+
+    /// Sets an explicit context-window override in tokens for budget and
+    /// automatic compaction calculations.
+    #[must_use]
+    pub fn with_context_window_tokens(mut self, tokens: std::num::NonZeroU64) -> Self {
+        self.context_window_tokens = Some(tokens);
         self
     }
 }
@@ -561,6 +591,7 @@ impl CodingRuntimeBuilder {
             durable_memory,
             permission_review_rules,
             max_parallel_tool_calls,
+            context_window_tokens,
         } = input;
 
         let policy = CodingRuntimePolicy::try_new(model_roles, permission)?
@@ -602,6 +633,9 @@ impl CodingRuntimeBuilder {
             .model_provider(Arc::clone(&provider), model.clone());
         if let Some(limit) = max_parallel_tool_calls {
             runtime_builder = runtime_builder.max_parallel_tool_calls(limit);
+        }
+        if let Some(tokens) = context_window_tokens {
+            runtime_builder = runtime_builder.context_window_tokens(tokens);
         }
         if matches!(variant, CodingRuntimeVariant::FullCoding) {
             runtime_builder = runtime_builder.coordinator_plan_tools();

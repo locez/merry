@@ -654,6 +654,7 @@ async fn subagent_emits_journal_events_rolls_up_usage_persists_and_resumes_with_
         retry_policy: Some(merry::providers::ModelRetryPolicy::disabled()),
         context_compaction: None,
         approval_review: None,
+        context_window_tokens: None,
         skill_roots: Vec::new(),
         subagents: CodingSubagentsConfig::enabled(
             SubagentConfig::new(2, 1)
@@ -935,6 +936,7 @@ async fn child_permission_request_carries_subagent_actor_attribution() {
             retry_policy: Some(merry::providers::ModelRetryPolicy::disabled()),
             context_compaction: None,
             approval_review: None,
+            context_window_tokens: None,
             skill_roots: Vec::new(),
             subagents: CodingSubagentsConfig::enabled(
                 SubagentConfig::new(2, 1)

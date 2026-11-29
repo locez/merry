@@ -30,7 +30,7 @@ serde_json.workspace = true
 sha2.workspace = true
 syntect.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-std", "io-util", "net", "process"] }
+tokio = { workspace = true, features = ["io-std", "io-util", "net", "process", "signal"] }
 tokio-util.workspace = true
 toml.workspace = true
 tracing.workspace = true

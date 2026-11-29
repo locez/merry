@@ -37,6 +37,7 @@ fn headless_input<'a>(
         retry_policy: None,
         context_compaction: None,
         approval_review: None,
+        context_window_tokens: None,
         skill_roots: Vec::new(),
         host_path_policy: merry::paths::HostPathPolicy::new(),
         subagents: CodingSubagentsConfig::default(),

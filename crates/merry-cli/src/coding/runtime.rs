@@ -44,6 +44,7 @@ pub(crate) struct HeadlessCodingRuntimeInput<'a> {
     pub(crate) retry_policy: Option<ModelRetryPolicy>,
     pub(crate) context_compaction: Option<RuntimeRoleProviderConfig>,
     pub(crate) approval_review: Option<RuntimeRoleProviderConfig>,
+    pub(crate) context_window_tokens: Option<std::num::NonZeroU64>,
     pub(crate) skill_roots: Vec<PathBuf>,
     pub(crate) host_path_policy: merry::paths::HostPathPolicy,
     pub(crate) subagents: super::CodingSubagentsConfig,
@@ -129,6 +130,7 @@ pub(crate) fn build_coding_runtime(
         retry_policy: options.retry_policy,
         context_compaction: options.context_compaction,
         approval_review: options.approval_review,
+        context_window_tokens: None,
         skill_roots: options.skill_roots,
         host_path_policy: merry::paths::HostPathPolicy::new(),
         subagents: options.subagents,
@@ -166,6 +168,9 @@ fn build_coding_runtime_input(
     }
     if let Some(limit) = max_parallel_tool_calls {
         coding_input = coding_input.with_max_parallel_tool_calls(limit);
+    }
+    if let Some(tokens) = input.context_window_tokens {
+        coding_input = coding_input.with_context_window_tokens(tokens);
     }
     if let Some(limits) = input.workspace_tool_limits {
         coding_input = coding_input.with_workspace_tool_limits(limits);

@@ -1,13 +1,14 @@
 use crate::cli_error::{CliError, stdout_error, unexpected, usage_error};
 use crate::coding::RuntimeRoleProviderConfig;
-use crate::config::MerryConfig;
-use crate::provider_config::{
-    RuntimePrimaryProviderConfig, RuntimeProviderBundle, runtime_provider_bundle_from_config,
+use crate::config::{EnvProviderConfig, MerryConfig, XdgPaths};
+use crate::provider_config::{RuntimePrimaryProviderConfig, RuntimeProviderBundle};
+use crate::runtime_config::host_path_policy_with_extra_denied;
+use crate::runtime_selection::{
+    ProviderOverrideArgs, ResolvedRuntimeSelection, load_tui_preferences, resolve_runtime_selection,
 };
-use crate::runtime_config::{automatic_compaction_config, host_path_policy};
 use merry::events::{ErrorInfo, PendingToolCall, SessionId, ToolInputSchema};
 use merry::profiles::{CodingRuntime, CodingRuntimeBuilder, CodingRuntimeInput};
-use merry::providers::{ModelName, ModelProvider, ModelRetryPolicy};
+use merry::providers::{GenerationConfig, ModelName, ModelProvider, ModelRetryPolicy};
 use merry::runtime::{
     RegisteredTool, Runtime, StepContext, StepInput, ToolExecutionContext, ToolExecutionOutcome,
     ToolExecutor, ToolExecutorFuture,
@@ -68,6 +69,9 @@ pub(crate) struct Args {
     )]
     pub(crate) no_prompt: bool,
 
+    #[command(flatten)]
+    pub(crate) provider_overrides: ProviderOverrideArgs,
+
     #[arg(required = true, allow_hyphen_values = true, value_name = "REQUEST")]
     pub(crate) request: String,
 }
@@ -86,14 +90,31 @@ pub(crate) struct CommandPlan {
 }
 
 pub(crate) async fn run(args: &Args, merry_config: Option<&MerryConfig>) -> Result<(), CliError> {
-    let RuntimeProviderBundle {
-        primary,
-        context_compaction,
-        retry_policy,
-        ..
-    } = runtime_provider_bundle_from_config(merry_config, usage_error)?;
-    let RuntimePrimaryProviderConfig { provider, model } = primary;
+    let paths = XdgPaths::from_env().map_err(unexpected)?;
     let root = env::current_dir().map_err(unexpected)?;
+    let env_provider = EnvProviderConfig::from_env(paths.home(), Some(&root))
+        .map_err(|error| usage_error(error.to_string()))?;
+    let preferences = load_tui_preferences(merry_config, &paths).await?;
+    let ResolvedRuntimeSelection {
+        bundle:
+            RuntimeProviderBundle {
+                primary,
+                context_compaction,
+                retry_policy,
+                ..
+            },
+        generation,
+        automatic_compaction,
+        denied_secret_paths,
+        ..
+    } = resolve_runtime_selection(
+        merry_config,
+        Some(&preferences),
+        &env_provider,
+        &args.provider_overrides,
+        usage_error,
+    )?;
+    let RuntimePrimaryProviderConfig { provider, model } = primary;
     let environment = CommandGenerationEnvironment::detect(&root);
     let session_id = default_cmd_session_id();
     let runtime = build_runtime(RuntimeInput {
@@ -102,7 +123,7 @@ pub(crate) async fn run(args: &Args, merry_config: Option<&MerryConfig>) -> Resu
         environment: environment.clone(),
         provider,
         model,
-        automatic_compaction: automatic_compaction_config(merry_config).map_err(unexpected)?,
+        automatic_compaction,
         retry_policy,
         context_compaction,
         skill_roots: merry_config
@@ -110,9 +131,10 @@ pub(crate) async fn run(args: &Args, merry_config: Option<&MerryConfig>) -> Resu
             .transpose()
             .map_err(unexpected)?
             .unwrap_or_default(),
-        host_path_policy: host_path_policy(merry_config).map_err(unexpected)?,
+        host_path_policy: host_path_policy_with_extra_denied(merry_config, &denied_secret_paths)
+            .map_err(unexpected)?,
     })?;
-    let plan = generate_command_plan(&runtime, &args.request, &environment).await?;
+    let plan = generate_command_plan(&runtime, &args.request, &environment, generation).await?;
     if args.json {
         write_command_plan_json(&plan, tokio::io::stdout()).await?;
     } else {
@@ -287,12 +309,13 @@ pub(crate) async fn generate_command_plan(
     runtime: &Runtime,
     request: &str,
     environment: &CommandGenerationEnvironment,
+    generation: GenerationConfig,
 ) -> Result<CommandPlan, CliError> {
     let result = runtime
         .run_agent_loop(
             StepInput::user_text(&command_generation_prompt(request, environment))
                 .map_err(unexpected)?,
-            StepContext::default(),
+            StepContext::default().with_generation_config(generation),
             command_generation_loop_config()?,
         )
         .await
@@ -390,7 +413,9 @@ pub(crate) async fn execute_shell_command_to_writer<W>(
 where
     W: AsyncWrite + Unpin,
 {
-    let mut child = TokioCommand::new("sh")
+    let mut child_command = TokioCommand::new("sh");
+    merry::process::ProcessEnvIsolation::default().apply_to_tokio_command(&mut child_command);
+    let mut child = child_command
         .arg("-c")
         .arg(command)
         .stdout(Stdio::piped())

@@ -22,19 +22,6 @@ pub(crate) struct RuntimeRoleOverrides<'a> {
     pub(crate) approval_review: Option<(&'a str, &'a str)>,
 }
 
-pub(crate) fn runtime_provider_bundle_from_config(
-    merry_config: Option<&MerryConfig>,
-    map_usage_error: fn(String) -> CliError,
-) -> Result<RuntimeProviderBundle, CliError> {
-    runtime_provider_bundle_from_config_with_overrides(
-        merry_config,
-        None,
-        None,
-        RuntimeRoleOverrides::default(),
-        map_usage_error,
-    )
-}
-
 pub(crate) fn runtime_provider_bundle_from_config_with_overrides(
     merry_config: Option<&MerryConfig>,
     provider_override: Option<&str>,
@@ -194,7 +181,7 @@ fn runtime_role_provider(
     .map_err(|error| map_usage_error(error.to_string()))
 }
 
-fn model_provider(
+pub(crate) fn model_provider(
     provider: EffectiveProviderConfig,
     map_usage_error: fn(String) -> CliError,
 ) -> Result<Arc<dyn ModelProvider>, CliError> {
@@ -633,8 +620,11 @@ api_key_file = "secrets/compat.key"
             ],
         );
 
-        let bundle = super::runtime_provider_bundle_from_config(
+        let bundle = super::runtime_provider_bundle_from_config_with_overrides(
             Some(&config),
+            None,
+            None,
+            super::RuntimeRoleOverrides::default(),
             crate::cli_error::usage_error,
         )
         .expect("runtime provider bundle should build");
@@ -725,9 +715,13 @@ api_key_file = "secrets/openai.key"
 "#,
             &[("openai.key", "sk-managed-secret\n")],
         );
-        let bundle = super::runtime_provider_bundle_from_config(Some(&config), |message| {
-            crate::cli_error::CliError::Unexpected(message)
-        })
+        let bundle = super::runtime_provider_bundle_from_config_with_overrides(
+            Some(&config),
+            None,
+            None,
+            super::RuntimeRoleOverrides::default(),
+            crate::cli_error::CliError::Unexpected,
+        )
         .expect("runtime provider bundle should build");
 
         assert_eq!(bundle.primary.model.as_str(), "gpt-primary");

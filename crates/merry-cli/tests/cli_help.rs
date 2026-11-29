@@ -71,4 +71,10 @@ fn run_help_writes_usage_to_stdout() {
     assert!(stdout.contains("--events-jsonl"));
     assert!(stdout.contains("--session-id"));
     assert!(stdout.contains("--resume"));
+    assert!(stdout.contains("--provider"));
+    assert!(stdout.contains("--model"));
+    assert!(stdout.contains("--cwd"));
+    assert!(stdout.contains("--max-turns"));
+    assert!(stdout.contains("--output-schema"));
+    assert!(stdout.contains("--no-preferences"));
 }

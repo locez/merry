@@ -1,7 +1,27 @@
-use super::{
-    RunExitStatus,
-    persistence::{HeadlessRunPersistence, run_agent_loop_with_persistence},
-};
+use super::{RunExitStatus, persistence::HeadlessRunPersistence};
+use tokio_util::sync::CancellationToken;
+
+async fn run_agent_loop_with_persistence<W, F>(
+    session: &CodingSessionHandle,
+    task: &str,
+    writer: W,
+    review_result: F,
+    persistence: HeadlessRunPersistence<'_>,
+) -> Result<RunExitStatus, CliError>
+where
+    W: AsyncWrite + Unpin,
+    F: std::future::Future<Output = Result<(), CliError>>,
+{
+    super::persistence::run_agent_loop_with_persistence(
+        session,
+        task,
+        writer,
+        review_result,
+        persistence,
+        CancellationToken::new(),
+    )
+    .await
+}
 use crate::{
     cli_error::{CliError, unexpected},
     coding::{
@@ -120,6 +140,7 @@ fn headless_input<'a>(
         retry_policy: None,
         context_compaction: None,
         approval_review: None,
+        context_window_tokens: None,
         skill_roots: Vec::new(),
         subagents: CodingSubagentsConfig::default(),
         workspace_tool_limits: None,
@@ -620,4 +641,91 @@ async fn production_reviewer_shutdown_leaves_a_resumable_session() {
     let transcript = resumed_transcript(&session_id, &workspace, store).await;
     assert_transcript_contains_user_input(&transcript, "keep this task resumable");
     assert_transcript_records_abandoned_tool_call(&transcript);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cancelled_run_emits_cancelled_jsonl_result_and_persists_session() {
+    struct TriggerCancellationTool {
+        cancel_token: CancellationToken,
+    }
+
+    impl ToolExecutor for TriggerCancellationTool {
+        fn execute<'a>(
+            &'a self,
+            _call: merry::events::PendingToolCall,
+            context: ToolExecutionContext,
+        ) -> ToolExecutorFuture<'a> {
+            let cancel_token = self.cancel_token.clone();
+            Box::pin(async move {
+                cancel_token.cancel();
+                context.cancellation_token().cancelled().await;
+                Err(ToolExecutionError::Cancelled)
+            })
+        }
+    }
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("workspace should be created");
+    let store = FileSessionStore::new(temp.path().join("sessions"));
+    let session_id = SessionId::new("cancelled-jsonl-persistence").expect("valid session id");
+    let tool_name = "trigger_run_cancellation";
+    let cancel_token = CancellationToken::new();
+    let schema = schemars::Schema::try_from(serde_json::json!({
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+    }))
+    .expect("valid schema");
+    let spec = ToolSpec::new(
+        ToolName::new(tool_name).expect("valid tool name"),
+        "Triggers run cancellation during execution",
+        ToolInputSchema::new(schema).expect("valid tool input schema"),
+    )
+    .expect("valid spec");
+    let runtime = build_runtime_with_tools(
+        &session_id,
+        &workspace,
+        Arc::new(infrastructure_error_provider(tool_name)),
+        vec![RegisteredTool::read_only(
+            spec,
+            Arc::new(TriggerCancellationTool {
+                cancel_token: cancel_token.clone(),
+            }),
+        )],
+    );
+    let mut output = Vec::new();
+
+    let status = super::persistence::run_agent_loop_with_persistence(
+        &runtime,
+        "cancel this task cleanly",
+        &mut output,
+        async { Ok(()) },
+        HeadlessRunPersistence {
+            loop_config: AgentLoopConfig::new(DEFAULT_CODING_AGENT_MAX_MODEL_TURNS)
+                .expect("valid config"),
+            generation: GenerationConfig::default(),
+            events_jsonl: true,
+            session_store: store.clone(),
+            session_id: &session_id,
+            metadata: metadata(&session_id, &workspace),
+        },
+        cancel_token,
+    )
+    .await
+    .expect("cancelled run should settle and persist cleanly");
+
+    assert_eq!(status, RunExitStatus::Incomplete);
+    let jsonl = String::from_utf8(output).expect("valid utf8 jsonl");
+    let result_line: serde_json::Value = jsonl
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("valid json line"))
+        .find(|value| value["type"] == "agent_loop_result")
+        .expect("cancelled JSONL run must emit agent_loop_result");
+    assert_eq!(result_line["status"], "cancelled");
+    assert_eq!(result_line["session_id"], session_id.as_str());
+
+    drop(runtime);
+    let transcript = resumed_transcript(&session_id, &workspace, store).await;
+    assert_transcript_contains_user_input(&transcript, "cancel this task cleanly");
 }

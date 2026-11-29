@@ -132,8 +132,10 @@ api_key_file = "secrets/openai.key"
         Some("https://api.example.test/v1")
     );
     assert_eq!(
-        provider.api_key_file,
-        PathBuf::from("/home/alice/.local/share/merry/providers/secrets/openai.key")
+        provider.api_key,
+        ApiKeySource::File(PathBuf::from(
+            "/home/alice/.local/share/merry/providers/secrets/openai.key"
+        ))
     );
     let retry = config
         .provider_retry_policy()
@@ -372,17 +374,29 @@ type = "openai-compatible"
 }
 
 #[test]
-fn redacted_provider_debug_does_not_include_api_key_file_contents() {
-    let provider = EffectiveOpenAiProviderConfig {
+fn redacted_provider_debug_does_not_include_api_key_contents() {
+    let file_provider = EffectiveOpenAiProviderConfig {
         model: Some("gpt-test".to_owned()),
         reasoning_effort: Some(ReasoningEffort::new("high").expect("valid effort")),
         service_tier: Some(ServiceTier::Priority),
         alias: "openai-compatible".to_owned(),
         protocol: OpenAiProtocol::Responses,
         base_url: Some("https://api.example.test/v1".to_owned()),
-        api_key_file: PathBuf::from("/home/alice/.local/share/merry/providers/secrets/openai.key"),
+        api_key: ApiKeySource::File(PathBuf::from(
+            "/home/alice/.local/share/merry/providers/secrets/openai.key",
+        )),
     };
-    let debug = format!("{provider:?}");
-    assert!(debug.contains("openai.key"));
-    assert!(!debug.contains("sk-"));
+    let file_debug = format!("{file_provider:?}");
+    assert!(file_debug.contains("openai.key"));
+    assert!(!file_debug.contains("sk-"));
+
+    let inline_provider = EffectiveOpenAiProviderConfig {
+        api_key: ApiKeySource::Inline(
+            SecretString::new("MERRY_API_KEY", "sk-secret-inline").expect("valid key"),
+        ),
+        ..file_provider
+    };
+    let inline_debug = format!("{inline_provider:?}");
+    assert!(inline_debug.contains("<redacted>"));
+    assert!(!inline_debug.contains("sk-secret-inline"));
 }

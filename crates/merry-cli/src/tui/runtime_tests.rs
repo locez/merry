@@ -164,13 +164,16 @@ retained_model_turns = 5
     .expect("config should exist");
 
     for (strategy, expected_turns) in [
-        (CompactionStrategy::Compact, 3),
-        (CompactionStrategy::Balanced, 5),
-        (CompactionStrategy::PreserveDetail, 7),
+        (crate::tui::preferences::CompactionStrategy::Compact, 3),
+        (crate::tui::preferences::CompactionStrategy::Balanced, 5),
+        (
+            crate::tui::preferences::CompactionStrategy::PreserveDetail,
+            7,
+        ),
     ] {
         let mut preferences = TuiPreferences::default();
         preferences.compaction_strategy = Some(strategy);
-        let policy = automatic_compaction_config_with_preferences(Some(&config), &preferences)
+        let policy = automatic_compaction_with_preferences(Some(&config), Some(&preferences))
             .expect("TUI compaction config should build")
             .policy();
 
@@ -222,11 +225,12 @@ async fn test_tui_runtime_session(
                 permissioned_factory,
             )),
             extra_tools: Vec::new(),
-            automatic_compaction: CompactionConfig::disabled(),
+            automatic_compaction: merry::CompactionConfig::disabled(),
             history_retention: merry::HistoryRetention::default(),
             retry_policy: None,
             context_compaction: None,
             approval_review: None,
+            context_window_tokens: None,
             skill_roots: Vec::new(),
             host_path_policy: merry::paths::HostPathPolicy::new(),
             subagents: CodingSubagentsConfig::default(),

@@ -3,7 +3,7 @@ use crate::{
     config::{
         ConfigError, ConfiguredProviderProfile, EffectiveProviderConfig, ManagedProviderDefinition,
         ManagedProviderKind, ManagedProviderStore, ManagedProviderStoreError, MerryConfig,
-        ProviderAlias, XdgPaths,
+        ProviderAlias, SecretString, XdgPaths,
     },
     provider_config::materialized_provider_from_config,
 };
@@ -16,7 +16,6 @@ use serde::{Deserialize, Serialize};
 use std::{
     fmt, io,
     path::{Path, PathBuf},
-    str,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -86,7 +85,9 @@ impl ProviderDiscoveryDraft {
                 ));
             }
         }
-        let api_key = api_key.map(SecretString::new).transpose()?;
+        let api_key = api_key
+            .map(|value| SecretString::new("provider API key", value))
+            .transpose()?;
         if api_key.is_none() && original_alias.is_none() {
             return Err(ProviderManagementError::Invalid(
                 "enter an API key before discovering models for a new provider".to_owned(),
@@ -173,7 +174,9 @@ impl ProviderDraft {
             kind,
             protocol,
             base_url: base_url.to_owned(),
-            api_key: api_key.map(SecretString::new).transpose()?,
+            api_key: api_key
+                .map(|value| SecretString::new("provider API key", value))
+                .transpose()?,
             reasoning_effort: None,
             service_tier: None,
             default_model,
@@ -254,30 +257,6 @@ impl fmt::Debug for ProviderDraft {
             .field("reasoning_effort", &self.reasoning_effort)
             .field("service_tier", &self.service_tier)
             .finish()
-    }
-}
-
-struct SecretString(Vec<u8>);
-
-impl SecretString {
-    fn new(value: &str) -> Result<Self, ProviderManagementError> {
-        if value.trim().is_empty() || value.trim() != value || value.chars().any(char::is_control) {
-            return Err(ProviderManagementError::Invalid(
-                "provider API key must be non-blank, trimmed, and free of control characters"
-                    .to_owned(),
-            ));
-        }
-        Ok(Self(value.as_bytes().to_vec()))
-    }
-
-    fn expose(&self) -> &str {
-        str::from_utf8(&self.0).expect("SecretString is constructed from valid UTF-8")
-    }
-}
-
-impl Drop for SecretString {
-    fn drop(&mut self) {
-        self.0.fill(0);
     }
 }
 

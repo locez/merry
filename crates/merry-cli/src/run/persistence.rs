@@ -15,6 +15,7 @@ use merry::providers::GenerationConfig;
 use merry::{AgentLoopConfig, FileSessionStore};
 use std::future::Future;
 use tokio::io::AsyncWrite;
+use tokio_util::sync::CancellationToken;
 
 /// Recorded against every tool call a settled run never produced a result for.
 pub(super) const ABANDONED_TOOL_CALL_REASON: &str =
@@ -41,6 +42,7 @@ pub(super) async fn run_agent_loop_with_persistence<W, F>(
     writer: W,
     review_result: F,
     persistence: HeadlessRunPersistence<'_>,
+    cancellation: CancellationToken,
 ) -> Result<RunExitStatus, CliError>
 where
     W: AsyncWrite + Unpin,
@@ -53,6 +55,7 @@ where
         persistence.generation,
         writer,
         RunOutput::new(persistence.events_jsonl),
+        cancellation,
     )
     .await;
     let review_result = review_result.await;

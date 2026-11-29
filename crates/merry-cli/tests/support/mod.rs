@@ -54,11 +54,13 @@ fn is_baseline_write_path(path: &std::path::Path) -> bool {
 
 pub fn merry_without_openai_env() -> Command {
     let mut command = merry();
+    for (name, _) in std::env::vars_os() {
+        if name.to_str().is_some_and(|key| key.starts_with("MERRY_")) {
+            command.env_remove(name);
+        }
+    }
     command
-        .env_remove("MERRY_OPENAI_API_KEY")
         .env_remove("OPENAI_API_KEY")
-        .env_remove("MERRY_OPENAI_MODEL")
-        .env_remove("MERRY_OPENAI_BASE_URL")
         .env_remove("OPENAI_ORG_ID")
         .env_remove("OPENAI_PROJECT_ID");
     command

@@ -106,7 +106,35 @@ pub(crate) fn prepare_product_workspace(
     explicit: Option<TrustWorkspace>,
     paths: &XdgPaths,
 ) -> Result<WorkspaceLaunch, CliError> {
-    let cwd = std::env::current_dir().map_err(unexpected)?;
+    prepare_product_workspace_at(None, sandbox, explicit, paths)
+}
+
+/// Resolves the workspace directory (either an explicit `--cwd` path or the
+/// current working directory) and looks up its saved trust choice without
+/// drawing.
+pub(crate) fn prepare_product_workspace_at(
+    explicit_dir: Option<&Path>,
+    sandbox: SandboxMode,
+    explicit: Option<TrustWorkspace>,
+    paths: &XdgPaths,
+) -> Result<WorkspaceLaunch, CliError> {
+    let cwd = match explicit_dir {
+        Some(dir) => {
+            if !dir.is_dir() {
+                return Err(crate::cli_error::usage_error(format!(
+                    "--cwd path `{}` does not exist or is not a directory",
+                    dir.display()
+                )));
+            }
+            dir.canonicalize().map_err(|error| {
+                unexpected(format!(
+                    "could not resolve --cwd directory `{}`: {error}",
+                    dir.display()
+                ))
+            })?
+        }
+        None => std::env::current_dir().map_err(unexpected)?,
+    };
     prepare_workspace(cwd, sandbox, explicit, paths.state_dir())
 }
 

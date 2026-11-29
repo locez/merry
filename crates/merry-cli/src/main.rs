@@ -17,6 +17,7 @@ mod provider_config;
 mod provider_management;
 mod run;
 mod runtime_config;
+mod runtime_selection;
 mod session_id;
 mod testing;
 mod text;
@@ -27,7 +28,6 @@ mod web;
 mod workspace_trust;
 
 use clap::Parser;
-use coding::SandboxMode;
 use config::{MerryConfig, XdgPaths};
 use std::env;
 
@@ -75,16 +75,6 @@ fn main() -> CliExit {
         Ok(settings) => settings,
         Err(error) => return CliExit::Unexpected(error.to_string()),
     };
-
-    let sandbox_mode = cli.sandbox_mode();
-    if sandbox_mode == SandboxMode::Workspace
-        && cli.is_product_surface()
-        && let Err(error) = merry::process::probe_workspace_sandbox()
-    {
-        return CliExit::Unexpected(format!(
-            "{error}\nSee SANDBOX.md (https://github.com/locez/merry/blob/main/SANDBOX.md)."
-        ));
-    }
 
     let _observability_guard = match observability::init_observability(log_settings.as_ref()) {
         Ok(guard) => guard,

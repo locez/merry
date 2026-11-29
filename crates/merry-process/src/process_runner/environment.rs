@@ -1,3 +1,4 @@
+use super::env_isolation::ProcessEnvIsolation;
 use merry_runtime::{ProcessActionIntent, ProcessRunnerError};
 use std::{
     env,
@@ -77,7 +78,9 @@ pub use sandbox::WorkspaceProcessEnvironment;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod sandbox {
-    use super::{action_process_path, validate_environment_name, validate_os_string};
+    use super::{
+        ProcessEnvIsolation, action_process_path, validate_environment_name, validate_os_string,
+    };
     use merry_runtime::{HostIntegration, ProcessRunnerError};
     use std::{
         env,
@@ -91,15 +94,18 @@ mod sandbox {
 
     /// Host-derived paths used to construct one action sandbox.
     ///
-    /// HOME, PATH, and the rest of the caller's environment reach the child. The
-    /// confinement layer then grants the workspace, baseline directories, and any
-    /// enabled host-integration endpoints.
+    /// HOME, PATH, and the rest of the caller's environment reach the child,
+    /// except variables excluded by `env_isolation` (such as `MERRY_*` by
+    /// default) and disabled host-integration variables. The confinement layer
+    /// then grants the workspace, baseline directories, and any enabled
+    /// host-integration endpoints.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct WorkspaceProcessEnvironment {
         pub(in crate::process_runner) path: OsString,
         pub(in crate::process_runner) home: PathBuf,
         pub(in crate::process_runner) tmp_source: PathBuf,
         pub(in crate::process_runner) overrides: Vec<(OsString, OsString)>,
+        pub(in crate::process_runner) env_isolation: ProcessEnvIsolation,
         pub(in crate::process_runner) host_integrations: Vec<HostIntegration>,
         pub(in crate::process_runner) ssh_agent_socket: Option<PathBuf>,
         pub(in crate::process_runner) session_bus_address: Option<OsString>,
@@ -123,8 +129,9 @@ mod sandbox {
         /// Builds an environment layout from the current process environment.
         ///
         /// The resulting action plan intentionally does not use `--clearenv`; the
-        /// caller's environment reaches the child and Merry overrides only the
-        /// validated process defaults and configured assignments.
+        /// caller's environment reaches the child except variables scrubbed by
+        /// `ProcessEnvIsolation` (defaulting to `MERRY_*`), and Merry overrides
+        /// only the validated process defaults and configured assignments.
         #[must_use]
         pub fn from_current_process() -> Self {
             let path = action_process_path();
@@ -140,6 +147,7 @@ mod sandbox {
                 home,
                 tmp_source,
                 overrides: Vec::new(),
+                env_isolation: ProcessEnvIsolation::default(),
                 host_integrations: Vec::new(),
                 ssh_agent_socket: env::var_os("SSH_AUTH_SOCK").map(PathBuf::from),
                 session_bus_address: env::var_os("DBUS_SESSION_BUS_ADDRESS"),
@@ -169,11 +177,23 @@ mod sandbox {
                 home,
                 tmp_source,
                 overrides: Vec::new(),
+                env_isolation: ProcessEnvIsolation::default(),
                 host_integrations: Vec::new(),
                 ssh_agent_socket: env::var_os("SSH_AUTH_SOCK").map(PathBuf::from),
                 session_bus_address: env::var_os("DBUS_SESSION_BUS_ADDRESS"),
                 gpg_agent_sockets: None,
             })
+        }
+
+        /// Sets the environment isolation policy applied before spawning child
+        /// actions.
+        pub fn with_env_isolation(
+            mut self,
+            env_isolation: ProcessEnvIsolation,
+        ) -> Result<Self, ProcessRunnerError> {
+            env_isolation.validate_overrides(&self.overrides)?;
+            self.env_isolation = env_isolation;
+            Ok(self)
         }
 
         /// Validates and adds environment assignments after the sandbox defaults.
@@ -193,6 +213,7 @@ mod sandbox {
                 }
                 validated.push((name, value));
             }
+            self.env_isolation.validate_overrides(&validated)?;
             self.overrides = validated;
             Ok(self)
         }
@@ -224,6 +245,10 @@ mod sandbox {
 
         pub(crate) fn environment_overrides(&self) -> &[(OsString, OsString)] {
             &self.overrides
+        }
+
+        pub(crate) fn env_isolation(&self) -> &ProcessEnvIsolation {
+            &self.env_isolation
         }
 
         pub(crate) fn integration_enabled(&self, integration: HostIntegration) -> bool {

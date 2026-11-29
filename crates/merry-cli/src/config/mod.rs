@@ -10,6 +10,7 @@ use std::{
 use thiserror::Error;
 
 mod cli;
+pub(crate) mod env_provider;
 pub(crate) mod managed_provider;
 mod mcp;
 mod paths;
@@ -24,13 +25,16 @@ mod subagents;
 
 pub(crate) use cli::CliDefaults;
 use cli::CliToml;
+pub(crate) use env_provider::EnvProviderConfig;
 pub(crate) use managed_provider::{
     ManagedProviderDefinition, ManagedProviderKind, ManagedProviderStore,
     ManagedProviderStoreError, ProviderAlias, derive_provider_alias,
 };
 use mcp::McpToml;
 pub use provider::EffectiveProviderConfig;
-pub(crate) use provider::{ConfiguredProviderKind, ConfiguredProviderProfile};
+pub(crate) use provider::{
+    ConfiguredProviderKind, ConfiguredProviderProfile, SecretString, validate_service_tier_support,
+};
 use provider::{NamedProviderToml, ProvidersToml};
 use runtime::RuntimeToml;
 use subagents::SubagentsToml;

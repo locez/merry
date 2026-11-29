@@ -4,7 +4,9 @@ use crate::config::{self, EffectiveLogSettings, MerryConfig, XdgPaths};
 use merry::coding::MemoryLayout;
 use merry::paths::{HostPathPolicy, user_home_dir};
 use merry::process::GpgAgentSockets;
-use merry::providers::{GenerationConfig, ReasoningEffort, ServiceTier};
+use merry::providers::ReasoningEffort;
+#[cfg(test)]
+use merry::providers::{GenerationConfig, ServiceTier};
 use merry::{CompactionConfig, HistoryRetention};
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 use std::path::Path;
@@ -72,6 +74,7 @@ pub(crate) fn subagents_config(
         .map(Option::unwrap_or_default)
 }
 
+#[cfg(test)]
 pub(crate) fn generation_config(
     config: Option<&MerryConfig>,
 ) -> Result<GenerationConfig, config::ConfigError> {
@@ -82,6 +85,7 @@ pub(crate) fn generation_config(
         .with_service_tier(service_tier))
 }
 
+#[cfg(test)]
 pub(crate) fn main_service_tier(
     config: Option<&MerryConfig>,
 ) -> Result<Option<ServiceTier>, config::ConfigError> {
@@ -105,11 +109,12 @@ pub(crate) fn main_reasoning_effort(
 /// Builds the action backend inputs that need no asynchronous discovery.
 ///
 /// GnuPG socket discovery has to run on the async runtime, so this is the
-/// synchronous base for [`prepared_action_process_backend_options`], which every
+/// synchronous base for [`prepared_action_process_backend_options_with_overrides`], which every
 /// product surface uses. Trusted global configuration preauthorizes those
 /// paths here; the per-action endpoint checks still happen in the process backend.
 fn action_process_backend_options(
     config: Option<&MerryConfig>,
+    extra_denied_paths: &[PathBuf],
 ) -> Result<ActionProcessBackendOptions, config::ConfigError> {
     let home = config
         .map(|config| config.home().to_path_buf())
@@ -121,7 +126,7 @@ fn action_process_backend_options(
                 PathBuf::from("/home/merry")
             }
         });
-    let policy = host_path_policy(config)?;
+    let policy = host_path_policy_with_extra_denied(config, extra_denied_paths)?;
     let mut options = ActionProcessBackendOptions::new().with_default_development_baseline(&home);
     if let Some(config) = config {
         options = options.extend_path_rules(config.trusted_global_path_rules()?);
@@ -153,33 +158,32 @@ fn action_process_backend_options(
 pub(crate) fn host_path_policy(
     config: Option<&MerryConfig>,
 ) -> Result<HostPathPolicy, config::ConfigError> {
+    host_path_policy_with_extra_denied(config, &[])
+}
+
+pub(crate) fn host_path_policy_with_extra_denied(
+    config: Option<&MerryConfig>,
+    extra_denied_paths: &[PathBuf],
+) -> Result<HostPathPolicy, config::ConfigError> {
     let base = if let Some(config) = config {
         config.host_path_policy()?
     } else {
         XdgPaths::from_env()?.host_path_policy()
     };
     let memory_root = MemoryLayout::memory_root_from_env().ok();
-    Ok(base.with_durable_memory_root(memory_root))
-}
-
-pub(crate) async fn prepared_action_process_backend_options(
-    config: Option<&MerryConfig>,
-    mode: crate::coding::SandboxMode,
-) -> Result<ActionProcessBackendOptions, CliError> {
-    prepared_action_process_backend_options_with_overrides(
-        config,
-        mode,
-        &crate::tui::preferences::TuiPermissionPreferences::default(),
-    )
-    .await
+    Ok(base
+        .extend_denied(extra_denied_paths.iter().cloned())
+        .with_durable_memory_root(memory_root))
 }
 
 pub(crate) async fn prepared_action_process_backend_options_with_overrides(
     config: Option<&MerryConfig>,
     mode: crate::coding::SandboxMode,
     overrides: &crate::tui::preferences::TuiPermissionPreferences,
+    extra_denied_paths: &[PathBuf],
 ) -> Result<ActionProcessBackendOptions, CliError> {
-    let mut options = action_process_backend_options(config).map_err(unexpected)?;
+    let mut options =
+        action_process_backend_options(config, extra_denied_paths).map_err(unexpected)?;
     if let Some(network) = overrides.network {
         options = options.with_network_requests_allowed(network);
     }
@@ -310,7 +314,7 @@ mod tests {
         .unwrap();
         // `MerryConfig::host_integrations()` parsing is covered by the config
         // module; this test owns the mapping into the action backend options.
-        let options = action_process_backend_options(Some(&config)).unwrap();
+        let options = action_process_backend_options(Some(&config), &[]).unwrap();
         assert_eq!(
             options.host_integrations(),
             [
@@ -324,7 +328,7 @@ mod tests {
             MerryConfig::load_optional_from_text(Some("[permissions]\nnetwork = true\n"), &paths)
                 .unwrap()
                 .unwrap();
-        let options = action_process_backend_options(Some(&unconfigured)).unwrap();
+        let options = action_process_backend_options(Some(&unconfigured), &[]).unwrap();
         assert!(
             options.host_integrations().is_empty(),
             "only integrations enabled by trusted config may be preauthorized"
@@ -347,7 +351,7 @@ readwrite_paths = ["/srv/trusted-writable"]
         .expect("config should parse")
         .expect("config should be present");
 
-        let options = action_process_backend_options(Some(&config))
+        let options = action_process_backend_options(Some(&config), &[])
             .expect("action backend options should build");
         let readonly = options
             .path_rules()
@@ -370,7 +374,7 @@ readwrite_paths = ["/srv/trusted-writable"]
     fn action_backend_grants_only_the_memory_root() {
         let root = MemoryLayout::memory_root_from_env().expect("this process has a home directory");
         let options =
-            action_process_backend_options(None).expect("action backend options should build");
+            action_process_backend_options(None, &[]).expect("action backend options should build");
         let rule = options
             .path_rules()
             .iter()
@@ -463,7 +467,7 @@ api_key_file = "secrets/test.key"
         )
         .unwrap();
         let config = MerryConfig::load_optional(&paths).unwrap().unwrap();
-        let options = action_process_backend_options(Some(&config)).unwrap();
+        let options = action_process_backend_options(Some(&config), &[]).unwrap();
         let backend =
             LocalProcessBackend::new(&workspace, ProcessBackendMode::Isolated, options).unwrap();
         let session = backend.new_session();

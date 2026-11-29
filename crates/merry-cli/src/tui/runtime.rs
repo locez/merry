@@ -10,10 +10,13 @@ use crate::provider_config::{
     build_coding_subagents_config, runtime_provider_bundle_from_config_with_overrides,
 };
 use crate::runtime_config::{
-    automatic_compaction_config, host_path_policy, main_reasoning_effort,
-    prepared_action_process_backend_options_with_overrides, subagents_config,
+    host_path_policy, main_reasoning_effort, prepared_action_process_backend_options_with_overrides,
 };
-use crate::tui::preferences::{CompactionStrategy, TuiPreferences};
+use crate::runtime_selection::{
+    automatic_compaction_with_preferences, context_window_tokens_with_preferences,
+    max_parallel_tool_calls_with_preferences, subagents_with_preferences,
+};
+use crate::tui::preferences::TuiPreferences;
 use crate::tui::session_list::{TuiSessionMetadata, TuiSessionStore, now_unix_ms};
 use crate::tui::session_picker::SessionPickerSelection;
 use merry::coding::{
@@ -28,8 +31,8 @@ use merry::permissions::{
     ChannelPermissionAdmissionSource, PermissionReviewChannel, PermissionReviewRequest,
 };
 use merry::providers::GenerationConfig;
-use merry::{CompactionConfig, InteractivePrimaryModel, InteractiveSettingsUpdate};
-use std::{collections::VecDeque, num::NonZeroU64, path::PathBuf, sync::Arc};
+use merry::{InteractivePrimaryModel, InteractiveSettingsUpdate};
+use std::{collections::VecDeque, path::PathBuf, sync::Arc};
 use tokio::sync::mpsc;
 
 pub(crate) struct TuiRuntimeSession {
@@ -140,6 +143,7 @@ pub(crate) async fn start_tui_runtime_session(
         merry_config,
         sandbox_mode,
         &preferences.permissions,
+        &[],
     )
     .await?;
     if !workspace_writable {
@@ -149,31 +153,7 @@ pub(crate) async fn start_tui_runtime_session(
     let (permission_source, permission_requests) = PermissionReviewChannel::new(8).into_parts();
     let mcp = discover_configured_mcp_tools(merry_config).await?;
     let startup_warnings = mcp.warnings().to_vec();
-    let mut subagents = subagents_config(merry_config)
-        .map_err(unexpected)?
-        .with_overrides(
-            preferences.subagents_enabled,
-            preferences.subagent_max_threads,
-            preferences.subagent_limit_behavior.map(Into::into),
-        )
-        .map_err(unexpected)?;
-    subagents
-        .apply_tui_overrides(
-            preferences
-                .subagent_default_model
-                .as_ref()
-                .and_then(|binding| binding.provider.as_deref()),
-            preferences
-                .subagent_default_model
-                .as_ref()
-                .and_then(|binding| binding.model.as_deref()),
-            preferences
-                .subagent_default_model
-                .as_ref()
-                .and_then(|binding| binding.reasoning_effort.clone()),
-            &preferences.subagent_roles,
-        )
-        .map_err(unexpected)?;
+    let subagents = subagents_with_preferences(merry_config, Some(preferences), true)?;
     let coding_subagents = build_coding_subagents_config(
         merry_config,
         &subagents,
@@ -191,14 +171,15 @@ pub(crate) async fn start_tui_runtime_session(
         process_backend: backend,
         #[cfg(test)]
         extra_tools: Vec::new(),
-        automatic_compaction: automatic_compaction_config_with_preferences(
+        automatic_compaction: automatic_compaction_with_preferences(
             merry_config,
-            preferences,
+            Some(preferences),
         )?,
         history_retention,
         retry_policy,
         context_compaction,
         approval_review,
+        context_window_tokens: context_window_tokens_with_preferences(Some(preferences))?,
         skill_roots: merry_config
             .map(MerryConfig::skill_roots)
             .transpose()
@@ -221,14 +202,8 @@ pub(crate) async fn start_tui_runtime_session(
         .transpose()
         .map_err(unexpected)?
         .unwrap_or_default();
-    let max_parallel_tool_calls = preferences
-        .max_parallel_tool_calls
-        .and_then(std::num::NonZeroUsize::new)
-        .or(merry_config
-            .map(MerryConfig::max_parallel_tool_calls)
-            .transpose()
-            .map_err(unexpected)?
-            .flatten());
+    let max_parallel_tool_calls =
+        max_parallel_tool_calls_with_preferences(merry_config, Some(preferences))?;
     let open_mode = if should_resume {
         CodingSessionOpenMode::Resume
     } else {
@@ -274,13 +249,6 @@ pub(crate) async fn start_tui_runtime_session(
         .start_interactive(generation)
         .await
         .map_err(unexpected)?;
-    let mut startup_update = InteractiveSettingsUpdate::default();
-    let mut needs_startup_update = false;
-    if preferences.context_window_tokens.is_some() {
-        startup_update = startup_update
-            .with_context_window_tokens(context_window_tokens_with_preferences(preferences)?);
-        needs_startup_update = true;
-    }
     if preferences
         .context_compaction_model
         .as_ref()
@@ -298,10 +266,8 @@ pub(crate) async fn start_tui_runtime_session(
             role_overrides,
             usage_error,
         )?;
-        startup_update = attach_live_role_models(startup_update, &bundle, preferences);
-        needs_startup_update = true;
-    }
-    if needs_startup_update {
+        let startup_update =
+            attach_live_role_models(InteractiveSettingsUpdate::default(), &bundle, preferences);
         control
             .update_settings(startup_update)
             .await
@@ -429,26 +395,15 @@ impl TuiRuntimeSession {
         let retry_policy = bundle.retry_policy.unwrap_or_default();
         let generation = generation_config_with_preferences(Some(&self.merry_config), preferences)
             .map_err(unexpected)?;
-        let subagents = self
-            .merry_config
-            .subagents_config()
-            .map_err(unexpected)?
-            .with_overrides(
-                preferences.subagents_enabled,
-                preferences.subagent_max_threads,
-                preferences.subagent_limit_behavior.map(Into::into),
-            )
-            .map_err(unexpected)?;
+        let subagents =
+            subagents_with_preferences(Some(&self.merry_config), Some(preferences), false)?;
         let automatic_compaction =
-            automatic_compaction_config_with_preferences(Some(&self.merry_config), preferences)?;
-        let max_parallel_tool_calls = preferences
-            .max_parallel_tool_calls
-            .and_then(std::num::NonZeroUsize::new)
-            .or(self
-                .merry_config
-                .max_parallel_tool_calls()
-                .map_err(unexpected)?)
-            .unwrap_or(std::num::NonZeroUsize::new(8).expect("default parallel limit is non-zero"));
+            automatic_compaction_with_preferences(Some(&self.merry_config), Some(preferences))?;
+        let max_parallel_tool_calls =
+            max_parallel_tool_calls_with_preferences(Some(&self.merry_config), Some(preferences))?
+                .unwrap_or(
+                    std::num::NonZeroUsize::new(8).expect("default parallel limit is non-zero"),
+                );
         let effective_permission_mode = crate::tui::resolve_effective_permission_mode(
             self.explicit_cli_flags,
             preferences,
@@ -474,7 +429,7 @@ impl TuiRuntimeSession {
                 subagents.limits(),
             ))
             .with_automatic_compaction(automatic_compaction)
-            .with_context_window_tokens(context_window_tokens_with_preferences(preferences)?)
+            .with_context_window_tokens(context_window_tokens_with_preferences(Some(preferences))?)
             .with_max_parallel_tool_calls(max_parallel_tool_calls)
             .with_permission_admission_source(Arc::clone(&self.permission_source)
                 as Arc<dyn merry::permissions::PermissionAdmissionSource>)
@@ -765,49 +720,6 @@ fn generation_config_with_preferences(
     Ok(GenerationConfig::default()
         .with_reasoning_effort(reasoning_effort)
         .with_service_tier(service_tier))
-}
-
-fn automatic_compaction_config_with_preferences(
-    merry_config: Option<&MerryConfig>,
-    preferences: &TuiPreferences,
-) -> Result<CompactionConfig, CliError> {
-    let inherited = automatic_compaction_config(merry_config).map_err(unexpected)?;
-    let mut policy = match preferences.compaction_strategy {
-        None | Some(CompactionStrategy::Balanced) => inherited.policy(),
-        Some(CompactionStrategy::Compact) => inherited
-            .policy()
-            .with_retained_model_turns(3)
-            .map_err(unexpected)?,
-        Some(CompactionStrategy::PreserveDetail) => inherited
-            .policy()
-            .with_retained_model_turns(7)
-            .map_err(unexpected)?,
-    };
-    if let Some(turns) = preferences.retained_model_turns {
-        policy = policy
-            .with_retained_model_turns(turns)
-            .map_err(unexpected)?;
-    }
-    let enabled = preferences
-        .auto_compaction_enabled
-        .unwrap_or_else(|| inherited.is_enabled());
-    Ok(if enabled {
-        CompactionConfig::enabled(policy)
-    } else {
-        CompactionConfig::disabled()
-    })
-}
-
-fn context_window_tokens_with_preferences(
-    preferences: &TuiPreferences,
-) -> Result<Option<NonZeroU64>, CliError> {
-    preferences
-        .context_window_tokens
-        .map(|tokens| {
-            NonZeroU64::new(tokens)
-                .ok_or_else(|| unexpected("context window preference must be greater than zero"))
-        })
-        .transpose()
 }
 
 fn permission_review_mode_for(

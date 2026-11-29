@@ -70,6 +70,14 @@ async fn run_sandbox_launch(
     let helper = confinement::helper_program()?;
     let policy = confinement::write_policy(&launch)?;
     let mut command = tokio::process::Command::new(&helper);
+    // Strip isolated environment variables (such as MERRY_* provider secrets)
+    // before spawning the helper so they never enter the helper process's
+    // environment or `/proc/<pid>/environ`.
+    for name in launch.remove_env() {
+        if name != confinement::helper_env_name() && name != confinement::policy_env_name() {
+            command.env_remove(name);
+        }
+    }
     command
         .env(confinement::helper_env_name(), "1")
         .env(confinement::policy_env_name(), &policy)

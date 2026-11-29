@@ -74,6 +74,14 @@ action starts closed again. `[permissions] network` defaults to on, which only
 means a request is allowed to ask. `network = false` rejects the request before
 review, and approval cannot override it.
 
+Environment variables starting with `MERRY_` (including `MERRY_API_KEY`,
+`MERRY_API_KEY_FILE`, `MERRY_BASE_URL`, `MERRY_MODEL`, and internal sandbox
+controls) are stripped by `merry-process` from every child process in both
+`--sandbox workspace` and `--sandbox off` modes, before spawning any sandbox
+helper or command. When `MERRY_API_KEY_FILE` is set, that file path is also
+added to the denied host path policy. Non-`MERRY_` workspace environment
+variables remain inherited normally.
+
 ## What Landlock cannot do
 
 Landlock is an allow list. It cannot block a path inside a directory it

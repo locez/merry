@@ -8,8 +8,9 @@ use merry::providers::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    fs,
+    fmt, fs,
     path::{Path, PathBuf},
+    str,
 };
 
 impl MerryConfig {
@@ -237,7 +238,7 @@ impl MerryConfig {
                         alias: alias.to_owned(),
                         protocol,
                         base_url: provider.base_url.clone(),
-                        api_key_file,
+                        api_key: ApiKeySource::File(api_key_file),
                     },
                 ))
             }
@@ -257,7 +258,7 @@ impl MerryConfig {
                         base_url: provider.base_url.clone(),
                         api_version: provider.api_version.clone(),
                         default_max_output_tokens: provider.default_max_output_tokens,
-                        api_key_file,
+                        api_key: ApiKeySource::File(api_key_file),
                     },
                 ))
             }
@@ -336,7 +337,7 @@ fn parse_provider_service_tier(
 /// `location` names the setting in the user's config so the message points at
 /// the key that has to change, which differs between `[providers.default]` and
 /// `[providers.<alias>]`.
-pub(super) fn validate_service_tier_support(
+pub(crate) fn validate_service_tier_support(
     location: &str,
     service_tier: ServiceTier,
     kind: ConfiguredProviderKind,
@@ -414,6 +415,56 @@ impl ConfiguredProviderProfile {
     }
 }
 
+/// UTF-8 secret string whose `Debug` output is always redacted and whose buffer
+/// is best-effort cleared on drop.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct SecretString(Vec<u8>);
+
+impl SecretString {
+    pub(crate) fn new(label: &str, value: &str) -> Result<Self, ConfigError> {
+        validate_api_key_text(label, value)?;
+        if value.trim() != value {
+            return Err(ConfigError::Invalid(format!(
+                "{label} must not have leading or trailing whitespace"
+            )));
+        }
+        Ok(Self(value.as_bytes().to_vec()))
+    }
+
+    pub(crate) fn expose(&self) -> &str {
+        str::from_utf8(&self.0).expect("SecretString is constructed from valid UTF-8")
+    }
+}
+
+impl fmt::Debug for SecretString {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("<redacted>")
+    }
+}
+
+impl Drop for SecretString {
+    fn drop(&mut self) {
+        self.0.fill(0);
+    }
+}
+
+/// Source for a provider's API key: either a protected file on disk or an
+/// in-memory secret loaded from a `MERRY_*` environment variable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApiKeySource {
+    File(PathBuf),
+    Inline(SecretString),
+}
+
+impl ApiKeySource {
+    pub fn resolve(&self) -> Result<String, ConfigError> {
+        match self {
+            Self::File(path) => read_api_key_file(path),
+            Self::Inline(secret) => Ok(secret.expose().to_owned()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EffectiveProviderConfig {
     OpenAiCompatible(EffectiveOpenAiProviderConfig),
@@ -428,7 +479,7 @@ pub struct EffectiveOpenAiProviderConfig {
     pub alias: String,
     pub protocol: OpenAiProtocol,
     pub base_url: Option<String>,
-    pub api_key_file: PathBuf,
+    pub api_key: ApiKeySource,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -438,18 +489,18 @@ pub struct EffectiveAnthropicProviderConfig {
     pub base_url: Option<String>,
     pub api_version: Option<String>,
     pub default_max_output_tokens: Option<u64>,
-    pub api_key_file: PathBuf,
+    pub api_key: ApiKeySource,
 }
 
 impl EffectiveOpenAiProviderConfig {
     pub fn resolve_api_key(&self) -> Result<String, ConfigError> {
-        read_api_key_file(&self.api_key_file)
+        self.api_key.resolve()
     }
 }
 
 impl EffectiveAnthropicProviderConfig {
     pub fn resolve_api_key(&self) -> Result<String, ConfigError> {
-        read_api_key_file(&self.api_key_file)
+        self.api_key.resolve()
     }
 }
 

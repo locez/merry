@@ -8,9 +8,10 @@ use human::{write_agent_loop_summary_to, write_human_progress_event};
 use jsonl::{write_agent_loop_result, write_public_runtime_event};
 use merry::AgentLoopConfig;
 use merry::coding::{AgentLoopResult, AgentRunMessage, CodingSessionHandle};
-use merry::events::RuntimeEvent;
+use merry::events::{RuntimeEvent, SessionId, SessionUsage};
 use merry::providers::GenerationConfig;
 use tokio::io::{AsyncWrite, AsyncWriteExt, BufWriter};
+use tokio_util::sync::CancellationToken;
 
 mod human;
 
@@ -53,6 +54,7 @@ where
         generation,
         writer,
         RunOutput::new(false),
+        CancellationToken::new(),
     )
     .await
     .into_output_result()
@@ -95,7 +97,9 @@ impl RunOutput {
 
     pub(super) async fn write_result<W>(
         &self,
+        session_id: &SessionId,
         result: &AgentLoopResult,
+        usage: Option<&SessionUsage>,
         writer: &mut W,
     ) -> Result<(), CliError>
     where
@@ -103,7 +107,7 @@ impl RunOutput {
     {
         match self {
             Self::Human { .. } => write_agent_loop_summary_to(result, writer).await?,
-            Self::Jsonl => write_agent_loop_result(result, writer).await?,
+            Self::Jsonl => write_agent_loop_result(session_id, result, usage, writer).await?,
         }
         writer.flush().await.map_err(stdout_error)
     }
@@ -116,6 +120,7 @@ pub(super) async fn settle_agent_loop_output<W>(
     generation: GenerationConfig,
     writer: W,
     mut output: RunOutput,
+    cancellation: CancellationToken,
 ) -> SettledRun
 where
     W: AsyncWrite + Unpin,
@@ -131,7 +136,15 @@ where
         }
     };
     loop {
-        let event = match stream.next_message().await {
+        let next = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => {
+                stream.cancel_and_wait().await;
+                break;
+            }
+            message = stream.next_message() => message,
+        };
+        let event = match next {
             Ok(Some(AgentRunMessage::Event(event))) => event,
             Ok(Some(AgentRunMessage::ToolInvocations { batch })) => {
                 stream.cancel_and_wait().await;
@@ -170,10 +183,15 @@ where
         }
     }
     match stream.result().await.map_err(unexpected) {
-        Ok(result) => SettledRun {
-            runtime_result: Ok(RunExitStatus::from_agent_loop_result(&result)),
-            presentation_result: output.write_result(&result, &mut writer).await,
-        },
+        Ok(result) => {
+            let usage = session.usage().await;
+            SettledRun {
+                runtime_result: Ok(RunExitStatus::from_agent_loop_result(&result)),
+                presentation_result: output
+                    .write_result(session.session_id(), &result, usage.as_ref(), &mut writer)
+                    .await,
+            }
+        }
         Err(error) => SettledRun {
             runtime_result: Err(error),
             presentation_result: Ok(()),
@@ -199,6 +217,7 @@ where
         generation,
         writer,
         RunOutput::new(true),
+        CancellationToken::new(),
     )
     .await
     .into_output_result()
