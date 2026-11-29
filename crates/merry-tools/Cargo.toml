@@ -14,9 +14,9 @@ description = "Workspace file, search, patch, web fetch, and document tools for 
 base64.workspace = true
 hayro.workspace = true
 image.workspace = true
-merry-core = { path = "../merry-core", version = "0.1.0" }
-merry-runtime = { path = "../merry-runtime", version = "0.1.0" }
-merry-tools-macros = { path = "../merry-tools-macros", version = "0.1.0" }
+merry-core = { path = "../merry-core", version = "0.1.1" }
+merry-runtime = { path = "../merry-runtime", version = "0.1.1" }
+merry-tools-macros = { path = "../merry-tools-macros", version = "0.1.1" }
 quick-xml.workspace = true
 reqwest.workspace = true
 schemars.workspace = true
@@ -35,7 +35,7 @@ libc.workspace = true
 [dev-dependencies]
 axum.workspace = true
 futures-util.workspace = true
-merry-llm = { path = "../merry-llm", version = "0.1.0", features = ["test-utils"] }
+merry-llm = { path = "../merry-llm", version = "0.1.1", features = ["test-utils"] }
 tokio-util.workspace = true
 tracing-subscriber.workspace = true
 

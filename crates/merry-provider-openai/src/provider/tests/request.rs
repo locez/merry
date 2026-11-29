@@ -159,7 +159,10 @@ fn builds_responses_http_request_without_network() {
     );
     assert_eq!(request.header("Authorization"), Some("Bearer sk-test"));
     assert_eq!(request.header("Accept"), Some("text/event-stream"));
-    assert_eq!(request.header("User-Agent"), Some("merry/0.1.0"));
+    assert_eq!(
+        request.header("User-Agent"),
+        Some(concat!("merry/", env!("CARGO_PKG_VERSION")))
+    );
     assert_eq!(request.header("OpenAI-Organization"), Some("org-test"));
     assert_eq!(request.header("OpenAI-Project"), Some("proj-test"));
     assert_eq!(request.body["model"], "debug-model");

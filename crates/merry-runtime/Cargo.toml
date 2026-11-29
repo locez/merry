@@ -15,9 +15,9 @@ base64.workspace = true
 futures-core.workspace = true
 futures-util.workspace = true
 jsonschema.workspace = true
-merry-core = { path = "../merry-core", version = "0.1.0" }
-merry-llm = { path = "../merry-llm", version = "0.1.0" }
-merry-tools-macros = { path = "../merry-tools-macros", version = "0.1.0" }
+merry-core = { path = "../merry-core", version = "0.1.1" }
+merry-llm = { path = "../merry-llm", version = "0.1.1" }
+merry-tools-macros = { path = "../merry-tools-macros", version = "0.1.1" }
 rusqlite.workspace = true
 schemars.workspace = true
 serde.workspace = true
@@ -35,9 +35,9 @@ tree-sitter-bash.workspace = true
 [dev-dependencies]
 futures-executor.workspace = true
 futures-util.workspace = true
-merry-core = { path = "../merry-core", version = "0.1.0" }
-merry-llm = { path = "../merry-llm", version = "0.1.0", features = ["test-utils"] }
-merry-provider-openai = { path = "../merry-provider-openai", version = "0.1.0" }
+merry-core = { path = "../merry-core", version = "0.1.1" }
+merry-llm = { path = "../merry-llm", version = "0.1.1", features = ["test-utils"] }
+merry-provider-openai = { path = "../merry-provider-openai", version = "0.1.1" }
 tokio.workspace = true
 tokio-util.workspace = true
 tracing-subscriber.workspace = true

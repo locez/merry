@@ -11,8 +11,8 @@ categories = ["os", "development-tools"]
 description = "Sandboxed host-process execution (Landlock/seccomp, Seatbelt, Windows Job Objects) for Merry."
 
 [dependencies]
-merry-core = { path = "../merry-core", version = "0.1.0" }
-merry-runtime = { path = "../merry-runtime", version = "0.1.0" }
+merry-core = { path = "../merry-core", version = "0.1.1" }
+merry-runtime = { path = "../merry-runtime", version = "0.1.1" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

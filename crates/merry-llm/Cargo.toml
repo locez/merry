@@ -16,7 +16,7 @@ test-utils = []
 [dependencies]
 futures-core.workspace = true
 futures-util.workspace = true
-merry-core = { path = "../merry-core", version = "0.1.0" }
+merry-core = { path = "../merry-core", version = "0.1.1" }
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
