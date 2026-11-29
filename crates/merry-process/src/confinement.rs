@@ -178,6 +178,7 @@ pub(crate) fn prepare_launch(
     environment: &WorkspaceProcessEnvironment,
     network_allowed: bool,
     path_rules: &[PathAccessRule],
+    required_rules: &[PathAccessRule],
     workspace_writable: bool,
 ) -> Result<SandboxLaunch, ProcessRunnerError> {
     let Some((program, args)) = intent.argv().split_first() else {
@@ -249,7 +250,7 @@ pub(crate) fn prepare_launch(
 
     let deny = denied_paths(path_rules);
     let read_only_overrides = product_read_only_paths(path_rules);
-    let required_paths = required_permission_review_paths(path_rules, &read_only, &read_write);
+    let required_paths = required_permission_review_paths(required_rules, &read_only, &read_write);
     Ok(SandboxLaunch {
         program: program.clone(),
         args: args.to_vec(),

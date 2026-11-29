@@ -767,8 +767,10 @@ except OSError:
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn permission_review_never_creates_placeholder_directory_for_nonexistent_file_and_writes_existing_file()
+async fn permission_review_never_creates_placeholder_directory_and_deleted_grant_does_not_brick_session()
  {
+    use crate::process_runner::ProcessSessionPermissions;
+
     let root = tempfile::tempdir_in(fixture_root()).expect("fixture root outside /tmp");
     let workspace = root.path().join("workspace");
     let outside_dir = root.path().join("outside");
@@ -780,31 +782,25 @@ async fn permission_review_never_creates_placeholder_directory_for_nonexistent_f
     std::fs::write(&existing_file, "before\n").expect("seed existing file");
     std::fs::write(&sibling_file, "untouched\n").expect("seed sibling file");
 
+    let session_permissions = ProcessSessionPermissions::new();
+    let ordinary_runner = WorkspaceProcessRunner::new_at_workspace_root(&workspace)
+        .with_session_permissions(session_permissions.clone());
+    let factory = WorkspaceProcessRunnerFactory::new_at_workspace_root(&workspace)
+        .with_session_permissions(session_permissions);
     let context = ProcessRunnerContext::new(CancellationToken::new());
 
     // 1. Non-existent PermissionReview file path must NEVER be turned into a
     //    stray placeholder directory on disk and must fail with a clear Landlock error.
-    let nonexistent_runner = WorkspaceProcessRunner::new_at_workspace_root(&workspace)
-        .with_path_rules([PathAccessRule::new(
-            nonexistent_file.clone(),
-            PathAccess::ReadWrite,
-            PathAccessRuleSource::PermissionReview,
-        )]);
-    let write_nonexistent = ProcessActionIntent::new(
-        vec![
-            "/bin/sh".to_owned(),
-            "-c".to_owned(),
-            format!("printf 'hello' > '{}'", nonexistent_file.display()),
-        ],
-        None,
-        ProcessEnvPolicy::empty(),
-        None,
-        4096,
-        4096,
-    )
-    .expect("intent");
-    let err = nonexistent_runner
-        .run(write_nonexistent, context.clone())
+    let nonexistent_request = permission_request(json!({
+        "requested": { "paths": [{ "path": nonexistent_file, "access": "rw" }] },
+        "for_action": { "command": format!("printf 'hello' > '{}'", nonexistent_file.display()), "cwd": null }
+    }));
+    let err = factory
+        .runner_for(&nonexistent_request)
+        .run(
+            request_process_intent(&nonexistent_request).clone(),
+            context.clone(),
+        )
         .await
         .expect_err("non-existent Landlock PermissionReview path must fail cleanly");
     assert!(
@@ -818,19 +814,19 @@ async fn permission_review_never_creates_placeholder_directory_for_nonexistent_f
     );
 
     // 2. Existing PermissionReview file path grants write access to that exact
-    //    file inode without exposing sibling files.
-    let existing_runner = WorkspaceProcessRunner::new_at_workspace_root(&workspace)
-        .with_path_rules([PathAccessRule::new(
-            existing_file.clone(),
-            PathAccess::ReadWrite,
-            PathAccessRuleSource::PermissionReview,
-        )]);
-    let write_existing = run_shell(
-        &existing_runner,
-        &format!("printf 'after\\n' > '{}'", existing_file.display()),
-        &context,
-    )
-    .await;
+    //    file inode without exposing sibling files, and is retained in session.
+    let existing_request = permission_request(json!({
+        "requested": { "paths": [{ "path": existing_file, "access": "rw" }] },
+        "for_action": { "command": format!("printf 'after\\n' > '{}'", existing_file.display()), "cwd": null }
+    }));
+    let write_existing = factory
+        .runner_for(&existing_request)
+        .run(
+            request_process_intent(&existing_request).clone(),
+            context.clone(),
+        )
+        .await
+        .expect("approved existing file write should run");
     assert_eq!(
         write_existing.status(),
         ProcessExitStatus::Exited(0),
@@ -843,7 +839,7 @@ async fn permission_review_never_creates_placeholder_directory_for_nonexistent_f
     );
 
     let touch_sibling = run_shell(
-        &existing_runner,
+        &ordinary_runner,
         &format!("printf 'bad\\n' > '{}'", sibling_file.display()),
         &context,
     )
@@ -853,6 +849,25 @@ async fn permission_review_never_creates_placeholder_directory_for_nonexistent_f
         std::fs::read_to_string(&sibling_file).expect("sibling must stay untouched"),
         "untouched\n"
     );
+
+    // 3. Deleting a previously approved file must NEVER brick subsequent
+    //    unrelated commands in the same session, while explicitly re-requesting
+    //    that deleted path still reports the actionable Landlock error.
+    std::fs::remove_file(&existing_file).expect("delete previously approved file");
+    let unrelated = run_shell(&ordinary_runner, "printf 'still-alive'", &context).await;
+    assert_eq!(unrelated.status(), ProcessExitStatus::Exited(0));
+    assert_eq!(unrelated.stdout_text(), "still-alive");
+
+    let stale_err = factory
+        .runner_for(&existing_request)
+        .run(request_process_intent(&existing_request).clone(), context)
+        .await
+        .expect_err("explicitly re-requesting a deleted path must fail cleanly");
+    assert!(
+        stale_err.to_string().contains("non-existent path"),
+        "{stale_err}"
+    );
+    assert!(!existing_file.exists());
 }
 
 #[cfg(target_os = "linux")]

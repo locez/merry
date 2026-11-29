@@ -25,6 +25,9 @@ pub struct WorkspaceProcessRunner {
     pub(super) environment: WorkspaceProcessEnvironment,
     pub(super) network_allowed: bool,
     pub(super) path_rules: Vec<PathAccessRule>,
+    /// Paths explicitly requested by this action (never inherited from earlier
+    /// session-retained grants) that Landlock must verify exist before exec.
+    pub(super) action_required_rules: Vec<PathAccessRule>,
     pub(super) session_permissions: Option<ProcessSessionPermissionView>,
     pub(super) configuration_error: Option<String>,
     workspace_writable: bool,
@@ -41,6 +44,7 @@ impl WorkspaceProcessRunner {
             environment: WorkspaceProcessEnvironment::from_current_process(),
             network_allowed: false,
             path_rules: Vec::new(),
+            action_required_rules: Vec::new(),
             session_permissions: None,
             configuration_error: None,
             workspace_writable: true,
@@ -138,6 +142,7 @@ impl WorkspaceProcessRunner {
             &environment,
             self.network_allowed,
             &path_rules,
+            &self.action_required_rules,
             self.workspace_writable,
         )
     }
@@ -230,34 +235,28 @@ impl WorkspaceProcessRunnerFactory {
         &self,
         request: &PermissionRequest,
         effective_rules: &[PathAccessRule],
-    ) -> Result<Vec<PathAccessRule>, ProcessRunnerError> {
-        request
-            .requested()
-            .iter()
-            .filter_map(|capability| {
-                let RequestedCapability::Path(requested) = capability else {
-                    return None;
-                };
-                let path = materialize_requested_path(&self.cwd_root, requested.path());
-                let effective_access = match effective_requested_path_access(
-                    &path,
-                    requested.access(),
-                    effective_rules,
-                ) {
-                    Ok(access) => access,
-                    Err(error) => return Some(Err(error)),
-                };
-                let needs_review = review::required(&self.path_rules, &path);
-                if !needs_review && path_rule_covers(effective_rules, &path, effective_access) {
-                    return None;
-                }
-                Some(Ok(PathAccessRule::new(
-                    path,
-                    effective_access,
-                    PathAccessRuleSource::PermissionReview,
-                )))
-            })
-            .collect()
+    ) -> Result<(Vec<PathAccessRule>, Vec<PathAccessRule>), ProcessRunnerError> {
+        let mut new_rules = Vec::new();
+        let mut action_required = Vec::new();
+        for capability in request.requested() {
+            let RequestedCapability::Path(requested) = capability else {
+                continue;
+            };
+            let path = materialize_requested_path(&self.cwd_root, requested.path());
+            let effective_access =
+                effective_requested_path_access(&path, requested.access(), effective_rules)?;
+            let rule = PathAccessRule::new(
+                path.clone(),
+                effective_access,
+                PathAccessRuleSource::PermissionReview,
+            );
+            action_required.push(rule.clone());
+            let needs_review = review::required(&self.path_rules, &path);
+            if needs_review || !path_rule_covers(effective_rules, &path, effective_access) {
+                new_rules.push(rule);
+            }
+        }
+        Ok((new_rules, action_required))
     }
 
     fn requested_host_integrations_for_request(
@@ -303,7 +302,8 @@ impl WorkspaceProcessRunnerFactory {
         let mut path_rules = self.path_rules.clone();
         path_rules.extend(snapshot.path_rules().iter().cloned());
         path_rules = normalize_path_rules(path_rules);
-        let requested_rules = self.requested_path_rules_for_request(request, &path_rules)?;
+        let (requested_rules, action_required_rules) =
+            self.requested_path_rules_for_request(request, &path_rules)?;
         let grants = requested_rules
             .iter()
             .map(|rule| {
@@ -341,6 +341,7 @@ impl WorkspaceProcessRunnerFactory {
         if request.requests_network() {
             runner = runner.allow_network();
         }
+        runner.action_required_rules = action_required_rules;
         runner.session_permissions = self.session_permissions.clone();
         runner.background = self.background.clone();
         runner.ensure_sandbox_rules()?;

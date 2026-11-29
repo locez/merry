@@ -155,6 +155,7 @@ fn existing_git_user_files_are_readable_and_credentials_are_not() {
         &environment,
         false,
         &[],
+        &[],
         true,
     )
     .expect("launch");
@@ -188,6 +189,7 @@ fn existing_git_user_files_are_readable_and_credentials_are_not() {
         &environment,
         false,
         &[denied],
+        &[],
         true,
     )
     .expect("a denied ignore file outside other grants still launches");
@@ -206,6 +208,7 @@ fn sample_launch(network: bool, workspace_writable: bool) -> SandboxLaunch {
         Path::new("/workspace/merry"),
         &environment,
         network,
+        &[],
         &[],
         workspace_writable,
     )
@@ -367,6 +370,7 @@ fn seatbelt_profile_emits_deny_rules_after_allows_for_product_private() {
         &environment,
         false,
         &rules,
+        &[],
         true,
     )
     .expect("user grant covering ProductPrivate should still prepare a launch");
@@ -426,6 +430,7 @@ fn seatbelt_and_launch_keep_state_dir_readonly_while_honoring_deeper_memory_and_
         &environment,
         false,
         &rules,
+        &[],
         true,
     )
     .expect("read-only state_dir with nested memory and denied secrets should prepare cleanly");
@@ -531,7 +536,7 @@ fn cwd_symlink_escaping_workspace_root_is_rejected() {
     .expect("intent");
 
     for writable in [true, false] {
-        let error = prepare_launch(&intent, &workspace, &environment, false, &[], writable)
+        let error = prepare_launch(&intent, &workspace, &environment, false, &[], &[], writable)
             .expect_err("cwd symlink pointing outside workspace must be rejected");
         assert!(
             error
@@ -575,6 +580,7 @@ fn gpg_agent_grants_only_validated_native_socket_never_auxiliary_sockets() {
         Path::new("/workspace/merry"),
         &environment,
         false,
+        &[],
         &[],
         true,
     )
@@ -633,6 +639,7 @@ fn seatbelt_profile_allows_direct_approved_write_on_product_readonly_with_review
         &environment,
         false,
         &rules,
+        &[],
         true,
     )
     .expect("direct approved write on ProductReadOnly with unrelated review_paths");
@@ -707,6 +714,7 @@ fn prepare_launch_never_creates_directories_and_skips_missing_baseline_paths() {
         &environment,
         false,
         &rules,
+        &[],
         true,
     )
     .expect("prepare_launch should succeed without mutating host fs");
