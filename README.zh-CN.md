@@ -28,7 +28,7 @@ https://github.com/user-attachments/assets/f7272d03-d4b8-4ae4-9ba7-547e3bc726f2
 
 由同一个 Rust 运行时统一负责会话、工具准入、上下文编译、权限审查与生命周期，同时驱动交互式 TUI、无头 CLI、Rust crate 与 Python SDK。
 
-- **极致轻量** — 单个原生 Rust 二进制，不依赖 JS 运行时或后台守护进程，完整交互式 TUI 空闲内存仅约 27 MiB RSS（[横向对比](#内存占用)）。
+- **极致轻量** — 单个原生 Rust 二进制，不依赖 JS 运行时或后台守护进程，完整交互式 TUI 空闲内存仅约 23 MiB RSS（[横向对比](#内存占用)）。
 - **流式 TUI** — Markdown 与语法高亮 Diff、Plan 模式（`Alt+P`）、行内评审批注（`Alt+C`）、`/copy` 与回复锚点跳转、剪贴板图片粘贴，以及多套内置主题（`Sakura`、`Tokyo Night`、`Catppuccin Mocha`、`Nord`、`Paper Light`、`Everforest`、`ANSI`）与可选透明背景。
 - **并行子代理（Subagents）** — 内置 `explore`、`coder`、`review` 角色并支持自定义角色、Git worktree 隔离以及 `Tasks` 面板实时观测。
 - **默认沙箱隔离** — 在 Linux 通过 Landlock + seccomp、在 macOS 通过 Seatbelt 约束所有进程操作，结合工作区信任机制、`MERRY_*` 环境变量隔离及 AI/人工权限审查（Windows 默认使用主机模式，配合权限审查与 Job Object 进程树清理）。
@@ -41,14 +41,14 @@ https://github.com/user-attachments/assets/f7272d03-d4b8-4ae4-9ba7-547e3bc726f2
 
 | Agent | 版本 | 空闲 RSS | 峰值 RSS (`VmHWM`) | 相对 Merry |
 | --- | --- | ---: | ---: | ---: |
-| **Merry** | `0.1.0` | **26.5 MiB** | **26.5 MiB** | **1.0×** |
-| Grok CLI | `1.0.89` | 114.1 MiB | 114.1 MiB | 4.3× |
-| Codex CLI | `0.171.0` | 125.9 MiB | 125.9 MiB | 4.8× |
-| Claude Code | `2.1.330` | 126.5 MiB | 137.2 MiB | 4.8× |
-| Antigravity CLI (`agy`) | `1.5.13` | 224.9 MiB | 224.9 MiB | 8.5× |
-| OpenCode CLI | `2.3.0` | 514.6 MiB | 703.7 MiB | 19.4× |
-| DeepSeek Harness（仅服务端） | `0.2.2-rc.5` | 416.5 MiB | 416.5 MiB | 15.7× |
-| DeepSeek Harness（服务端 + Chrome） | `0.2.2-rc.5` | 789.9 MiB* | — | 29.8× |
+| **Merry** | `0.1.1` | **23.4 MiB** | **23.4 MiB** | **1.0×** |
+| Grok CLI | `1.0.89` | 114.1 MiB | 114.1 MiB | 4.9× |
+| Codex CLI | `0.171.0` | 125.9 MiB | 125.9 MiB | 5.4× |
+| Claude Code | `2.1.330` | 126.5 MiB | 137.2 MiB | 5.4× |
+| Antigravity CLI (`agy`) | `1.5.13` | 224.9 MiB | 224.9 MiB | 9.6× |
+| OpenCode CLI | `2.3.0` | 514.6 MiB | 703.7 MiB | 22.0× |
+| DeepSeek Harness（仅服务端） | `0.2.2-rc.5` | 416.5 MiB | 416.5 MiB | 17.8× |
+| DeepSeek Harness（服务端 + Chrome） | `0.2.2-rc.5` | 789.9 MiB* | — | 33.8× |
 
 <sub>测试环境为 Linux `x86_64`：在同一仓库目录、120×40 PTY 中冷启动各 Agent 且不发送任何提示词，静置 8 秒后从 `/proc` 统计整个进程树的 `VmRSS` / `VmHWM`。实际数值会随操作系统、版本、插件与活跃会话而变化。Claude Code 测得于初始工作区信任界面。DeepSeek Harness（`dsh web`）排除了 `npx` 包装进程；`*` 为连接中的 `dsh` 服务端（455.9 MiB `VmRSS`）加上无头 Chrome 去重后的 `PSS`（浏览器全部进程共 334.0 MiB，其中渲染进程 178.3 MiB `PSS`），避免重复计算共享内存页。</sub>
 
