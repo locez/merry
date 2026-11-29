@@ -4,14 +4,6 @@
 
 **A lightweight terminal coding agent powered by a unified Rust runtime.**
 
-**English** · [简体中文](README.zh-CN.md)
-
-</div>
-
-https://github.com/user-attachments/assets/f7272d03-d4b8-4ae4-9ba7-547e3bc726f2
-
-<div align="center">
-
 [![CI](https://img.shields.io/github/actions/workflow/status/locez/merry/reliability-gate.yml?branch=main&label=CI)](https://github.com/locez/merry/actions/workflows/reliability-gate.yml)
 [![Python CI](https://img.shields.io/github/actions/workflow/status/locez/merry/python-sdk.yml?branch=main&label=Python%20CI)](https://github.com/locez/merry/actions/workflows/python-sdk.yml)
 [![Release](https://img.shields.io/github/v/release/locez/merry?label=release)](https://github.com/locez/merry/releases)
@@ -20,11 +12,13 @@ https://github.com/user-attachments/assets/f7272d03-d4b8-4ae4-9ba7-547e3bc726f2
 [![PyPI merry-agent](https://img.shields.io/pypi/v/merry-agent?label=merry-agent)](https://pypi.org/project/merry-agent/)
 [![docs.rs](https://img.shields.io/docsrs/merry)](https://docs.rs/merry)
 
-CLI · Interactive TUI · Rust SDK · Python SDK
+**English** · [简体中文](README.zh-CN.md)
 
 [Features](#features) · [Memory](#memory-footprint) · [Quick Start](#quick-start) · [Headless & CI](#headless--ci-automation) · [Shortcuts](#tui-shortcuts) · [Sandbox](SANDBOX.md) · [SDKs](#sdks) · [Config](examples/config.toml)
 
 </div>
+
+https://github.com/user-attachments/assets/f7272d03-d4b8-4ae4-9ba7-547e3bc726f2
 
 ## Why
 

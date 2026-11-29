@@ -4,14 +4,6 @@
 
 **基于统一 Rust 运行时的轻量级终端编程 Agent。**
 
-[English](README.md) · **简体中文**
-
-</div>
-
-https://github.com/user-attachments/assets/f7272d03-d4b8-4ae4-9ba7-547e3bc726f2
-
-<div align="center">
-
 [![CI](https://img.shields.io/github/actions/workflow/status/locez/merry/reliability-gate.yml?branch=main&label=CI)](https://github.com/locez/merry/actions/workflows/reliability-gate.yml)
 [![Python CI](https://img.shields.io/github/actions/workflow/status/locez/merry/python-sdk.yml?branch=main&label=Python%20CI)](https://github.com/locez/merry/actions/workflows/python-sdk.yml)
 [![Release](https://img.shields.io/github/v/release/locez/merry?label=release)](https://github.com/locez/merry/releases)
@@ -20,11 +12,13 @@ https://github.com/user-attachments/assets/f7272d03-d4b8-4ae4-9ba7-547e3bc726f2
 [![PyPI merry-agent](https://img.shields.io/pypi/v/merry-agent?label=merry-agent)](https://pypi.org/project/merry-agent/)
 [![docs.rs](https://img.shields.io/docsrs/merry)](https://docs.rs/merry)
 
-CLI · 交互式 TUI · Rust SDK · Python SDK
+[English](README.md) · **简体中文**
 
 [特性](#特性) · [内存占用](#内存占用) · [快速开始](#快速开始) · [无头与 CI 自动化](#无头与-ci-自动化) · [快捷键](#tui-快捷键) · [沙箱](SANDBOX.md) · [SDK](#sdks) · [配置示例](examples/config.toml)
 
 </div>
+
+https://github.com/user-attachments/assets/f7272d03-d4b8-4ae4-9ba7-547e3bc726f2
 
 ## 为什么做 Merry
 
