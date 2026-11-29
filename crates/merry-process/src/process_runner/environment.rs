@@ -1,4 +1,3 @@
-use super::env_isolation::ProcessEnvIsolation;
 use merry_runtime::{ProcessActionIntent, ProcessRunnerError};
 use std::{
     env,
@@ -78,9 +77,8 @@ pub use sandbox::WorkspaceProcessEnvironment;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod sandbox {
-    use super::{
-        ProcessEnvIsolation, action_process_path, validate_environment_name, validate_os_string,
-    };
+    use super::super::env_isolation::ProcessEnvIsolation;
+    use super::{action_process_path, validate_environment_name, validate_os_string};
     use merry_runtime::{HostIntegration, ProcessRunnerError};
     use std::{
         env,

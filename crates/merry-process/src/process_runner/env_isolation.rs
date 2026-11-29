@@ -176,8 +176,6 @@ fn env_name_starts_with(name: &OsStr, prefix: &OsStr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::ProcessEnvIsolation;
-    use crate::{LocalProcessBackend, ProcessBackend, ProcessBackendMode, ProcessBackendOptions};
-    use merry_runtime::{ProcessActionIntent, ProcessEnvPolicy, ProcessRunnerContext};
     use std::ffi::OsString;
 
     #[test]
@@ -219,6 +217,11 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn host_and_isolated_backends_strip_isolated_vars_from_child_processes() {
+        use crate::{
+            LocalProcessBackend, ProcessBackend, ProcessBackendMode, ProcessBackendOptions,
+        };
+        use merry_runtime::{ProcessActionIntent, ProcessEnvPolicy, ProcessRunnerContext};
+
         let temp = tempfile::tempdir().expect("tempdir");
         // `CARGO_MANIFEST_DIR` and `CARGO_PKG_NAME` are always set by Cargo
         // during tests; isolating only one proves scrubbing removes the target
