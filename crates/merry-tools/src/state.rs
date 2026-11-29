@@ -5,6 +5,7 @@ use std::{
     sync::Arc,
 };
 
+use merry_core::HostPathPolicy;
 use merry_runtime::DurableMemory;
 
 use crate::{
@@ -22,7 +23,7 @@ pub(crate) struct WorkspaceToolState {
     pub(crate) patch_write_scope: Option<Vec<String>>,
     pub(crate) read_forbidden_paths: Vec<String>,
     pub(crate) forbidden_paths: Vec<String>,
-    pub(crate) denied_absolute_paths: Vec<PathBuf>,
+    pub(crate) host_path_policy: HostPathPolicy,
     pub(crate) durable_memory: Option<Arc<DurableMemory>>,
 }
 
@@ -53,7 +54,13 @@ impl WorkspaceToolState {
         if !forbidden_paths.iter().any(|path| path == ".git") {
             forbidden_paths.push(".git".to_owned());
         }
-        let denied_absolute_paths = normalize_denied_absolute_paths(config.denied_absolute_paths);
+        let host_path_policy = HostPathPolicy::new()
+            .with_denied(normalize_host_paths(
+                config.host_path_policy.denied().iter().cloned(),
+            ))
+            .with_product_readonly(normalize_host_paths(
+                config.host_path_policy.product_readonly().iter().cloned(),
+            ));
 
         Ok(Self {
             root,
@@ -63,22 +70,52 @@ impl WorkspaceToolState {
             patch_write_scope,
             read_forbidden_paths,
             forbidden_paths,
-            denied_absolute_paths,
+            host_path_policy,
             durable_memory: config.durable_memory,
         })
     }
 
-    /// Returns whether `path` falls inside any host-level denied directory or
-    /// file (such as Merry's private state or credential store).
-    pub(crate) fn is_denied_absolute_path(&self, path: &std::path::Path) -> bool {
-        if self.denied_absolute_paths.is_empty() {
+    /// Returns whether `path` is denied for reads by Merry's host path policy.
+    ///
+    /// Evaluates both the lexical spelling and the existing-ancestor canonical
+    /// path against [`HostPathPolicy::is_denied_for_read`] so a symlink under a
+    /// read-only product subtree cannot escape into a denied directory.
+    pub(crate) fn is_denied_for_read(&self, path: &std::path::Path) -> bool {
+        if self.host_path_policy.denied().is_empty() {
             return false;
         }
         let lexical = normalize_path_lexically(path);
         let resolved = resolve_path_with_existing_ancestor(&lexical);
-        self.denied_absolute_paths
-            .iter()
-            .any(|denied| lexical.starts_with(denied) || resolved.starts_with(denied))
+        self.host_path_policy.is_denied_for_read(&lexical)
+            || self.host_path_policy.is_denied_for_read(&resolved)
+    }
+
+    /// Returns whether `path` is denied for writes by Merry's host path policy.
+    ///
+    /// Both denied host paths and read-only product paths (such as session
+    /// journals) are strictly non-writable.
+    pub(crate) fn is_denied_for_write(&self, path: &std::path::Path) -> bool {
+        if self.host_path_policy.denied().is_empty()
+            && self.host_path_policy.product_readonly().is_empty()
+        {
+            return false;
+        }
+        let lexical = normalize_path_lexically(path);
+        let resolved = resolve_path_with_existing_ancestor(&lexical);
+        self.host_path_policy.is_denied_for_write(&lexical)
+            || self.host_path_policy.is_denied_for_write(&resolved)
+    }
+
+    /// Returns whether `path` falls inside an effective Merry-owned read-only
+    /// product tree (such as `$XDG_STATE_HOME/merry/sessions`).
+    pub(crate) fn is_readonly_product_path(&self, path: &std::path::Path) -> bool {
+        if self.host_path_policy.product_readonly().is_empty() {
+            return false;
+        }
+        let lexical = normalize_path_lexically(path);
+        let resolved = resolve_path_with_existing_ancestor(&lexical);
+        self.host_path_policy.is_product_readonly(&lexical)
+            && self.host_path_policy.is_product_readonly(&resolved)
     }
 
     /// Returns the workspace root followed by every read-only resource root.
@@ -96,11 +133,14 @@ impl WorkspaceToolState {
         path: &ValidatedToolPath,
         resolved: &std::path::Path,
     ) -> Result<(), DomainError> {
-        if self.is_denied_absolute_path(resolved) {
+        if self.is_denied_for_read(resolved) {
             return Err(DomainError::new(
                 ERROR_PATH_DENIED,
                 "path is denied by Merry security policy",
             ));
+        }
+        if self.is_readonly_product_path(resolved) {
+            return Ok(());
         }
         if self
             .readonly_resource_roots
@@ -257,7 +297,7 @@ fn validate_limits(limits: &WorkspaceToolLimits) -> Result<(), WorkspaceToolConf
     Ok(())
 }
 
-fn normalize_denied_absolute_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+fn normalize_host_paths(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
     let mut normalized = BTreeSet::new();
     for path in paths {
         if !path.is_absolute() {

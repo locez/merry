@@ -12,57 +12,173 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-/// Validated absolute host paths that must stay invisible to both OS process
-/// sandboxes (`merry-process`) and in-process workspace file tools
-/// (`merry-tools`).
+/// Single-source-of-truth host path policy shared by OS process sandboxes
+/// (`merry-process`) and in-process workspace file tools (`merry-tools`).
 ///
-/// Using one shared value object prevents drift between sandbox deny rules and
-/// in-process tool path blocks.
+/// Centralizing all product path categories in one immutable value object
+/// eliminates drift between sandbox rules and in-process tool checks:
+/// - `denied`: invisible to both reads and writes (state directory, managed
+///   provider credentials, and external API key files).
+/// - `product_readonly`: Merry-owned read-only subtrees (such as
+///   `$XDG_STATE_HOME/merry/sessions` session journals and archives) that stay
+///   readable even under a denied parent directory while remaining strictly
+///   non-writable.
+/// - `product_writable_config`: non-secret Merry-owned writable directories
+///   (config directory and configured skill roots).
+/// - `durable_memory_root`: optional durable memory root that stays writable
+///   even when the workspace itself is read-only.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ProtectedHostPaths {
-    paths: Vec<PathBuf>,
+pub struct HostPathPolicy {
+    denied: Vec<PathBuf>,
+    product_readonly: Vec<PathBuf>,
+    product_writable_config: Vec<PathBuf>,
+    durable_memory_root: Option<PathBuf>,
 }
 
-impl ProtectedHostPaths {
-    /// Builds a deduplicated set of clean absolute protected paths.
-    ///
-    /// Non-absolute paths or paths containing `.` / `..` segments are ignored so
-    /// downstream sandbox and tool policies never receive malformed entries.
+impl HostPathPolicy {
+    /// Creates an empty host path policy.
     #[must_use]
-    pub fn new(paths: impl IntoIterator<Item = PathBuf>) -> Self {
-        let mut unique = Vec::new();
-        for path in paths {
-            if is_clean_absolute_path(&path) && !unique.contains(&path) {
-                unique.push(path);
-            }
-        }
-        Self { paths: unique }
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    /// Builds the standard Merry protected paths covering runtime state and
-    /// managed provider credentials.
+    /// Builds Merry's standard host path policy covering runtime state,
+    /// read-only session journals (`<state_dir>/sessions`), and managed
+    /// provider credentials.
     #[must_use]
     pub fn from_merry_dirs(state_dir: PathBuf, providers_dir: PathBuf) -> Self {
-        Self::new([state_dir, providers_dir])
+        let sessions_dir = state_dir.join("sessions");
+        Self::new()
+            .with_denied([state_dir, providers_dir])
+            .with_product_readonly([sessions_dir])
     }
 
-    /// Returns the protected paths in deterministic order.
+    /// Replaces the denied absolute paths (invisible to both reads and writes).
+    ///
+    /// Non-absolute paths or paths containing `.` / `..` segments are ignored.
     #[must_use]
-    pub fn as_slice(&self) -> &[PathBuf] {
-        &self.paths
+    pub fn with_denied(mut self, paths: impl IntoIterator<Item = PathBuf>) -> Self {
+        self.denied = clean_unique_absolute_paths(paths);
+        self
     }
 
-    /// Consumes this set and returns its owned path list.
+    /// Appends additional denied absolute paths without duplicates.
     #[must_use]
-    pub fn into_vec(self) -> Vec<PathBuf> {
-        self.paths
+    pub fn extend_denied(mut self, paths: impl IntoIterator<Item = PathBuf>) -> Self {
+        for path in paths {
+            if is_clean_absolute_path(&path) && !self.denied.contains(&path) {
+                self.denied.push(path);
+            }
+        }
+        self
     }
 
-    /// Returns whether no protected paths are recorded.
+    /// Replaces Merry-owned read-only paths (readable even under a denied
+    /// parent directory, never writable).
     #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.paths.is_empty()
+    pub fn with_product_readonly(mut self, paths: impl IntoIterator<Item = PathBuf>) -> Self {
+        self.product_readonly = clean_unique_absolute_paths(paths);
+        self
     }
+
+    /// Replaces Merry-owned non-secret writable config and skill roots.
+    #[must_use]
+    pub fn with_product_writable_config(
+        mut self,
+        paths: impl IntoIterator<Item = PathBuf>,
+    ) -> Self {
+        self.product_writable_config = clean_unique_absolute_paths(paths);
+        self
+    }
+
+    /// Sets the optional durable memory root directory.
+    #[must_use]
+    pub fn with_durable_memory_root(mut self, root: Option<PathBuf>) -> Self {
+        self.durable_memory_root = root.filter(|path| is_clean_absolute_path(path));
+        self
+    }
+
+    /// Returns denied paths in deterministic order.
+    #[must_use]
+    pub fn denied(&self) -> &[PathBuf] {
+        &self.denied
+    }
+
+    /// Returns Merry-owned read-only paths in deterministic order.
+    #[must_use]
+    pub fn product_readonly(&self) -> &[PathBuf] {
+        &self.product_readonly
+    }
+
+    /// Returns Merry-owned non-secret writable config and skill paths in
+    /// deterministic order.
+    #[must_use]
+    pub fn product_writable_config(&self) -> &[PathBuf] {
+        &self.product_writable_config
+    }
+
+    /// Returns the optional durable memory root.
+    #[must_use]
+    pub fn durable_memory_root(&self) -> Option<&Path> {
+        self.durable_memory_root.as_deref()
+    }
+
+    /// Returns whether `path` is denied for reads by this policy.
+    ///
+    /// Precedence follows the most specific matching prefix (component depth):
+    /// a `product_readonly` subtree (such as `<state_dir>/sessions`) overrides a
+    /// broader denied parent (`<state_dir>`), while an even deeper denied path
+    /// inside that subtree still wins over `product_readonly`.
+    #[must_use]
+    pub fn is_denied_for_read(&self, path: &Path) -> bool {
+        let Some(denied_depth) = deepest_matching_prefix_depth(&self.denied, path) else {
+            return false;
+        };
+        let readonly_depth = deepest_matching_prefix_depth(&self.product_readonly, path);
+        !matches!(readonly_depth, Some(depth) if depth > denied_depth)
+    }
+
+    /// Returns whether `path` falls inside an effective `product_readonly`
+    /// subtree (not overridden by an equally specific or deeper `denied` path).
+    #[must_use]
+    pub fn is_product_readonly(&self, path: &Path) -> bool {
+        let Some(readonly_depth) = deepest_matching_prefix_depth(&self.product_readonly, path)
+        else {
+            return false;
+        };
+        let denied_depth = deepest_matching_prefix_depth(&self.denied, path);
+        !matches!(denied_depth, Some(depth) if depth >= readonly_depth)
+    }
+
+    /// Returns whether `path` is denied for writes by this policy.
+    ///
+    /// Both `denied` and `product_readonly` paths are strictly non-writable.
+    #[must_use]
+    pub fn is_denied_for_write(&self, path: &Path) -> bool {
+        self.denied.iter().any(|denied| path.starts_with(denied))
+            || self
+                .product_readonly
+                .iter()
+                .any(|readonly| path.starts_with(readonly))
+    }
+}
+
+fn deepest_matching_prefix_depth(prefixes: &[PathBuf], path: &Path) -> Option<usize> {
+    prefixes
+        .iter()
+        .filter(|prefix| path.starts_with(prefix))
+        .map(|prefix| prefix.components().count())
+        .max()
+}
+
+fn clean_unique_absolute_paths(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let mut unique = Vec::new();
+    for path in paths {
+        if is_clean_absolute_path(&path) && !unique.contains(&path) {
+            unique.push(path);
+        }
+    }
+    unique
 }
 
 /// Default Windows executable extensions tried when `PATHEXT` is unset.
@@ -658,34 +774,54 @@ mod tests {
     }
 
     #[test]
-    fn protected_host_paths_deduplicates_and_rejects_unclean_paths() {
+    fn host_path_policy_deduplicates_rejects_unclean_paths_and_exposes_readonly_sessions() {
         let home = if cfg!(windows) {
             PathBuf::from(r"C:\Users\alice")
         } else {
             PathBuf::from("/home/alice")
         };
         let state_dir = home.join(".local").join("state").join("merry");
+        let sessions_dir = state_dir.join("sessions");
         let providers_dir = home
             .join(".local")
             .join("share")
             .join("merry")
             .join("providers");
-        let protected = ProtectedHostPaths::new([
-            state_dir.clone(),
-            PathBuf::from("relative/secret"),
-            home.join("..").join("etc"),
-            providers_dir.clone(),
-            state_dir.clone(),
-        ]);
+        let policy = HostPathPolicy::new()
+            .with_denied([
+                state_dir.clone(),
+                PathBuf::from("relative/secret"),
+                home.join("..").join("etc"),
+                providers_dir.clone(),
+                state_dir.clone(),
+            ])
+            .with_product_readonly([sessions_dir.clone(), PathBuf::from("relative/sessions")]);
 
+        assert_eq!(policy.denied(), &[state_dir.clone(), providers_dir.clone()]);
         assert_eq!(
-            protected.as_slice(),
-            &[state_dir.clone(), providers_dir.clone()]
+            policy.product_readonly(),
+            std::slice::from_ref(&sessions_dir)
         );
-        assert!(!protected.is_empty());
         assert_eq!(
-            ProtectedHostPaths::from_merry_dirs(state_dir, providers_dir),
-            protected
+            HostPathPolicy::from_merry_dirs(state_dir.clone(), providers_dir.clone()),
+            policy
         );
+
+        let nested_secret = sessions_dir.join("external.key");
+        let policy_with_nested_secret = policy.extend_denied([nested_secret.clone()]);
+        let journal_file = sessions_dir.join("sess-1").join("journal.jsonl");
+        let trust_file = state_dir.join("workspace-trust.json");
+        let providers_file = providers_dir.join("providers.toml");
+
+        assert!(!policy_with_nested_secret.is_denied_for_read(&journal_file));
+        assert!(policy_with_nested_secret.is_product_readonly(&journal_file));
+        assert!(policy_with_nested_secret.is_denied_for_write(&journal_file));
+        assert!(policy_with_nested_secret.is_denied_for_read(&nested_secret));
+        assert!(!policy_with_nested_secret.is_product_readonly(&nested_secret));
+        assert!(policy_with_nested_secret.is_denied_for_write(&nested_secret));
+        assert!(policy_with_nested_secret.is_denied_for_read(&trust_file));
+        assert!(policy_with_nested_secret.is_denied_for_write(&trust_file));
+        assert!(policy_with_nested_secret.is_denied_for_read(&providers_file));
+        assert!(policy_with_nested_secret.is_denied_for_write(&providers_file));
     }
 }

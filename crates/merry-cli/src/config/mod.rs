@@ -72,11 +72,6 @@ impl MerryConfig {
         &self.home
     }
 
-    /// Returns the absolute Merry config directory (`$XDG_CONFIG_HOME/merry`).
-    pub fn config_dir(&self) -> &Path {
-        &self.config_dir
-    }
-
     pub fn load_optional(paths: &XdgPaths) -> Result<Option<Self>, ConfigError> {
         relocate_legacy_managed_dir(paths)?;
         let user_text = read_optional_config_text(paths.config_file())?;
@@ -159,15 +154,16 @@ impl MerryConfig {
         self.raw.global.profile.as_deref()
     }
 
-    /// Resolves product-owned state and credential paths without reading secrets.
+    /// Resolves Merry's unified host path policy without reading secrets.
     ///
     /// Merry's own non-secret config directory (`$XDG_CONFIG_HOME/merry`) and
-    /// configured skill roots are intentionally excluded here so sandboxed
-    /// actions may read and update user config and skills while state
-    /// (`$XDG_STATE_HOME/merry`) and provider credentials
-    /// (`$XDG_DATA_HOME/merry/providers`) remain protected.
-    pub(crate) fn private_process_paths(&self) -> Result<Vec<PathBuf>, ConfigError> {
-        let mut paths = vec![self.state_dir.clone(), self.providers_dir.clone()];
+    /// configured skill roots stay writable, session journals under
+    /// `$XDG_STATE_HOME/merry/sessions` stay read-only by default, and the rest
+    /// of `$XDG_STATE_HOME/merry`, `$XDG_DATA_HOME/merry/providers`, and any
+    /// external `api_key_file`s remain protected.
+    pub(crate) fn host_path_policy(&self) -> Result<merry::paths::HostPathPolicy, ConfigError> {
+        let sessions_dir = self.state_dir.join("sessions");
+        let mut extra_denied = Vec::new();
         for path in self
             .managed_providers
             .values()
@@ -175,15 +171,25 @@ impl MerryConfig {
         {
             let resolved =
                 resolve_provider_api_key_file_path(path, &self.providers_dir, &self.home)?;
-            // Files already inside `providers_dir` or `state_dir` are covered by
-            // the directory denies above; skipping them keeps the denied path
-            // list (and profile hash) stable as providers change in Settings.
-            if !resolved.starts_with(&self.providers_dir) && !resolved.starts_with(&self.state_dir)
-            {
-                paths.push(resolved);
+            // Files already inside `providers_dir` or non-session `state_dir`
+            // are covered by the directory denies below; skipping them keeps
+            // the denied path list (and profile hash) stable as providers
+            // change in Settings. A key placed inside readable `sessions_dir`
+            // is kept explicit so it remains protected.
+            let covered_by_private_dir = resolved.starts_with(&self.providers_dir)
+                || (resolved.starts_with(&self.state_dir) && !resolved.starts_with(&sessions_dir));
+            if !covered_by_private_dir {
+                extra_denied.push(resolved);
             }
         }
-        Ok(paths)
+        let mut writable_config = vec![self.config_dir.clone()];
+        writable_config.extend(self.skill_roots()?);
+        Ok(merry::paths::HostPathPolicy::from_merry_dirs(
+            self.state_dir.clone(),
+            self.providers_dir.clone(),
+        )
+        .extend_denied(extra_denied)
+        .with_product_writable_config(writable_config))
     }
 
     /// Returns extra path grants from trusted global config.

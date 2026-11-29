@@ -593,12 +593,18 @@ api_key_file = "managed/secrets/deepseek-1-0.key"
         }
         other => panic!("expected openai-compatible provider, got {other:?}"),
     }
+    let policy = config
+        .host_path_policy()
+        .expect("host path policy should resolve");
     assert_eq!(
-        config
-            .private_process_paths()
-            .expect("private process paths should resolve"),
-        vec![paths.state_dir().to_path_buf(), paths.managed_config_dir(),],
+        policy.denied(),
+        &[paths.state_dir().to_path_buf(), paths.managed_config_dir()],
         "relocated managed/secrets/... path should stay covered by providers_dir"
+    );
+    assert_eq!(
+        policy.product_readonly(),
+        &[paths.state_dir().join("sessions")],
+        "session journals should be readable by default"
     );
 }
 

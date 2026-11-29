@@ -10,8 +10,8 @@ use crate::provider_config::{
     build_coding_subagents_config, runtime_provider_bundle_from_config_with_overrides,
 };
 use crate::runtime_config::{
-    automatic_compaction_config, main_reasoning_effort,
-    prepared_action_process_backend_options_with_overrides, private_tool_paths, subagents_config,
+    automatic_compaction_config, host_path_policy, main_reasoning_effort,
+    prepared_action_process_backend_options_with_overrides, subagents_config,
 };
 use crate::tui::preferences::{CompactionStrategy, TuiPreferences};
 use crate::tui::session_list::{TuiSessionMetadata, TuiSessionStore, now_unix_ms};
@@ -204,7 +204,7 @@ pub(crate) async fn start_tui_runtime_session(
             .transpose()
             .map_err(unexpected)?
             .unwrap_or_default(),
-        denied_absolute_paths: private_tool_paths(merry_config).map_err(unexpected)?,
+        host_path_policy: host_path_policy(merry_config).map_err(unexpected)?,
         subagents: coding_subagents,
         workspace_tool_limits: None,
         workspace_writable,

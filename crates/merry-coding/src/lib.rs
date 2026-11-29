@@ -46,7 +46,7 @@ pub use worktree::{
     cleanup_orphaned_worktrees_default, default_worktree_base_dir,
 };
 
-use merry_core::{CoreError, ToolName};
+use merry_core::{CoreError, HostPathPolicy, ToolName};
 use merry_llm::ModelRetryPolicy;
 use merry_process::ProcessSession;
 use merry_runtime::{
@@ -359,15 +359,11 @@ impl CodingAgentProfileBuilder {
         self
     }
 
-    /// Sets absolute host paths that `read_file` and `apply_patch` must never
-    /// read or modify (such as Merry's private state and credential store).
+    /// Sets the shared host path policy governing denied private directories
+    /// and Merry-owned read-only subtrees (such as session journals).
     #[must_use]
-    pub fn denied_absolute_paths<I, P>(mut self, paths: I) -> Self
-    where
-        I: IntoIterator<Item = P>,
-        P: Into<PathBuf>,
-    {
-        self.workspace = self.workspace.denied_absolute_paths(paths);
+    pub fn host_path_policy(mut self, policy: HostPathPolicy) -> Self {
+        self.workspace = self.workspace.host_path_policy(policy);
         self
     }
 

@@ -31,7 +31,7 @@ pub use process_runner::{
     WorkspaceProcessRunnerFactory,
 };
 
-use merry_core::{ProtectedHostPaths, host_paths::is_clean_absolute_path};
+use merry_core::HostPathPolicy;
 use merry_runtime::{
     AcceptedLocalWorkspaceProcessAdmission, HostIntegration, PathAccess, PathAccessRule,
     PathAccessRuleSource, PermissionRequest, PermissionedProcessRunnerFactory, ProcessRunner,
@@ -346,47 +346,37 @@ impl ProcessBackendOptions {
         self.extend_path_rules(default_development_path_rules(home))
     }
 
-    /// Appends Merry's product-private deny rules from a shared
-    /// [`ProtectedHostPaths`] contract.
+    /// Appends Merry's product path rules from the shared [`HostPathPolicy`]
+    /// contract (writable config/skills, writable durable memory, read-only
+    /// session journals, and denied private state/credentials).
     #[must_use]
-    pub fn with_protected_host_paths(self, protected: &ProtectedHostPaths) -> Self {
-        self.extend_path_rules(protected.as_slice().iter().cloned().map(|path| {
-            PathAccessRule::new(path, PathAccess::Deny, PathAccessRuleSource::ProductPrivate)
-        }))
-    }
-
-    /// Appends Merry's non-secret writable product directories (config, skills,
-    /// and optional durable memory root).
-    #[must_use]
-    pub fn with_product_writable_paths(
-        mut self,
-        config_dir: &Path,
-        skill_roots: &[PathBuf],
-        memory_root: Option<&Path>,
-    ) -> Self {
-        if is_clean_absolute_path(config_dir) {
+    pub fn with_host_path_policy(mut self, policy: &HostPathPolicy) -> Self {
+        for path in policy.product_writable_config() {
             self.path_rules.push(PathAccessRule::new(
-                config_dir.to_path_buf(),
+                path.clone(),
                 PathAccess::ReadWrite,
                 PathAccessRuleSource::ProductConfig,
             ));
         }
-        for skill_root in skill_roots {
-            if is_clean_absolute_path(skill_root) {
-                self.path_rules.push(PathAccessRule::new(
-                    skill_root.clone(),
-                    PathAccess::ReadWrite,
-                    PathAccessRuleSource::ProductConfig,
-                ));
-            }
-        }
-        if let Some(memory_root) = memory_root
-            && is_clean_absolute_path(memory_root)
-        {
+        if let Some(memory_root) = policy.durable_memory_root() {
             self.path_rules.push(PathAccessRule::new(
                 memory_root.to_path_buf(),
                 PathAccess::ReadWrite,
                 PathAccessRuleSource::DurableMemory,
+            ));
+        }
+        for path in policy.product_readonly() {
+            self.path_rules.push(PathAccessRule::new(
+                path.clone(),
+                PathAccess::ReadOnly,
+                PathAccessRuleSource::ProductReadOnly,
+            ));
+        }
+        for path in policy.denied() {
+            self.path_rules.push(PathAccessRule::new(
+                path.clone(),
+                PathAccess::Deny,
+                PathAccessRuleSource::ProductPrivate,
             ));
         }
         self
@@ -1061,18 +1051,21 @@ mod tests {
             .join("merry")
             .join("memory");
 
-        let protected = merry_core::ProtectedHostPaths::from_merry_dirs(
-            state_dir.clone(),
-            providers_dir.clone(),
-        );
-        let options = ProcessBackendOptions::new()
-            .with_product_writable_paths(&config_dir, &[skills_dir], Some(&memory_dir))
-            .with_protected_host_paths(&protected);
+        let policy =
+            merry_core::HostPathPolicy::from_merry_dirs(state_dir.clone(), providers_dir.clone())
+                .with_product_writable_config([config_dir.clone(), skills_dir])
+                .with_durable_memory_root(Some(memory_dir.clone()));
+        let options = ProcessBackendOptions::new().with_host_path_policy(&policy);
 
         assert!(options.path_rules().iter().any(|rule| {
             rule.path() == state_dir
                 && rule.access() == merry_runtime::PathAccess::Deny
                 && rule.source() == merry_runtime::PathAccessRuleSource::ProductPrivate
+        }));
+        assert!(options.path_rules().iter().any(|rule| {
+            rule.path() == state_dir.join("sessions")
+                && rule.access() == merry_runtime::PathAccess::ReadOnly
+                && rule.source() == merry_runtime::PathAccessRuleSource::ProductReadOnly
         }));
         assert!(options.path_rules().iter().any(|rule| {
             rule.path() == providers_dir

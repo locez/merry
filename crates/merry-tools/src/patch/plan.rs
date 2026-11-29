@@ -477,7 +477,7 @@ fn ensure_not_denied_absolute_path(
     path: &Path,
     display: &str,
 ) -> Result<(), WorkspacePatchFilePlanError> {
-    if state.is_denied_absolute_path(path) {
+    if state.is_denied_for_write(path) {
         return Err(WorkspacePatchFilePlanError::Domain {
             error: DomainError::new(ERROR_PATH_DENIED, "path is denied by Merry security policy"),
             path: display.to_owned(),
@@ -491,7 +491,7 @@ fn validate_patch_write_boundary(
     path: &ValidatedToolPath,
 ) -> Result<(), DomainError> {
     let candidate = Path::new(path.display.as_str());
-    if candidate.is_absolute() && state.is_denied_absolute_path(candidate) {
+    if candidate.is_absolute() && state.is_denied_for_write(candidate) {
         return Err(DomainError::new(
             ERROR_PATH_DENIED,
             "path is denied by Merry security policy",

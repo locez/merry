@@ -50,19 +50,23 @@ stay writable when the workspace itself is read-only. Cargo `bin` and rustup
 toolchains are read-only.
 
 The rest of the home directory can be traversed so those granted paths can be
-opened. It is not listed or read. Private keys, `~/.aws`, `~/.config/gh`,
-Merry's state under `$XDG_STATE_HOME/merry` (default `~/.local/state/merry`),
-and provider credentials under `$XDG_DATA_HOME/merry/providers` (default
-`~/.local/share/merry/providers`) stay out of both the process sandbox and
-in-process file tools (`read_text` and `apply_patch`). Provider definitions and
-credentials are not stored in `config.toml`; they live in
+opened. It is not listed or read. Session journals and compacted archives under
+`$XDG_STATE_HOME/merry/sessions` (default `~/.local/state/merry/sessions`) are
+readable by default in both the process sandbox and `read_file`, while remaining
+strictly non-writable so actions cannot tamper with live journals or session
+locks. Private keys, `~/.aws`, `~/.config/gh`, the rest of Merry's state under
+`$XDG_STATE_HOME/merry` (such as `workspace-trust.json`, `tui-preferences.toml`,
+and logs), and provider credentials under `$XDG_DATA_HOME/merry/providers`
+(default `~/.local/share/merry/providers`) stay out of both the process sandbox
+and in-process file tools (`read_file` and `apply_patch`). Provider definitions
+and credentials are not stored in `config.toml`; they live in
 `$XDG_DATA_HOME/merry/providers/` (edited in Merry Settings or directly on
 disk). The config, skill, and memory grants do not include those credential or
 state directories. If a user explicitly grants a broad parent directory (such
 as `~/.local/share` or `~`), Merry still starts rather than blocking the user:
-macOS Seatbelt continues denying those private subtrees, while Linux Landlock
-logs a warning because Landlock cannot subtract a subdirectory from an allowed
-parent.
+macOS Seatbelt continues denying those private subtrees (while keeping
+`sessions/` read-only), while Linux Landlock logs a warning because Landlock
+cannot subtract a subdirectory from an allowed parent.
 
 Network is off for an ordinary action. After permission review approves
 `network: true` for that action, the seccomp filter is not installed. The next

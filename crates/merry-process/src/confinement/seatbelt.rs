@@ -66,6 +66,25 @@ pub(crate) fn profile(launch: &SandboxLaunch) -> String {
         lines.push(format!("(deny file-read* (subpath {escaped}))"));
         lines.push(format!("(deny file-write* (subpath {escaped}))"));
     }
+    // Product-owned read-only subtrees (such as `$XDG_STATE_HOME/merry/sessions`)
+    // stay readable even when nested under a denied state parent, while writes
+    // remain explicitly denied. Any even deeper denied path (such as a secret
+    // placed inside that subtree) is re-denied last to match most-specific-prefix
+    // precedence.
+    for path in &launch.read_only_overrides {
+        let escaped = quote(path);
+        lines.push(format!("(allow file-read* (subpath {escaped}))"));
+        lines.push(format!("(deny file-write* (subpath {escaped}))"));
+    }
+    for path in &launch.deny {
+        if launch.read_only_overrides.iter().any(|ro| {
+            std::path::Path::new(path).starts_with(std::path::Path::new(ro)) && path != ro
+        }) {
+            let escaped = quote(path);
+            lines.push(format!("(deny file-read* (subpath {escaped}))"));
+            lines.push(format!("(deny file-write* (subpath {escaped}))"));
+        }
+    }
     lines.join("\n")
 }
 

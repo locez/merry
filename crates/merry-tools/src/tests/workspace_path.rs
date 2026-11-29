@@ -406,13 +406,20 @@ fn workspace_path_reads_hidden_components_after_normalization() {
 }
 
 #[test]
-fn denied_absolute_paths_block_read_file_and_apply_patch() {
+fn host_path_policy_blocks_private_paths_and_allows_readonly_sessions() {
     let temp = TempWorkspace::new("path-denied-absolute");
     let root = canonical_root(&temp);
-    let private_dir = sibling_of(&root, "-private-state");
-    let secret_file = private_dir.join("managed/secrets/openai.key");
+    let state_dir = sibling_of(&root, "-private-state");
+    let providers_dir = sibling_of(&root, "-providers");
+    let trust_file = state_dir.join("workspace-trust.json");
+    let journal_file = state_dir.join("sessions/sess-1/journal.jsonl");
+    let secret_file = providers_dir.join("secrets/openai.key");
+    fs::create_dir_all(journal_file.parent().expect("journal parent"))
+        .expect("journal dir should be created");
     fs::create_dir_all(secret_file.parent().expect("secret parent"))
-        .expect("private dir should be created");
+        .expect("providers dir should be created");
+    fs::write(&trust_file, "{}\n").expect("trust file should write");
+    fs::write(&journal_file, "{\"event\":\"started\"}\n").expect("journal file should write");
     fs::write(&secret_file, "sk-top-secret\n").expect("secret file should write");
 
     let allowed_dir = sibling_of(&root, "-config-dir");
@@ -420,12 +427,14 @@ fn denied_absolute_paths_block_read_file_and_apply_patch() {
     fs::create_dir_all(&allowed_dir).expect("allowed dir should be created");
     fs::write(&allowed_file, "profile = 'coding'\n").expect("allowed file should write");
 
+    let policy =
+        merry_core::HostPathPolicy::from_merry_dirs(state_dir.clone(), providers_dir.clone());
     let tools = WorkspaceTools::new(
-        WorkspaceToolsConfig::new(temp.path().to_path_buf())
-            .with_denied_absolute_paths(vec![private_dir.clone()]),
+        WorkspaceToolsConfig::new(temp.path().to_path_buf()).with_host_path_policy(policy),
     )
     .expect("workspace tools should construct");
 
+    // Provider credentials and non-session state files stay unreadable and unwritable.
     let secret_text = secret_file.to_str().expect("secret path should be utf8");
     let read_denied = read_outcome(&tools, secret_text);
     assert_eq!(read_denied.status(), ToolCallResultStatus::Failed);
@@ -434,11 +443,19 @@ fn denied_absolute_paths_block_read_file_and_apply_patch() {
         ERROR_PATH_DENIED
     );
 
+    let trust_text = trust_file.to_str().expect("trust path should be utf8");
+    let trust_read_denied = read_outcome(&tools, trust_text);
+    assert_eq!(trust_read_denied.status(), ToolCallResultStatus::Failed);
+    assert_eq!(
+        trust_read_denied.diagnostic().expect("diagnostic").code(),
+        ERROR_PATH_DENIED
+    );
+
     let climbed = format!(
-        "../{}/managed/secrets/openai.key",
-        private_dir
+        "../{}/secrets/openai.key",
+        providers_dir
             .file_name()
-            .expect("private dir name")
+            .expect("providers dir name")
             .to_str()
             .expect("utf8")
     );
@@ -459,7 +476,7 @@ fn denied_absolute_paths_block_read_file_and_apply_patch() {
         ERROR_PATH_DENIED
     );
 
-    let added_secret = private_dir.join("managed/secrets/new.key");
+    let added_secret = providers_dir.join("secrets/new.key");
     let add_denied = patch_text_outcome(
         &tools,
         &add_patch(added_secret.to_str().expect("utf8"), &["sk-new"]),
@@ -479,7 +496,44 @@ fn denied_absolute_paths_block_read_file_and_apply_patch() {
     );
     assert_eq!(read_text(&secret_file), "sk-top-secret\n");
 
-    // Paths outside denied_absolute_paths remain readable and editable.
+    // Session journals under `<state_dir>/sessions` are readable by default,
+    // but remain strictly non-writable (no update, add, or delete).
+    let journal_text = journal_file.to_str().expect("journal path should be utf8");
+    let journal_read = read_outcome(&tools, journal_text);
+    assert_eq!(journal_read.status(), ToolCallResultStatus::Succeeded);
+    assert_eq!(
+        json_content(&journal_read)["content"],
+        "{\"event\":\"started\"}\n"
+    );
+
+    let journal_update_denied = patch_text_outcome(
+        &tools,
+        &update_patch(
+            journal_text,
+            "{\"event\":\"started\"}",
+            "{\"event\":\"tampered\"}",
+        ),
+    );
+    assert_eq!(journal_update_denied.status(), ToolCallResultStatus::Failed);
+    assert_eq!(
+        journal_update_denied
+            .diagnostic()
+            .expect("diagnostic")
+            .code(),
+        ERROR_PATH_DENIED
+    );
+    let journal_delete_denied = patch_text_outcome(&tools, &delete_patch(journal_text));
+    assert_eq!(journal_delete_denied.status(), ToolCallResultStatus::Failed);
+    assert_eq!(
+        journal_delete_denied
+            .diagnostic()
+            .expect("diagnostic")
+            .code(),
+        ERROR_PATH_DENIED
+    );
+    assert_eq!(read_text(&journal_file), "{\"event\":\"started\"}\n");
+
+    // Paths outside denied/readonly product trees remain readable and editable.
     let allowed_text = allowed_file.to_str().expect("allowed path should be utf8");
     let read_allowed = read_outcome(&tools, allowed_text);
     assert_eq!(read_allowed.status(), ToolCallResultStatus::Succeeded);
@@ -490,6 +544,7 @@ fn denied_absolute_paths_block_read_file_and_apply_patch() {
     assert_eq!(update_allowed.status(), ToolCallResultStatus::Succeeded);
     assert_eq!(read_text(&allowed_file), "profile = 'updated'\n");
 
-    fs::remove_dir_all(&private_dir).expect("private dir should be removable");
+    fs::remove_dir_all(&state_dir).expect("state dir should be removable");
+    fs::remove_dir_all(&providers_dir).expect("providers dir should be removable");
     fs::remove_dir_all(&allowed_dir).expect("allowed dir should be removable");
 }

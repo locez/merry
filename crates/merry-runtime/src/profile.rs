@@ -62,6 +62,10 @@ pub enum PathAccessRuleSource {
     TrustedGlobalConfig,
     /// Product-owned credentials and state unavailable to actions.
     ProductPrivate,
+    /// Product-owned read-only state (such as session journals under
+    /// `$XDG_STATE_HOME/merry/sessions`) that remains readable while its
+    /// parent state directory stays private and non-writable.
+    ProductReadOnly,
     /// Merry's own non-secret configuration and skill directories.
     ///
     /// These directories live outside the workspace and hold no credentials, so

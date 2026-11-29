@@ -4,7 +4,7 @@ use crate::config::MerryConfig;
 use crate::provider_config::{
     RuntimePrimaryProviderConfig, RuntimeProviderBundle, runtime_provider_bundle_from_config,
 };
-use crate::runtime_config::{automatic_compaction_config, private_tool_paths};
+use crate::runtime_config::{automatic_compaction_config, host_path_policy};
 use merry::events::{ErrorInfo, PendingToolCall, SessionId, ToolInputSchema};
 use merry::profiles::{CodingRuntime, CodingRuntimeBuilder, CodingRuntimeInput};
 use merry::providers::{ModelName, ModelProvider, ModelRetryPolicy};
@@ -110,7 +110,7 @@ pub(crate) async fn run(args: &Args, merry_config: Option<&MerryConfig>) -> Resu
             .transpose()
             .map_err(unexpected)?
             .unwrap_or_default(),
-        denied_absolute_paths: private_tool_paths(merry_config).map_err(unexpected)?,
+        host_path_policy: host_path_policy(merry_config).map_err(unexpected)?,
     })?;
     let plan = generate_command_plan(&runtime, &args.request, &environment).await?;
     if args.json {
@@ -192,7 +192,7 @@ pub(crate) struct RuntimeInput<'a> {
     pub(crate) retry_policy: Option<ModelRetryPolicy>,
     pub(crate) context_compaction: Option<RuntimeRoleProviderConfig>,
     pub(crate) skill_roots: Vec<PathBuf>,
-    pub(crate) denied_absolute_paths: Vec<PathBuf>,
+    pub(crate) host_path_policy: merry::paths::HostPathPolicy,
 }
 
 #[derive(Debug, Clone)]
@@ -268,7 +268,7 @@ pub(crate) fn build_runtime(input: RuntimeInput<'_>) -> Result<Runtime, CliError
         CodingRuntimeInput::read_only(session_id, input.root, input.provider, input.model)
             .with_automatic_compaction(input.automatic_compaction)
             .with_skill_roots(input.skill_roots)
-            .with_denied_absolute_paths(input.denied_absolute_paths)
+            .with_host_path_policy(input.host_path_policy)
             .with_extra_tools([cmd_check_command_tool(input.environment)?]);
     if let Some(role_provider) = input.context_compaction {
         coding_input = coding_input.with_model_role(role_provider);

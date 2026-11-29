@@ -11,7 +11,7 @@ use crate::{
     MIN_CODING_SUBAGENT_MODEL_TURNS, ProjectRulesLoadError, SubagentRoleCatalog, coding_agent,
     load_root_project_rules,
 };
-use merry_core::{CoreError, ProtectedHostPaths, SessionId};
+use merry_core::{CoreError, HostPathPolicy, SessionId};
 use merry_llm::{ModelName, ModelProvider, ModelRetryPolicy};
 use merry_process::ProcessBackend;
 use merry_runtime::{
@@ -229,7 +229,7 @@ pub struct CodingRuntimeInput {
     retry_policy: Option<ModelRetryPolicy>,
     model_roles: Vec<CodingModelRoleConfig>,
     skill_roots: Vec<PathBuf>,
-    denied_absolute_paths: Vec<PathBuf>,
+    host_path_policy: HostPathPolicy,
     subagents: CodingSubagentsConfig,
     workspace_tool_limits: WorkspaceToolLimits,
     /// When false, the workspace is read-only: `AGENTS.md` stays unloaded and
@@ -262,7 +262,7 @@ impl CodingRuntimeInput {
             retry_policy: None,
             model_roles: Vec::new(),
             skill_roots: Vec::new(),
-            denied_absolute_paths: Vec::new(),
+            host_path_policy: HostPathPolicy::new(),
             subagents: CodingSubagentsConfig::default(),
             workspace_tool_limits: WorkspaceToolLimits::default(),
             workspace_writable: true,
@@ -312,7 +312,7 @@ impl CodingRuntimeInput {
             retry_policy: None,
             model_roles: Vec::new(),
             skill_roots: Vec::new(),
-            denied_absolute_paths: Vec::new(),
+            host_path_policy: HostPathPolicy::new(),
             subagents: CodingSubagentsConfig::default(),
             workspace_tool_limits: WorkspaceToolLimits::default(),
             workspace_writable: true,
@@ -391,25 +391,13 @@ impl CodingRuntimeInput {
         self
     }
 
-    /// Sets absolute host paths that in-process file tools (`read_file` and
-    /// `apply_patch`) must never read or modify, inherited by parent and child
-    /// runtimes.
+    /// Sets the shared host path policy so in-process file tools enforce the
+    /// exact same private-path and read-only session-journal boundaries as the
+    /// process sandbox, inherited by parent and child runtimes.
     #[must_use]
-    pub fn with_denied_absolute_paths<I, P>(mut self, paths: I) -> Self
-    where
-        I: IntoIterator<Item = P>,
-        P: Into<PathBuf>,
-    {
-        self.denied_absolute_paths = paths.into_iter().map(Into::into).collect();
+    pub fn with_host_path_policy(mut self, policy: HostPathPolicy) -> Self {
+        self.host_path_policy = policy;
         self
-    }
-
-    /// Sets protected host paths from the shared [`ProtectedHostPaths`] contract
-    /// so in-process file tools enforce the exact same private-path boundary as
-    /// the process sandbox.
-    #[must_use]
-    pub fn with_protected_host_paths(self, protected: &ProtectedHostPaths) -> Self {
-        self.with_denied_absolute_paths(protected.as_slice().iter().cloned())
     }
 
     /// Sets the parent subagent policy.
@@ -566,7 +554,7 @@ impl CodingRuntimeBuilder {
             retry_policy,
             model_roles,
             skill_roots,
-            denied_absolute_paths,
+            host_path_policy,
             subagents,
             workspace_tool_limits,
             workspace_writable,
@@ -621,7 +609,7 @@ impl CodingRuntimeBuilder {
 
         let mut profile_builder: CodingAgentProfileBuilder = coding_agent(&root)
             .readonly_resource_roots(skill_roots.clone())
-            .denied_absolute_paths(denied_absolute_paths)
+            .host_path_policy(host_path_policy)
             .limits(workspace_tool_limits)
             .register_tools(extra_tools);
         if !workspace_writable {

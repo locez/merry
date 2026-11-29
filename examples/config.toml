@@ -11,8 +11,9 @@
 # from both the action sandbox and in-process file tools.
 #
 # Meanwhile, `$XDG_CONFIG_HOME/merry` (this file and your `[skills] roots`)
-# stays readable and writable to sandboxed actions so Merry can maintain config
-# and skills without ever having access to your credentials.
+# stays readable and writable to sandboxed actions, and session journals under
+# `$XDG_STATE_HOME/merry/sessions` stay read-only so Merry can inspect past
+# sessions and archives without modifying journals or accessing credentials.
 
 [global]
 profile = "default"

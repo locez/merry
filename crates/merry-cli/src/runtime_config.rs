@@ -2,7 +2,7 @@ use crate::cli_error::{CliError, unexpected};
 use crate::coding::ActionProcessBackendOptions;
 use crate::config::{self, EffectiveLogSettings, MerryConfig, XdgPaths};
 use merry::coding::MemoryLayout;
-use merry::paths::{ProtectedHostPaths, user_home_dir};
+use merry::paths::{HostPathPolicy, user_home_dir};
 use merry::process::GpgAgentSockets;
 use merry::providers::{GenerationConfig, ReasoningEffort, ServiceTier};
 use merry::{CompactionConfig, HistoryRetention};
@@ -121,33 +121,16 @@ fn action_process_backend_options(
                 PathBuf::from("/home/merry")
             }
         });
-    let (config_dir, skill_roots, protected) = if let Some(config) = config {
-        (
-            config.config_dir().to_path_buf(),
-            config.skill_roots()?,
-            ProtectedHostPaths::new(config.private_process_paths()?),
-        )
-    } else {
-        let paths = XdgPaths::from_env()?;
-        let config_dir = paths.config_dir().to_path_buf();
-        let default_skills = config_dir.join("skills");
-        (
-            config_dir,
-            vec![default_skills],
-            paths.protected_host_paths(),
-        )
-    };
-    let memory_root = MemoryLayout::memory_root_from_env().ok();
+    let policy = host_path_policy(config)?;
     let mut options = ActionProcessBackendOptions::new().with_default_development_baseline(&home);
     if let Some(config) = config {
         options = options.extend_path_rules(config.trusted_global_path_rules()?);
     }
     // Merry's own non-secret config directory, configured skill roots, and
-    // durable memory stay writable while state and managed credentials stay
-    // denied through the shared ProtectedHostPaths contract.
-    options = options
-        .with_product_writable_paths(&config_dir, &skill_roots, memory_root.as_deref())
-        .with_protected_host_paths(&protected);
+    // durable memory stay writable; session journals under
+    // `$XDG_STATE_HOME/merry/sessions` stay read-only; the rest of state and
+    // managed credentials stay denied through the shared HostPathPolicy.
+    options = options.with_host_path_policy(&policy);
     let environment_overrides: Vec<(OsString, OsString)> = config
         .map(MerryConfig::process_environment_overrides)
         .transpose()?
@@ -167,15 +150,16 @@ fn action_process_backend_options(
         ))
 }
 
-pub(crate) fn private_tool_paths(
+pub(crate) fn host_path_policy(
     config: Option<&MerryConfig>,
-) -> Result<Vec<PathBuf>, config::ConfigError> {
-    let protected = if let Some(config) = config {
-        ProtectedHostPaths::new(config.private_process_paths()?)
+) -> Result<HostPathPolicy, config::ConfigError> {
+    let base = if let Some(config) = config {
+        config.host_path_policy()?
     } else {
-        XdgPaths::from_env()?.protected_host_paths()
+        XdgPaths::from_env()?.host_path_policy()
     };
-    Ok(protected.into_vec())
+    let memory_root = MemoryLayout::memory_root_from_env().ok();
+    Ok(base.with_durable_memory_root(memory_root))
 }
 
 pub(crate) async fn prepared_action_process_backend_options(

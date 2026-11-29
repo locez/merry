@@ -45,7 +45,7 @@ pub(crate) struct HeadlessCodingRuntimeInput<'a> {
     pub(crate) context_compaction: Option<RuntimeRoleProviderConfig>,
     pub(crate) approval_review: Option<RuntimeRoleProviderConfig>,
     pub(crate) skill_roots: Vec<PathBuf>,
-    pub(crate) denied_absolute_paths: Vec<PathBuf>,
+    pub(crate) host_path_policy: merry::paths::HostPathPolicy,
     pub(crate) subagents: super::CodingSubagentsConfig,
     pub(crate) workspace_tool_limits: Option<merry::profiles::WorkspaceToolLimits>,
     /// When false, `AGENTS.md` stays unloaded and `apply_patch` cannot write.
@@ -130,7 +130,7 @@ pub(crate) fn build_coding_runtime(
         context_compaction: options.context_compaction,
         approval_review: options.approval_review,
         skill_roots: options.skill_roots,
-        denied_absolute_paths: Vec::new(),
+        host_path_policy: merry::paths::HostPathPolicy::new(),
         subagents: options.subagents,
         workspace_tool_limits: options.workspace_tool_limits,
         workspace_writable: true,
@@ -157,9 +157,7 @@ fn build_coding_runtime_input(
     .with_automatic_compaction(input.automatic_compaction)
     .with_history_retention(input.history_retention)
     .with_skill_roots(input.skill_roots)
-    .with_protected_host_paths(&merry::paths::ProtectedHostPaths::new(
-        input.denied_absolute_paths,
-    ))
+    .with_host_path_policy(input.host_path_policy)
     .with_subagents(input.subagents)
     .with_permission_review_rules(review_rules);
     #[cfg(test)]

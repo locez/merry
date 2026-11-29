@@ -384,6 +384,67 @@ fn seatbelt_profile_emits_deny_rules_after_allows_for_product_private() {
     assert!(deny_write_idx > allow_idx);
 }
 
+#[test]
+fn seatbelt_and_launch_keep_sessions_readonly_inside_denied_state_dir() {
+    let environment =
+        WorkspaceProcessEnvironment::new("/usr/bin", "/home/alice", "/tmp").expect("environment");
+    let state_dir = PathBuf::from("/home/alice/.local/state/merry");
+    let sessions_dir = state_dir.join("sessions");
+    let nested_secret = sessions_dir.join("external.key");
+    let rules = [
+        PathAccessRule::new(
+            state_dir.clone(),
+            PathAccess::Deny,
+            PathAccessRuleSource::ProductPrivate,
+        ),
+        PathAccessRule::new(
+            nested_secret.clone(),
+            PathAccess::Deny,
+            PathAccessRuleSource::ProductPrivate,
+        ),
+        PathAccessRule::new(
+            sessions_dir.clone(),
+            PathAccess::ReadOnly,
+            PathAccessRuleSource::ProductReadOnly,
+        ),
+    ];
+    let launch = prepare_launch(
+        &sample_intent(),
+        Path::new("/workspace/merry"),
+        &environment,
+        false,
+        &rules,
+        true,
+    )
+    .expect("read-only sessions under denied state_dir should prepare cleanly");
+
+    let sessions_str = sessions_dir.to_string_lossy().into_owned();
+    let state_str = state_dir.to_string_lossy().into_owned();
+    assert!(launch.read_only().contains(&sessions_str));
+    assert!(!launch.read_only().contains(&state_str));
+    assert!(!launch.read_write().contains(&state_str));
+    assert!(!launch.read_write().contains(&sessions_str));
+
+    let profile = super::seatbelt::profile(&launch);
+    let deny_state_idx = profile
+        .find("(deny file-read* (subpath \"/home/alice/.local/state/merry\"))")
+        .expect("state dir read deny");
+    let allow_sessions_read_idx = profile
+        .rfind("(allow file-read* (subpath \"/home/alice/.local/state/merry/sessions\"))")
+        .expect("sessions dir read allow override");
+    let deny_sessions_write_idx = profile
+        .rfind("(deny file-write* (subpath \"/home/alice/.local/state/merry/sessions\"))")
+        .expect("sessions dir write deny");
+    let deny_nested_secret_idx = profile
+        .rfind(
+            "(deny file-read* (subpath \"/home/alice/.local/state/merry/sessions/external.key\"))",
+        )
+        .expect("nested secret under sessions must be re-denied last");
+    assert!(allow_sessions_read_idx > deny_state_idx);
+    assert!(deny_sessions_write_idx > deny_state_idx);
+    assert!(deny_nested_secret_idx > allow_sessions_read_idx);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn proc_self_exe_remains_executable_after_unlinking_running_binary() {

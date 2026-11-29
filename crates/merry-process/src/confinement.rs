@@ -95,6 +95,8 @@ pub(crate) struct SandboxLaunch {
     read_write: Vec<String>,
     #[serde(default)]
     deny: Vec<String>,
+    #[serde(default)]
+    read_only_overrides: Vec<String>,
     traverse: Vec<String>,
 }
 
@@ -221,6 +223,7 @@ pub(crate) fn prepare_launch(
 
     let traverse = traverse_ancestors(&read_only, &read_write);
     let deny = denied_paths(path_rules);
+    let read_only_overrides = product_read_only_paths(path_rules);
     Ok(SandboxLaunch {
         program: program.clone(),
         args: args.to_vec(),
@@ -231,6 +234,7 @@ pub(crate) fn prepare_launch(
         read_only: strings_from_paths(&read_only)?,
         read_write: strings_from_paths(&read_write)?,
         deny: strings_from_paths(&deny)?,
+        read_only_overrides: strings_from_paths(&read_only_overrides)?,
         traverse: strings_from_paths(&traverse)?,
     })
 }
@@ -515,6 +519,19 @@ fn denied_paths(rules: &[PathAccessRule]) -> Vec<PathBuf> {
     paths
 }
 
+fn product_read_only_paths(rules: &[PathAccessRule]) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for rule in rules {
+        if rule.access() == PathAccess::ReadOnly
+            && rule.source() == PathAccessRuleSource::ProductReadOnly
+            && !rule.review_required()
+        {
+            push_path(&mut paths, &resolve_host_path(rule.path()));
+        }
+    }
+    paths
+}
+
 fn ensure_exclusions_are_enforceable(
     workspace: &Path,
     temporary_directory: &Path,
@@ -658,6 +675,9 @@ fn allowed_directory_label(
                     "Merry's writable config/skills directory `{}`",
                     grant.display()
                 )
+            }
+            (PathAccessRuleSource::ProductReadOnly, PathAccess::ReadOnly) => {
+                format!("Merry's read-only sessions directory `{}`", grant.display())
             }
             _ => format!("allowed directory `{}`", grant.display()),
         };

@@ -18,8 +18,8 @@ use crate::{
         HeadlessRunPersistence, headless_session_metadata, run_agent_loop_with_persistence,
     },
     runtime_config::{
-        automatic_compaction_config, generation_config, prepared_action_process_backend_options,
-        private_tool_paths, subagents_config,
+        automatic_compaction_config, generation_config, host_path_policy,
+        prepared_action_process_backend_options, subagents_config,
     },
     workspace_trust::{self, TrustWorkspace},
 };
@@ -247,7 +247,7 @@ pub(crate) async fn run(
             .transpose()
             .map_err(unexpected)?
             .unwrap_or_default(),
-        denied_absolute_paths: private_tool_paths(merry_config).map_err(unexpected)?,
+        host_path_policy: host_path_policy(merry_config).map_err(unexpected)?,
         subagents: coding_subagents,
         workspace_tool_limits: None,
         workspace_writable: workspace.writable,

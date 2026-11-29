@@ -2,7 +2,7 @@ use crate::{
     CODING_LOOP_PROCESS_TOOL, project_capabilities::project_capability_summary_for_root,
     search_tools::SearchToolAvailability,
 };
-use merry_core::ToolName;
+use merry_core::{HostPathPolicy, ToolName};
 use merry_llm::ModelRetryPolicy;
 use merry_process::ProcessSession;
 use merry_runtime::{
@@ -54,7 +54,7 @@ pub(crate) struct WorkspaceCodingProfileBuilder {
     pub(crate) read_scope: Option<Vec<PathBuf>>,
     pub(crate) patch_write_scope: Option<Vec<PathBuf>>,
     pub(crate) forbidden_paths: Vec<PathBuf>,
-    pub(crate) denied_absolute_paths: Vec<PathBuf>,
+    pub(crate) host_path_policy: HostPathPolicy,
     pub(crate) enable_patch_tool: bool,
     pub(crate) enable_web_tools: bool,
     pub(crate) process_runner: Option<WorkspaceProcessRunnerConfig>,
@@ -72,7 +72,7 @@ impl WorkspaceCodingProfileBuilder {
             read_scope: None,
             patch_write_scope: None,
             forbidden_paths: Vec::new(),
-            denied_absolute_paths: Vec::new(),
+            host_path_policy: HostPathPolicy::new(),
             enable_patch_tool: false,
             enable_web_tools: false,
             process_runner: None,
@@ -147,12 +147,8 @@ impl WorkspaceCodingProfileBuilder {
         self
     }
 
-    pub(crate) fn denied_absolute_paths<I, P>(mut self, paths: I) -> Self
-    where
-        I: IntoIterator<Item = P>,
-        P: Into<PathBuf>,
-    {
-        self.denied_absolute_paths = paths.into_iter().map(Into::into).collect();
+    pub(crate) fn host_path_policy(mut self, policy: HostPathPolicy) -> Self {
+        self.host_path_policy = policy;
         self
     }
 
@@ -176,7 +172,7 @@ impl WorkspaceCodingProfileBuilder {
             .with_read_scope(self.read_scope)
             .with_patch_write_scope(self.patch_write_scope)
             .with_forbidden_paths(self.forbidden_paths)
-            .with_denied_absolute_paths(self.denied_absolute_paths);
+            .with_host_path_policy(self.host_path_policy);
         if let Some(memory) = self.durable_memory.clone() {
             config = config.with_durable_memory(memory);
         }
@@ -319,10 +315,17 @@ impl WorkspaceCodingProfileBuilder {
         for path in &self.forbidden_paths {
             append_hash_field(&mut material, "forbidden-path", &path.to_string_lossy());
         }
-        for path in &self.denied_absolute_paths {
+        for path in self.host_path_policy.denied() {
             append_hash_field(
                 &mut material,
                 "denied-absolute-path",
+                &path.to_string_lossy(),
+            );
+        }
+        for path in self.host_path_policy.product_readonly() {
+            append_hash_field(
+                &mut material,
+                "readonly-product-path",
                 &path.to_string_lossy(),
             );
         }

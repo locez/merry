@@ -1,6 +1,6 @@
 use super::ConfigError;
 use merry::paths::{
-    ProtectedHostPaths, platform_config_base, platform_data_base, platform_state_base,
+    HostPathPolicy, platform_config_base, platform_data_base, platform_state_base,
     strip_home_tilde_prefix, user_home_dir,
 };
 use std::{
@@ -123,8 +123,10 @@ impl XdgPaths {
         self.data_dir.join("providers")
     }
 
-    pub fn protected_host_paths(&self) -> ProtectedHostPaths {
-        ProtectedHostPaths::from_merry_dirs(self.state_dir.clone(), self.managed_config_dir())
+    pub fn host_path_policy(&self) -> HostPathPolicy {
+        let default_skills = self.config_dir.join("skills");
+        HostPathPolicy::from_merry_dirs(self.state_dir.clone(), self.managed_config_dir())
+            .with_product_writable_config([self.config_dir.clone(), default_skills])
     }
 
     /// Previous location of the managed provider registry before it moved out
