@@ -459,3 +459,42 @@ async fn live_process_backend_replace_switches_modes_preserves_background_and_re
         "post-reload parent grants must remain visible to subsequent subagents"
     );
 }
+
+#[test]
+fn live_process_backend_host_mode_replaces_and_preserves_permission_view() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let backend = super::LiveProcessBackend::new(
+        workspace.path(),
+        ProcessBackendMode::Host,
+        ProcessBackendOptions::new(),
+    )
+    .expect("host live backend should build on every platform");
+    let initial = backend.new_session();
+    assert_eq!(
+        initial.admission().sandbox_profile(),
+        merry_runtime::LocalWorkspaceProcessSandboxProfile::Host
+    );
+    assert!(
+        initial.permission_view().is_some(),
+        "host live backend should expose the shared session permission view"
+    );
+
+    let replaced = backend
+        .replace(
+            workspace.path(),
+            ProcessBackendMode::Host,
+            ProcessBackendOptions::new(),
+        )
+        .expect("host live backend replacement should succeed");
+    assert_eq!(
+        replaced.admission().sandbox_profile(),
+        merry_runtime::LocalWorkspaceProcessSandboxProfile::Host
+    );
+    assert!(replaced.permission_view().is_some());
+
+    let wrapped = super::LiveProcessBackend::from_session(replaced);
+    assert_eq!(
+        wrapped.new_session().admission().sandbox_profile(),
+        merry_runtime::LocalWorkspaceProcessSandboxProfile::Host
+    );
+}

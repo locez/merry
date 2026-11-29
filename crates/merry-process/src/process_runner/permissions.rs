@@ -4,15 +4,14 @@ use merry_runtime::{
     HostIntegration, PathAccess, PathAccessRule, PathAccessRuleSource, PermissionRequest,
     PermissionedProcessRunnerFactory, PreparedProcessPermission, ProcessActionIntent,
     ProcessPathGrant, ProcessPathGrantConstraint, ProcessRunner, ProcessRunnerError,
-    ProcessSessionPermissionView, RequestedCapability, SessionPermissionedProcessRunnerFactory,
+    ProcessSessionPermissionView, ProcessSessionPermissions, RequestedCapability,
+    SessionPermissionedProcessRunnerFactory,
 };
 use std::{
     ffi::OsStr,
     path::{Component, Path, PathBuf},
     sync::Arc,
 };
-
-pub use merry_runtime::ProcessSessionPermissions;
 
 /// Host-process runner that confines each process action.
 ///

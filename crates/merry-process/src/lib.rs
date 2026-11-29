@@ -24,13 +24,13 @@ pub use host_path::resolve_host_path;
 pub use host_resources::{HostPathKind, HostPathMetadata, ssh_known_hosts};
 
 pub use process_runner::{
-    DEFAULT_REMOVED_ENV_PREFIX, ProcessEnvIsolation, TokioProcessRunner, action_process_path,
+    DEFAULT_REMOVED_ENV_PREFIX, ProcessEnvIsolation, ProcessSessionPermissions, TokioProcessRunner,
+    action_process_path,
 };
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use process_runner::{
-    ProcessSessionPermissions, WorkspaceProcessEnvironment, WorkspaceProcessRunner,
-    WorkspaceProcessRunnerFactory,
+    WorkspaceProcessEnvironment, WorkspaceProcessRunner, WorkspaceProcessRunnerFactory,
 };
 
 use merry_core::HostPathPolicy;

@@ -19,13 +19,11 @@ pub use env_isolation::{DEFAULT_REMOVED_ENV_PREFIX, ProcessEnvIsolation};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use environment::WorkspaceProcessEnvironment;
 pub use environment::action_process_path;
+pub use merry_runtime::ProcessSessionPermissions;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use permissions::{
-    ProcessSessionPermissions, WorkspaceProcessRunner, WorkspaceProcessRunnerFactory,
-};
+pub use permissions::{WorkspaceProcessRunner, WorkspaceProcessRunnerFactory};
 pub use tokio_runner::TokioProcessRunner;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use background::BackgroundSupervisor;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use environment::process_current_dir;
