@@ -96,20 +96,25 @@ impl Default for StepContext {
     }
 }
 
-pub(crate) struct StepModelRequestParts<'a> {
-    pub(crate) input: &'a StepInput,
-    pub(crate) model: &'a ModelName,
-    pub(crate) skill_catalog: Option<&'a SkillCatalog>,
-    pub(crate) project_rules: Option<&'a ProjectRules>,
+/// Ordered dynamic context slots appended after the immutable session prefix.
+///
+/// Slot order is part of the deterministic provider-request contract:
+/// `memory_context | checkpoint | task_anchor | plan_control | compiled_context`.
+pub(crate) struct DynamicContextSlots<'a> {
+    pub(crate) memory_context: Option<&'a str>,
     pub(crate) task_anchor: Option<&'a TaskAnchor>,
     pub(crate) plan_control: Option<&'a str>,
     pub(crate) context: &'a CompiledContext,
+}
+
+pub(crate) struct StepModelRequestParts<'a> {
+    pub(crate) input: &'a StepInput,
+    pub(crate) model: &'a ModelName,
+    pub(crate) stable_prefix: StablePrefixParts<'a>,
+    pub(crate) dynamic_slots: DynamicContextSlots<'a>,
     pub(crate) transcript: &'a [TranscriptItemSnapshot],
     pub(crate) tool_specs: Vec<ToolSpec>,
     pub(crate) generation_config: GenerationConfig,
-    pub(crate) prompt_profile: &'a PromptProfile,
-    pub(crate) progress_commentary: bool,
-    pub(crate) memory_context: Option<&'a str>,
 }
 
 /// Stable prompt material every request for one session starts with.
@@ -194,46 +199,24 @@ pub(crate) fn compile_stable_prefix_items(
     Ok(items)
 }
 
-pub(crate) fn compile_step_model_request(
-    parts: StepModelRequestParts<'_>,
-) -> Result<ModelRequest, merry_llm::ModelError> {
-    let StepModelRequestParts {
-        input,
-        model,
-        skill_catalog,
-        project_rules,
+fn append_dynamic_slot_items(
+    messages: &mut Vec<ModelInputItem>,
+    slots: DynamicContextSlots<'_>,
+) -> Result<(), merry_llm::ModelError> {
+    let DynamicContextSlots {
+        memory_context,
         task_anchor,
         plan_control,
         context,
-        transcript,
-        tool_specs,
-        generation_config,
-        prompt_profile,
-        progress_commentary,
-        memory_context,
-    } = parts;
-
+    } = slots;
     let checkpoint_snapshot = context.checkpoint_snapshot();
     let context_body_snapshot = context.body_snapshot();
-    // Keep provider prompt projection allowlisted and ordered: the shared
-    // stable prefix, the frozen memory index, the current checkpoint, task
-    // anchor control-plane context, live compiled context, prior ordered
-    // transcript, then current user or loop-control input.
-    let mut messages = compile_stable_prefix_items(StablePrefixParts {
-        prompt_profile,
-        progress_commentary,
-        skill_catalog,
-        project_rules,
-    })?;
-    let stable_prefix_message_count = messages.len();
     messages.reserve(
         usize::from(memory_context.is_some())
             + usize::from(!checkpoint_snapshot.is_empty())
             + usize::from(task_anchor.is_some())
             + usize::from(plan_control.is_some())
-            + usize::from(!context_body_snapshot.is_empty())
-            + transcript.len()
-            + input.user_messages_for_request().len(),
+            + usize::from(!context_body_snapshot.is_empty()),
     );
 
     if let Some(memory_context) = memory_context.filter(|text| !text.is_empty()) {
@@ -275,6 +258,30 @@ pub(crate) fn compile_step_model_request(
             ModelContent::text(&context_text)?,
         )?));
     }
+
+    Ok(())
+}
+
+pub(crate) fn compile_step_model_request(
+    parts: StepModelRequestParts<'_>,
+) -> Result<ModelRequest, merry_llm::ModelError> {
+    let StepModelRequestParts {
+        input,
+        model,
+        stable_prefix,
+        dynamic_slots,
+        transcript,
+        tool_specs,
+        generation_config,
+    } = parts;
+
+    // Keep provider prompt projection allowlisted and ordered: the shared
+    // stable prefix, ordered dynamic context slots, prior ordered transcript,
+    // then current user or loop-control input.
+    let mut messages = compile_stable_prefix_items(stable_prefix)?;
+    let stable_prefix_message_count = messages.len();
+    append_dynamic_slot_items(&mut messages, dynamic_slots)?;
+    messages.reserve(transcript.len() + input.user_messages_for_request().len());
 
     for item in transcript {
         messages.push(model_input_from_transcript_snapshot(item)?);

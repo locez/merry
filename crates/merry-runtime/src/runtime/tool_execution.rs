@@ -1,21 +1,21 @@
 use crate::{
-    ActionExecutionEvidence, ActionProposal, ProcessPermissionProfileId, RuntimeError, ToolOutput,
-    action_policy::{
-        ActionPolicyDecision, DefaultActionPolicy, classify_tool_action_risk,
-        is_local_workspace_effect_process_action_proposal, is_low_risk_apply_patch_proposal,
-        is_low_risk_process_action_proposal, is_read_only_shell_process_action_proposal,
-    },
-    process_tool::process_call_requests_permission,
+    ActionExecutionEvidence, ActionProposal, RuntimeError, ToolOutput,
+    action_policy::{ActionPolicyDecision, is_low_risk_apply_patch_proposal},
     runtime::{
         DIAGNOSTIC_TOOL_ACTION_POLICY_DENIED, DIAGNOSTIC_TOOL_NOT_REGISTERED, RuntimeInner,
-        TOOL_ACTION_POLICY_DENIED_MESSAGE, diagnostic_from_text,
+        TOOL_ACTION_POLICY_DENIED_MESSAGE,
+        admission::{
+            ToolAdmissionInput, ToolAdmissionOutcome, evaluate_tool_admission,
+            requires_action_preflight,
+        },
+        diagnostic_from_text,
         diagnostics::DIAGNOSTIC_TOOL_NOT_ADMITTED,
         permission_execution::{
             HighRiskActionReview, execute_permission_request_tool_call,
             execute_process_permission_request_tool_call, review_process_action,
         },
         plan_tool_execution::execute_plan_or_todo_tool_call,
-        process_execution::{ProcessExecutionAdmission, execute_admitted_process_action},
+        process_execution::execute_admitted_process_action,
     },
     tool::{
         ActionProposalEvidence, RuntimeIntrinsicTool, ToolActionPreflight, ToolActionProposalMode,
@@ -127,117 +127,45 @@ pub(super) async fn execute_tool_call_with_active_permit(
         return Ok(events);
     }
 
-    // Plan Mode read-only edit gate: block workspace file mutations even under
-    // fully-trusted permission mode so design remains separate from coding.
-    if registered_tool.action_kind() == crate::ToolActionKind::WorkspaceWrite {
-        let plan_mode_active = inner.session.lock().await.plan_state().is_active();
-        if plan_mode_active {
-            return resolve_plan_mode_read_only_denial(inner, &pending).await;
-        }
-    }
-
     if registered_tool.runtime_intrinsic() == Some(RuntimeIntrinsicTool::RequestPermissions) {
         return execute_permission_request_tool_call(inner, &pending, context, false).await;
     }
 
+    let plan_mode_active = if registered_tool.action_kind() == crate::ToolActionKind::WorkspaceWrite
+    {
+        inner.session.lock().await.plan_state().is_active()
+    } else {
+        false
+    };
     let fully_trusted = inner
         .permissions
         .review_mode
         .read()
         .await
         .is_fully_trusted();
-    let mut policy_decision = DefaultActionPolicy.decide(registered_tool.action_kind());
-    if fully_trusted {
-        policy_decision =
-            ActionPolicyDecision::allow_fully_trusted_action(registered_tool.action_kind());
-    }
-    let mut allowed_proposal = None;
-    if !policy_decision.is_allowed()
-        || (fully_trusted
-            && registered_tool.action_kind().is_mutating()
-            && registered_tool.action_kind() != crate::ToolActionKind::Network
-            && registered_tool.proposals_enabled())
-    {
-        let proposal = if registered_tool.action_kind().is_mutating()
-            && registered_tool.proposals_enabled()
-        {
-            if context.cancellation_token().is_cancelled() {
+    let proposal = if requires_action_preflight(
+        registered_tool.action_kind(),
+        registered_tool.proposals_enabled(),
+        plan_mode_active,
+        fully_trusted,
+    ) {
+        if context.cancellation_token().is_cancelled() {
+            return Err(RuntimeError::ToolExecutionCancelled {
+                session_id: inner.session_id.clone(),
+                call_id: call_id.clone(),
+            });
+        }
+
+        let proposer = registered_tool.executor();
+        let proposed = tokio::select! {
+            biased;
+            () = context.cancellation_token().cancelled() => {
                 return Err(RuntimeError::ToolExecutionCancelled {
                     session_id: inner.session_id.clone(),
                     call_id: call_id.clone(),
                 });
             }
-
-            let proposer = registered_tool.executor();
-            let proposed = tokio::select! {
-                biased;
-                () = context.cancellation_token().cancelled() => {
-                    return Err(RuntimeError::ToolExecutionCancelled {
-                        session_id: inner.session_id.clone(),
-                        call_id: call_id.clone(),
-                    });
-                }
-                proposed = proposer.propose(pending.clone(), context.clone()) => proposed,
-            };
-
-            if context.cancellation_token().is_cancelled() {
-                return Err(RuntimeError::ToolExecutionCancelled {
-                    session_id: inner.session_id.clone(),
-                    call_id: call_id.clone(),
-                });
-            }
-
-            match proposed {
-                Ok(ToolActionPreflight::Proposal(proposal)) => {
-                    validate_action_proposal(
-                        &proposal,
-                        &pending,
-                        registered_tool.action_kind(),
-                        &inner.session_id,
-                    )?;
-                    Some(proposal)
-                }
-                Ok(ToolActionPreflight::NoProposal) => None,
-                Ok(ToolActionPreflight::Outcome(outcome)) => {
-                    let (status, content, diagnostic, execution_evidence) = outcome.into_parts();
-                    if status != ToolCallResultStatus::Failed {
-                        return Err(RuntimeError::Core {
-                            source: CoreError::InvalidToolCallResult {
-                                reason: "preflight tool outcome must be failed",
-                            },
-                        });
-                    }
-                    debug_assert!(execution_evidence.is_none());
-                    let events = {
-                        let mut session = inner.session.lock().await;
-                        if context.cancellation_token().is_cancelled() {
-                            return Err(RuntimeError::ToolExecutionCancelled {
-                                session_id: inner.session_id.clone(),
-                                call_id: call_id.clone(),
-                            });
-                        }
-                        session.submit_tool_execution_outcome(
-                            call_id, status, content, diagnostic, None,
-                        )?
-                    };
-                    return Ok(events);
-                }
-                Err(ToolExecutionError::Cancelled) => {
-                    return Err(RuntimeError::ToolExecutionCancelled {
-                        session_id: inner.session_id.clone(),
-                        call_id: call_id.clone(),
-                    });
-                }
-                Err(ToolExecutionError::Infrastructure { message }) => {
-                    return Err(RuntimeError::ToolExecutionFailed {
-                        session_id: inner.session_id.clone(),
-                        call_id: call_id.clone(),
-                        message,
-                    });
-                }
-            }
-        } else {
-            None
+            proposed = proposer.propose(pending.clone(), context.clone()) => proposed,
         };
 
         if context.cancellation_token().is_cancelled() {
@@ -247,165 +175,27 @@ pub(super) async fn execute_tool_call_with_active_permit(
             });
         }
 
-        if let Some(proposal) = proposal {
-            if let ActionProposalEvidence::ProcessAction(intent) = proposal.evidence()
-                && process_call_requests_permission(&pending)
-            {
-                return execute_process_permission_request_tool_call(
-                    inner, &pending, intent, context, false,
-                )
-                .await;
+        match proposed {
+            Ok(ToolActionPreflight::Proposal(proposal)) => {
+                validate_action_proposal(
+                    &proposal,
+                    &pending,
+                    registered_tool.action_kind(),
+                    &inner.session_id,
+                )?;
+                Some(proposal)
             }
-            let host_process_path_review = inner
-                .process_lanes
-                .accepted_local_workspace_runner
-                .as_ref()
-                .is_some_and(|accepted| {
-                    accepted.admission.sandbox_profile()
-                        == crate::LocalWorkspaceProcessSandboxProfile::Host
-                        && matches!(
-                            proposal.evidence(),
-                            ActionProposalEvidence::ProcessAction(intent)
-                                if crate::process::requires_host_process_path_review(intent)
-                        )
-                });
-            if inner.tools.allow_low_risk_workspace_patches
-                && registered_tool.low_risk_workspace_patch_lane()
-                && is_low_risk_apply_patch_proposal(registered_tool.action_kind(), &proposal)
-            {
-                policy_decision = ActionPolicyDecision::allow_low_risk_apply_patch();
-                allowed_proposal = Some(proposal);
-            } else if let Some(runner) = inner.process_lanes.low_risk_runner.clone()
-                && !host_process_path_review
-                && is_low_risk_process_action_proposal(registered_tool.action_kind(), &proposal)
-            {
-                policy_decision = ActionPolicyDecision::allow_low_risk_process_action();
-                return execute_admitted_process_action(
-                    inner,
-                    &pending,
-                    proposal,
-                    ProcessExecutionAdmission::new(
-                        policy_decision,
-                        ProcessPermissionProfileId::READ_ONLY,
-                        runner,
-                        false,
-                    ),
-                    context,
-                )
-                .await;
-            } else if let Some(runner) = inner.process_lanes.read_only_shell_runner.clone()
-                && !host_process_path_review
-                && is_read_only_shell_process_action_proposal(
-                    registered_tool.action_kind(),
-                    &proposal,
-                )
-            {
-                policy_decision = ActionPolicyDecision::allow_read_only_shell_process_action();
-                return execute_admitted_process_action(
-                    inner,
-                    &pending,
-                    proposal,
-                    ProcessExecutionAdmission::new(
-                        policy_decision,
-                        ProcessPermissionProfileId::SHELL_READ_ONLY,
-                        runner,
-                        false,
-                    ),
-                    context,
-                )
-                .await;
-            } else if let Some(accepted) =
-                inner.process_lanes.accepted_local_workspace_runner.clone()
-                && !host_process_path_review
-                && is_local_workspace_effect_process_action_proposal(
-                    registered_tool.action_kind(),
-                    &proposal,
-                    accepted.admission,
-                )
-            {
-                policy_decision =
-                    ActionPolicyDecision::allow_accepted_local_workspace_process_action();
-                return execute_admitted_process_action(
-                    inner,
-                    &pending,
-                    proposal,
-                    ProcessExecutionAdmission::new(
-                        policy_decision,
-                        accepted.admission.permission_profile_id(),
-                        accepted.runner,
-                        false,
-                    ),
-                    context,
-                )
-                .await;
-            } else if let Some(accepted) =
-                inner.process_lanes.accepted_local_workspace_runner.clone()
-                && registered_tool.action_kind() == crate::ToolActionKind::CommandExec
-                && proposal.action_kind() == crate::ToolActionKind::CommandExec
-                && let ActionProposalEvidence::ProcessAction(intent) = proposal.evidence()
-                && accepted.admission.matches_intent(intent)
-            {
-                // The classifier is an audit/risk signal. The configured
-                // runner boundary, rather than a command allowlist, decides
-                // which capabilities the process actually receives.
-                let risk_tier =
-                    classify_tool_action_risk(registered_tool.action_kind(), Some(&proposal));
-                policy_decision = if fully_trusted {
-                    ActionPolicyDecision::allow_fully_trusted_action(registered_tool.action_kind())
-                        .with_risk_tier(risk_tier)
-                } else {
-                    ActionPolicyDecision::allow_configured_process_action()
-                        .with_risk_tier(risk_tier)
-                };
-                let permission_profile_id = accepted.admission.permission_profile_id();
-                let mut admission = ProcessExecutionAdmission::new(
-                    policy_decision,
-                    permission_profile_id,
-                    accepted.runner,
-                    false,
-                );
-                let requires_high_risk_review =
-                    crate::process::requires_process_action_review(intent);
-                let requires_host_path_review = accepted.admission.sandbox_profile()
-                    == crate::LocalWorkspaceProcessSandboxProfile::Host
-                    && crate::process::requires_host_process_path_review(intent);
-                if !fully_trusted && (requires_high_risk_review || requires_host_path_review) {
-                    let reason = if requires_high_risk_review {
-                        "action review triggered: command uses a reviewed shell, privilege, recursive-delete, or git-state operation"
-                    } else {
-                        "action review triggered: host-mode command references a path outside the workspace or writes git metadata"
-                    };
-                    match review_process_action(inner, &pending, &proposal, &context, reason)
-                        .await?
-                    {
-                        HighRiskActionReview::Approved(review) => {
-                            admission = admission.with_permission_review(review);
-                        }
-                        HighRiskActionReview::Resolved(events) => return Ok(events),
-                    }
-                }
-                return execute_admitted_process_action(
-                    inner, &pending, proposal, admission, context,
-                )
-                .await;
-            } else if fully_trusted {
-                policy_decision =
-                    ActionPolicyDecision::allow_fully_trusted_action(registered_tool.action_kind())
-                        .with_risk_tier(classify_tool_action_risk(
-                            registered_tool.action_kind(),
-                            Some(&proposal),
-                        ));
-                allowed_proposal = Some(proposal);
-            } else {
-                let outcome = denied_tool_action_outcome(&pending);
+            Ok(ToolActionPreflight::NoProposal) => None,
+            Ok(ToolActionPreflight::Outcome(outcome)) => {
                 let (status, content, diagnostic, execution_evidence) = outcome.into_parts();
-                debug_assert_eq!(status, ToolCallResultStatus::Failed);
+                if status != ToolCallResultStatus::Failed {
+                    return Err(RuntimeError::Core {
+                        source: CoreError::InvalidToolCallResult {
+                            reason: "preflight tool outcome must be failed",
+                        },
+                    });
+                }
                 debug_assert!(execution_evidence.is_none());
-                let diagnostic = diagnostic.ok_or(RuntimeError::Core {
-                    source: CoreError::InvalidToolCallResult {
-                        reason: "denied tool action outcome must include a diagnostic",
-                    },
-                })?;
                 let events = {
                     let mut session = inner.session.lock().await;
                     if context.cancellation_token().is_cancelled() {
@@ -414,40 +204,81 @@ pub(super) async fn execute_tool_call_with_active_permit(
                             call_id: call_id.clone(),
                         });
                     }
-                    let result = ToolCallResult::failed(pending.id().clone(), diagnostic);
-                    session.submit_tool_result(result, content)?
+                    session
+                        .submit_tool_execution_outcome(call_id, status, content, diagnostic, None)?
                 };
-                trace_denied_tool_execution(inner.session_id.as_str(), &pending, &events);
                 return Ok(events);
             }
-        } else if fully_trusted {
-            // Explicit trusted mode authorizes configured mutating tools even
-            // when their executor does not expose proposal evidence.
-        } else {
-            let outcome = denied_tool_action_outcome(&pending);
-            let (status, content, diagnostic, execution_evidence) = outcome.into_parts();
-            debug_assert_eq!(status, ToolCallResultStatus::Failed);
-            debug_assert!(execution_evidence.is_none());
-            let diagnostic = diagnostic.ok_or(RuntimeError::Core {
-                source: CoreError::InvalidToolCallResult {
-                    reason: "denied tool action outcome must include a diagnostic",
-                },
-            })?;
-            let events = {
-                let mut session = inner.session.lock().await;
-                if context.cancellation_token().is_cancelled() {
-                    return Err(RuntimeError::ToolExecutionCancelled {
-                        session_id: inner.session_id.clone(),
-                        call_id: call_id.clone(),
-                    });
-                }
-                let result = ToolCallResult::failed(pending.id().clone(), diagnostic);
-                session.submit_tool_result(result, content)?
-            };
-            trace_denied_tool_execution(inner.session_id.as_str(), &pending, &events);
-            return Ok(events);
+            Err(ToolExecutionError::Cancelled) => {
+                return Err(RuntimeError::ToolExecutionCancelled {
+                    session_id: inner.session_id.clone(),
+                    call_id: call_id.clone(),
+                });
+            }
+            Err(ToolExecutionError::Infrastructure { message }) => {
+                return Err(RuntimeError::ToolExecutionFailed {
+                    session_id: inner.session_id.clone(),
+                    call_id: call_id.clone(),
+                    message,
+                });
+            }
         }
+    } else {
+        None
+    };
+
+    if context.cancellation_token().is_cancelled() {
+        return Err(RuntimeError::ToolExecutionCancelled {
+            session_id: inner.session_id.clone(),
+            call_id: call_id.clone(),
+        });
     }
+
+    let (policy_decision, allowed_proposal) = match evaluate_tool_admission(
+        &ToolAdmissionInput {
+            pending: &pending,
+            action_kind: registered_tool.action_kind(),
+            low_risk_workspace_patch_lane: registered_tool.low_risk_workspace_patch_lane(),
+            allow_low_risk_workspace_patches: inner.tools.allow_low_risk_workspace_patches,
+            plan_mode_active,
+            fully_trusted,
+            process_lanes: &inner.process_lanes,
+        },
+        proposal,
+    ) {
+        ToolAdmissionOutcome::DenyPlanModeReadOnly => {
+            return resolve_plan_mode_read_only_denial(inner, &pending).await;
+        }
+        ToolAdmissionOutcome::DenyActionPolicy => {
+            return resolve_policy_denial(inner, &pending, &context).await;
+        }
+        ToolAdmissionOutcome::RequireProcessPermissionRequest { intent } => {
+            return execute_process_permission_request_tool_call(
+                inner, &pending, &intent, context, false,
+            )
+            .await;
+        }
+        ToolAdmissionOutcome::ExecuteProcess {
+            proposal,
+            mut admission,
+            review_reason,
+        } => {
+            if let Some(reason) = review_reason {
+                match review_process_action(inner, &pending, &proposal, &context, reason).await? {
+                    HighRiskActionReview::Approved(review) => {
+                        admission = admission.with_permission_review(review);
+                    }
+                    HighRiskActionReview::Resolved(events) => return Ok(events),
+                }
+            }
+            return execute_admitted_process_action(inner, &pending, proposal, admission, context)
+                .await;
+        }
+        ToolAdmissionOutcome::ExecuteGeneric {
+            decision,
+            approved_proposal,
+        } => (decision, approved_proposal),
+    };
 
     if let Err(error) = admit_action_to_generic_executor(
         &pending,
@@ -621,6 +452,35 @@ async fn resolve_tool_admission_denial(
             None,
         )?
     };
+    Ok(events)
+}
+
+async fn resolve_policy_denial(
+    inner: &RuntimeInner,
+    pending: &PendingToolCall,
+    context: &ToolExecutionContext,
+) -> Result<Vec<RuntimeJournalEvent>, RuntimeError> {
+    let outcome = denied_tool_action_outcome(pending);
+    let (status, content, diagnostic, execution_evidence) = outcome.into_parts();
+    debug_assert_eq!(status, ToolCallResultStatus::Failed);
+    debug_assert!(execution_evidence.is_none());
+    let diagnostic = diagnostic.ok_or(RuntimeError::Core {
+        source: CoreError::InvalidToolCallResult {
+            reason: "denied tool action outcome must include a diagnostic",
+        },
+    })?;
+    let events = {
+        let mut session = inner.session.lock().await;
+        if context.cancellation_token().is_cancelled() {
+            return Err(RuntimeError::ToolExecutionCancelled {
+                session_id: inner.session_id.clone(),
+                call_id: pending.id().clone(),
+            });
+        }
+        let result = ToolCallResult::failed(pending.id().clone(), diagnostic);
+        session.submit_tool_result(result, content)?
+    };
+    trace_denied_tool_execution(inner.session_id.as_str(), pending, &events);
     Ok(events)
 }
 

@@ -252,9 +252,7 @@ impl SessionState {
         coverage: CompactionCoverageBudget,
         shape: CompactionShape,
     ) -> Result<Option<CompactionPreparation>, RuntimeError> {
-        if !self.pending_tool_calls.is_empty() {
-            return Err(CompactionError::PendingToolCalls.into());
-        }
+        self.ensure_ready_for_compaction()?;
 
         let turns = self.model_turn_histories(HiddenToolExchangeVisibility::Include, true)?;
         let Some(plan) =

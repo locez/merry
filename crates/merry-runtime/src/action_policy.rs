@@ -11,12 +11,9 @@ use crate::{
         ProcessIntentClass, classify_process_intent, required_process_permission_profile_id,
     },
 };
-use serde::{Deserialize, Serialize};
 
 /// Runtime-owned risk tier for a registered tool action.
-#[allow(dead_code)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ActionRiskTier {
     /// Reads runtime or workspace state without changing it.
     ReadOnly,
@@ -45,28 +42,21 @@ pub(crate) enum ActionRiskTier {
 }
 
 /// Runtime-owned disposition for an action policy decision.
-#[allow(dead_code)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ActionPolicyDisposition {
     /// The action may execute without additional gates.
     Allow,
     /// The action is blocked by hard policy.
     Deny,
-    /// The action requires explicit approval before execution.
-    NeedsApproval,
-    /// The action requires deterministic or model-backed review before execution.
-    NeedsReview,
 }
 
 /// Runtime-owned decision for a registered tool action.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ActionPolicyDecision {
     action_kind: ToolActionKind,
     risk_tier: ActionRiskTier,
     disposition: ActionPolicyDisposition,
-    reason: &'static str,
+    fully_trusted: bool,
 }
 
 impl ActionPolicyDecision {
@@ -76,13 +66,13 @@ impl ActionPolicyDecision {
         action_kind: ToolActionKind,
         risk_tier: ActionRiskTier,
         disposition: ActionPolicyDisposition,
-        reason: &'static str,
+        fully_trusted: bool,
     ) -> Self {
         Self {
             action_kind,
             risk_tier,
             disposition,
-            reason,
+            fully_trusted,
         }
     }
 
@@ -109,8 +99,8 @@ impl ActionPolicyDecision {
         matches!(self.disposition, ActionPolicyDisposition::Allow)
     }
 
-    pub(crate) fn is_fully_trusted(&self) -> bool {
-        self.reason == "registered tool action is allowed by explicit fully trusted mode"
+    pub(crate) const fn is_fully_trusted(&self) -> bool {
+        self.fully_trusted
     }
 
     /// Returns the same policy disposition with a proposal-aware risk tier.
@@ -120,7 +110,7 @@ impl ActionPolicyDecision {
             action_kind: self.action_kind,
             risk_tier,
             disposition: self.disposition,
-            reason: self.reason,
+            fully_trusted: self.fully_trusted,
         }
     }
 
@@ -131,7 +121,7 @@ impl ActionPolicyDecision {
             ToolActionKind::WorkspaceWrite,
             ActionRiskTier::EditLow,
             ActionPolicyDisposition::Allow,
-            "low-risk workspace patch tool actions are allowed by explicit runtime opt-in",
+            false,
         )
     }
 
@@ -142,7 +132,7 @@ impl ActionPolicyDecision {
             ToolActionKind::CommandExec,
             ActionRiskTier::ProcessLow,
             ActionPolicyDisposition::Allow,
-            "low-risk process actions are allowed by explicit runtime opt-in",
+            false,
         )
     }
 
@@ -153,7 +143,7 @@ impl ActionPolicyDecision {
             ToolActionKind::CommandExec,
             ActionRiskTier::ProcessLocalWorkspaceEffect,
             ActionPolicyDisposition::Allow,
-            "local workspace effect process actions are allowed only by explicit runtime opt-in for accepted local workspace process risk",
+            false,
         )
     }
 
@@ -165,7 +155,7 @@ impl ActionPolicyDecision {
             ToolActionKind::CommandExec,
             ActionRiskTier::ProcessHigh,
             ActionPolicyDisposition::Allow,
-            "validated process actions are allowed by the configured process runner boundary",
+            false,
         )
     }
 
@@ -176,7 +166,7 @@ impl ActionPolicyDecision {
             ToolActionKind::CommandExec,
             ActionRiskTier::ProcessShellReadOnly,
             ActionPolicyDisposition::Allow,
-            "read-only shell process actions are allowed only by explicit runtime opt-in for a shell runner profile",
+            false,
         )
     }
 
@@ -187,7 +177,7 @@ impl ActionPolicyDecision {
             ToolActionKind::CommandExec,
             ActionRiskTier::ProcessPermissioned,
             ActionPolicyDisposition::Allow,
-            "permissioned process actions are allowed only after explicit permission admission review",
+            false,
         )
     }
 
@@ -198,12 +188,7 @@ impl ActionPolicyDecision {
         } else {
             classify_tool_action_risk(action_kind, None)
         };
-        Self::new(
-            action_kind,
-            risk_tier,
-            ActionPolicyDisposition::Allow,
-            "registered tool action is allowed by explicit fully trusted mode",
-        )
+        Self::new(action_kind, risk_tier, ActionPolicyDisposition::Allow, true)
     }
 }
 
@@ -330,37 +315,37 @@ impl DefaultActionPolicy {
                 ToolActionKind::ReadOnly,
                 classify_tool_action_risk(ToolActionKind::ReadOnly, None),
                 ActionPolicyDisposition::Allow,
-                "read-only tool actions are allowed by default policy",
+                false,
             ),
             ToolActionKind::RuntimeControl => ActionPolicyDecision::new(
                 ToolActionKind::RuntimeControl,
                 classify_tool_action_risk(ToolActionKind::RuntimeControl, None),
                 ActionPolicyDisposition::Allow,
-                "runtime control tool actions are allowed by default policy",
+                false,
             ),
             ToolActionKind::WorkspaceWrite => ActionPolicyDecision::new(
                 ToolActionKind::WorkspaceWrite,
                 classify_tool_action_risk(ToolActionKind::WorkspaceWrite, None),
                 ActionPolicyDisposition::Deny,
-                "workspace write tool actions are denied by default policy",
+                false,
             ),
             ToolActionKind::CommandExec => ActionPolicyDecision::new(
                 ToolActionKind::CommandExec,
                 classify_tool_action_risk(ToolActionKind::CommandExec, None),
                 ActionPolicyDisposition::Deny,
-                "command execution tool actions are denied by default policy",
+                false,
             ),
             ToolActionKind::Network => ActionPolicyDecision::new(
                 ToolActionKind::Network,
                 classify_tool_action_risk(ToolActionKind::Network, None),
                 ActionPolicyDisposition::Deny,
-                "network tool actions are denied by default policy",
+                false,
             ),
             ToolActionKind::TrustedExternal => ActionPolicyDecision::new(
                 ToolActionKind::TrustedExternal,
                 classify_tool_action_risk(ToolActionKind::TrustedExternal, None),
                 ActionPolicyDisposition::Allow,
-                "trusted external tool actions are allowed by default policy",
+                false,
             ),
         }
     }

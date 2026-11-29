@@ -41,6 +41,18 @@ pub(crate) use self::{
 #[cfg(test)]
 pub(crate) use self::journal::last_commit_json;
 
+/// Explicit turn-boundary phase owned by [`SessionState`].
+///
+/// Serves as the single transaction barrier governing whether a provider step
+/// or checkpoint compaction may start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionTurnPhase {
+    /// No pending tool calls; safe to start a provider step or compact history.
+    Ready,
+    /// Waiting on unresolved tool calls; blocks provider steps and compaction.
+    AwaitingToolResults,
+}
+
 /// Mutable runtime state for one session.
 #[derive(Debug)]
 pub(crate) struct SessionState {
@@ -114,6 +126,21 @@ impl SessionState {
             persisted_subagents: Vec::new(),
             tracked_store_dir: None,
             journal_cursor: journal::JournalCursor::default(),
+        }
+    }
+
+    pub(crate) fn turn_phase(&self) -> SessionTurnPhase {
+        if self.pending_tool_calls.is_empty() {
+            SessionTurnPhase::Ready
+        } else {
+            SessionTurnPhase::AwaitingToolResults
+        }
+    }
+
+    pub(crate) fn ensure_ready_for_compaction(&self) -> Result<(), crate::CompactionError> {
+        match self.turn_phase() {
+            SessionTurnPhase::Ready => Ok(()),
+            SessionTurnPhase::AwaitingToolResults => Err(crate::CompactionError::PendingToolCalls),
         }
     }
 

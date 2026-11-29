@@ -27,6 +27,7 @@ use std::{
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
+mod admission;
 mod auto_compaction;
 mod builder;
 mod config;

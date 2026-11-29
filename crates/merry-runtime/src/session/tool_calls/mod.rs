@@ -21,10 +21,6 @@ impl SessionState {
             .cloned()
     }
 
-    pub(crate) fn has_pending_tool_calls(&self) -> bool {
-        !self.pending_tool_calls.is_empty()
-    }
-
     pub(crate) fn replace_pending_tool_call_arguments(
         &mut self,
         call_id: &ToolCallId,

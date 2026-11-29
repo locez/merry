@@ -1,8 +1,7 @@
 use serde_json::Value;
 use std::{collections::BTreeSet, path::PathBuf, process::Command};
 
-#[test]
-fn merry_cli_depends_only_on_facade_and_optional_web_surface() {
+fn load_workspace_metadata() -> Value {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let workspace_root = manifest_dir
         .parent()
@@ -20,8 +19,12 @@ fn merry_cli_depends_only_on_facade_and_optional_web_surface() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let metadata: Value =
-        serde_json::from_slice(&output.stdout).expect("cargo metadata should be valid JSON");
+    serde_json::from_slice(&output.stdout).expect("cargo metadata should be valid JSON")
+}
+
+#[test]
+fn workspace_dependency_boundaries_and_lower_triangular_layer_order() {
+    let metadata = load_workspace_metadata();
     let packages = metadata["packages"]
         .as_array()
         .expect("metadata should include workspace packages");
@@ -29,29 +32,111 @@ fn merry_cli_depends_only_on_facade_and_optional_web_surface() {
         .iter()
         .filter_map(|pkg| pkg["name"].as_str())
         .collect();
+
+    // 1. `merry-cli` must consume lower layers strictly through the `merry`
+    // facade (plus optional `merry-web`), including dev-dependencies.
     let cli_pkg = packages
         .iter()
         .find(|pkg| pkg["name"].as_str() == Some("merry-cli"))
         .expect("merry-cli package should exist in workspace metadata");
-    let direct_workspace_deps: BTreeSet<&str> = cli_pkg["dependencies"]
+    let cli_direct_workspace_deps: BTreeSet<&str> = cli_pkg["dependencies"]
         .as_array()
         .expect("merry-cli should list dependencies")
         .iter()
         .filter_map(|dep| dep["name"].as_str())
         .filter(|name| workspace_crates.contains(name))
         .collect();
-
-    let allowed = BTreeSet::from(["merry", "merry-web"]);
-    let forbidden: Vec<&str> = direct_workspace_deps
-        .difference(&allowed)
+    let cli_allowed = BTreeSet::from(["merry", "merry-web"]);
+    let cli_forbidden: Vec<&str> = cli_direct_workspace_deps
+        .difference(&cli_allowed)
         .copied()
         .collect();
     assert!(
-        forbidden.is_empty(),
-        "merry-cli must consume lower layers through the `merry` facade rather than depending directly on workspace crates: {forbidden:?} (all direct workspace deps: {direct_workspace_deps:?})"
+        cli_forbidden.is_empty(),
+        "merry-cli must consume lower layers through the `merry` facade rather than depending directly on workspace crates: {cli_forbidden:?} (all direct workspace deps: {cli_direct_workspace_deps:?})"
     );
     assert!(
-        direct_workspace_deps.contains("merry"),
+        cli_direct_workspace_deps.contains("merry"),
         "merry-cli must depend on the `merry` facade"
     );
+
+    // 2. Canonical topological order of Merry's workspace crates. Every
+    // production dependency edge `crate -> dep` must point strictly earlier in
+    // this list (lower-triangular adjacency matrix).
+    let topological_order = [
+        "merry-core",
+        "merry-tools-macros",
+        "merry-llm",
+        "merry-provider-openai",
+        "merry-provider-anthropic",
+        "merry-runtime",
+        "merry-process",
+        "merry-tools",
+        "merry-mcp",
+        "merry-coding",
+        "merry",
+        "merry-web",
+        "merry-py",
+        "merry-cli",
+    ];
+    let rank_of = |name: &str| {
+        topological_order
+            .iter()
+            .position(|candidate| *candidate == name)
+            .unwrap_or_else(|| panic!("workspace crate `{name}` is missing from topological_order"))
+    };
+
+    let allowed_prod_deps: [(&str, &[&str]); 11] = [
+        ("merry-core", &[]),
+        ("merry-tools-macros", &[]),
+        ("merry-llm", &["merry-core"]),
+        ("merry-provider-openai", &["merry-core", "merry-llm"]),
+        ("merry-provider-anthropic", &["merry-core", "merry-llm"]),
+        (
+            "merry-runtime",
+            &["merry-core", "merry-llm", "merry-tools-macros"],
+        ),
+        ("merry-process", &["merry-core", "merry-runtime"]),
+        (
+            "merry-tools",
+            &["merry-core", "merry-runtime", "merry-tools-macros"],
+        ),
+        ("merry-mcp", &["merry-core", "merry-runtime"]),
+        ("merry-web", &["merry-core"]),
+        ("merry-cli", &["merry", "merry-web"]),
+    ];
+
+    for pkg in packages {
+        let name = pkg["name"].as_str().expect("package name");
+        let pkg_rank = rank_of(name);
+        let prod_deps: BTreeSet<&str> = pkg["dependencies"]
+            .as_array()
+            .expect("dependencies array")
+            .iter()
+            // Production (normal) dependencies have `kind: null` in cargo metadata.
+            .filter(|dep| dep["kind"].is_null())
+            .filter_map(|dep| dep["name"].as_str())
+            .filter(|dep| workspace_crates.contains(dep))
+            .collect();
+
+        for dep in &prod_deps {
+            let dep_rank = rank_of(dep);
+            assert!(
+                dep_rank < pkg_rank,
+                "production dependency `{name}` -> `{dep}` violates lower-triangular layer order ({pkg_rank} -> {dep_rank})"
+            );
+        }
+
+        if let Some((_, allowed)) = allowed_prod_deps
+            .iter()
+            .find(|(crate_name, _)| *crate_name == name)
+        {
+            let allowed_set: BTreeSet<&str> = allowed.iter().copied().collect();
+            let unexpected: Vec<&str> = prod_deps.difference(&allowed_set).copied().collect();
+            assert!(
+                unexpected.is_empty(),
+                "crate `{name}` gained disallowed production workspace dependencies: {unexpected:?} (allowed: {allowed_set:?})"
+            );
+        }
+    }
 }

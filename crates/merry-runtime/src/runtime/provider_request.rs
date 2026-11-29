@@ -4,7 +4,10 @@ use crate::{
     SkillCatalog, TaskAnchor, bundled_model_context_window, decide_checkpoint,
     resolve_context_window,
     session::{SessionState, TranscriptItemSnapshot},
-    step::{StepInput, StepModelRequestParts, compile_step_model_request},
+    step::{
+        DynamicContextSlots, StablePrefixParts, StepInput, StepModelRequestParts,
+        compile_step_model_request,
+    },
     token_estimate::{ReasoningTokenAccounting, TokenEstimateScale, estimate_model_input_tokens},
 };
 use merry_core::{CompactionUsageWindow, ErrorInfo, UsageContextWindow};
@@ -116,6 +119,28 @@ impl StepRequestInputs {
         self.memory_context = memory_context;
         self
     }
+
+    fn stable_prefix_parts<'a>(
+        &'a self,
+        prompt_profile: &'a PromptProfile,
+        progress_commentary: bool,
+    ) -> StablePrefixParts<'a> {
+        StablePrefixParts {
+            prompt_profile,
+            progress_commentary,
+            skill_catalog: self.skill_catalog.as_ref(),
+            project_rules: self.project_rules.as_ref(),
+        }
+    }
+
+    fn dynamic_slots<'a>(&'a self, context: &'a crate::CompiledContext) -> DynamicContextSlots<'a> {
+        DynamicContextSlots {
+            memory_context: self.memory_context.as_deref(),
+            task_anchor: self.task_anchor.as_ref(),
+            plan_control: self.plan_control.as_deref(),
+            context,
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -153,17 +178,11 @@ pub(super) fn compile_step_request_from_inputs(
     compile_step_model_request(StepModelRequestParts {
         input,
         model,
-        skill_catalog: inputs.skill_catalog.as_ref(),
-        project_rules: inputs.project_rules.as_ref(),
-        task_anchor: inputs.task_anchor.as_ref(),
-        plan_control: inputs.plan_control.as_deref(),
-        context: &compiled_context,
+        stable_prefix: inputs.stable_prefix_parts(prompt_profile, progress_commentary),
+        dynamic_slots: inputs.dynamic_slots(&compiled_context),
         transcript: &inputs.transcript,
         tool_specs,
         generation_config,
-        prompt_profile,
-        progress_commentary,
-        memory_context: inputs.memory_context.as_deref(),
     })
     .map_err(StepRequestCompileError::from)
 }
@@ -188,33 +207,21 @@ pub(super) fn estimate_compaction_fixed_dynamic_tokens(
     let replacement_request = compile_step_model_request(StepModelRequestParts {
         input,
         model,
-        skill_catalog: inputs.skill_catalog.as_ref(),
-        project_rules: inputs.project_rules.as_ref(),
-        task_anchor: inputs.task_anchor.as_ref(),
-        plan_control: inputs.plan_control.as_deref(),
-        context: &replacement_context,
+        stable_prefix: inputs.stable_prefix_parts(prompt_profile, progress_commentary),
+        dynamic_slots: inputs.dynamic_slots(&replacement_context),
         transcript: &[],
         tool_specs: tool_specs.clone(),
         generation_config: generation_config.clone(),
-        prompt_profile,
-        progress_commentary,
-        memory_context: inputs.memory_context.as_deref(),
     })?;
     let archive_only_context = ContextCompiler::new().compile(&inputs.snapshot)?;
     let archive_only_request = compile_step_model_request(StepModelRequestParts {
         input,
         model,
-        skill_catalog: inputs.skill_catalog.as_ref(),
-        project_rules: inputs.project_rules.as_ref(),
-        task_anchor: inputs.task_anchor.as_ref(),
-        plan_control: inputs.plan_control.as_deref(),
-        context: &archive_only_context,
+        stable_prefix: inputs.stable_prefix_parts(prompt_profile, progress_commentary),
+        dynamic_slots: inputs.dynamic_slots(&archive_only_context),
         transcript: &[],
         tool_specs,
         generation_config,
-        prompt_profile,
-        progress_commentary,
-        memory_context: inputs.memory_context.as_deref(),
     })?;
 
     Ok(CompactionFixedDynamicTokens {

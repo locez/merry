@@ -287,7 +287,9 @@ async fn collapsed_compact_results_keep_notices_and_full_output_after_resume() {
 async fn tool_result_images_persist_preserve_failures_and_drop_when_collapsed() {
     use crate::compaction::{CompactionCoverageBudget, CompactionPreparation};
     use crate::context::{ContextCompiler, SessionContextSnapshot};
-    use crate::step::{StepModelRequestParts, compile_step_model_request};
+    use crate::step::{
+        DynamicContextSlots, StablePrefixParts, StepModelRequestParts, compile_step_model_request,
+    };
     use crate::{PromptProfile, StepContext, StepInput, UserImageInput};
     use merry_core::ErrorInfo;
     use merry_llm::{GenerationConfig, ModelInputItem, ModelName};
@@ -335,20 +337,25 @@ async fn tool_result_images_persist_preserve_failures_and_drop_when_collapsed() 
     let empty_context = ContextCompiler::new()
         .compile(&SessionContextSnapshot::new(Vec::new(), Vec::new(), None))
         .expect("empty context compiles");
+    let prompt_profile = PromptProfile::default();
     let compiled = compile_step_model_request(StepModelRequestParts {
         input: &StepInput::user_text("continue").expect("input"),
         model: &ModelName::new("test-model").expect("model"),
-        skill_catalog: None,
-        project_rules: None,
-        task_anchor: None,
-        plan_control: None,
-        context: &empty_context,
+        stable_prefix: StablePrefixParts {
+            prompt_profile: &prompt_profile,
+            progress_commentary: false,
+            skill_catalog: None,
+            project_rules: None,
+        },
+        dynamic_slots: DynamicContextSlots {
+            memory_context: None,
+            task_anchor: None,
+            plan_control: None,
+            context: &empty_context,
+        },
         transcript: &transcript,
         tool_specs: Vec::new(),
         generation_config: GenerationConfig::default(),
-        prompt_profile: &PromptProfile::default(),
-        progress_commentary: false,
-        memory_context: None,
     })
     .expect("compile request");
 

@@ -1,11 +1,13 @@
 use super::SessionState;
+#[cfg(test)]
+use crate::memory::{MemoryError, MemoryItem};
 use crate::{
     RuntimeError,
     context::{
         ContextCompiler, ContextEntry, ContextError, ContextSummary, ProjectRules,
         SessionContextSnapshot, TaskAnchor,
     },
-    memory::{ActivatedMemory, MemoryError, MemoryItem, MemoryStore},
+    memory::{ActivatedMemory, MemoryStore},
     skill::SkillCatalog,
 };
 
@@ -92,7 +94,7 @@ impl SessionState {
         Ok(())
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn record_memory_item(&mut self, item: MemoryItem) -> Result<(), MemoryError> {
         self.memory_store.record(item)
     }
@@ -101,12 +103,12 @@ impl SessionState {
         &self.memory_store
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn record_activated_memory(&mut self, memory: ActivatedMemory) {
         self.activated_memories.push(memory);
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn record_activated_memories(&mut self, memories: Vec<ActivatedMemory>) {
         self.activated_memories.extend(memories);
     }

@@ -36,7 +36,10 @@ use tokio_util::sync::CancellationToken;
 
 async fn has_unresolved_pending_tool_calls(inner: &RuntimeInner) -> bool {
     let session = inner.session.lock().await;
-    session.has_pending_tool_calls()
+    matches!(
+        session.turn_phase(),
+        crate::session::SessionTurnPhase::AwaitingToolResults
+    )
 }
 
 pub(super) struct ProviderStepControl<'a> {

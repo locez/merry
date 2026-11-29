@@ -179,7 +179,7 @@ async fn session_state_save_load_round_trips_next_reasoning_state() {
 
     assert_eq!(loaded.session_id(), &session_id());
     assert_eq!(loaded.next_sequence(), session.next_sequence());
-    assert!(!loaded.has_pending_tool_calls());
+    assert_eq!(loaded.turn_phase(), crate::session::SessionTurnPhase::Ready);
     assert_eq!(
         loaded.transcript_items_for_tests(),
         session.transcript_items_for_tests()
