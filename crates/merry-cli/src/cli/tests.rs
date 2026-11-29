@@ -129,7 +129,17 @@ fn completions_subcommand_parses_every_shell_without_touching_the_sandbox() {
 #[test]
 fn existing_subcommands_still_parse_after_tui_entrypoint() {
     let resume = Cli::try_parse_from(["merry", "resume"]).expect("resume parses");
-    assert!(matches!(resume.command, Some(CliCommand::Resume)));
+    assert!(matches!(
+        resume.command,
+        Some(CliCommand::Resume(ref args)) if args.session_id.is_none()
+    ));
+
+    let resume_direct =
+        Cli::try_parse_from(["merry", "resume", "sess-42"]).expect("direct resume parses");
+    assert!(matches!(
+        resume_direct.command,
+        Some(CliCommand::Resume(ref args)) if args.session_id.as_deref() == Some("sess-42")
+    ));
 
     let run = Cli::try_parse_from(["merry", "run", "fix the test"]).expect("run parses");
     assert!(matches!(run.command, Some(CliCommand::Run(_))));

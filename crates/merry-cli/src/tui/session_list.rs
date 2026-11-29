@@ -101,8 +101,12 @@ impl TuiSessionStore {
         merry::FileSessionStore::new(&self.sessions_dir)
     }
 
+    pub(crate) fn session_dir(&self, session_id: &SessionId) -> PathBuf {
+        self.sessions_dir.join(session_id.as_str())
+    }
+
     pub(crate) fn metadata_path(&self, session_id: &SessionId) -> PathBuf {
-        self.sessions_dir.join(session_id.as_str()).join(META_FILE)
+        self.session_dir(session_id).join(META_FILE)
     }
 
     pub(crate) fn read_metadata(

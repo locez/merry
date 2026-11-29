@@ -1,14 +1,16 @@
-use crate::cli_error::CliError;
+use crate::cli_error::{CliError, unexpected, usage_error};
 use crate::coding::{AutoFallback, PermissionMode, SandboxMode};
 use crate::config::{MerryConfig, XdgPaths};
+use crate::herdr::{HerdrReporter, HerdrState};
 use crate::provider_management::ProviderManagementService;
 use crate::workspace_trust::{self, TrustWorkspace, WorkspaceLaunch};
 
 use input_history_store::InputHistoryStore;
 use keymap::Keymap;
+use merry::events::SessionId;
 use preferences::{TuiPreferences, TuiPreferencesStore, TuiSettingsDefaults};
 use projector::TuiProjector;
-use session_list::TuiSessionStore;
+use session_list::{TuiSessionMetadata, TuiSessionStore, now_unix_ms};
 use session_picker::SessionPickerSelection;
 use state::TuiState;
 use terminal::TerminalSession;
@@ -83,24 +85,71 @@ mod slash_tests;
 #[cfg(test)]
 mod tests;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LaunchMode {
     New,
     ResumePicker,
+    ResumeSession(SessionId),
 }
 
 async fn open_workspace(
     terminal: &mut TerminalSession,
     launch: WorkspaceLaunch,
     theme: &TuiTheme,
+    herdr: &HerdrReporter,
 ) -> Result<Option<workspace_trust::ResolvedWorkspace>, CliError> {
     match launch {
         WorkspaceLaunch::Ready(workspace) => Ok(Some(workspace)),
         WorkspaceLaunch::Ask(pending) => {
+            herdr.report_state(
+                HerdrState::Blocked,
+                Some("Waiting for workspace trust confirmation".to_owned()),
+            );
             let choice = trust_dialog::ask(terminal, pending.root(), theme).await?;
             pending.complete(choice)
         }
     }
+}
+
+async fn resolve_direct_resume_selection(
+    store: &TuiSessionStore,
+    session_id: &SessionId,
+    workspace_root: &std::path::Path,
+) -> Result<SessionPickerSelection, CliError> {
+    let exists = store
+        .session_state_store()
+        .contains_session(session_id)
+        .await
+        .map_err(unexpected)?;
+    if !exists {
+        return Err(usage_error(format!(
+            "session {session_id} was not found; run `merry resume` to list saved sessions"
+        )));
+    }
+    let stored = store.clone();
+    let requested_id = session_id.clone();
+    let metadata = tokio::task::spawn_blocking(move || stored.read_metadata(&requested_id))
+        .await
+        .map_err(unexpected)?
+        .map_err(unexpected)?
+        .unwrap_or_else(|| {
+            TuiSessionMetadata::new(
+                session_id.clone(),
+                workspace_root.to_path_buf(),
+                now_unix_ms(),
+            )
+        });
+    Ok(SessionPickerSelection::Resume(metadata))
+}
+
+struct TuiRunOptions<'a> {
+    merry_config: Option<&'a MerryConfig>,
+    launch_mode: LaunchMode,
+    sandbox_mode: SandboxMode,
+    permission_mode: PermissionMode,
+    auto_fallback: AutoFallback,
+    explicit_flags: crate::cli::ExplicitCliFlags,
+    trust_workspace: Option<TrustWorkspace>,
 }
 
 pub(crate) async fn run(
@@ -112,6 +161,34 @@ pub(crate) async fn run(
     explicit_flags: crate::cli::ExplicitCliFlags,
     trust_workspace: Option<TrustWorkspace>,
 ) -> Result<(), CliError> {
+    let herdr = HerdrReporter::from_env();
+    let result = run_with_herdr(
+        TuiRunOptions {
+            merry_config,
+            launch_mode,
+            sandbox_mode,
+            permission_mode,
+            auto_fallback,
+            explicit_flags,
+            trust_workspace,
+        },
+        &herdr,
+    )
+    .await;
+    herdr.release().await;
+    result
+}
+
+async fn run_with_herdr(options: TuiRunOptions<'_>, herdr: &HerdrReporter) -> Result<(), CliError> {
+    let TuiRunOptions {
+        merry_config,
+        launch_mode,
+        sandbox_mode,
+        permission_mode,
+        auto_fallback,
+        explicit_flags,
+        trust_workspace,
+    } = options;
     let tui_config = merry_config
         .map(MerryConfig::tui_config)
         .transpose()
@@ -164,7 +241,8 @@ pub(crate) async fn run(
             });
         }
     };
-    let Some(workspace) = open_workspace(&mut terminal, launch, &startup_theme).await? else {
+    let Some(workspace) = open_workspace(&mut terminal, launch, &startup_theme, herdr).await?
+    else {
         return Ok(());
     };
     let workspace_root = workspace.root;
@@ -172,6 +250,10 @@ pub(crate) async fn run(
         merry::FileSessionStore::default_sessions_dir().map_err(crate::cli_error::unexpected)?,
     );
     if !provider_setup::has_runtime_selection(active_config.as_ref(), &preferences) {
+        herdr.report_state(
+            HerdrState::Blocked,
+            Some("Waiting for provider setup".to_owned()),
+        );
         let mut setup_state = TuiState::new(
             workspace_root.clone(),
             "Provider setup".to_owned(),
@@ -200,6 +282,8 @@ pub(crate) async fn run(
     let mut selection = match launch_mode {
         LaunchMode::New => SessionPickerSelection::New,
         LaunchMode::ResumePicker => {
+            herdr.clear_session();
+            herdr.report_state(HerdrState::Idle, None);
             session_picker::pick_session(
                 &mut terminal,
                 &session_store,
@@ -207,6 +291,9 @@ pub(crate) async fn run(
                 &startup_theme,
             )
             .await?
+        }
+        LaunchMode::ResumeSession(session_id) => {
+            resolve_direct_resume_selection(&session_store, &session_id, &workspace_root).await?
         }
     };
     let mut announce_new_session = false;
@@ -248,6 +335,8 @@ pub(crate) async fn run(
                 session_id,
                 session_dir,
             }) => {
+                herdr.clear_session();
+                herdr.report_state(HerdrState::Idle, None);
                 let old_id = session_id.as_str().to_owned();
                 let notice = session_picker::SessionPickerNotice {
                     kind,
@@ -351,6 +440,7 @@ pub(crate) async fn run(
             &preferences_store,
             &input_history_store,
             &mut provider_management,
+            herdr.handle(),
         )
         .await?;
 
@@ -378,10 +468,14 @@ pub(crate) async fn run(
         match exit {
             controller::ControllerExit::Quit => return Ok(()),
             controller::ControllerExit::NewSession => {
+                herdr.clear_session();
+                herdr.report_state(HerdrState::Idle, None);
                 announce_new_session = true;
                 selection = SessionPickerSelection::New;
             }
             controller::ControllerExit::ResumeSession => {
+                herdr.clear_session();
+                herdr.report_state(HerdrState::Idle, None);
                 announce_new_session = false;
                 selection = session_picker::pick_session(
                     &mut terminal,
@@ -437,5 +531,55 @@ fn project_mcp_startup_warnings(
             title: "MCP startup warning".to_owned(),
             body: crate::mcp_tools::format_mcp_warning(warning),
         });
+    }
+}
+
+#[cfg(test)]
+mod direct_resume_tests {
+    use super::*;
+    use std::fs;
+
+    #[tokio::test]
+    async fn direct_resume_loads_existing_metadata_or_synthesizes_and_rejects_missing() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = TuiSessionStore::new(temp.path().to_path_buf());
+        let workspace = std::path::PathBuf::from("/repo");
+
+        let missing = SessionId::new("missing-session").expect("valid session id");
+        let error = resolve_direct_resume_selection(&store, &missing, &workspace)
+            .await
+            .expect_err("missing session should fail");
+        assert!(
+            matches!(error, CliError::Usage(ref msg) if msg.contains("missing-session")),
+            "unexpected error: {error:?}"
+        );
+
+        let saved_id = SessionId::new("saved-session").expect("valid session id");
+        let journal_dir = store.session_dir(&saved_id);
+        fs::create_dir_all(&journal_dir).expect("session dir");
+        fs::write(journal_dir.join("journal.jsonl"), "{}\n").expect("journal placeholder");
+        let mut meta = TuiSessionMetadata::new(saved_id.clone(), workspace.clone(), 42);
+        meta.topic = Some("Existing topic".to_owned());
+        store.write_metadata(&meta).expect("write metadata");
+
+        let loaded = resolve_direct_resume_selection(&store, &saved_id, &workspace)
+            .await
+            .expect("saved session should resolve");
+        assert_eq!(loaded, SessionPickerSelection::Resume(meta));
+
+        let headless_id = SessionId::new("headless-no-meta").expect("valid session id");
+        let headless_dir = store.session_dir(&headless_id);
+        fs::create_dir_all(&headless_dir).expect("headless dir");
+        fs::write(headless_dir.join("journal.jsonl"), "{}\n").expect("journal placeholder");
+        let synthesized = resolve_direct_resume_selection(&store, &headless_id, &workspace)
+            .await
+            .expect("session without meta.json should synthesize metadata");
+        match synthesized {
+            SessionPickerSelection::Resume(metadata) => {
+                assert_eq!(metadata.session_id, headless_id);
+                assert_eq!(metadata.workspace_root, workspace);
+            }
+            other => panic!("expected Resume selection, got {other:?}"),
+        }
     }
 }

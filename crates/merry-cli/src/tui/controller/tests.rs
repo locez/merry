@@ -1,9 +1,16 @@
 use super::{
-    CoalescedTerminalEvent, TUI_REFRESH_INTERVAL, coalesce_terminal_events, drain_background_tasks,
-    new_refresh_interval,
+    CoalescedTerminalEvent, TUI_REFRESH_INTERVAL, coalesce_terminal_events, derive_tui_herdr_state,
+    drain_background_tasks, new_refresh_interval,
 };
-use crate::tui::{terminal::TerminalEvent, text_interaction::MouseInput};
+use crate::herdr::HerdrState;
+use crate::permission_prompt::PermissionReviewView;
+use crate::tui::{
+    keymap::Keymap, state::TuiState, terminal::TerminalEvent, text_interaction::MouseInput,
+    theme::TuiTheme,
+};
+use merry::events::{PlanDocument, PlanDocumentStatus, PlanDocumentSummary, PlanId};
 use ratatui::layout::Position;
+use std::path::PathBuf;
 use tokio::{sync::oneshot, task::JoinSet, time};
 
 mod selection_scroll;
@@ -122,4 +129,57 @@ async fn background_shutdown_reports_failure_after_awaiting_remaining_tasks() {
     });
     assert!(drain_background_tasks(&mut tasks).await.is_err());
     assert_eq!(receiver.try_recv(), Ok(()));
+}
+
+#[test]
+fn derives_herdr_state_across_idle_working_permission_and_plan_review() {
+    let mut state = TuiState::new(
+        PathBuf::from("/repo"),
+        "gpt-test".to_owned(),
+        Keymap::default(),
+        TuiTheme::default(),
+    );
+    assert_eq!(derive_tui_herdr_state(&state), (HerdrState::Idle, None));
+
+    state.project_local_run_start();
+    assert_eq!(derive_tui_herdr_state(&state), (HerdrState::Working, None));
+
+    let mut review =
+        PermissionReviewView::from_plain_text("req-1".to_owned(), "details".to_owned());
+    review.command = "cargo test --workspace".to_owned();
+    state.open_permission_review_view(review);
+    assert_eq!(
+        derive_tui_herdr_state(&state),
+        (
+            HerdrState::Blocked,
+            Some("Approval needed: cargo test --workspace".to_owned())
+        )
+    );
+
+    state.close_overlay();
+    assert_eq!(derive_tui_herdr_state(&state), (HerdrState::Working, None));
+
+    state.set_run_state(merry::events::InteractiveRunState::WaitingForInput);
+    assert_eq!(derive_tui_herdr_state(&state), (HerdrState::Idle, None));
+
+    let plan_id = PlanId::new("plan-1").expect("valid plan id");
+    state.plan_mut().mark_approval_requested(PlanDocument {
+        summary: PlanDocumentSummary {
+            id: plan_id,
+            title: "Herdr plan".to_owned(),
+            file_name: "plan-1.md".to_owned(),
+            status: PlanDocumentStatus::AwaitingApproval,
+            created_at_ms: 1,
+            updated_at_ms: 2,
+            revision: 1,
+        },
+        content: "# Plan".to_owned(),
+    });
+    assert_eq!(
+        derive_tui_herdr_state(&state),
+        (
+            HerdrState::Blocked,
+            Some("Plan ready for review".to_owned())
+        )
+    );
 }

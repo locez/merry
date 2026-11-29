@@ -10,6 +10,7 @@ use crate::{
     },
     config::{EnvProviderConfig, MerryConfig, XdgPaths},
     headless_review::{HeadlessPermissionReviewer, ReviewInputChannel},
+    herdr::{HerdrReporter, HerdrSessionInfo, HerdrSessionStartSource, HerdrState},
     mcp_tools::{discover_configured_mcp_tools, write_startup_warnings},
     provider_config::{
         RuntimePrimaryProviderConfig, RuntimeProviderBundle, build_coding_subagents_config,
@@ -316,6 +317,16 @@ impl ShutdownSignalGuard {
     }
 }
 
+struct RunOptions<'a> {
+    args: &'a Args,
+    merry_config: Option<&'a MerryConfig>,
+    sandbox_mode: SandboxMode,
+    permission_mode: PermissionMode,
+    auto_fallback: AutoFallback,
+    explicit_flags: ExplicitCliFlags,
+    trust_workspace: Option<TrustWorkspace>,
+}
+
 pub(crate) async fn run(
     args: &Args,
     merry_config: Option<&MerryConfig>,
@@ -325,6 +336,37 @@ pub(crate) async fn run(
     explicit_flags: ExplicitCliFlags,
     trust_workspace: Option<TrustWorkspace>,
 ) -> Result<RunExitStatus, CliError> {
+    let herdr = HerdrReporter::from_env();
+    let result = run_with_herdr(
+        RunOptions {
+            args,
+            merry_config,
+            sandbox_mode,
+            permission_mode,
+            auto_fallback,
+            explicit_flags,
+            trust_workspace,
+        },
+        &herdr,
+    )
+    .await;
+    herdr.release().await;
+    result
+}
+
+async fn run_with_herdr(
+    options: RunOptions<'_>,
+    herdr: &HerdrReporter,
+) -> Result<RunExitStatus, CliError> {
+    let RunOptions {
+        args,
+        merry_config,
+        sandbox_mode,
+        permission_mode,
+        auto_fallback,
+        explicit_flags,
+        trust_workspace,
+    } = options;
     let paths = XdgPaths::from_env().map_err(unexpected)?;
     let preferences = if args.no_preferences {
         TuiPreferences::default()
@@ -352,6 +394,10 @@ pub(crate) async fn run(
     )? {
         workspace_trust::WorkspaceLaunch::Ready(workspace) => workspace,
         workspace_trust::WorkspaceLaunch::Ask(pending) => {
+            herdr.report_state(
+                HerdrState::Blocked,
+                Some("Waiting for workspace trust confirmation".to_owned()),
+            );
             let choice = crate::tui::trust_dialog::prompt_owned(pending.root()).await?;
             let Some(workspace) = pending.complete(choice)? else {
                 return Ok(RunExitStatus::Declined);
@@ -456,7 +502,7 @@ pub(crate) async fn run(
         workspace_tool_limits: None,
         workspace_writable: workspace.writable,
     };
-    let headless_reviewer = HeadlessPermissionReviewer::new();
+    let headless_reviewer = HeadlessPermissionReviewer::new().with_herdr(herdr.handle());
     let permission_policy = CodingPermissionPolicy::for_permission_mode(
         effective_permission_mode.coding_mode(),
         effective_auto_fallback.coding_fallback(),
@@ -493,6 +539,17 @@ pub(crate) async fn run(
         final_output_contract,
     )?;
     let session_handle = coding_session.handle();
+    let start_source = match &session {
+        RunSession::New(_) => HerdrSessionStartSource::Startup,
+        RunSession::Resumed(_) => HerdrSessionStartSource::Resume,
+    };
+    let session_dir = session_store.sessions_dir().join(session.id().as_str());
+    herdr.report_session(HerdrSessionInfo::without_resume(
+        session.id(),
+        session_dir,
+        start_source,
+    ));
+    herdr.report_state(HerdrState::Working, None);
     let review_task = headless_reviewer.start(review_input_channel_for_task(&args.task));
     let run_cancellation = CancellationToken::new();
     let signal_guard = ShutdownSignalGuard::spawn(run_cancellation.clone());

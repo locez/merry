@@ -1,9 +1,10 @@
 use crate::cli_error::{CliError, unexpected};
 use crate::coding::ActionProcessBackendOptions;
 use crate::config::{self, EffectiveLogSettings, MerryConfig, XdgPaths};
+use crate::herdr::HERDR_ISOLATED_ENV_VARS;
 use merry::coding::MemoryLayout;
 use merry::paths::{HostPathPolicy, user_home_dir};
-use merry::process::GpgAgentSockets;
+use merry::process::{GpgAgentSockets, ProcessEnvIsolation};
 use merry::providers::ReasoningEffort;
 #[cfg(test)]
 use merry::providers::{GenerationConfig, ServiceTier};
@@ -106,6 +107,12 @@ pub(crate) fn main_reasoning_effort(
         .and_then(|provider| provider.reasoning_effort))
 }
 
+fn action_process_env_isolation() -> ProcessEnvIsolation {
+    ProcessEnvIsolation::default()
+        .extend_removed_vars(HERDR_ISOLATED_ENV_VARS.into_iter().map(OsString::from))
+        .expect("static Herdr environment variable names are valid")
+}
+
 /// Builds the action backend inputs that need no asynchronous discovery.
 ///
 /// GnuPG socket discovery has to run on the async runtime, so this is the
@@ -148,6 +155,7 @@ fn action_process_backend_options(
     Ok(options
         .with_network_requests_allowed(config.is_none_or(MerryConfig::network_requests_allowed))
         .with_environment_overrides(environment_overrides)
+        .with_env_isolation(action_process_env_isolation())
         // Trusted global config is the user's own preauthorization for the
         // inner action sandbox; the endpoints are still validated per action.
         .with_host_integrations(
@@ -947,6 +955,33 @@ api_key_file = "secrets/anthropic.key"
                 "providers.default.service_tier is only supported for openai-compatible providers"
             ),
             "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn action_process_backend_options_isolate_herdr_environment_variables() {
+        let isolation = super::action_process_env_isolation();
+        for var in crate::herdr::HERDR_ISOLATED_ENV_VARS {
+            assert!(
+                isolation.is_explicitly_removed(std::ffi::OsStr::new(var)),
+                "expected {var} to be stripped from child process environments"
+            );
+        }
+        let temp = tempfile::tempdir().expect("tempdir");
+        let options = action_process_backend_options(None, &[])
+            .expect("options should build")
+            .with_environment_overrides([(
+                std::ffi::OsString::from("HERDR_ENV"),
+                std::ffi::OsString::from("1"),
+            )]);
+        assert!(
+            merry::process::LocalProcessBackend::new(
+                temp.path(),
+                merry::process::ProcessBackendMode::Host,
+                options,
+            )
+            .is_err(),
+            "backend should enforce Herdr env isolation"
         );
     }
 }

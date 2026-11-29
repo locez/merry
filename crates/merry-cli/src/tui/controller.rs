@@ -5,6 +5,10 @@ pub(super) use super::controller_provider::provider_discovery_draft;
 use crate::web::RuntimeWebService;
 use crate::{
     cli_error::{CliError, unexpected},
+    herdr::{
+        HerdrHandle, HerdrSessionInfo, HerdrSessionStartSource, HerdrState,
+        format_permission_blocked_message,
+    },
     provider_management::ProviderManagementService,
     tui::{
         controller::effects::{ControllerServices, InputHistoryController, dispatch_effect},
@@ -398,6 +402,49 @@ fn cockpit_rects(terminal_size: Size, state: &TuiState) -> super::layout::Timeli
     )
 }
 
+pub(crate) fn derive_tui_herdr_state(state: &TuiState) -> (HerdrState, Option<String>) {
+    if let Some(crate::tui::overlay::Overlay::PermissionReview(review)) = state.overlay() {
+        return (
+            HerdrState::Blocked,
+            Some(format_permission_blocked_message(&review.view().command)),
+        );
+    }
+    if state.is_active_run() {
+        return (HerdrState::Working, None);
+    }
+    if state.plan().is_awaiting_approval() {
+        return (
+            HerdrState::Blocked,
+            Some("Plan ready for review".to_owned()),
+        );
+    }
+    (HerdrState::Idle, None)
+}
+
+fn sync_tui_herdr(
+    herdr: &HerdrHandle,
+    session: &TuiRuntimeSession,
+    state: &TuiState,
+    session_reported: &mut bool,
+) {
+    if !*session_reported && (session.resumed || session.is_metadata_written()) {
+        let start_source = if session.resumed {
+            HerdrSessionStartSource::Resume
+        } else {
+            HerdrSessionStartSource::Startup
+        };
+        herdr.report_session(HerdrSessionInfo::for_tui(
+            &session.metadata.session_id,
+            session.session_dir(),
+            start_source,
+            session.explicit_cli_flags(),
+        ));
+        *session_reported = true;
+    }
+    let (herdr_state, message) = derive_tui_herdr_state(state);
+    herdr.report_state(herdr_state, message);
+}
+
 pub(crate) async fn run_controller(
     terminal: &mut TerminalSession,
     mut session: TuiRuntimeSession,
@@ -405,6 +452,7 @@ pub(crate) async fn run_controller(
     preferences_store: &TuiPreferencesStore,
     input_history_store: &InputHistoryStore,
     provider_management: &mut ProviderManagementService,
+    herdr: HerdrHandle,
 ) -> Result<ControllerExit, CliError> {
     let mut projector = TuiProjector::default();
     let mut background_tasks = JoinSet::new();
@@ -426,12 +474,17 @@ pub(crate) async fn run_controller(
         String,
         tokio::sync::broadcast::Receiver<merry::events::RuntimeEvent>,
     )> = None;
+    let mut herdr_session_reported = false;
+    if !session.resumed {
+        herdr.clear_session();
+    }
     let run_result: Result<ControllerExit, CliError> = async {
         state.update_subagent_activity(&session.subagent_activity.borrow().clone());
         state.sync_background_processes(session.handle().background_processes());
         let mut refresh_interval = new_refresh_interval();
         refresh_interval.tick().await;
         render_once(terminal, &mut state)?;
+        sync_tui_herdr(&herdr, &session, &state, &mut herdr_session_reported);
 
         let mut exit_reason = ControllerExit::Quit;
         loop {
@@ -462,6 +515,7 @@ pub(crate) async fn run_controller(
                             Some(view) => state.open_permission_review_view(view),
                             None => state.close_overlay(),
                         }
+                        sync_tui_herdr(&herdr, &session, &state, &mut herdr_session_reported);
                     }
                     refresh_interactions(&mut state, terminal.size().map_err(unexpected)?);
                     render_once(terminal, &mut state)?;
@@ -577,6 +631,7 @@ pub(crate) async fn run_controller(
                         exit_reason = exit;
                         break;
                     }
+                    sync_tui_herdr(&herdr, &session, &state, &mut herdr_session_reported);
                     if !only_mouse_moves || active_hovered_link(&state) != hover_before {
                         render_once(terminal, &mut state)?;
                     }
@@ -633,6 +688,7 @@ pub(crate) async fn run_controller(
                                     .sync_metadata_on_turn_settled(state.first_user_input_topic())
                                     .await;
                             }
+                            sync_tui_herdr(&herdr, &session, &state, &mut herdr_session_reported);
                             if !stream_progress || !state.is_active_run() {
                                 render_once(terminal, &mut state)?;
                             }
@@ -674,6 +730,7 @@ pub(crate) async fn run_controller(
                             session.pending_permission_review_count(),
                         );
                     }
+                    sync_tui_herdr(&herdr, &session, &state, &mut herdr_session_reported);
                     render_once(terminal, &mut state)?;
                 }
                 completion = model_discovery_rx.recv() => {

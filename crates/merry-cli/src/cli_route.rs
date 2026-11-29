@@ -17,7 +17,7 @@ pub(crate) async fn run(
     let trust_workspace = cli.trust_workspace();
     let worktree_gc = matches!(
         cli.command,
-        None | Some(CliCommand::Resume) | Some(CliCommand::Run(_))
+        None | Some(CliCommand::Resume(_)) | Some(CliCommand::Run(_))
     )
     .then(|| tokio::task::spawn_blocking(merry::profiles::cleanup_orphaned_worktrees_default));
 
@@ -35,17 +35,22 @@ pub(crate) async fn run(
             .await,
             cli::root_usage,
         ),
-        Some(CliCommand::Resume) => map_result(
-            tui::run(
-                merry_config.as_ref(),
-                tui::LaunchMode::ResumePicker,
-                sandbox_mode,
-                permission_mode,
-                auto_fallback,
-                explicit_flags,
-                trust_workspace,
-            )
-            .await,
+        Some(CliCommand::Resume(args)) => map_result(
+            match resolve_resume_launch_mode(args) {
+                Ok(mode) => {
+                    tui::run(
+                        merry_config.as_ref(),
+                        mode,
+                        sandbox_mode,
+                        permission_mode,
+                        auto_fallback,
+                        explicit_flags,
+                        trust_workspace,
+                    )
+                    .await
+                }
+                Err(error) => Err(error),
+            },
             cli::root_usage,
         ),
         Some(CliCommand::Run(args)) => map_run_result(
@@ -89,6 +94,19 @@ pub(crate) async fn run(
         }
     }
     exit
+}
+
+fn resolve_resume_launch_mode(args: cli::ResumeArgs) -> Result<tui::LaunchMode, CliError> {
+    match args.session_id {
+        Some(raw) => merry::events::SessionId::new(&raw)
+            .map(tui::LaunchMode::ResumeSession)
+            .map_err(|error| {
+                crate::cli_error::usage_error(format!(
+                    "resume: invalid session id `{raw}`: {error}"
+                ))
+            }),
+        None => Ok(tui::LaunchMode::ResumePicker),
+    }
 }
 
 fn map_result(result: Result<(), CliError>, usage: impl FnOnce() -> String) -> CliExit {

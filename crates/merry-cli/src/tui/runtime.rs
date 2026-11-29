@@ -553,6 +553,14 @@ impl TuiRuntimeSession {
         self.metadata_written
     }
 
+    pub(crate) fn session_dir(&self) -> PathBuf {
+        self.session_store.session_dir(&self.metadata.session_id)
+    }
+
+    pub(crate) const fn explicit_cli_flags(&self) -> crate::cli::ExplicitCliFlags {
+        self.explicit_cli_flags
+    }
+
     /// Submits a user message to the interactive runtime and writes initial
     /// picker metadata (`meta.json`) on first activity so a mid-turn crash
     /// after runtime journal savepoints land remains resumable.

@@ -80,7 +80,7 @@ impl Cli {
     pub(crate) fn is_product_surface(&self) -> bool {
         matches!(
             &self.command,
-            None | Some(CliCommand::Resume) | Some(CliCommand::Run(_))
+            None | Some(CliCommand::Resume(_)) | Some(CliCommand::Run(_))
         )
     }
 
@@ -133,10 +133,19 @@ impl Cli {
     }
 }
 
+#[derive(Debug, clap::Args)]
+pub(crate) struct ResumeArgs {
+    #[arg(
+        value_name = "SESSION_ID",
+        help = "Saved session id to reopen directly (omit to open the session picker)"
+    )]
+    pub(crate) session_id: Option<String>,
+}
+
 #[derive(Debug, Subcommand)]
 pub(crate) enum CliCommand {
     #[command(about = "Resume a saved Merry TUI session")]
-    Resume,
+    Resume(ResumeArgs),
     #[command(about = "Complete a coding task with Merry's headless agent")]
     Run(crate::run::Args),
     #[command(about = "Generate a shell command plan from a natural-language request")]

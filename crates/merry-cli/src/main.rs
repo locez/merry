@@ -10,6 +10,7 @@ mod coding;
 mod completions;
 mod config;
 mod headless_review;
+mod herdr;
 mod mcp_tools;
 mod observability;
 mod permission_prompt;

@@ -1,3 +1,5 @@
+use crate::herdr::{HerdrHandle, HerdrState, format_permission_blocked_message};
+use crate::permission_prompt::PermissionReviewView;
 use merry::permissions::{
     ChannelPermissionAdmissionSource, PermissionReviewChannel, PermissionReviewRequest,
 };
@@ -46,6 +48,7 @@ pub(crate) struct HeadlessPermissionReviewer {
     source: Arc<ChannelPermissionAdmissionSource>,
     requests: mpsc::Receiver<PermissionReviewRequest>,
     cancellation: CancellationToken,
+    herdr: HerdrHandle,
 }
 
 pub(crate) struct HeadlessPermissionReviewTask {
@@ -60,7 +63,13 @@ impl HeadlessPermissionReviewer {
             source,
             requests,
             cancellation: CancellationToken::new(),
+            herdr: HerdrHandle::disabled(),
         }
+    }
+
+    pub(crate) fn with_herdr(mut self, herdr: HerdrHandle) -> Self {
+        self.herdr = herdr;
+        self
     }
 
     pub(crate) fn source(&self) -> Arc<ChannelPermissionAdmissionSource> {
@@ -80,13 +89,20 @@ impl HeadlessPermissionReviewer {
         let Self {
             requests,
             cancellation,
+            herdr,
             ..
         } = self;
         let task_cancellation = cancellation.clone();
         let handle = tokio::spawn(async move {
             let input = open_review_input(channel, &terminal_paths);
-            run_headless_permission_review(requests, input, tokio::io::stderr(), task_cancellation)
-                .await
+            run_headless_permission_review(
+                requests,
+                input,
+                tokio::io::stderr(),
+                task_cancellation,
+                herdr,
+            )
+            .await
         });
         HeadlessPermissionReviewTask {
             cancellation,
@@ -128,6 +144,7 @@ async fn run_headless_permission_review<R, W>(
     mut input: Option<R>,
     output: W,
     cancellation: CancellationToken,
+    herdr: HerdrHandle,
 ) -> io::Result<()>
 where
     R: AsyncBufRead + Unpin,
@@ -147,7 +164,7 @@ where
         if request.is_cancelled() {
             continue;
         }
-        review_request(request, input.as_mut(), &mut output, &cancellation).await?;
+        review_request(request, input.as_mut(), &mut output, &cancellation, &herdr).await?;
     }
 }
 
@@ -156,6 +173,7 @@ async fn review_request<R, W>(
     input: Option<&mut R>,
     output: &mut W,
     cancellation: &CancellationToken,
+    herdr: &HerdrHandle,
 ) -> io::Result<()>
 where
     R: AsyncBufRead + Unpin,
@@ -167,7 +185,18 @@ where
     output.flush().await?;
 
     let decision = match input {
-        Some(input) => read_headless_decision(input, output, cancellation).await?,
+        Some(input) => {
+            let view = PermissionReviewView::from_request(&request, 1);
+            herdr.report_state(
+                HerdrState::Blocked,
+                Some(format_permission_blocked_message(&view.command)),
+            );
+            let decision = read_headless_decision(input, output, cancellation).await?;
+            if decision != HeadlessDecision::Cancelled {
+                herdr.report_state(HerdrState::Working, None);
+            }
+            decision
+        }
         None => HeadlessDecision::NoInputChannel,
     };
     match decision {
@@ -371,6 +400,7 @@ mod tests {
             None::<&mut UnusedReader>,
             &mut output,
             &cancellation,
+            &crate::herdr::HerdrHandle::disabled(),
         )
         .await
         .expect("review without an input channel should settle the request");
@@ -416,9 +446,15 @@ mod tests {
         let request = requests.recv().await.expect("the request should arrive");
         let mut input = BufReader::new(Cursor::new(b"yes\n".to_vec()));
         let mut output = Vec::new();
-        review_request(request, Some(&mut input), &mut output, &cancellation)
-            .await
-            .expect("an answered review should settle the request");
+        review_request(
+            request,
+            Some(&mut input),
+            &mut output,
+            &cancellation,
+            &crate::herdr::HerdrHandle::disabled(),
+        )
+        .await
+        .expect("an answered review should settle the request");
 
         let decision = review
             .await
@@ -497,5 +533,162 @@ mod tests {
             "runtime shutdown must not wait on the unanswered terminal read"
         );
         drop(terminal);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn review_reports_herdr_blocked_then_working_only_when_input_available() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+        use tokio::io::AsyncWriteExt;
+
+        async fn wait_for_log(
+            log_path: &std::path::Path,
+            predicate: impl Fn(&str) -> bool,
+        ) -> String {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                if let Ok(content) = std::fs::read_to_string(log_path)
+                    && predicate(&content)
+                {
+                    return content;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for expected Herdr log in {}",
+                    log_path.display()
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let log_path = temp.path().join("herdr-review.log");
+        let bin_path = temp.path().join("fake-herdr.sh");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n",
+            log_path.display()
+        );
+        std::fs::write(&bin_path, script).expect("write script");
+        let mut perms = std::fs::metadata(&bin_path)
+            .expect("metadata")
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&bin_path, perms).expect("chmod");
+
+        let env = crate::herdr::HerdrEnv::from_vars(
+            Some(std::ffi::OsStr::new("1")),
+            Some(std::ffi::OsStr::new("pane-run")),
+            Some(bin_path.as_os_str()),
+        );
+        let reporter = crate::herdr::HerdrReporter::with_env(
+            env,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        );
+        let handle = reporter.handle();
+
+        // First: no input channel -> must NOT report blocked.
+        let (source, mut requests) = ChannelPermissionAdmissionSource::channel(2);
+        let source = Arc::new(source);
+        let cancellation = CancellationToken::new();
+        let review_no_input = tokio::spawn({
+            let source = Arc::clone(&source);
+            let cancellation = cancellation.clone();
+            async move {
+                source
+                    .review(
+                        network_permission_request(),
+                        PermissionAdmissionContext::new(cancellation),
+                    )
+                    .await
+            }
+        });
+        let request = requests.recv().await.expect("request arrives");
+        let mut output = Vec::new();
+        review_request(
+            request,
+            None::<&mut UnusedReader>,
+            &mut output,
+            &cancellation,
+            &handle,
+        )
+        .await
+        .expect("no-input review settles");
+        let _ = review_no_input.await.expect("join");
+        assert!(
+            !log_path.exists(),
+            "no-input denial must not emit a blocked Herdr state"
+        );
+
+        // Second: interactive input via duplex -> deterministically observes
+        // `blocked` while waiting for the human answer, then `working` after `yes\n`.
+        let review_interactive = tokio::spawn({
+            let source = Arc::clone(&source);
+            let cancellation = cancellation.clone();
+            async move {
+                source
+                    .review(
+                        network_permission_request(),
+                        PermissionAdmissionContext::new(cancellation),
+                    )
+                    .await
+            }
+        });
+        let request = requests.recv().await.expect("request arrives");
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let review_task = tokio::spawn({
+            let cancellation = cancellation.clone();
+            let handle = handle.clone();
+            async move {
+                let mut input = BufReader::new(reader);
+                let mut output = Vec::new();
+                review_request(
+                    request,
+                    Some(&mut input),
+                    &mut output,
+                    &cancellation,
+                    &handle,
+                )
+                .await
+            }
+        });
+
+        let blocked_log = wait_for_log(&log_path, |log| {
+            log.contains("--state blocked") && log.contains("Approval needed: curl")
+        })
+        .await;
+        assert!(
+            !blocked_log.contains("--state working"),
+            "must remain blocked until user answers:\n{blocked_log}"
+        );
+
+        writer.write_all(b"yes\n").await.expect("write yes");
+        review_task
+            .await
+            .expect("review task join")
+            .expect("interactive review settles");
+        let _ = review_interactive.await.expect("join");
+
+        wait_for_log(&log_path, |log| log.contains("--state working")).await;
+        reporter.release().await;
+
+        let log = std::fs::read_to_string(&log_path).expect("log written");
+        let blocked_pos = log
+            .find("--state blocked")
+            .expect("blocked state should be recorded");
+        let working_pos = log
+            .find("--state working")
+            .expect("working state should be recorded");
+        assert!(
+            blocked_pos < working_pos,
+            "blocked must precede working:\n{log}"
+        );
+        assert!(
+            log.lines()
+                .last()
+                .is_some_and(|line| line.starts_with("pane release-agent pane-run")),
+            "expected release-agent at end:\n{log}"
+        );
     }
 }

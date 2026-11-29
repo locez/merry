@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+pub mod mock_chat;
+
 use serde_json::Value;
 use std::{
     fs,
