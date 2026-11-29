@@ -1,5 +1,6 @@
 use crate::{
-    CompactionConfig, PermissionAdmissionSource, PermissionReviewMode, RuntimeModelRole,
+    AcceptedLocalWorkspaceProcessAdmission, CompactionConfig, PermissionAdmissionSource,
+    PermissionReviewMode, PermissionedProcessRunnerFactory, ProcessRunner, RuntimeModelRole,
     SubagentConfig,
 };
 use merry_llm::{GenerationConfig, ModelName, ModelProvider, ModelRetryPolicy, ReasoningEffort};
@@ -54,6 +55,35 @@ impl InteractivePrimaryModel {
     }
 }
 
+/// Replacement local-workspace process execution lane for subsequent tool
+/// actions in an active interactive run.
+///
+/// Swapping the process runner, admission, and permissioned factory lets the
+/// host toggle sandbox mode or host integrations without restarting the session
+/// or tearing down retained background processes.
+#[derive(Clone)]
+pub struct InteractiveProcessExecutionUpdate {
+    pub(crate) admission: AcceptedLocalWorkspaceProcessAdmission,
+    pub(crate) runner: Arc<dyn ProcessRunner>,
+    pub(crate) permissioned_factory: Arc<dyn PermissionedProcessRunnerFactory>,
+}
+
+impl InteractiveProcessExecutionUpdate {
+    /// Creates a replacement process execution lane update.
+    #[must_use]
+    pub fn new(
+        admission: AcceptedLocalWorkspaceProcessAdmission,
+        runner: Arc<dyn ProcessRunner>,
+        permissioned_factory: Arc<dyn PermissionedProcessRunnerFactory>,
+    ) -> Self {
+        Self {
+            admission,
+            runner,
+            permissioned_factory,
+        }
+    }
+}
+
 /// Runtime settings applied by an interactive run at the next model-request boundary.
 #[derive(Clone, Default)]
 pub struct InteractiveSettingsUpdate {
@@ -66,6 +96,7 @@ pub struct InteractiveSettingsUpdate {
     pub(super) max_parallel_tool_calls: Option<NonZeroUsize>,
     pub(super) permission_review_mode: Option<PermissionReviewMode>,
     pub(super) permission_admission_source: Option<Arc<dyn PermissionAdmissionSource>>,
+    pub(super) process_execution: Option<InteractiveProcessExecutionUpdate>,
 }
 
 impl InteractiveSettingsUpdate {
@@ -137,6 +168,17 @@ impl InteractiveSettingsUpdate {
         source: Arc<dyn PermissionAdmissionSource>,
     ) -> Self {
         self.permission_admission_source = Some(source);
+        self
+    }
+
+    /// Replaces the local-workspace process runner, admission, and permissioned
+    /// factory used by subsequent process tool executions.
+    #[must_use]
+    pub fn with_process_execution(
+        mut self,
+        process_execution: InteractiveProcessExecutionUpdate,
+    ) -> Self {
+        self.process_execution = Some(process_execution);
         self
     }
 }

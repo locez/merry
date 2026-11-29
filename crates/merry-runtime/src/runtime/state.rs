@@ -109,14 +109,13 @@ impl ToolDispatchState {
     }
 }
 
-/// Injected host-process execution lanes and background process board.
-#[derive(Default)]
+/// Injected host-process execution lanes.
+#[derive(Clone, Default)]
 pub(super) struct ProcessExecutionLanes {
     pub(super) low_risk_runner: Option<Arc<dyn ProcessRunner>>,
     pub(super) read_only_shell_runner: Option<Arc<dyn ProcessRunner>>,
     pub(super) accepted_local_workspace_runner: Option<AcceptedLocalWorkspaceProcessRunner>,
     pub(super) permissioned_runner_factory: Option<Arc<dyn PermissionedProcessRunnerFactory>>,
-    pub(super) background_control: Option<Arc<dyn BackgroundProcessControl>>,
 }
 
 /// Permission trust level, review mode, rules, and decision history.
@@ -174,7 +173,8 @@ pub(super) struct RuntimeInner {
     pub(super) models: ModelContextState,
     pub(super) memory: MemoryState,
     pub(super) tools: ToolDispatchState,
-    pub(super) process_lanes: ProcessExecutionLanes,
+    pub(super) process_lanes: RwLock<ProcessExecutionLanes>,
+    pub(super) background_control: Option<Arc<dyn BackgroundProcessControl>>,
     pub(super) permissions: PermissionGovernanceState,
     pub(super) subagents: SubagentState,
 }

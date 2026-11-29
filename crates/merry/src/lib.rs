@@ -119,9 +119,9 @@ pub use merry_runtime::{
     CompactionConfig, CompactionError, CompactionOutcome, CompactionPrompt, FINAL_OUTPUT_TOOL_NAME,
     FileSessionStore, FinalOutput, HistoryRetention, HookDecision, HookError, HookFuture,
     HookInvocation, HookInvocationId, HookPoint, HookRegistry, HookRequest, HookSubscriptions,
-    InteractivePrimaryModel, InteractiveSettingsUpdate, InterruptReason, PromptBlock, PromptError,
-    PromptProfile, QueuedInputId, RuntimeHookHandler, RuntimeModelRole,
-    StructuredOutputRetryPolicy, ToolHookFilter,
+    InteractivePrimaryModel, InteractiveProcessExecutionUpdate, InteractiveSettingsUpdate,
+    InterruptReason, PromptBlock, PromptError, PromptProfile, QueuedInputId, RuntimeHookHandler,
+    RuntimeModelRole, StructuredOutputRetryPolicy, ToolHookFilter,
 };
 pub use profile::{AgentProfile, AgentProfileContext};
 pub use stream::{AgentEventStream, StructuredAgentEventStream, StructuredRunResult};

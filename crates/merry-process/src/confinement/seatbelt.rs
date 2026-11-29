@@ -52,12 +52,6 @@ pub(crate) fn profile(launch: &SandboxLaunch) -> String {
             ));
         }
     }
-    for path in &launch.traverse {
-        lines.push(format!(
-            "(allow file-read-metadata (subpath {escaped}))",
-            escaped = quote(path)
-        ));
-    }
     // Seatbelt evaluates matching rules last-wins, so emitting explicit deny
     // rules after allows still protects private subtrees when a user grants a
     // broader parent directory (such as `~/.local/share` or `~`).
@@ -66,26 +60,41 @@ pub(crate) fn profile(launch: &SandboxLaunch) -> String {
         lines.push(format!("(deny file-read* (subpath {escaped}))"));
         lines.push(format!("(deny file-write* (subpath {escaped}))"));
     }
-    // Product-owned read-only subtrees (such as `$XDG_STATE_HOME/merry/sessions`)
-    // stay readable even when nested under a denied state parent, while writes
-    // remain explicitly denied. Any even deeper denied path (such as a secret
-    // placed inside that subtree) is re-denied last to match most-specific-prefix
+    // Product-owned read-only subtrees (such as `$XDG_STATE_HOME/merry`) stay
+    // readable even when nested under a broader grant or denied parent, while
+    // writes remain explicitly denied. Strictly deeper writable subtrees (such
+    // as durable memory when `XDG_STATE_HOME == XDG_DATA_HOME`) are re-allowed
+    // next, and any even deeper denied path (such as `<state_dir>/providers` or
+    // an external secret file) is re-denied last to match most-specific-prefix
     // precedence.
     for path in &launch.read_only_overrides {
         let escaped = quote(path);
         lines.push(format!("(allow file-read* (subpath {escaped}))"));
         lines.push(format!("(deny file-write* (subpath {escaped}))"));
     }
+    for path in &launch.read_write {
+        if is_same_or_descendant_of_any(path, &launch.read_only_overrides) {
+            let escaped = quote(path);
+            lines.push(format!("(allow file-read* (subpath {escaped}))"));
+            lines.push(format!("(allow file-write* (subpath {escaped}))"));
+        }
+    }
     for path in &launch.deny {
-        if launch.read_only_overrides.iter().any(|ro| {
-            std::path::Path::new(path).starts_with(std::path::Path::new(ro)) && path != ro
-        }) {
+        if is_same_or_descendant_of_any(path, &launch.read_only_overrides) {
             let escaped = quote(path);
             lines.push(format!("(deny file-read* (subpath {escaped}))"));
             lines.push(format!("(deny file-write* (subpath {escaped}))"));
         }
     }
     lines.join("\n")
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn is_same_or_descendant_of_any(path: &str, parents: &[String]) -> bool {
+    let path_ref = std::path::Path::new(path);
+    parents
+        .iter()
+        .any(|parent| path_ref.starts_with(std::path::Path::new(parent)))
 }
 
 #[cfg(any(test, target_os = "macos"))]
@@ -123,7 +132,20 @@ pub(crate) fn build_tokio_command(launch: &SandboxLaunch) -> tokio::process::Com
 
 #[cfg(any(test, target_os = "macos"))]
 fn quote(path: &str) -> String {
-    format!("\"{}\"", path.replace('\\', "\\\\").replace('"', "\\\""))
+    let mut escaped = String::with_capacity(path.len() + 2);
+    escaped.push('"');
+    for ch in path.chars() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            other => escaped.push(other),
+        }
+    }
+    escaped.push('"');
+    escaped
 }
 
 #[cfg(target_os = "macos")]

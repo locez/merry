@@ -230,6 +230,7 @@ pub(crate) async fn run(
             &preferences,
             runtime::TuiSessionLaunch {
                 sandbox_mode: effective_sandbox,
+                configured_sandbox_mode: sandbox_mode,
                 permission_mode: effective_permission_mode,
                 auto_fallback: effective_auto_fallback,
                 configured_permission_mode: permission_mode,

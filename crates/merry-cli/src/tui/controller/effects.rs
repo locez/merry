@@ -429,7 +429,12 @@ pub(super) async fn dispatch_effect(
             Ok(None)
         }
         ControllerEffect::ApplyRuntimePreferences(preferences) => {
-            session.apply_preferences(&preferences).await?;
+            if let Err(error) = session.apply_preferences(&preferences).await {
+                tracing::warn!(error = %error, "failed to apply TUI runtime preferences live");
+                state.restore_preferences(session.last_applied_preferences().clone());
+                state.set_settings_notice(Some(format!("Not applied: {error}")));
+                return Ok(None);
+            }
             preferences_store
                 .save(&preferences)
                 .await

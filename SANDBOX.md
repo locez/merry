@@ -8,13 +8,15 @@ action network switch.
 
 | Flag | Config | Behavior |
 | --- | --- | --- |
-| `--sandbox workspace` | `sandbox = "workspace"` | Default on Linux and macOS. Each action is confined. Fails closed on Windows. |
-| `--sandbox off` | `sandbox = "off"` | Default on Windows. The action runs on the host. Path and network limits in `[permissions]` are not applied. |
+| `--sandbox workspace` | `sandbox = "workspace"` | Default on Linux and macOS. Each action is confined. Fails closed on Windows. Can be toggled live in TUI Settings (`Permissions -> Sandbox`) without restarting. |
+| `--sandbox off` | `sandbox = "off"` | Default on Windows. The action runs on the host. Path and network limits in `[permissions]` are not applied. Can be toggled live in TUI Settings without restarting (unless overridden by a CLI `--sandbox` flag). |
 
 On Linux, workspace mode uses [Landlock](https://docs.kernel.org/userspace-api/landlock.html)
-for the filesystem and a seccomp filter that rejects `AF_INET`, `AF_INET6`, and
-`AF_PACKET` sockets when that action was not granted network. The kernel must
-be able to enforce Landlock. If it cannot, Merry stops and asks you to pass
+for the filesystem (and, on Linux 6.12+, Landlock ABI V6 scoping to block
+cross-domain abstract Unix sockets and signals) plus a seccomp filter that
+rejects `AF_INET`, `AF_INET6`, `AF_PACKET`, and `AF_VSOCK` sockets as well as
+`io_uring_setup` when that action was not granted network. The kernel must be
+able to enforce Landlock. If it cannot, Merry stops and asks you to pass
 `--sandbox off`. It does not silently drop the sandbox.
 
 On macOS, workspace mode uses Seatbelt through `/usr/bin/sandbox-exec -p`.
@@ -41,32 +43,53 @@ when that directory is absolute and different. `~/.git-credentials` is not
 granted.
 
 Writable: the workspace, `/tmp`, `/var/tmp`, `/dev`, `/dev/shm`, `/dev/pts`,
-`TMPDIR`, the Cargo registry and git database, the XDG cache, Merry's own
-non-secret config directory (`$XDG_CONFIG_HOME/merry`, default
-`~/.config/merry`), configured `[skills] roots` (default
-`~/.config/merry/skills`), and durable memory at `$XDG_DATA_HOME/merry/memory`
-(default `~/.local/share/merry/memory`). The config, skill, and memory grants
-stay writable when the workspace itself is read-only. Cargo `bin` and rustup
-toolchains are read-only.
+`TMPDIR`, existing Cargo registry/git and explicit dev-tool cache subdirectories
+under `$XDG_CACHE_HOME` (such as `ccache`, `sccache`, `clang`, `go-build`,
+`pip`, `uv`, `pypoetry`, `ruff`, `mypy`, `npm`, `pnpm`, `yarn`, `node-gyp`,
+`deno`, `nix` — never the entire `~/.cache` tree, and never pre-created when
+absent), configured `[skills] roots` (default `~/.config/merry/skills`), and
+durable memory at `$XDG_DATA_HOME/merry/memory` (default
+`~/.local/share/merry/memory`). The skill and memory grants stay writable when
+the workspace itself is read-only. Cargo `bin` and rustup toolchains are
+read-only.
 
 The rest of the home directory can be traversed so those granted paths can be
-opened. It is not listed or read. Session journals and compacted archives under
-`$XDG_STATE_HOME/merry/sessions` (default `~/.local/state/merry/sessions`) are
-readable by default in both the process sandbox and `read_file`, while remaining
-strictly non-writable so actions cannot tamper with live journals or session
-locks. Private keys, `~/.aws`, `~/.config/gh`, the rest of Merry's state under
-`$XDG_STATE_HOME/merry` (such as `workspace-trust.json`, `tui-preferences.toml`,
-and logs), and provider credentials under `$XDG_DATA_HOME/merry/providers`
-(default `~/.local/share/merry/providers`) stay out of both the process sandbox
-and in-process file tools (`read_file` and `apply_patch`). Provider definitions
-and credentials are not stored in `config.toml`; they live in
+opened. It is not listed or read. Merry's config directory
+(`$XDG_CONFIG_HOME/merry`, defaulting to `~/.config/merry` on Linux/macOS and
+`%APPDATA%\merry` on Windows — containing `config.toml`) and runtime state
+directory (`$XDG_STATE_HOME/merry`, defaulting to `~/.local/state/merry` on
+Linux/macOS and `%LOCALAPPDATA%\merry` on Windows — including `sessions/`,
+`input-history/`, and `logs/`) are readable by default in both the process
+sandbox and `read_file` so Merry can inspect its configuration and review its
+own history, while remaining non-writable by default so ordinary actions cannot
+tamper with `config.toml`, live session journals, locks, `workspace-trust.json`,
+or `tui-preferences.toml` (configured `[skills] roots` under the config
+directory stay writable via deeper allow rules). A process action may still
+request direct write access on a specific read-only config/state path for
+permission review: if approved, that write grant applies only to that single
+action (never retained across the session); requesting a broader parent
+directory (such as `~/.local/state`, `~/.config`, `~/.local/share`, or `~`)
+that covers any denied or protected read-only Merry directory is rejected
+before review. Explicit `readwrite_paths` entries in `config.toml` override
+the default read-only protection for that path. Private keys, `~/.aws`,
+`~/.config/gh`, and provider credentials under `$XDG_DATA_HOME/merry/providers` (default
+`~/.local/share/merry/providers` on Linux/macOS and
+`%LOCALAPPDATA%\merry\providers` on Windows) stay out of both the process
+sandbox and in-process file tools (`read_file` and `apply_patch`). Provider
+definitions and credentials are not stored in `config.toml`; they live in
 `$XDG_DATA_HOME/merry/providers/` (edited in Merry Settings or directly on
-disk). The config, skill, and memory grants do not include those credential or
-state directories. If a user explicitly grants a broad parent directory (such
+disk). The skill and memory grants do not include those credential directories,
+and on platforms where `providers/` and `memory/` share the same parent
+directory as state (such as Windows `%LOCALAPPDATA%\merry`),
+most-specific-prefix precedence keeps `providers/` denied while keeping
+`memory/` writable. If a user explicitly grants a broad parent directory (such
 as `~/.local/share` or `~`), Merry still starts rather than blocking the user:
-macOS Seatbelt continues denying those private subtrees (while keeping
-`sessions/` read-only), while Linux Landlock logs a warning because Landlock
-cannot subtract a subdirectory from an allowed parent.
+macOS Seatbelt continues denying those private subtrees (while keeping the
+config and state directories read-only and configured skill/memory roots
+writable), while Linux Landlock logs a warning because Landlock cannot subtract
+a subdirectory from an allowed parent. In the TUI, changing Sandbox, Network,
+or host integration toggles in Settings applies immediately to subsequent
+commands without exiting and resuming.
 
 Network is off for an ordinary action. After permission review approves
 `network: true` for that action, the seccomp filter is not installed. The next

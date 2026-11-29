@@ -1,10 +1,10 @@
 //! Host-process execution backend and workspace sandbox entrypoints.
 
 pub use merry_process::{
-    DEFAULT_REMOVED_ENV_PREFIX, GpgAgentSockets, LocalProcessBackend, ProcessBackend,
-    ProcessBackendError, ProcessBackendMode, ProcessBackendOptions, ProcessEnvIsolation,
-    ProcessSession, default_development_path_rules, default_development_path_rules_with_env,
-    probe_workspace_sandbox,
+    DEFAULT_REMOVED_ENV_PREFIX, GpgAgentSockets, LiveProcessBackend, LocalProcessBackend,
+    ProcessBackend, ProcessBackendError, ProcessBackendMode, ProcessBackendOptions,
+    ProcessEnvIsolation, ProcessSession, default_development_path_rules,
+    default_development_path_rules_with_env, probe_workspace_sandbox,
 };
 pub use merry_runtime::{
     AcceptedLocalWorkspaceProcessAdmission, BackgroundProcessId, BackgroundProcessOutput,

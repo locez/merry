@@ -56,6 +56,11 @@ impl TokioProcessRunner {
         }
     }
 
+    pub(crate) fn with_background(mut self, background: BackgroundSupervisor) -> Self {
+        self.background = background;
+        self
+    }
+
     /// Sets the environment isolation policy applied before spawning child
     /// processes.
     pub fn with_env_isolation(

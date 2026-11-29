@@ -949,13 +949,13 @@ impl RuntimeBuilder {
                     hook_handler: self.hook_handler,
                     bridge_hook_subscriptions: self.bridge_hook_subscriptions,
                 },
-                process_lanes: ProcessExecutionLanes {
+                process_lanes: RwLock::new(ProcessExecutionLanes {
                     low_risk_runner: self.low_risk_process_runner,
                     read_only_shell_runner: self.read_only_shell_process_runner,
                     accepted_local_workspace_runner: self.accepted_local_workspace_process_runner,
                     permissioned_runner_factory: self.permissioned_process_runner_factory,
-                    background_control: self.background_process_control,
-                },
+                }),
+                background_control: self.background_process_control,
                 permissions: PermissionGovernanceState {
                     trust_level: self.runtime_trust_level,
                     review_mode: RwLock::new(self.permission_review_mode),

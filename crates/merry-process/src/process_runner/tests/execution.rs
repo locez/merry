@@ -765,6 +765,174 @@ except OSError:
     assert!(stdout.contains("DENIED_UNIX=DENIED"), "{stdout}");
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn permission_review_never_creates_placeholder_directory_for_nonexistent_file_and_writes_existing_file()
+ {
+    let root = tempfile::tempdir_in(fixture_root()).expect("fixture root outside /tmp");
+    let workspace = root.path().join("workspace");
+    let outside_dir = root.path().join("outside");
+    std::fs::create_dir_all(&workspace).expect("workspace");
+    std::fs::create_dir_all(&outside_dir).expect("outside dir");
+    let nonexistent_file = outside_dir.join("merry-test.txt");
+    let existing_file = outside_dir.join("existing.txt");
+    let sibling_file = outside_dir.join("sibling.txt");
+    std::fs::write(&existing_file, "before\n").expect("seed existing file");
+    std::fs::write(&sibling_file, "untouched\n").expect("seed sibling file");
+
+    let context = ProcessRunnerContext::new(CancellationToken::new());
+
+    // 1. Non-existent PermissionReview file path must NEVER be turned into a
+    //    stray placeholder directory on disk and must fail with a clear Landlock error.
+    let nonexistent_runner = WorkspaceProcessRunner::new_at_workspace_root(&workspace)
+        .with_path_rules([PathAccessRule::new(
+            nonexistent_file.clone(),
+            PathAccess::ReadWrite,
+            PathAccessRuleSource::PermissionReview,
+        )]);
+    let write_nonexistent = ProcessActionIntent::new(
+        vec![
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            format!("printf 'hello' > '{}'", nonexistent_file.display()),
+        ],
+        None,
+        ProcessEnvPolicy::empty(),
+        None,
+        4096,
+        4096,
+    )
+    .expect("intent");
+    let err = nonexistent_runner
+        .run(write_nonexistent, context.clone())
+        .await
+        .expect_err("non-existent Landlock PermissionReview path must fail cleanly");
+    assert!(
+        err.to_string().contains("non-existent path"),
+        "expected actionable Landlock error, got: {err}"
+    );
+    assert!(
+        !nonexistent_file.exists(),
+        "sandbox setup must never create a placeholder directory at `{}`",
+        nonexistent_file.display()
+    );
+
+    // 2. Existing PermissionReview file path grants write access to that exact
+    //    file inode without exposing sibling files.
+    let existing_runner = WorkspaceProcessRunner::new_at_workspace_root(&workspace)
+        .with_path_rules([PathAccessRule::new(
+            existing_file.clone(),
+            PathAccess::ReadWrite,
+            PathAccessRuleSource::PermissionReview,
+        )]);
+    let write_existing = run_shell(
+        &existing_runner,
+        &format!("printf 'after\\n' > '{}'", existing_file.display()),
+        &context,
+    )
+    .await;
+    assert_eq!(
+        write_existing.status(),
+        ProcessExitStatus::Exited(0),
+        "stderr={}",
+        write_existing.stderr_text()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&existing_file).expect("read updated file"),
+        "after\n"
+    );
+
+    let touch_sibling = run_shell(
+        &existing_runner,
+        &format!("printf 'bad\\n' > '{}'", sibling_file.display()),
+        &context,
+    )
+    .await;
+    assert_ne!(touch_sibling.status(), ProcessExitStatus::Exited(0));
+    assert_eq!(
+        std::fs::read_to_string(&sibling_file).expect("sibling must stay untouched"),
+        "untouched\n"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_landlock_blocks_ungranted_elf_execution_cwd_escape_and_hides_policy_stdin() {
+    use std::os::unix::fs::symlink;
+
+    if crate::probe_workspace_sandbox().is_err() {
+        return;
+    }
+
+    let root = tempfile::tempdir_in(fixture_root()).expect("fixture root");
+    let workspace = root.path().join("workspace");
+    let outside = root.path().join("outside");
+    std::fs::create_dir_all(&workspace).expect("workspace");
+    std::fs::create_dir_all(&outside).expect("outside");
+    std::fs::write(outside.join("secret.txt"), "top-secret\n").expect("secret");
+    symlink(&outside, workspace.join("escape")).expect("symlink escape");
+
+    let sh_source = std::fs::canonicalize("/bin/sh").expect("canonical /bin/sh");
+    let outside_bin = outside.join("ungranted-sh");
+    std::fs::copy(&sh_source, &outside_bin).expect("copy sh outside workspace");
+
+    let runner = WorkspaceProcessRunner::new_at_workspace_root(&workspace);
+    let context = ProcessRunnerContext::new(CancellationToken::new());
+
+    // 1. Stdin policy pipe must be replaced with /dev/null before exec, so the
+    //    sandboxed command never observes the serialized SandboxLaunch JSON.
+    let stdin_check = run_shell(&runner, "cat", &context).await;
+    assert_eq!(stdin_check.status(), ProcessExitStatus::Exited(0));
+    assert!(
+        stdin_check.stdout_text().is_empty(),
+        "sandboxed command stdin must be /dev/null, got: {}",
+        stdin_check.stdout_text()
+    );
+
+    // 2. Executing an ELF binary outside allowed directories must be denied by
+    //    Landlock (proving `/` no longer carries `AccessFs::Execute`).
+    let exec_outside = run_shell(
+        &runner,
+        &format!("'{}' -c 'echo escaped'", outside_bin.display()),
+        &context,
+    )
+    .await;
+    assert_ne!(
+        exec_outside.status(),
+        ProcessExitStatus::Exited(0),
+        "ungranted ELF binary must not be executable: stdout={:?} stderr={:?}",
+        exec_outside.stdout_text(),
+        exec_outside.stderr_text()
+    );
+    assert!(!exec_outside.stdout_text().contains("escaped"));
+
+    // 3. A symlink inside the workspace used as `cwd` must be rejected before
+    //    launch instead of granting its target directory outside the workspace.
+    let escape_intent = ProcessActionIntent::new(
+        vec![
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            "cat secret.txt".to_owned(),
+        ],
+        Some("escape".to_owned()),
+        ProcessEnvPolicy::empty(),
+        None,
+        4096,
+        4096,
+    )
+    .expect("escape intent");
+    let escape_error = runner
+        .run(escape_intent, context)
+        .await
+        .expect_err("cwd symlink escape must fail closed");
+    assert!(
+        escape_error
+            .to_string()
+            .contains("resolves outside the workspace root"),
+        "{escape_error}"
+    );
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn run_shell(
     runner: &WorkspaceProcessRunner,

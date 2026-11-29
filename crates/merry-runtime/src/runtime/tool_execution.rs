@@ -234,6 +234,7 @@ pub(super) async fn execute_tool_call_with_active_permit(
         });
     }
 
+    let process_lanes = inner.process_lanes.read().await.clone();
     let (policy_decision, allowed_proposal) = match evaluate_tool_admission(
         &ToolAdmissionInput {
             pending: &pending,
@@ -242,7 +243,7 @@ pub(super) async fn execute_tool_call_with_active_permit(
             allow_low_risk_workspace_patches: inner.tools.allow_low_risk_workspace_patches,
             plan_mode_active,
             fully_trusted,
-            process_lanes: &inner.process_lanes,
+            process_lanes: &process_lanes,
         },
         proposal,
     ) {

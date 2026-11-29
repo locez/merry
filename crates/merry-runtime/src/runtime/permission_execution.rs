@@ -101,7 +101,13 @@ async fn execute_permissioned_process_request(
     context: ToolExecutionContext,
     attribute_plan_effect: bool,
 ) -> Result<Vec<RuntimeJournalEvent>, RuntimeError> {
-    let Some(runner_factory) = inner.process_lanes.permissioned_runner_factory.clone() else {
+    let Some(runner_factory) = inner
+        .process_lanes
+        .read()
+        .await
+        .permissioned_runner_factory
+        .clone()
+    else {
         let outcome = permission_blocked_outcome(
             pending,
             "permissioned process execution is not configured for this runtime",

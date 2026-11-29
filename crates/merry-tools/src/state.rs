@@ -54,13 +54,31 @@ impl WorkspaceToolState {
         if !forbidden_paths.iter().any(|path| path == ".git") {
             forbidden_paths.push(".git".to_owned());
         }
+        let writable_product_roots = config
+            .host_path_policy
+            .product_writable_config()
+            .iter()
+            .cloned()
+            .chain(
+                config
+                    .host_path_policy
+                    .durable_memory_root()
+                    .map(PathBuf::from),
+            )
+            .chain(
+                config
+                    .durable_memory
+                    .as_ref()
+                    .map(|memory| memory.layout().root().to_path_buf()),
+            );
         let host_path_policy = HostPathPolicy::new()
             .with_denied(normalize_host_paths(
                 config.host_path_policy.denied().iter().cloned(),
             ))
             .with_product_readonly(normalize_host_paths(
                 config.host_path_policy.product_readonly().iter().cloned(),
-            ));
+            ))
+            .with_product_writable_config(normalize_host_paths(writable_product_roots));
 
         Ok(Self {
             root,
@@ -107,7 +125,7 @@ impl WorkspaceToolState {
     }
 
     /// Returns whether `path` falls inside an effective Merry-owned read-only
-    /// product tree (such as `$XDG_STATE_HOME/merry/sessions`).
+    /// product tree (such as `$XDG_STATE_HOME/merry`).
     pub(crate) fn is_readonly_product_path(&self, path: &std::path::Path) -> bool {
         if self.host_path_policy.product_readonly().is_empty() {
             return false;

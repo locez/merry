@@ -271,3 +271,208 @@ fn permissioned_factory_rejects_requested_path_under_configured_deny() {
             .contains("denied by configured path policy")
     );
 }
+
+#[test]
+fn permissioned_factory_blocks_parent_bypasses_and_keeps_product_readonly_writes_action_scoped() {
+    let state_dir = PathBuf::from("/home/alice/.local/state/merry");
+    let providers_dir = PathBuf::from("/home/alice/.local/share/merry/providers");
+    let session = ProcessSessionPermissions::new();
+    let session_view = session.view();
+    let base_rules = [
+        PathAccessRule::new(
+            state_dir.clone(),
+            PathAccess::ReadOnly,
+            PathAccessRuleSource::ProductReadOnly,
+        ),
+        PathAccessRule::new(
+            providers_dir.clone(),
+            PathAccess::Deny,
+            PathAccessRuleSource::ProductPrivate,
+        ),
+    ];
+    let factory = WorkspaceProcessRunnerFactory::new_at_workspace_root("/workspace/merry")
+        .with_path_rules(base_rules.clone())
+        .with_session_permissions(session.clone());
+    let base_runner = WorkspaceProcessRunner::new_at_workspace_root("/workspace/merry")
+        .with_path_rules(base_rules)
+        .with_session_permissions(session);
+
+    // Reading inside ProductReadOnly is already satisfied without review.
+    let read_state = permission_request(json!({
+        "requested": {
+            "paths": [{ "path": "/home/alice/.local/state/merry/sessions", "access": "ro" }]
+        },
+        "for_action": { "command": "ls /home/alice/.local/state/merry/sessions", "cwd": "." }
+    }));
+    assert!(
+        factory
+            .request_capabilities_are_satisfied(&read_state)
+            .expect("read-only state query should succeed")
+    );
+
+    // Parent-directory write request covering ProductReadOnly must be rejected.
+    let parent_state_write = permission_request(json!({
+        "requested": {
+            "paths": [{ "path": "/home/alice/.local/state", "access": "rw" }]
+        },
+        "for_action": { "command": "touch /home/alice/.local/state/merry/x", "cwd": "." }
+    }));
+    let parent_ro_err = factory
+        .validate_request(&parent_state_write)
+        .expect_err("parent rw request covering ProductReadOnly must be rejected");
+    assert!(
+        parent_ro_err
+            .to_string()
+            .contains("covers Merry protected read-only path"),
+        "{parent_ro_err}"
+    );
+
+    // Parent-directory read or write request covering ProductPrivate (providers/) must be rejected.
+    for (parent, access) in [
+        ("/home/alice/.local/share", "ro"),
+        ("/home/alice/.local/share", "rw"),
+        ("/home/alice", "ro"),
+        ("/home/alice", "rw"),
+    ] {
+        let req = permission_request(json!({
+            "requested": {
+                "paths": [{ "path": parent, "access": access }]
+            },
+            "for_action": { "command": "ls", "cwd": "." }
+        }));
+        let err = factory
+            .validate_request(&req)
+            .expect_err("ancestor of ProductPrivate deny must be rejected");
+        assert!(
+            err.to_string().contains("covers denied path"),
+            "parent={parent} access={access}: {err}"
+        );
+    }
+
+    // Direct write on ProductReadOnly requires review, works for that ONE action,
+    // and is never retained in session permissions.
+    let write_logs = permission_request(json!({
+        "requested": {
+            "paths": [{ "path": "/home/alice/.local/state/merry/logs", "access": "rw" }]
+        },
+        "for_action": { "command": "touch /home/alice/.local/state/merry/logs/note", "cwd": "." }
+    }));
+    assert!(
+        !factory
+            .request_capabilities_are_satisfied(&write_logs)
+            .expect("write query on ProductReadOnly must require review")
+    );
+    factory
+        .validate_request(&write_logs)
+        .expect("direct write on ProductReadOnly should be reviewable");
+    let approved_runner = factory.runner_for(&write_logs);
+    let _ = approved_runner;
+    assert!(
+        session_view
+            .snapshot()
+            .expect("session snapshot")
+            .path_rules()
+            .is_empty(),
+        "approved write on ProductReadOnly must stay action-scoped and never persist in session"
+    );
+    assert!(
+        !factory
+            .request_capabilities_are_satisfied(&write_logs)
+            .expect("subsequent write on ProductReadOnly must still require review")
+    );
+    let follow_up_launch = base_runner
+        .plan_for(request_process_intent(&write_logs))
+        .expect("subsequent base launch");
+    assert!(contains_path(
+        follow_up_launch.read_only(),
+        "/home/alice/.local/state/merry"
+    ));
+    assert!(!contains_path(
+        follow_up_launch.read_write(),
+        "/home/alice/.local/state/merry"
+    ));
+    assert!(!contains_path(
+        follow_up_launch.read_write(),
+        "/home/alice/.local/state/merry/logs"
+    ));
+
+    // Verify the one-shot runner itself actually receives read_write for the approved target.
+    let raw_factory = WorkspaceProcessRunnerFactory::new_at_workspace_root("/workspace/merry")
+        .with_path_rules([PathAccessRule::new(
+            state_dir.clone(),
+            PathAccess::ReadOnly,
+            PathAccessRuleSource::ProductReadOnly,
+        )]);
+    let direct_state_write = permission_request(json!({
+        "requested": {
+            "paths": [{ "path": "/home/alice/.local/state/merry", "access": "rw" }]
+        },
+        "for_action": { "command": "touch /home/alice/.local/state/merry/note", "cwd": "." }
+    }));
+    let approved_launch = raw_factory
+        .build_runner(&direct_state_write)
+        .plan_for(request_process_intent(&direct_state_write))
+        .expect("approved direct write launch");
+    assert!(contains_path(
+        approved_launch.read_write(),
+        "/home/alice/.local/state/merry"
+    ));
+
+    // Nested secret inside ProductReadOnly blocks both direct reads and parent writes.
+    let nested_secret = state_dir.join("external.key");
+    let nested_factory = WorkspaceProcessRunnerFactory::new_at_workspace_root("/workspace/merry")
+        .with_path_rules([
+            PathAccessRule::new(
+                state_dir.clone(),
+                PathAccess::ReadOnly,
+                PathAccessRuleSource::ProductReadOnly,
+            ),
+            PathAccessRule::new(
+                nested_secret,
+                PathAccess::Deny,
+                PathAccessRuleSource::ProductPrivate,
+            ),
+        ]);
+    let read_nested_secret = permission_request(json!({
+        "requested": {
+            "paths": [{ "path": "/home/alice/.local/state/merry/external.key", "access": "ro" }]
+        },
+        "for_action": { "command": "cat /home/alice/.local/state/merry/external.key", "cwd": "." }
+    }));
+    let secret_err = nested_factory
+        .validate_request(&read_nested_secret)
+        .expect_err("nested ProductPrivate deny inside ProductReadOnly must stay rejected");
+    assert!(
+        secret_err
+            .to_string()
+            .contains("denied by configured path policy")
+    );
+    let state_write_covering_secret = nested_factory
+        .validate_request(&direct_state_write)
+        .expect_err("writing state_dir when it contains a denied secret must be rejected");
+    assert!(
+        state_write_covering_secret
+            .to_string()
+            .contains("covers denied path")
+    );
+
+    // Explicit user config.toml `readwrite_paths` overrides default ProductReadOnly.
+    let user_rw_factory = WorkspaceProcessRunnerFactory::new_at_workspace_root("/workspace/merry")
+        .with_path_rules([
+            PathAccessRule::new(
+                state_dir.clone(),
+                PathAccess::ReadOnly,
+                PathAccessRuleSource::ProductReadOnly,
+            ),
+            PathAccessRule::new(
+                state_dir,
+                PathAccess::ReadWrite,
+                PathAccessRuleSource::TrustedGlobalConfig,
+            ),
+        ]);
+    assert!(
+        user_rw_factory
+            .request_capabilities_are_satisfied(&direct_state_write)
+            .expect("explicit config.toml readwrite_paths should override default ProductReadOnly")
+    );
+}

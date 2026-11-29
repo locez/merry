@@ -1,7 +1,7 @@
 use super::SandboxLaunch;
 use landlock::{
     ABI, Access, AccessFs, CompatLevel, Compatible, Ruleset, RulesetAttr, RulesetCreatedAttr,
-    RulesetStatus,
+    RulesetStatus, Scope,
 };
 use seccompiler::{
     SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter, SeccompRule,
@@ -27,20 +27,31 @@ pub(super) fn apply(launch: &SandboxLaunch) -> Result<(), String> {
 }
 
 fn apply_landlock(launch: &SandboxLaunch) -> Result<(), String> {
-    let abi = ABI::V5;
+    for path in &launch.required_paths {
+        if !std::path::Path::new(path).exists() {
+            return Err(format!(
+                "Linux Landlock cannot grant access to non-existent path `{path}` (grant an existing parent directory if safe, create the target first, or toggle Sandbox off in TUI Settings)"
+            ));
+        }
+    }
+    // Use ABI::V6 with BestEffort compatibility: kernels < 6.12 gracefully mask
+    // down to their supported filesystem ABI, while 6.12+ also scopes out
+    // cross-domain abstract Unix sockets (e.g. X11) and host signals.
+    let abi = ABI::V6;
     let ruleset = Ruleset::default()
+        .set_compatibility(CompatLevel::BestEffort)
         .handle_access(AccessFs::from_all(abi))
         .map_err(|error| error.to_string())?
-        .create()
+        .scope(Scope::from_all(abi))
         .map_err(|error| error.to_string())?
-        .set_compatibility(CompatLevel::BestEffort);
+        .create()
+        .map_err(|error| error.to_string())?;
+    // Do NOT add `launch.traverse` with `AccessFs::Execute`: Landlock never
+    // requires ancestor rules for directory traversal, and granting
+    // `AccessFs::Execute` on `/` would recursively allow `execve` on ELF
+    // binaries anywhere on the host, including ungranted or denied directories.
     let ruleset = add_paths(ruleset, &launch.read_only, AccessFs::from_read(abi))?;
     let ruleset = add_paths(ruleset, &launch.read_write, AccessFs::from_all(abi))?;
-    let ruleset = add_paths(
-        ruleset,
-        &launch.traverse,
-        landlock::BitFlags::from(AccessFs::Execute),
-    )?;
     let status = ruleset
         .restrict_self()
         .map_err(|error| format!("Landlock restriction failed: {error}"))?;
@@ -78,8 +89,13 @@ fn apply_network_seccomp() -> Result<(), String> {
             deny(libc::AF_INET as u64)?,
             deny(libc::AF_INET6 as u64)?,
             deny(libc::AF_PACKET as u64)?,
+            deny(libc::AF_VSOCK as u64)?,
         ],
     );
+    // Block `io_uring_setup` when network is denied: Linux 5.19+ supports
+    // `IORING_OP_SOCKET`, which creates IP sockets inside the kernel without
+    // going through `SYS_socket`.
+    rules.insert(libc::SYS_io_uring_setup, vec![]);
     let arch = seccompiler::TargetArch::try_from(std::env::consts::ARCH)
         .map_err(|error| error.to_string())?;
     let filter = SeccompFilter::new(

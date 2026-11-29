@@ -385,15 +385,32 @@ fn seatbelt_profile_emits_deny_rules_after_allows_for_product_private() {
 }
 
 #[test]
-fn seatbelt_and_launch_keep_sessions_readonly_inside_denied_state_dir() {
+fn seatbelt_and_launch_keep_state_dir_readonly_while_honoring_deeper_memory_and_denied_secrets() {
     let environment =
         WorkspaceProcessEnvironment::new("/usr/bin", "/home/alice", "/tmp").expect("environment");
-    let state_dir = PathBuf::from("/home/alice/.local/state/merry");
-    let sessions_dir = state_dir.join("sessions");
-    let nested_secret = sessions_dir.join("external.key");
+    let home = PathBuf::from("/home/alice");
+    let state_dir = home.join(".local/state/merry");
+    let nested_memory = state_dir.join("memory");
+    let nested_providers = state_dir.join("providers");
+    let nested_secret = state_dir.join("external.key");
     let rules = [
         PathAccessRule::new(
+            home.clone(),
+            PathAccess::ReadWrite,
+            PathAccessRuleSource::TrustedGlobalConfig,
+        ),
+        PathAccessRule::new(
             state_dir.clone(),
+            PathAccess::ReadOnly,
+            PathAccessRuleSource::ProductReadOnly,
+        ),
+        PathAccessRule::new(
+            nested_memory.clone(),
+            PathAccess::ReadWrite,
+            PathAccessRuleSource::DurableMemory,
+        ),
+        PathAccessRule::new(
+            nested_providers.clone(),
             PathAccess::Deny,
             PathAccessRuleSource::ProductPrivate,
         ),
@@ -401,11 +418,6 @@ fn seatbelt_and_launch_keep_sessions_readonly_inside_denied_state_dir() {
             nested_secret.clone(),
             PathAccess::Deny,
             PathAccessRuleSource::ProductPrivate,
-        ),
-        PathAccessRule::new(
-            sessions_dir.clone(),
-            PathAccess::ReadOnly,
-            PathAccessRuleSource::ProductReadOnly,
         ),
     ];
     let launch = prepare_launch(
@@ -416,33 +428,38 @@ fn seatbelt_and_launch_keep_sessions_readonly_inside_denied_state_dir() {
         &rules,
         true,
     )
-    .expect("read-only sessions under denied state_dir should prepare cleanly");
+    .expect("read-only state_dir with nested memory and denied secrets should prepare cleanly");
 
-    let sessions_str = sessions_dir.to_string_lossy().into_owned();
     let state_str = state_dir.to_string_lossy().into_owned();
-    assert!(launch.read_only().contains(&sessions_str));
-    assert!(!launch.read_only().contains(&state_str));
+    let memory_str = nested_memory.to_string_lossy().into_owned();
+    assert!(launch.read_only().contains(&state_str));
     assert!(!launch.read_write().contains(&state_str));
-    assert!(!launch.read_write().contains(&sessions_str));
+    assert!(launch.read_write().contains(&memory_str));
 
     let profile = super::seatbelt::profile(&launch);
-    let deny_state_idx = profile
-        .find("(deny file-read* (subpath \"/home/alice/.local/state/merry\"))")
-        .expect("state dir read deny");
-    let allow_sessions_read_idx = profile
-        .rfind("(allow file-read* (subpath \"/home/alice/.local/state/merry/sessions\"))")
-        .expect("sessions dir read allow override");
-    let deny_sessions_write_idx = profile
-        .rfind("(deny file-write* (subpath \"/home/alice/.local/state/merry/sessions\"))")
-        .expect("sessions dir write deny");
+    let allow_home_write_idx = profile
+        .find("(allow file-write* (subpath \"/home/alice\"))")
+        .expect("broad home write grant");
+    let allow_state_read_idx = profile
+        .rfind("(allow file-read* (subpath \"/home/alice/.local/state/merry\"))")
+        .expect("state dir read allow override");
+    let deny_state_write_idx = profile
+        .rfind("(deny file-write* (subpath \"/home/alice/.local/state/merry\"))")
+        .expect("state dir write deny");
+    let allow_memory_write_idx = profile
+        .rfind("(allow file-write* (subpath \"/home/alice/.local/state/merry/memory\"))")
+        .expect("nested durable memory write allow");
+    let deny_providers_read_idx = profile
+        .rfind("(deny file-read* (subpath \"/home/alice/.local/state/merry/providers\"))")
+        .expect("nested providers under state_dir must be re-denied last");
     let deny_nested_secret_idx = profile
-        .rfind(
-            "(deny file-read* (subpath \"/home/alice/.local/state/merry/sessions/external.key\"))",
-        )
-        .expect("nested secret under sessions must be re-denied last");
-    assert!(allow_sessions_read_idx > deny_state_idx);
-    assert!(deny_sessions_write_idx > deny_state_idx);
-    assert!(deny_nested_secret_idx > allow_sessions_read_idx);
+        .rfind("(deny file-read* (subpath \"/home/alice/.local/state/merry/external.key\"))")
+        .expect("nested secret under state_dir must be re-denied last");
+    assert!(deny_state_write_idx > allow_home_write_idx);
+    assert!(allow_state_read_idx > allow_home_write_idx);
+    assert!(allow_memory_write_idx > deny_state_write_idx);
+    assert!(deny_providers_read_idx > allow_memory_write_idx);
+    assert!(deny_nested_secret_idx > allow_memory_write_idx);
 }
 
 #[cfg(target_os = "linux")]
@@ -453,13 +470,29 @@ fn proc_self_exe_remains_executable_after_unlinking_running_binary() {
     let sh_copy = temp.path().join("ephemeral-sh");
     fs::copy(&sh_source, &sh_copy).expect("copy sh binary");
 
-    let output = Command::new(&sh_copy)
-        .arg("-c")
-        .arg("rm -f \"$1\" && exec /proc/self/exe -c 'printf still-alive'")
-        .arg("ephemeral-sh")
-        .arg(&sh_copy)
-        .output()
-        .expect("spawn copied shell");
+    // In a multi-threaded `cargo test` binary, another test thread can `fork()`
+    // while `fs::copy` holds a writable fd to `sh_copy`, leaving that fd open
+    // in the child until its `execve()` closes `O_CLOEXEC` descriptors. Retry
+    // briefly on Linux's transient `ETXTBSY` (`ExecutableFileBusy`).
+    let mut attempts = 0_u8;
+    let output = loop {
+        match Command::new(&sh_copy)
+            .arg("-c")
+            .arg("rm -f \"$1\" && exec /proc/self/exe -c 'printf still-alive'")
+            .arg("ephemeral-sh")
+            .arg(&sh_copy)
+            .output()
+        {
+            Ok(output) => break output,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 50 =>
+            {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(error) => panic!("spawn copied shell: {error}"),
+        }
+    };
 
     assert!(
         output.status.success(),
@@ -470,5 +503,234 @@ fn proc_self_exe_remains_executable_after_unlinking_running_binary() {
     assert!(
         !sh_copy.exists(),
         "copied binary should have been unlinked before re-exec"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cwd_symlink_escaping_workspace_root_is_rejected() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir_in(fixture_root()).expect("fixture root");
+    let workspace = root.path().join("workspace");
+    let outside = root.path().join("outside-secrets");
+    fs::create_dir_all(&workspace).expect("workspace");
+    fs::create_dir_all(&outside).expect("outside");
+    symlink(&outside, workspace.join("escape")).expect("symlink escape");
+
+    let environment =
+        WorkspaceProcessEnvironment::new("/usr/bin", root.path(), "/tmp").expect("environment");
+    let intent = merry_runtime::ProcessActionIntent::new(
+        vec!["pwd".to_owned()],
+        Some("escape".to_owned()),
+        merry_runtime::ProcessEnvPolicy::empty(),
+        None,
+        1024,
+        1024,
+    )
+    .expect("intent");
+
+    for writable in [true, false] {
+        let error = prepare_launch(&intent, &workspace, &environment, false, &[], writable)
+            .expect_err("cwd symlink pointing outside workspace must be rejected");
+        assert!(
+            error
+                .to_string()
+                .contains("resolves outside the workspace root"),
+            "{error}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn gpg_agent_grants_only_validated_native_socket_never_auxiliary_sockets() {
+    use std::os::unix::net::UnixListener;
+
+    let root = tempfile::tempdir_in(fixture_root()).expect("fixture root");
+    let gpg_home = root.path().join("gnupg");
+    fs::create_dir_all(&gpg_home).expect("gpg home");
+    let native = gpg_home.join("S.gpg-agent");
+    let ssh_aux = gpg_home.join("S.gpg-agent.ssh");
+    let extra_aux = gpg_home.join("S.gpg-agent.extra");
+    let keyboxd_aux = gpg_home.join("S.keyboxd");
+    let _listeners = [
+        UnixListener::bind(&native).expect("bind native"),
+        UnixListener::bind(&ssh_aux).expect("bind ssh aux"),
+        UnixListener::bind(&extra_aux).expect("bind extra aux"),
+        UnixListener::bind(&keyboxd_aux).expect("bind keyboxd aux"),
+    ];
+
+    let sockets = crate::GpgAgentSockets::new(&gpg_home, &native)
+        .expect("gpg sockets")
+        .with_auxiliary_sockets([ssh_aux.clone(), extra_aux.clone(), keyboxd_aux.clone()])
+        .expect("auxiliary sockets");
+    let environment = WorkspaceProcessEnvironment::new("/usr/bin", root.path(), "/tmp")
+        .expect("environment")
+        .with_gpg_agent_sockets(sockets)
+        .with_host_integrations([HostIntegration::GpgAgent]);
+
+    let launch = prepare_launch(
+        &sample_intent(),
+        Path::new("/workspace/merry"),
+        &environment,
+        false,
+        &[],
+        true,
+    )
+    .expect("launch with gpg_agent");
+
+    let resolved_native = resolve_host_path(&native);
+    assert!(contains_path(
+        launch.read_write(),
+        resolved_native.to_str().expect("utf-8 native socket")
+    ));
+    for aux in [ssh_aux, extra_aux, keyboxd_aux] {
+        let resolved_aux = resolve_host_path(&aux);
+        assert!(
+            !contains_path(
+                launch.read_write(),
+                resolved_aux.to_str().expect("utf-8 aux socket")
+            ),
+            "auxiliary socket `{}` must never be granted by gpg_agent integration",
+            resolved_aux.display()
+        );
+    }
+}
+
+#[test]
+fn seatbelt_profile_allows_direct_approved_write_on_product_readonly_with_review_paths() {
+    let environment =
+        WorkspaceProcessEnvironment::new("/usr/bin", "/home/alice", "/tmp").expect("environment");
+    let config_dir = PathBuf::from("/home/alice/.config/merry");
+    let providers_dir = config_dir.join("providers");
+    let rules = [
+        PathAccessRule::new(
+            config_dir.clone(),
+            PathAccess::ReadOnly,
+            PathAccessRuleSource::ProductReadOnly,
+        ),
+        PathAccessRule::new(
+            config_dir.clone(),
+            PathAccess::ReadWrite,
+            PathAccessRuleSource::PermissionReview,
+        ),
+        PathAccessRule::new(
+            providers_dir.clone(),
+            PathAccess::Deny,
+            PathAccessRuleSource::ProductPrivate,
+        ),
+        PathAccessRule::new(
+            PathBuf::from("/srv/reviewed-other"),
+            PathAccess::ReadOnly,
+            PathAccessRuleSource::TrustedGlobalConfig,
+        )
+        .with_review_required(),
+    ];
+    let launch = prepare_launch(
+        &sample_intent(),
+        Path::new("/workspace/merry"),
+        &environment,
+        false,
+        &rules,
+        true,
+    )
+    .expect("direct approved write on ProductReadOnly with unrelated review_paths");
+
+    let profile = super::seatbelt::profile(&launch);
+    let deny_config_write = profile
+        .find("(deny file-write* (subpath \"/home/alice/.config/merry\"))")
+        .expect("ProductReadOnly write deny");
+    let allow_config_write = profile
+        .rfind("(allow file-write* (subpath \"/home/alice/.config/merry\"))")
+        .expect("approved write re-allow");
+    let deny_providers = profile
+        .rfind("(deny file-write* (subpath \"/home/alice/.config/merry/providers\"))")
+        .expect("providers re-denied last");
+    assert!(allow_config_write > deny_config_write);
+    assert!(deny_providers > allow_config_write);
+}
+
+#[test]
+fn path_to_string_rejects_control_characters() {
+    let error = path_to_string(Path::new("/tmp/bad\npath"), "sandbox path")
+        .expect_err("control characters in sandbox paths must fail closed");
+    assert!(error.to_string().contains("control characters"), "{error}");
+}
+
+#[test]
+fn prepare_launch_never_creates_directories_and_skips_missing_baseline_paths() {
+    let root = tempfile::tempdir_in(fixture_root()).expect("fixture root");
+    let home = root.path().join("home");
+    let workspace = root.path().join("workspace");
+    fs::create_dir_all(&workspace).expect("workspace");
+    let existing_cache = home.join(".cache/pip");
+    let missing_cache = home.join(".cache/go-build");
+    let missing_cargo = home.join(".cargo/registry");
+    let missing_skills = home.join(".config/merry/skills");
+    let missing_memory = home.join(".local/share/merry/memory");
+    fs::create_dir_all(&existing_cache).expect("existing pip cache");
+
+    let environment =
+        WorkspaceProcessEnvironment::new("/usr/bin", &home, "/tmp").expect("environment");
+    let rules = [
+        PathAccessRule::new(
+            existing_cache.clone(),
+            PathAccess::ReadWrite,
+            PathAccessRuleSource::DefaultDevelopmentBaseline,
+        ),
+        PathAccessRule::new(
+            missing_cache.clone(),
+            PathAccess::ReadWrite,
+            PathAccessRuleSource::DefaultDevelopmentBaseline,
+        ),
+        PathAccessRule::new(
+            missing_cargo.clone(),
+            PathAccess::ReadWrite,
+            PathAccessRuleSource::DefaultDevelopmentBaseline,
+        ),
+        PathAccessRule::new(
+            missing_skills.clone(),
+            PathAccess::ReadWrite,
+            PathAccessRuleSource::ProductConfig,
+        ),
+        PathAccessRule::new(
+            missing_memory.clone(),
+            PathAccess::ReadWrite,
+            PathAccessRuleSource::DurableMemory,
+        ),
+    ];
+
+    let launch = prepare_launch(
+        &sample_intent(),
+        &workspace,
+        &environment,
+        false,
+        &rules,
+        true,
+    )
+    .expect("prepare_launch should succeed without mutating host fs");
+
+    let resolved_existing = resolve_host_path(&existing_cache);
+    assert!(contains_path(
+        launch.read_write(),
+        resolved_existing.to_str().expect("utf-8 existing cache")
+    ));
+    for missing in [&missing_cache, &missing_cargo] {
+        let resolved = resolve_host_path(missing);
+        assert!(
+            !contains_path(launch.read_write(), resolved.to_str().expect("utf-8")),
+            "non-existent baseline path `{}` must not be mounted",
+            resolved.display()
+        );
+        assert!(
+            !missing.exists(),
+            "prepare_launch must never create `{}`",
+            missing.display()
+        );
+    }
+    assert!(
+        !missing_skills.exists() && !missing_memory.exists(),
+        "prepare_launch must never pre-create missing product directories"
     );
 }

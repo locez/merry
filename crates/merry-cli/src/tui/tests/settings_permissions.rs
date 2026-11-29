@@ -48,10 +48,16 @@ fn settings_permissions_toggles_respect_cli_flag_precedence_and_keep_config_only
             .contains("[CLI flag]")
     );
     select_setting(&mut state, SettingItem::PermissionSandbox);
-    let _ = handle_key_event(
+    let sandbox_effect = handle_key_event(
         KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
         &mut state,
     );
+    assert!(matches!(
+        sandbox_effect,
+        ControllerEffect::ApplyRuntimePreferences(_)
+    ));
+    let rendered_sandbox = render_to_text(&state, 104, 28);
+    assert!(!rendered_sandbox.contains("Next session ·"));
     assert_eq!(
         state.preferences().permissions.sandbox,
         Some(SandboxMode::Workspace)
@@ -118,12 +124,36 @@ fn settings_permissions_toggles_respect_cli_flag_precedence_and_keep_config_only
         AutoFallback::Deny
     );
 
-    // Host integrations & network toggle cleanly and reset with 'r'.
+    // Host integrations & network apply live cleanly and reset with 'r'.
+    for item in [
+        SettingItem::PermissionNetwork,
+        SettingItem::PermissionGpgAgent,
+        SettingItem::PermissionDbus,
+    ] {
+        select_setting(&mut state, item);
+        let effect = handle_key_event(
+            KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+            &mut state,
+        );
+        assert!(
+            matches!(effect, ControllerEffect::ApplyRuntimePreferences(_)),
+            "{item:?} should apply live via ApplyRuntimePreferences"
+        );
+        assert!(
+            !render_to_text(&state, 104, 28).contains("Next session ·"),
+            "{item:?} should not display a next-session notice"
+        );
+    }
     select_setting(&mut state, SettingItem::PermissionSshAgent);
-    let _ = handle_key_event(
+    let ssh_effect = handle_key_event(
         KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
         &mut state,
     );
+    assert!(matches!(
+        ssh_effect,
+        ControllerEffect::ApplyRuntimePreferences(_)
+    ));
+    assert!(!render_to_text(&state, 104, 28).contains("Next session ·"));
     assert_eq!(state.preferences().permissions.ssh_agent, Some(true));
     let _ = handle_key_event(
         KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),

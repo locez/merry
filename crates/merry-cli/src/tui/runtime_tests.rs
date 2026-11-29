@@ -189,7 +189,7 @@ async fn test_tui_runtime_session(
     session_id: &str,
     provider: Arc<dyn merry::providers::ModelProvider>,
 ) -> TuiRuntimeSession {
-    use crate::coding::{CodingSubagentsConfig, fixed_process_backend};
+    use crate::coding::CodingSubagentsConfig;
     use crate::testing::{FakeProcessRunner, model_name};
     use merry::process::ProcessSession;
     use merry::process::{
@@ -213,17 +213,21 @@ async fn test_tui_runtime_session(
             as Arc<dyn merry::permissions::PermissionAdmissionSource>),
     )
     .expect("permission policy should build");
+    let live_process_backend = Arc::new(LiveProcessBackend::from_session(
+        ProcessSession::from_parts(
+            AcceptedLocalWorkspaceProcessAdmission::accept_local_workspace(),
+            runner,
+            permissioned_factory,
+        ),
+    ));
     let session = build_coding_session_builder(
         HeadlessCodingRuntimeInput {
             session_id: session_id.as_str(),
             root: workspace,
             provider,
             model: model_name(),
-            process_backend: fixed_process_backend(ProcessSession::from_parts(
-                AcceptedLocalWorkspaceProcessAdmission::accept_local_workspace(),
-                runner,
-                permissioned_factory,
-            )),
+            process_backend: Arc::clone(&live_process_backend)
+                as Arc<dyn merry::process::ProcessBackend>,
             extra_tools: Vec::new(),
             automatic_compaction: merry::CompactionConfig::disabled(),
             history_retention: merry::HistoryRetention::default(),
@@ -260,6 +264,7 @@ async fn test_tui_runtime_session(
 
     TuiRuntimeSession {
         workspace_root: workspace.to_path_buf(),
+        workspace_writable: true,
         model_label: "test-model".to_owned(),
         reasoning_effort_label: None,
         metadata,
@@ -280,8 +285,16 @@ async fn test_tui_runtime_session(
         .expect("empty config should parse")
         .expect("empty config should exist"),
         explicit_cli_flags: crate::cli::ExplicitCliFlags::default(),
+        configured_sandbox_mode: SandboxMode::Workspace,
         configured_permission_mode: PermissionMode::AlwaysApprove,
         configured_auto_fallback: AutoFallback::Deny,
+        live_process_backend,
+        active_sandbox: ActiveSandboxSnapshot::from_effective(
+            SandboxMode::Workspace,
+            &TuiPermissionPreferences::default(),
+        ),
+        sandbox_config_dirty: false,
+        last_applied_preferences: TuiPreferences::default(),
         permission_source,
         permission_requests,
         pending_permission_reviews: VecDeque::new(),
@@ -445,4 +458,209 @@ async fn submit_writes_metadata_immediately_so_mid_turn_crash_is_resumable() {
     merry::runtime::LoadedSession::load(&store.session_state_store(), &session_id)
         .await
         .expect("mid-turn savepoint should load cleanly for resume");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn live_sandbox_update_switches_between_workspace_and_host_without_restart() {
+    use crate::coding::CodingSubagentsConfig;
+    use crate::testing::{ScriptedProvider, model_name, process_tool_call};
+    use merry::coding::InteractiveRunMessage;
+    use merry::events::{InteractiveRunState, RuntimeEvent, UserMessageInput};
+    use merry::process::{ProcessBackend, ProcessBackendMode, ProcessBackendOptions};
+    use merry::providers::{FinishReason, ModelEvent, ModelOutput, ModelResponse};
+
+    let home_parent = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_dir() && !path.starts_with("/tmp") && !path.starts_with("/var/tmp"))
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(std::path::PathBuf::from)
+                .filter(|path| {
+                    path.is_dir() && !path.starts_with("/tmp") && !path.starts_with("/var/tmp")
+                })
+        })
+        .expect("writable fixture parent outside /tmp");
+    let fixture = tempfile::tempdir_in(home_parent).expect("fixture dir outside /tmp");
+    let workspace = fixture.path().join("workspace");
+    let sessions = fixture.path().join("sessions");
+    let outside_file = fixture.path().join("outside-sandbox.txt");
+    std::fs::create_dir_all(&workspace).expect("workspace dir");
+    std::fs::create_dir_all(&sessions).expect("sessions dir");
+
+    let write_confined = format!("printf 'confined' > '{}'", outside_file.display());
+    let write_host = format!("printf 'from-host' > '{}'", outside_file.display());
+    let write_reconfined = format!("printf 'reconfined' > '{}'", outside_file.display());
+    let done_step = |text: &str| {
+        vec![Ok(ModelEvent::Completed {
+            response: ModelResponse::new(vec![ModelOutput::text(text)], FinishReason::Stop, None),
+        })]
+    };
+
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![Ok(process_tool_call(
+            "call-1",
+            &[&write_confined],
+            Some("."),
+        )
+        .expect("turn 1 tool call"))],
+        done_step("turn 1 done"),
+        vec![Ok(
+            process_tool_call("call-2", &[&write_host], Some(".")).expect("turn 2 tool call")
+        )],
+        done_step("turn 2 done"),
+        vec![Ok(process_tool_call(
+            "call-3",
+            &[&write_reconfined],
+            Some("."),
+        )
+        .expect("turn 3 tool call"))],
+        done_step("turn 3 done"),
+    ]));
+
+    let live_backend = Arc::new(
+        LiveProcessBackend::new(
+            &workspace,
+            ProcessBackendMode::Isolated,
+            ProcessBackendOptions::new(),
+        )
+        .expect("live isolated backend"),
+    );
+    let session_store = TuiSessionStore::new(sessions);
+    let state_store = session_store.session_state_store();
+    let session_id = SessionId::new("live-sandbox-toggle-session").expect("valid session id");
+    let (permission_source, _permission_requests) = ChannelPermissionAdmissionSource::channel(8);
+    let permission_policy = CodingPermissionPolicy::for_permission_mode(
+        PermissionMode::AlwaysApprove.coding_mode(),
+        AutoFallback::Deny.coding_fallback(),
+        Some(Arc::new(permission_source) as Arc<dyn merry::permissions::PermissionAdmissionSource>),
+    )
+    .expect("permission policy");
+    let session = build_coding_session_builder(
+        HeadlessCodingRuntimeInput {
+            session_id: session_id.as_str(),
+            root: &workspace,
+            provider,
+            model: model_name(),
+            process_backend: Arc::clone(&live_backend) as Arc<dyn ProcessBackend>,
+            extra_tools: Vec::new(),
+            automatic_compaction: merry::CompactionConfig::disabled(),
+            history_retention: merry::HistoryRetention::default(),
+            retry_policy: None,
+            context_compaction: None,
+            approval_review: None,
+            context_window_tokens: None,
+            skill_roots: Vec::new(),
+            host_path_policy: merry::paths::HostPathPolicy::new(),
+            subagents: CodingSubagentsConfig::default(),
+            workspace_tool_limits: None,
+            workspace_writable: true,
+        },
+        permission_policy,
+        merry::permissions::PermissionReviewRules::default(),
+        None,
+    )
+    .expect("coding session builder")
+    .open(state_store, CodingSessionOpenMode::New)
+    .await
+    .expect("coding session open");
+    let InteractiveCodingRun {
+        mut stream,
+        input,
+        control,
+        ..
+    } = session
+        .start_interactive(GenerationConfig::default())
+        .await
+        .expect("interactive run should start");
+
+    async fn run_turn_to_completion(
+        input: &AgentLoopInput,
+        stream: &mut InteractiveRunEventStream,
+        prompt: &str,
+    ) {
+        input
+            .submit_message(UserMessageInput::text_only(prompt).expect("prompt"))
+            .await
+            .expect("submit");
+        let mut saw_tool_finished = false;
+        while let Some(message) = stream.next_message().await.expect("stream yield") {
+            match message {
+                InteractiveRunMessage::Event(RuntimeEvent::ToolCallFinished { .. }) => {
+                    saw_tool_finished = true;
+                }
+                InteractiveRunMessage::Event(RuntimeEvent::InteractiveRunStateChanged {
+                    state: InteractiveRunState::WaitingForInput,
+                }) if saw_tool_finished => {
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            saw_tool_finished,
+            "turn `{prompt}` must execute its tool call"
+        );
+    }
+
+    // Turn 1: sandboxed — write outside workspace must be blocked.
+    run_turn_to_completion(&input, &mut stream, "turn 1").await;
+    assert!(
+        !outside_file.exists(),
+        "sandboxed workspace mode must block writes outside workspace"
+    );
+
+    // Hot-swap to Host mode without exiting or resuming the session.
+    let host_session = live_backend
+        .replace(
+            &workspace,
+            ProcessBackendMode::Host,
+            ProcessBackendOptions::new(),
+        )
+        .expect("replace to host");
+    control
+        .update_settings(InteractiveSettingsUpdate::default().with_process_execution(
+            InteractiveProcessExecutionUpdate::new(
+                host_session.admission(),
+                host_session.runner(),
+                host_session.permissioned_factory(),
+            ),
+        ))
+        .await
+        .expect("live switch to host should apply");
+
+    // Turn 2: host mode — write outside workspace now succeeds in the same session.
+    run_turn_to_completion(&input, &mut stream, "turn 2").await;
+    assert_eq!(
+        std::fs::read_to_string(&outside_file).expect("host mode should write outside file"),
+        "from-host"
+    );
+
+    // Hot-swap back to Workspace sandbox without exiting.
+    let isolated_session = live_backend
+        .replace(
+            &workspace,
+            ProcessBackendMode::Isolated,
+            ProcessBackendOptions::new(),
+        )
+        .expect("replace back to isolated");
+    control
+        .update_settings(InteractiveSettingsUpdate::default().with_process_execution(
+            InteractiveProcessExecutionUpdate::new(
+                isolated_session.admission(),
+                isolated_session.runner(),
+                isolated_session.permissioned_factory(),
+            ),
+        ))
+        .await
+        .expect("live switch back to workspace should apply");
+
+    // Turn 3: sandboxed again — overwrite outside workspace must be blocked again.
+    run_turn_to_completion(&input, &mut stream, "turn 3").await;
+    assert_eq!(
+        std::fs::read_to_string(&outside_file).expect("outside file should remain unchanged"),
+        "from-host"
+    );
+
+    control.close().await.expect("close session");
 }

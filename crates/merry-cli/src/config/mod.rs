@@ -160,13 +160,13 @@ impl MerryConfig {
 
     /// Resolves Merry's unified host path policy without reading secrets.
     ///
-    /// Merry's own non-secret config directory (`$XDG_CONFIG_HOME/merry`) and
-    /// configured skill roots stay writable, session journals under
-    /// `$XDG_STATE_HOME/merry/sessions` stay read-only by default, and the rest
-    /// of `$XDG_STATE_HOME/merry`, `$XDG_DATA_HOME/merry/providers`, and any
-    /// external `api_key_file`s remain protected.
+    /// Configured skill roots stay writable, Merry's config directory
+    /// (`$XDG_CONFIG_HOME/merry`, containing `config.toml`) and runtime state
+    /// (`$XDG_STATE_HOME/merry`, including session journals, archives, input
+    /// history, and logs) stay read-only by default, and
+    /// `$XDG_DATA_HOME/merry/providers` plus any external `api_key_file`s
+    /// remain protected.
     pub(crate) fn host_path_policy(&self) -> Result<merry::paths::HostPathPolicy, ConfigError> {
-        let sessions_dir = self.state_dir.join("sessions");
         let mut extra_denied = Vec::new();
         for path in self
             .managed_providers
@@ -175,25 +175,24 @@ impl MerryConfig {
         {
             let resolved =
                 resolve_provider_api_key_file_path(path, &self.providers_dir, &self.home)?;
-            // Files already inside `providers_dir` or non-session `state_dir`
-            // are covered by the directory denies below; skipping them keeps
-            // the denied path list (and profile hash) stable as providers
-            // change in Settings. A key placed inside readable `sessions_dir`
-            // is kept explicit so it remains protected.
-            let covered_by_private_dir = resolved.starts_with(&self.providers_dir)
-                || (resolved.starts_with(&self.state_dir) && !resolved.starts_with(&sessions_dir));
+            // Files already inside `providers_dir` are covered by the directory
+            // deny below; skipping them keeps the denied path list (and profile
+            // hash) stable as providers change in Settings. Any external key
+            // placed inside readable `state_dir` or `config_dir` is kept
+            // explicit so it remains protected.
+            let covered_by_private_dir = resolved.starts_with(&self.providers_dir);
             if !covered_by_private_dir {
                 extra_denied.push(resolved);
             }
         }
-        let mut writable_config = vec![self.config_dir.clone()];
-        writable_config.extend(self.skill_roots()?);
+        let writable_skills = self.skill_roots()?;
         Ok(merry::paths::HostPathPolicy::from_merry_dirs(
             self.state_dir.clone(),
             self.providers_dir.clone(),
         )
         .extend_denied(extra_denied)
-        .with_product_writable_config(writable_config))
+        .extend_product_readonly([self.config_dir.clone()])
+        .with_product_writable_config(writable_skills))
     }
 
     /// Returns extra path grants from trusted global config.

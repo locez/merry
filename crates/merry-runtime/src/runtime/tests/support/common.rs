@@ -165,7 +165,8 @@ pub(in crate::runtime::tests) fn runtime_inner_with(
             hook_handler: None,
             bridge_hook_subscriptions: crate::HookSubscriptions::none(),
         },
-        process_lanes: ProcessExecutionLanes::default(),
+        process_lanes: RwLock::new(ProcessExecutionLanes::default()),
+        background_control: None,
         permissions: PermissionGovernanceState {
             trust_level: RuntimeTrustLevel::Agent,
             review_mode: RwLock::new(PermissionReviewMode::DefaultForTrust),

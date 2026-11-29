@@ -38,11 +38,11 @@ pub use merry_runtime::{
     BackgroundProcessId, BackgroundProcessLookupError, BackgroundProcessOutput,
     BackgroundProcessStop, BackgroundProcessSummary, CitationCompactionPolicy,
     DEFAULT_CONTEXT_WINDOW_FALLBACK_TOKENS, DEFAULT_FOREGROUND_WAIT_BUDGET_SECS, DurableMemory,
-    FileSessionStore, InteractiveError, InteractiveRunEventStream, InteractiveRunMessage,
-    InteractiveSettingsUpdate, InteractiveSubagentSettings, MemoryLayout, RuntimeError,
-    RuntimeModelRole, SessionStoreError, SessionTranscriptItem, SkillMetadata,
-    SubagentActivityReceiver, SubagentConfig, SubagentInspectSession, SubagentLimitBehavior,
-    SubagentStatusView, WaitSubagentsOutput,
+    FileSessionStore, InteractiveError, InteractiveProcessExecutionUpdate,
+    InteractiveRunEventStream, InteractiveRunMessage, InteractiveSettingsUpdate,
+    InteractiveSubagentSettings, MemoryLayout, RuntimeError, RuntimeModelRole, SessionStoreError,
+    SessionTranscriptItem, SkillMetadata, SubagentActivityReceiver, SubagentConfig,
+    SubagentInspectSession, SubagentLimitBehavior, SubagentStatusView, WaitSubagentsOutput,
 };
 use merry_runtime::{LoadedSession, Runtime, SessionReservation, StepContext, StepInput};
 use std::path::PathBuf;

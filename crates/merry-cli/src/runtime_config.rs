@@ -131,10 +131,12 @@ fn action_process_backend_options(
     if let Some(config) = config {
         options = options.extend_path_rules(config.trusted_global_path_rules()?);
     }
-    // Merry's own non-secret config directory, configured skill roots, and
-    // durable memory stay writable; session journals under
-    // `$XDG_STATE_HOME/merry/sessions` stay read-only; the rest of state and
-    // managed credentials stay denied through the shared HostPathPolicy.
+    // Configured skill roots and durable memory stay writable; Merry's config
+    // directory (`$XDG_CONFIG_HOME/merry`, containing `config.toml`) and
+    // runtime state (`$XDG_STATE_HOME/merry`) stay read-only so sandboxed
+    // actions can inspect config and history without mutating sandbox/policy
+    // controls; managed credentials stay denied through the shared
+    // HostPathPolicy.
     options = options.with_host_path_policy(&policy);
     let environment_overrides: Vec<(OsString, OsString)> = config
         .map(MerryConfig::process_environment_overrides)
@@ -438,12 +440,14 @@ api_key_file = "secrets/opencode.key"
         let custom_skills = fixture.path().join("custom-skills");
         fs::create_dir_all(paths.config_dir().join("skills")).unwrap();
         fs::create_dir_all(&custom_skills).unwrap();
-        fs::create_dir_all(paths.state_dir()).unwrap();
+        fs::create_dir_all(paths.state_dir().join("sessions/s1")).unwrap();
+        fs::create_dir_all(paths.state_dir().join("input-history")).unwrap();
+        fs::create_dir_all(paths.state_dir().join("logs")).unwrap();
         fs::create_dir_all(paths.managed_secrets_dir()).unwrap();
         let workspace = fixture.path().join("workspace");
         fs::create_dir(&workspace).unwrap();
         let user_config = format!(
-            "[skills]\nroots = [\"{}\"]\n",
+            "[skills]\nroots = [\"skills\", \"{}\"]\n",
             custom_skills.to_str().expect("utf8 skill root")
         );
         fs::write(paths.config_file(), &user_config).unwrap();
@@ -451,7 +455,14 @@ api_key_file = "secrets/opencode.key"
         fs::write(&default_skill, "default skill fixture").unwrap();
         let custom_skill = custom_skills.join("custom.md");
         fs::write(&custom_skill, "custom skill fixture").unwrap();
-        fs::write(paths.state_dir().join("session"), "private session fixture").unwrap();
+        let state_journal = paths.state_dir().join("sessions/s1/journal.jsonl");
+        let state_input_history = paths.state_dir().join("input-history/workspace.jsonl");
+        let state_log = paths.state_dir().join("logs/merry.jsonl");
+        let state_trust = paths.state_dir().join("workspace-trust.json");
+        fs::write(&state_journal, "{\"event\":\"started\"}\n").unwrap();
+        fs::write(&state_input_history, "\"previous prompt\"\n").unwrap();
+        fs::write(&state_log, "{\"level\":\"INFO\"}\n").unwrap();
+        fs::write(&state_trust, "{\"trusted\":true}\n").unwrap();
         let credential = paths.managed_secrets_dir().join("test.key");
         fs::write(&credential, "synthetic credential fixture").unwrap();
         fs::write(
@@ -472,8 +483,9 @@ api_key_file = "secrets/test.key"
             LocalProcessBackend::new(&workspace, ProcessBackendMode::Isolated, options).unwrap();
         let session = backend.new_session();
 
-        // Merry's own non-secret config directory and configured skill roots are
-        // readable and writable by sandboxed actions.
+        // Merry's config directory is readable, while configured skill roots
+        // (including default `config_dir/skills` under read-only `config_dir`)
+        // remain readable and writable by sandboxed actions.
         for (path, expected) in [
             (paths.config_file().to_path_buf(), user_config.as_str()),
             (default_skill.clone(), "default skill fixture"),
@@ -496,7 +508,6 @@ api_key_file = "secrets/test.key"
             assert_eq!(output.stdout_text(), expected, "{output:?}");
         }
         for writable in [
-            paths.config_dir().join("agent-note.toml"),
             paths.config_dir().join("skills/added.md"),
             custom_skills.join("added.md"),
         ] {
@@ -523,13 +534,118 @@ api_key_file = "secrets/test.key"
             assert_eq!(output.status().exit_code(), Some(0), "{output:?}");
             assert_eq!(fs::read_to_string(&writable).unwrap(), "ok");
         }
-
-        // Merry state and managed credentials remain strictly unreadable and unwritable.
-        for path in [
-            paths.state_dir().join("session"),
-            paths.managed_providers_file(),
-            credential.clone(),
+        for readonly_config_target in [
+            paths.config_file().to_path_buf(),
+            paths.config_dir().join("agent-note.toml"),
         ] {
+            let intent = ProcessActionIntent::new(
+                vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "printf 'tampered' > \"$1\"".into(),
+                    "sh".into(),
+                    readonly_config_target.to_str().unwrap().into(),
+                ],
+                None,
+                ProcessEnvPolicy::empty(),
+                None,
+                1024,
+                1024,
+            )
+            .unwrap();
+            let output = session
+                .runner()
+                .run(intent, ProcessRunnerContext::new(Default::default()))
+                .await
+                .unwrap();
+            assert_ne!(output.status().exit_code(), Some(0), "{output:?}");
+        }
+        assert_eq!(
+            fs::read_to_string(paths.config_file()).unwrap(),
+            user_config
+        );
+        assert!(!paths.config_dir().join("agent-note.toml").exists());
+
+        // Merry's state directory is readable (including directory listings and
+        // history files) while staying strictly non-writable.
+        let list_state = ProcessActionIntent::new(
+            vec!["/bin/ls".into(), paths.state_dir().to_str().unwrap().into()],
+            None,
+            ProcessEnvPolicy::empty(),
+            None,
+            1024,
+            1024,
+        )
+        .unwrap();
+        let list_output = session
+            .runner()
+            .run(list_state, ProcessRunnerContext::new(Default::default()))
+            .await
+            .unwrap();
+        assert_eq!(list_output.status().exit_code(), Some(0), "{list_output:?}");
+        assert!(
+            list_output.stdout_text().contains("sessions"),
+            "{list_output:?}"
+        );
+        assert!(
+            list_output.stdout_text().contains("logs"),
+            "{list_output:?}"
+        );
+
+        for (path, expected) in [
+            (state_journal.clone(), "{\"event\":\"started\"}\n"),
+            (state_input_history.clone(), "\"previous prompt\"\n"),
+            (state_log.clone(), "{\"level\":\"INFO\"}\n"),
+            (state_trust.clone(), "{\"trusted\":true}\n"),
+        ] {
+            let intent = ProcessActionIntent::new(
+                vec!["/bin/cat".into(), path.to_str().unwrap().into()],
+                None,
+                ProcessEnvPolicy::empty(),
+                None,
+                1024,
+                1024,
+            )
+            .unwrap();
+            let output = session
+                .runner()
+                .run(intent, ProcessRunnerContext::new(Default::default()))
+                .await
+                .unwrap();
+            assert_eq!(output.stdout_text(), expected, "{output:?}");
+        }
+
+        for readonly_target in [state_trust.clone(), paths.state_dir().join("tampered.txt")] {
+            let write_state = ProcessActionIntent::new(
+                vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "printf 'tampered' > \"$1\"".into(),
+                    "sh".into(),
+                    readonly_target.to_str().unwrap().into(),
+                ],
+                None,
+                ProcessEnvPolicy::empty(),
+                None,
+                1024,
+                1024,
+            )
+            .unwrap();
+            let output = session
+                .runner()
+                .run(write_state, ProcessRunnerContext::new(Default::default()))
+                .await
+                .unwrap();
+            assert_ne!(output.status().exit_code(), Some(0), "{output:?}");
+        }
+        assert_eq!(
+            fs::read_to_string(&state_trust).unwrap(),
+            "{\"trusted\":true}\n"
+        );
+        assert!(!paths.state_dir().join("tampered.txt").exists());
+
+        // Managed provider credentials remain strictly unreadable and unwritable.
+        for path in [paths.managed_providers_file(), credential.clone()] {
             let intent = ProcessActionIntent::new(
                 vec!["/bin/cat".into(), path.to_str().unwrap().into()],
                 None,

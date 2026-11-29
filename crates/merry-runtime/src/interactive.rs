@@ -22,7 +22,8 @@ pub use self::handles::{
     InteractiveInputSnapshot, InteractiveRunEventStream, InteractiveRunMessage,
 };
 pub use self::settings::{
-    InteractivePrimaryModel, InteractiveSettingsUpdate, InteractiveSubagentSettings,
+    InteractivePrimaryModel, InteractiveProcessExecutionUpdate, InteractiveSettingsUpdate,
+    InteractiveSubagentSettings,
 };
 pub use self::types::{InteractiveError, InteractiveRunId, InterruptReason, QueuedInputId};
 

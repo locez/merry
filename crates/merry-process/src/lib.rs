@@ -353,7 +353,7 @@ impl ProcessBackendOptions {
 
     /// Appends Merry's product path rules from the shared [`HostPathPolicy`]
     /// contract (writable config/skills, writable durable memory, read-only
-    /// session journals, and denied private state/credentials).
+    /// state/history, and denied private credentials).
     #[must_use]
     pub fn with_host_path_policy(mut self, policy: &HostPathPolicy) -> Self {
         for path in policy.product_writable_config() {
@@ -529,9 +529,29 @@ impl LocalProcessBackend {
         mode: ProcessBackendMode,
         options: ProcessBackendOptions,
     ) -> Result<Self, ProcessBackendError> {
+        Self::new_with_shared_state(workspace_root, mode, options, None, None)
+    }
+
+    fn new_with_shared_state(
+        workspace_root: impl Into<PathBuf>,
+        mode: ProcessBackendMode,
+        options: ProcessBackendOptions,
+        shared_background: Option<crate::process_runner::BackgroundSupervisor>,
+        shared_permissions: Option<ProcessSessionPermissions>,
+    ) -> Result<Self, ProcessBackendError> {
         match mode {
-            ProcessBackendMode::Host => Self::unrestricted(workspace_root, options),
-            ProcessBackendMode::Isolated => Self::sandboxed(workspace_root, options),
+            ProcessBackendMode::Host => Self::unrestricted_with_shared_state(
+                workspace_root,
+                options,
+                shared_background,
+                shared_permissions,
+            ),
+            ProcessBackendMode::Isolated => Self::sandboxed_with_shared_state(
+                workspace_root,
+                options,
+                shared_background,
+                shared_permissions,
+            ),
         }
     }
 
@@ -546,22 +566,36 @@ impl LocalProcessBackend {
         workspace_root: impl Into<PathBuf>,
         options: ProcessBackendOptions,
     ) -> Result<Self, ProcessBackendError> {
+        Self::unrestricted_with_shared_state(workspace_root, options, None, None)
+    }
+
+    fn unrestricted_with_shared_state(
+        workspace_root: impl Into<PathBuf>,
+        options: ProcessBackendOptions,
+        shared_background: Option<crate::process_runner::BackgroundSupervisor>,
+        shared_permissions: Option<ProcessSessionPermissions>,
+    ) -> Result<Self, ProcessBackendError> {
         let workspace_root = workspace_root.into();
         let environment_overrides = options.environment_overrides;
         let env_isolation = options.env_isolation;
-        let runner = Arc::new(
-            TokioProcessRunner::new_at_workspace_root(workspace_root.clone())
-                .with_env_isolation(env_isolation.clone())?
-                .with_environment_overrides(environment_overrides.clone())?,
-        );
+        let mut runner = TokioProcessRunner::new_at_workspace_root(workspace_root.clone())
+            .with_env_isolation(env_isolation.clone())?
+            .with_environment_overrides(environment_overrides.clone())?;
+        if let Some(background) = shared_background {
+            runner = runner.with_background(background);
+        }
+        let runner = Arc::new(runner);
         let permissioned_factory = Arc::new(UnrestrictedPermissionedProcessRunnerFactory::new(
             Arc::clone(&runner) as Arc<dyn ProcessRunner>,
         ));
-        let default_session = ProcessSession::from_parts(
+        let mut default_session = ProcessSession::from_parts(
             AcceptedLocalWorkspaceProcessAdmission::accept_host(),
             runner,
             permissioned_factory,
         );
+        if let Some(permissions) = shared_permissions {
+            default_session = default_session.with_permission_view(permissions.view());
+        }
         let fallback_session = default_session.clone();
         Ok(Self {
             new_session: Arc::new(move || default_session.clone()),
@@ -599,10 +633,19 @@ impl LocalProcessBackend {
     /// Returns a [`ProcessBackendError`] when the workspace or sandbox
     /// environment is invalid, a configured path cannot be enforced, or this
     /// target has no isolated backend.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn sandboxed(
         workspace_root: impl Into<PathBuf>,
         options: ProcessBackendOptions,
+    ) -> Result<Self, ProcessBackendError> {
+        Self::sandboxed_with_shared_state(workspace_root, options, None, None)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn sandboxed_with_shared_state(
+        workspace_root: impl Into<PathBuf>,
+        options: ProcessBackendOptions,
+        shared_background: Option<crate::process_runner::BackgroundSupervisor>,
+        shared_permissions: Option<ProcessSessionPermissions>,
     ) -> Result<Self, ProcessBackendError> {
         let workspace_root = workspace_root.into();
         let mut environment = WorkspaceProcessEnvironment::from_current_process()
@@ -627,15 +670,24 @@ impl LocalProcessBackend {
             options.path_rules,
             options.network_requests_allowed,
             options.workspace_writable,
+            shared_background,
+            shared_permissions,
         ))
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    pub fn sandboxed(
+    fn sandboxed_with_shared_state(
         workspace_root: impl Into<PathBuf>,
         options: ProcessBackendOptions,
+        shared_background: Option<crate::process_runner::BackgroundSupervisor>,
+        shared_permissions: Option<ProcessSessionPermissions>,
     ) -> Result<Self, ProcessBackendError> {
-        let _ = (workspace_root.into(), options);
+        let _ = (
+            workspace_root.into(),
+            options,
+            shared_background,
+            shared_permissions,
+        );
         Err(ProcessBackendError::UnsupportedIsolation {
             target_os: std::env::consts::OS,
         })
@@ -648,6 +700,8 @@ impl LocalProcessBackend {
         path_rules: Vec<PathAccessRule>,
         network_requests_allowed: bool,
         workspace_writable: bool,
+        shared_background: Option<crate::process_runner::BackgroundSupervisor>,
+        shared_permissions: Option<ProcessSessionPermissions>,
     ) -> Self {
         let child_workspace_root = workspace_root.clone();
         let child_environment = environment.clone();
@@ -663,7 +717,8 @@ impl LocalProcessBackend {
                     &child_path_rules,
                     network_requests_allowed,
                     workspace_writable,
-                    ProcessSessionPermissions::new(),
+                    shared_permissions.clone().unwrap_or_default(),
+                    shared_background.clone().unwrap_or_default(),
                 )
             }),
             new_session_with: Arc::new(move |request| {
@@ -706,6 +761,7 @@ impl LocalProcessBackend {
                     network_requests_allowed,
                     effective_writable,
                     session_permissions,
+                    crate::process_runner::BackgroundSupervisor::new(),
                 ))
             }),
         }
@@ -719,9 +775,9 @@ impl LocalProcessBackend {
         network_requests_allowed: bool,
         workspace_writable: bool,
         session_permissions: ProcessSessionPermissions,
+        background: crate::process_runner::BackgroundSupervisor,
     ) -> ProcessSession {
         let permission_view = session_permissions.view();
-        let background = crate::process_runner::BackgroundSupervisor::new();
         let mut runner = WorkspaceProcessRunner::new_at_workspace_root(workspace_root)
             .with_environment(environment.clone())
             .with_path_rules(path_rules.iter().cloned())
@@ -761,6 +817,114 @@ impl ProcessBackend for LocalProcessBackend {
     }
 }
 
+/// Process backend whose active mode and sandbox options can be swapped live
+/// while keeping the parent session's background process supervisor and
+/// live-updatable permission view intact.
+///
+/// Newly spawned child sessions via [`ProcessBackend::new_session_with`] read
+/// the latest swapped backend automatically, while [`Self::replace`] clears
+/// stale session-retained grants and returns a new parent [`ProcessSession`]
+/// bound to the same background supervisor and permission view so retained
+/// background processes remain inspectable/stoppable and future subagents
+/// inherit only post-reload grants.
+pub struct LiveProcessBackend {
+    state: std::sync::RwLock<LocalProcessBackend>,
+    session_background: crate::process_runner::BackgroundSupervisor,
+    session_permissions: ProcessSessionPermissions,
+}
+
+impl LiveProcessBackend {
+    /// Creates a live-swappable local process backend.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProcessBackendError`] when the initial backend configuration
+    /// is invalid or the requested isolated sandbox is unavailable.
+    pub fn new(
+        workspace_root: impl Into<PathBuf>,
+        mode: ProcessBackendMode,
+        options: ProcessBackendOptions,
+    ) -> Result<Self, ProcessBackendError> {
+        let session_background = crate::process_runner::BackgroundSupervisor::new();
+        let session_permissions = ProcessSessionPermissions::new();
+        let backend = LocalProcessBackend::new_with_shared_state(
+            workspace_root,
+            mode,
+            options,
+            Some(session_background.clone()),
+            Some(session_permissions.clone()),
+        )?;
+        Ok(Self {
+            state: std::sync::RwLock::new(backend),
+            session_background,
+            session_permissions,
+        })
+    }
+
+    /// Wraps a fixed process session (primarily for tests and custom adapters).
+    #[must_use]
+    pub fn from_session(session: ProcessSession) -> Self {
+        Self {
+            state: std::sync::RwLock::new(LocalProcessBackend::from_session(session)),
+            session_background: crate::process_runner::BackgroundSupervisor::new(),
+            session_permissions: ProcessSessionPermissions::new(),
+        }
+    }
+
+    /// Validates and installs a replacement backend configuration, returning a
+    /// new parent [`ProcessSession`] sharing the existing background supervisor
+    /// and a freshly cleared session permission store.
+    ///
+    /// If validation fails, the active backend and retained session permissions
+    /// remain unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProcessBackendError`] when the new configuration is invalid
+    /// or the requested isolated sandbox is unavailable.
+    pub fn replace(
+        &self,
+        workspace_root: impl Into<PathBuf>,
+        mode: ProcessBackendMode,
+        options: ProcessBackendOptions,
+    ) -> Result<ProcessSession, ProcessBackendError> {
+        let next = LocalProcessBackend::new_with_shared_state(
+            workspace_root,
+            mode,
+            options,
+            Some(self.session_background.clone()),
+            Some(self.session_permissions.clone()),
+        )?;
+        self.session_permissions.clear()?;
+        let next_session = next.new_session();
+        let mut guard = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = next;
+        Ok(next_session)
+    }
+}
+
+impl ProcessBackend for LiveProcessBackend {
+    fn new_session(&self) -> ProcessSession {
+        self.state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .new_session()
+    }
+
+    fn new_session_with(
+        &self,
+        request: ProcessSessionRequest,
+    ) -> Result<ProcessSession, ProcessBackendError> {
+        self.state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .new_session_with(request)
+    }
+}
+
 /// Permissioned runner factory for the explicit host-process backend.
 ///
 /// The host backend already exposes the process to the operating system, so a
@@ -786,318 +950,4 @@ impl PermissionedProcessRunnerFactory for UnrestrictedPermissionedProcessRunnerF
 }
 
 #[cfg(test)]
-mod tests {
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    use super::ProcessBackendError;
-    use super::{
-        LocalProcessBackend, ProcessBackend, ProcessBackendMode, ProcessBackendOptions,
-        TokioProcessRunner,
-    };
-    use merry_runtime::{
-        AcceptedLocalWorkspaceProcessAdmission, PermissionedProcessRunnerFactory, ProcessRunner,
-        StaticPermissionedProcessRunnerFactory,
-    };
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    use std::path::PathBuf;
-    use std::sync::Arc;
-
-    #[test]
-    fn session_keeps_admission_with_runner_capabilities() {
-        let runner: Arc<dyn ProcessRunner> = Arc::new(TokioProcessRunner::new());
-        let factory: Arc<dyn PermissionedProcessRunnerFactory> = Arc::new(
-            StaticPermissionedProcessRunnerFactory::new(Arc::clone(&runner)),
-        );
-        let admission = AcceptedLocalWorkspaceProcessAdmission::accept_host();
-        let backend = LocalProcessBackend::from_parts(admission, runner, factory);
-
-        assert_eq!(backend.new_session().admission(), admission);
-    }
-
-    #[test]
-    fn backend_mode_is_semantic_and_does_not_encode_a_platform() {
-        assert_ne!(ProcessBackendMode::Host, ProcessBackendMode::Isolated);
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[test]
-    fn backend_selection_binds_admission_to_the_selected_behavior() {
-        let temp = tempfile::tempdir().expect("temporary workspace should be created");
-        let host = LocalProcessBackend::new(
-            temp.path(),
-            ProcessBackendMode::Host,
-            ProcessBackendOptions::new(),
-        )
-        .expect("host backend should build");
-        assert_eq!(
-            host.new_session().admission().sandbox_profile(),
-            merry_runtime::LocalWorkspaceProcessSandboxProfile::Host
-        );
-
-        let isolated = LocalProcessBackend::new(
-            temp.path(),
-            ProcessBackendMode::Isolated,
-            ProcessBackendOptions::new(),
-        )
-        .expect("isolated backend should build before process execution");
-        assert_eq!(
-            isolated.new_session().admission().sandbox_profile(),
-            merry_runtime::LocalWorkspaceProcessSandboxProfile::LocalWorkspace
-        );
-        assert_eq!(
-            isolated.new_session().admission().sandbox_profile(),
-            merry_runtime::LocalWorkspaceProcessSandboxProfile::LocalWorkspace
-        );
-    }
-
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    #[test]
-    fn isolated_backend_reports_unavailable_platform() {
-        let temp = tempfile::tempdir().expect("temporary workspace should be created");
-        let Err(error) = LocalProcessBackend::new(
-            temp.path(),
-            ProcessBackendMode::Isolated,
-            ProcessBackendOptions::new(),
-        ) else {
-            panic!("isolated backend should report unsupported platforms");
-        };
-
-        assert!(matches!(
-            error,
-            ProcessBackendError::UnsupportedIsolation { .. }
-        ));
-    }
-
-    #[test]
-    fn backend_options_default_to_no_host_overrides() {
-        let options = ProcessBackendOptions::new();
-        assert!(options.path_rules().is_empty());
-        assert!(options.host_integrations().is_empty());
-        assert!(options.environment_overrides().is_empty());
-        assert!(options.workspace_writable);
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[test]
-    fn sandboxed_backend_allows_user_grant_covering_product_private_directory() {
-        use merry_runtime::{PathAccess, PathAccessRule, PathAccessRuleSource};
-
-        let workspace = tempfile::tempdir().expect("workspace");
-        let parent = PathBuf::from("/var/merry-path-check");
-        let private = parent.join("merry/providers");
-        let options = ProcessBackendOptions::new().with_path_rules([
-            PathAccessRule::new(
-                parent,
-                PathAccess::ReadOnly,
-                PathAccessRuleSource::TrustedGlobalConfig,
-            ),
-            PathAccessRule::new(
-                private,
-                PathAccess::Deny,
-                PathAccessRuleSource::ProductPrivate,
-            ),
-        ]);
-
-        LocalProcessBackend::sandboxed(workspace.path(), options)
-            .expect("explicit user grant covering a ProductPrivate path must not block startup");
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[tokio::test(flavor = "current_thread")]
-    async fn new_session_with_read_only_workspace_and_inherited_permissions_stays_isolated() {
-        use crate::{
-            ProcessSessionRequest,
-            process_runner::tests::{fixture_root, permission_request},
-        };
-        use merry_runtime::{
-            ProcessActionIntent, ProcessEnvPolicy, ProcessExitStatus, ProcessRunnerContext,
-        };
-        use serde_json::json;
-
-        let root = tempfile::tempdir_in(fixture_root()).expect("fixture root outside /tmp");
-        let workspace = root.path().join("workspace");
-        let extra = root.path().join("extra");
-        std::fs::create_dir_all(&workspace).expect("workspace dir");
-        std::fs::create_dir_all(&extra).expect("extra dir");
-        std::fs::write(workspace.join("hello.txt"), "hi\n").expect("seed workspace");
-        std::fs::write(extra.join("shared.txt"), "from-extra\n").expect("seed extra");
-
-        let backend = LocalProcessBackend::sandboxed(&workspace, ProcessBackendOptions::new())
-            .expect("isolated backend should build");
-        let parent_session = backend.new_session();
-        let parent_view = parent_session
-            .permission_view()
-            .expect("sandboxed session should expose a permission view");
-
-        // Grant the parent session read access to `extra` via an approved request.
-        let grant_request = permission_request(json!({
-            "requested": {
-                "paths": [{
-                    "path": extra.display().to_string(),
-                    "access": "ro"
-                }]
-            },
-            "for_action": { "command": "true", "cwd": "." }
-        }));
-        let _ = parent_session
-            .permissioned_factory()
-            .runner_for(&grant_request);
-
-        let child_session = backend
-            .new_session_with(
-                ProcessSessionRequest::new()
-                    .read_only_workspace()
-                    .with_inherited_permissions(parent_view.clone()),
-            )
-            .expect("read-only child session should build");
-        let child_view = child_session
-            .permission_view()
-            .expect("child session should expose its own permission view");
-        assert_eq!(
-            child_view
-                .snapshot()
-                .expect("child snapshot")
-                .path_rules()
-                .len(),
-            parent_view
-                .snapshot()
-                .expect("parent snapshot")
-                .path_rules()
-                .len(),
-            "child should inherit parent's approved ordinary path grants"
-        );
-
-        // Child can read inside workspace & inherited extra dir, and cannot write workspace.
-        let read_intent = ProcessActionIntent::new(
-            vec![
-                "sh".to_owned(),
-                "-c".to_owned(),
-                format!("cat hello.txt && cat {}/shared.txt", extra.display()),
-            ],
-            None,
-            ProcessEnvPolicy::empty(),
-            None,
-            4096,
-            4096,
-        )
-        .expect("valid read intent");
-        let read_out = child_session
-            .runner()
-            .run(
-                read_intent,
-                ProcessRunnerContext::new(tokio_util::sync::CancellationToken::new()),
-            )
-            .await
-            .expect("read command should run in read-only sandbox");
-        assert_eq!(
-            read_out.status(),
-            ProcessExitStatus::Exited(0),
-            "stderr: {}",
-            read_out.stderr_text()
-        );
-        assert!(read_out.stdout_text().contains("hi"));
-        assert!(read_out.stdout_text().contains("from-extra"));
-
-        let write_intent = ProcessActionIntent::new(
-            vec![
-                "sh".to_owned(),
-                "-c".to_owned(),
-                "touch should-fail.txt".to_owned(),
-            ],
-            None,
-            ProcessEnvPolicy::empty(),
-            None,
-            4096,
-            4096,
-        )
-        .expect("valid write intent");
-        let write_out = child_session
-            .runner()
-            .run(
-                write_intent,
-                ProcessRunnerContext::new(tokio_util::sync::CancellationToken::new()),
-            )
-            .await
-            .expect("write command should execute and be refused by OS sandbox");
-        assert_ne!(write_out.status(), ProcessExitStatus::Exited(0));
-        assert!(!workspace.join("should-fail.txt").exists());
-
-        // Child's extra grant must not leak back to parent.
-        let child_only_dir = root.path().join("child-only");
-        std::fs::create_dir_all(&child_only_dir).expect("child only dir");
-        let child_grant_request = permission_request(json!({
-            "requested": {
-                "paths": [{
-                    "path": child_only_dir.display().to_string(),
-                    "access": "ro"
-                }]
-            },
-            "for_action": { "command": "true", "cwd": "." }
-        }));
-        let _ = child_session
-            .permissioned_factory()
-            .runner_for(&child_grant_request);
-        assert_eq!(
-            parent_view
-                .snapshot()
-                .expect("parent snapshot")
-                .path_rules()
-                .len(),
-            1,
-            "child-only grants must not mutate parent session permissions"
-        );
-    }
-
-    #[test]
-    fn backend_options_attach_protected_and_writable_product_paths() {
-        let home = if cfg!(windows) {
-            std::path::PathBuf::from(r"C:\Users\alice")
-        } else {
-            std::path::PathBuf::from("/home/alice")
-        };
-        let state_dir = home.join(".local").join("state").join("merry");
-        let providers_dir = home
-            .join(".local")
-            .join("share")
-            .join("merry")
-            .join("providers");
-        let config_dir = home.join(".config").join("merry");
-        let skills_dir = config_dir.join("skills");
-        let memory_dir = home
-            .join(".local")
-            .join("share")
-            .join("merry")
-            .join("memory");
-
-        let policy =
-            merry_core::HostPathPolicy::from_merry_dirs(state_dir.clone(), providers_dir.clone())
-                .with_product_writable_config([config_dir.clone(), skills_dir])
-                .with_durable_memory_root(Some(memory_dir.clone()));
-        let options = ProcessBackendOptions::new().with_host_path_policy(&policy);
-
-        assert!(options.path_rules().iter().any(|rule| {
-            rule.path() == state_dir
-                && rule.access() == merry_runtime::PathAccess::Deny
-                && rule.source() == merry_runtime::PathAccessRuleSource::ProductPrivate
-        }));
-        assert!(options.path_rules().iter().any(|rule| {
-            rule.path() == state_dir.join("sessions")
-                && rule.access() == merry_runtime::PathAccess::ReadOnly
-                && rule.source() == merry_runtime::PathAccessRuleSource::ProductReadOnly
-        }));
-        assert!(options.path_rules().iter().any(|rule| {
-            rule.path() == providers_dir
-                && rule.access() == merry_runtime::PathAccess::Deny
-                && rule.source() == merry_runtime::PathAccessRuleSource::ProductPrivate
-        }));
-        assert!(options.path_rules().iter().any(|rule| {
-            rule.path() == config_dir
-                && rule.access() == merry_runtime::PathAccess::ReadWrite
-                && rule.source() == merry_runtime::PathAccessRuleSource::ProductConfig
-        }));
-        assert!(options.path_rules().iter().any(|rule| {
-            rule.path() == memory_dir
-                && rule.access() == merry_runtime::PathAccess::ReadWrite
-                && rule.source() == merry_runtime::PathAccessRuleSource::DurableMemory
-        }));
-    }
-}
+mod tests;

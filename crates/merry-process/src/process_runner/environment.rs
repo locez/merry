@@ -253,17 +253,17 @@ mod sandbox {
             self.host_integrations.contains(&integration)
         }
 
-        /// Socket and public client files an enabled integration may open.
+        /// Validated host-integration socket endpoints an enabled integration may open.
+        ///
+        /// For `GpgAgent`, `host_integration_bindings()` yields only the
+        /// validated native agent socket — never auxiliary endpoints such as
+        /// `agent-ssh-socket`, `agent-extra-socket`, `agent-browser-socket`, or
+        /// `keyboxd-socket`.
         pub(crate) fn sandbox_socket_paths(&self) -> Vec<PathBuf> {
-            let mut paths = self
-                .host_integration_bindings()
+            self.host_integration_bindings()
                 .into_iter()
                 .map(|binding| binding.socket)
-                .collect::<Vec<_>>();
-            if let Some(sockets) = self.gpg_client() {
-                paths.extend(sockets.paths().map(Path::to_path_buf));
-            }
-            paths
+                .collect()
         }
 
         /// Existing SSH trust files for an enabled agent. Private keys stay out.

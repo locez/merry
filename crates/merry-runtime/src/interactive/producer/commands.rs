@@ -143,6 +143,11 @@ impl InteractiveProducer {
                             .update_interactive_permission_review_mode(mode)
                             .await;
                     }
+                    if let Some(process_execution) = update.process_execution {
+                        self.runtime
+                            .update_interactive_process_execution(process_execution)
+                            .await;
+                    }
                 }
                 let _ = ack_sender.send(result.map_err(InteractiveError::from));
                 Some(CommandDecision::Continue)

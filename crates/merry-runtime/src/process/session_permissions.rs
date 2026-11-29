@@ -140,6 +140,24 @@ impl ProcessSessionPermissions {
         }
     }
 
+    /// Clears all retained session-scoped path and host-integration grants.
+    ///
+    /// Used when a live session replaces its process sandbox configuration so
+    /// previously approved capabilities do not silently outlive a tightened
+    /// baseline.
+    ///
+    /// # Errors
+    ///
+    /// Fails closed if the session permission lock was poisoned.
+    pub fn clear(&self) -> Result<(), ProcessRunnerError> {
+        let mut state = self.state.write().map_err(|_| {
+            ProcessRunnerError::infrastructure("runtime session permission state lock was poisoned")
+        })?;
+        state.path_rules.clear();
+        state.host_integrations.clear();
+        Ok(())
+    }
+
     fn retain(
         &self,
         request: &PermissionRequest,

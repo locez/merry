@@ -17,14 +17,14 @@ use std::{
 ///
 /// Centralizing all product path categories in one immutable value object
 /// eliminates drift between sandbox rules and in-process tool checks:
-/// - `denied`: invisible to both reads and writes (state directory, managed
-///   provider credentials, and external API key files).
-/// - `product_readonly`: Merry-owned read-only subtrees (such as
-///   `$XDG_STATE_HOME/merry/sessions` session journals and archives) that stay
-///   readable even under a denied parent directory while remaining strictly
-///   non-writable.
+/// - `denied`: invisible to both reads and writes (managed provider
+///   credentials and external API key files).
+/// - `product_readonly`: Merry-owned read-only subtrees (such as the platform
+///   state directory `$XDG_STATE_HOME/merry` and config directory
+///   `$XDG_CONFIG_HOME/merry`) that stay readable for history and config
+///   inspection while remaining strictly non-writable.
 /// - `product_writable_config`: non-secret Merry-owned writable directories
-///   (config directory and configured skill roots).
+///   (configured skill roots, defaulting to `<config_dir>/skills`).
 /// - `durable_memory_root`: optional durable memory root that stays writable
 ///   even when the workspace itself is read-only.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -42,15 +42,20 @@ impl HostPathPolicy {
         Self::default()
     }
 
-    /// Builds Merry's standard host path policy covering runtime state,
-    /// read-only session journals (`<state_dir>/sessions`), and managed
-    /// provider credentials.
+    /// Builds Merry's standard host path policy covering read-only runtime
+    /// state (`<state_dir>`, including session journals, archives, input
+    /// history, and logs) and denied managed provider credentials
+    /// (`<providers_dir>`).
+    ///
+    /// On platforms where `providers_dir` or `durable_memory_root` lives inside
+    /// `state_dir` (such as Windows `%LOCALAPPDATA%\merry`), most-specific-prefix
+    /// precedence keeps `providers_dir` denied while keeping `durable_memory_root`
+    /// writable.
     #[must_use]
     pub fn from_merry_dirs(state_dir: PathBuf, providers_dir: PathBuf) -> Self {
-        let sessions_dir = state_dir.join("sessions");
         Self::new()
-            .with_denied([state_dir, providers_dir])
-            .with_product_readonly([sessions_dir])
+            .with_denied([providers_dir])
+            .with_product_readonly([state_dir])
     }
 
     /// Replaces the denied absolute paths (invisible to both reads and writes).
@@ -74,10 +79,22 @@ impl HostPathPolicy {
     }
 
     /// Replaces Merry-owned read-only paths (readable even under a denied
-    /// parent directory, never writable).
+    /// parent directory, never writable unless overridden by a strictly deeper
+    /// writable product root such as configured skill roots or durable memory).
     #[must_use]
     pub fn with_product_readonly(mut self, paths: impl IntoIterator<Item = PathBuf>) -> Self {
         self.product_readonly = clean_unique_absolute_paths(paths);
+        self
+    }
+
+    /// Appends additional Merry-owned read-only paths without duplicates.
+    #[must_use]
+    pub fn extend_product_readonly(mut self, paths: impl IntoIterator<Item = PathBuf>) -> Self {
+        for path in paths {
+            if is_clean_absolute_path(&path) && !self.product_readonly.contains(&path) {
+                self.product_readonly.push(path);
+            }
+        }
         self
     }
 
@@ -126,9 +143,10 @@ impl HostPathPolicy {
     /// Returns whether `path` is denied for reads by this policy.
     ///
     /// Precedence follows the most specific matching prefix (component depth):
-    /// a `product_readonly` subtree (such as `<state_dir>/sessions`) overrides a
-    /// broader denied parent (`<state_dir>`), while an even deeper denied path
-    /// inside that subtree still wins over `product_readonly`.
+    /// a `product_readonly` subtree overrides a broader denied parent, while an
+    /// equally specific or deeper denied path (such as `<state_dir>/providers`
+    /// on Windows or an external `api_key_file` inside `<state_dir>`) wins over
+    /// `product_readonly`.
     #[must_use]
     pub fn is_denied_for_read(&self, path: &Path) -> bool {
         let Some(denied_depth) = deepest_matching_prefix_depth(&self.denied, path) else {
@@ -139,7 +157,8 @@ impl HostPathPolicy {
     }
 
     /// Returns whether `path` falls inside an effective `product_readonly`
-    /// subtree (not overridden by an equally specific or deeper `denied` path).
+    /// subtree (not overridden by an equally specific or deeper `denied` path,
+    /// nor by a strictly deeper writable product root such as durable memory).
     #[must_use]
     pub fn is_product_readonly(&self, path: &Path) -> bool {
         let Some(readonly_depth) = deepest_matching_prefix_depth(&self.product_readonly, path)
@@ -147,19 +166,39 @@ impl HostPathPolicy {
             return false;
         };
         let denied_depth = deepest_matching_prefix_depth(&self.denied, path);
-        !matches!(denied_depth, Some(depth) if depth >= readonly_depth)
+        if matches!(denied_depth, Some(depth) if depth >= readonly_depth) {
+            return false;
+        }
+        let writable_depth = self.deepest_writable_prefix_depth(path);
+        !matches!(writable_depth, Some(depth) if depth > readonly_depth)
     }
 
     /// Returns whether `path` is denied for writes by this policy.
     ///
-    /// Both `denied` and `product_readonly` paths are strictly non-writable.
+    /// `denied` paths are always non-writable. `product_readonly` paths are
+    /// non-writable unless overridden by a strictly deeper writable product
+    /// root (such as `durable_memory_root` under `%LOCALAPPDATA%\merry` on
+    /// Windows).
     #[must_use]
     pub fn is_denied_for_write(&self, path: &Path) -> bool {
-        self.denied.iter().any(|denied| path.starts_with(denied))
-            || self
-                .product_readonly
-                .iter()
-                .any(|readonly| path.starts_with(readonly))
+        if self.denied.iter().any(|denied| path.starts_with(denied)) {
+            return true;
+        }
+        let Some(readonly_depth) = deepest_matching_prefix_depth(&self.product_readonly, path)
+        else {
+            return false;
+        };
+        let writable_depth = self.deepest_writable_prefix_depth(path);
+        !matches!(writable_depth, Some(depth) if depth > readonly_depth)
+    }
+
+    fn deepest_writable_prefix_depth(&self, path: &Path) -> Option<usize> {
+        self.product_writable_config
+            .iter()
+            .chain(self.durable_memory_root.iter())
+            .filter(|prefix| path.starts_with(prefix))
+            .map(|prefix| prefix.components().count())
+            .max()
     }
 }
 
@@ -774,7 +813,7 @@ mod tests {
     }
 
     #[test]
-    fn host_path_policy_deduplicates_rejects_unclean_paths_and_exposes_readonly_sessions() {
+    fn host_path_policy_deduplicates_rejects_unclean_paths_and_exposes_readonly_state_dir() {
         let home = if cfg!(windows) {
             PathBuf::from(r"C:\Users\alice")
         } else {
@@ -789,39 +828,82 @@ mod tests {
             .join("providers");
         let policy = HostPathPolicy::new()
             .with_denied([
-                state_dir.clone(),
+                providers_dir.clone(),
                 PathBuf::from("relative/secret"),
                 home.join("..").join("etc"),
                 providers_dir.clone(),
-                state_dir.clone(),
             ])
-            .with_product_readonly([sessions_dir.clone(), PathBuf::from("relative/sessions")]);
+            .with_product_readonly([state_dir.clone(), PathBuf::from("relative/state")]);
 
-        assert_eq!(policy.denied(), &[state_dir.clone(), providers_dir.clone()]);
-        assert_eq!(
-            policy.product_readonly(),
-            std::slice::from_ref(&sessions_dir)
-        );
+        assert_eq!(policy.denied(), std::slice::from_ref(&providers_dir));
+        assert_eq!(policy.product_readonly(), std::slice::from_ref(&state_dir));
         assert_eq!(
             HostPathPolicy::from_merry_dirs(state_dir.clone(), providers_dir.clone()),
             policy
         );
 
-        let nested_secret = sessions_dir.join("external.key");
+        let nested_secret = state_dir.join("external.key");
         let policy_with_nested_secret = policy.extend_denied([nested_secret.clone()]);
         let journal_file = sessions_dir.join("sess-1").join("journal.jsonl");
+        let input_history = state_dir.join("input-history").join("workspace.jsonl");
+        let log_file = state_dir.join("logs").join("merry.jsonl");
         let trust_file = state_dir.join("workspace-trust.json");
         let providers_file = providers_dir.join("providers.toml");
 
-        assert!(!policy_with_nested_secret.is_denied_for_read(&journal_file));
-        assert!(policy_with_nested_secret.is_product_readonly(&journal_file));
-        assert!(policy_with_nested_secret.is_denied_for_write(&journal_file));
+        for readonly_target in [
+            state_dir.as_path(),
+            journal_file.as_path(),
+            input_history.as_path(),
+            log_file.as_path(),
+            trust_file.as_path(),
+        ] {
+            assert!(!policy_with_nested_secret.is_denied_for_read(readonly_target));
+            assert!(policy_with_nested_secret.is_product_readonly(readonly_target));
+            assert!(policy_with_nested_secret.is_denied_for_write(readonly_target));
+        }
+
         assert!(policy_with_nested_secret.is_denied_for_read(&nested_secret));
         assert!(!policy_with_nested_secret.is_product_readonly(&nested_secret));
         assert!(policy_with_nested_secret.is_denied_for_write(&nested_secret));
-        assert!(policy_with_nested_secret.is_denied_for_read(&trust_file));
-        assert!(policy_with_nested_secret.is_denied_for_write(&trust_file));
         assert!(policy_with_nested_secret.is_denied_for_read(&providers_file));
         assert!(policy_with_nested_secret.is_denied_for_write(&providers_file));
+    }
+
+    #[test]
+    fn host_path_policy_handles_shared_state_and_data_parent_cross_platform() {
+        // Mirrors Windows (`%LOCALAPPDATA%\merry`) and Unix when
+        // `XDG_STATE_HOME == XDG_DATA_HOME`, where `providers/` and `memory/`
+        // both live inside `state_dir`.
+        let root = if cfg!(windows) {
+            PathBuf::from(r"C:\Users\alice\AppData\Local\merry")
+        } else {
+            PathBuf::from("/home/alice/.local/share/merry")
+        };
+        let providers_dir = root.join("providers");
+        let memory_dir = root.join("memory");
+        let secret_in_memory = memory_dir.join("leaked.key");
+
+        let policy = HostPathPolicy::from_merry_dirs(root.clone(), providers_dir.clone())
+            .with_durable_memory_root(Some(memory_dir.clone()))
+            .extend_denied([secret_in_memory.clone()]);
+
+        let history = root.join("sessions").join("s1").join("journal.jsonl");
+        let provider_secret = providers_dir.join("secrets").join("openai.key");
+        let memory_note = memory_dir.join("topics").join("sandbox.md");
+
+        assert!(!policy.is_denied_for_read(&history));
+        assert!(policy.is_product_readonly(&history));
+        assert!(policy.is_denied_for_write(&history));
+
+        assert!(policy.is_denied_for_read(&provider_secret));
+        assert!(!policy.is_product_readonly(&provider_secret));
+        assert!(policy.is_denied_for_write(&provider_secret));
+
+        assert!(!policy.is_denied_for_read(&memory_note));
+        assert!(!policy.is_product_readonly(&memory_note));
+        assert!(!policy.is_denied_for_write(&memory_note));
+
+        assert!(policy.is_denied_for_read(&secret_in_memory));
+        assert!(policy.is_denied_for_write(&secret_in_memory));
     }
 }

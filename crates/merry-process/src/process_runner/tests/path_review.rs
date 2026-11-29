@@ -119,8 +119,7 @@ fn review_grants_stay_action_scoped() {
     let secret = PathBuf::from("/var/merry-parent/secret");
     let factory = WorkspaceProcessRunnerFactory::new_at_workspace_root("/workspace/merry")
         .with_path_rules([
-            rule("/var/merry-parent", PathAccess::ReadWrite),
-            rule("/var/merry-parent/secret", PathAccess::ReadOnly).with_review_required(),
+            rule("/var/merry-parent/secret", PathAccess::ReadOnly).with_review_required()
         ])
         .with_session_permissions(session.clone());
     let secret_request = permission_request(json!({
@@ -140,6 +139,15 @@ fn review_grants_stay_action_scoped() {
     factory
         .validate_request(&secret_request)
         .expect("review can still be approved for one action");
+    let approved_runner = factory.backend().build_runner(&secret_request);
+    let approved_launch = approved_runner
+        .plan_for(request_process_intent(&secret_request))
+        .expect("approved review_paths target must produce a valid sandbox launch");
+    let resolved_secret = crate::resolve_host_path(&secret);
+    assert!(contains_path(
+        approved_launch.read_only(),
+        resolved_secret.to_str().expect("utf-8 secret path")
+    ));
     let _secret_runner = factory.runner_for(&secret_request);
     assert!(
         view.snapshot()
@@ -155,15 +163,29 @@ fn review_grants_stay_action_scoped() {
     );
 
     assert!(
-        factory
+        !factory
             .request_capabilities_are_satisfied(&parent_request)
-            .expect("parent capability query")
+            .expect("parent covering review_paths must not be satisfied")
     );
-    let _parent_runner = factory.runner_for(&parent_request);
+    let parent_error = factory
+        .validate_request(&parent_request)
+        .expect_err("dynamic parent request covering review_paths must be rejected");
+    assert!(
+        parent_error.to_string().contains("covers review_paths"),
+        "{parent_error}"
+    );
+    let _rejected_parent_runner = factory.runner_for(&parent_request);
+    assert!(
+        view.snapshot()
+            .expect("session snapshot")
+            .path_rules()
+            .is_empty(),
+        "rejected parent request must never be retained in session permissions"
+    );
     assert!(
         !factory
             .request_capabilities_are_satisfied(&secret_request)
-            .expect("parent approval must not satisfy a reviewed child")
+            .expect("parent request must not satisfy a reviewed child")
     );
 
     let runner =
@@ -177,7 +199,6 @@ fn review_grants_stay_action_scoped() {
     let message = error.to_string();
     assert!(message.contains("review_paths"), "{message}");
     assert!(message.contains("readwrite_paths"), "{message}");
-    let resolved_secret = crate::resolve_host_path(&secret);
     assert!(
         message.contains(&format!(
             "Remove `{}` from review_paths",
@@ -223,4 +244,40 @@ async fn excluded_review_path_does_not_start_the_command() {
     assert!(message.contains("review_paths"), "{message}");
     assert!(message.contains("writable workspace"), "{message}");
     assert!(!executed.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_alias_trusted_readonly_wins_over_readwrite_during_normalization() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir_in(super::execution::fixture_root()).expect("fixture");
+    let real_dir = temp.path().join("real-target");
+    let link_dir = temp.path().join("link-target");
+    fs::create_dir_all(&real_dir).expect("real dir");
+    symlink(&real_dir, &link_dir).expect("symlink alias");
+
+    let runner =
+        WorkspaceProcessRunner::new_at_workspace_root("/workspace/merry").with_path_rules([
+            PathAccessRule::new(
+                real_dir.clone(),
+                PathAccess::ReadWrite,
+                PathAccessRuleSource::TrustedGlobalConfig,
+            ),
+            PathAccessRule::new(
+                link_dir,
+                PathAccess::ReadOnly,
+                PathAccessRuleSource::TrustedGlobalConfig,
+            ),
+        ]);
+    let launch = runner
+        .plan_for(&launch_intent())
+        .expect("merged symlink rules should launch cleanly");
+    let resolved = crate::resolve_host_path(&real_dir);
+    let resolved_str = resolved.to_str().expect("utf-8");
+    assert!(contains_path(launch.read_only(), resolved_str));
+    assert!(
+        !contains_path(launch.read_write(), resolved_str),
+        "TrustedGlobalConfig(ReadOnly) via symlink alias must beat ReadWrite"
+    );
 }

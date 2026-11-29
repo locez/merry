@@ -1,7 +1,7 @@
 use crate::cli_error::{CliError, unexpected, usage_error};
 use crate::coding::{
-    AutoFallback, CodingPermissionPolicy, HeadlessCodingRuntimeInput, PermissionMode, SandboxMode,
-    action_process_runner_for_mode, build_coding_session_builder, coding_agent_process_admission,
+    AutoFallback, CodingPermissionPolicy, CodingRuntimeError, HeadlessCodingRuntimeInput,
+    PermissionMode, SandboxMode, build_coding_session_builder, coding_agent_process_admission,
 };
 use crate::config::MerryConfig;
 use crate::mcp_tools::discover_configured_mcp_tools;
@@ -16,13 +16,14 @@ use crate::runtime_selection::{
     automatic_compaction_with_preferences, context_window_tokens_with_preferences,
     max_parallel_tool_calls_with_preferences, subagents_with_preferences,
 };
-use crate::tui::preferences::TuiPreferences;
+use crate::tui::preferences::{TuiPermissionPreferences, TuiPreferences};
 use crate::tui::session_list::{TuiSessionMetadata, TuiSessionStore, now_unix_ms};
 use crate::tui::session_picker::SessionPickerSelection;
 use merry::coding::{
     AgentLoopControl, AgentLoopInput, CodingSession, CodingSessionHandle, CodingSessionOpenError,
     CodingSessionOpenMode, CodingSessionResumeFailure, InteractiveCodingRun, InteractiveError,
-    InteractiveRunEventStream, InteractiveSubagentSettings, RuntimeModelRole,
+    InteractiveProcessExecutionUpdate, InteractiveRunEventStream, InteractiveSubagentSettings,
+    RuntimeModelRole,
 };
 use merry::events::{SessionId, SessionTranscriptItem, SkillMetadata};
 use merry::mcp::McpServerDiagnostic;
@@ -30,13 +31,39 @@ use merry::observability::SubagentActivityReceiver;
 use merry::permissions::{
     ChannelPermissionAdmissionSource, PermissionReviewChannel, PermissionReviewRequest,
 };
+use merry::process::LiveProcessBackend;
 use merry::providers::GenerationConfig;
 use merry::{InteractivePrimaryModel, InteractiveSettingsUpdate};
 use std::{collections::VecDeque, path::PathBuf, sync::Arc};
 use tokio::sync::mpsc;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ActiveSandboxSnapshot {
+    sandbox_mode: SandboxMode,
+    network: Option<bool>,
+    ssh_agent: Option<bool>,
+    gpg_agent: Option<bool>,
+    dbus: Option<bool>,
+}
+
+impl ActiveSandboxSnapshot {
+    const fn from_effective(
+        sandbox_mode: SandboxMode,
+        permissions: &TuiPermissionPreferences,
+    ) -> Self {
+        Self {
+            sandbox_mode,
+            network: permissions.network,
+            ssh_agent: permissions.ssh_agent,
+            gpg_agent: permissions.gpg_agent,
+            dbus: permissions.dbus,
+        }
+    }
+}
+
 pub(crate) struct TuiRuntimeSession {
     pub(crate) workspace_root: PathBuf,
+    workspace_writable: bool,
     pub(crate) model_label: String,
     pub(crate) reasoning_effort_label: Option<String>,
     pub(crate) metadata: TuiSessionMetadata,
@@ -52,8 +79,13 @@ pub(crate) struct TuiRuntimeSession {
     pub(crate) skills: Vec<SkillMetadata>,
     merry_config: MerryConfig,
     explicit_cli_flags: crate::cli::ExplicitCliFlags,
+    configured_sandbox_mode: SandboxMode,
     configured_permission_mode: PermissionMode,
     configured_auto_fallback: AutoFallback,
+    live_process_backend: Arc<LiveProcessBackend>,
+    active_sandbox: ActiveSandboxSnapshot,
+    sandbox_config_dirty: bool,
+    last_applied_preferences: TuiPreferences,
     permission_source: Arc<ChannelPermissionAdmissionSource>,
     pub(crate) permission_requests: mpsc::Receiver<PermissionReviewRequest>,
     pending_permission_reviews: VecDeque<PermissionReviewRequest>,
@@ -61,6 +93,7 @@ pub(crate) struct TuiRuntimeSession {
 
 pub(crate) struct TuiSessionLaunch {
     pub(crate) sandbox_mode: SandboxMode,
+    pub(crate) configured_sandbox_mode: SandboxMode,
     pub(crate) permission_mode: PermissionMode,
     pub(crate) auto_fallback: AutoFallback,
     pub(crate) configured_permission_mode: PermissionMode,
@@ -102,6 +135,7 @@ pub(crate) async fn start_tui_runtime_session(
 ) -> Result<TuiRuntimeSession, TuiSessionStartError> {
     let TuiSessionLaunch {
         sandbox_mode,
+        configured_sandbox_mode,
         permission_mode,
         auto_fallback,
         configured_permission_mode,
@@ -149,7 +183,15 @@ pub(crate) async fn start_tui_runtime_session(
     if !workspace_writable {
         backend_options = backend_options.read_only_workspace();
     }
-    let backend = action_process_runner_for_mode(&workspace_root, backend_options, sandbox_mode)?;
+    let live_process_backend = Arc::new(
+        LiveProcessBackend::new(
+            &workspace_root,
+            sandbox_mode.backend_mode(),
+            backend_options,
+        )
+        .map_err(CodingRuntimeError::from)?,
+    );
+    let backend = Arc::clone(&live_process_backend) as Arc<dyn merry::process::ProcessBackend>;
     let (permission_source, permission_requests) = PermissionReviewChannel::new(8).into_parts();
     let mcp = discover_configured_mcp_tools(merry_config).await?;
     let startup_warnings = mcp.warnings().to_vec();
@@ -276,6 +318,7 @@ pub(crate) async fn start_tui_runtime_session(
 
     Ok(TuiRuntimeSession {
         workspace_root,
+        workspace_writable,
         model_label,
         reasoning_effort_label,
         metadata,
@@ -291,8 +334,16 @@ pub(crate) async fn start_tui_runtime_session(
         skills,
         merry_config: owned_config,
         explicit_cli_flags,
+        configured_sandbox_mode,
         configured_permission_mode,
         configured_auto_fallback,
+        live_process_backend,
+        active_sandbox: ActiveSandboxSnapshot::from_effective(
+            sandbox_mode,
+            &preferences.permissions,
+        ),
+        sandbox_config_dirty: false,
+        last_applied_preferences: preferences.clone(),
         permission_source,
         permission_requests,
         pending_permission_reviews: VecDeque::new(),
@@ -376,6 +427,11 @@ impl TuiRuntimeSession {
 
     pub(crate) fn replace_config(&mut self, config: MerryConfig) {
         self.merry_config = config;
+        self.sandbox_config_dirty = true;
+    }
+
+    pub(crate) fn last_applied_preferences(&self) -> &TuiPreferences {
+        &self.last_applied_preferences
     }
 
     pub(crate) async fn apply_preferences(
@@ -404,6 +460,13 @@ impl TuiRuntimeSession {
                 .unwrap_or(
                     std::num::NonZeroUsize::new(8).expect("default parallel limit is non-zero"),
                 );
+        let effective_sandbox = crate::tui::resolve_effective_sandbox(
+            self.explicit_cli_flags,
+            preferences,
+            self.configured_sandbox_mode,
+        );
+        let next_sandbox =
+            ActiveSandboxSnapshot::from_effective(effective_sandbox, &preferences.permissions);
         let effective_permission_mode = crate::tui::resolve_effective_permission_mode(
             self.explicit_cli_flags,
             preferences,
@@ -435,11 +498,44 @@ impl TuiRuntimeSession {
                 as Arc<dyn merry::permissions::PermissionAdmissionSource>)
             .with_permission_review_mode(review_mode);
         update = attach_live_role_models(update, &bundle, preferences);
+        if self.sandbox_config_dirty || next_sandbox != self.active_sandbox {
+            if effective_sandbox == SandboxMode::Workspace
+                && let Err(error) = merry::process::probe_workspace_sandbox()
+            {
+                return Err(usage_error(error));
+            }
+            let mut backend_options = prepared_action_process_backend_options_with_overrides(
+                Some(&self.merry_config),
+                effective_sandbox,
+                &preferences.permissions,
+                &[],
+            )
+            .await?;
+            if !self.workspace_writable {
+                backend_options = backend_options.read_only_workspace();
+            }
+            let next_session = self
+                .live_process_backend
+                .replace(
+                    &self.workspace_root,
+                    effective_sandbox.backend_mode(),
+                    backend_options,
+                )
+                .map_err(CodingRuntimeError::from)?;
+            update = update.with_process_execution(InteractiveProcessExecutionUpdate::new(
+                next_session.admission(),
+                next_session.runner(),
+                next_session.permissioned_factory(),
+            ));
+        }
         self.control
             .update_settings(update)
             .await
             .map_err(unexpected)?;
 
+        self.active_sandbox = next_sandbox;
+        self.sandbox_config_dirty = false;
+        self.last_applied_preferences = preferences.clone();
         self.model_label = model.as_str().to_owned();
         self.reasoning_effort_label = generation
             .reasoning_effort()

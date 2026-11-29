@@ -306,7 +306,6 @@ impl Runtime {
     #[must_use]
     pub fn background_processes(&self) -> Vec<crate::BackgroundProcessSummary> {
         self.inner
-            .process_lanes
             .background_control
             .as_ref()
             .map(|control| control.list())
@@ -318,7 +317,7 @@ impl Runtime {
         &self,
         id: &crate::BackgroundProcessId,
     ) -> Result<crate::BackgroundProcessOutput, crate::BackgroundProcessLookupError> {
-        match &self.inner.process_lanes.background_control {
+        match &self.inner.background_control {
             Some(control) => control.read(id),
             None => Err(crate::BackgroundProcessLookupError::new(
                 id.clone(),
@@ -332,7 +331,7 @@ impl Runtime {
         &self,
         id: &crate::BackgroundProcessId,
     ) -> Result<crate::BackgroundProcessStop, crate::BackgroundProcessLookupError> {
-        match &self.inner.process_lanes.background_control {
+        match &self.inner.background_control {
             Some(control) => control.stop(id),
             None => Err(crate::BackgroundProcessLookupError::new(
                 id.clone(),
@@ -410,7 +409,7 @@ impl Runtime {
     }
 
     pub(crate) fn shutdown_background_processes(&self) {
-        let Some(control) = self.inner.process_lanes.background_control.as_ref() else {
+        let Some(control) = self.inner.background_control.as_ref() else {
             return;
         };
         for process in control.list() {
@@ -992,6 +991,20 @@ impl Runtime {
         source: Arc<dyn crate::PermissionAdmissionSource>,
     ) {
         *self.inner.permissions.admission_source.write().await = Some(source);
+    }
+
+    pub(crate) async fn update_interactive_process_execution(
+        &self,
+        update: crate::InteractiveProcessExecutionUpdate,
+    ) {
+        let mut lanes = self.inner.process_lanes.write().await;
+        lanes.low_risk_runner = Some(Arc::clone(&update.runner));
+        lanes.read_only_shell_runner = Some(Arc::clone(&update.runner));
+        lanes.accepted_local_workspace_runner = Some(state::AcceptedLocalWorkspaceProcessRunner {
+            admission: update.admission,
+            runner: update.runner,
+        });
+        lanes.permissioned_runner_factory = Some(update.permissioned_factory);
     }
 
     pub(crate) fn update_interactive_generation_config(

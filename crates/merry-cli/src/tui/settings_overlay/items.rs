@@ -472,11 +472,6 @@ impl SettingItem {
                 | Self::SubagentRoleReasoning
                 | Self::SubagentRoleMaxTurns
                 | Self::SubagentRoleTimeout
-                | Self::PermissionSandbox
-                | Self::PermissionNetwork
-                | Self::PermissionSshAgent
-                | Self::PermissionGpgAgent
-                | Self::PermissionDbus
         )
     }
 

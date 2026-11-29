@@ -126,7 +126,8 @@ impl XdgPaths {
     pub fn host_path_policy(&self) -> HostPathPolicy {
         let default_skills = self.config_dir.join("skills");
         HostPathPolicy::from_merry_dirs(self.state_dir.clone(), self.managed_config_dir())
-            .with_product_writable_config([self.config_dir.clone(), default_skills])
+            .extend_product_readonly([self.config_dir.clone()])
+            .with_product_writable_config([default_skills])
     }
 
     /// Previous location of the managed provider registry before it moved out

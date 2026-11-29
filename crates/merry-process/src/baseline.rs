@@ -9,17 +9,59 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Explicit programming-language, compiler, and package-manager cache
+/// subdirectories under `$XDG_CACHE_HOME` (default `~/.cache`).
+///
+/// Merry never grants all of `$XDG_CACHE_HOME`, which may hold browser caches,
+/// unrelated CLI caches, or Merry's own worktree cache
+/// (`$XDG_CACHE_HOME/merry/worktrees`). Each subdirectory is granted only when
+/// it already exists on disk; Merry never pre-creates unused cache directories.
+const XDG_CACHE_DEV_SUBDIRS: &[&str] = &[
+    // C / C++ / LLVM / Zig / Bazel
+    "ccache",
+    "sccache",
+    "clang",
+    "clangd",
+    "zig",
+    "bazel",
+    // Go
+    "go-build",
+    "golangci-lint",
+    // Python
+    "pip",
+    "uv",
+    "pypoetry",
+    "ruff",
+    "mypy",
+    "pre-commit",
+    // Node / JS / TS / Deno
+    "npm",
+    "pnpm",
+    "yarn",
+    "node",
+    "node-gyp",
+    "turbo",
+    "typescript",
+    "deno",
+    // Nix / JVM / PHP / Haskell / Ruby
+    "nix",
+    "coursier",
+    "composer",
+    "cabal",
+    "bundler",
+];
+
 /// Paths ordinary local development commands can use without another grant.
 ///
-/// Covers common Rust, Python, Node/JS, Go, Nix, and polyglot version-manager
-/// toolchains and build caches. Toolchain binaries, interpreters, and
-/// non-secret config files stay read-only; package and compiler caches are
-/// writable. Optional language caches are only marked writable when explicitly
-/// configured via environment variables or when their toolchain/cache tree
-/// exists, so Merry does not create empty directories in `$HOME` for unused
-/// languages. Credentials under `$HOME` (such as `~/.cargo/credentials.toml`,
-/// `~/.npmrc`, `~/.pypirc`, `~/.netrc`, `~/.ssh`, `~/.aws`, `~/.gnupg`) are
-/// never included.
+/// Covers common Rust, Python, Node/JS, Go, C/C++, Nix, and polyglot
+/// version-manager toolchains and build caches. Toolchain binaries,
+/// interpreters, and non-secret config files stay read-only; package and
+/// compiler caches are writable only when they already exist on disk (or are
+/// explicitly pointed to by toolchain environment variables), so Merry never
+/// opens all of `$XDG_CACHE_HOME` or creates empty directories in `$HOME` for
+/// unused languages. Credentials under `$HOME` (such as
+/// `~/.cargo/credentials.toml`, `~/.npmrc`, `~/.pypirc`, `~/.netrc`, `~/.ssh`,
+/// `~/.aws`, `~/.gnupg`) are never included.
 #[must_use]
 pub fn default_development_path_rules(home: &Path) -> Vec<PathAccessRule> {
     default_development_path_rules_with_env(home, |name| env::var_os(name))
@@ -50,12 +92,8 @@ pub fn default_development_path_rules_with_env(
         (cargo_home.join("bin"), PathAccess::ReadOnly),
         (cargo_home.join("config.toml"), PathAccess::ReadOnly),
         (cargo_home.join("config"), PathAccess::ReadOnly),
-        (cargo_home.join("registry"), PathAccess::ReadWrite),
-        (cargo_home.join("git"), PathAccess::ReadWrite),
         (rustup_home.join("settings.toml"), PathAccess::ReadOnly),
         (rustup_home.join("toolchains"), PathAccess::ReadOnly),
-        // Shared XDG cache
-        (cache_home, PathAccess::ReadWrite),
         // Python toolchains & managed interpreters (never all of `$XDG_DATA_HOME`)
         (data_home.join("uv"), PathAccess::ReadOnly),
         (data_home.join("pipx"), PathAccess::ReadOnly),
@@ -64,6 +102,22 @@ pub fn default_development_path_rules_with_env(
         (data_home.join("mise/installs"), PathAccess::ReadOnly),
         (data_home.join("mise/shims"), PathAccess::ReadOnly),
     ];
+
+    for subdir in ["registry", "git"] {
+        let candidate = cargo_home.join(subdir);
+        if candidate.exists() {
+            rules.push((candidate, PathAccess::ReadWrite));
+        }
+    }
+
+    // Explicit dev-tool cache subdirectories under `$XDG_CACHE_HOME` (never
+    // the entire `~/.cache` tree). Only mount directories that already exist.
+    for subdir in XDG_CACHE_DEV_SUBDIRS {
+        let candidate = cache_home.join(subdir);
+        if candidate.exists() {
+            rules.push((candidate, PathAccess::ReadWrite));
+        }
+    }
 
     let pyenv_root = env_path("PYENV_ROOT").unwrap_or_else(|| home.join(".pyenv"));
     rules.push((pyenv_root.join("versions"), PathAccess::ReadOnly));
@@ -151,14 +205,15 @@ pub fn default_development_path_rules_with_env(
     }
 
     // macOS CLI dev caches live under `~/Library/Caches/<tool>` rather than
-    // `$XDG_CACHE_HOME`. Grant only explicit dev subdirectories, never the
-    // whole `~/Library/Caches` tree.
+    // `$XDG_CACHE_HOME`. Grant only explicit existing dev subdirectories, never
+    // the whole `~/Library/Caches` tree.
     #[cfg(target_os = "macos")]
     {
         let library_caches = home.join("Library/Caches");
-        if library_caches.is_dir() {
-            for subdir in ["go-build", "pip", "uv", "pnpm", "Yarn", "node-gyp", "clang"] {
-                rules.push((library_caches.join(subdir), PathAccess::ReadWrite));
+        for subdir in ["go-build", "pip", "uv", "pnpm", "Yarn", "node-gyp", "clang"] {
+            let candidate = library_caches.join(subdir);
+            if candidate.exists() {
+                rules.push((candidate, PathAccess::ReadWrite));
             }
         }
     }
@@ -219,11 +274,21 @@ mod tests {
     fn default_development_baseline_covers_polyglot_toolchains_and_excludes_credentials() {
         let home = tempfile::tempdir().expect("temp home");
         let home_path = home.path();
+        fs::create_dir_all(home_path.join(".cargo/registry")).expect("cargo registry dir");
+        fs::create_dir_all(home_path.join(".cache/pip")).expect("pip cache dir");
+        fs::create_dir_all(home_path.join(".cache/go-build")).expect("go-build cache dir");
+        fs::create_dir_all(home_path.join(".cache/ccache")).expect("ccache dir");
+        fs::create_dir_all(home_path.join(".cache/chromium")).expect("browser cache dir");
+        fs::create_dir_all(home_path.join(".cache/merry/worktrees")).expect("merry worktree dir");
         fs::create_dir_all(home_path.join("go/pkg/mod")).expect("go dir");
         fs::create_dir_all(home_path.join(".npm")).expect("npm dir");
         fs::create_dir_all(home_path.join(".bun")).expect("bun dir");
         #[cfg(target_os = "macos")]
-        fs::create_dir_all(home_path.join("Library/Caches")).expect("macos caches dir");
+        {
+            fs::create_dir_all(home_path.join("Library/Caches/go-build"))
+                .expect("macos go-build dir");
+            fs::create_dir_all(home_path.join("Library/Caches/uv")).expect("macos uv dir");
+        }
 
         let rules = default_development_path_rules_with_env(home_path, |_| None);
         let access_for = |path: PathBuf| {
@@ -240,6 +305,32 @@ mod tests {
         assert_eq!(
             access_for(home_path.join(".cargo/config.toml")),
             Some(PathAccess::ReadOnly)
+        );
+        assert_eq!(
+            access_for(home_path.join(".cargo/registry")),
+            Some(PathAccess::ReadWrite)
+        );
+        assert_eq!(
+            access_for(home_path.join(".cargo/git")),
+            None,
+            "non-existent .cargo/git must not be granted"
+        );
+        assert_eq!(
+            access_for(home_path.join(".cache/pip")),
+            Some(PathAccess::ReadWrite)
+        );
+        assert_eq!(
+            access_for(home_path.join(".cache/go-build")),
+            Some(PathAccess::ReadWrite)
+        );
+        assert_eq!(
+            access_for(home_path.join(".cache/ccache")),
+            Some(PathAccess::ReadWrite)
+        );
+        assert_eq!(
+            access_for(home_path.join(".cache/uv")),
+            None,
+            "non-existent .cache/uv must not be granted"
         );
         assert_eq!(
             access_for(home_path.join(".local/share/uv")),
@@ -280,6 +371,11 @@ mod tests {
                 access_for(home_path.join("Library/Caches/uv")),
                 Some(PathAccess::ReadWrite)
             );
+            assert_eq!(
+                access_for(home_path.join("Library/Caches/pip")),
+                None,
+                "non-existent macOS cache subdir must not be granted"
+            );
             assert!(
                 rules
                     .iter()
@@ -288,9 +384,13 @@ mod tests {
             );
         }
 
-        // Credentials and Merry private directories must never be covered.
+        // Credentials, whole `~/.cache`, browser caches, and Merry private
+        // directories must never be covered.
         for forbidden in [
             home_path.to_path_buf(),
+            home_path.join(".cache"),
+            home_path.join(".cache/chromium"),
+            home_path.join(".cache/merry/worktrees"),
             home_path.join(".cargo"),
             home_path.join(".cargo/credentials.toml"),
             home_path.join(".npmrc"),

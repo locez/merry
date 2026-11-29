@@ -17,10 +17,10 @@ use merry_runtime::{
 use serde::{Deserialize, Serialize};
 use std::{
     env, fs,
-    io::Write,
+    io::Read,
     path::{Path, PathBuf},
     process::Command,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use crate::process_runner::{WorkspaceProcessEnvironment, process_current_dir};
@@ -30,6 +30,7 @@ mod seatbelt;
 
 const HELPER_ENV: &str = "MERRY_SANDBOX_HELPER";
 const POLICY_ENV: &str = "MERRY_SANDBOX_POLICY";
+const STDIN_POLICY_SENTINEL: &str = "stdin";
 const SETUP_EXIT_CODE: i32 = 126;
 
 static SELF_EXEC_HELPER_REGISTERED: AtomicBool = AtomicBool::new(false);
@@ -97,7 +98,8 @@ pub(crate) struct SandboxLaunch {
     deny: Vec<String>,
     #[serde(default)]
     read_only_overrides: Vec<String>,
-    traverse: Vec<String>,
+    #[serde(default)]
+    required_paths: Vec<String>,
 }
 
 impl SandboxLaunch {
@@ -184,8 +186,17 @@ pub(crate) fn prepare_launch(
         ));
     };
     let cwd = process_current_dir(Some(cwd_root), intent);
+    let resolved_root = resolve_host_path(cwd_root);
+    let resolved_cwd = resolve_host_path(&cwd);
+    if resolved_cwd != resolved_root && !resolved_cwd.starts_with(&resolved_root) {
+        return Err(ProcessRunnerError::infrastructure(format!(
+            "process cwd `{}` resolves outside the workspace root `{}`",
+            cwd.display(),
+            resolved_root.display()
+        )));
+    }
     let (read_only, read_write) =
-        filesystem_grants(cwd_root, &cwd, environment, path_rules, workspace_writable);
+        filesystem_grants(cwd_root, environment, path_rules, workspace_writable);
     ensure_exclusions_are_enforceable(
         cwd_root,
         environment.temporary_directory(),
@@ -194,7 +205,6 @@ pub(crate) fn prepare_launch(
         path_rules,
         workspace_writable,
     )?;
-    prepare_writable_directories(&read_write);
 
     let mut remove_env = vec![HELPER_ENV.to_owned(), POLICY_ENV.to_owned()];
     for name in environment.env_isolation().resolve_removed_names() {
@@ -218,7 +228,10 @@ pub(crate) fn prepare_launch(
             "TMPDIR".to_owned(),
             path_to_string(environment.temporary_directory(), "TMPDIR")?,
         ),
-        ("PWD".to_owned(), path_to_string(&cwd, "process cwd")?),
+        (
+            "PWD".to_owned(),
+            path_to_string(&resolved_cwd, "process cwd")?,
+        ),
     ];
     for (name, value) in environment.environment_overrides() {
         let name = os_to_string(name, "sandbox process environment name")?;
@@ -234,13 +247,13 @@ pub(crate) fn prepare_launch(
     }
     append_host_integration_env(environment, &mut env, &mut remove_env)?;
 
-    let traverse = traverse_ancestors(&read_only, &read_write);
     let deny = denied_paths(path_rules);
     let read_only_overrides = product_read_only_paths(path_rules);
+    let required_paths = required_permission_review_paths(path_rules, &read_only, &read_write);
     Ok(SandboxLaunch {
         program: program.clone(),
         args: args.to_vec(),
-        cwd: path_to_string(&cwd, "process cwd")?,
+        cwd: path_to_string(&resolved_cwd, "process cwd")?,
         env,
         remove_env,
         network: network_allowed,
@@ -248,7 +261,7 @@ pub(crate) fn prepare_launch(
         read_write: strings_from_paths(&read_write)?,
         deny: strings_from_paths(&deny)?,
         read_only_overrides: strings_from_paths(&read_only_overrides)?,
-        traverse: strings_from_paths(&traverse)?,
+        required_paths: strings_from_paths(&required_paths)?,
     })
 }
 
@@ -324,40 +337,18 @@ pub(crate) fn direct_seatbelt_command(launch: &SandboxLaunch) -> tokio::process:
     seatbelt::build_tokio_command(launch)
 }
 
-pub(crate) fn write_policy(launch: &SandboxLaunch) -> Result<PathBuf, ProcessRunnerError> {
-    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let path = env::temp_dir().join(format!(
-        "merry-sandbox-{}-{sequence}.json",
-        std::process::id()
-    ));
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&path).map_err(|source| {
-        ProcessRunnerError::infrastructure(format!(
-            "failed to create sandbox policy {}: {source}",
-            path.display()
-        ))
-    })?;
-    let bytes = serde_json::to_vec(launch).map_err(|source| {
+pub(crate) fn encode_policy(launch: &SandboxLaunch) -> Result<Vec<u8>, ProcessRunnerError> {
+    serde_json::to_vec(launch).map_err(|source| {
         ProcessRunnerError::infrastructure(format!("failed to encode sandbox policy: {source}"))
-    })?;
-    file.write_all(&bytes).map_err(|source| {
-        ProcessRunnerError::infrastructure(format!(
-            "failed to write sandbox policy {}: {source}",
-            path.display()
-        ))
-    })?;
-    Ok(path)
+    })
 }
 
 pub(crate) fn policy_env_name() -> &'static str {
     POLICY_ENV
+}
+
+pub(crate) fn policy_stdin_sentinel() -> &'static str {
+    STDIN_POLICY_SENTINEL
 }
 
 pub(crate) fn helper_env_name() -> &'static str {
@@ -372,10 +363,16 @@ pub(crate) fn setup_failure(stderr: &[u8]) -> Option<String> {
 }
 
 fn apply_and_exec() -> Result<(), String> {
-    let path = env::var(POLICY_ENV).map_err(|_| "sandbox helper was started without a policy")?;
-    let bytes =
-        fs::read(&path).map_err(|source| format!("failed to read sandbox policy: {source}"))?;
-    let _ = fs::remove_file(&path);
+    let policy_source =
+        env::var(POLICY_ENV).map_err(|_| "sandbox helper was started without a policy")?;
+    if policy_source != STDIN_POLICY_SENTINEL {
+        return Err("sandbox helper only accepts policies streamed over stdin".to_owned());
+    }
+    let mut bytes = Vec::new();
+    std::io::stdin()
+        .read_to_end(&mut bytes)
+        .map_err(|source| format!("failed to read sandbox policy from stdin: {source}"))?;
+    redirect_stdin_to_dev_null()?;
     let launch: SandboxLaunch = serde_json::from_slice(&bytes)
         .map_err(|source| format!("sandbox policy is invalid: {source}"))?;
     apply_confinement(&launch)?;
@@ -391,6 +388,14 @@ fn apply_and_exec() -> Result<(), String> {
     command.env_remove(POLICY_ENV);
     let error = command.exec_error();
     Err(format!("failed to execute `{}`: {error}", launch.program))
+}
+
+fn redirect_stdin_to_dev_null() -> Result<(), String> {
+    let dev_null = fs::File::open("/dev/null")
+        .map_err(|source| format!("failed to open /dev/null for sandbox stdin: {source}"))?;
+    rustix::stdio::dup2_stdin(&dev_null)
+        .map_err(|source| format!("failed to redirect sandbox stdin to /dev/null: {source}"))?;
+    Ok(())
 }
 
 fn apply_confinement(launch: &SandboxLaunch) -> Result<(), String> {
@@ -422,13 +427,8 @@ pub(crate) fn check_sandbox_rules(
     path_rules: &[PathAccessRule],
     workspace_writable: bool,
 ) -> Result<(), ProcessRunnerError> {
-    let (read_only, read_write) = filesystem_grants(
-        cwd_root,
-        cwd_root,
-        environment,
-        path_rules,
-        workspace_writable,
-    );
+    let (read_only, read_write) =
+        filesystem_grants(cwd_root, environment, path_rules, workspace_writable);
     ensure_exclusions_are_enforceable(
         cwd_root,
         environment.temporary_directory(),
@@ -441,7 +441,6 @@ pub(crate) fn check_sandbox_rules(
 
 fn filesystem_grants(
     cwd_root: &Path,
-    cwd: &Path,
     environment: &WorkspaceProcessEnvironment,
     path_rules: &[PathAccessRule],
     workspace_writable: bool,
@@ -450,10 +449,8 @@ fn filesystem_grants(
     let mut read_only = Vec::new();
     if workspace_writable {
         push_directory(&mut read_write, cwd_root);
-        push_directory(&mut read_write, cwd);
     } else {
         push_directory(&mut read_only, cwd_root);
-        push_directory(&mut read_only, cwd);
     }
     for path in READ_WRITE_DIRECTORIES {
         let path = Path::new(path);
@@ -485,6 +482,9 @@ fn filesystem_grants(
             continue;
         }
         let path = resolve_host_path(rule.path());
+        if rule.source() == PathAccessRuleSource::DefaultDevelopmentBaseline && !path.exists() {
+            continue;
+        }
         match rule.access() {
             PathAccess::ReadWrite => push_path(&mut read_write, &path),
             PathAccess::ReadOnly => push_path(&mut read_only, &path),
@@ -565,6 +565,20 @@ fn ensure_exclusions_are_enforceable(
             .chain(read_only.iter())
             .find(|grant| path == **grant || path.starts_with(grant));
         if let Some(grant) = covered {
+            // An approved `PermissionReview` rule directly on a `review_paths`
+            // target is the single-action approval itself, not an unenforceable
+            // parent-directory conflict.
+            if rule.review_required()
+                && grant == &path
+                && rules.iter().any(|candidate| {
+                    candidate.source() == PathAccessRuleSource::PermissionReview
+                        && !candidate.review_required()
+                        && candidate.access() != PathAccess::Deny
+                        && resolve_host_path(candidate.path()) == path
+                })
+            {
+                continue;
+            }
             // Respect user-requested broad grants (such as `~/.local/share` or
             // `~`) instead of refusing to start: macOS Seatbelt still denies
             // `ProductPrivate` subtrees via last-match rules, while Linux
@@ -623,9 +637,6 @@ fn blocked_rule_label(rule: &PathAccessRule, path: &Path) -> String {
         return format!("review_paths entry `{}`", path.display());
     }
     match rule.source() {
-        PathAccessRuleSource::ProductPrivate => {
-            format!("Merry's private directory `{}`", path.display())
-        }
         PathAccessRuleSource::TrustedGlobalConfig => {
             format!("deny_paths entry `{}`", path.display())
         }
@@ -690,7 +701,10 @@ fn allowed_directory_label(
                 )
             }
             (PathAccessRuleSource::ProductReadOnly, PathAccess::ReadOnly) => {
-                format!("Merry's read-only sessions directory `{}`", grant.display())
+                format!(
+                    "Merry's read-only config/state directory `{}`",
+                    grant.display()
+                )
             }
             _ => format!("allowed directory `{}`", grant.display()),
         };
@@ -712,12 +726,6 @@ fn conflict_fix(
     rules: &[PathAccessRule],
     workspace_writable: bool,
 ) -> String {
-    if rule.source() == PathAccessRuleSource::ProductPrivate && !rule.review_required() {
-        return format!(
-            "Move Merry's state and credentials directory out of `{}`, or pass --sandbox off.",
-            grant.display()
-        );
-    }
     let key = if rule.review_required() {
         "review_paths"
     } else {
@@ -751,54 +759,35 @@ fn conflict_fix(
     )
 }
 
-fn prepare_writable_directories(paths: &[PathBuf]) {
-    for path in paths {
-        if path.exists() || is_preexisting_system_path(path) {
+fn required_permission_review_paths(
+    rules: &[PathAccessRule],
+    read_only: &[PathBuf],
+    read_write: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut required = Vec::new();
+    for rule in rules {
+        if rule.source() != PathAccessRuleSource::PermissionReview
+            || rule.review_required()
+            || rule.access() == PathAccess::Deny
+        {
             continue;
         }
-        let _ = fs::create_dir_all(path);
-    }
-}
-
-fn is_preexisting_system_path(path: &Path) -> bool {
-    let matches_system = |system: &&str| {
-        let system = Path::new(system);
-        system == path || resolve_host_path(system) == path
-    };
-    let in_common = READ_WRITE_DIRECTORIES
-        .iter()
-        .chain(READ_ONLY_DIRECTORIES.iter())
-        .any(matches_system);
-    #[cfg(target_os = "macos")]
-    {
-        in_common || MACOS_READ_ONLY_DIRECTORIES.iter().any(matches_system)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        in_common
-    }
-}
-
-fn traverse_ancestors(read_only: &[PathBuf], read_write: &[PathBuf]) -> Vec<PathBuf> {
-    let mut ancestors = Vec::new();
-    for path in read_only.iter().chain(read_write.iter()) {
-        let mut parent = path.as_path();
-        while let Some(next) = parent.parent() {
-            if next.as_os_str().is_empty() {
-                break;
-            }
-            if !read_only
+        let path = resolve_host_path(rule.path());
+        let covered_by_strict_parent = match rule.access() {
+            PathAccess::ReadWrite => read_write
                 .iter()
-                .chain(read_write.iter())
-                .any(|grant| grant == next)
-                && !ancestors.iter().any(|existing| existing == next)
-            {
-                ancestors.push(next.to_path_buf());
-            }
-            parent = next;
+                .any(|grant| *grant != path && path.starts_with(grant)),
+            PathAccess::ReadOnly => read_write
+                .iter()
+                .chain(read_only.iter())
+                .any(|grant| *grant != path && path.starts_with(grant)),
+            PathAccess::Deny => false,
+        };
+        if !covered_by_strict_parent {
+            push_path(&mut required, &path);
         }
     }
-    ancestors
+    required
 }
 
 fn append_host_integration_env(
@@ -888,11 +877,11 @@ fn strings_from_paths(paths: &[PathBuf]) -> Result<Vec<String>, ProcessRunnerErr
 
 fn path_to_string(path: &Path, label: &str) -> Result<String, ProcessRunnerError> {
     path.to_str()
-        .filter(|value| !value.contains('\0'))
+        .filter(|value| !value.chars().any(char::is_control))
         .map(ToOwned::to_owned)
         .ok_or_else(|| {
             ProcessRunnerError::infrastructure(format!(
-                "{label} `{}` must be valid UTF-8",
+                "{label} `{}` must be valid UTF-8 without control characters",
                 path.display()
             ))
         })

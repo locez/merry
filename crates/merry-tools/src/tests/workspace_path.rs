@@ -406,21 +406,30 @@ fn workspace_path_reads_hidden_components_after_normalization() {
 }
 
 #[test]
-fn host_path_policy_blocks_private_paths_and_allows_readonly_sessions() {
+fn host_path_policy_blocks_credentials_and_allows_readonly_state_dir() {
     let temp = TempWorkspace::new("path-denied-absolute");
     let root = canonical_root(&temp);
     let state_dir = sibling_of(&root, "-private-state");
     let providers_dir = sibling_of(&root, "-providers");
     let trust_file = state_dir.join("workspace-trust.json");
+    let input_history_file = state_dir.join("input-history/workspace.jsonl");
+    let log_file = state_dir.join("logs/merry.jsonl");
     let journal_file = state_dir.join("sessions/sess-1/journal.jsonl");
     let secret_file = providers_dir.join("secrets/openai.key");
+    let nested_secret = state_dir.join("external.key");
     fs::create_dir_all(journal_file.parent().expect("journal parent"))
         .expect("journal dir should be created");
+    fs::create_dir_all(input_history_file.parent().expect("input history parent"))
+        .expect("input history dir should be created");
+    fs::create_dir_all(log_file.parent().expect("log parent")).expect("log dir should be created");
     fs::create_dir_all(secret_file.parent().expect("secret parent"))
         .expect("providers dir should be created");
     fs::write(&trust_file, "{}\n").expect("trust file should write");
+    fs::write(&input_history_file, "\"hello\"\n").expect("input history should write");
+    fs::write(&log_file, "{\"level\":\"INFO\"}\n").expect("log file should write");
     fs::write(&journal_file, "{\"event\":\"started\"}\n").expect("journal file should write");
     fs::write(&secret_file, "sk-top-secret\n").expect("secret file should write");
+    fs::write(&nested_secret, "sk-nested-secret\n").expect("nested secret should write");
 
     let allowed_dir = sibling_of(&root, "-config-dir");
     let allowed_file = allowed_dir.join("config.toml");
@@ -428,13 +437,14 @@ fn host_path_policy_blocks_private_paths_and_allows_readonly_sessions() {
     fs::write(&allowed_file, "profile = 'coding'\n").expect("allowed file should write");
 
     let policy =
-        merry_core::HostPathPolicy::from_merry_dirs(state_dir.clone(), providers_dir.clone());
+        merry_core::HostPathPolicy::from_merry_dirs(state_dir.clone(), providers_dir.clone())
+            .extend_denied([nested_secret.clone()]);
     let tools = WorkspaceTools::new(
         WorkspaceToolsConfig::new(temp.path().to_path_buf()).with_host_path_policy(policy),
     )
     .expect("workspace tools should construct");
 
-    // Provider credentials and non-session state files stay unreadable and unwritable.
+    // Provider credentials and explicitly denied secrets stay unreadable and unwritable.
     let secret_text = secret_file.to_str().expect("secret path should be utf8");
     let read_denied = read_outcome(&tools, secret_text);
     assert_eq!(read_denied.status(), ToolCallResultStatus::Failed);
@@ -443,11 +453,19 @@ fn host_path_policy_blocks_private_paths_and_allows_readonly_sessions() {
         ERROR_PATH_DENIED
     );
 
-    let trust_text = trust_file.to_str().expect("trust path should be utf8");
-    let trust_read_denied = read_outcome(&tools, trust_text);
-    assert_eq!(trust_read_denied.status(), ToolCallResultStatus::Failed);
+    let nested_secret_text = nested_secret
+        .to_str()
+        .expect("nested secret path should be utf8");
+    let nested_secret_read_denied = read_outcome(&tools, nested_secret_text);
     assert_eq!(
-        trust_read_denied.diagnostic().expect("diagnostic").code(),
+        nested_secret_read_denied.status(),
+        ToolCallResultStatus::Failed
+    );
+    assert_eq!(
+        nested_secret_read_denied
+            .diagnostic()
+            .expect("diagnostic")
+            .code(),
         ERROR_PATH_DENIED
     );
 
@@ -496,16 +514,21 @@ fn host_path_policy_blocks_private_paths_and_allows_readonly_sessions() {
     );
     assert_eq!(read_text(&secret_file), "sk-top-secret\n");
 
-    // Session journals under `<state_dir>/sessions` are readable by default,
-    // but remain strictly non-writable (no update, add, or delete).
-    let journal_text = journal_file.to_str().expect("journal path should be utf8");
-    let journal_read = read_outcome(&tools, journal_text);
-    assert_eq!(journal_read.status(), ToolCallResultStatus::Succeeded);
-    assert_eq!(
-        json_content(&journal_read)["content"],
-        "{\"event\":\"started\"}\n"
-    );
+    // Merry's entire state directory (sessions, input history, logs, trust/prefs)
+    // is readable by default, while remaining strictly non-writable.
+    for (path, expected) in [
+        (&journal_file, "{\"event\":\"started\"}\n"),
+        (&input_history_file, "\"hello\"\n"),
+        (&log_file, "{\"level\":\"INFO\"}\n"),
+        (&trust_file, "{}\n"),
+    ] {
+        let path_text = path.to_str().expect("state path should be utf8");
+        let read = read_outcome(&tools, path_text);
+        assert_eq!(read.status(), ToolCallResultStatus::Succeeded);
+        assert_eq!(json_content(&read)["content"], expected);
+    }
 
+    let journal_text = journal_file.to_str().expect("journal path should be utf8");
     let journal_update_denied = patch_text_outcome(
         &tools,
         &update_patch(
@@ -522,6 +545,14 @@ fn host_path_policy_blocks_private_paths_and_allows_readonly_sessions() {
             .code(),
         ERROR_PATH_DENIED
     );
+    let trust_text = trust_file.to_str().expect("trust path should be utf8");
+    let trust_update_denied =
+        patch_text_outcome(&tools, &update_patch(trust_text, "{}", "{\"t\":1}"));
+    assert_eq!(trust_update_denied.status(), ToolCallResultStatus::Failed);
+    assert_eq!(
+        trust_update_denied.diagnostic().expect("diagnostic").code(),
+        ERROR_PATH_DENIED
+    );
     let journal_delete_denied = patch_text_outcome(&tools, &delete_patch(journal_text));
     assert_eq!(journal_delete_denied.status(), ToolCallResultStatus::Failed);
     assert_eq!(
@@ -532,6 +563,7 @@ fn host_path_policy_blocks_private_paths_and_allows_readonly_sessions() {
         ERROR_PATH_DENIED
     );
     assert_eq!(read_text(&journal_file), "{\"event\":\"started\"}\n");
+    assert_eq!(read_text(&trust_file), "{}\n");
 
     // Paths outside denied/readonly product trees remain readable and editable.
     let allowed_text = allowed_file.to_str().expect("allowed path should be utf8");
@@ -547,4 +579,70 @@ fn host_path_policy_blocks_private_paths_and_allows_readonly_sessions() {
     fs::remove_dir_all(&state_dir).expect("state dir should be removable");
     fs::remove_dir_all(&providers_dir).expect("providers dir should be removable");
     fs::remove_dir_all(&allowed_dir).expect("allowed dir should be removable");
+}
+
+#[test]
+fn host_path_policy_allows_nested_memory_writes_and_denies_nested_providers_under_state_dir() {
+    let temp = TempWorkspace::new("path-shared-state-data");
+    let root = canonical_root(&temp);
+    let shared_merry_dir = sibling_of(&root, "-localappdata-merry");
+    let providers_dir = shared_merry_dir.join("providers");
+    let memory_root = shared_merry_dir.join("memory");
+    let journal_file = shared_merry_dir.join("sessions/s1/journal.jsonl");
+    let secret_file = providers_dir.join("secrets/openai.key");
+    fs::create_dir_all(journal_file.parent().expect("journal parent")).expect("journal dir");
+    fs::create_dir_all(secret_file.parent().expect("secret parent")).expect("providers dir");
+    fs::create_dir_all(&memory_root).expect("memory dir");
+    fs::write(&journal_file, "{\"event\":\"ok\"}\n").expect("journal write");
+    fs::write(&secret_file, "sk-shared-secret\n").expect("secret write");
+
+    let memory = merry_runtime::DurableMemory::open(
+        merry_runtime::MemoryLayout::at(&memory_root, temp.path()).expect("memory layout"),
+    )
+    .expect("memory open");
+    let memory_note = memory.layout().workspace_dir().join("topics/sandbox.md");
+    fs::create_dir_all(memory_note.parent().expect("topics dir")).expect("topics dir");
+    fs::write(&memory_note, "# Sandbox\n\nOld note.\n").expect("memory note write");
+
+    let policy = merry_core::HostPathPolicy::from_merry_dirs(
+        shared_merry_dir.clone(),
+        providers_dir.clone(),
+    )
+    .with_durable_memory_root(Some(memory_root));
+    let tools = WorkspaceTools::new(
+        WorkspaceToolsConfig::new(temp.path().to_path_buf())
+            .with_host_path_policy(policy)
+            .with_durable_memory(memory),
+    )
+    .expect("workspace tools should construct");
+
+    let journal_text = journal_file.to_str().expect("utf8 journal");
+    let read_journal = read_outcome(&tools, journal_text);
+    assert_eq!(read_journal.status(), ToolCallResultStatus::Succeeded);
+    let patch_journal = patch_text_outcome(
+        &tools,
+        &update_patch(journal_text, "{\"event\":\"ok\"}", "{\"event\":\"bad\"}"),
+    );
+    assert_eq!(patch_journal.status(), ToolCallResultStatus::Failed);
+    assert_eq!(
+        patch_journal.diagnostic().expect("diagnostic").code(),
+        ERROR_PATH_DENIED
+    );
+
+    let secret_text = secret_file.to_str().expect("utf8 secret");
+    let read_secret = read_outcome(&tools, secret_text);
+    assert_eq!(read_secret.status(), ToolCallResultStatus::Failed);
+    assert_eq!(
+        read_secret.diagnostic().expect("diagnostic").code(),
+        ERROR_PATH_DENIED
+    );
+
+    let note_text = memory_note.to_str().expect("utf8 note");
+    let read_note = read_outcome(&tools, note_text);
+    assert_eq!(read_note.status(), ToolCallResultStatus::Succeeded);
+    let patch_note = patch_text_outcome(&tools, &update_patch(note_text, "Old note.", "New note."));
+    assert_eq!(patch_note.status(), ToolCallResultStatus::Succeeded);
+    assert_eq!(read_text(&memory_note), "# Sandbox\n\nNew note.\n");
+
+    fs::remove_dir_all(&shared_merry_dir).expect("shared dir should be removable");
 }

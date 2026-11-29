@@ -10,10 +10,12 @@
 # (default `~/.local/share/merry/providers/`). That directory stays isolated
 # from both the action sandbox and in-process file tools.
 #
-# Meanwhile, `$XDG_CONFIG_HOME/merry` (this file and your `[skills] roots`)
-# stays readable and writable to sandboxed actions, and session journals under
-# `$XDG_STATE_HOME/merry/sessions` stay read-only so Merry can inspect past
-# sessions and archives without modifying journals or accessing credentials.
+# Meanwhile, configured `[skills] roots` (default `~/.config/merry/skills`)
+# stay readable and writable to sandboxed actions, while `$XDG_CONFIG_HOME/merry`
+# (this file) and Merry's state directory (`$XDG_STATE_HOME/merry`, default
+# `~/.local/state/merry` on Linux/macOS and `%LOCALAPPDATA%\merry` on Windows)
+# stay read-only so Merry can inspect config and review past sessions, archives,
+# input history, and logs without modifying controls or accessing credentials.
 
 [global]
 profile = "default"

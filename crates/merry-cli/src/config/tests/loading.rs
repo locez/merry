@@ -601,13 +601,21 @@ api_key_file = "managed/secrets/deepseek-1-0.key"
         .expect("host path policy should resolve");
     assert_eq!(
         policy.denied(),
-        &[paths.state_dir().to_path_buf(), paths.managed_config_dir()],
+        &[paths.managed_config_dir()],
         "relocated managed/secrets/... path should stay covered by providers_dir"
     );
     assert_eq!(
         policy.product_readonly(),
-        &[paths.state_dir().join("sessions")],
-        "session journals should be readable by default"
+        &[
+            paths.state_dir().to_path_buf(),
+            paths.config_dir().to_path_buf(),
+        ],
+        "Merry state and config directories should be read-only by default"
+    );
+    assert_eq!(
+        policy.product_writable_config(),
+        &[paths.config_dir().join("skills")],
+        "default skills directory should remain writable under read-only config_dir"
     );
 }
 

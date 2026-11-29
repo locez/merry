@@ -64,6 +64,11 @@ impl TuiState {
         self.sync_active_ui_preferences();
     }
 
+    pub(crate) fn restore_preferences(&mut self, preferences: TuiPreferences) {
+        self.preferences = preferences;
+        self.sync_active_ui_preferences();
+    }
+
     pub(crate) fn preferences(&self) -> &TuiPreferences {
         &self.preferences
     }
