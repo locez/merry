@@ -267,6 +267,11 @@ impl TuiState {
                 self.sync_active_ui_preferences();
                 true
             }
+            SettingItem::ShowSessionTopic => {
+                cycle_opt_bool(&mut self.preferences.show_session_topic, direction);
+                self.sync_active_ui_preferences();
+                true
+            }
             SettingItem::CopyButtonPosition => {
                 cycle_slice(
                     &mut self.preferences.copy_button_position,
@@ -430,6 +435,11 @@ impl TuiState {
             }
             SettingItem::ShowSuccessfulCommandOutput => {
                 self.preferences.show_successful_command_output = None;
+                self.sync_active_ui_preferences();
+                true
+            }
+            SettingItem::ShowSessionTopic => {
+                self.preferences.show_session_topic = None;
                 self.sync_active_ui_preferences();
                 true
             }
@@ -666,6 +676,10 @@ impl TuiState {
             SettingItem::ShowSuccessfulCommandOutput => opt_bool_value(
                 self.preferences.show_successful_command_output,
                 self.settings_defaults.show_successful_command_output,
+            ),
+            SettingItem::ShowSessionTopic => opt_bool_value(
+                self.preferences.show_session_topic,
+                self.settings_defaults.show_session_topic,
             ),
             SettingItem::CopyButtonPosition => self.preferences.copy_button_position.map_or_else(
                 || {

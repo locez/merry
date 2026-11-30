@@ -70,6 +70,7 @@ impl SettingsCategory {
             Self::Interaction => &[
                 SettingItem::MouseScrollLines,
                 SettingItem::ShowSuccessfulCommandOutput,
+                SettingItem::ShowSessionTopic,
                 SettingItem::CopyButtonPosition,
             ],
             Self::Models => &[
@@ -166,6 +167,7 @@ pub(crate) enum SettingItem {
     HeaderItem(HeaderItemKind),
     MouseScrollLines,
     ShowSuccessfulCommandOutput,
+    ShowSessionTopic,
     CopyButtonPosition,
     ActiveProvider,
     ActiveModel,
@@ -219,6 +221,7 @@ impl SettingItem {
             | Self::HeaderItem(_) => SettingsCategory::Appearance,
             Self::MouseScrollLines
             | Self::ShowSuccessfulCommandOutput
+            | Self::ShowSessionTopic
             | Self::CopyButtonPosition => SettingsCategory::Interaction,
             Self::ActiveProvider
             | Self::ActiveModel
@@ -277,6 +280,7 @@ impl SettingItem {
             Self::HeaderItem(HeaderItemKind::Tokens) => "Header: tokens",
             Self::MouseScrollLines => "Mouse scroll lines",
             Self::ShowSuccessfulCommandOutput => "Command output preview",
+            Self::ShowSessionTopic => "Session name",
             Self::CopyButtonPosition => "Copy button",
             Self::ActiveProvider => "Provider",
             Self::ActiveModel => "Model",
@@ -356,6 +360,9 @@ impl SettingItem {
             Self::MouseScrollLines => "Lines scrolled per coalesced mouse-wheel notch (1..10).",
             Self::ShowSuccessfulCommandOutput => {
                 "Display bounded output previews for successful shell commands and file reads."
+            }
+            Self::ShowSessionTopic => {
+                "Show this session's name in the bottom status bar ahead of the state text."
             }
             Self::CopyButtonPosition => {
                 "Corner placement for clickable copy buttons (top-left, top-right, bottom-left, bottom-right)."
@@ -521,6 +528,7 @@ impl SettingItem {
                     | Self::HeaderItem(_)
                     | Self::MouseScrollLines
                     | Self::ShowSuccessfulCommandOutput
+                    | Self::ShowSessionTopic
                     | Self::CopyButtonPosition
                     | Self::Shortcut(_)
             )

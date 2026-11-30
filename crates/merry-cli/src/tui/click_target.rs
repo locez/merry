@@ -79,7 +79,8 @@ pub(crate) fn pointer_target(state: &TuiState, size: Size, position: Position) -
     }
 
     let rects = cockpit_rects(size, state);
-    if let Some(action) = status_action_at(state, rects.status, position) {
+    let (_, action_region) = render::status_dock_rows(rects.status);
+    if let Some(action) = status_action_at(state, action_region, position) {
         return PointerTarget::Status(action);
     }
     if header_model_rect(rects.header, state).is_some_and(|model| model.contains(position)) {

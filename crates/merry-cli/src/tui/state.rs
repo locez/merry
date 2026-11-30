@@ -78,6 +78,8 @@ pub(crate) struct TuiState {
     next_timeline_version: u64,
     timeline_cache: crate::tui::render::timeline_cache::TimelineRenderCache,
     show_successful_command_output: bool,
+    show_session_topic: bool,
+    session_topic: Option<String>,
     copy_button_position: crate::config::CopyButtonPosition,
     mouse_scroll_lines: usize,
     animations: bool,
@@ -192,6 +194,8 @@ impl TuiState {
             next_timeline_version: 1,
             timeline_cache: crate::tui::render::timeline_cache::TimelineRenderCache::default(),
             show_successful_command_output: true,
+            show_session_topic: true,
+            session_topic: None,
             copy_button_position: crate::config::CopyButtonPosition::default(),
             mouse_scroll_lines: crate::config::DEFAULT_MOUSE_SCROLL_LINES,
             animations: true,
@@ -404,6 +408,20 @@ impl TuiState {
         self.show_successful_command_output
     }
 
+    /// The topic to render in the status bar, `None` when the session has none
+    /// or the setting hides it.
+    pub(crate) fn status_bar_session_topic(&self) -> Option<&str> {
+        self.show_session_topic
+            .then_some(self.session_topic.as_deref())
+            .flatten()
+            .filter(|topic| !topic.trim().is_empty())
+    }
+
+    /// Records the session topic shown in the status bar.
+    pub(crate) fn set_session_topic(&mut self, topic: Option<String>) {
+        self.session_topic = topic;
+    }
+
     pub(crate) fn plan(&self) -> &PlanUiState {
         &self.plan
     }
@@ -464,6 +482,10 @@ impl TuiState {
             .preferences
             .show_successful_command_output
             .unwrap_or(self.settings_defaults.show_successful_command_output);
+        self.show_session_topic = self
+            .preferences
+            .show_session_topic
+            .unwrap_or(self.settings_defaults.show_session_topic);
         self.copy_button_position = self
             .preferences
             .copy_button_position

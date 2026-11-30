@@ -385,6 +385,7 @@ async fn run_with_herdr(options: TuiRunOptions<'_>, herdr: &HerdrReporter) -> Re
         state.set_reasoning_effort_label(session.reasoning_effort_label.clone());
         state.set_completion_skills(session.skills.clone());
         state.configure_preferences(preferences.clone(), settings_defaults.clone());
+        state.set_session_topic(session.metadata.topic.clone());
         let plan_snapshot = session.plan_session_snapshot().await;
         let plan_docs = session.plan_documents().await;
         state.plan_mut().hydrate(plan_snapshot, plan_docs);

@@ -604,3 +604,36 @@ fn narrow_mobile_settings_uses_three_level_drill_down_menu_with_touch_targets() 
     handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &mut state);
     assert!(state.overlay().is_none());
 }
+
+#[test]
+fn session_topic_setting_cycles_through_inherit_and_persists() {
+    let mut state = TuiState::new(
+        "/repo".into(),
+        "gpt-test".to_owned(),
+        Keymap::default(),
+        TuiTheme::default(),
+    );
+    state.open_settings();
+    select_setting(&mut state, SettingItem::ShowSessionTopic);
+
+    // Defaults are inherited, so the first step cycles to an explicit value.
+    assert_eq!(state.preferences().show_session_topic, None);
+    let _ = handle_key_event(
+        KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+        &mut state,
+    );
+    assert_eq!(state.preferences().show_session_topic, Some(true));
+
+    let _ = handle_key_event(
+        KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+        &mut state,
+    );
+    assert_eq!(state.preferences().show_session_topic, Some(false));
+
+    // Reset returns the item to inheriting the configured default.
+    let _ = handle_key_event(
+        KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+        &mut state,
+    );
+    assert_eq!(state.preferences().show_session_topic, None);
+}

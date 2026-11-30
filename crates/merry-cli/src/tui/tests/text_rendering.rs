@@ -708,3 +708,108 @@ fn markdown_renders_block_gaps_heading_hierarchy_and_code_card_header() {
         "prose should wrap within max_reading_width: {prose_line:?}"
     );
 }
+
+#[test]
+fn status_bar_shows_session_topic_ahead_of_the_state_text() {
+    let mut state = TuiState::new(
+        "/repo".into(),
+        "gpt-test".to_owned(),
+        Keymap::default(),
+        TuiTheme::default(),
+    );
+    state.set_session_topic(Some("Investigate Ark stream drop".to_owned()));
+
+    let rendered = render_to_text(&state, 120, 24);
+    let status_line = rendered
+        .lines()
+        .find(|line| line.contains("Investigate Ark stream drop"))
+        .expect("status bar should render the session topic");
+
+    assert!(
+        status_line.trim() == "Investigate Ark stream drop",
+        "the topic should own its own dock row: {status_line:?}"
+    );
+}
+
+#[test]
+fn status_bar_omits_session_topic_when_the_setting_is_off() {
+    use crate::tui::preferences::{TuiPreferences, TuiSettingsDefaults};
+
+    let mut state = TuiState::new(
+        "/repo".into(),
+        "gpt-test".to_owned(),
+        Keymap::default(),
+        TuiTheme::default(),
+    );
+    let mut preferences = TuiPreferences::default();
+    preferences.show_session_topic = Some(false);
+    state.configure_preferences(preferences, TuiSettingsDefaults::default());
+    state.set_session_topic(Some("Hidden topic".to_owned()));
+
+    let rendered = render_to_text(&state, 120, 24);
+    assert!(
+        !rendered.contains("Hidden topic"),
+        "topic should be hidden when the setting is off:\n{rendered}"
+    );
+}
+
+#[test]
+fn status_bar_omits_the_separator_without_a_session_topic() {
+    let state = TuiState::new(
+        "/repo".into(),
+        "gpt-test".to_owned(),
+        Keymap::default(),
+        TuiTheme::default(),
+    );
+
+    let rendered = render_to_text(&state, 120, 24);
+    let status_line = rendered
+        .lines()
+        .last()
+        .filter(|line| !line.trim().is_empty())
+        .expect("status bar should render a line");
+
+    assert!(
+        !status_line.contains(" · "),
+        "no topic should leave no dangling separator: {status_line:?}"
+    );
+}
+
+#[test]
+fn status_bar_keeps_state_text_when_the_topic_would_crowd_it_out() {
+    let mut state = TuiState::new(
+        "/repo".into(),
+        "gpt-test".to_owned(),
+        Keymap::default(),
+        TuiTheme::default(),
+    );
+    state.set_session_topic(Some("Investigate Ark stream drop".to_owned()));
+
+    let rendered = render_to_text(&state, 60, 20);
+    let status_line = rendered
+        .lines()
+        .find(|line| line.contains("Merry"))
+        .expect("status bar should render");
+
+    assert!(
+        status_line.contains("Merry"),
+        "state text must survive a long topic: {status_line:?}"
+    );
+    assert!(
+        status_line.contains('…'),
+        "the topic should be shortened rather than dropped whole: {status_line:?}"
+    );
+}
+
+#[test]
+fn status_dock_rows_put_actions_below_the_session_name() {
+    let dock = ratatui::layout::Rect::new(0, 20, 80, 2);
+    let (name_row, action_row) = crate::tui::render::status_dock_rows(dock);
+
+    assert_eq!(name_row.y, 20, "the session name owns the dock's first row");
+    assert_eq!(name_row.height, 1);
+    assert_eq!(action_row.y, 21, "chips must sit on the row below the name");
+    assert_eq!(action_row.height, 1);
+    assert_eq!(action_row.x, dock.x);
+    assert_eq!(action_row.width, dock.width);
+}
