@@ -629,8 +629,29 @@ mod tests {
                     .await
             }
         });
-        let (program_status, osc_output) =
-            crate::program_status::ProgramStatusHandle::for_test_capture();
+        #[derive(Clone, Default)]
+        struct TestOscBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl TestOscBuffer {
+            fn snapshot(&self) -> String {
+                let guard = self.0.lock().expect("osc capture lock");
+                String::from_utf8_lossy(&guard).into_owned()
+            }
+        }
+        impl std::io::Write for TestOscBuffer {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0
+                    .lock()
+                    .expect("osc capture lock")
+                    .extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let osc_output = TestOscBuffer::default();
+        let program_status =
+            crate::program_status::ProgramStatusHandle::from_writer(osc_output.clone());
 
         let request = requests.recv().await.expect("request arrives");
         let mut output = Vec::new();

@@ -6,7 +6,7 @@
 //! clap definition instead of a second hand-written list.
 
 use super::escape;
-use crate::coding::PermissionMode;
+use crate::cli::CliPermissionMode;
 use crate::completions::{BIN_NAME, write_completions};
 use clap::ValueEnum;
 use clap_complete::Shell;
@@ -125,7 +125,7 @@ fn sorted(mut candidates: Vec<String>) -> Vec<String> {
 fn values_are_offered_while_an_option_waits_for_its_value() {
     let candidates = fish_candidates!("merry --permission-mode ");
 
-    assert_eq!(sorted(candidates), declared_values::<PermissionMode>());
+    assert_eq!(sorted(candidates), declared_values::<CliPermissionMode>());
 }
 
 #[test]

@@ -1,7 +1,158 @@
 use crate::coding::{AutoFallback, PermissionMode, SandboxMode};
 use crate::config::CliDefaults;
+use crate::runtime_selection::ProviderOverrideArgs as RuntimeProviderOverrideArgs;
 use crate::workspace_trust::TrustWorkspace;
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+
+/// Clap `ValueEnum` wrapper for [`SandboxMode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "kebab-case")]
+pub(crate) enum CliSandboxMode {
+    /// Confine each action to the workspace sandbox.
+    Workspace,
+    /// Run actions in the host process environment.
+    Off,
+}
+
+impl From<CliSandboxMode> for SandboxMode {
+    fn from(mode: CliSandboxMode) -> Self {
+        match mode {
+            CliSandboxMode::Workspace => Self::Workspace,
+            CliSandboxMode::Off => Self::Off,
+        }
+    }
+}
+
+impl From<SandboxMode> for CliSandboxMode {
+    fn from(mode: SandboxMode) -> Self {
+        match mode {
+            SandboxMode::Workspace => Self::Workspace,
+            SandboxMode::Off => Self::Off,
+        }
+    }
+}
+
+/// Clap `ValueEnum` wrapper for [`PermissionMode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "kebab-case")]
+pub(crate) enum CliPermissionMode {
+    /// The approval-review model decides first.
+    Auto,
+    /// The person at the terminal decides.
+    Ask,
+    /// Configured actions run without a review round.
+    AlwaysApprove,
+    /// Refuse every permission request. The working model receives the denial.
+    Deny,
+}
+
+impl From<CliPermissionMode> for PermissionMode {
+    fn from(mode: CliPermissionMode) -> Self {
+        match mode {
+            CliPermissionMode::Auto => Self::Auto,
+            CliPermissionMode::Ask => Self::Ask,
+            CliPermissionMode::AlwaysApprove => Self::AlwaysApprove,
+            CliPermissionMode::Deny => Self::Deny,
+        }
+    }
+}
+
+impl From<PermissionMode> for CliPermissionMode {
+    fn from(mode: PermissionMode) -> Self {
+        match mode {
+            PermissionMode::Auto => Self::Auto,
+            PermissionMode::Ask => Self::Ask,
+            PermissionMode::AlwaysApprove => Self::AlwaysApprove,
+            PermissionMode::Deny => Self::Deny,
+        }
+    }
+}
+
+/// Clap `ValueEnum` wrapper for [`AutoFallback`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "kebab-case")]
+pub(crate) enum CliAutoFallback {
+    /// Ask the person at the terminal.
+    Ask,
+    /// Return the denial to the working model. That model decides when the turn ends.
+    Deny,
+}
+
+impl From<CliAutoFallback> for AutoFallback {
+    fn from(fallback: CliAutoFallback) -> Self {
+        match fallback {
+            CliAutoFallback::Ask => Self::Ask,
+            CliAutoFallback::Deny => Self::Deny,
+        }
+    }
+}
+
+impl From<AutoFallback> for CliAutoFallback {
+    fn from(fallback: AutoFallback) -> Self {
+        match fallback {
+            AutoFallback::Ask => Self::Ask,
+            AutoFallback::Deny => Self::Deny,
+        }
+    }
+}
+
+/// Clap `ValueEnum` wrapper for [`TrustWorkspace`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum CliTrustWorkspace {
+    /// The directory is readable and writable.
+    Yes,
+    /// The directory is read-only. The sandbox stays on.
+    No,
+}
+
+impl From<CliTrustWorkspace> for TrustWorkspace {
+    fn from(choice: CliTrustWorkspace) -> Self {
+        match choice {
+            CliTrustWorkspace::Yes => Self::Yes,
+            CliTrustWorkspace::No => Self::No,
+        }
+    }
+}
+
+/// Shared CLI flags for overriding provider, model, reasoning effort, and
+/// service tier on headless commands (`merry run`, `merry cmd`).
+#[derive(Debug, Clone, Default, clap::Args)]
+pub(crate) struct CliProviderOverrideArgs {
+    #[arg(
+        long,
+        value_name = "ALIAS",
+        help = "Override the configured provider alias"
+    )]
+    pub(crate) provider: Option<String>,
+
+    #[arg(long, value_name = "MODEL", help = "Override the model name")]
+    pub(crate) model: Option<String>,
+
+    #[arg(
+        long,
+        value_name = "EFFORT",
+        help = "Override reasoning effort (e.g. low, medium, high)"
+    )]
+    pub(crate) reasoning_effort: Option<String>,
+
+    #[arg(
+        long,
+        value_name = "TIER",
+        help = "Override OpenAI service tier (e.g. default, flex, priority)"
+    )]
+    pub(crate) service_tier: Option<String>,
+}
+
+impl CliProviderOverrideArgs {
+    pub(crate) fn to_runtime_overrides(&self) -> RuntimeProviderOverrideArgs {
+        RuntimeProviderOverrideArgs {
+            provider: self.provider.clone(),
+            model: self.model.clone(),
+            reasoning_effort: self.reasoning_effort.clone(),
+            service_tier: self.service_tier.clone(),
+        }
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -16,7 +167,7 @@ pub(crate) struct Cli {
         value_name = "MODE",
         help = "Workspace sandbox or host execution [default: workspace]"
     )]
-    pub(crate) sandbox: Option<SandboxMode>,
+    pub(crate) sandbox: Option<CliSandboxMode>,
 
     #[arg(
         long,
@@ -31,7 +182,7 @@ pub(crate) struct Cli {
         value_name = "MODE",
         help = "Who reviews permission requests [default: auto]"
     )]
-    pub(crate) permission_mode: Option<PermissionMode>,
+    pub(crate) permission_mode: Option<CliPermissionMode>,
 
     #[arg(
         long,
@@ -39,7 +190,7 @@ pub(crate) struct Cli {
         value_name = "FALLBACK",
         help = "After auto denies or cannot decide: ask the person, or return the denial to the model [default: ask]"
     )]
-    pub(crate) auto_fallback: Option<AutoFallback>,
+    pub(crate) auto_fallback: Option<CliAutoFallback>,
 
     #[arg(
         long,
@@ -47,7 +198,7 @@ pub(crate) struct Cli {
         value_name = "CHOICE",
         help = "Remember whether the workspace sandbox may write this directory: yes or no. Ignored with --sandbox off"
     )]
-    pub(crate) trust_workspace: Option<TrustWorkspace>,
+    pub(crate) trust_workspace: Option<CliTrustWorkspace>,
 
     #[command(subcommand)]
     pub(crate) command: Option<CliCommand>,
@@ -57,23 +208,18 @@ pub(crate) struct Cli {
 ///
 /// Captured before applying `[cli]` config defaults so the TUI can preserve
 /// strict precedence: `defaults < config.toml < tui-preferences.toml < CLI flags`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct ExplicitCliFlags {
-    pub(crate) sandbox: Option<SandboxMode>,
-    pub(crate) permission_mode: Option<PermissionMode>,
-    pub(crate) auto_fallback: Option<AutoFallback>,
-}
+pub(crate) type ExplicitCliFlags = merry_tui::TuiFlagOverrides;
 
 impl Cli {
     pub(crate) fn explicit_flags(&self) -> ExplicitCliFlags {
         ExplicitCliFlags {
-            sandbox: self.sandbox,
+            sandbox: self.sandbox.map(SandboxMode::from),
             permission_mode: if self.always_approve {
                 Some(PermissionMode::AlwaysApprove)
             } else {
-                self.permission_mode
+                self.permission_mode.map(PermissionMode::from)
             },
-            auto_fallback: self.auto_fallback,
+            auto_fallback: self.auto_fallback.map(AutoFallback::from),
         }
     }
 
@@ -85,7 +231,7 @@ impl Cli {
     }
 
     pub(crate) fn sandbox_mode(&self) -> SandboxMode {
-        self.sandbox.unwrap_or_default()
+        self.sandbox.map(SandboxMode::from).unwrap_or_default()
     }
 
     pub(crate) fn is_implicit_host_fallback(&self) -> bool {
@@ -99,30 +245,34 @@ impl Cli {
         if self.always_approve {
             PermissionMode::AlwaysApprove
         } else {
-            self.permission_mode.unwrap_or_default()
+            self.permission_mode
+                .map(PermissionMode::from)
+                .unwrap_or_default()
         }
     }
 
     pub(crate) fn auto_fallback(&self) -> AutoFallback {
-        self.auto_fallback.unwrap_or_default()
+        self.auto_fallback
+            .map(AutoFallback::from)
+            .unwrap_or_default()
     }
 
     pub(crate) fn trust_workspace(&self) -> Option<TrustWorkspace> {
-        self.trust_workspace
+        self.trust_workspace.map(TrustWorkspace::from)
     }
 
     /// Applies `[cli]` defaults. Explicit flags win. `auto_fallback` applies
     /// only when the effective permission mode is `auto`.
     pub(crate) fn apply_defaults(&mut self, defaults: CliDefaults) -> Result<(), String> {
         if self.sandbox.is_none() {
-            self.sandbox = defaults.sandbox();
+            self.sandbox = defaults.sandbox().map(CliSandboxMode::from);
         }
         if !self.always_approve && self.permission_mode.is_none() {
-            self.permission_mode = defaults.permission_mode();
+            self.permission_mode = defaults.permission_mode().map(CliPermissionMode::from);
         }
         let fallback_on_command_line = self.auto_fallback.is_some();
         if self.auto_fallback.is_none() {
-            self.auto_fallback = defaults.auto_fallback();
+            self.auto_fallback = defaults.auto_fallback().map(CliAutoFallback::from);
         }
         if self.permission_mode() != PermissionMode::Auto {
             if fallback_on_command_line {

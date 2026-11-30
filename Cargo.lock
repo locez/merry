@@ -2145,35 +2145,23 @@ dependencies = [
 name = "merry-cli"
 version = "0.1.2"
 dependencies = [
- "arboard",
- "base64 0.23.1",
  "clap",
  "clap_complete",
- "crossterm",
  "futures-util",
- "image",
  "libc",
  "merry",
- "merry-web",
- "pulldown-cmark",
- "ratatui",
+ "merry-tui",
  "rustix",
  "schemars",
  "serde",
  "serde_json",
- "sha2 0.11.1",
- "syntect",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
- "toml",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
- "two-face",
- "unicode-width",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2388,6 +2376,35 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "merry-tui"
+version = "0.1.2"
+dependencies = [
+ "arboard",
+ "base64 0.23.1",
+ "crossterm",
+ "futures-util",
+ "image",
+ "merry",
+ "merry-web",
+ "pulldown-cmark",
+ "ratatui",
+ "schemars",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "syntect",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "toml",
+ "tracing",
+ "two-face",
+ "unicode-width",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

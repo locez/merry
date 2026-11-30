@@ -1,33 +1,21 @@
 //! Merry terminal client and headless agent entrypoint.
 
-mod apply_patch_argument;
 mod cli;
-mod cli_error;
 mod cli_exit;
 mod cli_route;
 mod cmd;
-mod coding;
 mod completions;
-mod config;
 mod headless_review;
-mod herdr;
-mod mcp_tools;
 mod observability;
-mod permission_prompt;
-mod program_status;
-mod provider_config;
-mod provider_management;
 mod run;
-mod runtime_config;
-mod runtime_selection;
-mod session_id;
+#[cfg(test)]
 mod testing;
-mod text;
-mod tool_display;
-mod tui;
-#[cfg(feature = "web")]
-mod web;
-mod workspace_trust;
+
+use merry_tui::cli_support::{
+    cli_error, coding, config, herdr, mcp_tools, permission_prompt, program_status,
+    provider_config, runtime_config, runtime_selection, session_id, tool_display, tui,
+    workspace_trust,
+};
 
 use clap::Parser;
 use config::{MerryConfig, XdgPaths};

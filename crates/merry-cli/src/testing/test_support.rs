@@ -12,6 +12,7 @@ use merry::providers::{
 };
 use std::sync::{Arc, Mutex};
 
+#[cfg(feature = "bash-ast")]
 pub(crate) fn process_tool_call(
     call_id: &str,
     argv: &[&str],
@@ -221,4 +222,75 @@ pub(crate) fn first_pending_tool_call(
         merry::runtime::RuntimeJournalPayload::ToolCallPending { call } => Some(call.clone()),
         _ => None,
     })
+}
+
+pub(crate) fn fixed_process_backend(
+    session: merry::process::ProcessSession,
+) -> crate::coding::ActionProcessBackend {
+    Arc::new(merry::process::LocalProcessBackend::from_session(session))
+}
+
+fn build_test_coding_runtime_input(
+    input: crate::coding::HeadlessCodingRuntimeInput<'_>,
+) -> Result<merry::coding::CodingRuntimeInput, crate::coding::CodingRuntimeError> {
+    let session_id = merry::events::SessionId::new(input.session_id)?;
+    let mut coding_input = merry::coding::CodingRuntimeInput::new(
+        session_id,
+        input.root,
+        input.provider,
+        input.model,
+        input.process_backend,
+    )
+    .with_automatic_compaction(input.automatic_compaction)
+    .with_history_retention(input.history_retention)
+    .with_skill_roots(input.skill_roots)
+    .with_host_path_policy(input.host_path_policy)
+    .with_subagents(input.subagents)
+    .with_permission_review_rules(merry::permissions::PermissionReviewRules::default());
+    if !input.extra_tools.is_empty() {
+        coding_input = coding_input.with_extra_tools(input.extra_tools);
+    }
+    if let Some(tokens) = input.context_window_tokens {
+        coding_input = coding_input.with_context_window_tokens(tokens);
+    }
+    if let Some(limits) = input.workspace_tool_limits {
+        coding_input = coding_input.with_workspace_tool_limits(limits);
+    }
+    if let Some(policy) = input.retry_policy {
+        coding_input = coding_input.with_retry_policy(policy);
+    }
+    if let Some(role) = input.context_compaction {
+        coding_input = coding_input.with_model_role(role);
+    }
+    if let Some(role) = input.approval_review {
+        coding_input = coding_input.with_model_role(role);
+    }
+    if !input.workspace_writable {
+        coding_input = coding_input.read_only_workspace();
+    }
+    Ok(coding_input)
+}
+
+pub(crate) fn build_headless_coding(
+    input: crate::coding::HeadlessCodingRuntimeInput<'_>,
+) -> Result<merry::runtime::Runtime, crate::coding::CodingRuntimeError> {
+    let coding_input = build_test_coding_runtime_input(input)?;
+    merry::coding::CodingRuntimeBuilder::new(coding_input)
+        .permission_policy(crate::coding::CodingPermissionPolicy::default())
+        .build()
+        .map(merry::coding::CodingRuntime::into_runtime)
+        .map_err(crate::coding::CodingRuntimeError::from)
+}
+
+pub(crate) async fn resume_headless_coding(
+    input: crate::coding::HeadlessCodingRuntimeInput<'_>,
+    store: merry::FileSessionStore,
+) -> Result<merry::runtime::Runtime, crate::coding::CodingRuntimeError> {
+    let coding_input = build_test_coding_runtime_input(input)?;
+    merry::coding::CodingRuntimeBuilder::new(coding_input)
+        .permission_policy(crate::coding::CodingPermissionPolicy::default())
+        .resume_from_store_without_automatic_savepoints(store)
+        .await
+        .map(merry::coding::CodingRuntime::into_runtime)
+        .map_err(crate::coding::CodingRuntimeError::from)
 }

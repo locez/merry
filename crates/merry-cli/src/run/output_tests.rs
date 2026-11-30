@@ -5,11 +5,11 @@ use super::{
 #[cfg(feature = "bash-ast")]
 use crate::testing::process_tool_call;
 use crate::{
-    coding::{
-        CodingSubagentsConfig, HeadlessCodingRuntimeInput, build_headless_coding,
-        fixed_process_backend,
+    coding::{CodingSubagentsConfig, HeadlessCodingRuntimeInput},
+    testing::{
+        FakeProcessRunner, ScriptedProvider, build_headless_coding, fixed_process_backend,
+        model_name,
     },
-    testing::{FakeProcessRunner, ScriptedProvider, model_name},
 };
 use merry::AgentLoopConfig;
 use merry::coding::CodingSessionHandle;

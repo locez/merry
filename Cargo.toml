@@ -12,6 +12,7 @@ members = [
     "crates/merry-provider-openai",
     "crates/merry-provider-anthropic",
     "crates/merry",
+    "crates/merry-tui",
     "crates/merry-cli",
     "crates/merry-web",
     "crates/merry-py",
@@ -28,6 +29,7 @@ default-members = [
     "crates/merry-provider-openai",
     "crates/merry-provider-anthropic",
     "crates/merry",
+    "crates/merry-tui",
     "crates/merry-cli",
     "crates/merry-py",
 ]

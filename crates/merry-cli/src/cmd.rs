@@ -1,10 +1,11 @@
+use crate::cli::CliProviderOverrideArgs;
 use crate::cli_error::{CliError, stdout_error, unexpected, usage_error};
 use crate::coding::RuntimeRoleProviderConfig;
 use crate::config::{EnvProviderConfig, MerryConfig, XdgPaths};
 use crate::provider_config::{RuntimePrimaryProviderConfig, RuntimeProviderBundle};
 use crate::runtime_config::host_path_policy_with_extra_denied;
 use crate::runtime_selection::{
-    ProviderOverrideArgs, ResolvedRuntimeSelection, load_tui_preferences, resolve_runtime_selection,
+    ResolvedRuntimeSelection, load_tui_preferences, resolve_runtime_selection,
 };
 use merry::events::{ErrorInfo, PendingToolCall, SessionId, ToolInputSchema};
 use merry::profiles::{CodingRuntime, CodingRuntimeBuilder, CodingRuntimeInput};
@@ -70,7 +71,7 @@ pub(crate) struct Args {
     pub(crate) no_prompt: bool,
 
     #[command(flatten)]
-    pub(crate) provider_overrides: ProviderOverrideArgs,
+    pub(crate) provider_overrides: CliProviderOverrideArgs,
 
     #[arg(required = true, allow_hyphen_values = true, value_name = "REQUEST")]
     pub(crate) request: String,
@@ -111,7 +112,7 @@ pub(crate) async fn run(args: &Args, merry_config: Option<&MerryConfig>) -> Resu
         merry_config,
         Some(&preferences),
         &env_provider,
-        &args.provider_overrides,
+        &args.provider_overrides.to_runtime_overrides(),
         usage_error,
     )?;
     let RuntimePrimaryProviderConfig { provider, model } = primary;

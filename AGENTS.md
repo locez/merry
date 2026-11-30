@@ -105,12 +105,19 @@ not require mechanically moving every existing module in one change.
   profile; they must not assemble a parallel coding policy.
 - `crates/merry` is the Rust facade. It owns application-facing construction
   and event surfaces without exposing provider wire types or CLI details.
-- `crates/merry-cli` is the product surface. It owns CLI/TUI interaction,
-  configuration, presentation, and terminal/web surface wiring. It consumes
-  runtime, provider, MCP, tool, and host-process capabilities through the
-  `merry` facade (plus optional `merry-web`) rather than depending directly on
-  lower workspace crates, and must not own a second runtime state model or
-  coding policy.
+- `crates/merry-tui` is the reusable interactive TUI library surface. It owns
+  the `ratatui` UI, transport-agnostic `TerminalSession` (stdio TTY and virtual
+  VT/ANSI byte stream), explicit `TuiConfig`/`TuiProviderConfig`/`TuiProcessConfig`
+  configuration, `TuiSession` lifecycle handle, and shared terminal product
+  presentation helpers. It consumes runtime, provider, MCP, tool, and
+  host-process capabilities strictly through the `merry` facade (plus optional
+  `merry-web`), stays free of CLI argument parsing (`clap`), and must not own a
+  second runtime state model or coding policy.
+- `crates/merry-cli` is the CLI binary product surface. It owns `clap` argument
+  parsing, shell completions, headless `run`/`cmd` entrypoints, observability
+  initialization, and desktop wiring on top of `merry` and `merry-tui` rather
+  than depending directly on lower workspace crates, and must not own a second
+  runtime state model or coding policy.
 - `crates/merry-py` and `sdks/python` are binding surfaces. They expose
   Rust-owned behavior; runtime state, ledger, artifacts, permissions, retry,
   and policy remain in Rust.

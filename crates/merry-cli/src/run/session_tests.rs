@@ -4,12 +4,12 @@ use super::{
     review_input_channel_for_task,
 };
 use crate::{
-    coding::{
-        ActionProcessBackend, CodingSubagentsConfig, HeadlessCodingRuntimeInput,
-        build_headless_coding, fixed_process_backend, resume_headless_coding,
-    },
+    coding::{ActionProcessBackend, CodingSubagentsConfig, HeadlessCodingRuntimeInput},
     headless_review::ReviewInputChannel,
-    testing::{FakeProcessRunner, ScriptedProvider, model_name},
+    testing::{
+        FakeProcessRunner, ScriptedProvider, build_headless_coding, fixed_process_backend,
+        model_name, resume_headless_coding,
+    },
 };
 use clap::Parser;
 use merry::AgentLoopConfig;

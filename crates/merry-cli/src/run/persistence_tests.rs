@@ -24,12 +24,12 @@ where
 }
 use crate::{
     cli_error::{CliError, unexpected},
-    coding::{
-        ActionProcessBackend, CodingSubagentsConfig, HeadlessCodingRuntimeInput,
-        build_headless_coding, fixed_process_backend, resume_headless_coding,
-    },
+    coding::{ActionProcessBackend, CodingSubagentsConfig, HeadlessCodingRuntimeInput},
     headless_review::{HeadlessPermissionReviewer, ReviewInputChannel},
-    testing::{FakeProcessRunner, ScriptedProvider, model_name},
+    testing::{
+        FakeProcessRunner, ScriptedProvider, build_headless_coding, fixed_process_backend,
+        model_name, resume_headless_coding,
+    },
     tui::session_list::TuiSessionMetadata,
 };
 use merry::coding::CodingSessionHandle;

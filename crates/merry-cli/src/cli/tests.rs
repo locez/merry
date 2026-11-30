@@ -224,3 +224,72 @@ fn cmd_usage_renders_cmd_help() {
 fn rejects_removed_debug_subcommand() {
     assert!(Cli::try_parse_from(["merry", "debug"]).is_err());
 }
+
+#[test]
+fn cli_value_enum_spellings_match_tui_config_spellings() {
+    use super::{CliAutoFallback, CliPermissionMode, CliSandboxMode};
+    use crate::coding::{AutoFallback, PermissionMode, SandboxMode};
+    use clap::ValueEnum;
+
+    for mode in CliSandboxMode::value_variants() {
+        let cli_name = mode
+            .to_possible_value()
+            .expect("sandbox variant has value")
+            .get_name()
+            .to_owned();
+        let converted = SandboxMode::from(*mode);
+        assert_eq!(cli_name, converted.as_str());
+        let parsed: SandboxMode =
+            serde_json::from_value(serde_json::Value::String(cli_name)).expect("serde parse");
+        assert_eq!(parsed, converted);
+    }
+
+    for mode in CliPermissionMode::value_variants() {
+        let cli_name = mode
+            .to_possible_value()
+            .expect("permission variant has value")
+            .get_name()
+            .to_owned();
+        let converted = PermissionMode::from(*mode);
+        assert_eq!(cli_name, converted.as_str());
+        let parsed: PermissionMode =
+            serde_json::from_value(serde_json::Value::String(cli_name)).expect("serde parse");
+        assert_eq!(parsed, converted);
+    }
+
+    for fallback in CliAutoFallback::value_variants() {
+        let cli_name = fallback
+            .to_possible_value()
+            .expect("fallback variant has value")
+            .get_name()
+            .to_owned();
+        let converted = AutoFallback::from(*fallback);
+        assert_eq!(cli_name, converted.as_str());
+        let parsed: AutoFallback =
+            serde_json::from_value(serde_json::Value::String(cli_name)).expect("serde parse");
+        assert_eq!(parsed, converted);
+    }
+}
+
+#[test]
+fn herdr_tui_resume_argv_round_trips_through_cli_parser() {
+    use crate::coding::{AutoFallback, PermissionMode, SandboxMode};
+
+    let session_id = merry::events::SessionId::new("sess-123").expect("valid session id");
+    let flags = super::ExplicitCliFlags {
+        sandbox: Some(SandboxMode::Off),
+        permission_mode: Some(PermissionMode::Auto),
+        auto_fallback: Some(AutoFallback::Deny),
+    };
+    let argv = crate::herdr::build_tui_resume_argv(flags, &session_id);
+    let parsed = Cli::try_parse_from(&argv).expect("resume argv should parse cleanly");
+    assert_eq!(parsed.sandbox_mode(), SandboxMode::Off);
+    assert_eq!(parsed.permission_mode(), PermissionMode::Auto);
+    assert_eq!(parsed.auto_fallback(), AutoFallback::Deny);
+    match parsed.command {
+        Some(CliCommand::Resume(args)) => {
+            assert_eq!(args.session_id.as_deref(), Some("sess-123"));
+        }
+        other => panic!("expected Resume subcommand, got {other:?}"),
+    }
+}
