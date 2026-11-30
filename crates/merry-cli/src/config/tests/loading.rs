@@ -233,6 +233,22 @@ fn successful_command_output_defaults_to_visible() {
 }
 
 #[test]
+fn session_topic_row_defaults_to_visible_and_reads_from_config() {
+    let paths = XdgPaths::from_parts(home(), None, None);
+    for (text, expected) in [
+        ("[global]\nprofile = 'default'", true),
+        ("[tui]", true),
+        ("[tui]\nshow_session_topic = false", false),
+        ("[tui]\nshow_session_topic = true", true),
+    ] {
+        let config = MerryConfig::load_optional_from_text(Some(text), &paths)
+            .expect("config should parse")
+            .expect("config should be present");
+        assert_eq!(config.tui_config().unwrap().show_session_topic, expected);
+    }
+}
+
+#[test]
 fn parses_skill_config_roots() {
     let paths = XdgPaths::from_parts(home(), None, None);
     let config = MerryConfig::load_optional_from_text(

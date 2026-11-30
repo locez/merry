@@ -773,6 +773,36 @@ fn status_bar_omits_the_separator_without_a_session_topic() {
         !status_line.contains(" · "),
         "no topic should leave no dangling separator: {status_line:?}"
     );
+    assert_eq!(
+        crate::tui::render::status_height(&state),
+        1,
+        "an untitled session should not reserve a blank name row"
+    );
+}
+
+#[test]
+fn status_height_grows_only_when_the_session_name_is_visible() {
+    use crate::tui::preferences::{TuiPreferences, TuiSettingsDefaults};
+
+    let mut state = TuiState::new(
+        "/repo".into(),
+        "gpt-test".to_owned(),
+        Keymap::default(),
+        TuiTheme::default(),
+    );
+    assert_eq!(crate::tui::render::status_height(&state), 1);
+
+    state.set_session_topic(Some("Investigate Ark stream drop".to_owned()));
+    assert_eq!(crate::tui::render::status_height(&state), 2);
+
+    let mut preferences = TuiPreferences::default();
+    preferences.show_session_topic = Some(false);
+    state.configure_preferences(preferences, TuiSettingsDefaults::default());
+    assert_eq!(
+        crate::tui::render::status_height(&state),
+        1,
+        "hiding the name must give the row back to the timeline"
+    );
 }
 
 #[test]

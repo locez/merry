@@ -220,7 +220,7 @@ impl TuiSettingsDefaults {
             header_items: tui.header_items,
             mouse_scroll_lines: tui.mouse_scroll_lines,
             show_successful_command_output: tui.show_successful_command_output,
-            show_session_topic: true,
+            show_session_topic: tui.show_session_topic,
             copy_button_position: tui.copy_button_position,
             provider_aliases,
             provider_kinds,

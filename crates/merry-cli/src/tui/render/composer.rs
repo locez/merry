@@ -2,7 +2,7 @@
 
 use crate::tui::{
     keymap::KeyAction,
-    render::{HEADER_HEIGHT, STATUS_HEIGHT},
+    render::{HEADER_HEIGHT, status_height},
     state::{CommandView, TimelineItem, TuiState},
     text_wrap::{semantic_style, truncate_chars},
     theme::SemanticColor,
@@ -518,7 +518,7 @@ pub(super) fn pane_heights(
     let desired_bottom = desired_queue
         .saturating_add(desired_completion)
         .saturating_add(desired_input)
-        .saturating_add(STATUS_HEIGHT)
+        .saturating_add(status_height(state))
         .saturating_add(HEADER_HEIGHT);
 
     if total_height >= desired_bottom.saturating_add(MIN_TIMELINE_HEIGHT) {
@@ -530,7 +530,7 @@ pub(super) fn pane_heights(
     }
 
     let reserved = HEADER_HEIGHT
-        .saturating_add(STATUS_HEIGHT)
+        .saturating_add(status_height(state))
         .saturating_add(MIN_TIMELINE_HEIGHT);
     let mut remaining = total_height.saturating_sub(reserved);
     let compact_desired =

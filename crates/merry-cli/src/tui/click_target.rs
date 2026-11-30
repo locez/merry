@@ -7,7 +7,7 @@ use crate::tui::{
     keymap::KeyAction,
     layout::{BottomPaneHeights, TimelineRects, cockpit_layout},
     overlay_render::overlay_pointer,
-    render::{self, STATUS_HEIGHT},
+    render::{self, status_height},
     state::TuiState,
 };
 use ratatui::{
@@ -113,7 +113,7 @@ fn cockpit_rects(size: Size, state: &TuiState) -> TimelineRects {
             queue: pane_heights.queue,
             completion: pane_heights.completion,
             input: pane_heights.input,
-            status: STATUS_HEIGHT,
+            status: status_height(state),
         },
     )
 }

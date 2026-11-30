@@ -826,6 +826,7 @@ pub(crate) struct TuiHeaderToml {
 #[serde(deny_unknown_fields)]
 struct TuiToml {
     show_successful_command_output: Option<bool>,
+    show_session_topic: Option<bool>,
     mouse_scroll_lines: Option<usize>,
     animations: Option<bool>,
     max_reading_width: Option<u16>,
@@ -900,6 +901,7 @@ pub(crate) struct TuiKeymapToml {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TuiConfig {
     pub(crate) show_successful_command_output: bool,
+    pub(crate) show_session_topic: bool,
     pub(crate) mouse_scroll_lines: usize,
     pub(crate) animations: bool,
     pub(crate) max_reading_width: u16,
@@ -915,6 +917,7 @@ impl Default for TuiConfig {
     fn default() -> Self {
         Self {
             show_successful_command_output: true,
+            show_session_topic: true,
             mouse_scroll_lines: DEFAULT_MOUSE_SCROLL_LINES,
             animations: true,
             max_reading_width: DEFAULT_MAX_READING_WIDTH,
@@ -940,6 +943,7 @@ impl MerryConfig {
             .unwrap_or_else(|| HeaderItemKind::DEFAULT_ITEMS.to_vec());
         let config = TuiConfig {
             show_successful_command_output: tui.show_successful_command_output.unwrap_or(true),
+            show_session_topic: tui.show_session_topic.unwrap_or(true),
             mouse_scroll_lines: tui.mouse_scroll_lines.unwrap_or(DEFAULT_MOUSE_SCROLL_LINES),
             animations: tui.animations.unwrap_or(true),
             max_reading_width: tui.max_reading_width.unwrap_or(DEFAULT_MAX_READING_WIDTH),

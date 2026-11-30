@@ -11,6 +11,29 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use merry::events::{QueuedInputView, QueuedInputsView};
 use ratatui::style::Modifier;
 
+/// First composer text row for `state`, derived from the live layout so the
+/// assertions do not encode how many rows the status dock currently reserves.
+fn composer_cursor_row(state: &crate::tui::state::TuiState, height: u16) -> u16 {
+    use crate::tui::{
+        layout::{BottomPaneHeights, cockpit_layout},
+        render::{pane_heights_for_area, status_height},
+    };
+    use ratatui::layout::Rect;
+
+    let area = Rect::new(0, 0, 80, height);
+    let heights = pane_heights_for_area(state, area);
+    let rects = cockpit_layout(
+        area,
+        BottomPaneHeights {
+            queue: heights.queue,
+            completion: heights.completion,
+            input: heights.input,
+            status: status_height(state),
+        },
+    );
+    rects.input.y + u16::from(rects.input.height >= 3)
+}
+
 #[test]
 fn renderer_highlights_complete_image_placeholders_in_the_composer() {
     let mut state = TuiState::new(
@@ -249,7 +272,7 @@ fn renderer_places_terminal_cursor_inside_input() {
 
     // Composer insets: 2-space indent + "❯ " = col 4 (aligned with 🎀), plus "a你" (3 cols) = 7.
     assert_eq!(cursor.x, 7);
-    assert_eq!(cursor.y, 12);
+    assert_eq!(cursor.y, composer_cursor_row(&state, 16));
 }
 
 #[test]
@@ -270,7 +293,11 @@ fn renderer_places_terminal_cursor_on_multiline_input_row() {
     assert!(rendered_buffer_text(&buffer).contains("second"));
     // Col 4 text start + "second" (6 cols) = 10.
     assert_eq!(cursor.x, 10);
-    assert_eq!(cursor.y, 12);
+    assert_eq!(
+        cursor.y,
+        composer_cursor_row(&state, 16) + 1,
+        "the cursor sits on the composer's second text row"
+    );
 }
 
 #[test]

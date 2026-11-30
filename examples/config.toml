@@ -250,6 +250,11 @@ timeout_secs = 300
 # one, so local tmux does not need set-clipboard. A terminal copy request is
 # also sent for remote sessions.
 show_successful_command_output = true
+# Show the session name in its own row above the status bar. The row is only
+# reserved while the session has a name, so an untitled session keeps the space
+# for the timeline. Switchable live from Settings (Alt+X -> Interaction ->
+# Session name).
+show_session_topic = true
 # Lines moved per coalesced mouse-wheel notch (1..=10). Keeps discrete wheels
 # responsive without jumping 15-20 lines when terminals amplify scroll bursts.
 mouse_scroll_lines = 3

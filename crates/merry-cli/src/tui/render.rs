@@ -56,8 +56,11 @@ pub(crate) mod timeline_cache;
 pub(crate) mod timeline_layout;
 mod timeline_pointer;
 
-/// The status dock holds a session-name row above the action row.
-pub(crate) const STATUS_HEIGHT: u16 = 2;
+/// The status dock holds an action row, preceded by the session-name row when
+/// the session has a visible name.
+pub(crate) fn status_height(state: &TuiState) -> u16 {
+    1 + u16::from(state.status_bar_session_topic().is_some())
+}
 
 const HEADER_HEIGHT: u16 = 1;
 
@@ -75,7 +78,7 @@ pub(crate) fn prepare_viewport(state: &mut TuiState, size: ratatui::layout::Size
             queue: heights.queue,
             completion: heights.completion,
             input: heights.input,
-            status: STATUS_HEIGHT,
+            status: status_height(state),
         },
     );
     let selection_matches_size = state.overlay().is_none()
@@ -101,7 +104,7 @@ pub(crate) fn render(frame: &mut Frame<'_>, state: &TuiState) {
             queue: pane_heights.queue,
             completion: pane_heights.completion,
             input: pane_heights.input,
-            status: STATUS_HEIGHT,
+            status: status_height(state),
         },
     );
 
