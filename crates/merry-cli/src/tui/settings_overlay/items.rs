@@ -362,7 +362,7 @@ impl SettingItem {
                 "Display bounded output previews for successful shell commands and file reads."
             }
             Self::ShowSessionTopic => {
-                "Show this session's name in the bottom status bar ahead of the state text."
+                "Show this session's name in its own row above the status bar."
             }
             Self::CopyButtonPosition => {
                 "Corner placement for clickable copy buttons (top-left, top-right, bottom-left, bottom-right)."
