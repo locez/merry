@@ -11,18 +11,18 @@ categories = ["development-tools", "asynchronous"]
 description = "Coding prompts, project rules, tool catalog, permission policy, and subagent orchestration for Merry."
 
 [dependencies]
-merry-core = { path = "../merry-core", version = "0.1.1" }
-merry-llm = { path = "../merry-llm", version = "0.1.1" }
-merry-process = { path = "../merry-process", version = "0.1.1", default-features = false }
-merry-runtime = { path = "../merry-runtime", version = "0.1.1", default-features = false }
-merry-tools = { path = "../merry-tools", version = "0.1.1", default-features = false }
+merry-core = { path = "../merry-core", version = "0.1.2" }
+merry-llm = { path = "../merry-llm", version = "0.1.2" }
+merry-process = { path = "../merry-process", version = "0.1.2", default-features = false }
+merry-runtime = { path = "../merry-runtime", version = "0.1.2", default-features = false }
+merry-tools = { path = "../merry-tools", version = "0.1.2", default-features = false }
 serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
 futures-util.workspace = true
-merry-llm = { path = "../merry-llm", version = "0.1.1", features = ["test-utils"] }
+merry-llm = { path = "../merry-llm", version = "0.1.2", features = ["test-utils"] }
 schemars.workspace = true
 tempfile.workspace = true
 tokio.workspace = true

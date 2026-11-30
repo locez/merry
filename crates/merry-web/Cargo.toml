@@ -15,7 +15,7 @@ include = ["Cargo.toml", "build.rs", "src/**", "dist/**"]
 axum.workspace = true
 futures-core.workspace = true
 futures-util.workspace = true
-merry-core = { path = "../merry-core", version = "0.1.1" }
+merry-core = { path = "../merry-core", version = "0.1.2" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
