@@ -350,6 +350,7 @@ pub(super) fn normalize_encoded_image(
 
 /// Encodes an in-memory `DynamicImage` into a structurally valid PNG within
 /// `max_bytes`, `max_side_px`, and `max_pixels`, downscaling proportionally if needed.
+#[cfg(feature = "pdf")]
 pub(super) fn encode_dynamic_image_under_budget(
     decoded: &DynamicImage,
     max_bytes: usize,

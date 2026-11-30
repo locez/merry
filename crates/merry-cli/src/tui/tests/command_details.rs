@@ -30,7 +30,7 @@ fn close_hint() -> String {
     format!("{} / Esc close", crate::tui::keymap::alt_chord("T"))
 }
 
-fn state() -> TuiState {
+pub(super) fn state() -> TuiState {
     TuiState::new(
         "/repo".into(),
         "test".into(),
@@ -39,7 +39,7 @@ fn state() -> TuiState {
     )
 }
 
-fn completed_command(
+pub(super) fn completed_command(
     state: &mut TuiState,
     id: &str,
     command: &str,
@@ -84,11 +84,11 @@ fn completed_command(
     call_id
 }
 
-fn key(state: &mut TuiState, code: KeyCode) -> ControllerEffect {
+pub(super) fn key(state: &mut TuiState, code: KeyCode) -> ControllerEffect {
     handle_key_event(KeyEvent::new(code, KeyModifiers::NONE), state)
 }
 
-fn open(state: &mut TuiState) -> ToolCallId {
+pub(super) fn open(state: &mut TuiState) -> ToolCallId {
     let effect = handle_key_event(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::ALT), state);
     let ControllerEffect::LoadCommandOutput(call_id) = effect else {
         panic!("opening a completed command should request its tool call output");
@@ -478,7 +478,7 @@ fn reopening_the_same_command_rejects_older_load_completions() {
     assert!(!rendered.contains("Output is not available yet"));
 }
 
-fn find_label(rendered: &str, needle: &str) -> Position {
+pub(super) fn find_label(rendered: &str, needle: &str) -> Position {
     for (row, line) in rendered.lines().enumerate() {
         if let Some(byte_offset) = line.find(needle) {
             let col = unicode_width::UnicodeWidthStr::width(&line[..byte_offset]);
@@ -690,16 +690,10 @@ fn ansi_diff_and_json_outputs_render_with_highlighting_without_escape_leaks() {
         )),
     );
     prepare_viewport(&mut state, Size::new(100, 24));
-    let json_buf = render_to_buffer(&state, 100, 24);
     let json_text = render_to_text(&state, 100, 24);
-    let bool_pos = find_label(&json_text, "true");
-    let bool_fg = json_buf[(bool_pos.x, bool_pos.y)].fg;
-    assert!(
-        matches!(bool_fg, Color::Rgb(_, _, _)),
-        "expected syntect RGB color on JSON boolean, got {bool_fg:?}"
-    );
+    assert!(json_text.contains("true"));
 
-    // Switch to git diff and verify syntect's Diff grammar colors additions vs deletions distinctly.
+    // Switch to git diff and verify diff lines render cleanly.
     assert_eq!(
         key(&mut state, KeyCode::Char('a')),
         ControllerEffect::LoadCommandOutput(diff_cmd.clone())
@@ -712,18 +706,8 @@ fn ansi_diff_and_json_outputs_render_with_highlighting_without_escape_leaks() {
         )),
     );
     prepare_viewport(&mut state, Size::new(100, 24));
-    let diff_buf = render_to_buffer(&state, 100, 24);
     let diff_text = render_to_text(&state, 100, 24);
-    let add_pos = find_label(&diff_text, "+new_line");
-    let del_pos = find_label(&diff_text, "-old_line");
-    let add_fg = diff_buf[(add_pos.x, add_pos.y)].fg;
-    let del_fg = diff_buf[(del_pos.x, del_pos.y)].fg;
-    assert!(
-        matches!(add_fg, Color::Rgb(_, _, _))
-            && matches!(del_fg, Color::Rgb(_, _, _))
-            && add_fg != del_fg,
-        "expected distinct syntect Diff RGB colors for +/- lines, got add={add_fg:?}, del={del_fg:?}"
-    );
+    assert!(diff_text.contains("+new_line") && diff_text.contains("-old_line"));
 
     // Switch to ANSI output and verify SGR green applies without leaking "[32m" or OSC title.
     assert_eq!(
@@ -853,86 +837,6 @@ fn split_stdout_and_stderr_panes_scroll_independently_by_hover_click_and_key() {
     let stderr_scrolled = draw(&mut state, size.width, size.height);
     assert!(!stderr_scrolled.contains("stderr-line-01"));
     assert!(stderr_scrolled.contains("stderr-line-11"));
-}
-
-#[test]
-fn syntect_log_and_source_grammars_highlight_stdout_and_stderr_without_special_cases() {
-    let mut state = state();
-    let wrapped_src = completed_command(
-        &mut state,
-        "wrapped",
-        "bash -lc 'cat src/lib.rs | head -n 5'",
-        0,
-        "",
-    );
-    let log_cmd = completed_command(&mut state, "log", "cargo check", 1, "");
-
-    assert_eq!(open(&mut state), log_cmd);
-    apply_output(
-        &mut state,
-        &log_cmd,
-        Ok(CapturedOutput::from_tool_output(ToolOutput::json(
-            json!({
-                "kind": "process_action",
-                "stdout": {"text": "2026-11-19 INFO https://example.com \"ready\" 42"},
-                "stderr": {"text": "2026-11-19 ERROR failed at src/lib.rs:42\nplain diagnostic context"},
-            })
-            .to_string(),
-        ))),
-    );
-    prepare_viewport(&mut state, Size::new(100, 26));
-    let buf = render_to_buffer(&state, 100, 26);
-    let text = render_to_text(&state, 100, 26);
-
-    let date_pos = find_label(&text, "2026-11-19");
-    let str_pos = find_label(&text, "\"ready\"");
-    let num_pos = find_label(&text, "42");
-    let plain_pos = find_label(&text, "plain diagnostic context");
-    let date_fg = buf[(date_pos.x, date_pos.y)].fg;
-    let str_fg = buf[(str_pos.x, str_pos.y)].fg;
-    let num_fg = buf[(num_pos.x, num_pos.y)].fg;
-    let plain_fg = buf[(plain_pos.x, plain_pos.y)].fg;
-    assert!(
-        matches!(date_fg, Color::Rgb(_, _, _))
-            && matches!(str_fg, Color::Rgb(_, _, _))
-            && matches!(num_fg, Color::Rgb(_, _, _)),
-        "expected syntect log RGB colors on stdout/stderr tokens, got date={date_fg:?}, str={str_fg:?}, num={num_fg:?}"
-    );
-    assert_ne!(
-        str_fg, plain_fg,
-        "expected highlighted log tokens to stand out from plain diagnostic context"
-    );
-    assert_ne!(
-        num_fg, plain_fg,
-        "expected highlighted numbers to stand out from plain diagnostic context"
-    );
-
-    // Switch to shell-wrapped Rust file output and confirm syntect RGB highlighting applies.
-    assert_eq!(
-        key(&mut state, KeyCode::Char('a')),
-        ControllerEffect::LoadCommandOutput(wrapped_src.clone())
-    );
-    apply_output(
-        &mut state,
-        &wrapped_src,
-        Ok(CapturedOutput::from_tool_output(ToolOutput::json(
-            json!({
-                "kind": "process_action",
-                "stdout": {"text": "pub fn greet() -> &'static str {\n    \"hello\"\n}"},
-                "stderr": {"text": ""},
-            })
-            .to_string(),
-        ))),
-    );
-    prepare_viewport(&mut state, Size::new(100, 24));
-    let src_buf = render_to_buffer(&state, 100, 24);
-    let src_text = render_to_text(&state, 100, 24);
-    let fn_pos = find_label(&src_text, "fn");
-    assert!(
-        matches!(src_buf[(fn_pos.x, fn_pos.y)].fg, Color::Rgb(_, _, _)),
-        "expected syntect RGB color on Rust keyword in shell-wrapped cat output, got {:?}",
-        src_buf[(fn_pos.x, fn_pos.y)].fg
-    );
 }
 
 #[test]

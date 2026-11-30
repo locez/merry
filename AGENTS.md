@@ -375,6 +375,12 @@ and hidden registration side effects in macros.
   related tests with extracted code when a split is warranted. If a file must
   exceed 1000 lines temporarily, explain why and name the follow-up split in
   the final report.
+- Isolate feature-gated and platform-specific code—and its unit tests—behind a
+  single module boundary (`#[cfg(...)] mod ...;`) whenever a cohesive group of
+  items shares the same predicate, instead of scattering repeated `#[cfg(...)]`
+  attributes across imports, functions, and mixed test arrays. Pair each
+  optional feature with focused disabled-feature behavior tests (fail-closed or
+  typed unsupported errors) rather than relying on accidental fallthrough.
 - `unsafe` is forbidden by default. If truly required, isolate it, add a
   `SAFETY:` comment for every block, expose a safe API, test boundary behavior,
   and justify it with evidence rather than using it for unmeasured speed.

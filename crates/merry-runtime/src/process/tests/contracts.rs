@@ -284,7 +284,11 @@ fn process_permission_profile_id_is_derived_from_admitted_intent_shape() {
     .expect("read-only shell intent is valid");
     assert_eq!(
         required_process_permission_profile_id(&shell_read_only),
-        Some(ProcessPermissionProfileId::SHELL_READ_ONLY)
+        Some(if cfg!(feature = "bash-ast") {
+            ProcessPermissionProfileId::SHELL_READ_ONLY
+        } else {
+            ProcessPermissionProfileId::LOCAL_WORKSPACE
+        })
     );
 
     let shell_workspace_effect = ProcessActionIntent::new(

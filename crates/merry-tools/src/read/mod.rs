@@ -43,6 +43,8 @@ mod input;
 mod notebook;
 mod ooxml;
 mod pdf;
+#[cfg(feature = "pdf")]
+mod pdf_hayro;
 mod pptx;
 mod xlsx;
 
@@ -53,7 +55,7 @@ pub(crate) use image::{
 };
 pub(crate) use input::{PdfReadFormat, ReadFileInput, spec};
 pub use pdf::WorkspaceReadPdfPagesSuccess;
-#[cfg(test)]
+#[cfg(all(test, feature = "pdf"))]
 pub(crate) use pdf::parse_page_range;
 
 const IMAGE_SNIFF_BYTES: usize = 512;

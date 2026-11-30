@@ -338,21 +338,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reader_paths_keep_the_extension_after_a_compiler_location() {
-        assert_eq!(
-            select_output_syntax("cat src/lib.rs:42", "fn main() {}"),
-            "rs"
-        );
-        assert_eq!(select_output_syntax("cat src/lib.rs:10:4", ""), "rs");
-        assert_eq!(select_output_syntax("git show HEAD:src/lib.rs", ""), "rs");
-        assert_eq!(
-            select_output_syntax("bash -lc 'cat src/lib.rs | head -n 5'", ""),
-            "rs"
-        );
-        assert_eq!(select_output_syntax("head -n 20 src/main.rs", ""), "rs");
-    }
-
-    #[test]
     fn diff_markers_and_a_json_prefix_pick_syntect_tokens() {
         assert_eq!(
             select_output_syntax(
@@ -371,11 +356,32 @@ mod tests {
         );
     }
 
-    #[test]
-    fn shebang_uses_the_syntax_set_first_line_match() {
-        let syntax = select_output_syntax("python3 script.py", "#!/usr/bin/env python\nprint(1)\n");
-        assert_ne!(syntax, "log");
-        assert_ne!(syntax, "json");
+    #[cfg(feature = "syntax-highlight")]
+    mod syntect_tests {
+        use super::*;
+
+        #[test]
+        fn reader_paths_keep_the_extension_after_a_compiler_location() {
+            assert_eq!(
+                select_output_syntax("cat src/lib.rs:42", "fn main() {}"),
+                "rs"
+            );
+            assert_eq!(select_output_syntax("cat src/lib.rs:10:4", ""), "rs");
+            assert_eq!(select_output_syntax("git show HEAD:src/lib.rs", ""), "rs");
+            assert_eq!(
+                select_output_syntax("bash -lc 'cat src/lib.rs | head -n 5'", ""),
+                "rs"
+            );
+            assert_eq!(select_output_syntax("head -n 20 src/main.rs", ""), "rs");
+        }
+
+        #[test]
+        fn shebang_uses_the_syntax_set_first_line_match() {
+            let syntax =
+                select_output_syntax("python3 script.py", "#!/usr/bin/env python\nprint(1)\n");
+            assert_ne!(syntax, "log");
+            assert_ne!(syntax, "json");
+        }
     }
 
     #[test]

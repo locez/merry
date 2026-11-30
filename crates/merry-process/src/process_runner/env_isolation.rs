@@ -261,7 +261,7 @@ mod tests {
             .expect("host run");
         assert_eq!(host_output.stdout_text(), "<absent>|merry-process");
 
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(all(feature = "sandbox", any(target_os = "linux", target_os = "macos")))]
         if crate::probe_workspace_sandbox().is_ok() {
             let isolated_backend =
                 LocalProcessBackend::new(temp.path(), ProcessBackendMode::Isolated, options)

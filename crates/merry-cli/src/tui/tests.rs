@@ -95,6 +95,7 @@ mod comments;
 mod command_details;
 mod command_display;
 
+#[cfg(feature = "bash-ast")]
 mod command_runtime;
 mod copy_interactions;
 
@@ -126,6 +127,8 @@ mod status_usage;
 mod sticky_user;
 
 mod submission;
+#[cfg(feature = "syntax-highlight")]
+mod syntax_highlight;
 
 mod text_rendering;
 

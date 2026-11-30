@@ -1,5 +1,7 @@
 use crate::process::{ProcessActionIntent, ProcessEnvPolicy};
 
+#[cfg(feature = "bash-ast")]
+mod bash_ast;
 mod classification;
 mod contracts;
 mod output;

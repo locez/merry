@@ -13,9 +13,9 @@ description = "Coding prompts, project rules, tool catalog, permission policy, a
 [dependencies]
 merry-core = { path = "../merry-core", version = "0.1.1" }
 merry-llm = { path = "../merry-llm", version = "0.1.1" }
-merry-process = { path = "../merry-process", version = "0.1.1" }
-merry-runtime = { path = "../merry-runtime", version = "0.1.1" }
-merry-tools = { path = "../merry-tools", version = "0.1.1" }
+merry-process = { path = "../merry-process", version = "0.1.1", default-features = false }
+merry-runtime = { path = "../merry-runtime", version = "0.1.1", default-features = false }
+merry-tools = { path = "../merry-tools", version = "0.1.1", default-features = false }
 serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

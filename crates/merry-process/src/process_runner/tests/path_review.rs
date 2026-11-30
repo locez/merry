@@ -251,7 +251,7 @@ async fn excluded_review_path_does_not_start_the_command() {
 fn symlink_alias_trusted_readonly_wins_over_readwrite_during_normalization() {
     use std::os::unix::fs::symlink;
 
-    let temp = tempfile::tempdir_in(super::execution::fixture_root()).expect("fixture");
+    let temp = tempfile::tempdir_in(super::fixture_root()).expect("fixture");
     let real_dir = temp.path().join("real-target");
     let link_dir = temp.path().join("link-target");
     fs::create_dir_all(&real_dir).expect("real dir");

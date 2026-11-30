@@ -1,4 +1,4 @@
-use super::{action_process_backend_options, temp_home_outside_baseline_writes};
+use super::{action_process_backend_options, sandbox_tests::temp_home_outside_baseline_writes};
 use crate::{
     config::{MerryConfig, XdgPaths},
     testing::{ScriptedProvider, model_name, tool_call},

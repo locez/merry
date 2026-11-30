@@ -16,7 +16,7 @@ futures-util.workspace = true
 image.workspace = true
 jsonschema.workspace = true
 merry-core = { path = "../merry-core", version = "0.1.1" }
-merry-runtime = { path = "../merry-runtime", version = "0.1.1" }
+merry-runtime = { path = "../merry-runtime", version = "0.1.1", default-features = false }
 reqwest.workspace = true
 rmcp.workspace = true
 schemars.workspace = true

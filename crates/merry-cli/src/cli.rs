@@ -88,8 +88,11 @@ impl Cli {
         self.sandbox.unwrap_or_default()
     }
 
-    pub(crate) fn is_implicit_windows_host_fallback(&self) -> bool {
-        cfg!(windows) && self.sandbox.is_none()
+    pub(crate) fn is_implicit_host_fallback(&self) -> bool {
+        !cfg!(all(
+            feature = "sandbox",
+            any(target_os = "linux", target_os = "macos")
+        )) && self.sandbox.is_none()
     }
 
     pub(crate) fn permission_mode(&self) -> PermissionMode {

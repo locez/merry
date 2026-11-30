@@ -17,22 +17,29 @@ pub fn sandbox_helper_requested() -> bool {
     env::var_os(HELPER_ENV).is_some() && env::var_os(POLICY_ENV).is_some()
 }
 
-/// Reports that the workspace sandbox helper is unavailable on this target and
-/// exits with the sandbox setup failure code.
+/// Reports that the workspace sandbox helper is unavailable in this build or
+/// on this target and exits with the sandbox setup failure code.
 pub fn sandbox_helper_main() -> ! {
-    eprintln!(
-        "merry-sandbox: workspace sandbox is unavailable on {}",
-        std::env::consts::OS
-    );
+    eprintln!("merry-sandbox: {}", unavailable_reason());
     std::process::exit(SETUP_EXIT_CODE);
 }
 
-/// Reports that kernel workspace confinement is unavailable on this target.
+/// Reports that kernel workspace confinement is unavailable in this build or on
+/// this target.
 pub fn probe_workspace_sandbox() -> Result<(), String> {
-    Err(format!(
-        "workspace sandbox is unavailable on {}",
-        std::env::consts::OS
-    ))
+    Err(unavailable_reason())
+}
+
+fn unavailable_reason() -> String {
+    if !cfg!(feature = "sandbox") && cfg!(any(target_os = "linux", target_os = "macos")) {
+        "workspace sandbox is disabled in this build (compiled without the `sandbox` feature)"
+            .to_owned()
+    } else {
+        format!(
+            "workspace sandbox is unavailable on {}",
+            std::env::consts::OS
+        )
+    }
 }
 
 pub(crate) fn setup_failure(stderr: &[u8]) -> Option<String> {

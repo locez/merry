@@ -10,9 +10,16 @@ keywords.workspace = true
 categories = ["os", "development-tools"]
 description = "Sandboxed host-process execution (Landlock/seccomp, Seatbelt, Windows Job Objects) for Merry."
 
+[features]
+default = ["sandbox"]
+# Enables OS-level kernel workspace confinement (Landlock + seccomp on Linux,
+# Seatbelt on macOS). Without this feature, isolated execution fails closed and
+# callers run via the host process runner.
+sandbox = ["dep:landlock", "dep:seccompiler"]
+
 [dependencies]
 merry-core = { path = "../merry-core", version = "0.1.1" }
-merry-runtime = { path = "../merry-runtime", version = "0.1.1" }
+merry-runtime = { path = "../merry-runtime", version = "0.1.1", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -26,9 +33,9 @@ rustix = { workspace = true }
 windows-sys.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-landlock = "0.4.7"
+landlock = { version = "0.4.7", optional = true }
 libc.workspace = true
-seccompiler = "0.5.0"
+seccompiler = { version = "0.5.0", optional = true }
 
 [[bin]]
 name = "merry-sandbox-helper"

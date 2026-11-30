@@ -154,6 +154,7 @@ impl FakeProcessRunner {
         ))
     }
 
+    #[cfg(feature = "bash-ast")]
     pub(in crate::runtime::tests) fn infrastructure_failure(message: &str) -> Self {
         Self::with_response(FakeProcessRunnerResponse::Error(
             ProcessRunnerError::infrastructure(message),
@@ -324,6 +325,7 @@ impl RecordingPermissionedProcessRunnerFactory {
         }
     }
 
+    #[cfg(feature = "bash-ast")]
     pub(in crate::runtime::tests) fn with_capabilities_satisfied(self) -> Self {
         self.capabilities_satisfied.store(true, Ordering::SeqCst);
         self

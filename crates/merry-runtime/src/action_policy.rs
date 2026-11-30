@@ -602,10 +602,13 @@ mod tests {
             &shell_read_only,
             admission
         ));
-        assert!(is_read_only_shell_process_action_proposal(
-            ToolActionKind::CommandExec,
-            &shell_read_only
-        ));
+        assert_eq!(
+            is_read_only_shell_process_action_proposal(
+                ToolActionKind::CommandExec,
+                &shell_read_only
+            ),
+            cfg!(feature = "bash-ast")
+        );
     }
 
     #[test]

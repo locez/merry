@@ -51,7 +51,7 @@ jobs:
       - name: Install shell and sandbox test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends --yes fish ripgrep gnupg openssh-client
+          sudo apt-get install --no-install-recommends --yes fish ripgrep gnupg openssh-client libsqlite3-dev
 
       - name: Run deterministic Rust suite
         run: |
@@ -85,6 +85,13 @@ jobs:
 
       - name: Run Rust lint gate
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
+
+      - name: Verify slim optional-feature builds
+        run: |
+          cargo check --locked -p merry --no-default-features --features openai-compatible
+          cargo test --locked -p merry-runtime -p merry-process -p merry-tools --no-default-features --lib
+          cargo test --locked -p merry-cli --no-default-features --bins
+          cargo clippy --locked -p merry-cli --no-default-features --all-targets -- -D warnings
 
       - name: Summarize deterministic diagnostics
         if: always()

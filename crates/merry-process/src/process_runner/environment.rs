@@ -72,10 +72,10 @@ pub(crate) fn process_current_dir(
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(all(feature = "sandbox", any(target_os = "linux", target_os = "macos")))]
 pub use sandbox::WorkspaceProcessEnvironment;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(all(feature = "sandbox", any(target_os = "linux", target_os = "macos")))]
 mod sandbox {
     use super::super::env_isolation::ProcessEnvIsolation;
     use super::{action_process_path, validate_environment_name, validate_os_string};

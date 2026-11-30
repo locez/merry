@@ -2,12 +2,14 @@ use super::{
     RunExitStatus,
     output::{write_agent_loop_jsonl_output, write_agent_loop_output},
 };
+#[cfg(feature = "bash-ast")]
+use crate::testing::process_tool_call;
 use crate::{
     coding::{
         CodingSubagentsConfig, HeadlessCodingRuntimeInput, build_headless_coding,
         fixed_process_backend,
     },
-    testing::{FakeProcessRunner, ScriptedProvider, model_name, process_tool_call},
+    testing::{FakeProcessRunner, ScriptedProvider, model_name},
 };
 use merry::AgentLoopConfig;
 use merry::coding::CodingSessionHandle;
@@ -112,6 +114,7 @@ async fn writer_prints_final_output_without_event_jsonl() {
     assert!(!text.contains("\"type\":\"agent_loop_result\""));
 }
 
+#[cfg(feature = "bash-ast")]
 #[tokio::test(flavor = "current_thread")]
 async fn writer_streams_progress_commentary_before_final_output() {
     let temp = tempfile::tempdir().expect("tempdir");

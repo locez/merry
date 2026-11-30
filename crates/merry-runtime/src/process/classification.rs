@@ -20,6 +20,8 @@ pub use windows_shell::{
     host_shell_chain_separator, host_shell_has_unix_utilities, host_shell_name,
 };
 
+#[cfg(feature = "bash-ast")]
+mod bash_ast;
 mod shell;
 mod windows_shell;
 

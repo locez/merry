@@ -12,6 +12,24 @@ categories.workspace = true
 description = "A lightweight terminal coding agent (CLI & interactive TUI) powered by a unified Rust runtime."
 
 [features]
+default = [
+    "pdf",
+    "syntax-highlight",
+    "sandbox",
+    "bundled-sqlite",
+    "bash-ast",
+]
+# Pure-Rust PDF rendering and text extraction in `read_file` (`hayro`).
+pdf = ["merry/pdf"]
+# TextMate syntax highlighting for TUI code blocks and command output (`syntect`/`two-face`).
+syntax-highlight = ["dep:syntect", "dep:two-face"]
+# OS-level workspace sandbox confinement (Landlock/seccomp on Linux, Seatbelt on macOS).
+sandbox = ["merry/sandbox"]
+# Statically compiles and links SQLite (`rusqlite/bundled`); disable to link system `libsqlite3`.
+bundled-sqlite = ["merry/bundled-sqlite"]
+# Tree-sitter Bash AST security classification for local shell wrappers.
+# Recommended for interactive local-shell coding; without it, shell wrappers fail closed to explicit review.
+bash-ast = ["merry/bash-ast"]
 web = ["dep:merry-web"]
 
 [dependencies]
@@ -20,7 +38,7 @@ clap.workspace = true
 clap_complete.workspace = true
 crossterm = { workspace = true, features = ["osc52"] }
 futures-util.workspace = true
-merry = { path = "../merry", version = "0.1.1", features = ["openai-compatible", "anthropic", "mcp"] }
+merry = { path = "../merry", version = "0.1.1", default-features = false, features = ["openai-compatible", "anthropic", "mcp"] }
 merry-web = { path = "../merry-web", version = "0.1.1", optional = true }
 pulldown-cmark.workspace = true
 # Paragraph::line_count keeps wrapped timeline viewport offsets exact.
@@ -29,7 +47,7 @@ schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-syntect.workspace = true
+syntect = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-std", "io-util", "net", "process", "signal"] }
 tokio-util.workspace = true
@@ -37,7 +55,7 @@ toml.workspace = true
 tracing.workspace = true
 tracing-appender.workspace = true
 tracing-subscriber.workspace = true
-two-face.workspace = true
+two-face = { workspace = true, optional = true }
 unicode-width.workspace = true
 
 [target.'cfg(unix)'.dependencies]

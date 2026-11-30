@@ -130,7 +130,6 @@ fn plain_rm_of_named_files_does_not_require_action_review() {
         vec!["rm", "temp.txt"],
         vec!["rm", "-f", "/tmp/scratch.txt"],
         vec!["rm", "--", "-odd-name"],
-        vec!["sh", "-c", "rm temp.txt"],
     ] {
         let intent = ProcessActionIntent::new(
             argv.into_iter().map(str::to_owned).collect(),
@@ -189,13 +188,6 @@ fn classifies_known_process_argv_shapes() {
         vec!["git", "diff", "--", "crates/merry-runtime/src/process.rs"],
         vec!["git", "show", "--stat", "HEAD"],
         vec!["git", "branch", "--show-current"],
-        vec!["bash", "-lc", "rg ProcessRunner | wc -l"],
-        vec![
-            "sh",
-            "-c",
-            "sed -n '1,5p' crates/merry-runtime/src/process.rs | wc -l",
-        ],
-        vec!["zsh", "-lc", "rg ProcessRunner && pwd"],
     ] {
         let intent = ProcessActionIntent::new(
             argv.into_iter().map(str::to_owned).collect(),
@@ -348,18 +340,6 @@ fn classifies_known_process_argv_shapes() {
         vec!["unknown-readonly-ish", "--version"],
         vec!["python3.12", "-c", "print('unknown')"],
         vec!["docker", "run", "image"],
-        vec!["/tmp/sh", "-c", "echo unsafe"],
-        vec!["./bash", "-lc", "echo unsafe"],
-        vec!["bash", "-lc", "rg ProcessRunner > out.txt"],
-        vec!["bash", "-lc", "echo $(pwd)"],
-        vec!["bash", "-lc", "(pwd)"],
-        vec!["bash", "-lc", "rg ProcessRunner | tee out.txt"],
-        vec!["/bin/bash", "-lc", "rg ProcessRunner | wc -l"],
-        vec![
-            "bash",
-            "-lc",
-            "HOME=.merry/local/home cargo check --all-targets -p merry-runtime",
-        ],
     ] {
         let intent = ProcessActionIntent::new(
             argv.into_iter().map(str::to_owned).collect(),
@@ -466,60 +446,6 @@ fn sp3a_low_risk_process_admission_rejects_stdin_or_env() {
 }
 
 #[test]
-fn shell_forbidden_classification_ignores_non_executable_arguments_and_catches_nested_commands() {
-    for argv in [
-        vec!["bash", "-lc", "rg rm src/ 2>&1"],
-        vec!["bash", "-lc", "echo \"use bash and sudo\" 2>&1"],
-        vec!["bash", "-lc", "git log --grep=\"reset\" 2>&1 | head -n 20"],
-        vec!["bash", "-lc", "rm temp.txt 2>&1"],
-        vec!["bash", "-lc", "git stash list"],
-        vec!["bash", "-lc", "git stash show"],
-    ] {
-        let intent = ProcessActionIntent::new(
-            argv.into_iter().map(str::to_owned).collect(),
-            None,
-            ProcessEnvPolicy::empty(),
-            None,
-            1024,
-            1024,
-        )
-        .expect("valid process intent");
-        assert!(
-            !requires_process_action_review(&intent),
-            "ordinary command should not false-trigger forbidden review: {:?}",
-            intent.argv()
-        );
-    }
-
-    for argv in [
-        vec!["bash", "-lc", "echo \"$(rm -rf target)\""],
-        vec!["bash", "-lc", "echo `sudo id`"],
-        vec!["bash", "-lc", "if true; then rm -rf target; fi"],
-        vec!["bash", "-lc", "env FOO=1 timeout 5 sudo ls"],
-        vec!["bash", "-lc", "git -C subdir reset --hard"],
-        vec!["bash", "-lc", "rm -f $TARGET"],
-        vec!["bash", "-lc", "rm -f *.rs"],
-        vec!["bash", "-lc", "git stash drop"],
-        vec!["bash", "-lc", "echo \"unclosed quote rm -rf target"],
-    ] {
-        let intent = ProcessActionIntent::new(
-            argv.into_iter().map(str::to_owned).collect(),
-            None,
-            ProcessEnvPolicy::empty(),
-            None,
-            1024,
-            1024,
-        )
-        .expect("valid process intent");
-        assert!(
-            requires_process_action_review(&intent),
-            "nested/dynamic forbidden command must stay reviewed: {:?}",
-            intent.argv()
-        );
-    }
-}
-
-#[test]
 fn host_process_path_review_allows_read_only_git_and_network_urls_while_catching_writes() {
     for argv in [
         vec!["git", "diff", "--cached"],
@@ -531,8 +457,6 @@ fn host_process_path_review_allows_read_only_git_and_network_urls_while_catching
         vec!["git", "tag", "-l"],
         vec!["git", "stash", "list"],
         vec!["git", "worktree", "list"],
-        vec!["bash", "-lc", "git diff --cached 2>&1 | head -n 20"],
-        vec!["bash", "-lc", "curl -sI https://example.com"],
     ] {
         let intent = ProcessActionIntent::new(
             argv.into_iter().map(str::to_owned).collect(),
@@ -578,54 +502,25 @@ fn host_process_path_review_allows_read_only_git_and_network_urls_while_catching
     }
 }
 
+#[cfg(not(feature = "bash-ast"))]
 #[test]
-fn tree_sitter_bash_analysis_detects_env_injection_and_ignores_comments_or_quoted_literals() {
-    for argv in [
-        vec!["bash", "-lc", "LD_PRELOAD=/tmp/evil.so cargo test"],
-        vec![
-            "bash",
-            "-lc",
-            "export GIT_CONFIG_PARAMETERS=\"core.pager=evil\" && git status",
-        ],
-        vec!["bash", "-lc", "env \"LD_PRELOAD=/tmp/evil.so\" cargo test"],
-        vec!["bash", "-lc", "env -S \"sudo id\""],
-        vec!["env", "DYLD_INSERT_LIBRARIES=/tmp/evil.dylib", "cargo"],
-    ] {
-        let intent = ProcessActionIntent::new(
-            argv.into_iter().map(str::to_owned).collect(),
-            None,
-            ProcessEnvPolicy::empty(),
-            None,
-            1024,
-            1024,
-        )
-        .expect("valid process intent");
-        assert!(
-            requires_process_action_review(&intent),
-            "env injection must require action review: {:?}",
-            intent.argv()
-        );
-    }
-
-    for argv in [
-        vec!["bash", "-lc", "echo '$(literal not executed)'"],
-        vec!["bash", "-lc", "git status # comment mentioning /etc/hosts"],
-    ] {
-        let intent = ProcessActionIntent::new(
-            argv.into_iter().map(str::to_owned).collect(),
-            None,
-            ProcessEnvPolicy::empty(),
-            None,
-            1024,
-            1024,
-        )
-        .expect("valid process intent");
-        assert!(
-            !requires_host_process_path_review(&intent),
-            "single-quoted literals and comments must not trigger host path review: {:?}",
-            intent.argv()
-        );
-    }
+fn without_bash_ast_shell_wrappers_fail_closed() {
+    let intent = ProcessActionIntent::new(
+        vec!["bash".to_owned(), "-lc".to_owned(), "ls -la".to_owned()],
+        None,
+        ProcessEnvPolicy::empty(),
+        None,
+        1024,
+        1024,
+    )
+    .expect("valid process intent");
+    assert_eq!(
+        classify_process_intent(&intent),
+        ProcessIntentClass::Forbidden
+    );
+    assert!(!crate::is_read_only_shell_process_action_intent(&intent));
+    assert!(requires_process_action_review(&intent));
+    assert!(requires_host_process_path_review(&intent));
 }
 
 #[test]

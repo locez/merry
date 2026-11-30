@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(all(feature = "sandbox", target_os = "linux"))]
 
 use merry_core::{PendingToolCall, ToolCallArguments, ToolCallId, ToolName};
 use merry_process::{

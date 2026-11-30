@@ -64,7 +64,7 @@ quick-xml = "0.42"
 ratatui = "0.30"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "stream"] }
 rmcp = { version = "3.11", default-features = false, features = ["client", "transport-streamable-http-client-reqwest", "reqwest"] }
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = "0.43"
 rustix = { version = "1", features = ["fs", "process", "stdio"] }
 proc-macro2 = "1"
 proc-macro-crate = "3"
@@ -108,5 +108,13 @@ unsafe_code = "deny"
 
 [profile.release]
 lto = "thin"
+strip = "symbols"
+codegen-units = 1
+
+[profile.release-small]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+panic = "abort"
 strip = "symbols"
 codegen-units = 1

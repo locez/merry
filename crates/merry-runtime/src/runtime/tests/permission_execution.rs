@@ -328,6 +328,7 @@ async fn request_permissions_path_capability_uses_model_review_before_host_fallb
     assert_eq!(payload["permission_review"]["source"], "model");
 }
 
+#[cfg(feature = "bash-ast")]
 #[tokio::test(flavor = "current_thread")]
 async fn request_permissions_reuses_existing_path_grant_without_reopening_review() {
     let review_provider = RecordingModelProvider::with_script(Vec::new());

@@ -611,6 +611,8 @@ mod model_content;
 mod office;
 mod patch;
 mod patch_policy;
+#[cfg(feature = "pdf")]
+mod pdf;
 mod read;
 mod trace;
 mod workspace_path;

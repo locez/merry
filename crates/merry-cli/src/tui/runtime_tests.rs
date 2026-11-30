@@ -460,7 +460,7 @@ async fn submit_writes_metadata_immediately_so_mid_turn_crash_is_resumable() {
         .expect("mid-turn savepoint should load cleanly for resume");
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(all(feature = "sandbox", any(target_os = "linux", target_os = "macos")))]
 #[tokio::test]
 async fn live_sandbox_update_switches_between_workspace_and_host_without_restart() {
     use crate::coding::CodingSubagentsConfig;

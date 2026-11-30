@@ -30,6 +30,8 @@ mod copy_controls;
 mod fuzzy;
 pub(crate) mod glyphs;
 mod highlight;
+#[cfg(feature = "syntax-highlight")]
+mod highlight_syntect;
 mod input;
 mod input_history_store;
 mod input_layout;

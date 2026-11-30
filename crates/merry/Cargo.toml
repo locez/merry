@@ -12,22 +12,36 @@ categories = ["development-tools", "asynchronous"]
 description = "Rust SDK facade for the Merry coding agent runtime (CLI available as `merry-cli`)."
 
 [features]
-default = ["openai-compatible"]
+default = [
+    "openai-compatible",
+    "pdf",
+    "sandbox",
+    "bundled-sqlite",
+    "bash-ast",
+]
 openai-compatible = ["dep:merry-provider-openai"]
 anthropic = ["dep:merry-provider-anthropic"]
 mcp = ["dep:merry-mcp"]
+# Pure-Rust PDF rendering and text extraction in `read_file` (`hayro`).
+pdf = ["merry-tools/pdf"]
+# OS-level workspace sandbox confinement (Landlock/seccomp on Linux, Seatbelt on macOS).
+sandbox = ["merry-process/sandbox"]
+# Statically compiles and links SQLite (`rusqlite/bundled`); disable to link system `libsqlite3`.
+bundled-sqlite = ["merry-runtime/bundled-sqlite"]
+# Tree-sitter Bash AST security classification for local shell wrappers.
+bash-ast = ["merry-runtime/bash-ast"]
 
 [dependencies]
 merry-core = { path = "../merry-core", version = "0.1.1" }
 merry-coding = { path = "../merry-coding", version = "0.1.1" }
 merry-llm = { path = "../merry-llm", version = "0.1.1" }
 merry-mcp = { path = "../merry-mcp", version = "0.1.1", optional = true }
-merry-process = { path = "../merry-process", version = "0.1.1" }
+merry-process = { path = "../merry-process", version = "0.1.1", default-features = false }
 merry-tools-macros = { path = "../merry-tools-macros", version = "0.1.1" }
 merry-provider-anthropic = { path = "../merry-provider-anthropic", version = "0.1.1", optional = true }
 merry-provider-openai = { path = "../merry-provider-openai", version = "0.1.1", optional = true }
-merry-runtime = { path = "../merry-runtime", version = "0.1.1" }
-merry-tools = { path = "../merry-tools", version = "0.1.1" }
+merry-runtime = { path = "../merry-runtime", version = "0.1.1", default-features = false }
+merry-tools = { path = "../merry-tools", version = "0.1.1", default-features = false }
 schemars.workspace = true
 serde = { workspace = true }
 serde_json.workspace = true

@@ -83,12 +83,16 @@ fn main() -> CliExit {
         Err(error) => return CliExit::Unexpected(error.to_string()),
     };
 
-    if cli.is_product_surface() && cli.is_implicit_windows_host_fallback() {
-        tracing::warn!(
-            "Windows has no kernel workspace sandbox; defaulting to host mode (--sandbox off)"
-        );
+    if cli.is_product_surface() && cli.is_implicit_host_fallback() {
+        let reason =
+            if !cfg!(feature = "sandbox") && cfg!(any(target_os = "linux", target_os = "macos")) {
+                "this build was compiled without the `sandbox` feature"
+            } else {
+                "this platform has no kernel workspace sandbox"
+            };
+        tracing::warn!("{reason}; defaulting to host mode (--sandbox off)");
         eprintln!(
-            "merry: Windows has no kernel workspace sandbox; running in host mode (--sandbox off). Pass --sandbox off explicitly to silence this notice."
+            "merry: {reason}; running in host mode (--sandbox off). Pass --sandbox off explicitly to silence this notice."
         );
     }
 

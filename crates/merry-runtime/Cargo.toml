@@ -10,6 +10,15 @@ keywords.workspace = true
 categories = ["asynchronous", "development-tools"]
 description = "Structured session, task ledger, context compaction, memory, permission, and tool runtime for Merry."
 
+[features]
+default = ["bundled-sqlite", "bash-ast"]
+# Compiles and links SQLite statically via `rusqlite/bundled`. Disable to link
+# against the host's system `libsqlite3` while retaining FTS5 session search.
+bundled-sqlite = ["rusqlite/bundled"]
+# Enables tree-sitter-bash AST analysis for local shell command classification.
+# Without this feature, shell wrappers fail closed to explicit review (`ProcessHigh`).
+bash-ast = ["dep:tree-sitter", "dep:tree-sitter-bash"]
+
 [dependencies]
 base64.workspace = true
 futures-core.workspace = true
@@ -29,8 +38,8 @@ tokio.workspace = true
 tokio-stream.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
-tree-sitter.workspace = true
-tree-sitter-bash.workspace = true
+tree-sitter = { workspace = true, optional = true }
+tree-sitter-bash = { workspace = true, optional = true }
 
 [dev-dependencies]
 futures-executor.workspace = true

@@ -7,9 +7,9 @@
 //! composition or runtime call sites.
 
 mod baseline;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(all(feature = "sandbox", any(target_os = "linux", target_os = "macos")))]
 mod confinement;
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(all(feature = "sandbox", any(target_os = "linux", target_os = "macos"))))]
 #[path = "confinement/unsupported.rs"]
 mod confinement;
 mod gpg;
@@ -28,7 +28,7 @@ pub use process_runner::{
     action_process_path,
 };
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(all(feature = "sandbox", any(target_os = "linux", target_os = "macos")))]
 pub use process_runner::{
     WorkspaceProcessEnvironment, WorkspaceProcessRunner, WorkspaceProcessRunnerFactory,
 };
@@ -639,8 +639,10 @@ impl LocalProcessBackend {
     ) -> Result<Self, ProcessBackendError> {
         Self::sandboxed_with_shared_state(workspace_root, options, None, None)
     }
+}
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(all(feature = "sandbox", any(target_os = "linux", target_os = "macos")))]
+impl LocalProcessBackend {
     fn sandboxed_with_shared_state(
         workspace_root: impl Into<PathBuf>,
         options: ProcessBackendOptions,
@@ -675,25 +677,6 @@ impl LocalProcessBackend {
         ))
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    fn sandboxed_with_shared_state(
-        workspace_root: impl Into<PathBuf>,
-        options: ProcessBackendOptions,
-        shared_background: Option<crate::process_runner::BackgroundSupervisor>,
-        shared_permissions: Option<ProcessSessionPermissions>,
-    ) -> Result<Self, ProcessBackendError> {
-        let _ = (
-            workspace_root.into(),
-            options,
-            shared_background,
-            shared_permissions,
-        );
-        Err(ProcessBackendError::UnsupportedIsolation {
-            target_os: std::env::consts::OS,
-        })
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn from_sandboxed_parts(
         workspace_root: PathBuf,
         environment: WorkspaceProcessEnvironment,
@@ -767,7 +750,6 @@ impl LocalProcessBackend {
         }
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn sandboxed_session(
         workspace_root: &Path,
         environment: &WorkspaceProcessEnvironment,
@@ -801,6 +783,26 @@ impl LocalProcessBackend {
             Arc::new(permissioned_factory),
         )
         .with_permission_view(permission_view)
+    }
+}
+
+#[cfg(not(all(feature = "sandbox", any(target_os = "linux", target_os = "macos"))))]
+impl LocalProcessBackend {
+    fn sandboxed_with_shared_state(
+        workspace_root: impl Into<PathBuf>,
+        options: ProcessBackendOptions,
+        shared_background: Option<crate::process_runner::BackgroundSupervisor>,
+        shared_permissions: Option<ProcessSessionPermissions>,
+    ) -> Result<Self, ProcessBackendError> {
+        let _ = (
+            workspace_root.into(),
+            options,
+            shared_background,
+            shared_permissions,
+        );
+        Err(ProcessBackendError::UnsupportedIsolation {
+            target_os: std::env::consts::OS,
+        })
     }
 }
 

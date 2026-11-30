@@ -9,6 +9,7 @@ mod model_role_flow;
 mod permission_execution;
 mod process_cancellation;
 mod process_execution;
+#[cfg(feature = "bash-ast")]
 mod process_shell_execution;
 mod provider_step_flow;
 mod provider_step_turn_lifecycle;

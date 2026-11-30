@@ -5,9 +5,9 @@ use crate::{
         keymap::Keymap,
         overlay::{Overlay, SettingItem},
         preferences::{CodeTheme, TuiPreferences, TuiSettingsDefaults},
-        render::{render_to_buffer, render_to_buffer_and_cursor, render_to_text},
-        state::{TimelineItem, TuiState},
-        tests::{find_cell_style, find_text_position},
+        render::{render_to_buffer_and_cursor, render_to_text},
+        state::TuiState,
+        tests::find_text_position,
         theme::{SemanticColor, ThemePreset, TuiTheme},
     },
 };
@@ -298,37 +298,6 @@ fn settings_compaction_change_applies_to_the_current_runtime() {
     ));
     assert_eq!(state.settings_notice(), Some("Applied"));
     assert!(!render_to_text(&state, 100, 30).contains("next session"));
-}
-
-#[test]
-fn code_theme_setting_applies_to_existing_code_blocks_immediately() {
-    let mut state = TuiState::new(
-        "/repo".into(),
-        "gpt-test".to_owned(),
-        Keymap::default(),
-        TuiTheme::default(),
-    );
-    state.push_timeline_item(TimelineItem::Assistant {
-        text: "```python\ndef greet():\n    return 'hello'\n```".to_owned(),
-    });
-    open_settings_via_palette(&mut state);
-    handle_key_event(
-        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-        &mut state,
-    );
-    handle_key_event(
-        KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
-        &mut state,
-    );
-    handle_key_event(
-        KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT),
-        &mut state,
-    );
-
-    let buffer = render_to_buffer(&state, 80, 18);
-    let keyword = find_cell_style(&buffer, "def").expect("python keyword should render");
-
-    assert_eq!(keyword.fg, Some(Color::Rgb(203, 166, 247)));
 }
 
 #[test]

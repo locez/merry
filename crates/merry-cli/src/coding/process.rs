@@ -13,18 +13,24 @@ pub(crate) type ActionProcessBackendOptions = ProcessBackendOptions;
 
 /// Selects whether process actions run in the workspace sandbox or on the host.
 ///
-/// Defaults to [`SandboxMode::Workspace`] on Linux and macOS, and to
-/// [`SandboxMode::Off`] on Windows where no kernel workspace sandbox is
-/// available yet (explicit `--sandbox workspace` still fails closed).
+/// Defaults to [`SandboxMode::Workspace`] on Linux and macOS when built with
+/// the `sandbox` feature, and to [`SandboxMode::Off`] otherwise (explicit
+/// `--sandbox workspace` still fails closed).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 #[value(rename_all = "kebab-case")]
 pub(crate) enum SandboxMode {
     /// Confine each action to the workspace sandbox.
-    #[cfg_attr(not(windows), default)]
+    #[cfg_attr(
+        all(feature = "sandbox", any(target_os = "linux", target_os = "macos")),
+        default
+    )]
     Workspace,
     /// Run actions in the host process environment.
-    #[cfg_attr(windows, default)]
+    #[cfg_attr(
+        not(all(feature = "sandbox", any(target_os = "linux", target_os = "macos"))),
+        default
+    )]
     Off,
 }
 

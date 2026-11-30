@@ -10,12 +10,19 @@ keywords.workspace = true
 categories = ["development-tools", "asynchronous"]
 description = "Workspace file, search, patch, web fetch, and document tools for the Merry agent runtime."
 
+[features]
+default = ["pdf"]
+# Enables pure-Rust PDF page rendering and text extraction backed by `hayro`.
+# Without this feature, `read_file` returns a typed `workspace_document_invalid`
+# error on PDF files while keeping its tool schema unchanged.
+pdf = ["dep:hayro"]
+
 [dependencies]
 base64.workspace = true
-hayro.workspace = true
+hayro = { workspace = true, optional = true }
 image.workspace = true
 merry-core = { path = "../merry-core", version = "0.1.1" }
-merry-runtime = { path = "../merry-runtime", version = "0.1.1" }
+merry-runtime = { path = "../merry-runtime", version = "0.1.1", default-features = false }
 merry-tools-macros = { path = "../merry-tools-macros", version = "0.1.1" }
 quick-xml.workspace = true
 reqwest.workspace = true
