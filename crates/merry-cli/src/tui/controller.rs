@@ -283,7 +283,7 @@ impl ArchiveSegmentCompletion {
 }
 
 pub(super) struct ProviderController<'a> {
-    pub(super) management: &'a mut ProviderManagementService,
+    pub(super) management: Option<&'a mut ProviderManagementService>,
     pub(super) discovery_tx: &'a mpsc::Sender<ModelDiscoveryCompletion>,
     pub(super) discovery_generation: &'a mut u64,
     pub(super) discovery_token: &'a mut Option<CancellationToken>,
@@ -484,7 +484,7 @@ fn sync_tui_status(
             &session.metadata.session_id,
             session.session_dir(),
             start_source,
-            session.explicit_cli_flags(),
+            session.flag_overrides().into(),
         ));
         *session_reported = true;
     }
@@ -500,7 +500,7 @@ pub(crate) async fn run_controller(
     mut state: TuiState,
     preferences_store: &TuiPreferencesStore,
     input_history_store: &InputHistoryStore,
-    provider_management: &mut ProviderManagementService,
+    mut provider_management: Option<&mut ProviderManagementService>,
     herdr: HerdrHandle,
 ) -> Result<ControllerExit, CliError> {
     let mut projector = TuiProjector::default();
@@ -638,7 +638,7 @@ pub(crate) async fn run_controller(
                                 render_once(terminal, &mut state)?;
                             }
                             let providers = ProviderController {
-                                management: provider_management,
+                                management: provider_management.as_deref_mut(),
                                 discovery_tx: &model_discovery_tx,
                                 discovery_generation: &mut model_discovery_generation,
                                 discovery_token: &mut model_discovery_token,

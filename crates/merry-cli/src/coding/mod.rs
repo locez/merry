@@ -24,7 +24,10 @@ pub(crate) use runtime::{
     CodingRuntimeOptions, build_coding_runtime, build_headless_coding_with_policy_composition,
     resume_headless_coding,
 };
-pub(crate) use runtime::{HeadlessCodingRuntimeInput, build_coding_session_builder};
+pub(crate) use runtime::{
+    HeadlessCodingRuntimeInput, build_coding_session_builder,
+    build_coding_session_builder_with_memory_root,
+};
 pub(crate) use sandbox::coding_agent_process_admission;
 
 #[cfg(test)]

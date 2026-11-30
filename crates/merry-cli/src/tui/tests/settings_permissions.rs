@@ -1,7 +1,7 @@
 use crate::{
-    cli::ExplicitCliFlags,
     coding::{AutoFallback, PermissionMode, SandboxMode},
     tui::{
+        config::TuiFlagOverrides,
         controller::{ControllerEffect, handle_key_event},
         keymap::Keymap,
         overlay::{Overlay, SettingItem},
@@ -33,7 +33,7 @@ fn settings_permissions_toggles_respect_cli_flag_precedence_and_keep_config_only
     );
     state.configure_preferences(
         TuiPreferences::default(),
-        TuiSettingsDefaults::default().with_explicit_cli_flags(ExplicitCliFlags {
+        TuiSettingsDefaults::default().with_explicit_cli_flags(TuiFlagOverrides {
             sandbox: Some(SandboxMode::Off),
             permission_mode: None,
             auto_fallback: None,
@@ -64,7 +64,7 @@ fn settings_permissions_toggles_respect_cli_flag_precedence_and_keep_config_only
     );
     assert_eq!(
         resolve_effective_sandbox(
-            ExplicitCliFlags {
+            TuiFlagOverrides {
                 sandbox: Some(SandboxMode::Off),
                 permission_mode: None,
                 auto_fallback: None,
@@ -76,7 +76,7 @@ fn settings_permissions_toggles_respect_cli_flag_precedence_and_keep_config_only
     );
     assert_eq!(
         resolve_effective_sandbox(
-            ExplicitCliFlags::default(),
+            TuiFlagOverrides::default(),
             state.preferences(),
             SandboxMode::Off,
         ),
@@ -99,7 +99,7 @@ fn settings_permissions_toggles_respect_cli_flag_precedence_and_keep_config_only
     );
     assert_eq!(
         resolve_effective_permission_mode(
-            ExplicitCliFlags::default(),
+            TuiFlagOverrides::default(),
             state.preferences(),
             PermissionMode::Auto,
         ),
@@ -117,7 +117,7 @@ fn settings_permissions_toggles_respect_cli_flag_precedence_and_keep_config_only
     );
     assert_eq!(
         resolve_effective_auto_fallback(
-            ExplicitCliFlags::default(),
+            TuiFlagOverrides::default(),
             state.preferences(),
             AutoFallback::Ask,
         ),

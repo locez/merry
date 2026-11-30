@@ -897,8 +897,9 @@ pub(crate) struct TuiKeymapToml {
     pub(crate) toggle_comment: Option<String>,
 }
 
+/// Pure UI appearance, layout, theme, and keymap settings for the interactive TUI.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct TuiConfig {
+pub(crate) struct TuiUiConfig {
     pub(crate) show_successful_command_output: bool,
     pub(crate) mouse_scroll_lines: usize,
     pub(crate) animations: bool,
@@ -911,7 +912,7 @@ pub(crate) struct TuiConfig {
     pub(crate) keymap: TuiKeymapToml,
 }
 
-impl Default for TuiConfig {
+impl Default for TuiUiConfig {
     fn default() -> Self {
         Self {
             show_successful_command_output: true,
@@ -929,16 +930,16 @@ impl Default for TuiConfig {
 }
 
 impl MerryConfig {
-    pub(crate) fn tui_config(&self) -> Result<TuiConfig, ConfigError> {
+    pub(crate) fn tui_config(&self) -> Result<TuiUiConfig, ConfigError> {
         let Some(tui) = self.raw.tui.as_ref() else {
-            return Ok(TuiConfig::default());
+            return Ok(TuiUiConfig::default());
         };
         let header_items = tui
             .header
             .as_ref()
             .and_then(|header| header.items.clone())
             .unwrap_or_else(|| HeaderItemKind::DEFAULT_ITEMS.to_vec());
-        let config = TuiConfig {
+        let config = TuiUiConfig {
             show_successful_command_output: tui.show_successful_command_output.unwrap_or(true),
             mouse_scroll_lines: tui.mouse_scroll_lines.unwrap_or(DEFAULT_MOUSE_SCROLL_LINES),
             animations: tui.animations.unwrap_or(true),
@@ -955,7 +956,7 @@ impl MerryConfig {
     }
 }
 
-pub(crate) fn validate_tui_config(config: &TuiConfig) -> Result<(), ConfigError> {
+pub(crate) fn validate_tui_config(config: &TuiUiConfig) -> Result<(), ConfigError> {
     if !(1..=MAX_MOUSE_SCROLL_LINES).contains(&config.mouse_scroll_lines) {
         return Err(ConfigError::Invalid(format!(
             "tui.mouse_scroll_lines must be between 1 and {MAX_MOUSE_SCROLL_LINES}, got {}",

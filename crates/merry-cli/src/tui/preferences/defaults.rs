@@ -1,12 +1,14 @@
 use super::{RoleModelOverride, SubagentLimitBehaviorPref};
 use crate::{
-    cli::ExplicitCliFlags,
     coding::{AutoFallback, PermissionMode, SandboxMode},
     config::{
         BrandMarkMode, ConfiguredProviderKind, CopyButtonPosition, DEFAULT_MAX_READING_WIDTH,
         DEFAULT_MOUSE_SCROLL_LINES, HeaderItemKind, TextSizingMode,
     },
-    tui::theme::ThemePreset,
+    tui::{
+        config::{TuiConfig, TuiFlagOverrides},
+        theme::ThemePreset,
+    },
 };
 use merry::permissions::HostIntegration;
 use merry::providers::OpenAiProtocol;
@@ -62,7 +64,7 @@ pub(crate) struct TuiSettingsDefaults {
     pub(crate) sandbox: SandboxMode,
     pub(crate) permission_mode: PermissionMode,
     pub(crate) auto_fallback: AutoFallback,
-    pub(crate) explicit_cli_flags: ExplicitCliFlags,
+    pub(crate) explicit_cli_flags: TuiFlagOverrides,
     pub(crate) network_allowed: bool,
     pub(crate) ssh_agent: bool,
     pub(crate) gpg_agent: bool,
@@ -124,7 +126,7 @@ impl Default for TuiSettingsDefaults {
             sandbox: SandboxMode::default(),
             permission_mode: PermissionMode::default(),
             auto_fallback: AutoFallback::default(),
-            explicit_cli_flags: ExplicitCliFlags::default(),
+            explicit_cli_flags: TuiFlagOverrides::default(),
             network_allowed: true,
             ssh_agent: false,
             gpg_agent: false,
@@ -251,7 +253,7 @@ impl TuiSettingsDefaults {
             sandbox: cli_defaults.sandbox().unwrap_or_default(),
             permission_mode: cli_defaults.permission_mode().unwrap_or_default(),
             auto_fallback: cli_defaults.auto_fallback().unwrap_or_default(),
-            explicit_cli_flags: ExplicitCliFlags::default(),
+            explicit_cli_flags: TuiFlagOverrides::default(),
             network_allowed: config.network_requests_allowed(),
             ssh_agent: integrations.contains(&HostIntegration::SshAgent),
             gpg_agent: integrations.contains(&HostIntegration::GpgAgent),
@@ -259,7 +261,67 @@ impl TuiSettingsDefaults {
         })
     }
 
-    pub(crate) fn with_explicit_cli_flags(mut self, flags: ExplicitCliFlags) -> Self {
+    /// Builds TUI settings defaults from an explicit [`TuiConfig`] without
+    /// reading any desktop `config.toml` or XDG files.
+    #[allow(dead_code)] // Phase 2 TUI API seam; wired into tui::run_with_config.
+    pub(crate) fn from_tui_config(config: &TuiConfig) -> Self {
+        let ui = config.ui();
+        let provider = config.provider();
+        let provider_alias = provider.alias().to_owned();
+        let model = provider.primary_model().as_str().to_owned();
+        let mut provider_kinds = BTreeMap::new();
+        if let Some(kind) = provider.provider_kind() {
+            provider_kinds.insert(provider_alias.clone(), kind);
+        }
+        let mut provider_protocols = BTreeMap::new();
+        if let Some(protocol) = provider.openai_protocol() {
+            provider_protocols.insert(provider_alias.clone(), protocol);
+        }
+        let mut provider_models = BTreeMap::new();
+        provider_models.insert(provider_alias.clone(), model.clone());
+        let mut reasoning_efforts = BTreeMap::new();
+        if let Some(effort) = provider.generation().reasoning_effort() {
+            reasoning_efforts.insert(provider_alias.clone(), effort.clone());
+        }
+        let mut service_tiers = BTreeMap::new();
+        if let Some(tier) = provider.generation().service_tier() {
+            service_tiers.insert(provider_alias.clone(), tier);
+        }
+        let network_allowed = match config.process() {
+            crate::tui::config::TuiProcessConfig::Local { options, .. } => {
+                options.network_requests_allowed()
+            }
+            crate::tui::config::TuiProcessConfig::Custom(_)
+            | crate::tui::config::TuiProcessConfig::Disabled => true,
+        };
+        Self {
+            theme_preset: ui.theme.preset.unwrap_or_default(),
+            transparent_background: ui.theme.transparent.unwrap_or(false),
+            animations: ui.animations,
+            brand_mark: ui.brand_mark,
+            max_reading_width: ui.max_reading_width,
+            text_sizing: ui.text_sizing,
+            header_items: ui.header_items.clone(),
+            mouse_scroll_lines: ui.mouse_scroll_lines,
+            show_successful_command_output: ui.show_successful_command_output,
+            copy_button_position: ui.copy_button_position,
+            provider_aliases: vec![provider_alias.clone()],
+            provider_kinds,
+            provider_protocols,
+            provider_models,
+            provider: Some(provider_alias),
+            model: Some(model),
+            reasoning_efforts,
+            service_tiers,
+            sandbox: config.process().default_sandbox_mode(),
+            permission_mode: config.permission_mode(),
+            auto_fallback: config.auto_fallback(),
+            network_allowed,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn with_explicit_cli_flags(mut self, flags: TuiFlagOverrides) -> Self {
         self.explicit_cli_flags = flags;
         self
     }

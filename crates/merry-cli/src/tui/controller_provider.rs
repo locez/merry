@@ -106,6 +106,13 @@ pub(super) fn is_provider_effect(effect: &ControllerEffect) -> bool {
     )
 }
 
+struct ManagedProviders<'a> {
+    management: &'a mut ProviderManagementService,
+    discovery_tx: &'a mpsc::Sender<ModelDiscoveryCompletion>,
+    discovery_generation: &'a mut u64,
+    discovery_token: &'a mut Option<CancellationToken>,
+}
+
 pub(super) async fn dispatch_provider_effect(
     effect: ControllerEffect,
     session: &mut TuiRuntimeSession,
@@ -114,6 +121,23 @@ pub(super) async fn dispatch_provider_effect(
     providers: ProviderController<'_>,
     background_tasks: &mut JoinSet<()>,
 ) -> Result<bool, CliError> {
+    let ProviderController {
+        management,
+        discovery_tx,
+        discovery_generation,
+        discovery_token,
+    } = providers;
+    let Some(management) = management else {
+        cancel_model_discovery(discovery_token);
+        return dispatch_host_managed_provider_effect(effect, session, state, preferences_store)
+            .await;
+    };
+    let providers = ManagedProviders {
+        management,
+        discovery_tx,
+        discovery_generation,
+        discovery_token,
+    };
     match effect {
         ControllerEffect::OpenProviderManager => {
             cancel_model_discovery(providers.discovery_token);
@@ -479,31 +503,15 @@ pub(super) async fn dispatch_provider_effect(
                 Ok(false)
             }
             ModelPickerTarget::SettingsReasoning(reasoning_target) => {
-                use crate::tui::provider_selection::ReasoningBindingTarget;
-                let applies_live = matches!(
+                apply_settings_reasoning_effect(
                     reasoning_target,
-                    ReasoningBindingTarget::ActiveProvider
-                        | ReasoningBindingTarget::Compaction
-                        | ReasoningBindingTarget::ApprovalReview
-                );
-                let _ = state.restore_settings_after_reasoning_picker();
-                let previous = state.preferences().clone();
-                state.apply_reasoning_binding(&reasoning_target, &alias, reasoning_effort);
-                if applies_live {
-                    let updated = state.preferences().clone();
-                    if let Err(error) = session.apply_preferences(&updated).await {
-                        state.replace_preferences(previous);
-                        state.set_settings_notice(Some(format!("apply failed: {error:?}")));
-                        return Ok(false);
-                    }
-                    state.set_model_label(session.model_label.clone());
-                    state.set_reasoning_effort_label(session.reasoning_effort_label.clone());
-                }
-                preferences_store
-                    .save(state.preferences())
-                    .await
-                    .map_err(unexpected)?;
-                Ok(false)
+                    &alias,
+                    reasoning_effort,
+                    session,
+                    state,
+                    preferences_store,
+                )
+                .await
             }
         },
         ControllerEffect::ApplyRoleModel {
@@ -589,10 +597,96 @@ fn provider_list_items(
         .collect()
 }
 
+async fn apply_settings_reasoning_effect(
+    reasoning_target: crate::tui::provider_selection::ReasoningBindingTarget,
+    alias: &str,
+    reasoning_effort: merry::providers::ReasoningEffort,
+    session: &mut TuiRuntimeSession,
+    state: &mut TuiState,
+    preferences_store: &TuiPreferencesStore,
+) -> Result<bool, CliError> {
+    use crate::tui::provider_selection::ReasoningBindingTarget;
+    let applies_live = matches!(
+        reasoning_target,
+        ReasoningBindingTarget::ActiveProvider
+            | ReasoningBindingTarget::Compaction
+            | ReasoningBindingTarget::ApprovalReview
+    );
+    let _ = state.restore_settings_after_reasoning_picker();
+    let previous = state.preferences().clone();
+    state.apply_reasoning_binding(&reasoning_target, alias, reasoning_effort);
+    if applies_live {
+        let updated = state.preferences().clone();
+        if let Err(error) = session.apply_preferences(&updated).await {
+            state.replace_preferences(previous);
+            state.set_settings_notice(Some(format!("apply failed: {error:?}")));
+            return Ok(false);
+        }
+        state.set_model_label(session.model_label.clone());
+        state.set_reasoning_effort_label(session.reasoning_effort_label.clone());
+    }
+    preferences_store
+        .save(state.preferences())
+        .await
+        .map_err(unexpected)?;
+    Ok(false)
+}
+
+async fn dispatch_host_managed_provider_effect(
+    effect: ControllerEffect,
+    session: &mut TuiRuntimeSession,
+    state: &mut TuiState,
+    preferences_store: &TuiPreferencesStore,
+) -> Result<bool, CliError> {
+    match effect {
+        ControllerEffect::OpenReasoningPicker {
+            alias,
+            model,
+            target,
+        } => {
+            if !state.open_reasoning_picker(alias, model, target) {
+                state.set_settings_notice(Some(
+                    "model selection is no longer available for reasoning mode selection"
+                        .to_owned(),
+                ));
+            }
+            Ok(false)
+        }
+        ControllerEffect::ApplyProviderModel {
+            alias,
+            reasoning_effort,
+            target: ModelPickerTarget::SettingsReasoning(reasoning_target),
+            ..
+        } => {
+            apply_settings_reasoning_effect(
+                reasoning_target,
+                &alias,
+                reasoning_effort,
+                session,
+                state,
+                preferences_store,
+            )
+            .await
+        }
+        _ => {
+            let notice = "Providers are managed by the host application.".to_owned();
+            if state.overlay().is_some() {
+                state.set_settings_notice(Some(notice));
+            } else {
+                state.push_timeline_item(crate::tui::state::TimelineItem::LocalCommand {
+                    title: "Providers".to_owned(),
+                    body: notice,
+                });
+            }
+            Ok(false)
+        }
+    }
+}
+
 async fn open_model_picker(
     alias: &str,
     settings_target: Option<ModelPickerTarget>,
-    providers: ProviderController<'_>,
+    providers: ManagedProviders<'_>,
     state: &mut TuiState,
     background_tasks: &mut JoinSet<()>,
 ) -> Result<(), CliError> {

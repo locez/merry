@@ -1,0 +1,728 @@
+use super::{
+    LaunchMode,
+    config::{TuiConfig, TuiProcessConfig, TuiProviderConfig},
+    preferences::{RoleModelOverride, TuiPreferences},
+    run_with_config,
+    runtime::{configured_generation_config, start_tui_runtime_session_with_config},
+    session_list::TuiSessionStore,
+    session_picker::SessionPickerSelection,
+    terminal::TerminalSession,
+    virtual_terminal::{VirtualOutputSink, VirtualTerminalConfig},
+};
+use crate::{
+    coding::{AutoFallback, PermissionMode, RuntimeRoleProviderConfig, SandboxMode},
+    config::TuiUiConfig,
+    testing::{ScriptedProvider, model_name, process_tool_call, workspace_tool_call},
+};
+use merry::{
+    process::{
+        ProcessActionIntent, ProcessBackendOptions, ProcessExitStatus, ProcessRunner,
+        ProcessRunnerContext, ProcessRunnerError, ProcessRunnerFuture, ProcessRunnerOutput,
+    },
+    providers::{
+        FinishReason, GenerationConfig, ModelEvent, ModelOutput, ModelResponse, ModelRetryPolicy,
+        OpenAiProtocol, ReasoningEffort, ServiceTier,
+    },
+};
+use std::sync::{Arc, Mutex};
+use tokio::sync::Notify;
+
+#[derive(Clone, Default)]
+struct VirtualScreenCapture {
+    bytes: Arc<Mutex<Vec<u8>>>,
+    flushed: Arc<Notify>,
+}
+
+impl VirtualScreenCapture {
+    fn sink(&self) -> VirtualOutputSink {
+        let bytes = Arc::clone(&self.bytes);
+        let flushed = Arc::clone(&self.flushed);
+        VirtualOutputSink::from_callback(move |chunk| {
+            bytes
+                .lock()
+                .expect("capture lock")
+                .extend_from_slice(&chunk);
+            flushed.notify_one();
+        })
+    }
+
+    fn snapshot(&self) -> String {
+        let guard = self.bytes.lock().expect("capture lock");
+        String::from_utf8_lossy(&guard).into_owned()
+    }
+
+    async fn wait_until_contains(&self, needle: &str) {
+        let timeout = std::time::Duration::from_secs(10);
+        tokio::time::timeout(timeout, async {
+            loop {
+                let notified = self.flushed.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.snapshot().contains(needle) {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "timed out waiting for virtual terminal output to contain {needle:?}; got: {:?}",
+                self.snapshot()
+            )
+        });
+    }
+}
+
+#[derive(Clone, Default)]
+struct CustomShellRunner {
+    commands: Arc<Mutex<Vec<Vec<String>>>>,
+    stdout: String,
+}
+
+impl CustomShellRunner {
+    fn new(stdout: impl Into<String>) -> Self {
+        Self {
+            commands: Arc::new(Mutex::new(Vec::new())),
+            stdout: stdout.into(),
+        }
+    }
+
+    fn recorded_commands(&self) -> Vec<Vec<String>> {
+        self.commands.lock().expect("commands lock").clone()
+    }
+}
+
+impl ProcessRunner for CustomShellRunner {
+    fn run<'a>(
+        &'a self,
+        intent: ProcessActionIntent,
+        context: ProcessRunnerContext,
+    ) -> ProcessRunnerFuture<'a> {
+        let commands = Arc::clone(&self.commands);
+        let stdout = self.stdout.clone();
+        Box::pin(async move {
+            if context.cancellation_token().is_cancelled() {
+                return Err(ProcessRunnerError::Cancelled);
+            }
+            commands
+                .lock()
+                .expect("commands lock")
+                .push(intent.argv().to_vec());
+            ProcessRunnerOutput::new(
+                &intent,
+                ProcessExitStatus::Exited(0),
+                stdout,
+                false,
+                String::new(),
+                false,
+            )
+            .map_err(|error| ProcessRunnerError::infrastructure(error.to_string()))
+        })
+    }
+}
+
+fn final_text_step(text: &str) -> Vec<Result<ModelEvent, merry::providers::ModelError>> {
+    vec![Ok(ModelEvent::Completed {
+        response: ModelResponse::new(vec![ModelOutput::text(text)], FinishReason::Stop, None),
+    })]
+}
+
+#[tokio::test]
+async fn tui_api_runs_full_turn_with_custom_shell_runner_and_separate_memory_dir() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let workspace_root = temp.path().join("workspace");
+    let state_dir = temp.path().join("state");
+    let memory_dir = temp.path().join("memory");
+    std::fs::create_dir_all(&workspace_root).expect("workspace dir");
+
+    let provider = ScriptedProvider::new(vec![
+        vec![Ok(process_tool_call(
+            "call-proc-1",
+            &["echo", "from-custom-shell"],
+            None,
+        )
+        .expect("process tool call"))],
+        final_text_step("custom-shell-turn-finished"),
+    ]);
+    let shell_runner = CustomShellRunner::new("custom-shell-output\n");
+
+    let provider_cfg = TuiProviderConfig::from_provider(Arc::new(provider.clone()), model_name())
+        .with_alias("rootshell")
+        .expect("valid provider alias")
+        .with_generation(
+            GenerationConfig::default()
+                .with_reasoning_effort(Some(ReasoningEffort::new("medium").expect("effort"))),
+        )
+        .with_retry_policy(ModelRetryPolicy::default());
+    let config = TuiConfig::new(&workspace_root, &state_dir, provider_cfg)
+        .with_memory_dir(&memory_dir)
+        .with_workspace_writable(true)
+        .with_mcp_servers(Vec::new())
+        .with_ui(TuiUiConfig::default())
+        .with_launch_mode(LaunchMode::New)
+        .with_permission_mode(PermissionMode::AlwaysApprove)
+        .with_auto_fallback(AutoFallback::Deny)
+        .with_process(TuiProcessConfig::from_runner(Arc::new(
+            shell_runner.clone(),
+        )))
+        .with_skip_workspace_trust(true);
+
+    let capture = VirtualScreenCapture::default();
+    let (mut terminal, handle) =
+        TerminalSession::enter_virtual(VirtualTerminalConfig::new(100, 30), capture.sink())
+            .expect("enter virtual terminal");
+
+    let run_task = tokio::spawn(async move {
+        let result = run_with_config(&mut terminal, config).await;
+        drop(terminal);
+        result
+    });
+
+    capture
+        .wait_until_contains("\x1b]7501;state=idle:app=merry\x1b\\")
+        .await;
+    handle
+        .send_input(b"run custom shell\r".to_vec())
+        .expect("send prompt");
+    capture
+        .wait_until_contains("\x1b]7501;state=done:app=merry\x1b\\")
+        .await;
+    capture
+        .wait_until_contains("custom-shell-turn-finished")
+        .await;
+
+    let recorded = shell_runner.recorded_commands();
+    assert_eq!(recorded.len(), 1, "expected 1 custom shell call");
+    assert!(
+        recorded[0]
+            .iter()
+            .any(|arg| arg.contains("from-custom-shell")),
+        "expected custom shell runner to receive command, got {recorded:?}"
+    );
+    let requests = provider.recorded_requests();
+    assert_eq!(requests.len(), 2, "expected tool-call turn + final turn");
+    let continuation_json = serde_json::to_string(&requests[1]).expect("serialize request");
+    assert!(
+        continuation_json.contains("custom-shell-output"),
+        "expected custom shell output in continuation"
+    );
+
+    // State and durable memory stay isolated in their configured directories.
+    assert!(state_dir.join("sessions").is_dir());
+    assert!(state_dir.join("input-history").is_dir());
+    assert!(!state_dir.join("memory").exists());
+    assert!(memory_dir.join("global").is_dir());
+
+    handle.shutdown();
+    tokio::time::timeout(std::time::Duration::from_secs(5), run_task)
+        .await
+        .expect("TUI shutdown must not hang")
+        .expect("TUI task join")
+        .expect("TUI clean exit");
+
+    let output = capture.snapshot();
+    assert!(output.contains("\x1b]7501;state=working:app=merry\x1b\\"));
+    assert!(output.contains("\x1b]7501;state=clear\x1b\\"));
+    assert!(output.contains("\x1b[?1049l"));
+}
+
+#[tokio::test]
+async fn tui_api_with_local_process_config_executes_real_local_command() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let workspace_root = temp.path().join("workspace");
+    let state_dir = temp.path().join("state");
+    std::fs::create_dir_all(&workspace_root).expect("workspace dir");
+
+    let provider = ScriptedProvider::new(vec![
+        vec![Ok(process_tool_call(
+            "call-local-1",
+            &["echo", "from-local-process-backend"],
+            None,
+        )
+        .expect("process tool call"))],
+        final_text_step("local-process-turn-finished"),
+    ]);
+
+    let config = TuiConfig::new(
+        &workspace_root,
+        &state_dir,
+        TuiProviderConfig::from_provider(Arc::new(provider.clone()), model_name()),
+    )
+    .with_process(TuiProcessConfig::local_with_options(
+        SandboxMode::Off,
+        ProcessBackendOptions::new().with_network_requests_allowed(false),
+    ))
+    .with_permission_mode(PermissionMode::AlwaysApprove);
+
+    let capture = VirtualScreenCapture::default();
+    let (mut terminal, handle) =
+        TerminalSession::enter_virtual(VirtualTerminalConfig::new(100, 30), capture.sink())
+            .expect("enter virtual");
+
+    let run_task = tokio::spawn(async move { run_with_config(&mut terminal, config).await });
+
+    capture
+        .wait_until_contains("\x1b]7501;state=idle:app=merry\x1b\\")
+        .await;
+    handle.send_input(b"run local\r".to_vec()).expect("input");
+    capture
+        .wait_until_contains("local-process-turn-finished")
+        .await;
+
+    let requests = provider.recorded_requests();
+    assert_eq!(requests.len(), 2);
+    let continuation_json = serde_json::to_string(&requests[1]).expect("serialize req");
+    assert!(
+        continuation_json.contains("from-local-process-backend"),
+        "expected local LiveProcessBackend command output in continuation, got {continuation_json}"
+    );
+
+    handle.shutdown();
+    tokio::time::timeout(std::time::Duration::from_secs(5), run_task)
+        .await
+        .expect("TUI shutdown must not hang")
+        .expect("join")
+        .expect("TUI clean exit");
+}
+
+#[tokio::test]
+async fn tui_api_default_disabled_process_fails_shell_cleanly_while_read_file_works() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let workspace_root = temp.path().join("workspace");
+    let state_dir = temp.path().join("state");
+    std::fs::create_dir_all(&workspace_root).expect("workspace dir");
+    std::fs::write(workspace_root.join("note.txt"), "hello-from-in-process-fs")
+        .expect("write note");
+
+    let provider = ScriptedProvider::new(vec![
+        vec![Ok(workspace_tool_call(
+            "call-read-1",
+            "read_file",
+            [("path", serde_json::json!("note.txt"))],
+        )
+        .expect("read_file call"))],
+        vec![Ok(process_tool_call(
+            "call-proc-disabled",
+            &["echo", "blocked"],
+            None,
+        )
+        .expect("process call"))],
+        final_text_step("read-ok-shell-disabled"),
+    ]);
+
+    let config = TuiConfig::new(
+        &workspace_root,
+        &state_dir,
+        TuiProviderConfig::from_provider(Arc::new(provider.clone()), model_name()),
+    )
+    .with_permission_mode(PermissionMode::AlwaysApprove);
+
+    let capture = VirtualScreenCapture::default();
+    let (mut terminal, handle) =
+        TerminalSession::enter_virtual(VirtualTerminalConfig::new(100, 30), capture.sink())
+            .expect("enter virtual");
+
+    let run_task = tokio::spawn(async move { run_with_config(&mut terminal, config).await });
+
+    capture
+        .wait_until_contains("\x1b]7501;state=idle:app=merry\x1b\\")
+        .await;
+    handle.send_input(b"check tools\r".to_vec()).expect("input");
+    capture.wait_until_contains("read-ok-shell-disabled").await;
+
+    let requests = provider.recorded_requests();
+    assert_eq!(requests.len(), 3);
+    let after_read = serde_json::to_string(&requests[1]).expect("serialize req 1");
+    assert!(
+        after_read.contains("hello-from-in-process-fs"),
+        "in-process read_file must succeed without a process backend"
+    );
+    let after_proc = serde_json::to_string(&requests[2]).expect("serialize req 2");
+    assert!(
+        after_proc.contains("shell process execution is disabled"),
+        "disabled process config must surface a clear error to the model, got {after_proc}"
+    );
+
+    handle.shutdown();
+    tokio::time::timeout(std::time::Duration::from_secs(5), run_task)
+        .await
+        .expect("TUI shutdown must not hang")
+        .expect("join")
+        .expect("TUI clean exit");
+}
+
+#[tokio::test]
+async fn tui_api_validates_provider_aliases_ui_config_and_disables_durable_memory() {
+    let openai = TuiProviderConfig::openai_compatible(
+        "sk-test-in-memory",
+        Some("https://api.example.com/v1"),
+        OpenAiProtocol::Responses,
+        "gpt-5",
+    )
+    .expect("valid openai provider")
+    .with_alias("my-openai")
+    .expect("valid alias");
+    assert_eq!(openai.alias(), "my-openai");
+    assert_eq!(openai.primary_provider().name().as_str(), "my-openai");
+    assert!(
+        TuiProviderConfig::openai_compatible("", None, OpenAiProtocol::ChatCompletions, "gpt-5")
+            .is_err()
+    );
+    assert!(openai.clone().with_alias("Invalid Alias!").is_err());
+    assert!(openai.with_alias("   ").is_err());
+
+    let anthropic = TuiProviderConfig::anthropic(
+        "sk-ant-in-memory",
+        Some("https://api.anthropic.com"),
+        "claude-sonnet-4-5",
+    )
+    .expect("valid anthropic provider")
+    .with_alias("my-claude")
+    .expect("valid alias");
+    assert_eq!(anthropic.alias(), "my-claude");
+    assert_eq!(anthropic.primary_provider().name().as_str(), "my-claude");
+    assert!(TuiProviderConfig::anthropic("", None, "claude-sonnet-4-5").is_err());
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let workspace_root = temp.path().join("workspace");
+    let state_dir = temp.path().join("state");
+    std::fs::create_dir_all(&workspace_root).expect("workspace dir");
+
+    // Invalid TuiUiConfig must be rejected at run_with_config entry.
+    let invalid_ui = TuiUiConfig {
+        mouse_scroll_lines: 0,
+        ..TuiUiConfig::default()
+    };
+    let invalid_config = TuiConfig::new(
+        &workspace_root,
+        &state_dir,
+        TuiProviderConfig::from_provider(Arc::new(ScriptedProvider::new(Vec::new())), model_name()),
+    )
+    .with_ui(invalid_ui);
+    let capture_invalid = VirtualScreenCapture::default();
+    let (mut invalid_terminal, _invalid_handle) =
+        TerminalSession::enter_virtual(VirtualTerminalConfig::new(80, 24), capture_invalid.sink())
+            .expect("enter virtual");
+    assert!(
+        run_with_config(&mut invalid_terminal, invalid_config)
+            .await
+            .is_err(),
+        "invalid TuiUiConfig must fail validation"
+    );
+
+    // Valid config with durable memory disabled + host-managed /providers notice.
+    let provider = ScriptedProvider::new(Vec::new());
+    let config = TuiConfig::new(
+        &workspace_root,
+        &state_dir,
+        TuiProviderConfig::from_provider(Arc::new(provider), model_name()),
+    )
+    .without_durable_memory();
+
+    let capture = VirtualScreenCapture::default();
+    let (mut terminal, handle) =
+        TerminalSession::enter_virtual(VirtualTerminalConfig::new(100, 30), capture.sink())
+            .expect("enter virtual");
+    let run_task = tokio::spawn(async move { run_with_config(&mut terminal, config).await });
+
+    capture
+        .wait_until_contains("\x1b]7501;state=idle:app=merry\x1b\\")
+        .await;
+    assert!(
+        !state_dir.join("memory").exists(),
+        "without_durable_memory must not create a memory directory"
+    );
+    handle
+        .send_input(b"/providers\r".to_vec())
+        .expect("send /providers");
+    capture
+        .wait_until_contains("Providers are managed by the host")
+        .await;
+
+    handle.shutdown();
+    tokio::time::timeout(std::time::Duration::from_secs(5), run_task)
+        .await
+        .expect("TUI shutdown must not hang")
+        .expect("join")
+        .expect("TUI clean exit");
+}
+
+#[tokio::test]
+async fn tui_api_with_local_workspace_sandbox_honors_platform_probe() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let workspace_root = temp.path().join("workspace");
+    let state_dir = temp.path().join("state");
+    std::fs::create_dir_all(&workspace_root).expect("workspace dir");
+
+    let provider = ScriptedProvider::new(vec![
+        vec![Ok(process_tool_call(
+            "call-sandbox-1",
+            &["echo", "inside-workspace-sandbox"],
+            None,
+        )
+        .expect("process tool call"))],
+        final_text_step("sandbox-turn-finished"),
+    ]);
+
+    let config = TuiConfig::new(
+        &workspace_root,
+        &state_dir,
+        TuiProviderConfig::from_provider(Arc::new(provider.clone()), model_name()),
+    )
+    .with_process(TuiProcessConfig::local(SandboxMode::Workspace))
+    .with_permission_mode(PermissionMode::AlwaysApprove);
+
+    let capture = VirtualScreenCapture::default();
+    let (mut terminal, handle) =
+        TerminalSession::enter_virtual(VirtualTerminalConfig::new(100, 30), capture.sink())
+            .expect("enter virtual");
+
+    if merry::process::probe_workspace_sandbox().is_err() {
+        let result = run_with_config(&mut terminal, config).await;
+        assert!(
+            result.is_err(),
+            "Workspace sandbox mode must fail closed when platform sandbox is unavailable"
+        );
+        return;
+    }
+
+    let run_task = tokio::spawn(async move { run_with_config(&mut terminal, config).await });
+    capture
+        .wait_until_contains("\x1b]7501;state=idle:app=merry\x1b\\")
+        .await;
+    handle
+        .send_input(b"run sandboxed\r".to_vec())
+        .expect("input");
+    capture.wait_until_contains("sandbox-turn-finished").await;
+
+    let requests = provider.recorded_requests();
+    assert_eq!(requests.len(), 2);
+    let continuation_json = serde_json::to_string(&requests[1]).expect("serialize req");
+    assert!(
+        continuation_json.contains("inside-workspace-sandbox"),
+        "expected sandboxed command output in continuation, got {continuation_json}"
+    );
+
+    handle.shutdown();
+    tokio::time::timeout(std::time::Duration::from_secs(5), run_task)
+        .await
+        .expect("TUI shutdown must not hang")
+        .expect("join")
+        .expect("TUI clean exit");
+}
+
+#[test]
+fn tui_api_generation_config_filters_service_tier_by_provider_kind_and_protocol() {
+    let mut prefs = TuiPreferences::default();
+    prefs
+        .set_service_tier_for_provider("my-claude", Some(ServiceTier::Fast))
+        .expect("set claude tier");
+    prefs
+        .set_service_tier_for_provider("my-chat", Some(ServiceTier::Ultrafast))
+        .expect("set chat tier");
+    prefs
+        .set_service_tier_for_provider("my-responses", Some(ServiceTier::Ultrafast))
+        .expect("set responses tier");
+
+    let anthropic = TuiProviderConfig::anthropic("sk-ant-test", None, "claude-sonnet-4-5")
+        .expect("anthropic")
+        .with_alias("my-claude")
+        .expect("alias");
+    assert_eq!(
+        configured_generation_config(&anthropic, &prefs).service_tier(),
+        None,
+        "Anthropic must ignore OpenAI service_tier preferences"
+    );
+
+    let chat = TuiProviderConfig::openai_compatible(
+        "sk-openai-test",
+        None,
+        OpenAiProtocol::ChatCompletions,
+        "gpt-5",
+    )
+    .expect("chat")
+    .with_alias("my-chat")
+    .expect("alias");
+    assert_eq!(
+        configured_generation_config(&chat, &prefs).service_tier(),
+        None,
+        "ChatCompletions must filter unsupported Ultrafast service_tier"
+    );
+    prefs
+        .set_service_tier_for_provider("my-chat", Some(ServiceTier::Fast))
+        .expect("set portable tier");
+    assert_eq!(
+        configured_generation_config(&chat, &prefs).service_tier(),
+        Some(ServiceTier::Fast),
+        "ChatCompletions must accept portable Fast service_tier"
+    );
+
+    let responses = TuiProviderConfig::openai_compatible(
+        "sk-openai-test",
+        None,
+        OpenAiProtocol::Responses,
+        "gpt-5",
+    )
+    .expect("responses")
+    .with_alias("my-responses")
+    .expect("alias");
+    assert_eq!(
+        configured_generation_config(&responses, &prefs).service_tier(),
+        Some(ServiceTier::Ultrafast),
+        "Responses API must accept Ultrafast service_tier"
+    );
+}
+
+#[tokio::test]
+async fn tui_api_live_preferences_update_roles_and_enforce_process_backend_boundaries() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let workspace_root = temp.path().join("workspace");
+    let state_dir = temp.path().join("state");
+    std::fs::create_dir_all(&workspace_root).expect("workspace dir");
+
+    let provider = ScriptedProvider::new(vec![final_text_step("updated-effort-ok")]);
+    let role_provider = ScriptedProvider::new(Vec::new());
+    let provider_cfg = TuiProviderConfig::from_provider(Arc::new(provider.clone()), model_name())
+        .with_alias("custom")
+        .expect("alias")
+        .with_context_compaction(
+            RuntimeRoleProviderConfig::new(
+                merry::RuntimeModelRole::ContextCompaction,
+                Arc::new(role_provider.clone()),
+                model_name(),
+            )
+            .expect("compaction role"),
+        )
+        .with_approval_review(
+            RuntimeRoleProviderConfig::new(
+                merry::RuntimeModelRole::ApprovalReview,
+                Arc::new(role_provider),
+                model_name(),
+            )
+            .expect("approval role"),
+        );
+
+    // 1. Non-local (Disabled) process config: rejects sandbox/network toggles,
+    //    while applying reasoning effort and role reasoning updates live.
+    let disabled_cfg = TuiConfig::new(&workspace_root, &state_dir, provider_cfg.clone())
+        .with_permission_mode(PermissionMode::AlwaysApprove);
+    let session_store = TuiSessionStore::new(state_dir.join("sessions"));
+    let mut session = start_tui_runtime_session_with_config(
+        &disabled_cfg,
+        session_store.clone(),
+        SessionPickerSelection::New,
+        &TuiPreferences::default(),
+    )
+    .await
+    .map_err(|_| "start failed")
+    .expect("disabled session starts");
+
+    let mut bad_sandbox = TuiPreferences::default();
+    bad_sandbox.permissions.sandbox = Some(SandboxMode::Workspace);
+    assert!(
+        session.apply_preferences(&bad_sandbox).await.is_err(),
+        "non-local process config must reject enabling local workspace sandbox"
+    );
+
+    let mut bad_network = TuiPreferences::default();
+    bad_network.permissions.network = Some(false);
+    assert!(
+        session.apply_preferences(&bad_network).await.is_err(),
+        "non-local process config must reject local sandbox network toggle"
+    );
+
+    let mut updated = TuiPreferences::default();
+    updated
+        .set_reasoning_effort_for_provider(
+            "custom",
+            Some(ReasoningEffort::new("high").expect("high")),
+        )
+        .expect("set primary effort");
+    updated.context_compaction_model = Some(RoleModelOverride {
+        provider: Some("custom".to_owned()),
+        model: Some(model_name().as_str().to_owned()),
+        reasoning_effort: Some(ReasoningEffort::new("low").expect("low")),
+    });
+    updated.approval_review_model = Some(RoleModelOverride {
+        provider: Some("custom".to_owned()),
+        model: Some(model_name().as_str().to_owned()),
+        reasoning_effort: Some(ReasoningEffort::new("minimal").expect("minimal")),
+    });
+    session
+        .apply_preferences(&updated)
+        .await
+        .expect("reasoning + role updates must succeed");
+    assert_eq!(session.reasoning_effort_label.as_deref(), Some("high"));
+
+    session
+        .submit_message(
+            merry::events::UserMessageInput::text_only("hi").expect("text message"),
+            "hi",
+        )
+        .await
+        .expect("submit message");
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while let Some(event) = session.stream.next_event().await.expect("stream") {
+            if matches!(event, merry::RuntimeEvent::StepCompleted { .. }) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("turn completes");
+    let requests = provider.recorded_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0]
+            .generation()
+            .reasoning_effort()
+            .map(ReasoningEffort::as_str),
+        Some("high"),
+        "live reasoning_effort update must reach subsequent model requests"
+    );
+
+    session.stream.request_cancel();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        session.stream.wait_until_closed(),
+    )
+    .await
+    .expect("close must not hang")
+    .expect("clean close");
+
+    // 2. Local process config: accepts live network preference toggles cleanly.
+    let local_cfg = TuiConfig::new(&workspace_root, &state_dir, provider_cfg)
+        .with_process(TuiProcessConfig::local(SandboxMode::Off))
+        .with_permission_mode(PermissionMode::AlwaysApprove);
+    let mut local_session = start_tui_runtime_session_with_config(
+        &local_cfg,
+        session_store,
+        SessionPickerSelection::New,
+        &TuiPreferences::default(),
+    )
+    .await
+    .map_err(|_| "start failed")
+    .expect("local session starts");
+
+    let mut toggle_network = TuiPreferences::default();
+    toggle_network.permissions.network = Some(false);
+    local_session
+        .apply_preferences(&toggle_network)
+        .await
+        .expect("Local process config must support toggling network preference");
+    toggle_network.permissions.network = None;
+    local_session
+        .apply_preferences(&toggle_network)
+        .await
+        .expect("Local process config must support resetting network preference");
+
+    local_session.stream.request_cancel();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        local_session.stream.wait_until_closed(),
+    )
+    .await
+    .expect("close must not hang")
+    .expect("clean close");
+}

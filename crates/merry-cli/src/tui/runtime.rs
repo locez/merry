@@ -1,3 +1,11 @@
+#[path = "runtime_config.rs"]
+mod configured;
+
+#[cfg(test)]
+pub(crate) use configured::configured_generation_config;
+#[allow(unused_imports)] // Phase 2 TUI API seam; wired into tui::run_with_config.
+pub(crate) use configured::start_tui_runtime_session_with_config;
+
 use crate::cli_error::{CliError, unexpected, usage_error};
 use crate::coding::{
     AutoFallback, CodingPermissionPolicy, CodingRuntimeError, HeadlessCodingRuntimeInput,
@@ -16,6 +24,7 @@ use crate::runtime_selection::{
     automatic_compaction_with_preferences, context_window_tokens_with_preferences,
     max_parallel_tool_calls_with_preferences, subagents_with_preferences,
 };
+use crate::tui::config::{TuiFlagOverrides, TuiProviderConfig};
 use crate::tui::preferences::{TuiPermissionPreferences, TuiPreferences};
 use crate::tui::session_list::{TuiSessionMetadata, TuiSessionStore, now_unix_ms};
 use crate::tui::session_picker::SessionPickerSelection;
@@ -61,6 +70,25 @@ impl ActiveSandboxSnapshot {
     }
 }
 
+enum TuiProviderSource {
+    CliConfig(Box<MerryConfig>),
+    Configured(Arc<TuiProviderConfig>),
+}
+
+enum LocalProcessController {
+    CliConfig {
+        live_process_backend: Arc<LiveProcessBackend>,
+        active_sandbox: ActiveSandboxSnapshot,
+        sandbox_config_dirty: bool,
+    },
+    Direct {
+        live_process_backend: Arc<LiveProcessBackend>,
+        base_options: merry::process::ProcessBackendOptions,
+        active_sandbox: SandboxMode,
+        active_network: Option<bool>,
+    },
+}
+
 pub(crate) struct TuiRuntimeSession {
     pub(crate) workspace_root: PathBuf,
     workspace_writable: bool,
@@ -77,14 +105,12 @@ pub(crate) struct TuiRuntimeSession {
     pub(crate) input: AgentLoopInput,
     pub(crate) control: AgentLoopControl,
     pub(crate) skills: Vec<SkillMetadata>,
-    merry_config: MerryConfig,
-    explicit_cli_flags: crate::cli::ExplicitCliFlags,
+    flag_overrides: TuiFlagOverrides,
     configured_sandbox_mode: SandboxMode,
     configured_permission_mode: PermissionMode,
     configured_auto_fallback: AutoFallback,
-    live_process_backend: Arc<LiveProcessBackend>,
-    active_sandbox: ActiveSandboxSnapshot,
-    sandbox_config_dirty: bool,
+    provider_source: TuiProviderSource,
+    local_process: Option<LocalProcessController>,
     last_applied_preferences: TuiPreferences,
     permission_source: Arc<ChannelPermissionAdmissionSource>,
     pub(crate) permission_requests: mpsc::Receiver<PermissionReviewRequest>,
@@ -98,7 +124,7 @@ pub(crate) struct TuiSessionLaunch {
     pub(crate) auto_fallback: AutoFallback,
     pub(crate) configured_permission_mode: PermissionMode,
     pub(crate) configured_auto_fallback: AutoFallback,
-    pub(crate) explicit_cli_flags: crate::cli::ExplicitCliFlags,
+    pub(crate) flag_overrides: TuiFlagOverrides,
     pub(crate) workspace_root: PathBuf,
     pub(crate) workspace_writable: bool,
 }
@@ -140,7 +166,7 @@ pub(crate) async fn start_tui_runtime_session(
         auto_fallback,
         configured_permission_mode,
         configured_auto_fallback,
-        explicit_cli_flags,
+        flag_overrides,
         workspace_root,
         workspace_writable,
     } = launch;
@@ -332,17 +358,19 @@ pub(crate) async fn start_tui_runtime_session(
         input,
         control,
         skills,
-        merry_config: owned_config,
-        explicit_cli_flags,
+        flag_overrides,
         configured_sandbox_mode,
         configured_permission_mode,
         configured_auto_fallback,
-        live_process_backend,
-        active_sandbox: ActiveSandboxSnapshot::from_effective(
-            sandbox_mode,
-            &preferences.permissions,
-        ),
-        sandbox_config_dirty: false,
+        provider_source: TuiProviderSource::CliConfig(Box::new(owned_config)),
+        local_process: Some(LocalProcessController::CliConfig {
+            live_process_backend,
+            active_sandbox: ActiveSandboxSnapshot::from_effective(
+                sandbox_mode,
+                &preferences.permissions,
+            ),
+            sandbox_config_dirty: false,
+        }),
         last_applied_preferences: preferences.clone(),
         permission_source,
         permission_requests,
@@ -426,8 +454,16 @@ impl TuiRuntimeSession {
     }
 
     pub(crate) fn replace_config(&mut self, config: MerryConfig) {
-        self.merry_config = config;
-        self.sandbox_config_dirty = true;
+        if let TuiProviderSource::CliConfig(current) = &mut self.provider_source {
+            **current = config;
+        }
+        if let Some(LocalProcessController::CliConfig {
+            sandbox_config_dirty,
+            ..
+        }) = &mut self.local_process
+        {
+            *sandbox_config_dirty = true;
+        }
     }
 
     pub(crate) fn last_applied_preferences(&self) -> &TuiPreferences {
@@ -438,42 +474,60 @@ impl TuiRuntimeSession {
         &mut self,
         preferences: &TuiPreferences,
     ) -> Result<(), CliError> {
-        let role_overrides = runtime_role_overrides(Some(&self.merry_config), preferences);
+        let configured_provider = match &self.provider_source {
+            TuiProviderSource::Configured(provider) => Some(Arc::clone(provider)),
+            TuiProviderSource::CliConfig(_) => None,
+        };
+        if let Some(provider_cfg) = configured_provider {
+            return configured::apply_configured_preferences(self, &provider_cfg, preferences)
+                .await;
+        }
+        let TuiProviderSource::CliConfig(merry_config) = &self.provider_source else {
+            unreachable!("configured provider returned above");
+        };
+        let Some(LocalProcessController::CliConfig {
+            live_process_backend,
+            active_sandbox,
+            sandbox_config_dirty,
+        }) = &mut self.local_process
+        else {
+            unreachable!("CLI config sessions always own a CLI local process controller");
+        };
+        let role_overrides = runtime_role_overrides(Some(merry_config), preferences);
         let bundle = runtime_provider_bundle_from_config_with_overrides(
-            Some(&self.merry_config),
+            Some(merry_config),
             preferences.provider.as_deref(),
-            preference_model_override(&self.merry_config, preferences)?,
+            preference_model_override(merry_config, preferences)?,
             role_overrides,
             usage_error,
         )?;
         let provider = Arc::clone(&bundle.primary.provider);
         let model = bundle.primary.model.clone();
         let retry_policy = bundle.retry_policy.unwrap_or_default();
-        let generation = generation_config_with_preferences(Some(&self.merry_config), preferences)
+        let generation = generation_config_with_preferences(Some(merry_config), preferences)
             .map_err(unexpected)?;
-        let subagents =
-            subagents_with_preferences(Some(&self.merry_config), Some(preferences), false)?;
+        let subagents = subagents_with_preferences(Some(merry_config), Some(preferences), false)?;
         let automatic_compaction =
-            automatic_compaction_with_preferences(Some(&self.merry_config), Some(preferences))?;
+            automatic_compaction_with_preferences(Some(merry_config), Some(preferences))?;
         let max_parallel_tool_calls =
-            max_parallel_tool_calls_with_preferences(Some(&self.merry_config), Some(preferences))?
+            max_parallel_tool_calls_with_preferences(Some(merry_config), Some(preferences))?
                 .unwrap_or(
                     std::num::NonZeroUsize::new(8).expect("default parallel limit is non-zero"),
                 );
         let effective_sandbox = crate::tui::resolve_effective_sandbox(
-            self.explicit_cli_flags,
+            self.flag_overrides,
             preferences,
             self.configured_sandbox_mode,
         );
         let next_sandbox =
             ActiveSandboxSnapshot::from_effective(effective_sandbox, &preferences.permissions);
         let effective_permission_mode = crate::tui::resolve_effective_permission_mode(
-            self.explicit_cli_flags,
+            self.flag_overrides,
             preferences,
             self.configured_permission_mode,
         );
         let effective_auto_fallback = crate::tui::resolve_effective_auto_fallback(
-            self.explicit_cli_flags,
+            self.flag_overrides,
             preferences,
             self.configured_auto_fallback,
         );
@@ -498,14 +552,14 @@ impl TuiRuntimeSession {
                 as Arc<dyn merry::permissions::PermissionAdmissionSource>)
             .with_permission_review_mode(review_mode);
         update = attach_live_role_models(update, &bundle, preferences);
-        if self.sandbox_config_dirty || next_sandbox != self.active_sandbox {
+        if *sandbox_config_dirty || next_sandbox != *active_sandbox {
             if effective_sandbox == SandboxMode::Workspace
                 && let Err(error) = merry::process::probe_workspace_sandbox()
             {
                 return Err(usage_error(error));
             }
             let mut backend_options = prepared_action_process_backend_options_with_overrides(
-                Some(&self.merry_config),
+                Some(merry_config),
                 effective_sandbox,
                 &preferences.permissions,
                 &[],
@@ -514,8 +568,7 @@ impl TuiRuntimeSession {
             if !self.workspace_writable {
                 backend_options = backend_options.read_only_workspace();
             }
-            let next_session = self
-                .live_process_backend
+            let next_session = live_process_backend
                 .replace(
                     &self.workspace_root,
                     effective_sandbox.backend_mode(),
@@ -533,8 +586,8 @@ impl TuiRuntimeSession {
             .await
             .map_err(unexpected)?;
 
-        self.active_sandbox = next_sandbox;
-        self.sandbox_config_dirty = false;
+        *active_sandbox = next_sandbox;
+        *sandbox_config_dirty = false;
         self.last_applied_preferences = preferences.clone();
         self.model_label = model.as_str().to_owned();
         self.reasoning_effort_label = generation
@@ -557,8 +610,8 @@ impl TuiRuntimeSession {
         self.session_store.session_dir(&self.metadata.session_id)
     }
 
-    pub(crate) const fn explicit_cli_flags(&self) -> crate::cli::ExplicitCliFlags {
-        self.explicit_cli_flags
+    pub(crate) const fn flag_overrides(&self) -> TuiFlagOverrides {
+        self.flag_overrides
     }
 
     /// Submits a user message to the interactive runtime and writes initial
@@ -842,11 +895,30 @@ fn permission_review_mode_for(
 }
 
 fn attach_live_role_models(
-    mut update: InteractiveSettingsUpdate,
+    update: InteractiveSettingsUpdate,
     bundle: &RuntimeProviderBundle,
     preferences: &TuiPreferences,
 ) -> InteractiveSettingsUpdate {
-    let retry_policy = bundle.retry_policy.unwrap_or_default();
+    attach_role_models_with_preferences(
+        update,
+        &bundle.primary.provider,
+        &bundle.primary.model,
+        bundle.retry_policy.unwrap_or_default(),
+        bundle.context_compaction.as_ref(),
+        bundle.approval_review.as_ref(),
+        preferences,
+    )
+}
+
+pub(super) fn attach_role_models_with_preferences(
+    mut update: InteractiveSettingsUpdate,
+    primary_provider: &Arc<dyn merry::providers::ModelProvider>,
+    primary_model: &merry::providers::ModelName,
+    retry_policy: merry::providers::ModelRetryPolicy,
+    context_compaction: Option<&merry::profiles::CodingModelRoleConfig>,
+    approval_review: Option<&merry::profiles::CodingModelRoleConfig>,
+    preferences: &TuiPreferences,
+) -> InteractiveSettingsUpdate {
     let build_role = |role_cfg: Option<&merry::profiles::CodingModelRoleConfig>,
                       effort: Option<merry::providers::ReasoningEffort>|
      -> Option<InteractivePrimaryModel> {
@@ -858,8 +930,8 @@ fn attach_live_role_models(
         } else if effort.is_some() {
             Some(
                 InteractivePrimaryModel::new(
-                    Arc::clone(&bundle.primary.provider),
-                    bundle.primary.model.clone(),
+                    Arc::clone(primary_provider),
+                    primary_model.clone(),
                     retry_policy,
                 )
                 .with_reasoning_effort(effort),
@@ -878,11 +950,11 @@ fn attach_live_role_models(
         .and_then(|binding| binding.reasoning_effort.clone());
     update = update.with_role_model(
         RuntimeModelRole::ContextCompaction,
-        build_role(bundle.context_compaction.as_ref(), compaction_effort),
+        build_role(context_compaction, compaction_effort),
     );
     update = update.with_role_model(
         RuntimeModelRole::ApprovalReview,
-        build_role(bundle.approval_review.as_ref(), approval_effort),
+        build_role(approval_review, approval_effort),
     );
     update
 }

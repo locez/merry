@@ -385,3 +385,50 @@ async fn interactive_control_compact_rejects_while_model_turn_is_active() {
         .await
         .expect("stream should close");
 }
+
+#[tokio::test]
+async fn interactive_run_request_cancel_closes_while_waiting_for_input() {
+    let provider = RecordingProvider::new();
+    let runtime = Runtime::builder(session_id("interactive-idle-cancel"))
+        .model_provider(Arc::new(provider), model_name())
+        .build()
+        .expect("runtime builds");
+
+    let run = runtime
+        .start_interactive_agent_run(
+            StepContext::new(CancellationToken::new()),
+            AgentLoopConfig::default(),
+        )
+        .expect("interactive run starts");
+    let (mut stream, _input, _control) = run.split();
+    let initial = stream
+        .next_event()
+        .await
+        .expect("stream error")
+        .expect("initial waiting state");
+    assert!(matches!(
+        initial,
+        RuntimeEvent::InteractiveRunStateChanged {
+            state: InteractiveRunState::WaitingForInput
+        }
+    ));
+
+    // Request cancellation while idle without dropping input/control handles.
+    stream.request_cancel();
+
+    let mut saw_closed = false;
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while let Some(event) = stream.next_event().await.expect("stream error") {
+            if matches!(event, RuntimeEvent::Closed) {
+                saw_closed = true;
+            }
+        }
+        stream
+            .wait_until_closed()
+            .await
+            .expect("idle cancelled interactive run must close cleanly");
+    })
+    .await
+    .expect("idle request_cancel must not deadlock");
+    assert!(saw_closed, "expected RuntimeEvent::Closed after cancel");
+}

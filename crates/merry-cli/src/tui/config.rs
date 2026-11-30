@@ -1,0 +1,591 @@
+//! Explicit configuration and dependency-injection contracts for Merry's interactive TUI.
+//!
+//! Decouples TUI startup and runtime execution from desktop CLI flags (`clap`),
+//! XDG environment paths, disk-backed `config.toml`/`providers.toml`, and OS
+//! subprocess assumptions so any Rust host (desktop CLI, native app, SSH/web
+//! server, or test harness) can run isolated TUI sessions with local sandboxing,
+//! a custom shell backend, or shell-disabled tool execution.
+
+use crate::{
+    cli_error::{CliError, usage_error},
+    coding::{AutoFallback, PermissionMode, RuntimeRoleProviderConfig, SandboxMode},
+    config::{ConfiguredProviderKind, ProviderAlias, TuiUiConfig},
+    tui::LaunchMode,
+};
+use merry::{
+    mcp::McpServerConfig,
+    process::{
+        AcceptedLocalWorkspaceProcessAdmission, LocalProcessBackend, ProcessActionIntent,
+        ProcessBackend, ProcessBackendOptions, ProcessRunner, ProcessRunnerContext,
+        ProcessRunnerError, ProcessRunnerFuture, ProcessSession,
+        StaticPermissionedProcessRunnerFactory,
+    },
+    providers::{
+        AnthropicProvider, AnthropicProviderConfig, GenerationConfig, ModelName, ModelProvider,
+        ModelRetryPolicy, OpenAiProtocol, OpenAiProvider, OpenAiProviderConfig,
+    },
+};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, OnceLock},
+};
+
+const DEFAULT_PROVIDER_ALIAS: &str = "primary";
+
+/// Permission and sandbox overrides supplied at startup that take precedence
+/// over saved TUI preferences.
+///
+/// Replaces direct dependence on `crate::cli::ExplicitCliFlags` inside `tui/`
+/// so TUI modules remain independent of `clap`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct TuiFlagOverrides {
+    pub(crate) sandbox: Option<SandboxMode>,
+    pub(crate) permission_mode: Option<PermissionMode>,
+    pub(crate) auto_fallback: Option<AutoFallback>,
+}
+
+impl From<crate::cli::ExplicitCliFlags> for TuiFlagOverrides {
+    fn from(flags: crate::cli::ExplicitCliFlags) -> Self {
+        Self {
+            sandbox: flags.sandbox,
+            permission_mode: flags.permission_mode,
+            auto_fallback: flags.auto_fallback,
+        }
+    }
+}
+
+impl From<TuiFlagOverrides> for crate::cli::ExplicitCliFlags {
+    fn from(flags: TuiFlagOverrides) -> Self {
+        Self {
+            sandbox: flags.sandbox,
+            permission_mode: flags.permission_mode,
+            auto_fallback: flags.auto_fallback,
+        }
+    }
+}
+
+/// Fail-closed [`ProcessRunner`] used when a TUI session disables shell execution.
+struct DisabledProcessRunner;
+
+impl ProcessRunner for DisabledProcessRunner {
+    fn run<'a>(
+        &'a self,
+        _intent: ProcessActionIntent,
+        _context: ProcessRunnerContext,
+    ) -> ProcessRunnerFuture<'a> {
+        Box::pin(async {
+            Err(ProcessRunnerError::infrastructure(
+                "shell process execution is disabled in this session",
+            ))
+        })
+    }
+}
+
+/// Wraps a custom [`ProcessRunner`] into a [`ProcessBackend`] so callers can
+/// supply their own shell implementation (for example an SSH/container bridge or
+/// custom command runner) without implementing [`ProcessBackend`] manually.
+#[allow(dead_code)] // Phase 2 TUI API seam; exported publicly in Phase 3 (`merry-tui`).
+pub(crate) struct RunnerProcessBackend {
+    inner: LocalProcessBackend,
+}
+
+impl RunnerProcessBackend {
+    /// Creates a [`ProcessBackend`] backed by a single host-provided [`ProcessRunner`].
+    #[allow(dead_code)] // Phase 2 TUI API seam; exported publicly in Phase 3 (`merry-tui`).
+    pub(crate) fn new(runner: Arc<dyn ProcessRunner>) -> Self {
+        let factory = Arc::new(StaticPermissionedProcessRunnerFactory::new(Arc::clone(
+            &runner,
+        )));
+        let session = ProcessSession::from_parts(
+            AcceptedLocalWorkspaceProcessAdmission::accept_host(),
+            runner,
+            factory,
+        );
+        Self {
+            inner: LocalProcessBackend::from_session(session),
+        }
+    }
+}
+
+impl ProcessBackend for RunnerProcessBackend {
+    fn new_session(&self) -> ProcessSession {
+        self.inner.new_session()
+    }
+}
+
+/// Process and shell execution strategy configured for a [`TuiConfig`] session.
+#[derive(Clone, Default)]
+#[allow(dead_code)] // Phase 2 TUI API seam; exported publicly in Phase 3 (`merry-tui`).
+pub(crate) enum TuiProcessConfig {
+    /// Runs commands through Merry's native local [`merry::process::LiveProcessBackend`],
+    /// supporting OS workspace sandboxing (`SandboxMode::Workspace`) and live
+    /// sandbox updates from `/settings`.
+    Local {
+        sandbox: SandboxMode,
+        options: ProcessBackendOptions,
+    },
+    /// Delegates shell execution to a caller-provided [`ProcessBackend`]
+    /// (for example a custom shell, SSH bridge, container backend, or test double).
+    Custom(Arc<dyn ProcessBackend>),
+    /// Disables shell execution (fail-closed) while keeping in-process workspace
+    /// tools available.
+    #[default]
+    Disabled,
+}
+
+impl TuiProcessConfig {
+    /// Disables shell execution (fail-closed).
+    #[allow(dead_code)] // Phase 2 TUI API seam; exported publicly in Phase 3 (`merry-tui`).
+    pub(crate) fn disabled() -> Self {
+        Self::Disabled
+    }
+
+    /// Uses Merry's native local process backend with default [`ProcessBackendOptions`].
+    #[allow(dead_code)] // Phase 2 TUI API seam; exported publicly in Phase 3 (`merry-tui`).
+    pub(crate) fn local(sandbox: SandboxMode) -> Self {
+        Self::Local {
+            sandbox,
+            options: ProcessBackendOptions::default(),
+        }
+    }
+
+    /// Uses Merry's native local process backend with explicit [`ProcessBackendOptions`].
+    #[allow(dead_code)] // Phase 2 TUI API seam; exported publicly in Phase 3 (`merry-tui`).
+    pub(crate) fn local_with_options(sandbox: SandboxMode, options: ProcessBackendOptions) -> Self {
+        Self::Local { sandbox, options }
+    }
+
+    /// Delegates shell execution to a caller-owned [`ProcessBackend`].
+    #[allow(dead_code)] // Phase 2 TUI API seam; exported publicly in Phase 3 (`merry-tui`).
+    pub(crate) fn custom(backend: Arc<dyn ProcessBackend>) -> Self {
+        Self::Custom(backend)
+    }
+
+    /// Wraps a custom [`ProcessRunner`] into a [`ProcessBackend`] via [`RunnerProcessBackend`].
+    #[allow(dead_code)] // Phase 2 TUI API seam; exported publicly in Phase 3 (`merry-tui`).
+    pub(crate) fn from_runner(runner: Arc<dyn ProcessRunner>) -> Self {
+        Self::Custom(Arc::new(RunnerProcessBackend::new(runner)))
+    }
+
+    /// Returns the configured sandbox mode (`SandboxMode::Off` for non-local backends).
+    #[allow(dead_code)] // Phase 2 TUI API seam; exported publicly in Phase 3 (`merry-tui`).
+    pub(crate) const fn default_sandbox_mode(&self) -> SandboxMode {
+        match self {
+            Self::Local { sandbox, .. } => *sandbox,
+            Self::Custom(_) | Self::Disabled => SandboxMode::Off,
+        }
+    }
+
+    /// Builds a fail-closed disabled [`ProcessBackend`].
+    #[allow(dead_code)] // Phase 2 TUI API seam; exported publicly in Phase 3 (`merry-tui`).
+    pub(crate) fn disabled_backend() -> Arc<dyn ProcessBackend> {
+        Arc::new(RunnerProcessBackend::new(Arc::new(DisabledProcessRunner)))
+    }
+}
+
+#[derive(Clone)]
+enum TuiPrimaryProviderSpec {
+    Custom(Arc<dyn ModelProvider>),
+    OpenAi {
+        config: OpenAiProviderConfig,
+        cached: Arc<OnceLock<Arc<dyn ModelProvider>>>,
+    },
+    Anthropic {
+        config: AnthropicProviderConfig,
+        cached: Arc<OnceLock<Arc<dyn ModelProvider>>>,
+    },
+}
+
+/// In-memory model provider bundle injected directly into [`TuiConfig`].
+///
+/// Keeps API keys and provider endpoints strictly in memory without reading or
+/// writing `config.toml`, `providers.toml`, or environment variables.
+#[derive(Clone)]
+#[allow(dead_code)] // Phase 2 TUI API seam; exported publicly in Phase 3 (`merry-tui`).
+pub(crate) struct TuiProviderConfig {
+    alias: ProviderAlias,
+    primary_spec: TuiPrimaryProviderSpec,
+    primary_model: ModelName,
+    generation: GenerationConfig,
+    retry_policy: Option<ModelRetryPolicy>,
+    context_compaction: Option<RuntimeRoleProviderConfig>,
+    approval_review: Option<RuntimeRoleProviderConfig>,
+}
+
+impl TuiProviderConfig {
+    /// Creates an in-memory provider configuration from a pre-built
+    /// [`ModelProvider`] and validated [`ModelName`].
+    #[allow(dead_code)] // Phase 2 TUI API seam; exported publicly in Phase 3 (`merry-tui`).
+    pub(crate) fn from_provider(provider: Arc<dyn ModelProvider>, model: ModelName) -> Self {
+        Self {
+            alias: ProviderAlias::new(DEFAULT_PROVIDER_ALIAS)
+                .expect("static default provider alias is valid"),
+            primary_spec: TuiPrimaryProviderSpec::Custom(provider),
+            primary_model: model,
+            generation: GenerationConfig::default(),
+            retry_policy: None,
+            context_compaction: None,
+            approval_review: None,
+        }
+    }
+
+    /// Builds an in-memory OpenAI-compatible provider configuration directly
+    /// from caller-owned credentials without touching disk or environment variables.
+    #[allow(dead_code)] // Phase 2 TUI API seam; exported publicly in Phase 3 (`merry-tui`).
+    pub(crate) fn openai_compatible(
+        api_key: &str,
+        base_url: Option<&str>,
+        protocol: OpenAiProtocol,
+        model: &str,
+    ) -> Result<Self, CliError> {
+        let mut config = OpenAiProviderConfig::new(api_key)
+            .map_err(|error| usage_error(error.to_string()))?
+            .with_protocol(protocol)
+            .with_provider_name(DEFAULT_PROVIDER_ALIAS)
+            .map_err(|error| usage_error(error.to_string()))?;
+        if let Some(url) = base_url {
+            config = config
+                .with_base_url(url)
+                .map_err(|error| usage_error(error.to_string()))?;
+        }
+        let model = ModelName::new(model).map_err(|error| usage_error(error.to_string()))?;
+        Ok(Self {
+            alias: ProviderAlias::new(DEFAULT_PROVIDER_ALIAS)
+                .expect("static default provider alias is valid"),
+            primary_spec: TuiPrimaryProviderSpec::OpenAi {
+                config,
+                cached: Arc::new(OnceLock::new()),
+            },
+            primary_model: model,
+            generation: GenerationConfig::default(),
+            retry_policy: None,
+            context_compaction: None,
+            approval_review: None,
+        })
+    }
+
+    /// Builds an in-memory Anthropic provider configuration directly from
+    /// caller-owned credentials without touching disk or environment variables.
+    #[allow(dead_code)] // Phase 2 TUI API seam; exported publicly in Phase 3 (`merry-tui`).
+    pub(crate) fn anthropic(
+        api_key: &str,
+        base_url: Option<&str>,
+        model: &str,
+    ) -> Result<Self, CliError> {
+        let mut config = AnthropicProviderConfig::new(api_key)
+            .map_err(|error| usage_error(error.to_string()))?
+            .with_provider_name(DEFAULT_PROVIDER_ALIAS)
+            .map_err(|error| usage_error(error.to_string()))?;
+        if let Some(url) = base_url {
+            config = config
+                .with_base_url(url)
+                .map_err(|error| usage_error(error.to_string()))?;
+        }
+        let model = ModelName::new(model).map_err(|error| usage_error(error.to_string()))?;
+        Ok(Self {
+            alias: ProviderAlias::new(DEFAULT_PROVIDER_ALIAS)
+                .expect("static default provider alias is valid"),
+            primary_spec: TuiPrimaryProviderSpec::Anthropic {
+                config,
+                cached: Arc::new(OnceLock::new()),
+            },
+            primary_model: model,
+            generation: GenerationConfig::default(),
+            retry_policy: None,
+            context_compaction: None,
+            approval_review: None,
+        })
+    }
+
+    /// Validates and sets the [`ProviderAlias`] associated with this provider,
+    /// propagating it to built-in OpenAI/Anthropic provider configs as well.
+    #[allow(dead_code)] // Phase 2 TUI API seam; exported publicly in Phase 3 (`merry-tui`).
+    pub(crate) fn with_alias(mut self, alias: &str) -> Result<Self, CliError> {
+        let alias = ProviderAlias::new(alias).map_err(|error| usage_error(error.to_string()))?;
+        match &mut self.primary_spec {
+            TuiPrimaryProviderSpec::Custom(_) => {}
+            TuiPrimaryProviderSpec::OpenAi { config, cached } => {
+                *config = config
+                    .clone()
+                    .with_provider_name(alias.as_str())
+                    .map_err(|error| usage_error(error.to_string()))?;
+                *cached = Arc::new(OnceLock::new());
+            }
+            TuiPrimaryProviderSpec::Anthropic { config, cached } => {
+                *config = config
+                    .clone()
+                    .with_provider_name(alias.as_str())
+                    .map_err(|error| usage_error(error.to_string()))?;
+                *cached = Arc::new(OnceLock::new());
+            }
+        }
+        self.alias = alias;
+        Ok(self)
+    }
+
+    /// Sets default generation parameters (such as reasoning effort or service tier).
+    #[allow(dead_code)] // Phase 2 TUI API seam; exported publicly in Phase 3 (`merry-tui`).
+    pub(crate) fn with_generation(mut self, generation: GenerationConfig) -> Self {
+        self.generation = generation;
+        self
+    }
+
+    /// Sets the retry policy applied to primary and role model calls.
+    #[allow(dead_code)] // Phase 2 TUI API seam; exported publicly in Phase 3 (`merry-tui`).
+    pub(crate) fn with_retry_policy(mut self, retry_policy: ModelRetryPolicy) -> Self {
+        self.retry_policy = Some(retry_policy);
+        self
+    }
+
+    /// Sets an optional dedicated provider/model for context compaction.
+    #[allow(dead_code)] // Phase 2 TUI API seam; exported publicly in Phase 3 (`merry-tui`).
+    pub(crate) fn with_context_compaction(mut self, role: RuntimeRoleProviderConfig) -> Self {
+        self.context_compaction = Some(role);
+        self
+    }
+
+    /// Sets an optional dedicated provider/model for automatic approval review.
+    #[allow(dead_code)] // Phase 2 TUI API seam; exported publicly in Phase 3 (`merry-tui`).
+    pub(crate) fn with_approval_review(mut self, role: RuntimeRoleProviderConfig) -> Self {
+        self.approval_review = Some(role);
+        self
+    }
+
+    #[allow(dead_code)] // Phase 2 TUI API seam; exported publicly in Phase 3 (`merry-tui`).
+    pub(crate) fn alias(&self) -> &str {
+        self.alias.as_str()
+    }
+
+    #[allow(dead_code)] // Phase 2 TUI API seam; exported publicly in Phase 3 (`merry-tui`).
+    pub(crate) fn provider_kind(&self) -> Option<ConfiguredProviderKind> {
+        match &self.primary_spec {
+            TuiPrimaryProviderSpec::Custom(_) => None,
+            TuiPrimaryProviderSpec::OpenAi { .. } => Some(ConfiguredProviderKind::OpenAiCompatible),
+            TuiPrimaryProviderSpec::Anthropic { .. } => Some(ConfiguredProviderKind::Anthropic),
+        }
+    }
+
+    #[allow(dead_code)] // Phase 2 TUI API seam; exported publicly in Phase 3 (`merry-tui`).
+    pub(crate) fn openai_protocol(&self) -> Option<OpenAiProtocol> {
+        match &self.primary_spec {
+            TuiPrimaryProviderSpec::OpenAi { config, .. } => Some(config.protocol()),
+            TuiPrimaryProviderSpec::Custom(_) | TuiPrimaryProviderSpec::Anthropic { .. } => None,
+        }
+    }
+
+    #[allow(dead_code)] // Phase 2 TUI API seam; exported publicly in Phase 3 (`merry-tui`).
+    pub(crate) fn primary_provider(&self) -> Arc<dyn ModelProvider> {
+        match &self.primary_spec {
+            TuiPrimaryProviderSpec::Custom(provider) => Arc::clone(provider),
+            TuiPrimaryProviderSpec::OpenAi { config, cached } => {
+                Arc::clone(cached.get_or_init(|| Arc::new(OpenAiProvider::new(config.clone()))))
+            }
+            TuiPrimaryProviderSpec::Anthropic { config, cached } => {
+                Arc::clone(cached.get_or_init(|| Arc::new(AnthropicProvider::new(config.clone()))))
+            }
+        }
+    }
+
+    #[allow(dead_code)] // Phase 2 TUI API seam; exported publicly in Phase 3 (`merry-tui`).
+    pub(crate) fn primary_model(&self) -> &ModelName {
+        &self.primary_model
+    }
+
+    #[allow(dead_code)] // Phase 2 TUI API seam; exported publicly in Phase 3 (`merry-tui`).
+    pub(crate) fn generation(&self) -> &GenerationConfig {
+        &self.generation
+    }
+
+    #[allow(dead_code)] // Phase 2 TUI API seam; exported publicly in Phase 3 (`merry-tui`).
+    pub(crate) fn retry_policy(&self) -> Option<ModelRetryPolicy> {
+        self.retry_policy
+    }
+
+    #[allow(dead_code)] // Phase 2 TUI API seam; exported publicly in Phase 3 (`merry-tui`).
+    pub(crate) fn context_compaction(&self) -> Option<&RuntimeRoleProviderConfig> {
+        self.context_compaction.as_ref()
+    }
+
+    #[allow(dead_code)] // Phase 2 TUI API seam; exported publicly in Phase 3 (`merry-tui`).
+    pub(crate) fn approval_review(&self) -> Option<&RuntimeRoleProviderConfig> {
+        self.approval_review.as_ref()
+    }
+}
+
+/// Complete launch configuration for running Merry's interactive TUI with
+/// explicit paths, in-memory providers, and pluggable process/shell execution.
+#[allow(dead_code)] // Phase 2 TUI API seam; exported publicly in Phase 3 (`merry-tui`).
+pub(crate) struct TuiConfig {
+    workspace_root: PathBuf,
+    state_dir: PathBuf,
+    memory_dir: Option<PathBuf>,
+    workspace_writable: bool,
+    provider: TuiProviderConfig,
+    process: TuiProcessConfig,
+    mcp_servers: Vec<McpServerConfig>,
+    ui: TuiUiConfig,
+    launch_mode: LaunchMode,
+    permission_mode: PermissionMode,
+    auto_fallback: AutoFallback,
+    skip_workspace_trust: bool,
+}
+
+impl TuiConfig {
+    /// Creates a TUI launch configuration with fail-closed defaults
+    /// (`TuiProcessConfig::Disabled`, durable memory rooted under
+    /// `state_dir/memory`, and workspace trust confirmation skipped).
+    #[allow(dead_code)] // Phase 2 TUI API seam; exported publicly in Phase 3 (`merry-tui`).
+    pub(crate) fn new(
+        workspace_root: impl Into<PathBuf>,
+        state_dir: impl Into<PathBuf>,
+        provider: TuiProviderConfig,
+    ) -> Self {
+        let state_dir = state_dir.into();
+        let default_memory_dir = state_dir.join("memory");
+        Self {
+            workspace_root: workspace_root.into(),
+            state_dir,
+            memory_dir: Some(default_memory_dir),
+            workspace_writable: true,
+            provider,
+            process: TuiProcessConfig::disabled(),
+            mcp_servers: Vec::new(),
+            ui: TuiUiConfig::default(),
+            launch_mode: LaunchMode::New,
+            permission_mode: PermissionMode::default(),
+            auto_fallback: AutoFallback::default(),
+            skip_workspace_trust: true,
+        }
+    }
+
+    /// Overrides the durable memory root independently of `state_dir`.
+    #[allow(dead_code)] // Phase 2 TUI API seam; exported publicly in Phase 3 (`merry-tui`).
+    pub(crate) fn with_memory_dir(mut self, memory_dir: impl Into<PathBuf>) -> Self {
+        self.memory_dir = Some(memory_dir.into());
+        self
+    }
+
+    /// Disables durable cross-session memory for this session.
+    #[allow(dead_code)] // Phase 2 TUI API seam; exported publicly in Phase 3 (`merry-tui`).
+    pub(crate) fn without_durable_memory(mut self) -> Self {
+        self.memory_dir = None;
+        self
+    }
+
+    /// Sets the shell/process execution backend (local sandboxed/unrestricted,
+    /// custom [`ProcessBackend`]/[`ProcessRunner`], or disabled).
+    #[allow(dead_code)] // Phase 2 TUI API seam; exported publicly in Phase 3 (`merry-tui`).
+    pub(crate) fn with_process(mut self, process: TuiProcessConfig) -> Self {
+        self.process = process;
+        self
+    }
+
+    /// Controls whether workspace tools (`apply_patch`) and local sandboxes may edit files.
+    #[allow(dead_code)] // Phase 2 TUI API seam; exported publicly in Phase 3 (`merry-tui`).
+    pub(crate) fn with_workspace_writable(mut self, writable: bool) -> Self {
+        self.workspace_writable = writable;
+        self
+    }
+
+    /// Attaches in-memory MCP server definitions discovered at startup.
+    #[allow(dead_code)] // Phase 2 TUI API seam; exported publicly in Phase 3 (`merry-tui`).
+    pub(crate) fn with_mcp_servers(mut self, servers: Vec<McpServerConfig>) -> Self {
+        self.mcp_servers = servers;
+        self
+    }
+
+    /// Sets pure UI appearance, theme, and keymap preferences.
+    #[allow(dead_code)] // Phase 2 TUI API seam; exported publicly in Phase 3 (`merry-tui`).
+    pub(crate) fn with_ui(mut self, ui: TuiUiConfig) -> Self {
+        self.ui = ui;
+        self
+    }
+
+    /// Controls whether startup opens a new session, picker, or specific saved session.
+    #[allow(dead_code)] // Phase 2 TUI API seam; exported publicly in Phase 3 (`merry-tui`).
+    pub(crate) fn with_launch_mode(mut self, launch_mode: LaunchMode) -> Self {
+        self.launch_mode = launch_mode;
+        self
+    }
+
+    /// Sets the permission review mode for tool and process actions.
+    #[allow(dead_code)] // Phase 2 TUI API seam; exported publicly in Phase 3 (`merry-tui`).
+    pub(crate) fn with_permission_mode(mut self, mode: PermissionMode) -> Self {
+        self.permission_mode = mode;
+        self
+    }
+
+    /// Sets the fallback action when `PermissionMode::Auto` cannot auto-approve.
+    #[allow(dead_code)] // Phase 2 TUI API seam; exported publicly in Phase 3 (`merry-tui`).
+    pub(crate) fn with_auto_fallback(mut self, fallback: AutoFallback) -> Self {
+        self.auto_fallback = fallback;
+        self
+    }
+
+    /// Controls whether the first-run workspace trust prompt is skipped.
+    #[allow(dead_code)] // Phase 2 TUI API seam; exported publicly in Phase 3 (`merry-tui`).
+    pub(crate) fn with_skip_workspace_trust(mut self, skip: bool) -> Self {
+        self.skip_workspace_trust = skip;
+        self
+    }
+
+    #[allow(dead_code)] // Phase 2 TUI API seam; exported publicly in Phase 3 (`merry-tui`).
+    pub(crate) fn workspace_root(&self) -> &Path {
+        &self.workspace_root
+    }
+
+    #[allow(dead_code)] // Phase 2 TUI API seam; exported publicly in Phase 3 (`merry-tui`).
+    pub(crate) fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
+    #[allow(dead_code)] // Phase 2 TUI API seam; exported publicly in Phase 3 (`merry-tui`).
+    pub(crate) fn memory_dir(&self) -> Option<&Path> {
+        self.memory_dir.as_deref()
+    }
+
+    #[allow(dead_code)] // Phase 2 TUI API seam; exported publicly in Phase 3 (`merry-tui`).
+    pub(crate) const fn workspace_writable(&self) -> bool {
+        self.workspace_writable
+    }
+
+    #[allow(dead_code)] // Phase 2 TUI API seam; exported publicly in Phase 3 (`merry-tui`).
+    pub(crate) fn provider(&self) -> &TuiProviderConfig {
+        &self.provider
+    }
+
+    #[allow(dead_code)] // Phase 2 TUI API seam; exported publicly in Phase 3 (`merry-tui`).
+    pub(crate) fn process(&self) -> &TuiProcessConfig {
+        &self.process
+    }
+
+    #[allow(dead_code)] // Phase 2 TUI API seam; exported publicly in Phase 3 (`merry-tui`).
+    pub(crate) fn mcp_servers(&self) -> &[McpServerConfig] {
+        &self.mcp_servers
+    }
+
+    #[allow(dead_code)] // Phase 2 TUI API seam; exported publicly in Phase 3 (`merry-tui`).
+    pub(crate) fn ui(&self) -> &TuiUiConfig {
+        &self.ui
+    }
+
+    #[allow(dead_code)] // Phase 2 TUI API seam; exported publicly in Phase 3 (`merry-tui`).
+    pub(crate) fn launch_mode(&self) -> &LaunchMode {
+        &self.launch_mode
+    }
+
+    #[allow(dead_code)] // Phase 2 TUI API seam; exported publicly in Phase 3 (`merry-tui`).
+    pub(crate) const fn permission_mode(&self) -> PermissionMode {
+        self.permission_mode
+    }
+
+    #[allow(dead_code)] // Phase 2 TUI API seam; exported publicly in Phase 3 (`merry-tui`).
+    pub(crate) const fn auto_fallback(&self) -> AutoFallback {
+        self.auto_fallback
+    }
+
+    #[allow(dead_code)] // Phase 2 TUI API seam; exported publicly in Phase 3 (`merry-tui`).
+    pub(crate) const fn skip_workspace_trust(&self) -> bool {
+        self.skip_workspace_trust
+    }
+}

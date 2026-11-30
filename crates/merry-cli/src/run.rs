@@ -393,11 +393,12 @@ async fn run_with_herdr(
     } else {
         load_tui_preferences(merry_config, &paths).await?
     };
-    let effective_sandbox = resolve_effective_sandbox(explicit_flags, &preferences, sandbox_mode);
+    let flag_overrides = explicit_flags.into();
+    let effective_sandbox = resolve_effective_sandbox(flag_overrides, &preferences, sandbox_mode);
     let effective_permission_mode =
-        resolve_effective_permission_mode(explicit_flags, &preferences, permission_mode);
+        resolve_effective_permission_mode(flag_overrides, &preferences, permission_mode);
     let effective_auto_fallback =
-        resolve_effective_auto_fallback(explicit_flags, &preferences, auto_fallback);
+        resolve_effective_auto_fallback(flag_overrides, &preferences, auto_fallback);
     if effective_sandbox == SandboxMode::Workspace
         && let Err(error) = merry::process::probe_workspace_sandbox()
     {

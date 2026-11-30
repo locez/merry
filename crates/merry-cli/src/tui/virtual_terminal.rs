@@ -524,6 +524,8 @@ mod tests {
         async fn wait_until_contains(&self, needle: &str) {
             loop {
                 let notified = self.flushed.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 if String::from_utf8_lossy(&self.bytes.lock().expect("capture lock"))
                     .contains(needle)
                 {

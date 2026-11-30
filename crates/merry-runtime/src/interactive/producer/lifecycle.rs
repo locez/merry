@@ -23,6 +23,7 @@ impl InteractiveProducer {
                 }
             };
             let command = tokio::select! {
+                _ = self.loop_token.cancelled() => break,
                 command = self.command_receiver.recv() => command,
                 subagent_event = self.subagent_event_receiver.recv() => {
                     if !self.forward_subagent_event(subagent_event).await {

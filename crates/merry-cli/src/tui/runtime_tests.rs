@@ -278,22 +278,26 @@ async fn test_tui_runtime_session(
         input,
         control,
         skills,
-        merry_config: MerryConfig::load_optional_from_text(
-            Some(""),
-            &XdgPaths::from_parts(workspace.to_path_buf(), None, None),
-        )
-        .expect("empty config should parse")
-        .expect("empty config should exist"),
-        explicit_cli_flags: crate::cli::ExplicitCliFlags::default(),
+        flag_overrides: TuiFlagOverrides::default(),
         configured_sandbox_mode: SandboxMode::Workspace,
         configured_permission_mode: PermissionMode::AlwaysApprove,
         configured_auto_fallback: AutoFallback::Deny,
-        live_process_backend,
-        active_sandbox: ActiveSandboxSnapshot::from_effective(
-            SandboxMode::Workspace,
-            &TuiPermissionPreferences::default(),
-        ),
-        sandbox_config_dirty: false,
+        provider_source: TuiProviderSource::CliConfig(Box::new(
+            MerryConfig::load_optional_from_text(
+                Some(""),
+                &XdgPaths::from_parts(workspace.to_path_buf(), None, None),
+            )
+            .expect("empty config should parse")
+            .expect("empty config should exist"),
+        )),
+        local_process: Some(LocalProcessController::CliConfig {
+            live_process_backend,
+            active_sandbox: ActiveSandboxSnapshot::from_effective(
+                SandboxMode::Workspace,
+                &TuiPermissionPreferences::default(),
+            ),
+            sandbox_config_dirty: false,
+        }),
         last_applied_preferences: TuiPreferences::default(),
         permission_source,
         permission_requests,

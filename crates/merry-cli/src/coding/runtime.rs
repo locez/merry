@@ -66,6 +66,23 @@ pub(crate) fn build_coding_session_builder(
     Ok(builder)
 }
 
+/// Builds a coding session with durable memory explicitly rooted at
+/// `memory_root` (when `Some`) without consulting process environment variables.
+pub(crate) fn build_coding_session_builder_with_memory_root(
+    input: HeadlessCodingRuntimeInput<'_>,
+    permission: CodingPermissionPolicy,
+    review_rules: PermissionReviewRules,
+    max_parallel_tool_calls: Option<std::num::NonZeroUsize>,
+    memory_root: Option<&Path>,
+) -> Result<CodingSessionBuilder, CodingRuntimeError> {
+    let coding_input = build_coding_runtime_input(input, review_rules, max_parallel_tool_calls)?;
+    let mut builder = CodingSessionBuilder::new(coding_input).permission_policy(permission);
+    if let Some(root) = memory_root {
+        builder = builder.with_durable_memory_at(root);
+    }
+    Ok(builder)
+}
+
 #[cfg(test)]
 pub(crate) fn build_headless_coding(
     input: HeadlessCodingRuntimeInput<'_>,

@@ -128,14 +128,16 @@ pub(super) async fn dispatch_effect(
             let secret = if let Some(draft) = draft_api_key {
                 Ok(draft)
             } else if let Some(alias) = original_alias {
-                crate::config::ProviderAlias::new(&alias)
-                    .map_err(|error| error.to_string())
-                    .and_then(|alias| {
-                        providers
-                            .management
-                            .copy_retained_api_key(&alias)
-                            .map_err(|error| error.to_string())
-                    })
+                match providers.management {
+                    Some(management) => crate::config::ProviderAlias::new(&alias)
+                        .map_err(|error| error.to_string())
+                        .and_then(|alias| {
+                            management
+                                .copy_retained_api_key(&alias)
+                                .map_err(|error| error.to_string())
+                        }),
+                    None => Err("Providers are managed by the host application".to_owned()),
+                }
             } else {
                 Err("No API key to copy".to_owned())
             };

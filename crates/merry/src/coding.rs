@@ -45,7 +45,7 @@ pub use merry_runtime::{
     SubagentInspectSession, SubagentLimitBehavior, SubagentStatusView, WaitSubagentsOutput,
 };
 use merry_runtime::{LoadedSession, Runtime, SessionReservation, StepContext, StepInput};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 pub use surface::*;
 use thiserror::Error;
 
@@ -128,6 +128,27 @@ pub fn classify_resume_error(error: &RuntimeError) -> Option<CodingSessionResume
     }
 }
 
+/// Opens durable memory under an explicit `memory_root` for `input.root()`,
+/// attaching it when available or logging a warning and continuing without it.
+#[must_use]
+pub fn attach_durable_memory_at(
+    input: CodingRuntimeInput,
+    memory_root: &Path,
+) -> CodingRuntimeInput {
+    let root = input.root().to_path_buf();
+    match MemoryLayout::at(memory_root, &root).and_then(DurableMemory::open) {
+        Ok(memory) => input.durable_memory(memory),
+        Err(error) => {
+            tracing::warn!(
+                event = "memory.open_failed",
+                error = %error,
+                "durable memory is unavailable; continuing without it"
+            );
+            input
+        }
+    }
+}
+
 /// Opens XDG durable memory for `input.root()`, attaching it when available or
 /// logging a warning and continuing without durable memory on error.
 #[must_use]
@@ -194,6 +215,15 @@ impl CodingSessionBuilder {
     pub fn mcp_tools(mut self, toolset: crate::mcp::McpToolset) -> Self {
         let (tools, _warnings) = toolset.into_parts();
         self.input = self.input.with_extra_tools(tools);
+        self
+    }
+
+    /// Opens durable memory under an explicit `memory_root` instead of reading
+    /// XDG/HOME environment variables, logging a warning and continuing without
+    /// durable memory if it is unavailable.
+    #[must_use]
+    pub fn with_durable_memory_at(mut self, memory_root: &Path) -> Self {
+        self.input = attach_durable_memory_at(self.input, memory_root);
         self
     }
 
@@ -731,5 +761,21 @@ mod tests {
 
         session.discard_if_empty().await;
         assert!(!store.session_dir(&session_id).exists());
+    }
+
+    #[tokio::test]
+    async fn coding_session_builder_with_durable_memory_at_creates_scoped_memory_without_env() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let workspace = temp.path().join("workspace");
+        let memory_root = temp.path().join("explicit-memory");
+        std::fs::create_dir_all(&workspace).expect("workspace dir");
+
+        let _session = CodingSession::builder(test_input("memory-root-session", &workspace))
+            .with_durable_memory_at(&memory_root)
+            .build()
+            .expect("session with explicit memory root should build");
+
+        assert!(memory_root.join("global").join("MEMORY.md").is_file());
+        assert!(memory_root.join("workspaces").is_dir());
     }
 }
