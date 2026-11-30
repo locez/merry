@@ -200,7 +200,7 @@ pub(crate) struct ProgramStatusTracker {
 
 impl ProgramStatusTracker {
     /// Creates a tracker enabled according to the explicit flag.
-    fn new(enabled: bool) -> Self {
+    pub(crate) fn new(enabled: bool) -> Self {
         Self {
             enabled,
             last_report: None,

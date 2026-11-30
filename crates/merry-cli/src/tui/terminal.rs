@@ -1,7 +1,13 @@
 use crate::{
     program_status::{ProgramStatusReport, ProgramStatusTracker},
     tui::{
-        copy_controls::MAX_CLIPBOARD_BYTES, text_interaction::MouseInput, theme::quantize_for_256,
+        copy_controls::MAX_CLIPBOARD_BYTES,
+        text_interaction::MouseInput,
+        theme::quantize_for_256,
+        virtual_terminal::{
+            VirtualOutputSink, VirtualSize, VirtualTerminalConfig, VirtualTerminalHandle,
+            VirtualTerminalTransport,
+        },
     },
 };
 use crossterm::{
@@ -112,12 +118,19 @@ impl ColorSupport {
     }
 }
 
+enum TerminalSizeSource {
+    System,
+    Virtual { size: VirtualSize, cursor: Position },
+}
+
 /// Ratatui backend wrapper around [`CrosstermBackend`] that quantizes 24-bit
 /// `Color::Rgb` cells to xterm-256 palette indices when the terminal does not
-/// advertise TrueColor support.
+/// advertise TrueColor support, and supports virtual dimensions without
+/// querying process stdio file descriptors.
 pub(crate) struct TerminalBackend<W: Write> {
     inner: CrosstermBackend<W>,
     color_support: ColorSupport,
+    size_source: TerminalSizeSource,
     quantized_scratch: Vec<(u16, u16, Cell)>,
 }
 
@@ -126,6 +139,19 @@ impl<W: Write> TerminalBackend<W> {
         Self {
             inner: CrosstermBackend::new(writer),
             color_support,
+            size_source: TerminalSizeSource::System,
+            quantized_scratch: Vec::new(),
+        }
+    }
+
+    pub(crate) fn new_virtual(writer: W, color_support: ColorSupport, size: VirtualSize) -> Self {
+        Self {
+            inner: CrosstermBackend::new(writer),
+            color_support,
+            size_source: TerminalSizeSource::Virtual {
+                size,
+                cursor: Position::ORIGIN,
+            },
             quantized_scratch: Vec::new(),
         }
     }
@@ -182,10 +208,17 @@ impl<W: Write> Backend for TerminalBackend<W> {
     }
 
     fn get_cursor_position(&mut self) -> io::Result<Position> {
-        self.inner.get_cursor_position()
+        match &self.size_source {
+            TerminalSizeSource::System => self.inner.get_cursor_position(),
+            TerminalSizeSource::Virtual { cursor, .. } => Ok(*cursor),
+        }
     }
 
     fn set_cursor_position<P: Into<Position>>(&mut self, position: P) -> io::Result<()> {
+        let position = position.into();
+        if let TerminalSizeSource::Virtual { cursor, .. } = &mut self.size_source {
+            *cursor = position;
+        }
         self.inner.set_cursor_position(position)
     }
 
@@ -198,11 +231,20 @@ impl<W: Write> Backend for TerminalBackend<W> {
     }
 
     fn size(&self) -> io::Result<Size> {
-        self.inner.size()
+        match &self.size_source {
+            TerminalSizeSource::System => self.inner.size(),
+            TerminalSizeSource::Virtual { size, .. } => Ok(size.get()),
+        }
     }
 
     fn window_size(&mut self) -> io::Result<WindowSize> {
-        self.inner.window_size()
+        match &self.size_source {
+            TerminalSizeSource::System => self.inner.window_size(),
+            TerminalSizeSource::Virtual { size, .. } => Ok(WindowSize {
+                columns_rows: size.get(),
+                pixels: Size::new(0, 0),
+            }),
+        }
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -220,9 +262,18 @@ pub(crate) enum TerminalEvent {
     Resize,
 }
 
-pub(crate) struct TerminalSession {
+struct StdioTerminal {
     terminal: Terminal<TerminalBackend<Stdout>>,
     events: EventStream,
+}
+
+enum TerminalTransport {
+    Stdio(StdioTerminal),
+    Virtual(Box<VirtualTerminalTransport>),
+}
+
+pub(crate) struct TerminalSession {
+    transport: TerminalTransport,
     program_status: ProgramStatusTracker,
 }
 
@@ -231,23 +282,10 @@ impl TerminalSession {
         enable_raw_mode()?;
 
         let mut stdout = stdout();
-        if let Err(err) = execute!(stdout, EnterAlternateScreen, EnableBracketedPaste, Hide) {
+        if let Err(err) = write_enter_sequences(&mut stdout, mouse_capture_enabled(), true) {
             restore_terminal();
             return Err(err);
         }
-        if mouse_capture_enabled()
-            && let Err(err) = execute!(stdout, EnableMouseCapture)
-        {
-            restore_terminal();
-            return Err(err);
-        }
-        // Best-effort Kitty keyboard protocol so modern terminals report
-        // Cmd/Super, Shift+Enter, Ctrl+Shift+Z, and Ctrl+Backspace distinctly.
-        let _ = execute!(
-            stdout,
-            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES),
-            SetCursorStyle::BlinkingBar
-        );
 
         let backend = TerminalBackend::new(stdout, ColorSupport::detect_from_env());
         let terminal = match Terminal::new(backend) {
@@ -259,20 +297,43 @@ impl TerminalSession {
         };
 
         Ok(Self {
-            terminal,
-            events: EventStream::new(),
+            transport: TerminalTransport::Stdio(StdioTerminal {
+                terminal,
+                events: EventStream::new(),
+            }),
             program_status: ProgramStatusTracker::for_tui_from_env(),
         })
     }
 
+    /// Enters an embedded virtual terminal session backed by an in-process
+    /// ANSI/VT byte stream without touching raw mode or stdio file descriptors.
+    #[allow(dead_code)] // Phase 1 embedded virtual-terminal seam; wired in Phases 2-3.
+    pub(crate) fn enter_virtual(
+        config: VirtualTerminalConfig,
+        output: VirtualOutputSink,
+    ) -> io::Result<(Self, VirtualTerminalHandle)> {
+        let emit_program_status = config.emit_program_status();
+        let (virtual_transport, handle) = VirtualTerminalTransport::enter(config, output)?;
+        Ok((
+            Self {
+                transport: TerminalTransport::Virtual(Box::new(virtual_transport)),
+                program_status: ProgramStatusTracker::new(emit_program_status),
+            },
+            handle,
+        ))
+    }
+
     pub(crate) async fn next_event(&mut self) -> io::Result<Option<TerminalEvent>> {
-        loop {
-            let Some(event) = self.events.next().await.transpose()? else {
-                return Ok(None);
-            };
-            if let Some(mapped) = map_crossterm_event(event) {
-                return Ok(Some(mapped));
-            }
+        match &mut self.transport {
+            TerminalTransport::Stdio(stdio) => loop {
+                let Some(event) = stdio.events.next().await.transpose()? else {
+                    return Ok(None);
+                };
+                if let Some(mapped) = map_crossterm_event(event) {
+                    return Ok(Some(mapped));
+                }
+            },
+            TerminalTransport::Virtual(virtual_terminal) => virtual_terminal.next_event().await,
         }
     }
 
@@ -290,41 +351,121 @@ impl TerminalSession {
         &mut self,
         max_events: usize,
     ) -> io::Result<Vec<TerminalEvent>> {
-        let mut drained = Vec::new();
-        let max_raw_polls = max_events.saturating_mul(4).max(16);
-        let mut raw_polls = 0usize;
-        while drained.len() < max_events && raw_polls < max_raw_polls {
-            raw_polls += 1;
-            if !crossterm::event::poll(Duration::ZERO)? {
-                break;
+        match &mut self.transport {
+            TerminalTransport::Stdio(_) => {
+                let mut drained = Vec::new();
+                let max_raw_polls = max_events.saturating_mul(4).max(16);
+                let mut raw_polls = 0usize;
+                while drained.len() < max_events && raw_polls < max_raw_polls {
+                    raw_polls += 1;
+                    if !crossterm::event::poll(Duration::ZERO)? {
+                        break;
+                    }
+                    let event = crossterm::event::read()?;
+                    if let Some(mapped) = map_crossterm_event(event) {
+                        drained.push(mapped);
+                    }
+                }
+                Ok(drained)
             }
-            let event = crossterm::event::read()?;
-            if let Some(mapped) = map_crossterm_event(event) {
-                drained.push(mapped);
+            TerminalTransport::Virtual(virtual_terminal) => {
+                virtual_terminal.drain_queued_events(max_events)
             }
         }
-        Ok(drained)
     }
 
     pub(crate) fn draw(&mut self, draw: impl FnOnce(&mut Frame<'_>)) -> io::Result<()> {
-        draw_synchronized(&mut self.terminal, draw)
+        match &mut self.transport {
+            TerminalTransport::Stdio(stdio) => draw_synchronized(&mut stdio.terminal, draw),
+            TerminalTransport::Virtual(virtual_terminal) => virtual_terminal.draw(draw),
+        }
     }
 
     pub(crate) fn size(&self) -> io::Result<Size> {
-        self.terminal.size()
+        match &self.transport {
+            TerminalTransport::Stdio(stdio) => stdio.terminal.size(),
+            TerminalTransport::Virtual(virtual_terminal) => virtual_terminal.size(),
+        }
     }
 
     /// Asks the terminal to copy. The system clipboard is tried first; this remains the remote fallback.
     pub(crate) fn copy_text(&mut self, text: &str) -> io::Result<()> {
-        write_clipboard_request(self.terminal.backend_mut(), text)
+        match &mut self.transport {
+            TerminalTransport::Stdio(stdio) => {
+                write_clipboard_request(stdio.terminal.backend_mut(), text)
+            }
+            TerminalTransport::Virtual(virtual_terminal) => {
+                write_clipboard_request(virtual_terminal.backend_mut(), text)
+            }
+        }
     }
 
     /// Emits a deduplicated OSC 7501 Program Status Protocol report on the
     /// active terminal stream.
     pub(crate) fn report_program_status(&mut self, report: ProgramStatusReport) {
-        self.program_status
-            .report(self.terminal.backend_mut(), report);
+        match &mut self.transport {
+            TerminalTransport::Stdio(stdio) => {
+                self.program_status
+                    .report(stdio.terminal.backend_mut(), report);
+            }
+            TerminalTransport::Virtual(virtual_terminal) => {
+                self.program_status
+                    .report(virtual_terminal.backend_mut(), report);
+            }
+        }
     }
+}
+
+/// Emits standard alternate-screen, bracketed-paste, cursor, mouse-capture,
+/// and Kitty keyboard protocol enter sequences into `writer`.
+pub(crate) fn write_enter_sequences(
+    writer: &mut impl Write,
+    mouse_capture: bool,
+    kitty_keyboard: bool,
+) -> io::Result<()> {
+    execute!(writer, EnterAlternateScreen, EnableBracketedPaste, Hide)?;
+    if mouse_capture {
+        execute!(writer, EnableMouseCapture)?;
+    }
+    if kitty_keyboard {
+        // Best-effort Kitty keyboard protocol so modern terminals report
+        // Cmd/Super, Shift+Enter, Ctrl+Shift+Z, and Ctrl+Backspace distinctly.
+        let _ = execute!(
+            writer,
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES),
+            SetCursorStyle::BlinkingBar
+        );
+    } else {
+        let _ = execute!(writer, SetCursorStyle::BlinkingBar);
+    }
+    Ok(())
+}
+
+/// Emits terminal restore sequences matching [`write_enter_sequences`].
+pub(crate) fn write_leave_sequences(
+    writer: &mut impl Write,
+    mouse_capture: bool,
+    kitty_keyboard: bool,
+) {
+    if kitty_keyboard {
+        let _ = execute!(
+            writer,
+            PopKeyboardEnhancementFlags,
+            SetCursorStyle::DefaultUserShape
+        );
+    } else {
+        let _ = execute!(writer, SetCursorStyle::DefaultUserShape);
+    }
+    if mouse_capture {
+        let _ = execute!(writer, DisableMouseCapture);
+    }
+    let _ = execute!(
+        writer,
+        EndSynchronizedUpdate,
+        Show,
+        DisableBracketedPaste,
+        LeaveAlternateScreen
+    );
 }
 
 /// Wraps a ratatui frame in DECSET/DECRST 2026 synchronized update markers so
@@ -345,7 +486,7 @@ fn map_crossterm_event(event: Event) -> Option<TerminalEvent> {
         Event::Key(key) if key.kind != KeyEventKind::Release => Some(TerminalEvent::Key(
             crate::tui::keymap::normalize_command_key(key),
         )),
-        Event::Mouse(mouse) => mouse_event(mouse),
+        Event::Mouse(mouse) => map_mouse_event(mouse),
         Event::Paste(text) => Some(TerminalEvent::Paste(
             crate::text::normalize_line_endings_owned(text),
         )),
@@ -369,51 +510,30 @@ pub(crate) fn write_clipboard_request(writer: &mut impl io::Write, text: &str) -
 
 impl Drop for TerminalSession {
     fn drop(&mut self) {
-        self.program_status.clear(self.terminal.backend_mut());
-        let _ = disable_raw_mode();
-        let _ = execute!(
-            self.terminal.backend_mut(),
-            PopKeyboardEnhancementFlags,
-            SetCursorStyle::DefaultUserShape
-        );
-        if mouse_capture_enabled() {
-            let _ = execute!(self.terminal.backend_mut(), DisableMouseCapture);
+        match &mut self.transport {
+            TerminalTransport::Stdio(stdio) => {
+                self.program_status.clear(stdio.terminal.backend_mut());
+                let _ = disable_raw_mode();
+                write_leave_sequences(stdio.terminal.backend_mut(), mouse_capture_enabled(), true);
+            }
+            TerminalTransport::Virtual(virtual_terminal) => {
+                virtual_terminal.cleanup(&mut self.program_status);
+            }
         }
-        let _ = execute!(
-            self.terminal.backend_mut(),
-            EndSynchronizedUpdate,
-            Show,
-            DisableBracketedPaste,
-            LeaveAlternateScreen
-        );
     }
 }
 
 fn restore_terminal() {
     let _ = disable_raw_mode();
     let mut stdout = stdout();
-    let _ = execute!(
-        stdout,
-        PopKeyboardEnhancementFlags,
-        SetCursorStyle::DefaultUserShape
-    );
-    if mouse_capture_enabled() {
-        let _ = execute!(stdout, DisableMouseCapture);
-    }
-    let _ = execute!(
-        stdout,
-        EndSynchronizedUpdate,
-        Show,
-        DisableBracketedPaste,
-        LeaveAlternateScreen
-    );
+    write_leave_sequences(&mut stdout, mouse_capture_enabled(), true);
 }
 
 fn mouse_capture_enabled() -> bool {
     true
 }
 
-fn mouse_event(mouse: MouseEvent) -> Option<TerminalEvent> {
+pub(crate) fn map_mouse_event(mouse: MouseEvent) -> Option<TerminalEvent> {
     let position = Position::new(mouse.column, mouse.row);
     match mouse.kind {
         MouseEventKind::ScrollUp => Some(TerminalEvent::MouseScrollUp(position)),
@@ -435,8 +555,8 @@ fn mouse_event(mouse: MouseEvent) -> Option<TerminalEvent> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ColorSupport, TerminalBackend, TerminalEvent, draw_synchronized, mouse_capture_enabled,
-        mouse_event,
+        ColorSupport, TerminalBackend, TerminalEvent, draw_synchronized, map_mouse_event,
+        mouse_capture_enabled,
     };
     use crate::tui::text_interaction::MouseInput;
     use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -481,29 +601,29 @@ mod tests {
     #[test]
     fn maps_mouse_wheel_to_timeline_scroll_events() {
         assert_eq!(
-            mouse_event(mouse(MouseEventKind::ScrollUp)),
+            map_mouse_event(mouse(MouseEventKind::ScrollUp)),
             Some(TerminalEvent::MouseScrollUp(Position::new(7, 9)))
         );
         assert_eq!(
-            mouse_event(mouse(MouseEventKind::ScrollDown)),
+            map_mouse_event(mouse(MouseEventKind::ScrollDown)),
             Some(TerminalEvent::MouseScrollDown(Position::new(7, 9)))
         );
-        assert_eq!(mouse_event(mouse(MouseEventKind::ScrollLeft)), None);
-        assert_eq!(mouse_event(mouse(MouseEventKind::ScrollRight)), None);
+        assert_eq!(map_mouse_event(mouse(MouseEventKind::ScrollLeft)), None);
+        assert_eq!(map_mouse_event(mouse(MouseEventKind::ScrollRight)), None);
     }
 
     #[test]
     fn maps_left_button_presses_to_click_actions() {
         assert_eq!(
-            mouse_event(mouse(MouseEventKind::Down(MouseButton::Left))),
+            map_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left))),
             Some(TerminalEvent::Mouse(MouseInput::Down(Position::new(7, 9))))
         );
         assert_eq!(
-            mouse_event(mouse(MouseEventKind::Drag(MouseButton::Left))),
+            map_mouse_event(mouse(MouseEventKind::Drag(MouseButton::Left))),
             Some(TerminalEvent::Mouse(MouseInput::Drag(Position::new(7, 9))))
         );
         assert_eq!(
-            mouse_event(mouse(MouseEventKind::Up(MouseButton::Left))),
+            map_mouse_event(mouse(MouseEventKind::Up(MouseButton::Left))),
             Some(TerminalEvent::Mouse(MouseInput::Up(Position::new(7, 9))))
         );
     }
@@ -511,11 +631,11 @@ mod tests {
     #[test]
     fn maps_pointer_motion_for_hover_and_ignores_non_left_drag_events() {
         assert_eq!(
-            mouse_event(mouse(MouseEventKind::Moved)),
+            map_mouse_event(mouse(MouseEventKind::Moved)),
             Some(TerminalEvent::Mouse(MouseInput::Move(Position::new(7, 9))))
         );
         assert_eq!(
-            mouse_event(mouse(MouseEventKind::Drag(MouseButton::Right))),
+            map_mouse_event(mouse(MouseEventKind::Drag(MouseButton::Right))),
             None
         );
     }
@@ -539,14 +659,14 @@ mod tests {
             ] {
                 let mut event = mouse(kind);
                 event.modifiers = modifiers;
-                assert_eq!(mouse_event(event), None);
+                assert_eq!(map_mouse_event(event), None);
             }
         }
         for kind in [
             MouseEventKind::Down(MouseButton::Right),
             MouseEventKind::Down(MouseButton::Middle),
         ] {
-            assert_eq!(mouse_event(mouse(kind)), None);
+            assert_eq!(map_mouse_event(mouse(kind)), None);
         }
     }
 

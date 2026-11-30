@@ -76,6 +76,8 @@ mod todo_dock;
 mod tool_error;
 mod transcript;
 pub(crate) mod trust_dialog;
+mod virtual_terminal;
+mod vt_input;
 
 #[cfg(test)]
 mod history_tests;
