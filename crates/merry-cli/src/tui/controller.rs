@@ -9,6 +9,7 @@ use crate::{
         HerdrHandle, HerdrSessionInfo, HerdrSessionStartSource, HerdrState,
         format_permission_blocked_message,
     },
+    program_status::{ProgramStatusKind, ProgramStatusReport},
     provider_management::ProviderManagementService,
     tui::{
         controller::effects::{ControllerServices, InputHistoryController, dispatch_effect},
@@ -20,7 +21,7 @@ use crate::{
         provider_overlay::{ModelPickerTarget, ProviderFormValues},
         render,
         runtime::TuiRuntimeSession,
-        state::TuiState,
+        state::{TuiState, TurnOutcome},
         terminal::{TerminalEvent, TerminalSession},
     },
 };
@@ -402,26 +403,72 @@ fn cockpit_rects(terminal_size: Size, state: &TuiState) -> super::layout::Timeli
     )
 }
 
-pub(crate) fn derive_tui_herdr_state(state: &TuiState) -> (HerdrState, Option<String>) {
-    if let Some(crate::tui::overlay::Overlay::PermissionReview(review)) = state.overlay() {
-        return (
-            HerdrState::Blocked,
-            Some(format_permission_blocked_message(&review.view().command)),
-        );
-    }
-    if state.is_active_run() {
-        return (HerdrState::Working, None);
-    }
-    if state.plan().is_awaiting_approval() {
-        return (
-            HerdrState::Blocked,
-            Some("Plan ready for review".to_owned()),
-        );
-    }
-    (HerdrState::Idle, None)
+enum TuiLifecycleStatus {
+    Idle,
+    Working,
+    Blocked {
+        kind: ProgramStatusKind,
+        message: String,
+    },
+    Done,
+    Error(String),
 }
 
-fn sync_tui_herdr(
+impl TuiLifecycleStatus {
+    fn derive(state: &TuiState) -> Self {
+        if let Some(crate::tui::overlay::Overlay::PermissionReview(review)) = state.overlay() {
+            return Self::Blocked {
+                kind: ProgramStatusKind::Permission,
+                message: format_permission_blocked_message(&review.view().command),
+            };
+        }
+        if state.is_active_run() {
+            return Self::Working;
+        }
+        if state.plan().is_awaiting_approval() {
+            return Self::Blocked {
+                kind: ProgramStatusKind::Permission,
+                message: "Plan ready for review".to_owned(),
+            };
+        }
+        match state.unseen_turn_outcome() {
+            Some(TurnOutcome::Failed(message)) => Self::Error(message.clone()),
+            Some(TurnOutcome::Completed) => Self::Done,
+            Some(TurnOutcome::Cancelled) | None => Self::Idle,
+        }
+    }
+
+    fn into_herdr(self) -> (HerdrState, Option<String>) {
+        match self {
+            Self::Blocked { message, .. } => (HerdrState::Blocked, Some(message)),
+            Self::Working => (HerdrState::Working, None),
+            Self::Idle | Self::Done | Self::Error(_) => (HerdrState::Idle, None),
+        }
+    }
+
+    fn to_program_status(&self) -> ProgramStatusReport {
+        match self {
+            Self::Idle => ProgramStatusReport::idle(),
+            Self::Working => ProgramStatusReport::working(),
+            Self::Blocked { kind, message } => ProgramStatusReport::blocked(*kind, message),
+            Self::Done => ProgramStatusReport::done(),
+            Self::Error(message) => ProgramStatusReport::error(message),
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn derive_tui_herdr_state(state: &TuiState) -> (HerdrState, Option<String>) {
+    TuiLifecycleStatus::derive(state).into_herdr()
+}
+
+#[cfg(test)]
+pub(crate) fn derive_tui_program_status(state: &TuiState) -> ProgramStatusReport {
+    TuiLifecycleStatus::derive(state).to_program_status()
+}
+
+fn sync_tui_status(
+    terminal: &mut TerminalSession,
     herdr: &HerdrHandle,
     session: &TuiRuntimeSession,
     state: &TuiState,
@@ -441,7 +488,9 @@ fn sync_tui_herdr(
         ));
         *session_reported = true;
     }
-    let (herdr_state, message) = derive_tui_herdr_state(state);
+    let lifecycle = TuiLifecycleStatus::derive(state);
+    terminal.report_program_status(lifecycle.to_program_status());
+    let (herdr_state, message) = lifecycle.into_herdr();
     herdr.report_state(herdr_state, message);
 }
 
@@ -484,7 +533,7 @@ pub(crate) async fn run_controller(
         let mut refresh_interval = new_refresh_interval();
         refresh_interval.tick().await;
         render_once(terminal, &mut state)?;
-        sync_tui_herdr(&herdr, &session, &state, &mut herdr_session_reported);
+        sync_tui_status(terminal, &herdr, &session, &state, &mut herdr_session_reported);
 
         let mut exit_reason = ControllerExit::Quit;
         loop {
@@ -515,7 +564,7 @@ pub(crate) async fn run_controller(
                             Some(view) => state.open_permission_review_view(view),
                             None => state.close_overlay(),
                         }
-                        sync_tui_herdr(&herdr, &session, &state, &mut herdr_session_reported);
+                        sync_tui_status(terminal, &herdr, &session, &state, &mut herdr_session_reported);
                     }
                     refresh_interactions(&mut state, terminal.size().map_err(unexpected)?);
                     render_once(terminal, &mut state)?;
@@ -623,6 +672,7 @@ pub(crate) async fn run_controller(
                     }
                     if had_user_activity {
                         state.note_timeline_review_activity();
+                        state.acknowledge_turn_outcome();
                     }
                     if state.inspected_subagent_id().is_none() {
                         subagent_live_stream = None;
@@ -631,7 +681,7 @@ pub(crate) async fn run_controller(
                         exit_reason = exit;
                         break;
                     }
-                    sync_tui_herdr(&herdr, &session, &state, &mut herdr_session_reported);
+                    sync_tui_status(terminal, &herdr, &session, &state, &mut herdr_session_reported);
                     if !only_mouse_moves || active_hovered_link(&state) != hover_before {
                         render_once(terminal, &mut state)?;
                     }
@@ -688,7 +738,7 @@ pub(crate) async fn run_controller(
                                     .sync_metadata_on_turn_settled(state.first_user_input_topic())
                                     .await;
                             }
-                            sync_tui_herdr(&herdr, &session, &state, &mut herdr_session_reported);
+                            sync_tui_status(terminal, &herdr, &session, &state, &mut herdr_session_reported);
                             if !stream_progress || !state.is_active_run() {
                                 render_once(terminal, &mut state)?;
                             }
@@ -730,7 +780,7 @@ pub(crate) async fn run_controller(
                             session.pending_permission_review_count(),
                         );
                     }
-                    sync_tui_herdr(&herdr, &session, &state, &mut herdr_session_reported);
+                    sync_tui_status(terminal, &herdr, &session, &state, &mut herdr_session_reported);
                     render_once(terminal, &mut state)?;
                 }
                 completion = model_discovery_rx.recv() => {

@@ -66,8 +66,13 @@ fn run_reports_herdr_lifecycle_and_isolates_herdr_env_from_child_processes() {
         ])
         .output()
         .expect("merry run should finish");
+    let stdout = String::from_utf8(output.stdout).expect("stdout utf8");
     let stderr = String::from_utf8(output.stderr).expect("stderr utf8");
     assert!(output.status.success(), "merry run failed: {stderr}");
+    assert!(
+        !stdout.contains("\x1b]7501;") && !stderr.contains("\x1b]7501;"),
+        "non-TTY headless run must not leak OSC 7501 sequences"
+    );
 
     let requests = server.finish();
     let turn2 = requests

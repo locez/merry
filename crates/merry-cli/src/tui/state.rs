@@ -47,6 +47,13 @@ mod text_interaction;
 mod timeline;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TurnOutcome {
+    Completed,
+    Failed(String),
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TuiState {
     workspace_root: PathBuf,
     model_label: String,
@@ -100,6 +107,7 @@ pub(crate) struct TuiState {
     pending_local_run_start: bool,
     stop_feedback: StopFeedbackState,
     run_state: InteractiveRunState,
+    unseen_turn_outcome: Option<TurnOutcome>,
     active_run_started_at: Option<Instant>,
     last_completed_run_elapsed: Option<Duration>,
     pending_empty_input_quit: bool,
@@ -213,6 +221,7 @@ impl TuiState {
             pending_local_run_start: false,
             stop_feedback: StopFeedbackState::Idle,
             run_state: InteractiveRunState::WaitingForInput,
+            unseen_turn_outcome: None,
             active_run_started_at: None,
             last_completed_run_elapsed: None,
             pending_empty_input_quit: false,
@@ -888,12 +897,17 @@ impl TuiState {
         let is_active = is_active_run_state(state);
         if is_active && !was_active {
             self.stop_feedback = StopFeedbackState::Idle;
+            self.unseen_turn_outcome = None;
             self.active_run_started_at = Some(now);
             if self.is_timeline_detached() {
                 self.timeline_review_last_activity = Some(tokio::time::Instant::now());
             }
         } else if !is_active {
             self.finish_reasoning();
+            if was_active && state == InteractiveRunState::WaitingForInput {
+                self.unseen_turn_outcome
+                    .get_or_insert(TurnOutcome::Completed);
+            }
             if was_active && let Some(started_at) = self.active_run_started_at.take() {
                 self.last_completed_run_elapsed = Some(now.saturating_duration_since(started_at));
             } else {
@@ -901,6 +915,22 @@ impl TuiState {
             }
         }
         self.run_state = state;
+    }
+
+    pub(crate) fn record_run_failed(&mut self, message: &str) {
+        self.unseen_turn_outcome = Some(TurnOutcome::Failed(message.to_owned()));
+    }
+
+    pub(crate) fn record_run_cancelled(&mut self) {
+        self.unseen_turn_outcome = Some(TurnOutcome::Cancelled);
+    }
+
+    pub(crate) fn acknowledge_turn_outcome(&mut self) {
+        self.unseen_turn_outcome = None;
+    }
+
+    pub(crate) fn unseen_turn_outcome(&self) -> Option<&TurnOutcome> {
+        self.unseen_turn_outcome.as_ref()
     }
 
     pub(crate) fn set_usage(&mut self, usage: SessionUsage) {

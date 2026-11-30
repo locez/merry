@@ -14,6 +14,7 @@ mod herdr;
 mod mcp_tools;
 mod observability;
 mod permission_prompt;
+mod program_status;
 mod provider_config;
 mod provider_management;
 mod run;

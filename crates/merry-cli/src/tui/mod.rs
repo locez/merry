@@ -2,6 +2,7 @@ use crate::cli_error::{CliError, unexpected, usage_error};
 use crate::coding::{AutoFallback, PermissionMode, SandboxMode};
 use crate::config::{MerryConfig, XdgPaths};
 use crate::herdr::{HerdrReporter, HerdrState};
+use crate::program_status::{ProgramStatusKind, ProgramStatusReport};
 use crate::provider_management::ProviderManagementService;
 use crate::workspace_trust::{self, TrustWorkspace, WorkspaceLaunch};
 
@@ -101,10 +102,12 @@ async fn open_workspace(
     match launch {
         WorkspaceLaunch::Ready(workspace) => Ok(Some(workspace)),
         WorkspaceLaunch::Ask(pending) => {
-            herdr.report_state(
-                HerdrState::Blocked,
-                Some("Waiting for workspace trust confirmation".to_owned()),
-            );
+            let message = "Waiting for workspace trust confirmation";
+            herdr.report_state(HerdrState::Blocked, Some(message.to_owned()));
+            terminal.report_program_status(ProgramStatusReport::blocked(
+                ProgramStatusKind::Permission,
+                message,
+            ));
             let choice = trust_dialog::ask(terminal, pending.root(), theme).await?;
             pending.complete(choice)
         }
@@ -250,10 +253,12 @@ async fn run_with_herdr(options: TuiRunOptions<'_>, herdr: &HerdrReporter) -> Re
         merry::FileSessionStore::default_sessions_dir().map_err(crate::cli_error::unexpected)?,
     );
     if !provider_setup::has_runtime_selection(active_config.as_ref(), &preferences) {
-        herdr.report_state(
-            HerdrState::Blocked,
-            Some("Waiting for provider setup".to_owned()),
-        );
+        let message = "Waiting for provider setup";
+        herdr.report_state(HerdrState::Blocked, Some(message.to_owned()));
+        terminal.report_program_status(ProgramStatusReport::blocked(
+            ProgramStatusKind::Auth,
+            message,
+        ));
         let mut setup_state = TuiState::new(
             workspace_root.clone(),
             "Provider setup".to_owned(),
@@ -284,6 +289,7 @@ async fn run_with_herdr(options: TuiRunOptions<'_>, herdr: &HerdrReporter) -> Re
         LaunchMode::ResumePicker => {
             herdr.clear_session();
             herdr.report_state(HerdrState::Idle, None);
+            terminal.report_program_status(ProgramStatusReport::idle());
             session_picker::pick_session(
                 &mut terminal,
                 &session_store,
@@ -337,6 +343,7 @@ async fn run_with_herdr(options: TuiRunOptions<'_>, herdr: &HerdrReporter) -> Re
             }) => {
                 herdr.clear_session();
                 herdr.report_state(HerdrState::Idle, None);
+                terminal.report_program_status(ProgramStatusReport::idle());
                 let old_id = session_id.as_str().to_owned();
                 let notice = session_picker::SessionPickerNotice {
                     kind,
@@ -470,12 +477,14 @@ async fn run_with_herdr(options: TuiRunOptions<'_>, herdr: &HerdrReporter) -> Re
             controller::ControllerExit::NewSession => {
                 herdr.clear_session();
                 herdr.report_state(HerdrState::Idle, None);
+                terminal.report_program_status(ProgramStatusReport::idle());
                 announce_new_session = true;
                 selection = SessionPickerSelection::New;
             }
             controller::ControllerExit::ResumeSession => {
                 herdr.clear_session();
                 herdr.report_state(HerdrState::Idle, None);
+                terminal.report_program_status(ProgramStatusReport::idle());
                 announce_new_session = false;
                 selection = session_picker::pick_session(
                     &mut terminal,

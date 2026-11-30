@@ -1,5 +1,8 @@
-use crate::tui::{
-    copy_controls::MAX_CLIPBOARD_BYTES, text_interaction::MouseInput, theme::quantize_for_256,
+use crate::{
+    program_status::{ProgramStatusReport, ProgramStatusTracker},
+    tui::{
+        copy_controls::MAX_CLIPBOARD_BYTES, text_interaction::MouseInput, theme::quantize_for_256,
+    },
 };
 use crossterm::{
     cursor::{Hide, SetCursorStyle, Show},
@@ -220,6 +223,7 @@ pub(crate) enum TerminalEvent {
 pub(crate) struct TerminalSession {
     terminal: Terminal<TerminalBackend<Stdout>>,
     events: EventStream,
+    program_status: ProgramStatusTracker,
 }
 
 impl TerminalSession {
@@ -257,6 +261,7 @@ impl TerminalSession {
         Ok(Self {
             terminal,
             events: EventStream::new(),
+            program_status: ProgramStatusTracker::for_tui_from_env(),
         })
     }
 
@@ -313,6 +318,13 @@ impl TerminalSession {
     pub(crate) fn copy_text(&mut self, text: &str) -> io::Result<()> {
         write_clipboard_request(self.terminal.backend_mut(), text)
     }
+
+    /// Emits a deduplicated OSC 7501 Program Status Protocol report on the
+    /// active terminal stream.
+    pub(crate) fn report_program_status(&mut self, report: ProgramStatusReport) {
+        self.program_status
+            .report(self.terminal.backend_mut(), report);
+    }
 }
 
 /// Wraps a ratatui frame in DECSET/DECRST 2026 synchronized update markers so
@@ -357,6 +369,7 @@ pub(crate) fn write_clipboard_request(writer: &mut impl io::Write, text: &str) -
 
 impl Drop for TerminalSession {
     fn drop(&mut self) {
+        self.program_status.clear(self.terminal.backend_mut());
         let _ = disable_raw_mode();
         let _ = execute!(
             self.terminal.backend_mut(),

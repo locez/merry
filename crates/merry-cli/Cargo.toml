@@ -15,6 +15,7 @@ description = "A lightweight terminal coding agent (CLI & interactive TUI) power
 web = ["dep:merry-web"]
 
 [dependencies]
+base64.workspace = true
 clap.workspace = true
 clap_complete.workspace = true
 crossterm = { workspace = true, features = ["osc52"] }

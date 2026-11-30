@@ -1,9 +1,10 @@
 use super::{
     CoalescedTerminalEvent, TUI_REFRESH_INTERVAL, coalesce_terminal_events, derive_tui_herdr_state,
-    drain_background_tasks, new_refresh_interval,
+    derive_tui_program_status, drain_background_tasks, new_refresh_interval,
 };
 use crate::herdr::HerdrState;
 use crate::permission_prompt::PermissionReviewView;
+use crate::program_status::{ProgramStatusKind, ProgramStatusReport};
 use crate::tui::{
     keymap::Keymap, state::TuiState, terminal::TerminalEvent, text_interaction::MouseInput,
     theme::TuiTheme,
@@ -181,5 +182,97 @@ fn derives_herdr_state_across_idle_working_permission_and_plan_review() {
             HerdrState::Blocked,
             Some("Plan ready for review".to_owned())
         )
+    );
+}
+
+#[test]
+fn derives_osc7501_program_status_across_run_lifecycle_and_acknowledgement() {
+    let mut state = TuiState::new(
+        PathBuf::from("/repo"),
+        "gpt-test".to_owned(),
+        Keymap::default(),
+        TuiTheme::default(),
+    );
+    assert_eq!(
+        derive_tui_program_status(&state),
+        ProgramStatusReport::idle()
+    );
+
+    state.project_local_run_start();
+    assert_eq!(
+        derive_tui_program_status(&state),
+        ProgramStatusReport::working()
+    );
+
+    let mut review =
+        PermissionReviewView::from_plain_text("req-1".to_owned(), "details".to_owned());
+    review.command = "cargo test --workspace".to_owned();
+    state.open_permission_review_view(review);
+    assert_eq!(
+        derive_tui_program_status(&state),
+        ProgramStatusReport::blocked(
+            ProgramStatusKind::Permission,
+            "Approval needed: cargo test --workspace",
+        )
+    );
+
+    state.close_overlay();
+    assert_eq!(
+        derive_tui_program_status(&state),
+        ProgramStatusReport::working()
+    );
+
+    // Normal turn completion reports unseen `done` until the user interacts.
+    state.set_run_state(merry::events::InteractiveRunState::WaitingForInput);
+    assert_eq!(
+        derive_tui_program_status(&state),
+        ProgramStatusReport::done()
+    );
+    state.acknowledge_turn_outcome();
+    assert_eq!(
+        derive_tui_program_status(&state),
+        ProgramStatusReport::idle()
+    );
+
+    // Cancelled runs return straight to `idle` rather than reporting `done`.
+    state.project_local_run_start();
+    state.record_run_cancelled();
+    state.set_run_state(merry::events::InteractiveRunState::WaitingForInput);
+    assert_eq!(
+        derive_tui_program_status(&state),
+        ProgramStatusReport::idle()
+    );
+
+    // Failed runs report `error` with the diagnostic message until acknowledged.
+    state.project_local_run_start();
+    state.record_run_failed("upstream model timeout");
+    state.set_run_state(merry::events::InteractiveRunState::WaitingForInput);
+    assert_eq!(
+        derive_tui_program_status(&state),
+        ProgramStatusReport::error("upstream model timeout")
+    );
+    state.acknowledge_turn_outcome();
+    assert_eq!(
+        derive_tui_program_status(&state),
+        ProgramStatusReport::idle()
+    );
+
+    // Plan approval takes precedence over idle/completed status.
+    let plan_id = PlanId::new("plan-osc").expect("valid plan id");
+    state.plan_mut().mark_approval_requested(PlanDocument {
+        summary: PlanDocumentSummary {
+            id: plan_id,
+            title: "OSC plan".to_owned(),
+            file_name: "plan-osc.md".to_owned(),
+            status: PlanDocumentStatus::AwaitingApproval,
+            created_at_ms: 1,
+            updated_at_ms: 2,
+            revision: 1,
+        },
+        content: "# Plan".to_owned(),
+    });
+    assert_eq!(
+        derive_tui_program_status(&state),
+        ProgramStatusReport::blocked(ProgramStatusKind::Permission, "Plan ready for review")
     );
 }

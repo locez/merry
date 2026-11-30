@@ -2146,6 +2146,7 @@ name = "merry-cli"
 version = "0.1.1"
 dependencies = [
  "arboard",
+ "base64 0.23.1",
  "clap",
  "clap_complete",
  "crossterm",

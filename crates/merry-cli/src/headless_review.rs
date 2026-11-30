@@ -1,5 +1,6 @@
 use crate::herdr::{HerdrHandle, HerdrState, format_permission_blocked_message};
 use crate::permission_prompt::PermissionReviewView;
+use crate::program_status::{ProgramStatusHandle, ProgramStatusKind, ProgramStatusReport};
 use merry::permissions::{
     ChannelPermissionAdmissionSource, PermissionReviewChannel, PermissionReviewRequest,
 };
@@ -49,6 +50,7 @@ pub(crate) struct HeadlessPermissionReviewer {
     requests: mpsc::Receiver<PermissionReviewRequest>,
     cancellation: CancellationToken,
     herdr: HerdrHandle,
+    program_status: ProgramStatusHandle,
 }
 
 pub(crate) struct HeadlessPermissionReviewTask {
@@ -64,11 +66,17 @@ impl HeadlessPermissionReviewer {
             requests,
             cancellation: CancellationToken::new(),
             herdr: HerdrHandle::disabled(),
+            program_status: ProgramStatusHandle::disabled(),
         }
     }
 
     pub(crate) fn with_herdr(mut self, herdr: HerdrHandle) -> Self {
         self.herdr = herdr;
+        self
+    }
+
+    pub(crate) fn with_program_status(mut self, program_status: ProgramStatusHandle) -> Self {
+        self.program_status = program_status;
         self
     }
 
@@ -90,6 +98,7 @@ impl HeadlessPermissionReviewer {
             requests,
             cancellation,
             herdr,
+            program_status,
             ..
         } = self;
         let task_cancellation = cancellation.clone();
@@ -101,6 +110,7 @@ impl HeadlessPermissionReviewer {
                 tokio::io::stderr(),
                 task_cancellation,
                 herdr,
+                program_status,
             )
             .await
         });
@@ -145,6 +155,7 @@ async fn run_headless_permission_review<R, W>(
     output: W,
     cancellation: CancellationToken,
     herdr: HerdrHandle,
+    program_status: ProgramStatusHandle,
 ) -> io::Result<()>
 where
     R: AsyncBufRead + Unpin,
@@ -164,7 +175,15 @@ where
         if request.is_cancelled() {
             continue;
         }
-        review_request(request, input.as_mut(), &mut output, &cancellation, &herdr).await?;
+        review_request(
+            request,
+            input.as_mut(),
+            &mut output,
+            &cancellation,
+            &herdr,
+            &program_status,
+        )
+        .await?;
     }
 }
 
@@ -174,6 +193,7 @@ async fn review_request<R, W>(
     output: &mut W,
     cancellation: &CancellationToken,
     herdr: &HerdrHandle,
+    program_status: &ProgramStatusHandle,
 ) -> io::Result<()>
 where
     R: AsyncBufRead + Unpin,
@@ -187,13 +207,16 @@ where
     let decision = match input {
         Some(input) => {
             let view = PermissionReviewView::from_request(&request, 1);
-            herdr.report_state(
-                HerdrState::Blocked,
-                Some(format_permission_blocked_message(&view.command)),
-            );
+            let message = format_permission_blocked_message(&view.command);
+            program_status.report(ProgramStatusReport::blocked(
+                ProgramStatusKind::Permission,
+                &message,
+            ));
+            herdr.report_state(HerdrState::Blocked, Some(message));
             let decision = read_headless_decision(input, output, cancellation).await?;
             if decision != HeadlessDecision::Cancelled {
                 herdr.report_state(HerdrState::Working, None);
+                program_status.report(ProgramStatusReport::working());
             }
             decision
         }
@@ -401,6 +424,7 @@ mod tests {
             &mut output,
             &cancellation,
             &crate::herdr::HerdrHandle::disabled(),
+            &crate::program_status::ProgramStatusHandle::disabled(),
         )
         .await
         .expect("review without an input channel should settle the request");
@@ -452,6 +476,7 @@ mod tests {
             &mut output,
             &cancellation,
             &crate::herdr::HerdrHandle::disabled(),
+            &crate::program_status::ProgramStatusHandle::disabled(),
         )
         .await
         .expect("an answered review should settle the request");
@@ -604,6 +629,9 @@ mod tests {
                     .await
             }
         });
+        let (program_status, osc_output) =
+            crate::program_status::ProgramStatusHandle::for_test_capture();
+
         let request = requests.recv().await.expect("request arrives");
         let mut output = Vec::new();
         review_request(
@@ -612,6 +640,7 @@ mod tests {
             &mut output,
             &cancellation,
             &handle,
+            &program_status,
         )
         .await
         .expect("no-input review settles");
@@ -619,6 +648,10 @@ mod tests {
         assert!(
             !log_path.exists(),
             "no-input denial must not emit a blocked Herdr state"
+        );
+        assert!(
+            osc_output.snapshot().is_empty(),
+            "no-input denial must not emit an OSC 7501 blocked state"
         );
 
         // Second: interactive input via duplex -> deterministically observes
@@ -640,6 +673,7 @@ mod tests {
         let review_task = tokio::spawn({
             let cancellation = cancellation.clone();
             let handle = handle.clone();
+            let program_status = program_status.clone();
             async move {
                 let mut input = BufReader::new(reader);
                 let mut output = Vec::new();
@@ -649,6 +683,7 @@ mod tests {
                     &mut output,
                     &cancellation,
                     &handle,
+                    &program_status,
                 )
                 .await
             }
@@ -672,6 +707,18 @@ mod tests {
 
         wait_for_log(&log_path, |log| log.contains("--state working")).await;
         reporter.release().await;
+
+        let osc_text = osc_output.snapshot();
+        let osc_blocked_pos = osc_text
+            .find("\x1b]7501;state=blocked:kind=permission:app=merry:msg=")
+            .expect("OSC 7501 blocked state should be emitted");
+        let osc_working_pos = osc_text
+            .find("\x1b]7501;state=working:app=merry\x1b\\")
+            .expect("OSC 7501 working state should be emitted after approval");
+        assert!(
+            osc_blocked_pos < osc_working_pos,
+            "OSC 7501 blocked must precede working:\n{osc_text:?}"
+        );
 
         let log = std::fs::read_to_string(&log_path).expect("log written");
         let blocked_pos = log

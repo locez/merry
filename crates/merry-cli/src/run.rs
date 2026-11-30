@@ -12,6 +12,7 @@ use crate::{
     headless_review::{HeadlessPermissionReviewer, ReviewInputChannel},
     herdr::{HerdrReporter, HerdrSessionInfo, HerdrSessionStartSource, HerdrState},
     mcp_tools::{discover_configured_mcp_tools, write_startup_warnings},
+    program_status::{ProgramStatusHandle, ProgramStatusKind, ProgramStatusReport},
     provider_config::{
         RuntimePrimaryProviderConfig, RuntimeProviderBundle, build_coding_subagents_config,
     },
@@ -337,6 +338,7 @@ pub(crate) async fn run(
     trust_workspace: Option<TrustWorkspace>,
 ) -> Result<RunExitStatus, CliError> {
     let herdr = HerdrReporter::from_env();
+    let program_status = ProgramStatusHandle::for_stderr_tty();
     let result = run_with_herdr(
         RunOptions {
             args,
@@ -348,8 +350,25 @@ pub(crate) async fn run(
             trust_workspace,
         },
         &herdr,
+        &program_status,
     )
     .await;
+    if program_status.has_emitted() {
+        match &result {
+            Ok(RunExitStatus::Completed) => {
+                program_status.report(ProgramStatusReport::done());
+            }
+            Ok(RunExitStatus::Incomplete) => {
+                program_status.report(ProgramStatusReport::error("Run did not complete"));
+            }
+            Ok(RunExitStatus::Declined) => {
+                program_status.clear();
+            }
+            Err(error) => {
+                program_status.report(ProgramStatusReport::error(&error.to_string()));
+            }
+        }
+    }
     herdr.release().await;
     result
 }
@@ -357,6 +376,7 @@ pub(crate) async fn run(
 async fn run_with_herdr(
     options: RunOptions<'_>,
     herdr: &HerdrReporter,
+    program_status: &ProgramStatusHandle,
 ) -> Result<RunExitStatus, CliError> {
     let RunOptions {
         args,
@@ -394,10 +414,12 @@ async fn run_with_herdr(
     )? {
         workspace_trust::WorkspaceLaunch::Ready(workspace) => workspace,
         workspace_trust::WorkspaceLaunch::Ask(pending) => {
-            herdr.report_state(
-                HerdrState::Blocked,
-                Some("Waiting for workspace trust confirmation".to_owned()),
-            );
+            let message = "Waiting for workspace trust confirmation";
+            herdr.report_state(HerdrState::Blocked, Some(message.to_owned()));
+            program_status.report(ProgramStatusReport::blocked(
+                ProgramStatusKind::Permission,
+                message,
+            ));
             let choice = crate::tui::trust_dialog::prompt_owned(pending.root()).await?;
             let Some(workspace) = pending.complete(choice)? else {
                 return Ok(RunExitStatus::Declined);
@@ -502,7 +524,9 @@ async fn run_with_herdr(
         workspace_tool_limits: None,
         workspace_writable: workspace.writable,
     };
-    let headless_reviewer = HeadlessPermissionReviewer::new().with_herdr(herdr.handle());
+    let headless_reviewer = HeadlessPermissionReviewer::new()
+        .with_herdr(herdr.handle())
+        .with_program_status(program_status.clone());
     let permission_policy = CodingPermissionPolicy::for_permission_mode(
         effective_permission_mode.coding_mode(),
         effective_auto_fallback.coding_fallback(),
@@ -550,6 +574,7 @@ async fn run_with_herdr(
         start_source,
     ));
     herdr.report_state(HerdrState::Working, None);
+    program_status.report(ProgramStatusReport::working());
     let review_task = headless_reviewer.start(review_input_channel_for_task(&args.task));
     let run_cancellation = CancellationToken::new();
     let signal_guard = ShutdownSignalGuard::spawn(run_cancellation.clone());
