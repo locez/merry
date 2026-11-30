@@ -2,8 +2,8 @@ use crate::{
     AnthropicProviderConfig, AnthropicProviderError,
     wire::{
         AnthropicCacheControl, AnthropicContentBlock, AnthropicImageSource, AnthropicMessage,
-        AnthropicOutputConfig, AnthropicOutputFormat, AnthropicRequest, AnthropicSystemBlock,
-        AnthropicTool, AnthropicToolChoice,
+        AnthropicMessageRole, AnthropicOutputConfig, AnthropicOutputFormat, AnthropicRequest,
+        AnthropicSystemBlock, AnthropicTool, AnthropicToolChoice,
     },
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -104,87 +104,128 @@ pub(crate) fn render_anthropic_request(
     })
 }
 
+/// Synthetic leading user turn prepended when provider-neutral history starts
+/// with an assistant turn (for example after checkpoint compaction prunes
+/// earlier user turns) because Anthropic Messages requires `messages[0]` to
+/// use the `"user"` role.
+const LEADING_USER_BRIDGE_TEXT: &str = "Continue from the session context above.";
+
 fn render_messages<'a>(request: &'a ModelRequest) -> Vec<AnthropicMessage<'a>> {
     let mut messages = Vec::new();
-    let mut index = 0;
-    while index < request.input().len() {
-        match &request.input()[index] {
-            ModelInputItem::Message(message) if message.role() == ModelMessageRole::System => {
-                index += 1;
-            }
+    let mut items = request.input().iter().peekable();
+    while let Some(item) = items.next() {
+        match item {
             ModelInputItem::Message(message) => {
-                let content = if message.content().has_images() {
-                    message
-                        .content()
-                        .parts()
-                        .iter()
-                        .map(|part| match part {
-                            ModelContentPart::Text { text } => AnthropicContentBlock::Text {
-                                text: Cow::Borrowed(text),
-                            },
-                            ModelContentPart::Image { image } => AnthropicContentBlock::Image {
-                                source: AnthropicImageSource {
-                                    kind: "base64",
-                                    media_type: "image/png",
-                                    data: STANDARD.encode(image.png_bytes()),
-                                },
-                            },
-                        })
-                        .collect()
-                } else {
-                    vec![AnthropicContentBlock::Text {
-                        text: Cow::Borrowed(message.content().as_text()),
-                    }]
+                let role = match message.role() {
+                    ModelMessageRole::System => continue,
+                    ModelMessageRole::User => AnthropicMessageRole::User,
+                    ModelMessageRole::Assistant => AnthropicMessageRole::Assistant,
                 };
-                messages.push(AnthropicMessage {
-                    role: match message.role() {
-                        ModelMessageRole::User => "user",
-                        ModelMessageRole::Assistant => "assistant",
-                        ModelMessageRole::System => unreachable!("system messages are filtered"),
-                    },
-                    content,
-                });
-                index += 1;
+                if message.content().has_images() {
+                    append_blocks(
+                        &mut messages,
+                        role,
+                        message.content().parts().iter().map(render_content_part),
+                    );
+                } else {
+                    append_blocks(
+                        &mut messages,
+                        role,
+                        std::iter::once(AnthropicContentBlock::Text {
+                            text: Cow::Borrowed(message.content().as_text()),
+                        }),
+                    );
+                }
             }
-            ModelInputItem::Reasoning(_) => {
-                index += 1;
-            }
-            ModelInputItem::ToolCall(_) => {
-                let mut content = Vec::new();
-                while let Some(ModelInputItem::ToolCall(call)) = request.input().get(index) {
-                    content.push(AnthropicContentBlock::ToolUse {
+            ModelInputItem::Reasoning(_) => {}
+            ModelInputItem::ToolCall(call) => {
+                append_blocks(
+                    &mut messages,
+                    AnthropicMessageRole::Assistant,
+                    std::iter::once(AnthropicContentBlock::ToolUse {
                         id: call.id().as_str(),
                         name: call.name().as_str(),
                         input: call.arguments().as_object(),
-                    });
-                    index += 1;
-                }
-                messages.push(AnthropicMessage {
-                    role: "assistant",
-                    content,
-                });
+                    }),
+                );
             }
-            ModelInputItem::ToolResult(_) => {
-                let mut content = Vec::new();
+            ModelInputItem::ToolResult(first) => {
+                let mut tool_results = Vec::new();
                 let mut image_blocks = Vec::new();
-                while let Some(ModelInputItem::ToolResult(result)) = request.input().get(index) {
-                    content.push(AnthropicContentBlock::ToolResult {
-                        tool_use_id: result.call_id().as_str(),
-                        content: result.content().as_str(),
-                        is_error: result.status() == ToolCallResultStatus::Failed,
-                    });
-                    append_tool_result_images(&mut image_blocks, result);
-                    index += 1;
+                append_tool_result(&mut tool_results, &mut image_blocks, first);
+                while let Some(ModelInputItem::ToolResult(next)) =
+                    items.next_if(|item| matches!(item, ModelInputItem::ToolResult(_)))
+                {
+                    append_tool_result(&mut tool_results, &mut image_blocks, next);
                 }
-                content.extend(image_blocks);
-                messages.push(AnthropicMessage {
-                    role: "user",
-                    content,
-                });
+                append_blocks(
+                    &mut messages,
+                    AnthropicMessageRole::User,
+                    tool_results.into_iter().chain(image_blocks),
+                );
             }
         }
     }
     messages
+}
+
+fn render_content_part(part: &ModelContentPart) -> AnthropicContentBlock<'_> {
+    match part {
+        ModelContentPart::Text { text } => AnthropicContentBlock::Text {
+            text: Cow::Borrowed(text),
+        },
+        ModelContentPart::Image { image } => AnthropicContentBlock::Image {
+            source: AnthropicImageSource {
+                kind: "base64",
+                media_type: "image/png",
+                data: STANDARD.encode(image.png_bytes()),
+            },
+        },
+    }
+}
+
+fn append_tool_result<'a>(
+    tool_results: &mut Vec<AnthropicContentBlock<'a>>,
+    image_blocks: &mut Vec<AnthropicContentBlock<'a>>,
+    result: &'a ModelToolResult,
+) {
+    tool_results.push(AnthropicContentBlock::ToolResult {
+        tool_use_id: result.call_id().as_str(),
+        content: result.content().as_str(),
+        is_error: result.status() == ToolCallResultStatus::Failed,
+    });
+    append_tool_result_images(image_blocks, result);
+}
+
+/// Appends content blocks under `role`, merging adjacent same-role messages
+/// and ensuring the first rendered message uses the `"user"` role.
+fn append_blocks<'a>(
+    messages: &mut Vec<AnthropicMessage<'a>>,
+    role: AnthropicMessageRole,
+    blocks: impl IntoIterator<Item = AnthropicContentBlock<'a>>,
+) {
+    let mut blocks = blocks.into_iter().peekable();
+    if blocks.peek().is_none() {
+        return;
+    }
+    if messages.is_empty() && role != AnthropicMessageRole::User {
+        messages.push(AnthropicMessage {
+            role: AnthropicMessageRole::User,
+            content: vec![AnthropicContentBlock::Text {
+                text: Cow::Borrowed(LEADING_USER_BRIDGE_TEXT),
+            }],
+        });
+    }
+    if let Some(last) = messages.last_mut()
+        && last.role == role
+    {
+        last.content.extend(blocks);
+    } else {
+        messages.push(AnthropicMessage {
+            role,
+            content: blocks.collect(),
+        });
+    }
 }
 
 fn append_tool_result_images<'a>(
@@ -214,7 +255,8 @@ mod tests {
     use merry_core::{ToolInputSchema, ToolName, ToolSpec};
     use merry_llm::{
         GenerationConfig, ModelContent, ModelImage, ModelInputItem, ModelMessage, ModelName,
-        ModelToolCall, ModelToolCallId, ModelToolResult, ModelToolResultContent, ToolArguments,
+        ModelReasoning, ModelToolCall, ModelToolCallId, ModelToolResult, ModelToolResultContent,
+        ToolArguments,
     };
     use schemars::Schema;
     use serde_json::json;
@@ -239,11 +281,7 @@ mod tests {
             1,
         )
         .expect("valid request");
-        let rendered = render_anthropic_request(
-            &AnthropicProviderConfig::new("key").expect("valid config"),
-            &request,
-        )
-        .expect("request should render");
+        let rendered = render_request(&request);
 
         assert_eq!(
             rendered["system"],
@@ -293,11 +331,7 @@ mod tests {
         )
         .expect("valid request");
 
-        let rendered = render_anthropic_request(
-            &AnthropicProviderConfig::new("key").expect("valid config"),
-            &request,
-        )
-        .expect("request should render");
+        let rendered = render_request(&request);
 
         assert_eq!(
             rendered["messages"][0]["content"],
@@ -337,16 +371,18 @@ mod tests {
         )
         .expect("valid request");
 
-        let rendered = render_anthropic_request(
-            &AnthropicProviderConfig::new("key").expect("valid config"),
-            &request,
-        )
-        .expect("request should render");
+        let rendered = render_request(&request);
 
-        assert_eq!(rendered["messages"].as_array().expect("messages").len(), 2);
-        assert_eq!(rendered["messages"][1]["role"], "user");
+        assert_eq!(rendered["messages"].as_array().expect("messages").len(), 3);
+        assert_eq!(rendered["messages"][0]["role"], "user");
         assert_eq!(
-            rendered["messages"][1]["content"],
+            rendered["messages"][0]["content"],
+            json!([{"type": "text", "text": LEADING_USER_BRIDGE_TEXT}])
+        );
+        assert_eq!(rendered["messages"][1]["role"], "assistant");
+        assert_eq!(rendered["messages"][2]["role"], "user");
+        assert_eq!(
+            rendered["messages"][2]["content"],
             json!([
                 {"type": "tool_result", "tool_use_id": "call-1", "content": "one", "is_error": false},
                 {"type": "tool_result", "tool_use_id": "call-2", "content": "two", "is_error": false},
@@ -354,6 +390,185 @@ mod tests {
                 {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgoq"}},
                 {"type": "text", "text": "</image>"}
             ])
+        );
+    }
+
+    #[test]
+    fn prepends_user_bridge_and_merges_commentary_with_tool_use_after_compaction() {
+        let call_1 = call("call-1", "alpha");
+        let request = ModelRequest::new_with_input_and_stable_prefix(
+            ModelName::new("claude-compact-test").expect("valid model"),
+            vec![
+                message(ModelMessageRole::System, "stable-instructions"),
+                message(
+                    ModelMessageRole::System,
+                    "<merry_checkpoint>summary</merry_checkpoint>",
+                ),
+                message(ModelMessageRole::Assistant, "Checking the implementation."),
+                ModelInputItem::ToolCall(call_1.clone()),
+                ModelInputItem::ToolResult(result(&call_1, "found it")),
+            ],
+            vec![tool_spec()],
+            GenerationConfig::default(),
+            1,
+        )
+        .expect("valid request");
+
+        let rendered = render_request(&request);
+
+        assert_eq!(
+            rendered["system"],
+            json!([
+                {
+                    "type": "text",
+                    "text": "stable-instructions",
+                    "cache_control": { "type": "ephemeral" }
+                },
+                {
+                    "type": "text",
+                    "text": "<merry_checkpoint>summary</merry_checkpoint>"
+                }
+            ])
+        );
+        assert_eq!(
+            rendered["messages"],
+            json!([
+                {
+                    "role": "user",
+                    "content": [{"type": "text", "text": LEADING_USER_BRIDGE_TEXT}]
+                },
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "text", "text": "Checking the implementation."},
+                        {"type": "tool_use", "id": "call-1", "name": "search", "input": {"query": "alpha"}}
+                    ]
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "call-1", "content": "found it", "is_error": false}
+                    ]
+                }
+            ])
+        );
+    }
+
+    #[test]
+    fn prepends_user_bridge_skips_reasoning_and_merges_consecutive_assistant_text() {
+        let request = ModelRequest::new_with_input_and_stable_prefix(
+            ModelName::new("claude-compact-test").expect("valid model"),
+            vec![
+                message(ModelMessageRole::System, "stable-instructions"),
+                message(
+                    ModelMessageRole::System,
+                    "<merry_checkpoint>summary</merry_checkpoint>",
+                ),
+                ModelInputItem::Reasoning(
+                    ModelReasoning::new("Internal thought before reply.").expect("valid reasoning"),
+                ),
+                message(ModelMessageRole::Assistant, "Step one complete."),
+                message(ModelMessageRole::Assistant, "Step two complete."),
+                message(ModelMessageRole::User, "Now run the test suite."),
+            ],
+            Vec::new(),
+            GenerationConfig::default(),
+            1,
+        )
+        .expect("valid request");
+
+        let rendered = render_request(&request);
+
+        assert_eq!(
+            rendered["messages"],
+            json!([
+                {
+                    "role": "user",
+                    "content": [{"type": "text", "text": LEADING_USER_BRIDGE_TEXT}]
+                },
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "text", "text": "Step one complete."},
+                        {"type": "text", "text": "Step two complete."}
+                    ]
+                },
+                {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "Now run the test suite."}]
+                }
+            ])
+        );
+    }
+
+    #[test]
+    fn merges_tool_result_and_following_user_messages_preserving_tool_result_first() {
+        let call_1 = call("call-1", "alpha");
+        let request = ModelRequest::new_with_input_and_stable_prefix(
+            ModelName::new("claude-append-compact-test").expect("valid model"),
+            vec![
+                message(ModelMessageRole::System, "stable-instructions"),
+                message(ModelMessageRole::User, "Fix the bug"),
+                ModelInputItem::ToolCall(call_1.clone()),
+                ModelInputItem::ToolResult(result(&call_1, "cargo test failed")),
+                message(ModelMessageRole::User, "Summarize the conversation above."),
+                message(ModelMessageRole::User, "Keep the failing test names."),
+            ],
+            vec![tool_spec()],
+            GenerationConfig::default(),
+            1,
+        )
+        .expect("valid request");
+
+        let rendered = render_request(&request);
+
+        assert_eq!(
+            rendered["messages"],
+            json!([
+                {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "Fix the bug"}]
+                },
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "tool_use", "id": "call-1", "name": "search", "input": {"query": "alpha"}}
+                    ]
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "call-1", "content": "cargo test failed", "is_error": false},
+                        {"type": "text", "text": "Summarize the conversation above."},
+                        {"type": "text", "text": "Keep the failing test names."}
+                    ]
+                }
+            ])
+        );
+    }
+
+    #[test]
+    fn rejects_system_only_requests_without_inserting_synthetic_user_turn() {
+        let request = ModelRequest::new_with_input_and_stable_prefix(
+            ModelName::new("claude-system-only-test").expect("valid model"),
+            vec![message(ModelMessageRole::System, "Only system")],
+            Vec::new(),
+            GenerationConfig::default(),
+            1,
+        )
+        .expect("valid request");
+
+        let error = render_anthropic_request(
+            &AnthropicProviderConfig::new("key").expect("valid config"),
+            &request,
+        )
+        .expect_err("system-only request should still be rejected");
+
+        assert!(
+            error
+                .to_string()
+                .contains("at least one user or assistant message"),
+            "unexpected error: {error}"
         );
     }
 
@@ -387,11 +602,7 @@ mod tests {
         )
         .expect("valid request");
 
-        let rendered = render_anthropic_request(
-            &AnthropicProviderConfig::new("key").expect("valid config"),
-            &request,
-        )
-        .expect("request should render");
+        let rendered = render_request(&request);
 
         assert_eq!(
             rendered["system"],
@@ -412,6 +623,39 @@ mod tests {
             rendered["tools"][1]["cache_control"],
             json!({ "type": "ephemeral" })
         );
+    }
+
+    fn render_request(request: &ModelRequest) -> Value {
+        let rendered = render_anthropic_request(
+            &AnthropicProviderConfig::new("key").expect("valid config"),
+            request,
+        )
+        .expect("request should render");
+        assert_valid_anthropic_role_sequence(&rendered);
+        rendered
+    }
+
+    fn assert_valid_anthropic_role_sequence(rendered: &Value) {
+        let messages = rendered["messages"]
+            .as_array()
+            .expect("rendered Anthropic request must contain a messages array");
+        assert!(!messages.is_empty(), "messages must not be empty");
+        assert_eq!(
+            messages[0]["role"], "user",
+            "Anthropic requires messages[0] to have role \"user\""
+        );
+        for pair in messages.windows(2) {
+            let previous = pair[0]["role"].as_str().expect("role string");
+            let next = pair[1]["role"].as_str().expect("role string");
+            assert!(
+                matches!(previous, "user" | "assistant") && matches!(next, "user" | "assistant"),
+                "unexpected Anthropic role pair: {previous} -> {next}"
+            );
+            assert_ne!(
+                previous, next,
+                "Anthropic messages must alternate roles, got consecutive {previous:?}"
+            );
+        }
     }
 
     fn message(role: ModelMessageRole, text: &str) -> ModelInputItem {

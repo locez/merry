@@ -40,9 +40,16 @@ pub(crate) struct AnthropicSystemBlock {
     pub(crate) cache_control: Option<AnthropicCacheControl>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum AnthropicMessageRole {
+    User,
+    Assistant,
+}
+
 #[derive(Debug, Serialize)]
 pub(crate) struct AnthropicMessage<'a> {
-    pub(crate) role: &'static str,
+    pub(crate) role: AnthropicMessageRole,
     pub(crate) content: Vec<AnthropicContentBlock<'a>>,
 }
 
