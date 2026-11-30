@@ -199,7 +199,9 @@ pub(crate) fn run_palette_command(
         }
         PaletteCommand::CompactContext => compact_effect(state, None),
         PaletteCommand::CopyLastResponse => copy_last_response_effect(state),
-        PaletteCommand::RenameSession => rename_session_effect(state, None),
+        // The palette has no argument field, so prompt for the name in the
+        // composer instead of failing with the usage line.
+        PaletteCommand::RenameSession => rename_session_prompt_effect(state),
         PaletteCommand::SaveSession => {
             prepare_timeline_feedback(state);
             if state.is_active_run() {
@@ -251,6 +253,14 @@ fn copy_last_response_effect(state: &mut TuiState) -> ControllerEffect {
             ControllerEffect::None
         }
     }
+}
+
+/// Closes the palette and seeds the composer with `/rename ` so the name can be
+/// typed. The slash path keeps the single validation in [`rename_session_effect`].
+fn rename_session_prompt_effect(state: &mut TuiState) -> ControllerEffect {
+    state.close_overlay();
+    state.insert_input_paste("/rename ");
+    ControllerEffect::None
 }
 
 /// Rejects a blank name and keeps the timeline feedback consistent with the

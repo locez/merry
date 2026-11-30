@@ -406,10 +406,13 @@ pub(super) async fn dispatch_effect(
         ControllerEffect::SaveSession => {
             session.set_topic_if_empty(state.first_user_input_topic());
             match session.save_now().await {
-                Ok(()) => state.push_timeline_item(TimelineItem::LocalCommand {
-                    title: "Session saved".to_owned(),
-                    body: session.metadata.session_id.as_str().to_owned(),
-                }),
+                Ok(()) => {
+                    state.set_session_topic(session.session_topic().map(str::to_owned));
+                    state.push_timeline_item(TimelineItem::LocalCommand {
+                        title: "Session saved".to_owned(),
+                        body: session.metadata.session_id.as_str().to_owned(),
+                    });
+                }
                 Err(error) => {
                     tracing::warn!(error = ?error, "explicit TUI session save failed");
                     state.push_timeline_item(TimelineItem::Diagnostic {

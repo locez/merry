@@ -68,9 +68,6 @@ pub(crate) struct TuiRuntimeSession {
     pub(crate) reasoning_effort_label: Option<String>,
     pub(crate) metadata: TuiSessionMetadata,
     metadata_written: bool,
-    /// Set once the person renames the session, so generated topics stop
-    /// overwriting the chosen name on later turns.
-    topic_renamed: bool,
     pub(crate) resumed: bool,
     pub(crate) startup_warnings: Vec<McpServerDiagnostic>,
     session: CodingSession,
@@ -326,7 +323,6 @@ pub(crate) async fn start_tui_runtime_session(
         reasoning_effort_label,
         metadata,
         metadata_written: should_resume,
-        topic_renamed: false,
         resumed: should_resume,
         startup_warnings,
         session,
@@ -611,7 +607,7 @@ impl TuiRuntimeSession {
     /// Refreshes picker metadata after an automatic runtime turn savepoint
     /// without blocking the TUI loop on background topic generation.
     pub(crate) async fn sync_metadata_on_turn_settled(&mut self, fallback_topic: Option<String>) {
-        if !self.topic_renamed {
+        if !self.metadata.topic_renamed {
             if let Some(topic) = self.session.handle().cached_session_topic().await {
                 self.metadata.topic = Some(topic);
             } else {
@@ -633,12 +629,17 @@ impl TuiRuntimeSession {
         }
     }
 
+    /// Returns the current session name, or `None` when the session has none.
+    pub(crate) fn session_topic(&self) -> Option<&str> {
+        self.metadata.topic.as_deref()
+    }
+
     /// Replaces the session name with one the person chose and persists it, so
     /// later turns stop replacing it with a generated topic.
     pub(crate) async fn rename_session(&mut self, topic: String) -> Result<String, CliError> {
         let trimmed = topic.trim();
         self.metadata.topic = Some(trimmed.to_owned());
-        self.topic_renamed = true;
+        self.metadata.topic_renamed = true;
         self.metadata.mark_active(now_unix_ms());
         write_session_metadata(&self.session_store, &self.metadata)
             .await
@@ -700,7 +701,14 @@ impl TuiRuntimeSession {
         Ok(())
     }
 
-    async fn apply_generated_topic(&mut self) {
+    /// Adopts a generated topic unless the person already named the session.
+    ///
+    /// `/save` and exit both run this before persisting, so the rename flag is
+    /// honoured on those paths as well as on turn settlement.
+    pub(crate) async fn apply_generated_topic(&mut self) {
+        if self.metadata.topic_renamed {
+            return;
+        }
         if let Some(topic) = self.session.handle().session_topic().await {
             self.metadata.topic = Some(topic);
         }

@@ -1271,3 +1271,25 @@ fn rename_without_a_name_reports_the_usage_instead_of_renaming() {
     );
     assert_timeline_feedback(&state, &["Rename failed", "Usage: /rename <name>"]);
 }
+
+#[test]
+fn palette_rename_opens_the_composer_instead_of_reporting_usage() {
+    let mut state = state();
+    state.open_command_palette();
+
+    let effect = run_palette_command(PaletteCommand::RenameSession, &mut state);
+
+    assert!(
+        state.overlay().is_none(),
+        "selecting the command should return to the composer"
+    );
+    assert_eq!(
+        state.input_mut().text(),
+        "/rename ",
+        "the composer should be seeded for the new name"
+    );
+    assert!(
+        matches!(effect, ControllerEffect::None),
+        "the palette must not fail with the usage line before the user types: {effect:?}"
+    );
+}

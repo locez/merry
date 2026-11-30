@@ -401,7 +401,7 @@ fn cockpit_rects(terminal_size: Size, state: &TuiState) -> super::layout::Timeli
             queue: pane_heights.queue,
             completion: pane_heights.completion,
             input: pane_heights.input,
-            status: render::STATUS_HEIGHT,
+            status: render::status_height(state),
         },
     )
 }
@@ -735,11 +735,13 @@ pub(crate) async fn run_controller(
                                         .ensure_metadata_written(state.first_user_input_topic())
                                         .await;
                                 }
+                                state.set_session_topic(session.session_topic().map(str::to_owned));
                             }
                             if was_active && !state.is_active_run() {
                                 session
                                     .sync_metadata_on_turn_settled(state.first_user_input_topic())
                                     .await;
+                                state.set_session_topic(session.session_topic().map(str::to_owned));
                             }
                             sync_tui_status(terminal, &herdr, &session, &state, &mut herdr_session_reported);
                             if !stream_progress || !state.is_active_run() {

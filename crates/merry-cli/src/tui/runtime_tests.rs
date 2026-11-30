@@ -269,7 +269,6 @@ async fn test_tui_runtime_session(
         reasoning_effort_label: None,
         metadata,
         metadata_written: false,
-        topic_renamed: false,
         resumed: false,
         startup_warnings: Vec::new(),
         session,
@@ -701,5 +700,61 @@ async fn rename_session_persists_the_name_and_survives_generated_topics() {
         session.metadata.topic.as_deref(),
         Some("Investigate Ark drop"),
         "generated topics must not overwrite a renamed session"
+    );
+    assert_eq!(
+        session.session_topic(),
+        Some("Investigate Ark drop"),
+        "the status bar reads the settled name through session_topic()"
+    );
+
+    // `/save` adopts a generated topic; it must not replace the chosen name.
+    session
+        .save_now()
+        .await
+        .expect("explicit save should succeed");
+    assert_eq!(
+        session.metadata.topic.as_deref(),
+        Some("Investigate Ark drop"),
+        "`/save` must not overwrite a renamed session"
+    );
+
+    // The flag lives in `meta.json`, so a resume keeps honouring the rename.
+    let written = store
+        .read_metadata(&session_id)
+        .expect("metadata read")
+        .expect("metadata should exist");
+    assert!(written.topic_renamed, "the rename flag must survive resume");
+
+    // `/save` and exit both call `apply_generated_topic` before persisting.
+    session.apply_generated_topic().await;
+    assert_eq!(
+        session.metadata.topic.as_deref(),
+        Some("Investigate Ark drop"),
+        "the save-code path must not overwrite a renamed session"
+    );
+}
+
+#[tokio::test]
+async fn settled_first_turn_exposes_a_generated_topic_to_the_status_bar() {
+    let workspace = tempfile::tempdir().expect("workspace tempdir");
+    let sessions = tempfile::tempdir().expect("sessions tempdir");
+    let provider = Arc::new(crate::testing::ScriptedProvider::new(Vec::new()));
+    let mut session = test_tui_runtime_session(
+        workspace.path(),
+        sessions.path(),
+        "untitled-tui-session",
+        provider,
+    )
+    .await;
+    assert_eq!(session.session_topic(), None);
+
+    session
+        .sync_metadata_on_turn_settled(Some("Investigate Ark drop".to_owned()))
+        .await;
+
+    assert_eq!(
+        session.session_topic(),
+        Some("Investigate Ark drop"),
+        "a first turn without a generated topic still exposes the fallback name"
     );
 }

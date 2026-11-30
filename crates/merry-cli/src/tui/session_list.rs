@@ -42,6 +42,10 @@ pub(crate) struct TuiSessionMetadata {
     pub(crate) last_active_at_unix_ms: u128,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) topic: Option<String>,
+    /// Set once the person renames the session, so generated topics and
+    /// save-on-exit stop replacing the chosen name across resumes.
+    #[serde(default)]
+    pub(crate) topic_renamed: bool,
     pub(crate) model: Option<String>,
     pub(crate) reasoning_effort: Option<String>,
     #[serde(default)]
@@ -56,6 +60,7 @@ impl TuiSessionMetadata {
             created_at_unix_ms: now_unix_ms,
             last_active_at_unix_ms: now_unix_ms,
             topic: None,
+            topic_renamed: false,
             model: None,
             reasoning_effort: None,
             headless: false,
