@@ -228,6 +228,7 @@ Supports `Agent(...)` / `await Agent.resume(...)` with session locking and expli
 
 - [`examples/config.toml`](examples/config.toml) — annotated configuration reference
 - [SANDBOX.md](SANDBOX.md) — sandbox isolation and permission model
+- [CONTRIBUTING.md](CONTRIBUTING.md) — contribution guidelines, UI screenshot requirements, and review expectations
 - [AGENTS.md](AGENTS.md) — workspace architecture, crate boundaries, and contributor standards
 
 ```bash

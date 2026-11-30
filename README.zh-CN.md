@@ -228,6 +228,7 @@ async with agent.stream("Check order A123.") as run:
 
 - [`examples/config.toml`](examples/config.toml) — 带注释的配置参考
 - [SANDBOX.md](SANDBOX.md) — 沙箱隔离与权限模型说明
+- [CONTRIBUTING.md](CONTRIBUTING.md) — 贡献指南、UI 截图要求与评审说明
 - [AGENTS.md](AGENTS.md) — 工作区架构、crate 边界与贡献规范
 
 ```bash
