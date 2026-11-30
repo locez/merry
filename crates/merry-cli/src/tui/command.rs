@@ -21,6 +21,7 @@ pub(crate) enum PaletteCommand {
     ResumeSession,
     CompactContext,
     CopyLastResponse,
+    RenameSession,
     SaveSession,
     Quit,
     TogglePlanMode,
@@ -211,6 +212,17 @@ const COMMANDS: &[CommandSpec] = &[
     )
     .with_slash("copy", "Copy the latest assistant response"),
     CommandSpec::new(
+        PaletteCommand::RenameSession,
+        "Session",
+        "Rename session",
+        None,
+    )
+    .with_slash_args(
+        "rename",
+        "name",
+        "Rename the current session shown in the status bar",
+    ),
+    CommandSpec::new(
         PaletteCommand::ShowStatus,
         "Session",
         "Show session status",
@@ -362,7 +374,7 @@ pub(crate) fn match_slash_input(input: &str) -> SlashCommandMatch<'_> {
 
 pub(crate) fn slash_help_body(keymap: &Keymap) -> String {
     let mut lines = vec![
-        "Session   /new (/clear) · /resume · /save · /stop · /exit (/quit)".to_owned(),
+        "Session   /new (/clear) · /resume · /rename · /save · /stop · /exit (/quit)".to_owned(),
         "Context   /compact [focus] · /copy · /status · /tasks · /skills ($skill)".to_owned(),
         "Workflow  /plan [prompt] · /plans · /code-review (/review) · /security-review".to_owned(),
     ];

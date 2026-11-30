@@ -269,6 +269,7 @@ async fn test_tui_runtime_session(
         reasoning_effort_label: None,
         metadata,
         metadata_written: false,
+        topic_renamed: false,
         resumed: false,
         startup_warnings: Vec::new(),
         session,
@@ -663,4 +664,42 @@ async fn live_sandbox_update_switches_between_workspace_and_host_without_restart
     );
 
     control.close().await.expect("close session");
+}
+
+#[tokio::test]
+async fn rename_session_persists_the_name_and_survives_generated_topics() {
+    let workspace = tempfile::tempdir().expect("workspace tempdir");
+    let sessions = tempfile::tempdir().expect("sessions tempdir");
+    let provider = Arc::new(crate::testing::ScriptedProvider::new(Vec::new()));
+    let mut session = test_tui_runtime_session(
+        workspace.path(),
+        sessions.path(),
+        "renamed-tui-session",
+        provider,
+    )
+    .await;
+    let session_id = session.metadata.session_id.clone();
+    let store = TuiSessionStore::new(sessions.path().to_path_buf());
+
+    let saved = session
+        .rename_session("  Investigate Ark drop  ".to_owned())
+        .await
+        .expect("rename should persist");
+    assert_eq!(saved, "Investigate Ark drop");
+
+    let written = store
+        .read_metadata(&session_id)
+        .expect("metadata read")
+        .expect("metadata should exist");
+    assert_eq!(written.topic.as_deref(), Some("Investigate Ark drop"));
+
+    // A later turn must not replace the chosen name with a generated topic.
+    session
+        .sync_metadata_on_turn_settled(Some("fallback topic".to_owned()))
+        .await;
+    assert_eq!(
+        session.metadata.topic.as_deref(),
+        Some("Investigate Ark drop"),
+        "generated topics must not overwrite a renamed session"
+    );
 }

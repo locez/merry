@@ -68,6 +68,9 @@ pub(crate) struct TuiRuntimeSession {
     pub(crate) reasoning_effort_label: Option<String>,
     pub(crate) metadata: TuiSessionMetadata,
     metadata_written: bool,
+    /// Set once the person renames the session, so generated topics stop
+    /// overwriting the chosen name on later turns.
+    topic_renamed: bool,
     pub(crate) resumed: bool,
     pub(crate) startup_warnings: Vec<McpServerDiagnostic>,
     session: CodingSession,
@@ -323,6 +326,7 @@ pub(crate) async fn start_tui_runtime_session(
         reasoning_effort_label,
         metadata,
         metadata_written: should_resume,
+        topic_renamed: false,
         resumed: should_resume,
         startup_warnings,
         session,
@@ -607,10 +611,12 @@ impl TuiRuntimeSession {
     /// Refreshes picker metadata after an automatic runtime turn savepoint
     /// without blocking the TUI loop on background topic generation.
     pub(crate) async fn sync_metadata_on_turn_settled(&mut self, fallback_topic: Option<String>) {
-        if let Some(topic) = self.session.handle().cached_session_topic().await {
-            self.metadata.topic = Some(topic);
-        } else {
-            self.metadata.set_topic_if_empty(fallback_topic);
+        if !self.topic_renamed {
+            if let Some(topic) = self.session.handle().cached_session_topic().await {
+                self.metadata.topic = Some(topic);
+            } else {
+                self.metadata.set_topic_if_empty(fallback_topic);
+            }
         }
         self.metadata.mark_active(now_unix_ms());
         match write_session_metadata(&self.session_store, &self.metadata).await {
@@ -625,6 +631,20 @@ impl TuiRuntimeSession {
                 );
             }
         }
+    }
+
+    /// Replaces the session name with one the person chose and persists it, so
+    /// later turns stop replacing it with a generated topic.
+    pub(crate) async fn rename_session(&mut self, topic: String) -> Result<String, CliError> {
+        let trimmed = topic.trim();
+        self.metadata.topic = Some(trimmed.to_owned());
+        self.topic_renamed = true;
+        self.metadata.mark_active(now_unix_ms());
+        write_session_metadata(&self.session_store, &self.metadata)
+            .await
+            .map_err(unexpected)?;
+        self.metadata_written = true;
+        Ok(trimmed.to_owned())
     }
 
     pub(crate) async fn save_on_exit(&mut self) -> Result<(), CliError> {

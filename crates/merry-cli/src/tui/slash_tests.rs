@@ -1240,3 +1240,34 @@ fn copy_slash_command_copies_latest_assistant_response_and_handles_empty_or_over
         ControllerEffect::CopyTextTooLarge
     );
 }
+
+#[test]
+fn rename_command_emits_the_trimmed_name_as_an_effect() {
+    let mut state = state();
+    state.insert_input_str("/rename   Investigate Ark drop  ");
+
+    let effect = crate::tui::command_controller::slash_input_effect(&mut state)
+        .expect("rename should produce an effect");
+
+    assert!(
+        matches!(
+            &effect,
+            ControllerEffect::RenameSession { topic } if topic == "Investigate Ark drop"
+        ),
+        "the name should be trimmed before it reaches the runtime: {effect:?}"
+    );
+}
+
+#[test]
+fn rename_without_a_name_reports_the_usage_instead_of_renaming() {
+    let mut state = state();
+    state.insert_input_str("/rename ");
+
+    let effect = crate::tui::command_controller::slash_input_effect(&mut state);
+
+    assert!(
+        matches!(effect, Some(ControllerEffect::None)),
+        "a blank name must not rename the session"
+    );
+    assert_timeline_feedback(&state, &["Rename failed", "Usage: /rename <name>"]);
+}

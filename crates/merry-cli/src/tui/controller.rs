@@ -313,6 +313,9 @@ pub(crate) enum ControllerEffect {
     Interrupt,
     PersistPreferences(TuiPreferences),
     ApplyRuntimePreferences(TuiPreferences),
+    RenameSession {
+        topic: String,
+    },
     #[cfg(feature = "web")]
     OpenSessionInBrowser,
     OpenProviderManager,

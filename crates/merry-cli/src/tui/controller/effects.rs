@@ -428,6 +428,25 @@ pub(super) async fn dispatch_effect(
                 .map_err(unexpected)?;
             Ok(None)
         }
+        ControllerEffect::RenameSession { topic } => {
+            match session.rename_session(topic).await {
+                Ok(topic) => {
+                    state.set_session_topic(Some(topic.clone()));
+                    state.push_timeline_item(TimelineItem::LocalCommand {
+                        title: "Session renamed".to_owned(),
+                        body: topic,
+                    });
+                }
+                Err(error) => {
+                    tracing::warn!(error = %error, "failed to rename TUI session");
+                    state.push_timeline_item(TimelineItem::LocalCommand {
+                        title: "Rename failed".to_owned(),
+                        body: format!("Could not save the session name: {error}"),
+                    });
+                }
+            }
+            Ok(None)
+        }
         ControllerEffect::ApplyRuntimePreferences(preferences) => {
             if let Err(error) = session.apply_preferences(&preferences).await {
                 tracing::warn!(error = %error, "failed to apply TUI runtime preferences live");

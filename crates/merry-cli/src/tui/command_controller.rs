@@ -25,6 +25,9 @@ pub(crate) fn slash_input_effect(state: &mut TuiState) -> Option<ControllerEffec
                     })
                 }
                 PaletteCommand::CompactContext => Some(compact_effect(state, owned_args)),
+                PaletteCommand::RenameSession => {
+                    Some(rename_session_effect(state, owned_args.as_deref()))
+                }
                 PaletteCommand::CodeReview => Some(workflow_submit_effect(
                     state,
                     CodingWorkflowCommand::CodeReview,
@@ -196,6 +199,7 @@ pub(crate) fn run_palette_command(
         }
         PaletteCommand::CompactContext => compact_effect(state, None),
         PaletteCommand::CopyLastResponse => copy_last_response_effect(state),
+        PaletteCommand::RenameSession => rename_session_effect(state, None),
         PaletteCommand::SaveSession => {
             prepare_timeline_feedback(state);
             if state.is_active_run() {
@@ -246,6 +250,22 @@ fn copy_last_response_effect(state: &mut TuiState) -> ControllerEffect {
             );
             ControllerEffect::None
         }
+    }
+}
+
+/// Rejects a blank name and keeps the timeline feedback consistent with the
+/// other slash commands that report why they cannot run.
+fn rename_session_effect(state: &mut TuiState, name: Option<&str>) -> ControllerEffect {
+    prepare_timeline_feedback(state);
+    let Some(name) = name.map(str::trim).filter(|name| !name.is_empty()) else {
+        state.push_timeline_item(TimelineItem::LocalCommand {
+            title: "Rename failed".to_owned(),
+            body: "Usage: /rename <name>".to_owned(),
+        });
+        return ControllerEffect::None;
+    };
+    ControllerEffect::RenameSession {
+        topic: name.to_owned(),
     }
 }
 
