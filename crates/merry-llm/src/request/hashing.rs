@@ -69,12 +69,9 @@ pub(super) fn stable_input_prefix_hash(
         .iter()
         .map(|item| stable_chunk("input", item))
         .collect::<Vec<_>>();
-    let mut tool_chunks = tools
-        .iter()
-        .map(|tool| stable_chunk("tool", tool))
-        .collect::<Vec<_>>();
-    tool_chunks.sort();
-    chunks.extend(tool_chunks);
+    // Preserve provider-visible tool registration order: reordering `tools`
+    // invalidates provider KV caches even when the tool set is unchanged.
+    chunks.extend(tools.iter().map(|tool| stable_chunk("tool", tool)));
     if let Some(response_format) = response_format {
         chunks.push(stable_chunk("response_format", response_format));
     }

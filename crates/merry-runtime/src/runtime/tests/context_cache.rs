@@ -514,3 +514,110 @@ async fn compaction_preserves_native_tool_items_and_indexes_only_covered_evidenc
         "the live tool items stay in the request; the directive does not copy them"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn transcript_prefix_stays_byte_identical_when_plan_control_and_activated_memory_change() {
+    let checkpoint_text = "fixed checkpoint before transcript";
+    let memory_turn_two = activated_memory(
+        "memory-turn-two",
+        "Activated only on turn two.",
+        "memory-turn-two-artifact",
+    );
+    let memory_turn_three = activated_memory(
+        "memory-turn-three",
+        "Activated only on turn three.",
+        "memory-turn-three-artifact",
+    );
+    let source = ScriptedMemoryActivationSource::new(vec![
+        Vec::new(),
+        vec![memory_turn_two],
+        vec![memory_turn_three],
+    ]);
+    let provider = RecordingModelProvider::new();
+    let runtime = runtime_with_provider_and_memory_source(
+        "runtime-transcript-prefix-stability",
+        provider.clone(),
+        source,
+    );
+    runtime
+        .inner
+        .session
+        .try_lock()
+        .expect("session lock should be free")
+        .set_compacted_checkpoint(
+            CompactedCheckpoint::new(checkpoint_text).expect("valid checkpoint"),
+        );
+
+    collect_step(
+        &runtime,
+        "First turn establishes history.",
+        StepContext::default(),
+    )
+    .await;
+
+    runtime
+        .set_plan_mode(true, false)
+        .await
+        .expect("plan mode enables");
+    runtime.activate_pending_plan_mode_for_prompt().await;
+    collect_step(
+        &runtime,
+        "Second turn with plan and memory v1.",
+        StepContext::default(),
+    )
+    .await;
+
+    runtime
+        .set_plan_mode(false, false)
+        .await
+        .expect("plan mode disables");
+    collect_step(
+        &runtime,
+        "Third turn after plan exit and memory v2.",
+        StepContext::default(),
+    )
+    .await;
+
+    let requests = provider.recorded_requests();
+    assert_eq!(requests.len(), 3);
+
+    // Every request after turn 1 must preserve the exact byte-identical prefix
+    // through the first turn's transcript (stable prefix + checkpoint + turn 1
+    // user/assistant messages), even though `plan_control` and per-turn
+    // `compiled_context` mutated between turns 2 and 3.
+    let turn_two_input = requests[1].input();
+    let turn_three_input = requests[2].input();
+    let turn_one_user_index = turn_two_input
+        .iter()
+        .position(|item| {
+            matches!(
+                item,
+                merry_llm::ModelInputItem::Message(message)
+                    if message.content().as_text() == "First turn establishes history."
+            )
+        })
+        .expect("turn 2 should contain turn 1 user message");
+    // Turn 1 recorded user + assistant text in transcript; both precede turn 2's
+    // volatile plan_control and compiled_context slots.
+    let turn_one_transcript_end = turn_one_user_index + 1;
+    assert_eq!(
+        &turn_two_input[..=turn_one_transcript_end],
+        &turn_three_input[..=turn_one_transcript_end],
+        "stable prefix, checkpoint, and prior transcript must stay byte-identical when plan_control and activated memory mutate"
+    );
+
+    let turn_two_context_index = turn_two_input
+        .iter()
+        .position(|item| {
+            matches!(
+                item,
+                merry_llm::ModelInputItem::Message(message)
+                    if message.content().as_text().contains("Activated only on turn two.")
+            )
+        })
+        .expect("turn 2 should include its activated memory");
+    assert!(
+        turn_two_context_index > turn_one_transcript_end,
+        "volatile compiled_context must appear after prior transcript"
+    );
+}

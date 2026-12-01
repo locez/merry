@@ -58,20 +58,51 @@ pub(crate) struct AnthropicMessage<'a> {
 pub(crate) enum AnthropicContentBlock<'a> {
     Text {
         text: Cow<'a, str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<AnthropicCacheControl>,
     },
     Image {
         source: AnthropicImageSource,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<AnthropicCacheControl>,
     },
     ToolUse {
         id: &'a str,
         name: &'a str,
         input: &'a serde_json::Map<String, Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<AnthropicCacheControl>,
     },
     ToolResult {
         tool_use_id: &'a str,
         content: &'a str,
         is_error: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<AnthropicCacheControl>,
     },
+}
+
+impl AnthropicContentBlock<'_> {
+    pub(crate) fn set_cache_control(&mut self, cache_control: AnthropicCacheControl) {
+        match self {
+            Self::Text {
+                cache_control: slot,
+                ..
+            }
+            | Self::Image {
+                cache_control: slot,
+                ..
+            }
+            | Self::ToolUse {
+                cache_control: slot,
+                ..
+            }
+            | Self::ToolResult {
+                cache_control: slot,
+                ..
+            } => *slot = Some(cache_control),
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]

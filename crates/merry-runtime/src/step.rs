@@ -96,10 +96,14 @@ impl Default for StepContext {
     }
 }
 
-/// Ordered dynamic context slots appended after the immutable session prefix.
+/// Ordered dynamic context slots compiled around the session transcript.
 ///
-/// Slot order is part of the deterministic provider-request contract:
-/// `memory_context | checkpoint | task_anchor | plan_control | compiled_context`.
+/// Session-stable slots (`memory_context`, `checkpoint`, `task_anchor`) sit
+/// immediately after the immutable prefix and before `transcript`.
+/// Turn-volatile slots (`plan_control`, `compiled_context`) sit after
+/// `transcript` and before the current user input so todo updates, plan
+/// reminders, and per-turn memory activation do not invalidate the cached
+/// multi-turn transcript prefix.
 pub(crate) struct DynamicContextSlots<'a> {
     pub(crate) memory_context: Option<&'a str>,
     pub(crate) task_anchor: Option<&'a TaskAnchor>,
@@ -199,27 +203,18 @@ pub(crate) fn compile_stable_prefix_items(
     Ok(items)
 }
 
-fn append_dynamic_slot_items(
+fn append_leading_dynamic_slots(
     messages: &mut Vec<ModelInputItem>,
-    slots: DynamicContextSlots<'_>,
+    slots: &DynamicContextSlots<'_>,
 ) -> Result<(), merry_llm::ModelError> {
-    let DynamicContextSlots {
-        memory_context,
-        task_anchor,
-        plan_control,
-        context,
-    } = slots;
-    let checkpoint_snapshot = context.checkpoint_snapshot();
-    let context_body_snapshot = context.body_snapshot();
+    let checkpoint_snapshot = slots.context.checkpoint_snapshot();
     messages.reserve(
-        usize::from(memory_context.is_some())
+        usize::from(slots.memory_context.is_some())
             + usize::from(!checkpoint_snapshot.is_empty())
-            + usize::from(task_anchor.is_some())
-            + usize::from(plan_control.is_some())
-            + usize::from(!context_body_snapshot.is_empty()),
+            + usize::from(slots.task_anchor.is_some()),
     );
 
-    if let Some(memory_context) = memory_context.filter(|text| !text.is_empty()) {
+    if let Some(memory_context) = slots.memory_context.filter(|text| !text.is_empty()) {
         let memory_text = render_prompt_block("merry_memory_context", memory_context);
         messages.push(ModelInputItem::Message(ModelMessage::new(
             ModelMessageRole::System,
@@ -235,7 +230,7 @@ fn append_dynamic_slot_items(
         )?));
     }
 
-    if let Some(task_anchor) = task_anchor {
+    if let Some(task_anchor) = slots.task_anchor {
         let task_anchor_text = task_anchor.to_dynamic_control_message_text();
         let task_anchor_text = render_prompt_block("merry_task_anchor", &task_anchor_text);
         messages.push(ModelInputItem::Message(ModelMessage::new(
@@ -244,7 +239,19 @@ fn append_dynamic_slot_items(
         )?));
     }
 
-    if let Some(plan_control) = plan_control {
+    Ok(())
+}
+
+fn append_turn_dynamic_slots(
+    messages: &mut Vec<ModelInputItem>,
+    slots: &DynamicContextSlots<'_>,
+) -> Result<(), merry_llm::ModelError> {
+    let context_body_snapshot = slots.context.body_snapshot();
+    messages.reserve(
+        usize::from(slots.plan_control.is_some()) + usize::from(!context_body_snapshot.is_empty()),
+    );
+
+    if let Some(plan_control) = slots.plan_control {
         messages.push(ModelInputItem::Message(ModelMessage::new(
             ModelMessageRole::System,
             ModelContent::text(plan_control)?,
@@ -275,17 +282,22 @@ pub(crate) fn compile_step_model_request(
         generation_config,
     } = parts;
 
-    // Keep provider prompt projection allowlisted and ordered: the shared
-    // stable prefix, ordered dynamic context slots, prior ordered transcript,
-    // then current user or loop-control input.
+    // Keep provider prompt projection allowlisted and cache-ordered:
+    // 1. immutable session stable prefix
+    // 2. session/checkpoint-scoped dynamic slots (memory_context, checkpoint, task_anchor)
+    // 3. prior ordered transcript (preserved byte-identical across turns)
+    // 4. turn-volatile dynamic slots (plan_control, compiled_context)
+    // 5. current user or loop-control input
     let mut messages = compile_stable_prefix_items(stable_prefix)?;
     let stable_prefix_message_count = messages.len();
-    append_dynamic_slot_items(&mut messages, dynamic_slots)?;
+    append_leading_dynamic_slots(&mut messages, &dynamic_slots)?;
     messages.reserve(transcript.len() + input.user_messages_for_request().len());
 
     for item in transcript {
         messages.push(model_input_from_transcript_snapshot(item)?);
     }
+
+    append_turn_dynamic_slots(&mut messages, &dynamic_slots)?;
 
     for message in input.user_messages_for_request() {
         messages.push(ModelInputItem::Message(ModelMessage::new(

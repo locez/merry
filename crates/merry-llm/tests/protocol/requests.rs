@@ -67,6 +67,18 @@ fn model_request_stable_prefix_hash_tracks_base_instructions_and_tools() {
             system_message("Base runtime instructions."),
             user_message("Use tools for request two."),
         ],
+        vec![named_tool("search_notes"), named_tool("read_file")],
+        Vec::new(),
+        GenerationConfig::default(),
+        1,
+    )
+    .expect("valid request");
+    let reordered_tools = ModelRequest::new_with_continuations_and_stable_prefix(
+        model.clone(),
+        vec![
+            system_message("Base runtime instructions."),
+            user_message("Use tools for request one."),
+        ],
         vec![named_tool("read_file"), named_tool("search_notes")],
         Vec::new(),
         GenerationConfig::default(),
@@ -123,6 +135,16 @@ fn model_request_stable_prefix_hash_tracks_base_instructions_and_tools() {
     assert_ne!(
         first.stable_prefix_hash(),
         changed_tool_profile.stable_prefix_hash()
+    );
+    assert_eq!(
+        first.tool_profile_hash(),
+        reordered_tools.tool_profile_hash(),
+        "tool_profile_hash tracks the unordered tool set identity"
+    );
+    assert_ne!(
+        first.stable_prefix_hash(),
+        reordered_tools.stable_prefix_hash(),
+        "reordering provider-visible tools breaks KV cache and must change stable_prefix_hash"
     );
 }
 

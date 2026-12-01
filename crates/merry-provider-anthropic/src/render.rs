@@ -20,9 +20,24 @@ pub(crate) fn render_anthropic_request(
     request: &ModelRequest,
 ) -> Result<Value, AnthropicProviderError> {
     let stable_prefix_len = request.stable_prefix_item_count();
+    // Only hoist leading System items (before the first non-System transcript
+    // or user item) into Anthropic's top-level `system` array. Post-transcript
+    // System items (turn-volatile plan/todo/context slots) stay in-place inside
+    // `messages` so mutating them never invalidates the cached `system` prefix
+    // or prior conversation history.
+    let leading_system_end = request
+        .input()
+        .iter()
+        .position(|item| {
+            !matches!(
+                item,
+                ModelInputItem::Message(message) if message.role() == ModelMessageRole::System
+            )
+        })
+        .unwrap_or(request.input().len());
     let mut stable_system = Vec::new();
     let mut dynamic_system = Vec::new();
-    for (index, item) in request.input().iter().enumerate() {
+    for (index, item) in request.input()[..leading_system_end].iter().enumerate() {
         if let ModelInputItem::Message(message) = item
             && message.role() == ModelMessageRole::System
         {
@@ -48,7 +63,7 @@ pub(crate) fn render_anthropic_request(
             cache_control: None,
         });
     }
-    let messages = render_messages(request);
+    let messages = render_messages(&request.input()[leading_system_end..]);
     if messages.is_empty() {
         return Err(AnthropicProviderError::invalid_request(
             "Anthropic request must contain at least one user or assistant message",
@@ -110,15 +125,20 @@ pub(crate) fn render_anthropic_request(
 /// use the `"user"` role.
 const LEADING_USER_BRIDGE_TEXT: &str = "Continue from the session context above.";
 
-fn render_messages<'a>(request: &'a ModelRequest) -> Vec<AnthropicMessage<'a>> {
+fn render_messages<'a>(input: &'a [ModelInputItem]) -> Vec<AnthropicMessage<'a>> {
     let mut messages = Vec::new();
-    let mut items = request.input().iter().peekable();
+    let mut items = input.iter().peekable();
+    let mut saw_trailing_system = false;
+    let mut history_cache_breakpoint: Option<(usize, usize)> = None;
     while let Some(item) = items.next() {
         match item {
             ModelInputItem::Message(message) => {
+                if message.role() == ModelMessageRole::System && !saw_trailing_system {
+                    saw_trailing_system = true;
+                    history_cache_breakpoint = last_content_block_position(&messages);
+                }
                 let role = match message.role() {
-                    ModelMessageRole::System => continue,
-                    ModelMessageRole::User => AnthropicMessageRole::User,
+                    ModelMessageRole::System | ModelMessageRole::User => AnthropicMessageRole::User,
                     ModelMessageRole::Assistant => AnthropicMessageRole::Assistant,
                 };
                 if message.content().has_images() {
@@ -133,6 +153,7 @@ fn render_messages<'a>(request: &'a ModelRequest) -> Vec<AnthropicMessage<'a>> {
                         role,
                         std::iter::once(AnthropicContentBlock::Text {
                             text: Cow::Borrowed(message.content().as_text()),
+                            cache_control: None,
                         }),
                     );
                 }
@@ -146,6 +167,7 @@ fn render_messages<'a>(request: &'a ModelRequest) -> Vec<AnthropicMessage<'a>> {
                         id: call.id().as_str(),
                         name: call.name().as_str(),
                         input: call.arguments().as_object(),
+                        cache_control: None,
                     }),
                 );
             }
@@ -166,13 +188,41 @@ fn render_messages<'a>(request: &'a ModelRequest) -> Vec<AnthropicMessage<'a>> {
             }
         }
     }
+
+    // Mark one ephemeral conversation-history cache breakpoint so multi-turn
+    // sessions reuse cached history on Anthropic without exceeding the 4-block
+    // limit (`tools.last()` + `system[0]` + 1 history block <= 3).
+    // When post-transcript volatile System slots exist, pin the breakpoint right
+    // before them so mutating todos/plan reminders/memory does not bust cache.
+    let breakpoint = if saw_trailing_system {
+        history_cache_breakpoint
+    } else if messages.len() >= 2 {
+        last_content_block_position(&messages)
+    } else {
+        None
+    };
+    if let Some((message_index, block_index)) = breakpoint
+        && let Some(block) = messages
+            .get_mut(message_index)
+            .and_then(|message| message.content.get_mut(block_index))
+    {
+        block.set_cache_control(AnthropicCacheControl::ephemeral());
+    }
+
     messages
+}
+
+fn last_content_block_position(messages: &[AnthropicMessage<'_>]) -> Option<(usize, usize)> {
+    let message_index = messages.len().checked_sub(1)?;
+    let block_index = messages[message_index].content.len().checked_sub(1)?;
+    Some((message_index, block_index))
 }
 
 fn render_content_part(part: &ModelContentPart) -> AnthropicContentBlock<'_> {
     match part {
         ModelContentPart::Text { text } => AnthropicContentBlock::Text {
             text: Cow::Borrowed(text),
+            cache_control: None,
         },
         ModelContentPart::Image { image } => AnthropicContentBlock::Image {
             source: AnthropicImageSource {
@@ -180,6 +230,7 @@ fn render_content_part(part: &ModelContentPart) -> AnthropicContentBlock<'_> {
                 media_type: "image/png",
                 data: STANDARD.encode(image.png_bytes()),
             },
+            cache_control: None,
         },
     }
 }
@@ -193,6 +244,7 @@ fn append_tool_result<'a>(
         tool_use_id: result.call_id().as_str(),
         content: result.content().as_str(),
         is_error: result.status() == ToolCallResultStatus::Failed,
+        cache_control: None,
     });
     append_tool_result_images(image_blocks, result);
 }
@@ -213,6 +265,7 @@ fn append_blocks<'a>(
             role: AnthropicMessageRole::User,
             content: vec![AnthropicContentBlock::Text {
                 text: Cow::Borrowed(LEADING_USER_BRIDGE_TEXT),
+                cache_control: None,
             }],
         });
     }
@@ -235,6 +288,7 @@ fn append_tool_result_images<'a>(
     for image in result.images() {
         content.push(AnthropicContentBlock::Text {
             text: Cow::Owned(format!("<image name={}>", image.label())),
+            cache_control: None,
         });
         content.push(AnthropicContentBlock::Image {
             source: AnthropicImageSource {
@@ -242,9 +296,11 @@ fn append_tool_result_images<'a>(
                 media_type: "image/png",
                 data: STANDARD.encode(image.png_bytes()),
             },
+            cache_control: None,
         });
         content.push(AnthropicContentBlock::Text {
             text: Cow::Borrowed("</image>"),
+            cache_control: None,
         });
     }
 }
@@ -388,7 +444,7 @@ mod tests {
                 {"type": "tool_result", "tool_use_id": "call-2", "content": "two", "is_error": false},
                 {"type": "text", "text": "<image name=browser-snapshot.png>"},
                 {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgoq"}},
-                {"type": "text", "text": "</image>"}
+                {"type": "text", "text": "</image>", "cache_control": {"type": "ephemeral"}}
             ])
         );
     }
@@ -447,7 +503,7 @@ mod tests {
                 {
                     "role": "user",
                     "content": [
-                        {"type": "tool_result", "tool_use_id": "call-1", "content": "found it", "is_error": false}
+                        {"type": "tool_result", "tool_use_id": "call-1", "content": "found it", "is_error": false, "cache_control": {"type": "ephemeral"}}
                     ]
                 }
             ])
@@ -495,7 +551,7 @@ mod tests {
                 },
                 {
                     "role": "user",
-                    "content": [{"type": "text", "text": "Now run the test suite."}]
+                    "content": [{"type": "text", "text": "Now run the test suite.", "cache_control": {"type": "ephemeral"}}]
                 }
             ])
         );
@@ -540,7 +596,7 @@ mod tests {
                     "content": [
                         {"type": "tool_result", "tool_use_id": "call-1", "content": "cargo test failed", "is_error": false},
                         {"type": "text", "text": "Summarize the conversation above."},
-                        {"type": "text", "text": "Keep the failing test names."}
+                        {"type": "text", "text": "Keep the failing test names.", "cache_control": {"type": "ephemeral"}}
                     ]
                 }
             ])
@@ -622,6 +678,116 @@ mod tests {
         assert_eq!(
             rendered["tools"][1]["cache_control"],
             json!({ "type": "ephemeral" })
+        );
+    }
+
+    #[test]
+    fn keeps_post_transcript_system_slots_in_messages_after_history_cache_breakpoint() {
+        let request_turn_two = ModelRequest::new_with_input_and_stable_prefix(
+            ModelName::new("claude-cache-test").expect("valid model"),
+            vec![
+                message(ModelMessageRole::System, "stable-instructions"),
+                message(
+                    ModelMessageRole::System,
+                    "<merry_checkpoint>frozen-summary</merry_checkpoint>",
+                ),
+                message(ModelMessageRole::User, "First request"),
+                message(ModelMessageRole::Assistant, "First reply"),
+                message(
+                    ModelMessageRole::System,
+                    "<merry_plan_control>todo v1</merry_plan_control>",
+                ),
+                message(ModelMessageRole::User, "Second request"),
+            ],
+            vec![tool_spec()],
+            GenerationConfig::default(),
+            1,
+        )
+        .expect("valid request");
+        let request_turn_three = ModelRequest::new_with_input_and_stable_prefix(
+            ModelName::new("claude-cache-test").expect("valid model"),
+            vec![
+                message(ModelMessageRole::System, "stable-instructions"),
+                message(
+                    ModelMessageRole::System,
+                    "<merry_checkpoint>frozen-summary</merry_checkpoint>",
+                ),
+                message(ModelMessageRole::User, "First request"),
+                message(ModelMessageRole::Assistant, "First reply"),
+                message(ModelMessageRole::User, "Second request"),
+                message(ModelMessageRole::Assistant, "Second reply"),
+                message(
+                    ModelMessageRole::System,
+                    "<merry_plan_control>todo v2</merry_plan_control>",
+                ),
+                message(ModelMessageRole::User, "Third request"),
+            ],
+            vec![tool_spec()],
+            GenerationConfig::default(),
+            1,
+        )
+        .expect("valid request");
+
+        let rendered_two = render_request(&request_turn_two);
+        let rendered_three = render_request(&request_turn_three);
+
+        // `system` stays byte-identical because post-transcript volatile System
+        // slots are NOT hoisted back into `system[1]`.
+        assert_eq!(rendered_two["system"], rendered_three["system"]);
+        assert_eq!(
+            rendered_two["system"],
+            json!([
+                {
+                    "type": "text",
+                    "text": "stable-instructions",
+                    "cache_control": { "type": "ephemeral" }
+                },
+                {
+                    "type": "text",
+                    "text": "<merry_checkpoint>frozen-summary</merry_checkpoint>"
+                }
+            ])
+        );
+        // The history cache breakpoint sits on `First reply`, right before the
+        // volatile `<merry_plan_control>` block, so turn 3's prefix matches up
+        // through `First reply` without being busted by `todo v1` -> `todo v2`.
+        assert_eq!(
+            rendered_two["messages"],
+            json!([
+                {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "First request"}]
+                },
+                {
+                    "role": "assistant",
+                    "content": [{
+                        "type": "text",
+                        "text": "First reply",
+                        "cache_control": { "type": "ephemeral" }
+                    }]
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "<merry_plan_control>todo v1</merry_plan_control>"},
+                        {"type": "text", "text": "Second request"}
+                    ]
+                }
+            ])
+        );
+        assert_eq!(
+            rendered_three["messages"][0], rendered_two["messages"][0],
+            "leading user turn stays identical"
+        );
+        assert_eq!(
+            rendered_three["messages"][1]["content"][0]["text"],
+            rendered_two["messages"][1]["content"][0]["text"],
+            "cached assistant history turn stays identical"
+        );
+        assert_eq!(
+            rendered_three["messages"][3]["content"][0]["cache_control"],
+            json!({ "type": "ephemeral" }),
+            "turn 3 advances the history breakpoint to Second reply"
         );
     }
 
