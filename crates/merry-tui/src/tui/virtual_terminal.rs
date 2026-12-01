@@ -9,8 +9,8 @@ use crate::{
     program_status::ProgramStatusTracker,
     tui::{
         terminal::{
-            ColorSupport, TerminalBackend, TerminalEvent, draw_synchronized, write_enter_sequences,
-            write_leave_sequences,
+            ColorSupport, TerminalBackend, TerminalEvent, draw_synchronized,
+            write_virtual_enter_sequences, write_virtual_leave_sequences,
         },
         vt_input::VtInputParser,
     },
@@ -305,7 +305,7 @@ impl VirtualTerminalTransport {
         let writer = VirtualTerminalWriter::new(output);
         let backend = TerminalBackend::new_virtual(writer, config.color_support, size.clone());
         let mut terminal = Terminal::new(backend)?;
-        write_enter_sequences(
+        write_virtual_enter_sequences(
             terminal.backend_mut(),
             config.mouse_capture,
             config.kitty_keyboard,
@@ -453,7 +453,7 @@ impl VirtualTerminalTransport {
 
     pub(crate) fn cleanup(&mut self, program_status: &mut ProgramStatusTracker) {
         program_status.clear(self.terminal.backend_mut());
-        write_leave_sequences(
+        write_virtual_leave_sequences(
             self.terminal.backend_mut(),
             self.mouse_capture,
             self.kitty_keyboard,

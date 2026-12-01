@@ -67,6 +67,8 @@ jobs:
           shared-key: "merry-uniffi-macos"
 
       - name: Build merry-uniffi (macOS debug, system sqlite3)
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "14.0"
         run: cargo build -p merry-uniffi --lib --no-default-features --features tui,syntax-highlight,bash-ast
 
       - name: Run Swift SDK tests

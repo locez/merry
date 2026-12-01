@@ -11,6 +11,7 @@ use crate::{
     },
 };
 use crossterm::{
+    Command,
     cursor::{Hide, SetCursorStyle, Show},
     event::{
         DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
@@ -439,6 +440,60 @@ pub(crate) fn write_enter_sequences(
         let _ = execute!(writer, SetCursorStyle::BlinkingBar);
     }
     Ok(())
+}
+
+/// Emits pure ANSI/VT enter sequences into a virtual terminal byte stream on
+/// all platforms without invoking platform console APIs (such as Win32
+/// `SetConsoleMode` for `EnableMouseCapture`).
+pub(crate) fn write_virtual_enter_sequences(
+    writer: &mut impl Write,
+    mouse_capture: bool,
+    kitty_keyboard: bool,
+) -> io::Result<()> {
+    let mut ansi = String::with_capacity(96);
+    push_ansi_command(&mut ansi, EnterAlternateScreen);
+    push_ansi_command(&mut ansi, EnableBracketedPaste);
+    push_ansi_command(&mut ansi, Hide);
+    if mouse_capture {
+        push_ansi_command(&mut ansi, EnableMouseCapture);
+    }
+    if kitty_keyboard {
+        push_ansi_command(
+            &mut ansi,
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES),
+        );
+    }
+    push_ansi_command(&mut ansi, SetCursorStyle::BlinkingBar);
+    writer.write_all(ansi.as_bytes())?;
+    writer.flush()
+}
+
+/// Emits pure ANSI/VT restore sequences matching
+/// [`write_virtual_enter_sequences`] into a virtual terminal byte stream.
+pub(crate) fn write_virtual_leave_sequences(
+    writer: &mut impl Write,
+    mouse_capture: bool,
+    kitty_keyboard: bool,
+) {
+    let mut ansi = String::with_capacity(96);
+    if kitty_keyboard {
+        push_ansi_command(&mut ansi, PopKeyboardEnhancementFlags);
+    }
+    push_ansi_command(&mut ansi, SetCursorStyle::DefaultUserShape);
+    if mouse_capture {
+        push_ansi_command(&mut ansi, DisableMouseCapture);
+    }
+    push_ansi_command(&mut ansi, EndSynchronizedUpdate);
+    push_ansi_command(&mut ansi, Show);
+    push_ansi_command(&mut ansi, DisableBracketedPaste);
+    push_ansi_command(&mut ansi, LeaveAlternateScreen);
+    let _ = writer
+        .write_all(ansi.as_bytes())
+        .and_then(|()| writer.flush());
+}
+
+fn push_ansi_command(buffer: &mut String, command: impl Command) {
+    let _ = command.write_ansi(buffer);
 }
 
 /// Emits terminal restore sequences matching [`write_enter_sequences`].

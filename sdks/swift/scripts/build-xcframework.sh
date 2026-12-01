@@ -32,6 +32,12 @@ OUT_DIR="${MERRY_XCFRAMEWORK_OUT:-${SWIFT_SDK_DIR}/build}"
 SLICES="${MERRY_XCFRAMEWORK_SLICES:-ios,ios-sim,macos}"
 UPDATE_BINDINGS="${MERRY_UPDATE_BINDINGS:-0}"
 
+# Align Rust and C build-script deployment targets with sdks/swift/Package.swift
+# (.iOS(.v17), .macOS(.v14)) so Clang-built C crates (aws-lc-sys, onig_sys,
+# tree-sitter) and Rust objects agree on SDK symbol availability (e.g. ___chkstk_darwin).
+export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-17.0}"
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
+
 if [[ "${PROFILE}" == "debug" ]]; then
   CARGO_PROFILE_ARGS=()
   TARGET_SUBDIR="debug"
@@ -46,15 +52,16 @@ has_slice() {
 
 build_target() {
   local target="$1"
-  echo "==> Building merry-uniffi for ${target} (profile=${PROFILE}, features=${FEATURES})..."
-  cargo build \
+  echo "==> Building merry-uniffi staticlib for ${target} (profile=${PROFILE}, features=${FEATURES})..."
+  cargo rustc \
     --manifest-path "${REPO_ROOT}/Cargo.toml" \
     -p merry-uniffi \
     --lib \
     --no-default-features \
     --features "${FEATURES}" \
     --target "${target}" \
-    ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"}
+    ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"} \
+    -- --crate-type staticlib
 }
 
 WORK_DIR="$(mktemp -d)"

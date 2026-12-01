@@ -244,7 +244,12 @@ fn schema_version(connection: &Connection) -> Result<i64, SearchIndexError> {
 }
 
 fn configure(connection: &Connection) -> Result<(), SearchIndexError> {
-    connection.busy_timeout(BUSY_TIMEOUT)?;
+    // Use `PRAGMA busy_timeout` instead of `Connection::busy_timeout`:
+    // rusqlite 0.43 calls `sqlite3_set_clientdata` (SQLite 3.44+) inside
+    // `busy_timeout`, which is missing from Apple's system `libsqlite3` on
+    // macOS and iOS when `bundled-sqlite` is disabled.
+    let timeout_ms = i64::try_from(BUSY_TIMEOUT.as_millis()).unwrap_or(i64::MAX);
+    connection.pragma_update(None, "busy_timeout", timeout_ms)?;
     connection.pragma_update(None, "journal_mode", "WAL")?;
     Ok(())
 }
