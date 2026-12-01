@@ -1,0 +1,69 @@
+import Foundation
+import Testing
+@testable import Merry
+
+@Suite("Hook & Settings Wire Serialization")
+struct HookSerializationTests {
+    @Test func decodeHookInvocationAndEncodeDecisions() throws {
+        let invocationJSON = """
+        {
+          "id": "hook-1",
+          "request": {
+            "point": "before_model_step",
+            "session_id": "s-1",
+            "model_turn": 1,
+            "max_model_turns": 8,
+            "session_usage": null,
+            "generation_config": {
+              "max_output_tokens": 1024,
+              "parallel_tool_calls": "enabled"
+            }
+          }
+        }
+        """
+        let invocation = try JSONDecoder().decode(HookInvocation.self, from: Data(invocationJSON.utf8))
+        #expect(invocation.id == "hook-1")
+        guard case let .beforeModelStep(ctx) = invocation.request else {
+            Issue.record("Expected beforeModelStep context")
+            return
+        }
+        #expect(ctx.sessionID == "s-1")
+        #expect(ctx.generationConfig.maxOutputTokens == 1024)
+        #expect(ctx.generationConfig.parallelToolCalls == .enabled)
+
+        let decision = HookDecision.beforeModelStep(
+            .continue(
+                generationOverride: GenerationConfig(
+                    maxOutputTokens: 2048,
+                    parallelToolCalls: .disabled,
+                    reasoningEffort: "high"
+                ),
+                dynamicSteeringNote: "Be concise.",
+                forceCompact: false
+            )
+        )
+        let encoded = try decision.toWireJSON()
+        let obj = try decodeJSONObject(encoded)
+        #expect(obj["point"] == .string("before_model_step"))
+        #expect(obj["action"] == .string("continue"))
+        #expect(obj["dynamic_steering_note"] == .string("Be concise."))
+        #expect(obj["force_compact"] == .bool(false))
+        let genObj = try #require(obj["generation_override"]?.objectValue)
+        #expect(genObj["max_output_tokens"] == .int(2048))
+        #expect(genObj["parallel_tool_calls"] == .string("disabled"))
+        #expect(genObj["store"] == nil)
+    }
+
+    @Test func interactiveSettingsUpdateTriStateEncoding() throws {
+        let update = InteractiveSettingsUpdate(
+            contextWindowTokens: .clear,
+            compactionProvider: .unchanged,
+            maxParallelToolCalls: 4
+        )
+        let encoded = try update.toWireJSON()
+        let obj = try decodeJSONObject(encoded)
+        #expect(obj["context_window_tokens"] == .null)
+        #expect(obj["compaction_provider"] == nil)
+        #expect(obj["max_parallel_tool_calls"] == .int(4))
+    }
+}

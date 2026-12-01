@@ -35,6 +35,12 @@ __pycache__/
 dist/
 build/
 
+# SwiftPM and Apple XCFramework build outputs.
+.build/
+.swiftpm/
+*.xcframework/
+*.xcframework.zip
+
 # Editor and OS noise.
 .DS_Store
 *.swp

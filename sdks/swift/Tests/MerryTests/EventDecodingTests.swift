@@ -1,0 +1,177 @@
+import Foundation
+import Testing
+@testable import Merry
+
+@Suite("RuntimeEvent & RunResult Decoding")
+struct EventDecodingTests {
+    @Test func decodeKnownRuntimeEvents() throws {
+        let samples: [(String, (RuntimeEvent) -> Bool)] = [
+            (
+                #"{"type":"session_started","source":{"session_id":"s-1","sequence":1}}"#,
+                { event in
+                    if case let .sessionStarted(source) = event {
+                        return source == EventSource(sessionID: "s-1", sequence: 1)
+                    }
+                    return false
+                }
+            ),
+            (
+                #"{"type":"assistant_message_delta","delta":"hel","source":{"session_id":"s-1","sequence":2}}"#,
+                { event in
+                    if case let .assistantMessageDelta(delta, _) = event {
+                        return delta == "hel" && event.isTransient
+                    }
+                    return false
+                }
+            ),
+            (
+                #"{"type":"assistant_message","text":"hello","source":{"session_id":"s-1","sequence":3}}"#,
+                { event in
+                    if case let .assistantMessage(text, _) = event {
+                        return text == "hello" && !event.isTransient
+                    }
+                    return false
+                }
+            ),
+            (
+                #"{"type":"tool_call_started","call":{"id":"call-1","name":"lookup","arguments":{"city":"Tokyo"}},"source":{"session_id":"s-1","sequence":4}}"#,
+                { event in
+                    if case let .toolCallStarted(call, _) = event {
+                        return call.id == "call-1"
+                            && call.name == "lookup"
+                            && call.arguments["city"] == .string("Tokyo")
+                    }
+                    return false
+                }
+            ),
+            (
+                #"{"type":"tool_call_finished","result":{"call_id":"call-1","status":"succeeded","diagnostic":null},"output":{"kind":"json","json":"{\"temp\":22}"},"source":{"session_id":"s-1","sequence":5}}"#,
+                { event in
+                    if case let .toolCallFinished(result, output, _) = event {
+                        return result.callID == "call-1"
+                            && result.status == .succeeded
+                            && output == .json("{\"temp\":22}")
+                    }
+                    return false
+                }
+            ),
+            (
+                #"{"type":"model_output_rate_updated","rate":{"output_tokens":50,"elapsed_nanos":2000000000,"token_source":"estimated","timing_quality":"receive_window"},"source":{"session_id":"s-1","sequence":6}}"#,
+                { event in
+                    if case let .modelOutputRateUpdated(rate, _) = event, let rate {
+                        return rate.outputTokens == 50
+                            && rate.isEstimated
+                            && rate.tokensPerSecond == 25.0
+                    }
+                    return false
+                }
+            ),
+            (
+                #"{"type":"interactive_run_state_changed","state":"waiting_for_input"}"#,
+                { event in
+                    event == .interactiveRunStateChanged(state: .waitingForInput)
+                }
+            ),
+            (
+                #"{"type":"queued_inputs_changed","inputs":{"items":[{"id":7,"text":"next","position":0}],"paused":true}}"#,
+                { event in
+                    if case let .queuedInputsChanged(snapshot) = event {
+                        return snapshot.paused && snapshot.items.count == 1 && snapshot.items[0].id == 7
+                    }
+                    return false
+                }
+            ),
+            (
+                #"{"type":"closed"}"#,
+                { event in
+                    event == .closed
+                }
+            ),
+        ]
+
+        let decoder = JSONDecoder()
+        for (json, predicate) in samples {
+            let data = try #require(json.data(using: .utf8))
+            let decoded = try decoder.decode(RuntimeEvent.self, from: data)
+            #expect(predicate(decoded), "Unexpected decode for \(json): \(decoded)")
+        }
+    }
+
+    @Test func decodeAndReencodeUnknownFutureEventRoundTripsCleanly() throws {
+        let json = #"{"type":"future_quantum_event","payload":{"score":42}}"#
+        let data = try #require(json.data(using: .utf8))
+        let event = try JSONDecoder().decode(RuntimeEvent.self, from: data)
+        guard case let .unknown(type, rawJSON) = event else {
+            Issue.record("Expected .unknown fallback, got \(event)")
+            return
+        }
+        #expect(type == "future_quantum_event")
+        #expect(rawJSON.contains("future_quantum_event"))
+        #expect(rawJSON.contains("42"))
+
+        // Re-encoding `.unknown` must not corrupt or trap JSONEncoder with double containers.
+        let encoded = try JSONEncoder().encode(event)
+        let roundTripped = try JSONDecoder().decode(RuntimeEvent.self, from: encoded)
+        #expect(roundTripped == event)
+    }
+
+    @Test func decodeRunResultCompletedWithFinalOutputJSON() throws {
+        struct Answer: Decodable, Equatable {
+            let answer: Int
+        }
+
+        let json = """
+        {
+          "status": {"kind": "completed"},
+          "events": [{"type": "closed"}],
+          "model_turns_run": 2,
+          "final_output": "done",
+          "final_output_json": {"call_id": "final-1", "json": "{\\"answer\\": 42}"},
+          "session_usage": {
+            "total": {"input_tokens": 10, "cached_input_tokens": 4, "output_tokens": 5, "reasoning_output_tokens": null, "total_tokens": 15},
+            "last": {"input_tokens": 10, "cached_input_tokens": 4, "output_tokens": 5, "reasoning_output_tokens": null, "total_tokens": 15},
+            "context": {"resolved_model_window_tokens": 128000, "effective_window_tokens": 128000, "source": "explicit_config"},
+            "compaction": null
+          }
+        }
+        """
+        let result = try JSONDecoder().decode(RunResult.self, from: Data(json.utf8))
+        #expect(result.status == .completed)
+        #expect(result.modelTurnsRun == 2)
+        #expect(result.finalOutput == "done")
+        #expect(try result.finalOutputJSON?.decode(Answer.self) == Answer(answer: 42))
+        #expect(result.sessionUsage?.total.totalTokens == 15)
+        #expect(result.sessionUsage?.context?.source == .explicitConfig)
+    }
+
+    @Test func decodeRunResultStoppedByHookAndBlocked() throws {
+        let stoppedJSON = """
+        {
+          "status": {"kind": "stopped_by_hook", "hook_point": "before_tool_call", "reason": "blocked by policy"},
+          "events": [],
+          "model_turns_run": 1,
+          "final_output": null,
+          "final_output_json": null,
+          "session_usage": null
+        }
+        """
+        let stopped = try JSONDecoder().decode(RunResult.self, from: Data(stoppedJSON.utf8))
+        #expect(
+            stopped.status
+                == .stoppedByHook(hookPoint: .beforeToolCall, reason: "blocked by policy")
+        )
+
+        let blockedJSON = """
+        {
+          "status": {"kind": "blocked", "reason": {"kind": "max_model_turns_reached", "max_model_turns": 8}},
+          "events": [],
+          "model_turns_run": 8,
+          "final_output": null,
+          "final_output_json": null,
+          "session_usage": null
+        }
+        """
+        let blocked = try JSONDecoder().decode(RunResult.self, from: Data(blockedJSON.utf8))
+        #expect(blocked.status == .blocked(reason: .maxModelTurnsReached(maxModelTurns: 8)))
+    }
+}

@@ -1,0 +1,4 @@
+[bindings.swift]
+module_name = "MerryFFI"
+ffi_module_name = "CMerryFFI"
+ffi_module_filename = "CMerryFFI"

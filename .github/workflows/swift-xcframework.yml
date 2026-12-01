@@ -1,0 +1,101 @@
+name: Swift SDK & UniFFI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: swift-sdk-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  uniffi-rust-checks:
+    name: UniFFI Rust checks & binding freshness
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Restore Rust build cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "merry-uniffi-linux"
+
+      - name: Check merry-uniffi clippy (all features)
+        run: cargo clippy -p merry-uniffi --all-targets --all-features -- -D warnings
+
+      - name: Check merry-uniffi clippy (headless OpenAI-only)
+        run: cargo clippy -p merry-uniffi --no-default-features --features openai-compatible --all-targets -- -D warnings
+
+      - name: Run merry-uniffi tests (default features)
+        run: cargo test -p merry-uniffi
+
+      - name: Run merry-uniffi tests (headless OpenAI-only)
+        run: cargo test -p merry-uniffi --no-default-features --features openai-compatible
+
+      - name: Verify generated Swift UniFFI bindings are up to date
+        run: |
+          bash sdks/swift/scripts/generate-bindings.sh
+          git diff --exit-code sdks/swift/Sources/MerryFFI sdks/swift/Sources/CMerryFFI/include
+
+  swift-macos-tests:
+    name: Swift 6 SDK tests (macOS)
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore Rust build cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "merry-uniffi-macos"
+
+      - name: Build merry-uniffi (macOS debug, system sqlite3)
+        run: cargo build -p merry-uniffi --lib --no-default-features --features tui,syntax-highlight,bash-ast
+
+      - name: Run Swift SDK tests
+        working-directory: sdks/swift
+        run: swift test
+
+  swift-xcframework:
+    name: Apple XCFramework build & smoke test (macOS + iOS)
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust and Apple targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios,aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Restore Rust build cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "merry-uniffi-xcframework"
+
+      - name: Build MerryFFI.xcframework
+        run: bash sdks/swift/scripts/build-xcframework.sh
+
+      - name: Run Swift SDK tests against packaged XCFramework
+        working-directory: sdks/swift
+        env:
+          MERRY_FFI_XCFRAMEWORK_PATH: build/MerryFFI.xcframework
+        run: swift test
