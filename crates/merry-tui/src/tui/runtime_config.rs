@@ -2,8 +2,9 @@
 //! [`TuiRuntimeSession`].
 
 use super::{
-    LocalProcessController, TuiProviderSource, TuiRuntimeSession, TuiSessionStartError,
-    attach_role_models_with_preferences, permission_review_mode_for, session_start,
+    ActiveSandboxSnapshot, LocalProcessController, TuiProviderSource, TuiRuntimeSession,
+    TuiSessionStartError, generation_config_with_preferences, permission_review_mode_for,
+    preference_model_override, runtime_role_overrides, session_start,
 };
 use crate::{
     cli_error::{CliError, unexpected, usage_error},
@@ -11,6 +12,9 @@ use crate::{
         CodingPermissionPolicy, CodingRuntimeError, CodingSubagentsConfig,
         HeadlessCodingRuntimeInput, SandboxMode, build_coding_session_builder_with_memory_root,
     },
+    config::MerryConfig,
+    provider_config::{RuntimeProviderBundle, runtime_provider_bundle_from_config_with_overrides},
+    runtime_config::prepared_action_process_backend_options_with_overrides,
     runtime_selection::{
         automatic_compaction_with_preferences, context_window_tokens_with_preferences,
         max_parallel_tool_calls_with_preferences, subagents_with_preferences,
@@ -26,7 +30,7 @@ use merry::{
     InteractivePrimaryModel, InteractiveProcessExecutionUpdate, InteractiveSettingsUpdate,
     coding::{
         CodingSessionOpenError, CodingSessionOpenMode, InteractiveCodingRun,
-        InteractiveSubagentSettings,
+        InteractiveSubagentSettings, RuntimeModelRole,
     },
     mcp::McpToolset,
     paths::HostPathPolicy,
@@ -221,7 +225,161 @@ pub(crate) async fn start_tui_runtime_session_with_config(
     })
 }
 
-pub(super) async fn apply_configured_preferences(
+impl TuiRuntimeSession {
+    pub(crate) async fn apply_preferences(
+        &mut self,
+        preferences: &TuiPreferences,
+    ) -> Result<(), CliError> {
+        let configured_provider = match &self.provider_source {
+            TuiProviderSource::Configured(provider) => Some(Arc::clone(provider)),
+            TuiProviderSource::CliConfig(_) => None,
+        };
+        if let Some(provider_cfg) = configured_provider {
+            return apply_configured_preferences(self, &provider_cfg, preferences).await;
+        }
+        let TuiProviderSource::CliConfig(merry_config) = &self.provider_source else {
+            unreachable!("configured provider returned above");
+        };
+        let role_overrides = runtime_role_overrides(Some(merry_config), preferences);
+        let bundle = runtime_provider_bundle_from_config_with_overrides(
+            Some(merry_config),
+            preferences.provider.as_deref(),
+            preference_model_override(merry_config, preferences)?,
+            role_overrides,
+            usage_error,
+        )?;
+        let provider = Arc::clone(&bundle.primary.provider);
+        let model = bundle.primary.model.clone();
+        let retry_policy = bundle.retry_policy.unwrap_or_default();
+        let generation = generation_config_with_preferences(Some(merry_config), preferences)
+            .map_err(unexpected)?;
+        let mut update = self.build_base_settings_update(
+            Some(merry_config),
+            preferences,
+            provider,
+            model.clone(),
+            retry_policy,
+            &generation,
+        )?;
+        update = attach_live_role_models(update, &bundle, preferences);
+        let effective_sandbox = crate::tui::resolve_effective_sandbox(
+            self.flag_overrides,
+            preferences,
+            self.configured_sandbox_mode,
+        );
+        let next_sandbox =
+            ActiveSandboxSnapshot::from_effective(effective_sandbox, &preferences.permissions);
+        let needs_process_replace = match &self.local_process {
+            Some(LocalProcessController::CliConfig {
+                active_sandbox,
+                sandbox_config_dirty,
+                ..
+            }) => *sandbox_config_dirty || next_sandbox != *active_sandbox,
+            _ => unreachable!("CLI config sessions always own a CLI local process controller"),
+        };
+        if needs_process_replace {
+            let mut backend_options = prepared_action_process_backend_options_with_overrides(
+                Some(merry_config),
+                effective_sandbox,
+                &preferences.permissions,
+                &[],
+            )
+            .await?;
+            if !self.workspace_writable {
+                backend_options = backend_options.read_only_workspace();
+            }
+            let Some(LocalProcessController::CliConfig {
+                live_process_backend,
+                ..
+            }) = self.local_process.as_ref()
+            else {
+                unreachable!("CLI config sessions always own a CLI local process controller");
+            };
+            update = update.with_process_execution(replace_live_process_execution(
+                live_process_backend,
+                &self.workspace_root,
+                effective_sandbox,
+                backend_options,
+            )?);
+        }
+        self.control
+            .update_settings(update)
+            .await
+            .map_err(unexpected)?;
+
+        if let Some(LocalProcessController::CliConfig {
+            active_sandbox,
+            sandbox_config_dirty,
+            ..
+        }) = self.local_process.as_mut()
+        {
+            *active_sandbox = next_sandbox;
+            *sandbox_config_dirty = false;
+        }
+        self.record_applied_preferences(preferences, &model, &generation);
+        Ok(())
+    }
+
+    fn build_base_settings_update(
+        &self,
+        merry_config: Option<&MerryConfig>,
+        preferences: &TuiPreferences,
+        provider: Arc<dyn merry::providers::ModelProvider>,
+        model: merry::providers::ModelName,
+        retry_policy: merry::providers::ModelRetryPolicy,
+        generation: &GenerationConfig,
+    ) -> Result<InteractiveSettingsUpdate, CliError> {
+        let subagents = subagents_with_preferences(merry_config, Some(preferences), false)?;
+        let automatic_compaction =
+            automatic_compaction_with_preferences(merry_config, Some(preferences))?;
+        let max_parallel_tool_calls =
+            max_parallel_tool_calls_with_preferences(merry_config, Some(preferences))?
+                .unwrap_or(NonZeroUsize::new(8).expect("default parallel limit is non-zero"));
+        let effective_permission_mode = crate::tui::resolve_effective_permission_mode(
+            self.flag_overrides,
+            preferences,
+            self.configured_permission_mode,
+        );
+        let effective_auto_fallback = crate::tui::resolve_effective_auto_fallback(
+            self.flag_overrides,
+            preferences,
+            self.configured_auto_fallback,
+        );
+        let review_mode =
+            permission_review_mode_for(effective_permission_mode, effective_auto_fallback);
+
+        Ok(InteractiveSettingsUpdate::default()
+            .with_primary_model(InteractivePrimaryModel::new(provider, model, retry_policy))
+            .with_generation_config(generation.clone())
+            .with_subagents(InteractiveSubagentSettings::new(
+                subagents.is_enabled(),
+                subagents.limits(),
+            ))
+            .with_automatic_compaction(automatic_compaction)
+            .with_context_window_tokens(context_window_tokens_with_preferences(Some(preferences))?)
+            .with_max_parallel_tool_calls(max_parallel_tool_calls)
+            .with_permission_admission_source(Arc::clone(&self.permission_source)
+                as Arc<dyn merry::permissions::PermissionAdmissionSource>)
+            .with_permission_review_mode(review_mode))
+    }
+
+    fn record_applied_preferences(
+        &mut self,
+        preferences: &TuiPreferences,
+        model: &merry::providers::ModelName,
+        generation: &GenerationConfig,
+    ) {
+        self.last_applied_preferences = preferences.clone();
+        self.model_label = model.as_str().to_owned();
+        self.reasoning_effort_label = generation
+            .reasoning_effort()
+            .map(|effort| effort.as_str().to_owned());
+        self.metadata.model = Some(self.model_label.clone());
+        self.metadata.reasoning_effort = self.reasoning_effort_label.clone();
+    }
+}
+
+async fn apply_configured_preferences(
     session: &mut TuiRuntimeSession,
     provider_cfg: &TuiProviderConfig,
     preferences: &TuiPreferences,
@@ -230,41 +388,15 @@ pub(super) async fn apply_configured_preferences(
     let model = provider_cfg.primary_model().clone();
     let retry_policy = provider_cfg.retry_policy().unwrap_or_default();
     let generation = configured_generation_config(provider_cfg, preferences);
-    let subagents = subagents_with_preferences(None, Some(preferences), false)?;
-    let automatic_compaction = automatic_compaction_with_preferences(None, Some(preferences))?;
-    let max_parallel_tool_calls =
-        max_parallel_tool_calls_with_preferences(None, Some(preferences))?
-            .unwrap_or(NonZeroUsize::new(8).expect("default parallel limit is non-zero"));
-    let effective_permission_mode = crate::tui::resolve_effective_permission_mode(
-        session.flag_overrides,
-        preferences,
-        session.configured_permission_mode,
-    );
-    let effective_auto_fallback = crate::tui::resolve_effective_auto_fallback(
-        session.flag_overrides,
-        preferences,
-        session.configured_auto_fallback,
-    );
-    let review_mode =
-        permission_review_mode_for(effective_permission_mode, effective_auto_fallback);
 
-    let mut update = InteractiveSettingsUpdate::default()
-        .with_primary_model(InteractivePrimaryModel::new(
-            Arc::clone(&provider),
-            model.clone(),
-            retry_policy,
-        ))
-        .with_generation_config(generation.clone())
-        .with_subagents(InteractiveSubagentSettings::new(
-            subagents.is_enabled(),
-            subagents.limits(),
-        ))
-        .with_automatic_compaction(automatic_compaction)
-        .with_context_window_tokens(context_window_tokens_with_preferences(Some(preferences))?)
-        .with_max_parallel_tool_calls(max_parallel_tool_calls)
-        .with_permission_admission_source(Arc::clone(&session.permission_source)
-            as Arc<dyn merry::permissions::PermissionAdmissionSource>)
-        .with_permission_review_mode(review_mode);
+    let mut update = session.build_base_settings_update(
+        None,
+        preferences,
+        Arc::clone(&provider),
+        model.clone(),
+        retry_policy,
+        &generation,
+    )?;
 
     update = attach_role_models_with_preferences(
         update,
@@ -291,28 +423,17 @@ pub(super) async fn apply_configured_preferences(
         );
         let next_network = preferences.permissions.network;
         if effective_sandbox != *active_sandbox || next_network != *active_network {
-            if effective_sandbox == SandboxMode::Workspace
-                && let Err(error) = merry::process::probe_workspace_sandbox()
-            {
-                return Err(usage_error(error));
-            }
             let options = apply_local_process_options(
                 base_options.clone(),
                 session.workspace_writable,
                 next_network,
             );
-            let next_session = live_process_backend
-                .replace(
-                    &session.workspace_root,
-                    effective_sandbox.backend_mode(),
-                    options,
-                )
-                .map_err(CodingRuntimeError::from)?;
-            update = update.with_process_execution(InteractiveProcessExecutionUpdate::new(
-                next_session.admission(),
-                next_session.runner(),
-                next_session.permissioned_factory(),
-            ));
+            update = update.with_process_execution(replace_live_process_execution(
+                live_process_backend,
+                &session.workspace_root,
+                effective_sandbox,
+                options,
+            )?);
             updated_local_state = Some((effective_sandbox, next_network));
         }
     } else {
@@ -350,14 +471,94 @@ pub(super) async fn apply_configured_preferences(
         *active_sandbox = next_sandbox;
         *active_network = next_network;
     }
-    session.last_applied_preferences = preferences.clone();
-    session.model_label = model.as_str().to_owned();
-    session.reasoning_effort_label = generation
-        .reasoning_effort()
-        .map(|effort| effort.as_str().to_owned());
-    session.metadata.model = Some(session.model_label.clone());
-    session.metadata.reasoning_effort = session.reasoning_effort_label.clone();
+    session.record_applied_preferences(preferences, &model, &generation);
     Ok(())
+}
+
+fn replace_live_process_execution(
+    live_process_backend: &LiveProcessBackend,
+    workspace_root: &Path,
+    effective_sandbox: SandboxMode,
+    options: ProcessBackendOptions,
+) -> Result<InteractiveProcessExecutionUpdate, CliError> {
+    if effective_sandbox == SandboxMode::Workspace
+        && let Err(error) = merry::process::probe_workspace_sandbox()
+    {
+        return Err(usage_error(error));
+    }
+    let next_session = live_process_backend
+        .replace(workspace_root, effective_sandbox.backend_mode(), options)
+        .map_err(CodingRuntimeError::from)?;
+    Ok(InteractiveProcessExecutionUpdate::new(
+        next_session.admission(),
+        next_session.runner(),
+        next_session.permissioned_factory(),
+    ))
+}
+
+pub(super) fn attach_live_role_models(
+    update: InteractiveSettingsUpdate,
+    bundle: &RuntimeProviderBundle,
+    preferences: &TuiPreferences,
+) -> InteractiveSettingsUpdate {
+    attach_role_models_with_preferences(
+        update,
+        &bundle.primary.provider,
+        &bundle.primary.model,
+        bundle.retry_policy.unwrap_or_default(),
+        bundle.context_compaction.as_ref(),
+        bundle.approval_review.as_ref(),
+        preferences,
+    )
+}
+
+fn attach_role_models_with_preferences(
+    mut update: InteractiveSettingsUpdate,
+    primary_provider: &Arc<dyn merry::providers::ModelProvider>,
+    primary_model: &merry::providers::ModelName,
+    retry_policy: merry::providers::ModelRetryPolicy,
+    context_compaction: Option<&merry::profiles::CodingModelRoleConfig>,
+    approval_review: Option<&merry::profiles::CodingModelRoleConfig>,
+    preferences: &TuiPreferences,
+) -> InteractiveSettingsUpdate {
+    let build_role = |role_cfg: Option<&merry::profiles::CodingModelRoleConfig>,
+                      effort: Option<merry::providers::ReasoningEffort>|
+     -> Option<InteractivePrimaryModel> {
+        if let Some(cfg) = role_cfg {
+            Some(
+                InteractivePrimaryModel::new(cfg.provider(), cfg.model().clone(), retry_policy)
+                    .with_reasoning_effort(effort),
+            )
+        } else if effort.is_some() {
+            Some(
+                InteractivePrimaryModel::new(
+                    Arc::clone(primary_provider),
+                    primary_model.clone(),
+                    retry_policy,
+                )
+                .with_reasoning_effort(effort),
+            )
+        } else {
+            None
+        }
+    };
+    let compaction_effort = preferences
+        .context_compaction_model
+        .as_ref()
+        .and_then(|binding| binding.reasoning_effort.clone());
+    let approval_effort = preferences
+        .approval_review_model
+        .as_ref()
+        .and_then(|binding| binding.reasoning_effort.clone());
+    update = update.with_role_model(
+        RuntimeModelRole::ContextCompaction,
+        build_role(context_compaction, compaction_effort),
+    );
+    update = update.with_role_model(
+        RuntimeModelRole::ApprovalReview,
+        build_role(approval_review, approval_effort),
+    );
+    update
 }
 
 fn build_process_backend(
