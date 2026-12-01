@@ -20,22 +20,23 @@ default = [
     "bash-ast",
 ]
 # Pure-Rust PDF rendering and text extraction in `read_file` (`hayro`).
-pdf = ["merry/pdf", "merry-tui/pdf"]
+pdf = ["merry/pdf", "merry-app/pdf", "merry-tui/pdf"]
 # TextMate syntax highlighting for TUI code blocks and command output (`syntect`/`two-face`).
 syntax-highlight = ["merry-tui/syntax-highlight"]
 # OS-level workspace sandbox confinement (Landlock/seccomp on Linux, Seatbelt on macOS).
-sandbox = ["merry/sandbox", "merry-tui/sandbox"]
+sandbox = ["merry/sandbox", "merry-app/sandbox", "merry-tui/sandbox"]
 # Statically compiles and links SQLite (`rusqlite/bundled`); disable to link system `libsqlite3`.
-bundled-sqlite = ["merry/bundled-sqlite", "merry-tui/bundled-sqlite"]
+bundled-sqlite = ["merry/bundled-sqlite", "merry-app/bundled-sqlite", "merry-tui/bundled-sqlite"]
 # Tree-sitter Bash AST security classification for local shell wrappers.
 # Recommended for interactive local-shell coding; without it, shell wrappers fail closed to explicit review.
-bash-ast = ["merry/bash-ast", "merry-tui/bash-ast"]
+bash-ast = ["merry/bash-ast", "merry-app/bash-ast", "merry-tui/bash-ast"]
 web = ["merry-tui/web"]
 
 [dependencies]
 clap.workspace = true
 clap_complete.workspace = true
 merry = { path = "../merry", version = "0.1.2", default-features = false, features = ["openai-compatible", "anthropic", "mcp"] }
+merry-app = { path = "../merry-app", version = "0.1.2", default-features = false }
 merry-tui = { path = "../merry-tui", version = "0.1.2", default-features = false }
 schemars.workspace = true
 serde.workspace = true
@@ -52,6 +53,7 @@ libc.workspace = true
 
 [dev-dependencies]
 futures-util.workspace = true
+merry-app = { path = "../merry-app", version = "0.1.2", default-features = false, features = ["test-utils"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 

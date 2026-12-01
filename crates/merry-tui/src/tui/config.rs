@@ -32,13 +32,66 @@ use std::{
 
 const DEFAULT_PROVIDER_ALIAS: &str = "primary";
 
-/// Permission and sandbox overrides supplied at startup that take precedence
-/// over saved TUI preferences.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct TuiFlagOverrides {
-    pub sandbox: Option<SandboxMode>,
-    pub permission_mode: Option<PermissionMode>,
-    pub auto_fallback: Option<AutoFallback>,
+pub use merry_app::coding::TuiFlagOverrides;
+
+/// Builds [`crate::tui::preferences::TuiSettingsDefaults`] from an explicit
+/// [`TuiConfig`] without reading any desktop `config.toml` or XDG files.
+pub(crate) fn settings_defaults_from_tui_config(
+    config: &TuiConfig,
+) -> merry_app::preferences::TuiSettingsDefaults {
+    use std::collections::BTreeMap;
+
+    let ui = config.ui();
+    let provider = config.provider();
+    let provider_alias = provider.alias().to_owned();
+    let model = provider.primary_model().as_str().to_owned();
+    let mut provider_kinds = BTreeMap::new();
+    if let Some(kind) = provider.provider_kind() {
+        provider_kinds.insert(provider_alias.clone(), kind);
+    }
+    let mut provider_protocols = BTreeMap::new();
+    if let Some(protocol) = provider.openai_protocol() {
+        provider_protocols.insert(provider_alias.clone(), protocol);
+    }
+    let mut provider_models = BTreeMap::new();
+    provider_models.insert(provider_alias.clone(), model.clone());
+    let mut reasoning_efforts = BTreeMap::new();
+    if let Some(effort) = provider.generation().reasoning_effort() {
+        reasoning_efforts.insert(provider_alias.clone(), effort.clone());
+    }
+    let mut service_tiers = BTreeMap::new();
+    if let Some(tier) = provider.generation().service_tier() {
+        service_tiers.insert(provider_alias.clone(), tier);
+    }
+    let network_allowed = match config.process() {
+        TuiProcessConfig::Local { options, .. } => options.network_requests_allowed(),
+        TuiProcessConfig::Custom(_) | TuiProcessConfig::Disabled => true,
+    };
+    merry_app::preferences::TuiSettingsDefaults {
+        theme_preset: ui.theme.preset.unwrap_or_default(),
+        transparent_background: ui.theme.transparent.unwrap_or(false),
+        animations: ui.animations,
+        brand_mark: ui.brand_mark,
+        max_reading_width: ui.max_reading_width,
+        text_sizing: ui.text_sizing,
+        header_items: ui.header_items.clone(),
+        mouse_scroll_lines: ui.mouse_scroll_lines,
+        show_successful_command_output: ui.show_successful_command_output,
+        copy_button_position: ui.copy_button_position,
+        provider_aliases: vec![provider_alias.clone()],
+        provider_kinds,
+        provider_protocols,
+        provider_models,
+        provider: Some(provider_alias),
+        model: Some(model),
+        reasoning_efforts,
+        service_tiers,
+        sandbox: config.process().default_sandbox_mode(),
+        permission_mode: config.permission_mode(),
+        auto_fallback: config.auto_fallback(),
+        network_allowed,
+        ..merry_app::preferences::TuiSettingsDefaults::default()
+    }
 }
 
 /// Fail-closed [`ProcessRunner`] used when a TUI session disables shell execution.

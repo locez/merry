@@ -12,6 +12,10 @@ use crate::{
     headless_review::{HeadlessPermissionReviewer, ReviewInputChannel},
     herdr::{HerdrReporter, HerdrSessionInfo, HerdrSessionStartSource, HerdrState},
     mcp_tools::{discover_configured_mcp_tools, write_startup_warnings},
+    preferences::{
+        TuiPreferences, resolve_effective_auto_fallback, resolve_effective_permission_mode,
+        resolve_effective_sandbox,
+    },
     program_status::{ProgramStatusHandle, ProgramStatusKind, ProgramStatusReport},
     provider_config::{
         RuntimePrimaryProviderConfig, RuntimeProviderBundle, build_coding_subagents_config,
@@ -24,10 +28,6 @@ use crate::{
     },
     runtime_selection::{
         ResolvedRuntimeSelection, load_tui_preferences, resolve_runtime_selection,
-    },
-    tui::{
-        preferences::TuiPreferences, resolve_effective_auto_fallback,
-        resolve_effective_permission_mode, resolve_effective_sandbox,
     },
     workspace_trust::{self, TrustWorkspace},
 };
@@ -419,7 +419,7 @@ async fn run_with_herdr(
                 ProgramStatusKind::Permission,
                 message,
             ));
-            let choice = crate::tui::trust_dialog::prompt_owned(pending.root()).await?;
+            let choice = merry_tui::prompt_workspace_trust(pending.root()).await?;
             let Some(workspace) = pending.complete(choice)? else {
                 return Ok(RunExitStatus::Declined);
             };

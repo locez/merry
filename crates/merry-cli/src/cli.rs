@@ -208,7 +208,7 @@ pub(crate) struct Cli {
 ///
 /// Captured before applying `[cli]` config defaults so the TUI can preserve
 /// strict precedence: `defaults < config.toml < tui-preferences.toml < CLI flags`.
-pub(crate) type ExplicitCliFlags = merry_tui::TuiFlagOverrides;
+pub(crate) type ExplicitCliFlags = merry_app::coding::TuiFlagOverrides;
 
 impl Cli {
     pub(crate) fn explicit_flags(&self) -> ExplicitCliFlags {

@@ -105,19 +105,28 @@ not require mechanically moving every existing module in one change.
   profile; they must not assemble a parallel coding policy.
 - `crates/merry` is the Rust facade. It owns application-facing construction
   and event surfaces without exposing provider wire types or CLI details.
+- `crates/merry-app` is the shared application configuration and host-wiring
+  layer sitting strictly above `merry` and below `merry-tui` / `merry-cli`. It
+  owns `config.toml` / `providers.toml` / `MERRY_*` environment loading, XDG
+  paths, persisted TUI preferences and session metadata, workspace trust,
+  Herdr pane integration, provider management, coding host wiring, permission
+  review formatting, and OSC 7501 status reporting, while staying completely
+  free of `clap` and terminal rendering dependencies (`ratatui`, `crossterm`,
+  `arboard`, `image`, `syntect`, `merry-web`).
 - `crates/merry-tui` is the reusable interactive TUI library surface. It owns
   the `ratatui` UI, transport-agnostic `TerminalSession` (stdio TTY and virtual
   VT/ANSI byte stream), explicit `TuiConfig`/`TuiProviderConfig`/`TuiProcessConfig`
-  configuration, `TuiSession` lifecycle handle, and shared terminal product
-  presentation helpers. It consumes runtime, provider, MCP, tool, and
-  host-process capabilities strictly through the `merry` facade (plus optional
-  `merry-web`), stays free of CLI argument parsing (`clap`), and must not own a
-  second runtime state model or coding policy.
+  configuration, `TuiSession` lifecycle handle, and desktop TUI entrypoints. It
+  consumes runtime, provider, MCP, tool, and host-process capabilities through
+  `merry` and shared application configuration through `merry-app` (plus
+  optional `merry-web`), stays free of CLI argument parsing (`clap`) and
+  Windows ACL FFI (`windows-sys`), and must not own a second runtime state
+  model or coding policy.
 - `crates/merry-cli` is the CLI binary product surface. It owns `clap` argument
   parsing, shell completions, headless `run`/`cmd` entrypoints, observability
-  initialization, and desktop wiring on top of `merry` and `merry-tui` rather
-  than depending directly on lower workspace crates, and must not own a second
-  runtime state model or coding policy.
+  initialization, and desktop wiring on top of `merry`, `merry-app`, and
+  `merry-tui` rather than depending directly on lower workspace crates, and
+  must not own a second runtime state model or coding policy.
 - `crates/merry-py` and `sdks/python` are binding surfaces. They expose
   Rust-owned behavior; runtime state, ledger, artifacts, permissions, retry,
   and policy remain in Rust.

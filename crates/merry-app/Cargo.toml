@@ -1,0 +1,57 @@
+[package]
+name = "merry-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+description = "Shared application configuration, provider management, session metadata, and host wiring for Merry CLI and TUI."
+
+[features]
+default = [
+    "pdf",
+    "sandbox",
+    "bundled-sqlite",
+    "bash-ast",
+]
+# Pure-Rust PDF rendering and text extraction in `read_file` (`hayro`).
+pdf = ["merry/pdf"]
+# OS-level workspace sandbox confinement (Landlock/seccomp on Linux, Seatbelt on macOS).
+sandbox = ["merry/sandbox"]
+# Statically compiles and links SQLite (`rusqlite/bundled`); disable to link system `libsqlite3`.
+bundled-sqlite = ["merry/bundled-sqlite"]
+# Tree-sitter Bash AST security classification for local shell wrappers.
+bash-ast = ["merry/bash-ast"]
+# Deterministic scripted provider and process fixtures for downstream crate tests.
+test-utils = ["dep:futures-util", "dep:schemars"]
+
+[dependencies]
+base64.workspace = true
+futures-util = { workspace = true, optional = true }
+merry = { path = "../merry", version = "0.1.2", default-features = false, features = ["openai-compatible", "anthropic", "mcp"] }
+schemars = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-std", "io-util", "net", "process"] }
+tokio-util.workspace = true
+toml.workspace = true
+tracing.workspace = true
+unicode-width.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[dev-dependencies]
+futures-util.workspace = true
+schemars.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

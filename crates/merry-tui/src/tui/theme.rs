@@ -1,64 +1,6 @@
+pub use merry_app::config::ThemePreset;
+use merry_app::config::{UiColorSpec, parse_color_spec};
 use ratatui::style::Color;
-use serde::{Deserialize, Serialize};
-
-/// Named built-in TUI theme presets selectable in `config.toml` or Settings.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ThemePreset {
-    /// Matte charcoal paired with soft sakura-rose accents and ice-mint highlights.
-    #[default]
-    Sakura,
-    /// Terminal-following ANSI 16-color accents over transparent dark surfaces.
-    Ansi,
-    /// Deep indigo night surfaces with cool sky-blue and violet accents.
-    TokyoNight,
-    /// Warm velvety dark mocha surfaces with soft pastel accents.
-    CatppuccinMocha,
-    /// Calm arctic slate surfaces with frost-cyan and glacier-blue accents.
-    Nord,
-    /// Clean daylight paper surfaces with high-contrast ink typography.
-    PaperLight,
-    /// Forest-green dark surfaces with warm parchment text and botanical accents.
-    Everforest,
-}
-
-impl ThemePreset {
-    pub(crate) const fn label(self) -> &'static str {
-        match self {
-            Self::Sakura => "Sakura",
-            Self::Ansi => "ANSI",
-            Self::TokyoNight => "Tokyo Night",
-            Self::CatppuccinMocha => "Catppuccin Mocha",
-            Self::Nord => "Nord",
-            Self::PaperLight => "Paper Light",
-            Self::Everforest => "Everforest",
-        }
-    }
-
-    pub(crate) const fn next(self) -> Self {
-        match self {
-            Self::Sakura => Self::Ansi,
-            Self::Ansi => Self::TokyoNight,
-            Self::TokyoNight => Self::CatppuccinMocha,
-            Self::CatppuccinMocha => Self::Nord,
-            Self::Nord => Self::PaperLight,
-            Self::PaperLight => Self::Everforest,
-            Self::Everforest => Self::Sakura,
-        }
-    }
-
-    pub(crate) const fn previous(self) -> Self {
-        match self {
-            Self::Sakura => Self::Everforest,
-            Self::Ansi => Self::Sakura,
-            Self::TokyoNight => Self::Ansi,
-            Self::CatppuccinMocha => Self::TokyoNight,
-            Self::Nord => Self::CatppuccinMocha,
-            Self::PaperLight => Self::Nord,
-            Self::Everforest => Self::PaperLight,
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[allow(dead_code)]
@@ -552,62 +494,27 @@ impl TuiTheme {
 
 /// Parses an ANSI semantic name, `"default"`/`"reset"`, `#RRGGBB`, or `#RGB` hex color.
 pub(crate) fn parse_color(value: &str) -> Result<Color, crate::config::ConfigError> {
-    if let Some(hex) = value.strip_prefix('#') {
-        return parse_hex_color(value, hex);
-    }
-    match value {
-        "default" | "reset" => Ok(Color::Reset),
-        "black" => Ok(Color::Black),
-        "red" => Ok(Color::Red),
-        "light_red" => Ok(Color::LightRed),
-        "green" => Ok(Color::Green),
-        "light_green" => Ok(Color::LightGreen),
-        "yellow" => Ok(Color::Yellow),
-        "light_yellow" => Ok(Color::LightYellow),
-        "blue" => Ok(Color::Blue),
-        "light_blue" => Ok(Color::LightBlue),
-        "magenta" => Ok(Color::Magenta),
-        "light_magenta" => Ok(Color::LightMagenta),
-        "cyan" => Ok(Color::Cyan),
-        "light_cyan" => Ok(Color::LightCyan),
-        "gray" => Ok(Color::Gray),
-        "dark_gray" => Ok(Color::DarkGray),
-        "white" => Ok(Color::White),
-        other => Err(crate::config::ConfigError::Invalid(format!(
-            "unsupported TUI color {other:?} (expected a named color, \"default\", or #RRGGBB / #RGB hex)"
-        ))),
-    }
-}
-
-fn parse_hex_color(raw: &str, hex: &str) -> Result<Color, crate::config::ConfigError> {
-    let invalid = || {
-        crate::config::ConfigError::Invalid(format!(
-            "invalid hex TUI color {raw:?} (expected #RRGGBB or #RGB)"
-        ))
-    };
-    if !hex.is_ascii() || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(invalid());
-    }
-    match hex.len() {
-        6 => {
-            let red = u8::from_str_radix(&hex[0..2], 16).map_err(|_| invalid())?;
-            let green = u8::from_str_radix(&hex[2..4], 16).map_err(|_| invalid())?;
-            let blue = u8::from_str_radix(&hex[4..6], 16).map_err(|_| invalid())?;
-            Ok(Color::Rgb(red, green, blue))
-        }
-        3 => {
-            let expand = |digit: &str| -> Result<u8, crate::config::ConfigError> {
-                let nibble = u8::from_str_radix(digit, 16).map_err(|_| invalid())?;
-                Ok((nibble << 4) | nibble)
-            };
-            Ok(Color::Rgb(
-                expand(&hex[0..1])?,
-                expand(&hex[1..2])?,
-                expand(&hex[2..3])?,
-            ))
-        }
-        _ => Err(invalid()),
-    }
+    let spec = parse_color_spec(value)?;
+    Ok(match spec {
+        UiColorSpec::Reset => Color::Reset,
+        UiColorSpec::Black => Color::Black,
+        UiColorSpec::Red => Color::Red,
+        UiColorSpec::LightRed => Color::LightRed,
+        UiColorSpec::Green => Color::Green,
+        UiColorSpec::LightGreen => Color::LightGreen,
+        UiColorSpec::Yellow => Color::Yellow,
+        UiColorSpec::LightYellow => Color::LightYellow,
+        UiColorSpec::Blue => Color::Blue,
+        UiColorSpec::LightBlue => Color::LightBlue,
+        UiColorSpec::Magenta => Color::Magenta,
+        UiColorSpec::LightMagenta => Color::LightMagenta,
+        UiColorSpec::Cyan => Color::Cyan,
+        UiColorSpec::LightCyan => Color::LightCyan,
+        UiColorSpec::Gray => Color::Gray,
+        UiColorSpec::DarkGray => Color::DarkGray,
+        UiColorSpec::White => Color::White,
+        UiColorSpec::Rgb(r, g, b) => Color::Rgb(r, g, b),
+    })
 }
 
 pub(crate) fn dim_color(color: Color) -> Color {

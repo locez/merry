@@ -6,85 +6,42 @@
 //! and the [`TuiSession`] virtual-terminal runner handle.
 //!
 //! It consumes lower Merry runtime, provider, MCP, and process capabilities
-//! strictly through the [`merry`] facade (plus optional `merry-web`) and stays
-//! completely free of CLI argument parsing (`clap`) and process-global logging
-//! initialization.
+//! through [`merry`] and shared application configuration through [`merry_app`]
+//! (plus optional `merry-web`), staying free of CLI argument parsing (`clap`),
+//! process-global logging initialization, and platform ACL FFI.
 
-#[doc(hidden)]
-pub mod apply_patch_argument;
-#[doc(hidden)]
-pub mod cli_error;
-#[doc(hidden)]
-pub mod coding;
-#[doc(hidden)]
-pub mod config;
-#[doc(hidden)]
-pub mod herdr;
-#[doc(hidden)]
-pub mod mcp_tools;
-#[doc(hidden)]
-pub mod permission_prompt;
-#[doc(hidden)]
-pub mod program_status;
-#[doc(hidden)]
-pub mod provider_config;
-#[doc(hidden)]
-pub mod provider_management;
-#[doc(hidden)]
-pub mod runtime_config;
-#[doc(hidden)]
-pub mod runtime_selection;
 mod session;
-#[doc(hidden)]
-pub mod session_id;
-#[cfg(test)]
-pub(crate) mod testing;
-#[doc(hidden)]
-pub mod text;
-#[doc(hidden)]
-pub mod tool_display;
-#[doc(hidden)]
-pub mod tui;
+mod tui;
 #[cfg(feature = "web")]
-#[doc(hidden)]
-pub mod web;
-#[doc(hidden)]
-pub mod workspace_trust;
+mod web;
 
-pub use cli_error::CliError as TuiError;
-pub use coding::{AutoFallback, PermissionMode, RuntimeRoleProviderConfig, SandboxMode};
-pub use config::{
-    BrandMarkMode, ConfiguredProviderKind, CopyButtonPosition, HeaderItemKind, ProviderAlias,
-    TextSizingMode, TuiKeymapToml, TuiThemeToml, TuiUiConfig, validate_tui_config,
+#[cfg(test)]
+pub(crate) use merry_app::testing;
+pub(crate) use merry_app::{
+    apply_patch_argument, cli_error, coding, config, herdr, mcp_tools, permission_prompt,
+    program_status, provider_config, provider_management, runtime_config, runtime_selection,
+    session_id, text, tool_display, workspace_trust,
 };
-pub use program_status::{ProgramStatusKind, ProgramStatusReport, ProgramStatusTracker};
+
+pub use merry_app::cli_error::CliError as TuiError;
+pub use merry_app::coding::{
+    AutoFallback, PermissionMode, RuntimeRoleProviderConfig, SandboxMode, TuiFlagOverrides,
+};
+pub use merry_app::config::{
+    BrandMarkMode, ConfiguredProviderKind, CopyButtonPosition, HeaderItemKind, ProviderAlias,
+    TextSizingMode, ThemePreset, TuiKeymapToml, TuiThemeToml, TuiUiConfig, validate_tui_config,
+};
+pub use merry_app::program_status::{ProgramStatusKind, ProgramStatusReport, ProgramStatusTracker};
 pub use session::TuiSession;
 pub use tui::{
     LaunchMode,
-    config::{
-        RunnerProcessBackend, TuiConfig, TuiFlagOverrides, TuiProcessConfig, TuiProviderConfig,
-    },
-    run_with_config as run,
+    config::{RunnerProcessBackend, TuiConfig, TuiProcessConfig, TuiProviderConfig},
+    run as run_desktop, run_with_config as run,
     terminal::{ColorSupport, TerminalSession},
-    theme::{ThemePreset, TuiTheme},
+    theme::TuiTheme,
+    trust_dialog::prompt_owned as prompt_workspace_trust,
     virtual_terminal::{
         VirtualInputError, VirtualOutputSink, VirtualSize, VirtualTerminalConfig,
         VirtualTerminalHandle,
     },
 };
-
-/// Internal product-surface modules shared with `merry-cli`.
-///
-/// External applications embedding Merry's TUI should use the typed root API
-/// (`TuiConfig`, `TuiProviderConfig`, `TuiProcessConfig`, `TerminalSession`,
-/// `TuiSession`, `run`) instead of depending on these desktop wiring modules.
-#[doc(hidden)]
-pub mod cli_support {
-    #[cfg(feature = "web")]
-    pub use crate::web;
-    pub use crate::{
-        apply_patch_argument, cli_error, coding, config, herdr, mcp_tools, permission_prompt,
-        program_status, provider_config, provider_management, runtime_config, runtime_selection,
-        session_id, text, tool_display, tui, workspace_trust,
-    };
-}

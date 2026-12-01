@@ -2,7 +2,7 @@
 
 use super::{form_field_index, form_field_label};
 use crate::{
-    config::ManagedProviderKind,
+    config::ConfiguredProviderKind,
     tui::{
         modal_frame::{modal_selection_style, modal_surface_style},
         overlay_render::semantic_style,
@@ -135,9 +135,12 @@ pub(super) fn render_form_detail_pane(
                     &[
                         (
                             "OpenAI-compatible",
-                            form.kind() == ManagedProviderKind::OpenAiCompatible,
+                            form.kind() == ConfiguredProviderKind::OpenAiCompatible,
                         ),
-                        ("Anthropic", form.kind() == ManagedProviderKind::Anthropic),
+                        (
+                            "Anthropic",
+                            form.kind() == ConfiguredProviderKind::Anthropic,
+                        ),
                     ],
                     base,
                 ));
@@ -205,7 +208,7 @@ pub(super) fn render_form_detail_pane(
             }
             ProviderFormField::ServiceTier => {
                 let label = form.service_tier_label();
-                let is_muted = form.kind() != ManagedProviderKind::OpenAiCompatible
+                let is_muted = form.kind() != ConfiguredProviderKind::OpenAiCompatible
                     || form.service_tier().is_none();
                 let is_warning = form.service_tier().is_some_and(|tier| {
                     form.protocol()

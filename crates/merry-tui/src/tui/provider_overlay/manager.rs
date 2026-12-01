@@ -1,5 +1,5 @@
 use super::{ProviderFormField, ProviderFormOverlay, ProviderFormSeed, ProviderOverlayAction};
-use crate::config::{ConfiguredProviderKind, ManagedProviderKind, derive_provider_alias};
+use crate::config::{ConfiguredProviderKind, derive_provider_alias};
 use crossterm::event::{KeyCode, KeyEvent};
 use merry::providers::OpenAiProtocol;
 use merry::providers::{ReasoningEffort, ServiceTier};
@@ -81,13 +81,10 @@ impl ProviderListItem {
     }
 
     fn to_form_seed(&self) -> ProviderFormSeed {
-        let kind = match self.kind {
-            ConfiguredProviderKind::OpenAiCompatible => ManagedProviderKind::OpenAiCompatible,
-            ConfiguredProviderKind::Anthropic => ManagedProviderKind::Anthropic,
-        };
+        let kind = self.kind;
         let default_url = match kind {
-            ManagedProviderKind::OpenAiCompatible => "https://api.openai.com/v1",
-            ManagedProviderKind::Anthropic => "https://api.anthropic.com",
+            ConfiguredProviderKind::OpenAiCompatible => "https://api.openai.com/v1",
+            ConfiguredProviderKind::Anthropic => "https://api.anthropic.com",
         };
         let reasoning_effort = self
             .reasoning_effort

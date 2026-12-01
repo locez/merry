@@ -34,7 +34,7 @@ fn workspace_dependency_boundaries_and_lower_triangular_layer_order() {
         .collect();
 
     // 1. `merry-cli` must consume lower layers strictly through the `merry`
-    // facade and `merry-tui`, including dev-dependencies.
+    // facade, `merry-app`, and `merry-tui`, including dev-dependencies.
     let cli_pkg = packages
         .iter()
         .find(|pkg| pkg["name"].as_str() == Some("merry-cli"))
@@ -46,26 +46,62 @@ fn workspace_dependency_boundaries_and_lower_triangular_layer_order() {
         .filter_map(|dep| dep["name"].as_str())
         .filter(|name| workspace_crates.contains(name))
         .collect();
-    let cli_allowed = BTreeSet::from(["merry", "merry-tui"]);
+    let cli_allowed = BTreeSet::from(["merry", "merry-app", "merry-tui"]);
     let cli_forbidden: Vec<&str> = cli_direct_workspace_deps
         .difference(&cli_allowed)
         .copied()
         .collect();
     assert!(
         cli_forbidden.is_empty(),
-        "merry-cli must consume lower layers through the `merry` facade and `merry-tui` rather than depending directly on lower workspace crates: {cli_forbidden:?} (all direct workspace deps: {cli_direct_workspace_deps:?})"
+        "merry-cli must consume lower layers through `merry`, `merry-app`, and `merry-tui` rather than depending directly on lower workspace crates: {cli_forbidden:?} (all direct workspace deps: {cli_direct_workspace_deps:?})"
     );
     assert!(
         cli_direct_workspace_deps.contains("merry"),
         "merry-cli must depend on the `merry` facade"
     );
     assert!(
+        cli_direct_workspace_deps.contains("merry-app"),
+        "merry-cli must consume shared application config and host wiring through `merry-app`"
+    );
+    assert!(
         cli_direct_workspace_deps.contains("merry-tui"),
         "merry-cli must consume the interactive TUI through `merry-tui`"
     );
 
-    // 1b. `merry-tui` must consume lower layers strictly through the `merry`
-    // facade (plus optional `merry-web`) and stay free of `clap`.
+    // 1a. `merry-app` must sit strictly above `merry` and stay free of CLI
+    // parsing (`clap`) and UI/terminal rendering crates.
+    let app_pkg = packages
+        .iter()
+        .find(|pkg| pkg["name"].as_str() == Some("merry-app"))
+        .expect("merry-app package should exist in workspace metadata");
+    let app_all_deps: BTreeSet<&str> = app_pkg["dependencies"]
+        .as_array()
+        .expect("merry-app should list dependencies")
+        .iter()
+        .filter_map(|dep| dep["name"].as_str())
+        .collect();
+    for forbidden in [
+        "clap",
+        "clap_complete",
+        "ratatui",
+        "crossterm",
+        "arboard",
+        "image",
+        "pulldown-cmark",
+        "syntect",
+        "two-face",
+        "merry-tui",
+        "merry-web",
+    ] {
+        assert!(
+            !app_all_deps.contains(forbidden),
+            "merry-app must stay free of CLI/UI dependency `{forbidden}`: {app_all_deps:?}"
+        );
+    }
+
+    // 1b. `merry-tui` must consume lower layers strictly through `merry` and
+    // `merry-app` (plus optional `merry-web`) and stay free of `clap` and
+    // Windows ACL FFI (`windows-sys`).
     let tui_pkg = packages
         .iter()
         .find(|pkg| pkg["name"].as_str() == Some("merry-tui"))
@@ -80,19 +116,23 @@ fn workspace_dependency_boundaries_and_lower_triangular_layer_order() {
         !tui_all_deps.contains("clap") && !tui_all_deps.contains("clap_complete"),
         "merry-tui must remain independent of CLI argument parsing (`clap`): {tui_all_deps:?}"
     );
+    assert!(
+        !tui_all_deps.contains("windows-sys"),
+        "merry-tui must remain free of Windows ACL FFI (`windows-sys` belongs in `merry-app`): {tui_all_deps:?}"
+    );
     let tui_direct_workspace_deps: BTreeSet<&str> = tui_all_deps
         .iter()
         .copied()
         .filter(|name| workspace_crates.contains(name))
         .collect();
-    let tui_allowed = BTreeSet::from(["merry", "merry-web"]);
+    let tui_allowed = BTreeSet::from(["merry", "merry-app", "merry-web"]);
     let tui_forbidden: Vec<&str> = tui_direct_workspace_deps
         .difference(&tui_allowed)
         .copied()
         .collect();
     assert!(
         tui_forbidden.is_empty(),
-        "merry-tui must consume lower layers through the `merry` facade rather than depending directly on lower workspace crates: {tui_forbidden:?} (all direct workspace deps: {tui_direct_workspace_deps:?})"
+        "merry-tui must consume lower layers through `merry` and `merry-app` rather than depending directly on lower workspace crates: {tui_forbidden:?} (all direct workspace deps: {tui_direct_workspace_deps:?})"
     );
     assert!(
         tui_direct_workspace_deps.contains("merry"),
@@ -114,6 +154,7 @@ fn workspace_dependency_boundaries_and_lower_triangular_layer_order() {
         "merry-mcp",
         "merry-coding",
         "merry",
+        "merry-app",
         "merry-web",
         "merry-tui",
         "merry-py",
@@ -127,7 +168,7 @@ fn workspace_dependency_boundaries_and_lower_triangular_layer_order() {
             .unwrap_or_else(|| panic!("workspace crate `{name}` is missing from topological_order"))
     };
 
-    let allowed_prod_deps: [(&str, &[&str]); 14] = [
+    let allowed_prod_deps: [(&str, &[&str]); 15] = [
         ("merry-core", &[]),
         ("merry-tools-macros", &[]),
         ("merry-llm", &["merry-core"]),
@@ -144,12 +185,13 @@ fn workspace_dependency_boundaries_and_lower_triangular_layer_order() {
         ),
         ("merry-mcp", &["merry-core", "merry-runtime"]),
         ("merry-web", &["merry-core"]),
-        ("merry-tui", &["merry", "merry-web"]),
+        ("merry-app", &["merry"]),
+        ("merry-tui", &["merry", "merry-app", "merry-web"]),
         // `merry-llm` is strictly optional under `test-utils`; production
         // builds of `merry-py` consume lower layers solely through `merry`.
         ("merry-py", &["merry", "merry-llm"]),
         ("merry-uniffi", &["merry", "merry-tui"]),
-        ("merry-cli", &["merry", "merry-tui"]),
+        ("merry-cli", &["merry", "merry-app", "merry-tui"]),
     ];
 
     for pkg in packages {

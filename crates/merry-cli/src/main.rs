@@ -11,9 +11,9 @@ mod run;
 #[cfg(test)]
 mod testing;
 
-use merry_tui::cli_support::{
-    cli_error, coding, config, herdr, mcp_tools, permission_prompt, program_status,
-    provider_config, runtime_config, runtime_selection, session_id, tool_display, tui,
+use merry_app::{
+    cli_error, coding, config, herdr, mcp_tools, permission_prompt, preferences, program_status,
+    provider_config, runtime_config, runtime_selection, session_id, session_list, tool_display,
     workspace_trust,
 };
 

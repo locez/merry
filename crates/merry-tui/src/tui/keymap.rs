@@ -424,43 +424,19 @@ pub(crate) fn parse_binding_str(value: &str) -> Result<KeyBinding, crate::config
 }
 
 fn parse_binding(value: &str) -> Result<KeyBinding, crate::config::ConfigError> {
-    let normalized = value.trim().to_ascii_lowercase();
-    match normalized.as_str() {
-        "enter" => Ok(KeyBinding::new(KeyCode::Enter, KeyModifiers::NONE)),
-        "esc" => Ok(KeyBinding::new(KeyCode::Esc, KeyModifiers::NONE)),
-        "alt+enter" | "option+enter" => Ok(KeyBinding::new(KeyCode::Enter, KeyModifiers::ALT)),
-        "up" => Ok(KeyBinding::new(KeyCode::Up, KeyModifiers::NONE)),
-        "down" => Ok(KeyBinding::new(KeyCode::Down, KeyModifiers::NONE)),
-        "pageup" | "page_up" | "pgup" => Ok(KeyBinding::new(KeyCode::PageUp, KeyModifiers::NONE)),
-        "pagedown" | "page_down" | "pgdown" => {
-            Ok(KeyBinding::new(KeyCode::PageDown, KeyModifiers::NONE))
-        }
-        other => parse_modified_letter(other),
-    }
-}
-
-fn parse_modified_letter(value: &str) -> Result<KeyBinding, crate::config::ConfigError> {
-    let (modifiers, letter) = if let Some(letter) = value.strip_prefix("ctrl+") {
-        (KeyModifiers::CONTROL, letter)
-    } else if let Some(letter) = value
-        .strip_prefix("alt+")
-        .or_else(|| value.strip_prefix("option+"))
-    {
-        (KeyModifiers::ALT, letter)
-    } else {
-        return Err(crate::config::ConfigError::Invalid(format!(
-            "unsupported TUI key binding {value:?}"
-        )));
-    };
-    let mut letters = letter.chars();
-    match (letters.next(), letters.next()) {
-        (Some(letter), None) if letter.is_ascii_lowercase() => {
-            Ok(KeyBinding::new(KeyCode::Char(letter), modifiers))
-        }
-        _ => Err(crate::config::ConfigError::Invalid(format!(
-            "unsupported TUI key binding {value:?}"
-        ))),
-    }
+    use merry_app::config::{KeyBindingSpec, parse_key_binding_spec};
+    let spec = parse_key_binding_spec(value)?;
+    Ok(match spec {
+        KeyBindingSpec::Enter => KeyBinding::new(KeyCode::Enter, KeyModifiers::NONE),
+        KeyBindingSpec::AltEnter => KeyBinding::new(KeyCode::Enter, KeyModifiers::ALT),
+        KeyBindingSpec::Esc => KeyBinding::new(KeyCode::Esc, KeyModifiers::NONE),
+        KeyBindingSpec::Up => KeyBinding::new(KeyCode::Up, KeyModifiers::NONE),
+        KeyBindingSpec::Down => KeyBinding::new(KeyCode::Down, KeyModifiers::NONE),
+        KeyBindingSpec::PageUp => KeyBinding::new(KeyCode::PageUp, KeyModifiers::NONE),
+        KeyBindingSpec::PageDown => KeyBinding::new(KeyCode::PageDown, KeyModifiers::NONE),
+        KeyBindingSpec::CtrlChar(ch) => KeyBinding::new(KeyCode::Char(ch), KeyModifiers::CONTROL),
+        KeyBindingSpec::AltChar(ch) => KeyBinding::new(KeyCode::Char(ch), KeyModifiers::ALT),
+    })
 }
 
 #[cfg(test)]

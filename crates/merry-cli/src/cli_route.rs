@@ -4,7 +4,7 @@ use crate::cli_exit::CliExit;
 use crate::cmd;
 use crate::config::MerryConfig;
 use crate::run as run_command;
-use crate::tui;
+use merry_tui::LaunchMode;
 
 pub(crate) async fn run(
     cli: Cli,
@@ -23,9 +23,9 @@ pub(crate) async fn run(
 
     let exit = match cli.command {
         None => map_result(
-            tui::run(
+            merry_tui::run_desktop(
                 merry_config.as_ref(),
-                tui::LaunchMode::New,
+                LaunchMode::New,
                 sandbox_mode,
                 permission_mode,
                 auto_fallback,
@@ -38,7 +38,7 @@ pub(crate) async fn run(
         Some(CliCommand::Resume(args)) => map_result(
             match resolve_resume_launch_mode(args) {
                 Ok(mode) => {
-                    tui::run(
+                    merry_tui::run_desktop(
                         merry_config.as_ref(),
                         mode,
                         sandbox_mode,
@@ -96,16 +96,16 @@ pub(crate) async fn run(
     exit
 }
 
-fn resolve_resume_launch_mode(args: cli::ResumeArgs) -> Result<tui::LaunchMode, CliError> {
+fn resolve_resume_launch_mode(args: cli::ResumeArgs) -> Result<LaunchMode, CliError> {
     match args.session_id {
         Some(raw) => merry::events::SessionId::new(&raw)
-            .map(tui::LaunchMode::ResumeSession)
+            .map(LaunchMode::ResumeSession)
             .map_err(|error| {
                 crate::cli_error::usage_error(format!(
                     "resume: invalid session id `{raw}`: {error}"
                 ))
             }),
-        None => Ok(tui::LaunchMode::ResumePicker),
+        None => Ok(LaunchMode::ResumePicker),
     }
 }
 

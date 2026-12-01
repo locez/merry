@@ -6,7 +6,7 @@ use crate::{
         RunExitStatus, RunSession,
         output::{RunOutput, SettledRun, settle_agent_loop_output},
     },
-    tui::session_list::{TuiSessionMetadata, TuiSessionStore, compact_session_text, now_unix_ms},
+    session_list::{TuiSessionMetadata, TuiSessionStore, compact_session_text, now_unix_ms},
 };
 use merry::coding::CodingSessionHandle;
 use merry::events::SessionId;

@@ -1,4 +1,4 @@
-use crate::config::ManagedProviderKind;
+use crate::config::ConfiguredProviderKind;
 use crate::tui::provider_overlay::{
     ProviderFormField, ProviderFormOverlay, ProviderFormSeed, ProviderOverlayAction,
 };
@@ -115,7 +115,7 @@ fn provider_edit_form_prefills_values_retains_secret_and_emits_update() {
             original_alias: "opencode".to_owned(),
             display_name: "OpenCode".to_owned(),
             alias: "opencode".to_owned(),
-            kind: ManagedProviderKind::OpenAiCompatible,
+            kind: ConfiguredProviderKind::OpenAiCompatible,
             protocol: Some(OpenAiProtocol::Responses),
             base_url: "https://api.openai.com/v1".to_owned(),
             model: "model-a".to_owned(),
@@ -160,7 +160,7 @@ fn provider_form_model_enter_discovers_before_explicit_save() {
             original_alias: "opencode".to_owned(),
             display_name: "OpenCode".to_owned(),
             alias: "opencode".to_owned(),
-            kind: ManagedProviderKind::OpenAiCompatible,
+            kind: ConfiguredProviderKind::OpenAiCompatible,
             protocol: Some(OpenAiProtocol::ChatCompletions),
             base_url: "https://opencode.example.test/v1".to_owned(),
             model: "model-a".to_owned(),
@@ -210,7 +210,7 @@ fn provider_form_kind_and_protocol_toggle_preserves_custom_url_key_model_and_tie
             original_alias: "gateway".to_owned(),
             display_name: "Custom Gateway".to_owned(),
             alias: "gateway".to_owned(),
-            kind: ManagedProviderKind::OpenAiCompatible,
+            kind: ConfiguredProviderKind::OpenAiCompatible,
             protocol: Some(OpenAiProtocol::Responses),
             base_url: "https://gateway.internal.test/v1".to_owned(),
             model: "gpt-custom".to_owned(),
@@ -225,7 +225,7 @@ fn provider_form_kind_and_protocol_toggle_preserves_custom_url_key_model_and_tie
     // Toggle API type OpenAI-compatible -> Anthropic -> OpenAI-compatible.
     form.select_field(ProviderFormField::Kind);
     let _ = form.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
-    assert_eq!(form.kind(), ManagedProviderKind::Anthropic);
+    assert_eq!(form.kind(), ConfiguredProviderKind::Anthropic);
     assert_eq!(
         form.field(ProviderFormField::BaseUrl),
         "https://gateway.internal.test/v1"
@@ -235,7 +235,7 @@ fn provider_form_kind_and_protocol_toggle_preserves_custom_url_key_model_and_tie
     assert_eq!(form.service_tier(), None);
 
     let _ = form.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
-    assert_eq!(form.kind(), ManagedProviderKind::OpenAiCompatible);
+    assert_eq!(form.kind(), ConfiguredProviderKind::OpenAiCompatible);
     assert_eq!(
         form.field(ProviderFormField::BaseUrl),
         "https://gateway.internal.test/v1"
@@ -302,7 +302,7 @@ fn provider_form_ctrl_y_requests_copy_for_saved_and_draft_api_keys() {
             original_alias: "saved".to_owned(),
             display_name: "Saved".to_owned(),
             alias: "saved".to_owned(),
-            kind: ManagedProviderKind::OpenAiCompatible,
+            kind: ConfiguredProviderKind::OpenAiCompatible,
             protocol: Some(OpenAiProtocol::Responses),
             base_url: "https://api.openai.com/v1".to_owned(),
             model: "gpt-5".to_owned(),

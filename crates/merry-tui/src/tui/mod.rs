@@ -10,9 +10,13 @@ use config::{TuiConfig, TuiFlagOverrides};
 use input_history_store::InputHistoryStore;
 use keymap::Keymap;
 use merry::events::SessionId;
-use preferences::{TuiPreferences, TuiPreferencesStore, TuiSettingsDefaults};
+use merry_app::preferences::{TuiPreferences, TuiPreferencesStore, TuiSettingsDefaults};
+pub(crate) use merry_app::preferences::{
+    resolve_effective_auto_fallback, resolve_effective_permission_mode, resolve_effective_sandbox,
+};
+use merry_app::session_list::{TuiSessionMetadata, TuiSessionStore, now_unix_ms};
+pub(crate) use merry_app::{preferences, session_list};
 use projector::TuiProjector;
-use session_list::{TuiSessionMetadata, TuiSessionStore, now_unix_ms};
 use session_picker::SessionPickerSelection;
 use state::TuiState;
 use terminal::TerminalSession;
@@ -49,7 +53,6 @@ mod overlay_render;
 mod permission_render;
 mod plan_controller;
 mod plan_view;
-pub mod preferences;
 mod process_output;
 mod projector;
 mod provider_overlay;
@@ -59,7 +62,6 @@ mod provider_setup;
 mod reasoning_picker;
 mod render;
 mod runtime;
-pub mod session_list;
 mod session_picker;
 mod settings_overlay;
 mod settings_render;
@@ -207,7 +209,7 @@ pub async fn run_with_config(
     let session_store = TuiSessionStore::new(state_dir.join("sessions"));
     let preferences_store = TuiPreferencesStore::new(state_dir.join("tui-preferences.toml"));
     let input_history_store = InputHistoryStore::for_workspace(&state_dir, &workspace_root);
-    let settings_defaults = TuiSettingsDefaults::from_tui_config(&config);
+    let settings_defaults = config::settings_defaults_from_tui_config(&config);
     let mut preferences = preferences_store
         .load_with_default_provider(settings_defaults.provider.as_deref())
         .await
@@ -694,39 +696,6 @@ async fn hydrate_tui_state(
     }
     project_mcp_startup_warnings(&mut state, &session.startup_warnings);
     Ok(state)
-}
-
-pub fn resolve_effective_sandbox(
-    flag_overrides: TuiFlagOverrides,
-    preferences: &TuiPreferences,
-    config_or_default: SandboxMode,
-) -> SandboxMode {
-    flag_overrides
-        .sandbox
-        .or(preferences.permissions.sandbox)
-        .unwrap_or(config_or_default)
-}
-
-pub fn resolve_effective_permission_mode(
-    flag_overrides: TuiFlagOverrides,
-    preferences: &TuiPreferences,
-    config_or_default: PermissionMode,
-) -> PermissionMode {
-    flag_overrides
-        .permission_mode
-        .or(preferences.permissions.permission_mode)
-        .unwrap_or(config_or_default)
-}
-
-pub fn resolve_effective_auto_fallback(
-    flag_overrides: TuiFlagOverrides,
-    preferences: &TuiPreferences,
-    config_or_default: AutoFallback,
-) -> AutoFallback {
-    flag_overrides
-        .auto_fallback
-        .or(preferences.permissions.auto_fallback)
-        .unwrap_or(config_or_default)
 }
 
 fn project_mcp_startup_warnings(

@@ -26,11 +26,11 @@ use crate::{
     cli_error::{CliError, unexpected},
     coding::{ActionProcessBackend, CodingSubagentsConfig, HeadlessCodingRuntimeInput},
     headless_review::{HeadlessPermissionReviewer, ReviewInputChannel},
+    session_list::TuiSessionMetadata,
     testing::{
         FakeProcessRunner, ScriptedProvider, build_headless_coding, fixed_process_backend,
         model_name, resume_headless_coding,
     },
-    tui::session_list::TuiSessionMetadata,
 };
 use merry::coding::CodingSessionHandle;
 use merry::events::SessionTranscriptItem;

@@ -1,6 +1,6 @@
 use super::ProviderOverlayAction;
 use crate::{
-    config::{ManagedProviderKind, ProviderAlias, derive_provider_alias},
+    config::{ConfiguredProviderKind, ProviderAlias, derive_provider_alias},
     provider_management::{ProviderDraft, ProviderManagementError},
     tui::{
         input::{TextInput, TextInputViewport},
@@ -48,7 +48,7 @@ impl ProviderFormField {
 pub(crate) struct ProviderFormValues {
     pub(crate) display_name: String,
     pub(crate) alias: String,
-    pub(crate) kind: ManagedProviderKind,
+    pub(crate) kind: ConfiguredProviderKind,
     pub(crate) protocol: Option<OpenAiProtocol>,
     pub(crate) base_url: String,
     pub(crate) api_key: String,
@@ -68,7 +68,7 @@ pub(crate) struct ProviderFormSeed {
     pub(crate) original_alias: String,
     pub(crate) display_name: String,
     pub(crate) alias: String,
-    pub(crate) kind: ManagedProviderKind,
+    pub(crate) kind: ConfiguredProviderKind,
     pub(crate) protocol: Option<OpenAiProtocol>,
     pub(crate) base_url: String,
     pub(crate) model: String,
@@ -141,7 +141,7 @@ pub(crate) struct ProviderFormOverlay {
     fields: [TextInput; 6],
     used_aliases: BTreeSet<String>,
     mode: ProviderFormMode,
-    kind: ManagedProviderKind,
+    kind: ConfiguredProviderKind,
     openai_protocol: OpenAiProtocol,
     openai_service_tier: Option<ServiceTier>,
     selected: usize,
@@ -177,7 +177,7 @@ impl ProviderFormOverlay {
             fields,
             used_aliases,
             mode: ProviderFormMode::Add,
-            kind: ManagedProviderKind::OpenAiCompatible,
+            kind: ConfiguredProviderKind::OpenAiCompatible,
             openai_protocol: OpenAiProtocol::Responses,
             openai_service_tier: None,
             selected: 0,
@@ -293,28 +293,28 @@ impl ProviderFormOverlay {
         (self.editing_alias().map(str::to_owned), draft_api_key)
     }
 
-    pub(crate) fn kind(&self) -> ManagedProviderKind {
+    pub(crate) fn kind(&self) -> ConfiguredProviderKind {
         self.kind
     }
 
     pub(crate) fn protocol(&self) -> Option<OpenAiProtocol> {
         match self.kind {
-            ManagedProviderKind::OpenAiCompatible => Some(self.openai_protocol),
-            ManagedProviderKind::Anthropic => None,
+            ConfiguredProviderKind::OpenAiCompatible => Some(self.openai_protocol),
+            ConfiguredProviderKind::Anthropic => None,
         }
     }
 
     pub(crate) fn service_tier(&self) -> Option<ServiceTier> {
         match self.kind {
-            ManagedProviderKind::OpenAiCompatible => self.openai_service_tier,
-            ManagedProviderKind::Anthropic => None,
+            ConfiguredProviderKind::OpenAiCompatible => self.openai_service_tier,
+            ConfiguredProviderKind::Anthropic => None,
         }
     }
 
     pub(crate) fn service_tier_label(&self) -> String {
         match self.kind {
-            ManagedProviderKind::Anthropic => "N/A (OpenAI-compatible only)".to_owned(),
-            ManagedProviderKind::OpenAiCompatible => match self.openai_service_tier {
+            ConfiguredProviderKind::Anthropic => "N/A (OpenAI-compatible only)".to_owned(),
+            ConfiguredProviderKind::OpenAiCompatible => match self.openai_service_tier {
                 None => "Unset".to_owned(),
                 Some(tier) if !self.openai_protocol.supports_service_tier(tier) => {
                     format!("{} (requires Responses)", tier.as_str())
@@ -445,7 +445,7 @@ impl ProviderFormOverlay {
             KeyCode::Backspace | KeyCode::Delete
                 if self.selected_field() == ProviderFormField::ServiceTier =>
             {
-                if self.kind == ManagedProviderKind::OpenAiCompatible {
+                if self.kind == ConfiguredProviderKind::OpenAiCompatible {
                     self.openai_service_tier = None;
                 }
                 ProviderOverlayAction::Consumed
@@ -497,8 +497,8 @@ impl ProviderFormOverlay {
     fn toggle_kind(&mut self) {
         let old_default = default_base_url(self.kind);
         self.kind = match self.kind {
-            ManagedProviderKind::OpenAiCompatible => ManagedProviderKind::Anthropic,
-            ManagedProviderKind::Anthropic => ManagedProviderKind::OpenAiCompatible,
+            ConfiguredProviderKind::OpenAiCompatible => ConfiguredProviderKind::Anthropic,
+            ConfiguredProviderKind::Anthropic => ConfiguredProviderKind::OpenAiCompatible,
         };
         let current_url = self.fields[2].text().trim();
         if current_url.is_empty() || current_url == old_default {
@@ -507,7 +507,7 @@ impl ProviderFormOverlay {
     }
 
     fn toggle_protocol(&mut self) {
-        if self.kind != ManagedProviderKind::OpenAiCompatible {
+        if self.kind != ConfiguredProviderKind::OpenAiCompatible {
             return;
         }
         self.openai_protocol = match self.openai_protocol {
@@ -524,7 +524,7 @@ impl ProviderFormOverlay {
     }
 
     fn cycle_service_tier(&mut self, delta: isize) {
-        if self.kind != ManagedProviderKind::OpenAiCompatible {
+        if self.kind != ConfiguredProviderKind::OpenAiCompatible {
             self.notice =
                 Some("Service tier is only supported for OpenAI-compatible providers".to_owned());
             return;
@@ -582,10 +582,10 @@ impl ProviderFormOverlay {
     }
 }
 
-fn default_base_url(kind: ManagedProviderKind) -> &'static str {
+fn default_base_url(kind: ConfiguredProviderKind) -> &'static str {
     match kind {
-        ManagedProviderKind::OpenAiCompatible => DEFAULT_OPENAI_BASE_URL,
-        ManagedProviderKind::Anthropic => DEFAULT_ANTHROPIC_BASE_URL,
+        ConfiguredProviderKind::OpenAiCompatible => DEFAULT_OPENAI_BASE_URL,
+        ConfiguredProviderKind::Anthropic => DEFAULT_ANTHROPIC_BASE_URL,
     }
 }
 
