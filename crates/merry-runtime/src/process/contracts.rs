@@ -257,7 +257,7 @@ impl ProcessOutputSink {
 }
 
 /// Context passed to a process runner.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ProcessRunnerContext {
     cancellation_token: CancellationToken,
     output_sink: Option<ProcessOutputSink>,

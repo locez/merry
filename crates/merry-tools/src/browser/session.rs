@@ -1,22 +1,26 @@
 //! Session-scoped headless Chrome/Chromium lifecycle management for browser tools.
 
-use super::{cdp::CdpSession, ws::connect_tcp_ws};
+use super::{
+    cdp::CdpSession,
+    launcher::{
+        BrowserLaunchSpec, BrowserProcessHandle, BrowserProcessLauncher,
+        LocalBrowserProcessLauncher, ProcessRunnerBrowserLauncher,
+    },
+    ws::connect_tcp_ws,
+};
+use merry_runtime::ProcessRunner;
 use serde::Deserialize;
 use serde_json::json;
-use std::{path::PathBuf, process::Stdio, sync::Arc, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 use tempfile::TempDir;
-use tokio::{
-    io::{AsyncBufReadExt, BufReader},
-    process::{Child, Command},
-    sync::Mutex,
-};
+use tokio::sync::Mutex;
 
 const DEFAULT_TIMEOUT_SECS: u64 = 15;
 const DEFAULT_VIEWPORT_WIDTH: u32 = 1280;
 const DEFAULT_VIEWPORT_HEIGHT: u32 = 800;
 
 /// Configuration for the session-scoped headless Chrome/Chromium controller.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct BrowserConfig {
     pub(crate) allow_local: bool,
     pub(crate) chrome_executable: Option<PathBuf>,
@@ -24,6 +28,7 @@ pub struct BrowserConfig {
     pub(crate) default_timeout: Duration,
     pub(crate) viewport_width: u32,
     pub(crate) viewport_height: u32,
+    pub(crate) process_launcher: Option<Arc<dyn BrowserProcessLauncher>>,
 }
 
 impl Default for BrowserConfig {
@@ -35,6 +40,7 @@ impl Default for BrowserConfig {
             default_timeout: Duration::from_secs(DEFAULT_TIMEOUT_SECS),
             viewport_width: DEFAULT_VIEWPORT_WIDTH,
             viewport_height: DEFAULT_VIEWPORT_HEIGHT,
+            process_launcher: None,
         }
     }
 }
@@ -68,35 +74,35 @@ impl BrowserConfig {
         self.viewport_height = height;
         self
     }
+
+    /// Routes headless browser launches through an explicit [`BrowserProcessLauncher`].
+    #[must_use]
+    pub fn with_process_launcher(mut self, launcher: Arc<dyn BrowserProcessLauncher>) -> Self {
+        self.process_launcher = Some(launcher);
+        self
+    }
+
+    /// Routes headless browser launches through Merry's configured [`ProcessRunner`].
+    #[must_use]
+    pub fn with_process_runner(self, runner: Arc<dyn ProcessRunner>) -> Self {
+        self.with_process_launcher(Arc::new(ProcessRunnerBrowserLauncher::new(runner)))
+    }
 }
 
-struct ChildProcessGuard {
-    child: Child,
+struct ManagedBrowserProcess {
+    handle: Box<dyn BrowserProcessHandle>,
     _profile_dir: TempDir,
-}
-
-impl ChildProcessGuard {
-    fn kill_now(&mut self) {
-        let _ = self.child.start_kill();
-    }
-}
-
-impl Drop for ChildProcessGuard {
-    fn drop(&mut self) {
-        let _ = self.child.start_kill();
-    }
 }
 
 pub(crate) struct ActiveBrowserSession {
     pub(crate) cdp: Arc<CdpSession>,
-    process: Option<ChildProcessGuard>,
+    process: Option<ManagedBrowserProcess>,
 }
 
 impl ActiveBrowserSession {
     async fn shutdown(mut self) {
         if let Some(mut process) = self.process.take() {
-            process.kill_now();
-            let _ = tokio::time::timeout(Duration::from_secs(2), process.child.wait()).await;
+            process.handle.shutdown().await;
         }
         if let Ok(cdp) = Arc::try_unwrap(self.cdp) {
             cdp.close().await;
@@ -200,49 +206,44 @@ async fn launch_headless_browser(config: &BrowserConfig) -> Result<ActiveBrowser
         .tempdir()
         .map_err(|e| format!("failed creating temporary browser profile dir: {e}"))?;
 
-    let mut cmd = Command::new(&executable);
+    let mut args = Vec::new();
     if config.headless {
-        cmd.arg("--headless=new");
+        args.push("--headless=new".to_owned());
     }
-    cmd.arg("--remote-debugging-port=0")
-        .arg("--remote-debugging-address=127.0.0.1")
-        .arg("--no-first-run")
-        .arg("--no-default-browser-check")
-        .arg("--disable-background-networking")
-        .arg("--disable-gpu")
-        .arg("--disable-dev-shm-usage")
-        .arg(format!(
+    args.extend([
+        "--remote-debugging-port=0".to_owned(),
+        "--remote-debugging-address=127.0.0.1".to_owned(),
+        "--no-first-run".to_owned(),
+        "--no-default-browser-check".to_owned(),
+        "--disable-background-networking".to_owned(),
+        "--disable-gpu".to_owned(),
+        "--disable-dev-shm-usage".to_owned(),
+        format!(
             "--window-size={},{}",
             config.viewport_width, config.viewport_height
-        ))
-        .arg(format!("--user-data-dir={}", profile_dir.path().display()))
-        .arg("about:blank")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        ),
+        format!("--user-data-dir={}", profile_dir.path().display()),
+        "about:blank".to_owned(),
+    ]);
 
-    let mut child = cmd.spawn().map_err(|e| {
-        format!(
-            "failed spawning Chrome/Chromium ({}): {e}",
-            executable.display()
-        )
-    })?;
-
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| "Chrome/Chromium stderr pipe unavailable".to_owned())?;
-    let ws_browser_url = match read_devtools_ws_url(stderr, config.default_timeout).await {
+    let spec = BrowserLaunchSpec { executable, args };
+    let mut handle = match config.process_launcher.as_ref() {
+        Some(launcher) => launcher.launch(spec).await?,
+        None => LocalBrowserProcessLauncher.launch(spec).await?,
+    };
+    let ws_browser_url = match handle
+        .wait_for_devtools_ws_url(config.default_timeout)
+        .await
+    {
         Ok(url) => url,
         Err(err) => {
-            let _ = child.start_kill();
+            handle.shutdown().await;
             return Err(err);
         }
     };
 
-    let guard = ChildProcessGuard {
-        child,
+    let process = ManagedBrowserProcess {
+        handle,
         _profile_dir: profile_dir,
     };
 
@@ -275,42 +276,8 @@ async fn launch_headless_browser(config: &BrowserConfig) -> Result<ActiveBrowser
 
     Ok(ActiveBrowserSession {
         cdp,
-        process: Some(guard),
+        process: Some(process),
     })
-}
-
-async fn read_devtools_ws_url(
-    stderr: tokio::process::ChildStderr,
-    timeout: Duration,
-) -> Result<String, String> {
-    let mut lines = BufReader::new(stderr).lines();
-    let deadline = tokio::time::Instant::now() + timeout;
-    let mut recent_lines = Vec::new();
-    while tokio::time::Instant::now() < deadline {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        match tokio::time::timeout(remaining, lines.next_line()).await {
-            Ok(Ok(Some(line))) => {
-                if let Some(pos) = line.find("ws://") {
-                    let ws_part = line[pos..].trim();
-                    if !ws_part.is_empty() {
-                        return Ok(ws_part.to_owned());
-                    }
-                }
-                if recent_lines.len() < 20 {
-                    recent_lines.push(line);
-                }
-            }
-            Ok(Ok(None)) => break,
-            Ok(Err(e)) => return Err(format!("error reading Chrome stderr: {e}")),
-            Err(_) => {
-                return Err("timed out waiting for Chrome DevTools listening port".to_owned());
-            }
-        }
-    }
-    Err(format!(
-        "Chrome exited without reporting DevTools WebSocket URL: {}",
-        recent_lines.join(" | ")
-    ))
 }
 
 async fn discover_or_create_page_ws_url(
