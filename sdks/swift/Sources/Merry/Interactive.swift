@@ -106,6 +106,11 @@ public final class InteractiveSession: Sendable {
         }
     }
 
+    /// Saves the interactive session to a Foundation file [`URL`].
+    public func saveSession(url: URL) async throws {
+        try await saveSession(path: url.path(percentEncoded: false))
+    }
+
     /// Applies a live settings update to the interactive session.
     public func updateSettings(_ update: InteractiveSettingsUpdate) async throws {
         let json = try update.toWireJSON()

@@ -289,6 +289,25 @@ public struct WorkspaceConfig: Sendable, Equatable, Hashable {
         self.limits = limits
     }
 
+    /// Creates a workspace tool configuration from Foundation file [`URL`]s.
+    public init(
+        root: URL,
+        readonlyResourceRoots: [URL] = [],
+        enablePatch: Bool = false,
+        patchWriteScope: [String]? = nil,
+        forbiddenPaths: [String] = [],
+        limits: WorkspaceLimits? = nil
+    ) {
+        self.init(
+            root: root.path(percentEncoded: false),
+            readonlyResourceRoots: readonlyResourceRoots.map { $0.path(percentEncoded: false) },
+            enablePatch: enablePatch,
+            patchWriteScope: patchWriteScope,
+            forbiddenPaths: forbiddenPaths,
+            limits: limits
+        )
+    }
+
     internal func toFFI() -> MerryFFI.WorkspaceConfigRecord {
         MerryFFI.WorkspaceConfigRecord(
             root: root,

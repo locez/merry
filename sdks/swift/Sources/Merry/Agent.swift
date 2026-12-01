@@ -188,6 +188,12 @@ public final class AgentBuilder: Sendable {
         return self
     }
 
+    /// Configures a file-backed session store from a Foundation file [`URL`].
+    @discardableResult
+    public func sessionStore(url: URL) throws -> Self {
+        try sessionStore(path: url.path(percentEncoded: false))
+    }
+
     /// Controls whether exclusive OS-level session locking is enabled.
     @discardableResult
     public func sessionLock(_ enabled: Bool) throws -> Self {
@@ -326,6 +332,11 @@ public final class AgentBuilder: Sendable {
         }
         return Agent(ffi: agent, tools: snapshot.toolRegistry, hooks: snapshot.hooks)
     }
+
+    /// Resumes an existing session from a Foundation file [`URL`].
+    public func resume(url: URL) async throws -> Agent {
+        try await resume(path: url.path(percentEncoded: false))
+    }
 }
 
 /// Built Rust-owned headless agent session.
@@ -442,6 +453,23 @@ public final class Agent: Sendable {
             hooks: hooks,
             tools: tools()
         ).resume(path: path)
+    }
+
+    /// Resumes an existing persisted session asynchronously from a Foundation file [`URL`].
+    public static func resume(
+        sessionID: String,
+        from url: URL,
+        configuration: AgentConfiguration,
+        hooks: Hooks = Hooks(),
+        @ToolBuilder tools: () -> [AnyTool] = { [] }
+    ) async throws -> Agent {
+        try await resume(
+            sessionID: sessionID,
+            from: url.path(percentEncoded: false),
+            configuration: configuration,
+            hooks: hooks,
+            tools: tools
+        )
     }
 
     /// Runs `body` with a managed [`Agent`] and always closes the session when `body` exits.

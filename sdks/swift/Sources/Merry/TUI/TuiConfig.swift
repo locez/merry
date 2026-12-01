@@ -204,6 +204,48 @@ extension TuiSession {
             self.processMode = processMode
         }
 
+        /// Creates a launch configuration from Foundation file [`URL`]s without
+        /// requiring callers to extract paths manually.
+        public init(
+            workspaceRoot: URL,
+            stateDir: URL,
+            memoryDir: URL? = nil,
+            disableDurableMemory: Bool = false,
+            workspaceWritable: Bool = true,
+            provider: Provider,
+            providerAlias: String? = nil,
+            generation: GenerationConfig? = nil,
+            compactionProvider: Provider? = nil,
+            approvalReviewProvider: Provider? = nil,
+            mcpServers: [MCPServerConfig] = [],
+            theme: Theme? = nil,
+            launchMode: LaunchMode = .new,
+            permissionMode: PermissionMode = .auto,
+            autoFallback: AutoFallback = .ask,
+            skipWorkspaceTrust: Bool = false,
+            processMode: ProcessMode = .disabled
+        ) {
+            self.init(
+                workspaceRoot: workspaceRoot.path(percentEncoded: false),
+                stateDir: stateDir.path(percentEncoded: false),
+                memoryDir: memoryDir?.path(percentEncoded: false),
+                disableDurableMemory: disableDurableMemory,
+                workspaceWritable: workspaceWritable,
+                provider: provider,
+                providerAlias: providerAlias,
+                generation: generation,
+                compactionProvider: compactionProvider,
+                approvalReviewProvider: approvalReviewProvider,
+                mcpServers: mcpServers,
+                theme: theme,
+                launchMode: launchMode,
+                permissionMode: permissionMode,
+                autoFallback: autoFallback,
+                skipWorkspaceTrust: skipWorkspaceTrust,
+                processMode: processMode
+            )
+        }
+
         internal func toFFI() -> MerryFFI.TuiSessionConfig {
             MerryFFI.TuiSessionConfig(
                 workspaceRoot: workspaceRoot,

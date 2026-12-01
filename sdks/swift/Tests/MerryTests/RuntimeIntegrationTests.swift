@@ -170,8 +170,8 @@ struct RuntimeIntegrationTests {
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
         let config = TuiSession.Configuration(
-            workspaceRoot: tempDir.path,
-            stateDir: tempDir.appendingPathComponent("state").path,
+            workspaceRoot: tempDir,
+            stateDir: tempDir.appendingPathComponent("state"),
             provider: .openAICompatible(
                 apiKey: "test-key",
                 model: "gpt-4.1-mini",
@@ -232,6 +232,51 @@ struct RuntimeIntegrationTests {
         try await session.wait()
 
         let rendered = waiter.text
+        #expect(rendered.contains("\u{001B}[?1049l"), "Expected alternate screen leave escape")
+    }
+
+    @Test func tuiSessionStartStreamsOutputOverAsyncStreamAndFinishesOnWait() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("merry-swift-tui-stream-\(UUID().uuidString)")
+        let workspaceDir = tempDir.appendingPathComponent("workspace")
+        let stateDir = tempDir.appendingPathComponent("state")
+        try FileManager.default.createDirectory(at: workspaceDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: stateDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let (session, output) = try TuiSession.start(
+            configuration: .init(
+                workspaceRoot: workspaceDir,
+                stateDir: stateDir,
+                disableDurableMemory: true,
+                provider: .openAICompatible(
+                    apiKey: "test-key",
+                    model: "gpt-4.1-mini",
+                    baseURL: "http://127.0.0.1:1/v1",
+                    protocol: .chatCompletions
+                ),
+                theme: .sakura,
+                skipWorkspaceTrust: true,
+                processMode: .disabled
+            ),
+            terminal: .init(cols: 80, rows: 24)
+        )
+
+        let collector = Task<String, Never> {
+            var accumulated = ""
+            for await chunk in output {
+                accumulated += String(decoding: chunk, as: UTF8.self)
+            }
+            return accumulated
+        }
+
+        try session.sendInput([0x68, 0x69])
+        session.resize(cols: 96, rows: 28)
+        session.shutdown()
+        try await session.wait()
+
+        let rendered = await collector.value
+        #expect(rendered.contains("\u{001B}[?1049h"), "Expected alternate screen enter escape")
         #expect(rendered.contains("\u{001B}[?1049l"), "Expected alternate screen leave escape")
     }
 }

@@ -3,14 +3,21 @@ internal import MerryFFI
 
 /// Running interactive Merry TUI session attached to a virtual VT/ANSI byte stream.
 ///
-/// The `onOutput` callback is retained by Rust for the lifetime of the session
-/// and invoked synchronously whenever the TUI flushes rendered bytes (including
-/// OSC 52 clipboard and OSC 7501 status sequences). Capture the owner weakly
-/// (`[weak self]`) inside `onOutput` and always call [`shutdown()`] followed by
-/// `try await wait()` during teardown so the alternate screen and OSC 7501 state
-/// flush cleanly before releasing the session.
+/// Choose between two output delivery models:
+/// - [`TuiSession.start(configuration:terminal:processRunner:bufferingPolicy:)`]
+///   delivers rendered ANSI/VT chunks through an [`AsyncStream<Data>`] that
+///   inherits the consumer's actor isolation (ideal for `@MainActor` SwiftUI /
+///   UIKit views) without manual `[weak self]` captures.
+/// - [`init(configuration:terminal:processRunner:onOutput:)`] invokes a
+///   synchronous `@Sendable` callback directly from Rust's render flush path
+///   with zero task-scheduling overhead (ideal for thread-safe native terminal
+///   emulators).
+///
+/// Always call [`shutdown()`] followed by `try await wait()` during teardown so
+/// the alternate screen and OSC 7501 status sequences flush cleanly.
 public final class TuiSession: Sendable {
     private let ffi: MerryFFI.MerryTuiSession
+    private let finishOutput: (@Sendable () -> Void)?
 
     /// Validates `configuration`, enters a virtual terminal, and starts the interactive TUI.
     ///
@@ -19,14 +26,31 @@ public final class TuiSession: Sendable {
     ///   - terminal: Initial virtual terminal geometry and VT protocol toggles.
     ///   - processRunner: Host process runner required when `configuration.processMode == .hostCallback`.
     ///   - onOutput: Non-blocking sink receiving flushed ANSI/VT byte chunks.
-    public init(
+    public convenience init(
         configuration: Configuration,
         terminal: Terminal = Terminal(),
         processRunner: (any ProcessRunner)? = nil,
         onOutput: @escaping @Sendable (Data) -> Void
     ) throws {
+        try self.init(
+            configuration: configuration,
+            terminal: terminal,
+            processRunner: processRunner,
+            onOutput: onOutput,
+            finishOutput: nil
+        )
+    }
+
+    private init(
+        configuration: Configuration,
+        terminal: Terminal,
+        processRunner: (any ProcessRunner)?,
+        onOutput: @escaping @Sendable (Data) -> Void,
+        finishOutput: (@Sendable () -> Void)?
+    ) throws {
         let outputSink = TuiOutputSinkBridge(handler: onOutput)
         let runnerBridge = processRunner.map(ProcessRunnerBridge.init(runner:))
+        self.finishOutput = finishOutput
         self.ffi = try withMappedError {
             try MerryFFI.MerryTuiSession.spawn(
                 config: configuration.toFFI(),
@@ -37,6 +61,38 @@ public final class TuiSession: Sendable {
         }
     }
 
+    deinit {
+        finishOutput?()
+    }
+
+    /// Starts an interactive TUI session delivering flushed VT/ANSI byte chunks
+    /// through an [`AsyncStream<Data>`].
+    ///
+    /// The stream continuation is allocated before entering the virtual
+    /// terminal, so initial alternate-screen and layout frames are preserved
+    /// even before the caller starts iterating `output`. The stream finishes
+    /// automatically when [`wait()`] completes.
+    public static func start(
+        configuration: Configuration,
+        terminal: Terminal = Terminal(),
+        processRunner: (any ProcessRunner)? = nil,
+        bufferingPolicy: AsyncStream<Data>.Continuation.BufferingPolicy = .unbounded
+    ) throws -> (session: TuiSession, output: AsyncStream<Data>) {
+        let (stream, continuation) = AsyncStream<Data>.makeStream(bufferingPolicy: bufferingPolicy)
+        let session = try TuiSession(
+            configuration: configuration,
+            terminal: terminal,
+            processRunner: processRunner,
+            onOutput: { chunk in
+                continuation.yield(chunk)
+            },
+            finishOutput: {
+                continuation.finish()
+            }
+        )
+        return (session, stream)
+    }
+
     /// Feeds raw VT/ANSI keyboard, mouse, or paste bytes into the TUI without blocking.
     ///
     /// Throws [`MerryError.terminalQueueFull`] under sustained backpressure or
@@ -45,6 +101,11 @@ public final class TuiSession: Sendable {
         try withMappedError {
             try ffi.sendInput(bytes: bytes)
         }
+    }
+
+    /// Convenience helper forwarding a raw byte array to [`sendInput(_:)`].
+    public func sendInput(_ bytes: [UInt8]) throws {
+        try sendInput(Data(bytes))
     }
 
     /// Convenience helper encoding a UTF-8 string and forwarding it to [`sendInput(_:)`].
@@ -72,6 +133,7 @@ public final class TuiSession: Sendable {
     /// Safe to call repeatedly or concurrently; cancelling a `wait()` task does not
     /// tear down or drop the underlying session.
     public func wait() async throws {
+        defer { finishOutput?() }
         try await withMappedErrorAsync {
             try await ffi.wait()
         }

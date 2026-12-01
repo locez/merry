@@ -88,28 +88,33 @@ struct MyProcessRunner: ProcessRunner {
     }
 }
 
-let session = try TuiSession(
+let (session, output) = try TuiSession.start(
     configuration: .init(
-        workspaceRoot: workspaceURL.path,
-        stateDir: stateURL.path,
+        workspaceRoot: workspaceURL,
+        stateDir: stateURL,
         provider: .openAI(apiKey: apiKey, model: "gpt-4.1-mini"),
         theme: .sakura,
         processMode: .hostCallback
     ),
     terminal: .init(cols: 120, rows: 36, colorSupport: .trueColor),
-    processRunner: MyProcessRunner(),
-    onOutput: { [weak terminalView] bytes in
-        terminalView?.feed(bytes)
-    }
+    processRunner: MyProcessRunner()
 )
 
+let renderTask = Task { @MainActor in
+    for await bytes in output {
+        terminalView.feed(bytes)
+    }
+}
+
 try session.sendInput("hello\r")
+try session.sendInput([0x1B, 0x5B, 0x41]) // Up arrow raw VT bytes
 session.resize(cols: 140, rows: 42)
 session.shutdown()
 try await session.wait()
+await renderTask.value
 ```
 
-> **Lifecycle note**: `onOutput` is retained by Rust for the session's lifetime. Capture UI owners weakly (`[weak self]`) and explicitly call `session.shutdown()` followed by `try await session.wait()` during teardown so alternate-screen exit and OSC 7501 status clears flush cleanly.
+> **Output delivery & lifecycle note**: `TuiSession.start(...)` buffers rendered frames into an `AsyncStream<Data>` before entering the virtual terminal and finishes automatically when `try await session.wait()` returns—making it directly compatible with `@MainActor` SwiftUI/UIKit views. For thread-safe native terminal engines that parse VT bytes directly off the main thread with zero task-scheduling overhead, use `TuiSession(..., onOutput: { bytes in ... })` (capturing UI owners weakly) and still call `session.shutdown()` followed by `try await session.wait()` during teardown.
 
 ## Local Development
 
