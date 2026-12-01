@@ -236,32 +236,99 @@ fn child_write_scope_denies_absolute_paths_outside_the_workspace() {
     fs::remove_file(&outside).expect("outside file should be removable");
 }
 
+#[derive(Debug)]
+struct TestExternalTreePolicy {
+    root: PathBuf,
+    read_paths: std::sync::Mutex<Vec<PathBuf>>,
+    committed_paths: std::sync::Mutex<Vec<PathBuf>>,
+}
+
+impl TestExternalTreePolicy {
+    fn new(root: PathBuf) -> Self {
+        Self {
+            root,
+            read_paths: std::sync::Mutex::new(Vec::new()),
+            committed_paths: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl crate::ExternalTreePolicy for TestExternalTreePolicy {
+    fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn governs_path(&self, path: &Path) -> bool {
+        path.starts_with(&self.root)
+    }
+
+    fn on_text_read(&self, path: &Path) -> Result<(), String> {
+        if self.governs_path(path) {
+            self.read_paths
+                .lock()
+                .expect("read lock")
+                .push(path.to_path_buf());
+        }
+        Ok(())
+    }
+
+    fn authorize_write(
+        &self,
+        kind: crate::ExternalWriteKind,
+        path: &Path,
+        _byte_len: usize,
+    ) -> Result<(), String> {
+        if !self.governs_path(path) {
+            return Ok(());
+        }
+        if matches!(
+            kind,
+            crate::ExternalWriteKind::Update | crate::ExternalWriteKind::Delete
+        ) && !self
+            .read_paths
+            .lock()
+            .expect("read lock")
+            .iter()
+            .any(|seen| seen == path)
+        {
+            return Err("external tree requires reading a file before updating it".to_owned());
+        }
+        Ok(())
+    }
+
+    fn on_writes_committed(&self, paths: &[PathBuf]) -> Result<(), String> {
+        self.committed_paths
+            .lock()
+            .expect("committed lock")
+            .extend(paths.iter().cloned());
+        Ok(())
+    }
+}
+
 #[test]
-fn read_only_write_scope_still_allows_durable_memory_observations() {
+fn read_only_write_scope_still_allows_governed_external_tree_writes() {
     let temp = TempWorkspace::new("path-memory-write-scope");
     let root = canonical_root(&temp);
-    let memory_root = sibling_of(&root, "-memory");
-    fs::create_dir_all(&memory_root).expect("memory root should be created");
-    let memory = merry_runtime::DurableMemory::open(
-        merry_runtime::MemoryLayout::at(&memory_root, temp.path())
-            .expect("memory layout should resolve"),
-    )
-    .expect("memory store should open");
-    let note = memory
-        .layout()
-        .workspace_dir()
-        .join("observations/_inbox/note.md");
+    let external_root = sibling_of(&root, "-memory");
+    fs::create_dir_all(&external_root).expect("external root should be created");
+    let external_root = fs::canonicalize(&external_root).expect("canonical external root");
+    let tree_policy = std::sync::Arc::new(TestExternalTreePolicy::new(external_root.clone()));
+    let note = external_root.join("observations/_inbox/note.md");
     let tools = WorkspaceTools::new(
         WorkspaceToolsConfig::new(temp.path().to_path_buf())
             .with_patch_write_scope(Some(Vec::new()))
-            .with_durable_memory(memory),
+            .with_external_tree_policy(tree_policy.clone()),
     )
     .expect("workspace tools should construct");
-    let note_text = note.to_str().expect("memory note path should be utf8");
+    let note_text = note.to_str().expect("external note path should be utf8");
 
     let created = patch_text_outcome(&tools, &add_patch(note_text, &["# Note", "", "A fact."]));
     assert_eq!(created.status(), ToolCallResultStatus::Succeeded);
     assert_eq!(read_text(&note), "# Note\n\nA fact.\n");
+    assert_eq!(
+        tree_policy.committed_paths.lock().expect("committed").len(),
+        1
+    );
 
     let outside = sibling_of(&root, "-nope.txt");
     let outside_text = outside.to_str().expect("outside path should be utf8");
@@ -277,7 +344,28 @@ fn read_only_write_scope_still_allows_durable_memory_observations() {
         !outside.exists(),
         "a read-only scope must not create workspace files"
     );
-    fs::remove_dir_all(&memory_root).expect("memory root should be removable");
+    fs::remove_dir_all(&external_root).expect("external root should be removable");
+}
+
+#[test]
+fn write_forbidden_paths_block_patches_without_blocking_reads() {
+    let temp = TempWorkspace::new("path-write-forbidden");
+    temp.write_text(".git/config", "[core]\n");
+    let tools = WorkspaceTools::new(
+        WorkspaceToolsConfig::new(temp.path().to_path_buf())
+            .with_write_forbidden_paths(vec![PathBuf::from(".git")]),
+    )
+    .expect("workspace tools should construct");
+
+    let read = read_outcome(&tools, ".git/config");
+    assert_eq!(read.status(), ToolCallResultStatus::Succeeded);
+
+    let patch = patch_text_outcome(&tools, &update_patch(".git/config", "[core]", "[changed]"));
+    assert_eq!(patch.status(), ToolCallResultStatus::Failed);
+    assert_eq!(
+        patch.diagnostic().expect("diagnostic").code(),
+        ERROR_PATH_DENIED
+    );
 }
 
 #[cfg(unix)]
@@ -596,11 +684,9 @@ fn host_path_policy_allows_nested_memory_writes_and_denies_nested_providers_unde
     fs::write(&journal_file, "{\"event\":\"ok\"}\n").expect("journal write");
     fs::write(&secret_file, "sk-shared-secret\n").expect("secret write");
 
-    let memory = merry_runtime::DurableMemory::open(
-        merry_runtime::MemoryLayout::at(&memory_root, temp.path()).expect("memory layout"),
-    )
-    .expect("memory open");
-    let memory_note = memory.layout().workspace_dir().join("topics/sandbox.md");
+    let memory_root = fs::canonicalize(&memory_root).expect("canonical memory dir");
+    let tree_policy = std::sync::Arc::new(TestExternalTreePolicy::new(memory_root.clone()));
+    let memory_note = memory_root.join("topics/sandbox.md");
     fs::create_dir_all(memory_note.parent().expect("topics dir")).expect("topics dir");
     fs::write(&memory_note, "# Sandbox\n\nOld note.\n").expect("memory note write");
 
@@ -612,7 +698,7 @@ fn host_path_policy_allows_nested_memory_writes_and_denies_nested_providers_unde
     let tools = WorkspaceTools::new(
         WorkspaceToolsConfig::new(temp.path().to_path_buf())
             .with_host_path_policy(policy)
-            .with_durable_memory(memory),
+            .with_external_tree_policy(tree_policy),
     )
     .expect("workspace tools should construct");
 

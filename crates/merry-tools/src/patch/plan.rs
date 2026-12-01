@@ -5,7 +5,7 @@ use std::{
 
 use merry_core::PendingToolCall;
 use merry_runtime::{
-    ActionProposal, ActionProposalError, ActionProposalEvidence, MemoryWriteKind, ToolActionKind,
+    ActionProposal, ActionProposalError, ActionProposalEvidence, ToolActionKind,
     ToolActionPreflight, ToolExecutionError, ToolExecutionOutcome, WorkspacePatchChangeEvidence,
     WorkspacePatchProposal,
 };
@@ -18,6 +18,7 @@ use crate::{
         ERROR_PATH_DENIED, ERROR_PROPOSAL_MISMATCH, ERROR_READ_FAILED, PathValidationError,
         WORKSPACE_PATCH_PLAN_CHANGED_MESSAGE, failed_outcome,
     },
+    external_tree::ExternalWriteKind,
     file::{decode_utf8, read_bounded},
     path::{
         NewWorkspacePath, ValidatedToolPath, open_file_for_read, resolve_existing_path,
@@ -101,12 +102,12 @@ pub(crate) fn apply_patch_blocking_checked(
                 .map(|change| change.path.clone())
                 .collect::<Vec<_>>();
             let outcome = execute_apply_patch_plan(plan, is_cancelled)?;
-            if let Some(memory) = &state.durable_memory
-                && let Err(error) = memory.refresh_after_writes(&paths)
+            if let Some(policy) = &state.external_tree_policy
+                && let Err(error) = policy.on_writes_committed(&paths)
             {
                 tracing::warn!(
                     error = %error,
-                    "durable memory index was not refreshed after a patch"
+                    "external tree post-write hook reported an error after patch"
                 );
             }
             Ok(outcome)
@@ -500,11 +501,11 @@ fn validate_patch_write_boundary(
     // Scope patterns are root-relative, so a target outside the workspace root
     // has no scope spelling and cannot be authorized by a relative pattern.
     // That keeps a child agent inside the scope its parent gave it, which is a
-    // deliberate narrowing rather than sandbox policy. Durable memory lives
-    // outside that root and is governed by its own write rules.
-    if let Some(memory) = &state.durable_memory
+    // deliberate narrowing rather than sandbox policy. An external governed
+    // tree lives outside that root and is governed by its own write rules.
+    if let Some(policy) = &state.external_tree_policy
         && candidate.is_absolute()
-        && memory.governs_path(candidate)
+        && policy.governs_path(candidate)
     {
         return Ok(());
     }
@@ -565,9 +566,9 @@ fn plan_resolved_apply_patch_file(
         )
         .into());
     }
-    authorize_memory_write(
+    authorize_external_write(
         state,
-        MemoryWriteKind::Update,
+        ExternalWriteKind::Update,
         &path,
         replacement.text.len(),
     )?;
@@ -607,7 +608,7 @@ fn plan_resolved_apply_patch_delete(
     if is_cancelled() {
         return Err(BlockingToolError::Cancelled);
     }
-    authorize_memory_write(state, MemoryWriteKind::Delete, &path, 0)?;
+    authorize_external_write(state, ExternalWriteKind::Delete, &path, 0)?;
 
     Ok(WorkspacePatchFilePlan {
         lines_before: count_file_lines(&content),
@@ -647,9 +648,9 @@ fn plan_new_apply_patch_file(
         )
         .into());
     }
-    authorize_memory_write(
+    authorize_external_write(
         state,
-        MemoryWriteKind::Create,
+        ExternalWriteKind::Create,
         &path,
         replacement.text.len(),
     )?;
@@ -673,20 +674,18 @@ fn plan_new_apply_patch_file(
     })
 }
 
-fn authorize_memory_write(
+fn authorize_external_write(
     state: &WorkspaceToolState,
-    kind: MemoryWriteKind,
+    kind: ExternalWriteKind,
     path: &Path,
     byte_len: usize,
 ) -> Result<(), BlockingToolError> {
-    let Some(memory) = &state.durable_memory else {
+    let Some(policy) = &state.external_tree_policy else {
         return Ok(());
     };
-    memory
+    policy
         .authorize_write(kind, path, byte_len)
-        .map_err(|error| {
-            BlockingToolError::Domain(DomainError::new(ERROR_PATH_DENIED, error.to_string()))
-        })
+        .map_err(|message| BlockingToolError::Domain(DomainError::new(ERROR_PATH_DENIED, message)))
 }
 
 fn read_patch_preimage(

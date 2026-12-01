@@ -4,8 +4,8 @@ use std::{
     sync::Arc,
 };
 
+use crate::external_tree::ExternalTreePolicy;
 use merry_core::HostPathPolicy;
-use merry_runtime::DurableMemory;
 use thiserror::Error;
 
 /// Limits applied by workspace tools.
@@ -42,8 +42,9 @@ pub struct WorkspaceToolsConfig {
     pub(crate) read_scope: Option<Vec<PathBuf>>,
     pub(crate) patch_write_scope: Option<Vec<PathBuf>>,
     pub(crate) forbidden_paths: Vec<PathBuf>,
+    pub(crate) write_forbidden_paths: Vec<PathBuf>,
     pub(crate) host_path_policy: HostPathPolicy,
-    pub(crate) durable_memory: Option<Arc<DurableMemory>>,
+    pub(crate) external_tree_policy: Option<Arc<dyn ExternalTreePolicy>>,
 }
 
 impl WorkspaceToolsConfig {
@@ -61,15 +62,16 @@ impl WorkspaceToolsConfig {
             read_scope: None,
             patch_write_scope: None,
             forbidden_paths: Vec::new(),
+            write_forbidden_paths: Vec::new(),
             host_path_policy: HostPathPolicy::new(),
-            durable_memory: None,
+            external_tree_policy: None,
         }
     }
 
-    /// Attaches the durable memory store enforced by read and patch tools.
+    /// Attaches an external writable-tree policy enforced by read and patch tools.
     #[must_use]
-    pub fn with_durable_memory(mut self, memory: Arc<DurableMemory>) -> Self {
-        self.durable_memory = Some(memory);
+    pub fn with_external_tree_policy(mut self, policy: Arc<dyn ExternalTreePolicy>) -> Self {
+        self.external_tree_policy = Some(policy);
         self
     }
 
@@ -146,10 +148,17 @@ impl WorkspaceToolsConfig {
         self
     }
 
-    /// Sets root-relative paths forbidden to `apply_patch`.
+    /// Sets root-relative paths forbidden to `read_file` and `apply_patch`.
     #[must_use]
     pub fn with_forbidden_paths(mut self, paths: Vec<PathBuf>) -> Self {
         self.forbidden_paths = paths;
+        self
+    }
+
+    /// Sets root-relative paths forbidden to `apply_patch` while remaining readable.
+    #[must_use]
+    pub fn with_write_forbidden_paths(mut self, paths: Vec<PathBuf>) -> Self {
+        self.write_forbidden_paths = paths;
         self
     }
 

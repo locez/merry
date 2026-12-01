@@ -6,11 +6,11 @@ use std::{
 };
 
 use merry_core::HostPathPolicy;
-use merry_runtime::DurableMemory;
 
 use crate::{
     config::{WorkspaceToolConfigError, WorkspaceToolLimits, WorkspaceToolsConfig},
     errors::{DomainError, ERROR_PATH_DENIED},
+    external_tree::ExternalTreePolicy,
     path::ValidatedToolPath,
 };
 
@@ -24,7 +24,7 @@ pub(crate) struct WorkspaceToolState {
     pub(crate) read_forbidden_paths: Vec<String>,
     pub(crate) forbidden_paths: Vec<String>,
     pub(crate) host_path_policy: HostPathPolicy,
-    pub(crate) durable_memory: Option<Arc<DurableMemory>>,
+    pub(crate) external_tree_policy: Option<Arc<dyn ExternalTreePolicy>>,
 }
 
 impl WorkspaceToolState {
@@ -51,8 +51,10 @@ impl WorkspaceToolState {
         };
         let read_forbidden_paths = normalize_scope_paths(config.forbidden_paths)?;
         let mut forbidden_paths = read_forbidden_paths.clone();
-        if !forbidden_paths.iter().any(|path| path == ".git") {
-            forbidden_paths.push(".git".to_owned());
+        for path in normalize_scope_paths(config.write_forbidden_paths)? {
+            if !forbidden_paths.iter().any(|existing| existing == &path) {
+                forbidden_paths.push(path);
+            }
         }
         let writable_product_roots = config
             .host_path_policy
@@ -67,9 +69,9 @@ impl WorkspaceToolState {
             )
             .chain(
                 config
-                    .durable_memory
+                    .external_tree_policy
                     .as_ref()
-                    .map(|memory| memory.layout().root().to_path_buf()),
+                    .map(|policy| policy.root().to_path_buf()),
             );
         let host_path_policy = HostPathPolicy::new()
             .with_denied(normalize_host_paths(
@@ -89,7 +91,7 @@ impl WorkspaceToolState {
             read_forbidden_paths,
             forbidden_paths,
             host_path_policy,
-            durable_memory: config.durable_memory,
+            external_tree_policy: config.external_tree_policy,
         })
     }
 
@@ -167,8 +169,8 @@ impl WorkspaceToolState {
         {
             return Ok(());
         }
-        if let Some(memory) = &self.durable_memory
-            && memory.governs_path(resolved)
+        if let Some(policy) = &self.external_tree_policy
+            && policy.governs_path(resolved)
         {
             return Ok(());
         }

@@ -6,18 +6,21 @@ use merry_core::{HostPathPolicy, ToolName};
 use merry_llm::ModelRetryPolicy;
 use merry_process::ProcessSession;
 use merry_runtime::{
-    AcceptedLocalWorkspaceProcessAdmission, DurableMemory, PermissionAdmissionError,
-    PermissionedProcessRunnerFactory, ProcessCommandToolError, ProcessRunner,
-    RuntimeProfileBuilder, StaticPermissionedProcessRunnerFactory, ToolBuildError,
+    AcceptedLocalWorkspaceProcessAdmission, DurableMemory, MemoryWriteKind,
+    PermissionAdmissionError, PermissionedProcessRunnerFactory, ProcessCommandToolError,
+    ProcessRunner, RuntimeProfileBuilder, StaticPermissionedProcessRunnerFactory, ToolBuildError,
     process_command_tool, read_background_process_tool, request_permissions_tool,
     stop_background_process_tool,
 };
 use merry_tools::{
-    BrowserConfig, BrowserNetworkTool, BrowserSessionManager, BrowserTabTool, WebFetchConfig,
-    WebFetchTool, WorkspaceToolConfigError, WorkspaceToolLimits, WorkspaceTools,
-    WorkspaceToolsConfig,
+    BrowserConfig, BrowserNetworkTool, BrowserSessionManager, BrowserTabTool, ExternalTreePolicy,
+    ExternalWriteKind, WebFetchConfig, WebFetchTool, WorkspaceToolConfigError, WorkspaceToolLimits,
+    WorkspaceTools, WorkspaceToolsConfig,
 };
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use thiserror::Error;
 
 const PROJECT_CAPABILITY_CONTEXT_ID: &str = "project-capabilities";
@@ -172,9 +175,10 @@ impl WorkspaceCodingProfileBuilder {
             .with_read_scope(self.read_scope)
             .with_patch_write_scope(self.patch_write_scope)
             .with_forbidden_paths(self.forbidden_paths)
+            .with_write_forbidden_paths(vec![PathBuf::from(".git")])
             .with_host_path_policy(self.host_path_policy);
         if let Some(memory) = self.durable_memory.clone() {
-            config = config.with_durable_memory(memory);
+            config = config.with_external_tree_policy(Arc::new(DurableMemoryTreePolicy(memory)));
         }
         let project_summary = project_capability_summary_for_root(config.root());
         let workspace_tools = WorkspaceTools::new(config)?;
@@ -369,6 +373,45 @@ fn append_hash_field(material: &mut Vec<u8>, name: &str, value: &str) {
     material.push(0);
     material.extend_from_slice(&(value.len() as u64).to_be_bytes());
     material.extend_from_slice(value.as_bytes());
+}
+
+#[derive(Debug)]
+struct DurableMemoryTreePolicy(Arc<DurableMemory>);
+
+impl ExternalTreePolicy for DurableMemoryTreePolicy {
+    fn root(&self) -> &Path {
+        self.0.layout().root()
+    }
+
+    fn governs_path(&self, path: &Path) -> bool {
+        self.0.governs_path(path)
+    }
+
+    fn on_text_read(&self, path: &Path) -> Result<(), String> {
+        self.0.note_read(path).map_err(|error| error.to_string())
+    }
+
+    fn authorize_write(
+        &self,
+        kind: ExternalWriteKind,
+        path: &Path,
+        byte_len: usize,
+    ) -> Result<(), String> {
+        let memory_kind = match kind {
+            ExternalWriteKind::Create => MemoryWriteKind::Create,
+            ExternalWriteKind::Update => MemoryWriteKind::Update,
+            ExternalWriteKind::Delete => MemoryWriteKind::Delete,
+        };
+        self.0
+            .authorize_write(memory_kind, path, byte_len)
+            .map_err(|error| error.to_string())
+    }
+
+    fn on_writes_committed(&self, paths: &[PathBuf]) -> Result<(), String> {
+        self.0
+            .refresh_after_writes(paths)
+            .map_err(|error| error.to_string())
+    }
 }
 
 /// Errors raised while composing workspace tools into the coding profile.

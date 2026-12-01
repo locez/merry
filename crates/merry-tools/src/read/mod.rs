@@ -260,13 +260,13 @@ fn read_file_blocking_checked(
     match read_resolved_file(&relative, &resolved, options, &state.limits, is_cancelled) {
         Ok((outcome, is_text)) => {
             if is_text
-                && let Some(memory) = &state.durable_memory
-                && let Err(error) = memory.note_read(&resolved)
+                && let Some(policy) = &state.external_tree_policy
+                && let Err(error) = policy.on_text_read(&resolved)
             {
                 tracing::debug!(
                     error = %error,
                     path = %resolved.display(),
-                    "durable memory read snapshot was not recorded"
+                    "external tree text-read hook reported an error"
                 );
             }
             Ok(outcome)

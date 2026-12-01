@@ -26,6 +26,7 @@ use merry_runtime::{Tool, ToolBuildError};
 pub mod browser;
 mod config;
 mod errors;
+mod external_tree;
 mod file;
 mod patch;
 mod path;
@@ -42,6 +43,7 @@ pub use browser::{
     BrowserSessionManager, BrowserTabTool,
 };
 pub use config::{WorkspaceToolConfigError, WorkspaceToolLimits, WorkspaceToolsConfig};
+pub use external_tree::{ExternalTreePolicy, ExternalWriteKind};
 pub use patch::envelope::{
     WorkspacePatchOperationKind, WorkspacePatchSuccess, WorkspacePatchSuccessChange,
     WorkspacePatchSuccessLine, WorkspacePatchSuccessLineKind,
