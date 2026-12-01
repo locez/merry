@@ -1,21 +1,22 @@
 //! Synchronous and streaming entry points for the runtime agent loop.
 
 use super::hook_step::{
-    AfterStepHookAction, BeforeStepHookAction, StepHookContext, finish_hook_result,
-    run_after_model_step_hook, run_before_model_step_hook,
+    AfterStepHookAction, BeforeStepHookAction, StepHookContext, run_after_model_step_hook,
+    run_before_model_step_hook,
 };
 use super::producer::{
     AgentLoopStreamProducer, AgentLoopStreamProducerInput, run_agent_loop_stream_producer,
 };
 use super::{
     AgentLoopBlockedReason, AgentLoopConfig, AgentLoopError, AgentLoopResult, AgentLoopStatus,
-    AgentRun, PendingLoopToolCall, StepOutcome, blocked_reason_code, can_retry_structured_output,
-    classify_step_events, collect_step_events, continuation_step_input,
-    final_assistant_output_from_step, record_final_output_tool_call,
-    structured_output_failure_result, take_subagent_notification, take_subagent_notification_input,
+    AgentRun, FinalOutputStepDecision, PendingLoopToolCall, StepOutcome, blocked_reason_code,
+    build_step_context, can_retry_structured_output, classify_step_events, collect_step_events,
+    continuation_step_input, evaluate_and_record_final_output_call,
+    final_assistant_output_from_step, finish_agent_loop_result, max_model_turns_blocked_result,
+    preempt_next_input_with_subagent_notification, structured_output_failure_result,
+    take_subagent_notification, take_subagent_notification_input,
     tool_execution_cancelled_diagnostic, tool_resolution_diagnostic_code,
     tool_resolution_is_policy_denied, tool_resolution_status, trace_loop_error, trace_loop_finish,
-    validate_final_output,
 };
 use crate::{
     HookPoint, Runtime, RuntimeError, StepContext, StepInput, ToolExecutionContext,
@@ -77,17 +78,12 @@ impl Runtime {
         );
 
         loop {
-            if let Some(notification_input) = take_subagent_notification_input(self).await {
-                if next_input
-                    .as_ref()
-                    .is_some_and(|input| !input.user_messages().is_empty())
-                {
-                    deferred_user_input = next_input.take();
-                } else {
-                    let _ = next_input.take();
-                }
-                next_input = Some(notification_input);
-            }
+            preempt_next_input_with_subagent_notification(
+                self,
+                &mut next_input,
+                &mut deferred_user_input,
+            )
+            .await;
             let mut input = next_input
                 .take()
                 .expect("agent loop always installs the next step input before continuing");
@@ -120,7 +116,7 @@ impl Runtime {
                             Some("before_model_step"),
                         );
                     }
-                    return Ok(finish_hook_result(
+                    return Ok(finish_agent_loop_result(
                         self,
                         status,
                         events,
@@ -140,11 +136,11 @@ impl Runtime {
                 step_index,
                 "runtime loop step start"
             );
-            let mut step_context =
-                StepContext::new(loop_token.clone()).with_generation_config(step_generation_config);
-            if let Some(contract) = config.final_output_contract().cloned() {
-                step_context = step_context.with_final_output_contract(contract);
-            }
+            let step_context = build_step_context(
+                loop_token.clone(),
+                step_generation_config,
+                config.final_output_contract(),
+            );
             let stream =
                 match self.step_with_active_permit(input, step_context, loop_permit.clone()) {
                     Ok(stream) => stream,
@@ -156,7 +152,7 @@ impl Runtime {
             model_turns_run += 1;
 
             let mut step_events = collect_step_events(stream).await;
-            let step_final_output = final_assistant_output_from_step(self, &step_events).await;
+            let step_final_output = final_assistant_output_from_step(&step_events);
             let outcome = classify_step_events(&step_events, config.final_output_contract());
             events.append(&mut step_events);
             drain_subagent_events(&mut subagent_event_receiver, &mut events);
@@ -184,7 +180,7 @@ impl Runtime {
                     final_output,
                 }) => {
                     events.extend(settled_events);
-                    return Ok(finish_hook_result(
+                    return Ok(finish_agent_loop_result(
                         self,
                         status,
                         events,
@@ -212,18 +208,13 @@ impl Runtime {
                                     model_turns_run,
                                     Some("max_model_turns_reached"),
                                 );
-                                let session_usage = self.usage().await;
-                                return Ok(AgentLoopResult::new(
-                                    AgentLoopStatus::Blocked {
-                                        reason: AgentLoopBlockedReason::MaxModelTurnsReached {
-                                            max_model_turns: config.max_model_turns(),
-                                        },
-                                    },
+                                return Ok(max_model_turns_blocked_result(
+                                    self,
+                                    &config,
                                     events,
                                     model_turns_run,
-                                    None,
-                                    session_usage,
-                                ));
+                                )
+                                .await);
                             }
                             next_input = Some(notification_input);
                             break;
@@ -256,14 +247,14 @@ impl Runtime {
                                     model_turns_run,
                                     Some(diagnostic.code()),
                                 );
-                                let session_usage = self.usage().await;
-                                return Ok(AgentLoopResult::new(
+                                return Ok(finish_agent_loop_result(
+                                    self,
                                     AgentLoopStatus::Cancelled { diagnostic },
                                     events,
                                     model_turns_run,
                                     None,
-                                    session_usage,
-                                ));
+                                )
+                                .await);
                             }
                             subagent_event = subagent_event_receiver.recv() => {
                                 if let Ok(event) = subagent_event {
@@ -284,14 +275,14 @@ impl Runtime {
                         None,
                     );
                     self.schedule_memory_maintenance();
-                    let session_usage = self.usage().await;
-                    return Ok(AgentLoopResult::new(
+                    return Ok(finish_agent_loop_result(
+                        self,
                         AgentLoopStatus::Completed,
                         events,
                         model_turns_run,
                         step_final_output,
-                        session_usage,
-                    ));
+                    )
+                    .await);
                 }
                 StepOutcome::Failed(diagnostic) => {
                     trace_loop_finish(
@@ -300,14 +291,14 @@ impl Runtime {
                         model_turns_run,
                         Some(diagnostic.code()),
                     );
-                    let session_usage = self.usage().await;
-                    return Ok(AgentLoopResult::new(
+                    return Ok(finish_agent_loop_result(
+                        self,
                         AgentLoopStatus::Failed { diagnostic },
                         events,
                         model_turns_run,
                         None,
-                        session_usage,
-                    ));
+                    )
+                    .await);
                 }
                 StepOutcome::Cancelled(diagnostic) => {
                     trace_loop_finish(
@@ -316,14 +307,14 @@ impl Runtime {
                         model_turns_run,
                         Some(diagnostic.code()),
                     );
-                    let session_usage = self.usage().await;
-                    return Ok(AgentLoopResult::new(
+                    return Ok(finish_agent_loop_result(
+                        self,
                         AgentLoopStatus::Cancelled { diagnostic },
                         events,
                         model_turns_run,
                         None,
-                        session_usage,
-                    ));
+                    )
+                    .await);
                 }
                 StepOutcome::Blocked(reason) => {
                     trace_loop_finish(
@@ -332,14 +323,14 @@ impl Runtime {
                         model_turns_run,
                         Some(blocked_reason_code(&reason)),
                     );
-                    let session_usage = self.usage().await;
-                    return Ok(AgentLoopResult::new(
+                    return Ok(finish_agent_loop_result(
+                        self,
                         AgentLoopStatus::Blocked { reason },
                         events,
                         model_turns_run,
                         None,
-                        session_usage,
-                    ));
+                    )
+                    .await);
                 }
                 StepOutcome::Pending(PendingLoopToolCall::Bridge(call)) => {
                     trace_loop_finish(
@@ -348,8 +339,8 @@ impl Runtime {
                         model_turns_run,
                         Some("bridge_tool_call_requested"),
                     );
-                    let session_usage = self.usage().await;
-                    return Ok(AgentLoopResult::new(
+                    return Ok(finish_agent_loop_result(
+                        self,
                         AgentLoopStatus::Blocked {
                             reason: AgentLoopBlockedReason::BridgeToolCallRequested {
                                 call_id: call.id().clone(),
@@ -359,8 +350,8 @@ impl Runtime {
                         events,
                         model_turns_run,
                         None,
-                        session_usage,
-                    ));
+                    )
+                    .await);
                 }
                 StepOutcome::ToolResultRecorded => {
                     if model_turns_run >= config.max_model_turns() {
@@ -370,18 +361,13 @@ impl Runtime {
                             model_turns_run,
                             Some("max_model_turns_reached"),
                         );
-                        let session_usage = self.usage().await;
-                        return Ok(AgentLoopResult::new(
-                            AgentLoopStatus::Blocked {
-                                reason: AgentLoopBlockedReason::MaxModelTurnsReached {
-                                    max_model_turns: config.max_model_turns(),
-                                },
-                            },
+                        return Ok(max_model_turns_blocked_result(
+                            self,
+                            &config,
                             events,
                             model_turns_run,
-                            None,
-                            session_usage,
-                        ));
+                        )
+                        .await);
                     }
 
                     next_input = Some(continuation_step_input());
@@ -416,149 +402,83 @@ impl Runtime {
                                 model_turns_run,
                                 Some("max_model_turns_reached"),
                             );
-                            let session_usage = self.usage().await;
-                            return Ok(AgentLoopResult::new(
-                                AgentLoopStatus::Blocked {
-                                    reason: AgentLoopBlockedReason::MaxModelTurnsReached {
-                                        max_model_turns: config.max_model_turns(),
-                                    },
-                                },
+                            return Ok(max_model_turns_blocked_result(
+                                self,
+                                &config,
                                 events,
                                 model_turns_run,
-                                None,
-                                session_usage,
-                            ));
+                            )
+                            .await);
                         }
                         next_input = Some(notification_input);
                         continue;
                     }
-                    if let Some(Err(error)) = config
-                        .final_output_contract()
-                        .map(|contract| contract.validate_call(&call))
+                    match evaluate_and_record_final_output_call(
+                        self,
+                        config.final_output_contract(),
+                        call,
+                        &loop_permit,
+                    )
+                    .await
                     {
-                        let error_message = error.message();
-                        let mut failure_events = match self
-                            .submit_tool_input_validation_failure_with_active_permit(
-                                &call,
-                                error,
-                                &loop_permit,
-                            )
-                            .await
-                        {
-                            Ok(events) => events,
-                            Err(source) => {
-                                trace_loop_error(
-                                    self.session_id().as_str(),
-                                    model_turns_run,
-                                    &source,
-                                );
-                                return Err(AgentLoopError::new(events, source));
-                            }
-                        };
-                        events.append(&mut failure_events);
-                        structured_output_retries = structured_output_retries.saturating_add(1);
-                        if can_retry_structured_output(
-                            &config,
-                            structured_output_retries,
-                            model_turns_run,
-                        ) {
-                            next_input = Some(continuation_step_input());
-                            continue;
-                        }
-
-                        return Ok(structured_output_failure_result(
-                            self,
-                            events,
-                            model_turns_run,
+                        Ok(FinalOutputStepDecision::ValidationFailed {
+                            events: mut failure_events,
                             error_message,
-                        )
-                        .await);
-                    }
-
-                    if let Some(contract) = config.final_output_contract()
-                        && let Err(error_message) = validate_final_output(contract, &call)
-                    {
-                        let mut failure_events = match self
-                            .submit_structured_output_failure_with_active_permit(
-                                call.id(),
-                                &error_message,
-                                &loop_permit,
+                        }) => {
+                            events.append(&mut failure_events);
+                            structured_output_retries = structured_output_retries.saturating_add(1);
+                            if can_retry_structured_output(
+                                &config,
+                                structured_output_retries,
+                                model_turns_run,
+                            ) {
+                                next_input = Some(continuation_step_input());
+                                continue;
+                            }
+                            return Ok(structured_output_failure_result(
+                                self,
+                                events,
+                                model_turns_run,
+                                error_message,
                             )
-                            .await
-                        {
-                            Ok(events) => events,
-                            Err(source) => {
-                                trace_loop_error(
-                                    self.session_id().as_str(),
-                                    model_turns_run,
-                                    &source,
-                                );
-                                return Err(AgentLoopError::new(events, source));
-                            }
-                        };
-                        events.append(&mut failure_events);
-                        structured_output_retries = structured_output_retries.saturating_add(1);
-                        if can_retry_structured_output(
-                            &config,
-                            structured_output_retries,
-                            model_turns_run,
-                        ) {
-                            next_input = Some(continuation_step_input());
-                            continue;
+                            .await);
                         }
-
-                        return Ok(structured_output_failure_result(
-                            self,
-                            events,
-                            model_turns_run,
-                            error_message,
-                        )
-                        .await);
+                        Ok(FinalOutputStepDecision::Recorded {
+                            final_output,
+                            events: mut final_events,
+                        }) => {
+                            events.append(&mut final_events);
+                            trace_loop_finish(
+                                self.session_id().as_str(),
+                                "completed",
+                                model_turns_run,
+                                None,
+                            );
+                            let session_usage = self.usage().await;
+                            return Ok(AgentLoopResult::new_with_final_output_json(
+                                AgentLoopStatus::Completed,
+                                events,
+                                model_turns_run,
+                                None,
+                                Some(final_output),
+                                session_usage,
+                            ));
+                        }
+                        Err(source) => {
+                            trace_loop_error(self.session_id().as_str(), model_turns_run, &source);
+                            return Err(AgentLoopError::new(events, source));
+                        }
                     }
-
-                    let (final_output, mut final_events) =
-                        match record_final_output_tool_call(self, call).await {
-                            Ok(recorded) => recorded,
-                            Err(source) => {
-                                trace_loop_error(
-                                    self.session_id().as_str(),
-                                    model_turns_run,
-                                    &source,
-                                );
-                                return Err(AgentLoopError::new(events, source));
-                            }
-                        };
-                    events.append(&mut final_events);
-                    trace_loop_finish(
-                        self.session_id().as_str(),
-                        "completed",
-                        model_turns_run,
-                        None,
-                    );
-                    let session_usage = self.usage().await;
-                    return Ok(AgentLoopResult::new_with_final_output_json(
-                        AgentLoopStatus::Completed,
-                        events,
-                        model_turns_run,
-                        None,
-                        Some(final_output),
-                        session_usage,
-                    ));
                 }
                 StepOutcome::PendingBatch(calls) => {
                     if model_turns_run >= config.max_model_turns() {
-                        let session_usage = self.usage().await;
-                        return Ok(AgentLoopResult::new(
-                            AgentLoopStatus::Blocked {
-                                reason: AgentLoopBlockedReason::MaxModelTurnsReached {
-                                    max_model_turns: config.max_model_turns(),
-                                },
-                            },
+                        return Ok(max_model_turns_blocked_result(
+                            self,
+                            &config,
                             events,
                             model_turns_run,
-                            None,
-                            session_usage,
-                        ));
+                        )
+                        .await);
                     }
 
                     if let Some(call) = calls.iter().find_map(|call| match call {
@@ -567,8 +487,8 @@ impl Runtime {
                             None
                         }
                     }) {
-                        let session_usage = self.usage().await;
-                        return Ok(AgentLoopResult::new(
+                        return Ok(finish_agent_loop_result(
+                            self,
                             AgentLoopStatus::Blocked {
                                 reason: AgentLoopBlockedReason::BridgeToolCallRequested {
                                     call_id: call.id().clone(),
@@ -578,8 +498,8 @@ impl Runtime {
                             events,
                             model_turns_run,
                             None,
-                            session_usage,
-                        ));
+                        )
+                        .await);
                     }
 
                     let runtime_calls = calls
@@ -634,7 +554,7 @@ impl Runtime {
 
                         if let Some(error) = error {
                             if let RuntimeError::ToolExecutionCancelled { call_id, .. } = error {
-                                return Ok(finish_hook_result(
+                                return Ok(finish_agent_loop_result(
                                     self,
                                     AgentLoopStatus::Cancelled {
                                         diagnostic: tool_execution_cancelled_diagnostic(&call_id),
@@ -660,16 +580,11 @@ impl Runtime {
                             model_turns_run,
                             Some("max_model_turns_reached"),
                         );
-                        return Ok(finish_hook_result(
+                        return Ok(max_model_turns_blocked_result(
                             self,
-                            AgentLoopStatus::Blocked {
-                                reason: AgentLoopBlockedReason::MaxModelTurnsReached {
-                                    max_model_turns: config.max_model_turns(),
-                                },
-                            },
+                            &config,
                             events,
                             model_turns_run,
-                            None,
                         )
                         .await);
                     }
@@ -751,7 +666,7 @@ impl Runtime {
                                     model_turns_run,
                                     Some("tool_execution_cancelled"),
                                 );
-                                return Ok(finish_hook_result(
+                                return Ok(finish_agent_loop_result(
                                     self,
                                     AgentLoopStatus::Cancelled {
                                         diagnostic: tool_execution_cancelled_diagnostic(&call_id),
@@ -900,7 +815,7 @@ async fn run_driver_pre_tool_hooks(
                 }
             };
             events.extend(settled);
-            DriverPreHookOutcome::Finish(Box::new(Ok(finish_hook_result(
+            DriverPreHookOutcome::Finish(Box::new(Ok(finish_agent_loop_result(
                 wave.runtime,
                 AgentLoopStatus::StoppedByHook {
                     hook_point: HookPoint::BeforeToolCall,
@@ -920,7 +835,7 @@ async fn run_driver_pre_tool_hooks(
                     wave.loop_permit,
                 )
                 .await;
-            DriverPreHookOutcome::Finish(Box::new(Ok(finish_hook_result(
+            DriverPreHookOutcome::Finish(Box::new(Ok(finish_agent_loop_result(
                 wave.runtime,
                 AgentLoopStatus::Cancelled {
                     diagnostic: crate::agent_loop::agent_loop_cancelled_diagnostic(),
@@ -973,7 +888,7 @@ async fn handle_driver_post_tool_outcome(
                 }
             };
             events.extend(settled);
-            Some(Ok(finish_hook_result(
+            Some(Ok(finish_agent_loop_result(
                 wave.runtime,
                 AgentLoopStatus::StoppedByHook {
                     hook_point: HookPoint::AfterToolCall,
@@ -985,7 +900,7 @@ async fn handle_driver_post_tool_outcome(
             )
             .await))
         }
-        Err(RuntimeError::HookCancelled { .. }) => Some(Ok(finish_hook_result(
+        Err(RuntimeError::HookCancelled { .. }) => Some(Ok(finish_agent_loop_result(
             wave.runtime,
             AgentLoopStatus::Cancelled {
                 diagnostic: crate::agent_loop::agent_loop_cancelled_diagnostic(),

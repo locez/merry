@@ -11,7 +11,7 @@ use super::{
     types::InteractiveError,
 };
 use crate::{
-    AgentLoopConfig, Runtime, bridge::BridgeToolResultCommand, events::ActiveStepPermit,
+    AgentLoopConfig, Runtime, StepInput, bridge::BridgeToolResultCommand, events::ActiveStepPermit,
     hooks::bridge::HookDecisionCommand,
 };
 use merry_llm::GenerationConfig;
@@ -36,7 +36,7 @@ pub(super) struct InteractiveProducer {
     pub(super) hook_resolution_epoch: Arc<AtomicU64>,
     pub(super) hook_sequence: u64,
     pub(super) hook_stopped_turn: bool,
-    pub(super) hook_continuation_note: Option<String>,
+    pub(super) hook_continuation_input: Option<StepInput>,
     pub(super) loop_token: CancellationToken,
     pub(super) generation_config: GenerationConfig,
     pub(super) config: AgentLoopConfig,
@@ -103,7 +103,7 @@ impl InteractiveProducer {
             hook_resolution_epoch,
             hook_sequence: 0,
             hook_stopped_turn: false,
-            hook_continuation_note: None,
+            hook_continuation_input: None,
             loop_token,
             generation_config,
             config,

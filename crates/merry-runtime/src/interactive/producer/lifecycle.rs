@@ -6,7 +6,7 @@ use super::super::{
     types::InteractiveError,
 };
 use super::InteractiveProducer;
-use crate::StepInput;
+use crate::{StepInput, agent_loop::take_subagent_notification_input};
 use merry_core::{InteractiveRunState, RuntimeEvent};
 
 impl InteractiveProducer {
@@ -174,17 +174,11 @@ impl InteractiveProducer {
     pub(super) async fn run_continuation_steps(&mut self) -> Option<BoundaryAction> {
         let mut first_step = true;
         loop {
-            let notification_input = self.take_subagent_notification_input().await;
+            let notification_input = take_subagent_notification_input(&self.runtime).await;
             let input = if let Some(input) = notification_input {
                 input
-            } else if let Some(note) = self.hook_continuation_note.take() {
-                match StepInput::loop_control_text(&note) {
-                    Ok(input) => input,
-                    Err(error) => {
-                        self.remember_terminal_error(InteractiveError::Runtime { source: error });
-                        return None;
-                    }
-                }
+            } else if let Some(input) = self.hook_continuation_input.take() {
+                input
             } else if first_step {
                 first_step = false;
                 match self.coordinator_continuation_note.take() {
@@ -213,21 +207,6 @@ impl InteractiveProducer {
                 continue;
             }
             return Some(boundary);
-        }
-    }
-
-    pub(super) async fn take_subagent_notification_input(&self) -> Option<StepInput> {
-        let statuses = self.runtime.take_subagent_completion_notifications().await;
-        if statuses.is_empty() {
-            return None;
-        }
-        let text = crate::subagent::completion_notification_text(&statuses);
-        match StepInput::loop_control_text(&text) {
-            Ok(input) => Some(input),
-            Err(error) => {
-                tracing::warn!(%error, "discarding invalid subagent completion notification");
-                None
-            }
         }
     }
 

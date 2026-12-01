@@ -3,7 +3,7 @@
 use super::{
     AgentLoopBlockedReason, AgentLoopError, AgentLoopResult, AgentLoopStatus, AgentRunMessage,
     PendingLoopToolCall, StepOutcome, agent_loop_cancelled_diagnostic,
-    agent_loop_stream_error_with_source, publish_journal_event,
+    agent_loop_stream_error_with_source, finish_agent_loop_result, publish_journal_event,
     tool_execution_cancelled_diagnostic, tool_flow::ToolWaveOutcome,
 };
 use crate::{
@@ -256,18 +256,6 @@ pub(crate) async fn run_after_model_step_hook(
     }
 }
 
-/// Helper building a terminal [`AgentLoopResult`] with current runtime usage.
-pub(crate) async fn finish_hook_result(
-    runtime: &Runtime,
-    status: AgentLoopStatus,
-    events: Vec<RuntimeJournalEvent>,
-    model_turns_run: usize,
-    final_output: Option<String>,
-) -> AgentLoopResult {
-    let session_usage = runtime.usage().await;
-    AgentLoopResult::new(status, events, model_turns_run, final_output, session_usage)
-}
-
 /// Publishes a batch of settled journal events on a streaming agent loop.
 pub(crate) async fn publish_stream_events(
     runtime: &Runtime,
@@ -324,7 +312,7 @@ pub(crate) async fn handle_stream_wave_outcome(
                 return Some(Err(err));
             }
             let taken_events = std::mem::take(events);
-            Some(Ok(finish_hook_result(
+            Some(Ok(finish_agent_loop_result(
                 runtime,
                 AgentLoopStatus::StoppedByHook {
                     hook_point: stop.hook_point,
@@ -341,7 +329,7 @@ pub(crate) async fn handle_stream_wave_outcome(
         }))
         | Err(RuntimeError::ToolExecutionCancelled { call_id, .. }) => {
             let taken_events = std::mem::take(events);
-            Some(Ok(finish_hook_result(
+            Some(Ok(finish_agent_loop_result(
                 runtime,
                 AgentLoopStatus::Cancelled {
                     diagnostic: tool_execution_cancelled_diagnostic(&call_id),
@@ -360,7 +348,7 @@ pub(crate) async fn handle_stream_wave_outcome(
                 )
                 .await;
             let taken_events = std::mem::take(events);
-            Some(Ok(finish_hook_result(
+            Some(Ok(finish_agent_loop_result(
                 runtime,
                 AgentLoopStatus::Cancelled {
                     diagnostic: agent_loop_cancelled_diagnostic(),

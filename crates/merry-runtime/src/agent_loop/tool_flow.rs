@@ -47,6 +47,30 @@ pub(crate) enum PendingLoopToolWave {
     Bridge(Vec<PendingToolCall>),
 }
 
+/// Groups ordered pending runtime and bridge tool calls into contiguous
+/// execution waves while preserving model call order.
+///
+/// Callers must ensure mixed final-output batches have already been rejected.
+pub(crate) fn partition_tool_waves(calls: Vec<PendingLoopToolCall>) -> Vec<PendingLoopToolWave> {
+    let mut waves = Vec::new();
+    for call in calls {
+        match call {
+            PendingLoopToolCall::Runtime(call) => match waves.last_mut() {
+                Some(PendingLoopToolWave::Runtime(wave)) => wave.push(call),
+                _ => waves.push(PendingLoopToolWave::Runtime(vec![call])),
+            },
+            PendingLoopToolCall::Bridge(call) => match waves.last_mut() {
+                Some(PendingLoopToolWave::Bridge(wave)) => wave.push(call),
+                _ => waves.push(PendingLoopToolWave::Bridge(vec![call])),
+            },
+            PendingLoopToolCall::FinalOutput(_) => {
+                unreachable!("mixed final-output batches are rejected before wave partitioning")
+            }
+        }
+    }
+    waves
+}
+
 pub(crate) fn classify_step_events(
     events: &[RuntimeJournalEvent],
     final_output_contract: Option<&FinalOutputContract>,

@@ -5,8 +5,8 @@ use super::super::{
 };
 use super::InteractiveProducer;
 use crate::agent_loop::{
-    PendingLoopToolCall, can_retry_structured_output, record_final_output_tool_call,
-    validate_final_output,
+    FinalOutputStepDecision, PendingLoopToolCall, PendingLoopToolWave, can_retry_structured_output,
+    evaluate_and_record_final_output_call, partition_tool_waves,
 };
 use crate::{
     RuntimeError, ToolExecutionContext,
@@ -24,11 +24,6 @@ use merry_core::{
     ToolCallBatchId,
 };
 use std::{collections::BTreeSet, sync::atomic::Ordering};
-
-enum InteractiveToolWave {
-    Runtime(Vec<PendingToolCall>),
-    Bridge(Vec<PendingToolCall>),
-}
 
 fn next_interactive_batch_id(sequence: &mut u64) -> Result<ToolCallBatchId, merry_core::CoreError> {
     let batch_id = ToolCallBatchId::new(&format!("interactive-batch-{sequence}"))?;
@@ -48,27 +43,10 @@ impl InteractiveProducer {
             return self.reject_mixed_final_output_batch(calls).await;
         }
 
-        let mut waves = Vec::new();
-        for call in calls {
-            match call {
-                PendingLoopToolCall::Runtime(call) => match waves.last_mut() {
-                    Some(InteractiveToolWave::Runtime(wave)) => wave.push(call),
-                    _ => waves.push(InteractiveToolWave::Runtime(vec![call])),
-                },
-                PendingLoopToolCall::Bridge(call) => match waves.last_mut() {
-                    Some(InteractiveToolWave::Bridge(wave)) => wave.push(call),
-                    _ => waves.push(InteractiveToolWave::Bridge(vec![call])),
-                },
-                PendingLoopToolCall::FinalOutput(_) => unreachable!(
-                    "mixed final-output batches are handled before tool-wave partitioning"
-                ),
-            }
-        }
-
-        for wave in waves {
+        for wave in partition_tool_waves(calls) {
             let should_continue = match wave {
-                InteractiveToolWave::Runtime(calls) => self.run_runtime_tool_batch(calls).await?,
-                InteractiveToolWave::Bridge(calls) => self.run_bridge_tool_batch(calls).await?,
+                PendingLoopToolWave::Runtime(calls) => self.run_runtime_tool_batch(calls).await?,
+                PendingLoopToolWave::Bridge(calls) => self.run_bridge_tool_batch(calls).await?,
             };
             if !should_continue {
                 return Some(false);
@@ -91,67 +69,38 @@ impl InteractiveProducer {
                 .await;
         };
 
-        if let Err(error) = contract.validate_call(&call) {
-            let message = error.message();
-            let events = match self
-                .runtime
-                .submit_tool_input_validation_failure_with_active_permit(
-                    &call,
-                    error,
-                    &self.loop_permit,
-                )
-                .await
-            {
-                Ok(events) => events,
-                Err(source) => {
-                    self.remember_terminal_error(InteractiveError::Runtime { source });
+        let call_id = call.id().clone();
+        match evaluate_and_record_final_output_call(
+            &self.runtime,
+            Some(&contract),
+            call,
+            &self.loop_permit,
+        )
+        .await
+        {
+            Ok(FinalOutputStepDecision::ValidationFailed {
+                events,
+                error_message,
+            }) => {
+                tracing::debug!(
+                    call_id = %call_id,
+                    error = %error_message,
+                    "interactive structured output rejected"
+                );
+                self.finish_structured_output_attempt(events).await
+            }
+            Ok(FinalOutputStepDecision::Recorded { events, .. }) => {
+                if !self.send_runtime_events(events).await {
                     return None;
                 }
-            };
-            tracing::debug!(
-                call_id = %call.id(),
-                error = %message,
-                "interactive structured output arguments rejected"
-            );
-            return self.finish_structured_output_attempt(events).await;
-        }
-
-        if let Err(message) = validate_final_output(&contract, &call) {
-            let events = match self
-                .runtime
-                .submit_structured_output_failure_with_active_permit(
-                    call.id(),
-                    &message,
-                    &self.loop_permit,
-                )
-                .await
-            {
-                Ok(events) => events,
-                Err(source) => {
-                    self.remember_terminal_error(InteractiveError::Runtime { source });
-                    return None;
-                }
-            };
-            tracing::debug!(
-                call_id = %call.id(),
-                error = %message,
-                "interactive structured output decoder rejected the result"
-            );
-            return self.finish_structured_output_attempt(events).await;
-        }
-
-        let events = match record_final_output_tool_call(&self.runtime, call).await {
-            Ok((_final_output, events)) => events,
+                self.structured_output_retries = 0;
+                Some(false)
+            }
             Err(source) => {
                 self.remember_terminal_error(InteractiveError::Runtime { source });
-                return None;
+                None
             }
-        };
-        if !self.send_runtime_events(events).await {
-            return None;
         }
-        self.structured_output_retries = 0;
-        Some(false)
     }
 
     pub(super) async fn finish_structured_output_attempt(

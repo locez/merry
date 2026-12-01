@@ -5,15 +5,19 @@ use super::{
     AgentRunMessage,
 };
 use crate::{
-    FinalOutput, FinalOutputContract, Runtime, RuntimeError, RuntimeJournalEventStream, StepInput,
-    events::RuntimeEventProjector, subagent::completion_notification_text,
+    FinalOutput, FinalOutputContract, Runtime, RuntimeError, RuntimeJournalEventStream,
+    StepContext, StepInput,
+    events::{ActiveStepPermit, RuntimeEventProjector},
+    subagent::completion_notification_text,
 };
 use futures_util::StreamExt;
 use merry_core::{
     ErrorInfo, PendingToolCall, RuntimeJournalEvent, RuntimeJournalPayload, SessionId,
     ToolCallResultStatus,
 };
+use merry_llm::GenerationConfig;
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 pub(crate) fn trace_loop_finish(
     session_id: &str,
@@ -49,10 +53,19 @@ pub(crate) async fn collect_step_events(
         .await
 }
 
-pub(crate) async fn final_assistant_output_from_step(
-    _runtime: &Runtime,
-    events: &[RuntimeJournalEvent],
-) -> Option<String> {
+pub(crate) fn build_step_context(
+    token: CancellationToken,
+    generation_config: GenerationConfig,
+    final_output_contract: Option<&FinalOutputContract>,
+) -> StepContext {
+    let mut step_context = StepContext::new(token).with_generation_config(generation_config);
+    if let Some(contract) = final_output_contract.cloned() {
+        step_context = step_context.with_final_output_contract(contract);
+    }
+    step_context
+}
+
+pub(crate) fn final_assistant_output_from_step(events: &[RuntimeJournalEvent]) -> Option<String> {
     for event in events.iter().rev() {
         let RuntimeJournalPayload::AssistantOutputRecorded { text } = &event.payload else {
             continue;
@@ -63,20 +76,118 @@ pub(crate) async fn final_assistant_output_from_step(
     None
 }
 
-pub(crate) async fn record_final_output_tool_call(
-    runtime: &Runtime,
-    call: PendingToolCall,
-) -> Result<(FinalOutput, Vec<RuntimeJournalEvent>), RuntimeError> {
-    runtime.record_final_output_tool_call(call).await
+/// Outcome of validating and recording a structured final-output tool call.
+pub(crate) enum FinalOutputStepDecision {
+    /// Arguments matched the contract and the final output was recorded.
+    Recorded {
+        final_output: FinalOutput,
+        events: Vec<RuntimeJournalEvent>,
+    },
+    /// Argument schema validation or output decoding failed; caller checks retry budget.
+    ValidationFailed {
+        events: Vec<RuntimeJournalEvent>,
+        error_message: String,
+    },
 }
 
-pub(crate) fn validate_final_output(
+/// Shared structured final-output validation and recording pipeline used across
+/// synchronous, streaming, and interactive runtime loops.
+pub(crate) async fn evaluate_and_record_final_output_call(
+    runtime: &Runtime,
+    contract: Option<&FinalOutputContract>,
+    call: PendingToolCall,
+    loop_permit: &ActiveStepPermit,
+) -> Result<FinalOutputStepDecision, RuntimeError> {
+    if let Some(Err(error)) = contract.map(|contract| contract.validate_call(&call)) {
+        let error_message = error.message();
+        let events = runtime
+            .submit_tool_input_validation_failure_with_active_permit(&call, error, loop_permit)
+            .await?;
+        return Ok(FinalOutputStepDecision::ValidationFailed {
+            events,
+            error_message,
+        });
+    }
+
+    if let Some(contract) = contract
+        && let Err(error_message) = validate_final_output(contract, &call)
+    {
+        let events = runtime
+            .submit_structured_output_failure_with_active_permit(
+                call.id(),
+                &error_message,
+                loop_permit,
+            )
+            .await?;
+        return Ok(FinalOutputStepDecision::ValidationFailed {
+            events,
+            error_message,
+        });
+    }
+
+    let (final_output, events) = runtime.record_final_output_tool_call(call).await?;
+    Ok(FinalOutputStepDecision::Recorded {
+        final_output,
+        events,
+    })
+}
+
+fn validate_final_output(
     contract: &FinalOutputContract,
     call: &PendingToolCall,
 ) -> Result<(), String> {
     let json = serde_json::to_string(call.arguments().as_object())
         .map_err(|source| format!("structured output could not be serialized: {source}"))?;
     contract.validate_output(&json)
+}
+
+pub(crate) async fn finish_agent_loop_result(
+    runtime: &Runtime,
+    status: AgentLoopStatus,
+    events: Vec<RuntimeJournalEvent>,
+    model_turns_run: usize,
+    final_output: Option<String>,
+) -> AgentLoopResult {
+    let session_usage = runtime.usage().await;
+    AgentLoopResult::new(status, events, model_turns_run, final_output, session_usage)
+}
+
+pub(crate) async fn max_model_turns_blocked_result(
+    runtime: &Runtime,
+    config: &AgentLoopConfig,
+    events: Vec<RuntimeJournalEvent>,
+    model_turns_run: usize,
+) -> AgentLoopResult {
+    finish_agent_loop_result(
+        runtime,
+        AgentLoopStatus::Blocked {
+            reason: AgentLoopBlockedReason::MaxModelTurnsReached {
+                max_model_turns: config.max_model_turns(),
+            },
+        },
+        events,
+        model_turns_run,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn preempt_next_input_with_subagent_notification(
+    runtime: &Runtime,
+    next_input: &mut Option<StepInput>,
+    deferred_user_input: &mut Option<StepInput>,
+) {
+    if let Some(notification_input) = take_subagent_notification_input(runtime).await {
+        if next_input
+            .as_ref()
+            .is_some_and(|input| !input.user_messages().is_empty())
+        {
+            *deferred_user_input = next_input.take();
+        } else {
+            let _ = next_input.take();
+        }
+        *next_input = Some(notification_input);
+    }
 }
 
 pub(crate) fn can_retry_structured_output(
