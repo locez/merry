@@ -28,8 +28,6 @@ use crate::tui::preferences::{TuiPermissionPreferences, TuiPreferences};
 use crate::tui::session_list::{TuiSessionMetadata, TuiSessionStore, now_unix_ms};
 use crate::tui::session_picker::SessionPickerSelection;
 use merry::InteractiveSettingsUpdate;
-#[cfg(test)]
-use merry::coding::InteractiveProcessExecutionUpdate;
 use merry::coding::{
     AgentLoopControl, AgentLoopInput, CodingSession, CodingSessionHandle, CodingSessionOpenError,
     CodingSessionOpenMode, CodingSessionResumeFailure, InteractiveCodingRun, InteractiveError,
@@ -83,7 +81,7 @@ enum LocalProcessController {
     },
     Direct {
         live_process_backend: Arc<LiveProcessBackend>,
-        base_options: merry::process::ProcessBackendOptions,
+        base_options: Box<merry::process::ProcessBackendOptions>,
         active_sandbox: SandboxMode,
         active_network: Option<bool>,
     },

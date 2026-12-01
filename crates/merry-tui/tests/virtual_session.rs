@@ -360,6 +360,12 @@ async fn concurrent_virtual_tui_sessions_run_independently_over_http_and_custom_
 
     capture_a.wait_until_contains("done-alpha-utf8-✓").await;
     capture_b.wait_until_contains("done-beta-utf8-✓").await;
+    capture_a
+        .wait_until_contains("\x1b]7501;state=done:app=merry\x1b\\")
+        .await;
+    capture_b
+        .wait_until_contains("\x1b]7501;state=done:app=merry\x1b\\")
+        .await;
 
     // Each custom shell runner received only its own session's command.
     let cmds_a = shell_a.recorded_commands();

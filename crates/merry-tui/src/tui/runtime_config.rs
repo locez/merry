@@ -424,7 +424,7 @@ async fn apply_configured_preferences(
         let next_network = preferences.permissions.network;
         if effective_sandbox != *active_sandbox || next_network != *active_network {
             let options = apply_local_process_options(
-                base_options.clone(),
+                base_options.as_ref().clone(),
                 session.workspace_writable,
                 next_network,
             );
@@ -582,7 +582,7 @@ fn build_process_backend(
                 return Err(usage_error(error));
             }
             let effective_options = apply_local_process_options(
-                options.clone(),
+                options.as_ref().clone(),
                 workspace_writable,
                 preferences.permissions.network,
             );

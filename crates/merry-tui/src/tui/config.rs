@@ -150,7 +150,7 @@ pub enum TuiProcessConfig {
     /// sandbox updates from `/settings`.
     Local {
         sandbox: SandboxMode,
-        options: ProcessBackendOptions,
+        options: Box<ProcessBackendOptions>,
     },
     /// Delegates shell execution to a caller-provided [`ProcessBackend`]
     /// (for example a custom shell, SSH bridge, container backend, or test double).
@@ -173,14 +173,17 @@ impl TuiProcessConfig {
     pub fn local(sandbox: SandboxMode) -> Self {
         Self::Local {
             sandbox,
-            options: ProcessBackendOptions::default(),
+            options: Box::default(),
         }
     }
 
     /// Uses Merry's native local process backend with explicit [`ProcessBackendOptions`].
     #[must_use]
     pub fn local_with_options(sandbox: SandboxMode, options: ProcessBackendOptions) -> Self {
-        Self::Local { sandbox, options }
+        Self::Local {
+            sandbox,
+            options: Box::new(options),
+        }
     }
 
     /// Delegates shell execution to a caller-owned [`ProcessBackend`].
