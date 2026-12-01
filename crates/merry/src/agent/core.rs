@@ -212,6 +212,14 @@ impl AgentBuilder {
         self
     }
 
+    /// Registers discovered dynamic HTTP MCP meta-tools onto this agent.
+    #[cfg(feature = "mcp")]
+    #[must_use]
+    pub fn mcp_toolset(self, toolset: crate::mcp::McpToolset) -> Self {
+        let (tools, _warnings) = toolset.into_parts();
+        self.register_tools(tools)
+    }
+
     /// Registers a tool whose invocation is handed to the embedding host.
     ///
     /// The facade owns bridge registration and explicit opt-in. Bindings and

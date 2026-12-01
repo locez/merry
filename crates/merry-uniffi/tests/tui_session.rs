@@ -1,0 +1,367 @@
+//! End-to-end integration tests for the UniFFI interactive virtual-terminal TUI surface.
+
+#![cfg(feature = "tui")]
+
+use axum::{Router, body::Body, extract::State, http::header, response::Response, routing::post};
+use merry_uniffi::{
+    HostProcessOutput, HostProcessOutputStream, HostProcessRequest, HostProcessRunner,
+    HostProcessTerminalStatus, MerryFfiError, MerryTuiSession, OpenAiProtocolKind,
+    ProcessExecutionResponder, ProviderConfig, TerminalColorSupport, TuiAutoFallback,
+    TuiLaunchMode, TuiOutputSink, TuiPermissionMode, TuiProcessMode, TuiSessionConfig,
+    TuiThemePreset, VirtualTerminalOptions,
+};
+use serde_json::json;
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tempfile::TempDir;
+use tokio::{net::TcpListener, sync::Notify};
+
+#[derive(Default)]
+struct OutputCapture {
+    bytes: Mutex<Vec<u8>>,
+    flushed: Notify,
+}
+
+impl OutputCapture {
+    fn snapshot(&self) -> String {
+        let guard = self.bytes.lock().expect("capture lock");
+        String::from_utf8_lossy(&guard).into_owned()
+    }
+
+    async fn wait_until_contains(&self, needle: &str) {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let notified = self.flushed.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.snapshot().contains(needle) {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "timed out waiting for virtual terminal output to contain {needle:?}; got: {:?}",
+                self.snapshot()
+            )
+        });
+    }
+}
+
+impl TuiOutputSink for OutputCapture {
+    fn on_output(&self, bytes: Vec<u8>) {
+        self.bytes
+            .lock()
+            .expect("capture lock")
+            .extend_from_slice(&bytes);
+        self.flushed.notify_one();
+    }
+}
+
+#[derive(Clone)]
+struct MockTuiServer {
+    replies: Arc<Mutex<VecDeque<String>>>,
+}
+
+impl MockTuiServer {
+    async fn start(replies: Vec<String>) -> String {
+        let state = Self {
+            replies: Arc::new(Mutex::new(VecDeque::from(replies))),
+        };
+        let app = Router::new()
+            .route("/chat/completions", post(handle_chat))
+            .with_state(state);
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock tui server");
+        let addr = listener.local_addr().expect("mock addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    }
+}
+
+async fn handle_chat(State(state): State<MockTuiServer>, body_text: String) -> Response {
+    // Auxiliary TUI requests (such as background session-title generation) carry
+    // no tool definitions; answer them without consuming scripted agent turns.
+    let has_tools = serde_json::from_str::<serde_json::Value>(&body_text)
+        .ok()
+        .and_then(|v| {
+            v.get("tools")
+                .and_then(|t| t.as_array())
+                .map(|a| !a.is_empty())
+        })
+        .unwrap_or(false);
+    let body = if !has_tools {
+        sse_text("Mock TUI Title")
+    } else {
+        state
+            .replies
+            .lock()
+            .expect("replies lock")
+            .pop_front()
+            .unwrap_or_else(|| sse_text("fallback"))
+    };
+    Response::builder()
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .body(Body::from(body))
+        .expect("SSE response")
+}
+
+fn sse_text(text: &str) -> String {
+    let c1 = json!({
+        "id": "chatcmpl-tui",
+        "choices": [{
+            "index": 0,
+            "delta": { "role": "assistant", "content": text },
+            "finish_reason": null
+        }]
+    });
+    let c2 = json!({
+        "id": "chatcmpl-tui",
+        "choices": [{
+            "index": 0,
+            "delta": {},
+            "finish_reason": "stop"
+        }],
+        "usage": { "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15 }
+    });
+    format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n")
+}
+
+fn sse_run_process(command: &str) -> String {
+    let args = json!({ "command": command, "cwd": null }).to_string();
+    let c1 = json!({
+        "id": "chatcmpl-proc",
+        "choices": [{
+            "index": 0,
+            "delta": {
+                "role": "assistant",
+                "tool_calls": [{
+                    "index": 0,
+                    "id": "call_proc_1",
+                    "type": "function",
+                    "function": { "name": merry::profiles::CODING_LOOP_PROCESS_TOOL, "arguments": args }
+                }]
+            },
+            "finish_reason": null
+        }]
+    });
+    let c2 = json!({
+        "id": "chatcmpl-proc",
+        "choices": [{
+            "index": 0,
+            "delta": {},
+            "finish_reason": "tool_calls"
+        }],
+        "usage": { "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15 }
+    });
+    format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n")
+}
+
+fn base_tui_config(
+    workspace: &TempDir,
+    state: &TempDir,
+    base_url: String,
+    process_mode: TuiProcessMode,
+) -> TuiSessionConfig {
+    TuiSessionConfig {
+        workspace_root: workspace.path().to_string_lossy().into_owned(),
+        state_dir: state.path().to_string_lossy().into_owned(),
+        memory_dir: None,
+        disable_durable_memory: true,
+        workspace_writable: true,
+        provider: ProviderConfig::OpenAiCompatible {
+            api_key: "test-key".to_owned(),
+            model: "mock-tui-model".to_owned(),
+            base_url: Some(base_url),
+            protocol: Some(OpenAiProtocolKind::ChatCompletions),
+            context_window_tokens: Some(32_000),
+        },
+        provider_alias: Some("mock".to_owned()),
+        generation: None,
+        compaction_provider: None,
+        approval_review_provider: None,
+        mcp_servers: Vec::new(),
+        theme_preset: Some(TuiThemePreset::TokyoNight),
+        launch_mode: TuiLaunchMode::New,
+        permission_mode: TuiPermissionMode::AlwaysApprove,
+        auto_fallback: TuiAutoFallback::Ask,
+        skip_workspace_trust: true,
+        process_mode,
+    }
+}
+
+fn terminal_options(cols: u16, rows: u16) -> VirtualTerminalOptions {
+    VirtualTerminalOptions {
+        cols,
+        rows,
+        color_support: Some(TerminalColorSupport::TrueColor),
+        mouse_capture: Some(true),
+        kitty_keyboard: Some(true),
+        emit_program_status: Some(true),
+        input_channel_capacity: Some(64),
+    }
+}
+
+#[tokio::test]
+async fn two_concurrent_tui_sessions_support_concurrent_wait_input_resize_and_clean_shutdown() {
+    let ws_a = TempDir::new().expect("ws_a");
+    let state_a = TempDir::new().expect("state_a");
+    let ws_b = TempDir::new().expect("ws_b");
+    let state_b = TempDir::new().expect("state_b");
+
+    let url_a = MockTuiServer::start(vec![sse_text("ALPHA_REPLY_OK")]).await;
+    let url_b = MockTuiServer::start(vec![sse_text("BETA_REPLY_OK")]).await;
+
+    let cap_a = Arc::new(OutputCapture::default());
+    let cap_b = Arc::new(OutputCapture::default());
+
+    let session_a = MerryTuiSession::spawn(
+        base_tui_config(&ws_a, &state_a, url_a, TuiProcessMode::Disabled),
+        terminal_options(90, 28),
+        cap_a.clone(),
+        None,
+    )
+    .expect("spawn session_a");
+    let session_b = MerryTuiSession::spawn(
+        base_tui_config(&ws_b, &state_b, url_b, TuiProcessMode::Disabled),
+        terminal_options(100, 32),
+        cap_b.clone(),
+        None,
+    )
+    .expect("spawn session_b");
+
+    // Start awaiting `wait()` concurrently BEFORE sending input/resize/shutdown,
+    // and abort one waiter to prove cancelling a `wait()` future never drops
+    // the underlying TUI session or causes later `wait()` calls to return early.
+    let aborted_wait = {
+        let s = Arc::clone(&session_a);
+        tokio::spawn(async move { s.wait().await })
+    };
+    tokio::task::yield_now().await;
+    aborted_wait.abort();
+    let _ = aborted_wait.await;
+    assert!(
+        !session_a.is_shutdown(),
+        "cancelling a wait() future must not trigger session shutdown"
+    );
+
+    let wait_a_1 = {
+        let s = Arc::clone(&session_a);
+        tokio::spawn(async move { s.wait().await })
+    };
+    let wait_a_2 = {
+        let s = Arc::clone(&session_a);
+        tokio::spawn(async move { s.wait().await })
+    };
+
+    cap_a.wait_until_contains("\x1b]7501;state=idle").await;
+    cap_b.wait_until_contains("\x1b]7501;state=idle").await;
+
+    session_a.resize(110, 34);
+    session_a
+        .send_input(b"hello alpha\r".to_vec())
+        .expect("send alpha");
+    session_b
+        .send_input(b"hello beta\r".to_vec())
+        .expect("send beta");
+
+    cap_a.wait_until_contains("ALPHA_REPLY_OK").await;
+    cap_b.wait_until_contains("BETA_REPLY_OK").await;
+    assert!(!cap_a.snapshot().contains("BETA_REPLY_OK"));
+    assert!(!cap_b.snapshot().contains("ALPHA_REPLY_OK"));
+
+    session_a.shutdown();
+    session_b.shutdown();
+    assert!(session_a.is_shutdown());
+    assert_eq!(
+        session_a.send_input(b"x".to_vec()),
+        Err(MerryFfiError::TerminalClosed)
+    );
+
+    wait_a_1.await.expect("join a1").expect("wait a1 ok");
+    wait_a_2.await.expect("join a2").expect("wait a2 ok");
+    // Repeated wait after exit stays idempotent.
+    session_a.wait().await.expect("third wait ok");
+    session_b.wait().await.expect("wait b ok");
+
+    assert!(cap_a.snapshot().contains("\x1b]7501;state=clear\x1b\\"));
+    assert!(cap_b.snapshot().contains("\x1b]7501;state=clear\x1b\\"));
+}
+
+#[tokio::test]
+async fn tui_session_delegates_shell_tool_to_host_process_runner_without_os_spawn() {
+    struct RecordingHostRunner {
+        commands: Mutex<Vec<Vec<String>>>,
+    }
+
+    impl HostProcessRunner for RecordingHostRunner {
+        fn start(&self, request: HostProcessRequest, responder: Arc<ProcessExecutionResponder>) {
+            self.commands
+                .lock()
+                .expect("commands lock")
+                .push(request.argv);
+            responder.emit_output(
+                HostProcessOutputStream::Stdout,
+                b"HOST_RUNNER_BRIDGED_OUTPUT\n".to_vec(),
+            );
+            responder.complete(HostProcessOutput {
+                status: HostProcessTerminalStatus::Exited { code: 0 },
+                stdout: Vec::new(),
+                stdout_truncated: false,
+                stderr: Vec::new(),
+                stderr_truncated: false,
+            });
+        }
+
+        fn cancel(&self, _request_id: String) {}
+    }
+
+    let ws = TempDir::new().expect("ws");
+    let state = TempDir::new().expect("state");
+    let base_url = MockTuiServer::start(vec![
+        sse_run_process("uname -a"),
+        sse_text("HOST_SHELL_DONE"),
+    ])
+    .await;
+
+    let capture = Arc::new(OutputCapture::default());
+    let runner = Arc::new(RecordingHostRunner {
+        commands: Mutex::new(Vec::new()),
+    });
+    let session = MerryTuiSession::spawn(
+        base_tui_config(&ws, &state, base_url, TuiProcessMode::HostCallback),
+        terminal_options(100, 30),
+        capture.clone(),
+        Some(runner.clone()),
+    )
+    .expect("spawn tui with host process runner");
+
+    capture.wait_until_contains("\x1b]7501;state=idle").await;
+    session
+        .send_input(b"run uname\r".to_vec())
+        .expect("send prompt");
+    capture.wait_until_contains("HOST_SHELL_DONE").await;
+
+    let recorded = runner.commands.lock().expect("commands").clone();
+    assert!(
+        !recorded.is_empty(),
+        "HostProcessRunner must have received the shell tool call"
+    );
+    assert!(
+        recorded
+            .iter()
+            .any(|argv| argv.iter().any(|arg| arg.contains("uname"))),
+        "expected uname command in host runner argv, got {recorded:?}"
+    );
+
+    session.shutdown();
+    session.wait().await.expect("clean shutdown");
+}

@@ -5,6 +5,9 @@
 //! pending batch lease, ordering checks, artifact ownership, and terminal
 //! lifecycle in the facade/runtime layers.
 
+pub mod diagnostics;
+pub mod wire;
+
 pub use crate::agent::{
     ToolInvocation, ToolInvocationContent, ToolInvocationContentError, ToolInvocationResult,
     ToolInvocationSubmission,
@@ -14,7 +17,11 @@ use crate::{
     InteractiveEventStream, InteractiveInput, InteractiveRun, RunResult, RuntimeEvent,
     agent::AgentRun,
 };
-use merry_core::{PendingToolCall, ToolCallBatchId};
+use merry_core::PendingToolCall;
+pub use merry_core::{
+    ErrorInfo, MerryErrorDomain, MerryErrorInfo, MerryRetryability, ToolCallBatchId, ToolCallId,
+    ToolInputSchema, ToolSpec,
+};
 
 /// An owned message returned by a foreign-language agent run.
 #[non_exhaustive]

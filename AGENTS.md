@@ -121,6 +121,13 @@ not require mechanically moving every existing module in one change.
 - `crates/merry-py` and `sdks/python` are binding surfaces. They expose
   Rust-owned behavior; runtime state, ledger, artifacts, permissions, retry,
   and policy remain in Rust.
+- `crates/merry-uniffi` (and future `sdks/swift`) is the UniFFI foreign-language
+  binding surface. It consumes lower capabilities strictly through `merry` (plus
+  optional `merry-tui` behind the `tui` feature), owns only FFI conversion,
+  Tokio runtime hosting, and lifecycle bridging, and inherits the workspace
+  `unsafe_code = "deny"` lint with zero hand-written `unsafe`. Runtime state,
+  ledger, artifacts, permissions, retries, background process supervision, and
+  policy remain in Rust.
 - Evaluation protocols, harnesses, and benchmark adapters are not workspace
   members. Do not add them to core, runtime, providers, the facade, the CLI,
   or the bindings, and do not let evaluation models become runtime state or

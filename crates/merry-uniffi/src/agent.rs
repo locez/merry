@@ -1,0 +1,107 @@
+//! UniFFI adapter for a built Rust-owned [`merry::Agent`].
+
+use crate::{
+    error::{self, MerryFfiError},
+    interactive::MerryInteractiveRun,
+    protocol::CompactionOutcomeInfo,
+    run::MerryAgentRun,
+    runtime,
+};
+use merry::{Agent, binding::wire};
+use std::sync::Arc;
+
+/// Built Rust-owned agent handle exported over UniFFI.
+#[derive(uniffi::Object)]
+pub struct MerryAgent {
+    inner: Arc<Agent>,
+    session_store_path: Option<String>,
+}
+
+impl MerryAgent {
+    pub(crate) fn new(agent: Agent, session_store_path: Option<String>) -> Self {
+        Self {
+            inner: Arc::new(agent),
+            session_store_path,
+        }
+    }
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+impl MerryAgent {
+    /// Returns the session identifier owned by this agent.
+    pub fn session_id(&self) -> String {
+        self.inner.session_id().to_string()
+    }
+
+    /// Starts a single-task run with host-tool and hook handoff.
+    pub fn stream(
+        &self,
+        task: String,
+        final_output_schema_json: Option<String>,
+    ) -> Result<Arc<MerryAgentRun>, MerryFfiError> {
+        let schema = final_output_schema_json
+            .as_deref()
+            .map(wire::parse_input_schema)
+            .transpose()
+            .map_err(error::protocol_error)?;
+        let _guard = runtime::enter();
+        let run = match schema {
+            Some(schema) => self
+                .inner
+                .stream_with_owned_tool_handoff_and_schema(&task, schema),
+            None => self.inner.stream_with_owned_tool_handoff(&task),
+        }
+        .map_err(error::from_agent_error)?;
+        Ok(Arc::new(MerryAgentRun::new(run)))
+    }
+
+    /// Starts a long-lived interactive run supporting queued inputs and live control.
+    pub fn start_interactive(&self) -> Result<Arc<MerryInteractiveRun>, MerryFfiError> {
+        let _guard = runtime::enter();
+        let run = self
+            .inner
+            .start_interactive_owned()
+            .map_err(error::from_agent_error)?;
+        Ok(Arc::new(MerryInteractiveRun::new(
+            run,
+            self.session_store_path.clone(),
+        )))
+    }
+
+    /// Runs context compaction and returns the checkpoint summary if a compaction occurred.
+    pub async fn compact(
+        &self,
+        focus: Option<String>,
+        policy_json: Option<String>,
+    ) -> Result<Option<CompactionOutcomeInfo>, MerryFfiError> {
+        let policy = policy_json
+            .as_deref()
+            .map(wire::parse_compaction_policy)
+            .transpose()
+            .map_err(error::config_error)?;
+        let outcome = self
+            .inner
+            .compact(focus, policy)
+            .await
+            .map_err(error::from_agent_error)?;
+        Ok(outcome.as_ref().map(CompactionOutcomeInfo::from))
+    }
+
+    /// Persists the current session state to its configured store.
+    pub async fn save_session(&self) -> Result<(), MerryFfiError> {
+        self.inner
+            .save_session()
+            .await
+            .map_err(error::from_agent_error)
+    }
+
+    /// Returns whether this agent session has been closed.
+    pub fn is_closed(&self) -> bool {
+        self.inner.is_closed()
+    }
+
+    /// Closes the agent session and releases its session lock.
+    pub async fn close(&self) -> Result<(), MerryFfiError> {
+        self.inner.close().await.map_err(error::from_agent_error)
+    }
+}

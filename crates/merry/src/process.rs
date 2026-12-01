@@ -7,12 +7,13 @@ pub use merry_process::{
     default_development_path_rules_with_env, probe_workspace_sandbox,
 };
 pub use merry_runtime::{
-    AcceptedLocalWorkspaceProcessAdmission, BackgroundProcessId, BackgroundProcessOutput,
-    BackgroundProcessState, BackgroundProcessSummary, LocalWorkspaceProcessSandboxProfile,
+    AcceptedLocalWorkspaceProcessAdmission, BackgroundProcessControl, BackgroundProcessId,
+    BackgroundProcessLookupError, BackgroundProcessOutput, BackgroundProcessState,
+    BackgroundProcessStop, BackgroundProcessSummary, LocalWorkspaceProcessSandboxProfile,
     PermissionedProcessRunnerFactory, ProcessActionIntent, ProcessEnvPolicy, ProcessExitStatus,
-    ProcessOutputEnvelope, ProcessOutputStream, ProcessRunner, ProcessRunnerContext,
-    ProcessRunnerError, ProcessRunnerFuture, ProcessRunnerOutput,
-    StaticPermissionedProcessRunnerFactory, shell_command_for_argv,
+    ProcessOutputChunk, ProcessOutputEnvelope, ProcessOutputSink, ProcessOutputStream,
+    ProcessRunner, ProcessRunnerContext, ProcessRunnerError, ProcessRunnerFuture,
+    ProcessRunnerOutput, StaticPermissionedProcessRunnerFactory, shell_command_for_argv,
 };
 
 /// Runs the internal sandbox helper and exits if the current process was

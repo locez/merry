@@ -1,0 +1,68 @@
+[package]
+name = "merry-uniffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false
+description = "UniFFI foreign-language bindings for Merry's headless agent facade and interactive TUI."
+
+[lib]
+name = "merry_uniffi"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen-cli"]
+
+[features]
+default = [
+    "tui",
+    "openai-compatible",
+    "anthropic",
+    "mcp",
+    "syntax-highlight",
+    "bundled-sqlite",
+    "bash-ast",
+]
+# Interactive virtual-terminal TUI session bindings (`merry-tui`).
+# `merry-tui` requires `openai-compatible`, `anthropic`, and `mcp` on `merry`,
+# so enabling `tui` enables the matching binding features as well.
+tui = ["dep:merry-tui", "openai-compatible", "anthropic", "mcp"]
+openai-compatible = ["merry/openai-compatible"]
+anthropic = ["merry/anthropic"]
+mcp = ["merry/mcp"]
+# TextMate syntax highlighting for TUI code blocks and command output.
+syntax-highlight = ["merry-tui?/syntax-highlight"]
+# Pure-Rust PDF rendering and text extraction in `read_file`.
+pdf = ["merry/pdf", "merry-tui?/pdf"]
+# OS-level workspace sandbox confinement (Landlock/seccomp on Linux, Seatbelt on macOS).
+sandbox = ["merry/sandbox", "merry-tui?/sandbox"]
+# Statically compiles and links SQLite; disable on Apple targets to link system `libsqlite3`.
+bundled-sqlite = ["merry/bundled-sqlite", "merry-tui?/bundled-sqlite"]
+# Tree-sitter Bash AST security classification for local shell wrappers.
+bash-ast = ["merry/bash-ast", "merry-tui?/bash-ast"]
+# Pinned `uniffi-bindgen` CLI binary for generating Swift/Kotlin bindings.
+bindgen-cli = ["uniffi/cli", "uniffi/cargo-metadata"]
+
+[dependencies]
+merry = { path = "../merry", version = "0.1.2", default-features = false }
+merry-tui = { path = "../merry-tui", version = "0.1.2", default-features = false, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
+tokio-util.workspace = true
+tracing.workspace = true
+uniffi.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "test-util"] }
+
+[lints]
+workspace = true

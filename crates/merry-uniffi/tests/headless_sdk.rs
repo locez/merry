@@ -1,0 +1,440 @@
+//! End-to-end integration tests for the headless UniFFI agent SDK surface.
+
+#![cfg(feature = "openai-compatible")]
+
+use axum::{Router, body::Body, extract::State, http::header, response::Response, routing::post};
+use merry_uniffi::{
+    AgentRunMessage, HookPointKind, HookSubscriptionsRecord, HostLogSink, LogLevel, LogRecord,
+    MerryAgentBuilder, MerryErrorDomainKind, MerryFfiError, MerryRetryabilityKind,
+    OpenAiProtocolKind, ProviderConfig, ToolHookFilterRecord, ToolInvocationContentRecord,
+    ToolInvocationResultItem, ToolSubmissionStatus, install_log_sink, version,
+};
+use serde_json::{Value, json};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+};
+use tempfile::TempDir;
+use tokio::{net::TcpListener, sync::Notify};
+
+#[derive(Clone)]
+struct MockOpenAiServer {
+    responses: Arc<Mutex<VecDeque<MockReply>>>,
+    hang_notify: Arc<Notify>,
+}
+
+enum MockReply {
+    Sse(String),
+    Hang,
+}
+
+impl MockOpenAiServer {
+    async fn start(replies: Vec<MockReply>) -> (String, Arc<Notify>) {
+        let hang_notify = Arc::new(Notify::new());
+        let state = Self {
+            responses: Arc::new(Mutex::new(VecDeque::from(replies))),
+            hang_notify: Arc::clone(&hang_notify),
+        };
+        let app = Router::new()
+            .route("/chat/completions", post(handle_chat_completions))
+            .with_state(state);
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock server");
+        let addr = listener.local_addr().expect("mock local addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), hang_notify)
+    }
+}
+
+async fn handle_chat_completions(State(state): State<MockOpenAiServer>) -> Response {
+    let reply = state
+        .responses
+        .lock()
+        .expect("mock replies lock")
+        .pop_front()
+        .unwrap_or_else(|| MockReply::Sse(sse_text_turn("fallback")));
+    match reply {
+        MockReply::Sse(body) => Response::builder()
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .body(Body::from(body))
+            .expect("valid SSE response"),
+        MockReply::Hang => {
+            state.hang_notify.notify_waiters();
+            std::future::pending::<Response>().await
+        }
+    }
+}
+
+fn sse_text_turn(text: &str) -> String {
+    let chunk1 = json!({
+        "id": "chatcmpl-1",
+        "choices": [{
+            "index": 0,
+            "delta": { "role": "assistant", "content": text },
+            "finish_reason": null
+        }]
+    });
+    let chunk2 = json!({
+        "id": "chatcmpl-1",
+        "choices": [{
+            "index": 0,
+            "delta": {},
+            "finish_reason": "stop"
+        }],
+        "usage": { "prompt_tokens": 12, "completion_tokens": 6, "total_tokens": 18 }
+    });
+    format!("data: {chunk1}\n\ndata: {chunk2}\n\ndata: [DONE]\n\n")
+}
+
+fn sse_tool_call_turn(call_id: &str, name: &str, args_json: &str) -> String {
+    let chunk1 = json!({
+        "id": "chatcmpl-tool",
+        "choices": [{
+            "index": 0,
+            "delta": {
+                "role": "assistant",
+                "tool_calls": [{
+                    "index": 0,
+                    "id": call_id,
+                    "type": "function",
+                    "function": { "name": name, "arguments": args_json }
+                }]
+            },
+            "finish_reason": null
+        }]
+    });
+    let chunk2 = json!({
+        "id": "chatcmpl-tool",
+        "choices": [{
+            "index": 0,
+            "delta": {},
+            "finish_reason": "tool_calls"
+        }],
+        "usage": { "prompt_tokens": 15, "completion_tokens": 8, "total_tokens": 23 }
+    });
+    format!("data: {chunk1}\n\ndata: {chunk2}\n\ndata: [DONE]\n\n")
+}
+
+fn mock_provider(base_url: String) -> ProviderConfig {
+    ProviderConfig::OpenAiCompatible {
+        api_key: "test-key".to_owned(),
+        model: "mock-model".to_owned(),
+        base_url: Some(base_url),
+        protocol: Some(OpenAiProtocolKind::ChatCompletions),
+        context_window_tokens: Some(64_000),
+    }
+}
+
+#[tokio::test]
+async fn headless_stream_bridges_tools_hooks_and_returns_valid_wire_json() {
+    assert!(!version().is_empty());
+
+    let (base_url, _) = MockOpenAiServer::start(vec![
+        MockReply::Sse(sse_tool_call_turn(
+            "call_1",
+            "lookup_weather",
+            r#"{"city":"Tokyo"}"#,
+        )),
+        MockReply::Sse(sse_text_turn("Sunny in Tokyo, 22C.")),
+    ])
+    .await;
+
+    let builder = MerryAgentBuilder::new("uniffi-headless-1".to_owned()).expect("builder");
+    builder
+        .set_provider(mock_provider(base_url))
+        .expect("set provider");
+    builder
+        .register_bridge_tool(
+            "lookup_weather".to_owned(),
+            "Look up weather".to_owned(),
+            r#"{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}"#
+                .to_owned(),
+        )
+        .expect("register bridge tool");
+    builder
+        .set_hook_subscriptions(HookSubscriptionsRecord {
+            before_model_step: false,
+            after_model_step: false,
+            before_tool_call: ToolHookFilterRecord::Only {
+                tools: vec!["lookup_weather".to_owned()],
+            },
+            after_tool_call: ToolHookFilterRecord::None,
+        })
+        .expect("set hooks");
+
+    let agent = builder.build_sync().expect("build agent");
+    assert!(builder.is_consumed());
+    assert!(matches!(
+        builder.build_sync(),
+        Err(MerryFfiError::Diagnostic { ref code, .. }) if code == "builder_consumed"
+    ));
+
+    let run = agent
+        .stream("What is the weather in Tokyo?".to_owned(), None)
+        .expect("start run");
+
+    let mut saw_event = false;
+    let mut saw_hook = false;
+    let mut saw_tool_batch = false;
+
+    while let Some(msg) = run.next_message().await.expect("next_message") {
+        match msg {
+            AgentRunMessage::Event { event_json } => {
+                // Verify raw unwrapped RuntimeEvent JSON shape (no NativeRunMessage wrapper).
+                let parsed: Value = serde_json::from_str(&event_json).expect("valid event JSON");
+                assert!(
+                    parsed.get("event").is_none(),
+                    "event_json must be raw RuntimeEvent JSON, got: {event_json}"
+                );
+                assert!(parsed.is_object());
+                saw_event = true;
+            }
+            AgentRunMessage::HookInvocation {
+                invocation_id,
+                hook_point,
+                invocation_json,
+            } => {
+                assert_eq!(hook_point, HookPointKind::BeforeToolCall);
+                let parsed: Value = serde_json::from_str(&invocation_json).expect("hook JSON");
+                assert_eq!(parsed["id"], invocation_id);
+                assert_eq!(parsed["request"]["point"], "before_tool_call");
+                assert_eq!(parsed["request"]["tool_name"], "lookup_weather");
+                run.submit_hook_decision(
+                    invocation_id,
+                    r#"{"point":"before_tool_call","action":"allow"}"#.to_owned(),
+                )
+                .await
+                .expect("submit hook allow");
+                saw_hook = true;
+            }
+            AgentRunMessage::ToolInvocations {
+                batch_id,
+                invocations,
+            } => {
+                assert_eq!(invocations.len(), 1);
+                assert_eq!(invocations[0].call_id, "call_1");
+                assert_eq!(invocations[0].tool_name, "lookup_weather");
+                let args: Value =
+                    serde_json::from_str(&invocations[0].arguments_json).expect("args JSON");
+                assert_eq!(args["city"], "Tokyo");
+                let status = run
+                    .submit_tool_results(
+                        batch_id,
+                        vec![ToolInvocationResultItem::Succeeded {
+                            call_id: "call_1".to_owned(),
+                            content: ToolInvocationContentRecord::Text {
+                                text: "22C sunny".to_owned(),
+                            },
+                        }],
+                    )
+                    .await
+                    .expect("submit tool result");
+                assert_eq!(status, ToolSubmissionStatus::Accepted);
+                saw_tool_batch = true;
+            }
+        }
+    }
+
+    assert!(saw_event && saw_hook && saw_tool_batch);
+
+    let result_json = run.result().await.expect("terminal result");
+    let result: Value = serde_json::from_str(&result_json).expect("valid RunResult JSON");
+    assert_eq!(result["status"]["kind"], "completed");
+    assert_eq!(result["final_output"], "Sunny in Tokyo, 22C.");
+    assert_eq!(result["model_turns_run"], 2);
+    assert!(result["events"].is_array());
+    agent.close().await.expect("close agent");
+    assert!(agent.is_closed());
+}
+
+#[tokio::test]
+async fn request_cancel_unblocks_pending_stream_and_produces_cancelled_result() {
+    let (base_url, hang_notify) = MockOpenAiServer::start(vec![MockReply::Hang]).await;
+    let builder = MerryAgentBuilder::new("uniffi-cancel-1".to_owned()).expect("builder");
+    builder
+        .set_provider(mock_provider(base_url))
+        .expect("set provider");
+    let agent = builder.build_sync().expect("build");
+    let run = agent
+        .stream("Hang forever".to_owned(), None)
+        .expect("stream");
+
+    let run_for_reader = Arc::clone(&run);
+    let reader = tokio::spawn(async move {
+        while let Some(_msg) = run_for_reader.next_message().await.expect("next") {}
+    });
+
+    hang_notify.notified().await;
+    run.request_cancel();
+    reader.await.expect("reader finished after cancel");
+
+    let result_json = run.cancel().await.expect("cancel result");
+    let result: Value = serde_json::from_str(&result_json).expect("valid JSON");
+    assert_eq!(result["status"]["kind"], "cancelled");
+    agent.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn interactive_session_manages_queue_persists_and_resumes() {
+    let temp = TempDir::new().expect("tempdir");
+    let store_path = temp.path().join("sessions").to_string_lossy().into_owned();
+    let (base_url, _) = MockOpenAiServer::start(vec![
+        MockReply::Sse(sse_tool_call_turn("call_gate", "gate", r#"{"tag":"t1"}"#)),
+        MockReply::Sse(sse_text_turn("First interactive reply.")),
+        MockReply::Sse(sse_text_turn("Follow-up interactive reply.")),
+    ])
+    .await;
+
+    let builder = MerryAgentBuilder::new("uniffi-interactive-1".to_owned()).expect("builder");
+    builder
+        .set_provider(mock_provider(base_url.clone()))
+        .expect("provider");
+    builder
+        .register_bridge_tool(
+            "gate".to_owned(),
+            "Hold turn open".to_owned(),
+            r#"{"type":"object","properties":{"tag":{"type":"string"}},"required":["tag"]}"#
+                .to_owned(),
+        )
+        .expect("register gate tool");
+    builder
+        .set_session_store(store_path.clone())
+        .expect("session store");
+    let agent = builder.build().await.expect("async build");
+    let interactive = agent.start_interactive().expect("start interactive");
+
+    interactive
+        .submit_input("start turn one".to_owned())
+        .await
+        .expect("submit initial turn");
+
+    let mut saw_first_reply = false;
+    let mut saw_followup_reply = false;
+    while let Some(msg) = interactive.next_message().await.expect("next") {
+        match msg {
+            AgentRunMessage::ToolInvocations {
+                batch_id,
+                invocations,
+            } => {
+                assert_eq!(invocations[0].call_id, "call_gate");
+                // Queue follow-ups while the first turn is held open at a tool boundary.
+                let first = interactive
+                    .submit_input("draft one".to_owned())
+                    .await
+                    .expect("submit draft one");
+                let second = interactive
+                    .submit_input("draft two".to_owned())
+                    .await
+                    .expect("submit draft two");
+                interactive.set_paused(true).await.expect("pause");
+                interactive
+                    .update_input(first.id, "edited one".to_owned())
+                    .await
+                    .expect("update draft one");
+                interactive
+                    .remove_input(second.id)
+                    .await
+                    .expect("remove draft two");
+                let snap = interactive.snapshot().await.expect("snapshot");
+                assert!(snap.paused);
+                assert_eq!(snap.items.len(), 1);
+                assert_eq!(snap.items[0].text, "edited one");
+                interactive
+                    .submit_tool_results(
+                        batch_id,
+                        vec![ToolInvocationResultItem::Succeeded {
+                            call_id: "call_gate".to_owned(),
+                            content: ToolInvocationContentRecord::Text {
+                                text: "passed".to_owned(),
+                            },
+                        }],
+                    )
+                    .await
+                    .expect("submit gate result");
+            }
+            AgentRunMessage::Event { event_json } => {
+                if event_json.contains("First interactive reply.") && !saw_first_reply {
+                    saw_first_reply = true;
+                    interactive.flush().await.expect("flush paused queue");
+                } else if event_json.contains("Follow-up interactive reply.") {
+                    saw_followup_reply = true;
+                } else if saw_followup_reply
+                    && event_json.contains(r#""state":"waiting_for_input""#)
+                {
+                    break;
+                }
+            }
+            AgentRunMessage::HookInvocation { .. } => {}
+        }
+    }
+    assert!(saw_first_reply && saw_followup_reply);
+
+    interactive.save_session(None).await.expect("save session");
+    interactive.close().await.expect("close interactive");
+    agent.close().await.expect("close agent");
+
+    // Resume from persisted session store.
+    let resume_builder =
+        MerryAgentBuilder::new("uniffi-interactive-1".to_owned()).expect("resume builder");
+    resume_builder
+        .set_provider(mock_provider(base_url))
+        .expect("provider");
+    resume_builder
+        .set_session_store(store_path)
+        .expect("session store");
+    let resumed = resume_builder.resume(None).await.expect("resume agent");
+    assert_eq!(resumed.session_id(), "uniffi-interactive-1");
+    resumed.close().await.expect("close resumed");
+}
+
+#[test]
+fn host_log_sink_can_be_installed_swapped_and_cleared_idempotently() {
+    struct CaptureSink(Mutex<Vec<LogRecord>>);
+    impl HostLogSink for CaptureSink {
+        fn on_log(&self, record: LogRecord) {
+            self.0.lock().expect("log lock").push(record);
+        }
+    }
+
+    let sink_a = Arc::new(CaptureSink(Mutex::new(Vec::new())));
+    install_log_sink(LogLevel::Info, Some(sink_a.clone()));
+    tracing::info!(target: "merry.uniffi.test", "first log");
+    assert!(
+        sink_a
+            .0
+            .lock()
+            .expect("sink_a")
+            .iter()
+            .any(|rec| rec.target == "merry.uniffi.test" && rec.message.contains("first log"))
+    );
+
+    let sink_b = Arc::new(CaptureSink(Mutex::new(Vec::new())));
+    install_log_sink(LogLevel::Warn, Some(sink_b.clone()));
+    tracing::info!(target: "merry.uniffi.test", "filtered out info");
+    tracing::warn!(target: "merry.uniffi.test", "second log");
+    let records_b = sink_b.0.lock().expect("sink_b").clone();
+    assert!(!records_b.iter().any(|r| r.message.contains("filtered out")));
+    assert!(records_b.iter().any(|r| r.message.contains("second log")));
+
+    install_log_sink(LogLevel::Error, None);
+    let count_before = sink_b.0.lock().expect("sink_b").len();
+    tracing::error!(target: "merry.uniffi.test", "after clear");
+    assert_eq!(sink_b.0.lock().expect("sink_b").len(), count_before);
+}
+
+#[test]
+fn missing_primary_provider_returns_structured_config_diagnostic() {
+    let builder = MerryAgentBuilder::new("missing-provider".to_owned()).expect("builder");
+    let err = builder.build_sync().err().expect("missing provider error");
+    assert!(matches!(
+        err,
+        MerryFfiError::Diagnostic {
+            domain: MerryErrorDomainKind::Config,
+            retryability: MerryRetryabilityKind::UserActionRequired,
+            ..
+        }
+    ));
+}

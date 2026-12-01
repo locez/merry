@@ -1,0 +1,54 @@
+//! UniFFI foreign-language bindings for Merry's headless agent facade and
+//! interactive virtual-terminal TUI.
+//!
+//! This crate owns only FFI conversion, Tokio runtime hosting, and lifecycle
+//! bridging. Session state, task ledger, artifacts, context compilation,
+//! permissions, retries, and policy remain owned by `merry` and `merry-tui`.
+
+mod agent;
+mod builder;
+mod config;
+mod error;
+mod interactive;
+mod logging;
+mod protocol;
+mod run;
+mod run_state;
+mod runtime;
+#[cfg(feature = "tui")]
+mod tui;
+
+pub use agent::MerryAgent;
+pub use builder::MerryAgentBuilder;
+pub use config::{
+    CompactionConfigRecord, CompactionPromptRecord, GenerationConfigRecord,
+    HistoryRetentionModeKind, HistoryRetentionRecord, HookPointKind, HookSubscriptionsRecord,
+    McpHeaderRecord, McpServerConfigRecord, OpenAiProtocolKind, ParallelToolCallsMode,
+    PromptBlockRecord, PromptProfileRecord, ProviderConfig, ToolHookFilterRecord,
+    WorkspaceConfigRecord, WorkspaceLimitsRecord,
+};
+pub use error::{MerryErrorDomainKind, MerryFfiError, MerryRetryabilityKind};
+pub use interactive::MerryInteractiveRun;
+pub use logging::{HostLogSink, LogLevel, LogRecord, install_log_sink};
+pub use protocol::{
+    AgentRunMessage, CompactionOutcomeInfo, InteractiveInputItemInfo, InteractiveInputSnapshotInfo,
+    QueuedInputInfo, ToolInvocationContentRecord, ToolInvocationItem, ToolInvocationResultItem,
+    ToolSubmissionStatus,
+};
+pub use run::MerryAgentRun;
+#[cfg(feature = "tui")]
+pub use tui::{
+    HostProcessOutput, HostProcessOutputStream, HostProcessRequest, HostProcessRunner,
+    HostProcessTerminalStatus, MerryTuiSession, ProcessExecutionResponder, TerminalColorSupport,
+    TuiAutoFallback, TuiLaunchMode, TuiOutputSink, TuiPermissionMode, TuiProcessMode,
+    TuiSessionConfig, TuiThemePreset, VirtualTerminalOptions,
+};
+
+uniffi::setup_scaffolding!();
+
+/// Returns the crate version embedded in this native library.
+#[uniffi::export]
+#[must_use]
+pub fn version() -> String {
+    env!("CARGO_PKG_VERSION").to_owned()
+}

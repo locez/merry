@@ -117,6 +117,7 @@ fn workspace_dependency_boundaries_and_lower_triangular_layer_order() {
         "merry-web",
         "merry-tui",
         "merry-py",
+        "merry-uniffi",
         "merry-cli",
     ];
     let rank_of = |name: &str| {
@@ -126,7 +127,7 @@ fn workspace_dependency_boundaries_and_lower_triangular_layer_order() {
             .unwrap_or_else(|| panic!("workspace crate `{name}` is missing from topological_order"))
     };
 
-    let allowed_prod_deps: [(&str, &[&str]); 12] = [
+    let allowed_prod_deps: [(&str, &[&str]); 13] = [
         ("merry-core", &[]),
         ("merry-tools-macros", &[]),
         ("merry-llm", &["merry-core"]),
@@ -144,6 +145,7 @@ fn workspace_dependency_boundaries_and_lower_triangular_layer_order() {
         ("merry-mcp", &["merry-core", "merry-runtime"]),
         ("merry-web", &["merry-core"]),
         ("merry-tui", &["merry", "merry-web"]),
+        ("merry-uniffi", &["merry", "merry-tui"]),
         ("merry-cli", &["merry", "merry-tui"]),
     ];
 

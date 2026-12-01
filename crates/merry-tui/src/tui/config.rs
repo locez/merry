@@ -303,6 +303,24 @@ impl TuiProviderConfig {
         Ok(self)
     }
 
+    /// Sets an explicit context-window size in tokens for built-in OpenAI/Anthropic
+    /// primary providers, resetting any lazily cached provider client.
+    #[must_use]
+    pub fn with_context_window_tokens(mut self, tokens: std::num::NonZeroU64) -> Self {
+        match &mut self.primary_spec {
+            TuiPrimaryProviderSpec::Custom(_) => {}
+            TuiPrimaryProviderSpec::OpenAi { config, cached } => {
+                *config = config.clone().with_context_window_tokens(tokens);
+                *cached = Arc::new(OnceLock::new());
+            }
+            TuiPrimaryProviderSpec::Anthropic { config, cached } => {
+                *config = config.clone().with_context_window_tokens(tokens);
+                *cached = Arc::new(OnceLock::new());
+            }
+        }
+        self
+    }
+
     /// Sets default generation parameters (such as reasoning effort or service tier).
     #[must_use]
     pub fn with_generation(mut self, generation: GenerationConfig) -> Self {
@@ -566,5 +584,34 @@ impl TuiConfig {
     #[must_use]
     pub const fn skip_workspace_trust(&self) -> bool {
         self.skip_workspace_trust
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TuiProviderConfig;
+    use merry::providers::OpenAiProtocol;
+    use std::num::NonZeroU64;
+
+    #[test]
+    fn tui_provider_config_with_context_window_tokens_propagates_and_resets_cached_client() {
+        let initial = TuiProviderConfig::openai_compatible(
+            "sk-test",
+            Some("https://example.invalid/v1"),
+            OpenAiProtocol::Responses,
+            "gpt-4.1-mini",
+        )
+        .expect("valid provider config");
+        // Prime the lazily cached provider before overriding context window tokens.
+        let before = initial.primary_provider();
+        assert_eq!(before.capabilities().max_input_tokens(), None);
+
+        let override_tokens = NonZeroU64::new(64_000).expect("non-zero");
+        let updated = initial.with_context_window_tokens(override_tokens);
+        let after = updated.primary_provider();
+        assert_eq!(
+            after.capabilities().max_input_tokens(),
+            Some(override_tokens.get())
+        );
     }
 }
