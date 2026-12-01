@@ -2,7 +2,6 @@
 
 use crate::{
     OpenAiProviderError,
-    provider::{bounded_provider_error_message, bounded_provider_metadata},
     wire::{
         ResponsesIncompleteDetails, ResponsesOutputContent, ResponsesOutputItem, ResponsesResponse,
         ResponsesStreamEvent, ResponsesStreamOutputItem, ResponsesUsage,
@@ -13,6 +12,7 @@ use merry_llm::{
     FinishDetail, FinishReason, ModelEvent, ModelOutput, ModelOutputProgress, ModelResponse,
     ModelToolCall, ModelToolCallId, OutputProgressTracker, ProviderErrorKind, StreamOutputKind,
     ToolArguments, Usage,
+    provider_support::{bounded_provider_error_message, bounded_provider_metadata},
 };
 use serde::Deserialize;
 use serde_json::Value;

@@ -1,12 +1,13 @@
 use crate::{OpenAiProtocol, OpenAiProviderConfig, OpenAiProviderError};
-use merry_llm::{ModelError, ModelRequest, ModelStreamContext};
+use merry_llm::{
+    ModelError, ModelRequest, ModelStreamContext, provider_support::PROVIDER_USER_AGENT,
+};
 use serde_json::Value;
 
 const AUTHORIZATION_HEADER: &str = "Authorization";
 const ACCEPT_HEADER: &str = "Accept";
 const SSE_ACCEPT_HEADER_VALUE: &str = "text/event-stream";
 const USER_AGENT_HEADER: &str = "User-Agent";
-const USER_AGENT_HEADER_VALUE: &str = concat!("merry/", env!("CARGO_PKG_VERSION"));
 const OPENAI_ORGANIZATION_HEADER: &str = "OpenAI-Organization";
 const OPENAI_PROJECT_HEADER: &str = "OpenAI-Project";
 
@@ -45,7 +46,7 @@ fn request_headers(config: &OpenAiProviderConfig) -> Vec<OpenAiHttpHeader> {
         },
         OpenAiHttpHeader {
             name: USER_AGENT_HEADER,
-            value: USER_AGENT_HEADER_VALUE.to_owned(),
+            value: PROVIDER_USER_AGENT.to_owned(),
         },
     ];
     if let Some(organization) = config.organization() {

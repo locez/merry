@@ -2,7 +2,10 @@
 
 use crate::OpenAiProviderError;
 use merry_core::ProviderName;
-use merry_llm::{ModelCapabilities, ServiceTier};
+use merry_llm::{
+    ModelCapabilities, ServiceTier,
+    provider_support::{redact_secret, validate_required_config_text},
+};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -214,25 +217,7 @@ fn default_capabilities() -> Result<ModelCapabilities, OpenAiProviderError> {
 }
 
 fn validate_required_text(field: &'static str, value: &str) -> Result<(), OpenAiProviderError> {
-    if value.trim().is_empty() {
-        return Err(OpenAiProviderError::invalid_config(format!(
-            "{field} must not be blank"
-        )));
-    }
-
-    if value.trim() != value {
-        return Err(OpenAiProviderError::invalid_config(format!(
-            "{field} must not have leading or trailing whitespace"
-        )));
-    }
-
-    if value.chars().any(char::is_control) {
-        return Err(OpenAiProviderError::invalid_config(format!(
-            "{field} must not contain control characters"
-        )));
-    }
-
-    Ok(())
+    validate_required_config_text(field, value).map_err(OpenAiProviderError::invalid_config)
 }
 
 fn validate_base_url(base_url: &str) -> Result<(), OpenAiProviderError> {
@@ -265,21 +250,4 @@ fn validate_base_url(base_url: &str) -> Result<(), OpenAiProviderError> {
     }
 
     Ok(())
-}
-
-fn redact_secret(secret: &str) -> String {
-    let char_count = secret.chars().count();
-    if char_count <= 4 {
-        return "<redacted>".to_owned();
-    }
-
-    let prefix: String = secret.chars().take(3).collect();
-    let suffix_len = 4.min(char_count.saturating_sub(3));
-    let suffix: String = secret
-        .chars()
-        .skip(char_count - suffix_len)
-        .take(suffix_len)
-        .collect();
-
-    format!("{prefix}...{suffix}")
 }

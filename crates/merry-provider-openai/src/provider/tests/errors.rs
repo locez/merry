@@ -1,26 +1,31 @@
-use crate::provider::{classify_http_status, format_provider_error_message};
-use merry_llm::ProviderErrorKind;
+use merry_llm::{
+    ProviderErrorKind,
+    provider_support::{
+        bounded_provider_metadata, classify_http_status_code, extract_json_error_details,
+        format_http_error_message,
+    },
+};
 
 #[test]
 fn classifies_http_status_without_network() {
     assert_eq!(
-        classify_http_status(reqwest::StatusCode::UNAUTHORIZED),
+        classify_http_status_code(reqwest::StatusCode::UNAUTHORIZED.as_u16()),
         ProviderErrorKind::Authentication
     );
     assert_eq!(
-        classify_http_status(reqwest::StatusCode::FORBIDDEN),
+        classify_http_status_code(reqwest::StatusCode::FORBIDDEN.as_u16()),
         ProviderErrorKind::Authentication
     );
     assert_eq!(
-        classify_http_status(reqwest::StatusCode::TOO_MANY_REQUESTS),
+        classify_http_status_code(reqwest::StatusCode::TOO_MANY_REQUESTS.as_u16()),
         ProviderErrorKind::RateLimited
     );
     assert_eq!(
-        classify_http_status(reqwest::StatusCode::BAD_GATEWAY),
+        classify_http_status_code(reqwest::StatusCode::BAD_GATEWAY.as_u16()),
         ProviderErrorKind::Unavailable
     );
     assert_eq!(
-        classify_http_status(reqwest::StatusCode::BAD_REQUEST),
+        classify_http_status_code(reqwest::StatusCode::BAD_REQUEST.as_u16()),
         ProviderErrorKind::InvalidRequest
     );
 }
@@ -34,20 +39,19 @@ fn provider_error_metadata_does_not_expose_error_body_content() {
             }
         }"#;
 
-    let details =
-        crate::provider::provider_error_details(body).expect("error metadata should parse");
+    let details = extract_json_error_details(body).expect("error metadata should parse");
     assert_eq!(details.code.as_deref(), Some("invalid_request_error"));
-    let message = format_provider_error_message(
-        "Responses",
-        reqwest::StatusCode::BAD_REQUEST,
+    let message = format_http_error_message(
+        "OpenAI Responses",
+        &reqwest::StatusCode::BAD_REQUEST,
         None,
         Some(&details),
         None,
     );
     assert!(!message.contains("prompt secret"));
     assert!(!message.contains("sk-test"));
-    assert!(crate::provider::bounded_provider_metadata("req_abc-123").is_some());
-    assert!(crate::provider::bounded_provider_metadata("secret value with spaces").is_none());
+    assert!(bounded_provider_metadata("req_abc-123").is_some());
+    assert!(bounded_provider_metadata("secret value with spaces").is_none());
 }
 
 #[test]
@@ -60,11 +64,10 @@ fn provider_error_message_preserves_safe_server_details() {
                 "message": "Invalid schema for response_format 'compacted_checkpoint_candidate': Missing 'rationale'."
             }
         }"#;
-    let details =
-        crate::provider::provider_error_details(body).expect("error details should parse");
-    let message = format_provider_error_message(
-        "Responses",
-        reqwest::StatusCode::BAD_REQUEST,
+    let details = extract_json_error_details(body).expect("error details should parse");
+    let message = format_http_error_message(
+        "OpenAI Responses",
+        &reqwest::StatusCode::BAD_REQUEST,
         Some("api.example.test:443"),
         Some(&details),
         Some("req_abc-123"),

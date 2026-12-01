@@ -7,12 +7,16 @@ use crate::{
 use futures_util::stream;
 use merry_core::ProviderName;
 use merry_llm::{
-    ModelCapabilities, ModelError, ModelEvent, ModelEventStream, ModelProvider,
-    ModelProviderFuture, ModelRequest, ModelStreamContext, ProviderErrorKind,
+    ModelCapabilities, ModelError, ModelEvent, ModelEventStream, ModelOutputProgress,
+    ModelProvider, ModelProviderFuture, ModelRequest, ModelStreamContext, ProviderErrorKind,
+    provider_support::{
+        self, AsyncByteChunkSource, MAX_PROVIDER_ERROR_BODY_BYTES, SseEventStreamBuffer,
+        SseLineParser, bounded_provider_metadata, classify_http_status_code,
+        extract_json_error_details, format_http_error_message, format_transport_error_message,
+        model_event_category, parse_retry_after_seconds, read_bounded_prefix,
+    },
 };
-use serde_json::Value;
-use std::collections::VecDeque;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use tracing::Instrument;
 
 mod request;
@@ -84,7 +88,7 @@ impl ModelProvider for OpenAiProvider {
                     &event_stream_span,
                 )?;
                 tracing::trace!(event = "runtime.provider.request.rendered");
-                let endpoint_host = bounded_endpoint_host(&http_request.endpoint);
+                let endpoint_host = bounded_url_host(&http_request.endpoint);
                 let protocol = self.config.protocol();
 
                 let mut request_builder = self
@@ -104,7 +108,7 @@ impl ModelProvider for OpenAiProvider {
                         return Err(ModelError::Cancelled);
                     }
                     response = request_builder.send() => response.map_err(|error| {
-                        map_transport_error(error, protocol, endpoint_host.as_deref())
+                        map_transport_error(&error, protocol, endpoint_host.as_deref())
                     })?,
                 };
 
@@ -112,7 +116,7 @@ impl ModelProvider for OpenAiProvider {
                 if status.is_success() {
                     tracing::debug!("openai http status received and classified");
                 } else {
-                    let error_kind = classify_http_status(status);
+                    let error_kind = classify_http_status_code(status.as_u16());
                     tracing::debug!("openai http status received and classified");
                     let error = map_status_error(
                         response,
@@ -166,7 +170,7 @@ impl OpenAiEventStreamState {
         span: tracing::Span,
         protocol: OpenAiProtocol,
     ) -> Self {
-        let endpoint_host = bounded_endpoint_host(response.url());
+        let endpoint_host = bounded_url_host(response.url());
         Self {
             response,
             events: OpenAiEventStreamEvents::new(protocol),
@@ -222,9 +226,9 @@ impl OpenAiEventStreamState {
                         tracing::debug!("openai stream protocol error");
                         self.done = true;
                         return Some((
-                            Err(add_stream_endpoint_context(
+                            Err(provider_support::add_stream_endpoint_context(
                                 error.into(),
-                                self.protocol,
+                                openai_provider_protocol(self.protocol),
                                 self.endpoint_host.as_deref(),
                             )),
                             self,
@@ -244,9 +248,9 @@ impl OpenAiEventStreamState {
                         tracing::debug!("openai stream protocol error");
                         self.done = true;
                         return Some((
-                            Err(add_stream_endpoint_context(
+                            Err(provider_support::add_stream_endpoint_context(
                                 error.into(),
-                                self.protocol,
+                                openai_provider_protocol(self.protocol),
                                 self.endpoint_host.as_deref(),
                             )),
                             self,
@@ -258,7 +262,7 @@ impl OpenAiEventStreamState {
                     self.done = true;
                     return Some((
                         Err(map_transport_error(
-                            error,
+                            &error,
                             self.protocol,
                             self.endpoint_host.as_deref(),
                         )),
@@ -282,31 +286,26 @@ impl OpenAiEventStreamState {
 }
 
 struct OpenAiEventStreamEvents {
-    parser: OpenAiStreamParser,
-    line_buffer: Vec<u8>,
-    pending: VecDeque<ModelEvent>,
-    last_received_at: Option<Instant>,
+    buffer: SseEventStreamBuffer<OpenAiStreamParser>,
 }
 
 impl OpenAiEventStreamEvents {
     fn new(protocol: OpenAiProtocol) -> Self {
+        let parser = match protocol {
+            OpenAiProtocol::Responses => {
+                OpenAiStreamParser::Responses(ResponsesStreamParser::new())
+            }
+            OpenAiProtocol::ChatCompletions => {
+                OpenAiStreamParser::ChatCompletions(ChatStreamParser::new())
+            }
+        };
         Self {
-            parser: match protocol {
-                OpenAiProtocol::Responses => {
-                    OpenAiStreamParser::Responses(ResponsesStreamParser::new())
-                }
-                OpenAiProtocol::ChatCompletions => {
-                    OpenAiStreamParser::ChatCompletions(ChatStreamParser::new())
-                }
-            },
-            line_buffer: Vec::new(),
-            pending: VecDeque::from([ModelEvent::Started]),
-            last_received_at: None,
+            buffer: SseEventStreamBuffer::new(parser),
         }
     }
 
     fn pop_pending(&mut self) -> Option<ModelEvent> {
-        self.pending.pop_front()
+        self.buffer.pop_pending()
     }
 
     #[cfg(test)]
@@ -319,54 +318,26 @@ impl OpenAiEventStreamEvents {
         bytes: &[u8],
         received_at: Instant,
     ) -> Result<(), OpenAiProviderError> {
-        self.last_received_at = Some(received_at);
-        for (byte_offset, byte) in bytes.iter().enumerate() {
-            self.line_buffer.push(*byte);
-            if *byte == b'\n'
-                && let Err(error) = self.parse_buffered_line(received_at)
-            {
+        self.buffer
+            .parse_bytes_at(bytes, received_at)
+            .map_err(|failure| {
                 tracing::debug!(
                     chunk_byte_length = bytes.len(),
-                    chunk_byte_offset = byte_offset,
-                    buffered_line_byte_length = self.line_buffer.len(),
+                    chunk_byte_offset = failure.chunk_byte_offset,
+                    buffered_line_byte_length = failure.buffered_line_byte_length,
                     "openai stream SSE line rejected"
                 );
-                return Err(error);
-            }
-        }
-
-        Ok(())
+                failure.error
+            })
     }
 
-    fn parse_buffered_line(&mut self, received_at: Instant) -> Result<(), OpenAiProviderError> {
-        let line = std::str::from_utf8(&self.line_buffer).map_err(|error| {
-            OpenAiProviderError::protocol(format!("stream line is not valid UTF-8: {error}"))
-        })?;
-        let previous = self.parser.output_progress();
-        let events = self.parser.parse_sse_line_at(line, received_at)?;
-        if let Some(progress) = self.parser.output_progress()
-            && Some(progress) != previous
-        {
-            self.pending.push_back(ModelEvent::OutputProgress {
-                progress: Some(progress),
-            });
-        }
-        self.pending.extend(events);
-        self.line_buffer.clear();
-        Ok(())
-    }
-
+    #[cfg(test)]
     fn finish_stream(&mut self) -> Result<(), OpenAiProviderError> {
-        if !self.line_buffer.is_empty() {
-            self.parse_buffered_line(self.last_received_at.unwrap_or_else(Instant::now))?;
-        }
-
-        self.parser.finish()
+        self.buffer.finish_stream()
     }
 
     fn finish_stream_and_pop_pending(&mut self) -> Result<Option<ModelEvent>, OpenAiProviderError> {
-        self.finish_stream()?;
-        Ok(self.pop_pending())
+        self.buffer.finish_stream_and_pop_pending()
     }
 }
 
@@ -375,7 +346,9 @@ enum OpenAiStreamParser {
     ChatCompletions(ChatStreamParser),
 }
 
-impl OpenAiStreamParser {
+impl SseLineParser for OpenAiStreamParser {
+    type Error = OpenAiProviderError;
+
     fn parse_sse_line_at(
         &mut self,
         line: &str,
@@ -387,7 +360,7 @@ impl OpenAiStreamParser {
         }
     }
 
-    fn output_progress(&self) -> Option<merry_llm::ModelOutputProgress> {
+    fn output_progress(&self) -> Option<ModelOutputProgress> {
         match self {
             Self::Responses(parser) => parser.output_progress(),
             Self::ChatCompletions(parser) => parser.output_progress(),
@@ -400,45 +373,42 @@ impl OpenAiStreamParser {
             Self::ChatCompletions(parser) => parser.finish(),
         }
     }
+
+    fn invalid_utf8_error(error: std::str::Utf8Error) -> OpenAiProviderError {
+        OpenAiProviderError::protocol(format!("stream line is not valid UTF-8: {error}"))
+    }
 }
 
 async fn map_status_error(
-    mut response: reqwest::Response,
+    response: reqwest::Response,
     cancellation_token: &tokio_util::sync::CancellationToken,
     kind: ProviderErrorKind,
     protocol: OpenAiProtocol,
     provider_name: &str,
 ) -> ModelError {
     let status = response.status();
-    let request_host = bounded_endpoint_host(response.url());
+    let request_host = bounded_url_host(response.url());
     let retry_after = response
         .headers()
         .get(reqwest::header::RETRY_AFTER)
-        .and_then(parse_retry_after_header);
+        .and_then(|value| value.to_str().ok())
+        .and_then(parse_retry_after_seconds);
     let request_id = ["x-request-id", "request-id", "openai-request-id"]
         .into_iter()
         .find_map(|name| response.headers().get(name))
         .and_then(|value| value.to_str().ok())
         .and_then(bounded_provider_metadata);
-    let mut body = Vec::new();
-    while body.len() < 8 * 1024 {
-        let chunk = tokio::select! {
-            () = cancellation_token.cancelled() => return ModelError::Cancelled,
-            chunk = response.chunk() => chunk,
-        };
-        match chunk {
-            Ok(Some(chunk)) => {
-                let remaining = 8 * 1024 - body.len();
-                body.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
-            }
-            Ok(None) | Err(_) => break,
-        }
-    }
-    let details = provider_error_details(&body);
-    let protocol_name = match protocol {
-        OpenAiProtocol::Responses => "Responses",
-        OpenAiProtocol::ChatCompletions => "Chat Completions",
+    let Some(body) = read_bounded_prefix(
+        MAX_PROVIDER_ERROR_BODY_BYTES,
+        cancellation_token,
+        &mut ReqwestChunkSource(response),
+    )
+    .await
+    else {
+        return ModelError::Cancelled;
     };
+    let details = extract_json_error_details(&body);
+    let protocol_name = openai_protocol_name(protocol);
     tracing::warn!(
         event = "runtime.provider.http_error",
         provider_name,
@@ -464,9 +434,9 @@ async fn map_status_error(
         request_id = request_id.as_deref().unwrap_or(""),
         "provider returned an HTTP error"
     );
-    let message = format_provider_error_message(
-        protocol_name,
-        status,
+    let message = format_http_error_message(
+        openai_provider_protocol(protocol),
+        &status,
         request_host.as_deref(),
         details.as_ref(),
         request_id.as_deref(),
@@ -479,204 +449,46 @@ async fn map_status_error(
     ))
 }
 
-fn model_event_category(event: &ModelEvent) -> &'static str {
-    match event {
-        ModelEvent::Started => "started",
-        ModelEvent::OutputTextDelta { .. } => "output_text_delta",
-        ModelEvent::ReasoningTextDelta { .. } => "reasoning_text_delta",
-        ModelEvent::OutputProgress { .. } => "output_progress",
-        ModelEvent::ToolCallRequested { .. } => "tool_call_requested",
-        ModelEvent::Completed { .. } => "completed",
-    }
-}
-
-fn classify_http_status(status: reqwest::StatusCode) -> ProviderErrorKind {
-    match status.as_u16() {
-        401 | 403 => ProviderErrorKind::Authentication,
-        429 => ProviderErrorKind::RateLimited,
-        400..=499 => ProviderErrorKind::InvalidRequest,
-        500..=599 => ProviderErrorKind::Unavailable,
-        _ => ProviderErrorKind::Other,
-    }
-}
-
 fn map_transport_error(
-    error: reqwest::Error,
+    error: &reqwest::Error,
     protocol: OpenAiProtocol,
     request_host: Option<&str>,
 ) -> ModelError {
-    let protocol_name = openai_protocol_name(protocol);
-    let message = request_host.map_or_else(
-        || format!("OpenAI {protocol_name} transport failed: {error}"),
-        |host| {
-            format!(
-                "OpenAI {protocol_name} request to host {host} failed during transport: {error}"
-            )
-        },
-    );
+    let message =
+        format_transport_error_message(openai_provider_protocol(protocol), request_host, error);
     ModelError::from(OpenAiProviderError::provider(
         ProviderErrorKind::Unavailable,
         message,
     ))
 }
 
-fn add_stream_endpoint_context(
-    error: ModelError,
-    protocol: OpenAiProtocol,
-    request_host: Option<&str>,
-) -> ModelError {
-    let Some(host) = request_host else {
-        return error;
-    };
-    let prefix = format!(
-        "OpenAI {} stream from host {host}",
-        openai_protocol_name(protocol)
-    );
-    match error {
-        ModelError::InvalidRequest { reason } => {
-            ModelError::invalid_request(format!("{prefix} failed: {reason}"))
-        }
-        ModelError::Provider {
-            kind,
-            message,
-            retry_after,
-        } => ModelError::provider_with_retry_after(
-            kind,
-            format!("{prefix} failed: {message}"),
-            retry_after,
-        ),
-        ModelError::Cancelled => ModelError::Cancelled,
-    }
-}
-
-fn openai_protocol_name(protocol: OpenAiProtocol) -> &'static str {
+const fn openai_protocol_name(protocol: OpenAiProtocol) -> &'static str {
     match protocol {
         OpenAiProtocol::Responses => "Responses",
         OpenAiProtocol::ChatCompletions => "Chat Completions",
     }
 }
 
-fn parse_retry_after_header(value: &reqwest::header::HeaderValue) -> Option<Duration> {
-    let seconds = value.to_str().ok()?.trim().parse::<u64>().ok()?;
-    Some(Duration::from_secs(seconds))
-}
-
-#[derive(Debug, Default)]
-struct ProviderErrorDetails {
-    error_type: Option<String>,
-    code: Option<String>,
-    param: Option<String>,
-    message: Option<String>,
-}
-
-fn provider_error_details(body: &[u8]) -> Option<ProviderErrorDetails> {
-    let value = serde_json::from_slice::<Value>(body).ok()?;
-    let error = value.get("error")?;
-    let details = ProviderErrorDetails {
-        error_type: error
-            .get("type")
-            .and_then(Value::as_str)
-            .and_then(bounded_provider_metadata),
-        code: error
-            .get("code")
-            .and_then(Value::as_str)
-            .and_then(bounded_provider_metadata),
-        param: error
-            .get("param")
-            .and_then(Value::as_str)
-            .and_then(bounded_provider_metadata),
-        message: error
-            .get("message")
-            .and_then(Value::as_str)
-            .and_then(bounded_provider_error_message),
-    };
-    (details.error_type.is_some()
-        || details.code.is_some()
-        || details.param.is_some()
-        || details.message.is_some())
-    .then_some(details)
-}
-
-fn format_provider_error_message(
-    protocol_name: &str,
-    status: reqwest::StatusCode,
-    request_host: Option<&str>,
-    details: Option<&ProviderErrorDetails>,
-    request_id: Option<&str>,
-) -> String {
-    let mut message = request_host.map_or_else(
-        || format!("OpenAI {protocol_name} request returned HTTP {status}"),
-        |host| format!("OpenAI {protocol_name} request to host {host} returned HTTP {status}"),
-    );
-    if let Some(details) = details {
-        if let Some(error_type) = details.error_type.as_deref() {
-            message.push_str(&format!(" (type: {error_type})"));
-        }
-        if let Some(code) = details.code.as_deref() {
-            message.push_str(&format!(" (code: {code})"));
-        }
-        if let Some(param) = details.param.as_deref() {
-            message.push_str(&format!(" (param: {param})"));
-        }
-        if let Some(provider_message) = details.message.as_deref() {
-            message.push_str(&format!(" (server error: {provider_message})"));
-        }
+const fn openai_provider_protocol(protocol: OpenAiProtocol) -> &'static str {
+    match protocol {
+        OpenAiProtocol::Responses => "OpenAI Responses",
+        OpenAiProtocol::ChatCompletions => "OpenAI Chat Completions",
     }
-    if let Some(request_id) = request_id {
-        message.push_str(&format!(" (request_id: {request_id})"));
+}
+
+pub(crate) struct ReqwestChunkSource(pub(crate) reqwest::Response);
+
+impl AsyncByteChunkSource for ReqwestChunkSource {
+    type Chunk = Vec<u8>;
+    type Error = reqwest::Error;
+
+    async fn next_chunk(&mut self) -> Result<Option<Self::Chunk>, Self::Error> {
+        Ok(self.0.chunk().await?.map(|chunk| chunk.to_vec()))
     }
-    message
 }
 
-fn bounded_endpoint_host(url: &reqwest::Url) -> Option<String> {
-    let host = url.host_str()?;
-    let value = match url.port() {
-        Some(port) if host.contains(':') => format!("[{host}]:{port}"),
-        Some(port) => format!("{host}:{port}"),
-        None => host.to_owned(),
-    };
-    (!value.is_empty() && value.chars().count() <= 256).then_some(value)
-}
-
-pub(crate) fn bounded_provider_error_message(value: &str) -> Option<String> {
-    let lower = value.to_ascii_lowercase();
-    if [
-        "sk-",
-        "rk-",
-        "bearer ",
-        "api_key",
-        "apikey",
-        "access_token",
-        "password",
-        "secret",
-    ]
-    .iter()
-    .any(|marker| lower.contains(marker))
-    {
-        return None;
-    }
-
-    let sanitized: String = value
-        .chars()
-        .map(|character| {
-            if character.is_control() {
-                ' '
-            } else {
-                character
-            }
-        })
-        .collect();
-    let message = sanitized.trim();
-    (!message.is_empty()).then(|| message.chars().take(1_024).collect())
-}
-
-pub(crate) fn bounded_provider_metadata(value: &str) -> Option<String> {
-    (!value.is_empty()
-        && value.len() <= 128
-        && value
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || "._-:/".contains(character)))
-    .then(|| value.to_owned())
+fn bounded_url_host(url: &reqwest::Url) -> Option<String> {
+    provider_support::bounded_endpoint_host(url.host_str()?, url.port())
 }
 
 #[cfg(test)]

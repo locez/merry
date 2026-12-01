@@ -2,16 +2,17 @@ use crate::AnthropicProvider;
 use merry_llm::{
     ModelCatalog, ModelCatalogEntry, ModelCatalogError, ModelCatalogErrorKind, ModelCatalogFuture,
     ModelCatalogProvider, ModelName,
+    provider_support::{
+        BoundedReadError, MAX_MODEL_CATALOG_BODY_BYTES, MAX_MODEL_CATALOG_ENTRIES,
+        PROVIDER_USER_AGENT, classify_model_catalog_status_code, read_bounded_exact,
+    },
 };
 use serde::Deserialize;
 use std::collections::BTreeSet;
 use tokio_util::sync::CancellationToken;
 
-const MAX_CATALOG_BODY_BYTES: usize = 2 * 1024 * 1024;
-const MAX_CATALOG_MODELS: usize = 10_000;
 const MAX_CATALOG_PAGES: usize = 100;
 const MAX_CURSOR_CHARS: usize = 256;
-const USER_AGENT_VALUE: &str = concat!("merry/", env!("CARGO_PKG_VERSION"));
 
 impl ModelCatalogProvider for AnthropicProvider {
     fn list_models<'a>(&'a self, cancellation_token: CancellationToken) -> ModelCatalogFuture<'a> {
@@ -41,7 +42,7 @@ impl ModelCatalogProvider for AnthropicProvider {
                     .header("x-api-key", self.config().api_key())
                     .header("anthropic-version", self.config().api_version())
                     .header(reqwest::header::ACCEPT, "application/json")
-                    .header(reqwest::header::USER_AGENT, USER_AGENT_VALUE);
+                    .header(reqwest::header::USER_AGENT, PROVIDER_USER_AGENT);
                 let response = tokio::select! {
                     () = cancellation_token.cancelled() => {
                         return Err(ModelCatalogError::cancelled());
@@ -59,7 +60,7 @@ impl ModelCatalogProvider for AnthropicProvider {
                         "Anthropic model catalog returned malformed JSON",
                     )
                 })?;
-                if models.len().saturating_add(page.data.len()) > MAX_CATALOG_MODELS {
+                if models.len().saturating_add(page.data.len()) > MAX_MODEL_CATALOG_ENTRIES {
                     return Err(ModelCatalogError::new(
                         ModelCatalogErrorKind::Protocol,
                         "Anthropic model catalog exceeded 10000 entries",
@@ -132,31 +133,23 @@ fn models_endpoint(base_url: &str) -> Result<reqwest::Url, ModelCatalogError> {
 }
 
 async fn read_bounded_body(
-    mut response: reqwest::Response,
+    response: reqwest::Response,
     cancellation_token: &CancellationToken,
 ) -> Result<Vec<u8>, ModelCatalogError> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > MAX_CATALOG_BODY_BYTES as u64)
-    {
-        return Err(catalog_too_large());
-    }
-    let mut body = Vec::new();
-    loop {
-        let chunk = tokio::select! {
-            () = cancellation_token.cancelled() => {
-                return Err(ModelCatalogError::cancelled());
-            }
-            chunk = response.chunk() => chunk.map_err(|_| transport_error())?,
-        };
-        let Some(chunk) = chunk else {
-            return Ok(body);
-        };
-        if body.len().saturating_add(chunk.len()) > MAX_CATALOG_BODY_BYTES {
-            return Err(catalog_too_large());
-        }
-        body.extend_from_slice(&chunk);
-    }
+    let content_length = response.content_length();
+    let mut source = crate::provider::ReqwestChunkSource(response);
+    read_bounded_exact(
+        content_length,
+        MAX_MODEL_CATALOG_BODY_BYTES,
+        cancellation_token,
+        &mut source,
+    )
+    .await
+    .map_err(|error| match error {
+        BoundedReadError::Cancelled => ModelCatalogError::cancelled(),
+        BoundedReadError::TooLarge => catalog_too_large(),
+        BoundedReadError::Source(_) => transport_error(),
+    })
 }
 
 fn validate_cursor(cursor: Option<&str>) -> Result<String, ModelCatalogError> {
@@ -181,12 +174,7 @@ fn invalid_cursor() -> ModelCatalogError {
 }
 
 fn status_error(status: reqwest::StatusCode) -> ModelCatalogError {
-    let kind = match status.as_u16() {
-        404 | 405 | 501 => ModelCatalogErrorKind::Unsupported,
-        401 | 403 => ModelCatalogErrorKind::Authentication,
-        429 => ModelCatalogErrorKind::RateLimited,
-        _ => ModelCatalogErrorKind::Transport,
-    };
+    let kind = classify_model_catalog_status_code(status.as_u16());
     ModelCatalogError::new(
         kind,
         &format!("Anthropic model catalog returned HTTP {status}"),

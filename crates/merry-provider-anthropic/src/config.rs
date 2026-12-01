@@ -1,6 +1,9 @@
 use crate::AnthropicProviderError;
 use merry_core::ProviderName;
-use merry_llm::ModelCapabilities;
+use merry_llm::{
+    ModelCapabilities,
+    provider_support::{redact_secret, validate_required_config_text},
+};
 use std::{fmt, num::NonZeroU64};
 
 const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
@@ -132,12 +135,7 @@ impl fmt::Debug for AnthropicProviderConfig {
 }
 
 fn validate_required_text(field: &'static str, value: &str) -> Result<(), AnthropicProviderError> {
-    if value.trim().is_empty() || value.trim() != value || value.chars().any(char::is_control) {
-        return Err(AnthropicProviderError::invalid_config(format!(
-            "{field} must be non-blank, trimmed, and free of control characters"
-        )));
-    }
-    Ok(())
+    validate_required_config_text(field, value).map_err(AnthropicProviderError::invalid_config)
 }
 
 fn validate_base_url(base_url: &str) -> Result<(), AnthropicProviderError> {
@@ -158,15 +156,6 @@ fn validate_base_url(base_url: &str) -> Result<(), AnthropicProviderError> {
         ));
     }
     Ok(())
-}
-
-fn redact_secret(secret: &str) -> String {
-    if secret.chars().count() <= 4 {
-        return "<redacted>".to_owned();
-    }
-    let prefix = secret.chars().take(3).collect::<String>();
-    let suffix = secret.chars().rev().take(4).collect::<String>();
-    format!("{prefix}...{}", suffix.chars().rev().collect::<String>())
 }
 
 #[cfg(test)]

@@ -14,14 +14,13 @@ use merry_llm::{
 };
 use serde_json::{Map, Value};
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn render_responses_request(
     request: &ModelRequest,
 ) -> Result<Value, OpenAiProviderError> {
     render_responses_request_with_prompt_cache_key(request, None)
 }
 
-#[allow(dead_code)]
 pub(crate) fn render_responses_request_with_prompt_cache_key(
     request: &ModelRequest,
     prompt_cache_key: Option<&str>,

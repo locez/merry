@@ -7,6 +7,7 @@ pub mod event;
 pub mod model_catalog;
 pub mod output_progress;
 pub mod provider;
+pub mod provider_support;
 pub mod receive_stream;
 pub mod request;
 pub mod response;

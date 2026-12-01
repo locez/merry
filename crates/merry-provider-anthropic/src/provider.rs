@@ -5,17 +5,19 @@ use crate::{
 use futures_util::stream;
 use merry_core::ProviderName;
 use merry_llm::{
-    ModelCapabilities, ModelError, ModelEvent, ModelEventStream, ModelProvider,
-    ModelProviderFuture, ModelRequest, ModelStreamContext, ProviderErrorKind,
+    ModelCapabilities, ModelError, ModelEvent, ModelEventStream, ModelOutputProgress,
+    ModelProvider, ModelProviderFuture, ModelRequest, ModelStreamContext, ProviderErrorKind,
+    provider_support::{
+        self, AsyncByteChunkSource, MAX_PROVIDER_ERROR_BODY_BYTES, PROVIDER_USER_AGENT,
+        SseEventStreamBuffer, SseLineParser, bounded_provider_metadata, classify_http_status_code,
+        extract_json_error_details, format_http_error_message, format_transport_error_message,
+        parse_retry_after_seconds, read_bounded_prefix,
+    },
 };
-use serde_json::Value;
-use std::{
-    collections::VecDeque,
-    time::{Duration, Instant},
-};
+use std::time::Instant;
 use tracing::Instrument;
 
-const USER_AGENT_VALUE: &str = concat!("merry/", env!("CARGO_PKG_VERSION"));
+const ANTHROPIC_PROVIDER_PROTOCOL: &str = "Anthropic Messages";
 
 #[cfg(test)]
 mod output_progress_tests;
@@ -75,7 +77,7 @@ impl ModelProvider for AnthropicProvider {
                     return Err(ModelError::Cancelled);
                 }
                 let endpoint = messages_endpoint(self.config.base_url())?;
-                let endpoint_host = bounded_endpoint_host(&endpoint);
+                let endpoint_host = bounded_url_host(&endpoint);
                 let body = render_anthropic_request(&self.config, &request)?;
                 tracing::debug!(
                     event = "runtime.provider.request",
@@ -93,18 +95,18 @@ impl ModelProvider for AnthropicProvider {
                     .header("x-api-key", self.config.api_key())
                     .header("anthropic-version", self.config.api_version())
                     .header(reqwest::header::ACCEPT, "text/event-stream")
-                    .header(reqwest::header::USER_AGENT, USER_AGENT_VALUE)
+                    .header(reqwest::header::USER_AGENT, PROVIDER_USER_AGENT)
                     .json(&body);
                 let token = context.cancellation_token().clone();
                 let response = tokio::select! {
                     () = token.cancelled() => return Err(ModelError::Cancelled),
                     response = request_builder.send() => response.map_err(|error| {
-                        map_transport_error(error, endpoint_host.as_deref())
+                        map_transport_error(&error, endpoint_host.as_deref())
                     })?,
                 };
                 let status = response.status();
                 if !status.is_success() {
-                    let kind = classify_http_status(status);
+                    let kind = classify_http_status_code(status.as_u16());
                     return Err(map_status_error(
                         response,
                         &token,
@@ -142,7 +144,7 @@ impl AnthropicEventStreamState {
         token: tokio_util::sync::CancellationToken,
         span: tracing::Span,
     ) -> Self {
-        let endpoint_host = bounded_endpoint_host(response.url());
+        let endpoint_host = bounded_url_host(response.url());
         Self {
             response,
             events: AnthropicEventStreamEvents::new(),
@@ -187,8 +189,9 @@ impl AnthropicEventStreamState {
                     if let Err(error) = self.events.parse_bytes_at(&chunk, Instant::now()) {
                         self.done = true;
                         return Some((
-                            Err(add_stream_endpoint_context(
+                            Err(provider_support::add_stream_endpoint_context(
                                 error.into(),
+                                ANTHROPIC_PROVIDER_PROTOCOL,
                                 self.endpoint_host.as_deref(),
                             )),
                             self,
@@ -196,7 +199,12 @@ impl AnthropicEventStreamState {
                     }
                 }
                 Ok(None) => match self.events.finish_stream_and_pop_pending() {
-                    Ok(Some(event)) => return Some((Ok(event), self)),
+                    Ok(Some(event)) => {
+                        if matches!(event, ModelEvent::Completed { .. }) {
+                            self.done = true;
+                        }
+                        return Some((Ok(event), self));
+                    }
                     Ok(None) => {
                         self.done = true;
                         return None;
@@ -204,8 +212,9 @@ impl AnthropicEventStreamState {
                     Err(error) => {
                         self.done = true;
                         return Some((
-                            Err(add_stream_endpoint_context(
+                            Err(provider_support::add_stream_endpoint_context(
                                 error.into(),
+                                ANTHROPIC_PROVIDER_PROTOCOL,
                                 self.endpoint_host.as_deref(),
                             )),
                             self,
@@ -215,7 +224,7 @@ impl AnthropicEventStreamState {
                 Err(error) => {
                     self.done = true;
                     return Some((
-                        Err(map_transport_error(error, self.endpoint_host.as_deref())),
+                        Err(map_transport_error(&error, self.endpoint_host.as_deref())),
                         self,
                     ));
                 }
@@ -225,24 +234,18 @@ impl AnthropicEventStreamState {
 }
 
 struct AnthropicEventStreamEvents {
-    parser: AnthropicStreamParser,
-    line_buffer: Vec<u8>,
-    pending: VecDeque<ModelEvent>,
-    last_received_at: Option<Instant>,
+    buffer: SseEventStreamBuffer<AnthropicStreamParser>,
 }
 
 impl AnthropicEventStreamEvents {
     fn new() -> Self {
         Self {
-            parser: AnthropicStreamParser::new(),
-            line_buffer: Vec::new(),
-            pending: VecDeque::from([ModelEvent::Started]),
-            last_received_at: None,
+            buffer: SseEventStreamBuffer::new(AnthropicStreamParser::new()),
         }
     }
 
     fn pop_pending(&mut self) -> Option<ModelEvent> {
-        self.pending.pop_front()
+        self.buffer.pop_pending()
     }
 
     fn parse_bytes_at(
@@ -250,42 +253,39 @@ impl AnthropicEventStreamEvents {
         bytes: &[u8],
         received_at: Instant,
     ) -> Result<(), AnthropicProviderError> {
-        self.last_received_at = Some(received_at);
-        for byte in bytes {
-            self.line_buffer.push(*byte);
-            if *byte == b'\n' {
-                self.parse_buffered_line(received_at)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn parse_buffered_line(&mut self, received_at: Instant) -> Result<(), AnthropicProviderError> {
-        let line = std::str::from_utf8(&self.line_buffer).map_err(|error| {
-            AnthropicProviderError::protocol(format!("stream line is not UTF-8: {error}"))
-        })?;
-        let previous = self.parser.output_progress();
-        let events = self.parser.parse_sse_line_at(line, received_at)?;
-        if let Some(progress) = self.parser.output_progress()
-            && Some(progress) != previous
-        {
-            self.pending.push_back(ModelEvent::OutputProgress {
-                progress: Some(progress),
-            });
-        }
-        self.pending.extend(events);
-        self.line_buffer.clear();
-        Ok(())
+        self.buffer
+            .parse_bytes_at(bytes, received_at)
+            .map_err(|failure| failure.error)
     }
 
     fn finish_stream_and_pop_pending(
         &mut self,
     ) -> Result<Option<ModelEvent>, AnthropicProviderError> {
-        if !self.line_buffer.is_empty() {
-            self.parse_buffered_line(self.last_received_at.unwrap_or_else(Instant::now))?;
-        }
-        self.parser.finish()?;
-        Ok(self.pop_pending())
+        self.buffer.finish_stream_and_pop_pending()
+    }
+}
+
+impl SseLineParser for AnthropicStreamParser {
+    type Error = AnthropicProviderError;
+
+    fn parse_sse_line_at(
+        &mut self,
+        line: &str,
+        received_at: Instant,
+    ) -> Result<Vec<ModelEvent>, AnthropicProviderError> {
+        Self::parse_sse_line_at(self, line, received_at)
+    }
+
+    fn output_progress(&self) -> Option<ModelOutputProgress> {
+        Self::output_progress(self)
+    }
+
+    fn finish(&self) -> Result<(), AnthropicProviderError> {
+        Self::finish(self)
+    }
+
+    fn invalid_utf8_error(error: std::str::Utf8Error) -> AnthropicProviderError {
+        AnthropicProviderError::protocol(format!("stream line is not UTF-8: {error}"))
     }
 }
 
@@ -300,40 +300,34 @@ fn messages_endpoint(base_url: &str) -> Result<reqwest::Url, ModelError> {
 }
 
 async fn map_status_error(
-    mut response: reqwest::Response,
+    response: reqwest::Response,
     token: &tokio_util::sync::CancellationToken,
     kind: ProviderErrorKind,
     provider_name: &str,
 ) -> ModelError {
     let status = response.status();
-    let request_host = bounded_endpoint_host(response.url());
+    let request_host = bounded_url_host(response.url());
     let retry_after = response
         .headers()
         .get(reqwest::header::RETRY_AFTER)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u64>().ok())
-        .map(Duration::from_secs);
+        .and_then(parse_retry_after_seconds);
     let request_id = response
         .headers()
         .get("request-id")
         .or_else(|| response.headers().get("x-request-id"))
         .and_then(|value| value.to_str().ok())
-        .and_then(bounded_metadata);
-    let mut body = Vec::new();
-    while body.len() < 8 * 1024 {
-        let chunk = tokio::select! {
-            () = token.cancelled() => return ModelError::Cancelled,
-            chunk = response.chunk() => chunk,
-        };
-        match chunk {
-            Ok(Some(chunk)) => {
-                let remaining = 8 * 1024 - body.len();
-                body.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
-            }
-            Ok(None) | Err(_) => break,
-        }
-    }
-    let details = anthropic_provider_error_details(&body);
+        .and_then(bounded_provider_metadata);
+    let Some(body) = read_bounded_prefix(
+        MAX_PROVIDER_ERROR_BODY_BYTES,
+        token,
+        &mut ReqwestChunkSource(response),
+    )
+    .await
+    else {
+        return ModelError::Cancelled;
+    };
+    let details = extract_json_error_details(&body);
     tracing::warn!(
         event = "runtime.provider.http_error",
         provider_name,
@@ -355,8 +349,9 @@ async fn map_status_error(
         request_id = request_id.as_deref().unwrap_or(""),
         "provider returned an HTTP error"
     );
-    let message = format_provider_error_message(
-        status,
+    let message = format_http_error_message(
+        ANTHROPIC_PROVIDER_PROTOCOL,
+        &status,
         request_host.as_deref(),
         details.as_ref(),
         request_id.as_deref(),
@@ -364,158 +359,35 @@ async fn map_status_error(
     AnthropicProviderError::provider_with_retry_after(kind, message, retry_after).into()
 }
 
-#[derive(Debug, Default)]
-struct ProviderErrorDetails {
-    error_type: Option<String>,
-    code: Option<String>,
-    message: Option<String>,
-}
-
-fn anthropic_provider_error_details(body: &[u8]) -> Option<ProviderErrorDetails> {
-    let value = serde_json::from_slice::<Value>(body).ok()?;
-    let error = value.get("error")?;
-    let details = ProviderErrorDetails {
-        error_type: error
-            .get("type")
-            .and_then(Value::as_str)
-            .and_then(bounded_metadata),
-        code: error
-            .get("code")
-            .and_then(Value::as_str)
-            .and_then(bounded_metadata),
-        message: error
-            .get("message")
-            .and_then(Value::as_str)
-            .and_then(bounded_provider_error_message),
-    };
-    (details.error_type.is_some() || details.code.is_some() || details.message.is_some())
-        .then_some(details)
-}
-
-fn format_provider_error_message(
-    status: reqwest::StatusCode,
-    request_host: Option<&str>,
-    details: Option<&ProviderErrorDetails>,
-    request_id: Option<&str>,
-) -> String {
-    let mut message = request_host.map_or_else(
-        || format!("Anthropic Messages request returned HTTP {status}"),
-        |host| format!("Anthropic Messages request to host {host} returned HTTP {status}"),
-    );
-    if let Some(details) = details {
-        if let Some(error_type) = details.error_type.as_deref() {
-            message.push_str(&format!(" (type: {error_type})"));
-        }
-        if let Some(code) = details.code.as_deref() {
-            message.push_str(&format!(" (code: {code})"));
-        }
-        if let Some(provider_message) = details.message.as_deref() {
-            message.push_str(&format!(" (server error: {provider_message})"));
-        }
-    }
-    if let Some(request_id) = request_id {
-        message.push_str(&format!(" (request_id: {request_id})"));
-    }
-    message
-}
-
-fn bounded_metadata(value: &str) -> Option<String> {
-    (!value.is_empty()
-        && value.len() <= 128
-        && value
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || "._-:/".contains(character)))
-    .then(|| value.to_owned())
-}
-
-fn classify_http_status(status: reqwest::StatusCode) -> ProviderErrorKind {
-    match status.as_u16() {
-        400 => ProviderErrorKind::InvalidRequest,
-        401 | 403 => ProviderErrorKind::Authentication,
-        429 => ProviderErrorKind::RateLimited,
-        500..=599 => ProviderErrorKind::Unavailable,
-        _ => ProviderErrorKind::Other,
-    }
-}
-
-fn map_transport_error(error: reqwest::Error, request_host: Option<&str>) -> ModelError {
-    let message = request_host.map_or_else(
-        || format!("Anthropic Messages transport failed: {error}"),
-        |host| {
-            format!("Anthropic Messages request to host {host} failed during transport: {error}")
-        },
-    );
+fn map_transport_error(error: &reqwest::Error, request_host: Option<&str>) -> ModelError {
+    let message = format_transport_error_message(ANTHROPIC_PROVIDER_PROTOCOL, request_host, error);
     AnthropicProviderError::provider_with_retry_after(ProviderErrorKind::Unavailable, message, None)
         .into()
 }
 
-fn add_stream_endpoint_context(error: ModelError, request_host: Option<&str>) -> ModelError {
-    let Some(host) = request_host else {
-        return error;
-    };
-    let prefix = format!("Anthropic Messages stream from host {host}");
-    match error {
-        ModelError::InvalidRequest { reason } => {
-            ModelError::invalid_request(format!("{prefix} failed: {reason}"))
-        }
-        ModelError::Provider {
-            kind,
-            message,
-            retry_after,
-        } => ModelError::provider_with_retry_after(
-            kind,
-            format!("{prefix} failed: {message}"),
-            retry_after,
-        ),
-        ModelError::Cancelled => ModelError::Cancelled,
+pub(crate) struct ReqwestChunkSource(pub(crate) reqwest::Response);
+
+impl AsyncByteChunkSource for ReqwestChunkSource {
+    type Chunk = Vec<u8>;
+    type Error = reqwest::Error;
+
+    async fn next_chunk(&mut self) -> Result<Option<Self::Chunk>, Self::Error> {
+        Ok(self.0.chunk().await?.map(|chunk| chunk.to_vec()))
     }
 }
 
-fn bounded_endpoint_host(url: &reqwest::Url) -> Option<String> {
-    let host = url.host_str()?;
-    let value = match url.port() {
-        Some(port) if host.contains(':') => format!("[{host}]:{port}"),
-        Some(port) => format!("{host}:{port}"),
-        None => host.to_owned(),
-    };
-    (!value.is_empty() && value.chars().count() <= 256).then_some(value)
-}
-
-fn bounded_provider_error_message(value: &str) -> Option<String> {
-    let lower = value.to_ascii_lowercase();
-    if [
-        "sk-",
-        "rk-",
-        "bearer ",
-        "api_key",
-        "apikey",
-        "access_token",
-        "password",
-        "secret",
-    ]
-    .iter()
-    .any(|marker| lower.contains(marker))
-    {
-        return None;
-    }
-
-    let sanitized: String = value
-        .chars()
-        .map(|character| {
-            if character.is_control() {
-                ' '
-            } else {
-                character
-            }
-        })
-        .collect();
-    let message = sanitized.trim();
-    (!message.is_empty()).then(|| message.chars().take(1_024).collect())
+fn bounded_url_host(url: &reqwest::Url) -> Option<String> {
+    provider_support::bounded_endpoint_host(url.host_str()?, url.port())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use merry_llm::{GenerationConfig, ModelContent, ModelMessage, ModelMessageRole, ModelName};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
 
     #[test]
     fn endpoint_and_error_metadata_are_bounded() {
@@ -525,7 +397,7 @@ mod tests {
                 .as_str(),
             "https://api.example.test/v1/messages"
         );
-        let details = anthropic_provider_error_details(
+        let details = extract_json_error_details(
             br#"{"error":{"type":"invalid_request_error","message":"safe server explanation"}}"#,
         )
         .expect("error details should parse");
@@ -541,9 +413,10 @@ mod tests {
                 "message": "messages.0.content: text content is required"
             }
         }"#;
-        let details = anthropic_provider_error_details(body).expect("error details should parse");
-        let message = format_provider_error_message(
-            reqwest::StatusCode::BAD_REQUEST,
+        let details = extract_json_error_details(body).expect("error details should parse");
+        let message = format_http_error_message(
+            ANTHROPIC_PROVIDER_PROTOCOL,
+            &reqwest::StatusCode::BAD_REQUEST,
             Some("api.anthropic.example:8443"),
             Some(&details),
             Some("req_abc-123"),
@@ -563,9 +436,10 @@ mod tests {
                 "message": "request failed with api_key secret"
             }
         }"#;
-        let details = anthropic_provider_error_details(body);
-        let message = format_provider_error_message(
-            reqwest::StatusCode::BAD_REQUEST,
+        let details = extract_json_error_details(body);
+        let message = format_http_error_message(
+            ANTHROPIC_PROVIDER_PROTOCOL,
+            &reqwest::StatusCode::BAD_REQUEST,
             Some("api.anthropic.example"),
             details.as_ref(),
             None,
@@ -573,5 +447,83 @@ mod tests {
 
         assert!(details.is_none());
         assert!(!message.contains("api_key secret"));
+    }
+
+    #[tokio::test]
+    async fn anthropic_404_and_422_classify_as_invalid_request() {
+        for (status, body) in [
+            (
+                "404 Not Found",
+                br#"{"error":{"type":"not_found_error","message":"model not found"}}"#.as_slice(),
+            ),
+            (
+                "422 Unprocessable Entity",
+                br#"{"error":{"type":"invalid_request_error","message":"unprocessable payload"}}"#
+                    .as_slice(),
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("fixture listener");
+            let address = listener.local_addr().expect("fixture address");
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.expect("fixture accept");
+                let mut request = Vec::new();
+                let mut buf = [0_u8; 1024];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let read = socket.read(&mut buf).await.expect("fixture read");
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buf[..read]);
+                }
+                let headers = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                socket
+                    .write_all(headers.as_bytes())
+                    .await
+                    .expect("fixture headers");
+                socket.write_all(body).await.expect("fixture body");
+            });
+
+            let provider = AnthropicProvider::new(
+                AnthropicProviderConfig::new("sk-ant-test")
+                    .expect("valid config")
+                    .with_base_url(&format!("http://{address}"))
+                    .expect("valid base url"),
+            );
+            let request = ModelRequest::new(
+                ModelName::new("claude-test").expect("valid model"),
+                vec![
+                    ModelMessage::new(
+                        ModelMessageRole::User,
+                        ModelContent::text("hello").expect("valid text"),
+                    )
+                    .expect("valid user message"),
+                ],
+                vec![],
+                GenerationConfig::default(),
+            )
+            .expect("valid request");
+            let error = provider
+                .stream_model(request, ModelStreamContext::default())
+                .await
+                .err()
+                .expect("4xx response should fail");
+            server.await.expect("fixture task should finish");
+
+            assert!(
+                matches!(
+                    error,
+                    ModelError::Provider {
+                        kind: ProviderErrorKind::InvalidRequest,
+                        ..
+                    }
+                ),
+                "expected InvalidRequest for {status}, got {error:?}"
+            );
+        }
     }
 }
