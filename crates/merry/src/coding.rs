@@ -249,9 +249,14 @@ impl CodingSessionBuilder {
         let coding_runtime = builder.build()?;
         let loop_config = coding_runtime.loop_config();
         let runtime = coding_runtime.into_runtime();
-        Ok(CodingSession {
-            handle: CodingSessionHandle { runtime },
+        let agent = crate::Agent::from_runtime_parts(
+            runtime,
             loop_config,
+            GenerationConfig::default(),
+            None,
+        );
+        Ok(CodingSession {
+            agent,
             store: self.session_store,
             reservation: self.reservation,
         })
@@ -331,10 +336,11 @@ pub struct InteractiveCodingRun {
 ///
 /// Hosts (TUI, headless CLI, WebUI, or Rust SDK applications) own one
 /// `CodingSession` per active session and clone [`CodingSessionHandle`] into
-/// background tasks, HTTP handlers, or UI effect loops.
+/// background tasks, HTTP handlers, or UI effect loops. The session is backed
+/// directly by [`crate::Agent`] so callers can also use [`Self::as_agent`] or
+/// [`Self::into_agent`] for unified single-shot, structured, and streaming APIs.
 pub struct CodingSession {
-    handle: CodingSessionHandle,
-    loop_config: AgentLoopConfig,
+    agent: crate::Agent,
     store: Option<FileSessionStore>,
     reservation: Option<SessionReservation>,
 }
@@ -346,30 +352,43 @@ impl CodingSession {
         CodingSessionBuilder::new(input)
     }
 
+    /// Borrows the unified [`crate::Agent`] facade backing this coding session.
+    #[must_use]
+    pub fn as_agent(&self) -> &crate::Agent {
+        &self.agent
+    }
+
+    /// Consumes this coding session and returns its underlying [`crate::Agent`]
+    /// facade (releasing any session-directory reservation held on the wrapper).
+    #[must_use]
+    pub fn into_agent(self) -> crate::Agent {
+        self.agent
+    }
+
     /// Returns the session identifier.
     #[must_use]
     pub fn session_id(&self) -> &SessionId {
-        self.handle.session_id()
+        self.agent.session_id()
     }
 
     /// Returns a cheap, cloneable handle for session inspection, subagent
     /// control, background process control, and persistence.
     #[must_use]
     pub fn handle(&self) -> CodingSessionHandle {
-        self.handle.clone()
+        self.agent.session_handle()
     }
 
     /// Returns a read-only trajectory handle suitable for `merry-web` or other
     /// observability surfaces.
     #[must_use]
     pub fn trajectory_handle(&self) -> TrajectoryHandle {
-        self.handle.trajectory_handle()
+        self.agent.trajectory_handle()
     }
 
     /// Returns the coding agent loop configuration for this session.
     #[must_use]
     pub fn loop_config(&self) -> AgentLoopConfig {
-        self.loop_config.clone()
+        self.agent.loop_config().clone()
     }
 
     /// Starts an interactive coding run with live event streaming, input queue,
@@ -378,12 +397,13 @@ impl CodingSession {
         &self,
         generation: GenerationConfig,
     ) -> Result<InteractiveCodingRun, RuntimeError> {
-        let skills = self.handle.skills().await;
-        let interactive = self.handle.runtime.start_interactive_agent_run(
+        let handle = self.handle();
+        let skills = handle.skills().await;
+        let interactive = self.agent.runtime().start_interactive_agent_run(
             StepContext::default().with_generation_config(generation),
-            self.loop_config.clone(),
+            self.loop_config(),
         )?;
-        let subagent_activity = self.handle.subscribe_subagent_activity();
+        let subagent_activity = handle.subscribe_subagent_activity();
         let (stream, input, control) = interactive.split();
         Ok(InteractiveCodingRun {
             stream,
@@ -401,8 +421,8 @@ impl CodingSession {
         task: &str,
         generation: GenerationConfig,
     ) -> Result<AgentRun, RuntimeError> {
-        self.handle
-            .run_agent_loop_stream(task, generation, self.loop_config.clone())
+        self.handle()
+            .run_agent_loop_stream(task, generation, self.loop_config())
     }
 
     /// Releases any held session reservation and removes the session directory
@@ -420,7 +440,13 @@ impl CodingSession {
     #[doc(hidden)]
     #[must_use]
     pub fn into_runtime(self) -> Runtime {
-        self.handle.runtime
+        self.agent.into_runtime()
+    }
+}
+
+impl From<CodingSession> for crate::Agent {
+    fn from(session: CodingSession) -> Self {
+        session.into_agent()
     }
 }
 
@@ -777,5 +803,40 @@ mod tests {
 
         assert!(memory_root.join("global").join("MEMORY.md").is_file());
         assert!(memory_root.join("workspaces").is_dir());
+    }
+
+    #[tokio::test]
+    async fn coding_session_delegates_to_unified_agent_facade() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).expect("workspace dir");
+
+        let session = CodingSession::builder(test_input("unified-agent-session", &workspace))
+            .build()
+            .expect("coding session should build");
+        assert_eq!(session.session_id(), session.as_agent().session_id());
+
+        let result = session
+            .as_agent()
+            .run("hello from unified facade")
+            .await
+            .expect("agent run should succeed");
+        assert_eq!(result.final_output(), Some("ok"));
+
+        let transcript = session
+            .handle()
+            .session_transcript()
+            .await
+            .expect("transcript should load");
+        assert!(
+            !transcript.is_empty(),
+            "CodingSession and its underlying Agent must share one runtime session"
+        );
+
+        let agent = session.into_agent();
+        assert_eq!(
+            agent.session_handle().session_id().as_str(),
+            "unified-agent-session"
+        );
     }
 }

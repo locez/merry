@@ -365,6 +365,34 @@ pub struct Agent {
 }
 
 impl Agent {
+    pub(crate) fn from_runtime_parts(
+        runtime: Runtime,
+        loop_config: AgentLoopConfig,
+        generation_config: GenerationConfig,
+        profile: Option<Arc<dyn AgentProfile>>,
+    ) -> Self {
+        Self {
+            runtime,
+            loop_config,
+            generation_config,
+            profile,
+        }
+    }
+
+    pub(crate) fn runtime(&self) -> &Runtime {
+        &self.runtime
+    }
+
+    pub(crate) fn into_runtime(self) -> Runtime {
+        self.runtime
+    }
+
+    /// Returns a cloneable inspection and control handle for this agent's session.
+    #[must_use]
+    pub fn session_handle(&self) -> crate::coding::CodingSessionHandle {
+        crate::coding::CodingSessionHandle::from_runtime(self.runtime.clone())
+    }
+
     /// Returns the session identity owned by this agent.
     #[must_use]
     pub fn session_id(&self) -> &SessionId {
