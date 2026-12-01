@@ -23,7 +23,7 @@ pub use error::{ModelError, ProviderErrorKind};
 pub use event::ModelEvent;
 pub use model_catalog::{
     ModelCatalog, ModelCatalogEntry, ModelCatalogError, ModelCatalogErrorKind, ModelCatalogFuture,
-    ModelCatalogProvider,
+    ModelCatalogProvider, bundled_model_context_window,
 };
 pub use output_progress::{ModelOutputProgress, OutputProgressTracker, StreamOutputKind};
 pub use provider::{ModelEventStream, ModelProvider, ModelProviderFuture, ModelStreamContext};

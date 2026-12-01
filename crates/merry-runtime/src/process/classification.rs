@@ -22,8 +22,18 @@ pub use windows_shell::{
 
 #[cfg(feature = "bash-ast")]
 mod bash_ast;
+mod git;
+mod host_path;
 mod shell;
 mod windows_shell;
+
+use git::{
+    git_invocation_is_forbidden, is_git_metadata_write_argv, is_read_only_git_command,
+    shell_script_contains_git_metadata_write,
+};
+use host_path::{
+    has_windows_drive_prefix, is_explicit_host_path_token, shell_script_contains_host_path,
+};
 
 impl AcceptedLocalWorkspaceProcessAdmission {
     pub(crate) fn matches_intent(self, intent: &ProcessActionIntent) -> bool {
@@ -76,7 +86,7 @@ fn is_informational_process_argv(argv: &[String]) -> bool {
     is_read_only_plain_shell_process_argv(argv)
 }
 
-fn is_read_only_direct_process_argv(argv: &[String]) -> bool {
+pub(super) fn is_read_only_direct_process_argv(argv: &[String]) -> bool {
     match argv {
         [executable, version]
             if executable_token_is(executable, "rustc") && version.as_str() == "--version" =>
@@ -244,11 +254,11 @@ fn is_read_only_sed_print_range(range: &str) -> bool {
     }
 }
 
-fn is_positive_decimal(value: &str) -> bool {
+pub(super) fn is_positive_decimal(value: &str) -> bool {
     !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) && value != "0"
 }
 
-fn is_workspace_relative_file_argument(argument: &str) -> bool {
+pub(super) fn is_workspace_relative_file_argument(argument: &str) -> bool {
     if argument.starts_with('-')
         || Path::new(argument).is_absolute()
         || has_windows_drive_prefix(argument)
@@ -267,55 +277,6 @@ fn is_workspace_relative_file_argument(argument: &str) -> bool {
         !argument.split('/').any(|segment| {
             segment.is_empty() || segment == "." || segment == ".." || segment.contains('\\')
         })
-    }
-}
-
-fn is_read_only_git_command(subcommand: &str, args: &[String]) -> bool {
-    match subcommand {
-        "status" => {
-            let mut short = false;
-            let mut branch = false;
-            for argument in args {
-                match argument.as_str() {
-                    "--short" if !short => short = true,
-                    "--branch" if !branch => branch = true,
-                    _ => return false,
-                }
-            }
-            true
-        }
-        "branch" => matches!(args, [arg] if arg.as_str() == "--show-current"),
-        "log" => args
-            .iter()
-            .all(|arg| arg.as_str() == "--oneline" || is_git_count_arg(arg)),
-        "diff" => is_read_only_git_diff_args(args),
-        "show" => is_read_only_git_show_args(args),
-        _ => false,
-    }
-}
-
-fn is_git_count_arg(argument: &str) -> bool {
-    let Some(count) = argument.strip_prefix('-') else {
-        return false;
-    };
-    is_positive_decimal(count)
-}
-
-fn is_read_only_git_diff_args(args: &[String]) -> bool {
-    match args {
-        [] => true,
-        [separator, path] if separator.as_str() == "--" => {
-            is_workspace_relative_file_argument(path)
-        }
-        _ => false,
-    }
-}
-
-fn is_read_only_git_show_args(args: &[String]) -> bool {
-    match args {
-        [arg] => !arg.starts_with('-') && !arg.contains(':'),
-        [stat, rev] if stat.as_str() == "--stat" => !rev.starts_with('-') && !rev.contains(':'),
-        _ => false,
     }
 }
 
@@ -370,20 +331,10 @@ fn is_forbidden_direct_process_argv(argv: &[String]) -> bool {
     false
 }
 
-fn git_invocation_is_forbidden(argv: &[String]) -> bool {
-    let Some((subcommand, sub_args)) = git_subcommand_and_args(argv) else {
-        return false;
-    };
-    if subcommand == "stash" && is_read_only_git_stash_args(sub_args) {
-        return false;
-    }
-    FORBIDDEN_GIT_SUBCOMMANDS.contains(&subcommand)
-}
-
 /// Peels common command wrappers (`env`, `timeout`, `command`, `exec`, `nohup`,
 /// `time`, `builtin`, `!`) so forbidden executables behind them are still
 /// detected.
-fn strip_shell_command_prefixes(mut argv: &[String]) -> &[String] {
+pub(super) fn strip_shell_command_prefixes(mut argv: &[String]) -> &[String] {
     for _ in 0..8 {
         let Some(first) = argv.first() else {
             return argv;
@@ -441,33 +392,6 @@ fn strip_shell_command_prefixes(mut argv: &[String]) -> &[String] {
     argv
 }
 
-/// Returns the git subcommand and its trailing arguments, skipping recognized
-/// global git options before the subcommand.
-fn git_subcommand_and_args(argv: &[String]) -> Option<(&str, &[String])> {
-    let mut index = 1;
-    while let Some(arg) = argv.get(index) {
-        if matches!(
-            arg.as_str(),
-            "-C" | "-c"
-                | "--git-dir"
-                | "--work-tree"
-                | "--namespace"
-                | "--super-prefix"
-                | "--exec-path"
-                | "--config-env"
-        ) {
-            index += 2;
-            continue;
-        }
-        if arg.starts_with('-') {
-            index += 1;
-            continue;
-        }
-        return Some((arg.as_str(), &argv[index + 1..]));
-    }
-    None
-}
-
 fn shell_script_contains_forbidden_process(kind: ShellKind, script: &str) -> bool {
     match kind {
         ShellKind::Bash => {
@@ -507,24 +431,6 @@ const FORBIDDEN_PROCESS_EXECUTABLES: &[&str] = &[
     "su",
     "sudo",
     "zsh",
-];
-
-const FORBIDDEN_GIT_SUBCOMMANDS: &[&str] = &[
-    "add",
-    "apply",
-    "cherry-pick",
-    "clean",
-    "commit",
-    "merge",
-    "mv",
-    "pull",
-    "push",
-    "rebase",
-    "reset",
-    "restore",
-    "rm",
-    "stash",
-    "switch",
 ];
 
 /// A plain `rm` of named files does not need a second review. Recursive deletes
@@ -663,358 +569,4 @@ pub(crate) fn requires_host_process_path_review(intent: &ProcessActionIntent) ->
             .argv()
             .iter()
             .any(|argument| is_explicit_host_path_token(argument))
-}
-
-fn shell_script_contains_host_path(kind: ShellKind, script: &str) -> bool {
-    match kind {
-        ShellKind::Bash => {
-            let Some(analysis) = parse_bash_security_analysis(script) else {
-                return true;
-            };
-            analysis.has_command_substitution
-                || analysis.path_check_tokens.iter().any(|token| {
-                    is_explicit_host_path_token(token) || contains_embedded_absolute_path(token)
-                })
-        }
-        #[cfg(windows)]
-        ShellKind::PowerShell => {
-            let Some(analysis) = analyze_powershell_script(script) else {
-                return true;
-            };
-            analysis.has_command_substitution
-                || analysis.path_check_tokens.iter().any(|token| {
-                    is_explicit_host_path_token(token) || contains_embedded_absolute_path(token)
-                })
-        }
-        #[cfg(windows)]
-        ShellKind::Cmd => true,
-    }
-}
-
-fn contains_embedded_absolute_path(value: &str) -> bool {
-    if contains_embedded_windows_drive_path(value) {
-        return true;
-    }
-    value.char_indices().any(|(index, character)| {
-        if character != '/' {
-            return false;
-        }
-        if index == 0 {
-            return true;
-        }
-        let Some(previous) = value[..index].chars().next_back() else {
-            return false;
-        };
-        if previous == ':' && is_non_file_url_scheme_separator(value, index) {
-            return false;
-        }
-        matches!(previous, '"' | '\'' | '(' | '[' | '{' | '=' | ':' | ',')
-    })
-}
-
-fn contains_embedded_windows_drive_path(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    if bytes.len() < 3 {
-        return false;
-    }
-    for i in 0..=bytes.len() - 3 {
-        if bytes[i].is_ascii_alphabetic()
-            && bytes[i + 1] == b':'
-            && matches!(bytes[i + 2], b'\\' | b'/')
-            && (i == 0
-                || matches!(
-                    bytes[i - 1],
-                    b'"' | b'\'' | b'(' | b'[' | b'{' | b'=' | b',' | b';'
-                ))
-        {
-            return true;
-        }
-    }
-    false
-}
-
-/// Returns whether the `/` at `slash_index` is the `://` separator of a
-/// network URL scheme (such as `https://` or `http://`). `file://` is excluded
-/// because it references local filesystem paths.
-fn is_non_file_url_scheme_separator(value: &str, slash_index: usize) -> bool {
-    if !value[slash_index..].starts_with("//") {
-        return false;
-    }
-    let prefix = &value[..slash_index - 1];
-    let scheme_start = prefix
-        .rfind(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.')))
-        .map_or(0, |pos| pos + 1);
-    let scheme = &prefix[scheme_start..];
-    matches!(
-        scheme.to_ascii_lowercase().as_str(),
-        "http" | "https" | "ws" | "wss" | "ftp" | "ftps" | "git" | "ssh"
-    )
-}
-
-fn shell_script_contains_git_metadata_write(kind: ShellKind, script: &str) -> bool {
-    match kind {
-        ShellKind::Bash => {
-            let Some(analysis) = parse_bash_security_analysis(script) else {
-                return true;
-            };
-            analysis
-                .commands
-                .iter()
-                .map(Vec::as_slice)
-                .any(is_git_metadata_write_argv)
-        }
-        #[cfg(windows)]
-        ShellKind::PowerShell => {
-            let Some(analysis) = analyze_powershell_script(script) else {
-                return true;
-            };
-            analysis
-                .commands
-                .iter()
-                .map(Vec::as_slice)
-                .any(is_git_metadata_write_argv)
-        }
-        #[cfg(windows)]
-        ShellKind::Cmd => true,
-    }
-}
-
-fn is_git_metadata_write_argv(argv: &[String]) -> bool {
-    let argv = strip_shell_command_prefixes(argv);
-    let Some(executable) = argv.first() else {
-        return false;
-    };
-    executable_name(executable) == "git" && !is_read_only_git_argv_for_host_review(argv)
-}
-
-/// Fail-closed read-only git detector used by host-mode path/metadata review.
-///
-/// Kept separate from the narrow SP3-A `Informational` lane so read-only git
-/// inspection (`git diff --cached`, `git status -sb`, `git rev-parse HEAD`,
-/// `git log -n 5`, `git branch -a`, `git remote -v`, `git stash list`, etc.)
-/// does not trigger unnecessary host-mode permission reviews while mutating
-/// subcommands and config/path overrides stay reviewed.
-fn is_read_only_git_argv_for_host_review(argv: &[String]) -> bool {
-    if is_read_only_direct_process_argv(argv) {
-        return true;
-    }
-    if argv.len() == 2 && matches!(argv[1].as_str(), "--version" | "-v" | "--help" | "-h") {
-        return true;
-    }
-
-    // Reject global git options that inject config, override repository paths,
-    // or execute external helpers before the subcommand.
-    let mut index = 1;
-    let subcommand = loop {
-        let Some(arg) = argv.get(index) else {
-            return false;
-        };
-        if matches!(
-            arg.as_str(),
-            "-c" | "--config-env"
-                | "--git-dir"
-                | "--work-tree"
-                | "--exec-path"
-                | "--namespace"
-                | "--super-prefix"
-                | "--bare"
-        ) || arg.starts_with("--git-dir=")
-            || arg.starts_with("--work-tree=")
-            || arg.starts_with("--exec-path=")
-            || arg.starts_with("--config-env=")
-            || arg.starts_with("-c")
-        {
-            return false;
-        }
-        if arg == "-C" {
-            let Some(dir) = argv.get(index + 1) else {
-                return false;
-            };
-            if !is_workspace_relative_file_argument(dir) {
-                return false;
-            }
-            index += 2;
-            continue;
-        }
-        if matches!(arg.as_str(), "--no-pager" | "-p" | "--paginate") {
-            index += 1;
-            continue;
-        }
-        if arg.starts_with('-') {
-            return false;
-        }
-        break arg.as_str();
-    };
-    let args = &argv[index + 1..];
-
-    // Reject output-writing or external-command options on query subcommands.
-    let has_unsafe_query_flag = args.iter().any(|arg| {
-        matches!(
-            arg.as_str(),
-            "-o" | "--output" | "--ext-diff" | "--textconv"
-        ) || arg.starts_with("--output=")
-    });
-    if has_unsafe_query_flag {
-        return false;
-    }
-
-    match subcommand {
-        "status" | "diff" | "log" | "show" | "blame" | "shortlog" | "describe" | "rev-parse"
-        | "rev-list" | "ls-files" | "ls-tree" | "cat-file" | "merge-base" | "name-rev" | "grep"
-        | "whatchanged" => true,
-        "branch" => is_read_only_git_branch_args(args),
-        "tag" => is_read_only_git_tag_args(args),
-        "remote" => is_read_only_git_remote_args(args),
-        "stash" => is_read_only_git_stash_args(args),
-        "worktree" => matches!(args.first().map(String::as_str), Some("list")),
-        "config" => is_read_only_git_config_args(args),
-        _ => false,
-    }
-}
-
-fn is_read_only_git_branch_args(args: &[String]) -> bool {
-    if args.is_empty() {
-        return true;
-    }
-    let mut index = 0;
-    let mut saw_list_flag = false;
-    while let Some(arg) = args.get(index) {
-        match arg.as_str() {
-            "--show-current" | "-a" | "--all" | "-r" | "--remotes" | "-l" | "--list" | "-v"
-            | "-vv" | "--verbose" | "--merged" | "--no-merged" => {
-                saw_list_flag = true;
-                index += 1;
-            }
-            "--contains" | "--points-at" | "--sort" | "--format" => {
-                if args.get(index + 1).is_none() {
-                    return false;
-                }
-                saw_list_flag = true;
-                index += 2;
-            }
-            _ if arg.starts_with("--sort=")
-                || arg.starts_with("--format=")
-                || arg.starts_with("--contains=")
-                || arg.starts_with("--points-at=") =>
-            {
-                saw_list_flag = true;
-                index += 1;
-            }
-            _ => return false,
-        }
-    }
-    saw_list_flag
-}
-
-fn is_read_only_git_tag_args(args: &[String]) -> bool {
-    if args.is_empty() {
-        return true;
-    }
-    let mut index = 0;
-    let mut saw_list_flag = false;
-    while let Some(arg) = args.get(index) {
-        match arg.as_str() {
-            "-l" | "--list" | "-n" => {
-                saw_list_flag = true;
-                index += 1;
-            }
-            "--contains" | "--points-at" | "--sort" | "--format" => {
-                if args.get(index + 1).is_none() {
-                    return false;
-                }
-                saw_list_flag = true;
-                index += 2;
-            }
-            _ if arg.starts_with("--sort=")
-                || arg.starts_with("--format=")
-                || arg.starts_with("--contains=")
-                || arg.starts_with("--points-at=") =>
-            {
-                saw_list_flag = true;
-                index += 1;
-            }
-            _ => return false,
-        }
-    }
-    saw_list_flag
-}
-
-fn is_read_only_git_remote_args(args: &[String]) -> bool {
-    match args {
-        [] => true,
-        [flag] if matches!(flag.as_str(), "-v" | "--verbose") => true,
-        [sub, ..] if matches!(sub.as_str(), "show" | "get-url") => true,
-        _ => false,
-    }
-}
-
-fn is_read_only_git_stash_args(args: &[String]) -> bool {
-    matches!(args.first().map(String::as_str), Some("list" | "show"))
-}
-
-fn is_read_only_git_config_args(args: &[String]) -> bool {
-    let mut saw_read_flag = false;
-    for arg in args {
-        if matches!(
-            arg.as_str(),
-            "--unset"
-                | "--unset-all"
-                | "--replace-all"
-                | "--add"
-                | "--rename-section"
-                | "--remove-section"
-                | "--edit"
-                | "-e"
-                | "--file"
-                | "-f"
-        ) || arg.starts_with("--file=")
-        {
-            return false;
-        }
-        if matches!(
-            arg.as_str(),
-            "--get" | "--get-all" | "--get-regexp" | "--list" | "-l" | "--show-origin"
-        ) {
-            saw_read_flag = true;
-        }
-    }
-    saw_read_flag
-}
-
-fn is_explicit_host_path_token(argument: &str) -> bool {
-    let argument = argument.trim_matches(|character| matches!(character, '\'' | '"'));
-    let argument = argument
-        .find(['>', '<'])
-        .map_or(argument, |index| &argument[index + 1..]);
-    let lower = argument.to_ascii_lowercase();
-    argument == ".."
-        || argument.starts_with("../")
-        || argument.starts_with("..\\")
-        || argument.contains("/../")
-        || argument.contains("\\..\\")
-        || argument.starts_with('/')
-        || argument.starts_with("\\\\")
-        || has_windows_drive_prefix(argument)
-        || argument == "~"
-        || argument.starts_with("~/")
-        || argument.starts_with("~\\")
-        || argument.starts_with("$HOME/")
-        || argument.starts_with("${HOME}/")
-        || lower.starts_with("$env:userprofile")
-        || lower.starts_with("$env:appdata")
-        || lower.starts_with("$env:localappdata")
-        || lower.starts_with("%userprofile%")
-        || lower.starts_with("%appdata%")
-        || lower.starts_with("%localappdata%")
-        || argument
-            .split_once('=')
-            .is_some_and(|(_, value)| is_explicit_host_path_token(value))
-}
-
-fn has_windows_drive_prefix(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    bytes.len() >= 2
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && (bytes.len() == 2 || matches!(bytes[2], b'\\' | b'/'))
 }
