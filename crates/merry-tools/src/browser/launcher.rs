@@ -157,6 +157,19 @@ impl ProcessRunnerBrowserHandle {
             let _ = self.control.stop(&self.bg_id);
         }
     }
+
+    async fn stop_async(&mut self) {
+        if self.stopped {
+            return;
+        }
+        self.stopped = true;
+        let control = Arc::clone(&self.control);
+        let bg_id = self.bg_id.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = control.stop(&bg_id);
+        })
+        .await;
+    }
 }
 
 impl Drop for ProcessRunnerBrowserHandle {
@@ -206,7 +219,7 @@ impl BrowserProcessHandle for ProcessRunnerBrowserHandle {
                 }
                 let now = tokio::time::Instant::now();
                 if now >= deadline {
-                    self.stop_now();
+                    self.stop_async().await;
                     return Err("timed out waiting for Chrome DevTools listening port".to_owned());
                 }
                 let sleep_for = deadline
@@ -219,7 +232,7 @@ impl BrowserProcessHandle for ProcessRunnerBrowserHandle {
 
     fn shutdown(&mut self) -> BrowserLauncherFuture<'_, ()> {
         Box::pin(async move {
-            self.stop_now();
+            self.stop_async().await;
         })
     }
 }

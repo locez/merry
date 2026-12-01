@@ -359,10 +359,11 @@ impl CodingSession {
     }
 
     /// Consumes this coding session and returns its underlying [`crate::Agent`]
-    /// facade (releasing any session-directory reservation held on the wrapper).
+    /// facade while retaining any exclusive session-directory reservation for
+    /// the lifetime of the returned agent and its clones.
     #[must_use]
     pub fn into_agent(self) -> crate::Agent {
-        self.agent
+        self.agent.with_session_reservation(self.reservation)
     }
 
     /// Returns the session identifier.
@@ -838,5 +839,58 @@ mod tests {
             agent.session_handle().session_id().as_str(),
             "unified-agent-session"
         );
+    }
+
+    #[tokio::test]
+    async fn coding_session_into_agent_preserves_session_reservation_until_agent_drops() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).expect("workspace dir");
+        let store = FileSessionStore::new(temp.path().join("sessions"));
+
+        let session = CodingSession::builder(test_input("into-agent-lock", &workspace))
+            .open(store.clone(), CodingSessionOpenMode::New)
+            .await
+            .expect("coding session should open");
+        session
+            .handle()
+            .save_session_to(store.clone())
+            .await
+            .expect("session should save");
+
+        let agent = session.into_agent();
+        let agent_clone = agent.clone();
+
+        // While the Agent (or any clone) is alive, concurrent resume must still see AlreadyOpen.
+        let locked = CodingSession::builder(test_input("into-agent-lock", &workspace))
+            .open(store.clone(), CodingSessionOpenMode::Resume)
+            .await;
+        assert!(matches!(
+            locked,
+            Err(CodingSessionOpenError::ResumeUnavailable {
+                kind: CodingSessionResumeFailure::AlreadyOpen,
+                ..
+            })
+        ));
+
+        drop(agent);
+        let still_locked = CodingSession::builder(test_input("into-agent-lock", &workspace))
+            .open(store.clone(), CodingSessionOpenMode::Resume)
+            .await;
+        assert!(matches!(
+            still_locked,
+            Err(CodingSessionOpenError::ResumeUnavailable {
+                kind: CodingSessionResumeFailure::AlreadyOpen,
+                ..
+            })
+        ));
+
+        // Once the last Agent clone drops, the reservation releases and resume succeeds.
+        drop(agent_clone);
+        let resumed = CodingSession::builder(test_input("into-agent-lock", &workspace))
+            .open(store, CodingSessionOpenMode::Resume)
+            .await
+            .expect("resume should succeed after Agent drops");
+        assert_eq!(resumed.session_id().as_str(), "into-agent-lock");
     }
 }

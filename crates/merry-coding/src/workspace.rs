@@ -211,7 +211,6 @@ impl WorkspaceCodingProfileBuilder {
             builder = builder.allow_low_risk_apply_patches();
         }
 
-        let mut browser_process_runner: Option<Arc<dyn ProcessRunner>> = None;
         if let Some(process_runner) = self.process_runner {
             let (runner, accepted_admission, permissioned_factory) = match process_runner {
                 WorkspaceProcessRunnerConfig::ReadOnly(runner) => {
@@ -231,7 +230,6 @@ impl WorkspaceCodingProfileBuilder {
                     (runner, Some(admission), permissioned_factory)
                 }
             };
-            browser_process_runner = Some(Arc::clone(&runner));
 
             let background_control = runner.background_control();
             builder = builder
@@ -266,11 +264,13 @@ impl WorkspaceCodingProfileBuilder {
             builder = builder.register_tool(tool);
         }
         if self.enable_web_tools {
-            let mut browser_config = BrowserConfig::default();
-            if let Some(runner) = browser_process_runner {
-                browser_config = browser_config.with_process_runner(runner);
-            }
-            let browser_manager = Arc::new(BrowserSessionManager::new(browser_config));
+            // Do not wire the default network-denied `WorkspaceProcessRunner`
+            // into `BrowserConfig`: headless Chromium needs a loopback DevTools
+            // socket and outbound HTTP(S) (governed by `browser_tab`'s SSRF
+            // guard), and should not leak into the user-visible background
+            // process supervisor. Hosts that want custom browser launching can
+            // inject a `BrowserProcessLauncher` explicitly on `BrowserConfig`.
+            let browser_manager = Arc::new(BrowserSessionManager::new(BrowserConfig::default()));
             builder = builder
                 .register_tool(WebFetchTool::new(WebFetchConfig::default()).into_registered_tool()?)
                 .register_tool(

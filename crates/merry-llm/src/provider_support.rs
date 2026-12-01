@@ -337,6 +337,7 @@ pub async fn read_bounded_prefix<S: AsyncByteChunkSource>(
     let mut body = Vec::new();
     while body.len() < max_bytes {
         let chunk = tokio::select! {
+            biased;
             () = cancellation_token.cancelled() => return None,
             chunk = source.next_chunk() => chunk,
         };
@@ -366,6 +367,7 @@ pub async fn read_bounded_exact<S: AsyncByteChunkSource>(
     let mut body = Vec::new();
     loop {
         let chunk = tokio::select! {
+            biased;
             () = cancellation_token.cancelled() => {
                 return Err(BoundedReadError::Cancelled);
             }
@@ -732,12 +734,14 @@ mod tests {
         });
         assert_eq!(buffer.pop_pending(), Some(ModelEvent::Started));
 
-        buffer.parse_bytes_at(b"data: hel", now).unwrap();
+        buffer
+            .parse_bytes_at(b"data: hel", now)
+            .expect("partial line should buffer");
         assert!(buffer.pop_pending().is_none());
 
         buffer
             .parse_bytes_at(b"lo\ndata: world", now + Duration::from_secs(2))
-            .unwrap();
+            .expect("completed line should parse");
         assert!(matches!(
             buffer.pop_pending(),
             Some(ModelEvent::OutputProgress { progress: Some(_) })
@@ -752,7 +756,9 @@ mod tests {
 
         // Trailing unterminated line flushed at EOF.
         assert!(matches!(
-            buffer.finish_stream_and_pop_pending().unwrap(),
+            buffer
+                .finish_stream_and_pop_pending()
+                .expect("eof flush should succeed"),
             Some(ModelEvent::OutputProgress { progress: Some(_) })
         ));
         assert_eq!(
@@ -803,6 +809,8 @@ mod tests {
         let mut cancel_source = VecChunkSource(VecDeque::from([Ok(Some(b"abc".as_slice()))]));
         let none = read_bounded_prefix(8, &cancelled, &mut cancel_source).await;
         assert!(none.is_none());
+        let exact_cancelled = read_bounded_exact(None, 8, &cancelled, &mut cancel_source).await;
+        assert_eq!(exact_cancelled, Err(BoundedReadError::Cancelled));
 
         let mut empty_source = VecChunkSource(VecDeque::new());
         let too_large_declared = read_bounded_exact(Some(10), 8, &token, &mut empty_source).await;
