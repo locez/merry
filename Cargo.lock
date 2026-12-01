@@ -2314,7 +2314,6 @@ dependencies = [
  "tokio-util",
  "toml",
  "tracing",
- "unicode-width",
  "windows-sys 0.61.2",
 ]
 
