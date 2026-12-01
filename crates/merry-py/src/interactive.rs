@@ -3,109 +3,18 @@
 use crate::{config, error, protocol};
 use merry::{
     AgentError, FileSessionStore, InteractiveControl, InteractiveInput, InterruptReason,
-    QueuedInputId, binding::OwnedInteractiveRun, binding::OwnedInteractiveStream,
+    QueuedInputId,
+    binding::{ExclusiveState, OwnedInteractiveRun, OwnedInteractiveStream, StateLease},
 };
 use pyo3::prelude::*;
 use pyo3_async_runtimes::tokio::future_into_py;
-use std::sync::{Arc, Mutex};
-use tokio::sync::Notify;
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
-
-struct InteractiveStreamState {
-    stream: Mutex<Option<OwnedInteractiveStream>>,
-    changed: Notify,
-}
-
-impl InteractiveStreamState {
-    fn new(stream: OwnedInteractiveStream) -> Self {
-        Self {
-            stream: Mutex::new(Some(stream)),
-            changed: Notify::new(),
-        }
-    }
-}
-
-struct InteractiveStreamLease {
-    state: Arc<InteractiveStreamState>,
-    stream: Option<OwnedInteractiveStream>,
-}
-
-impl InteractiveStreamLease {
-    fn take(state: Arc<InteractiveStreamState>) -> Result<Self, String> {
-        let stream = state
-            .stream
-            .lock()
-            .map_err(|_| "interactive stream state is poisoned".to_owned())?
-            .take()
-            .ok_or_else(|| "interactive stream operation is already in progress".to_owned())?;
-        Ok(Self {
-            state,
-            stream: Some(stream),
-        })
-    }
-
-    async fn take_for_close(state: Arc<InteractiveStreamState>) -> Result<Self, String> {
-        loop {
-            let notified = state.changed.notified();
-            let taken = state
-                .stream
-                .lock()
-                .map_err(|_| "interactive stream state is poisoned".to_owned())?
-                .take();
-            if let Some(stream) = taken {
-                drop(notified);
-                return Ok(Self {
-                    state,
-                    stream: Some(stream),
-                });
-            }
-            notified.await;
-        }
-    }
-
-    fn stream_mut(&mut self) -> Result<&mut OwnedInteractiveStream, String> {
-        self.stream
-            .as_mut()
-            .ok_or_else(|| "interactive stream lease has already been restored".to_owned())
-    }
-
-    fn restore(mut self) -> Result<(), String> {
-        let Some(stream) = self.stream.take() else {
-            return Ok(());
-        };
-        restore_stream(&self.state, stream)
-    }
-}
-
-impl Drop for InteractiveStreamLease {
-    fn drop(&mut self) {
-        let Some(stream) = self.stream.take() else {
-            return;
-        };
-        let _ = restore_stream(&self.state, stream);
-    }
-}
-
-fn restore_stream(
-    state: &InteractiveStreamState,
-    stream: OwnedInteractiveStream,
-) -> Result<(), String> {
-    let mut guard = state
-        .stream
-        .lock()
-        .map_err(|_| "interactive stream state is poisoned".to_owned())?;
-    if guard.is_some() {
-        return Err("interactive stream state was restored more than once".to_owned());
-    }
-    *guard = Some(stream);
-    state.changed.notify_waiters();
-    Ok(())
-}
 
 /// Long-lived interactive run bridging Rust stream, input queue, and control handles.
 #[pyclass(name = "InteractiveRun")]
 pub(crate) struct PyInteractiveRun {
-    stream_state: Arc<InteractiveStreamState>,
+    stream_state: Arc<ExclusiveState<OwnedInteractiveStream>>,
     input: InteractiveInput,
     control: InteractiveControl,
     session_store_path: Option<String>,
@@ -116,7 +25,7 @@ impl PyInteractiveRun {
     pub(crate) fn new(run: OwnedInteractiveRun, session_store_path: Option<String>) -> Self {
         let (stream, input, control) = run.split();
         Self {
-            stream_state: Arc::new(InteractiveStreamState::new(stream)),
+            stream_state: Arc::new(ExclusiveState::new("interactive stream", stream)),
             input,
             control,
             session_store_path,
@@ -130,11 +39,11 @@ impl PyInteractiveRun {
     fn next<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let state = Arc::clone(&self.stream_state);
         let cancellation = self.cancellation.clone();
-        let lease = InteractiveStreamLease::take(state).map_err(error::run_state_message_to_py)?;
+        let lease = StateLease::try_take(state).map_err(error::run_state_message_to_py)?;
         future_into_py(py, async move {
             let mut lease = lease;
             let outcome = {
-                let stream = lease.stream_mut().map_err(error::run_state_message_to_py)?;
+                let stream = lease.value_mut().map_err(error::run_state_message_to_py)?;
                 tokio::select! {
                     biased;
                     _ = cancellation.cancelled() => {
@@ -168,11 +77,11 @@ impl PyInteractiveRun {
             protocol::parse_tool_results(&results_json).map_err(error::protocol_message_to_py)?;
         let state = Arc::clone(&self.stream_state);
         let cancellation = self.cancellation.clone();
-        let lease = InteractiveStreamLease::take(state).map_err(error::run_state_message_to_py)?;
+        let lease = StateLease::try_take(state).map_err(error::run_state_message_to_py)?;
         future_into_py(py, async move {
             let mut lease = lease;
             let outcome = {
-                let stream = lease.stream_mut().map_err(error::run_state_message_to_py)?;
+                let stream = lease.value_mut().map_err(error::run_state_message_to_py)?;
                 tokio::select! {
                     biased;
                     _ = cancellation.cancelled() => {
@@ -204,11 +113,11 @@ impl PyInteractiveRun {
             protocol::parse_hook_decision(&decision_json).map_err(error::protocol_message_to_py)?;
         let state = Arc::clone(&self.stream_state);
         let cancellation = self.cancellation.clone();
-        let lease = InteractiveStreamLease::take(state).map_err(error::run_state_message_to_py)?;
+        let lease = StateLease::try_take(state).map_err(error::run_state_message_to_py)?;
         future_into_py(py, async move {
             let mut lease = lease;
             let outcome = {
-                let stream = lease.stream_mut().map_err(error::run_state_message_to_py)?;
+                let stream = lease.value_mut().map_err(error::run_state_message_to_py)?;
                 tokio::select! {
                     biased;
                     _ = cancellation.cancelled() => {
@@ -238,11 +147,11 @@ impl PyInteractiveRun {
             .map_err(error::protocol_message_to_py)?;
         let state = Arc::clone(&self.stream_state);
         let cancellation = self.cancellation.clone();
-        let lease = InteractiveStreamLease::take(state).map_err(error::run_state_message_to_py)?;
+        let lease = StateLease::try_take(state).map_err(error::run_state_message_to_py)?;
         future_into_py(py, async move {
             let mut lease = lease;
             let outcome = {
-                let stream = lease.stream_mut().map_err(error::run_state_message_to_py)?;
+                let stream = lease.value_mut().map_err(error::run_state_message_to_py)?;
                 tokio::select! {
                     biased;
                     _ = cancellation.cancelled() => {
@@ -413,10 +322,10 @@ impl PyInteractiveRun {
         let cancellation = self.cancellation.clone();
         cancellation.cancel();
         future_into_py(py, async move {
-            let mut lease = InteractiveStreamLease::take_for_close(state)
+            let mut lease = StateLease::wait_take(state)
                 .await
                 .map_err(error::run_state_message_to_py)?;
-            let stream = lease.stream_mut().map_err(error::run_state_message_to_py)?;
+            let stream = lease.value_mut().map_err(error::run_state_message_to_py)?;
             // Run `control.close()` and `cancel_and_wait_until_closed()` concurrently:
             // an idle producer wakes on `InteractiveCommand::Close`, while a busy or
             // backpressured producer unblocks via cancellation + draining.

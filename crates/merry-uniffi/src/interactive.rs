@@ -7,12 +7,11 @@ use crate::{
         InteractiveInputSnapshotInfo, ToolInvocationResultItem, ToolSubmissionStatus,
         message_from_merry,
     },
-    run_state::{ExclusiveState, StateLease},
 };
 use merry::{
     AgentError, FileSessionStore, InteractiveControl, InteractiveInput, InterruptReason,
     QueuedInputId,
-    binding::{OwnedInteractiveRun, OwnedInteractiveStream, wire},
+    binding::{ExclusiveState, OwnedInteractiveRun, OwnedInteractiveStream, StateLease, wire},
 };
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;

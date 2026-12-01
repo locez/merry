@@ -1,11 +1,11 @@
 //! Deterministic native factories used by Python parity tests.
 
 use crate::{agent::PyAgent, error};
+use merry::events::{ModelUsage, ProviderName, SessionId, ToolInputSchema, ToolName, ToolSpec};
 use merry::{
     AgentBuilder, FileSessionStore, GenerationConfig, ModelName, ParallelToolCalls, PromptBlock,
     PromptProfile, ReasoningEffort, ServiceTier,
 };
-use merry_core::{ProviderName, SessionId, ToolInputSchema, ToolName, ToolSpec};
 use merry_llm::testing::FakeModelProvider;
 use merry_llm::{
     FinishReason, ModelCapabilities, ModelError, ModelEvent, ModelEventStream, ModelOutput,
@@ -286,7 +286,7 @@ fn test_agent_with_context_and_hooks(
 
     let mut turns = Vec::with_capacity(turn_specs.len());
     for spec in turn_specs {
-        let usage = Some(merry_core::ModelUsage::new(100, 25));
+        let usage = Some(ModelUsage::new(100, 25));
         let turn = match spec {
             ScriptedTurnSpec::Text { text } => vec![Ok(ModelEvent::Completed {
                 response: ModelResponse::new(
@@ -711,7 +711,7 @@ impl ModelProvider for RecordingScriptedProvider {
                     response: ModelResponse::new(
                         vec![ModelOutput::text(&next_text)],
                         FinishReason::Stop,
-                        Some(merry_core::ModelUsage::new(estimated_input_tokens, 25)),
+                        Some(ModelUsage::new(estimated_input_tokens, 25)),
                     ),
                 },
             )]));

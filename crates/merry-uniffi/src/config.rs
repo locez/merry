@@ -2,17 +2,17 @@
 
 use crate::error::{self, MerryFfiError};
 use merry::{
-    ArchiveConfig, CompactionConfig, CompactionPrompt, GenerationConfig, HistoryRetention,
-    HookPoint, HookSubscriptions, ParallelToolCalls, PromptBlock, PromptProfile, ReasoningEffort,
-    ServiceTier, ToolHookFilter, ToolName,
-    binding::wire,
-    profiles::{CodingAgentProfile, CodingAgentProfileBuilder, WorkspaceToolLimits},
+    CompactionConfig, GenerationConfig, HistoryRetention, HookPoint, HookSubscriptions,
+    PromptProfile, ToolHookFilter,
+    binding::{
+        config::{
+            self as binding_config, BindingWorkspaceProfileError, CompactionConfigInput,
+            CompactionPromptInput, WorkspaceProfileInput,
+        },
+        wire,
+    },
+    profiles::CodingAgentProfile,
     providers::ConfiguredModelProvider,
-};
-use std::{
-    collections::BTreeSet,
-    num::{NonZeroU64, NonZeroUsize},
-    path::PathBuf,
 };
 
 /// Wire protocol for OpenAI-compatible providers.
@@ -96,12 +96,12 @@ pub enum ParallelToolCallsMode {
     Disabled,
 }
 
-impl From<ParallelToolCallsMode> for ParallelToolCalls {
-    fn from(mode: ParallelToolCallsMode) -> Self {
-        match mode {
-            ParallelToolCallsMode::Auto => Self::Auto,
-            ParallelToolCallsMode::Enabled => Self::Enabled,
-            ParallelToolCallsMode::Disabled => Self::Disabled,
+impl ParallelToolCallsMode {
+    const fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Enabled => "enabled",
+            Self::Disabled => "disabled",
         }
     }
 }
@@ -117,27 +117,14 @@ pub struct GenerationConfigRecord {
 
 impl GenerationConfigRecord {
     pub(crate) fn to_merry(&self) -> Result<GenerationConfig, MerryFfiError> {
-        let parallel = self
-            .parallel_tool_calls
-            .map(ParallelToolCalls::from)
-            .unwrap_or(ParallelToolCalls::Auto);
-        let reasoning = self
-            .reasoning_effort
-            .as_deref()
-            .map(ReasoningEffort::new)
-            .transpose()
-            .map_err(|err| error::config_error(err.to_string()))?;
-        let tier = self
-            .service_tier
-            .as_deref()
-            .map(ServiceTier::new)
-            .transpose()
-            .map_err(|err| error::config_error(err.to_string()))?;
-        Ok(GenerationConfig::new(self.max_output_tokens, false)
-            .map_err(|err| error::config_error(err.to_string()))?
-            .with_parallel_tool_calls(parallel)
-            .with_reasoning_effort(reasoning)
-            .with_service_tier(tier))
+        binding_config::build_generation_config(
+            self.max_output_tokens,
+            self.parallel_tool_calls
+                .map(ParallelToolCallsMode::as_wire_str),
+            self.reasoning_effort.as_deref(),
+            self.service_tier.as_deref(),
+        )
+        .map_err(error::config_error)
     }
 }
 
@@ -159,24 +146,17 @@ pub struct PromptProfileRecord {
 
 impl PromptProfileRecord {
     pub(crate) fn to_merry(&self) -> Result<(PromptProfile, Option<bool>), MerryFfiError> {
-        let mut profile = PromptProfile::default();
-        if let Some(base) = &self.base_instructions {
-            profile = profile
-                .with_base_instructions(base.clone())
-                .map_err(|err| error::config_error(err.to_string()))?;
-        }
-        if let Some(commentary) = &self.progress_commentary_instructions {
-            profile = profile
-                .with_progress_commentary_instructions(commentary.clone())
-                .map_err(|err| error::config_error(err.to_string()))?;
-        }
-        for block in &self.stable_blocks {
-            let parsed = PromptBlock::new(block.tag.clone(), block.text.clone())
-                .map_err(|err| error::config_error(err.to_string()))?;
-            profile = profile
-                .with_stable_block(parsed)
-                .map_err(|err| error::config_error(err.to_string()))?;
-        }
+        let blocks = self
+            .stable_blocks
+            .iter()
+            .map(|block| (block.tag.clone(), block.text.clone()))
+            .collect();
+        let profile = binding_config::build_prompt_profile(
+            self.base_instructions.clone(),
+            self.progress_commentary_instructions.clone(),
+            blocks,
+        )
+        .map_err(error::config_error)?;
         Ok((profile, self.progress_commentary))
     }
 }
@@ -203,38 +183,33 @@ pub struct WorkspaceConfigRecord {
 
 impl WorkspaceConfigRecord {
     pub(crate) fn build_profile(&self) -> Result<CodingAgentProfile, MerryFfiError> {
-        if self.root.is_empty() {
-            return Err(error::config_error("workspace requires a root"));
-        }
-        let defaults = WorkspaceToolLimits::default();
-        let limits = match &self.limits {
-            Some(custom) => WorkspaceToolLimits {
-                max_read_bytes: opt_u64_to_usize("max_read_bytes", custom.max_read_bytes)?
-                    .unwrap_or(defaults.max_read_bytes),
-                max_read_lines: opt_u64_to_usize("max_read_lines", custom.max_read_lines)?
-                    .unwrap_or(defaults.max_read_lines),
-                max_write_bytes: opt_u64_to_usize("max_write_bytes", custom.max_write_bytes)?
-                    .unwrap_or(defaults.max_write_bytes),
-                max_patch_bytes: opt_u64_to_usize("max_patch_bytes", custom.max_patch_bytes)?
-                    .unwrap_or(defaults.max_patch_bytes),
-            },
-            None => defaults,
+        let (max_read_bytes, max_read_lines, max_write_bytes, max_patch_bytes) = match &self.limits
+        {
+            Some(custom) => (
+                opt_u64_to_usize("max_read_bytes", custom.max_read_bytes)?,
+                opt_u64_to_usize("max_read_lines", custom.max_read_lines)?,
+                opt_u64_to_usize("max_write_bytes", custom.max_write_bytes)?,
+                opt_u64_to_usize("max_patch_bytes", custom.max_patch_bytes)?,
+            ),
+            None => (None, None, None, None),
         };
-        let mut builder = CodingAgentProfileBuilder::new(PathBuf::from(&self.root))
-            .readonly_resource_roots(self.readonly_resource_roots.iter().map(PathBuf::from))
-            .limits(limits)
-            .forbidden_paths(self.forbidden_paths.iter().map(PathBuf::from));
-        if self.enable_patch {
-            builder = builder.patch_tool();
-            if let Some(scope) = &self.patch_write_scope {
-                builder = builder.patch_write_scope(scope.iter().map(PathBuf::from));
+        binding_config::build_workspace_profile(WorkspaceProfileInput {
+            root: self.root.clone(),
+            readonly_resource_roots: self.readonly_resource_roots.clone(),
+            enable_patch: self.enable_patch,
+            patch_write_scope: self.patch_write_scope.clone(),
+            forbidden_paths: self.forbidden_paths.clone(),
+            max_read_bytes,
+            max_read_lines,
+            max_write_bytes,
+            max_patch_bytes,
+        })
+        .map_err(|err| match err {
+            BindingWorkspaceProfileError::Config(message) => error::config_error(message),
+            BindingWorkspaceProfileError::Profile(profile_err) => {
+                error::from_profile_build_error(profile_err)
             }
-        } else if self.patch_write_scope.is_some() {
-            return Err(error::config_error(
-                "patch_write_scope requires enable_patch=true",
-            ));
-        }
-        builder.build().map_err(error::from_profile_build_error)
+        })
     }
 }
 
@@ -243,6 +218,15 @@ impl WorkspaceConfigRecord {
 pub enum HistoryRetentionModeKind {
     Archive,
     ContextOnly,
+}
+
+impl HistoryRetentionModeKind {
+    const fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::Archive => "archive",
+            Self::ContextOnly => "context_only",
+        }
+    }
 }
 
 /// Compacted history retention configuration.
@@ -256,43 +240,14 @@ pub struct HistoryRetentionRecord {
 
 impl HistoryRetentionRecord {
     pub(crate) fn to_merry(&self) -> Result<HistoryRetention, MerryFfiError> {
-        match self.mode {
-            HistoryRetentionModeKind::Archive => {
-                let max_segments = self
-                    .max_segments
-                    .map(|value| {
-                        let value = u64_to_usize("max_segments", value)?;
-                        NonZeroUsize::new(value).ok_or_else(|| {
-                            error::config_error("max_segments must be greater than zero")
-                        })
-                    })
-                    .transpose()?;
-                let max_bytes = self
-                    .max_bytes
-                    .map(|value| {
-                        NonZeroU64::new(value).ok_or_else(|| {
-                            error::config_error("max_bytes must be greater than zero")
-                        })
-                    })
-                    .transpose()?;
-                let config = ArchiveConfig::new()
-                    .with_max_segments(max_segments)
-                    .with_max_bytes(max_bytes)
-                    .with_export_markdown(self.export_markdown.unwrap_or(true));
-                Ok(HistoryRetention::Archive(config))
-            }
-            HistoryRetentionModeKind::ContextOnly => {
-                if self.max_segments.is_some()
-                    || self.max_bytes.is_some()
-                    || self.export_markdown == Some(true)
-                {
-                    return Err(error::config_error(
-                        "max_segments, max_bytes, and export_markdown are only valid for archive retention",
-                    ));
-                }
-                Ok(HistoryRetention::ContextOnly)
-            }
-        }
+        let max_segments = opt_u64_to_usize("max_segments", self.max_segments)?;
+        binding_config::build_history_retention(
+            self.mode.as_wire_str(),
+            max_segments,
+            self.max_bytes,
+            self.export_markdown,
+        )
+        .map_err(error::config_error)
     }
 }
 
@@ -318,52 +273,29 @@ pub struct CompactionConfigRecord {
 
 impl CompactionConfigRecord {
     pub(crate) fn to_merry(&self) -> Result<CompactionConfig, MerryFfiError> {
-        let retained_model_turns =
-            opt_u64_to_usize("retained_model_turns", self.retained_model_turns)?;
-        let max_accepted_output_bytes =
-            opt_u64_to_usize("max_accepted_output_bytes", self.max_accepted_output_bytes)?;
-        let one_shot_retained_tool_exchanges = opt_u64_to_usize(
-            "one_shot_retained_tool_exchanges",
-            self.one_shot_retained_tool_exchanges,
-        )?;
-        let policy = wire::build_compaction_policy(
-            retained_model_turns,
-            self.target_output_tokens,
-            max_accepted_output_bytes,
-            one_shot_retained_tool_exchanges,
-        )
-        .map_err(error::config_error)?;
-        let reasoning = self
-            .reasoning_effort
-            .as_deref()
-            .map(ReasoningEffort::new)
-            .transpose()
-            .map_err(|err| error::config_error(err.to_string()))?;
-        let mut config = if self.enabled {
-            CompactionConfig::enabled(policy)
-        } else {
-            CompactionConfig::disabled().with_policy(policy)
-        }
-        .with_reasoning_effort(reasoning);
-        if let Some(percent) = self.trigger_threshold_percent {
-            config = config
-                .with_trigger_threshold_percent(percent)
-                .map_err(|err| error::config_error(err.to_string()))?;
-        }
-        if let Some(prompt_record) = &self.prompt {
-            let mut prompt = match &prompt_record.instructions {
-                Some(instructions) => CompactionPrompt::custom(instructions.clone())
-                    .map_err(|err| error::config_error(err.to_string()))?,
-                None => CompactionPrompt::default(),
-            };
-            if let Some(user_context) = &prompt_record.user_context {
-                prompt = prompt
-                    .with_user_context(user_context.clone())
-                    .map_err(|err| error::config_error(err.to_string()))?;
-            }
-            config = config.with_prompt(prompt);
-        }
-        Ok(config)
+        binding_config::build_compaction_config(CompactionConfigInput {
+            enabled: self.enabled,
+            reasoning_effort: self.reasoning_effort.clone(),
+            retained_model_turns: opt_u64_to_usize(
+                "retained_model_turns",
+                self.retained_model_turns,
+            )?,
+            target_output_tokens: self.target_output_tokens,
+            max_accepted_output_bytes: opt_u64_to_usize(
+                "max_accepted_output_bytes",
+                self.max_accepted_output_bytes,
+            )?,
+            one_shot_retained_tool_exchanges: opt_u64_to_usize(
+                "one_shot_retained_tool_exchanges",
+                self.one_shot_retained_tool_exchanges,
+            )?,
+            trigger_threshold_percent: self.trigger_threshold_percent,
+            prompt: self.prompt.as_ref().map(|prompt| CompactionPromptInput {
+                instructions: prompt.instructions.clone(),
+                user_context: prompt.user_context.clone(),
+            }),
+        })
+        .map_err(error::config_error)
     }
 }
 
@@ -436,18 +368,7 @@ impl ToolHookFilterRecord {
             Self::None => Ok(ToolHookFilter::None),
             Self::All => Ok(ToolHookFilter::All),
             Self::Only { tools } => {
-                let mut set = BTreeSet::new();
-                for name in tools {
-                    let parsed = ToolName::new(name).map_err(|err| {
-                        error::config_error(format!("hook tool filter name is invalid: {err}"))
-                    })?;
-                    set.insert(parsed);
-                }
-                Ok(if set.is_empty() {
-                    ToolHookFilter::None
-                } else {
-                    ToolHookFilter::Only(set)
-                })
+                binding_config::build_tool_hook_filter_only(tools).map_err(error::config_error)
             }
         }
     }

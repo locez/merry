@@ -5,9 +5,8 @@ use crate::{
     protocol::{
         AgentRunMessage, ToolInvocationResultItem, ToolSubmissionStatus, message_from_merry,
     },
-    run_state::{ExclusiveState, StateLease},
 };
-use merry::binding::{OwnedAgentRun, wire};
+use merry::binding::{ExclusiveState, OwnedAgentRun, StateLease, wire};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 

@@ -127,7 +127,7 @@ fn workspace_dependency_boundaries_and_lower_triangular_layer_order() {
             .unwrap_or_else(|| panic!("workspace crate `{name}` is missing from topological_order"))
     };
 
-    let allowed_prod_deps: [(&str, &[&str]); 13] = [
+    let allowed_prod_deps: [(&str, &[&str]); 14] = [
         ("merry-core", &[]),
         ("merry-tools-macros", &[]),
         ("merry-llm", &["merry-core"]),
@@ -145,6 +145,9 @@ fn workspace_dependency_boundaries_and_lower_triangular_layer_order() {
         ("merry-mcp", &["merry-core", "merry-runtime"]),
         ("merry-web", &["merry-core"]),
         ("merry-tui", &["merry", "merry-web"]),
+        // `merry-llm` is strictly optional under `test-utils`; production
+        // builds of `merry-py` consume lower layers solely through `merry`.
+        ("merry-py", &["merry", "merry-llm"]),
         ("merry-uniffi", &["merry", "merry-tui"]),
         ("merry-cli", &["merry", "merry-tui"]),
     ];

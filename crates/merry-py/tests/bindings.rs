@@ -1,4 +1,4 @@
-use merry_core::{MerryErrorDomain, MerryErrorInfo, MerryRetryability};
+use merry::binding::{MerryErrorDomain, MerryErrorInfo, MerryRetryability};
 
 #[test]
 fn binding_error_info_shape_matches_sdk_contract() {

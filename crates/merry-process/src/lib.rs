@@ -7,6 +7,7 @@
 //! composition or runtime call sites.
 
 mod baseline;
+mod callback_runner;
 #[cfg(all(feature = "sandbox", any(target_os = "linux", target_os = "macos")))]
 mod confinement;
 #[cfg(not(all(feature = "sandbox", any(target_os = "linux", target_os = "macos"))))]
@@ -18,6 +19,11 @@ mod host_resources;
 mod process_runner;
 
 pub use baseline::{default_development_path_rules, default_development_path_rules_with_env};
+pub use callback_runner::{
+    CallbackBackgroundSupervisor, CallbackProcessExecutor, CallbackProcessOutput,
+    CallbackProcessRequest, CallbackProcessResponder, CallbackProcessRunner,
+    CallbackProcessTerminalStatus,
+};
 pub use confinement::{probe_workspace_sandbox, sandbox_helper_main, sandbox_helper_requested};
 pub use gpg::GpgAgentSockets;
 pub use host_path::resolve_host_path;

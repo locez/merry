@@ -1,9 +1,7 @@
 //! PyO3 adapter for the owned run and its tool handoff lifecycle.
 
-use crate::{
-    error, protocol,
-    run_state::{RunState, restore_run, take_run, take_run_for_cancel},
-};
+use crate::{error, protocol};
+use merry::binding::{ExclusiveState, OwnedAgentRun, StateLease};
 use pyo3::prelude::*;
 use pyo3_async_runtimes::tokio::future_into_py;
 use std::sync::Arc;
@@ -12,61 +10,16 @@ use tokio_util::sync::CancellationToken;
 /// Single-consumer owned run handle.
 #[pyclass(name = "AgentRun")]
 pub(crate) struct PyAgentRun {
-    inner: Arc<RunState>,
+    inner: Arc<ExclusiveState<OwnedAgentRun>>,
     cancellation: CancellationToken,
 }
 
 impl PyAgentRun {
-    pub(crate) fn new(run: merry::binding::OwnedAgentRun) -> Self {
+    pub(crate) fn new(run: OwnedAgentRun) -> Self {
         Self {
-            inner: Arc::new(RunState::new(run)),
+            inner: Arc::new(ExclusiveState::new("agent run", run)),
             cancellation: CancellationToken::new(),
         }
-    }
-}
-
-struct RunLease {
-    state: Arc<RunState>,
-    run: Option<merry::binding::OwnedAgentRun>,
-}
-
-impl RunLease {
-    fn take(state: Arc<RunState>) -> Result<Self, String> {
-        let run = take_run(&state)?;
-        Ok(Self {
-            state,
-            run: Some(run),
-        })
-    }
-
-    async fn take_for_cancel(state: Arc<RunState>) -> Result<Self, String> {
-        let run = take_run_for_cancel(&state).await?;
-        Ok(Self {
-            state,
-            run: Some(run),
-        })
-    }
-
-    fn run_mut(&mut self) -> Result<&mut merry::binding::OwnedAgentRun, String> {
-        self.run
-            .as_mut()
-            .ok_or_else(|| "agent run lease has already been restored".to_owned())
-    }
-
-    fn restore(mut self) -> Result<(), String> {
-        let Some(run) = self.run.take() else {
-            return Ok(());
-        };
-        restore_run(&self.state, run)
-    }
-}
-
-impl Drop for RunLease {
-    fn drop(&mut self) {
-        let Some(run) = self.run.take() else {
-            return;
-        };
-        let _ = restore_run(&self.state, run);
     }
 }
 
@@ -75,11 +28,11 @@ impl PyAgentRun {
     fn next<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let state = Arc::clone(&self.inner);
         let cancellation = self.cancellation.clone();
-        let lease = RunLease::take(state).map_err(error::run_state_message_to_py)?;
+        let lease = StateLease::try_take(state).map_err(error::run_state_message_to_py)?;
         future_into_py(py, async move {
             let mut lease = lease;
             let outcome = {
-                let run = lease.run_mut().map_err(error::run_state_message_to_py)?;
+                let run = lease.value_mut().map_err(error::run_state_message_to_py)?;
                 tokio::select! {
                     biased;
                     _ = cancellation.cancelled() => {
@@ -113,11 +66,11 @@ impl PyAgentRun {
             protocol::parse_tool_results(&results_json).map_err(error::protocol_message_to_py)?;
         let state = Arc::clone(&self.inner);
         let cancellation = self.cancellation.clone();
-        let lease = RunLease::take(state).map_err(error::run_state_message_to_py)?;
+        let lease = StateLease::try_take(state).map_err(error::run_state_message_to_py)?;
         future_into_py(py, async move {
             let mut lease = lease;
             let outcome = {
-                let run = lease.run_mut().map_err(error::run_state_message_to_py)?;
+                let run = lease.value_mut().map_err(error::run_state_message_to_py)?;
                 tokio::select! {
                     biased;
                     _ = cancellation.cancelled() => {
@@ -149,11 +102,11 @@ impl PyAgentRun {
             protocol::parse_hook_decision(&decision_json).map_err(error::protocol_message_to_py)?;
         let state = Arc::clone(&self.inner);
         let cancellation = self.cancellation.clone();
-        let lease = RunLease::take(state).map_err(error::run_state_message_to_py)?;
+        let lease = StateLease::try_take(state).map_err(error::run_state_message_to_py)?;
         future_into_py(py, async move {
             let mut lease = lease;
             let outcome = {
-                let run = lease.run_mut().map_err(error::run_state_message_to_py)?;
+                let run = lease.value_mut().map_err(error::run_state_message_to_py)?;
                 tokio::select! {
                     biased;
                     _ = cancellation.cancelled() => {
@@ -183,11 +136,11 @@ impl PyAgentRun {
             .map_err(error::protocol_message_to_py)?;
         let state = Arc::clone(&self.inner);
         let cancellation = self.cancellation.clone();
-        let lease = RunLease::take(state).map_err(error::run_state_message_to_py)?;
+        let lease = StateLease::try_take(state).map_err(error::run_state_message_to_py)?;
         future_into_py(py, async move {
             let mut lease = lease;
             let outcome = {
-                let run = lease.run_mut().map_err(error::run_state_message_to_py)?;
+                let run = lease.value_mut().map_err(error::run_state_message_to_py)?;
                 tokio::select! {
                     biased;
                     _ = cancellation.cancelled() => {
@@ -210,11 +163,11 @@ impl PyAgentRun {
     fn result<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let state = Arc::clone(&self.inner);
         let cancellation = self.cancellation.clone();
-        let lease = RunLease::take(state).map_err(error::run_state_message_to_py)?;
+        let lease = StateLease::try_take(state).map_err(error::run_state_message_to_py)?;
         future_into_py(py, async move {
             let mut lease = lease;
             let result = {
-                let run = lease.run_mut().map_err(error::run_state_message_to_py)?;
+                let run = lease.value_mut().map_err(error::run_state_message_to_py)?;
                 tokio::select! {
                     biased;
                     _ = cancellation.cancelled() => run.cancel().await,
@@ -231,11 +184,11 @@ impl PyAgentRun {
         self.cancellation.cancel();
         let state = Arc::clone(&self.inner);
         future_into_py(py, async move {
-            let mut lease = RunLease::take_for_cancel(state)
+            let mut lease = StateLease::wait_take(state)
                 .await
                 .map_err(error::run_state_message_to_py)?;
             let result = lease
-                .run_mut()
+                .value_mut()
                 .map_err(error::run_state_message_to_py)?
                 .cancel()
                 .await

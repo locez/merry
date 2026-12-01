@@ -3,10 +3,9 @@
 
 use crate::{
     AgentLoopBlockedReason, AgentLoopStatus, CitationCompactionPolicy, CompactionConfig,
-    CompactionOutcome, CompactionPrompt, GenerationConfig, HookDecision, HookInvocation,
-    HookInvocationId, HookPoint, HookSubscriptions, InteractiveInputItem, InteractiveInputSnapshot,
-    InteractiveSettingsUpdate, ParallelToolCalls, ReasoningEffort, RunResult, RuntimeEvent,
-    RuntimeModelRole, ServiceTier, ToolHookFilter,
+    CompactionOutcome, HookDecision, HookInvocation, HookInvocationId, HookPoint,
+    HookSubscriptions, InteractiveInputItem, InteractiveInputSnapshot, InteractiveSettingsUpdate,
+    RunResult, RuntimeEvent, RuntimeModelRole, ToolHookFilter,
     binding::{
         OwnedAgentRunMessage, OwnedToolInvocationBatch, ToolInvocation, ToolInvocationContent,
         ToolInvocationResult, ToolInvocationSubmission,
@@ -19,10 +18,7 @@ use merry_core::{
 };
 use schemars::Schema;
 use serde::{Deserialize, Deserializer, Serialize};
-use std::{
-    collections::BTreeSet,
-    num::{NonZeroU64, NonZeroUsize},
-};
+use std::num::{NonZeroU64, NonZeroUsize};
 
 /// Distinguishes configuration validation failures, disabled optional features,
 /// and provider construction failures when constructing providers across FFI.
@@ -401,17 +397,7 @@ fn parse_tool_hook_filter(filter: NativeToolHookFilter) -> Result<ToolHookFilter
         NativeToolHookFilter::None => Ok(ToolHookFilter::None),
         NativeToolHookFilter::All => Ok(ToolHookFilter::All),
         NativeToolHookFilter::Only { tools } => {
-            let mut set = BTreeSet::new();
-            for name in tools {
-                let parsed = ToolName::new(&name)
-                    .map_err(|error| format!("hook tool filter name is invalid: {error}"))?;
-                set.insert(parsed);
-            }
-            Ok(if set.is_empty() {
-                ToolHookFilter::None
-            } else {
-                ToolHookFilter::Only(set)
-            })
+            crate::binding::config::build_tool_hook_filter_only(&tools)
         }
     }
 }
@@ -557,44 +543,21 @@ pub fn build_compaction_policy(
 }
 
 fn build_compaction_config(wire: NativeCompactionConfig) -> Result<CompactionConfig, String> {
-    let policy = build_compaction_policy(
-        wire.retained_model_turns,
-        wire.target_output_tokens,
-        wire.max_accepted_output_bytes,
-        wire.one_shot_retained_tool_exchanges,
-    )?;
-    let reasoning = wire
-        .reasoning_effort
-        .as_deref()
-        .map(ReasoningEffort::new)
-        .transpose()
-        .map_err(|error| error.to_string())?;
-    let mut config = if wire.enabled {
-        CompactionConfig::enabled(policy)
-    } else {
-        CompactionConfig::disabled().with_policy(policy)
-    }
-    .with_reasoning_effort(reasoning);
-    if let Some(percent) = wire.trigger_threshold_percent {
-        config = config
-            .with_trigger_threshold_percent(percent)
-            .map_err(|error| error.to_string())?;
-    }
-    if let Some(prompt_wire) = wire.prompt {
-        let mut prompt = match prompt_wire.instructions {
-            Some(instructions) => {
-                CompactionPrompt::custom(instructions).map_err(|error| error.to_string())?
-            }
-            None => CompactionPrompt::default(),
-        };
-        if let Some(user_context) = prompt_wire.user_context {
-            prompt = prompt
-                .with_user_context(user_context)
-                .map_err(|error| error.to_string())?;
-        }
-        config = config.with_prompt(prompt);
-    }
-    Ok(config)
+    crate::binding::config::build_compaction_config(crate::binding::config::CompactionConfigInput {
+        enabled: wire.enabled,
+        reasoning_effort: wire.reasoning_effort,
+        retained_model_turns: wire.retained_model_turns,
+        target_output_tokens: wire.target_output_tokens,
+        max_accepted_output_bytes: wire.max_accepted_output_bytes,
+        one_shot_retained_tool_exchanges: wire.one_shot_retained_tool_exchanges,
+        trigger_threshold_percent: wire.trigger_threshold_percent,
+        prompt: wire
+            .prompt
+            .map(|prompt| crate::binding::config::CompactionPromptInput {
+                instructions: prompt.instructions,
+                user_context: prompt.user_context,
+            }),
+    })
 }
 
 /// Builds an OpenAI-compatible [`ConfiguredModelProvider`], failing closed when
@@ -757,33 +720,13 @@ pub fn parse_interactive_settings_update(
         update = update.with_context_window_tokens(parsed);
     }
     if let Some(generation) = wire.generation {
-        let parallel = match generation.parallel_tool_calls.as_deref() {
-            None | Some("auto") => ParallelToolCalls::Auto,
-            Some("enabled") => ParallelToolCalls::Enabled,
-            Some("disabled") => ParallelToolCalls::Disabled,
-            Some(other) => {
-                return Err(BindingProviderBuildError::Config(format!(
-                    "unsupported parallel_tool_calls mode: {other}"
-                )));
-            }
-        };
-        let reasoning = generation
-            .reasoning_effort
-            .as_deref()
-            .map(ReasoningEffort::new)
-            .transpose()
-            .map_err(|error| BindingProviderBuildError::Config(error.to_string()))?;
-        let tier = generation
-            .service_tier
-            .as_deref()
-            .map(ServiceTier::new)
-            .transpose()
-            .map_err(|error| BindingProviderBuildError::Config(error.to_string()))?;
-        let config = GenerationConfig::new(generation.max_output_tokens, false)
-            .map_err(|error| BindingProviderBuildError::Config(error.to_string()))?
-            .with_parallel_tool_calls(parallel)
-            .with_reasoning_effort(reasoning)
-            .with_service_tier(tier);
+        let config = crate::binding::config::build_generation_config(
+            generation.max_output_tokens,
+            generation.parallel_tool_calls.as_deref(),
+            generation.reasoning_effort.as_deref(),
+            generation.service_tier.as_deref(),
+        )
+        .map_err(BindingProviderBuildError::Config)?;
         update = update.with_generation_config(config);
     }
     if let Some(compaction) = wire.compaction {

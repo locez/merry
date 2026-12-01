@@ -5,8 +5,12 @@
 //! pending batch lease, ordering checks, artifact ownership, and terminal
 //! lifecycle in the facade/runtime layers.
 
+pub mod config;
 pub mod diagnostics;
+mod lease;
 pub mod wire;
+
+pub use lease::{ExclusiveState, StateLease};
 
 pub use crate::agent::{
     ToolInvocation, ToolInvocationContent, ToolInvocationContentError, ToolInvocationResult,

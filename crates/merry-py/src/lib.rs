@@ -11,7 +11,6 @@ mod error;
 mod interactive;
 mod protocol;
 mod run;
-mod run_state;
 #[cfg(feature = "test-utils")]
 mod testing;
 

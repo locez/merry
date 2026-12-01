@@ -15,7 +15,6 @@ default = []
 test-utils = ["dep:futures-util", "dep:merry-llm", "merry-llm/test-utils"]
 
 [dependencies]
-merry-core = { path = "../merry-core", version = "0.1.2" }
 merry = { path = "../merry", version = "0.1.2", features = ["openai-compatible", "anthropic"] }
 futures-util = { workspace = true, optional = true }
 merry-llm = { path = "../merry-llm", version = "0.1.2", optional = true }

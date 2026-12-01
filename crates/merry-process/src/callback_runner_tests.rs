@@ -1,8 +1,6 @@
 use super::*;
-use merry::{
-    events::ToolCallId,
-    process::{ProcessEnvPolicy, ProcessOutputChunk},
-};
+use merry_core::ToolCallId;
+use merry_runtime::{ProcessEnvPolicy, ProcessOutputChunk};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -18,15 +16,15 @@ fn test_intent(argv: &[&str]) -> ProcessActionIntent {
     .expect("valid test process intent")
 }
 
-struct ScriptedHostRunner {
+struct ScriptedExecutor {
     cancelled: Arc<Mutex<Vec<String>>>,
-    on_start: Box<dyn Fn(HostProcessRequest, Arc<ProcessExecutionResponder>) + Send + Sync>,
+    on_start: Box<dyn Fn(CallbackProcessRequest, CallbackProcessResponder) + Send + Sync>,
 }
 
-impl ScriptedHostRunner {
+impl ScriptedExecutor {
     fn new(
         cancelled: Arc<Mutex<Vec<String>>>,
-        on_start: impl Fn(HostProcessRequest, Arc<ProcessExecutionResponder>) + Send + Sync + 'static,
+        on_start: impl Fn(CallbackProcessRequest, CallbackProcessResponder) + Send + Sync + 'static,
     ) -> Self {
         Self {
             cancelled,
@@ -35,8 +33,8 @@ impl ScriptedHostRunner {
     }
 }
 
-impl HostProcessRunner for ScriptedHostRunner {
-    fn start(&self, request: HostProcessRequest, responder: Arc<ProcessExecutionResponder>) {
+impl CallbackProcessExecutor for ScriptedExecutor {
+    fn start(&self, request: CallbackProcessRequest, responder: CallbackProcessResponder) {
         (self.on_start)(request, responder);
     }
 
@@ -51,29 +49,29 @@ impl HostProcessRunner for ScriptedHostRunner {
 #[tokio::test]
 async fn live_output_streaming_and_bounded_capture_enforce_intent_limits() {
     let cancelled = Arc::new(Mutex::new(Vec::new()));
-    let runner = Arc::new(ScriptedHostRunner::new(
+    let executor = Arc::new(ScriptedExecutor::new(
         Arc::clone(&cancelled),
         |_req, responder| {
-            responder.emit_output(HostProcessOutputStream::Stdout, b"hello ".to_vec());
-            responder.emit_output(HostProcessOutputStream::Stdout, vec![b'x'; 80]);
-            responder.emit_output(HostProcessOutputStream::Stderr, b"warn".to_vec());
-            responder.complete(HostProcessOutput {
-                status: HostProcessTerminalStatus::Exited { code: 0 },
+            responder.emit_output(ToolOutputStream::Stdout, b"hello ");
+            responder.emit_output(ToolOutputStream::Stdout, &[b'x'; 80]);
+            responder.emit_output(ToolOutputStream::Stderr, b"warn");
+            responder.complete(CallbackProcessOutput {
+                status: CallbackProcessTerminalStatus::Exited { code: 0 },
                 stdout: Vec::new(),
                 stdout_truncated: false,
                 stderr: Vec::new(),
                 stderr_truncated: false,
             });
             // Late output emitted after completion must be ignored.
-            responder.emit_output(HostProcessOutputStream::Stderr, b"-late".to_vec());
+            responder.emit_output(ToolOutputStream::Stderr, b"-late");
         },
     ));
-    let adapter = HostProcessRunnerAdapter::new(runner);
+    let runner = CallbackProcessRunner::new(executor);
     let (tx, mut rx) = mpsc::channel::<ProcessOutputChunk>(8);
     let sink = ProcessOutputSink::new(ToolCallId::new("call-1").expect("call id"), tx);
     let ctx = ProcessRunnerContext::new(CancellationToken::new()).with_output_sink(sink);
 
-    let output = adapter
+    let output = runner
         .run(test_intent(&["echo", "hi"]), ctx)
         .await
         .expect("host command should succeed");
@@ -91,11 +89,11 @@ async fn live_output_streaming_and_bounded_capture_enforce_intent_limits() {
 #[tokio::test]
 async fn dropped_responder_fails_closed_without_hanging() {
     let cancelled = Arc::new(Mutex::new(Vec::new()));
-    let runner = Arc::new(ScriptedHostRunner::new(cancelled, |_req, responder| {
+    let executor = Arc::new(ScriptedExecutor::new(cancelled, |_req, responder| {
         drop(responder);
     }));
-    let adapter = HostProcessRunnerAdapter::new(runner);
-    let result = adapter
+    let runner = CallbackProcessRunner::new(executor);
+    let result = runner
         .run(
             test_intent(&["broken"]),
             ProcessRunnerContext::new(CancellationToken::new()),
@@ -109,23 +107,22 @@ async fn dropped_responder_fails_closed_without_hanging() {
 }
 
 #[tokio::test]
-async fn foreground_cancellation_notifies_host_runner_and_returns_cancelled() {
+async fn foreground_cancellation_notifies_executor_and_returns_cancelled() {
     let cancelled = Arc::new(Mutex::new(Vec::new()));
-    let held_responder: Arc<Mutex<Option<Arc<ProcessExecutionResponder>>>> =
-        Arc::new(Mutex::new(None));
+    let held_responder: Arc<Mutex<Option<CallbackProcessResponder>>> = Arc::new(Mutex::new(None));
     let held_clone = Arc::clone(&held_responder);
-    let runner = Arc::new(ScriptedHostRunner::new(
+    let executor = Arc::new(ScriptedExecutor::new(
         Arc::clone(&cancelled),
         move |_req, responder| {
             *held_clone.lock().expect("held") = Some(responder);
         },
     ));
-    let adapter = Arc::new(HostProcessRunnerAdapter::new(runner));
+    let runner = Arc::new(CallbackProcessRunner::new(executor));
     let token = CancellationToken::new();
     let run_token = token.clone();
-    let adapter_for_task = Arc::clone(&adapter);
+    let runner_for_task = Arc::clone(&runner);
     let task = tokio::spawn(async move {
-        adapter_for_task
+        runner_for_task
             .run(
                 test_intent(&["sleep", "60"]),
                 ProcessRunnerContext::new(run_token),
@@ -141,21 +138,20 @@ async fn foreground_cancellation_notifies_host_runner_and_returns_cancelled() {
 }
 
 #[tokio::test]
-async fn dropping_in_flight_foreground_future_cancels_host_runner() {
+async fn dropping_in_flight_foreground_future_cancels_executor() {
     let cancelled = Arc::new(Mutex::new(Vec::new()));
-    let held_responder: Arc<Mutex<Option<Arc<ProcessExecutionResponder>>>> =
-        Arc::new(Mutex::new(None));
+    let held_responder: Arc<Mutex<Option<CallbackProcessResponder>>> = Arc::new(Mutex::new(None));
     let held_clone = Arc::clone(&held_responder);
-    let runner = Arc::new(ScriptedHostRunner::new(
+    let executor = Arc::new(ScriptedExecutor::new(
         Arc::clone(&cancelled),
         move |_req, responder| {
             *held_clone.lock().expect("held") = Some(responder);
         },
     ));
-    let adapter = Arc::new(HostProcessRunnerAdapter::new(runner));
-    let adapter_for_task = Arc::clone(&adapter);
+    let runner = Arc::new(CallbackProcessRunner::new(executor));
+    let runner_for_task = Arc::clone(&runner);
     let task = tokio::spawn(async move {
-        let _ = adapter_for_task
+        let _ = runner_for_task
             .run(
                 test_intent(&["sleep", "60"]),
                 ProcessRunnerContext::new(CancellationToken::new()),
@@ -176,23 +172,22 @@ async fn dropping_in_flight_foreground_future_cancels_host_runner() {
 #[tokio::test(start_paused = true)]
 async fn foreground_timeout_retains_in_background_supervisor_with_list_read_stop_and_drop() {
     let cancelled = Arc::new(Mutex::new(Vec::new()));
-    let responders: Arc<Mutex<Vec<Arc<ProcessExecutionResponder>>>> =
-        Arc::new(Mutex::new(Vec::new()));
+    let responders: Arc<Mutex<Vec<CallbackProcessResponder>>> = Arc::new(Mutex::new(Vec::new()));
     let responders_clone = Arc::clone(&responders);
-    let runner = Arc::new(ScriptedHostRunner::new(
+    let executor = Arc::new(ScriptedExecutor::new(
         Arc::clone(&cancelled),
         move |_req, responder| {
-            responder.emit_output(HostProcessOutputStream::Stdout, b"booting\n".to_vec());
+            responder.emit_output(ToolOutputStream::Stdout, b"booting\n");
             responders_clone.lock().expect("responders").push(responder);
         },
     ));
-    let adapter = HostProcessRunnerAdapter::new(runner);
+    let runner = CallbackProcessRunner::new(executor);
     let intent = test_intent(&["dev-server"])
         .with_timeout_secs(Some(2))
         .expect("valid timeout")
         .with_display_name(Some("dev server".to_owned()));
 
-    let output = adapter
+    let output = runner
         .run(intent, ProcessRunnerContext::new(CancellationToken::new()))
         .await
         .expect("timed-out command should hand off to background");
@@ -205,21 +200,20 @@ async fn foreground_timeout_retains_in_background_supervisor_with_list_read_stop
         .expect("background id assigned")
         .clone();
 
-    let control = adapter
+    let control = runner
         .background_control()
-        .expect("adapter provides background control");
+        .expect("runner provides background control");
     let list = control.list();
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].display_label(), "dev server");
     assert_eq!(list[0].state(), &BackgroundProcessState::Running { pid: 0 });
 
     // Additional output streamed after handoff is visible via `read`.
-    responders.lock().expect("responders")[0]
-        .emit_output(HostProcessOutputStream::Stdout, b"ready\n".to_vec());
+    responders.lock().expect("responders")[0].emit_output(ToolOutputStream::Stdout, b"ready\n");
     let read = control.read(&bg_id).expect("read background process");
     assert_eq!(read.stdout(), "booting\nready\n");
 
-    // `stop` cancels via host runner and marks Killed; late output after stop is ignored.
+    // `stop` cancels via executor and marks Killed; late output after stop is ignored.
     let stop_first = control.stop(&bg_id).expect("stop background process");
     assert!(stop_first.changed());
     assert_eq!(
@@ -229,7 +223,7 @@ async fn foreground_timeout_retains_in_background_supervisor_with_list_read_stop
     assert_eq!(cancelled.lock().expect("cancelled").len(), 1);
 
     responders.lock().expect("responders")[0]
-        .emit_output(HostProcessOutputStream::Stdout, b"after-stop\n".to_vec());
+        .emit_output(ToolOutputStream::Stdout, b"after-stop\n");
     let read_after_stop = control.read(&bg_id).expect("read after stop");
     assert_eq!(read_after_stop.stdout(), "booting\nready\n");
 
@@ -239,7 +233,7 @@ async fn foreground_timeout_retains_in_background_supervisor_with_list_read_stop
 
     // Start a second explicit background task and verify dropping supervisor cancels it.
     let bg_intent = test_intent(&["watcher"]).with_background(true);
-    let bg_output = adapter
+    let bg_output = runner
         .run(
             bg_intent,
             ProcessRunnerContext::new(CancellationToken::new()),
@@ -250,7 +244,7 @@ async fn foreground_timeout_retains_in_background_supervisor_with_list_read_stop
     assert_eq!(bg_output.wait_timed_out_secs(), None);
 
     drop(control);
-    drop(adapter);
+    drop(runner);
     assert_eq!(
         cancelled.lock().expect("cancelled").len(),
         2,

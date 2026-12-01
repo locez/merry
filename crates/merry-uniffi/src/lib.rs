@@ -13,7 +13,6 @@ mod interactive;
 mod logging;
 mod protocol;
 mod run;
-mod run_state;
 mod runtime;
 #[cfg(feature = "tui")]
 mod tui;

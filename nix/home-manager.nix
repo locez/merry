@@ -156,6 +156,10 @@ let
         message = "programs.merry.providers.${alias}.protocol is only valid for openai-compatible providers.";
       }
       {
+        assertion = provider.serviceTier == null || provider.type == "openai-compatible";
+        message = "programs.merry.providers.${alias}.serviceTier is only valid for openai-compatible providers.";
+      }
+      {
         assertion = provider.apiVersion == null || provider.type == "anthropic";
         message = "programs.merry.providers.${alias}.apiVersion is only valid for anthropic providers.";
       }

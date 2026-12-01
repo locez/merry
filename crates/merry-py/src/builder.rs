@@ -1,19 +1,16 @@
 //! PyO3 adapter for typed agent construction.
 
 use crate::{agent::PyAgent, config, error, protocol};
-use merry::profiles::WorkspaceToolLimits;
 use merry::{
-    AgentBuilder, AgentLoopConfig, ArchiveConfig, FileSessionStore, GenerationConfig,
-    HistoryRetention, ParallelToolCalls, PromptBlock, PromptProfile, ReasoningEffort, ServiceTier,
-    StructuredOutputRetryPolicy,
+    AgentBuilder, AgentLoopConfig, FileSessionStore, PromptProfile, StructuredOutputRetryPolicy,
+    ToolName, ToolSpec,
+    binding::config::{
+        self as binding_config, BindingWorkspaceProfileError, WorkspaceProfileInput,
+    },
 };
-use merry_core::ToolName;
 use pyo3::prelude::*;
 use pyo3_async_runtimes::tokio::future_into_py;
-use std::{
-    num::{NonZeroU64, NonZeroUsize},
-    path::PathBuf,
-};
+use std::num::{NonZeroU64, NonZeroUsize};
 
 /// Mutable construction state exposed to Python before an agent is built.
 #[pyclass(name = "AgentBuilder")]
@@ -134,24 +131,12 @@ impl PyAgentBuilder {
         if self.inner.is_none() {
             return Err(error::builder_consumed_to_py());
         }
-        let mut profile = PromptProfile::default();
-        if let Some(base) = base_instructions {
-            profile = profile
-                .with_base_instructions(base)
-                .map_err(|error| error::config_message_to_py(error.to_string()))?;
-        }
-        if let Some(commentary) = progress_commentary_instructions {
-            profile = profile
-                .with_progress_commentary_instructions(commentary)
-                .map_err(|error| error::config_message_to_py(error.to_string()))?;
-        }
-        for (tag, text) in stable_blocks {
-            let block = PromptBlock::new(tag, text)
-                .map_err(|error| error::config_message_to_py(error.to_string()))?;
-            profile = profile
-                .with_stable_block(block)
-                .map_err(|error| error::config_message_to_py(error.to_string()))?;
-        }
+        let profile = binding_config::build_prompt_profile(
+            base_instructions,
+            progress_commentary_instructions,
+            stable_blocks,
+        )
+        .map_err(error::config_message_to_py)?;
         self.prompt_profile = Some(profile);
         self.progress_commentary = progress_commentary;
         Ok(())
@@ -164,31 +149,13 @@ impl PyAgentBuilder {
         reasoning_effort: Option<String>,
         service_tier: Option<String>,
     ) -> PyResult<()> {
-        let parallel = match parallel_tool_calls.as_deref() {
-            None | Some("auto") => ParallelToolCalls::Auto,
-            Some("enabled") => ParallelToolCalls::Enabled,
-            Some("disabled") => ParallelToolCalls::Disabled,
-            Some(other) => {
-                return Err(error::config_message_to_py(format!(
-                    "unsupported parallel_tool_calls mode: {other}"
-                )));
-            }
-        };
-        let reasoning = reasoning_effort
-            .as_deref()
-            .map(ReasoningEffort::new)
-            .transpose()
-            .map_err(|error| error::config_message_to_py(error.to_string()))?;
-        let tier = service_tier
-            .as_deref()
-            .map(ServiceTier::new)
-            .transpose()
-            .map_err(|error| error::config_message_to_py(error.to_string()))?;
-        let config = GenerationConfig::new(max_output_tokens, false)
-            .map_err(|error| error::config_message_to_py(error.to_string()))?
-            .with_parallel_tool_calls(parallel)
-            .with_reasoning_effort(reasoning)
-            .with_service_tier(tier);
+        let config = binding_config::build_generation_config(
+            max_output_tokens,
+            parallel_tool_calls.as_deref(),
+            reasoning_effort.as_deref(),
+            service_tier.as_deref(),
+        )
+        .map_err(error::config_message_to_py)?;
         let builder = self.take_builder()?;
         self.inner = Some(builder.generation_config(config));
         Ok(())
@@ -208,34 +175,23 @@ impl PyAgentBuilder {
         max_write_bytes: Option<usize>,
         max_patch_bytes: Option<usize>,
     ) -> PyResult<()> {
-        if root.is_empty() {
-            return Err(error::config_message_to_py("workspace requires a root"));
-        }
-        let defaults = WorkspaceToolLimits::default();
-        let mut profile_builder =
-            merry::profiles::CodingAgentProfileBuilder::new(PathBuf::from(root))
-                .readonly_resource_roots(readonly_resource_roots.into_iter().map(PathBuf::from))
-                .limits(WorkspaceToolLimits {
-                    max_read_bytes: max_read_bytes.unwrap_or(defaults.max_read_bytes),
-                    max_read_lines: max_read_lines.unwrap_or(defaults.max_read_lines),
-                    max_write_bytes: max_write_bytes.unwrap_or(defaults.max_write_bytes),
-                    max_patch_bytes: max_patch_bytes.unwrap_or(defaults.max_patch_bytes),
-                })
-                .forbidden_paths(forbidden_paths.into_iter().map(PathBuf::from));
-        if enable_patch {
-            profile_builder = profile_builder.patch_tool();
-            if let Some(scope) = patch_write_scope {
-                profile_builder =
-                    profile_builder.patch_write_scope(scope.into_iter().map(PathBuf::from));
+        let profile = binding_config::build_workspace_profile(WorkspaceProfileInput {
+            root,
+            readonly_resource_roots,
+            enable_patch,
+            patch_write_scope,
+            forbidden_paths,
+            max_read_bytes,
+            max_read_lines,
+            max_write_bytes,
+            max_patch_bytes,
+        })
+        .map_err(|err| match err {
+            BindingWorkspaceProfileError::Config(message) => error::config_message_to_py(message),
+            BindingWorkspaceProfileError::Profile(profile_err) => {
+                error::profile_build_error_to_py(profile_err)
             }
-        } else if patch_write_scope.is_some() {
-            return Err(error::config_message_to_py(
-                "patch_write_scope requires enable_patch=true",
-            ));
-        }
-        let profile = profile_builder
-            .build()
-            .map_err(error::profile_build_error_to_py)?;
+        })?;
         let builder = self.take_builder()?;
         self.inner = Some(
             builder
@@ -255,7 +211,7 @@ impl PyAgentBuilder {
             ToolName::new(&name).map_err(|error| error::config_message_to_py(error.to_string()))?;
         let schema =
             protocol::parse_input_schema(&schema_json).map_err(error::protocol_message_to_py)?;
-        let spec = merry_core::ToolSpec::new(name, &description, schema)
+        let spec = ToolSpec::new(name, &description, schema)
             .map_err(|error| error::config_message_to_py(error.to_string()))?;
         let builder = self.take_builder()?;
         self.inner = Some(builder.bridge_tool_spec(spec));
@@ -283,7 +239,9 @@ impl PyAgentBuilder {
         max_bytes: Option<u64>,
         export_markdown: Option<bool>,
     ) -> PyResult<()> {
-        let retention = parse_history_retention(mode, max_segments, max_bytes, export_markdown)?;
+        let retention =
+            binding_config::build_history_retention(mode, max_segments, max_bytes, export_markdown)
+                .map_err(error::config_message_to_py)?;
         let builder = self.take_builder()?;
         self.inner = Some(builder.history_retention(retention));
         Ok(())
@@ -399,47 +357,5 @@ impl PyAgentBuilder {
             builder = builder.structured_output_retry_policy(policy);
         }
         Ok(builder)
-    }
-}
-
-fn parse_history_retention(
-    mode: &str,
-    max_segments: Option<usize>,
-    max_bytes: Option<u64>,
-    export_markdown: Option<bool>,
-) -> PyResult<HistoryRetention> {
-    match mode {
-        "archive" => {
-            let max_segments = max_segments
-                .map(|value| {
-                    NonZeroUsize::new(value).ok_or_else(|| {
-                        error::config_message_to_py("max_segments must be greater than zero")
-                    })
-                })
-                .transpose()?;
-            let max_bytes = max_bytes
-                .map(|value| {
-                    NonZeroU64::new(value).ok_or_else(|| {
-                        error::config_message_to_py("max_bytes must be greater than zero")
-                    })
-                })
-                .transpose()?;
-            let config = ArchiveConfig::new()
-                .with_max_segments(max_segments)
-                .with_max_bytes(max_bytes)
-                .with_export_markdown(export_markdown.unwrap_or(true));
-            Ok(HistoryRetention::Archive(config))
-        }
-        "context_only" => {
-            if max_segments.is_some() || max_bytes.is_some() || export_markdown == Some(true) {
-                return Err(error::config_message_to_py(
-                    "max_segments, max_bytes, and export_markdown are only valid for archive retention",
-                ));
-            }
-            Ok(HistoryRetention::ContextOnly)
-        }
-        other => Err(error::config_message_to_py(format!(
-            "unsupported history_retention mode: {other}"
-        ))),
     }
 }
