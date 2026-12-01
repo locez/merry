@@ -14,6 +14,8 @@ mod logging;
 mod protocol;
 mod run;
 mod runtime;
+#[cfg(test)]
+mod tests;
 #[cfg(feature = "tui")]
 mod tui;
 

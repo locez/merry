@@ -13,14 +13,20 @@ let xcframeworkChecksum = environment["MERRY_FFI_XCFRAMEWORK_CHECKSUM"]
 let cMerryFFITarget: Target
 let merryFFILinkerSettings: [LinkerSetting]
 
+let staticLibLinkerSettings: [LinkerSetting] = [
+    .linkedLibrary("sqlite3", .when(platforms: [.iOS, .macOS, .visionOS])),
+    .linkedFramework("Security", .when(platforms: [.iOS, .macOS, .visionOS])),
+    .linkedFramework("SystemConfiguration", .when(platforms: [.iOS, .macOS, .visionOS])),
+    .linkedFramework("AppKit", .when(platforms: [.macOS])),
+    .linkedFramework("CoreGraphics", .when(platforms: [.macOS])),
+]
+
 if let xcframeworkPath, !xcframeworkPath.isEmpty {
     cMerryFFITarget = .binaryTarget(
         name: "CMerryFFI",
         path: xcframeworkPath
     )
-    merryFFILinkerSettings = [
-        .linkedLibrary("sqlite3", .when(platforms: [.iOS, .macOS, .visionOS])),
-    ]
+    merryFFILinkerSettings = staticLibLinkerSettings
 } else if let xcframeworkURL, !xcframeworkURL.isEmpty,
           let xcframeworkChecksum, !xcframeworkChecksum.isEmpty
 {
@@ -29,9 +35,7 @@ if let xcframeworkPath, !xcframeworkPath.isEmpty {
         url: xcframeworkURL,
         checksum: xcframeworkChecksum
     )
-    merryFFILinkerSettings = [
-        .linkedLibrary("sqlite3", .when(platforms: [.iOS, .macOS, .visionOS])),
-    ]
+    merryFFILinkerSettings = staticLibLinkerSettings
 } else {
     let libDir: String
     if let overrideDir = environment["MERRY_FFI_LIB_DIR"], !overrideDir.isEmpty {

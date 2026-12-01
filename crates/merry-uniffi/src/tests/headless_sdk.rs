@@ -1,14 +1,12 @@
 //! End-to-end integration tests for the headless UniFFI agent SDK surface.
 
-#![cfg(feature = "openai-compatible")]
-
-use axum::{Router, body::Body, extract::State, http::header, response::Response, routing::post};
-use merry_uniffi::{
+use crate::{
     AgentRunMessage, HookPointKind, HookSubscriptionsRecord, HostLogSink, LogLevel, LogRecord,
     MerryAgentBuilder, MerryErrorDomainKind, MerryFfiError, MerryRetryabilityKind,
     OpenAiProtocolKind, ProviderConfig, ToolHookFilterRecord, ToolInvocationContentRecord,
     ToolInvocationResultItem, ToolSubmissionStatus, install_log_sink, version,
 };
+use axum::{Router, body::Body, extract::State, http::header, response::Response, routing::post};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,

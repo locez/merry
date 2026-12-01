@@ -1,15 +1,13 @@
 //! End-to-end integration tests for the UniFFI interactive virtual-terminal TUI surface.
 
-#![cfg(feature = "tui")]
-
-use axum::{Router, body::Body, extract::State, http::header, response::Response, routing::post};
-use merry_uniffi::{
+use crate::{
     HostProcessOutput, HostProcessOutputStream, HostProcessRequest, HostProcessRunner,
     HostProcessTerminalStatus, MerryFfiError, MerryTuiSession, OpenAiProtocolKind,
     ProcessExecutionResponder, ProviderConfig, TerminalColorSupport, TuiAutoFallback,
     TuiLaunchMode, TuiOutputSink, TuiPermissionMode, TuiProcessMode, TuiSessionConfig,
     TuiThemePreset, VirtualTerminalOptions,
 };
+use axum::{Router, body::Body, extract::State, http::header, response::Response, routing::post};
 use serde_json::json;
 use std::{
     collections::VecDeque,

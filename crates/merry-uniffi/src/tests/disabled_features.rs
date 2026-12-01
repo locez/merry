@@ -2,7 +2,7 @@
 
 #[cfg(not(feature = "anthropic"))]
 mod without_anthropic {
-    use merry_uniffi::{
+    use crate::{
         MerryAgentBuilder, MerryErrorDomainKind, MerryFfiError, MerryRetryabilityKind,
         ProviderConfig,
     };
@@ -32,7 +32,7 @@ mod without_anthropic {
 
 #[cfg(not(feature = "mcp"))]
 mod without_mcp {
-    use merry_uniffi::{
+    use crate::{
         McpServerConfigRecord, MerryAgentBuilder, MerryErrorDomainKind, MerryFfiError,
         MerryRetryabilityKind,
     };
@@ -62,7 +62,7 @@ mod without_mcp {
 
 #[cfg(all(feature = "mcp", feature = "openai-compatible"))]
 mod with_mcp {
-    use merry_uniffi::{
+    use crate::{
         McpServerConfigRecord, MerryAgentBuilder, MerryErrorDomainKind, MerryFfiError,
         ProviderConfig,
     };
@@ -104,7 +104,7 @@ mod with_mcp {
 
 #[cfg(all(feature = "tui", not(feature = "sandbox")))]
 mod without_sandbox {
-    use merry_uniffi::{
+    use crate::{
         MerryErrorDomainKind, MerryFfiError, MerryTuiSession, ProviderConfig, TuiAutoFallback,
         TuiLaunchMode, TuiOutputSink, TuiPermissionMode, TuiProcessMode, TuiSessionConfig,
         VirtualTerminalOptions,

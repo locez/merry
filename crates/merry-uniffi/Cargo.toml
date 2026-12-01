@@ -11,7 +11,7 @@ description = "UniFFI foreign-language bindings for Merry's headless agent facad
 
 [lib]
 name = "merry_uniffi"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["staticlib", "cdylib"]
 
 [[bin]]
 name = "uniffi-bindgen"
