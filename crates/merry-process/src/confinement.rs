@@ -504,7 +504,12 @@ fn filesystem_grants(
             continue;
         }
         let path = resolve_host_path(rule.path());
-        if rule.source() == PathAccessRuleSource::DefaultDevelopmentBaseline && !path.exists() {
+        if matches!(
+            rule.source(),
+            PathAccessRuleSource::DefaultDevelopmentBaseline
+                | PathAccessRuleSource::WorkspacePermissions
+        ) && !path.exists()
+        {
             continue;
         }
         match rule.access() {
@@ -740,6 +745,12 @@ fn allowed_directory_label(
             }
             (PathAccessRuleSource::PermissionReview, PathAccess::ReadOnly) => {
                 format!("the approved readable path `{}`", grant.display())
+            }
+            (PathAccessRuleSource::WorkspacePermissions, PathAccess::ReadWrite) => {
+                format!("saved workspace writable path `{}`", grant.display())
+            }
+            (PathAccessRuleSource::WorkspacePermissions, PathAccess::ReadOnly) => {
+                format!("saved workspace readable path `{}`", grant.display())
             }
             (PathAccessRuleSource::DurableMemory, PathAccess::ReadWrite) => {
                 format!("the writable memory directory `{}`", grant.display())

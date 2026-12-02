@@ -336,6 +336,51 @@ impl Runtime {
         }
     }
 
+    /// Returns a point-in-time snapshot of all active session-scoped permission
+    /// grants and user-authored session review guidance notes.
+    #[must_use]
+    pub fn active_permission_grants(&self) -> crate::ActivePermissionGrants {
+        let grants = self
+            .inner
+            .permissions
+            .session_permissions
+            .grants()
+            .unwrap_or_default();
+        let review_guidance = self.inner.permissions.review_guidance_snapshot();
+        crate::ActivePermissionGrants::new(grants, review_guidance)
+    }
+
+    /// Revokes one active session-scoped permission grant by its stable ID.
+    ///
+    /// Returns `Ok(true)` when a matching grant was removed, or `Ok(false)` if
+    /// no active grant had that ID. Subsequent `read_file`, `apply_patch`, and
+    /// `run_process` calls immediately re-evaluate against the remaining grants.
+    pub fn revoke_session_grant(
+        &self,
+        id: crate::SessionGrantId,
+    ) -> Result<bool, crate::ProcessRunnerError> {
+        self.inner.permissions.session_permissions.revoke(id)
+    }
+
+    /// Clears all active session-scoped permission grants immediately.
+    pub fn clear_session_grants(&self) -> Result<(), crate::ProcessRunnerError> {
+        self.inner.permissions.session_permissions.clear()
+    }
+
+    /// Revokes one session-scoped human review guidance note by its stable ID.
+    ///
+    /// Returns `true` when the note was found and removed.
+    #[must_use]
+    pub fn revoke_review_guidance(&self, id: crate::ReviewGuidanceId) -> bool {
+        self.inner.permissions.review_guidance.revoke(id)
+    }
+
+    /// Replaces the live workspace-scoped AI review guidance notes observed by
+    /// this runtime and its managed subagents.
+    pub fn set_workspace_review_notes(&self, notes: Vec<String>) {
+        self.inner.permissions.workspace_review_notes.replace(notes);
+    }
+
     /// Returns a compact snapshot of managed subagent statuses when configured.
     pub async fn subagent_snapshot(&self) -> Option<Vec<crate::SubagentStatusView>> {
         match &self.inner.subagents.manager {

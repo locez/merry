@@ -163,3 +163,101 @@ async fn rejected_preparation_does_not_retain_any_capability() {
     assert!(snapshot.path_rules().is_empty());
     assert!(snapshot.host_integrations().is_empty());
 }
+
+#[test]
+fn stable_grant_ids_support_targeted_revocation_and_monotonic_clear() {
+    let permissions = ProcessSessionPermissions::new();
+    let view = permissions.view();
+    let factory = permissions.clone().with_factory(Backend { reject: false });
+
+    let initial = request(json!({
+        "network": true,
+        "host_integrations": ["ssh-agent"],
+        "paths": [
+            { "path": "/alpha", "access": "ro" },
+            { "path": "/beta", "access": "rw" }
+        ]
+    }));
+    let _ = factory.runner_for_decision(&initial, ApprovalScope::Session);
+
+    let grants = permissions.grants().expect("grants snapshot");
+    assert_eq!(grants.len(), 4);
+    let net_id = grants
+        .iter()
+        .find(|g| matches!(g.kind(), SessionPermissionGrantKind::Network))
+        .expect("network grant")
+        .id();
+    let ssh_id = grants
+        .iter()
+        .find(|g| {
+            matches!(
+                g.kind(),
+                SessionPermissionGrantKind::HostIntegration(HostIntegration::SshAgent)
+            )
+        })
+        .expect("ssh grant")
+        .id();
+    let alpha_id = grants
+        .iter()
+        .find(|g| {
+            matches!(
+                g.kind(),
+                SessionPermissionGrantKind::Path { path, .. } if path == Path::new("/alpha")
+            )
+        })
+        .expect("alpha grant")
+        .id();
+    let beta_id = grants
+        .iter()
+        .find(|g| {
+            matches!(
+                g.kind(),
+                SessionPermissionGrantKind::Path { path, .. } if path == Path::new("/beta")
+            )
+        })
+        .expect("beta grant")
+        .id();
+
+    // Re-retaining already-granted network keeps the exact same ID.
+    let repeat_net = request(json!({ "network": true }));
+    let _ = factory.runner_for_decision(&repeat_net, ApprovalScope::Session);
+    let repeated_net_id = permissions
+        .grants()
+        .expect("grants")
+        .into_iter()
+        .find(|g| matches!(g.kind(), SessionPermissionGrantKind::Network))
+        .expect("net")
+        .id();
+    assert_eq!(repeated_net_id, net_id);
+
+    // Revoking /alpha removes only /alpha; network, ssh-agent, and /beta keep their IDs.
+    assert!(permissions.revoke(alpha_id).expect("revoke alpha"));
+    assert!(
+        !permissions
+            .revoke(alpha_id)
+            .expect("second revoke is false")
+    );
+    let after_alpha = view.snapshot().expect("snapshot");
+    assert!(after_alpha.network_allowed());
+    assert_eq!(
+        after_alpha.host_integrations(),
+        &[HostIntegration::SshAgent]
+    );
+    assert_eq!(after_alpha.path_rules().len(), 1);
+    assert_eq!(after_alpha.path_rules()[0].path(), Path::new("/beta"));
+    let remaining_ids: Vec<SessionGrantId> = after_alpha.grants().iter().map(|g| g.id()).collect();
+    assert_eq!(remaining_ids, vec![net_id, ssh_id, beta_id]);
+
+    // Revoking network immediately flips network_allowed to false.
+    assert!(permissions.revoke(net_id).expect("revoke net"));
+    assert!(!view.snapshot().expect("snapshot").network_allowed());
+
+    // Clearing advances IDs monotonically so stale IDs never revoke subsequent grants.
+    permissions.clear().expect("clear");
+    assert!(permissions.grants().expect("empty").is_empty());
+    let _ = factory.runner_for_decision(&repeat_net, ApprovalScope::Session);
+    let new_net_id = permissions.grants().expect("grants")[0].id();
+    assert!(new_net_id > beta_id);
+    assert!(!permissions.revoke(net_id).expect("stale id does nothing"));
+    assert!(view.snapshot().expect("snapshot").network_allowed());
+}

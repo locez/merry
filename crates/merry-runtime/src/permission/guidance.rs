@@ -11,8 +11,33 @@ use super::{
 };
 use std::{
     collections::VecDeque,
+    fmt,
     sync::{Arc, RwLock},
 };
+
+/// Stable session-local identifier for one user-authored review guidance note.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ReviewGuidanceId(u64);
+
+impl ReviewGuidanceId {
+    /// Returns the raw numeric identifier.
+    #[must_use]
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+
+    /// Reconstructs an identifier from its raw numeric value.
+    #[must_use]
+    pub const fn from_u64(value: u64) -> Self {
+        Self(value)
+    }
+}
+
+impl fmt::Display for ReviewGuidanceId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "note-{}", self.0)
+    }
+}
 
 /// Maximum number of rolling recorded permission decisions retained per session.
 pub(crate) const MAX_RECORDED_PERMISSION_DECISIONS: usize = 16;
@@ -115,6 +140,7 @@ impl ReviewGuidanceDecision {
 /// One user-authored review note recorded during this session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReviewGuidanceEntry {
+    id: ReviewGuidanceId,
     decision: ReviewGuidanceDecision,
     user_note: String,
     tool_name: String,
@@ -123,12 +149,34 @@ pub struct ReviewGuidanceEntry {
 }
 
 impl ReviewGuidanceEntry {
+    /// Creates a review guidance entry from its validated fields.
+    #[must_use]
+    pub fn new(
+        id: ReviewGuidanceId,
+        decision: ReviewGuidanceDecision,
+        user_note: impl Into<String>,
+        tool_name: impl Into<String>,
+        command: impl Into<String>,
+        requested_json: impl Into<String>,
+    ) -> Self {
+        Self {
+            id,
+            decision,
+            user_note: user_note.into().trim().to_owned(),
+            tool_name: tool_name.into(),
+            command: command.into(),
+            requested_json: requested_json.into(),
+        }
+    }
+
     pub(crate) fn from_request_and_decision(
+        id: ReviewGuidanceId,
         request: &PermissionRequest,
         decision: &PermissionAdmissionDecision,
         user_note: &str,
     ) -> Self {
         Self {
+            id,
             decision: if decision.is_approved() {
                 ReviewGuidanceDecision::Allow
             } else {
@@ -140,6 +188,12 @@ impl ReviewGuidanceEntry {
             requested_json: request_json::requested_capabilities_json(request.requested())
                 .to_string(),
         }
+    }
+
+    /// Returns the stable session-local identifier for this guidance entry.
+    #[must_use]
+    pub const fn id(&self) -> ReviewGuidanceId {
+        self.id
     }
 
     /// Returns whether the user allowed or denied the action when leaving this note.
@@ -178,13 +232,28 @@ impl ReviewGuidanceEntry {
     }
 }
 
+#[derive(Debug)]
+struct SessionReviewGuidanceState {
+    next_id: u64,
+    entries: VecDeque<ReviewGuidanceEntry>,
+}
+
+impl Default for SessionReviewGuidanceState {
+    fn default() -> Self {
+        Self {
+            next_id: 1,
+            entries: VecDeque::new(),
+        }
+    }
+}
+
 /// Thread-safe, cloneable handle to session-scoped human review guidance.
 ///
 /// Cloning shares the underlying store so parent and child subagent runtimes
 /// observe user guidance notes live across the session.
 #[derive(Debug, Clone, Default)]
 pub struct SessionReviewGuidance {
-    entries: Arc<RwLock<VecDeque<ReviewGuidanceEntry>>>,
+    state: Arc<RwLock<SessionReviewGuidanceState>>,
 }
 
 impl SessionReviewGuidance {
@@ -214,35 +283,53 @@ impl SessionReviewGuidance {
         else {
             return;
         };
-        let entry = ReviewGuidanceEntry::from_request_and_decision(request, decision, note);
-        let mut entries = self
-            .entries
+        let mut state = self
+            .state
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if entries.len() >= MAX_SESSION_REVIEW_GUIDANCE {
-            entries.pop_front();
+        let id = ReviewGuidanceId(state.next_id);
+        state.next_id = state.next_id.saturating_add(1);
+        let entry = ReviewGuidanceEntry::from_request_and_decision(id, request, decision, note);
+        if state.entries.len() >= MAX_SESSION_REVIEW_GUIDANCE {
+            state.entries.pop_front();
         }
-        entries.push_back(entry);
+        state.entries.push_back(entry);
+    }
+
+    /// Revokes one recorded session review note by its stable [`ReviewGuidanceId`].
+    ///
+    /// Returns `true` if the entry was found and removed.
+    pub fn revoke(&self, id: ReviewGuidanceId) -> bool {
+        let mut state = self
+            .state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(index) = state.entries.iter().position(|entry| entry.id == id) {
+            state.entries.remove(index);
+            true
+        } else {
+            false
+        }
     }
 
     /// Returns a point-in-time snapshot of retained user guidance entries.
     #[must_use]
     pub fn snapshot(&self) -> Vec<ReviewGuidanceEntry> {
-        let entries = self
-            .entries
+        let state = self
+            .state
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        entries.iter().cloned().collect()
+        state.entries.iter().cloned().collect()
     }
 
     /// Returns the number of retained guidance entries.
     #[must_use]
     pub fn len(&self) -> usize {
-        let entries = self
-            .entries
+        let state = self
+            .state
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        entries.len()
+        state.entries.len()
     }
 
     /// Returns whether no guidance entries have been recorded yet.
@@ -250,4 +337,73 @@ impl SessionReviewGuidance {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+}
+
+/// Thread-safe, cloneable handle to live workspace-scoped human review notes
+/// injected from the host's per-workspace persistence store.
+///
+/// Cloning shares the underlying vector so parent and child subagent runtimes
+/// observe live additions and deletions without mutating the static cacheable
+/// system prompt prefix.
+#[derive(Debug, Clone, Default)]
+pub struct WorkspaceReviewNotes {
+    notes: Arc<RwLock<Vec<String>>>,
+}
+
+impl WorkspaceReviewNotes {
+    /// Creates an empty shared workspace review notes handle.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a shared handle seeded with normalized workspace review notes.
+    #[must_use]
+    pub fn from_notes(notes: Vec<String>) -> Self {
+        let normalized = normalize_workspace_review_notes(notes);
+        Self {
+            notes: Arc::new(RwLock::new(normalized)),
+        }
+    }
+
+    /// Atomically replaces the active workspace review notes.
+    pub fn replace(&self, notes: Vec<String>) {
+        let normalized = normalize_workspace_review_notes(notes);
+        *self
+            .notes
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = normalized;
+    }
+
+    /// Returns a point-in-time snapshot of active workspace review notes.
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<String> {
+        self.notes
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+fn normalize_workspace_review_notes(notes: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for note in notes {
+        let trimmed = note.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let owned = trimmed.to_owned();
+        if !out.contains(&owned) {
+            out.push(owned);
+        }
+    }
+    out
+}
+
+pub(crate) fn render_workspace_review_note_json_line(note: &str) -> String {
+    serde_json::json!({
+        "scope": "workspace",
+        "user_note": sanitize_recorded_field(note),
+    })
+    .to_string()
 }

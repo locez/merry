@@ -20,7 +20,7 @@ pub(crate) use merry_app::testing;
 pub(crate) use merry_app::{
     apply_patch_argument, cli_error, coding, config, herdr, mcp_tools, permission_prompt,
     program_status, provider_config, provider_management, runtime_config, runtime_selection,
-    session_id, text, tool_display, workspace_trust,
+    session_id, text, tool_display, workspace_permissions, workspace_trust,
 };
 
 pub use merry_app::cli_error::CliError as TuiError;

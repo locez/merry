@@ -298,6 +298,10 @@ async fn test_tui_runtime_session(
             ),
             sandbox_config_dirty: false,
         }),
+        host_path_policy: merry::paths::HostPathPolicy::new(),
+        workspace_permissions_store:
+            crate::workspace_permissions::WorkspacePermissionsStore::in_state_dir(sessions_dir),
+        workspace_permissions: crate::workspace_permissions::WorkspacePermissions::default(),
         last_applied_preferences: TuiPreferences::default(),
         permission_source,
         permission_requests,
@@ -667,4 +671,206 @@ async fn live_sandbox_update_switches_between_workspace_and_host_without_restart
     );
 
     control.close().await.expect("close session");
+}
+
+#[tokio::test]
+async fn allow_workspace_persists_to_state_dir_with_0600_hot_reloads_and_deletes_cleanly() {
+    use crate::permission_prompt::PermissionOptionAction;
+    use crate::workspace_permissions::WorkspacePathAccess;
+    use merry::events::{PendingToolCall, ToolCallArguments, ToolCallId, ToolName};
+    use merry::permissions::{
+        ApprovalScope, CapabilityPolicy, PermissionAdmissionContext, PermissionAdmissionDecision,
+        PermissionAdmissionSource, parse_permission_request,
+    };
+    use tokio_util::sync::CancellationToken;
+
+    let fixture = tempfile::tempdir().expect("fixture tempdir");
+    let workspace = fixture.path().join("workspace");
+    let state_dir = fixture.path().join("state");
+    let external = fixture.path().join("external");
+    std::fs::create_dir_all(&workspace).expect("workspace dir");
+    std::fs::create_dir_all(&state_dir).expect("state dir");
+    std::fs::create_dir_all(&external).expect("external dir");
+    let external_file = external.join("shared.txt");
+    std::fs::write(&external_file, "hello\n").expect("seed external");
+
+    let provider = Arc::new(crate::testing::ScriptedProvider::new(Vec::new()));
+    let mut session = test_tui_runtime_session(
+        &workspace,
+        &state_dir,
+        "workspace-persist-tui-session",
+        provider,
+    )
+    .await;
+
+    let request = parse_permission_request(&PendingToolCall::new(
+        ToolCallId::new("call-ws-persist").expect("call id"),
+        ToolName::new("request_permissions").expect("tool name"),
+        ToolCallArguments::try_from(serde_json::json!({
+            "requested": {
+                "network": true,
+                "paths": [{ "path": external_file.display().to_string(), "access": "ro" }]
+            },
+            "for_action": { "command": "curl https://docs.rs", "cwd": "." }
+        }))
+        .expect("valid args"),
+    ))
+    .expect("valid permission request");
+
+    let source = Arc::clone(&session.permission_source);
+    let review_task = tokio::spawn(async move {
+        source
+            .review(
+                request,
+                PermissionAdmissionContext::new(CancellationToken::new()),
+            )
+            .await
+    });
+
+    let review_request = session
+        .permission_requests
+        .recv()
+        .await
+        .expect("review request should arrive");
+    let view = session
+        .enqueue_permission_review(review_request)
+        .expect("review overlay view");
+    assert!(view.allows_workspace_persistence);
+
+    let outcome = session
+        .resolve_permission_review(
+            &view.approval_id,
+            PermissionOptionAction::AllowWorkspace,
+            Some("Allow docs lookup for this repo".to_owned()),
+        )
+        .await
+        .expect("resolve allow workspace");
+    assert!(
+        outcome.warning.is_none(),
+        "unexpected warning: {:?}",
+        outcome.warning
+    );
+
+    // Settled decision uses Once (no duplicate session grant) and clears note from session guidance.
+    match review_task
+        .await
+        .expect("join review")
+        .expect("review resolved")
+    {
+        PermissionAdmissionDecision::Approved(review) => {
+            assert_eq!(review.approval_scope(), ApprovalScope::Once);
+            assert_eq!(review.user_note(), None);
+        }
+        other => panic!("expected approval, got {other:?}"),
+    }
+
+    // Zero files written into project workspace; permissions stored in XDG state dir with 0o600.
+    assert_eq!(
+        std::fs::read_dir(&workspace)
+            .expect("read workspace")
+            .count(),
+        0,
+        "workspace directory must remain completely untouched"
+    );
+    let perms_file = state_dir.join("workspace-permissions.json");
+    assert!(
+        perms_file.exists(),
+        "workspace-permissions.json must be written"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&perms_file)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "workspace-permissions.json must be 0o600");
+    }
+
+    // In-memory state hot-reloaded immediately.
+    let saved = session.saved_workspace_permissions().clone();
+    assert_eq!(saved.network, Some(CapabilityPolicy::Allow));
+    assert_eq!(saved.extra_paths.len(), 1);
+    assert_eq!(saved.extra_paths[0].access, WorkspacePathAccess::Ro);
+    assert_eq!(
+        saved.review_notes,
+        vec!["Allow docs lookup for this repo".to_owned()]
+    );
+
+    // Deleting each saved rule updates disk and live state cleanly.
+    let saved_path = saved.extra_paths[0].path.clone();
+    session
+        .clear_saved_workspace_network()
+        .await
+        .expect("clear network");
+    session
+        .remove_saved_workspace_extra_path(&saved_path)
+        .await
+        .expect("remove extra path");
+    session
+        .remove_saved_workspace_review_note("Allow docs lookup for this repo")
+        .await
+        .expect("remove review note");
+    assert!(session.saved_workspace_permissions().is_empty());
+
+    // When process execution is externally managed (`local_process: None`),
+    // workspace persistence is hidden from the approval modal presentation and
+    // resolving `AllowWorkspace` falls back to `ApprovalScope::Session` so the
+    // active session does not lose the grant.
+    session.local_process = None;
+    assert!(
+        !session
+            .permission_review_presentation()
+            .can_persist_workspace
+    );
+    let ext_req = parse_permission_request(&PendingToolCall::new(
+        ToolCallId::new("call-ws-ext").expect("call id"),
+        ToolName::new("request_permissions").expect("tool name"),
+        ToolCallArguments::try_from(serde_json::json!({
+            "requested": { "network": true },
+            "for_action": { "command": "curl https://docs.rs", "cwd": "." }
+        }))
+        .expect("valid args"),
+    ))
+    .expect("valid permission request");
+    let source = Arc::clone(&session.permission_source);
+    let ext_review_task = tokio::spawn(async move {
+        source
+            .review(
+                ext_req,
+                PermissionAdmissionContext::new(CancellationToken::new()),
+            )
+            .await
+    });
+    let ext_review_request = session
+        .permission_requests
+        .recv()
+        .await
+        .expect("external review request");
+    let ext_view = session
+        .enqueue_permission_review(ext_review_request)
+        .expect("external review view");
+    assert!(!ext_view.allows_workspace_persistence);
+    let ext_outcome = session
+        .resolve_permission_review(
+            &ext_view.approval_id,
+            PermissionOptionAction::AllowWorkspace,
+            None,
+        )
+        .await
+        .expect("resolve without local process");
+    assert!(ext_outcome.warning.is_none());
+    match ext_review_task
+        .await
+        .expect("join ext review")
+        .expect("ext review resolved")
+    {
+        PermissionAdmissionDecision::Approved(review) => {
+            assert_eq!(review.approval_scope(), ApprovalScope::Session);
+        }
+        other => panic!("expected session approval fallback, got {other:?}"),
+    }
+
+    session.control.close().await.expect("close session");
 }

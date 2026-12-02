@@ -285,8 +285,89 @@ pub(super) async fn dispatch_effect(
             action,
             note,
         } => {
-            if let Some(next) = session.resolve_permission_review(&approval_id, action, note)? {
+            let outcome = session
+                .resolve_permission_review(&approval_id, action, note)
+                .await?;
+            if let Some(warning) = outcome.warning {
+                state.push_timeline_item(TimelineItem::Diagnostic {
+                    title: "Workspace permissions".to_owned(),
+                    body: warning,
+                });
+            }
+            state.sync_active_permission_grants(session.active_permission_grants());
+            state.sync_saved_workspace_permissions(session.saved_workspace_permissions().clone());
+            if let Some(next) = outcome.next_view {
                 state.open_permission_review_view(next);
+            }
+            Ok(None)
+        }
+        ControllerEffect::RefreshPermissions => {
+            state.sync_active_permission_grants(session.active_permission_grants());
+            state.sync_saved_workspace_permissions(session.saved_workspace_permissions().clone());
+            Ok(None)
+        }
+        ControllerEffect::RevokeSessionGrant(id) => {
+            match session.revoke_session_grant(id) {
+                Ok(true) => {
+                    state.sync_active_permission_grants(session.active_permission_grants());
+                    state.set_settings_notice(Some("Session grant revoked".to_owned()));
+                }
+                Ok(false) => {
+                    state.sync_active_permission_grants(session.active_permission_grants());
+                }
+                Err(error) => {
+                    state.set_settings_notice(Some(format!("Revoke failed: {error}")));
+                }
+            }
+            Ok(None)
+        }
+        ControllerEffect::ClearSessionGrants => {
+            match session.clear_session_grants() {
+                Ok(()) => {
+                    state.sync_active_permission_grants(session.active_permission_grants());
+                    state.set_settings_notice(Some("Cleared all active session grants".to_owned()));
+                }
+                Err(error) => {
+                    state.set_settings_notice(Some(format!("Clear failed: {error}")));
+                }
+            }
+            Ok(None)
+        }
+        ControllerEffect::RevokeReviewGuidance(id) => {
+            if session.revoke_review_guidance(id) {
+                state.set_settings_notice(Some("Session review note revoked".to_owned()));
+            }
+            state.sync_active_permission_grants(session.active_permission_grants());
+            Ok(None)
+        }
+        ControllerEffect::DeleteSavedWorkspacePermission(item) => {
+            use crate::tui::settings_permissions::SavedWorkspacePermissionItem;
+            let result = match &item {
+                SavedWorkspacePermissionItem::Network(_) => {
+                    session.clear_saved_workspace_network().await
+                }
+                SavedWorkspacePermissionItem::ExtraPath { path, .. } => {
+                    session.remove_saved_workspace_extra_path(path).await
+                }
+                SavedWorkspacePermissionItem::AllowedDomain(domain) => {
+                    session.remove_saved_workspace_domain(domain).await
+                }
+                SavedWorkspacePermissionItem::ReviewNote(note) => {
+                    session.remove_saved_workspace_review_note(note).await
+                }
+            };
+            match result {
+                Ok(()) => {
+                    state.sync_active_permission_grants(session.active_permission_grants());
+                    state.sync_saved_workspace_permissions(
+                        session.saved_workspace_permissions().clone(),
+                    );
+                    state
+                        .set_settings_notice(Some("Saved workspace permission deleted".to_owned()));
+                }
+                Err(error) => {
+                    state.set_settings_notice(Some(format!("Delete failed: {error}")));
+                }
             }
             Ok(None)
         }
@@ -441,6 +522,8 @@ pub(super) async fn dispatch_effect(
                 .map_err(unexpected)?;
             state.set_model_label(session.model_label.clone());
             state.set_reasoning_effort_label(session.reasoning_effort_label.clone());
+            state.sync_active_permission_grants(session.active_permission_grants());
+            state.sync_saved_workspace_permissions(session.saved_workspace_permissions().clone());
             Ok(None)
         }
         ControllerEffect::SetPlanMode { .. }

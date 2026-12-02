@@ -189,6 +189,7 @@ fn permission_options_note_fold_and_dialog_close_are_clickable() {
         triggers: Vec::new(),
         protected_target: false,
         allows_session_scope: true,
+        allows_workspace_persistence: false,
         is_high_risk: false,
         agent_reason: None,
         fallback: None,

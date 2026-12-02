@@ -245,7 +245,7 @@ impl PermissionReviewOverlay {
                 }
                 OverlayKeyResult::Consumed
             }
-            KeyCode::Char(digit @ '1'..='3') if plain_key => {
+            KeyCode::Char(digit @ '1'..='4') if plain_key => {
                 let index = (digit as u8 - b'1') as usize;
                 if index < option_count {
                     self.selected_option = index;
@@ -337,6 +337,8 @@ pub(crate) enum OverlayKeyResult {
         action: super::keymap::KeyAction,
         key: KeyEvent,
     },
+    RevokePermissionEntry(usize),
+    ActivatePermissionEntry(usize),
     ResolvePermission {
         approval_id: String,
         action: crate::permission_prompt::PermissionOptionAction,
@@ -454,6 +456,14 @@ impl Overlay {
     }
 
     pub(crate) fn handle_key(&mut self, key: KeyEvent) -> OverlayKeyResult {
+        self.handle_key_with_permission_count(key, 0)
+    }
+
+    pub(crate) fn handle_key_with_permission_count(
+        &mut self,
+        key: KeyEvent,
+        extra_permission_items: usize,
+    ) -> OverlayKeyResult {
         if key.code == KeyCode::Char('x')
             && key.modifiers.contains(KeyModifiers::ALT)
             && !matches!(self, Self::PermissionReview(_))
@@ -465,7 +475,7 @@ impl Overlay {
         match self {
             Self::CommandPalette(palette) => palette.handle_key(key),
             Self::CommandDetails(details) => details.handle_key(key),
-            Self::Settings(settings) => settings.handle_key(key),
+            Self::Settings(settings) => settings.handle_key_with_extra(key, extra_permission_items),
             Self::Skills(picker) => match picker.handle_key(key) {
                 super::skills_overlay::SkillsOverlayAction::Consumed => OverlayKeyResult::Consumed,
                 super::skills_overlay::SkillsOverlayAction::Close => OverlayKeyResult::Close,

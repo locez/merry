@@ -79,6 +79,7 @@ pub struct RuntimeBuilder {
     permission_review_mode: PermissionReviewMode,
     permission_review_rules: PermissionReviewRules,
     permission_review_guidance: Option<crate::SessionReviewGuidance>,
+    workspace_review_notes: Option<crate::WorkspaceReviewNotes>,
     permission_review_workspace_root: Option<PathBuf>,
     permission_actor: crate::PermissionActor,
     permission_admission_source: Option<Arc<dyn PermissionAdmissionSource>>,
@@ -132,6 +133,7 @@ impl RuntimeBuilder {
             permission_review_mode: PermissionReviewMode::DefaultForTrust,
             permission_review_rules: PermissionReviewRules::default(),
             permission_review_guidance: None,
+            workspace_review_notes: None,
             permission_review_workspace_root: None,
             permission_actor: crate::PermissionActor::MainAgent,
             permission_admission_source: None,
@@ -566,6 +568,15 @@ impl RuntimeBuilder {
         self
     }
 
+    /// Attaches a shared live workspace review notes handle so parent and child
+    /// subagent runtimes observe saved workspace review notes dynamically
+    /// without mutating the static cacheable system prompt prefix.
+    #[must_use]
+    pub fn workspace_review_notes(mut self, notes: crate::WorkspaceReviewNotes) -> Self {
+        self.workspace_review_notes = Some(notes);
+        self
+    }
+
     /// Sets the workspace root used for read-only harness environment probes
     /// (such as `git status` cleanliness) during AI permission review.
     #[must_use]
@@ -987,6 +998,7 @@ impl RuntimeBuilder {
                     actor: self.permission_actor,
                     recorded_decisions: RwLock::new(VecDeque::new()),
                     review_guidance: self.permission_review_guidance.unwrap_or_default(),
+                    workspace_review_notes: self.workspace_review_notes.unwrap_or_default(),
                     admission_source: RwLock::new(self.permission_admission_source),
                     session_permissions: self.session_permissions.unwrap_or_default(),
                 },

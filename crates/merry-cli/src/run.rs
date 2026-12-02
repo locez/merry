@@ -24,11 +24,13 @@ use crate::{
         HeadlessRunPersistence, headless_session_metadata, run_agent_loop_with_persistence,
     },
     runtime_config::{
-        host_path_policy_with_extra_denied, prepared_action_process_backend_options_with_overrides,
+        apply_workspace_permissions_to_backend_options, host_path_policy_with_extra_denied,
+        prepared_action_process_backend_options_with_overrides,
     },
     runtime_selection::{
         ResolvedRuntimeSelection, load_tui_preferences, resolve_runtime_selection,
     },
+    workspace_permissions::WorkspacePermissionsStore,
     workspace_trust::{self, TrustWorkspace},
 };
 use merry::coding::{AgentLoopResult, CodingSessionOpenError, CodingSessionOpenMode};
@@ -478,6 +480,13 @@ async fn run_with_herdr(
         .reasoning_effort()
         .map(|effort| effort.as_str().to_owned());
 
+    let workspace_permissions_store = WorkspacePermissionsStore::from_xdg_paths(&paths);
+    let workspace_permissions = workspace_permissions_store
+        .load_for_workspace_async(root.clone())
+        .await?;
+    let resolved_host_path_policy =
+        host_path_policy_with_extra_denied(merry_config, &denied_secret_paths)
+            .map_err(unexpected)?;
     let mut backend_options = prepared_action_process_backend_options_with_overrides(
         merry_config,
         effective_sandbox,
@@ -485,6 +494,8 @@ async fn run_with_herdr(
         &denied_secret_paths,
     )
     .await?;
+    backend_options =
+        apply_workspace_permissions_to_backend_options(backend_options, &workspace_permissions);
     if !workspace.writable {
         backend_options = backend_options.read_only_workspace();
     }
@@ -516,8 +527,7 @@ async fn run_with_herdr(
             .transpose()
             .map_err(unexpected)?
             .unwrap_or_default(),
-        host_path_policy: host_path_policy_with_extra_denied(merry_config, &denied_secret_paths)
-            .map_err(unexpected)?,
+        host_path_policy: resolved_host_path_policy.clone(),
         subagents: coding_subagents,
         workspace_tool_limits: None,
         workspace_writable: workspace.writable,
@@ -525,15 +535,23 @@ async fn run_with_herdr(
     let headless_reviewer = HeadlessPermissionReviewer::new()
         .with_herdr(herdr.handle())
         .with_program_status(program_status.clone())
-        .with_presentation(crate::permission_prompt::PermissionReviewPresentation::new(
-            Some(
-                crate::permission_prompt::PermissionSandboxSummary::from_mode(
-                    effective_sandbox,
-                    workspace.writable,
+        .with_workspace_persistence(
+            workspace_permissions_store,
+            root.clone(),
+            resolved_host_path_policy,
+        )
+        .with_presentation(
+            crate::permission_prompt::PermissionReviewPresentation::new(
+                Some(
+                    crate::permission_prompt::PermissionSandboxSummary::from_mode(
+                        effective_sandbox,
+                        workspace.writable,
+                    ),
                 ),
-            ),
-            matches!(effective_permission_mode, PermissionMode::Auto),
-        ));
+                matches!(effective_permission_mode, PermissionMode::Auto),
+            )
+            .with_workspace_persistence(true),
+        );
     let permission_policy = CodingPermissionPolicy::for_permission_mode(
         effective_permission_mode.coding_mode(),
         effective_auto_fallback.coding_fallback(),
@@ -555,6 +573,7 @@ async fn run_with_herdr(
         permission_review_rules,
         max_parallel_tool_calls,
     )?
+    .with_workspace_review_notes(workspace_permissions.review_notes.clone())
     .mcp_tools(mcp)
     .open(session_store.clone(), open_mode)
     .await

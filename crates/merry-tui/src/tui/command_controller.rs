@@ -83,6 +83,13 @@ pub(crate) fn run_palette_command(
             state.open_settings();
             ControllerEffect::None
         }
+        PaletteCommand::OpenPermissions => {
+            state.close_overlay();
+            state.open_settings_category(
+                crate::tui::settings_overlay::SettingsCategory::Permissions,
+            );
+            ControllerEffect::RefreshPermissions
+        }
         PaletteCommand::SwitchModel => {
             state.close_overlay();
             if let Some(alias) = state.active_or_first_provider_alias() {

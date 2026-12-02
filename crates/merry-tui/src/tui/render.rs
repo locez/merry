@@ -3,9 +3,7 @@
 use crate::{
     config::HeaderItemKind,
     tui::{
-        click_target::{
-            chip_line, status_action_label, status_actions, status_chips, truncate_columns,
-        },
+        click_target::{status_actions, status_chip_line, status_chips, truncate_columns},
         layout::{BottomPaneHeights, cockpit_layout},
         motion::{self, MotionClock},
         overlay_render,
@@ -323,12 +321,9 @@ fn render_status(frame: &mut Frame<'_>, state: &TuiState, region: Rect) {
         );
     }
     if let Some((_, first)) = chips.first() {
-        let labels = chips
-            .iter()
-            .map(|(action, _)| status_action_label(state, action))
-            .collect::<Vec<_>>();
+        let rendered_actions = chips.iter().map(|(action, _)| *action).collect::<Vec<_>>();
         frame.render_widget(
-            Paragraph::new(chip_line(state, &labels)).style(bg_style),
+            Paragraph::new(status_chip_line(state, &rendered_actions)).style(bg_style),
             Rect {
                 x: first.x,
                 y: region.y,

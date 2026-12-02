@@ -168,6 +168,13 @@ fn prepare_workspace(
     }))
 }
 
+/// Resolves the canonical Git repository root for `cwd`, or canonical `cwd`
+/// when outside a Git checkout. Shared by `workspace-trust.json` and
+/// `workspace-permissions.json` so subdirectory launches share one key.
+pub fn canonical_workspace_root(cwd: &Path) -> Result<PathBuf, CliError> {
+    trust_root(cwd)
+}
+
 fn trust_root(cwd: &Path) -> Result<PathBuf, CliError> {
     let start = cwd.canonicalize().map_err(|error| {
         unexpected(format!(

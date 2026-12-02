@@ -39,8 +39,10 @@ pub(crate) enum SettingsPointer {
     Back,
     Category(SettingsCategory),
     Item(SettingItem),
+    PermissionEntry { index: usize, revoke: bool },
     Choice(usize),
     ResetSelected,
+    RevokeSelectedPermission,
 }
 
 pub(crate) fn settings_uses_compact_layout(area: Rect) -> bool {
@@ -236,6 +238,12 @@ fn render_items_pane(
     two_column: bool,
 ) {
     if area.is_empty() {
+        return;
+    }
+    if settings.category() == SettingsCategory::Permissions {
+        super::settings_permissions::render_permissions_items_pane(
+            frame, state, settings, area, two_column,
+        );
         return;
     }
     let surface = modal_surface_style(state);
@@ -489,6 +497,9 @@ fn render_footer(
     }
     let surface = modal_surface_style(state);
     let selected = settings.selected_item();
+    let selected_managed = settings
+        .selected_permission_entry_index()
+        .and_then(|idx| state.managed_permission_items().into_iter().nth(idx));
 
     let mut lines = Vec::with_capacity(usize::from(area.height));
     if area.height >= 2 {
@@ -513,6 +524,11 @@ fn render_footer(
         } else if let Some(menu) = settings.choice_menu() {
             Line::from(Span::styled(
                 truncate_columns(menu.item().description(), usize::from(area.width)),
+                semantic_style(state, SemanticColor::Muted).patch(surface),
+            ))
+        } else if let Some(managed) = selected_managed.as_ref() {
+            Line::from(Span::styled(
+                truncate_columns(&managed.footer_description(), usize::from(area.width)),
                 semantic_style(state, SemanticColor::Muted).patch(surface),
             ))
         } else if let Some(item) = selected {
@@ -557,6 +573,10 @@ fn render_footer(
         && settings.choice_menu().is_none()
         && settings.focus() == SettingsFocus::Items
         && selected.is_some_and(|item| state.is_setting_overridden(item));
+    let can_revoke_managed = !settings.is_capturing_shortcut()
+        && settings.choice_menu().is_none()
+        && settings.focus() == SettingsFocus::Items
+        && selected_managed.is_some();
     let mut hint_spans = if settings.is_capturing_shortcut() {
         vec![
             Span::styled(
@@ -783,6 +803,17 @@ fn render_footer(
             chip_style = chip_style.bg(bg);
         }
         hint_spans.push(Span::styled("[r Reset]", chip_style));
+    } else if can_revoke_managed && let Some(managed) = selected_managed.as_ref() {
+        hint_spans.push(Span::styled(if two_column { "   " } else { "  " }, surface));
+        let mut chip_style =
+            semantic_style(state, SemanticColor::Error).add_modifier(Modifier::BOLD);
+        if let Some(bg) = state.theme().bg_color(SemanticColor::ChipBackground) {
+            chip_style = chip_style.bg(bg);
+        }
+        hint_spans.push(Span::styled(
+            format!("[Del {}]", managed.action_label()),
+            chip_style,
+        ));
     }
 
     lines.push(Line::from(hint_spans));
@@ -819,7 +850,7 @@ pub(crate) fn settings_pointer(
             return None;
         }
         if layout.items_pane.contains(position) {
-            return items_pane_pointer(settings, layout.items_pane, true, position);
+            return items_pane_pointer(state, settings, layout.items_pane, true, position);
         }
     } else if let Some(menu) = settings.choice_menu() {
         let (back_bar, body) = split_compact_back_header(layout.items_pane);
@@ -859,16 +890,13 @@ pub(crate) fn settings_pointer(
             return Some(SettingsPointer::Back);
         }
         if body.contains(position) {
-            return items_pane_pointer(settings, body, false, position);
+            return items_pane_pointer(state, settings, body, false, position);
         }
     }
 
     if layout.footer.contains(position)
         && settings.choice_menu().is_none()
         && settings.focus() == SettingsFocus::Items
-        && settings
-            .selected_item()
-            .is_some_and(|item| state.is_setting_overridden(item))
     {
         let hints_row = layout
             .footer
@@ -880,8 +908,23 @@ pub(crate) fn settings_pointer(
                 .footer
                 .x
                 .saturating_add(u16::try_from(UnicodeWidthStr::width(prefix)).unwrap_or(0));
-            if position.x >= chip_start && position.x < chip_start.saturating_add(9) {
-                return Some(SettingsPointer::ResetSelected);
+            if settings
+                .selected_item()
+                .is_some_and(|item| state.is_setting_overridden(item))
+            {
+                if position.x >= chip_start && position.x < chip_start.saturating_add(9) {
+                    return Some(SettingsPointer::ResetSelected);
+                }
+            } else if let Some(managed_idx) = settings.selected_permission_entry_index()
+                && let Some(managed) = state.managed_permission_items().get(managed_idx)
+            {
+                let chip_width = u16::try_from(UnicodeWidthStr::width(
+                    format!("[Del {}]", managed.action_label()).as_str(),
+                ))
+                .unwrap_or(12);
+                if position.x >= chip_start && position.x < chip_start.saturating_add(chip_width) {
+                    return Some(SettingsPointer::RevokeSelectedPermission);
+                }
             }
         }
     }
@@ -890,11 +933,17 @@ pub(crate) fn settings_pointer(
 }
 
 fn items_pane_pointer(
+    state: &TuiState,
     settings: &SettingsOverlay,
     area: Rect,
     two_column: bool,
     position: Position,
 ) -> Option<SettingsPointer> {
+    if settings.category() == SettingsCategory::Permissions {
+        return super::settings_permissions::permissions_items_pane_pointer(
+            state, settings, area, two_column, position,
+        );
+    }
     let items = settings.category().items();
     if items.is_empty() {
         return None;

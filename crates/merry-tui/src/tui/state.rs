@@ -118,6 +118,8 @@ pub(crate) struct TuiState {
     overlays: OverlayState,
     preferences: TuiPreferences,
     settings_defaults: TuiSettingsDefaults,
+    active_permission_grants: merry::permissions::ActivePermissionGrants,
+    saved_workspace_permissions: crate::workspace_permissions::WorkspacePermissions,
     plan: PlanUiState,
     comments: comments::CommentSession,
 }
@@ -222,8 +224,60 @@ impl TuiState {
             overlays: OverlayState::default(),
             preferences: TuiPreferences::default(),
             settings_defaults: TuiSettingsDefaults::default(),
+            active_permission_grants: merry::permissions::ActivePermissionGrants::default(),
+            saved_workspace_permissions:
+                crate::workspace_permissions::WorkspacePermissions::default(),
             plan: PlanUiState::default(),
             comments: comments::CommentSession::default(),
+        }
+    }
+
+    pub(crate) fn active_permission_grants(&self) -> &merry::permissions::ActivePermissionGrants {
+        &self.active_permission_grants
+    }
+
+    pub(crate) fn saved_workspace_permissions(
+        &self,
+    ) -> &crate::workspace_permissions::WorkspacePermissions {
+        &self.saved_workspace_permissions
+    }
+
+    pub(crate) fn sync_active_permission_grants(
+        &mut self,
+        grants: merry::permissions::ActivePermissionGrants,
+    ) {
+        self.active_permission_grants = grants;
+        self.clamp_permissions_settings_selection();
+    }
+
+    pub(crate) fn sync_saved_workspace_permissions(
+        &mut self,
+        saved: crate::workspace_permissions::WorkspacePermissions,
+    ) {
+        self.saved_workspace_permissions = saved;
+        self.clamp_permissions_settings_selection();
+    }
+
+    pub(crate) fn managed_permission_items(
+        &self,
+    ) -> Vec<crate::tui::settings_permissions::PermissionManagedItem> {
+        crate::tui::settings_permissions::managed_permission_items(self)
+    }
+
+    pub(crate) fn managed_permission_item_count(&self) -> usize {
+        self.managed_permission_items().len()
+    }
+
+    pub(crate) fn elevated_permission_badge_label(&self) -> Option<String> {
+        crate::tui::settings_permissions::elevated_permission_badge_label(
+            &self.active_permission_grants,
+        )
+    }
+
+    fn clamp_permissions_settings_selection(&mut self) {
+        let extra = self.managed_permission_item_count();
+        if let Some(crate::tui::overlay::Overlay::Settings(settings)) = self.overlay_mut() {
+            settings.clamp_selection(extra);
         }
     }
 

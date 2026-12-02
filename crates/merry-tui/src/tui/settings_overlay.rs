@@ -172,10 +172,45 @@ impl SettingsOverlay {
 
     pub(crate) fn selected_item(&self) -> Option<SettingItem> {
         let items = self.category.items();
-        if items.is_empty() {
+        if items.is_empty()
+            || (self.category == SettingsCategory::Permissions && self.selected >= items.len())
+        {
             None
         } else {
             Some(items[self.selected.min(items.len() - 1)])
+        }
+    }
+
+    pub(crate) fn selected_permission_entry_index(&self) -> Option<usize> {
+        if self.category != SettingsCategory::Permissions {
+            return None;
+        }
+        let static_len = self.category.items().len();
+        self.selected.checked_sub(static_len)
+    }
+
+    pub(crate) fn select_permission_entry(&mut self, managed_index: usize, extra_items: usize) {
+        self.category = SettingsCategory::Permissions;
+        self.focus = SettingsFocus::Items;
+        self.choice_menu = None;
+        self.capturing_shortcut = None;
+        let static_len = SettingsCategory::Permissions.items().len();
+        let max_index = static_len.saturating_add(extra_items).saturating_sub(1);
+        self.selected = static_len.saturating_add(managed_index).min(max_index);
+        self.notice = None;
+    }
+
+    pub(crate) fn clamp_selection(&mut self, extra_permission_items: usize) {
+        let extra = if self.category == SettingsCategory::Permissions {
+            extra_permission_items
+        } else {
+            0
+        };
+        let total = self.category.items().len().saturating_add(extra);
+        if total == 0 {
+            self.selected = 0;
+        } else {
+            self.selected = self.selected.min(total - 1);
         }
     }
 
@@ -240,7 +275,11 @@ impl SettingsOverlay {
         }
     }
 
-    pub(crate) fn handle_key(&mut self, key: KeyEvent) -> OverlayKeyResult {
+    pub(crate) fn handle_key_with_extra(
+        &mut self,
+        key: KeyEvent,
+        extra_permission_items: usize,
+    ) -> OverlayKeyResult {
         if let Some(editor) = self.inline_editor.as_mut() {
             return match key.code {
                 KeyCode::Esc => {
@@ -352,14 +391,44 @@ impl SettingsOverlay {
         }
 
         let items = self.category.items();
-        if items.is_empty() {
+        let extra = if self.category == SettingsCategory::Permissions {
+            extra_permission_items
+        } else {
+            0
+        };
+        let total_items = items.len().saturating_add(extra);
+        if total_items == 0 {
             return OverlayKeyResult::Consumed;
         }
-        let selected_item = items[self.selected.min(items.len() - 1)];
+        let clamped_selected = self.selected.min(total_items - 1);
+        self.selected = clamped_selected;
+
+        if self.category == SettingsCategory::Permissions && clamped_selected >= items.len() {
+            let managed_index = clamped_selected - items.len();
+            return match key.code {
+                KeyCode::Down => {
+                    self.selected = (self.selected + 1).min(total_items - 1);
+                    self.notice = None;
+                    OverlayKeyResult::Consumed
+                }
+                KeyCode::Up => {
+                    self.selected = self.selected.saturating_sub(1);
+                    self.notice = None;
+                    OverlayKeyResult::Consumed
+                }
+                KeyCode::Backspace | KeyCode::Delete => {
+                    OverlayKeyResult::RevokePermissionEntry(managed_index)
+                }
+                KeyCode::Enter => OverlayKeyResult::ActivatePermissionEntry(managed_index),
+                _ => OverlayKeyResult::Consumed,
+            };
+        }
+
+        let selected_item = items[clamped_selected];
 
         match key.code {
             KeyCode::Down => {
-                self.selected = (self.selected + 1).min(items.len() - 1);
+                self.selected = (self.selected + 1).min(total_items - 1);
                 self.notice = None;
                 OverlayKeyResult::Consumed
             }

@@ -374,6 +374,11 @@ pub(crate) enum ControllerEffect {
         action: crate::permission_prompt::PermissionOptionAction,
         note: Option<String>,
     },
+    RefreshPermissions,
+    RevokeSessionGrant(merry::permissions::SessionGrantId),
+    ClearSessionGrants,
+    RevokeReviewGuidance(merry::permissions::ReviewGuidanceId),
+    DeleteSavedWorkspacePermission(crate::tui::settings_permissions::SavedWorkspacePermissionItem),
     NewSession,
     ResumeSession,
     CompactContext {
@@ -533,6 +538,8 @@ pub(crate) async fn run_controller(
     let run_result: Result<ControllerExit, CliError> = async {
         state.update_subagent_activity(&session.subagent_activity.borrow().clone());
         state.sync_background_processes(session.handle().background_processes());
+        state.sync_active_permission_grants(session.active_permission_grants());
+        state.sync_saved_workspace_permissions(session.saved_workspace_permissions().clone());
         let mut refresh_interval = new_refresh_interval();
         refresh_interval.tick().await;
         render_once(terminal, &mut state)?;
@@ -729,6 +736,9 @@ pub(crate) async fn run_controller(
                             if tool_finished {
                                 state.sync_background_processes(
                                     session.handle().background_processes(),
+                                );
+                                state.sync_active_permission_grants(
+                                    session.active_permission_grants(),
                                 );
                                 if !session.is_metadata_written() {
                                     session

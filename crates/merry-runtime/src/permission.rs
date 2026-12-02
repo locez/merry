@@ -34,9 +34,13 @@ pub use channel::{
     PermissionReviewResponseError,
 };
 pub(crate) use environment::{PermissionReviewEnvironmentMetadata, probe_environment_metadata};
-pub(crate) use guidance::{MAX_RECORDED_PERMISSION_DECISIONS, RecordedPermissionDecision};
+pub(crate) use guidance::{
+    MAX_RECORDED_PERMISSION_DECISIONS, RecordedPermissionDecision,
+    render_workspace_review_note_json_line,
+};
 pub use guidance::{
-    MAX_SESSION_REVIEW_GUIDANCE, ReviewGuidanceDecision, ReviewGuidanceEntry, SessionReviewGuidance,
+    MAX_SESSION_REVIEW_GUIDANCE, ReviewGuidanceDecision, ReviewGuidanceEntry, ReviewGuidanceId,
+    SessionReviewGuidance, WorkspaceReviewNotes,
 };
 pub(crate) use input::{
     RequestedCapabilitiesInput, normalize_requested_capabilities, normalize_requested_path,
@@ -52,6 +56,65 @@ pub(crate) use payload::{
 };
 pub(crate) use request_json::permission_request_fingerprint_json;
 pub(crate) use review::ModelBackedPermissionAdmissionSource;
+
+/// Point-in-time snapshot of all active session-scoped permission grants and
+/// user-authored review guidance retained by a runtime session.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ActivePermissionGrants {
+    grants: Vec<crate::SessionPermissionGrant>,
+    review_guidance: Vec<ReviewGuidanceEntry>,
+}
+
+impl ActivePermissionGrants {
+    /// Creates an active permission snapshot from session grants and review notes.
+    #[must_use]
+    pub fn new(
+        grants: Vec<crate::SessionPermissionGrant>,
+        review_guidance: Vec<ReviewGuidanceEntry>,
+    ) -> Self {
+        Self {
+            grants,
+            review_guidance,
+        }
+    }
+
+    /// Returns all active revocable session capability grants.
+    #[must_use]
+    pub fn grants(&self) -> &[crate::SessionPermissionGrant] {
+        &self.grants
+    }
+
+    /// Returns all active revocable session review guidance entries.
+    #[must_use]
+    pub fn review_guidance(&self) -> &[ReviewGuidanceEntry] {
+        &self.review_guidance
+    }
+
+    /// Returns whether outbound network access is actively granted in this session.
+    #[must_use]
+    pub fn has_elevated_network(&self) -> bool {
+        self.grants
+            .iter()
+            .any(|grant| matches!(grant.kind(), crate::SessionPermissionGrantKind::Network))
+    }
+
+    /// Returns whether any host integration is actively granted in this session.
+    #[must_use]
+    pub fn has_elevated_host_integrations(&self) -> bool {
+        self.grants.iter().any(|grant| {
+            matches!(
+                grant.kind(),
+                crate::SessionPermissionGrantKind::HostIntegration(_)
+            )
+        })
+    }
+
+    /// Returns whether no session grants or session review notes are active.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.grants.is_empty() && self.review_guidance.is_empty()
+    }
+}
 
 /// User-trusted custom rules and environment notes for AI permission review.
 ///
@@ -439,6 +502,30 @@ impl PermissionRequest {
             return false;
         }
         !self.requested.is_empty() || !self.triggers.is_empty()
+    }
+
+    /// Returns whether this request is eligible for explicit per-workspace
+    /// persistence in `$XDG_STATE_HOME/merry/workspace-permissions.json`.
+    ///
+    /// Protected targets (`providers/`, `MERRY_API_KEY_FILE`, sandboxed
+    /// `config.toml`/`state/`), `.git` metadata, action-review triggers, and
+    /// host integrations are never eligible for per-workspace persistence.
+    #[must_use]
+    pub fn allows_workspace_persistence(&self) -> bool {
+        if !self.allows_session_scope()
+            || self.review_only
+            || !self.triggers.is_empty()
+            || self.requested.is_empty()
+        {
+            return false;
+        }
+        self.requested.iter().all(|capability| match capability {
+            RequestedCapability::Network => true,
+            RequestedCapability::Path(path) => {
+                path.access() != PathAccess::Deny && !is_git_metadata_path_str(path.path())
+            }
+            RequestedCapability::HostIntegration(_) => false,
+        })
     }
 
     /// Returns whether this request is classified as high-risk (and should

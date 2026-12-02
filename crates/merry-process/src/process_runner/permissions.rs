@@ -766,6 +766,22 @@ fn merged_path_rule(
         return (right_access, right_source);
     }
 
+    // Built-in ProductReadOnly protection beats saved workspace paths so a
+    // hand-edited workspace-permissions.json can never escalate writes into
+    // `$XDG_CONFIG_HOME/merry` or `$XDG_STATE_HOME/merry`.
+    if left_access == PathAccess::ReadOnly
+        && left_source == PathAccessRuleSource::ProductReadOnly
+        && right_source == PathAccessRuleSource::WorkspacePermissions
+    {
+        return (left_access, left_source);
+    }
+    if right_access == PathAccess::ReadOnly
+        && right_source == PathAccessRuleSource::ProductReadOnly
+        && left_source == PathAccessRuleSource::WorkspacePermissions
+    {
+        return (right_access, right_source);
+    }
+
     let left_is_reviewed_write = left_access == PathAccess::ReadWrite
         && left_source == PathAccessRuleSource::PermissionReview;
     let right_is_reviewed_write = right_access == PathAccess::ReadWrite

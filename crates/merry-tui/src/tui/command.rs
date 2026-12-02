@@ -4,6 +4,7 @@ use merry::profiles::CodingWorkflowCommand;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PaletteCommand {
     OpenSettings,
+    OpenPermissions,
     SwitchModel,
     OpenProviders,
     ShowShortcuts,
@@ -126,6 +127,17 @@ const COMMANDS: &[CommandSpec] = &[
     CommandSpec::new(PaletteCommand::OpenSettings, "Merry", "Settings", None)
         .with_slash("settings", "Open settings")
         .with_slash_aliases(&["config"]),
+    CommandSpec::new(
+        PaletteCommand::OpenPermissions,
+        "Merry",
+        "Permissions",
+        None,
+    )
+    .with_slash(
+        "permissions",
+        "Inspect and revoke active grants and saved workspace permissions",
+    )
+    .with_slash_aliases(&["perms"]),
     CommandSpec::new(PaletteCommand::SwitchModel, "Merry", "Switch model", None)
         .with_slash("model", "Switch model for the active provider"),
     CommandSpec::new(PaletteCommand::OpenProviders, "Merry", "Providers", None)
@@ -368,12 +380,13 @@ pub(crate) fn slash_help_body(keymap: &Keymap) -> String {
     ];
     #[cfg(feature = "web")]
     lines.push(
-        "Config    /model · /providers · /settings (/config) · /shortcuts · /web · /help"
+        "Config    /model · /providers · /permissions · /settings (/config) · /shortcuts · /web · /help"
             .to_owned(),
     );
     #[cfg(not(feature = "web"))]
     lines.push(
-        "Config    /model · /providers · /settings (/config) · /shortcuts · /help".to_owned(),
+        "Config    /model · /providers · /permissions · /settings (/config) · /shortcuts · /help"
+            .to_owned(),
     );
     lines.push("Type / to search commands with descriptions.".to_owned());
     lines.push(format!(

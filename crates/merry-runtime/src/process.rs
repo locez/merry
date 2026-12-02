@@ -42,6 +42,7 @@ pub use output::{ProcessOutputEnvelope, ProcessOutputStream};
 pub use session_permissions::{
     PreparedProcessPermission, ProcessPathGrant, ProcessPathGrantConstraint,
     ProcessSessionPermissionSnapshot, ProcessSessionPermissionView, ProcessSessionPermissions,
+    SessionGrantId, SessionPermissionGrant, SessionPermissionGrantKind,
     SessionPermissionedProcessRunnerFactory,
 };
 pub use validation::ProcessActionError;

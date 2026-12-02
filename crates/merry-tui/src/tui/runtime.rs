@@ -17,7 +17,8 @@ use crate::provider_config::{
     build_coding_subagents_config, runtime_provider_bundle_from_config_with_overrides,
 };
 use crate::runtime_config::{
-    host_path_policy, main_reasoning_effort, prepared_action_process_backend_options_with_overrides,
+    apply_workspace_permissions_to_backend_options, host_path_policy, main_reasoning_effort,
+    prepared_action_process_backend_options_with_overrides,
 };
 use crate::runtime_selection::{
     automatic_compaction_with_preferences, context_window_tokens_with_preferences,
@@ -27,6 +28,7 @@ use crate::tui::config::{TuiFlagOverrides, TuiProviderConfig};
 use crate::tui::preferences::{TuiPermissionPreferences, TuiPreferences};
 use crate::tui::session_list::{TuiSessionMetadata, TuiSessionStore, now_unix_ms};
 use crate::tui::session_picker::SessionPickerSelection;
+use crate::workspace_permissions::{WorkspacePermissions, WorkspacePermissionsStore};
 use merry::InteractiveSettingsUpdate;
 use merry::coding::{
     AgentLoopControl, AgentLoopInput, CodingSession, CodingSessionHandle, CodingSessionOpenError,
@@ -108,10 +110,22 @@ pub(crate) struct TuiRuntimeSession {
     configured_auto_fallback: AutoFallback,
     provider_source: TuiProviderSource,
     local_process: Option<LocalProcessController>,
+    host_path_policy: merry::paths::HostPathPolicy,
+    workspace_permissions_store: WorkspacePermissionsStore,
+    workspace_permissions: WorkspacePermissions,
     last_applied_preferences: TuiPreferences,
     permission_source: Arc<ChannelPermissionAdmissionSource>,
     pub(crate) permission_requests: mpsc::Receiver<PermissionReviewRequest>,
     pending_permission_reviews: VecDeque<PermissionReviewRequest>,
+}
+
+/// Outcome of resolving one pending permission review in the TUI runtime.
+pub(crate) struct PermissionResolutionOutcome {
+    /// Next queued permission review to present, when more are waiting.
+    pub(crate) next_view: Option<crate::permission_prompt::PermissionReviewView>,
+    /// Optional non-fatal warning when workspace persistence failed while
+    /// falling back to session approval.
+    pub(crate) warning: Option<String>,
 }
 
 pub(crate) struct TuiSessionLaunch {
@@ -196,6 +210,12 @@ pub(crate) async fn start_tui_runtime_session(
     let state_store = session_store.session_state_store();
     metadata.model = Some(model_label.clone());
     metadata.reasoning_effort = reasoning_effort_label.clone();
+    let xdg_paths = crate::config::XdgPaths::from_env().map_err(unexpected)?;
+    let workspace_permissions_store = WorkspacePermissionsStore::from_xdg_paths(&xdg_paths);
+    let workspace_permissions = workspace_permissions_store
+        .load_for_workspace_async(workspace_root.clone())
+        .await?;
+    let resolved_host_path_policy = host_path_policy(merry_config).map_err(unexpected)?;
     let mut backend_options = prepared_action_process_backend_options_with_overrides(
         merry_config,
         sandbox_mode,
@@ -203,6 +223,8 @@ pub(crate) async fn start_tui_runtime_session(
         &[],
     )
     .await?;
+    backend_options =
+        apply_workspace_permissions_to_backend_options(backend_options, &workspace_permissions);
     if !workspace_writable {
         backend_options = backend_options.read_only_workspace();
     }
@@ -249,7 +271,7 @@ pub(crate) async fn start_tui_runtime_session(
             .transpose()
             .map_err(unexpected)?
             .unwrap_or_default(),
-        host_path_policy: host_path_policy(merry_config).map_err(unexpected)?,
+        host_path_policy: resolved_host_path_policy.clone(),
         subagents: coding_subagents,
         workspace_tool_limits: None,
         workspace_writable,
@@ -280,6 +302,7 @@ pub(crate) async fn start_tui_runtime_session(
         max_parallel_tool_calls,
     )
     .map_err(CliError::from)?
+    .with_workspace_review_notes(workspace_permissions.review_notes.clone())
     .mcp_tools(mcp)
     .open(state_store, open_mode)
     .await
@@ -370,6 +393,9 @@ pub(crate) async fn start_tui_runtime_session(
             ),
             sandbox_config_dirty: false,
         }),
+        host_path_policy: resolved_host_path_policy,
+        workspace_permissions_store,
+        workspace_permissions,
         last_applied_preferences: preferences.clone(),
         permission_source,
         permission_requests,
@@ -414,6 +440,81 @@ impl TuiRuntimeSession {
             ),
             matches!(effective_permission_mode, PermissionMode::Auto),
         )
+        .with_workspace_persistence(self.local_process.is_some())
+    }
+
+    pub(crate) fn active_permission_grants(&self) -> merry::permissions::ActivePermissionGrants {
+        self.session.handle().active_permission_grants()
+    }
+
+    pub(crate) fn saved_workspace_permissions(&self) -> &WorkspacePermissions {
+        &self.workspace_permissions
+    }
+
+    pub(crate) fn revoke_session_grant(
+        &self,
+        id: merry::permissions::SessionGrantId,
+    ) -> Result<bool, CliError> {
+        self.session
+            .handle()
+            .revoke_session_grant(id)
+            .map_err(unexpected)
+    }
+
+    pub(crate) fn clear_session_grants(&self) -> Result<(), CliError> {
+        self.session
+            .handle()
+            .clear_session_grants()
+            .map_err(unexpected)
+    }
+
+    pub(crate) fn revoke_review_guidance(&self, id: merry::permissions::ReviewGuidanceId) -> bool {
+        self.session.handle().revoke_review_guidance(id)
+    }
+
+    pub(crate) async fn remove_saved_workspace_extra_path(
+        &mut self,
+        path: &std::path::Path,
+    ) -> Result<(), CliError> {
+        let updated = self
+            .workspace_permissions_store
+            .remove_extra_path_async(self.workspace_root.clone(), path.to_path_buf())
+            .await?;
+        let _ = self.reload_workspace_permissions(updated).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn clear_saved_workspace_network(&mut self) -> Result<(), CliError> {
+        let updated = self
+            .workspace_permissions_store
+            .clear_network_async(self.workspace_root.clone())
+            .await?;
+        let _ = self.reload_workspace_permissions(updated).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn remove_saved_workspace_domain(
+        &mut self,
+        domain: &str,
+    ) -> Result<(), CliError> {
+        let updated = self
+            .workspace_permissions_store
+            .remove_allowed_domain_async(self.workspace_root.clone(), domain.to_owned())
+            .await?;
+        let _ = self.reload_workspace_permissions(updated).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn remove_saved_workspace_review_note(
+        &mut self,
+        note: &str,
+    ) -> Result<(), CliError> {
+        let updated = self
+            .workspace_permissions_store
+            .remove_review_note_async(self.workspace_root.clone(), note.to_owned())
+            .await?;
+        let _ = self.reload_workspace_permissions(updated).await?;
+        Ok(())
     }
 
     pub(crate) fn enqueue_permission_review(
@@ -457,14 +558,17 @@ impl TuiRuntimeSession {
         })
     }
 
-    pub(crate) fn resolve_permission_review(
+    pub(crate) async fn resolve_permission_review(
         &mut self,
         approval_id: &str,
         action: crate::permission_prompt::PermissionOptionAction,
         note: Option<String>,
-    ) -> Result<Option<crate::permission_prompt::PermissionReviewView>, CliError> {
+    ) -> Result<PermissionResolutionOutcome, CliError> {
         let Some(request) = self.pending_permission_reviews.pop_front() else {
-            return Ok(None);
+            return Ok(PermissionResolutionOutcome {
+                next_view: None,
+                warning: None,
+            });
         };
         if request.approval_id() != approval_id {
             self.pending_permission_reviews.push_front(request);
@@ -472,6 +576,7 @@ impl TuiRuntimeSession {
                 "permission review overlay did not match pending request",
             ));
         }
+        let mut warning = None;
         let result = match action {
             crate::permission_prompt::PermissionOptionAction::AllowOnce => request
                 .approve_with_scope_and_note(
@@ -485,6 +590,51 @@ impl TuiRuntimeSession {
                     "Approved for session by the Merry permission review UI.",
                     note,
                 ),
+            crate::permission_prompt::PermissionOptionAction::AllowWorkspace => {
+                match self
+                    .workspace_permissions_store
+                    .record_approved_request_async(
+                        self.workspace_root.clone(),
+                        request.request().clone(),
+                        note.clone(),
+                        self.host_path_policy.clone(),
+                    )
+                    .await
+                {
+                    Ok(updated) => match self.reload_workspace_permissions(updated).await {
+                        Ok(true) => request.approve_with_scope_and_note(
+                            merry::permissions::ApprovalScope::Once,
+                            "Approved and saved for this workspace by the Merry permission review UI.",
+                            None,
+                        ),
+                        Ok(false) => request.approve_with_scope_and_note(
+                            merry::permissions::ApprovalScope::Session,
+                            "Approved and saved for this workspace by the Merry permission review UI.",
+                            None,
+                        ),
+                        Err(error) => {
+                            warning = Some(format!(
+                                "Saved to workspace-permissions.json, but live sandbox reload failed (falling back to session grant): {error}"
+                            ));
+                            request.approve_with_scope_and_note(
+                                merry::permissions::ApprovalScope::Session,
+                                "Approved for session by the Merry permission review UI.",
+                                note,
+                            )
+                        }
+                    },
+                    Err(error) => {
+                        warning = Some(format!(
+                            "Could not save workspace permission (approved for this session only): {error}"
+                        ));
+                        request.approve_with_scope_and_note(
+                            merry::permissions::ApprovalScope::Session,
+                            "Approved for session by the Merry permission review UI.",
+                            note,
+                        )
+                    }
+                }
+            }
             crate::permission_prompt::PermissionOptionAction::Deny => {
                 request.deny_with_note("Rejected by the Merry permission review UI.", note)
             }
@@ -492,10 +642,11 @@ impl TuiRuntimeSession {
         result.map_err(unexpected)?;
         let presentation = self.permission_review_presentation();
         let total = self.pending_permission_reviews.len();
-        Ok(self
+        let next_view = self
             .pending_permission_reviews
             .front()
-            .map(|front| permission_review_view(front, total, presentation)))
+            .map(|front| permission_review_view(front, total, presentation));
+        Ok(PermissionResolutionOutcome { next_view, warning })
     }
 
     pub(crate) fn replace_config(&mut self, config: MerryConfig) {

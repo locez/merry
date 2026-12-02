@@ -14,7 +14,10 @@ use crate::{
     },
     config::MerryConfig,
     provider_config::{RuntimeProviderBundle, runtime_provider_bundle_from_config_with_overrides},
-    runtime_config::prepared_action_process_backend_options_with_overrides,
+    runtime_config::{
+        apply_workspace_permissions_to_backend_options,
+        prepared_action_process_backend_options_with_overrides,
+    },
     runtime_selection::{
         automatic_compaction_with_preferences, context_window_tokens_with_preferences,
         max_parallel_tool_calls_with_preferences, subagents_with_preferences,
@@ -25,6 +28,7 @@ use crate::{
         session_list::TuiSessionStore,
         session_picker::SessionPickerSelection,
     },
+    workspace_permissions::{WorkspacePermissions, WorkspacePermissionsStore},
 };
 use merry::{
     InteractivePrimaryModel, InteractiveProcessExecutionUpdate, InteractiveSettingsUpdate,
@@ -65,11 +69,18 @@ pub(crate) async fn start_tui_runtime_session_with_config(
     metadata.reasoning_effort = reasoning_effort_label.clone();
 
     let configured_sandbox_mode = config.process().default_sandbox_mode();
+    let workspace_permissions_store = WorkspacePermissionsStore::in_state_dir(config.state_dir());
+    let workspace_permissions = workspace_permissions_store
+        .load_for_workspace_async(workspace_root.clone())
+        .await?;
+    let direct_host_path_policy =
+        HostPathPolicy::new().extend_product_readonly([config.state_dir().to_path_buf()]);
     let (process_backend, local_process) = build_process_backend(
         config.process(),
         &workspace_root,
         workspace_writable,
         preferences,
+        &workspace_permissions,
     )?;
 
     let (permission_source, permission_requests) = PermissionReviewChannel::new(8).into_parts();
@@ -111,7 +122,7 @@ pub(crate) async fn start_tui_runtime_session_with_config(
         approval_review: provider_cfg.approval_review().cloned(),
         context_window_tokens,
         skill_roots: Vec::new(),
-        host_path_policy: HostPathPolicy::new(),
+        host_path_policy: direct_host_path_policy.clone(),
         subagents: coding_subagents,
         workspace_tool_limits: None,
         workspace_writable,
@@ -137,6 +148,7 @@ pub(crate) async fn start_tui_runtime_session_with_config(
         config.memory_dir(),
     )
     .map_err(CliError::from)?
+    .with_workspace_review_notes(workspace_permissions.review_notes.clone())
     .mcp_tools(mcp)
     .open(state_store, open_mode)
     .await
@@ -218,6 +230,9 @@ pub(crate) async fn start_tui_runtime_session_with_config(
         configured_auto_fallback: config.auto_fallback(),
         provider_source: TuiProviderSource::Configured(provider_cfg),
         local_process,
+        host_path_policy: direct_host_path_policy,
+        workspace_permissions_store,
+        workspace_permissions,
         last_applied_preferences: preferences.clone(),
         permission_source,
         permission_requests,
@@ -285,6 +300,10 @@ impl TuiRuntimeSession {
                 &[],
             )
             .await?;
+            backend_options = apply_workspace_permissions_to_backend_options(
+                backend_options,
+                &self.workspace_permissions,
+            );
             if !self.workspace_writable {
                 backend_options = backend_options.read_only_workspace();
             }
@@ -300,6 +319,7 @@ impl TuiRuntimeSession {
                 &self.workspace_root,
                 effective_sandbox,
                 backend_options,
+                true,
             )?);
         }
         self.control
@@ -361,6 +381,82 @@ impl TuiRuntimeSession {
             .with_permission_admission_source(Arc::clone(&self.permission_source)
                 as Arc<dyn merry::permissions::PermissionAdmissionSource>)
             .with_permission_review_mode(review_mode))
+    }
+
+    pub(super) async fn reload_workspace_permissions(
+        &mut self,
+        next: WorkspacePermissions,
+    ) -> Result<bool, CliError> {
+        let mut update = InteractiveSettingsUpdate::default();
+        let mut needs_update = false;
+
+        match (&self.provider_source, self.local_process.as_ref()) {
+            (
+                TuiProviderSource::CliConfig(merry_config),
+                Some(LocalProcessController::CliConfig {
+                    live_process_backend,
+                    active_sandbox,
+                    ..
+                }),
+            ) => {
+                let mut backend_options = prepared_action_process_backend_options_with_overrides(
+                    Some(merry_config),
+                    active_sandbox.sandbox_mode,
+                    &self.last_applied_preferences.permissions,
+                    &[],
+                )
+                .await?;
+                backend_options =
+                    apply_workspace_permissions_to_backend_options(backend_options, &next);
+                if !self.workspace_writable {
+                    backend_options = backend_options.read_only_workspace();
+                }
+                update = update.with_process_execution(replace_live_process_execution(
+                    live_process_backend,
+                    &self.workspace_root,
+                    active_sandbox.sandbox_mode,
+                    backend_options,
+                    false,
+                )?);
+                needs_update = true;
+            }
+            (
+                _,
+                Some(LocalProcessController::Direct {
+                    live_process_backend,
+                    base_options,
+                    active_sandbox,
+                }),
+            ) => {
+                let options = apply_local_process_options(
+                    base_options.as_ref().clone(),
+                    self.workspace_writable,
+                    &self.last_applied_preferences.permissions,
+                    &next,
+                );
+                update = update.with_process_execution(replace_live_process_execution(
+                    live_process_backend,
+                    &self.workspace_root,
+                    active_sandbox.sandbox_mode,
+                    options,
+                    false,
+                )?);
+                needs_update = true;
+            }
+            _ => {}
+        }
+
+        if needs_update {
+            self.control
+                .update_settings(update)
+                .await
+                .map_err(unexpected)?;
+        }
+        self.session
+            .handle()
+            .set_workspace_review_notes(next.review_notes.clone());
+        self.workspace_permissions = next;
+        Ok(needs_update)
     }
 
     fn record_applied_preferences(
@@ -427,12 +523,14 @@ async fn apply_configured_preferences(
                 base_options.as_ref().clone(),
                 session.workspace_writable,
                 &preferences.permissions,
+                &session.workspace_permissions,
             );
             update = update.with_process_execution(replace_live_process_execution(
                 live_process_backend,
                 &session.workspace_root,
                 effective_sandbox,
                 options,
+                true,
             )?);
             updated_local_state = Some(next_sandbox);
         }
@@ -473,15 +571,23 @@ fn replace_live_process_execution(
     workspace_root: &Path,
     effective_sandbox: SandboxMode,
     options: ProcessBackendOptions,
+    clear_session_grants: bool,
 ) -> Result<InteractiveProcessExecutionUpdate, CliError> {
     if effective_sandbox == SandboxMode::Workspace
         && let Err(error) = merry::process::probe_workspace_sandbox()
     {
         return Err(usage_error(error));
     }
-    let next_session = live_process_backend
-        .replace(workspace_root, effective_sandbox.backend_mode(), options)
-        .map_err(CodingRuntimeError::from)?;
+    let next_session = if clear_session_grants {
+        live_process_backend.replace(workspace_root, effective_sandbox.backend_mode(), options)
+    } else {
+        live_process_backend.replace_preserving_session_grants(
+            workspace_root,
+            effective_sandbox.backend_mode(),
+            options,
+        )
+    }
+    .map_err(CodingRuntimeError::from)?;
     Ok(InteractiveProcessExecutionUpdate::new(
         next_session.admission(),
         next_session.runner(),
@@ -559,6 +665,7 @@ fn build_process_backend(
     workspace_root: &Path,
     workspace_writable: bool,
     preferences: &TuiPreferences,
+    workspace_permissions: &WorkspacePermissions,
 ) -> Result<(Arc<dyn ProcessBackend>, Option<LocalProcessController>), CliError> {
     match process {
         TuiProcessConfig::Disabled => Ok((TuiProcessConfig::disabled_backend(), None)),
@@ -578,6 +685,7 @@ fn build_process_backend(
                 options.as_ref().clone(),
                 workspace_writable,
                 &preferences.permissions,
+                workspace_permissions,
             );
             let live_process_backend = Arc::new(
                 LiveProcessBackend::new(
@@ -605,6 +713,7 @@ fn apply_local_process_options(
     mut options: ProcessBackendOptions,
     workspace_writable: bool,
     overrides: &crate::tui::preferences::TuiPermissionPreferences,
+    workspace_permissions: &WorkspacePermissions,
 ) -> ProcessBackendOptions {
     use merry::permissions::HostIntegration;
 
@@ -623,7 +732,7 @@ fn apply_local_process_options(
             options = options.with_host_integration_policy(integration, policy);
         }
     }
-    options
+    apply_workspace_permissions_to_backend_options(options, workspace_permissions)
 }
 
 pub(crate) fn configured_generation_config(

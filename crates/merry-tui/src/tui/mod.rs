@@ -64,6 +64,7 @@ mod render;
 mod runtime;
 mod session_picker;
 mod settings_overlay;
+mod settings_permissions;
 mod settings_render;
 mod skills_overlay;
 mod state;

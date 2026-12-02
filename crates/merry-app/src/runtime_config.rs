@@ -191,6 +191,29 @@ pub fn host_path_policy_with_extra_denied(
         .with_durable_memory_root(memory_root))
 }
 
+/// Applies per-workspace persisted permissions (`extra_paths` and `network`)
+/// onto already-prepared [`ActionProcessBackendOptions`].
+///
+/// Global `Deny` ceilings (from `config.toml` or TUI permission preferences)
+/// are preserved: a workspace `network = "allow"` cannot override a global
+/// `network = "deny"`, and saved workspace paths use
+/// [`merry::permissions::PathAccessRuleSource::WorkspacePermissions`] so they
+/// cannot override `TrustedGlobalConfig` hard ceilings or built-in product
+/// protections.
+#[must_use]
+pub fn apply_workspace_permissions_to_backend_options(
+    mut options: ActionProcessBackendOptions,
+    workspace_permissions: &crate::workspace_permissions::WorkspacePermissions,
+) -> ActionProcessBackendOptions {
+    let extra_rules = workspace_permissions.path_access_rules();
+    if !extra_rules.is_empty() {
+        options = options.extend_path_rules(extra_rules);
+    }
+    let effective_network =
+        workspace_permissions.effective_network_policy(options.network_policy());
+    options.with_network_policy(effective_network)
+}
+
 pub async fn prepared_action_process_backend_options_with_overrides(
     config: Option<&MerryConfig>,
     mode: crate::coding::SandboxMode,

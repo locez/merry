@@ -235,6 +235,14 @@ impl CodingSessionBuilder {
         self
     }
 
+    /// Sets saved per-workspace AI review guidance notes inherited live by
+    /// both parent and child coding runtimes.
+    #[must_use]
+    pub fn with_workspace_review_notes(mut self, notes: Vec<String>) -> Self {
+        self.input = self.input.with_workspace_review_notes(notes);
+        self
+    }
+
     /// Builds an in-memory or pre-configured [`CodingSession`] without
     /// acquiring a new reservation from a store.
     pub fn build(self) -> Result<CodingSession, CodingRuntimeBuildError> {
@@ -601,6 +609,38 @@ impl CodingSessionHandle {
         id: &BackgroundProcessId,
     ) -> Result<BackgroundProcessStop, BackgroundProcessLookupError> {
         self.runtime.stop_background_process(id)
+    }
+
+    /// Returns a point-in-time snapshot of all active session-scoped permission
+    /// grants and user-authored session review guidance notes.
+    #[must_use]
+    pub fn active_permission_grants(&self) -> crate::permissions::ActivePermissionGrants {
+        self.runtime.active_permission_grants()
+    }
+
+    /// Revokes one active session-scoped permission grant by its stable ID.
+    pub fn revoke_session_grant(
+        &self,
+        id: crate::permissions::SessionGrantId,
+    ) -> Result<bool, crate::process::ProcessRunnerError> {
+        self.runtime.revoke_session_grant(id)
+    }
+
+    /// Clears all active session-scoped permission grants immediately.
+    pub fn clear_session_grants(&self) -> Result<(), crate::process::ProcessRunnerError> {
+        self.runtime.clear_session_grants()
+    }
+
+    /// Revokes one session-scoped human review guidance note by its stable ID.
+    #[must_use]
+    pub fn revoke_review_guidance(&self, id: crate::permissions::ReviewGuidanceId) -> bool {
+        self.runtime.revoke_review_guidance(id)
+    }
+
+    /// Replaces the live workspace-scoped AI review guidance notes observed by
+    /// this session and its managed subagents.
+    pub fn set_workspace_review_notes(&self, notes: Vec<String>) {
+        self.runtime.set_workspace_review_notes(notes);
     }
 
     /// Marks any pending tool calls as failed so an interrupted session can be

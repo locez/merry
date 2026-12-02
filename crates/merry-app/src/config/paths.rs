@@ -119,6 +119,10 @@ impl XdgPaths {
         self.state_dir.join("tui-preferences.toml")
     }
 
+    pub fn workspace_permissions_file(&self) -> PathBuf {
+        self.state_dir.join("workspace-permissions.json")
+    }
+
     pub fn managed_config_dir(&self) -> PathBuf {
         self.data_dir.join("providers")
     }

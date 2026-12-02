@@ -78,6 +78,13 @@ pub enum PathAccessRuleSource {
     GitMetadataBaseline,
     /// Rule materialized from the current permission admission result.
     PermissionReview,
+    /// Rule loaded from the user's per-workspace saved permission store
+    /// (`$XDG_STATE_HOME/merry/workspace-permissions.json`).
+    ///
+    /// Lower trust than global `config.toml` hard ceilings and built-in
+    /// product protections, so it can never bypass `TrustedGlobalConfig`
+    /// `Deny`/`ReadOnly` ceilings, `ProductPrivate`, or `ProductReadOnly`.
+    WorkspacePermissions,
     /// Durable memory notes under the XDG data home.
     ///
     /// This tree is outside the workspace. Sandboxed commands can read and

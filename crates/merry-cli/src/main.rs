@@ -14,7 +14,7 @@ mod testing;
 use merry_app::{
     cli_error, coding, config, herdr, mcp_tools, permission_prompt, preferences, program_status,
     provider_config, runtime_config, runtime_selection, session_id, session_list, tool_display,
-    workspace_trust,
+    workspace_permissions, workspace_trust,
 };
 
 use clap::Parser;

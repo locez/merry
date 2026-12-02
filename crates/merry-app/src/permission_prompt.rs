@@ -47,6 +47,8 @@ pub struct PermissionReviewPresentation {
     pub sandbox: Option<PermissionSandboxSummary>,
     /// Whether the AI approval reviewer is active for this session (`auto` mode).
     pub ai_reviewer_active: bool,
+    /// Whether the host surface can persist eligible grants to `workspace-permissions.json`.
+    pub can_persist_workspace: bool,
 }
 
 impl PermissionReviewPresentation {
@@ -56,7 +58,16 @@ impl PermissionReviewPresentation {
         Self {
             sandbox,
             ai_reviewer_active,
+            can_persist_workspace: false,
         }
+    }
+
+    /// Enables or disables the explicit `Allow for workspace` option when the
+    /// underlying request is eligible for per-workspace persistence.
+    #[must_use]
+    pub const fn with_workspace_persistence(mut self, enabled: bool) -> Self {
+        self.can_persist_workspace = enabled;
+        self
     }
 }
 
@@ -67,6 +78,8 @@ pub enum PermissionOptionAction {
     AllowOnce,
     /// Approve and retain eligible capabilities for the remainder of the session.
     AllowSession,
+    /// Approve and persist eligible capabilities to `$XDG_STATE_HOME/merry/workspace-permissions.json`.
+    AllowWorkspace,
     /// Deny this action and notify the working model.
     Deny,
 }
@@ -209,6 +222,7 @@ pub struct PermissionReviewView {
     pub triggers: Vec<ActionReviewTrigger>,
     pub protected_target: bool,
     pub allows_session_scope: bool,
+    pub allows_workspace_persistence: bool,
     pub is_high_risk: bool,
     pub agent_reason: Option<String>,
     pub fallback: Option<PermissionFallbackNotice>,
@@ -225,6 +239,7 @@ impl PermissionReviewView {
         let presentation = PermissionReviewPresentation {
             sandbox: None,
             ai_reviewer_active: request.host_fallback_reason().is_some(),
+            can_persist_workspace: false,
         };
         Self::from_request_with_presentation(request, queue_total, presentation)
     }
@@ -292,6 +307,16 @@ impl PermissionReviewView {
         // accidental Enter confirmation on risky or intercepted operations.
         let default_deny =
             is_high_risk || matches!(fallback, Some(PermissionFallbackNotice::ModelDenied { .. }));
+        let is_critical = matches!(
+            fallback,
+            Some(PermissionFallbackNotice::ModelDenied {
+                risk: PermissionReviewRisk::Critical,
+                ..
+            })
+        );
+        let allows_workspace_persistence = presentation.can_persist_workspace
+            && !is_critical
+            && permission_request.allows_workspace_persistence();
         let title = dynamic_title(
             permission_request.action(),
             &capabilities,
@@ -299,7 +324,12 @@ impl PermissionReviewView {
             protected_target,
             fallback.as_ref(),
         );
-        let options = build_permission_options(&capabilities, allows_session_scope, default_deny);
+        let options = build_permission_options_with_workspace(
+            &capabilities,
+            allows_session_scope,
+            allows_workspace_persistence,
+            default_deny,
+        );
         let actor_label = format_permission_actor(request.actor());
 
         Self {
@@ -316,6 +346,7 @@ impl PermissionReviewView {
             triggers,
             protected_target,
             allows_session_scope,
+            allows_workspace_persistence,
             is_high_risk,
             agent_reason,
             fallback,
@@ -360,6 +391,13 @@ impl PermissionReviewView {
     pub const fn note_placeholder(&self, selected: PermissionOptionAction) -> &'static str {
         match selected {
             PermissionOptionAction::Deny => "(optional) tell the agent why or what to do instead",
+            PermissionOptionAction::AllowWorkspace => {
+                if self.ai_reviewer_active {
+                    "(optional) also save as a workspace AI reviewer note"
+                } else {
+                    "(optional) also save as a workspace note"
+                }
+            }
             PermissionOptionAction::AllowOnce | PermissionOptionAction::AllowSession => {
                 if self.ai_reviewer_active {
                     "(optional) add guidance for the AI reviewer in this session"
@@ -384,6 +422,7 @@ impl PermissionReviewView {
             triggers: Vec::new(),
             protected_target: false,
             allows_session_scope: false,
+            allows_workspace_persistence: false,
             is_high_risk: false,
             agent_reason: None,
             fallback: None,
@@ -395,14 +434,29 @@ impl PermissionReviewView {
     }
 }
 
-/// Builds the ordered list of selectable options for a permission review view.
+/// Builds the ordered list of selectable options for a permission review view
+/// without workspace persistence.
 #[must_use]
 pub fn build_permission_options(
     capabilities: &[PermissionCapabilityBadge],
     allows_session_scope: bool,
     default_deny: bool,
 ) -> Vec<PermissionOption> {
-    let mut options = Vec::with_capacity(if allows_session_scope { 3 } else { 2 });
+    build_permission_options_with_workspace(capabilities, allows_session_scope, false, default_deny)
+}
+
+/// Builds the ordered list of selectable options for a permission review view,
+/// optionally including `Allow for workspace` when eligible.
+#[must_use]
+pub fn build_permission_options_with_workspace(
+    capabilities: &[PermissionCapabilityBadge],
+    allows_session_scope: bool,
+    allows_workspace_persistence: bool,
+    default_deny: bool,
+) -> Vec<PermissionOption> {
+    let mut options = Vec::with_capacity(
+        2 + usize::from(allows_session_scope) + usize::from(allows_workspace_persistence),
+    );
     options.push(PermissionOption {
         action: PermissionOptionAction::AllowOnce,
         label: "Allow once".to_owned(),
@@ -421,6 +475,14 @@ pub fn build_permission_options(
             default_selected: false,
         });
     }
+    if allows_workspace_persistence {
+        options.push(PermissionOption {
+            action: PermissionOptionAction::AllowWorkspace,
+            label: "Allow for workspace".to_owned(),
+            scope_hint: workspace_scope_hint(capabilities).to_owned(),
+            default_selected: false,
+        });
+    }
     options.push(PermissionOption {
         action: PermissionOptionAction::Deny,
         label: "Deny".to_owned(),
@@ -428,6 +490,20 @@ pub fn build_permission_options(
         default_selected: default_deny,
     });
     options
+}
+
+fn workspace_scope_hint(capabilities: &[PermissionCapabilityBadge]) -> &'static str {
+    let has_network = capabilities
+        .iter()
+        .any(|c| matches!(c, PermissionCapabilityBadge::Network));
+    let has_path = capabilities
+        .iter()
+        .any(|c| matches!(c, PermissionCapabilityBadge::Path { .. }));
+    match (has_network, has_path) {
+        (true, false) => "Save outbound network for this workspace",
+        (false, true) => "Save this path access for this workspace",
+        _ => "Save these capabilities for this workspace",
+    }
 }
 
 fn session_scope_hint(capabilities: &[PermissionCapabilityBadge]) -> &'static str {
@@ -645,6 +721,7 @@ pub fn headless_choice_prompt(view: &PermissionReviewView) -> String {
             let short = match option.action {
                 PermissionOptionAction::AllowOnce => "once",
                 PermissionOptionAction::AllowSession => "session",
+                PermissionOptionAction::AllowWorkspace => "workspace",
                 PermissionOptionAction::Deny => "deny",
             };
             if option.default_selected {
@@ -711,182 +788,4 @@ fn capability_badge(capability: &RequestedCapability) -> PermissionCapabilityBad
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use merry::events::{PendingToolCall, ToolCallArguments, ToolCallId, ToolName};
-    use merry::permissions::{
-        ChannelPermissionAdmissionSource, PermissionAdmissionContext, PermissionAdmissionDecision,
-        PermissionAdmissionSource, parse_permission_request,
-    };
-    use tokio_util::sync::CancellationToken;
-
-    fn capture_review_request(
-        args: serde_json::Value,
-        fallback: Option<HostFallbackReason>,
-    ) -> PermissionReviewRequest {
-        let call = PendingToolCall::new(
-            ToolCallId::new("call-view-test").expect("valid id"),
-            ToolName::new("request_permissions").expect("valid name"),
-            ToolCallArguments::try_from(args).expect("valid args"),
-        );
-        let req = parse_permission_request(&call).expect("parse request");
-        let (source, mut rx) = ChannelPermissionAdmissionSource::channel(1);
-        let mut ctx = PermissionAdmissionContext::new(CancellationToken::new());
-        if let Some(reason) = fallback {
-            ctx = ctx.with_host_fallback_reason(reason);
-        }
-        let fut = source.review(req, ctx);
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .expect("rt");
-        rt.block_on(async {
-            let mut fut = std::pin::pin!(fut);
-            tokio::select! {
-                _ = &mut fut => panic!("should wait for host response"),
-                pending = rx.recv() => pending.expect("request arrived"),
-            }
-        })
-    }
-
-    #[test]
-    fn view_builds_dynamic_titles_human_labels_sandbox_badges_and_safe_defaults() {
-        // 1. Network request in Ask mode -> Allow once default, Allow for session present, no AI reviewer hint.
-        let net_req = capture_review_request(
-            serde_json::json!({
-                "reason": "Fetch dependencies",
-                "requested": { "network": true },
-                "for_action": { "command": "cargo fetch", "cwd": "." }
-            }),
-            None,
-        );
-        let net_view = PermissionReviewView::from_request_with_presentation(
-            &net_req,
-            1,
-            PermissionReviewPresentation::new(
-                Some(PermissionSandboxSummary::from_mode(
-                    SandboxMode::Workspace,
-                    true,
-                )),
-                false,
-            ),
-        );
-        assert_eq!(net_view.title, "Network access");
-        assert_eq!(
-            net_view.sandbox_badge.as_deref(),
-            Some("Sandbox: workspace (rw)")
-        );
-        assert!(net_view.allows_session_scope);
-        assert_eq!(net_view.options.len(), 3);
-        assert_eq!(
-            net_view.options[net_view.default_option_index()].action,
-            PermissionOptionAction::AllowOnce
-        );
-        assert!(
-            !net_view
-                .note_placeholder(PermissionOptionAction::AllowOnce)
-                .contains("AI reviewer")
-        );
-        assert!(
-            net_view
-                .note_placeholder(PermissionOptionAction::Deny)
-                .contains("tell the agent")
-        );
-
-        // 2. Host integration + AI hold -> high risk, defaults to Deny, title reflects integration.
-        let ssh_req = capture_review_request(
-            serde_json::json!({
-                "reason": "Push branch",
-                "requested": { "host_integrations": ["ssh-agent"] },
-                "for_action": { "command": "git push origin feat/x", "cwd": "." }
-            }),
-            Some(HostFallbackReason::ModelDenied(
-                match PermissionAdmissionDecision::denied("Requires explicit push confirmation.") {
-                    PermissionAdmissionDecision::Denied(review) => review,
-                    PermissionAdmissionDecision::Approved(_) => unreachable!(),
-                },
-            )),
-        );
-        let ssh_view = PermissionReviewView::from_request_with_presentation(
-            &ssh_req,
-            2,
-            PermissionReviewPresentation::new(
-                Some(PermissionSandboxSummary::from_mode(SandboxMode::Off, true)),
-                true,
-            ),
-        );
-        assert_eq!(ssh_view.title, "Host integration: ssh-agent");
-        assert_eq!(
-            ssh_view.sandbox_badge.as_deref(),
-            Some("Sandbox: off (unrestricted)")
-        );
-        assert!(ssh_view.is_high_risk);
-        assert_eq!(
-            ssh_view.options[ssh_view.default_option_index()].action,
-            PermissionOptionAction::Deny
-        );
-        assert!(
-            ssh_view
-                .note_placeholder(PermissionOptionAction::AllowOnce)
-                .contains("AI reviewer")
-        );
-        let lines = permission_review_lines_for_view(&ssh_view).join("\n");
-        assert!(lines.contains("+ Host integration: ssh-agent"), "{lines}");
-        assert!(!lines.contains("auth:"), "{lines}");
-
-        // 3. External path read and write requests produce explicit titles and capability labels.
-        let read_req = capture_review_request(
-            serde_json::json!({
-                "reason": "Inspect hosts file",
-                "requested": { "paths": [{ "path": "/etc/hosts", "access": "ro" }] },
-                "for_action": { "command": "cat /etc/hosts", "cwd": "." }
-            }),
-            None,
-        );
-        let read_view = PermissionReviewView::from_request(&read_req, 1);
-        assert_eq!(read_view.title, "External file read");
-        assert!(read_view.allows_session_scope);
-        assert_eq!(
-            read_view.options[read_view.default_option_index()].action,
-            PermissionOptionAction::AllowOnce
-        );
-
-        let write_req = capture_review_request(
-            serde_json::json!({
-                "reason": "Write report",
-                "requested": { "paths": [{ "path": "/tmp/out.txt", "access": "rw" }] },
-                "for_action": { "command": "touch /tmp/out.txt", "cwd": "." }
-            }),
-            None,
-        );
-        let write_view = PermissionReviewView::from_request(&write_req, 1);
-        assert_eq!(write_view.title, "External file write");
-
-        // 4. Destructive git command defaults to Deny and disables session scope.
-        let destructive_req = capture_review_request(
-            serde_json::json!({
-                "reason": "Reset working tree",
-                "requested": { "network": true },
-                "for_action": { "command": "git reset --hard HEAD", "cwd": "." }
-            }),
-            None,
-        );
-        let destructive_view = PermissionReviewView::from_request(&destructive_req, 1);
-        assert_eq!(destructive_view.title, "Destructive action");
-        assert!(destructive_view.is_high_risk);
-        assert!(!destructive_view.allows_session_scope);
-        assert_eq!(destructive_view.options.len(), 2);
-        assert_eq!(
-            destructive_view.options[destructive_view.default_option_index()].action,
-            PermissionOptionAction::Deny
-        );
-
-        // 5. Note validation and UTF-8-safe TUI sanitization honor runtime bounds.
-        assert!(validate_host_user_note(&"x".repeat(2049)).is_err());
-        assert!(validate_host_user_note("bad\u{0000}note").is_err());
-        let long_utf8 = "中".repeat(800); // 2400 bytes > 2048
-        let sanitized = sanitize_tui_user_note(&format!("  {long_utf8}\u{0007}  "))
-            .expect("sanitized note should remain non-empty");
-        assert!(sanitized.len() <= merry::permissions::MAX_PERMISSION_USER_NOTE_BYTES);
-        assert!(!sanitized.contains('\u{0007}'));
-    }
-}
+mod tests;

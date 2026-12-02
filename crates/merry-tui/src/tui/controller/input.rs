@@ -248,8 +248,9 @@ fn handle_key_event_inner(key: KeyEvent, state: &mut TuiState) -> ControllerEffe
         }
         return handle_plan_view_key(key, state);
     }
+    let extra_permission_items = state.managed_permission_item_count();
     if let Some(overlay) = state.overlay_mut() {
-        let result = overlay.handle_key(key);
+        let result = overlay.handle_key_with_permission_count(key, extra_permission_items);
         return overlay_key_effect(result, state);
     }
 
@@ -518,6 +519,30 @@ fn overlay_key_effect(result: OverlayKeyResult, state: &mut TuiState) -> Control
                 ControllerEffect::None
             }
         }
+        OverlayKeyResult::RevokePermissionEntry(index) => {
+            revoke_permission_entry_effect(index, state)
+        }
+        OverlayKeyResult::ActivatePermissionEntry(index) => {
+            use crate::tui::settings_permissions::PermissionManagedItem;
+            match state.managed_permission_items().get(index) {
+                Some(PermissionManagedItem::ClearAllSessionGrants { .. }) => {
+                    ControllerEffect::ClearSessionGrants
+                }
+                Some(PermissionManagedItem::SavedWorkspace(_)) => {
+                    state.set_settings_notice(Some(
+                        "Press Backspace or Delete to remove this saved rule".to_owned(),
+                    ));
+                    ControllerEffect::None
+                }
+                Some(_) => {
+                    state.set_settings_notice(Some(
+                        "Press Backspace or Delete to revoke this entry".to_owned(),
+                    ));
+                    ControllerEffect::None
+                }
+                None => ControllerEffect::None,
+            }
+        }
         OverlayKeyResult::ResolvePermission {
             approval_id,
             action,
@@ -558,11 +583,34 @@ fn overlay_key_effect(result: OverlayKeyResult, state: &mut TuiState) -> Control
     }
 }
 
+fn revoke_permission_entry_effect(index: usize, state: &TuiState) -> ControllerEffect {
+    use crate::tui::settings_permissions::PermissionManagedItem;
+    match state.managed_permission_items().into_iter().nth(index) {
+        Some(PermissionManagedItem::ActiveSessionGrant { id, .. }) => {
+            ControllerEffect::RevokeSessionGrant(id)
+        }
+        Some(PermissionManagedItem::ClearAllSessionGrants { .. }) => {
+            ControllerEffect::ClearSessionGrants
+        }
+        Some(PermissionManagedItem::SessionReviewNote { id, .. }) => {
+            ControllerEffect::RevokeReviewGuidance(id)
+        }
+        Some(PermissionManagedItem::SavedWorkspace(item)) => {
+            ControllerEffect::DeleteSavedWorkspacePermission(item)
+        }
+        None => ControllerEffect::None,
+    }
+}
+
 pub(super) fn press_overlay(state: &mut TuiState, code: KeyCode) -> ControllerEffect {
+    let extra_permission_items = state.managed_permission_item_count();
     let Some(overlay) = state.overlay_mut() else {
         return ControllerEffect::None;
     };
-    let result = overlay.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+    let result = overlay.handle_key_with_permission_count(
+        KeyEvent::new(code, KeyModifiers::NONE),
+        extra_permission_items,
+    );
     overlay_key_effect(result, state)
 }
 

@@ -406,6 +406,32 @@ impl Agent {
         crate::coding::CodingSessionHandle::from_runtime(self.runtime.clone())
     }
 
+    /// Returns a point-in-time snapshot of active session-scoped permission
+    /// grants and user-authored review guidance notes.
+    #[must_use]
+    pub fn active_permission_grants(&self) -> crate::permissions::ActivePermissionGrants {
+        self.runtime.active_permission_grants()
+    }
+
+    /// Revokes one active session-scoped permission grant by its stable ID.
+    pub fn revoke_session_grant(
+        &self,
+        id: crate::permissions::SessionGrantId,
+    ) -> Result<bool, crate::process::ProcessRunnerError> {
+        self.runtime.revoke_session_grant(id)
+    }
+
+    /// Clears all active session-scoped permission grants immediately.
+    pub fn clear_session_grants(&self) -> Result<(), crate::process::ProcessRunnerError> {
+        self.runtime.clear_session_grants()
+    }
+
+    /// Revokes one session-scoped human review guidance note by its stable ID.
+    #[must_use]
+    pub fn revoke_review_guidance(&self, id: crate::permissions::ReviewGuidanceId) -> bool {
+        self.runtime.revoke_review_guidance(id)
+    }
+
     /// Returns the session identity owned by this agent.
     #[must_use]
     pub fn session_id(&self) -> &SessionId {

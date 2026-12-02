@@ -99,6 +99,7 @@ fn structured_permission_review_renders_hierarchy_badges_defaults_and_blocks_acc
         triggers: Vec::new(),
         protected_target: false,
         allows_session_scope: false,
+        allows_workspace_persistence: false,
         is_high_risk: true,
         agent_reason: Some("Push verified commits to the remote branch.".to_owned()),
         fallback: Some(PermissionFallbackNotice::ModelDenied {
@@ -346,6 +347,7 @@ fn permission_review_modal_covers_network_protected_folding_notes_and_ask_mode()
         triggers: Vec::new(),
         protected_target: true,
         allows_session_scope: false,
+        allows_workspace_persistence: false,
         is_high_risk: true,
         agent_reason: None,
         fallback: None,
@@ -415,6 +417,7 @@ fn permission_review_modal_covers_network_protected_folding_notes_and_ask_mode()
         triggers: Vec::new(),
         protected_target: false,
         allows_session_scope: true,
+        allows_workspace_persistence: false,
         is_high_risk: false,
         agent_reason: Some("Inspect host alias mapping.".to_owned()),
         fallback: None,
@@ -463,6 +466,7 @@ fn permission_review_modal_covers_network_protected_folding_notes_and_ask_mode()
         triggers: Vec::new(),
         protected_target: false,
         allows_session_scope: false,
+        allows_workspace_persistence: false,
         is_high_risk: true,
         agent_reason: None,
         fallback: Some(

@@ -46,13 +46,28 @@ fn overlay_pointer_effect(pointer: OverlayPointer, state: &mut TuiState) -> Cont
                     if let Some(Overlay::Settings(settings)) = state.overlay_mut() {
                         settings.select_category(category);
                     }
-                    ControllerEffect::None
+                    if category == crate::tui::settings_overlay::SettingsCategory::Permissions {
+                        ControllerEffect::RefreshPermissions
+                    } else {
+                        ControllerEffect::None
+                    }
                 }
                 SettingsPointer::Item(item) => {
                     if let Some(Overlay::Settings(settings)) = state.overlay_mut() {
                         settings.select_item(item);
                     }
                     press_overlay(state, KeyCode::Enter)
+                }
+                SettingsPointer::PermissionEntry { index, revoke } => {
+                    let extra = state.managed_permission_item_count();
+                    if let Some(Overlay::Settings(settings)) = state.overlay_mut() {
+                        settings.select_permission_entry(index, extra);
+                    }
+                    if revoke {
+                        press_overlay(state, KeyCode::Delete)
+                    } else {
+                        ControllerEffect::None
+                    }
                 }
                 SettingsPointer::Choice(index) => {
                     if let Some(Overlay::Settings(settings)) = state.overlay_mut()
@@ -63,6 +78,7 @@ fn overlay_pointer_effect(pointer: OverlayPointer, state: &mut TuiState) -> Cont
                     press_overlay(state, KeyCode::Enter)
                 }
                 SettingsPointer::ResetSelected => press_overlay(state, KeyCode::Char('r')),
+                SettingsPointer::RevokeSelectedPermission => press_overlay(state, KeyCode::Delete),
             }
         }
         OverlayPointer::DialogClose => press_overlay(state, KeyCode::Enter),
@@ -281,6 +297,7 @@ fn provider_workbench_pointer_effect(
 }
 
 fn scroll_active_overlay(state: &mut TuiState, up: bool, lines: usize) -> bool {
+    let extra_permission_items = state.managed_permission_item_count();
     let Some(overlay) = state.overlay_mut() else {
         return false;
     };
@@ -319,7 +336,10 @@ fn scroll_active_overlay(state: &mut TuiState, up: bool, lines: usize) -> bool {
         | Overlay::ModelPicker(_)
         | Overlay::ReasoningPicker(_) => {
             let key = if up { KeyCode::Up } else { KeyCode::Down };
-            let _ = overlay.handle_key(KeyEvent::new(key, KeyModifiers::NONE));
+            let _ = overlay.handle_key_with_permission_count(
+                KeyEvent::new(key, KeyModifiers::NONE),
+                extra_permission_items,
+            );
             true
         }
         _ => false,
@@ -412,6 +432,11 @@ fn plan_view_pointer_effect(
 }
 
 fn status_click(action: StatusAction, state: &mut TuiState) -> ControllerEffect {
+    if action == StatusAction::Permissions {
+        state.close_overlay();
+        state.open_settings_category(crate::tui::settings_overlay::SettingsCategory::Permissions);
+        return ControllerEffect::RefreshPermissions;
+    }
     if action == StatusAction::Agents {
         state.open_subagent_inspect(None);
         return ControllerEffect::RefreshSubagents;
@@ -428,7 +453,10 @@ fn status_click(action: StatusAction, state: &mut TuiState) -> ControllerEffect 
     }
     let key_action = match action {
         StatusAction::Commands => KeyAction::OpenCommandPanel,
-        StatusAction::Agents | StatusAction::PlanMode | StatusAction::Follow => {
+        StatusAction::Permissions
+        | StatusAction::Agents
+        | StatusAction::PlanMode
+        | StatusAction::Follow => {
             unreachable!("handled above")
         }
         StatusAction::Plan => KeyAction::TogglePlan,

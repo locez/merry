@@ -6,7 +6,78 @@ use super::{
 };
 use crate::{HostIntegration, PathAccess, PathAccessRule, PermissionRequest, RequestedCapability};
 use merry_core::ApprovalScope;
-use std::sync::{Arc, RwLock};
+use std::{
+    fmt,
+    path::PathBuf,
+    sync::{Arc, RwLock},
+};
+
+/// Stable session-local identifier for one retained permission grant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SessionGrantId(u64);
+
+impl SessionGrantId {
+    /// Returns the raw numeric identifier.
+    #[must_use]
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+
+    /// Reconstructs an identifier from its raw numeric value.
+    #[must_use]
+    pub const fn from_u64(value: u64) -> Self {
+        Self(value)
+    }
+}
+
+impl fmt::Display for SessionGrantId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "grant-{}", self.0)
+    }
+}
+
+/// Capability represented by one active session-scoped permission grant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionPermissionGrantKind {
+    /// Read-only or read-write access to an external path.
+    Path {
+        /// Normalized host path covered by the grant.
+        path: PathBuf,
+        /// Access level (`ReadOnly` or `ReadWrite`).
+        access: PathAccess,
+    },
+    /// Outbound network access for the remainder of the session.
+    Network,
+    /// Forwarded native host integration (SSH agent, GPG agent, or D-Bus).
+    HostIntegration(HostIntegration),
+}
+
+/// One active, revocable session-scoped permission grant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionPermissionGrant {
+    id: SessionGrantId,
+    kind: SessionPermissionGrantKind,
+}
+
+impl SessionPermissionGrant {
+    /// Creates a grant entry from its stable ID and capability kind.
+    #[must_use]
+    pub const fn new(id: SessionGrantId, kind: SessionPermissionGrantKind) -> Self {
+        Self { id, kind }
+    }
+
+    /// Returns the stable identifier used to revoke this grant.
+    #[must_use]
+    pub const fn id(&self) -> SessionGrantId {
+        self.id
+    }
+
+    /// Returns the capability authorized by this grant.
+    #[must_use]
+    pub const fn kind(&self) -> &SessionPermissionGrantKind {
+        &self.kind
+    }
+}
 
 /// Backend facts that constrain retention of an approved path capability.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +123,7 @@ pub struct ProcessSessionPermissionSnapshot {
     path_rules: Vec<PathAccessRule>,
     host_integrations: Vec<HostIntegration>,
     network_allowed: bool,
+    grants: Vec<SessionPermissionGrant>,
 }
 
 impl ProcessSessionPermissionSnapshot {
@@ -72,20 +144,192 @@ impl ProcessSessionPermissionSnapshot {
     pub const fn network_allowed(&self) -> bool {
         self.network_allowed
     }
+
+    /// Returns all active session grants with their stable revocation identifiers.
+    #[must_use]
+    pub fn grants(&self) -> &[SessionPermissionGrant] {
+        &self.grants
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ProcessSessionPermissionState {
+    next_id: u64,
+    path_grants: Vec<(SessionGrantId, PathAccessRule)>,
+    host_integrations: Vec<(SessionGrantId, HostIntegration)>,
+    network_grant_id: Option<SessionGrantId>,
+}
+
+impl Default for ProcessSessionPermissionState {
+    fn default() -> Self {
+        Self {
+            next_id: 1,
+            path_grants: Vec::new(),
+            host_integrations: Vec::new(),
+            network_grant_id: None,
+        }
+    }
+}
+
+impl ProcessSessionPermissionState {
+    fn allocate_id(&mut self) -> SessionGrantId {
+        let id = SessionGrantId(self.next_id);
+        self.next_id = self.next_id.saturating_add(1);
+        id
+    }
+
+    fn from_snapshot(snapshot: ProcessSessionPermissionSnapshot) -> Self {
+        let mut state = Self::default();
+        if snapshot.network_allowed {
+            state.network_grant_id = Some(state.allocate_id());
+        }
+        let mut integrations = snapshot.host_integrations;
+        integrations.sort_unstable();
+        integrations.dedup();
+        for integration in integrations {
+            let id = state.allocate_id();
+            state.host_integrations.push((id, integration));
+        }
+        for rule in snapshot.path_rules {
+            let id = state.allocate_id();
+            state.path_grants.push((id, rule));
+        }
+        normalize_grant_entries(&mut state.path_grants);
+        state
+    }
+
+    fn snapshot(&self) -> ProcessSessionPermissionSnapshot {
+        let path_rules = self
+            .path_grants
+            .iter()
+            .map(|(_, rule)| rule.clone())
+            .collect();
+        let host_integrations = self
+            .host_integrations
+            .iter()
+            .map(|(_, integration)| *integration)
+            .collect();
+        let network_allowed = self.network_grant_id.is_some();
+        let grants = self.ordered_grants();
+        ProcessSessionPermissionSnapshot {
+            path_rules,
+            host_integrations,
+            network_allowed,
+            grants,
+        }
+    }
+
+    fn ordered_grants(&self) -> Vec<SessionPermissionGrant> {
+        let mut grants = Vec::with_capacity(
+            usize::from(self.network_grant_id.is_some())
+                + self.host_integrations.len()
+                + self.path_grants.len(),
+        );
+        if let Some(id) = self.network_grant_id {
+            grants.push(SessionPermissionGrant::new(
+                id,
+                SessionPermissionGrantKind::Network,
+            ));
+        }
+        for &(id, integration) in &self.host_integrations {
+            grants.push(SessionPermissionGrant::new(
+                id,
+                SessionPermissionGrantKind::HostIntegration(integration),
+            ));
+        }
+        for (id, rule) in &self.path_grants {
+            grants.push(SessionPermissionGrant::new(
+                *id,
+                SessionPermissionGrantKind::Path {
+                    path: rule.path().to_path_buf(),
+                    access: rule.access(),
+                },
+            ));
+        }
+        grants
+    }
+
+    fn retain_path_rules(&mut self, incoming: impl IntoIterator<Item = PathAccessRule>) {
+        for rule in incoming {
+            if self.path_grants.iter().any(|(_, existing)| {
+                rule.path().starts_with(existing.path()) && existing.access().covers(rule.access())
+            }) {
+                continue;
+            }
+            let id = self.allocate_id();
+            self.path_grants.push((id, rule));
+        }
+        normalize_grant_entries(&mut self.path_grants);
+    }
+
+    fn retain_host_integration(&mut self, integration: HostIntegration) {
+        if self
+            .host_integrations
+            .iter()
+            .any(|(_, existing)| *existing == integration)
+        {
+            return;
+        }
+        let id = self.allocate_id();
+        self.host_integrations.push((id, integration));
+        self.host_integrations
+            .sort_unstable_by_key(|(_, item)| *item);
+    }
+
+    fn retain_network(&mut self) {
+        if self.network_grant_id.is_none() {
+            self.network_grant_id = Some(self.allocate_id());
+        }
+    }
+
+    fn revoke(&mut self, id: SessionGrantId) -> bool {
+        if self.network_grant_id == Some(id) {
+            self.network_grant_id = None;
+            return true;
+        }
+        if let Some(index) = self
+            .host_integrations
+            .iter()
+            .position(|(entry_id, _)| *entry_id == id)
+        {
+            self.host_integrations.remove(index);
+            return true;
+        }
+        if let Some(index) = self
+            .path_grants
+            .iter()
+            .position(|(entry_id, _)| *entry_id == id)
+        {
+            self.path_grants.remove(index);
+            return true;
+        }
+        false
+    }
+
+    fn clear(&mut self) {
+        self.path_grants.clear();
+        self.host_integrations.clear();
+        self.network_grant_id = None;
+    }
 }
 
 /// Read-only access supplied to process adapters; it cannot record a grant.
 #[derive(Debug, Clone)]
 pub struct ProcessSessionPermissionView {
-    state: Arc<RwLock<ProcessSessionPermissionSnapshot>>,
+    state: Arc<RwLock<ProcessSessionPermissionState>>,
 }
 
 impl ProcessSessionPermissionView {
     /// Captures capabilities for a preparation, failing closed on poisoned state.
     pub fn snapshot(&self) -> Result<ProcessSessionPermissionSnapshot, ProcessRunnerError> {
-        self.state.read().map(|state| state.clone()).map_err(|_| {
-            ProcessRunnerError::infrastructure("runtime session permission state lock was poisoned")
-        })
+        self.state
+            .read()
+            .map(|state| state.snapshot())
+            .map_err(|_| {
+                ProcessRunnerError::infrastructure(
+                    "runtime session permission state lock was poisoned",
+                )
+            })
     }
 }
 
@@ -97,7 +341,7 @@ impl ProcessSessionPermissionView {
 /// metadata remain strictly once-only.
 #[derive(Debug, Clone, Default)]
 pub struct ProcessSessionPermissions {
-    state: Arc<RwLock<ProcessSessionPermissionSnapshot>>,
+    state: Arc<RwLock<ProcessSessionPermissionState>>,
 }
 
 impl ProcessSessionPermissions {
@@ -114,7 +358,9 @@ impl ProcessSessionPermissions {
     #[must_use]
     pub fn from_snapshot(snapshot: ProcessSessionPermissionSnapshot) -> Self {
         Self {
-            state: Arc::new(RwLock::new(snapshot)),
+            state: Arc::new(RwLock::new(ProcessSessionPermissionState::from_snapshot(
+                snapshot,
+            ))),
         }
     }
 
@@ -135,6 +381,37 @@ impl ProcessSessionPermissions {
         ProcessSessionPermissionView {
             state: Arc::clone(&self.state),
         }
+    }
+
+    /// Returns all active session grants with stable revocation identifiers.
+    ///
+    /// # Errors
+    ///
+    /// Fails closed if the session permission lock was poisoned.
+    pub fn grants(&self) -> Result<Vec<SessionPermissionGrant>, ProcessRunnerError> {
+        self.state
+            .read()
+            .map(|state| state.ordered_grants())
+            .map_err(|_| {
+                ProcessRunnerError::infrastructure(
+                    "runtime session permission state lock was poisoned",
+                )
+            })
+    }
+
+    /// Revokes one active session grant by its stable [`SessionGrantId`].
+    ///
+    /// Returns `Ok(true)` when the grant existed and was removed, or `Ok(false)`
+    /// when no active grant matched `id`.
+    ///
+    /// # Errors
+    ///
+    /// Fails closed if the session permission lock was poisoned.
+    pub fn revoke(&self, id: SessionGrantId) -> Result<bool, ProcessRunnerError> {
+        let mut state = self.state.write().map_err(|_| {
+            ProcessRunnerError::infrastructure("runtime session permission state lock was poisoned")
+        })?;
+        Ok(state.revoke(id))
     }
 
     /// Wraps an adapter with runtime-owned approval retention. The adapter must
@@ -163,9 +440,7 @@ impl ProcessSessionPermissions {
         let mut state = self.state.write().map_err(|_| {
             ProcessRunnerError::infrastructure("runtime session permission state lock was poisoned")
         })?;
-        state.path_rules.clear();
-        state.host_integrations.clear();
-        state.network_allowed = false;
+        state.clear();
         Ok(())
     }
 
@@ -179,14 +454,11 @@ impl ProcessSessionPermissions {
         let mut state = self.state.write().map_err(|_| {
             ProcessRunnerError::infrastructure("runtime session permission state lock was poisoned")
         })?;
-        state
-            .path_rules
-            .extend(grants.into_iter().filter_map(|grant| {
-                (grant.constraint == ProcessPathGrantConstraint::Ordinary
-                    && grant.rule.access() != PathAccess::Deny)
-                    .then_some(grant.rule)
-            }));
-        normalize_grants(&mut state.path_rules);
+        state.retain_path_rules(grants.into_iter().filter_map(|grant| {
+            (grant.constraint == ProcessPathGrantConstraint::Ordinary
+                && grant.rule.access() != PathAccess::Deny)
+                .then_some(grant.rule)
+        }));
         Ok(())
     }
 
@@ -198,29 +470,18 @@ impl ProcessSessionPermissions {
         let mut state = self.state.write().map_err(|_| {
             ProcessRunnerError::infrastructure("runtime session permission state lock was poisoned")
         })?;
-        state
-            .path_rules
-            .extend(grants.into_iter().filter_map(|grant| {
-                (grant.constraint == ProcessPathGrantConstraint::Ordinary
-                    && grant.rule.access() != PathAccess::Deny)
-                    .then_some(grant.rule)
-            }));
-        normalize_grants(&mut state.path_rules);
-        state
-            .host_integrations
-            .extend(
-                request
-                    .requested()
-                    .iter()
-                    .filter_map(|capability| match capability {
-                        RequestedCapability::HostIntegration(integration) => Some(*integration),
-                        _ => None,
-                    }),
-            );
-        state.host_integrations.sort_unstable();
-        state.host_integrations.dedup();
+        state.retain_path_rules(grants.into_iter().filter_map(|grant| {
+            (grant.constraint == ProcessPathGrantConstraint::Ordinary
+                && grant.rule.access() != PathAccess::Deny)
+                .then_some(grant.rule)
+        }));
+        for capability in request.requested() {
+            if let RequestedCapability::HostIntegration(integration) = capability {
+                state.retain_host_integration(*integration);
+            }
+        }
         if request.requests_network() {
-            state.network_allowed = true;
+            state.retain_network();
         }
         Ok(())
     }
@@ -297,8 +558,8 @@ impl ProcessRunner for RejectedRunner {
     }
 }
 
-fn normalize_grants(rules: &mut Vec<PathAccessRule>) {
-    rules.sort_by(|left, right| {
+fn normalize_grant_entries(rules: &mut Vec<(SessionGrantId, PathAccessRule)>) {
+    rules.sort_by(|(left_id, left), (right_id, right)| {
         left.path()
             .components()
             .count()
@@ -308,13 +569,14 @@ fn normalize_grants(rules: &mut Vec<PathAccessRule>) {
                 (left.access() != PathAccess::ReadWrite)
                     .cmp(&(right.access() != PathAccess::ReadWrite))
             })
+            .then_with(|| left_id.cmp(right_id))
     });
-    let mut retained = Vec::with_capacity(rules.len());
-    for rule in rules.drain(..) {
-        if !retained.iter().any(|ancestor: &PathAccessRule| {
+    let mut retained: Vec<(SessionGrantId, PathAccessRule)> = Vec::with_capacity(rules.len());
+    for (id, rule) in rules.drain(..) {
+        if !retained.iter().any(|(_, ancestor)| {
             rule.path().starts_with(ancestor.path()) && ancestor.access().covers(rule.access())
         }) {
-            retained.push(rule);
+            retained.push((id, rule));
         }
     }
     *rules = retained;

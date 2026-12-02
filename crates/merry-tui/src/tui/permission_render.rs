@@ -331,9 +331,9 @@ fn render_options(
         };
         let accent_slot = match option.action {
             PermissionOptionAction::Deny => SemanticColor::Error,
-            PermissionOptionAction::AllowOnce | PermissionOptionAction::AllowSession => {
-                SemanticColor::Success
-            }
+            PermissionOptionAction::AllowOnce
+            | PermissionOptionAction::AllowSession
+            | PermissionOptionAction::AllowWorkspace => SemanticColor::Success,
         };
         let label_style = if is_selected {
             base_style

@@ -22,6 +22,7 @@ use super::{text_wrap::semantic_style, theme::SemanticColor};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StatusAction {
     Commands,
+    Permissions,
     Agents,
     PlanMode,
     Plan,
@@ -118,6 +119,9 @@ fn cockpit_rects(size: Size, state: &TuiState) -> TimelineRects {
 
 pub(crate) fn status_actions(state: &TuiState) -> Vec<StatusAction> {
     let mut actions = vec![StatusAction::Commands, StatusAction::Comment];
+    if state.elevated_permission_badge_label().is_some() {
+        actions.push(StatusAction::Permissions);
+    }
     if !state.subagents().is_empty() {
         actions.push(StatusAction::Agents);
     }
@@ -145,6 +149,9 @@ pub(crate) fn status_actions(state: &TuiState) -> Vec<StatusAction> {
 pub(crate) fn status_action_label(state: &TuiState, action: &StatusAction) -> String {
     match action {
         StatusAction::Commands => "commands".to_owned(),
+        StatusAction::Permissions => state
+            .elevated_permission_badge_label()
+            .unwrap_or_else(|| "perms".to_owned()),
         StatusAction::Agents => {
             let count = state.subagents().len();
             if count == 1 {
@@ -269,6 +276,30 @@ pub(crate) fn header_model_rect(region: Rect, state: &TuiState) -> Option<Rect> 
         clamped,
         1,
     ))
+}
+
+pub(crate) fn status_chip_line(state: &TuiState, actions: &[StatusAction]) -> Line<'static> {
+    let chip_bg = state.theme().bg_color(SemanticColor::ChipBackground);
+    let mut spans = Vec::new();
+    for (index, action) in actions.iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::raw("  "));
+        }
+        let color = if *action == StatusAction::Permissions {
+            SemanticColor::Warning
+        } else {
+            SemanticColor::Focus
+        };
+        let mut style = semantic_style(state, color).add_modifier(Modifier::BOLD);
+        if let Some(bg) = chip_bg {
+            style = style.bg(bg);
+        }
+        spans.push(Span::styled(
+            format!("[{}]", status_action_label(state, action)),
+            style,
+        ));
+    }
+    Line::from(spans)
 }
 
 pub(crate) fn chip_line(state: &TuiState, labels: &[impl AsRef<str>]) -> Line<'static> {

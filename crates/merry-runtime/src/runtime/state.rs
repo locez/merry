@@ -7,7 +7,7 @@ use crate::{
     permission::{
         MAX_RECORDED_PERMISSION_DECISIONS, PermissionActor, PermissionAdmissionDecision,
         PermissionAdmissionSource, PermissionRequest, PermissionReviewMode, PermissionReviewRules,
-        RecordedPermissionDecision, RuntimeTrustLevel, SessionReviewGuidance,
+        RecordedPermissionDecision, RuntimeTrustLevel, SessionReviewGuidance, WorkspaceReviewNotes,
     },
     process::{
         BackgroundProcessControl, PermissionedProcessRunnerFactory, ProcessSessionPermissions,
@@ -129,6 +129,7 @@ pub(super) struct PermissionGovernanceState {
     pub(super) actor: PermissionActor,
     pub(super) recorded_decisions: RwLock<VecDeque<RecordedPermissionDecision>>,
     pub(super) review_guidance: SessionReviewGuidance,
+    pub(super) workspace_review_notes: WorkspaceReviewNotes,
     pub(super) admission_source: RwLock<Option<Arc<dyn PermissionAdmissionSource>>>,
     pub(super) session_permissions: ProcessSessionPermissions,
 }
@@ -145,6 +146,10 @@ impl PermissionGovernanceState {
 
     pub(super) fn review_guidance_snapshot(&self) -> Vec<crate::ReviewGuidanceEntry> {
         self.review_guidance.snapshot()
+    }
+
+    pub(super) fn workspace_review_notes_snapshot(&self) -> Vec<String> {
+        self.workspace_review_notes.snapshot()
     }
 
     pub(super) async fn record_decision(

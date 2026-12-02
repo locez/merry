@@ -127,10 +127,14 @@ impl LocalProcessBackend {
             runner = runner.with_background(background);
         }
         let runner = Arc::new(runner);
-        let permissioned_factory = Arc::new(UnrestrictedPermissionedProcessRunnerFactory::new(
-            Arc::clone(&runner) as Arc<dyn ProcessRunner>,
-        ));
         let path_rules = options.path_rules;
+        let product_private_paths = extract_product_private_paths(&path_rules);
+        let permissioned_factory = Arc::new(
+            UnrestrictedPermissionedProcessRunnerFactory::new(
+                Arc::clone(&runner) as Arc<dyn ProcessRunner>
+            )
+            .with_product_private_paths(workspace_root.clone(), product_private_paths.clone()),
+        );
         let workspace_writable = options.workspace_writable;
         let permissions = shared_permissions.unwrap_or_default();
         let default_session = ProcessSession::from_parts(
@@ -148,20 +152,23 @@ impl LocalProcessBackend {
                     return Ok(fallback_session.clone());
                 };
                 let runner = Arc::new(
-                    TokioProcessRunner::new_at_workspace_root(root_override)
+                    TokioProcessRunner::new_at_workspace_root(root_override.clone())
                         .with_env_isolation(env_isolation.clone())?
                         .with_environment_overrides(environment_overrides.clone())?,
                 );
-                let permissioned_factory =
-                    Arc::new(UnrestrictedPermissionedProcessRunnerFactory::new(
-                        Arc::clone(&runner) as Arc<dyn ProcessRunner>,
-                    ));
+                let mut combined_rules = path_rules.clone();
+                combined_rules.extend(request.extra_path_rules);
+                let child_private_paths = extract_product_private_paths(&combined_rules);
+                let permissioned_factory = Arc::new(
+                    UnrestrictedPermissionedProcessRunnerFactory::new(
+                        Arc::clone(&runner) as Arc<dyn ProcessRunner>
+                    )
+                    .with_product_private_paths(root_override, child_private_paths),
+                );
                 let child_permissions = match request.inherited_permissions.as_ref() {
                     Some(view) => ProcessSessionPermissions::from_inherited_view(view)?,
                     None => ProcessSessionPermissions::new(),
                 };
-                let mut combined_rules = path_rules.clone();
-                combined_rules.extend(request.extra_path_rules);
                 Ok(ProcessSession::from_parts(
                     AcceptedLocalWorkspaceProcessAdmission::accept_host(),
                     runner,
@@ -489,6 +496,37 @@ impl LiveProcessBackend {
         mode: ProcessBackendMode,
         options: ProcessBackendOptions,
     ) -> Result<ProcessSession, ProcessBackendError> {
+        self.replace_inner(workspace_root, mode, options, true)
+    }
+
+    /// Validates and installs a replacement backend configuration while
+    /// preserving any active session-scoped grants in `session_permissions`.
+    ///
+    /// Used when adding or deleting a per-workspace persisted rule in
+    /// `workspace-permissions.json` so unrelated session grants remain intact
+    /// while the live sandbox baseline and [`merry_runtime::LiveWorkspaceAccessPolicy`]
+    /// refresh atomically.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProcessBackendError`] when the new configuration is invalid
+    /// or the requested isolated sandbox is unavailable.
+    pub fn replace_preserving_session_grants(
+        &self,
+        workspace_root: impl Into<PathBuf>,
+        mode: ProcessBackendMode,
+        options: ProcessBackendOptions,
+    ) -> Result<ProcessSession, ProcessBackendError> {
+        self.replace_inner(workspace_root, mode, options, false)
+    }
+
+    fn replace_inner(
+        &self,
+        workspace_root: impl Into<PathBuf>,
+        mode: ProcessBackendMode,
+        options: ProcessBackendOptions,
+        clear_session_grants: bool,
+    ) -> Result<ProcessSession, ProcessBackendError> {
         let workspace_root = workspace_root.into();
         let next = LocalProcessBackend::new_with_shared_state(
             workspace_root.clone(),
@@ -497,7 +535,9 @@ impl LiveProcessBackend {
             Some(self.session_background.clone()),
             Some(self.session_permissions.clone()),
         )?;
-        self.session_permissions.clear()?;
+        if clear_session_grants {
+            self.session_permissions.clear()?;
+        }
         let mut next_session = next.new_session();
         if let Some(live) = &self.live_access_policy {
             let next_policy = live_access_policy_snapshot(&workspace_root, mode, &next_session);
@@ -548,26 +588,159 @@ impl ProcessBackend for LiveProcessBackend {
     }
 }
 
+fn extract_product_private_paths(rules: &[merry_runtime::PathAccessRule]) -> Vec<PathBuf> {
+    rules
+        .iter()
+        .filter(|rule| {
+            rule.access() == merry_runtime::PathAccess::Deny
+                && rule.source() == merry_runtime::PathAccessRuleSource::ProductPrivate
+        })
+        .map(|rule| crate::resolve_host_path(rule.path()))
+        .collect()
+}
+
 /// Permissioned runner factory for the explicit unrestricted host backend.
 ///
 /// The host backend already runs without an OS sandbox, so a reviewed
-/// capability request reuses its runner. Runtime admission and action evidence
-/// remain active around the returned runner.
+/// capability request reuses its runner. Runtime admission, action evidence,
+/// and `ProductPrivate` (`providers/` / `MERRY_API_KEY_FILE`) protection remain
+/// active around the returned runner.
 #[derive(Clone)]
 pub struct UnrestrictedPermissionedProcessRunnerFactory {
     runner: Arc<dyn ProcessRunner>,
+    cwd_root: Option<PathBuf>,
+    product_private_paths: Vec<PathBuf>,
 }
 
 impl UnrestrictedPermissionedProcessRunnerFactory {
     /// Creates a factory that reuses the host-process runner.
     #[must_use]
     pub fn new(runner: Arc<dyn ProcessRunner>) -> Self {
-        Self { runner }
+        Self {
+            runner,
+            cwd_root: None,
+            product_private_paths: Vec::new(),
+        }
+    }
+
+    /// Configures `ProductPrivate` paths (such as `providers/` and
+    /// `MERRY_API_KEY_FILE`) that remain high-risk once-only approval targets
+    /// even when OS sandboxing is disabled.
+    #[must_use]
+    pub fn with_product_private_paths(
+        mut self,
+        cwd_root: PathBuf,
+        paths: impl IntoIterator<Item = PathBuf>,
+    ) -> Self {
+        self.cwd_root = Some(cwd_root);
+        self.product_private_paths = paths
+            .into_iter()
+            .map(|path| crate::resolve_host_path(&path))
+            .collect();
+        self
     }
 }
 
 impl PermissionedProcessRunnerFactory for UnrestrictedPermissionedProcessRunnerFactory {
+    fn targets_protected_metadata(&self, request: &PermissionRequest) -> bool {
+        if self.product_private_paths.is_empty() {
+            return false;
+        }
+        request.requested().iter().any(|capability| {
+            let merry_runtime::RequestedCapability::Path(requested) = capability else {
+                return false;
+            };
+            let raw = std::path::Path::new(requested.path());
+            let materialized = if raw.is_absolute() {
+                raw.to_path_buf()
+            } else if let Some(root) = &self.cwd_root {
+                root.join(raw)
+            } else {
+                raw.to_path_buf()
+            };
+            let resolved = crate::resolve_host_path(&materialized);
+            self.product_private_paths.iter().any(|private| {
+                resolved == *private
+                    || resolved.starts_with(private)
+                    || private.starts_with(&resolved)
+            })
+        })
+    }
+
     fn runner_for(&self, _request: &PermissionRequest) -> Arc<dyn ProcessRunner> {
         Arc::clone(&self.runner)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use merry_core::{PendingToolCall, ToolCallArguments, ToolCallId, ToolName};
+    use merry_runtime::{
+        PathAccess, PathAccessRule, PathAccessRuleSource, parse_permission_request,
+    };
+
+    fn path_request(path: &std::path::Path, access: &str) -> PermissionRequest {
+        let call = PendingToolCall::new(
+            ToolCallId::new("call-unrestricted-protected").expect("call id"),
+            ToolName::new("request_permissions").expect("tool name"),
+            ToolCallArguments::try_from(serde_json::json!({
+                "requested": {
+                    "paths": [{ "path": path.display().to_string(), "access": access }]
+                },
+                "for_action": { "command": "cat file", "cwd": null }
+            }))
+            .expect("args"),
+        );
+        parse_permission_request(&call).expect("parse request")
+    }
+
+    #[test]
+    fn unrestricted_backend_keeps_product_private_paths_protected_while_leaving_config_open() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let workspace = temp.path().join("workspace");
+        let data_merry = temp.path().join("data/merry");
+        let providers = data_merry.join("providers");
+        let config_dir = temp.path().join("config/merry");
+        let external = temp.path().join("external");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        std::fs::create_dir_all(&providers).expect("providers");
+        std::fs::create_dir_all(&config_dir).expect("config");
+        std::fs::create_dir_all(&external).expect("external");
+
+        let options = ProcessBackendOptions::new().extend_path_rules([
+            PathAccessRule::new(
+                &providers,
+                PathAccess::Deny,
+                PathAccessRuleSource::ProductPrivate,
+            ),
+            PathAccessRule::new(
+                &config_dir,
+                PathAccess::ReadOnly,
+                PathAccessRuleSource::ProductReadOnly,
+            ),
+        ]);
+        let backend =
+            LocalProcessBackend::unrestricted(&workspace, options).expect("unrestricted backend");
+        let factory = backend.new_session().permissioned_factory();
+
+        assert!(
+            factory
+                .targets_protected_metadata(&path_request(&providers.join("providers.toml"), "ro")),
+            "providers/ must stay protected under --sandbox off"
+        );
+        assert!(
+            factory.targets_protected_metadata(&path_request(&data_merry, "ro")),
+            "ancestor covering providers/ must stay protected under --sandbox off"
+        );
+        assert!(
+            !factory
+                .targets_protected_metadata(&path_request(&config_dir.join("config.toml"), "rw")),
+            "config.toml writes stay unlocked under --sandbox off"
+        );
+        assert!(
+            !factory.targets_protected_metadata(&path_request(&external.join("notes.txt"), "rw")),
+            "ordinary external paths are not protected metadata"
+        );
     }
 }

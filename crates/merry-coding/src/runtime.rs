@@ -111,6 +111,7 @@ pub(crate) struct CodingRuntimePolicy {
     permission: CodingPermissionPolicy,
     permission_review_rules: PermissionReviewRules,
     permission_review_guidance: merry_runtime::SessionReviewGuidance,
+    workspace_review_notes: merry_runtime::WorkspaceReviewNotes,
     permission_review_workspace_root: Option<PathBuf>,
 }
 
@@ -130,12 +131,18 @@ impl CodingRuntimePolicy {
             permission,
             permission_review_rules: PermissionReviewRules::default(),
             permission_review_guidance: merry_runtime::SessionReviewGuidance::new(),
+            workspace_review_notes: merry_runtime::WorkspaceReviewNotes::new(),
             permission_review_workspace_root: None,
         })
     }
 
     pub(crate) fn with_permission_review_rules(mut self, rules: PermissionReviewRules) -> Self {
         self.permission_review_rules = rules;
+        self
+    }
+
+    pub(crate) fn with_workspace_review_notes(mut self, notes: Vec<String>) -> Self {
+        self.workspace_review_notes = merry_runtime::WorkspaceReviewNotes::from_notes(notes);
         self
     }
 
@@ -159,7 +166,9 @@ impl CodingRuntimePolicy {
         if !self.permission_review_rules.is_empty() {
             builder = builder.permission_review_rules(self.permission_review_rules.clone());
         }
-        builder = builder.session_review_guidance(self.permission_review_guidance.clone());
+        builder = builder
+            .session_review_guidance(self.permission_review_guidance.clone())
+            .workspace_review_notes(self.workspace_review_notes.clone());
         if let Some(root) = &self.permission_review_workspace_root {
             builder = builder.permission_review_workspace_root(root.clone());
         }
@@ -259,6 +268,7 @@ pub struct CodingRuntimeInput {
     workspace_writable: bool,
     durable_memory: Option<Arc<DurableMemory>>,
     permission_review_rules: PermissionReviewRules,
+    workspace_review_notes: Vec<String>,
     max_parallel_tool_calls: Option<std::num::NonZeroUsize>,
     context_window_tokens: Option<std::num::NonZeroU64>,
 }
@@ -291,6 +301,7 @@ impl CodingRuntimeInput {
             workspace_writable: true,
             durable_memory: None,
             permission_review_rules: PermissionReviewRules::default(),
+            workspace_review_notes: Vec::new(),
             max_parallel_tool_calls: None,
             context_window_tokens: None,
         }
@@ -342,6 +353,7 @@ impl CodingRuntimeInput {
             workspace_writable: true,
             durable_memory: None,
             permission_review_rules: PermissionReviewRules::default(),
+            workspace_review_notes: Vec::new(),
             max_parallel_tool_calls: None,
             context_window_tokens: None,
         }
@@ -444,6 +456,14 @@ impl CodingRuntimeInput {
     #[must_use]
     pub fn with_permission_review_rules(mut self, rules: PermissionReviewRules) -> Self {
         self.permission_review_rules = rules;
+        self
+    }
+
+    /// Sets saved per-workspace AI review guidance notes inherited live by both
+    /// parent and child coding runtimes.
+    #[must_use]
+    pub fn with_workspace_review_notes(mut self, notes: Vec<String>) -> Self {
+        self.workspace_review_notes = notes;
         self
     }
 
@@ -593,12 +613,14 @@ impl CodingRuntimeBuilder {
             workspace_writable,
             durable_memory,
             permission_review_rules,
+            workspace_review_notes,
             max_parallel_tool_calls,
             context_window_tokens,
         } = input;
 
         let policy = CodingRuntimePolicy::try_new(model_roles, permission)?
             .with_permission_review_rules(permission_review_rules)
+            .with_workspace_review_notes(workspace_review_notes)
             .with_permission_review_workspace_root(root.clone());
 
         let project_rules = if workspace_writable {

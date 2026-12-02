@@ -599,3 +599,362 @@ async fn trusted_readonly_write_ceiling_denies_patch_without_prompting_or_crashi
         format!("{:?}", primary.recorded_requests()[1].continuations()).contains("path_denied")
     );
 }
+
+#[tokio::test]
+async fn revoking_session_grants_immediately_re_restricts_file_and_process_tools() {
+    use merry_runtime::{
+        PreparedProcessPermission, ProcessActionIntent, ProcessExitStatus, ProcessPathGrant,
+        ProcessPathGrantConstraint, ProcessRunner, ProcessRunnerContext, ProcessRunnerError,
+        ProcessRunnerFuture, ProcessRunnerOutput, ProcessSessionPermissionView,
+        ProcessSessionPermissions, SessionPermissionGrantKind,
+    };
+
+    #[derive(Clone)]
+    struct StubProcessRunner;
+
+    impl ProcessRunner for StubProcessRunner {
+        fn run<'a>(
+            &'a self,
+            intent: ProcessActionIntent,
+            _context: ProcessRunnerContext,
+        ) -> ProcessRunnerFuture<'a> {
+            Box::pin(async move {
+                ProcessRunnerOutput::new(
+                    &intent,
+                    ProcessExitStatus::Exited(0),
+                    "stub-ok\n",
+                    false,
+                    "",
+                    false,
+                )
+                .map_err(|error| ProcessRunnerError::infrastructure(error.to_string()))
+            })
+        }
+    }
+
+    struct StubPermissionedFactory {
+        view: ProcessSessionPermissionView,
+    }
+
+    impl merry_runtime::PermissionedProcessRunnerFactory for StubPermissionedFactory {
+        fn request_capabilities_are_satisfied(
+            &self,
+            request: &merry_runtime::PermissionRequest,
+        ) -> Result<bool, ProcessRunnerError> {
+            let snapshot = self.view.snapshot()?;
+            Ok(request.requested().iter().all(|cap| match cap {
+                merry_runtime::RequestedCapability::Network => snapshot.network_allowed(),
+                _ => false,
+            }))
+        }
+
+        fn prepare_approved_request(
+            &self,
+            _request: &merry_runtime::PermissionRequest,
+        ) -> Result<PreparedProcessPermission, ProcessRunnerError> {
+            Ok(PreparedProcessPermission::new(
+                Arc::new(StubProcessRunner),
+                Vec::<ProcessPathGrant>::new(),
+            ))
+        }
+
+        fn runner_for(
+            &self,
+            _request: &merry_runtime::PermissionRequest,
+        ) -> Arc<dyn ProcessRunner> {
+            Arc::new(StubProcessRunner)
+        }
+    }
+
+    let root = tempfile::tempdir().expect("temp root");
+    let workspace = root.path().join("workspace");
+    let external = root.path().join("external");
+    std::fs::create_dir_all(&workspace).expect("workspace");
+    std::fs::create_dir_all(&external).expect("external");
+    let external_file = external.join("notes.txt");
+    std::fs::write(&external_file, "v1\n").expect("seed external");
+    let external_path = external_file.display().to_string();
+
+    let session_permissions = ProcessSessionPermissions::new();
+    let permissioned_factory = session_permissions
+        .clone()
+        .with_factory(StubPermissionedFactory {
+            view: session_permissions.view(),
+        });
+    let process_session = merry_process::ProcessSession::from_parts(
+        AcceptedLocalWorkspaceProcessAdmission::accept_local_workspace(),
+        Arc::new(StubProcessRunner),
+        Arc::new(permissioned_factory),
+    )
+    .with_session_permissions(session_permissions)
+    .with_access_policy_inputs(Vec::new(), true);
+    let backend: Arc<dyn merry_process::ProcessBackend> = Arc::new(
+        merry_process::LocalProcessBackend::from_session(process_session),
+    );
+
+    let read_call = |id: &str| {
+        ModelOutput::tool_call(ModelToolCall::new(
+            ModelToolCallId::new(id).expect("call id"),
+            ToolName::new("read_file").expect("tool"),
+            ToolArguments::try_from(json!({ "path": external_path })).expect("args"),
+        ))
+    };
+    let patch_call = |id: &str, old: &str, new: &str| {
+        let patch = format!(
+            "*** Begin Patch\n*** Update File: {external_path}\n@@\n-{old}\n+{new}\n*** End Patch\n"
+        );
+        ModelOutput::tool_call(ModelToolCall::new(
+            ModelToolCallId::new(id).expect("call id"),
+            ToolName::new("apply_patch").expect("tool"),
+            ToolArguments::try_from(json!({ "patch": patch })).expect("args"),
+        ))
+    };
+    let net_call = |id: &str| {
+        ModelOutput::tool_call(ModelToolCall::new(
+            ModelToolCallId::new(id).expect("call id"),
+            ToolName::new("request_permissions").expect("tool"),
+            ToolArguments::try_from(json!({
+                "requested": { "network": true },
+                "for_action": { "command": "curl https://example.invalid", "cwd": null }
+            }))
+            .expect("args"),
+        ))
+    };
+
+    let primary = Arc::new(FakeModelProvider::new_turns(vec![
+        // Turn 1: read_file (prompts -> Session), read_file again (reuses grant -> no prompt).
+        vec![Ok(ModelEvent::Completed {
+            response: ModelResponse::new(vec![read_call("r1")], FinishReason::ToolCalls, None),
+        })],
+        vec![Ok(ModelEvent::Completed {
+            response: ModelResponse::new(vec![read_call("r2")], FinishReason::ToolCalls, None),
+        })],
+        vec![Ok(completed_text("read done"))],
+        // Turn 2 (after revoke_session_grant): read_file MUST prompt again!
+        vec![Ok(ModelEvent::Completed {
+            response: ModelResponse::new(vec![read_call("r3")], FinishReason::ToolCalls, None),
+        })],
+        vec![Ok(completed_text("read re-prompted"))],
+        // Turn 3: apply_patch (prompts -> Session) + request_permissions network (prompts -> Session) + repeat network (no prompt)
+        vec![Ok(ModelEvent::Completed {
+            response: ModelResponse::new(
+                vec![patch_call("p1", "v1", "v2")],
+                FinishReason::ToolCalls,
+                None,
+            ),
+        })],
+        vec![Ok(ModelEvent::Completed {
+            response: ModelResponse::new(vec![net_call("n1")], FinishReason::ToolCalls, None),
+        })],
+        vec![Ok(ModelEvent::Completed {
+            response: ModelResponse::new(vec![net_call("n2")], FinishReason::ToolCalls, None),
+        })],
+        vec![Ok(completed_text("patch+net done"))],
+        // Turn 4 (after clear_session_grants): both apply_patch and network MUST prompt again!
+        vec![Ok(ModelEvent::Completed {
+            response: ModelResponse::new(
+                vec![patch_call("p2", "v2", "v3")],
+                FinishReason::ToolCalls,
+                None,
+            ),
+        })],
+        vec![Ok(ModelEvent::Completed {
+            response: ModelResponse::new(vec![net_call("n3")], FinishReason::ToolCalls, None),
+        })],
+        vec![Ok(completed_text("all re-restricted"))],
+    ]));
+
+    let admission = ScriptedAdmission::new([
+        // r1 -> Allow Session
+        PermissionAdmissionDecision::approved_with_scope_and_note(
+            ApprovalScope::Session,
+            "allow external read for session",
+            Some("allow reading external notes".to_owned()),
+        ),
+        // r3 (after revoke) -> Allow Once
+        PermissionAdmissionDecision::approved_with_scope(ApprovalScope::Once, "allow once"),
+        // p1 -> Allow Session
+        PermissionAdmissionDecision::approved_with_scope(ApprovalScope::Session, "allow patch"),
+        // n1 -> Allow Session
+        PermissionAdmissionDecision::approved_with_scope(ApprovalScope::Session, "allow net"),
+        // p2 (after clear) -> Allow Once
+        PermissionAdmissionDecision::approved_with_scope(ApprovalScope::Once, "allow patch once"),
+        // n3 (after clear) -> Allow Once
+        PermissionAdmissionDecision::approved_with_scope(ApprovalScope::Once, "allow net once"),
+    ]);
+
+    let coding_runtime = CodingRuntimeBuilder::new(CodingRuntimeInput::new(
+        SessionId::new("m3-revoke-re-restrict").expect("session id"),
+        &workspace,
+        primary,
+        ModelName::new("m3-test-model").expect("model"),
+        backend,
+    ))
+    .permission_policy(CodingPermissionPolicy::host_decision_only(Arc::new(
+        admission.clone(),
+    )))
+    .build()
+    .expect("coding runtime");
+    let runtime = coding_runtime.runtime();
+
+    // Run 1: r1 prompts (1), r2 reuses grant (still 1).
+    let run1 = runtime
+        .run_agent_loop(
+            StepInput::user_text("read twice").expect("input"),
+            StepContext::default(),
+            AgentLoopConfig::new(6).expect("config"),
+        )
+        .await
+        .expect("run 1");
+    assert_eq!(run1.status(), &AgentLoopStatus::Completed);
+    assert_eq!(admission.seen_requests().len(), 1);
+
+    // Inspect active grants + guidance note, then revoke both!
+    let active = runtime.active_permission_grants();
+    assert_eq!(active.grants().len(), 1);
+    assert!(matches!(
+        active.grants()[0].kind(),
+        SessionPermissionGrantKind::Path { .. }
+    ));
+    assert_eq!(active.review_guidance().len(), 1);
+    let read_grant_id = active.grants()[0].id();
+    let note_id = active.review_guidance()[0].id();
+    assert!(runtime.revoke_session_grant(read_grant_id).expect("revoke"));
+    assert!(runtime.revoke_review_guidance(note_id));
+    assert!(runtime.active_permission_grants().is_empty());
+
+    // Run 2: r3 MUST immediately re-trigger approval (count 1 -> 2).
+    let run2 = runtime
+        .run_agent_loop(
+            StepInput::user_text("read again after revoke").expect("input"),
+            StepContext::default(),
+            AgentLoopConfig::new(4).expect("config"),
+        )
+        .await
+        .expect("run 2");
+    assert_eq!(run2.status(), &AgentLoopStatus::Completed);
+    assert_eq!(admission.seen_requests().len(), 2);
+
+    // Run 3: p1 prompts (3), n1 prompts (4), n2 reuses network grant (still 4).
+    let run3 = runtime
+        .run_agent_loop(
+            StepInput::user_text("patch and net").expect("input"),
+            StepContext::default(),
+            AgentLoopConfig::new(6).expect("config"),
+        )
+        .await
+        .expect("run 3");
+    assert_eq!(run3.status(), &AgentLoopStatus::Completed);
+    assert_eq!(admission.seen_requests().len(), 4);
+    assert!(runtime.active_permission_grants().has_elevated_network());
+    assert_eq!(runtime.active_permission_grants().grants().len(), 2);
+
+    // Clear all session grants -> both p2 and n3 MUST immediately prompt again (4 -> 6)!
+    runtime.clear_session_grants().expect("clear grants");
+    assert!(runtime.active_permission_grants().grants().is_empty());
+
+    let run4 = runtime
+        .run_agent_loop(
+            StepInput::user_text("patch and net after clear").expect("input"),
+            StepContext::default(),
+            AgentLoopConfig::new(6).expect("config"),
+        )
+        .await
+        .expect("run 4");
+    assert_eq!(run4.status(), &AgentLoopStatus::Completed);
+    assert_eq!(admission.seen_requests().len(), 6);
+    assert_eq!(std::fs::read_to_string(&external_file).expect("v3"), "v3\n");
+    let _ = ProcessPathGrantConstraint::Ordinary;
+}
+
+#[test]
+fn workspace_permissions_source_allows_external_paths_without_bypassing_ceilings() {
+    use merry_runtime::{PathAccessDecision, WorkspaceAccessPolicy};
+
+    let root = tempfile::tempdir().expect("temp root");
+    let workspace = root.path().join("workspace");
+    let saved_ext = root.path().join("saved-ext");
+    let denied_dir = root.path().join("user-denied");
+    let ro_dir = root.path().join("user-ro");
+    let providers_dir = root.path().join("providers");
+    let config_dir = root.path().join("config");
+    for dir in [
+        &workspace,
+        &saved_ext,
+        &denied_dir,
+        &ro_dir,
+        &providers_dir,
+        &config_dir,
+    ] {
+        std::fs::create_dir_all(dir).expect("mkdir");
+    }
+
+    let policy = WorkspaceAccessPolicy::new(&workspace, true).with_static_rules([
+        PathAccessRule::new(
+            &saved_ext,
+            PathAccess::ReadWrite,
+            PathAccessRuleSource::WorkspacePermissions,
+        ),
+        PathAccessRule::new(
+            &denied_dir,
+            PathAccess::Deny,
+            PathAccessRuleSource::TrustedGlobalConfig,
+        ),
+        PathAccessRule::new(
+            &denied_dir,
+            PathAccess::ReadWrite,
+            PathAccessRuleSource::WorkspacePermissions,
+        ),
+        PathAccessRule::new(
+            &ro_dir,
+            PathAccess::ReadOnly,
+            PathAccessRuleSource::TrustedGlobalConfig,
+        ),
+        PathAccessRule::new(
+            &ro_dir,
+            PathAccess::ReadWrite,
+            PathAccessRuleSource::WorkspacePermissions,
+        ),
+        PathAccessRule::new(
+            &providers_dir,
+            PathAccess::Deny,
+            PathAccessRuleSource::ProductPrivate,
+        ),
+        PathAccessRule::new(
+            &providers_dir,
+            PathAccess::ReadOnly,
+            PathAccessRuleSource::WorkspacePermissions,
+        ),
+        PathAccessRule::new(
+            &config_dir,
+            PathAccess::ReadOnly,
+            PathAccessRuleSource::ProductReadOnly,
+        ),
+        PathAccessRule::new(
+            &config_dir,
+            PathAccess::ReadWrite,
+            PathAccessRuleSource::WorkspacePermissions,
+        ),
+    ]);
+
+    assert_eq!(
+        policy.evaluate_write(&saved_ext.join("file.txt"), &[]),
+        PathAccessDecision::Allow
+    );
+    assert_eq!(
+        policy.evaluate_read(&denied_dir.join("secret.txt"), &[]),
+        PathAccessDecision::Deny
+    );
+    assert_eq!(
+        policy.evaluate_write(&ro_dir.join("locked.txt"), &[]),
+        PathAccessDecision::Deny
+    );
+    assert_eq!(
+        policy.evaluate_read(&providers_dir.join("providers.toml"), &[]),
+        PathAccessDecision::RequireReview
+    );
+    assert_eq!(
+        policy.evaluate_write(&config_dir.join("config.toml"), &[]),
+        PathAccessDecision::RequireReview
+    );
+}

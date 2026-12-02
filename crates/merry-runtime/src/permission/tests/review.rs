@@ -619,6 +619,7 @@ async fn session_review_guidance_preserves_static_prefix_caps_at_32_and_never_by
         PermissionReviewRules::default(),
         Vec::new(),
         Vec::new(),
+        Vec::new(),
         None,
     )
     .expect("before source");
@@ -648,6 +649,7 @@ async fn session_review_guidance_preserves_static_prefix_caps_at_32_and_never_by
         PermissionReviewRules::default(),
         Vec::new(),
         snapshot,
+        vec!["workspace note: allow cargo test".to_owned()],
         None,
     )
     .expect("after source");
@@ -675,9 +677,20 @@ async fn session_review_guidance_preserves_static_prefix_caps_at_32_and_never_by
     );
     let harness_msg = after_reqs[0].messages()[1].content().as_text();
     assert!(harness_msg.contains(">>> HARNESS USER REVIEW GUIDANCE START"));
+    assert!(harness_msg.contains("\"scope\":\"workspace\""));
+    assert!(harness_msg.contains("workspace note: allow cargo test"));
     assert!(harness_msg.contains("\"decision\":\"allow\""));
     assert!(harness_msg.contains("\"user_note\":\"guidance note #34\""));
     assert!(harness_msg.contains("\"decision\":\"deny\""));
     assert!(harness_msg.contains("\"user_note\":\"deny note #3\""));
     assert!(harness_msg.contains(">>> HARNESS USER REVIEW GUIDANCE END"));
+
+    // Verify stable ReviewGuidanceId revocation removes only the targeted entry.
+    let first_id = guidance.snapshot()[0].id();
+    let second_id = guidance.snapshot()[1].id();
+    assert!(guidance.revoke(first_id));
+    assert!(!guidance.revoke(first_id));
+    let remaining = guidance.snapshot();
+    assert_eq!(remaining.len(), MAX_SESSION_REVIEW_GUIDANCE - 1);
+    assert_eq!(remaining[0].id(), second_id);
 }

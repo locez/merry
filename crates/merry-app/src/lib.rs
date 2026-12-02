@@ -25,4 +25,5 @@ pub mod session_list;
 pub mod testing;
 pub mod text;
 pub mod tool_display;
+pub mod workspace_permissions;
 pub mod workspace_trust;

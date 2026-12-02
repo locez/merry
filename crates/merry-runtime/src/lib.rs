@@ -112,15 +112,16 @@ pub use merry_core::{
 };
 pub use model_config::RuntimeModelRole;
 pub use permission::{
-    ChannelPermissionAdmissionSource, HostFallbackReason, HostIntegration,
+    ActivePermissionGrants, ChannelPermissionAdmissionSource, HostFallbackReason, HostIntegration,
     MAX_PERMISSION_USER_NOTE_BYTES, MAX_SESSION_REVIEW_GUIDANCE, PermissionActor,
     PermissionAdmissionContext, PermissionAdmissionDecision, PermissionAdmissionError,
     PermissionAdmissionFuture, PermissionAdmissionReview, PermissionAdmissionReviewSource,
     PermissionAdmissionSource, PermissionRequest, PermissionReviewMode, PermissionReviewRequest,
     PermissionReviewResponse, PermissionReviewResponseError, PermissionReviewRisk,
     PermissionReviewRules, PermissionUserAuthorization, PermissionedAction, RequestedCapability,
-    RequestedPathCapability, ReviewGuidanceDecision, ReviewGuidanceEntry, RuntimeTrustLevel,
-    SessionReviewGuidance, parse_permission_request, request_permissions_tool,
+    RequestedPathCapability, ReviewGuidanceDecision, ReviewGuidanceEntry, ReviewGuidanceId,
+    RuntimeTrustLevel, SessionReviewGuidance, WorkspaceReviewNotes, parse_permission_request,
+    request_permissions_tool,
 };
 pub use plan::PlanError;
 pub use process::{
@@ -142,6 +143,7 @@ pub use process::{
 pub use process::{
     PreparedProcessPermission, ProcessPathGrant, ProcessPathGrantConstraint,
     ProcessSessionPermissionSnapshot, ProcessSessionPermissionView, ProcessSessionPermissions,
+    SessionGrantId, SessionPermissionGrant, SessionPermissionGrantKind,
     SessionPermissionedProcessRunnerFactory,
 };
 pub use process_background_tool::{read_background_process_tool, stop_background_process_tool};
