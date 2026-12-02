@@ -518,13 +518,17 @@ fn overlay_key_effect(result: OverlayKeyResult, state: &mut TuiState) -> Control
                 ControllerEffect::None
             }
         }
-        OverlayKeyResult::ApprovePermission(approval_id) => {
+        OverlayKeyResult::ResolvePermission {
+            approval_id,
+            action,
+            note,
+        } => {
             state.close_overlay();
-            ControllerEffect::ApprovePermission(approval_id)
-        }
-        OverlayKeyResult::DenyPermission(approval_id) => {
-            state.close_overlay();
-            ControllerEffect::DenyPermission(approval_id)
+            ControllerEffect::ResolvePermission {
+                approval_id,
+                action,
+                note,
+            }
         }
         OverlayKeyResult::InsertSkill(name) => {
             state.close_overlay();

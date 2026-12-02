@@ -174,6 +174,7 @@ pub(in crate::runtime::tests) fn runtime_inner_with(
             review_workspace_root: None,
             actor: crate::PermissionActor::MainAgent,
             recorded_decisions: RwLock::new(VecDeque::new()),
+            review_guidance: crate::SessionReviewGuidance::new(),
             admission_source: RwLock::new(None),
             session_permissions: crate::ProcessSessionPermissions::new(),
         },

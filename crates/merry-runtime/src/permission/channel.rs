@@ -10,7 +10,7 @@
 use super::{
     HostFallbackReason, PermissionActor, PermissionAdmissionContext, PermissionAdmissionDecision,
     PermissionAdmissionError, PermissionAdmissionFuture, PermissionAdmissionSource,
-    PermissionRequest, validate_optional_reason,
+    PermissionRequest, validate_optional_reason, validate_optional_user_note,
 };
 use merry_core::ApprovalScope;
 use thiserror::Error;
@@ -89,25 +89,43 @@ impl PermissionReviewRequest {
         scope: ApprovalScope,
         rationale: impl Into<String>,
     ) -> Result<(), PermissionReviewResponseError> {
+        self.approve_with_scope_and_note(scope, rationale, None)
+    }
+
+    /// Resolves this request as an approval with an explicit lifetime scope and
+    /// an optional human guidance note for the AI reviewer.
+    pub fn approve_with_scope_and_note(
+        self,
+        scope: ApprovalScope,
+        rationale: impl Into<String>,
+        user_note: Option<String>,
+    ) -> Result<(), PermissionReviewResponseError> {
         let approval_id = self.approval_id();
         let fingerprint = self.fingerprint();
-        self.respond(PermissionReviewResponse::allow_with_scope(
-            approval_id,
-            fingerprint,
-            scope,
-            rationale,
-        ))
+        self.respond(
+            PermissionReviewResponse::allow_with_scope(approval_id, fingerprint, scope, rationale)
+                .with_user_note(user_note),
+        )
     }
 
     /// Resolves this request as a denial.
     pub fn deny(self, rationale: impl Into<String>) -> Result<(), PermissionReviewResponseError> {
+        self.deny_with_note(rationale, None)
+    }
+
+    /// Resolves this request as a denial with an optional human note to guide
+    /// the working model and AI reviewer.
+    pub fn deny_with_note(
+        self,
+        rationale: impl Into<String>,
+        user_note: Option<String>,
+    ) -> Result<(), PermissionReviewResponseError> {
         let approval_id = self.approval_id();
         let fingerprint = self.fingerprint();
-        self.respond(PermissionReviewResponse::deny(
-            approval_id,
-            fingerprint,
-            rationale,
-        ))
+        self.respond(
+            PermissionReviewResponse::deny(approval_id, fingerprint, rationale)
+                .with_user_note(user_note),
+        )
     }
 
     /// Sends a response, including its caller-supplied correlation fields.
@@ -135,6 +153,7 @@ pub struct PermissionReviewResponse {
     decision: PermissionReviewResponseDecision,
     scope: ApprovalScope,
     rationale: String,
+    user_note: Option<String>,
 }
 
 impl PermissionReviewResponse {
@@ -162,6 +181,7 @@ impl PermissionReviewResponse {
             decision: PermissionReviewResponseDecision::Allow,
             scope,
             rationale: rationale.into(),
+            user_note: None,
         }
     }
 
@@ -178,7 +198,25 @@ impl PermissionReviewResponse {
             decision: PermissionReviewResponseDecision::Deny,
             scope: ApprovalScope::Once,
             rationale: rationale.into(),
+            user_note: None,
         }
+    }
+
+    /// Attaches an optional user-authored note to this review response.
+    ///
+    /// Blank or whitespace-only notes are normalized to `None`.
+    #[must_use]
+    pub fn with_user_note(mut self, user_note: Option<String>) -> Self {
+        self.user_note = user_note
+            .map(|note| note.trim().to_owned())
+            .filter(|note| !note.is_empty());
+        self
+    }
+
+    /// Returns the optional user-authored note attached to this response.
+    #[must_use]
+    pub fn user_note(&self) -> Option<&str> {
+        self.user_note.as_deref()
     }
 }
 
@@ -252,15 +290,26 @@ impl PermissionAdmissionSource for ChannelPermissionAdmissionSource {
                         });
                     }
                     validate_optional_reason(&response.rationale)?;
+                    let user_note = response
+                        .user_note
+                        .map(|note| note.trim().to_owned())
+                        .filter(|note| !note.is_empty());
+                    if let Some(note) = user_note.as_deref() {
+                        validate_optional_user_note(note)?;
+                    }
                     let decision = match response.decision {
                         PermissionReviewResponseDecision::Allow => {
-                            PermissionAdmissionDecision::approved_with_scope(
+                            PermissionAdmissionDecision::approved_with_scope_and_note(
                                 response.scope,
                                 response.rationale,
+                                user_note,
                             )
                         }
                         PermissionReviewResponseDecision::Deny => {
-                            PermissionAdmissionDecision::denied(response.rationale)
+                            PermissionAdmissionDecision::denied_with_note(
+                                response.rationale,
+                                user_note,
+                            )
                         }
                     };
                     Ok(decision)

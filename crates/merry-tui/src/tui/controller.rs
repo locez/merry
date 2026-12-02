@@ -369,8 +369,11 @@ pub(crate) enum ControllerEffect {
         feedback: String,
     },
     AbandonPlan(merry::events::PlanId),
-    ApprovePermission(String),
-    DenyPermission(String),
+    ResolvePermission {
+        approval_id: String,
+        action: crate::permission_prompt::PermissionOptionAction,
+        note: Option<String>,
+    },
     NewSession,
     ResumeSession,
     CompactContext {

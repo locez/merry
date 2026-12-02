@@ -15,13 +15,15 @@ use tokio_util::sync::CancellationToken;
 
 const REQUEST_PERMISSIONS_TOOL_NAME: &str = "request_permissions";
 const MAX_PERMISSION_REASON_BYTES: usize = 2048;
+/// Maximum UTF-8 byte length accepted for a human-supplied permission review note.
+pub const MAX_PERMISSION_USER_NOTE_BYTES: usize = 2048;
 const MAX_REVIEW_RULES_PER_CATEGORY: usize = 64;
 const MAX_REVIEW_RULE_BYTES: usize = 512;
-pub(crate) const MAX_RECORDED_PERMISSION_DECISIONS: usize = 16;
 const DEFAULT_PERMISSION_STDOUT_LIMIT_BYTES: usize = 64 * 1024;
 const DEFAULT_PERMISSION_STDERR_LIMIT_BYTES: usize = 64 * 1024;
 mod channel;
 pub(crate) mod environment;
+mod guidance;
 mod input;
 mod payload;
 mod request_json;
@@ -32,11 +34,16 @@ pub use channel::{
     PermissionReviewResponseError,
 };
 pub(crate) use environment::{PermissionReviewEnvironmentMetadata, probe_environment_metadata};
+pub(crate) use guidance::{MAX_RECORDED_PERMISSION_DECISIONS, RecordedPermissionDecision};
+pub use guidance::{
+    MAX_SESSION_REVIEW_GUIDANCE, ReviewGuidanceDecision, ReviewGuidanceEntry, SessionReviewGuidance,
+};
 pub(crate) use input::{
     RequestedCapabilitiesInput, normalize_requested_capabilities, normalize_requested_path,
     permission_reason_schema_for_schemars, permission_request_from_call,
     permission_request_from_process_call, process_cwd_schema_for_schemars,
     requested_capabilities_schema_for_schemars, validate_optional_reason,
+    validate_optional_user_note,
 };
 pub use input::{parse_permission_request, request_permissions_tool};
 pub(crate) use payload::{
@@ -144,66 +151,6 @@ fn validate_review_rule_list(
         normalized.push(trimmed.to_owned());
     }
     Ok(normalized)
-}
-
-/// Harness-recorded summary of one prior permission review outcome in this session.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RecordedPermissionDecision {
-    source: PermissionAdmissionReviewSource,
-    approved: bool,
-    tool_name: String,
-    command: String,
-    requested_json: String,
-}
-
-impl RecordedPermissionDecision {
-    pub(crate) fn from_request_and_decision(
-        request: &PermissionRequest,
-        decision: &PermissionAdmissionDecision,
-    ) -> Self {
-        let command = match request.action() {
-            PermissionedAction::Process(intent) => crate::shell_command_for_argv(intent.argv()),
-            PermissionedAction::FileRead { path } => format!("read_file {path}"),
-            PermissionedAction::FileWrite { paths } => format!("apply_patch {}", paths.join(", ")),
-        };
-        Self {
-            source: decision.review().source(),
-            approved: decision.is_approved(),
-            tool_name: request.tool_name().as_str().to_owned(),
-            command,
-            requested_json: request_json::requested_capabilities_json(request.requested())
-                .to_string(),
-        }
-    }
-
-    pub(crate) fn render_json_line(&self) -> String {
-        serde_json::json!({
-            "source": self.source.as_str(),
-            "decision": if self.approved { "approved" } else { "denied" },
-            "tool": sanitize_recorded_field(&self.tool_name),
-            "command": sanitize_recorded_field(&self.command),
-            "requested": sanitize_recorded_field(&self.requested_json),
-        })
-        .to_string()
-    }
-}
-
-fn sanitize_recorded_field(text: &str) -> String {
-    const MAX_LEN: usize = 320;
-    let flattened: String = text
-        .chars()
-        .map(|ch| {
-            if matches!(
-                ch,
-                '\r' | '\n' | '\u{0085}' | '\u{000B}' | '\u{000C}' | '\u{2028}' | '\u{2029}'
-            ) {
-                ' '
-            } else {
-                ch
-            }
-        })
-        .collect();
-    crate::compaction::bounded_excerpt(&flattened, MAX_LEN)
 }
 
 /// How much runtime should trust the host/runtime owner for permission gates.
@@ -517,6 +464,13 @@ impl PermissionRequest {
             .any(|capability| matches!(capability, RequestedCapability::Network))
     }
 
+    /// Returns whether this request targets a built-in Merry protected path
+    /// (such as `providers/`, `MERRY_API_KEY_FILE`, or sandboxed `config.toml` / `state/`).
+    #[must_use]
+    pub const fn is_protected_target(&self) -> bool {
+        self.protected_target
+    }
+
     /// Returns whether this request reviews an action without granting a
     /// capability.
     #[must_use]
@@ -588,6 +542,16 @@ impl PermissionAdmissionDecision {
 
     #[must_use]
     pub fn approved_with_scope(scope: ApprovalScope, rationale: impl Into<String>) -> Self {
+        Self::approved_with_scope_and_note(scope, rationale, None)
+    }
+
+    /// Creates a host approval decision with an explicit scope and optional user guidance note.
+    #[must_use]
+    pub fn approved_with_scope_and_note(
+        scope: ApprovalScope,
+        rationale: impl Into<String>,
+        user_note: Option<String>,
+    ) -> Self {
         Self::Approved(
             PermissionAdmissionReview::new(
                 PermissionAdmissionReviewSource::Host,
@@ -595,7 +559,8 @@ impl PermissionAdmissionDecision {
                 PermissionUserAuthorization::Unknown,
                 rationale,
             )
-            .with_approval_scope(scope),
+            .with_approval_scope(scope)
+            .with_user_note(user_note),
         )
     }
 
@@ -610,12 +575,21 @@ impl PermissionAdmissionDecision {
 
     #[must_use]
     pub fn denied(rationale: impl Into<String>) -> Self {
-        Self::Denied(PermissionAdmissionReview::new(
-            PermissionAdmissionReviewSource::Host,
-            PermissionReviewRisk::Unknown,
-            PermissionUserAuthorization::Unknown,
-            rationale,
-        ))
+        Self::denied_with_note(rationale, None)
+    }
+
+    /// Creates a host denial decision with an optional user note to guide the agent and reviewer.
+    #[must_use]
+    pub fn denied_with_note(rationale: impl Into<String>, user_note: Option<String>) -> Self {
+        Self::Denied(
+            PermissionAdmissionReview::new(
+                PermissionAdmissionReviewSource::Host,
+                PermissionReviewRisk::Unknown,
+                PermissionUserAuthorization::Unknown,
+                rationale,
+            )
+            .with_user_note(user_note),
+        )
     }
 
     pub(crate) fn is_approved(&self) -> bool {
@@ -634,6 +608,12 @@ impl PermissionAdmissionDecision {
             Self::Denied(_) => ApprovalScope::Once,
         }
     }
+
+    /// Returns the optional user-supplied note attached to this decision.
+    #[must_use]
+    pub fn user_note(&self) -> Option<&str> {
+        self.review().user_note()
+    }
 }
 
 /// Metadata for one admission decision.
@@ -644,6 +624,7 @@ pub struct PermissionAdmissionReview {
     user_authorization: PermissionUserAuthorization,
     rationale: String,
     approval_scope: ApprovalScope,
+    user_note: Option<String>,
 }
 
 impl PermissionAdmissionReview {
@@ -659,6 +640,7 @@ impl PermissionAdmissionReview {
             user_authorization,
             rationale: rationale.into(),
             approval_scope: ApprovalScope::Once,
+            user_note: None,
         }
     }
 
@@ -668,10 +650,24 @@ impl PermissionAdmissionReview {
         self
     }
 
+    #[must_use]
+    pub(crate) fn with_user_note(mut self, user_note: Option<String>) -> Self {
+        self.user_note = user_note
+            .map(|note| note.trim().to_owned())
+            .filter(|note| !note.is_empty());
+        self
+    }
+
     /// Returns the requested/effective lifetime scope for this approval.
     #[must_use]
     pub const fn approval_scope(&self) -> ApprovalScope {
         self.approval_scope
+    }
+
+    /// Returns the optional user-authored note supplied during human review.
+    #[must_use]
+    pub fn user_note(&self) -> Option<&str> {
+        self.user_note.as_deref()
     }
 
     #[must_use]

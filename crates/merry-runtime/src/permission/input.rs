@@ -410,19 +410,32 @@ fn optional_string(
 }
 
 pub(crate) fn validate_optional_reason(reason: &str) -> Result<(), PermissionAdmissionError> {
-    validate_non_blank("reason", reason)?;
-    if reason.len() > MAX_PERMISSION_REASON_BYTES {
+    validate_optional_text_field("reason", reason, MAX_PERMISSION_REASON_BYTES)
+}
+
+pub(crate) fn validate_optional_user_note(note: &str) -> Result<(), PermissionAdmissionError> {
+    validate_optional_text_field("user_note", note, super::MAX_PERMISSION_USER_NOTE_BYTES)
+}
+
+fn validate_optional_text_field(
+    field: &'static str,
+    value: &str,
+    max_bytes: usize,
+) -> Result<(), PermissionAdmissionError> {
+    validate_non_blank(field, value)?;
+    if value.len() > max_bytes {
         return Err(PermissionAdmissionError::InvalidArguments {
-            message: "reason exceeds the byte limit".to_owned(),
+            message: format!("{field} exceeds the {max_bytes}-byte limit"),
         });
     }
-    if reason
+    if value
         .chars()
         .any(|character| character.is_control() && character != '\n' && character != '\t')
     {
         return Err(PermissionAdmissionError::InvalidArguments {
-            message: "reason must not contain control characters other than newline or tab"
-                .to_owned(),
+            message: format!(
+                "{field} must not contain control characters other than newline or tab"
+            ),
         });
     }
     Ok(())

@@ -110,6 +110,7 @@ pub(crate) struct CodingRuntimePolicy {
     model_roles: Vec<CodingModelRoleConfig>,
     permission: CodingPermissionPolicy,
     permission_review_rules: PermissionReviewRules,
+    permission_review_guidance: merry_runtime::SessionReviewGuidance,
     permission_review_workspace_root: Option<PathBuf>,
 }
 
@@ -128,6 +129,7 @@ impl CodingRuntimePolicy {
             model_roles,
             permission,
             permission_review_rules: PermissionReviewRules::default(),
+            permission_review_guidance: merry_runtime::SessionReviewGuidance::new(),
             permission_review_workspace_root: None,
         })
     }
@@ -157,6 +159,7 @@ impl CodingRuntimePolicy {
         if !self.permission_review_rules.is_empty() {
             builder = builder.permission_review_rules(self.permission_review_rules.clone());
         }
+        builder = builder.session_review_guidance(self.permission_review_guidance.clone());
         if let Some(root) = &self.permission_review_workspace_root {
             builder = builder.permission_review_workspace_root(root.clone());
         }

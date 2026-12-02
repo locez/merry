@@ -112,13 +112,15 @@ pub use merry_core::{
 };
 pub use model_config::RuntimeModelRole;
 pub use permission::{
-    ChannelPermissionAdmissionSource, HostFallbackReason, HostIntegration, PermissionActor,
+    ChannelPermissionAdmissionSource, HostFallbackReason, HostIntegration,
+    MAX_PERMISSION_USER_NOTE_BYTES, MAX_SESSION_REVIEW_GUIDANCE, PermissionActor,
     PermissionAdmissionContext, PermissionAdmissionDecision, PermissionAdmissionError,
     PermissionAdmissionFuture, PermissionAdmissionReview, PermissionAdmissionReviewSource,
     PermissionAdmissionSource, PermissionRequest, PermissionReviewMode, PermissionReviewRequest,
     PermissionReviewResponse, PermissionReviewResponseError, PermissionReviewRisk,
     PermissionReviewRules, PermissionUserAuthorization, PermissionedAction, RequestedCapability,
-    RequestedPathCapability, RuntimeTrustLevel, parse_permission_request, request_permissions_tool,
+    RequestedPathCapability, ReviewGuidanceDecision, ReviewGuidanceEntry, RuntimeTrustLevel,
+    SessionReviewGuidance, parse_permission_request, request_permissions_tool,
 };
 pub use plan::PlanError;
 pub use process::{

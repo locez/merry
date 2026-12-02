@@ -78,6 +78,7 @@ pub struct RuntimeBuilder {
     runtime_trust_level: RuntimeTrustLevel,
     permission_review_mode: PermissionReviewMode,
     permission_review_rules: PermissionReviewRules,
+    permission_review_guidance: Option<crate::SessionReviewGuidance>,
     permission_review_workspace_root: Option<PathBuf>,
     permission_actor: crate::PermissionActor,
     permission_admission_source: Option<Arc<dyn PermissionAdmissionSource>>,
@@ -130,6 +131,7 @@ impl RuntimeBuilder {
             runtime_trust_level: RuntimeTrustLevel::Agent,
             permission_review_mode: PermissionReviewMode::DefaultForTrust,
             permission_review_rules: PermissionReviewRules::default(),
+            permission_review_guidance: None,
             permission_review_workspace_root: None,
             permission_actor: crate::PermissionActor::MainAgent,
             permission_admission_source: None,
@@ -556,6 +558,14 @@ impl RuntimeBuilder {
         self
     }
 
+    /// Attaches a shared session-scoped human review guidance store so parent
+    /// and child subagent runtimes inherit and share interactive review notes.
+    #[must_use]
+    pub fn session_review_guidance(mut self, guidance: crate::SessionReviewGuidance) -> Self {
+        self.permission_review_guidance = Some(guidance);
+        self
+    }
+
     /// Sets the workspace root used for read-only harness environment probes
     /// (such as `git status` cleanliness) during AI permission review.
     #[must_use]
@@ -976,6 +986,7 @@ impl RuntimeBuilder {
                     review_workspace_root: self.permission_review_workspace_root,
                     actor: self.permission_actor,
                     recorded_decisions: RwLock::new(VecDeque::new()),
+                    review_guidance: self.permission_review_guidance.unwrap_or_default(),
                     admission_source: RwLock::new(self.permission_admission_source),
                     session_permissions: self.session_permissions.unwrap_or_default(),
                 },

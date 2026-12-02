@@ -524,7 +524,16 @@ async fn run_with_herdr(
     };
     let headless_reviewer = HeadlessPermissionReviewer::new()
         .with_herdr(herdr.handle())
-        .with_program_status(program_status.clone());
+        .with_program_status(program_status.clone())
+        .with_presentation(crate::permission_prompt::PermissionReviewPresentation::new(
+            Some(
+                crate::permission_prompt::PermissionSandboxSummary::from_mode(
+                    effective_sandbox,
+                    workspace.writable,
+                ),
+            ),
+            matches!(effective_permission_mode, PermissionMode::Auto),
+        ));
     let permission_policy = CodingPermissionPolicy::for_permission_mode(
         effective_permission_mode.coding_mode(),
         effective_auto_fallback.coding_fallback(),

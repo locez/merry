@@ -65,10 +65,31 @@ fn overlay_pointer_effect(pointer: OverlayPointer, state: &mut TuiState) -> Cont
                 SettingsPointer::ResetSelected => press_overlay(state, KeyCode::Char('r')),
             }
         }
-        OverlayPointer::DialogClose | OverlayPointer::PermissionAllow => {
-            press_overlay(state, KeyCode::Enter)
+        OverlayPointer::DialogClose => press_overlay(state, KeyCode::Enter),
+        OverlayPointer::Permission(pointer) => {
+            use crate::tui::permission_render::PermissionReviewPointer;
+            match pointer {
+                PermissionReviewPointer::Option(index) => {
+                    if let Some(Overlay::PermissionReview(review)) = state.overlay_mut() {
+                        review.set_note_focused(false);
+                        review.select_option(index);
+                    }
+                    press_overlay(state, KeyCode::Enter)
+                }
+                PermissionReviewPointer::NoteInput => {
+                    if let Some(Overlay::PermissionReview(review)) = state.overlay_mut() {
+                        review.set_note_focused(true);
+                    }
+                    ControllerEffect::None
+                }
+                PermissionReviewPointer::ToggleCommandExpand => {
+                    if let Some(Overlay::PermissionReview(review)) = state.overlay_mut() {
+                        review.toggle_command_expanded();
+                    }
+                    ControllerEffect::None
+                }
+            }
         }
-        OverlayPointer::PermissionReject => press_overlay(state, KeyCode::Esc),
         OverlayPointer::PlanView(pointer) => plan_view_pointer_effect(pointer, state),
         OverlayPointer::ProviderWorkbench(action) => {
             provider_workbench_pointer_effect(action, state)

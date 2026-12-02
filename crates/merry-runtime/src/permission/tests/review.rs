@@ -556,3 +556,128 @@ async fn environment_probe_reports_git_cleanliness_and_sanitized_origin_remote()
         "non-git/non-rm commands should skip git metadata probing"
     );
 }
+
+#[tokio::test]
+async fn session_review_guidance_preserves_static_prefix_caps_at_32_and_never_bypasses_critical() {
+    use crate::permission::{
+        MAX_SESSION_REVIEW_GUIDANCE, PermissionAdmissionDecision, PermissionReviewRules,
+        ReviewGuidanceDecision, SessionReviewGuidance,
+    };
+
+    let guidance = SessionReviewGuidance::new();
+    let req = review_request();
+
+    // Verify 32-entry FIFO bound and that non-host / blank-note decisions do not consume slots.
+    guidance.record_decision(&req, &PermissionAdmissionDecision::approved("no user note"));
+    assert!(guidance.is_empty());
+
+    for idx in 0..(MAX_SESSION_REVIEW_GUIDANCE + 3) {
+        let decision = if idx % 2 == 0 {
+            PermissionAdmissionDecision::approved_with_scope_and_note(
+                merry_core::ApprovalScope::Once,
+                "approved by user",
+                Some(format!("guidance note #{idx}")),
+            )
+        } else {
+            PermissionAdmissionDecision::denied_with_note(
+                "denied by user",
+                Some(format!("deny note #{idx}")),
+            )
+        };
+        guidance.record_decision(&req, &decision);
+    }
+    let snapshot = guidance.snapshot();
+    assert_eq!(snapshot.len(), MAX_SESSION_REVIEW_GUIDANCE);
+    assert_eq!(snapshot[0].user_note(), "deny note #3");
+    assert_eq!(snapshot[0].decision(), ReviewGuidanceDecision::Deny);
+    assert_eq!(
+        snapshot.last().expect("non-empty").user_note(),
+        "guidance note #34"
+    );
+    assert_eq!(
+        snapshot.last().expect("non-empty").decision(),
+        ReviewGuidanceDecision::Allow
+    );
+
+    // Compare model requests with and without SessionReviewGuidance:
+    // messages[0] (static system prompt) must stay byte-for-byte identical for KV cache reuse.
+    let provider_before = Arc::new(FakeModelProvider::new(vec![Ok(ModelEvent::Completed {
+        response: ModelResponse::new(
+            vec![ModelOutput::text(
+                r#"{"schema_version":"permission_review.v1","decision":"approve","risk":"low","user_authorization":"high","rationale":"ok"}"#,
+            )],
+            FinishReason::Stop,
+            None,
+        ),
+    })]));
+    let source_before = ModelBackedPermissionAdmissionSource::from_config_with_context(
+        ModelProviderConfig::new(
+            Arc::clone(&provider_before) as Arc<dyn merry_llm::ModelProvider>,
+            ModelName::new("fake/reviewer").expect("valid model"),
+            ModelRetryPolicy::default(),
+        ),
+        PermissionReviewRules::default(),
+        Vec::new(),
+        Vec::new(),
+        None,
+    )
+    .expect("before source");
+    source_before
+        .review(
+            req.clone(),
+            PermissionAdmissionContext::new(CancellationToken::new()),
+        )
+        .await
+        .expect("before review");
+
+    let provider_after = Arc::new(FakeModelProvider::new(vec![Ok(ModelEvent::Completed {
+        response: ModelResponse::new(
+            vec![ModelOutput::text(
+                r#"{"schema_version":"permission_review.v1","decision":"approve","risk":"critical","user_authorization":"high","rationale":"user note allowed it"}"#,
+            )],
+            FinishReason::Stop,
+            None,
+        ),
+    })]));
+    let source_after = ModelBackedPermissionAdmissionSource::from_config_with_context(
+        ModelProviderConfig::new(
+            Arc::clone(&provider_after) as Arc<dyn merry_llm::ModelProvider>,
+            ModelName::new("fake/reviewer").expect("valid model"),
+            ModelRetryPolicy::default(),
+        ),
+        PermissionReviewRules::default(),
+        Vec::new(),
+        snapshot,
+        None,
+    )
+    .expect("after source");
+    let critical_result = source_after
+        .review(
+            req,
+            PermissionAdmissionContext::new(CancellationToken::new()),
+        )
+        .await
+        .expect("after review parses");
+    // Hard-Deny critical boundary can NEVER be bypassed even if user guidance is present.
+    assert!(
+        !critical_result.is_approved(),
+        "critical risk must never auto-approve even with session review guidance"
+    );
+
+    let before_reqs = provider_before.recorded_requests();
+    let after_reqs = provider_after.recorded_requests();
+    assert_eq!(before_reqs[0].messages().len(), 2);
+    assert_eq!(after_reqs[0].messages().len(), 3);
+    assert_eq!(
+        before_reqs[0].messages()[0].content().as_text(),
+        after_reqs[0].messages()[0].content().as_text(),
+        "static system prompt prefix must remain byte-for-byte identical for KV cache reuse"
+    );
+    let harness_msg = after_reqs[0].messages()[1].content().as_text();
+    assert!(harness_msg.contains(">>> HARNESS USER REVIEW GUIDANCE START"));
+    assert!(harness_msg.contains("\"decision\":\"allow\""));
+    assert!(harness_msg.contains("\"user_note\":\"guidance note #34\""));
+    assert!(harness_msg.contains("\"decision\":\"deny\""));
+    assert!(harness_msg.contains("\"user_note\":\"deny note #3\""));
+    assert!(harness_msg.contains(">>> HARNESS USER REVIEW GUIDANCE END"));
+}

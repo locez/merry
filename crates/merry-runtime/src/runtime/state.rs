@@ -7,7 +7,7 @@ use crate::{
     permission::{
         MAX_RECORDED_PERMISSION_DECISIONS, PermissionActor, PermissionAdmissionDecision,
         PermissionAdmissionSource, PermissionRequest, PermissionReviewMode, PermissionReviewRules,
-        RecordedPermissionDecision, RuntimeTrustLevel,
+        RecordedPermissionDecision, RuntimeTrustLevel, SessionReviewGuidance,
     },
     process::{
         BackgroundProcessControl, PermissionedProcessRunnerFactory, ProcessSessionPermissions,
@@ -128,6 +128,7 @@ pub(super) struct PermissionGovernanceState {
     pub(super) review_workspace_root: Option<PathBuf>,
     pub(super) actor: PermissionActor,
     pub(super) recorded_decisions: RwLock<VecDeque<RecordedPermissionDecision>>,
+    pub(super) review_guidance: SessionReviewGuidance,
     pub(super) admission_source: RwLock<Option<Arc<dyn PermissionAdmissionSource>>>,
     pub(super) session_permissions: ProcessSessionPermissions,
 }
@@ -142,11 +143,16 @@ impl PermissionGovernanceState {
             .collect()
     }
 
+    pub(super) fn review_guidance_snapshot(&self) -> Vec<crate::ReviewGuidanceEntry> {
+        self.review_guidance.snapshot()
+    }
+
     pub(super) async fn record_decision(
         &self,
         request: &PermissionRequest,
         decision: &PermissionAdmissionDecision,
     ) {
+        self.review_guidance.record_decision(request, decision);
         let mut decisions = self.recorded_decisions.write().await;
         if decisions.len() >= MAX_RECORDED_PERMISSION_DECISIONS {
             decisions.pop_front();

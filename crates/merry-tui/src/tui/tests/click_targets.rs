@@ -171,15 +171,65 @@ fn completion_row_click_accepts_a_slash_command() {
 }
 
 #[test]
-fn permission_allow_and_dialog_close_are_clickable() {
+fn permission_options_note_fold_and_dialog_close_are_clickable() {
+    use crate::permission_prompt::{
+        PermissionOptionAction, PermissionReviewView, build_permission_options,
+    };
+
     let mut state = state();
-    state.open_permission_review("approval-9".to_owned(), "action: cargo test".to_owned());
-    let size = Size::new(80, 24);
+    state.open_permission_review_view(PermissionReviewView {
+        approval_id: "approval-9".to_owned(),
+        title: "Network access".to_owned(),
+        sandbox_badge: Some("Sandbox: workspace (rw)".to_owned()),
+        actor_label: None,
+        command: "line1\nline2\nline3\nline4\nline5".to_owned(),
+        is_file_action: false,
+        cwd: ".".to_owned(),
+        capabilities: vec![crate::permission_prompt::PermissionCapabilityBadge::Network],
+        triggers: Vec::new(),
+        protected_target: false,
+        allows_session_scope: true,
+        is_high_risk: false,
+        agent_reason: None,
+        fallback: None,
+        options: build_permission_options(
+            &[crate::permission_prompt::PermissionCapabilityBadge::Network],
+            true,
+            false,
+        ),
+        ai_reviewer_active: true,
+        queue_total: 1,
+        plain_body: None,
+    });
+    let size = Size::new(86, 26);
     let buffer = draw(&mut state, size);
 
+    // Clicking the fold cue expands the command without resolving the modal.
     assert_eq!(
-        click(&mut state, size, point(&buffer, "[Allow]")),
-        ControllerEffect::ApprovePermission("approval-9".to_owned())
+        click(&mut state, size, point(&buffer, "press v to expand")),
+        ControllerEffect::None
+    );
+    let expanded = draw(&mut state, size);
+    assert!(rendered_buffer_text(&expanded).contains("line5"));
+
+    // Clicking the Note input focuses it without resolving the modal.
+    assert_eq!(
+        click(&mut state, size, point(&expanded, "Note [Tab]:")),
+        ControllerEffect::None
+    );
+    assert!(matches!(
+        state.overlay(),
+        Some(crate::tui::overlay::Overlay::PermissionReview(review)) if review.is_note_focused()
+    ));
+
+    // Clicking option 2 resolves AllowSession.
+    assert_eq!(
+        click(&mut state, size, point(&expanded, "2. Allow for session")),
+        ControllerEffect::ResolvePermission {
+            approval_id: "approval-9".to_owned(),
+            action: PermissionOptionAction::AllowSession,
+            note: None,
+        }
     );
 
     state.show_info_dialog("Notice", "Saved the provider".to_owned());

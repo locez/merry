@@ -280,14 +280,12 @@ pub(super) async fn dispatch_effect(
             }
             Ok(None)
         }
-        ControllerEffect::ApprovePermission(approval_id) => {
-            if let Some(next) = session.resolve_permission_review(&approval_id, true)? {
-                state.open_permission_review_view(next);
-            }
-            Ok(None)
-        }
-        ControllerEffect::DenyPermission(approval_id) => {
-            if let Some(next) = session.resolve_permission_review(&approval_id, false)? {
+        ControllerEffect::ResolvePermission {
+            approval_id,
+            action,
+            note,
+        } => {
+            if let Some(next) = session.resolve_permission_review(&approval_id, action, note)? {
                 state.open_permission_review_view(next);
             }
             Ok(None)

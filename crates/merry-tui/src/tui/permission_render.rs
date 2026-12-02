@@ -1,14 +1,16 @@
 //! Structured renderer and pointer hit-testing for the permission review modal.
 
 use super::{
-    click_target::{OverlayPointer, chip_hit},
+    click_target::OverlayPointer,
+    modal_frame::modal_selection_style,
     overlay::PermissionReviewOverlay,
     overlay_render::{centered_rect, code_surface_style, inset, semantic_style},
     state::TuiState,
     theme::SemanticColor,
 };
 use crate::permission_prompt::{
-    PermissionCapabilityBadge, PermissionFallbackNotice, PermissionReviewView,
+    PermissionCapabilityBadge, PermissionFallbackNotice, PermissionOptionAction,
+    PermissionReviewView, human_trigger_label,
 };
 use merry::permissions::{PathAccess, PermissionReviewRisk};
 use ratatui::{
@@ -20,13 +22,35 @@ use ratatui::{
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-const MAX_PERMISSION_OVERLAY_WIDTH: u16 = 82;
-const PERMISSION_CHIPS: [&str; 2] = ["Allow", "Don't allow"];
+const MAX_PERMISSION_OVERLAY_WIDTH: u16 = 86;
+const COMMAND_COLLAPSE_MAX_LINES: usize = 3;
+const NOTE_PREFIX: &str = "Note [Tab]: ";
 
-struct PermissionSplit {
+/// Clickable regions inside the permission review modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PermissionReviewPointer {
+    /// Clicked one of the vertical radio options (`0..options.len()`).
+    Option(usize),
+    /// Clicked the single-line Note input row.
+    NoteInput,
+    /// Clicked the `… (+N lines, press v to expand)` / collapse cue.
+    ToggleCommandExpand,
+}
+
+struct BodyRender {
+    lines: Vec<Line<'static>>,
+    expand_toggle_line: Option<usize>,
+    command_collapsible: bool,
+}
+
+struct PermissionLayout {
     region: Rect,
     body: Rect,
-    footer: Rect,
+    divider: Option<Rect>,
+    options: Rect,
+    note: Rect,
+    hint: Option<Rect>,
+    body_render: BodyRender,
 }
 
 pub(crate) fn render_permission_review(
@@ -36,10 +60,9 @@ pub(crate) fn render_permission_review(
 ) {
     let area = frame.area();
     let view = review.view();
-    let split = permission_split(area, state, view);
-    let region = split.region;
+    let layout = permission_layout(area, state, review);
 
-    frame.render_widget(Clear, region);
+    frame.render_widget(Clear, layout.region);
 
     let border_slot = border_color_for_view(view);
     let mut block = Block::default()
@@ -49,7 +72,7 @@ pub(crate) fn render_permission_review(
                 semantic_style(state, SemanticColor::Status).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                " Allow this command? ",
+                format!(" {} ", view.title),
                 semantic_style(state, border_slot).add_modifier(Modifier::BOLD),
             ),
         ]))
@@ -61,21 +84,42 @@ pub(crate) fn render_permission_review(
     if let Some(right_title) = title_badges_line(state, view) {
         block = block.title(right_title.alignment(Alignment::Right));
     }
-    frame.render_widget(block, region);
+    frame.render_widget(block, layout.region);
 
-    let body_width = usize::from(split.body.width).max(1);
-    let lines = build_body_lines(state, view, body_width);
-    let total_lines = lines.len();
-    let visible_lines = usize::from(split.body.height).max(1);
+    let total_lines = layout.body_render.lines.len();
+    let visible_lines = usize::from(layout.body.height).max(1);
     let max_scroll = total_lines.saturating_sub(visible_lines);
     let scroll = usize::from(review.scroll()).min(max_scroll);
 
     frame.render_widget(
-        Paragraph::new(lines).scroll((u16::try_from(scroll).unwrap_or(u16::MAX), 0)),
-        split.body,
+        Paragraph::new(layout.body_render.lines)
+            .scroll((u16::try_from(scroll).unwrap_or(u16::MAX), 0)),
+        layout.body,
     );
 
-    render_footer(frame, state, split.footer, max_scroll > 0);
+    if let Some(divider) = layout.divider {
+        let line = "─".repeat(usize::from(divider.width));
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                line,
+                semantic_style(state, SemanticColor::Border),
+            ))),
+            divider,
+        );
+    }
+
+    render_options(frame, state, review, layout.options);
+    render_note_row(frame, state, review, layout.note);
+    if let Some(hint_rect) = layout.hint {
+        render_hint_row(
+            frame,
+            state,
+            review,
+            hint_rect,
+            layout.body_render.command_collapsible,
+            max_scroll > 0,
+        );
+    }
 }
 
 pub(crate) fn permission_review_pointer(
@@ -84,70 +128,130 @@ pub(crate) fn permission_review_pointer(
     review: &PermissionReviewOverlay,
     position: Position,
 ) -> Option<OverlayPointer> {
-    let footer = permission_split(area, state, review.view()).footer;
-    let chip_row = footer.bottom().saturating_sub(1);
-    match chip_hit(
-        Position::new(footer.x, chip_row),
-        &PERMISSION_CHIPS,
-        position,
-    ) {
-        Some(0) => Some(OverlayPointer::PermissionAllow),
-        Some(1) => Some(OverlayPointer::PermissionReject),
-        _ => None,
+    let layout = permission_layout(area, state, review);
+    if !layout.region.contains(position) {
+        return None;
     }
+    if layout.options.contains(position) {
+        let row = usize::from(position.y.saturating_sub(layout.options.y));
+        if row < review.view().options.len() {
+            return Some(OverlayPointer::Permission(PermissionReviewPointer::Option(
+                row,
+            )));
+        }
+    }
+    if layout.note.contains(position) {
+        return Some(OverlayPointer::Permission(
+            PermissionReviewPointer::NoteInput,
+        ));
+    }
+    if layout.body.contains(position)
+        && let Some(toggle_line) = layout.body_render.expand_toggle_line
+    {
+        let total_lines = layout.body_render.lines.len();
+        let visible_lines = usize::from(layout.body.height).max(1);
+        let max_scroll = total_lines.saturating_sub(visible_lines);
+        let scroll = usize::from(review.scroll()).min(max_scroll);
+        let clicked_line = scroll.saturating_add(usize::from(position.y - layout.body.y));
+        if clicked_line == toggle_line {
+            return Some(OverlayPointer::Permission(
+                PermissionReviewPointer::ToggleCommandExpand,
+            ));
+        }
+    }
+    None
 }
 
-fn permission_split(area: Rect, state: &TuiState, view: &PermissionReviewView) -> PermissionSplit {
+fn permission_layout(
+    area: Rect,
+    state: &TuiState,
+    review: &PermissionReviewOverlay,
+) -> PermissionLayout {
+    let view = review.view();
     let desired_width = area
         .width
         .saturating_sub(4)
         .min(MAX_PERMISSION_OVERLAY_WIDTH)
-        .max(area.width.min(24));
+        .max(area.width.min(28));
     let content_width = usize::from(desired_width.saturating_sub(4)).max(1);
-    let body_lines = build_body_lines(state, view, content_width).len();
+    let body_render = build_body_lines(state, review, content_width);
 
-    let available_height = area.height.saturating_sub(2).max(6);
-    let footer_height = if available_height >= 8 { 2 } else { 1 };
-    let max_height = available_height.min(30);
-    let min_height = available_height.min(10);
-    let desired_height = u16::try_from(body_lines.saturating_add(usize::from(footer_height) + 4))
-        .unwrap_or(max_height)
-        .clamp(min_height, max_height);
+    let option_rows = u16::try_from(view.options.len()).unwrap_or(3).max(1);
+    let available_height = area.height.saturating_sub(2).max(8);
+    let show_divider = available_height >= option_rows.saturating_add(7);
+    let show_hint = available_height >= option_rows.saturating_add(6);
+    let bottom_rows = option_rows
+        .saturating_add(1) // note row
+        .saturating_add(u16::from(show_divider))
+        .saturating_add(u16::from(show_hint));
+
+    let max_height = available_height.min(34);
+    let min_height = available_height.min(bottom_rows.saturating_add(4));
+    let desired_height = u16::try_from(
+        body_render
+            .lines
+            .len()
+            .saturating_add(usize::from(bottom_rows) + 4),
+    )
+    .unwrap_or(max_height)
+    .clamp(min_height, max_height);
 
     let region = centered_rect(area, desired_width, desired_height);
     let inner = inset(region, 2, 1);
-    let rows = Layout::default()
+
+    let mut constraints = vec![Constraint::Min(1)];
+    if show_divider {
+        constraints.push(Constraint::Length(1));
+    }
+    constraints.push(Constraint::Length(option_rows));
+    constraints.push(Constraint::Length(1)); // note
+    if show_hint {
+        constraints.push(Constraint::Length(1));
+    }
+
+    let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(1), Constraint::Length(footer_height)])
+        .constraints(constraints)
         .split(inner);
-    PermissionSplit {
+
+    let mut cursor = 0usize;
+    let body = chunks[cursor];
+    cursor += 1;
+    let divider = if show_divider {
+        let rect = chunks[cursor];
+        cursor += 1;
+        Some(rect)
+    } else {
+        None
+    };
+    let options = chunks[cursor];
+    cursor += 1;
+    let note = chunks[cursor];
+    cursor += 1;
+    let hint = show_hint.then(|| chunks[cursor]);
+
+    PermissionLayout {
         region,
-        body: rows[0],
-        footer: rows[1],
+        body,
+        divider,
+        options,
+        note,
+        hint,
+        body_render,
     }
 }
 
 fn border_color_for_view(view: &PermissionReviewView) -> SemanticColor {
-    match view.fallback {
-        Some(PermissionFallbackNotice::ModelDenied {
-            risk: PermissionReviewRisk::Critical | PermissionReviewRisk::High,
-            ..
-        }) => SemanticColor::Error,
-        _ => SemanticColor::Warning,
+    if view.is_critical() || view.is_high_risk {
+        SemanticColor::Error
+    } else {
+        SemanticColor::Warning
     }
 }
 
 fn title_badges_line(state: &TuiState, view: &PermissionReviewView) -> Option<Line<'static>> {
     let mut spans = Vec::new();
-    if let Some(PermissionFallbackNotice::ModelDenied { risk, .. }) = &view.fallback {
-        let (label, slot) = risk_badge(*risk);
-        spans.push(Span::raw(" "));
-        spans.push(Span::styled(
-            format!("[{label}]"),
-            semantic_style(state, slot).add_modifier(Modifier::BOLD),
-        ));
-    }
-    if view.queue_total > 1 {
+    let sep = |spans: &mut Vec<Span<'static>>| {
         if !spans.is_empty() {
             spans.push(Span::styled(
                 " · ",
@@ -156,11 +260,44 @@ fn title_badges_line(state: &TuiState, view: &PermissionReviewView) -> Option<Li
         } else {
             spans.push(Span::raw(" "));
         }
+    };
+
+    if let Some(sandbox) = &view.sandbox_badge {
+        sep(&mut spans);
+        let slot = if sandbox.contains("off") {
+            SemanticColor::Warning
+        } else {
+            SemanticColor::Muted
+        };
+        spans.push(Span::styled(
+            format!("[{sandbox}]"),
+            semantic_style(state, slot).add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    if let Some(PermissionFallbackNotice::ModelDenied { risk, .. }) = &view.fallback {
+        let (label, slot) = risk_badge(*risk);
+        sep(&mut spans);
+        spans.push(Span::styled(
+            format!("[{label}]"),
+            semantic_style(state, slot).add_modifier(Modifier::BOLD),
+        ));
+    } else if view.is_high_risk {
+        sep(&mut spans);
+        spans.push(Span::styled(
+            "[HIGH RISK]",
+            semantic_style(state, SemanticColor::Error).add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    if view.queue_total > 1 {
+        sep(&mut spans);
         spans.push(Span::styled(
             format!("1/{}", view.queue_total),
             semantic_style(state, SemanticColor::Muted).add_modifier(Modifier::BOLD),
         ));
     }
+
     if spans.is_empty() {
         return None;
     }
@@ -168,75 +305,180 @@ fn title_badges_line(state: &TuiState, view: &PermissionReviewView) -> Option<Li
     Some(Line::from(spans))
 }
 
-fn render_footer(frame: &mut Frame<'_>, state: &TuiState, footer: Rect, scrollable: bool) {
-    if footer.width == 0 || footer.height == 0 {
+fn render_options(
+    frame: &mut Frame<'_>,
+    state: &TuiState,
+    review: &PermissionReviewOverlay,
+    rect: Rect,
+) {
+    if rect.width == 0 || rect.height == 0 {
         return;
     }
-    let chip_row = footer.bottom().saturating_sub(1);
-    let divider_style = semantic_style(state, SemanticColor::Border);
-    if footer.height >= 2 {
-        let divider = "─".repeat(usize::from(footer.width));
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(divider, divider_style))),
-            Rect::new(footer.x, footer.y, footer.width, 1),
-        );
+    let view = review.view();
+    let selected_idx = review.selected_option();
+    let width = usize::from(rect.width);
+    let note_focused = review.is_note_focused();
+
+    let mut lines = Vec::with_capacity(view.options.len());
+    for (index, option) in view.options.iter().enumerate() {
+        let is_selected = index == selected_idx;
+        let pointer = if is_selected { "› " } else { "  " };
+        let label = format!("{pointer}{}. {}", index + 1, option.label);
+        let base_style = if is_selected && !note_focused {
+            modal_selection_style(state, true)
+        } else {
+            code_surface_style(state)
+        };
+        let accent_slot = match option.action {
+            PermissionOptionAction::Deny => SemanticColor::Error,
+            PermissionOptionAction::AllowOnce | PermissionOptionAction::AllowSession => {
+                SemanticColor::Success
+            }
+        };
+        let label_style = if is_selected {
+            base_style
+                .patch(semantic_style(state, accent_slot))
+                .add_modifier(Modifier::BOLD)
+        } else {
+            base_style.patch(semantic_style(state, SemanticColor::Assistant))
+        };
+        let hint_style = base_style.patch(semantic_style(state, SemanticColor::Muted));
+
+        let label_width = UnicodeWidthStr::width(label.as_str());
+        let hint_width = UnicodeWidthStr::width(option.scope_hint.as_str());
+        let mut spans = vec![Span::styled(label, label_style)];
+        if width > label_width + 3 && hint_width > 0 {
+            let max_hint = width.saturating_sub(label_width + 2);
+            let hint_text = truncate_text(&option.scope_hint, max_hint);
+            let pad =
+                width.saturating_sub(label_width + UnicodeWidthStr::width(hint_text.as_str()));
+            spans.push(Span::styled(" ".repeat(pad.max(2)), base_style));
+            spans.push(Span::styled(hint_text, hint_style));
+        } else if width > label_width {
+            spans.push(Span::styled(
+                " ".repeat(width.saturating_sub(label_width)),
+                base_style,
+            ));
+        }
+        lines.push(Line::from(spans));
     }
 
-    let chip_bg = state.theme().bg_color(SemanticColor::ChipBackground);
-    let mut allow_style =
-        semantic_style(state, SemanticColor::Success).add_modifier(Modifier::BOLD);
-    let mut reject_style = semantic_style(state, SemanticColor::Error).add_modifier(Modifier::BOLD);
-    if let Some(bg) = chip_bg {
-        allow_style = allow_style.bg(bg);
-        reject_style = reject_style.bg(bg);
-    }
-    let mut spans = vec![
-        Span::styled(format!("[{}]", PERMISSION_CHIPS[0]), allow_style),
-        Span::raw("  "),
-        Span::styled(format!("[{}]", PERMISSION_CHIPS[1]), reject_style),
-    ];
+    frame.render_widget(Paragraph::new(lines), rect);
+}
 
-    let chips_width = UnicodeWidthStr::width("[Allow]  [Don't allow]");
-    let hint = if scrollable {
-        "Enter/Y allow · Esc/N deny · ↑↓ scroll"
-    } else {
-        "Enter/Y allow · Esc/N deny"
-    };
-    let short_hint = "Y/N";
-    let avail = usize::from(footer.width);
-    let chosen_hint = if chips_width + 2 + UnicodeWidthStr::width(hint) <= avail {
-        Some(hint)
-    } else if chips_width + 2 + UnicodeWidthStr::width(short_hint) <= avail {
-        Some(short_hint)
-    } else {
-        None
-    };
-    if let Some(hint_text) = chosen_hint {
-        let pad = avail.saturating_sub(chips_width + UnicodeWidthStr::width(hint_text));
-        spans.push(Span::raw(" ".repeat(pad)));
-        spans.push(Span::styled(
-            hint_text,
-            semantic_style(state, SemanticColor::Muted),
-        ));
+fn render_note_row(
+    frame: &mut Frame<'_>,
+    state: &TuiState,
+    review: &PermissionReviewOverlay,
+    rect: Rect,
+) {
+    if rect.width == 0 || rect.height == 0 {
+        return;
     }
+    let view = review.view();
+    let focused = review.is_note_focused();
+    let prefix_width = UnicodeWidthStr::width(NOTE_PREFIX);
+    let input_width = usize::from(rect.width).saturating_sub(prefix_width).max(1);
+    let prefix_style = if focused {
+        semantic_style(state, SemanticColor::Focus).add_modifier(Modifier::BOLD)
+    } else {
+        semantic_style(state, SemanticColor::Muted).add_modifier(Modifier::BOLD)
+    };
+
+    let (value_span, cursor_offset) = if focused || !review.note_text().is_empty() {
+        let (visible_text, cursor_column) = review.note_viewport(input_width);
+        let style = semantic_style(state, SemanticColor::Assistant);
+        (Span::styled(visible_text, style), Some(cursor_column))
+    } else {
+        let placeholder =
+            truncate_text(view.note_placeholder(review.selected_action()), input_width);
+        (
+            Span::styled(
+                placeholder,
+                semantic_style(state, SemanticColor::Muted).add_modifier(Modifier::DIM),
+            ),
+            None,
+        )
+    };
 
     frame.render_widget(
-        Paragraph::new(Line::from(spans)),
-        Rect::new(footer.x, chip_row, footer.width, 1),
+        Paragraph::new(Line::from(vec![
+            Span::styled(NOTE_PREFIX, prefix_style),
+            value_span,
+        ])),
+        rect,
+    );
+
+    if focused && let Some(cursor_col) = cursor_offset {
+        let cursor_x = rect
+            .x
+            .saturating_add(u16::try_from(prefix_width.saturating_add(cursor_col)).unwrap_or(0))
+            .min(rect.right().saturating_sub(1));
+        frame.set_cursor_position(Position::new(cursor_x, rect.y));
+    }
+}
+
+fn render_hint_row(
+    frame: &mut Frame<'_>,
+    state: &TuiState,
+    review: &PermissionReviewOverlay,
+    rect: Rect,
+    command_collapsible: bool,
+    scrollable: bool,
+) {
+    if rect.width == 0 || rect.height == 0 {
+        return;
+    }
+    let hint = if review.is_note_focused() {
+        "Enter submit with note · Tab/Esc back to options".to_owned()
+    } else {
+        let max_num = review.view().options.len().max(2);
+        let mut parts = vec![
+            format!("↑↓/1-{max_num} pick"),
+            "Enter confirm".to_owned(),
+            "Tab note".to_owned(),
+        ];
+        if command_collapsible {
+            parts.push(if review.is_command_expanded() {
+                "v collapse".to_owned()
+            } else {
+                "v expand".to_owned()
+            });
+        }
+        if scrollable {
+            parts.push("PgUp/PgDn scroll".to_owned());
+        }
+        parts.push("Esc deny".to_owned());
+        parts.join(" · ")
+    };
+
+    let text = truncate_text(&hint, usize::from(rect.width));
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            text,
+            semantic_style(state, SemanticColor::Muted),
+        ))),
+        rect,
     );
 }
 
 fn build_body_lines(
     state: &TuiState,
-    view: &PermissionReviewView,
+    review: &PermissionReviewOverlay,
     width: usize,
-) -> Vec<Line<'static>> {
+) -> BodyRender {
+    let view = review.view();
     if let Some(plain_body) = &view.plain_body {
         let text_style = semantic_style(state, SemanticColor::Assistant);
-        return wrap_plain_text(plain_body, width)
+        let lines = wrap_plain_text(plain_body, width)
             .into_iter()
             .map(|line| Line::from(Span::styled(line, text_style)))
             .collect();
+        return BodyRender {
+            lines,
+            expand_toggle_line: None,
+            command_collapsible: false,
+        };
     }
 
     let mut lines = Vec::new();
@@ -247,130 +489,151 @@ fn build_body_lines(
     let prompt_style =
         semantic_style(state, SemanticColor::ToolKeyword).add_modifier(Modifier::BOLD);
 
-    if let Some(actor) = &view.actor_label {
-        lines.push(Line::from(vec![
-            Span::styled("REQUESTED BY  ", label_style),
-            Span::styled(actor.clone(), prompt_style),
-        ]));
-        lines.push(Line::raw(""));
-    }
-
-    // 1. COMMAND + CWD
-    lines.push(Line::from(Span::styled("COMMAND", label_style)));
-    let cmd_width = width.saturating_sub(2).max(1);
-    for (index, wrapped) in wrap_plain_text(&view.command, cmd_width)
-        .into_iter()
-        .enumerate()
-    {
-        if index == 0 {
-            lines.push(Line::from(vec![
-                Span::styled("$ ", prompt_style),
-                Span::styled(wrapped, cmd_style),
-            ]));
-        } else {
-            lines.push(Line::from(vec![
-                Span::raw("  "),
-                Span::styled(wrapped, cmd_style),
-            ]));
+    // 1. TRIGGER / ACCESS (top priority: immediately visible without scrolling)
+    let has_access_section =
+        view.protected_target || !view.capabilities.is_empty() || !view.triggers.is_empty();
+    if has_access_section {
+        lines.push(Line::from(Span::styled("TRIGGER / ACCESS", label_style)));
+        if view.protected_target {
+            let style = semantic_style(state, SemanticColor::Error).add_modifier(Modifier::BOLD);
+            for wrapped in wrap_plain_text("! Protected Merry path (once-only)", width) {
+                lines.push(Line::from(Span::styled(wrapped, style)));
+            }
         }
-    }
-    lines.push(Line::from(vec![
-        Span::styled("cwd  ", muted_style),
-        Span::styled(view.cwd.clone(), text_style),
-    ]));
-
-    // 2. CAPABILITIES & TRIGGERS (pills)
-    if !view.capabilities.is_empty() || !view.triggers.is_empty() || view.review_only {
-        lines.push(Line::default());
-        lines.push(Line::from(Span::styled("CAPABILITIES", label_style)));
-        let mut pills: Vec<(String, Style)> = view
-            .capabilities
-            .iter()
-            .map(|cap| {
-                (
-                    format!("[{}]", cap.chip_label()),
-                    capability_style(state, cap),
-                )
-            })
-            .collect();
+        for cap in &view.capabilities {
+            let style = capability_style(state, cap);
+            for wrapped in wrap_plain_text(&cap.human_label(), width) {
+                lines.push(Line::from(Span::styled(wrapped, style)));
+            }
+        }
         for trigger in &view.triggers {
             let slot = if trigger.is_high_risk() {
                 SemanticColor::Error
             } else {
                 SemanticColor::Warning
             };
-            pills.push((
-                format!("[{}]", trigger.summary()),
-                semantic_style(state, slot).add_modifier(Modifier::BOLD),
-            ));
+            let style = semantic_style(state, slot).add_modifier(Modifier::BOLD);
+            for wrapped in wrap_plain_text(&format!("! {}", human_trigger_label(trigger)), width) {
+                lines.push(Line::from(Span::styled(wrapped, style)));
+            }
         }
-        if pills.is_empty() && view.review_only {
-            pills.push((
-                "[action review]".to_owned(),
-                semantic_style(state, SemanticColor::Warning).add_modifier(Modifier::BOLD),
-            ));
-        }
-        push_wrapped_pills(&mut lines, pills, width);
     }
 
-    // 3. AI REVIEW / FALLBACK
+    // 2. AI HOLD (pinned right below TRIGGER / ACCESS so long commands never push it down)
     if let Some(fallback) = &view.fallback {
-        lines.push(Line::default());
-        match fallback {
+        if !lines.is_empty() {
+            lines.push(Line::default());
+        }
+        let heading_slot = match fallback {
             PermissionFallbackNotice::ModelDenied {
-                risk,
-                user_authorization,
-                rationale,
-            } => {
-                let (risk_label, risk_slot) = risk_badge(*risk);
-                lines.push(Line::from(vec![
-                    Span::styled("AI REVIEW", label_style),
-                    Span::raw("  "),
-                    Span::styled(
-                        format!("[{risk_label}]"),
-                        semantic_style(state, risk_slot).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        format!("  auth: {}", user_authorization.as_str()),
-                        muted_style,
-                    ),
-                ]));
-                for line in wrap_plain_text(rationale, width) {
-                    lines.push(Line::from(Span::styled(line, text_style)));
-                }
-            }
-            PermissionFallbackNotice::ReviewFailed { message } => {
-                lines.push(Line::from(Span::styled(
-                    "AI REVIEW UNAVAILABLE",
-                    semantic_style(state, SemanticColor::Warning).add_modifier(Modifier::BOLD),
-                )));
-                for line in wrap_plain_text(message, width) {
-                    lines.push(Line::from(Span::styled(line, text_style)));
-                }
-            }
-            PermissionFallbackNotice::ReviewModelUnavailable => {
-                lines.push(Line::from(Span::styled(
-                    "AI REVIEW UNAVAILABLE",
-                    semantic_style(state, SemanticColor::Warning).add_modifier(Modifier::BOLD),
-                )));
-                for line in wrap_plain_text("No approval-review model is configured.", width) {
-                    lines.push(Line::from(Span::styled(line, text_style)));
-                }
-            }
+                risk: PermissionReviewRisk::Critical | PermissionReviewRisk::High,
+                ..
+            } => SemanticColor::Error,
+            _ => SemanticColor::Warning,
+        };
+        let heading_label = match fallback {
+            PermissionFallbackNotice::ModelDenied { .. } => "AI HOLD",
+            PermissionFallbackNotice::ReviewFailed { .. }
+            | PermissionFallbackNotice::ReviewModelUnavailable => "AI REVIEWER",
+        };
+        lines.push(Line::from(vec![
+            Span::styled(
+                heading_label,
+                semantic_style(state, heading_slot).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("  "),
+            Span::styled(
+                fallback.headline(),
+                semantic_style(state, heading_slot).add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        for line in wrap_plain_text(fallback.detail(), width) {
+            lines.push(Line::from(Span::styled(line, text_style)));
         }
     }
 
-    // 4. AGENT REASON / ACTION NOTE
+    // 3. COMMAND / TARGET (collapsible above 3 lines) + cwd + actor
+    if !lines.is_empty() {
+        lines.push(Line::default());
+    }
+    let command_heading = if view.is_file_action {
+        "TARGET"
+    } else {
+        "COMMAND"
+    };
+    lines.push(Line::from(Span::styled(command_heading, label_style)));
+    let cmd_width = if view.is_file_action {
+        width
+    } else {
+        width.saturating_sub(2).max(1)
+    };
+    let wrapped_command = wrap_plain_text(&view.command, cmd_width);
+    let command_collapsible = wrapped_command.len() > COMMAND_COLLAPSE_MAX_LINES;
+    let visible_count = if command_collapsible && !review.is_command_expanded() {
+        COMMAND_COLLAPSE_MAX_LINES
+    } else {
+        wrapped_command.len()
+    };
+    for (index, wrapped) in wrapped_command.iter().take(visible_count).enumerate() {
+        if view.is_file_action {
+            lines.push(Line::from(Span::styled(wrapped.clone(), cmd_style)));
+        } else if index == 0 {
+            lines.push(Line::from(vec![
+                Span::styled("$ ", prompt_style),
+                Span::styled(wrapped.clone(), cmd_style),
+            ]));
+        } else {
+            lines.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled(wrapped.clone(), cmd_style),
+            ]));
+        }
+    }
+    let expand_toggle_line = if command_collapsible {
+        let line_idx = lines.len();
+        let cue = if review.is_command_expanded() {
+            "(press v to collapse)".to_owned()
+        } else {
+            let hidden = wrapped_command.len().saturating_sub(visible_count);
+            let unit = if hidden == 1 { "line" } else { "lines" };
+            format!("… (+{hidden} {unit}, press v to expand)")
+        };
+        lines.push(Line::from(Span::styled(
+            cue,
+            semantic_style(state, SemanticColor::Focus),
+        )));
+        Some(line_idx)
+    } else {
+        None
+    };
+
+    if !view.is_file_action {
+        lines.push(Line::from(vec![
+            Span::styled("cwd    ", muted_style),
+            Span::styled(view.cwd.clone(), text_style),
+        ]));
+    }
+    if let Some(actor) = &view.actor_label {
+        lines.push(Line::from(vec![
+            Span::styled("actor  ", muted_style),
+            Span::styled(actor.clone(), prompt_style),
+        ]));
+    }
+
+    // 4. WHY (agent reason)
     if let Some(reason) = &view.agent_reason {
         lines.push(Line::default());
-        let heading = if view.review_only { "NOTE" } else { "REASON" };
-        lines.push(Line::from(Span::styled(heading, label_style)));
+        lines.push(Line::from(Span::styled("WHY", label_style)));
         for line in wrap_plain_text(reason, width) {
             lines.push(Line::from(Span::styled(line, text_style)));
         }
     }
 
-    lines
+    BodyRender {
+        lines,
+        expand_toggle_line,
+        command_collapsible,
+    }
 }
 
 fn capability_style(state: &TuiState, cap: &PermissionCapabilityBadge) -> Style {
@@ -396,30 +659,27 @@ fn risk_badge(risk: PermissionReviewRisk) -> (&'static str, SemanticColor) {
     }
 }
 
-fn push_wrapped_pills(
-    lines: &mut Vec<Line<'static>>,
-    pills: Vec<(String, Style)>,
-    max_width: usize,
-) {
-    let mut row_spans = Vec::new();
-    let mut row_width = 0usize;
-    for (text, style) in pills {
-        let item_width = UnicodeWidthStr::width(text.as_str());
-        let sep_width = if row_spans.is_empty() { 0 } else { 2 };
-        if !row_spans.is_empty() && row_width + sep_width + item_width > max_width {
-            lines.push(Line::from(std::mem::take(&mut row_spans)));
-            row_width = 0;
-        }
-        if !row_spans.is_empty() {
-            row_spans.push(Span::raw("  "));
-            row_width += 2;
-        }
-        row_spans.push(Span::styled(text, style));
-        row_width += item_width;
+fn truncate_text(text: &str, max_width: usize) -> String {
+    if UnicodeWidthStr::width(text) <= max_width {
+        return text.to_owned();
     }
-    if !row_spans.is_empty() {
-        lines.push(Line::from(row_spans));
+    if max_width == 0 {
+        return String::new();
     }
+    let limit = max_width.saturating_sub(1);
+    let mut width = 0usize;
+    let mut end = 0usize;
+    for (idx, ch) in text.char_indices() {
+        let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if width + ch_width > limit {
+            break;
+        }
+        width += ch_width;
+        end = idx + ch.len_utf8();
+    }
+    let mut out = text[..end].to_owned();
+    out.push('…');
+    out
 }
 
 fn wrap_plain_text(text: &str, max_width: usize) -> Vec<String> {

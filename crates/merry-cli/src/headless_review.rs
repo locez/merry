@@ -1,8 +1,12 @@
 use crate::herdr::{HerdrHandle, HerdrState, format_permission_blocked_message};
-use crate::permission_prompt::PermissionReviewView;
+use crate::permission_prompt::{
+    PermissionOptionAction, PermissionReviewPresentation, PermissionReviewView,
+    format_permission_prompt_for_view, headless_choice_prompt, validate_host_user_note,
+};
 use crate::program_status::{ProgramStatusHandle, ProgramStatusKind, ProgramStatusReport};
 use merry::permissions::{
-    ChannelPermissionAdmissionSource, PermissionReviewChannel, PermissionReviewRequest,
+    ApprovalScope, ChannelPermissionAdmissionSource, PermissionReviewChannel,
+    PermissionReviewRequest,
 };
 use std::{io, path::PathBuf, sync::Arc};
 use terminal::open_review_terminal;
@@ -51,6 +55,7 @@ pub(crate) struct HeadlessPermissionReviewer {
     cancellation: CancellationToken,
     herdr: HerdrHandle,
     program_status: ProgramStatusHandle,
+    presentation: PermissionReviewPresentation,
 }
 
 pub(crate) struct HeadlessPermissionReviewTask {
@@ -67,6 +72,7 @@ impl HeadlessPermissionReviewer {
             cancellation: CancellationToken::new(),
             herdr: HerdrHandle::disabled(),
             program_status: ProgramStatusHandle::disabled(),
+            presentation: PermissionReviewPresentation::default(),
         }
     }
 
@@ -77,6 +83,11 @@ impl HeadlessPermissionReviewer {
 
     pub(crate) fn with_program_status(mut self, program_status: ProgramStatusHandle) -> Self {
         self.program_status = program_status;
+        self
+    }
+
+    pub(crate) fn with_presentation(mut self, presentation: PermissionReviewPresentation) -> Self {
+        self.presentation = presentation;
         self
     }
 
@@ -99,6 +110,7 @@ impl HeadlessPermissionReviewer {
             cancellation,
             herdr,
             program_status,
+            presentation,
             ..
         } = self;
         let task_cancellation = cancellation.clone();
@@ -111,6 +123,7 @@ impl HeadlessPermissionReviewer {
                 task_cancellation,
                 herdr,
                 program_status,
+                presentation,
             )
             .await
         });
@@ -156,6 +169,7 @@ async fn run_headless_permission_review<R, W>(
     cancellation: CancellationToken,
     herdr: HerdrHandle,
     program_status: ProgramStatusHandle,
+    presentation: PermissionReviewPresentation,
 ) -> io::Result<()>
 where
     R: AsyncBufRead + Unpin,
@@ -182,6 +196,7 @@ where
             &cancellation,
             &herdr,
             &program_status,
+            presentation,
         )
         .await?;
     }
@@ -194,26 +209,27 @@ async fn review_request<R, W>(
     cancellation: &CancellationToken,
     herdr: &HerdrHandle,
     program_status: &ProgramStatusHandle,
+    presentation: PermissionReviewPresentation,
 ) -> io::Result<()>
 where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    let view = PermissionReviewView::from_request_with_presentation(&request, 1, presentation);
     output
-        .write_all(format_permission_prompt(&request).as_bytes())
+        .write_all(format_permission_prompt_for_view(&view).as_bytes())
         .await?;
     output.flush().await?;
 
     let decision = match input {
         Some(input) => {
-            let view = PermissionReviewView::from_request(&request, 1);
             let message = format_permission_blocked_message(&view.command);
             program_status.report(ProgramStatusReport::blocked(
                 ProgramStatusKind::Permission,
                 &message,
             ));
             herdr.report_state(HerdrState::Blocked, Some(message));
-            let decision = read_headless_decision(input, output, cancellation).await?;
+            let decision = read_headless_decision(input, output, &view, cancellation).await?;
             if decision != HeadlessDecision::Cancelled {
                 herdr.report_state(HerdrState::Working, None);
                 program_status.report(ProgramStatusReport::working());
@@ -223,15 +239,15 @@ where
         None => HeadlessDecision::NoInputChannel,
     };
     match decision {
-        HeadlessDecision::Approve => request
-            .approve("approved by headless command-line review")
+        HeadlessDecision::Approve { scope, note } => request
+            .approve_with_scope_and_note(scope, "approved by headless command-line review", note)
             .map_err(|error| {
                 io::Error::other(format!(
                     "failed to approve headless permission review: {error}"
                 ))
             }),
-        HeadlessDecision::Deny => request
-            .deny("denied by headless command-line review")
+        HeadlessDecision::Deny { note } => request
+            .deny_with_note("denied by headless command-line review", note)
             .map_err(|error| {
                 io::Error::other(format!(
                     "failed to deny headless permission review: {error}"
@@ -260,10 +276,15 @@ where
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum HeadlessDecision {
-    Approve,
-    Deny,
+    Approve {
+        scope: ApprovalScope,
+        note: Option<String>,
+    },
+    Deny {
+        note: Option<String>,
+    },
     InputEnded,
     NoInputChannel,
     Cancelled,
@@ -272,6 +293,7 @@ enum HeadlessDecision {
 async fn read_headless_decision<R, W>(
     input: &mut R,
     output: &mut W,
+    view: &PermissionReviewView,
     cancellation: &CancellationToken,
 ) -> io::Result<HeadlessDecision>
 where
@@ -291,30 +313,75 @@ where
             return Ok(HeadlessDecision::InputEnded);
         }
 
-        match parse_decision(&line) {
-            Some(true) => return Ok(HeadlessDecision::Approve),
-            Some(false) => return Ok(HeadlessDecision::Deny),
-            None => {
-                output.write_all(b"Please answer yes or no [y/N]: ").await?;
+        match parse_decision(&line, view) {
+            Ok(decision) => return Ok(decision),
+            Err(prefix) => {
+                let prompt = format!("{prefix}Invalid choice. {}", headless_choice_prompt(view));
+                output.write_all(prompt.as_bytes()).await?;
                 output.flush().await?;
             }
         }
     }
 }
 
-fn parse_decision(value: &str) -> Option<bool> {
-    let value = value.trim();
-    if value.is_empty() || value.eq_ignore_ascii_case("n") || value.eq_ignore_ascii_case("no") {
-        Some(false)
-    } else if value.eq_ignore_ascii_case("y") || value.eq_ignore_ascii_case("yes") {
-        Some(true)
-    } else {
-        None
+fn parse_decision(
+    value: &str,
+    view: &PermissionReviewView,
+) -> Result<HeadlessDecision, &'static str> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        let default_action = view
+            .options
+            .get(view.default_option_index())
+            .map_or(PermissionOptionAction::Deny, |option| option.action);
+        return Ok(decision_for_action(default_action, None));
+    }
+
+    let (token, rest) = split_choice_and_note(trimmed);
+    let note = validate_host_user_note(rest)?;
+    let action = match token.to_ascii_lowercase().as_str() {
+        "1" => view.options.first().map(|option| option.action),
+        "2" => view.options.get(1).map(|option| option.action),
+        "3" => view.options.get(2).map(|option| option.action),
+        "y" | "yes" | "o" | "once" => Some(PermissionOptionAction::AllowOnce),
+        "s" | "session" => {
+            if view.allows_session_scope {
+                Some(PermissionOptionAction::AllowSession)
+            } else {
+                return Err("Session scope is disabled for this request. ");
+            }
+        }
+        "n" | "no" | "d" | "deny" => Some(PermissionOptionAction::Deny),
+        _ => None,
+    };
+    let Some(action) = action else {
+        return Err("");
+    };
+    Ok(decision_for_action(action, note))
+}
+
+fn decision_for_action(action: PermissionOptionAction, note: Option<String>) -> HeadlessDecision {
+    match action {
+        PermissionOptionAction::AllowOnce => HeadlessDecision::Approve {
+            scope: ApprovalScope::Once,
+            note,
+        },
+        PermissionOptionAction::AllowSession => HeadlessDecision::Approve {
+            scope: ApprovalScope::Session,
+            note,
+        },
+        PermissionOptionAction::Deny => HeadlessDecision::Deny { note },
     }
 }
 
-fn format_permission_prompt(request: &PermissionReviewRequest) -> String {
-    crate::permission_prompt::format_permission_prompt(request)
+fn split_choice_and_note(trimmed: &str) -> (&str, &str) {
+    let split_at = trimmed
+        .find(|ch: char| ch.is_whitespace() || ch == ':')
+        .unwrap_or(trimmed.len());
+    let token = &trimmed[..split_at];
+    let rest = trimmed[split_at..].trim_start();
+    let rest = rest.strip_prefix(':').unwrap_or(rest).trim();
+    (token, rest)
 }
 
 #[cfg(test)]
@@ -323,10 +390,15 @@ mod tests {
         HeadlessDecision, NO_REVIEW_INPUT_REASON, parse_decision, read_headless_decision,
         review_request,
     };
+    use crate::permission_prompt::{
+        PermissionOptionAction, PermissionReviewPresentation, PermissionReviewView,
+        PermissionSandboxSummary, build_permission_options,
+    };
     use merry::events::{PendingToolCall, ToolCallArguments, ToolCallId, ToolName};
     use merry::permissions::{
-        ChannelPermissionAdmissionSource, PermissionAdmissionContext, PermissionAdmissionDecision,
-        PermissionAdmissionSource, PermissionRequest, parse_permission_request,
+        ApprovalScope, ChannelPermissionAdmissionSource, PermissionAdmissionContext,
+        PermissionAdmissionDecision, PermissionAdmissionSource, PermissionRequest,
+        parse_permission_request,
     };
     use std::io::Cursor;
     use std::sync::Arc;
@@ -349,40 +421,116 @@ mod tests {
         parse_permission_request(&call).expect("the request should parse")
     }
 
+    fn low_risk_session_view() -> PermissionReviewView {
+        let mut view = PermissionReviewView::from_plain_text("id-low".to_owned(), String::new());
+        view.allows_session_scope = true;
+        view.options = build_permission_options(&[], true, false);
+        view
+    }
+
+    fn high_risk_once_only_view() -> PermissionReviewView {
+        let mut view = PermissionReviewView::from_plain_text("id-high".to_owned(), String::new());
+        view.allows_session_scope = false;
+        view.is_high_risk = true;
+        view.options = build_permission_options(&[], false, true);
+        view
+    }
+
     #[test]
-    fn command_line_decision_defaults_to_deny() {
-        assert_eq!(parse_decision(""), Some(false));
-        assert_eq!(parse_decision("n"), Some(false));
-        assert_eq!(parse_decision("NO"), Some(false));
-        assert_eq!(parse_decision("y"), Some(true));
-        assert_eq!(parse_decision("Yes"), Some(true));
-        assert_eq!(parse_decision("maybe"), None);
+    fn command_line_decision_honors_safe_defaults_scopes_and_notes() {
+        let low = low_risk_session_view();
+        assert_eq!(
+            parse_decision("", &low),
+            Ok(HeadlessDecision::Approve {
+                scope: ApprovalScope::Once,
+                note: None,
+            })
+        );
+        assert_eq!(
+            parse_decision("2 allow docs lookup", &low),
+            Ok(HeadlessDecision::Approve {
+                scope: ApprovalScope::Session,
+                note: Some("allow docs lookup".to_owned()),
+            })
+        );
+        assert_eq!(
+            parse_decision("s: allow github", &low),
+            Ok(HeadlessDecision::Approve {
+                scope: ApprovalScope::Session,
+                note: Some("allow github".to_owned()),
+            })
+        );
+        assert_eq!(
+            parse_decision("n use offline fixtures", &low),
+            Ok(HeadlessDecision::Deny {
+                note: Some("use offline fixtures".to_owned()),
+            })
+        );
+        assert_eq!(
+            parse_decision("3: don't call external API", &low),
+            Ok(HeadlessDecision::Deny {
+                note: Some("don't call external API".to_owned()),
+            })
+        );
+        assert!(parse_decision("maybe", &low).is_err());
+        let oversized = format!("1 {}", "a".repeat(2049));
+        assert!(parse_decision(&oversized, &low).is_err());
+        assert!(parse_decision("1 bad\u{0007}bell", &low).is_err());
+
+        let high = high_risk_once_only_view();
+        assert_eq!(
+            parse_decision("", &high),
+            Ok(HeadlessDecision::Deny { note: None })
+        );
+        assert_eq!(
+            parse_decision("1 verified clean tree", &high),
+            Ok(HeadlessDecision::Approve {
+                scope: ApprovalScope::Once,
+                note: Some("verified clean tree".to_owned()),
+            })
+        );
+        assert_eq!(
+            parse_decision("2", &high),
+            Ok(HeadlessDecision::Deny { note: None })
+        );
+        assert!(parse_decision("s", &high).is_err());
+        assert!(parse_decision("3", &high).is_err());
+        assert_eq!(
+            high.options[high.default_option_index()].action,
+            PermissionOptionAction::Deny
+        );
     }
 
     #[tokio::test]
     async fn command_line_review_reprompts_invalid_input_then_accepts() {
         let cancellation = CancellationToken::new();
-        let mut input = BufReader::new(Cursor::new(b"maybe\nyes\n".to_vec()));
+        let view = low_risk_session_view();
+        let mut input = BufReader::new(Cursor::new(b"maybe\nyes allow cargo\n".to_vec()));
         let mut output = Vec::new();
 
-        let decision = read_headless_decision(&mut input, &mut output, &cancellation)
+        let decision = read_headless_decision(&mut input, &mut output, &view, &cancellation)
             .await
             .expect("headless input should be readable");
 
-        assert_eq!(decision, HeadlessDecision::Approve);
         assert_eq!(
-            String::from_utf8(output).expect("prompt output should be UTF-8"),
-            "Please answer yes or no [y/N]: "
+            decision,
+            HeadlessDecision::Approve {
+                scope: ApprovalScope::Once,
+                note: Some("allow cargo".to_owned()),
+            }
         );
+        let prompt = String::from_utf8(output).expect("prompt output should be UTF-8");
+        assert!(prompt.contains("Invalid choice."), "{prompt}");
     }
 
     #[tokio::test]
     async fn command_line_review_defaults_to_deny_at_eof_and_honors_cancellation() {
         let cancellation = CancellationToken::new();
+        let view = low_risk_session_view();
         let mut input = BufReader::new(Cursor::new(Vec::<u8>::new()));
         let mut output = Vec::new();
         assert_eq!(
-            read_headless_decision(&mut input, &mut output, &cancellation)
+            read_headless_decision(&mut input, &mut output, &view, &cancellation)
                 .await
                 .expect("EOF should be handled"),
             HeadlessDecision::InputEnded
@@ -391,7 +539,7 @@ mod tests {
         cancellation.cancel();
         let mut input = BufReader::new(Cursor::new(b"yes\n".to_vec()));
         assert_eq!(
-            read_headless_decision(&mut input, &mut output, &cancellation)
+            read_headless_decision(&mut input, &mut output, &view, &cancellation)
                 .await
                 .expect("cancellation should be handled"),
             HeadlessDecision::Cancelled
@@ -425,6 +573,10 @@ mod tests {
             &cancellation,
             &crate::herdr::HerdrHandle::disabled(),
             &crate::program_status::ProgramStatusHandle::disabled(),
+            PermissionReviewPresentation::new(
+                Some(PermissionSandboxSummary::WorkspaceReadWrite),
+                true,
+            ),
         )
         .await
         .expect("review without an input channel should settle the request");
@@ -444,13 +596,17 @@ mod tests {
         }
         let prompt = String::from_utf8(output).expect("prompt output should be UTF-8");
         assert!(
+            prompt.contains("Sandbox: workspace (rw)"),
+            "headless prompt should display active sandbox badge: {prompt}"
+        );
+        assert!(
             prompt.contains("No input channel for permission review"),
             "the operator should be told why the request was denied unanswered: {prompt}"
         );
     }
 
     #[tokio::test]
-    async fn review_over_an_available_channel_still_approves() {
+    async fn review_over_an_available_channel_forwards_scope_and_note() {
         let (source, mut requests) = ChannelPermissionAdmissionSource::channel(1);
         let source = Arc::new(source);
         let cancellation = CancellationToken::new();
@@ -468,7 +624,16 @@ mod tests {
         };
 
         let request = requests.recv().await.expect("the request should arrive");
-        let mut input = BufReader::new(Cursor::new(b"yes\n".to_vec()));
+        let allows_session = request.request().allows_session_scope();
+        let raw_input = if allows_session {
+            b"2 allow docs for session\n".to_vec()
+        } else {
+            // Without shell AST parsing (`--no-default-features`), shell commands
+            // fail closed as UnparseableShell (once-only): verify `s` is rejected
+            // and `1` still forwards Once + user_note.
+            b"s\n1 allow docs once\n".to_vec()
+        };
+        let mut input = BufReader::new(Cursor::new(raw_input));
         let mut output = Vec::new();
         review_request(
             request,
@@ -477,6 +642,10 @@ mod tests {
             &cancellation,
             &crate::herdr::HerdrHandle::disabled(),
             &crate::program_status::ProgramStatusHandle::disabled(),
+            PermissionReviewPresentation::new(
+                Some(PermissionSandboxSummary::WorkspaceReadWrite),
+                true,
+            ),
         )
         .await
         .expect("an answered review should settle the request");
@@ -485,10 +654,22 @@ mod tests {
             .await
             .expect("review task should join")
             .expect("review should resolve");
-        assert!(
-            matches!(decision, PermissionAdmissionDecision::Approved(_)),
-            "an answered request should be approved: {decision:?}"
-        );
+        match decision {
+            PermissionAdmissionDecision::Approved(review) if allows_session => {
+                assert_eq!(review.approval_scope(), ApprovalScope::Session);
+                assert_eq!(review.user_note(), Some("allow docs for session"));
+            }
+            PermissionAdmissionDecision::Approved(review) => {
+                assert_eq!(review.approval_scope(), ApprovalScope::Once);
+                assert_eq!(review.user_note(), Some("allow docs once"));
+                let prompt = String::from_utf8(output).expect("prompt output should be UTF-8");
+                assert!(
+                    prompt.contains("Session scope is disabled"),
+                    "once-only prompt should reject session scope: {prompt}"
+                );
+            }
+            other => panic!("expected approval with note, got {other:?}"),
+        }
     }
 
     /// A stdin task answers on the first terminal path that opens (the bound
@@ -662,6 +843,7 @@ mod tests {
             &cancellation,
             &handle,
             &program_status,
+            PermissionReviewPresentation::default(),
         )
         .await
         .expect("no-input review settles");
@@ -705,6 +887,7 @@ mod tests {
                     &cancellation,
                     &handle,
                     &program_status,
+                    PermissionReviewPresentation::default(),
                 )
                 .await
             }

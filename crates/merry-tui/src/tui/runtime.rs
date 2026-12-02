@@ -386,6 +386,36 @@ impl TuiRuntimeSession {
         self.pending_permission_reviews.len()
     }
 
+    pub(crate) fn permission_review_presentation(
+        &self,
+    ) -> crate::permission_prompt::PermissionReviewPresentation {
+        let sandbox_mode = match self.local_process.as_ref() {
+            Some(
+                LocalProcessController::CliConfig { active_sandbox, .. }
+                | LocalProcessController::Direct { active_sandbox, .. },
+            ) => active_sandbox.sandbox_mode,
+            None => crate::tui::resolve_effective_sandbox(
+                self.flag_overrides,
+                &self.last_applied_preferences,
+                self.configured_sandbox_mode,
+            ),
+        };
+        let effective_permission_mode = crate::tui::resolve_effective_permission_mode(
+            self.flag_overrides,
+            &self.last_applied_preferences,
+            self.configured_permission_mode,
+        );
+        crate::permission_prompt::PermissionReviewPresentation::new(
+            Some(
+                crate::permission_prompt::PermissionSandboxSummary::from_mode(
+                    sandbox_mode,
+                    self.workspace_writable,
+                ),
+            ),
+            matches!(effective_permission_mode, PermissionMode::Auto),
+        )
+    }
+
     pub(crate) fn enqueue_permission_review(
         &mut self,
         request: PermissionReviewRequest,
@@ -393,6 +423,7 @@ impl TuiRuntimeSession {
         if request.is_cancelled() {
             return None;
         }
+        let presentation = self.permission_review_presentation();
         let should_open = self.pending_permission_reviews.is_empty();
         self.pending_permission_reviews.push_back(request);
         let total = self.pending_permission_reviews.len();
@@ -400,7 +431,7 @@ impl TuiRuntimeSession {
             .then(|| {
                 self.pending_permission_reviews
                     .front()
-                    .map(|front| permission_review_view(front, total))
+                    .map(|front| permission_review_view(front, total, presentation))
             })
             .flatten()
     }
@@ -418,17 +449,19 @@ impl TuiRuntimeSession {
             pruned = true;
         }
         pruned.then(|| {
+            let presentation = self.permission_review_presentation();
             let total = self.pending_permission_reviews.len();
             self.pending_permission_reviews
                 .front()
-                .map(|front| permission_review_view(front, total))
+                .map(|front| permission_review_view(front, total, presentation))
         })
     }
 
     pub(crate) fn resolve_permission_review(
         &mut self,
         approval_id: &str,
-        approved: bool,
+        action: crate::permission_prompt::PermissionOptionAction,
+        note: Option<String>,
     ) -> Result<Option<crate::permission_prompt::PermissionReviewView>, CliError> {
         let Some(request) = self.pending_permission_reviews.pop_front() else {
             return Ok(None);
@@ -439,17 +472,30 @@ impl TuiRuntimeSession {
                 "permission review overlay did not match pending request",
             ));
         }
-        let result = if approved {
-            request.approve("Approved by the Merry permission review UI.")
-        } else {
-            request.deny("Rejected by the Merry permission review UI.")
+        let result = match action {
+            crate::permission_prompt::PermissionOptionAction::AllowOnce => request
+                .approve_with_scope_and_note(
+                    merry::permissions::ApprovalScope::Once,
+                    "Approved once by the Merry permission review UI.",
+                    note,
+                ),
+            crate::permission_prompt::PermissionOptionAction::AllowSession => request
+                .approve_with_scope_and_note(
+                    merry::permissions::ApprovalScope::Session,
+                    "Approved for session by the Merry permission review UI.",
+                    note,
+                ),
+            crate::permission_prompt::PermissionOptionAction::Deny => {
+                request.deny_with_note("Rejected by the Merry permission review UI.", note)
+            }
         };
         result.map_err(unexpected)?;
+        let presentation = self.permission_review_presentation();
         let total = self.pending_permission_reviews.len();
         Ok(self
             .pending_permission_reviews
             .front()
-            .map(|front| permission_review_view(front, total)))
+            .map(|front| permission_review_view(front, total, presentation)))
     }
 
     pub(crate) fn replace_config(&mut self, config: MerryConfig) {
@@ -656,8 +702,13 @@ async fn write_session_metadata(
 fn permission_review_view(
     request: &PermissionReviewRequest,
     queue_total: usize,
+    presentation: crate::permission_prompt::PermissionReviewPresentation,
 ) -> crate::permission_prompt::PermissionReviewView {
-    crate::permission_prompt::PermissionReviewView::from_request(request, queue_total)
+    crate::permission_prompt::PermissionReviewView::from_request_with_presentation(
+        request,
+        queue_total,
+        presentation,
+    )
 }
 
 pub(super) fn preference_model_override<'a>(

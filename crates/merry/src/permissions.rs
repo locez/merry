@@ -3,11 +3,13 @@
 pub use merry_core::{ApprovalScope, CapabilityPolicy};
 pub use merry_runtime::{
     ActionReviewTrigger, ChannelPermissionAdmissionSource, HostFallbackReason, HostIntegration,
-    PathAccess, PathAccessRule, PathAccessRuleSource, PermissionActor, PermissionAdmissionContext,
-    PermissionAdmissionDecision, PermissionAdmissionFuture, PermissionAdmissionSource,
-    PermissionRequest, PermissionReviewMode, PermissionReviewRequest, PermissionReviewResponse,
-    PermissionReviewRisk, PermissionReviewRules, PermissionUserAuthorization, PermissionedAction,
-    RequestedCapability, WorkspaceAccessPolicy, parse_permission_request, request_permissions_tool,
+    MAX_PERMISSION_USER_NOTE_BYTES, MAX_SESSION_REVIEW_GUIDANCE, PathAccess, PathAccessRule,
+    PathAccessRuleSource, PermissionActor, PermissionAdmissionContext, PermissionAdmissionDecision,
+    PermissionAdmissionFuture, PermissionAdmissionSource, PermissionRequest, PermissionReviewMode,
+    PermissionReviewRequest, PermissionReviewResponse, PermissionReviewRisk, PermissionReviewRules,
+    PermissionUserAuthorization, PermissionedAction, RequestedCapability, ReviewGuidanceDecision,
+    ReviewGuidanceEntry, SessionReviewGuidance, WorkspaceAccessPolicy, parse_permission_request,
+    request_permissions_tool,
 };
 use std::sync::Arc;
 use tokio::sync::mpsc;

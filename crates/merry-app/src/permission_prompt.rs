@@ -1,10 +1,84 @@
 //! Structured presentation and plain-text formatting for permission reviews.
 
+use crate::coding::SandboxMode;
 use merry::permissions::{
     ActionReviewTrigger, HostFallbackReason, PathAccess, PermissionActor, PermissionReviewRequest,
     PermissionReviewRisk, PermissionUserAuthorization, PermissionedAction, RequestedCapability,
 };
 use merry::process::shell_command_for_argv;
+
+/// Active sandbox mode summary displayed in the permission review UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionSandboxSummary {
+    /// Workspace sandbox with read-write workspace access.
+    WorkspaceReadWrite,
+    /// Workspace sandbox with read-only workspace access.
+    WorkspaceReadOnly,
+    /// Sandbox disabled (unrestricted host execution).
+    OffUnrestricted,
+}
+
+impl PermissionSandboxSummary {
+    /// Returns the canonical UI badge label for this sandbox state.
+    #[must_use]
+    pub const fn badge_label(self) -> &'static str {
+        match self {
+            Self::WorkspaceReadWrite => "Sandbox: workspace (rw)",
+            Self::WorkspaceReadOnly => "Sandbox: workspace (ro)",
+            Self::OffUnrestricted => "Sandbox: off (unrestricted)",
+        }
+    }
+
+    /// Maps the active sandbox mode and workspace writability into a badge summary.
+    #[must_use]
+    pub const fn from_mode(mode: SandboxMode, workspace_writable: bool) -> Self {
+        match (mode, workspace_writable) {
+            (SandboxMode::Workspace, true) => Self::WorkspaceReadWrite,
+            (SandboxMode::Workspace, false) => Self::WorkspaceReadOnly,
+            (SandboxMode::Off, _) => Self::OffUnrestricted,
+        }
+    }
+}
+
+/// Host-supplied presentation metadata for one permission review dialog or CLI prompt.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PermissionReviewPresentation {
+    /// Active sandbox mode badge, when known by the host surface.
+    pub sandbox: Option<PermissionSandboxSummary>,
+    /// Whether the AI approval reviewer is active for this session (`auto` mode).
+    pub ai_reviewer_active: bool,
+}
+
+impl PermissionReviewPresentation {
+    /// Builds presentation metadata from live sandbox and AI-reviewer state.
+    #[must_use]
+    pub const fn new(sandbox: Option<PermissionSandboxSummary>, ai_reviewer_active: bool) -> Self {
+        Self {
+            sandbox,
+            ai_reviewer_active,
+        }
+    }
+}
+
+/// Concrete decision behind one selectable option in the permission review UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionOptionAction {
+    /// Approve this single action only.
+    AllowOnce,
+    /// Approve and retain eligible capabilities for the remainder of the session.
+    AllowSession,
+    /// Deny this action and notify the working model.
+    Deny,
+}
+
+/// One selectable option rendered in the permission review modal or headless CLI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionOption {
+    pub action: PermissionOptionAction,
+    pub label: String,
+    pub scope_hint: String,
+    pub default_selected: bool,
+}
 
 /// One requested capability badge shown in the permission review UI.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,19 +89,53 @@ pub enum PermissionCapabilityBadge {
 }
 
 impl PermissionCapabilityBadge {
-    pub fn chip_label(&self) -> String {
+    /// Concise human-readable description shown in the permission review modal and CLI.
+    #[must_use]
+    pub fn human_label(&self) -> String {
         match self {
-            Self::Network => "network".to_owned(),
-            Self::Path { path, access } => format!("{} {path}", access.as_str()),
-            Self::HostIntegration(name) => name.clone(),
+            Self::Network => "+ Network (outbound IP)".to_owned(),
+            Self::Path {
+                path,
+                access: PathAccess::ReadOnly,
+            } => format!("+ Read external path: {path}"),
+            Self::Path {
+                path,
+                access: PathAccess::ReadWrite,
+            } => format!("+ Write external path: {path}"),
+            Self::Path {
+                path,
+                access: PathAccess::Deny,
+            } => format!("- Deny path: {path}"),
+            Self::HostIntegration(name) => match name.as_str() {
+                "dbus" => "+ Host integration: dbus (session bus)".to_owned(),
+                other => format!("+ Host integration: {other}"),
+            },
         }
     }
+}
 
-    pub fn plain_label(&self) -> String {
-        match self {
-            Self::Network => "network".to_owned(),
-            Self::Path { path, access } => format!("path {path} ({})", access.as_str()),
-            Self::HostIntegration(name) => format!("host integration {name}"),
+/// Human-readable description of one action-review trigger.
+#[must_use]
+pub fn human_trigger_label(trigger: &ActionReviewTrigger) -> String {
+    match trigger {
+        ActionReviewTrigger::GitReview { subcommand } => format!("Git review: git {subcommand}"),
+        ActionReviewTrigger::GitDestructive { subcommand } => {
+            format!("Destructive git operation: git {subcommand}")
+        }
+        ActionReviewTrigger::RecursiveDelete {
+            target: Some(target),
+        } => format!("Recursive delete: {target}"),
+        ActionReviewTrigger::RecursiveDelete { target: None } => {
+            "Recursive or wildcard delete".to_owned()
+        }
+        ActionReviewTrigger::PrivilegeOrEnvInjection { detail } => {
+            format!("Privilege or env change: {detail}")
+        }
+        ActionReviewTrigger::NestedShell { executable } => {
+            format!("Nested shell invocation: {executable}")
+        }
+        ActionReviewTrigger::UnparseableShell => {
+            "Unparseable shell command (fail-closed review)".to_owned()
         }
     }
 }
@@ -46,45 +154,112 @@ pub enum PermissionFallbackNotice {
     ReviewModelUnavailable,
 }
 
+impl PermissionFallbackNotice {
+    /// Human-readable headline summarizing why the AI reviewer held or skipped review.
+    #[must_use]
+    pub const fn headline(&self) -> &'static str {
+        match self {
+            Self::ModelDenied {
+                risk: PermissionReviewRisk::Critical,
+                ..
+            } => "Blocked by AI reviewer (CRITICAL)",
+            Self::ModelDenied {
+                risk: PermissionReviewRisk::High,
+                ..
+            } => "Held by AI reviewer (High risk)",
+            Self::ModelDenied {
+                risk: PermissionReviewRisk::Medium,
+                ..
+            } => "Held by AI reviewer (Medium risk)",
+            Self::ModelDenied {
+                risk: PermissionReviewRisk::Low,
+                ..
+            } => "Held by AI reviewer (Low risk)",
+            Self::ModelDenied {
+                risk: PermissionReviewRisk::Unknown,
+                ..
+            } => "Held by AI reviewer (Unknown risk)",
+            Self::ReviewFailed { .. } => "AI reviewer unavailable",
+            Self::ReviewModelUnavailable => "AI reviewer unavailable",
+        }
+    }
+
+    /// Concise detail sentence for this fallback notice.
+    #[must_use]
+    pub fn detail(&self) -> &str {
+        match self {
+            Self::ModelDenied { rationale, .. } => rationale,
+            Self::ReviewFailed { message } => message,
+            Self::ReviewModelUnavailable => "No approval-review model is configured.",
+        }
+    }
+}
+
 /// Structured view model for one permission review dialog or CLI prompt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PermissionReviewView {
     pub approval_id: String,
+    pub title: String,
+    pub sandbox_badge: Option<String>,
     pub actor_label: Option<String>,
     pub command: String,
+    pub is_file_action: bool,
     pub cwd: String,
     pub capabilities: Vec<PermissionCapabilityBadge>,
     pub triggers: Vec<ActionReviewTrigger>,
+    pub protected_target: bool,
     pub allows_session_scope: bool,
     pub is_high_risk: bool,
-    pub review_only: bool,
     pub agent_reason: Option<String>,
     pub fallback: Option<PermissionFallbackNotice>,
+    pub options: Vec<PermissionOption>,
+    pub ai_reviewer_active: bool,
     pub queue_total: usize,
     pub plain_body: Option<String>,
 }
 
 impl PermissionReviewView {
+    /// Builds a structured view model with default presentation metadata.
+    #[must_use]
     pub fn from_request(request: &PermissionReviewRequest, queue_total: usize) -> Self {
+        let presentation = PermissionReviewPresentation {
+            sandbox: None,
+            ai_reviewer_active: request.host_fallback_reason().is_some(),
+        };
+        Self::from_request_with_presentation(request, queue_total, presentation)
+    }
+
+    /// Builds a structured view model enriched with live sandbox and AI-reviewer state.
+    #[must_use]
+    pub fn from_request_with_presentation(
+        request: &PermissionReviewRequest,
+        queue_total: usize,
+        presentation: PermissionReviewPresentation,
+    ) -> Self {
         let permission_request = request.request();
-        let (command, cwd) = match permission_request.action() {
+        let (command, cwd, is_file_action) = match permission_request.action() {
             PermissionedAction::Process(intent) => (
                 shell_command_for_argv(intent.argv()),
                 intent.cwd().unwrap_or(".").to_owned(),
+                false,
             ),
-            PermissionedAction::FileRead { path } => (format!("read_file {path}"), ".".to_owned()),
-            PermissionedAction::FileWrite { paths } => {
-                (format!("apply_patch {}", paths.join(", ")), ".".to_owned())
+            PermissionedAction::FileRead { path } => {
+                (format!("read_file {path}"), ".".to_owned(), true)
             }
+            PermissionedAction::FileWrite { paths } => (
+                format!("apply_patch {}", paths.join(", ")),
+                ".".to_owned(),
+                true,
+            ),
         };
-        let capabilities = permission_request
+        let capabilities: Vec<PermissionCapabilityBadge> = permission_request
             .requested()
             .iter()
             .map(capability_badge)
             .collect();
         let triggers = permission_request.triggers().to_vec();
+        let protected_target = permission_request.is_protected_target();
         let allows_session_scope = permission_request.allows_session_scope();
-        let review_only = permission_request.is_action_review();
         let agent_reason = permission_request
             .reason()
             .map(str::trim)
@@ -113,23 +288,85 @@ impl PermissionReviewView {
                     ..
                 })
             );
-
+        // Any high-risk request OR any AI-held request defaults to Deny to prevent
+        // accidental Enter confirmation on risky or intercepted operations.
+        let default_deny =
+            is_high_risk || matches!(fallback, Some(PermissionFallbackNotice::ModelDenied { .. }));
+        let title = dynamic_title(
+            permission_request.action(),
+            &capabilities,
+            &triggers,
+            protected_target,
+            fallback.as_ref(),
+        );
+        let options = build_permission_options(&capabilities, allows_session_scope, default_deny);
         let actor_label = format_permission_actor(request.actor());
 
         Self {
             approval_id: request.approval_id(),
+            title,
+            sandbox_badge: presentation
+                .sandbox
+                .map(|summary| summary.badge_label().to_owned()),
             actor_label,
             command,
+            is_file_action,
             cwd,
             capabilities,
             triggers,
+            protected_target,
             allows_session_scope,
             is_high_risk,
-            review_only,
             agent_reason,
             fallback,
+            options,
+            ai_reviewer_active: presentation.ai_reviewer_active,
             queue_total: queue_total.max(1),
             plain_body: None,
+        }
+    }
+
+    /// Returns the index of the option selected by default.
+    #[must_use]
+    pub fn default_option_index(&self) -> usize {
+        self.options
+            .iter()
+            .position(|option| option.default_selected)
+            .or_else(|| {
+                self.options
+                    .iter()
+                    .position(|option| option.action == PermissionOptionAction::Deny)
+            })
+            .unwrap_or(0)
+    }
+
+    /// Returns whether the AI reviewer flagged this request as `Critical`.
+    #[must_use]
+    pub const fn is_critical(&self) -> bool {
+        matches!(
+            self.fallback,
+            Some(PermissionFallbackNotice::ModelDenied {
+                risk: PermissionReviewRisk::Critical,
+                ..
+            })
+        )
+    }
+
+    /// Returns the contextual placeholder hint for the optional note input.
+    ///
+    /// In `Ask` mode (`ai_reviewer_active == false`), Allow options avoid
+    /// mentioning AI reviewer guidance because no AI reviewer is active.
+    #[must_use]
+    pub const fn note_placeholder(&self, selected: PermissionOptionAction) -> &'static str {
+        match selected {
+            PermissionOptionAction::Deny => "(optional) tell the agent why or what to do instead",
+            PermissionOptionAction::AllowOnce | PermissionOptionAction::AllowSession => {
+                if self.ai_reviewer_active {
+                    "(optional) add guidance for the AI reviewer in this session"
+                } else {
+                    "(optional) add a note"
+                }
+            }
         }
     }
 
@@ -137,88 +374,292 @@ impl PermissionReviewView {
     pub fn from_plain_text(approval_id: String, body: String) -> Self {
         Self {
             approval_id,
+            title: "Permission review".to_owned(),
+            sandbox_badge: None,
             actor_label: None,
             command: String::new(),
+            is_file_action: false,
             cwd: ".".to_owned(),
             capabilities: Vec::new(),
             triggers: Vec::new(),
+            protected_target: false,
             allows_session_scope: false,
             is_high_risk: false,
-            review_only: false,
             agent_reason: None,
             fallback: None,
+            options: build_permission_options(&[], false, false),
+            ai_reviewer_active: false,
             queue_total: 1,
             plain_body: Some(body),
         }
     }
 }
 
-/// Lines shown in the plain-text headless review prompt, without the yes/no line.
+/// Builds the ordered list of selectable options for a permission review view.
+#[must_use]
+pub fn build_permission_options(
+    capabilities: &[PermissionCapabilityBadge],
+    allows_session_scope: bool,
+    default_deny: bool,
+) -> Vec<PermissionOption> {
+    let mut options = Vec::with_capacity(if allows_session_scope { 3 } else { 2 });
+    options.push(PermissionOption {
+        action: PermissionOptionAction::AllowOnce,
+        label: "Allow once".to_owned(),
+        scope_hint: if allows_session_scope {
+            "This action only".to_owned()
+        } else {
+            "This action only (once-only)".to_owned()
+        },
+        default_selected: !default_deny,
+    });
+    if allows_session_scope {
+        options.push(PermissionOption {
+            action: PermissionOptionAction::AllowSession,
+            label: "Allow for session".to_owned(),
+            scope_hint: session_scope_hint(capabilities).to_owned(),
+            default_selected: false,
+        });
+    }
+    options.push(PermissionOption {
+        action: PermissionOptionAction::Deny,
+        label: "Deny".to_owned(),
+        scope_hint: "Block and tell agent".to_owned(),
+        default_selected: default_deny,
+    });
+    options
+}
+
+fn session_scope_hint(capabilities: &[PermissionCapabilityBadge]) -> &'static str {
+    let has_network = capabilities
+        .iter()
+        .any(|c| matches!(c, PermissionCapabilityBadge::Network));
+    let has_path = capabilities
+        .iter()
+        .any(|c| matches!(c, PermissionCapabilityBadge::Path { .. }));
+    let has_host = capabilities
+        .iter()
+        .any(|c| matches!(c, PermissionCapabilityBadge::HostIntegration(_)));
+    match (has_network, has_path, has_host) {
+        (true, false, false) => "Reuse outbound network in this session",
+        (false, true, false) => "Reuse this path access in this session",
+        (false, false, true) => "Reuse this host integration in this session",
+        _ => "Reuse these capabilities in this session",
+    }
+}
+
+fn dynamic_title(
+    action: &PermissionedAction,
+    capabilities: &[PermissionCapabilityBadge],
+    triggers: &[ActionReviewTrigger],
+    protected_target: bool,
+    fallback: Option<&PermissionFallbackNotice>,
+) -> String {
+    if matches!(
+        fallback,
+        Some(PermissionFallbackNotice::ModelDenied {
+            risk: PermissionReviewRisk::Critical,
+            ..
+        })
+    ) {
+        return "CRITICAL: AI reviewer flagged".to_owned();
+    }
+    if protected_target {
+        return "Protected Merry path".to_owned();
+    }
+    if triggers.iter().any(ActionReviewTrigger::is_high_risk) {
+        return "Destructive action".to_owned();
+    }
+    let host_integrations: Vec<&str> = capabilities
+        .iter()
+        .filter_map(|badge| match badge {
+            PermissionCapabilityBadge::HostIntegration(name) => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    if !host_integrations.is_empty() {
+        return format!("Host integration: {}", host_integrations.join(", "));
+    }
+    if let Some(ActionReviewTrigger::GitReview { subcommand }) = triggers
+        .iter()
+        .find(|t| matches!(t, ActionReviewTrigger::GitReview { .. }))
+    {
+        return format!("Git review: {subcommand}");
+    }
+    match action {
+        PermissionedAction::FileRead { .. } => return "External file read".to_owned(),
+        PermissionedAction::FileWrite { .. } => return "External file write".to_owned(),
+        PermissionedAction::Process(_) => {}
+    }
+    if capabilities.iter().any(|badge| {
+        matches!(
+            badge,
+            PermissionCapabilityBadge::Path {
+                access: PathAccess::ReadWrite,
+                ..
+            }
+        )
+    }) {
+        return "External file write".to_owned();
+    }
+    if capabilities
+        .iter()
+        .any(|badge| matches!(badge, PermissionCapabilityBadge::Path { .. }))
+    {
+        return "External file read".to_owned();
+    }
+    if capabilities
+        .iter()
+        .any(|badge| matches!(badge, PermissionCapabilityBadge::Network))
+    {
+        return "Network access".to_owned();
+    }
+    "Permission review".to_owned()
+}
+
+/// Lines shown in the plain-text headless review prompt, without the answer prompt line.
+#[must_use]
 pub fn permission_review_lines(request: &PermissionReviewRequest) -> Vec<String> {
     let view = PermissionReviewView::from_request(request, 1);
+    permission_review_lines_for_view(&view)
+}
+
+/// Lines shown in the plain-text headless review prompt for a pre-built view.
+#[must_use]
+pub fn permission_review_lines_for_view(view: &PermissionReviewView) -> Vec<String> {
     let mut lines = Vec::new();
+    match &view.sandbox_badge {
+        Some(badge) => lines.push(format!("Request:  {} [{badge}]", view.title)),
+        None => lines.push(format!("Request:  {}", view.title)),
+    }
     if let Some(actor) = &view.actor_label {
         lines.push(format!("Actor:    {actor}"));
     }
-    lines.push(format!("Command:  {}", view.command));
-    lines.push(format!("Cwd:      {}", view.cwd));
-    if !view.capabilities.is_empty() {
-        let joined = view
-            .capabilities
-            .iter()
-            .map(PermissionCapabilityBadge::plain_label)
-            .collect::<Vec<_>>()
-            .join(", ");
-        lines.push(format!("Access:   {joined}"));
-    } else if view.review_only {
-        lines.push("Access:   action review (no extra capabilities)".to_owned());
+    let mut access_items = Vec::new();
+    if view.protected_target {
+        access_items.push("Protected Merry path (once-only)".to_owned());
     }
-    if !view.triggers.is_empty() {
-        let joined = view
-            .triggers
-            .iter()
-            .map(ActionReviewTrigger::summary)
-            .collect::<Vec<_>>()
-            .join("; ");
-        lines.push(format!("Triggers: {joined}"));
+    for cap in &view.capabilities {
+        access_items.push(cap.human_label());
+    }
+    for trigger in &view.triggers {
+        access_items.push(human_trigger_label(trigger));
+    }
+    if !access_items.is_empty() {
+        lines.push(format!("Access:   {}", access_items.join("; ")));
     }
     if let Some(fallback) = &view.fallback {
-        lines.push(String::new());
-        match fallback {
-            PermissionFallbackNotice::ModelDenied {
-                risk,
-                user_authorization,
-                rationale,
-            } => {
-                lines.push(format!(
-                    "AI review: held (risk: {}, auth: {}) — {rationale}",
-                    risk.as_str(),
-                    user_authorization.as_str()
-                ));
-            }
-            PermissionFallbackNotice::ReviewFailed { message } => {
-                lines.push(format!("AI review unavailable: {message}"));
-            }
-            PermissionFallbackNotice::ReviewModelUnavailable => {
-                lines.push(
-                    "AI review unavailable: no approval-review model is configured".to_owned(),
-                );
-            }
-        }
+        lines.push(format!(
+            "AI hold:  {} — {}",
+            fallback.headline(),
+            fallback.detail()
+        ));
+    }
+    if view.is_file_action {
+        lines.push(format!("Target:   {}", view.command));
+    } else {
+        lines.push(format!("Command:  {}", view.command));
+        lines.push(format!("Cwd:      {}", view.cwd));
     }
     if let Some(reason) = &view.agent_reason {
-        lines.push(String::new());
         lines.push(format!("Reason:   {reason}"));
+    }
+    lines.push(String::new());
+    for (index, option) in view.options.iter().enumerate() {
+        let marker = if option.default_selected {
+            " (default)"
+        } else {
+            ""
+        };
+        lines.push(format!(
+            "  {}. {}{} — {}",
+            index + 1,
+            option.label,
+            marker,
+            option.scope_hint
+        ));
     }
     lines
 }
 
-/// Headless prompt, including the answer hint.
-pub fn format_permission_prompt(request: &PermissionReviewRequest) -> String {
-    let mut lines = permission_review_lines(request);
+/// Headless prompt for a pre-built view, including the answer hint.
+#[must_use]
+pub fn format_permission_prompt_for_view(view: &PermissionReviewView) -> String {
+    let mut lines = permission_review_lines_for_view(view);
     lines.push(String::new());
-    lines.push("Allow? [y/N] ".to_owned());
+    lines.push(headless_choice_prompt(view));
     lines.join("\n")
+}
+
+/// Validates a host-entered optional review note against the runtime boundary.
+pub fn validate_host_user_note(note: &str) -> Result<Option<String>, &'static str> {
+    let trimmed = note.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > merry::permissions::MAX_PERMISSION_USER_NOTE_BYTES {
+        return Err("Note exceeds the 2048-byte limit. ");
+    }
+    if trimmed
+        .chars()
+        .any(|ch| ch.is_control() && ch != '\n' && ch != '\t')
+    {
+        return Err("Note must not contain control characters. ");
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+/// Normalizes a TUI-entered optional note so it always satisfies the runtime
+/// byte-length and control-character contract without failing review settlement.
+#[must_use]
+pub fn sanitize_tui_user_note(note: &str) -> Option<String> {
+    let cleaned: String = note
+        .trim()
+        .chars()
+        .filter(|&ch| !ch.is_control() || ch == '\t')
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let max_bytes = merry::permissions::MAX_PERMISSION_USER_NOTE_BYTES;
+    if trimmed.len() <= max_bytes {
+        return Some(trimmed.to_owned());
+    }
+    let mut end = max_bytes;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    let bounded = trimmed[..end].trim_end();
+    (!bounded.is_empty()).then(|| bounded.to_owned())
+}
+
+/// Single-line interactive prompt summarizing valid headless choices.
+#[must_use]
+pub fn headless_choice_prompt(view: &PermissionReviewView) -> String {
+    let choices: Vec<String> = view
+        .options
+        .iter()
+        .enumerate()
+        .map(|(index, option)| {
+            let short = match option.action {
+                PermissionOptionAction::AllowOnce => "once",
+                PermissionOptionAction::AllowSession => "session",
+                PermissionOptionAction::Deny => "deny",
+            };
+            if option.default_selected {
+                format!("{}={short}*", index + 1)
+            } else {
+                format!("{}={short}", index + 1)
+            }
+        })
+        .collect();
+    let note_hint = if view.ai_reviewer_active {
+        "optional note after choice, e.g. '1 allow docs' or 'n use local cache'"
+    } else {
+        "optional note after choice, e.g. 'n use local cache'"
+    };
+    format!("Choice [{}] ({note_hint}): ", choices.join("/"))
 }
 
 fn format_permission_actor(actor: &PermissionActor) -> Option<String> {
@@ -266,5 +707,186 @@ fn capability_badge(capability: &RequestedCapability) -> PermissionCapabilityBad
         RequestedCapability::HostIntegration(integration) => {
             PermissionCapabilityBadge::HostIntegration(integration.as_str().to_owned())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use merry::events::{PendingToolCall, ToolCallArguments, ToolCallId, ToolName};
+    use merry::permissions::{
+        ChannelPermissionAdmissionSource, PermissionAdmissionContext, PermissionAdmissionDecision,
+        PermissionAdmissionSource, parse_permission_request,
+    };
+    use tokio_util::sync::CancellationToken;
+
+    fn capture_review_request(
+        args: serde_json::Value,
+        fallback: Option<HostFallbackReason>,
+    ) -> PermissionReviewRequest {
+        let call = PendingToolCall::new(
+            ToolCallId::new("call-view-test").expect("valid id"),
+            ToolName::new("request_permissions").expect("valid name"),
+            ToolCallArguments::try_from(args).expect("valid args"),
+        );
+        let req = parse_permission_request(&call).expect("parse request");
+        let (source, mut rx) = ChannelPermissionAdmissionSource::channel(1);
+        let mut ctx = PermissionAdmissionContext::new(CancellationToken::new());
+        if let Some(reason) = fallback {
+            ctx = ctx.with_host_fallback_reason(reason);
+        }
+        let fut = source.review(req, ctx);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("rt");
+        rt.block_on(async {
+            let mut fut = std::pin::pin!(fut);
+            tokio::select! {
+                _ = &mut fut => panic!("should wait for host response"),
+                pending = rx.recv() => pending.expect("request arrived"),
+            }
+        })
+    }
+
+    #[test]
+    fn view_builds_dynamic_titles_human_labels_sandbox_badges_and_safe_defaults() {
+        // 1. Network request in Ask mode -> Allow once default, Allow for session present, no AI reviewer hint.
+        let net_req = capture_review_request(
+            serde_json::json!({
+                "reason": "Fetch dependencies",
+                "requested": { "network": true },
+                "for_action": { "command": "cargo fetch", "cwd": "." }
+            }),
+            None,
+        );
+        let net_view = PermissionReviewView::from_request_with_presentation(
+            &net_req,
+            1,
+            PermissionReviewPresentation::new(
+                Some(PermissionSandboxSummary::from_mode(
+                    SandboxMode::Workspace,
+                    true,
+                )),
+                false,
+            ),
+        );
+        assert_eq!(net_view.title, "Network access");
+        assert_eq!(
+            net_view.sandbox_badge.as_deref(),
+            Some("Sandbox: workspace (rw)")
+        );
+        assert!(net_view.allows_session_scope);
+        assert_eq!(net_view.options.len(), 3);
+        assert_eq!(
+            net_view.options[net_view.default_option_index()].action,
+            PermissionOptionAction::AllowOnce
+        );
+        assert!(
+            !net_view
+                .note_placeholder(PermissionOptionAction::AllowOnce)
+                .contains("AI reviewer")
+        );
+        assert!(
+            net_view
+                .note_placeholder(PermissionOptionAction::Deny)
+                .contains("tell the agent")
+        );
+
+        // 2. Host integration + AI hold -> high risk, defaults to Deny, title reflects integration.
+        let ssh_req = capture_review_request(
+            serde_json::json!({
+                "reason": "Push branch",
+                "requested": { "host_integrations": ["ssh-agent"] },
+                "for_action": { "command": "git push origin feat/x", "cwd": "." }
+            }),
+            Some(HostFallbackReason::ModelDenied(
+                match PermissionAdmissionDecision::denied("Requires explicit push confirmation.") {
+                    PermissionAdmissionDecision::Denied(review) => review,
+                    PermissionAdmissionDecision::Approved(_) => unreachable!(),
+                },
+            )),
+        );
+        let ssh_view = PermissionReviewView::from_request_with_presentation(
+            &ssh_req,
+            2,
+            PermissionReviewPresentation::new(
+                Some(PermissionSandboxSummary::from_mode(SandboxMode::Off, true)),
+                true,
+            ),
+        );
+        assert_eq!(ssh_view.title, "Host integration: ssh-agent");
+        assert_eq!(
+            ssh_view.sandbox_badge.as_deref(),
+            Some("Sandbox: off (unrestricted)")
+        );
+        assert!(ssh_view.is_high_risk);
+        assert_eq!(
+            ssh_view.options[ssh_view.default_option_index()].action,
+            PermissionOptionAction::Deny
+        );
+        assert!(
+            ssh_view
+                .note_placeholder(PermissionOptionAction::AllowOnce)
+                .contains("AI reviewer")
+        );
+        let lines = permission_review_lines_for_view(&ssh_view).join("\n");
+        assert!(lines.contains("+ Host integration: ssh-agent"), "{lines}");
+        assert!(!lines.contains("auth:"), "{lines}");
+
+        // 3. External path read and write requests produce explicit titles and capability labels.
+        let read_req = capture_review_request(
+            serde_json::json!({
+                "reason": "Inspect hosts file",
+                "requested": { "paths": [{ "path": "/etc/hosts", "access": "ro" }] },
+                "for_action": { "command": "cat /etc/hosts", "cwd": "." }
+            }),
+            None,
+        );
+        let read_view = PermissionReviewView::from_request(&read_req, 1);
+        assert_eq!(read_view.title, "External file read");
+        assert!(read_view.allows_session_scope);
+        assert_eq!(
+            read_view.options[read_view.default_option_index()].action,
+            PermissionOptionAction::AllowOnce
+        );
+
+        let write_req = capture_review_request(
+            serde_json::json!({
+                "reason": "Write report",
+                "requested": { "paths": [{ "path": "/tmp/out.txt", "access": "rw" }] },
+                "for_action": { "command": "touch /tmp/out.txt", "cwd": "." }
+            }),
+            None,
+        );
+        let write_view = PermissionReviewView::from_request(&write_req, 1);
+        assert_eq!(write_view.title, "External file write");
+
+        // 4. Destructive git command defaults to Deny and disables session scope.
+        let destructive_req = capture_review_request(
+            serde_json::json!({
+                "reason": "Reset working tree",
+                "requested": { "network": true },
+                "for_action": { "command": "git reset --hard HEAD", "cwd": "." }
+            }),
+            None,
+        );
+        let destructive_view = PermissionReviewView::from_request(&destructive_req, 1);
+        assert_eq!(destructive_view.title, "Destructive action");
+        assert!(destructive_view.is_high_risk);
+        assert!(!destructive_view.allows_session_scope);
+        assert_eq!(destructive_view.options.len(), 2);
+        assert_eq!(
+            destructive_view.options[destructive_view.default_option_index()].action,
+            PermissionOptionAction::Deny
+        );
+
+        // 5. Note validation and UTF-8-safe TUI sanitization honor runtime bounds.
+        assert!(validate_host_user_note(&"x".repeat(2049)).is_err());
+        assert!(validate_host_user_note("bad\u{0000}note").is_err());
+        let long_utf8 = "中".repeat(800); // 2400 bytes > 2048
+        let sanitized = sanitize_tui_user_note(&format!("  {long_utf8}\u{0007}  "))
+            .expect("sanitized note should remain non-empty");
+        assert!(sanitized.len() <= merry::permissions::MAX_PERMISSION_USER_NOTE_BYTES);
+        assert!(!sanitized.contains('\u{0007}'));
     }
 }

@@ -662,3 +662,188 @@ async fn permission_review_injects_custom_rules_and_prior_host_decisions() {
         "trusted harness decisions must live in a dedicated System message, not the User message"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn allow_and_deny_user_notes_route_to_review_guidance_and_working_model_respectively() {
+    use crate::permission::{ChannelPermissionAdmissionSource, PermissionReviewMode};
+
+    let review_provider = RecordingModelProvider::with_script(vec![
+        // 1st review: AI denies -> escalates to host -> host approves with note.
+        ScriptedModelProviderResponse::Stream(vec![Ok(permission_review_completed_event(
+            "deny",
+            "Need user confirmation for docs host.",
+        ))]),
+        // 2nd review: AI denies -> escalates to host -> host denies with note.
+        ScriptedModelProviderResponse::Stream(vec![Ok(permission_review_completed_event(
+            "deny",
+            "Need user confirmation for push.",
+        ))]),
+        // 3rd review: AI sees both prior notes in HARNESS USER REVIEW GUIDANCE.
+        ScriptedModelProviderResponse::Stream(vec![Ok(permission_review_completed_event(
+            "approve",
+            "Matches user allow guidance.",
+        ))]),
+    ]);
+    let (host_source, mut host_rx) = ChannelPermissionAdmissionSource::channel(4);
+
+    struct RepeatingSuccessRunner;
+    impl crate::ProcessRunner for RepeatingSuccessRunner {
+        fn run<'a>(
+            &'a self,
+            intent: crate::ProcessActionIntent,
+            _context: crate::ProcessRunnerContext,
+        ) -> crate::ProcessRunnerFuture<'a> {
+            Box::pin(async move {
+                crate::ProcessRunnerOutput::new(
+                    &intent,
+                    crate::ProcessExitStatus::Exited(0),
+                    "ok\n".to_owned(),
+                    false,
+                    String::new(),
+                    false,
+                )
+                .map_err(|source| crate::ProcessRunnerError::infrastructure(source.to_string()))
+            })
+        }
+    }
+
+    let (runtime, first_pending) = register_permission_pending_tool_with_builder(
+        "runtime-permission-user-notes",
+        "call-note-allow",
+        |builder| {
+            builder
+                .permission_review_mode(PermissionReviewMode::ModelThenHostFallback)
+                .permission_admission_source(Arc::new(host_source))
+                .model_provider_for_role(
+                    RuntimeModelRole::ApprovalReview,
+                    Arc::new(review_provider.clone()),
+                    named_model("fake/approval-review"),
+                )
+                .allow_permissioned_process_actions(Arc::new(RepeatingSuccessRunner))
+                .build()
+        },
+    )
+    .await;
+
+    let host_responder = tokio::spawn(async move {
+        let req1 = host_rx.recv().await.expect("first host request");
+        req1.approve_with_scope_and_note(
+            merry_core::ApprovalScope::Once,
+            "approved by human",
+            Some("Allow docs.rs fetches during this session".to_owned()),
+        )
+        .expect("approve with note");
+
+        let req2 = host_rx.recv().await.expect("second host request");
+        req2.deny_with_note(
+            "denied by human",
+            Some("Do not push yet; run unit tests locally first".to_owned()),
+        )
+        .expect("deny with note");
+    });
+
+    // 1. Allow + note -> succeeds, and the working model output is NOT polluted by the AI reviewer note.
+    let first_events = runtime
+        .execute_tool_call(first_pending.id(), ToolExecutionContext::default())
+        .await
+        .expect("first call executes");
+    assert_eq!(
+        resolved_tool_result(&first_events).status(),
+        ToolCallResultStatus::Succeeded
+    );
+    let first_output = runtime
+        .read_tool_output(first_pending.id())
+        .await
+        .expect("read first tool output")
+        .expect("first tool output exists");
+    assert!(
+        !first_output
+            .as_str()
+            .contains("Allow docs.rs fetches during this session"),
+        "Allow + note must teach AI reviewer without polluting working model output: {}",
+        first_output.as_str()
+    );
+
+    // 2. Deny + note -> working model receives the user note inside the denial tool result.
+    let second_pending = PendingToolCall::new(
+        ToolCallId::new("call-note-deny").expect("valid call id"),
+        ToolName::new("request_permissions").expect("valid tool name"),
+        ToolCallArguments::try_from(serde_json::json!({
+            "reason": "Push branch",
+            "requested": { "network": true },
+            "for_action": { "command": "git push origin feat/m2", "cwd": "." },
+        }))
+        .expect("valid permission arguments"),
+    );
+    {
+        let mut session = runtime.inner.session.lock().await;
+        session
+            .record_test_tool_call_pending(second_pending.clone())
+            .expect("record second pending");
+    }
+    let second_events = runtime
+        .execute_tool_call(second_pending.id(), ToolExecutionContext::default())
+        .await
+        .expect("second call resolves as denied");
+    assert_eq!(
+        resolved_tool_result(&second_events).status(),
+        ToolCallResultStatus::Failed
+    );
+    let denied_json = resolved_artifact_json(
+        &runtime,
+        resolved_tool_result(&second_events),
+        "denied-with-note",
+    )
+    .await;
+    assert_eq!(
+        denied_json["review"]["user_note"].as_str(),
+        Some("Do not push yet; run unit tests locally first")
+    );
+    assert!(
+        denied_json["guidance"]["message"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("Do not push yet; run unit tests locally first")),
+        "Deny + note must be surfaced in working model guidance: {denied_json}"
+    );
+
+    host_responder.await.expect("host responder finishes");
+
+    // 3. Subsequent AI review receives both notes in HARNESS USER REVIEW GUIDANCE while keeping static prefix unchanged.
+    let third_pending = PendingToolCall::new(
+        ToolCallId::new("call-note-followup").expect("valid call id"),
+        ToolName::new("request_permissions").expect("valid tool name"),
+        ToolCallArguments::try_from(serde_json::json!({
+            "reason": "Fetch another docs page",
+            "requested": { "network": true },
+            "for_action": { "command": "curl https://docs.rs/tokio", "cwd": "." },
+        }))
+        .expect("valid permission arguments"),
+    );
+    {
+        let mut session = runtime.inner.session.lock().await;
+        session
+            .record_test_tool_call_pending(third_pending.clone())
+            .expect("record third pending");
+    }
+    let third_events = runtime
+        .execute_tool_call(third_pending.id(), ToolExecutionContext::default())
+        .await
+        .expect("third call succeeds");
+    assert_eq!(
+        resolved_tool_result(&third_events).status(),
+        ToolCallResultStatus::Succeeded
+    );
+
+    let recorded = review_provider.recorded_requests();
+    assert_eq!(recorded.len(), 3);
+    // Static system prompt prefix (messages[0]) must stay identical across all 3 calls.
+    assert_eq!(
+        recorded[0].messages()[0].content().as_text(),
+        recorded[2].messages()[0].content().as_text(),
+        "static system prompt prefix must stay unchanged for KV cache reuse"
+    );
+    let third_harness = recorded[2].messages()[1].content().as_text();
+    assert!(third_harness.contains(">>> HARNESS USER REVIEW GUIDANCE START"));
+    assert!(third_harness.contains("Allow docs.rs fetches during this session"));
+    assert!(third_harness.contains("Do not push yet; run unit tests locally first"));
+}

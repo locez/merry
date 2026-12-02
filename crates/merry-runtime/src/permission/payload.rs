@@ -18,7 +18,7 @@ pub(crate) fn permission_denied_outcome(
         pending,
         Some(request),
         review,
-        Some(permission_denied_guidance()),
+        Some(permission_denied_guidance(review)),
     );
     ToolExecutionOutcome::failed_json(
         payload.to_string(),
@@ -96,12 +96,16 @@ pub(crate) fn permission_review_error_outcome(
 }
 
 pub(crate) fn permission_request_review_summary(review: &PermissionAdmissionReview) -> Value {
-    json!({
+    let mut summary = json!({
         "source": review.source.as_str(),
         "risk": review.risk.as_str(),
         "user_authorization": review.user_authorization.as_str(),
         "rationale": review.rationale,
-    })
+    });
+    if let Some(note) = review.user_note() {
+        summary["user_note"] = json!(note);
+    }
+    summary
 }
 
 impl PermissionAdmissionReviewSource {
@@ -141,10 +145,15 @@ fn permission_resolution_payload(
     payload
 }
 
-fn permission_denied_guidance() -> Value {
+fn permission_denied_guidance(review: Option<&PermissionAdmissionReview>) -> Value {
+    let base = "This denial is the result for the refused action. The turn continues; decide whether another already-authorized approach can finish the task, or end the turn and report the block. Do not repeat the same permission request. The current Plan remains in its existing phase; if it is executing, do not call update_plan with use_current_plan after this denial.";
+    let message = match review.and_then(PermissionAdmissionReview::user_note) {
+        Some(note) => format!("User note on denial: {note}\n\n{base}"),
+        None => base.to_owned(),
+    };
     json!({
         "kind": "permission_request_denied",
-        "message": "This denial is the result for the refused action. The turn continues; decide whether another already-authorized approach can finish the task, or end the turn and report the block. Do not repeat the same permission request. The current Plan remains in its existing phase; if it is executing, do not call update_plan with use_current_plan after this denial.",
+        "message": message,
     })
 }
 

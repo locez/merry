@@ -554,6 +554,7 @@ pub(super) async fn review_permission_request(
             .await
         {
             let recorded_decisions = inner.permissions.recorded_decisions_snapshot().await;
+            let review_guidance = inner.permissions.review_guidance_snapshot();
             let environment = match inner.permissions.review_workspace_root.as_deref() {
                 Some(workspace_root) => {
                     probe_environment_metadata(
@@ -569,6 +570,7 @@ pub(super) async fn review_permission_request(
                 model_config,
                 inner.permissions.review_rules.clone(),
                 recorded_decisions,
+                review_guidance,
                 environment,
             )?;
             let model_result = source
