@@ -54,18 +54,22 @@ impl SelectionSnapshot {
 
     fn render_rows(&self, start: usize, area: Rect) -> Buffer {
         let mut buffer = Buffer::empty(area);
+        self.render_rows_into(start, area, &mut buffer);
+        buffer
+    }
+
+    fn render_rows_into(&self, start: usize, area: Rect, buffer: &mut Buffer) {
         if area.is_empty() {
-            return buffer;
+            return;
         }
         let viewport = self.0.viewport_slice(start, area.height);
         if viewport.lines.is_empty() {
-            return buffer;
+            return;
         }
         Paragraph::new(viewport.lines)
             .wrap(Wrap { trim: false })
             .scroll((viewport.scroll, 0))
-            .render(area, &mut buffer);
-        buffer
+            .render(area, buffer);
     }
 
     fn anchor_at(&self, row: usize) -> Option<TimelineAnchor> {
@@ -293,27 +297,31 @@ impl TextSelection {
     }
 
     pub(crate) fn render(&self, buffer: &mut Buffer) {
-        let mut visible = self.snapshot.render_rows(self.scroll, self.area);
+        self.snapshot
+            .render_rows_into(self.scroll, self.area, buffer);
+        if self.anchor == self.cursor {
+            return;
+        }
         let (start, end) = self.ordered_positions();
         for row in self.area.y..self.area.bottom() {
             let document_row = self.scroll + usize::from(row - self.area.y);
-            if self.anchor != self.cursor && (start.row..=end.row).contains(&document_row) {
-                let columns = self.row_columns(document_row, start, end);
-                let mut column = 0;
-                while column < self.area.width {
-                    let symbol = visible[(self.area.x + column, row)].symbol();
-                    let next = next_column(column, symbol, self.area.width);
-                    if column < columns.end && next > columns.start {
-                        for selected_column in column..next {
-                            visible[(self.area.x + selected_column, row)]
-                                .set_style(Modifier::REVERSED);
-                        }
-                    }
-                    column = next;
-                }
+            if !(start.row..=end.row).contains(&document_row) {
+                continue;
             }
-            for column in self.area.x..self.area.right() {
-                buffer[(column, row)] = visible[(column, row)].clone();
+            let columns = self.row_columns(document_row, start, end);
+            let mut column = 0;
+            while column < self.area.width {
+                let next = next_column(
+                    column,
+                    buffer[(self.area.x + column, row)].symbol(),
+                    self.area.width,
+                );
+                if column < columns.end && next > columns.start {
+                    for selected_column in column..next {
+                        buffer[(self.area.x + selected_column, row)].set_style(Modifier::REVERSED);
+                    }
+                }
+                column = next;
             }
         }
     }

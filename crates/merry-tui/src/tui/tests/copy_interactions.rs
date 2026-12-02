@@ -562,3 +562,66 @@ fn copy_buttons_respect_all_four_configurable_corners_and_invalidate_cache_live(
         ControllerEffect::CopyText(markdown.into())
     );
 }
+
+#[test]
+fn mouse_down_and_drag_selection_preserve_timeline_canvas_background() {
+    use crate::tui::theme::SemanticColor;
+    use ratatui::style::Modifier;
+
+    let mut state = state("alpha beta\ngamma");
+    let size = Size::new(80, 20);
+    let expected_bg = TuiTheme::default()
+        .bg_color(SemanticColor::Background)
+        .expect("default theme should define an opaque canvas background");
+
+    let initial = draw(&mut state, size);
+    let alpha = point(&initial, "alpha");
+    let beta = point(&initial, "beta");
+    let gamma = point(&initial, "gamma");
+    let trailing_empty = Position::new(size.width.saturating_sub(2), alpha.y);
+    for pos in [alpha, beta, gamma, trailing_empty] {
+        assert_eq!(initial[(pos.x, pos.y)].bg, expected_bg);
+    }
+
+    // Pressing left mouse button without dragging must not wipe the timeline background.
+    assert_eq!(
+        handle_mouse_input(MouseInput::Down(alpha), size, &mut state),
+        ControllerEffect::None
+    );
+    let pressed = draw(&mut state, size);
+    for pos in [alpha, beta, gamma, trailing_empty] {
+        let cell = &pressed[(pos.x, pos.y)];
+        assert_eq!(
+            cell.bg, expected_bg,
+            "mouse down cleared background at {pos:?}"
+        );
+        assert!(!cell.modifier.contains(Modifier::REVERSED));
+    }
+
+    // Dragging highlights only the selected range while keeping canvas backgrounds intact.
+    let end = Position::new(alpha.x + 4, alpha.y);
+    assert_eq!(
+        handle_mouse_input(MouseInput::Drag(end), size, &mut state),
+        ControllerEffect::None
+    );
+    let dragged = draw(&mut state, size);
+    assert_eq!(dragged[(alpha.x, alpha.y)].bg, expected_bg);
+    assert!(
+        dragged[(alpha.x, alpha.y)]
+            .modifier
+            .contains(Modifier::REVERSED)
+    );
+    for pos in [beta, gamma, trailing_empty] {
+        let cell = &dragged[(pos.x, pos.y)];
+        assert_eq!(
+            cell.bg, expected_bg,
+            "drag selection cleared unselected background at {pos:?}"
+        );
+        assert!(!cell.modifier.contains(Modifier::REVERSED));
+    }
+
+    assert_eq!(
+        handle_mouse_input(MouseInput::Up(end), size, &mut state),
+        ControllerEffect::CopyText("alpha".into())
+    );
+}
