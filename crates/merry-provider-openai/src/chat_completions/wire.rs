@@ -120,7 +120,7 @@ pub(crate) struct ChatChunk {
 #[derive(Debug, Deserialize)]
 pub(crate) struct ChatChoice {
     pub(crate) index: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub(crate) delta: ChatDelta,
     pub(crate) finish_reason: Option<String>,
 }
@@ -166,12 +166,11 @@ pub(crate) struct ChatCompletionTokenDetails {
     pub(crate) reasoning_tokens: Option<u64>,
 }
 
-/// Deserializes a collection that may be omitted, explicitly `null`, or a
-/// sequence.
+/// Deserializes a value that may be omitted, explicitly `null`, or present.
 ///
-/// Some OpenAI-compatible providers serialize an empty array as `null`.
-/// `#[serde(default)]` only handles omitted fields, so an explicit `null` would
-/// otherwise fail with `invalid type: null, expected a sequence`.
+/// Some OpenAI-compatible providers serialize empty collections or deltas as
+/// `null`. `#[serde(default)]` only handles omitted fields, so an explicit
+/// `null` would otherwise fail with `invalid type: null, expected ...`.
 fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: Deserializer<'de>,

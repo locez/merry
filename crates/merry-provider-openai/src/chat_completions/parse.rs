@@ -460,10 +460,11 @@ mod tests {
     }
 
     #[test]
-    fn treats_null_arrays_as_empty() {
+    fn treats_null_delta_and_arrays_as_empty() {
         let mut parser = ChatStreamParser::new();
         let lines = [
             r#"data: {"choices":null,"usage":null}"#,
+            r#"data: {"choices":[{"index":0,"delta":null,"finish_reason":null}],"usage":null}"#,
             r#"data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"done","tool_calls":null},"finish_reason":"stop"}],"usage":null}"#,
             "data: [DONE]",
         ];
