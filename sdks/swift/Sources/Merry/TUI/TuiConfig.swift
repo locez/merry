@@ -18,7 +18,7 @@ extension TuiSession {
     /// Built-in interactive TUI theme presets.
     public enum Theme: Sendable, Equatable, Hashable {
         case sakura
-        case ansi
+        case terminal
         case tokyoNight
         case catppuccinMocha
         case nord
@@ -28,7 +28,7 @@ extension TuiSession {
         internal func toFFI() -> MerryFFI.TuiThemePreset {
             switch self {
             case .sakura: return .sakura
-            case .ansi: return .ansi
+            case .terminal: return .terminal
             case .tokyoNight: return .tokyoNight
             case .catppuccinMocha: return .catppuccinMocha
             case .nord: return .nord

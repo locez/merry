@@ -21,7 +21,9 @@ pub enum ThemePreset {
     #[default]
     Sakura,
     /// Terminal-following ANSI 16-color accents over transparent dark surfaces.
-    Ansi,
+    // Keep legacy "ansi" alias for existing config.toml and preferences.json files.
+    #[serde(alias = "ansi")]
+    Terminal,
     /// Deep indigo night surfaces with cool sky-blue and violet accents.
     TokyoNight,
     /// Warm velvety dark mocha surfaces with soft pastel accents.
@@ -40,7 +42,7 @@ impl ThemePreset {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Sakura => "Sakura",
-            Self::Ansi => "ANSI",
+            Self::Terminal => "Terminal",
             Self::TokyoNight => "Tokyo Night",
             Self::CatppuccinMocha => "Catppuccin Mocha",
             Self::Nord => "Nord",
@@ -53,8 +55,8 @@ impl ThemePreset {
     #[must_use]
     pub const fn next(self) -> Self {
         match self {
-            Self::Sakura => Self::Ansi,
-            Self::Ansi => Self::TokyoNight,
+            Self::Sakura => Self::Terminal,
+            Self::Terminal => Self::TokyoNight,
             Self::TokyoNight => Self::CatppuccinMocha,
             Self::CatppuccinMocha => Self::Nord,
             Self::Nord => Self::PaperLight,
@@ -68,8 +70,8 @@ impl ThemePreset {
     pub const fn previous(self) -> Self {
         match self {
             Self::Sakura => Self::Everforest,
-            Self::Ansi => Self::Sakura,
-            Self::TokyoNight => Self::Ansi,
+            Self::Terminal => Self::Sakura,
+            Self::TokyoNight => Self::Terminal,
             Self::CatppuccinMocha => Self::TokyoNight,
             Self::Nord => Self::CatppuccinMocha,
             Self::PaperLight => Self::Nord,

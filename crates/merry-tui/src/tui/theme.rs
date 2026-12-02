@@ -57,7 +57,7 @@ impl TuiTheme {
     pub(crate) fn from_preset(preset: ThemePreset) -> Self {
         match preset {
             ThemePreset::Sakura => Self::sakura(),
-            ThemePreset::Ansi => Self::ansi(),
+            ThemePreset::Terminal => Self::terminal(),
             ThemePreset::TokyoNight => Self::tokyo_night(),
             ThemePreset::CatppuccinMocha => Self::catppuccin_mocha(),
             ThemePreset::Nord => Self::nord(),
@@ -75,7 +75,7 @@ impl TuiTheme {
         self
     }
 
-    fn ansi() -> Self {
+    fn terminal() -> Self {
         Self {
             colors: vec![
                 // Surfaces & borders (neutral dark charcoal surfaces, letting terminal ANSI accents breathe)
@@ -725,7 +725,7 @@ mod tests {
 
         let presets = [
             ThemePreset::Sakura,
-            ThemePreset::Ansi,
+            ThemePreset::Terminal,
             ThemePreset::TokyoNight,
             ThemePreset::CatppuccinMocha,
             ThemePreset::Nord,
@@ -746,10 +746,13 @@ mod tests {
         }
         assert_eq!(cursor, ThemePreset::Sakura);
 
-        // ANSI preset preserves terminal-following background and named ANSI accents.
-        let ansi = TuiTheme::from_preset(ThemePreset::Ansi);
-        assert_eq!(ansi.bg_color(SemanticColor::Background), None);
-        assert_eq!(ansi.color(SemanticColor::Status), Some(Color::LightMagenta));
+        // Terminal preset preserves terminal-following background and named ANSI accents.
+        let terminal = TuiTheme::from_preset(ThemePreset::Terminal);
+        assert_eq!(terminal.bg_color(SemanticColor::Background), None);
+        assert_eq!(
+            terminal.color(SemanticColor::Status),
+            Some(Color::LightMagenta)
+        );
 
         // Paper Light uses a light surface background and dark readable ink.
         let light = TuiTheme::from_preset(ThemePreset::PaperLight);

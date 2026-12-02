@@ -390,6 +390,33 @@ fn example_config_toml_matches_current_schema_and_resolves_user_defaults() {
     assert_eq!(preset_tui.theme.transparent, Some(true));
     assert_eq!(preset_tui.theme.header_bg.as_deref(), Some("#112233"));
 
+    for raw in ["terminal", "ansi"] {
+        let parsed = MerryConfig::load_optional_from_text(
+            Some(&format!("[tui.theme]\npreset = '{raw}'")),
+            &paths,
+        )
+        .expect("terminal preset and legacy ansi alias should parse")
+        .expect("config should be present");
+        assert_eq!(
+            parsed
+                .tui_config()
+                .expect("valid preset config")
+                .theme
+                .preset,
+            Some(crate::config::ThemePreset::Terminal)
+        );
+    }
+    assert_eq!(
+        serde_json::to_string(&crate::config::ThemePreset::Terminal)
+            .expect("terminal preset should serialize"),
+        "\"terminal\""
+    );
+    assert_eq!(
+        serde_json::from_str::<crate::config::ThemePreset>("\"ansi\"")
+            .expect("legacy ansi json preference should deserialize"),
+        crate::config::ThemePreset::Terminal
+    );
+
     assert!(
         MerryConfig::load_optional_from_text(
             Some("[tui.theme]\npreset = 'nonexistent-theme'"),

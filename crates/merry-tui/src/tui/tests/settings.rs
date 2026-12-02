@@ -431,7 +431,7 @@ fn ui_theme_and_transparent_bg_update_active_theme_live_and_reset() {
     handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &mut state);
     assert_eq!(state.selected_setting(), Some(SettingItem::UiTheme));
 
-    // Cycling right from Sakura (default) moves to ANSI.
+    // Cycling right from Sakura (default) moves to Terminal.
     let effect = handle_key_event(
         KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
         &mut state,
@@ -439,10 +439,18 @@ fn ui_theme_and_transparent_bg_update_active_theme_live_and_reset() {
     assert!(matches!(
         effect,
         ControllerEffect::PersistPreferences(preferences)
-            if preferences.theme_preset == Some(ThemePreset::Ansi)
+            if preferences.theme_preset == Some(ThemePreset::Terminal)
     ));
-    assert_eq!(state.theme(), &TuiTheme::from_preset(ThemePreset::Ansi));
+    assert_eq!(state.theme(), &TuiTheme::from_preset(ThemePreset::Terminal));
     assert_eq!(state.theme().bg_color(SemanticColor::Background), None);
+    let theme_labels: Vec<String> = state
+        .settings_choices_for(SettingItem::UiTheme)
+        .expect("UI theme should expose choice submenu")
+        .into_iter()
+        .map(|choice| choice.label)
+        .collect();
+    assert!(theme_labels.iter().any(|label| label == "Terminal"));
+    assert!(theme_labels.iter().any(|label| label == "Everforest"));
 
     // Resetting restores the inherited configured Sakura + custom header_bg theme.
     let reset_effect = handle_key_event(

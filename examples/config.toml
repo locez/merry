@@ -273,7 +273,7 @@ copy_button_position = "top-right"
 items = ["workspace", "model", "context", "cache", "rate"]
 
 [tui.theme]
-# Built-in base preset: "sakura" (default), "ansi", "tokyo-night",
+# Built-in base preset: "sakura" (default), "terminal" (alias "ansi"), "tokyo-night",
 # "catppuccin-mocha", "nord", "paper-light", or "everforest".
 # Set transparent = true to clear the main canvas and status bar backgrounds so
 # terminal opacity/blur shows through. Both options can also be switched live

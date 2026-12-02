@@ -36,7 +36,7 @@ impl From<TerminalColorSupport> for ColorSupport {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum TuiThemePreset {
     Sakura,
-    Ansi,
+    Terminal,
     TokyoNight,
     CatppuccinMocha,
     Nord,
@@ -48,7 +48,7 @@ impl From<TuiThemePreset> for ThemePreset {
     fn from(value: TuiThemePreset) -> Self {
         match value {
             TuiThemePreset::Sakura => Self::Sakura,
-            TuiThemePreset::Ansi => Self::Ansi,
+            TuiThemePreset::Terminal => Self::Terminal,
             TuiThemePreset::TokyoNight => Self::TokyoNight,
             TuiThemePreset::CatppuccinMocha => Self::CatppuccinMocha,
             TuiThemePreset::Nord => Self::Nord,

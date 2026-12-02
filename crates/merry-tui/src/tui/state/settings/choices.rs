@@ -25,14 +25,15 @@ const CODE_THEMES: [CodeTheme; 3] = [
     CodeTheme::CatppuccinMocha,
     CodeTheme::MonokaiBright,
 ];
-const UI_THEMES: [Option<ThemePreset>; 7] = [
+const UI_THEMES: [Option<ThemePreset>; 8] = [
     None,
     Some(ThemePreset::Sakura),
-    Some(ThemePreset::Ansi),
+    Some(ThemePreset::Terminal),
     Some(ThemePreset::TokyoNight),
     Some(ThemePreset::CatppuccinMocha),
     Some(ThemePreset::Nord),
     Some(ThemePreset::PaperLight),
+    Some(ThemePreset::Everforest),
 ];
 const MAX_THREADS_CHOICES: [Option<usize>; 8] = [
     None,

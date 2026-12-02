@@ -6452,7 +6452,7 @@ public func FfiConverterTypeTuiProcessMode_lift(_ buf: RustBuffer) throws -> Tui
 public enum TuiThemePreset: Equatable, Hashable {
     
     case sakura
-    case ansi
+    case terminal
     case tokyoNight
     case catppuccinMocha
     case nord
@@ -6481,7 +6481,7 @@ public struct FfiConverterTypeTuiThemePreset: FfiConverterRustBuffer {
         
         case 1: return .sakura
         
-        case 2: return .ansi
+        case 2: return .terminal
         
         case 3: return .tokyoNight
         
@@ -6505,7 +6505,7 @@ public struct FfiConverterTypeTuiThemePreset: FfiConverterRustBuffer {
             writeInt(&buf, Int32(1))
         
         
-        case .ansi:
+        case .terminal:
             writeInt(&buf, Int32(2))
         
         
