@@ -5,6 +5,7 @@ use crate::{
     coding::{AutoFallback, PermissionMode, SandboxMode},
     tui::overlay::{SettingDirection, SettingItem},
 };
+use merry::permissions::CapabilityPolicy;
 
 pub(super) const SANDBOX_MODES: [Option<SandboxMode>; 3] =
     [None, Some(SandboxMode::Workspace), Some(SandboxMode::Off)];
@@ -17,6 +18,12 @@ pub(super) const PERMISSION_MODES: [Option<PermissionMode>; 5] = [
 ];
 pub(super) const AUTO_FALLBACKS: [Option<AutoFallback>; 3] =
     [None, Some(AutoFallback::Ask), Some(AutoFallback::Deny)];
+pub(super) const CAPABILITY_POLICIES: [Option<CapabilityPolicy>; 4] = [
+    None,
+    Some(CapabilityPolicy::Deny),
+    Some(CapabilityPolicy::Ask),
+    Some(CapabilityPolicy::Allow),
+];
 
 impl TuiState {
     pub(super) fn adjust_permission_setting(
@@ -39,19 +46,19 @@ impl TuiState {
                 true
             }
             SettingItem::PermissionNetwork => {
-                super::cycle_opt_bool(&mut perms.network, direction);
+                super::cycle_slice(&mut perms.network, &CAPABILITY_POLICIES, direction);
                 true
             }
             SettingItem::PermissionSshAgent => {
-                super::cycle_opt_bool(&mut perms.ssh_agent, direction);
+                super::cycle_slice(&mut perms.ssh_agent, &CAPABILITY_POLICIES, direction);
                 true
             }
             SettingItem::PermissionGpgAgent => {
-                super::cycle_opt_bool(&mut perms.gpg_agent, direction);
+                super::cycle_slice(&mut perms.gpg_agent, &CAPABILITY_POLICIES, direction);
                 true
             }
             SettingItem::PermissionDbus => {
-                super::cycle_opt_bool(&mut perms.dbus, direction);
+                super::cycle_slice(&mut perms.dbus, &CAPABILITY_POLICIES, direction);
                 true
             }
             _ => false,
@@ -140,26 +147,37 @@ impl TuiState {
                 }
             }
             SettingItem::PermissionNetwork => {
-                super::opt_bool_value(perms.network, self.settings_defaults.network_allowed)
+                capability_policy_value(perms.network, self.settings_defaults.network_policy)
             }
             SettingItem::PermissionSshAgent => {
-                super::opt_bool_value(perms.ssh_agent, self.settings_defaults.ssh_agent)
+                capability_policy_value(perms.ssh_agent, self.settings_defaults.ssh_agent)
             }
             SettingItem::PermissionGpgAgent => {
-                super::opt_bool_value(perms.gpg_agent, self.settings_defaults.gpg_agent)
+                capability_policy_value(perms.gpg_agent, self.settings_defaults.gpg_agent)
             }
             SettingItem::PermissionDbus => {
-                super::opt_bool_value(perms.dbus, self.settings_defaults.dbus)
+                capability_policy_value(perms.dbus, self.settings_defaults.dbus)
             }
             _ => String::new(),
         }
     }
 }
 
+pub(super) fn capability_policy_label(policy: CapabilityPolicy) -> &'static str {
+    policy.as_str()
+}
+
+fn capability_policy_value(value: Option<CapabilityPolicy>, inherited: CapabilityPolicy) -> String {
+    value
+        .map(capability_policy_label)
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("Inherit ({})", capability_policy_label(inherited)))
+}
+
 pub(super) fn sandbox_label(mode: SandboxMode) -> &'static str {
     match mode {
         SandboxMode::Workspace => "workspace",
-        SandboxMode::Off => "off (host)",
+        SandboxMode::Off => "off (unrestricted)",
     }
 }
 

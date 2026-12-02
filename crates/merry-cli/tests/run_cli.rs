@@ -622,7 +622,8 @@ fn run_denies_reading_merry_api_key_file_through_read_file_tool() {
         .args([
             "--sandbox",
             "off",
-            "--always-approve",
+            "--permission-mode",
+            "ask",
             "run",
             "--cwd",
             workspace.to_str().expect("utf8 path"),

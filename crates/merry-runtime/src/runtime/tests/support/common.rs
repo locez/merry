@@ -175,6 +175,7 @@ pub(in crate::runtime::tests) fn runtime_inner_with(
             actor: crate::PermissionActor::MainAgent,
             recorded_decisions: RwLock::new(VecDeque::new()),
             admission_source: RwLock::new(None),
+            session_permissions: crate::ProcessSessionPermissions::new(),
         },
         subagents: SubagentState {
             manager: None,

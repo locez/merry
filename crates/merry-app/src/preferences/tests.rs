@@ -105,10 +105,10 @@ async fn preferences_store_round_trips_tui_roles_and_permissions() {
             sandbox: Some(SandboxMode::Workspace),
             permission_mode: Some(PermissionMode::Auto),
             auto_fallback: Some(AutoFallback::Deny),
-            network: Some(false),
-            ssh_agent: Some(true),
-            gpg_agent: Some(false),
-            dbus: Some(false),
+            network: Some(merry::permissions::CapabilityPolicy::Deny),
+            ssh_agent: Some(merry::permissions::CapabilityPolicy::Allow),
+            gpg_agent: Some(merry::permissions::CapabilityPolicy::Ask),
+            dbus: Some(merry::permissions::CapabilityPolicy::Deny),
         },
         ..TuiPreferences::default()
     };
@@ -263,4 +263,36 @@ fn provider_state_keeps_one_model_and_reasoning_pair() {
             .map(ReasoningEffort::as_str),
         Some("max ultra")
     );
+}
+
+#[tokio::test]
+async fn loads_legacy_boolean_permission_preferences_as_capability_policies() {
+    use merry::permissions::CapabilityPolicy;
+
+    let temp = tempfile::tempdir().expect("tempdir should be created");
+    let path = temp.path().join("merry/tui-preferences.toml");
+    tokio::fs::create_dir_all(path.parent().expect("preferences parent"))
+        .await
+        .expect("preferences parent");
+    tokio::fs::write(
+        &path,
+        r#"
+version = 3
+
+[permissions]
+network = false
+ssh_agent = true
+gpg_agent = false
+dbus = true
+"#,
+    )
+    .await
+    .expect("write legacy preferences");
+
+    let store = TuiPreferencesStore::new(path);
+    let loaded = store.load().await.expect("legacy preferences should load");
+    assert_eq!(loaded.permissions.network, Some(CapabilityPolicy::Deny));
+    assert_eq!(loaded.permissions.ssh_agent, Some(CapabilityPolicy::Allow));
+    assert_eq!(loaded.permissions.gpg_agent, Some(CapabilityPolicy::Ask));
+    assert_eq!(loaded.permissions.dbus, Some(CapabilityPolicy::Allow));
 }

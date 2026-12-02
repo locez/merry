@@ -6,6 +6,10 @@ use std::{
 };
 
 use merry_core::HostPathPolicy;
+use merry_runtime::{
+    LiveWorkspaceAccessPolicy, PathAccess, PathAccessDecision, PathAccessRule, PermissionedAction,
+    RequestedCapability, RequestedPathCapability, ToolPermissionRequirement,
+};
 
 use crate::{
     config::{WorkspaceToolConfigError, WorkspaceToolLimits, WorkspaceToolsConfig},
@@ -24,7 +28,16 @@ pub(crate) struct WorkspaceToolState {
     pub(crate) read_forbidden_paths: Vec<String>,
     pub(crate) forbidden_paths: Vec<String>,
     pub(crate) host_path_policy: HostPathPolicy,
+    pub(crate) access_policy: Option<LiveWorkspaceAccessPolicy>,
     pub(crate) external_tree_policy: Option<Arc<dyn ExternalTreePolicy>>,
+}
+
+/// Outcome returned when `read_file` checks [`LiveWorkspaceAccessPolicy`].
+pub(crate) enum ReadAccessPolicyError {
+    /// Hard-denied by a static policy ceiling or non-requestable path.
+    Denied(DomainError),
+    /// Outside current grants; runtime must review before retrying.
+    PermissionRequired(Box<ToolPermissionRequirement>),
 }
 
 impl WorkspaceToolState {
@@ -91,6 +104,7 @@ impl WorkspaceToolState {
             read_forbidden_paths,
             forbidden_paths,
             host_path_policy,
+            access_policy: config.access_policy,
             external_tree_policy: config.external_tree_policy,
         })
     }
@@ -110,11 +124,28 @@ impl WorkspaceToolState {
             || self.host_path_policy.is_denied_for_read(&resolved)
     }
 
+    /// Returns whether Merry's `product_readonly` protection (`config.toml`,
+    /// `state/`) is active.
+    ///
+    /// Active when running under a workspace sandbox (or standalone tools
+    /// without a live access policy), and relaxed in unrestricted `--sandbox
+    /// off` mode so users can edit `config.toml` directly while `providers/`
+    /// secrets remain hard-denied.
+    fn enforce_product_readonly(&self) -> bool {
+        self.access_policy
+            .as_ref()
+            .is_none_or(LiveWorkspaceAccessPolicy::is_restricted)
+    }
+
     /// Returns whether `path` is denied for writes by Merry's host path policy.
     ///
-    /// Both denied host paths and read-only product paths (such as session
-    /// journals) are strictly non-writable.
+    /// Denied secret paths (`providers/`, `MERRY_API_KEY_FILE`) are always
+    /// non-writable; read-only product paths (`config.toml`, `state/`) are
+    /// non-writable while workspace sandbox restrictions are active.
     pub(crate) fn is_denied_for_write(&self, path: &std::path::Path) -> bool {
+        if !self.enforce_product_readonly() {
+            return self.is_denied_for_read(path);
+        }
         if self.host_path_policy.denied().is_empty()
             && self.host_path_policy.product_readonly().is_empty()
         {
@@ -129,7 +160,7 @@ impl WorkspaceToolState {
     /// Returns whether `path` falls inside an effective Merry-owned read-only
     /// product tree (such as `$XDG_STATE_HOME/merry`).
     pub(crate) fn is_readonly_product_path(&self, path: &std::path::Path) -> bool {
-        if self.host_path_policy.product_readonly().is_empty() {
+        if !self.enforce_product_readonly() || self.host_path_policy.product_readonly().is_empty() {
             return false;
         }
         let lexical = normalize_path_lexically(path);
@@ -147,13 +178,153 @@ impl WorkspaceToolState {
         std::iter::once(&self.root).chain(self.readonly_resource_roots.iter())
     }
 
+    /// Returns whether this tool state is wired to a runtime permission review
+    /// flow (versus standalone `WorkspaceTools` unit usage).
+    pub(crate) fn has_runtime_permission_review(&self) -> bool {
+        self.access_policy.is_some()
+    }
+
+    /// Returns whether workspace sandbox restrictions are currently active.
+    pub(crate) fn access_policy_is_restricted(&self) -> bool {
+        self.access_policy
+            .as_ref()
+            .is_some_and(LiveWorkspaceAccessPolicy::is_restricted)
+    }
+
+    /// Returns whether any single-action grant in `once_grants` directly covers
+    /// `path` with at least `requested` access.
+    pub(crate) fn once_grants_cover(
+        &self,
+        once_grants: &[PathAccessRule],
+        path: &std::path::Path,
+        requested: PathAccess,
+    ) -> bool {
+        if once_grants.is_empty() {
+            return false;
+        }
+        let resolved = resolve_path_with_existing_ancestor(&normalize_path_lexically(path));
+        once_grants.iter().any(|rule| {
+            rule.access().covers(requested) && {
+                let rule_resolved =
+                    resolve_path_with_existing_ancestor(&normalize_path_lexically(rule.path()));
+                resolved == rule_resolved || resolved.starts_with(&rule_resolved)
+            }
+        })
+    }
+
+    /// Returns whether `path` is hard-denied for reads before touching the
+    /// filesystem (avoiding existence probing on denied external paths).
+    pub(crate) fn is_hard_denied_for_read(
+        &self,
+        path: &std::path::Path,
+        once_grants: &[PathAccessRule],
+    ) -> bool {
+        if !self.has_runtime_permission_review() {
+            return self.is_denied_for_read(path);
+        }
+        let Some(policy) = self
+            .access_policy
+            .as_ref()
+            .and_then(LiveWorkspaceAccessPolicy::snapshot)
+        else {
+            return false;
+        };
+        policy.evaluate_read(path, once_grants) == PathAccessDecision::Deny
+    }
+
+    /// Evaluates whether `resolved` is authorized for read access under the
+    /// unified [`LiveWorkspaceAccessPolicy`], returning either a hard denial or
+    /// a [`ToolPermissionRequirement`] for runtime review.
+    pub(crate) fn authorize_read_access_policy(
+        &self,
+        resolved: &std::path::Path,
+        once_grants: &[PathAccessRule],
+    ) -> Result<(), ReadAccessPolicyError> {
+        if !self.has_runtime_permission_review() {
+            return Ok(());
+        }
+        if self.is_denied_for_read(resolved) {
+            if self.once_grants_cover(once_grants, resolved, PathAccess::ReadOnly) {
+                return Ok(());
+            }
+            return Err(build_read_permission_requirement(
+                resolved,
+                "read_file targeted Merry protected credentials path",
+                true,
+            ));
+        }
+        let Some(policy) = self
+            .access_policy
+            .as_ref()
+            .and_then(LiveWorkspaceAccessPolicy::snapshot)
+        else {
+            return Ok(());
+        };
+        if self.is_readonly_product_path(resolved)
+            || self
+                .readonly_resource_roots
+                .iter()
+                .any(|root| resolved.starts_with(root))
+            || self
+                .external_tree_policy
+                .as_ref()
+                .is_some_and(|tree| tree.governs_path(resolved))
+        {
+            return Ok(());
+        }
+        match policy.evaluate_read(resolved, once_grants) {
+            PathAccessDecision::Allow => Ok(()),
+            PathAccessDecision::Deny => Err(ReadAccessPolicyError::Denied(DomainError::new(
+                ERROR_PATH_DENIED,
+                "path is denied by configured workspace access policy",
+            ))),
+            PathAccessDecision::RequireReview => Err(build_read_permission_requirement(
+                resolved,
+                "read_file targeted a path outside the active workspace access policy",
+                false,
+            )),
+        }
+    }
+
+    /// Evaluates whether `resolved` is authorized for write access under the
+    /// unified [`LiveWorkspaceAccessPolicy`].
+    pub(crate) fn evaluate_write_access_policy(
+        &self,
+        resolved: &std::path::Path,
+        once_grants: &[PathAccessRule],
+    ) -> PathAccessDecision {
+        let Some(policy) = self
+            .access_policy
+            .as_ref()
+            .and_then(LiveWorkspaceAccessPolicy::snapshot)
+        else {
+            return PathAccessDecision::Allow;
+        };
+        if self
+            .external_tree_policy
+            .as_ref()
+            .is_some_and(|tree| tree.governs_path(resolved))
+        {
+            return PathAccessDecision::Allow;
+        }
+        if self
+            .host_path_policy
+            .product_writable_config()
+            .iter()
+            .any(|root| resolved.starts_with(root))
+        {
+            return PathAccessDecision::Allow;
+        }
+        policy.evaluate_write(resolved, once_grants)
+    }
+
     /// Validates that a resolved path is permitted by read security boundaries.
     pub(crate) fn validate_read_boundary(
         &self,
         path: &ValidatedToolPath,
         resolved: &std::path::Path,
     ) -> Result<(), DomainError> {
-        if self.is_denied_for_read(resolved) {
+        if !self.has_runtime_permission_review() && self.is_denied_for_read(resolved) {
             return Err(DomainError::new(
                 ERROR_PATH_DENIED,
                 "path is denied by Merry security policy",
@@ -351,6 +522,34 @@ fn resolve_path_with_existing_ancestor(path: &std::path::Path) -> PathBuf {
         current = parent;
     }
     path.to_path_buf()
+}
+
+fn build_read_permission_requirement(
+    resolved: &std::path::Path,
+    reason: &str,
+    protected_target: bool,
+) -> ReadAccessPolicyError {
+    let target = resolved.to_string_lossy().into_owned();
+    let capability = match RequestedPathCapability::new(target.clone(), PathAccess::ReadOnly) {
+        Ok(cap) => RequestedCapability::Path(cap),
+        Err(error) => {
+            return ReadAccessPolicyError::Denied(DomainError::new(
+                ERROR_PATH_DENIED,
+                format!(
+                    "external read target `{target}` is outside the active workspace access policy and cannot be requested for approval: {error}"
+                ),
+            ));
+        }
+    };
+    let mut requirement = ToolPermissionRequirement::new(
+        PermissionedAction::FileRead { path: target },
+        vec![capability],
+        Some(reason.to_owned()),
+    );
+    if protected_target {
+        requirement = requirement.with_protected_target();
+    }
+    ReadAccessPolicyError::PermissionRequired(Box::new(requirement))
 }
 
 fn normalize_path_lexically(path: &std::path::Path) -> PathBuf {

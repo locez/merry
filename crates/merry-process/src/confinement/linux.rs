@@ -1,12 +1,120 @@
-use super::SandboxLaunch;
+use super::{SandboxLaunch, required_permission_review_paths};
+use crate::process_runner::WorkspaceProcessEnvironment;
+use crate::resolve_host_path;
 use landlock::{
     ABI, Access, AccessFs, CompatLevel, Compatible, Ruleset, RulesetAttr, RulesetCreatedAttr,
     RulesetStatus, Scope,
 };
+use merry_runtime::{PathAccess, PathAccessRule, PathAccessRuleSource, ProcessRunnerError};
 use seccompiler::{
     SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter, SeccompRule,
 };
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+pub(super) fn ensure_required_paths_exist(
+    cwd_root: &Path,
+    environment: &WorkspaceProcessEnvironment,
+    path_rules: &[PathAccessRule],
+    required_rules: &[PathAccessRule],
+    read_only: &[PathBuf],
+    read_write: &[PathBuf],
+) -> Result<(), ProcessRunnerError> {
+    if required_rules.is_empty() || !cwd_root.exists() {
+        return Ok(());
+    }
+    let required_paths = required_permission_review_paths(required_rules, read_only, read_write);
+    for path in required_paths {
+        if path.exists() {
+            continue;
+        }
+        let requested_write = required_rules.iter().any(|rule| {
+            rule.access() == PathAccess::ReadWrite && resolve_host_path(rule.path()) == path
+        });
+        let suggested_parent =
+            safe_existing_parent_for_landlock(&path, environment, path_rules, requested_write);
+        let message = match suggested_parent {
+            Some(parent) => format!(
+                "Linux Landlock cannot grant access to non-existent path `{}`; request access to its existing parent directory `{}` instead, or create the target first",
+                path.display(),
+                parent.display()
+            ),
+            None => format!(
+                "Linux Landlock cannot grant access to non-existent path `{}` (grant a specific existing parent directory if safe, create the target first, or toggle Sandbox off in TUI Settings)",
+                path.display()
+            ),
+        };
+        return Err(ProcessRunnerError::infrastructure(message));
+    }
+    Ok(())
+}
+
+fn safe_existing_parent_for_landlock(
+    target: &Path,
+    environment: &WorkspaceProcessEnvironment,
+    path_rules: &[PathAccessRule],
+    requested_write: bool,
+) -> Option<PathBuf> {
+    let existing_parent = target
+        .ancestors()
+        .skip(1)
+        .find(|ancestor| ancestor.is_dir())?;
+    let resolved_parent = resolve_host_path(existing_parent);
+    if is_overly_broad_landlock_parent(&resolved_parent, environment.home_path()) {
+        return None;
+    }
+    let conflicts_with_policy = path_rules.iter().any(|rule| {
+        let rule_path = resolve_host_path(rule.path());
+        let is_protected = rule.access() == PathAccess::Deny
+            || (requested_write
+                && rule.access() == PathAccess::ReadOnly
+                && matches!(
+                    rule.source(),
+                    PathAccessRuleSource::ProductReadOnly
+                        | PathAccessRuleSource::TrustedGlobalConfig
+                ));
+        if !is_protected {
+            return false;
+        }
+        resolved_parent == rule_path
+            || resolved_parent.starts_with(&rule_path)
+            || rule_path.starts_with(&resolved_parent)
+    });
+    (!conflicts_with_policy).then_some(resolved_parent)
+}
+
+fn is_overly_broad_landlock_parent(candidate: &Path, home: &Path) -> bool {
+    if candidate == Path::new("/") {
+        return true;
+    }
+    let resolved_home = resolve_host_path(home);
+    let broad_roots = [
+        resolved_home.clone(),
+        resolved_home.join(".config"),
+        resolved_home.join(".local"),
+        resolved_home.join(".local/share"),
+        resolved_home.join(".local/state"),
+        resolved_home.join(".cache"),
+    ];
+    if broad_roots.iter().any(|root| candidate == root) {
+        return true;
+    }
+    for var in [
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "XDG_CACHE_HOME",
+    ] {
+        if let Some(value) = std::env::var_os(var)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            && candidate == resolve_host_path(&value)
+        {
+            return true;
+        }
+    }
+    false
+}
 
 pub(super) fn probe() -> Result<(), String> {
     let ruleset = Ruleset::default()

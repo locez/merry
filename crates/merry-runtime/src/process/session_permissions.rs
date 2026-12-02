@@ -5,6 +5,7 @@ use super::{
     ProcessRunnerError, ProcessRunnerFuture,
 };
 use crate::{HostIntegration, PathAccess, PathAccessRule, PermissionRequest, RequestedCapability};
+use merry_core::ApprovalScope;
 use std::sync::{Arc, RwLock};
 
 /// Backend facts that constrain retention of an approved path capability.
@@ -12,8 +13,6 @@ use std::sync::{Arc, RwLock};
 pub enum ProcessPathGrantConstraint {
     /// No additional path constraint was found by the backend.
     Ordinary,
-    /// The path falls under an explicit per-action review declaration.
-    ReviewRequired,
     /// The path belongs to metadata protected independently of ordinary grants.
     ProtectedMetadata,
 }
@@ -52,6 +51,7 @@ impl ProcessPathGrant {
 pub struct ProcessSessionPermissionSnapshot {
     path_rules: Vec<PathAccessRule>,
     host_integrations: Vec<HostIntegration>,
+    network_allowed: bool,
 }
 
 impl ProcessSessionPermissionSnapshot {
@@ -65,6 +65,12 @@ impl ProcessSessionPermissionSnapshot {
     #[must_use]
     pub fn host_integrations(&self) -> &[HostIntegration] {
         &self.host_integrations
+    }
+
+    /// Returns whether outbound network access was explicitly granted for this session.
+    #[must_use]
+    pub const fn network_allowed(&self) -> bool {
+        self.network_allowed
     }
 }
 
@@ -84,7 +90,11 @@ impl ProcessSessionPermissionView {
 }
 
 /// Capability state owned by a single runtime session, never a global store.
-/// Network, explicitly reviewed paths, and protected metadata remain action-only.
+///
+/// Ordinary paths, host integrations, outbound network, and reversible local
+/// git mutations are retained only when explicitly approved with
+/// [`ApprovalScope::Session`]. Explicitly reviewed paths and protected
+/// metadata remain strictly once-only.
 #[derive(Debug, Clone, Default)]
 pub struct ProcessSessionPermissions {
     state: Arc<RwLock<ProcessSessionPermissionSnapshot>>,
@@ -140,7 +150,7 @@ impl ProcessSessionPermissions {
         }
     }
 
-    /// Clears all retained session-scoped path and host-integration grants.
+    /// Clears all retained session-scoped grants.
     ///
     /// Used when a live session replaces its process sandbox configuration so
     /// previously approved capabilities do not silently outlive a tightened
@@ -155,6 +165,28 @@ impl ProcessSessionPermissions {
         })?;
         state.path_rules.clear();
         state.host_integrations.clear();
+        state.network_allowed = false;
+        Ok(())
+    }
+
+    /// Retains eligible ordinary path grants for the remainder of this session.
+    ///
+    /// Protected metadata and deny rules are filtered out and never retained.
+    pub fn retain_path_grants(
+        &self,
+        grants: Vec<ProcessPathGrant>,
+    ) -> Result<(), ProcessRunnerError> {
+        let mut state = self.state.write().map_err(|_| {
+            ProcessRunnerError::infrastructure("runtime session permission state lock was poisoned")
+        })?;
+        state
+            .path_rules
+            .extend(grants.into_iter().filter_map(|grant| {
+                (grant.constraint == ProcessPathGrantConstraint::Ordinary
+                    && grant.rule.access() != PathAccess::Deny)
+                    .then_some(grant.rule)
+            }));
+        normalize_grants(&mut state.path_rules);
         Ok(())
     }
 
@@ -170,7 +202,6 @@ impl ProcessSessionPermissions {
             .path_rules
             .extend(grants.into_iter().filter_map(|grant| {
                 (grant.constraint == ProcessPathGrantConstraint::Ordinary
-                    && !grant.rule.review_required()
                     && grant.rule.access() != PathAccess::Deny)
                     .then_some(grant.rule)
             }));
@@ -188,6 +219,9 @@ impl ProcessSessionPermissions {
             );
         state.host_integrations.sort_unstable();
         state.host_integrations.dedup();
+        if request.requests_network() {
+            state.network_allowed = true;
+        }
         Ok(())
     }
 }
@@ -222,12 +256,26 @@ impl<Factory: PermissionedProcessRunnerFactory> PermissionedProcessRunnerFactory
         self.backend.request_capabilities_are_satisfied(request)
     }
 
+    fn targets_protected_metadata(&self, request: &PermissionRequest) -> bool {
+        self.backend.targets_protected_metadata(request)
+    }
+
     fn runner_for(&self, request: &PermissionRequest) -> Arc<dyn ProcessRunner> {
+        self.runner_for_decision(request, ApprovalScope::Once)
+    }
+
+    fn runner_for_decision(
+        &self,
+        request: &PermissionRequest,
+        scope: ApprovalScope,
+    ) -> Arc<dyn ProcessRunner> {
         let result = self
             .backend
             .prepare_approved_request(request)
             .and_then(|prepared| {
-                self.permissions.retain(request, prepared.grants)?;
+                if scope == ApprovalScope::Session {
+                    self.permissions.retain(request, prepared.grants)?;
+                }
                 Ok(prepared.runner)
             });
         match result {

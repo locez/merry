@@ -192,6 +192,7 @@ impl<'a> WorkspaceTraceFinish<'a> {
     pub(crate) fn from_error(error: &ToolExecutionError) -> Self {
         match error {
             ToolExecutionError::Cancelled => Self::Cancelled,
+            ToolExecutionError::PermissionRequired(_) => Self::Error("permission_required"),
             ToolExecutionError::Infrastructure { .. } => {
                 Self::Error("workspace_infrastructure_error")
             }

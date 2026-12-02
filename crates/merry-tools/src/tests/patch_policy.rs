@@ -72,6 +72,7 @@ fn apply_patch_execute_after_stale_proposal_mismatch_fails_without_mutation() {
             patch: update_patch("note.txt", "old", "replacement"),
         },
         Some(proposed_patch),
+        &[],
         &|| false,
     )
     .expect("uncancelled workspace patch should not return cancellation");
@@ -114,6 +115,7 @@ fn apply_patch_same_size_stale_proposal_fingerprint_mismatch_fails_without_leak_
             patch: update_patch("note.txt", "old", "new"),
         },
         Some(proposed_patch),
+        &[],
         &|| false,
     )
     .expect("same-size proposal mismatch should resolve as failed JSON");
@@ -484,7 +486,7 @@ fn apply_patch_cancellation_before_write_keeps_file_unchanged() {
         next >= 6
     };
 
-    let err = apply_patch_blocking_checked(&tools.state, args, None, &is_cancelled)
+    let err = apply_patch_blocking_checked(&tools.state, args, None, &[], &is_cancelled)
         .expect_err("cancellation before write should abort patch execution");
 
     assert!(matches!(err, ToolExecutionError::Cancelled));
@@ -610,7 +612,7 @@ fn apply_patch_cancellation_after_write_returns_durable_outcome() {
     let cancel_marker = temp.path().join("cancel-after-write.marker");
     let is_cancelled = || cancel_marker.exists();
 
-    let outcome = apply_patch_blocking_checked(&tools.state, args, None, &is_cancelled)
+    let outcome = apply_patch_blocking_checked(&tools.state, args, None, &[], &is_cancelled)
         .expect("cancellation after write must return durable patch outcome");
 
     assert_eq!(outcome.status(), ToolCallResultStatus::Succeeded);

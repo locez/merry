@@ -17,9 +17,10 @@ pub use background::{
     BackgroundProcessSummary,
 };
 pub use classification::{
-    ProcessIntentClass, classify_process_intent, host_shell_chain_separator,
-    host_shell_has_unix_utilities, host_shell_name, is_low_risk_process_action_intent,
-    is_read_only_shell_process_action_intent, shell_command_for_argv,
+    ActionReviewTrigger, ProcessIntentClass, classify_process_action_review_triggers,
+    classify_process_intent, host_shell_chain_separator, host_shell_has_unix_utilities,
+    host_shell_name, is_low_risk_process_action_intent, is_read_only_shell_process_action_intent,
+    shell_command_for_argv, summarize_action_review_triggers,
 };
 pub use contracts::{
     AcceptedLocalWorkspaceProcessAdmission, DEFAULT_PROCESS_WAIT_TIMEOUT_SECS,
@@ -46,13 +47,12 @@ pub use session_permissions::{
 pub use validation::ProcessActionError;
 
 pub(crate) use classification::{
-    required_process_permission_profile_id, requires_host_process_path_review,
-    requires_process_action_review, shell_command_argv, shell_process_input,
+    required_process_permission_profile_id, shell_command_argv, shell_process_input,
     stable_process_input_fingerprint,
 };
 
 #[cfg(test)]
-pub(crate) use classification::is_safe_cargo_package_token;
+pub(crate) use classification::{is_safe_cargo_package_token, requires_process_action_review};
 
 #[cfg(test)]
 mod tests;

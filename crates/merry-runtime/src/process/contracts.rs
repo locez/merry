@@ -347,6 +347,14 @@ pub trait PermissionedProcessRunnerFactory: Send + Sync {
         Ok(false)
     }
 
+    /// Returns whether any requested path targets built-in Merry protected
+    /// metadata (`providers/`, `MERRY_API_KEY_FILE`, or a `ProductReadOnly`
+    /// write target), so runtime keeps approval single-action (`Once`) and
+    /// defaults interactive review UIs to `Deny`.
+    fn targets_protected_metadata(&self, _request: &PermissionRequest) -> bool {
+        false
+    }
+
     /// Prepares one validated action and its normalized path evidence without
     /// changing permission state. Adapters can share a single filesystem view
     /// across validation and materialization. The default retains no paths.
@@ -364,6 +372,20 @@ pub trait PermissionedProcessRunnerFactory: Send + Sync {
     /// Creates the process runner for one approved permission request, without
     /// mutating session state. Runtime handles retention after successful preparation.
     fn runner_for(&self, request: &PermissionRequest) -> Arc<dyn ProcessRunner>;
+
+    /// Creates the process runner for one approved permission request under an
+    /// explicit [`merry_core::ApprovalScope`].
+    ///
+    /// [`merry_core::ApprovalScope::Once`] must not retain any session grant.
+    /// [`merry_core::ApprovalScope::Session`] retains eligible capabilities
+    /// when backed by a session-scoped permission store.
+    fn runner_for_decision(
+        &self,
+        request: &PermissionRequest,
+        _scope: merry_core::ApprovalScope,
+    ) -> Arc<dyn ProcessRunner> {
+        self.runner_for(request)
+    }
 }
 
 /// Compatibility factory that always returns the same runner.

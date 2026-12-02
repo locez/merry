@@ -10,8 +10,6 @@ mod execution;
 #[cfg(all(feature = "sandbox", any(target_os = "linux", target_os = "macos")))]
 mod permissions;
 #[cfg(all(feature = "sandbox", any(target_os = "linux", target_os = "macos")))]
-mod review;
-#[cfg(all(feature = "sandbox", any(target_os = "linux", target_os = "macos")))]
 mod sandbox_execution;
 mod tokio_runner;
 #[cfg(windows)]

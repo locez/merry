@@ -1,12 +1,13 @@
 //! Runtime permission admission, human review channels, and path-access rules.
 
+pub use merry_core::{ApprovalScope, CapabilityPolicy};
 pub use merry_runtime::{
-    ChannelPermissionAdmissionSource, HostFallbackReason, HostIntegration, PathAccess,
-    PathAccessRule, PathAccessRuleSource, PermissionActor, PermissionAdmissionContext,
+    ActionReviewTrigger, ChannelPermissionAdmissionSource, HostFallbackReason, HostIntegration,
+    PathAccess, PathAccessRule, PathAccessRuleSource, PermissionActor, PermissionAdmissionContext,
     PermissionAdmissionDecision, PermissionAdmissionFuture, PermissionAdmissionSource,
     PermissionRequest, PermissionReviewMode, PermissionReviewRequest, PermissionReviewResponse,
     PermissionReviewRisk, PermissionReviewRules, PermissionUserAuthorization, PermissionedAction,
-    RequestedCapability, parse_permission_request, request_permissions_tool,
+    RequestedCapability, WorkspaceAccessPolicy, parse_permission_request, request_permissions_tool,
 };
 use std::sync::Arc;
 use tokio::sync::mpsc;

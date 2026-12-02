@@ -413,7 +413,6 @@ async fn apply_configured_preferences(
         live_process_backend,
         base_options,
         active_sandbox,
-        active_network,
     }) = session.local_process.as_ref()
     {
         let effective_sandbox = crate::tui::resolve_effective_sandbox(
@@ -421,12 +420,13 @@ async fn apply_configured_preferences(
             preferences,
             session.configured_sandbox_mode,
         );
-        let next_network = preferences.permissions.network;
-        if effective_sandbox != *active_sandbox || next_network != *active_network {
+        let next_sandbox =
+            ActiveSandboxSnapshot::from_effective(effective_sandbox, &preferences.permissions);
+        if next_sandbox != *active_sandbox {
             let options = apply_local_process_options(
                 base_options.as_ref().clone(),
                 session.workspace_writable,
-                next_network,
+                &preferences.permissions,
             );
             update = update.with_process_execution(replace_live_process_execution(
                 live_process_backend,
@@ -434,7 +434,7 @@ async fn apply_configured_preferences(
                 effective_sandbox,
                 options,
             )?);
-            updated_local_state = Some((effective_sandbox, next_network));
+            updated_local_state = Some(next_sandbox);
         }
     } else {
         let sandbox_changed =
@@ -459,17 +459,10 @@ async fn apply_configured_preferences(
         .await
         .map_err(unexpected)?;
 
-    if let (
-        Some((next_sandbox, next_network)),
-        Some(LocalProcessController::Direct {
-            active_sandbox,
-            active_network,
-            ..
-        }),
-    ) = (updated_local_state, session.local_process.as_mut())
+    if let (Some(next_sandbox), Some(LocalProcessController::Direct { active_sandbox, .. })) =
+        (updated_local_state, session.local_process.as_mut())
     {
         *active_sandbox = next_sandbox;
-        *active_network = next_network;
     }
     session.record_applied_preferences(preferences, &model, &generation);
     Ok(())
@@ -584,7 +577,7 @@ fn build_process_backend(
             let effective_options = apply_local_process_options(
                 options.as_ref().clone(),
                 workspace_writable,
-                preferences.permissions.network,
+                &preferences.permissions,
             );
             let live_process_backend = Arc::new(
                 LiveProcessBackend::new(
@@ -598,8 +591,10 @@ fn build_process_backend(
             let controller = LocalProcessController::Direct {
                 live_process_backend,
                 base_options: options.clone(),
-                active_sandbox: effective_sandbox,
-                active_network: preferences.permissions.network,
+                active_sandbox: ActiveSandboxSnapshot::from_effective(
+                    effective_sandbox,
+                    &preferences.permissions,
+                ),
             };
             Ok((backend, Some(controller)))
         }
@@ -609,13 +604,24 @@ fn build_process_backend(
 fn apply_local_process_options(
     mut options: ProcessBackendOptions,
     workspace_writable: bool,
-    network_override: Option<bool>,
+    overrides: &crate::tui::preferences::TuiPermissionPreferences,
 ) -> ProcessBackendOptions {
+    use merry::permissions::HostIntegration;
+
     if !workspace_writable {
         options = options.read_only_workspace();
     }
-    if let Some(allowed) = network_override {
-        options = options.with_network_requests_allowed(allowed);
+    if let Some(policy) = overrides.network {
+        options = options.with_network_policy(policy);
+    }
+    for (integration, policy) in [
+        (HostIntegration::SshAgent, overrides.ssh_agent),
+        (HostIntegration::GpgAgent, overrides.gpg_agent),
+        (HostIntegration::SessionBus, overrides.dbus),
+    ] {
+        if let Some(policy) = policy {
+            options = options.with_host_integration_policy(integration, policy);
+        }
     }
     options
 }

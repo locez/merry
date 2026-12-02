@@ -82,6 +82,7 @@ pub struct RuntimeBuilder {
     permission_actor: crate::PermissionActor,
     permission_admission_source: Option<Arc<dyn PermissionAdmissionSource>>,
     permissioned_process_runner_factory: Option<Arc<dyn PermissionedProcessRunnerFactory>>,
+    session_permissions: Option<crate::ProcessSessionPermissions>,
     background_process_control: Option<Arc<dyn BackgroundProcessControl>>,
     subagent_manager: Option<SubagentManager>,
     subagent_parent_scope: Option<ChildWorkspaceScope>,
@@ -133,6 +134,7 @@ impl RuntimeBuilder {
             permission_actor: crate::PermissionActor::MainAgent,
             permission_admission_source: None,
             permissioned_process_runner_factory: None,
+            session_permissions: None,
             background_process_control: None,
             subagent_manager: None,
             subagent_parent_scope: None,
@@ -387,6 +389,9 @@ impl RuntimeBuilder {
         if let Some(factory) = parts.permissioned_process_runner_factory {
             self = self.permissioned_process_runner_factory(factory);
         }
+        if let Some(session_permissions) = parts.session_permissions {
+            self = self.session_permissions(session_permissions);
+        }
         if let Some(control) = parts.background_process_control {
             self = self.background_process_control(control);
         }
@@ -607,6 +612,14 @@ impl RuntimeBuilder {
         factory: Arc<dyn PermissionedProcessRunnerFactory>,
     ) -> Self {
         self.permissioned_process_runner_factory = Some(factory);
+        self
+    }
+
+    /// Attaches the shared session-scoped capability store used across
+    /// process runners, in-process workspace tools, and runtime admission.
+    #[must_use]
+    pub fn session_permissions(mut self, permissions: crate::ProcessSessionPermissions) -> Self {
+        self.session_permissions = Some(permissions);
         self
     }
 
@@ -964,6 +977,7 @@ impl RuntimeBuilder {
                     actor: self.permission_actor,
                     recorded_decisions: RwLock::new(VecDeque::new()),
                     admission_source: RwLock::new(self.permission_admission_source),
+                    session_permissions: self.session_permissions.unwrap_or_default(),
                 },
                 subagents: SubagentState {
                     manager: subagent_manager,

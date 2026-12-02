@@ -23,6 +23,7 @@ tracing.workspace = true
 [dev-dependencies]
 futures-util.workspace = true
 merry-llm = { path = "../merry-llm", version = "0.1.2", features = ["test-utils"] }
+merry-runtime = { path = "../merry-runtime", version = "0.1.2", default-features = false, features = ["bash-ast"] }
 schemars.workspace = true
 tempfile.workspace = true
 tokio.workspace = true

@@ -1,8 +1,8 @@
 //! Structured presentation and plain-text formatting for permission reviews.
 
 use merry::permissions::{
-    HostFallbackReason, PathAccess, PermissionActor, PermissionReviewRequest, PermissionReviewRisk,
-    PermissionUserAuthorization, RequestedCapability,
+    ActionReviewTrigger, HostFallbackReason, PathAccess, PermissionActor, PermissionReviewRequest,
+    PermissionReviewRisk, PermissionUserAuthorization, PermissionedAction, RequestedCapability,
 };
 use merry::process::shell_command_for_argv;
 
@@ -54,6 +54,9 @@ pub struct PermissionReviewView {
     pub command: String,
     pub cwd: String,
     pub capabilities: Vec<PermissionCapabilityBadge>,
+    pub triggers: Vec<ActionReviewTrigger>,
+    pub allows_session_scope: bool,
+    pub is_high_risk: bool,
     pub review_only: bool,
     pub agent_reason: Option<String>,
     pub fallback: Option<PermissionFallbackNotice>,
@@ -65,29 +68,28 @@ impl PermissionReviewView {
     pub fn from_request(request: &PermissionReviewRequest, queue_total: usize) -> Self {
         let permission_request = request.request();
         let (command, cwd) = match permission_request.action() {
-            merry::permissions::PermissionedAction::Process(intent) => (
+            PermissionedAction::Process(intent) => (
                 shell_command_for_argv(intent.argv()),
                 intent.cwd().unwrap_or(".").to_owned(),
             ),
+            PermissionedAction::FileRead { path } => (format!("read_file {path}"), ".".to_owned()),
+            PermissionedAction::FileWrite { paths } => {
+                (format!("apply_patch {}", paths.join(", ")), ".".to_owned())
+            }
         };
         let capabilities = permission_request
             .requested()
             .iter()
             .map(capability_badge)
             .collect();
+        let triggers = permission_request.triggers().to_vec();
+        let allows_session_scope = permission_request.allows_session_scope();
         let review_only = permission_request.is_action_review();
-        let agent_reason = if review_only {
-            Some(
-                "This command triggers an action review (git state, recursive delete, shell/privilege, or external path). Allow only if you want this exact command."
-                    .to_owned(),
-            )
-        } else {
-            permission_request
-                .reason()
-                .map(str::trim)
-                .filter(|reason| !reason.is_empty())
-                .map(str::to_owned)
-        };
+        let agent_reason = permission_request
+            .reason()
+            .map(str::trim)
+            .filter(|reason| !reason.is_empty())
+            .map(str::to_owned);
         let fallback = request.host_fallback_reason().map(|reason| match reason {
             HostFallbackReason::ModelDenied(review) => PermissionFallbackNotice::ModelDenied {
                 risk: review.risk(),
@@ -103,6 +105,14 @@ impl PermissionReviewView {
                 PermissionFallbackNotice::ReviewModelUnavailable
             }
         });
+        let is_high_risk = permission_request.is_high_risk()
+            || matches!(
+                fallback,
+                Some(PermissionFallbackNotice::ModelDenied {
+                    risk: PermissionReviewRisk::High | PermissionReviewRisk::Critical,
+                    ..
+                })
+            );
 
         let actor_label = format_permission_actor(request.actor());
 
@@ -112,6 +122,9 @@ impl PermissionReviewView {
             command,
             cwd,
             capabilities,
+            triggers,
+            allows_session_scope,
+            is_high_risk,
             review_only,
             agent_reason,
             fallback,
@@ -128,6 +141,9 @@ impl PermissionReviewView {
             command: String::new(),
             cwd: ".".to_owned(),
             capabilities: Vec::new(),
+            triggers: Vec::new(),
+            allows_session_scope: false,
+            is_high_risk: false,
             review_only: false,
             agent_reason: None,
             fallback: None,
@@ -156,6 +172,15 @@ pub fn permission_review_lines(request: &PermissionReviewRequest) -> Vec<String>
         lines.push(format!("Access:   {joined}"));
     } else if view.review_only {
         lines.push("Access:   action review (no extra capabilities)".to_owned());
+    }
+    if !view.triggers.is_empty() {
+        let joined = view
+            .triggers
+            .iter()
+            .map(ActionReviewTrigger::summary)
+            .collect::<Vec<_>>()
+            .join("; ");
+        lines.push(format!("Triggers: {joined}"));
     }
     if let Some(fallback) = &view.fallback {
         lines.push(String::new());

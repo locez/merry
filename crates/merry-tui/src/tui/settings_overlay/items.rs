@@ -434,7 +434,7 @@ impl SettingItem {
                 "Wall-clock timeout in seconds for the selected subagent role."
             }
             Self::PermissionSandbox => {
-                "Execution isolation: workspace sandbox or host (CLI flags take precedence)."
+                "Execution isolation: workspace sandbox or off (unrestricted); CLI flags take precedence."
             }
             Self::PermissionMode => {
                 "Tool approval policy: auto / ask / always-approve / deny (applies live)."
@@ -443,16 +443,16 @@ impl SettingItem {
                 "Fallback when auto AI review denies or cannot decide: ask or deny (applies live)."
             }
             Self::PermissionNetwork => {
-                "Allow outbound network access inside the workspace sandbox."
+                "Outbound network policy inside the workspace sandbox: deny / ask / allow."
             }
             Self::PermissionSshAgent => {
-                "Forward SSH_AUTH_SOCK into the workspace sandbox when available."
+                "SSH_AUTH_SOCK forwarding policy inside the workspace sandbox: deny / ask / allow."
             }
             Self::PermissionGpgAgent => {
-                "Forward GPG agent socket into the workspace sandbox when available."
+                "GPG agent socket forwarding policy inside the workspace sandbox: deny / ask / allow."
             }
             Self::PermissionDbus => {
-                "Forward session D-Bus socket into the workspace sandbox when available."
+                "Session D-Bus socket forwarding policy inside the workspace sandbox: deny / ask / allow."
             }
             Self::Shortcut(_) => {
                 "Press Enter and press a key combo to rebind live (r resets to default)."

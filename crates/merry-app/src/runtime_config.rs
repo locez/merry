@@ -4,6 +4,7 @@ use crate::config::{self, EffectiveLogSettings, MerryConfig, XdgPaths};
 use crate::herdr::HERDR_ISOLATED_ENV_VARS;
 use merry::coding::MemoryLayout;
 use merry::paths::{HostPathPolicy, user_home_dir};
+use merry::permissions::{CapabilityPolicy, HostIntegration};
 use merry::process::{GpgAgentSockets, ProcessEnvIsolation};
 use merry::providers::ReasoningEffort;
 #[cfg(test)]
@@ -150,15 +151,21 @@ fn action_process_backend_options(
         .into_iter()
         .map(|(name, value)| (OsString::from(name), OsString::from(value)))
         .collect();
+    let network_policy = config.map_or(CapabilityPolicy::Ask, MerryConfig::network_policy);
     Ok(options
-        .with_network_requests_allowed(config.is_none_or(MerryConfig::network_requests_allowed))
+        .with_network_policy(network_policy)
         .with_environment_overrides(environment_overrides)
         .with_env_isolation(action_process_env_isolation())
-        // Trusted global config is the user's own preauthorization for the
-        // inner action sandbox; the endpoints are still validated per action.
+        // Trusted global config is the user's own preauthorization or denial
+        // for the inner action sandbox; endpoints are still validated per action.
         .with_host_integrations(
             config
                 .map(MerryConfig::host_integrations)
+                .unwrap_or_default(),
+        )
+        .with_denied_host_integrations(
+            config
+                .map(MerryConfig::denied_host_integrations)
                 .unwrap_or_default(),
         ))
 }
@@ -193,28 +200,16 @@ pub async fn prepared_action_process_backend_options_with_overrides(
     let mut options =
         action_process_backend_options(config, extra_denied_paths).map_err(unexpected)?;
     if let Some(network) = overrides.network {
-        options = options.with_network_requests_allowed(network);
+        options = options.with_network_policy(network);
     }
-    if overrides.ssh_agent.is_some() || overrides.gpg_agent.is_some() || overrides.dbus.is_some() {
-        let mut integrations = config
-            .map(MerryConfig::host_integrations)
-            .unwrap_or_default();
-        set_host_integration(
-            &mut integrations,
-            merry::permissions::HostIntegration::SshAgent,
-            overrides.ssh_agent,
-        );
-        set_host_integration(
-            &mut integrations,
-            merry::permissions::HostIntegration::GpgAgent,
-            overrides.gpg_agent,
-        );
-        set_host_integration(
-            &mut integrations,
-            merry::permissions::HostIntegration::SessionBus,
-            overrides.dbus,
-        );
-        options = options.with_host_integrations(integrations);
+    for (integration, override_policy) in [
+        (HostIntegration::SshAgent, overrides.ssh_agent),
+        (HostIntegration::GpgAgent, overrides.gpg_agent),
+        (HostIntegration::SessionBus, overrides.dbus),
+    ] {
+        if let Some(policy) = override_policy {
+            options = options.with_host_integration_policy(integration, policy);
+        }
     }
     if !mode.uses_action_sandbox() {
         return Ok(options);
@@ -223,13 +218,12 @@ pub async fn prepared_action_process_backend_options_with_overrides(
     let home = config
         .map(MerryConfig::home)
         .unwrap_or_else(|| paths.home());
-    let gpg_enabled = overrides.gpg_agent.unwrap_or_else(|| {
-        config.is_some_and(|config| {
-            config
-                .host_integrations()
-                .contains(&merry::permissions::HostIntegration::GpgAgent)
+    let effective_gpg_policy = overrides.gpg_agent.unwrap_or_else(|| {
+        config.map_or(CapabilityPolicy::Ask, |config| {
+            config.host_integration_policy(HostIntegration::GpgAgent)
         })
     });
+    let gpg_enabled = effective_gpg_policy.is_preauthorized();
     match GpgAgentSockets::discover(home, options.environment_overrides())
         .await
         .map_err(unexpected)?
@@ -244,23 +238,6 @@ pub async fn prepared_action_process_backend_options_with_overrides(
             "gpg_agent requires gpgconf in PATH for socket discovery",
         )),
         None => Ok(options),
-    }
-}
-
-fn set_host_integration(
-    integrations: &mut Vec<merry::permissions::HostIntegration>,
-    target: merry::permissions::HostIntegration,
-    override_value: Option<bool>,
-) {
-    let Some(enabled) = override_value else {
-        return;
-    };
-    if enabled {
-        if !integrations.contains(&target) {
-            integrations.push(target);
-        }
-    } else {
-        integrations.retain(|item| *item != target);
     }
 }
 

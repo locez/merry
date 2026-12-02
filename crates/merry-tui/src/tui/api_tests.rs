@@ -626,7 +626,7 @@ async fn tui_api_live_preferences_update_roles_and_enforce_process_backend_bound
     );
 
     let mut bad_network = TuiPreferences::default();
-    bad_network.permissions.network = Some(false);
+    bad_network.permissions.network = Some(merry::permissions::CapabilityPolicy::Deny);
     assert!(
         session.apply_preferences(&bad_network).await.is_err(),
         "non-local process config must reject local sandbox network toggle"
@@ -706,7 +706,7 @@ async fn tui_api_live_preferences_update_roles_and_enforce_process_backend_bound
     .expect("local session starts");
 
     let mut toggle_network = TuiPreferences::default();
-    toggle_network.permissions.network = Some(false);
+    toggle_network.permissions.network = Some(merry::permissions::CapabilityPolicy::Deny);
     local_session
         .apply_preferences(&toggle_network)
         .await

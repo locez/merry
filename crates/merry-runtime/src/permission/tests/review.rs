@@ -43,11 +43,35 @@ fn review_request() -> PermissionRequest {
 
 #[test]
 fn model_review_parser_maps_approve_and_deny() {
-    let approved = parse_permission_review_model_output(
+    let approved_low = parse_permission_review_model_output(
             r#"{"schema_version":"permission_review.v1","decision":"approve","risk":"low","user_authorization":"high","rationale":"Task explicitly asks for it."}"#,
         )
         .expect("approve parses");
-    assert!(approved.is_approved());
+    assert!(approved_low.is_approved());
+    assert_eq!(
+        approved_low.approval_scope(),
+        merry_core::ApprovalScope::Session
+    );
+
+    let approved_medium = parse_permission_review_model_output(
+            r#"{"schema_version":"permission_review.v1","decision":"approve","risk":"medium","user_authorization":"medium","rationale":"Aligned with task."}"#,
+        )
+        .expect("medium approve parses");
+    assert!(approved_medium.is_approved());
+    assert_eq!(
+        approved_medium.approval_scope(),
+        merry_core::ApprovalScope::Session
+    );
+
+    let approved_high = parse_permission_review_model_output(
+            r#"{"schema_version":"permission_review.v1","decision":"approve","risk":"high","user_authorization":"high","rationale":"Explicitly authorized high-risk action."}"#,
+        )
+        .expect("high approve parses");
+    assert!(approved_high.is_approved());
+    assert_eq!(
+        approved_high.approval_scope(),
+        merry_core::ApprovalScope::Once
+    );
 
     let denied = parse_permission_review_model_output(
             r#"{"schema_version":"permission_review.v1","decision":"deny","risk":"high","user_authorization":"unknown","rationale":"No user authorization."}"#,

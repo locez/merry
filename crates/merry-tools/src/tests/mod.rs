@@ -299,8 +299,14 @@ fn patch_preflight(
             "patch": patch
         }),
     );
-    propose_apply_patch_blocking_checked(&tools.state, ApplyPatchInput { patch }, &call, &|| false)
-        .expect("uncancelled workspace patch proposal should not return cancellation")
+    propose_apply_patch_blocking_checked(
+        &tools.state,
+        ApplyPatchInput { patch },
+        &call,
+        &[],
+        &|| false,
+    )
+    .expect("uncancelled workspace patch proposal should not return cancellation")
 }
 
 fn update_patch(path: &str, old_text: &str, new_text: &str) -> String {
@@ -330,8 +336,14 @@ fn delete_preflight(tools: &WorkspaceTools, path: &str) -> ToolActionPreflight {
             "patch": patch
         }),
     );
-    propose_apply_patch_blocking_checked(&tools.state, ApplyPatchInput { patch }, &call, &|| false)
-        .expect("uncancelled workspace patch proposal should not return cancellation")
+    propose_apply_patch_blocking_checked(
+        &tools.state,
+        ApplyPatchInput { patch },
+        &call,
+        &[],
+        &|| false,
+    )
+    .expect("uncancelled workspace patch proposal should not return cancellation")
 }
 
 fn add_patch_preflight(tools: &WorkspaceTools, path: &str, lines: &[&str]) -> ToolActionPreflight {
@@ -342,8 +354,14 @@ fn add_patch_preflight(tools: &WorkspaceTools, path: &str, lines: &[&str]) -> To
             "patch": patch
         }),
     );
-    propose_apply_patch_blocking_checked(&tools.state, ApplyPatchInput { patch }, &call, &|| false)
-        .expect("uncancelled workspace patch proposal should not return cancellation")
+    propose_apply_patch_blocking_checked(
+        &tools.state,
+        ApplyPatchInput { patch },
+        &call,
+        &[],
+        &|| false,
+    )
+    .expect("uncancelled workspace patch proposal should not return cancellation")
 }
 
 fn json_content(outcome: &ToolExecutionOutcome) -> Value {

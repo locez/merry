@@ -1,5 +1,6 @@
-use super::{background::BackgroundSupervisor, environment::WorkspaceProcessEnvironment, review};
+use super::{background::BackgroundSupervisor, environment::WorkspaceProcessEnvironment};
 use crate::resolve_host_path;
+use merry_core::CapabilityPolicy;
 use merry_runtime::{
     HostIntegration, PathAccess, PathAccessRule, PathAccessRuleSource, PermissionRequest,
     PermissionedProcessRunnerFactory, PreparedProcessPermission, ProcessActionIntent,
@@ -110,6 +111,7 @@ impl WorkspaceProcessRunner {
             &self.cwd_root,
             &environment,
             &path_rules,
+            &self.action_required_rules,
             self.workspace_writable,
         )
     }
@@ -129,17 +131,21 @@ impl WorkspaceProcessRunner {
             .transpose()?;
         let mut environment = environment;
         let mut path_rules = self.path_rules.clone();
+        let mut effective_network = self.network_allowed;
         if let Some(snapshot) = session_snapshot {
             path_rules.extend(snapshot.path_rules().iter().cloned());
             environment =
                 environment.with_host_integrations(snapshot.host_integrations().iter().copied());
+            if snapshot.network_allowed() {
+                effective_network = true;
+            }
         }
         path_rules = normalize_path_rules(path_rules);
         crate::confinement::prepare_launch(
             intent,
             &self.cwd_root,
             &environment,
-            self.network_allowed,
+            effective_network,
             &path_rules,
             &self.action_required_rules,
             self.workspace_writable,
@@ -150,16 +156,17 @@ impl WorkspaceProcessRunner {
 /// Builds a workspace runner from an approved permission request.
 ///
 /// Filesystem access stays governed by the configured path rules and the
-/// session-scoped capabilities already approved by the runtime. Approved
-/// ordinary path and host-integration requests are retained for later actions
-/// in the same session. Network requests and paths marked for review stay
-/// action-scoped.
+/// session-scoped capabilities explicitly retained by the runtime. Ordinary
+/// paths, host integrations, and outbound network are retained only when
+/// approved with [`merry_core::ApprovalScope::Session`]; explicitly reviewed
+/// paths and protected metadata remain strictly action-scoped.
 #[derive(Debug, Clone)]
 pub struct WorkspaceProcessRunnerFactory {
     pub(super) cwd_root: PathBuf,
     pub(super) environment: WorkspaceProcessEnvironment,
     pub(super) path_rules: Vec<PathAccessRule>,
-    network_requests_allowed: bool,
+    network_policy: CapabilityPolicy,
+    denied_host_integrations: Vec<HostIntegration>,
     pub(super) session_permissions: Option<ProcessSessionPermissionView>,
     workspace_writable: bool,
     /// Shared by every runner this factory builds. `runner_for` drops its
@@ -176,7 +183,8 @@ impl WorkspaceProcessRunnerFactory {
             cwd_root: root.into(),
             environment: WorkspaceProcessEnvironment::from_current_process(),
             path_rules: Vec::new(),
-            network_requests_allowed: true,
+            network_policy: CapabilityPolicy::Ask,
+            denied_host_integrations: Vec::new(),
             session_permissions: None,
             workspace_writable: true,
             background: BackgroundSupervisor::new(),
@@ -209,13 +217,35 @@ impl WorkspaceProcessRunnerFactory {
         self
     }
 
+    /// Sets the three-state network policy (`deny`, `ask`, or `allow`).
+    #[must_use]
+    pub fn with_network_policy(mut self, policy: CapabilityPolicy) -> Self {
+        self.network_policy = policy;
+        self
+    }
+
     /// Sets whether network capability requests can proceed to review.
     ///
-    /// Defaults to true without preauthorizing access. False rejects requests
-    /// during validation and materialization, including direct runner creation.
+    /// Defaults to true (`Ask`) without preauthorizing access. False (`Deny`)
+    /// rejects requests during validation and materialization, including direct
+    /// runner creation.
     #[must_use]
     pub fn with_network_requests_allowed(mut self, allowed: bool) -> Self {
-        self.network_requests_allowed = allowed;
+        self.network_policy = if allowed {
+            CapabilityPolicy::Ask
+        } else {
+            CapabilityPolicy::Deny
+        };
+        self
+    }
+
+    /// Sets host integrations hard-denied (`deny`) by configuration.
+    #[must_use]
+    pub fn with_denied_host_integrations(
+        mut self,
+        denied: impl IntoIterator<Item = HostIntegration>,
+    ) -> Self {
+        self.denied_host_integrations = denied.into_iter().collect();
         self
     }
 
@@ -250,8 +280,7 @@ impl WorkspaceProcessRunnerFactory {
                 PathAccessRuleSource::PermissionReview,
             );
             action_required.push(rule.clone());
-            let needs_review = review::required(&self.path_rules, &path);
-            if needs_review || !path_rule_covers(effective_rules, &path, effective_access) {
+            if !path_rule_covers(effective_rules, &path, effective_access) {
                 new_rules.push(rule);
             }
         }
@@ -291,6 +320,7 @@ impl WorkspaceProcessRunnerFactory {
         self.validate_network_request(request)?;
         let mut environment = self.environment.validate_for_workspace(&self.cwd_root)?;
         let integrations = self.requested_host_integrations_for_request(request);
+        self.validate_denied_host_integrations(&integrations)?;
         environment.validate_requested_host_integrations(&integrations)?;
         let snapshot = self
             .session_permissions
@@ -306,11 +336,10 @@ impl WorkspaceProcessRunnerFactory {
         let grants = requested_rules
             .iter()
             .map(|rule| {
-                let constraint = if review::required(&self.path_rules, rule.path()) {
-                    ProcessPathGrantConstraint::ReviewRequired
-                } else if is_git_metadata_path(rule.path())
+                let constraint = if is_git_metadata_path(rule.path())
                     || (rule.access() == PathAccess::ReadWrite
                         && is_product_readonly_write_target(&self.path_rules, rule.path()))
+                    || is_product_private_target(&self.path_rules, rule.path())
                 {
                     ProcessPathGrantConstraint::ProtectedMetadata
                 } else {
@@ -337,7 +366,10 @@ impl WorkspaceProcessRunnerFactory {
         if !self.workspace_writable {
             runner = runner.read_only_workspace();
         }
-        if request.requests_network() {
+        if request.requests_network()
+            || self.network_policy.is_preauthorized()
+            || snapshot.network_allowed()
+        {
             runner = runner.allow_network();
         }
         runner.action_required_rules = action_required_rules;
@@ -352,10 +384,25 @@ impl WorkspaceProcessRunnerFactory {
         &self,
         request: &PermissionRequest,
     ) -> Result<(), ProcessRunnerError> {
-        if request.requests_network() && !self.network_requests_allowed {
+        if request.requests_network() && self.network_policy.is_denied() {
             return Err(ProcessRunnerError::infrastructure(
                 "network requests are disabled by the configured process capability ceiling",
             ));
+        }
+        Ok(())
+    }
+
+    fn validate_denied_host_integrations(
+        &self,
+        requested: &[HostIntegration],
+    ) -> Result<(), ProcessRunnerError> {
+        for integration in requested {
+            if self.denied_host_integrations.contains(integration) {
+                return Err(ProcessRunnerError::infrastructure(format!(
+                    "host integration `{}` is disabled by configured permission policy",
+                    integration.as_str()
+                )));
+            }
         }
         Ok(())
     }
@@ -380,8 +427,11 @@ impl PermissionedProcessRunnerFactory for WorkspaceProcessRunnerFactory {
             .unwrap_or_default();
 
         let requested_integrations = self.requested_host_integrations_for_request(request);
+        self.validate_denied_host_integrations(&requested_integrations)?;
         environment.validate_requested_host_integrations(&requested_integrations)?;
-        if request.requests_network() {
+        let network_satisfied =
+            self.network_policy.is_preauthorized() || snapshot.network_allowed();
+        if request.requests_network() && !network_satisfied {
             return Ok(false);
         }
 
@@ -401,12 +451,11 @@ impl PermissionedProcessRunnerFactory for WorkspaceProcessRunnerFactory {
         let rules = normalize_path_rules(rules);
         for capability in request.requested() {
             let satisfied = match capability {
-                RequestedCapability::Network => false,
+                RequestedCapability::Network => network_satisfied,
                 RequestedCapability::HostIntegration(_) => true,
                 RequestedCapability::Path(requested) => {
                     let path = materialize_requested_path(&self.cwd_root, requested.path());
-                    !review::required(&self.path_rules, &path)
-                        && path_rule_covers(&rules, &path, requested.access())
+                    path_rule_covers(&rules, &path, requested.access())
                 }
             };
             if !satisfied {
@@ -414,6 +463,18 @@ impl PermissionedProcessRunnerFactory for WorkspaceProcessRunnerFactory {
             }
         }
         Ok(true)
+    }
+
+    fn targets_protected_metadata(&self, request: &PermissionRequest) -> bool {
+        request.requested().iter().any(|capability| {
+            let RequestedCapability::Path(requested) = capability else {
+                return false;
+            };
+            let path = materialize_requested_path(&self.cwd_root, requested.path());
+            is_product_private_target(&self.path_rules, &path)
+                || (requested.access() == PathAccess::ReadWrite
+                    && is_product_readonly_write_target(&self.path_rules, &path))
+        })
     }
 
     fn runner_for(&self, request: &PermissionRequest) -> Arc<dyn ProcessRunner> {
@@ -444,7 +505,9 @@ fn effective_requested_path_access(
     configured_rules: &[PathAccessRule],
 ) -> Result<PathAccess, ProcessRunnerError> {
     let requested_path = resolve_host_path(requested_path);
-    if let Some(rule) = effective_deny_rule(configured_rules, &requested_path) {
+    if let Some(rule) = effective_deny_rule(configured_rules, &requested_path)
+        && rule.source() != PathAccessRuleSource::ProductPrivate
+    {
         return Err(ProcessRunnerError::infrastructure(format!(
             "requested path `{}` is denied by configured path policy `{}`",
             requested_path.display(),
@@ -456,14 +519,6 @@ fn effective_requested_path_access(
             "requested path `{}` covers denied path `{}`; narrow the request so it excludes protected paths",
             requested_path.display(),
             denied_child.path().display()
-        )));
-    }
-    if let Some(review_child) = covers_review_descendant(configured_rules, &requested_path) {
-        return Err(ProcessRunnerError::infrastructure(format!(
-            "requested path `{}` covers review_paths entry `{}`; request access on `{}` directly or narrow the request",
-            requested_path.display(),
-            review_child.path().display(),
-            review_child.path().display()
         )));
     }
     if requested_access == PathAccess::ReadWrite
@@ -500,7 +555,6 @@ fn path_rule_covers(
     let resolved_target = resolve_host_path(requested_path);
     if effective_deny_rule(rules, &resolved_target).is_some()
         || covers_denied_descendant(rules, &resolved_target).is_some()
-        || covers_review_descendant(rules, &resolved_target).is_some()
     {
         return false;
     }
@@ -545,18 +599,6 @@ fn covers_denied_descendant<'a>(
         rules,
         resolved_target,
         |rule| rule.access() == PathAccess::Deny,
-        |_| true,
-    )
-}
-
-fn covers_review_descendant<'a>(
-    rules: &'a [PathAccessRule],
-    resolved_target: &Path,
-) -> Option<&'a PathAccessRule> {
-    strict_descendant_rule(
-        rules,
-        resolved_target,
-        PathAccessRule::review_required,
         |_| true,
     )
 }
@@ -641,6 +683,12 @@ fn is_product_readonly_write_target(rules: &[PathAccessRule], requested_path: &P
     !writable_beats_ro
 }
 
+fn is_product_private_target(rules: &[PathAccessRule], target: &Path) -> bool {
+    let resolved_target = resolve_host_path(target);
+    effective_deny_rule(rules, &resolved_target)
+        .is_some_and(|rule| rule.source() == PathAccessRuleSource::ProductPrivate)
+}
+
 fn deepest_matching_rule<'a>(
     rules: &'a [PathAccessRule],
     resolved_target: &Path,
@@ -658,17 +706,9 @@ fn path_matches_resolved(resolved_target: &Path, rule_path: &Path) -> bool {
 }
 
 fn normalize_path_rules(rules: Vec<PathAccessRule>) -> Vec<PathAccessRule> {
-    let has_review = rules.iter().any(PathAccessRule::review_required);
-    let mut action_rules = Vec::new();
     let mut merged =
         std::collections::BTreeMap::<PathBuf, (PathAccess, PathAccessRuleSource)>::new();
     for rule in rules {
-        if rule.review_required()
-            || (has_review && rule.source() == PathAccessRuleSource::PermissionReview)
-        {
-            action_rules.push(rule);
-            continue;
-        }
         let access = rule.access();
         let key = resolve_host_path(rule.path());
         let entry = merged.entry(key).or_insert((access, rule.source()));
@@ -678,7 +718,6 @@ fn normalize_path_rules(rules: Vec<PathAccessRule>) -> Vec<PathAccessRule> {
         .into_iter()
         .map(|(path, (access, source))| PathAccessRule::new(path, access, source))
         .collect::<Vec<_>>();
-    rules.extend(action_rules);
     rules.sort_by(|left, right| {
         path_depth(left.path())
             .cmp(&path_depth(right.path()))
@@ -693,6 +732,22 @@ fn merged_path_rule(
     right_access: PathAccess,
     right_source: PathAccessRuleSource,
 ) -> (PathAccess, PathAccessRuleSource) {
+    let left_is_hard_deny =
+        left_access == PathAccess::Deny && left_source != PathAccessRuleSource::ProductPrivate;
+    let right_is_hard_deny =
+        right_access == PathAccess::Deny && right_source != PathAccessRuleSource::ProductPrivate;
+    if left_is_hard_deny {
+        return (left_access, left_source);
+    }
+    if right_is_hard_deny {
+        return (right_access, right_source);
+    }
+    if left_access == PathAccess::Deny && right_source == PathAccessRuleSource::PermissionReview {
+        return (right_access, right_source);
+    }
+    if right_access == PathAccess::Deny && left_source == PathAccessRuleSource::PermissionReview {
+        return (left_access, left_source);
+    }
     if left_access == PathAccess::Deny {
         return (left_access, left_source);
     }

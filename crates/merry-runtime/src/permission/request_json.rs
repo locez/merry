@@ -52,6 +52,16 @@ pub(crate) fn permissioned_action_json(action: &PermissionedAction) -> Value {
             "cwd": intent.cwd(),
             "summary": intent.summary(),
         }),
+        PermissionedAction::FileRead { path } => json!({
+            "kind": "file_read",
+            "path": path,
+            "summary": action.summary(),
+        }),
+        PermissionedAction::FileWrite { paths } => json!({
+            "kind": "file_write",
+            "paths": paths,
+            "summary": action.summary(),
+        }),
     }
 }
 

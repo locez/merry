@@ -45,20 +45,25 @@ auto_fallback = "ask"
 
 [permissions]
 # Global config is user-trusted. readonly_paths and readwrite_paths add trees
-# outside the workspace, on top of the built-in baseline. deny_paths,
-# review_paths, and paths are rejected: the sandbox cannot withhold a
-# subdirectory of an allowed path. Project-local config must not silently
-# authorize host-wide access.
+# outside the workspace, on top of the built-in baseline. deny_paths and paths
+# are rejected: the sandbox cannot withhold a subdirectory of an allowed path.
+# Project-local config must not silently authorize host-wide access.
 #
-# Omitted network is on. A sandboxed action can request network, and that
-# request still goes through permission_mode. network = false rejects the
-# request before review, and approval cannot open it. This does not restrict
-# Merry's model or MCP connections, and --sandbox off does not use this limit.
-# network = true
+# Three-state capability policies: "deny", "ask" (default), or "allow".
+# Legacy booleans remain supported (network: true -> "ask", false -> "deny";
+# host integrations: true -> "allow", false -> "ask").
+#
+# network controls outbound network access for sandboxed actions:
+#   "ask"   (default) actions can request network and go through permission_mode
+#   "allow" preauthorizes outbound network for sandboxed actions
+#   "deny"  rejects network requests before review; approval cannot open it
+# This does not restrict Merry's model or MCP connections.
+# network = "ask"
 
-# Optional host integrations. When the endpoint exists, ordinary sandboxed
-# actions use the socket without another request. An integration that is not
-# enabled here can still be requested for one action when its endpoint is visible.
+# Optional host integrations ("deny", "ask", or "allow"; default "ask"):
+#   "allow" forwards the validated socket to ordinary sandboxed actions
+#   "ask"   allows an action to request the integration for permission review
+#   "deny"  rejects requests before review
 #
 # ssh_agent grants the agent socket and, when they exist, ~/.ssh/known_hosts
 # and known_hosts2 read-only. It does not grant private keys, ~/.ssh/config, or
@@ -66,9 +71,9 @@ auto_fallback = "ask"
 # pubring.gpg read-only, and sets GNUPGHOME. Private keys, trustdb, and gpg.conf
 # stay off the list. A keyboxd database is reported instead of being granted.
 # dbus is the session bus, including Secret Service.
-# ssh_agent = true
-# gpg_agent = true
-# dbus = true
+# ssh_agent = "ask"
+# gpg_agent = "ask"
+# dbus = "ask"
 
 readonly_paths = [
   "/etc",

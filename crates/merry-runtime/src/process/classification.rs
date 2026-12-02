@@ -23,17 +23,15 @@ pub use windows_shell::{
 #[cfg(feature = "bash-ast")]
 mod bash_ast;
 mod git;
-mod host_path;
 mod shell;
+mod triggers;
 mod windows_shell;
 
-use git::{
-    git_invocation_is_forbidden, is_git_metadata_write_argv, is_read_only_git_command,
-    shell_script_contains_git_metadata_write,
+pub use triggers::{
+    ActionReviewTrigger, classify_process_action_review_triggers, summarize_action_review_triggers,
 };
-use host_path::{
-    has_windows_drive_prefix, is_explicit_host_path_token, shell_script_contains_host_path,
-};
+
+use git::{git_invocation_is_forbidden, is_read_only_git_command};
 
 impl AcceptedLocalWorkspaceProcessAdmission {
     pub(crate) fn matches_intent(self, intent: &ProcessActionIntent) -> bool {
@@ -437,8 +435,14 @@ const FORBIDDEN_PROCESS_EXECUTABLES: &[&str] = &[
 /// and operands that wipe a tree still do. An unparsed shell mention of `rm`
 /// stays under review because the flags are not reliable there.
 fn rm_invocation_requires_review(argv: &[String]) -> bool {
+    rm_review_target(argv).is_some()
+}
+
+/// Returns `Some(target_summary)` when an `rm` invocation requires review.
+pub(super) fn rm_review_target(argv: &[String]) -> Option<Option<String>> {
     let mut operands = Vec::new();
     let mut end_of_flags = false;
+    let mut recursive = false;
     for argument in argv.iter().skip(1) {
         if !end_of_flags && argument == "--" {
             end_of_flags = true;
@@ -446,16 +450,21 @@ fn rm_invocation_requires_review(argv: &[String]) -> bool {
         }
         if !end_of_flags && argument.starts_with('-') {
             if rm_flag_requires_review(argument) {
-                return true;
+                recursive = true;
             }
             continue;
         }
         operands.push(argument.as_str());
     }
-    operands.is_empty()
+    if recursive
+        || operands.is_empty()
         || operands
             .iter()
             .any(|operand| rm_operand_requires_review(operand))
+    {
+        return Some(operands.first().map(|target| (*target).to_owned()));
+    }
+    None
 }
 
 fn rm_flag_requires_review(flag: &str) -> bool {
@@ -541,6 +550,7 @@ pub(crate) fn required_process_permission_profile_id(
 ///
 /// Unknown commands are still admitted by the configured sandbox runner;
 /// only the explicit high-risk classification triggers this second gate.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn requires_process_action_review(intent: &ProcessActionIntent) -> bool {
     matches!(
@@ -549,24 +559,10 @@ pub(crate) fn requires_process_action_review(intent: &ProcessActionIntent) -> bo
     )
 }
 
-/// Returns whether an unrestricted host process explicitly names a filesystem
-/// path that is outside the validated workspace-relative command shape.
-///
-/// This is a review signal only. The host runner has no mount boundary, so an
-/// approval here cannot be treated as an operating-system capability grant.
-pub(crate) fn requires_host_process_path_review(intent: &ProcessActionIntent) -> bool {
-    if let Some(shell_input) = shell_like_process_input_from_argv(intent.argv()) {
-        return shell_script_contains_git_metadata_write(shell_input.kind(), shell_input.script())
-            || shell_script_contains_host_path(shell_input.kind(), shell_input.script())
-            || intent
-                .argv()
-                .first()
-                .is_some_and(|argument| is_explicit_host_path_token(argument));
-    }
-
-    is_git_metadata_write_argv(intent.argv())
-        || intent
-            .argv()
-            .iter()
-            .any(|argument| is_explicit_host_path_token(argument))
+fn has_windows_drive_prefix(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || matches!(bytes[2], b'\\' | b'/'))
 }

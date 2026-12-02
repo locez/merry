@@ -99,6 +99,10 @@ pub(crate) struct SandboxLaunch {
     #[serde(default)]
     read_only_overrides: Vec<String>,
     #[serde(default)]
+    approved_private_read_only: Vec<String>,
+    #[serde(default)]
+    approved_private_read_write: Vec<String>,
+    #[serde(default)]
     required_paths: Vec<String>,
 }
 
@@ -250,6 +254,8 @@ pub(crate) fn prepare_launch(
 
     let deny = denied_paths(path_rules);
     let read_only_overrides = product_read_only_paths(path_rules);
+    let (approved_private_read_only, approved_private_read_write) =
+        approved_product_private_paths(path_rules);
     let required_paths = required_permission_review_paths(required_rules, &read_only, &read_write);
     Ok(SandboxLaunch {
         program: program.clone(),
@@ -262,6 +268,8 @@ pub(crate) fn prepare_launch(
         read_write: strings_from_paths(&read_write)?,
         deny: strings_from_paths(&deny)?,
         read_only_overrides: strings_from_paths(&read_only_overrides)?,
+        approved_private_read_only: strings_from_paths(&approved_private_read_only)?,
+        approved_private_read_write: strings_from_paths(&approved_private_read_write)?,
         required_paths: strings_from_paths(&required_paths)?,
     })
 }
@@ -426,6 +434,7 @@ pub(crate) fn check_sandbox_rules(
     cwd_root: &Path,
     environment: &WorkspaceProcessEnvironment,
     path_rules: &[PathAccessRule],
+    required_rules: &[PathAccessRule],
     workspace_writable: bool,
 ) -> Result<(), ProcessRunnerError> {
     let (read_only, read_write) =
@@ -437,7 +446,19 @@ pub(crate) fn check_sandbox_rules(
         &read_write,
         path_rules,
         workspace_writable,
-    )
+    )?;
+    #[cfg(target_os = "linux")]
+    linux::ensure_required_paths_exist(
+        cwd_root,
+        environment,
+        path_rules,
+        required_rules,
+        &read_only,
+        &read_write,
+    )?;
+    #[cfg(not(target_os = "linux"))]
+    let _ = required_rules;
+    Ok(())
 }
 
 fn filesystem_grants(
@@ -479,7 +500,7 @@ fn filesystem_grants(
     );
 
     for rule in path_rules {
-        if rule.review_required() || rule.access() == PathAccess::Deny {
+        if rule.access() == PathAccess::Deny {
             continue;
         }
         let path = resolve_host_path(rule.path());
@@ -514,8 +535,7 @@ fn filesystem_grants(
 fn blocked_by_policy(path: &Path, rules: &[PathAccessRule]) -> bool {
     let path = resolve_host_path(path);
     rules.iter().any(|rule| {
-        let blocked = rule.access() == PathAccess::Deny || rule.review_required();
-        if !blocked {
+        if rule.access() != PathAccess::Deny {
             return false;
         }
         let rule_path = resolve_host_path(rule.path());
@@ -526,7 +546,7 @@ fn blocked_by_policy(path: &Path, rules: &[PathAccessRule]) -> bool {
 fn denied_paths(rules: &[PathAccessRule]) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     for rule in rules {
-        if rule.access() == PathAccess::Deny && !rule.review_required() {
+        if rule.access() == PathAccess::Deny {
             push_path(&mut paths, &resolve_host_path(rule.path()));
         }
     }
@@ -538,12 +558,60 @@ fn product_read_only_paths(rules: &[PathAccessRule]) -> Vec<PathBuf> {
     for rule in rules {
         if rule.access() == PathAccess::ReadOnly
             && rule.source() == PathAccessRuleSource::ProductReadOnly
-            && !rule.review_required()
         {
             push_path(&mut paths, &resolve_host_path(rule.path()));
         }
     }
     paths
+}
+
+fn approved_product_private_paths(rules: &[PathAccessRule]) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut ro = Vec::new();
+    let mut rw = Vec::new();
+    let private_denies = rules
+        .iter()
+        .filter(|rule| {
+            rule.access() == PathAccess::Deny
+                && rule.source() == PathAccessRuleSource::ProductPrivate
+        })
+        .map(|rule| resolve_host_path(rule.path()))
+        .collect::<Vec<_>>();
+    if private_denies.is_empty() {
+        return (ro, rw);
+    }
+    let user_denies = rules
+        .iter()
+        .filter(|rule| {
+            rule.access() == PathAccess::Deny
+                && rule.source() != PathAccessRuleSource::ProductPrivate
+        })
+        .map(|rule| resolve_host_path(rule.path()))
+        .collect::<Vec<_>>();
+    for rule in rules {
+        if rule.source() != PathAccessRuleSource::PermissionReview
+            || rule.access() == PathAccess::Deny
+        {
+            continue;
+        }
+        let path = resolve_host_path(rule.path());
+        if user_denies
+            .iter()
+            .any(|denied| path == *denied || path.starts_with(denied))
+        {
+            continue;
+        }
+        if private_denies
+            .iter()
+            .any(|denied| path == *denied || path.starts_with(denied))
+        {
+            match rule.access() {
+                PathAccess::ReadOnly => push_path(&mut ro, &path),
+                PathAccess::ReadWrite => push_path(&mut rw, &path),
+                PathAccess::Deny => {}
+            }
+        }
+    }
+    (ro, rw)
 }
 
 fn ensure_exclusions_are_enforceable(
@@ -556,8 +624,7 @@ fn ensure_exclusions_are_enforceable(
 ) -> Result<(), ProcessRunnerError> {
     let mut conflicts = Vec::new();
     for rule in rules {
-        let excludes = rule.access() == PathAccess::Deny || rule.review_required();
-        if !excludes {
+        if rule.access() != PathAccess::Deny {
             continue;
         }
         let path = resolve_host_path(rule.path());
@@ -566,25 +633,11 @@ fn ensure_exclusions_are_enforceable(
             .chain(read_only.iter())
             .find(|grant| path == **grant || path.starts_with(grant));
         if let Some(grant) = covered {
-            // An approved `PermissionReview` rule directly on a `review_paths`
-            // target is the single-action approval itself, not an unenforceable
-            // parent-directory conflict.
-            if rule.review_required()
-                && grant == &path
-                && rules.iter().any(|candidate| {
-                    candidate.source() == PathAccessRuleSource::PermissionReview
-                        && !candidate.review_required()
-                        && candidate.access() != PathAccess::Deny
-                        && resolve_host_path(candidate.path()) == path
-                })
-            {
-                continue;
-            }
             // Respect user-requested broad grants (such as `~/.local/share` or
             // `~`) instead of refusing to start: macOS Seatbelt still denies
             // `ProductPrivate` subtrees via last-match rules, while Linux
             // Landlock cannot subtract a subdirectory from an allowed parent.
-            if rule.source() == PathAccessRuleSource::ProductPrivate && !rule.review_required() {
+            if rule.source() == PathAccessRuleSource::ProductPrivate {
                 tracing::warn!(
                     private_path = %path.display(),
                     allowed_path = %grant.display(),
@@ -629,14 +682,11 @@ fn sandbox_rule_conflict(
             rules,
             workspace_writable
         ),
-        conflict_fix(rule, path, grant, workspace, rules, workspace_writable)
+        conflict_fix(path, grant, workspace, workspace_writable)
     )
 }
 
 fn blocked_rule_label(rule: &PathAccessRule, path: &Path) -> String {
-    if rule.review_required() {
-        return format!("review_paths entry `{}`", path.display());
-    }
     match rule.source() {
         PathAccessRuleSource::TrustedGlobalConfig => {
             format!("deny_paths entry `{}`", path.display())
@@ -668,11 +718,10 @@ fn allowed_directory_label(
             grant.display()
         );
     }
-    if let Some(rule) = rules.iter().find(|rule| {
-        !rule.review_required()
-            && rule.access() != PathAccess::Deny
-            && resolve_host_path(rule.path()) == grant
-    }) {
+    if let Some(rule) = rules
+        .iter()
+        .find(|rule| rule.access() != PathAccess::Deny && resolve_host_path(rule.path()) == grant)
+    {
         return match (rule.source(), rule.access()) {
             (PathAccessRuleSource::TrustedGlobalConfig, PathAccess::ReadWrite) => {
                 format!("readwrite_paths entry `{}`", grant.display())
@@ -719,42 +768,17 @@ fn allowed_directory_label(
     format!("allowed directory `{}`", grant.display())
 }
 
-fn conflict_fix(
-    rule: &PathAccessRule,
-    path: &Path,
-    grant: &Path,
-    workspace: &Path,
-    rules: &[PathAccessRule],
-    workspace_writable: bool,
-) -> String {
-    let key = if rule.review_required() {
-        "review_paths"
-    } else {
-        "deny_paths"
-    };
+fn conflict_fix(path: &Path, grant: &Path, workspace: &Path, workspace_writable: bool) -> String {
     if grant == resolve_host_path(workspace) {
         let reason = if workspace_writable {
             "The workspace stays writable, so a path inside it cannot be blocked."
         } else {
             "The workspace is granted read-only, so a path inside it cannot be blocked."
         };
-        return format!("Remove `{}` from {key}. {reason}", path.display());
-    }
-    let parent_is_configured_write = rules.iter().any(|candidate| {
-        candidate.source() == PathAccessRuleSource::TrustedGlobalConfig
-            && candidate.access() == PathAccess::ReadWrite
-            && !candidate.review_required()
-            && resolve_host_path(candidate.path()) == grant
-    });
-    if rule.review_required() && parent_is_configured_write {
-        return format!(
-            "Remove `{}` from review_paths, or remove `{}` from readwrite_paths.",
-            path.display(),
-            grant.display()
-        );
+        return format!("Remove `{}` from deny_paths. {reason}", path.display());
     }
     format!(
-        "Remove `{}` from {key}. It has to be outside `{}`.",
+        "Remove `{}` from deny_paths. It has to be outside `{}`.",
         path.display(),
         grant.display()
     )
@@ -768,7 +792,6 @@ fn required_permission_review_paths(
     let mut required = Vec::new();
     for rule in rules {
         if rule.source() != PathAccessRuleSource::PermissionReview
-            || rule.review_required()
             || rule.access() == PathAccess::Deny
         {
             continue;

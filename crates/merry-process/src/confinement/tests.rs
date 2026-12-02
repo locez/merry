@@ -605,7 +605,7 @@ fn gpg_agent_grants_only_validated_native_socket_never_auxiliary_sockets() {
 }
 
 #[test]
-fn seatbelt_profile_allows_direct_approved_write_on_product_readonly_with_review_paths() {
+fn seatbelt_profile_allows_direct_approved_write_on_product_readonly() {
     let environment =
         WorkspaceProcessEnvironment::new("/usr/bin", "/home/alice", "/tmp").expect("environment");
     let config_dir = PathBuf::from("/home/alice/.config/merry");
@@ -626,12 +626,6 @@ fn seatbelt_profile_allows_direct_approved_write_on_product_readonly_with_review
             PathAccess::Deny,
             PathAccessRuleSource::ProductPrivate,
         ),
-        PathAccessRule::new(
-            PathBuf::from("/srv/reviewed-other"),
-            PathAccess::ReadOnly,
-            PathAccessRuleSource::TrustedGlobalConfig,
-        )
-        .with_review_required(),
     ];
     let launch = prepare_launch(
         &sample_intent(),
@@ -642,7 +636,7 @@ fn seatbelt_profile_allows_direct_approved_write_on_product_readonly_with_review
         &[],
         true,
     )
-    .expect("direct approved write on ProductReadOnly with unrelated review_paths");
+    .expect("direct approved write on ProductReadOnly");
 
     let profile = super::seatbelt::profile(&launch);
     let deny_config_write = profile
@@ -656,6 +650,49 @@ fn seatbelt_profile_allows_direct_approved_write_on_product_readonly_with_review
         .expect("providers re-denied last");
     assert!(allow_config_write > deny_config_write);
     assert!(deny_providers > allow_config_write);
+}
+
+#[test]
+fn seatbelt_profile_reallows_explicitly_approved_child_inside_product_private() {
+    let environment =
+        WorkspaceProcessEnvironment::new("/usr/bin", "/home/alice", "/tmp").expect("environment");
+    let providers_dir = PathBuf::from("/home/alice/.local/share/merry/providers");
+    let providers_toml = providers_dir.join("providers.toml");
+    let rules = [
+        PathAccessRule::new(
+            providers_dir,
+            PathAccess::Deny,
+            PathAccessRuleSource::ProductPrivate,
+        ),
+        PathAccessRule::new(
+            providers_toml,
+            PathAccess::ReadOnly,
+            PathAccessRuleSource::PermissionReview,
+        ),
+    ];
+    let launch = prepare_launch(
+        &sample_intent(),
+        Path::new("/workspace/merry"),
+        &environment,
+        false,
+        &rules,
+        &[],
+        true,
+    )
+    .expect("approved child inside ProductPrivate should prepare cleanly");
+
+    let profile = super::seatbelt::profile(&launch);
+    let deny_providers = profile
+        .rfind("(deny file-read* (subpath \"/home/alice/.local/share/merry/providers\"))")
+        .expect("providers dir stays denied");
+    let allow_child = profile
+        .rfind("(allow file-read* (subpath \"/home/alice/.local/share/merry/providers/providers.toml\"))")
+        .expect("approved child re-allowed after providers deny");
+    assert!(allow_child > deny_providers);
+    assert!(
+        !profile.contains("(allow file-write* (subpath \"/home/alice/.local/share/merry/providers/providers.toml\"))"),
+        "read-only approval must not grant write access"
+    );
 }
 
 #[test]

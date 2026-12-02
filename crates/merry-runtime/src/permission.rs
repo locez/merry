@@ -5,8 +5,8 @@
 //! action may instead request capabilities discovered from its durable result.
 //! Runtime owns admission and executes the exact process action after approval.
 
-use crate::{PathAccess, ProcessActionIntent};
-use merry_core::{CoreError, PendingToolCall, ToolName};
+use crate::{ActionReviewTrigger, PathAccess, ProcessActionIntent};
+use merry_core::{ApprovalScope, CoreError, PendingToolCall, ToolName};
 use merry_llm::FinishReason;
 use serde::{Deserialize, Serialize};
 use std::{future::Future, pin::Pin};
@@ -161,12 +161,16 @@ impl RecordedPermissionDecision {
         request: &PermissionRequest,
         decision: &PermissionAdmissionDecision,
     ) -> Self {
-        let PermissionedAction::Process(intent) = request.action();
+        let command = match request.action() {
+            PermissionedAction::Process(intent) => crate::shell_command_for_argv(intent.argv()),
+            PermissionedAction::FileRead { path } => format!("read_file {path}"),
+            PermissionedAction::FileWrite { paths } => format!("apply_patch {}", paths.join(", ")),
+        };
         Self {
             source: decision.review().source(),
             approved: decision.is_approved(),
             tool_name: request.tool_name().as_str().to_owned(),
-            command: crate::shell_command_for_argv(intent.argv()),
+            command,
             requested_json: request_json::requested_capabilities_json(request.requested())
                 .to_string(),
         }
@@ -321,6 +325,10 @@ impl RequestedPathCapability {
 pub enum PermissionedAction {
     /// Execute one validated process intent.
     Process(ProcessActionIntent),
+    /// Read a file outside the current workspace access policy via an in-process tool.
+    FileRead { path: String },
+    /// Create, update, or delete file(s) outside the current workspace access policy via an in-process tool.
+    FileWrite { paths: Vec<String> },
 }
 
 impl PermissionedAction {
@@ -328,13 +336,17 @@ impl PermissionedAction {
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Process(_) => "process",
+            Self::FileRead { .. } => "file_read",
+            Self::FileWrite { .. } => "file_write",
         }
     }
 
     #[must_use]
-    pub fn summary(&self) -> &str {
+    pub fn summary(&self) -> String {
         match self {
-            Self::Process(intent) => intent.summary(),
+            Self::Process(intent) => intent.summary().to_owned(),
+            Self::FileRead { path } => format!("read {path}"),
+            Self::FileWrite { paths } => format!("write {}", paths.join(", ")),
         }
     }
 }
@@ -349,6 +361,8 @@ pub struct PermissionRequest {
     action: PermissionedAction,
     review_context: Vec<PermissionReviewContextEntry>,
     review_only: bool,
+    protected_target: bool,
+    triggers: Vec<ActionReviewTrigger>,
 }
 
 impl PermissionRequest {
@@ -370,6 +384,14 @@ impl PermissionRequest {
         }
 
         let requested = normalize_requested_capabilities(requested)?;
+        let triggers = match &action {
+            PermissionedAction::Process(intent) => {
+                crate::process::classify_process_action_review_triggers(intent)
+            }
+            PermissionedAction::FileRead { .. } | PermissionedAction::FileWrite { .. } => {
+                Vec::new()
+            }
+        };
 
         Ok(Self {
             tool_call_id: call.id().clone(),
@@ -379,12 +401,22 @@ impl PermissionRequest {
             action,
             review_context,
             review_only: false,
+            protected_target: false,
+            triggers,
         })
     }
 
-    /// Creates a review-only request for a high-risk action.
+    /// Marks this request as targeting a built-in Merry protected path so
+    /// approvals remain single-action (`Once`) and default to `Deny` in UIs.
+    #[must_use]
+    pub(crate) const fn with_protected_target(mut self) -> Self {
+        self.protected_target = true;
+        self
+    }
+
+    /// Creates a review-only request for a high-risk action with structured triggers.
     ///
-    /// Unlike a capability request, this does not grant or retain any
+    /// Unlike a capability request, this does not grant a filesystem or network
     /// capability. It reuses the same admission source to review the exact
     /// action before a separately configured runner executes it.
     pub(crate) fn for_action_review(
@@ -392,6 +424,7 @@ impl PermissionRequest {
         reason: impl Into<String>,
         action: PermissionedAction,
         review_context: Vec<PermissionReviewContextEntry>,
+        triggers: Vec<ActionReviewTrigger>,
     ) -> Self {
         Self {
             tool_call_id: call.id().clone(),
@@ -401,6 +434,8 @@ impl PermissionRequest {
             action,
             review_context,
             review_only: true,
+            protected_target: false,
+            triggers,
         }
     }
 
@@ -422,6 +457,56 @@ impl PermissionRequest {
     #[must_use]
     pub fn requested(&self) -> &[RequestedCapability] {
         &self.requested
+    }
+
+    /// Returns structured action-review triggers associated with this request.
+    #[must_use]
+    pub fn triggers(&self) -> &[ActionReviewTrigger] {
+        &self.triggers
+    }
+
+    /// Returns whether this request is eligible for [`ApprovalScope::Session`]
+    /// retention under Merry's hard security rules.
+    ///
+    /// Destructive, remote-git, privilege, nested-shell, and unparseable
+    /// triggers are strictly once-only. Requests that touch `.git` metadata
+    /// paths are also once-only.
+    #[must_use]
+    pub fn allows_session_scope(&self) -> bool {
+        if self.protected_target {
+            return false;
+        }
+        if self
+            .triggers
+            .iter()
+            .any(|trigger| !trigger.is_session_grantable())
+        {
+            return false;
+        }
+        if self.requested.iter().any(|capability| {
+            matches!(
+                capability,
+                RequestedCapability::Path(path) if is_git_metadata_path_str(path.path())
+            )
+        }) {
+            return false;
+        }
+        !self.requested.is_empty() || !self.triggers.is_empty()
+    }
+
+    /// Returns whether this request is classified as high-risk (and should
+    /// default to `Deny` in interactive review UIs).
+    #[must_use]
+    pub fn is_high_risk(&self) -> bool {
+        self.protected_target
+            || self.triggers.iter().any(ActionReviewTrigger::is_high_risk)
+            || self.requested.iter().any(|capability| {
+                matches!(capability, RequestedCapability::HostIntegration(_))
+                    || matches!(
+                        capability,
+                        RequestedCapability::Path(path) if is_git_metadata_path_str(path.path())
+                    )
+            })
     }
 
     /// Returns whether this request asks for network capability.
@@ -498,12 +583,20 @@ pub enum PermissionAdmissionDecision {
 impl PermissionAdmissionDecision {
     #[must_use]
     pub fn approved(rationale: impl Into<String>) -> Self {
-        Self::Approved(PermissionAdmissionReview::new(
-            PermissionAdmissionReviewSource::Host,
-            PermissionReviewRisk::Unknown,
-            PermissionUserAuthorization::Unknown,
-            rationale,
-        ))
+        Self::approved_with_scope(ApprovalScope::Once, rationale)
+    }
+
+    #[must_use]
+    pub fn approved_with_scope(scope: ApprovalScope, rationale: impl Into<String>) -> Self {
+        Self::Approved(
+            PermissionAdmissionReview::new(
+                PermissionAdmissionReviewSource::Host,
+                PermissionReviewRisk::Unknown,
+                PermissionUserAuthorization::Unknown,
+                rationale,
+            )
+            .with_approval_scope(scope),
+        )
     }
 
     pub(crate) fn approved_existing_grant() -> Self {
@@ -534,6 +627,13 @@ impl PermissionAdmissionDecision {
             Self::Approved(review) | Self::Denied(review) => review,
         }
     }
+
+    pub(crate) fn approval_scope(&self) -> ApprovalScope {
+        match self {
+            Self::Approved(review) => review.approval_scope(),
+            Self::Denied(_) => ApprovalScope::Once,
+        }
+    }
 }
 
 /// Metadata for one admission decision.
@@ -543,6 +643,7 @@ pub struct PermissionAdmissionReview {
     risk: PermissionReviewRisk,
     user_authorization: PermissionUserAuthorization,
     rationale: String,
+    approval_scope: ApprovalScope,
 }
 
 impl PermissionAdmissionReview {
@@ -557,7 +658,20 @@ impl PermissionAdmissionReview {
             risk,
             user_authorization,
             rationale: rationale.into(),
+            approval_scope: ApprovalScope::Once,
         }
+    }
+
+    #[must_use]
+    pub(crate) const fn with_approval_scope(mut self, scope: ApprovalScope) -> Self {
+        self.approval_scope = scope;
+        self
+    }
+
+    /// Returns the requested/effective lifetime scope for this approval.
+    #[must_use]
+    pub const fn approval_scope(&self) -> ApprovalScope {
+        self.approval_scope
     }
 
     #[must_use]
@@ -855,6 +969,12 @@ pub enum PermissionAdmissionError {
         #[from]
         source: CoreError,
     },
+}
+
+fn is_git_metadata_path_str(path: &str) -> bool {
+    std::path::Path::new(path)
+        .components()
+        .any(|component| matches!(component, std::path::Component::Normal(name) if name == ".git"))
 }
 
 #[cfg(test)]

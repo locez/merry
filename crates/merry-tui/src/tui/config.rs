@@ -63,9 +63,30 @@ pub(crate) fn settings_defaults_from_tui_config(
     if let Some(tier) = provider.generation().service_tier() {
         service_tiers.insert(provider_alias.clone(), tier);
     }
-    let network_allowed = match config.process() {
-        TuiProcessConfig::Local { options, .. } => options.network_requests_allowed(),
-        TuiProcessConfig::Custom(_) | TuiProcessConfig::Disabled => true,
+    let (network_policy, ssh_agent, gpg_agent, dbus) = match config.process() {
+        TuiProcessConfig::Local { options, .. } => {
+            let integration_policy = |target: merry::permissions::HostIntegration| {
+                if options.host_integrations().contains(&target) {
+                    merry::permissions::CapabilityPolicy::Allow
+                } else if options.denied_host_integrations().contains(&target) {
+                    merry::permissions::CapabilityPolicy::Deny
+                } else {
+                    merry::permissions::CapabilityPolicy::Ask
+                }
+            };
+            (
+                options.network_policy(),
+                integration_policy(merry::permissions::HostIntegration::SshAgent),
+                integration_policy(merry::permissions::HostIntegration::GpgAgent),
+                integration_policy(merry::permissions::HostIntegration::SessionBus),
+            )
+        }
+        TuiProcessConfig::Custom(_) | TuiProcessConfig::Disabled => (
+            merry::permissions::CapabilityPolicy::Ask,
+            merry::permissions::CapabilityPolicy::Ask,
+            merry::permissions::CapabilityPolicy::Ask,
+            merry::permissions::CapabilityPolicy::Ask,
+        ),
     };
     merry_app::preferences::TuiSettingsDefaults {
         theme_preset: ui.theme.preset.unwrap_or_default(),
@@ -89,7 +110,10 @@ pub(crate) fn settings_defaults_from_tui_config(
         sandbox: config.process().default_sandbox_mode(),
         permission_mode: config.permission_mode(),
         auto_fallback: config.auto_fallback(),
-        network_allowed,
+        network_policy,
+        ssh_agent,
+        gpg_agent,
+        dbus,
         ..merry_app::preferences::TuiSettingsDefaults::default()
     }
 }

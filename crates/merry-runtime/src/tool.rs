@@ -13,6 +13,7 @@
 pub use executor::{
     ToolActionPreflight, ToolActionProposalFuture, ToolActionProposalResult, ToolExecutionContext,
     ToolExecutionError, ToolExecutionResult, ToolExecutor, ToolExecutorFuture,
+    ToolPermissionRequirement,
 };
 pub use outcome::ToolExecutionOutcome;
 pub(crate) use outcome::ToolResultContent;

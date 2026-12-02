@@ -6,7 +6,7 @@ use crate::{
         DEFAULT_MOUSE_SCROLL_LINES, HeaderItemKind, TextSizingMode, ThemePreset,
     },
 };
-use merry::permissions::HostIntegration;
+use merry::permissions::{CapabilityPolicy, HostIntegration};
 use merry::providers::OpenAiProtocol;
 use merry::providers::{ReasoningEffort, ServiceTier};
 use std::collections::BTreeMap;
@@ -61,10 +61,10 @@ pub struct TuiSettingsDefaults {
     pub permission_mode: PermissionMode,
     pub auto_fallback: AutoFallback,
     pub explicit_cli_flags: TuiFlagOverrides,
-    pub network_allowed: bool,
-    pub ssh_agent: bool,
-    pub gpg_agent: bool,
-    pub dbus: bool,
+    pub network_policy: CapabilityPolicy,
+    pub ssh_agent: CapabilityPolicy,
+    pub gpg_agent: CapabilityPolicy,
+    pub dbus: CapabilityPolicy,
 }
 
 impl Default for TuiSettingsDefaults {
@@ -123,10 +123,10 @@ impl Default for TuiSettingsDefaults {
             permission_mode: PermissionMode::default(),
             auto_fallback: AutoFallback::default(),
             explicit_cli_flags: TuiFlagOverrides::default(),
-            network_allowed: true,
-            ssh_agent: false,
-            gpg_agent: false,
-            dbus: false,
+            network_policy: CapabilityPolicy::Ask,
+            ssh_agent: CapabilityPolicy::Ask,
+            gpg_agent: CapabilityPolicy::Ask,
+            dbus: CapabilityPolicy::Ask,
         }
     }
 }
@@ -205,7 +205,6 @@ impl TuiSettingsDefaults {
         let max_parallel_tool_calls = config
             .max_parallel_tool_calls()?
             .map_or(DEFAULT_MAX_PARALLEL_TOOL_CALLS, std::num::NonZeroUsize::get);
-        let integrations = config.host_integrations();
         Ok(Self {
             theme_preset,
             transparent_background,
@@ -250,10 +249,10 @@ impl TuiSettingsDefaults {
             permission_mode: cli_defaults.permission_mode().unwrap_or_default(),
             auto_fallback: cli_defaults.auto_fallback().unwrap_or_default(),
             explicit_cli_flags: TuiFlagOverrides::default(),
-            network_allowed: config.network_requests_allowed(),
-            ssh_agent: integrations.contains(&HostIntegration::SshAgent),
-            gpg_agent: integrations.contains(&HostIntegration::GpgAgent),
-            dbus: integrations.contains(&HostIntegration::SessionBus),
+            network_policy: config.network_policy(),
+            ssh_agent: config.host_integration_policy(HostIntegration::SshAgent),
+            gpg_agent: config.host_integration_policy(HostIntegration::GpgAgent),
+            dbus: config.host_integration_policy(HostIntegration::SessionBus),
         })
     }
 

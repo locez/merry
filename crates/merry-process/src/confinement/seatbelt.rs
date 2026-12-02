@@ -86,6 +86,18 @@ pub(crate) fn profile(launch: &SandboxLaunch) -> String {
             lines.push(format!("(deny file-write* (subpath {escaped}))"));
         }
     }
+    // Re-allow single-action user-approved targets inside built-in
+    // `ProductPrivate` subtrees (never broader parents, never user-configured
+    // hard denies) so the user retains final authority on macOS Seatbelt.
+    for path in &launch.approved_private_read_only {
+        let escaped = quote(path);
+        lines.push(format!("(allow file-read* (subpath {escaped}))"));
+    }
+    for path in &launch.approved_private_read_write {
+        let escaped = quote(path);
+        lines.push(format!("(allow file-read* (subpath {escaped}))"));
+        lines.push(format!("(allow file-write* (subpath {escaped}))"));
+    }
     lines.join("\n")
 }
 

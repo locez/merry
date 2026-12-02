@@ -248,7 +248,7 @@ mod sandbox_tests {
         }));
         let _ = parent_session
             .permissioned_factory()
-            .runner_for(&grant_request);
+            .runner_for_decision(&grant_request, merry_core::ApprovalScope::Session);
 
         let child_session = backend
             .new_session_with(
@@ -343,7 +343,7 @@ mod sandbox_tests {
         }));
         let _ = child_session
             .permissioned_factory()
-            .runner_for(&child_grant_request);
+            .runner_for_decision(&child_grant_request, merry_core::ApprovalScope::Session);
         assert_eq!(
             parent_view
                 .snapshot()
@@ -394,7 +394,7 @@ mod sandbox_tests {
         }));
         let _ = initial_session
             .permissioned_factory()
-            .runner_for(&pre_reload_grant);
+            .runner_for_decision(&pre_reload_grant, merry_core::ApprovalScope::Session);
         assert_eq!(
             shared_permission_view
                 .snapshot()
@@ -428,6 +428,12 @@ mod sandbox_tests {
             .expect("background id")
             .clone();
         assert_eq!(initial_control.list().len(), 1);
+        let live_access_policy =
+            initial_session.live_workspace_access_policy(workspace.path(), true);
+        assert!(
+            live_access_policy.is_restricted(),
+            "isolated backend starts with an active WorkspaceAccessPolicy"
+        );
 
         let host_session = backend
             .replace(
@@ -436,6 +442,10 @@ mod sandbox_tests {
                 ProcessBackendOptions::new(),
             )
             .expect("live replace to host should succeed");
+        assert!(
+            !live_access_policy.is_restricted(),
+            "live swap to Host must disable WorkspaceAccessPolicy on the shared handle"
+        );
         assert_eq!(
             host_session.admission().sandbox_profile(),
             merry_runtime::LocalWorkspaceProcessSandboxProfile::Host
@@ -475,6 +485,10 @@ mod sandbox_tests {
                 ProcessBackendOptions::new(),
             )
             .expect("live replace back to isolated should succeed");
+        assert!(
+            live_access_policy.is_restricted(),
+            "live swap back to Isolated must re-enable WorkspaceAccessPolicy on the shared handle"
+        );
         assert_eq!(
             restored_session.admission().sandbox_profile(),
             merry_runtime::LocalWorkspaceProcessSandboxProfile::LocalWorkspace
@@ -483,7 +497,7 @@ mod sandbox_tests {
         // Grants recorded after reload flow through the same view held by child factories.
         let _ = restored_session
             .permissioned_factory()
-            .runner_for(&pre_reload_grant);
+            .runner_for_decision(&pre_reload_grant, merry_core::ApprovalScope::Session);
         let child_after_restore = backend
             .new_session_with(
                 crate::ProcessSessionRequest::new()

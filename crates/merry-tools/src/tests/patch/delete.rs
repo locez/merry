@@ -79,6 +79,7 @@ fn apply_patch_delete_proposal_and_execution_match() {
         &tools.state,
         ApplyPatchInput { patch },
         Some(proposed),
+        &[],
         &|| false,
     )
     .expect("uncancelled workspace patch should not return cancellation");

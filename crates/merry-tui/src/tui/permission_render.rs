@@ -279,26 +279,37 @@ fn build_body_lines(
         Span::styled(view.cwd.clone(), text_style),
     ]));
 
-    // 2. CAPABILITIES (pills)
-    if !view.capabilities.is_empty() || view.review_only {
+    // 2. CAPABILITIES & TRIGGERS (pills)
+    if !view.capabilities.is_empty() || !view.triggers.is_empty() || view.review_only {
         lines.push(Line::default());
         lines.push(Line::from(Span::styled("CAPABILITIES", label_style)));
-        let pills: Vec<(String, Style)> = if !view.capabilities.is_empty() {
-            view.capabilities
-                .iter()
-                .map(|cap| {
-                    (
-                        format!("[{}]", cap.chip_label()),
-                        capability_style(state, cap),
-                    )
-                })
-                .collect()
-        } else {
-            vec![(
+        let mut pills: Vec<(String, Style)> = view
+            .capabilities
+            .iter()
+            .map(|cap| {
+                (
+                    format!("[{}]", cap.chip_label()),
+                    capability_style(state, cap),
+                )
+            })
+            .collect();
+        for trigger in &view.triggers {
+            let slot = if trigger.is_high_risk() {
+                SemanticColor::Error
+            } else {
+                SemanticColor::Warning
+            };
+            pills.push((
+                format!("[{}]", trigger.summary()),
+                semantic_style(state, slot).add_modifier(Modifier::BOLD),
+            ));
+        }
+        if pills.is_empty() && view.review_only {
+            pills.push((
                 "[action review]".to_owned(),
                 semantic_style(state, SemanticColor::Warning).add_modifier(Modifier::BOLD),
-            )]
-        };
+            ));
+        }
         push_wrapped_pills(&mut lines, pills, width);
     }
 

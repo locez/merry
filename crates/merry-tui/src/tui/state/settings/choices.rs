@@ -4,8 +4,8 @@ use super::{
     BRAND_MARKS, COMPACTION_STRATEGIES, COPY_BUTTON_POSITIONS, SUBAGENT_LIMIT_BEHAVIORS,
     TEXT_SIZINGS, TuiState, brand_mark_label,
     permissions::{
-        AUTO_FALLBACKS, PERMISSION_MODES, SANDBOX_MODES, auto_fallback_label,
-        permission_mode_label, sandbox_label,
+        AUTO_FALLBACKS, CAPABILITY_POLICIES, PERMISSION_MODES, SANDBOX_MODES, auto_fallback_label,
+        capability_policy_label, permission_mode_label, sandbox_label,
     },
     roles::{ROLE_MAX_TURNS, ROLE_TIMEOUTS},
     text_sizing_label,
@@ -441,6 +441,22 @@ impl TuiState {
                     })
                     .collect(),
             ),
+            SettingItem::PermissionNetwork => Some(capability_policy_choices(
+                self.preferences.permissions.network,
+                self.settings_defaults.network_policy,
+            )),
+            SettingItem::PermissionSshAgent => Some(capability_policy_choices(
+                self.preferences.permissions.ssh_agent,
+                self.settings_defaults.ssh_agent,
+            )),
+            SettingItem::PermissionGpgAgent => Some(capability_policy_choices(
+                self.preferences.permissions.gpg_agent,
+                self.settings_defaults.gpg_agent,
+            )),
+            SettingItem::PermissionDbus => Some(capability_policy_choices(
+                self.preferences.permissions.dbus,
+                self.settings_defaults.dbus,
+            )),
             _ => None,
         }
     }
@@ -633,6 +649,34 @@ impl TuiState {
                 self.preferences.permissions.auto_fallback = mode;
                 true
             }
+            SettingItem::PermissionNetwork => {
+                let Some(&policy) = CAPABILITY_POLICIES.get(index) else {
+                    return false;
+                };
+                self.preferences.permissions.network = policy;
+                true
+            }
+            SettingItem::PermissionSshAgent => {
+                let Some(&policy) = CAPABILITY_POLICIES.get(index) else {
+                    return false;
+                };
+                self.preferences.permissions.ssh_agent = policy;
+                true
+            }
+            SettingItem::PermissionGpgAgent => {
+                let Some(&policy) = CAPABILITY_POLICIES.get(index) else {
+                    return false;
+                };
+                self.preferences.permissions.gpg_agent = policy;
+                true
+            }
+            SettingItem::PermissionDbus => {
+                let Some(&policy) = CAPABILITY_POLICIES.get(index) else {
+                    return false;
+                };
+                self.preferences.permissions.dbus = policy;
+                true
+            }
             _ => false,
         };
         if changed {
@@ -675,4 +719,23 @@ impl TuiState {
                 .map(Some)
         }
     }
+}
+
+fn capability_policy_choices(
+    current: Option<merry::permissions::CapabilityPolicy>,
+    inherited: merry::permissions::CapabilityPolicy,
+) -> Vec<SettingChoice> {
+    CAPABILITY_POLICIES
+        .into_iter()
+        .map(|policy| {
+            let label = policy.map_or_else(
+                || format!("Inherit ({})", capability_policy_label(inherited)),
+                |value| capability_policy_label(value).to_owned(),
+            );
+            SettingChoice {
+                label,
+                current: current == policy,
+            }
+        })
+        .collect()
 }

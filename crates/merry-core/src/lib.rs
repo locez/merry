@@ -1,5 +1,6 @@
 //! Shared Merry protocol types and runtime contracts.
 
+pub mod access;
 pub mod error;
 pub mod event;
 pub mod host_paths;
@@ -16,6 +17,7 @@ pub mod tool_catalog;
 pub mod trajectory;
 pub mod usage;
 
+pub use access::{ApprovalScope, CapabilityPolicy};
 pub use error::CoreError;
 pub use event::{ErrorInfo, MerryErrorDomain, MerryErrorInfo, MerryRetryability};
 pub use host_paths::HostPathPolicy;

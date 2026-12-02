@@ -154,7 +154,10 @@ fn settings_permissions_toggles_respect_cli_flag_precedence_and_keep_config_only
         ControllerEffect::ApplyRuntimePreferences(_)
     ));
     assert!(!render_to_text(&state, 104, 28).contains("Next session ·"));
-    assert_eq!(state.preferences().permissions.ssh_agent, Some(true));
+    assert_eq!(
+        state.preferences().permissions.ssh_agent,
+        Some(merry::permissions::CapabilityPolicy::Deny)
+    );
     let _ = handle_key_event(
         KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
         &mut state,

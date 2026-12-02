@@ -9,9 +9,11 @@ use crate::{
     config::{
         BrandMarkMode, CopyButtonPosition, HeaderItemKind, MAX_MAX_READING_WIDTH,
         MAX_MOUSE_SCROLL_LINES, MIN_MAX_READING_WIDTH, ProviderAlias, TextSizingMode, ThemePreset,
+        deserialize_opt_integration_policy, deserialize_opt_network_policy,
     },
 };
 use merry::coding::SubagentLimitBehavior;
+use merry::permissions::CapabilityPolicy;
 use merry::providers::{ModelName, ReasoningEffort, ServiceTier};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -148,14 +150,30 @@ pub struct TuiPermissionPreferences {
     pub permission_mode: Option<PermissionMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_fallback: Option<AutoFallback>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub network: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ssh_agent: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gpg_agent: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dbus: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_network_policy"
+    )]
+    pub network: Option<CapabilityPolicy>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_integration_policy"
+    )]
+    pub ssh_agent: Option<CapabilityPolicy>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_integration_policy"
+    )]
+    pub gpg_agent: Option<CapabilityPolicy>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_integration_policy"
+    )]
+    pub dbus: Option<CapabilityPolicy>,
 }
 
 impl TuiPermissionPreferences {

@@ -167,30 +167,15 @@ pub(super) fn parse_bash_security_analysis(script: &str) -> Option<BashSecurityA
     let mut stack = vec![root];
     let mut command_nodes = Vec::new();
     let mut env_injection = false;
-    let mut has_command_substitution = false;
-    let mut path_check_tokens = Vec::new();
 
     while let Some(node) = stack.pop() {
         match node.kind() {
             "command" => command_nodes.push(node),
-            "command_substitution" | "process_substitution" => {
-                has_command_substitution = true;
-            }
             "variable_assignment" => {
                 if let Some(key) = variable_assignment_key(node, script)
                     && is_injection_env_key(key)
                 {
                     env_injection = true;
-                }
-                if let Some(value_node) = node.child_by_field_name("value")
-                    && let Ok(text) = value_node.utf8_text(script.as_bytes())
-                {
-                    path_check_tokens.push(text.to_owned());
-                }
-            }
-            "file_redirect" => {
-                if let Some(dest) = node.child_by_field_name("destination") {
-                    path_check_tokens.push(decode_security_word(dest, script));
                 }
             }
             _ => {}
@@ -219,7 +204,6 @@ pub(super) fn parse_bash_security_analysis(script: &str) -> Option<BashSecurityA
             }
             let decoded = decode_security_word(child, script);
             if !decoded.is_empty() {
-                path_check_tokens.push(decoded.clone());
                 words.push(decoded);
             }
         }
@@ -234,8 +218,6 @@ pub(super) fn parse_bash_security_analysis(script: &str) -> Option<BashSecurityA
     Some(BashSecurityAnalysis {
         commands,
         env_injection,
-        has_command_substitution,
-        path_check_tokens,
     })
 }
 

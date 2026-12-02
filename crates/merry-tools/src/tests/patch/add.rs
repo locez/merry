@@ -80,6 +80,7 @@ fn apply_patch_add_file_proposal_and_execution_match() {
         &tools.state,
         ApplyPatchInput { patch },
         Some(proposed_patch),
+        &[],
         &|| false,
     )
     .expect("uncancelled workspace patch should not return cancellation");

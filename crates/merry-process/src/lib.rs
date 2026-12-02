@@ -6,6 +6,7 @@
 //! platform can replace the concrete backend without changing coding
 //! composition or runtime call sites.
 
+mod backend;
 mod baseline;
 mod callback_runner;
 #[cfg(all(feature = "sandbox", any(target_os = "linux", target_os = "macos")))]
@@ -18,6 +19,9 @@ mod host_path;
 mod host_resources;
 mod process_runner;
 
+pub use backend::{
+    LiveProcessBackend, LocalProcessBackend, UnrestrictedPermissionedProcessRunnerFactory,
+};
 pub use baseline::{default_development_path_rules, default_development_path_rules_with_env};
 pub use callback_runner::{
     CallbackBackgroundSupervisor, CallbackProcessExecutor, CallbackProcessOutput,
@@ -39,11 +43,11 @@ pub use process_runner::{
     WorkspaceProcessEnvironment, WorkspaceProcessRunner, WorkspaceProcessRunnerFactory,
 };
 
-use merry_core::HostPathPolicy;
+use merry_core::{CapabilityPolicy, HostPathPolicy};
 use merry_runtime::{
     AcceptedLocalWorkspaceProcessAdmission, HostIntegration, PathAccess, PathAccessRule,
-    PathAccessRuleSource, PermissionRequest, PermissionedProcessRunnerFactory, ProcessRunner,
-    ProcessRunnerError, ProcessSessionPermissionView,
+    PathAccessRuleSource, PermissionedProcessRunnerFactory, ProcessRunner, ProcessRunnerError,
+    ProcessSessionPermissionView,
 };
 use std::{
     ffi::OsString,
@@ -109,6 +113,10 @@ pub struct ProcessSession {
     runner: Arc<dyn ProcessRunner>,
     permissioned_factory: Arc<dyn PermissionedProcessRunnerFactory>,
     permission_view: Option<ProcessSessionPermissionView>,
+    session_permissions: Option<ProcessSessionPermissions>,
+    static_path_rules: Vec<PathAccessRule>,
+    workspace_writable: bool,
+    live_access_policy: Option<merry_runtime::LiveWorkspaceAccessPolicy>,
 }
 
 impl ProcessSession {
@@ -129,6 +137,10 @@ impl ProcessSession {
             runner,
             permissioned_factory,
             permission_view: None,
+            session_permissions: None,
+            static_path_rules: Vec::new(),
+            workspace_writable: true,
+            live_access_policy: None,
         }
     }
 
@@ -138,6 +150,38 @@ impl ProcessSession {
     #[must_use]
     pub fn with_permission_view(mut self, view: ProcessSessionPermissionView) -> Self {
         self.permission_view = Some(view);
+        self
+    }
+
+    /// Attaches the shared session-scoped capability store owned by this session.
+    #[must_use]
+    pub fn with_session_permissions(mut self, permissions: ProcessSessionPermissions) -> Self {
+        self.permission_view = Some(permissions.view());
+        self.session_permissions = Some(permissions);
+        self
+    }
+
+    /// Attaches the static path rules and workspace writability backing this
+    /// session so in-process workspace tools share the same access policy.
+    #[must_use]
+    pub fn with_access_policy_inputs(
+        mut self,
+        static_path_rules: Vec<PathAccessRule>,
+        workspace_writable: bool,
+    ) -> Self {
+        self.static_path_rules = static_path_rules;
+        self.workspace_writable = workspace_writable;
+        self
+    }
+
+    /// Attaches a live access-policy handle shared with a [`LiveProcessBackend`]
+    /// so mid-session sandbox toggles update in-process file tools atomically.
+    #[must_use]
+    pub fn with_live_access_policy(
+        mut self,
+        policy: merry_runtime::LiveWorkspaceAccessPolicy,
+    ) -> Self {
+        self.live_access_policy = Some(policy);
         self
     }
 
@@ -165,15 +209,67 @@ impl ProcessSession {
     pub fn permission_view(&self) -> Option<ProcessSessionPermissionView> {
         self.permission_view.clone()
     }
+
+    /// Returns the shared session-scoped capability store, when backed by one.
+    #[must_use]
+    pub fn session_permissions(&self) -> Option<ProcessSessionPermissions> {
+        self.session_permissions.clone()
+    }
+
+    /// Builds a unified [`merry_runtime::WorkspaceAccessPolicy`] sharing this
+    /// session's static rules and live session-scoped grants.
+    #[must_use]
+    pub fn workspace_access_policy(
+        &self,
+        workspace_root: &Path,
+        workspace_writable: bool,
+    ) -> merry_runtime::WorkspaceAccessPolicy {
+        let mut policy = merry_runtime::WorkspaceAccessPolicy::new(
+            workspace_root,
+            self.workspace_writable && workspace_writable,
+        )
+        .with_static_rules(self.static_path_rules.iter().cloned());
+        if let Some(view) = self.permission_view.clone() {
+            policy = policy.with_session_permissions(view);
+        }
+        policy
+    }
+
+    /// Returns the live [`merry_runtime::LiveWorkspaceAccessPolicy`] backing
+    /// this session.
+    ///
+    /// Sessions produced by [`LiveProcessBackend`] share its live handle so
+    /// mid-session sandbox toggles update `read_file` and `apply_patch`
+    /// atomically. Static sessions return a fixed handle initialized to `None`
+    /// in unrestricted host mode or `Some(policy)` in isolated sandbox mode.
+    #[must_use]
+    pub fn live_workspace_access_policy(
+        &self,
+        workspace_root: &Path,
+        workspace_writable: bool,
+    ) -> merry_runtime::LiveWorkspaceAccessPolicy {
+        if let Some(live) = &self.live_access_policy {
+            return live.clone();
+        }
+        if self.admission.sandbox_profile()
+            == merry_runtime::LocalWorkspaceProcessSandboxProfile::Host
+        {
+            merry_runtime::LiveWorkspaceAccessPolicy::new(None)
+        } else {
+            merry_runtime::LiveWorkspaceAccessPolicy::new(Some(
+                self.workspace_access_policy(workspace_root, workspace_writable),
+            ))
+        }
+    }
 }
 
 /// Request options for deriving a scoped [`ProcessSession`] from a [`ProcessBackend`].
 #[derive(Debug, Clone)]
 pub struct ProcessSessionRequest {
-    workspace_root: Option<PathBuf>,
-    workspace_writable: bool,
-    inherited_permissions: Option<ProcessSessionPermissionView>,
-    extra_path_rules: Vec<PathAccessRule>,
+    pub(crate) workspace_root: Option<PathBuf>,
+    pub(crate) workspace_writable: bool,
+    pub(crate) inherited_permissions: Option<ProcessSessionPermissionView>,
+    pub(crate) extra_path_rules: Vec<PathAccessRule>,
 }
 
 impl Default for ProcessSessionRequest {
@@ -299,27 +395,30 @@ pub trait ProcessBackend: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct ProcessBackendOptions {
     /// Trusted filesystem rules installed for isolated actions.
-    path_rules: Vec<PathAccessRule>,
-    /// Isolated-session capability ceiling, not a grant to an ordinary runner.
-    network_requests_allowed: bool,
+    pub(crate) path_rules: Vec<PathAccessRule>,
+    /// Three-state policy for outbound network capability (`deny`, `ask`, `allow`).
+    pub(crate) network_policy: CapabilityPolicy,
     /// When false, the workspace itself is readable and not writable.
-    workspace_writable: bool,
-    /// Host integrations the embedding application authorizes for isolated actions.
-    host_integrations: Vec<HostIntegration>,
-    gpg_agent_sockets: Option<GpgAgentSockets>,
+    pub(crate) workspace_writable: bool,
+    /// Host integrations pre-authorized (`allow`) by the embedding application.
+    pub(crate) host_integrations: Vec<HostIntegration>,
+    /// Host integrations hard-blocked (`deny`) by the embedding application.
+    pub(crate) denied_host_integrations: Vec<HostIntegration>,
+    pub(crate) gpg_agent_sockets: Option<GpgAgentSockets>,
     /// Environment assignments validated and applied by the host backend.
-    environment_overrides: Vec<(OsString, OsString)>,
+    pub(crate) environment_overrides: Vec<(OsString, OsString)>,
     /// Environment variable isolation policy stripped from every child process.
-    env_isolation: ProcessEnvIsolation,
+    pub(crate) env_isolation: ProcessEnvIsolation,
 }
 
 impl Default for ProcessBackendOptions {
     fn default() -> Self {
         Self {
             path_rules: Vec::new(),
-            network_requests_allowed: true,
+            network_policy: CapabilityPolicy::Ask,
             workspace_writable: true,
             host_integrations: Vec::new(),
+            denied_host_integrations: Vec::new(),
             gpg_agent_sockets: None,
             environment_overrides: Vec::new(),
             env_isolation: ProcessEnvIsolation::default(),
@@ -393,14 +492,25 @@ impl ProcessBackendOptions {
         self
     }
 
+    /// Sets the three-state network policy (`deny`, `ask`, or `allow`).
+    #[must_use]
+    pub fn with_network_policy(mut self, policy: CapabilityPolicy) -> Self {
+        self.network_policy = policy;
+        self
+    }
+
     /// Sets whether isolated process sessions may request network capability.
     ///
-    /// Defaults to true, which still requires approval for each action. False
-    /// rejects network requests before review. Explicit host execution is not
-    /// isolated and is not restricted by this ceiling.
+    /// `true` maps to [`CapabilityPolicy::Ask`]; `false` maps to
+    /// [`CapabilityPolicy::Deny`]. Use [`Self::with_network_policy`] to
+    /// pre-authorize network via [`CapabilityPolicy::Allow`].
     #[must_use]
     pub fn with_network_requests_allowed(mut self, allowed: bool) -> Self {
-        self.network_requests_allowed = allowed;
+        self.network_policy = if allowed {
+            CapabilityPolicy::Ask
+        } else {
+            CapabilityPolicy::Deny
+        };
         self
     }
 
@@ -413,22 +523,45 @@ impl ProcessBackendOptions {
         self
     }
 
-    /// Sets host integrations the embedding application authorizes.
-    ///
-    /// The embedding application owns this decision; the backend treats the
-    /// listed integrations as part of the ordinary action baseline instead of
-    /// requiring a per-action request for them. Merry's CLI derives the list
-    /// from user-trusted global configuration, which preauthorizes the inner
-    /// action sandbox; project-local configuration never does. Endpoint
-    /// validation and path policy still apply per action, so a `deny_paths`
-    /// entry can keep a listed integration masked when it is not inside a
-    /// broader grant.
+    /// Sets host integrations pre-authorized (`allow`) by the embedding application.
     #[must_use]
     pub fn with_host_integrations(
         mut self,
         host_integrations: impl IntoIterator<Item = HostIntegration>,
     ) -> Self {
         self.host_integrations = host_integrations.into_iter().collect();
+        self.denied_host_integrations
+            .retain(|denied| !self.host_integrations.contains(denied));
+        self
+    }
+
+    /// Sets host integrations hard-denied (`deny`) by the embedding application.
+    #[must_use]
+    pub fn with_denied_host_integrations(
+        mut self,
+        denied: impl IntoIterator<Item = HostIntegration>,
+    ) -> Self {
+        self.denied_host_integrations = denied.into_iter().collect();
+        self.host_integrations
+            .retain(|allowed| !self.denied_host_integrations.contains(allowed));
+        self
+    }
+
+    /// Sets the three-state policy for one host integration (`deny`, `ask`, `allow`).
+    #[must_use]
+    pub fn with_host_integration_policy(
+        mut self,
+        integration: HostIntegration,
+        policy: CapabilityPolicy,
+    ) -> Self {
+        self.host_integrations.retain(|item| *item != integration);
+        self.denied_host_integrations
+            .retain(|item| *item != integration);
+        match policy {
+            CapabilityPolicy::Allow => self.host_integrations.push(integration),
+            CapabilityPolicy::Deny => self.denied_host_integrations.push(integration),
+            CapabilityPolicy::Ask => {}
+        }
         self
     }
 
@@ -463,10 +596,16 @@ impl ProcessBackendOptions {
         &self.path_rules
     }
 
-    /// Returns whether isolated sessions may request, not preauthorize, network access.
+    /// Returns the configured three-state network policy.
     #[must_use]
-    pub fn network_requests_allowed(&self) -> bool {
-        self.network_requests_allowed
+    pub const fn network_policy(&self) -> CapabilityPolicy {
+        self.network_policy
+    }
+
+    /// Returns whether isolated sessions allow network requests (`ask` or `allow`).
+    #[must_use]
+    pub const fn network_requests_allowed(&self) -> bool {
+        self.network_policy.allows_requests()
     }
 
     /// Returns host integrations already approved by the embedding application.
@@ -475,485 +614,16 @@ impl ProcessBackendOptions {
         &self.host_integrations
     }
 
+    /// Returns host integrations hard-denied by the embedding application.
+    #[must_use]
+    pub fn denied_host_integrations(&self) -> &[HostIntegration] {
+        &self.denied_host_integrations
+    }
+
     /// Returns the validated environment assignments applied by the backend.
     #[must_use]
     pub fn environment_overrides(&self) -> &[(OsString, OsString)] {
         &self.environment_overrides
-    }
-}
-
-/// Current local host-process backend.
-///
-/// The backend owns the current host implementation choice. Its public
-/// session contract is intentionally independent of that choice, so adding a
-/// platform-specific backend does not change coding profile or runtime APIs.
-#[derive(Clone)]
-pub struct LocalProcessBackend {
-    new_session: Arc<dyn Fn() -> ProcessSession + Send + Sync>,
-    new_session_with: Arc<
-        dyn Fn(ProcessSessionRequest) -> Result<ProcessSession, ProcessBackendError> + Send + Sync,
-    >,
-}
-
-impl LocalProcessBackend {
-    /// Creates a fixed backend from one already constructed session.
-    ///
-    /// This is intended for trusted adapters and deterministic test fixtures.
-    /// Platform-selected production backends should use [`Self::new`] so the
-    /// admission is created together with the concrete enforcement strategy.
-    #[must_use]
-    pub fn from_session(session: ProcessSession) -> Self {
-        let child_session = session.clone();
-        let scoped_session = session;
-        Self {
-            new_session: Arc::new(move || child_session.clone()),
-            new_session_with: Arc::new(move |_request| Ok(scoped_session.clone())),
-        }
-    }
-
-    #[cfg(test)]
-    fn from_parts(
-        admission: AcceptedLocalWorkspaceProcessAdmission,
-        runner: Arc<dyn ProcessRunner>,
-        permissioned_factory: Arc<dyn PermissionedProcessRunnerFactory>,
-    ) -> Self {
-        Self::from_session(ProcessSession::from_parts(
-            admission,
-            runner,
-            permissioned_factory,
-        ))
-    }
-
-    /// Creates a platform-selected local process backend.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`ProcessBackendError`] when the selected backend cannot be
-    /// configured or the requested isolated behavior is unavailable.
-    pub fn new(
-        workspace_root: impl Into<PathBuf>,
-        mode: ProcessBackendMode,
-        options: ProcessBackendOptions,
-    ) -> Result<Self, ProcessBackendError> {
-        Self::new_with_shared_state(workspace_root, mode, options, None, None)
-    }
-
-    fn new_with_shared_state(
-        workspace_root: impl Into<PathBuf>,
-        mode: ProcessBackendMode,
-        options: ProcessBackendOptions,
-        shared_background: Option<crate::process_runner::BackgroundSupervisor>,
-        shared_permissions: Option<ProcessSessionPermissions>,
-    ) -> Result<Self, ProcessBackendError> {
-        match mode {
-            ProcessBackendMode::Host => Self::unrestricted_with_shared_state(
-                workspace_root,
-                options,
-                shared_background,
-                shared_permissions,
-            ),
-            ProcessBackendMode::Isolated => Self::sandboxed_with_shared_state(
-                workspace_root,
-                options,
-                shared_background,
-                shared_permissions,
-            ),
-        }
-    }
-
-    /// Creates the current host-process implementation without an inner
-    /// operating-system sandbox.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`ProcessBackendError::Runner`] when an environment override
-    /// cannot be validated by the host runner.
-    pub fn unrestricted(
-        workspace_root: impl Into<PathBuf>,
-        options: ProcessBackendOptions,
-    ) -> Result<Self, ProcessBackendError> {
-        Self::unrestricted_with_shared_state(workspace_root, options, None, None)
-    }
-
-    fn unrestricted_with_shared_state(
-        workspace_root: impl Into<PathBuf>,
-        options: ProcessBackendOptions,
-        shared_background: Option<crate::process_runner::BackgroundSupervisor>,
-        shared_permissions: Option<ProcessSessionPermissions>,
-    ) -> Result<Self, ProcessBackendError> {
-        let workspace_root = workspace_root.into();
-        let environment_overrides = options.environment_overrides;
-        let env_isolation = options.env_isolation;
-        let mut runner = TokioProcessRunner::new_at_workspace_root(workspace_root.clone())
-            .with_env_isolation(env_isolation.clone())?
-            .with_environment_overrides(environment_overrides.clone())?;
-        if let Some(background) = shared_background {
-            runner = runner.with_background(background);
-        }
-        let runner = Arc::new(runner);
-        let permissioned_factory = Arc::new(UnrestrictedPermissionedProcessRunnerFactory::new(
-            Arc::clone(&runner) as Arc<dyn ProcessRunner>,
-        ));
-        let mut default_session = ProcessSession::from_parts(
-            AcceptedLocalWorkspaceProcessAdmission::accept_host(),
-            runner,
-            permissioned_factory,
-        );
-        if let Some(permissions) = shared_permissions {
-            default_session = default_session.with_permission_view(permissions.view());
-        }
-        let fallback_session = default_session.clone();
-        Ok(Self {
-            new_session: Arc::new(move || default_session.clone()),
-            new_session_with: Arc::new(move |request| {
-                let Some(root_override) = request.workspace_root else {
-                    return Ok(fallback_session.clone());
-                };
-                let runner = Arc::new(
-                    TokioProcessRunner::new_at_workspace_root(root_override)
-                        .with_env_isolation(env_isolation.clone())?
-                        .with_environment_overrides(environment_overrides.clone())?,
-                );
-                let permissioned_factory =
-                    Arc::new(UnrestrictedPermissionedProcessRunnerFactory::new(
-                        Arc::clone(&runner) as Arc<dyn ProcessRunner>,
-                    ));
-                Ok(ProcessSession::from_parts(
-                    AcceptedLocalWorkspaceProcessAdmission::accept_host(),
-                    runner,
-                    permissioned_factory,
-                ))
-            }),
-        })
-    }
-
-    /// Creates the current isolated local-process implementation.
-    ///
-    /// On Linux, each action is confined with Landlock and, unless that action
-    /// was granted network, a seccomp filter. On macOS, each action is confined
-    /// with a Seatbelt profile. Other targets return
-    /// [`ProcessBackendError::UnsupportedIsolation`].
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`ProcessBackendError`] when the workspace or sandbox
-    /// environment is invalid, a configured path cannot be enforced, or this
-    /// target has no isolated backend.
-    pub fn sandboxed(
-        workspace_root: impl Into<PathBuf>,
-        options: ProcessBackendOptions,
-    ) -> Result<Self, ProcessBackendError> {
-        Self::sandboxed_with_shared_state(workspace_root, options, None, None)
-    }
-}
-
-#[cfg(all(feature = "sandbox", any(target_os = "linux", target_os = "macos")))]
-impl LocalProcessBackend {
-    fn sandboxed_with_shared_state(
-        workspace_root: impl Into<PathBuf>,
-        options: ProcessBackendOptions,
-        shared_background: Option<crate::process_runner::BackgroundSupervisor>,
-        shared_permissions: Option<ProcessSessionPermissions>,
-    ) -> Result<Self, ProcessBackendError> {
-        let workspace_root = workspace_root.into();
-        let mut environment = WorkspaceProcessEnvironment::from_current_process()
-            .with_host_integrations(options.host_integrations)
-            .with_env_isolation(options.env_isolation)?
-            .with_overrides(options.environment_overrides)?
-            .validate_for_workspace(&workspace_root)?;
-        if let Some(sockets) = options.gpg_agent_sockets {
-            environment = environment.with_gpg_agent_sockets(sockets);
-        }
-        let mut rules_runner =
-            WorkspaceProcessRunner::new_at_workspace_root(workspace_root.clone())
-                .with_environment(environment.clone())
-                .with_path_rules(options.path_rules.iter().cloned());
-        if !options.workspace_writable {
-            rules_runner = rules_runner.read_only_workspace();
-        }
-        rules_runner.ensure_sandbox_rules()?;
-        Ok(Self::from_sandboxed_parts(
-            workspace_root,
-            environment,
-            options.path_rules,
-            options.network_requests_allowed,
-            options.workspace_writable,
-            shared_background,
-            shared_permissions,
-        ))
-    }
-
-    fn from_sandboxed_parts(
-        workspace_root: PathBuf,
-        environment: WorkspaceProcessEnvironment,
-        path_rules: Vec<PathAccessRule>,
-        network_requests_allowed: bool,
-        workspace_writable: bool,
-        shared_background: Option<crate::process_runner::BackgroundSupervisor>,
-        shared_permissions: Option<ProcessSessionPermissions>,
-    ) -> Self {
-        let child_workspace_root = workspace_root.clone();
-        let child_environment = environment.clone();
-        let child_path_rules = path_rules.clone();
-        let scoped_workspace_root = workspace_root;
-        let scoped_environment = environment;
-        let scoped_path_rules = path_rules;
-        Self {
-            new_session: Arc::new(move || {
-                Self::sandboxed_session(
-                    &child_workspace_root,
-                    &child_environment,
-                    &child_path_rules,
-                    network_requests_allowed,
-                    workspace_writable,
-                    shared_permissions.clone().unwrap_or_default(),
-                    shared_background.clone().unwrap_or_default(),
-                )
-            }),
-            new_session_with: Arc::new(move |request| {
-                let target_root = request
-                    .workspace_root
-                    .as_deref()
-                    .unwrap_or(&scoped_workspace_root);
-                // Intersection: a scoped session can narrow a writable backend
-                // to read-only, never widen a read-only backend to writable.
-                let effective_writable = workspace_writable && request.workspace_writable;
-                let session_permissions = match request.inherited_permissions.as_ref() {
-                    Some(view) => ProcessSessionPermissions::from_inherited_view(view)?,
-                    None => ProcessSessionPermissions::new(),
-                };
-                let mut combined_rules =
-                    Vec::with_capacity(scoped_path_rules.len() + request.extra_path_rules.len());
-                combined_rules.extend(scoped_path_rules.iter().cloned());
-                combined_rules.extend(request.extra_path_rules);
-                let validated_env = if request.workspace_root.is_some() {
-                    scoped_environment
-                        .clone()
-                        .validate_for_workspace(target_root)?
-                } else {
-                    scoped_environment.clone()
-                };
-                if request.workspace_root.is_some() || !combined_rules.is_empty() {
-                    let mut rules_runner =
-                        WorkspaceProcessRunner::new_at_workspace_root(target_root)
-                            .with_environment(validated_env.clone())
-                            .with_path_rules(combined_rules.iter().cloned());
-                    if !effective_writable {
-                        rules_runner = rules_runner.read_only_workspace();
-                    }
-                    rules_runner.ensure_sandbox_rules()?;
-                }
-                Ok(Self::sandboxed_session(
-                    target_root,
-                    &validated_env,
-                    &combined_rules,
-                    network_requests_allowed,
-                    effective_writable,
-                    session_permissions,
-                    crate::process_runner::BackgroundSupervisor::new(),
-                ))
-            }),
-        }
-    }
-
-    fn sandboxed_session(
-        workspace_root: &Path,
-        environment: &WorkspaceProcessEnvironment,
-        path_rules: &[PathAccessRule],
-        network_requests_allowed: bool,
-        workspace_writable: bool,
-        session_permissions: ProcessSessionPermissions,
-        background: crate::process_runner::BackgroundSupervisor,
-    ) -> ProcessSession {
-        let permission_view = session_permissions.view();
-        let mut runner = WorkspaceProcessRunner::new_at_workspace_root(workspace_root)
-            .with_environment(environment.clone())
-            .with_path_rules(path_rules.iter().cloned())
-            .with_background(background.clone());
-        let mut permissioned_factory =
-            WorkspaceProcessRunnerFactory::new_at_workspace_root(workspace_root)
-                .with_environment(environment.clone())
-                .with_path_rules(path_rules.iter().cloned())
-                .with_network_requests_allowed(network_requests_allowed)
-                .with_background(background);
-        if !workspace_writable {
-            runner = runner.read_only_workspace();
-            permissioned_factory = permissioned_factory.read_only_workspace();
-        }
-        let runner = runner.with_session_permissions(session_permissions.clone());
-        let permissioned_factory =
-            permissioned_factory.with_session_permissions(session_permissions);
-        ProcessSession::from_parts(
-            AcceptedLocalWorkspaceProcessAdmission::accept_local_workspace(),
-            Arc::new(runner),
-            Arc::new(permissioned_factory),
-        )
-        .with_permission_view(permission_view)
-    }
-}
-
-#[cfg(not(all(feature = "sandbox", any(target_os = "linux", target_os = "macos"))))]
-impl LocalProcessBackend {
-    fn sandboxed_with_shared_state(
-        workspace_root: impl Into<PathBuf>,
-        options: ProcessBackendOptions,
-        shared_background: Option<crate::process_runner::BackgroundSupervisor>,
-        shared_permissions: Option<ProcessSessionPermissions>,
-    ) -> Result<Self, ProcessBackendError> {
-        let _ = (
-            workspace_root.into(),
-            options,
-            shared_background,
-            shared_permissions,
-        );
-        Err(ProcessBackendError::UnsupportedIsolation {
-            target_os: std::env::consts::OS,
-        })
-    }
-}
-
-impl ProcessBackend for LocalProcessBackend {
-    fn new_session(&self) -> ProcessSession {
-        (self.new_session)()
-    }
-
-    fn new_session_with(
-        &self,
-        request: ProcessSessionRequest,
-    ) -> Result<ProcessSession, ProcessBackendError> {
-        (self.new_session_with)(request)
-    }
-}
-
-/// Process backend whose active mode and sandbox options can be swapped live
-/// while keeping the parent session's background process supervisor and
-/// live-updatable permission view intact.
-///
-/// Newly spawned child sessions via [`ProcessBackend::new_session_with`] read
-/// the latest swapped backend automatically, while [`Self::replace`] clears
-/// stale session-retained grants and returns a new parent [`ProcessSession`]
-/// bound to the same background supervisor and permission view so retained
-/// background processes remain inspectable/stoppable and future subagents
-/// inherit only post-reload grants.
-pub struct LiveProcessBackend {
-    state: std::sync::RwLock<LocalProcessBackend>,
-    session_background: crate::process_runner::BackgroundSupervisor,
-    session_permissions: ProcessSessionPermissions,
-}
-
-impl LiveProcessBackend {
-    /// Creates a live-swappable local process backend.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`ProcessBackendError`] when the initial backend configuration
-    /// is invalid or the requested isolated sandbox is unavailable.
-    pub fn new(
-        workspace_root: impl Into<PathBuf>,
-        mode: ProcessBackendMode,
-        options: ProcessBackendOptions,
-    ) -> Result<Self, ProcessBackendError> {
-        let session_background = crate::process_runner::BackgroundSupervisor::new();
-        let session_permissions = ProcessSessionPermissions::new();
-        let backend = LocalProcessBackend::new_with_shared_state(
-            workspace_root,
-            mode,
-            options,
-            Some(session_background.clone()),
-            Some(session_permissions.clone()),
-        )?;
-        Ok(Self {
-            state: std::sync::RwLock::new(backend),
-            session_background,
-            session_permissions,
-        })
-    }
-
-    /// Wraps a fixed process session (primarily for tests and custom adapters).
-    #[must_use]
-    pub fn from_session(session: ProcessSession) -> Self {
-        Self {
-            state: std::sync::RwLock::new(LocalProcessBackend::from_session(session)),
-            session_background: crate::process_runner::BackgroundSupervisor::new(),
-            session_permissions: ProcessSessionPermissions::new(),
-        }
-    }
-
-    /// Validates and installs a replacement backend configuration, returning a
-    /// new parent [`ProcessSession`] sharing the existing background supervisor
-    /// and a freshly cleared session permission store.
-    ///
-    /// If validation fails, the active backend and retained session permissions
-    /// remain unchanged.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`ProcessBackendError`] when the new configuration is invalid
-    /// or the requested isolated sandbox is unavailable.
-    pub fn replace(
-        &self,
-        workspace_root: impl Into<PathBuf>,
-        mode: ProcessBackendMode,
-        options: ProcessBackendOptions,
-    ) -> Result<ProcessSession, ProcessBackendError> {
-        let next = LocalProcessBackend::new_with_shared_state(
-            workspace_root,
-            mode,
-            options,
-            Some(self.session_background.clone()),
-            Some(self.session_permissions.clone()),
-        )?;
-        self.session_permissions.clear()?;
-        let next_session = next.new_session();
-        let mut guard = self
-            .state
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = next;
-        Ok(next_session)
-    }
-}
-
-impl ProcessBackend for LiveProcessBackend {
-    fn new_session(&self) -> ProcessSession {
-        self.state
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .new_session()
-    }
-
-    fn new_session_with(
-        &self,
-        request: ProcessSessionRequest,
-    ) -> Result<ProcessSession, ProcessBackendError> {
-        self.state
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .new_session_with(request)
-    }
-}
-
-/// Permissioned runner factory for the explicit host-process backend.
-///
-/// The host backend already exposes the process to the operating system, so a
-/// reviewed capability request reuses its runner. Runtime admission and action
-/// evidence remain active around the returned runner.
-#[derive(Clone)]
-pub struct UnrestrictedPermissionedProcessRunnerFactory {
-    runner: Arc<dyn ProcessRunner>,
-}
-
-impl UnrestrictedPermissionedProcessRunnerFactory {
-    /// Creates a factory that reuses the host-process runner.
-    #[must_use]
-    pub fn new(runner: Arc<dyn ProcessRunner>) -> Self {
-        Self { runner }
-    }
-}
-
-impl PermissionedProcessRunnerFactory for UnrestrictedPermissionedProcessRunnerFactory {
-    fn runner_for(&self, _request: &PermissionRequest) -> Arc<dyn ProcessRunner> {
-        Arc::clone(&self.runner)
     }
 }
 

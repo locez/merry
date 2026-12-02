@@ -1,6 +1,6 @@
 use crate::process::{
     ProcessActionIntent, ProcessEnvPolicy, ProcessIntentClass, classify_process_intent,
-    requires_host_process_path_review, requires_process_action_review,
+    requires_process_action_review,
 };
 
 fn intent_for(argv: &[&str]) -> ProcessActionIntent {
@@ -102,21 +102,6 @@ fn shell_forbidden_classification_ignores_non_executable_arguments_and_catches_n
 }
 
 #[test]
-fn shell_host_process_path_review_allows_read_only_git_and_urls() {
-    for argv in [
-        &["bash", "-lc", "git diff --cached 2>&1 | head -n 20"][..],
-        &["bash", "-lc", "curl -sI https://example.com"][..],
-    ] {
-        let intent = intent_for(argv);
-        assert!(
-            !requires_host_process_path_review(&intent),
-            "read-only git or network URL should not trigger host path review: {:?}",
-            intent.argv()
-        );
-    }
-}
-
-#[test]
 fn tree_sitter_bash_analysis_detects_env_injection_and_ignores_comments_or_quoted_literals() {
     for argv in [
         &["bash", "-lc", "LD_PRELOAD=/tmp/evil.so cargo test"][..],
@@ -139,12 +124,12 @@ fn tree_sitter_bash_analysis_detects_env_injection_and_ignores_comments_or_quote
 
     for argv in [
         &["bash", "-lc", "echo '$(literal not executed)'"][..],
-        &["bash", "-lc", "git status # comment mentioning /etc/hosts"][..],
+        &["bash", "-lc", "git status # comment mentioning rm -rf"][..],
     ] {
         let intent = intent_for(argv);
         assert!(
-            !requires_host_process_path_review(&intent),
-            "single-quoted literals and comments must not trigger host path review: {:?}",
+            !requires_process_action_review(&intent),
+            "single-quoted literals and comments must not trigger action review: {:?}",
             intent.argv()
         );
     }

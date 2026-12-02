@@ -1,24 +1,46 @@
 use crate::process::{
-    ProcessActionIntent, ProcessEnvPolicy, ProcessIntentClass, ProcessPermissionProfileId,
-    classify_process_intent, is_low_risk_process_action_intent, is_safe_cargo_package_token,
-    required_process_permission_profile_id, requires_host_process_path_review,
-    requires_process_action_review,
+    ActionReviewTrigger, ProcessActionIntent, ProcessEnvPolicy, ProcessIntentClass,
+    ProcessPermissionProfileId, classify_process_action_review_triggers, classify_process_intent,
+    is_low_risk_process_action_intent, is_safe_cargo_package_token,
+    required_process_permission_profile_id, requires_process_action_review,
 };
 
 #[test]
-fn host_process_path_review_detects_external_paths_and_git_metadata_writes() {
-    let read_only_workspace_git = ProcessActionIntent::new(
-        vec!["git".to_owned(), "status".to_owned(), "--short".to_owned()],
-        None,
-        ProcessEnvPolicy::empty(),
-        None,
-        1024,
-        1024,
-    )
-    .expect("read-only workspace git intent is valid");
-    assert!(!requires_host_process_path_review(&read_only_workspace_git));
+fn git_global_overrides_and_destructive_subcommands_classify_as_high_risk_once_only() {
+    for argv in [
+        vec!["git", "-c", "core.sshCommand=evil", "commit", "-m", "wip"],
+        vec!["git", "-c", "core.pager=cat", "status"],
+        vec!["git", "--git-dir=/tmp/repo/.git", "status"],
+        vec!["git", "--work-tree=/tmp/other", "status"],
+        vec!["git", "--exec-path=/tmp/bin", "status"],
+        vec!["git", "--config-env=core.pager=PAGER", "status"],
+    ] {
+        let intent = ProcessActionIntent::new(
+            argv.into_iter().map(str::to_owned).collect(),
+            None,
+            ProcessEnvPolicy::empty(),
+            None,
+            1024,
+            1024,
+        )
+        .expect("git override intent is valid");
+        let triggers = classify_process_action_review_triggers(&intent);
+        assert!(
+            triggers.iter().any(|trigger| matches!(
+                trigger,
+                ActionReviewTrigger::PrivilegeOrEnvInjection { .. }
+            )),
+            "git global override must emit PrivilegeOrEnvInjection: {triggers:?}"
+        );
+        assert!(
+            triggers
+                .iter()
+                .all(|trigger| !trigger.is_session_grantable())
+        );
+        assert!(triggers.iter().all(ActionReviewTrigger::is_high_risk));
+    }
 
-    let workspace_git_write = ProcessActionIntent::new(
+    let checkout = ProcessActionIntent::new(
         vec![
             "git".to_owned(),
             "checkout".to_owned(),
@@ -31,74 +53,104 @@ fn host_process_path_review_detects_external_paths_and_git_metadata_writes() {
         1024,
         1024,
     )
-    .expect("workspace git write intent is valid");
-    assert!(requires_host_process_path_review(&workspace_git_write));
+    .expect("checkout intent is valid");
+    let triggers = classify_process_action_review_triggers(&checkout);
+    assert!(
+        triggers
+            .iter()
+            .any(|trigger| matches!(trigger, ActionReviewTrigger::GitDestructive { .. })),
+        "git checkout -- <path> must be classified as high-risk destructive git: {triggers:?}"
+    );
 
-    let read_only_git_branch = ProcessActionIntent::new(
-        vec![
-            "git".to_owned(),
-            "branch".to_owned(),
-            "--show-current".to_owned(),
-        ],
-        None,
-        ProcessEnvPolicy::empty(),
-        None,
-        1024,
-        1024,
-    )
-    .expect("read-only git branch intent is valid");
-    assert!(!requires_host_process_path_review(&read_only_git_branch));
-
-    let git_branch_write = ProcessActionIntent::new(
-        vec![
-            "git".to_owned(),
-            "branch".to_owned(),
-            "new-topic".to_owned(),
-        ],
-        None,
-        ProcessEnvPolicy::empty(),
-        None,
-        1024,
-        1024,
-    )
-    .expect("git branch write intent is valid");
-    assert!(requires_host_process_path_review(&git_branch_write));
-
-    for argv in [
-        vec!["cat", "/tmp/output"],
-        vec!["cp", "a", "../outside"],
-        vec!["git", "--git-dir=/pathA/.git", "status"],
-        vec!["bash", "-lc", "cat /pathA/.git/HEAD"],
-        vec!["/usr/bin/python", "-c", "print('ok')"],
+    // Small allowlist of clearly safe/reversible local git commands pass directly without review.
+    for safe_argv in [
+        vec!["git", "status", "--short"],
+        vec!["git", "diff"],
+        vec!["git", "log", "--oneline", "-5"],
+        vec!["git", "branch", "--show-current"],
+        vec!["git", "fetch"],
+        vec!["git", "add", "src/lib.rs"],
+        vec!["git", "commit", "-m", "feat: update"],
+        vec!["git", "switch", "-c", "feat/demo"],
+        vec!["git", "checkout", "-b", "feat/branch"],
+        vec!["git", "stash"],
+        vec!["git", "stash", "pop"],
+        vec!["git", "restore", "--staged", "src/lib.rs"],
+        vec!["git", "reset", "--soft", "HEAD~1"],
     ] {
         let intent = ProcessActionIntent::new(
-            argv.into_iter().map(str::to_owned).collect(),
+            safe_argv.into_iter().map(str::to_owned).collect(),
             None,
             ProcessEnvPolicy::empty(),
             None,
             1024,
             1024,
         )
-        .expect("external path intent is valid");
-        assert!(requires_host_process_path_review(&intent));
+        .expect("safe git intent");
+        assert!(
+            classify_process_action_review_triggers(&intent).is_empty(),
+            "allowlisted safe git command must not trigger review: {:?}",
+            intent.argv()
+        );
     }
 
-    for argv in [
-        vec!["bash", "-lc", "cat $HOME/output"],
-        vec!["bash", "-lc", "printf ok >~/output"],
-        vec!["bash", "-lc", "python -c 'open(\"/tmp/output\", \"w\")'"],
-        vec!["bash", "-lc", "printf '%s' \"$(pwd)\""],
+    // Non-allowlisted git commands (including `checkout HEAD <file>`, `merge`, `rebase`,
+    // `pull`, `push`) enter AI review first via non-high-risk `GitReview` so nothing
+    // outside the small safe allowlist slips past review.
+    for review_argv in [
+        vec!["git", "checkout", "main"],
+        vec!["git", "checkout", "HEAD", "README.md"],
+        vec!["git", "merge", "feat/demo"],
+        vec!["git", "rebase", "main"],
+        vec!["git", "pull"],
+        vec!["git", "push", "origin", "feat"],
     ] {
         let intent = ProcessActionIntent::new(
-            argv.into_iter().map(str::to_owned).collect(),
+            review_argv.into_iter().map(str::to_owned).collect(),
             None,
             ProcessEnvPolicy::empty(),
             None,
             1024,
             1024,
         )
-        .expect("shell path intent is valid");
-        assert!(requires_host_process_path_review(&intent));
+        .expect("review git intent");
+        let triggers = classify_process_action_review_triggers(&intent);
+        assert!(
+            matches!(triggers.as_slice(), [ActionReviewTrigger::GitReview { .. }]),
+            "non-allowlisted git command must route to GitReview: {:?} -> {triggers:?}",
+            intent.argv()
+        );
+        assert!(!triggers[0].is_high_risk());
+    }
+
+    // Obviously destructive git operations emit high-risk `GitDestructive`.
+    for destructive_argv in [
+        vec!["git", "push", "--force"],
+        vec!["git", "reset", "--hard"],
+        vec!["git", "clean", "-fd"],
+        vec!["git", "stash", "-q", "drop"],
+        vec!["git", "branch", "-D", "old"],
+        vec!["git", "checkout", "--ours", "README.md"],
+    ] {
+        let intent = ProcessActionIntent::new(
+            destructive_argv.into_iter().map(str::to_owned).collect(),
+            None,
+            ProcessEnvPolicy::empty(),
+            None,
+            1024,
+            1024,
+        )
+        .expect("destructive git intent");
+        let triggers = classify_process_action_review_triggers(&intent);
+        assert!(
+            matches!(
+                triggers.as_slice(),
+                [ActionReviewTrigger::GitDestructive { .. }]
+            ),
+            "destructive git command must emit GitDestructive: {:?} -> {triggers:?}",
+            intent.argv()
+        );
+        assert!(triggers[0].is_high_risk());
     }
 }
 
@@ -238,6 +290,8 @@ fn classifies_known_process_argv_shapes() {
         vec!["../bin/rm", "-rf", "target"],
         vec!["git", "clean", "-fd"],
         vec!["git", "reset", "--hard"],
+        vec!["git", "checkout", "--", "README.md"],
+        vec!["git", "-c", "core.fsmonitor=evil", "status"],
         vec!["bash", "-lc", "rg ProcessRunner | rm -rf target"],
         vec!["bash", "-lc", "echo $(rm -rf target)"],
         vec!["/bin/bash", "-lc", "rm -rf target"],
@@ -256,25 +310,6 @@ fn classifies_known_process_argv_shapes() {
             ProcessIntentClass::Forbidden
         );
     }
-
-    let git_checkout = ProcessActionIntent::new(
-        vec![
-            "git".to_owned(),
-            "checkout".to_owned(),
-            "--".to_owned(),
-            "README.md".to_owned(),
-        ],
-        None,
-        ProcessEnvPolicy::empty(),
-        None,
-        1024,
-        1024,
-    )
-    .expect("git checkout is a syntactically valid process intent");
-    assert_eq!(
-        classify_process_intent(&git_checkout),
-        ProcessIntentClass::Unknown
-    );
 
     for argv in [
         vec!["curl", "https://example.invalid"],
@@ -445,63 +480,6 @@ fn sp3a_low_risk_process_admission_rejects_stdin_or_env() {
     assert!(!is_low_risk_process_action_intent(&env_intent));
 }
 
-#[test]
-fn host_process_path_review_allows_read_only_git_and_network_urls_while_catching_writes() {
-    for argv in [
-        vec!["git", "diff", "--cached"],
-        vec!["git", "status", "-sb"],
-        vec!["git", "rev-parse", "HEAD"],
-        vec!["git", "log", "-n", "5", "--oneline"],
-        vec!["git", "branch", "-a"],
-        vec!["git", "remote", "-v"],
-        vec!["git", "tag", "-l"],
-        vec!["git", "stash", "list"],
-        vec!["git", "worktree", "list"],
-    ] {
-        let intent = ProcessActionIntent::new(
-            argv.into_iter().map(str::to_owned).collect(),
-            None,
-            ProcessEnvPolicy::empty(),
-            None,
-            1024,
-            1024,
-        )
-        .expect("valid process intent");
-        assert!(
-            !requires_host_process_path_review(&intent),
-            "read-only git or network URL should not trigger host path review: {:?}",
-            intent.argv()
-        );
-    }
-
-    for argv in [
-        vec!["git", "add", "Cargo.toml"],
-        vec!["git", "commit", "-m", "wip"],
-        vec!["git", "branch", "new-topic"],
-        vec!["git", "tag", "v1.0.0"],
-        vec!["git", "config", "user.name", "test"],
-        vec!["git", "-c", "core.pager=cat", "status"],
-        vec!["git", "diff", "--output=patch.diff"],
-        vec!["bash", "-lc", "curl file:///etc/passwd"],
-        vec!["bash", "-lc", "git status && git commit -m \"wip\""],
-    ] {
-        let intent = ProcessActionIntent::new(
-            argv.into_iter().map(str::to_owned).collect(),
-            None,
-            ProcessEnvPolicy::empty(),
-            None,
-            1024,
-            1024,
-        )
-        .expect("valid process intent");
-        assert!(
-            requires_host_process_path_review(&intent),
-            "git write, config override, or file URL must stay reviewed: {:?}",
-            intent.argv()
-        );
-    }
-}
-
 #[cfg(not(feature = "bash-ast"))]
 #[test]
 fn without_bash_ast_shell_wrappers_fail_closed() {
@@ -520,11 +498,10 @@ fn without_bash_ast_shell_wrappers_fail_closed() {
     );
     assert!(!crate::is_read_only_shell_process_action_intent(&intent));
     assert!(requires_process_action_review(&intent));
-    assert!(requires_host_process_path_review(&intent));
 }
 
 #[test]
-fn windows_executable_extensions_and_host_paths_are_classified() {
+fn windows_executable_extensions_are_classified() {
     for argv in [
         vec![
             "powershell.exe",
@@ -547,29 +524,6 @@ fn windows_executable_extensions_and_host_paths_are_classified() {
         assert!(
             requires_process_action_review(&intent),
             "Windows executable variant must require review: {:?}",
-            intent.argv()
-        );
-    }
-
-    for argv in [
-        vec!["rg", "secret", r"C:\Users\Alice\.ssh\id_rsa"],
-        vec!["rg", "secret", r"..\outside\file.txt"],
-        vec!["rg", "secret", r"\\fileserver\share\secret.txt"],
-        vec!["rg", "secret", r"$env:USERPROFILE\.gitconfig"],
-        vec!["rg", "secret", r"%APPDATA%\merry\config.toml"],
-    ] {
-        let intent = ProcessActionIntent::new(
-            argv.into_iter().map(str::to_owned).collect(),
-            None,
-            ProcessEnvPolicy::empty(),
-            None,
-            1024,
-            1024,
-        )
-        .expect("valid process intent");
-        assert!(
-            requires_host_process_path_review(&intent),
-            "Windows host path token must trigger host path review: {:?}",
             intent.argv()
         );
     }

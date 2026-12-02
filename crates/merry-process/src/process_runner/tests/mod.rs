@@ -8,8 +8,6 @@ pub(crate) use sandbox_execution::fixture_root;
 
 mod execution;
 #[cfg(all(feature = "sandbox", any(target_os = "linux", target_os = "macos")))]
-mod path_review;
-#[cfg(all(feature = "sandbox", any(target_os = "linux", target_os = "macos")))]
 mod permissions;
 #[cfg(all(feature = "sandbox", any(target_os = "linux", target_os = "macos")))]
 mod sandbox_execution;
@@ -39,6 +37,8 @@ pub(crate) fn permission_request(arguments: serde_json::Value) -> PermissionRequ
 
 #[cfg(all(feature = "sandbox", any(target_os = "linux", target_os = "macos")))]
 fn request_process_intent(request: &PermissionRequest) -> &ProcessActionIntent {
-    let PermissionedAction::Process(intent) = request.action();
+    let PermissionedAction::Process(intent) = request.action() else {
+        panic!("expected process action");
+    };
     intent
 }

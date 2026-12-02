@@ -1,5 +1,8 @@
-use crate::tool::{
-    ToolExecutionOutcome, patch_evidence::WorkspacePatchProposal, proposal::ActionProposal,
+use crate::{
+    PathAccessRule, PermissionedAction, RequestedCapability,
+    tool::{
+        ToolExecutionOutcome, patch_evidence::WorkspacePatchProposal, proposal::ActionProposal,
+    },
 };
 use merry_core::PendingToolCall;
 use std::{future::Future, pin::Pin};
@@ -42,6 +45,7 @@ pub type ToolActionProposalResult = Result<ToolActionPreflight, ToolExecutionErr
 pub struct ToolExecutionContext {
     pub(super) cancellation_token: CancellationToken,
     pub(super) approved_apply_patch: Option<WorkspacePatchProposal>,
+    pub(super) approved_path_grants: Vec<PathAccessRule>,
     pub(super) output_sender: Option<tokio::sync::mpsc::Sender<crate::ProcessOutputChunk>>,
 }
 
@@ -52,6 +56,7 @@ impl ToolExecutionContext {
         Self {
             cancellation_token,
             approved_apply_patch: None,
+            approved_path_grants: Vec::new(),
             output_sender: None,
         }
     }
@@ -74,8 +79,22 @@ impl ToolExecutionContext {
         self.approved_apply_patch.as_ref()
     }
 
+    /// Returns single-action path grants approved for this exact tool execution.
+    #[must_use]
+    pub fn approved_path_grants(&self) -> &[PathAccessRule] {
+        &self.approved_path_grants
+    }
+
     pub(crate) fn with_approved_apply_patch(mut self, patch: WorkspacePatchProposal) -> Self {
         self.approved_apply_patch = Some(patch);
+        self
+    }
+
+    pub(crate) fn with_approved_path_grants(
+        mut self,
+        grants: impl IntoIterator<Item = PathAccessRule>,
+    ) -> Self {
+        self.approved_path_grants.extend(grants);
         self
     }
 
@@ -99,6 +118,7 @@ impl Default for ToolExecutionContext {
         Self {
             cancellation_token: CancellationToken::new(),
             approved_apply_patch: None,
+            approved_path_grants: Vec::new(),
             output_sender: None,
         }
     }
@@ -155,16 +175,92 @@ pub enum ToolActionPreflight {
     Outcome(ToolExecutionOutcome),
 }
 
+/// Structured permission requirement raised by an in-process tool when a call
+/// targets a resource outside the current [`crate::WorkspaceAccessPolicy`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolPermissionRequirement {
+    action: PermissionedAction,
+    requested: Vec<RequestedCapability>,
+    reason: Option<String>,
+    protected_target: bool,
+}
+
+impl ToolPermissionRequirement {
+    /// Creates a new tool permission requirement.
+    #[must_use]
+    pub fn new(
+        action: PermissionedAction,
+        requested: Vec<RequestedCapability>,
+        reason: Option<String>,
+    ) -> Self {
+        Self {
+            action,
+            requested,
+            reason,
+            protected_target: false,
+        }
+    }
+
+    /// Marks this requirement as touching a built-in Merry protected path
+    /// (`providers/`, `MERRY_API_KEY_FILE`, or `config.toml` / `state/` under
+    /// workspace sandbox) so approval remains single-action (`Once`) and
+    /// defaults to `Deny` in interactive review UIs.
+    #[must_use]
+    pub const fn with_protected_target(mut self) -> Self {
+        self.protected_target = true;
+        self
+    }
+
+    /// Returns the exact planned action requiring review.
+    #[must_use]
+    pub fn action(&self) -> &PermissionedAction {
+        &self.action
+    }
+
+    /// Returns the requested capabilities needed for this action.
+    #[must_use]
+    pub fn requested(&self) -> &[RequestedCapability] {
+        &self.requested
+    }
+
+    /// Returns an optional reason describing why the capability is needed.
+    #[must_use]
+    pub fn reason(&self) -> Option<&str> {
+        self.reason.as_deref()
+    }
+
+    /// Consumes this requirement into its owned components.
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        PermissionedAction,
+        Vec<RequestedCapability>,
+        Option<String>,
+        bool,
+    ) {
+        (
+            self.action,
+            self.requested,
+            self.reason,
+            self.protected_target,
+        )
+    }
+}
+
 /// Infrastructure-level errors raised by tool executors.
 ///
-/// Use this for cancellation or infrastructure failures only. If the tool ran
-/// and produced a domain-level failure, return a failed [`ToolExecutionOutcome`]
-/// instead.
+/// Use this for cancellation, runtime-mediated permission escalations, or
+/// infrastructure failures only. If the tool ran and produced a domain-level
+/// failure, return a failed [`ToolExecutionOutcome`] instead.
 #[derive(Debug, Error)]
 pub enum ToolExecutionError {
     /// Tool execution was cancelled cooperatively.
     #[error("tool execution cancelled")]
     Cancelled,
+
+    /// Tool requires runtime permission review before accessing an external capability.
+    #[error("tool execution requires permission review")]
+    PermissionRequired(Box<ToolPermissionRequirement>),
 
     /// Tool execution could not complete because the executor infrastructure failed.
     #[error("tool execution infrastructure error: {message}")]
@@ -183,5 +279,11 @@ impl ToolExecutionError {
         Self::Infrastructure {
             message: message.into(),
         }
+    }
+
+    /// Requests runtime permission review before retrying the tool execution.
+    #[must_use]
+    pub fn permission_required(requirement: ToolPermissionRequirement) -> Self {
+        Self::PermissionRequired(Box::new(requirement))
     }
 }

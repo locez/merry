@@ -1,30 +1,37 @@
-//! Git subcommand parsing, read-only inspection, and metadata-write classification.
+//! Git subcommand parsing, safe-allowlist direct pass, and action-review trigger classification.
+//!
+//! Instead of trying to blacklist every destructive flag combination (which is
+//! impossible to enumerate completely), this module keeps a small allowlist of
+//! clearly safe, reversible local git commands that pass directly without review.
+//! Everything else enters permission review (handled by AI review first under
+//! `--permission-mode auto`, escalating to the user only when genuinely risky).
 
-#[cfg(windows)]
-use super::windows_shell::analyze_powershell_script;
-use super::{
-    is_positive_decimal, is_read_only_direct_process_argv, is_workspace_relative_file_argument,
-    shell::{ShellKind, executable_name, parse_bash_security_analysis},
-    strip_shell_command_prefixes,
-};
+use super::{is_positive_decimal, is_workspace_relative_file_argument};
 
-const FORBIDDEN_GIT_SUBCOMMANDS: &[&str] = &[
-    "add",
-    "apply",
-    "cherry-pick",
-    "clean",
-    "commit",
-    "merge",
-    "mv",
-    "pull",
-    "push",
-    "rebase",
-    "reset",
-    "restore",
-    "rm",
-    "stash",
-    "switch",
+/// Read-only git subcommands that never mutate the working tree, refs, or remotes.
+const SAFE_READ_ONLY_GIT_SUBCOMMANDS: &[&str] = &[
+    "blame",
+    "cat-file",
+    "check-ignore",
+    "describe",
+    "diff",
+    "for-each-ref",
+    "grep",
+    "log",
+    "ls-files",
+    "ls-tree",
+    "merge-base",
+    "name-rev",
+    "reflog",
+    "rev-list",
+    "rev-parse",
+    "shortlog",
+    "show",
+    "status",
 ];
+
+/// Clearly reversible local development mutations that pass directly without review.
+const SAFE_LOCAL_DEV_GIT_SUBCOMMANDS: &[&str] = &["add", "apply", "commit", "fetch", "mv", "rm"];
 
 pub(super) fn is_read_only_git_command(subcommand: &str, args: &[String]) -> bool {
     match subcommand {
@@ -76,13 +83,220 @@ fn is_read_only_git_show_args(args: &[String]) -> bool {
 }
 
 pub(super) fn git_invocation_is_forbidden(argv: &[String]) -> bool {
-    let Some((subcommand, sub_args)) = git_subcommand_and_args(argv) else {
-        return false;
-    };
-    if subcommand == "stash" && is_read_only_git_stash_args(sub_args) {
-        return false;
+    classify_git_review_trigger(argv).is_some()
+}
+
+pub(super) fn classify_git_review_trigger(
+    argv: &[String],
+) -> Option<super::triggers::ActionReviewTrigger> {
+    if let Some(override_flag) = dangerous_git_global_override(argv) {
+        return Some(
+            super::triggers::ActionReviewTrigger::PrivilegeOrEnvInjection {
+                detail: format!("git global override ({override_flag})"),
+            },
+        );
     }
-    FORBIDDEN_GIT_SUBCOMMANDS.contains(&subcommand)
+    let (subcommand, sub_args) = git_subcommand_and_args(argv)?;
+    if is_safe_direct_git_command(subcommand, sub_args) {
+        return None;
+    }
+
+    if is_obviously_destructive_git(subcommand, sub_args) {
+        return Some(super::triggers::ActionReviewTrigger::GitDestructive {
+            subcommand: subcommand.to_owned(),
+        });
+    }
+
+    Some(super::triggers::ActionReviewTrigger::GitReview {
+        subcommand: subcommand.to_owned(),
+    })
+}
+
+/// Small allowlist of obviously safe/reversible local git commands that bypass
+/// review completely. Anything outside this allowlist goes to AI review first.
+fn is_safe_direct_git_command(subcommand: &str, args: &[String]) -> bool {
+    if SAFE_READ_ONLY_GIT_SUBCOMMANDS.contains(&subcommand)
+        || SAFE_LOCAL_DEV_GIT_SUBCOMMANDS.contains(&subcommand)
+    {
+        return true;
+    }
+    match subcommand {
+        "branch" => is_safe_git_branch(args),
+        "remote" => is_safe_git_remote(args),
+        "tag" => is_safe_git_tag(args),
+        "switch" => !args
+            .iter()
+            .take_while(|arg| arg.as_str() != "--")
+            .any(|arg| {
+                matches!(arg.as_str(), "--force" | "--discard-changes" | "-C")
+                    || has_short_flag_token(arg, 'f')
+            }),
+        "checkout" => is_safe_git_checkout_create_branch(args),
+        "stash" => is_safe_git_stash(args),
+        "restore" => is_staged_only_git_restore(args),
+        "reset" => is_soft_git_reset(args),
+        _ => false,
+    }
+}
+
+fn is_safe_git_branch(args: &[String]) -> bool {
+    // Allow read-only listing and `-d` (safe merged-only delete); send `-D` / `-f` / `-m` to review.
+    let mut saw_only_safe = true;
+    for arg in args {
+        if matches!(
+            arg.as_str(),
+            "--show-current"
+                | "--list"
+                | "--all"
+                | "--remotes"
+                | "--verbose"
+                | "-a"
+                | "-r"
+                | "-v"
+                | "-vv"
+                | "-l"
+        ) {
+            continue;
+        }
+        saw_only_safe = false;
+        break;
+    }
+    saw_only_safe
+}
+
+fn is_safe_git_remote(args: &[String]) -> bool {
+    args.is_empty()
+        || args
+            .iter()
+            .all(|arg| matches!(arg.as_str(), "-v" | "--verbose"))
+}
+
+fn is_safe_git_tag(args: &[String]) -> bool {
+    args.is_empty() || matches!(args.first().map(String::as_str), Some("-l" | "--list"))
+}
+
+fn is_safe_git_checkout_create_branch(args: &[String]) -> bool {
+    // `git checkout -b <new-branch> [start-point]` without force or `--` pathspec.
+    matches!(args.first().map(String::as_str), Some("-b"))
+        && args.len() >= 2
+        && !args
+            .iter()
+            .any(|arg| arg == "--" || arg == "--force" || has_short_flag_token(arg, 'f'))
+}
+
+fn is_safe_git_stash(args: &[String]) -> bool {
+    let first_op = args
+        .iter()
+        .find(|arg| !arg.starts_with('-'))
+        .map(String::as_str);
+    matches!(
+        first_op,
+        None | Some("list" | "show" | "push" | "pop" | "apply")
+    )
+}
+
+fn is_staged_only_git_restore(args: &[String]) -> bool {
+    let mut staged = false;
+    let mut worktree = false;
+    for arg in args.iter().take_while(|arg| arg.as_str() != "--") {
+        if arg == "--staged" || has_short_flag_token(arg, 'S') {
+            staged = true;
+        }
+        if arg == "--worktree" || has_short_flag_token(arg, 'W') {
+            worktree = true;
+        }
+    }
+    staged && !worktree
+}
+
+fn is_soft_git_reset(args: &[String]) -> bool {
+    let mut soft = false;
+    for arg in args.iter().take_while(|arg| arg.as_str() != "--") {
+        if arg == "--soft" {
+            soft = true;
+        } else if matches!(arg.as_str(), "--hard" | "--merge") {
+            return false;
+        }
+    }
+    soft
+}
+
+/// Identifies the most obvious irreversible / high-risk git operations so
+/// interactive review UIs default them to `Deny`. Non-obvious commands still
+/// enter review via `GitReview` (evaluated by AI review first under `auto`).
+fn is_obviously_destructive_git(subcommand: &str, args: &[String]) -> bool {
+    match subcommand {
+        "reset" => args
+            .iter()
+            .take_while(|arg| arg.as_str() != "--")
+            .any(|arg| matches!(arg.as_str(), "--hard" | "--merge")),
+        "clean" => args
+            .iter()
+            .take_while(|arg| arg.as_str() != "--")
+            .any(|arg| arg == "--force" || has_short_flag_token(arg, 'f')),
+        "checkout" => args.iter().any(|arg| {
+            matches!(arg.as_str(), "--" | "--force" | "--ours" | "--theirs" | ".")
+                || has_short_flag_token(arg, 'f')
+        }),
+        "restore" => !is_staged_only_git_restore(args),
+        "stash" => {
+            let first_op = args
+                .iter()
+                .find(|arg| !arg.starts_with('-'))
+                .map(String::as_str);
+            matches!(first_op, Some("drop" | "clear"))
+        }
+        "branch" => args
+            .iter()
+            .take_while(|arg| arg.as_str() != "--")
+            .any(|arg| has_short_flag_token(arg, 'D')),
+        "push" => args.iter().any(|arg| {
+            matches!(
+                arg.as_str(),
+                "--force" | "--force-with-lease" | "--force-if-includes" | "--delete" | "--mirror"
+            ) || arg.starts_with("--force-with-lease=")
+                || has_short_flag_token(arg, 'f')
+                || has_short_flag_token(arg, 'd')
+                || arg.starts_with(':')
+                || arg.starts_with('+')
+        }),
+        _ => false,
+    }
+}
+
+fn has_short_flag_token(arg: &str, needle: char) -> bool {
+    arg.strip_prefix('-')
+        .filter(|rest| !rest.is_empty() && !rest.starts_with('-'))
+        .is_some_and(|short| short.contains(needle))
+}
+
+/// Detects global git flags before the subcommand that inject config, execute
+/// arbitrary helpers, or redirect repository metadata paths.
+fn dangerous_git_global_override(argv: &[String]) -> Option<&str> {
+    let mut index = 1;
+    while let Some(arg) = argv.get(index) {
+        if matches!(
+            arg.as_str(),
+            "-c" | "--config-env" | "--exec-path" | "--git-dir" | "--work-tree"
+        ) || arg.starts_with("-c")
+            || arg.starts_with("--config-env=")
+            || arg.starts_with("--exec-path=")
+            || arg.starts_with("--git-dir=")
+            || arg.starts_with("--work-tree=")
+        {
+            return Some(arg.as_str());
+        }
+        if matches!(arg.as_str(), "-C" | "--namespace" | "--super-prefix") {
+            index += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            index += 1;
+            continue;
+        }
+        break;
+    }
+    None
 }
 
 /// Returns the git subcommand and its trailing arguments, skipping recognized
@@ -110,234 +324,4 @@ fn git_subcommand_and_args(argv: &[String]) -> Option<(&str, &[String])> {
         return Some((arg.as_str(), &argv[index + 1..]));
     }
     None
-}
-
-pub(super) fn shell_script_contains_git_metadata_write(kind: ShellKind, script: &str) -> bool {
-    match kind {
-        ShellKind::Bash => {
-            let Some(analysis) = parse_bash_security_analysis(script) else {
-                return true;
-            };
-            analysis
-                .commands
-                .iter()
-                .map(Vec::as_slice)
-                .any(is_git_metadata_write_argv)
-        }
-        #[cfg(windows)]
-        ShellKind::PowerShell => {
-            let Some(analysis) = analyze_powershell_script(script) else {
-                return true;
-            };
-            analysis
-                .commands
-                .iter()
-                .map(Vec::as_slice)
-                .any(is_git_metadata_write_argv)
-        }
-        #[cfg(windows)]
-        ShellKind::Cmd => true,
-    }
-}
-
-pub(super) fn is_git_metadata_write_argv(argv: &[String]) -> bool {
-    let argv = strip_shell_command_prefixes(argv);
-    let Some(executable) = argv.first() else {
-        return false;
-    };
-    executable_name(executable) == "git" && !is_read_only_git_argv_for_host_review(argv)
-}
-
-/// Fail-closed read-only git detector used by host-mode path/metadata review.
-///
-/// Kept separate from the narrow SP3-A `Informational` lane so read-only git
-/// inspection (`git diff --cached`, `git status -sb`, `git rev-parse HEAD`,
-/// `git log -n 5`, `git branch -a`, `git remote -v`, `git stash list`, etc.)
-/// does not trigger unnecessary host-mode permission reviews while mutating
-/// subcommands and config/path overrides stay reviewed.
-fn is_read_only_git_argv_for_host_review(argv: &[String]) -> bool {
-    if is_read_only_direct_process_argv(argv) {
-        return true;
-    }
-    if argv.len() == 2 && matches!(argv[1].as_str(), "--version" | "-v" | "--help" | "-h") {
-        return true;
-    }
-
-    // Reject global git options that inject config, override repository paths,
-    // or execute external helpers before the subcommand.
-    let mut index = 1;
-    let subcommand = loop {
-        let Some(arg) = argv.get(index) else {
-            return false;
-        };
-        if matches!(
-            arg.as_str(),
-            "-c" | "--config-env"
-                | "--git-dir"
-                | "--work-tree"
-                | "--exec-path"
-                | "--namespace"
-                | "--super-prefix"
-                | "--bare"
-        ) || arg.starts_with("--git-dir=")
-            || arg.starts_with("--work-tree=")
-            || arg.starts_with("--exec-path=")
-            || arg.starts_with("--config-env=")
-            || arg.starts_with("-c")
-        {
-            return false;
-        }
-        if arg == "-C" {
-            let Some(dir) = argv.get(index + 1) else {
-                return false;
-            };
-            if !is_workspace_relative_file_argument(dir) {
-                return false;
-            }
-            index += 2;
-            continue;
-        }
-        if matches!(arg.as_str(), "--no-pager" | "-p" | "--paginate") {
-            index += 1;
-            continue;
-        }
-        if arg.starts_with('-') {
-            return false;
-        }
-        break arg.as_str();
-    };
-    let args = &argv[index + 1..];
-
-    // Reject output-writing or external-command options on query subcommands.
-    let has_unsafe_query_flag = args.iter().any(|arg| {
-        matches!(
-            arg.as_str(),
-            "-o" | "--output" | "--ext-diff" | "--textconv"
-        ) || arg.starts_with("--output=")
-    });
-    if has_unsafe_query_flag {
-        return false;
-    }
-
-    match subcommand {
-        "status" | "diff" | "log" | "show" | "blame" | "shortlog" | "describe" | "rev-parse"
-        | "rev-list" | "ls-files" | "ls-tree" | "cat-file" | "merge-base" | "name-rev" | "grep"
-        | "whatchanged" => true,
-        "branch" => is_read_only_git_branch_args(args),
-        "tag" => is_read_only_git_tag_args(args),
-        "remote" => is_read_only_git_remote_args(args),
-        "stash" => is_read_only_git_stash_args(args),
-        "worktree" => matches!(args.first().map(String::as_str), Some("list")),
-        "config" => is_read_only_git_config_args(args),
-        _ => false,
-    }
-}
-
-fn is_read_only_git_branch_args(args: &[String]) -> bool {
-    if args.is_empty() {
-        return true;
-    }
-    let mut index = 0;
-    let mut saw_list_flag = false;
-    while let Some(arg) = args.get(index) {
-        match arg.as_str() {
-            "--show-current" | "-a" | "--all" | "-r" | "--remotes" | "-l" | "--list" | "-v"
-            | "-vv" | "--verbose" | "--merged" | "--no-merged" => {
-                saw_list_flag = true;
-                index += 1;
-            }
-            "--contains" | "--points-at" | "--sort" | "--format" => {
-                if args.get(index + 1).is_none() {
-                    return false;
-                }
-                saw_list_flag = true;
-                index += 2;
-            }
-            _ if arg.starts_with("--sort=")
-                || arg.starts_with("--format=")
-                || arg.starts_with("--contains=")
-                || arg.starts_with("--points-at=") =>
-            {
-                saw_list_flag = true;
-                index += 1;
-            }
-            _ => return false,
-        }
-    }
-    saw_list_flag
-}
-
-fn is_read_only_git_tag_args(args: &[String]) -> bool {
-    if args.is_empty() {
-        return true;
-    }
-    let mut index = 0;
-    let mut saw_list_flag = false;
-    while let Some(arg) = args.get(index) {
-        match arg.as_str() {
-            "-l" | "--list" | "-n" => {
-                saw_list_flag = true;
-                index += 1;
-            }
-            "--contains" | "--points-at" | "--sort" | "--format" => {
-                if args.get(index + 1).is_none() {
-                    return false;
-                }
-                saw_list_flag = true;
-                index += 2;
-            }
-            _ if arg.starts_with("--sort=")
-                || arg.starts_with("--format=")
-                || arg.starts_with("--contains=")
-                || arg.starts_with("--points-at=") =>
-            {
-                saw_list_flag = true;
-                index += 1;
-            }
-            _ => return false,
-        }
-    }
-    saw_list_flag
-}
-
-fn is_read_only_git_remote_args(args: &[String]) -> bool {
-    match args {
-        [] => true,
-        [flag] if matches!(flag.as_str(), "-v" | "--verbose") => true,
-        [sub, ..] if matches!(sub.as_str(), "show" | "get-url") => true,
-        _ => false,
-    }
-}
-
-fn is_read_only_git_stash_args(args: &[String]) -> bool {
-    matches!(args.first().map(String::as_str), Some("list" | "show"))
-}
-
-fn is_read_only_git_config_args(args: &[String]) -> bool {
-    let mut saw_read_flag = false;
-    for arg in args {
-        if matches!(
-            arg.as_str(),
-            "--unset"
-                | "--unset-all"
-                | "--replace-all"
-                | "--add"
-                | "--rename-section"
-                | "--remove-section"
-                | "--edit"
-                | "-e"
-                | "--file"
-                | "-f"
-        ) || arg.starts_with("--file=")
-        {
-            return false;
-        }
-        if matches!(
-            arg.as_str(),
-            "--get" | "--get-all" | "--get-regexp" | "--list" | "-l" | "--show-origin"
-        ) {
-            saw_read_flag = true;
-        }
-    }
-    saw_read_flag
 }

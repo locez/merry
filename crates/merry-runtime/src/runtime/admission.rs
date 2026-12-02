@@ -9,7 +9,8 @@ use std::sync::Arc;
 
 use super::{process_execution::ProcessExecutionAdmission, state::ProcessExecutionLanes};
 use crate::{
-    ActionProposal, ProcessActionIntent, ProcessPermissionProfileId, ToolActionKind,
+    ActionProposal, ActionReviewTrigger, ProcessActionIntent, ProcessPermissionProfileId,
+    ToolActionKind,
     action_policy::{
         ActionPolicyDecision, DefaultActionPolicy, classify_tool_action_risk,
         is_local_workspace_effect_process_action_proposal, is_low_risk_apply_patch_proposal,
@@ -19,9 +20,6 @@ use crate::{
     tool::ActionProposalEvidence,
 };
 use merry_core::PendingToolCall;
-
-const HIGH_RISK_PROCESS_REVIEW_REASON: &str = "action review triggered: command uses a reviewed shell, privilege, recursive-delete, or git-state operation";
-const HOST_PATH_PROCESS_REVIEW_REASON: &str = "action review triggered: host-mode command references a path outside the workspace or writes git metadata";
 
 /// Read-only runtime policy inputs snapshotted before evaluating one tool call.
 pub(super) struct ToolAdmissionInput<'a> {
@@ -46,11 +44,11 @@ pub(super) enum ToolAdmissionOutcome {
         approved_proposal: Option<ActionProposal>,
     },
     /// Admitted to a concrete process runner lane, optionally requiring a
-    /// high-risk or host-path review round before execution.
+    /// structured high-risk action review round before execution.
     ExecuteProcess {
         proposal: ActionProposal,
         admission: ProcessExecutionAdmission,
-        review_reason: Option<&'static str>,
+        review_triggers: Vec<ActionReviewTrigger>,
     },
     /// Routed to the permissioned process review and execution service.
     RequireProcessPermissionRequest { intent: ProcessActionIntent },
@@ -122,19 +120,6 @@ pub(super) fn evaluate_tool_admission(
         };
     }
 
-    let host_process_path_review = input
-        .process_lanes
-        .accepted_local_workspace_runner
-        .as_ref()
-        .is_some_and(|accepted| {
-            accepted.admission.sandbox_profile() == crate::LocalWorkspaceProcessSandboxProfile::Host
-                && matches!(
-                    proposal.evidence(),
-                    ActionProposalEvidence::ProcessAction(intent)
-                        if crate::process::requires_host_process_path_review(intent)
-                )
-        });
-
     if input.allow_low_risk_workspace_patches
         && input.low_risk_workspace_patch_lane
         && is_low_risk_apply_patch_proposal(input.action_kind, &proposal)
@@ -146,7 +131,6 @@ pub(super) fn evaluate_tool_admission(
     }
 
     if let Some(runner) = input.process_lanes.low_risk_runner.as_ref()
-        && !host_process_path_review
         && is_low_risk_process_action_proposal(input.action_kind, &proposal)
     {
         return ToolAdmissionOutcome::ExecuteProcess {
@@ -157,12 +141,11 @@ pub(super) fn evaluate_tool_admission(
                 Arc::clone(runner),
                 false,
             ),
-            review_reason: None,
+            review_triggers: Vec::new(),
         };
     }
 
     if let Some(runner) = input.process_lanes.read_only_shell_runner.as_ref()
-        && !host_process_path_review
         && is_read_only_shell_process_action_proposal(input.action_kind, &proposal)
     {
         return ToolAdmissionOutcome::ExecuteProcess {
@@ -173,12 +156,11 @@ pub(super) fn evaluate_tool_admission(
                 Arc::clone(runner),
                 false,
             ),
-            review_reason: None,
+            review_triggers: Vec::new(),
         };
     }
 
     if let Some(accepted) = input.process_lanes.accepted_local_workspace_runner.as_ref()
-        && !host_process_path_review
         && is_local_workspace_effect_process_action_proposal(
             input.action_kind,
             &proposal,
@@ -193,7 +175,7 @@ pub(super) fn evaluate_tool_admission(
                 Arc::clone(&accepted.runner),
                 false,
             ),
-            review_reason: None,
+            review_triggers: Vec::new(),
         };
     }
 
@@ -213,13 +195,10 @@ pub(super) fn evaluate_tool_admission(
         } else {
             ActionPolicyDecision::allow_configured_process_action().with_risk_tier(risk_tier)
         };
-        let requires_high_risk_review = crate::process::requires_process_action_review(intent);
-        let review_reason = if !input.fully_trusted && requires_high_risk_review {
-            Some(HIGH_RISK_PROCESS_REVIEW_REASON)
-        } else if !input.fully_trusted && host_process_path_review {
-            Some(HOST_PATH_PROCESS_REVIEW_REASON)
+        let review_triggers = if input.fully_trusted {
+            Vec::new()
         } else {
-            None
+            crate::process::classify_process_action_review_triggers(intent)
         };
         return ToolAdmissionOutcome::ExecuteProcess {
             proposal,
@@ -229,7 +208,7 @@ pub(super) fn evaluate_tool_admission(
                 Arc::clone(&accepted.runner),
                 false,
             ),
-            review_reason,
+            review_triggers,
         };
     }
 
@@ -400,9 +379,9 @@ mod tests {
         assert!(matches!(
             reviewed,
             ToolAdmissionOutcome::ExecuteProcess {
-                review_reason: Some(_),
+                review_triggers,
                 ..
-            }
+            } if !review_triggers.is_empty()
         ));
 
         let trusted = evaluate_tool_admission(
@@ -420,9 +399,9 @@ mod tests {
         assert!(matches!(
             trusted,
             ToolAdmissionOutcome::ExecuteProcess {
-                review_reason: None,
+                review_triggers,
                 ..
-            }
+            } if review_triggers.is_empty()
         ));
     }
 }

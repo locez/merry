@@ -457,12 +457,24 @@ async fn permission_review_never_creates_placeholder_directory_and_deleted_grant
         .with_session_permissions(session_permissions);
     let context = ProcessRunnerContext::new(CancellationToken::new());
 
-    // 1. Non-existent PermissionReview file path must NEVER be turned into a
-    //    stray placeholder directory on disk and must fail with a clear Landlock error.
+    // 1. Non-existent PermissionReview file path must fail fast during
+    //    `validate_request` (before prompting the user), must NEVER be turned
+    //    into a stray placeholder directory on disk, and must suggest the safe
+    //    existing parent directory.
     let nonexistent_request = permission_request(json!({
         "requested": { "paths": [{ "path": nonexistent_file, "access": "rw" }] },
         "for_action": { "command": format!("printf 'hello' > '{}'", nonexistent_file.display()), "cwd": null }
     }));
+    let preflight_err = factory
+        .validate_request(&nonexistent_request)
+        .expect_err("non-existent Landlock path must fail fast before approval review");
+    assert!(
+        preflight_err.to_string().contains("non-existent path")
+            && preflight_err
+                .to_string()
+                .contains(&outside_dir.display().to_string()),
+        "expected actionable pre-review Landlock error with parent hint, got: {preflight_err}"
+    );
     let err = factory
         .runner_for(&nonexistent_request)
         .run(
@@ -482,13 +494,14 @@ async fn permission_review_never_creates_placeholder_directory_and_deleted_grant
     );
 
     // 2. Existing PermissionReview file path grants write access to that exact
-    //    file inode without exposing sibling files, and is retained in session.
+    //    file inode without exposing sibling files, and is retained in session
+    //    when explicitly approved with ApprovalScope::Session.
     let existing_request = permission_request(json!({
         "requested": { "paths": [{ "path": existing_file, "access": "rw" }] },
         "for_action": { "command": format!("printf 'after\\n' > '{}'", existing_file.display()), "cwd": null }
     }));
     let write_existing = factory
-        .runner_for(&existing_request)
+        .runner_for_decision(&existing_request, merry_core::ApprovalScope::Session)
         .run(
             request_process_intent(&existing_request).clone(),
             context.clone(),

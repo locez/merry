@@ -1,8 +1,9 @@
 use super::RuntimeInner;
 use super::process_execution::{ProcessExecutionAdmission, execute_admitted_process_action};
 use crate::{
-    ActionProposal, ProcessActionIntent, ProcessPermissionProfileId, RuntimeError,
-    RuntimeModelRole,
+    ActionProposal, ActionReviewTrigger, PathAccessRule, PathAccessRuleSource, ProcessActionIntent,
+    ProcessPathGrant, ProcessPathGrantConstraint, ProcessPermissionProfileId, RequestedCapability,
+    RuntimeError, RuntimeModelRole,
     action_policy::ActionPolicyDecision,
     permission::{
         HostFallbackReason, ModelBackedPermissionAdmissionSource, PermissionAdmissionContext,
@@ -12,9 +13,9 @@ use crate::{
         permission_request_from_call, permission_request_from_process_call,
         permission_review_error_outcome, probe_environment_metadata,
     },
-    tool::{ActionProposalEvidence, ToolExecutionContext},
+    tool::{ActionProposalEvidence, ToolExecutionContext, ToolPermissionRequirement},
 };
-use merry_core::{PendingToolCall, RuntimeJournalEvent};
+use merry_core::{ApprovalScope, PendingToolCall, RuntimeJournalEvent};
 use std::sync::Arc;
 
 pub(super) async fn execute_permission_request_tool_call(
@@ -97,7 +98,7 @@ pub(super) async fn execute_process_permission_request_tool_call(
 async fn execute_permissioned_process_request(
     inner: &Arc<RuntimeInner>,
     pending: &PendingToolCall,
-    request: crate::PermissionRequest,
+    mut request: crate::PermissionRequest,
     context: ToolExecutionContext,
     attribute_plan_effect: bool,
 ) -> Result<Vec<RuntimeJournalEvent>, RuntimeError> {
@@ -145,6 +146,10 @@ async fn execute_permissioned_process_request(
         return Ok(events);
     }
 
+    if runner_factory.targets_protected_metadata(&request) {
+        request = request.with_protected_target();
+    }
+
     let capabilities_are_satisfied = match runner_factory
         .request_capabilities_are_satisfied(&request)
     {
@@ -166,21 +171,16 @@ async fn execute_permissioned_process_request(
             return Ok(events);
         }
     };
-    let action_requires_independent_review = match request.action() {
+    let action_requires_unapproved_review = match request.action() {
         PermissionedAction::Process(intent) => {
-            crate::process::requires_process_action_review(intent)
+            !crate::process::classify_process_action_review_triggers(intent).is_empty()
         }
+        PermissionedAction::FileRead { .. } | PermissionedAction::FileWrite { .. } => false,
     };
     let review_mode = *inner.permissions.review_mode.read().await;
     let may_reuse_existing_grant = capabilities_are_satisfied
-        && !action_requires_independent_review
-        && !matches!(
-            review_mode,
-            crate::PermissionReviewMode::Required
-                | crate::PermissionReviewMode::HostDecisionOnly
-                | crate::PermissionReviewMode::FullyTrusted
-                | crate::PermissionReviewMode::DenyAll
-        );
+        && !action_requires_unapproved_review
+        && review_mode_may_reuse_session_grant(review_mode);
     let admission = if may_reuse_existing_grant {
         Ok(crate::PermissionAdmissionDecision::approved_existing_grant())
     } else {
@@ -231,8 +231,15 @@ async fn execute_permissioned_process_request(
         return Ok(events);
     }
 
-    let runner = runner_factory.runner_for(&request);
-    let PermissionedAction::Process(intent) = request.action().clone();
+    let effective_scope = clamp_approval_scope(&request, &decision);
+    let runner = runner_factory.runner_for_decision(&request, effective_scope);
+    let PermissionedAction::Process(intent) = request.action().clone() else {
+        return Err(RuntimeError::ToolExecutionFailed {
+            session_id: inner.session_id.clone(),
+            call_id: pending.id().clone(),
+            message: "permissioned process execution received a non-process action".to_owned(),
+        });
+    };
     let proposal = ActionProposal::new(
         pending,
         crate::ToolActionKind::CommandExec,
@@ -273,14 +280,14 @@ pub(super) enum HighRiskActionReview {
 /// Reviews one process action through the normal permission source.
 ///
 /// This is separate from `request_permissions`: an action review has no
-/// requested capability and therefore cannot grant or retain a path, network,
-/// or host-integration capability as a side effect.
+/// requested filesystem or network capability and therefore cannot grant or
+/// retain a path, network, or host-integration capability as a side effect.
 pub(super) async fn review_process_action(
     inner: &Arc<RuntimeInner>,
     pending: &PendingToolCall,
     proposal: &ActionProposal,
     context: &ToolExecutionContext,
-    reason: &'static str,
+    triggers: Vec<ActionReviewTrigger>,
 ) -> Result<HighRiskActionReview, RuntimeError> {
     if context.cancellation_token().is_cancelled() {
         return Err(RuntimeError::ToolExecutionCancelled {
@@ -300,11 +307,13 @@ pub(super) async fn review_process_action(
         let session = inner.session.lock().await;
         session.permission_review_context_snapshot()?
     };
+    let reason = crate::process::summarize_action_review_triggers(&triggers);
     let request = PermissionRequest::for_action_review(
         pending,
         reason,
         PermissionedAction::Process(intent.clone()),
         review_context,
+        triggers.clone(),
     );
     let admission = review_permission_request(inner, request.clone(), context).await;
     let decision = match admission {
@@ -365,6 +374,161 @@ pub(super) async fn review_process_action(
     }
 
     Ok(HighRiskActionReview::Approved(decision.review().clone()))
+}
+
+/// Result of reviewing a permission requirement raised by an in-process tool.
+pub(super) enum ToolPermissionReviewOutcome {
+    /// Approved; retry the tool call with these single-action path grants.
+    Approved { once_grants: Vec<PathAccessRule> },
+    /// Denied or failed; the pending tool call was durably resolved.
+    Resolved(Vec<RuntimeJournalEvent>),
+}
+
+/// Reviews an external capability requirement raised by an in-process tool
+/// (such as `read_file` or `apply_patch` targeting a path outside the active
+/// [`crate::WorkspaceAccessPolicy`]).
+pub(super) async fn review_tool_permission_requirement(
+    inner: &Arc<RuntimeInner>,
+    pending: &PendingToolCall,
+    requirement: ToolPermissionRequirement,
+    context: &ToolExecutionContext,
+) -> Result<ToolPermissionReviewOutcome, RuntimeError> {
+    if context.cancellation_token().is_cancelled() {
+        return Err(RuntimeError::ToolExecutionCancelled {
+            session_id: inner.session_id.clone(),
+            call_id: pending.id().clone(),
+        });
+    }
+
+    let review_context = {
+        let session = inner.session.lock().await;
+        session.permission_review_context_snapshot()?
+    };
+    let (action, requested, reason, protected_target) = requirement.into_parts();
+    let request = match PermissionRequest::new(pending, reason, requested, action, review_context) {
+        Ok(request) if protected_target => request.with_protected_target(),
+        Ok(request) => request,
+        Err(error) => {
+            let outcome = permission_invalid_arguments_outcome(pending.name().as_str(), error);
+            let (status, content, diagnostic, execution_evidence) = outcome.into_parts();
+            debug_assert!(execution_evidence.is_none());
+            let events = {
+                let mut session = inner.session.lock().await;
+                session.submit_tool_execution_outcome(
+                    pending.id(),
+                    status,
+                    content,
+                    diagnostic,
+                    None,
+                )?
+            };
+            return Ok(ToolPermissionReviewOutcome::Resolved(events));
+        }
+    };
+
+    let decision = match review_permission_request(inner, request.clone(), context).await {
+        Ok(decision) => decision,
+        Err(error) => {
+            if matches!(error, crate::PermissionAdmissionError::Cancelled)
+                || context.cancellation_token().is_cancelled()
+            {
+                return Err(RuntimeError::ToolExecutionCancelled {
+                    session_id: inner.session_id.clone(),
+                    call_id: pending.id().clone(),
+                });
+            }
+            let outcome = permission_review_error_outcome(pending, &request, &error);
+            let (status, content, diagnostic, execution_evidence) = outcome.into_parts();
+            debug_assert!(execution_evidence.is_none());
+            let events = {
+                let mut session = inner.session.lock().await;
+                session.submit_tool_execution_outcome(
+                    pending.id(),
+                    status,
+                    content,
+                    diagnostic,
+                    None,
+                )?
+            };
+            return Ok(ToolPermissionReviewOutcome::Resolved(events));
+        }
+    };
+
+    if !decision.is_approved() {
+        let outcome = permission_denied_outcome(pending, &request, Some(decision.review()));
+        let (status, content, diagnostic, execution_evidence) = outcome.into_parts();
+        debug_assert!(execution_evidence.is_none());
+        let events = {
+            let mut session = inner.session.lock().await;
+            session.submit_tool_execution_outcome(
+                pending.id(),
+                status,
+                content,
+                diagnostic,
+                None,
+            )?
+        };
+        return Ok(ToolPermissionReviewOutcome::Resolved(events));
+    }
+
+    let effective_scope = clamp_approval_scope(&request, &decision);
+    let mut once_grants = Vec::new();
+    let mut session_grants = Vec::new();
+    for capability in request.requested() {
+        if let RequestedCapability::Path(path) = capability {
+            let rule = PathAccessRule::new(
+                path.path(),
+                path.access(),
+                PathAccessRuleSource::PermissionReview,
+            );
+            once_grants.push(rule.clone());
+            let is_git = std::path::Path::new(path.path()).components().any(
+                |component| matches!(component, std::path::Component::Normal(name) if name == ".git"),
+            );
+            let constraint = if protected_target || is_git {
+                ProcessPathGrantConstraint::ProtectedMetadata
+            } else {
+                ProcessPathGrantConstraint::Ordinary
+            };
+            session_grants.push(ProcessPathGrant::new(rule, constraint));
+        }
+    }
+    if effective_scope == ApprovalScope::Session && !session_grants.is_empty() {
+        inner
+            .permissions
+            .session_permissions
+            .retain_path_grants(session_grants)
+            .map_err(|error| RuntimeError::ToolExecutionFailed {
+                session_id: inner.session_id.clone(),
+                call_id: pending.id().clone(),
+                message: error.to_string(),
+            })?;
+    }
+
+    Ok(ToolPermissionReviewOutcome::Approved { once_grants })
+}
+
+fn review_mode_may_reuse_session_grant(mode: crate::PermissionReviewMode) -> bool {
+    matches!(
+        mode,
+        crate::PermissionReviewMode::DefaultForTrust
+            | crate::PermissionReviewMode::ModelThenHostFallback
+            | crate::PermissionReviewMode::HostDecisionOnly
+    )
+}
+
+fn clamp_approval_scope(
+    request: &PermissionRequest,
+    decision: &crate::PermissionAdmissionDecision,
+) -> ApprovalScope {
+    if decision.approval_scope() == ApprovalScope::Session
+        && request.allows_session_scope()
+        && decision.review().risk() != crate::PermissionReviewRisk::Critical
+    {
+        ApprovalScope::Session
+    } else {
+        ApprovalScope::Once
+    }
 }
 
 pub(super) async fn review_permission_request(

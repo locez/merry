@@ -8,8 +8,8 @@ action network switch.
 
 | Flag | Config | Behavior |
 | --- | --- | --- |
-| `--sandbox workspace` | `sandbox = "workspace"` | Default on Linux and macOS. Each action is confined. Fails closed on Windows. Can be toggled live in TUI Settings (`Permissions -> Sandbox`) without restarting. |
-| `--sandbox off` | `sandbox = "off"` | Default on Windows. The action runs on the host. Path and network limits in `[permissions]` are not applied. Can be toggled live in TUI Settings without restarting (unless overridden by a CLI `--sandbox` flag). |
+| `--sandbox workspace` | `sandbox = "workspace"` | Default on Linux and macOS. Each action is confined by the OS sandbox and in-process file tools enforce the same `WorkspaceAccessPolicy`. Fails closed on Windows. Can be toggled live in TUI Settings (`Permissions -> Sandbox`) without restarting. |
+| `--sandbox off` | `sandbox = "off"` | Unrestricted mode (default on Windows). No OS sandbox or external-path allowlist is enforced: `read_file`/`apply_patch` can freely edit external files and `config.toml` (only Merry's own `providers/` credentials and `MERRY_API_KEY_FILE` remain denied), and `run_process` retains only AST destructive-command review (`rm -rf`, `git` mutations, `sudo`/env injection) governed by `--permission-mode`. Can be toggled live in TUI Settings (`off (unrestricted)`). |
 
 On Linux, workspace mode uses [Landlock](https://docs.kernel.org/userspace-api/landlock.html)
 for the filesystem (and, on Linux 6.12+, Landlock ABI V6 scoping to block
@@ -69,33 +69,50 @@ request direct write access on a specific read-only config/state path for
 permission review: if approved, that write grant applies only to that single
 action (never retained across the session); requesting a broader parent
 directory (such as `~/.local/state`, `~/.config`, `~/.local/share`, or `~`)
-that covers any denied or protected read-only Merry directory is rejected
-before review. Explicit `readwrite_paths` entries in `config.toml` override
-the default read-only protection for that path. Private keys, `~/.aws`,
-`~/.config/gh`, and provider credentials under `$XDG_DATA_HOME/merry/providers` (default
+that covers any protected Merry directory is rejected before review. Explicit
+`readwrite_paths` entries in `config.toml` override the default read-only
+protection for that path. Private keys, `~/.aws`, `~/.config/gh`, and provider
+credentials under `$XDG_DATA_HOME/merry/providers` (default
 `~/.local/share/merry/providers` on Linux/macOS and
-`%LOCALAPPDATA%\merry\providers` on Windows) stay out of both the process
-sandbox and in-process file tools (`read_file` and `apply_patch`). Provider
-definitions and credentials are not stored in `config.toml`; they live in
-`$XDG_DATA_HOME/merry/providers/` (edited in Merry Settings or directly on
-disk). The skill and memory grants do not include those credential directories,
-and on platforms where `providers/` and `memory/` share the same parent
-directory as state (such as Windows `%LOCALAPPDATA%\merry`),
-most-specific-prefix precedence keeps `providers/` denied while keeping
-`memory/` writable. If a user explicitly grants a broad parent directory (such
-as `~/.local/share` or `~`), Merry still starts rather than blocking the user:
-macOS Seatbelt continues denying those private subtrees (while keeping the
-config and state directories read-only and configured skill/memory roots
-writable), while Linux Landlock logs a warning because Landlock cannot subtract
-a subdirectory from an allowed parent. In the TUI, changing Sandbox, Network,
-or host integration toggles in Settings applies immediately to subsequent
-commands without exiting and resuming.
+`%LOCALAPPDATA%\merry\providers` on Windows) stay excluded from the default
+sandbox baseline. Merry's built-in protections (`providers/`,
+`MERRY_API_KEY_FILE`, and sandboxed writes to `config.toml` / `state/`) never
+hard-lock the user out: direct access routes through permission review
+(single-action `Once`, defaulting to `Deny` in interactive UIs) so the user
+always has the final choice, while explicit user-configured restrictions in
+`config.toml` (`network = "deny"`, `ssh_agent = "deny"`, `readonly_paths` write
+ceilings) stay hard-enforced before review. Provider definitions and credentials
+are not stored in `config.toml`; they live in `$XDG_DATA_HOME/merry/providers/`
+(edited in Merry Settings or directly on disk). The skill and memory grants do
+not include those credential directories, and on platforms where `providers/`
+and `memory/` share the same parent directory as state (such as Windows
+`%LOCALAPPDATA%\merry`), most-specific-prefix precedence keeps `providers/`
+protected while keeping `memory/` writable. If a user explicitly grants a broad
+parent directory (such as `~/.local/share` or `~`), Merry still starts rather
+than blocking the user: macOS Seatbelt continues denying those private subtrees
+(while allowing single-action explicitly approved targets and keeping skill/memory
+roots writable), while Linux Landlock logs a warning because Landlock cannot
+subtract a subdirectory from an allowed parent. In the TUI, changing Sandbox,
+Network, or host integration toggles in Settings applies immediately to
+subsequent commands and in-process file tools (`read_file` / `apply_patch`)
+without exiting and resuming.
 
-Network is off for an ordinary action. After permission review approves
-`network: true` for that action, the seccomp filter is not installed. The next
-action starts closed again. `[permissions] network` defaults to on, which only
-means a request is allowed to ask. `network = false` rejects the request before
-review, and approval cannot override it.
+Network and host integrations (`network`, `ssh_agent`, `gpg_agent`, `dbus`) use
+a unified three-state policy: `"deny"`, `"ask"` (default), or `"allow"` (legacy
+booleans remain accepted for compatibility). Under `"ask"`, ordinary actions
+start closed and must pass permission review; approving with `Once` applies only
+to that single action, while approving with `Session` retains the grant for
+later actions in the same runtime session (except protected/destructive
+redlines, which stay `Once`-only). `"deny"` rejects requests before review and
+cannot be overridden by approval. `"allow"` preauthorizes the capability in the
+baseline.
+
+In-process workspace file tools (`read_file` and `apply_patch`) enforce the same
+unified `WorkspaceAccessPolicy` allowlist (workspace root, configured
+`readonly_paths` / `readwrite_paths`, Merry product directories, and
+session-approved path grants) in pure Rust without spawning helper subprocesses.
+Accessing an uncovered host path triggers permission review rather than silently
+bypassing the workspace boundary.
 
 Environment variables starting with `MERRY_` (including `MERRY_API_KEY`,
 `MERRY_API_KEY_FILE`, `MERRY_BASE_URL`, `MERRY_MODEL`, and internal sandbox
@@ -109,7 +126,7 @@ variables remain inherited normally.
 
 Landlock is an allow list. It cannot block a path inside a directory it
 already allows. Extra access is `readonly_paths` and `readwrite_paths`.
-`deny_paths`, `review_paths`, and `paths` are rejected at startup. If a
+`deny_paths` and `paths` are rejected at startup. If a
 read-only or read-write entry covers Merry's own config or another granted
 directory, Merry reports that when the sandbox backend is created, before any
 command runs. The error names both entries.

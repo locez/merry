@@ -218,14 +218,14 @@ async fn host_git_metadata_write_requires_path_review_without_fully_trusted_mode
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn host_process_with_external_path_requires_review_without_fully_trusted_mode() {
+async fn unrestricted_host_process_skips_lexical_external_path_review_for_ordinary_commands() {
     let executor = ProcessProposingToolExecutor::with_argv(["cat", "/tmp/output"]);
     let runner = FakeProcessRunner::succeeding();
     let review_provider =
         RecordingModelProvider::with_script(vec![ScriptedModelProviderResponse::Stream(vec![Ok(
             permission_review_completed_event(
-                "approve",
-                "The task authorizes the explicit external path.",
+                "deny",
+                "Unrestricted mode should not invoke lexical external-path review.",
             ),
         )])]);
     let tool = RegisteredTool::new(
@@ -258,11 +258,11 @@ async fn host_process_with_external_path_requires_review_without_fully_trusted_m
     let events = runtime
         .execute_tool_call(pending.id(), ToolExecutionContext::default())
         .await
-        .expect("approved host external path process should execute");
+        .expect("ordinary command in unrestricted mode should run without fake path review");
 
     assert_eq!(executor.propose_count(), 1);
     assert_eq!(runner.call_count(), 1);
-    assert_eq!(review_provider.recorded_requests().len(), 1);
+    assert!(review_provider.recorded_requests().is_empty());
     assert_eq!(
         resolved_tool_result(&events).status(),
         ToolCallResultStatus::Succeeded

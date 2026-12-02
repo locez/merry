@@ -9,7 +9,9 @@ use crate::{
         PermissionAdmissionSource, PermissionRequest, PermissionReviewMode, PermissionReviewRules,
         RecordedPermissionDecision, RuntimeTrustLevel,
     },
-    process::{BackgroundProcessControl, PermissionedProcessRunnerFactory},
+    process::{
+        BackgroundProcessControl, PermissionedProcessRunnerFactory, ProcessSessionPermissions,
+    },
     session::SessionState,
     subagent::{SubagentActivityHub, SubagentEventSink, SubagentManager},
     tool::ToolRegistry,
@@ -127,6 +129,7 @@ pub(super) struct PermissionGovernanceState {
     pub(super) actor: PermissionActor,
     pub(super) recorded_decisions: RwLock<VecDeque<RecordedPermissionDecision>>,
     pub(super) admission_source: RwLock<Option<Arc<dyn PermissionAdmissionSource>>>,
+    pub(super) session_permissions: ProcessSessionPermissions,
 }
 
 impl PermissionGovernanceState {

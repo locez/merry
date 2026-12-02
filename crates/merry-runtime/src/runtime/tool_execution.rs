@@ -11,8 +11,9 @@ use crate::{
         diagnostic_from_text,
         diagnostics::DIAGNOSTIC_TOOL_NOT_ADMITTED,
         permission_execution::{
-            HighRiskActionReview, execute_permission_request_tool_call,
-            execute_process_permission_request_tool_call, review_process_action,
+            HighRiskActionReview, ToolPermissionReviewOutcome,
+            execute_permission_request_tool_call, execute_process_permission_request_tool_call,
+            review_process_action, review_tool_permission_requirement,
         },
         plan_tool_execution::execute_plan_or_todo_tool_call,
         process_execution::execute_admitted_process_action,
@@ -143,6 +144,7 @@ pub(super) async fn execute_tool_call_with_active_permit(
         .read()
         .await
         .is_fully_trusted();
+    let mut context = context;
     let proposal = if requires_action_preflight(
         registered_tool.action_kind(),
         registered_tool.proposals_enabled(),
@@ -157,7 +159,7 @@ pub(super) async fn execute_tool_call_with_active_permit(
         }
 
         let proposer = registered_tool.executor();
-        let proposed = tokio::select! {
+        let mut proposed = tokio::select! {
             biased;
             () = context.cancellation_token().cancelled() => {
                 return Err(RuntimeError::ToolExecutionCancelled {
@@ -167,6 +169,27 @@ pub(super) async fn execute_tool_call_with_active_permit(
             }
             proposed = proposer.propose(pending.clone(), context.clone()) => proposed,
         };
+
+        if let Err(ToolExecutionError::PermissionRequired(requirement)) = proposed {
+            match review_tool_permission_requirement(inner, &pending, *requirement, &context)
+                .await?
+            {
+                ToolPermissionReviewOutcome::Approved { once_grants } => {
+                    context = context.with_approved_path_grants(once_grants);
+                    proposed = tokio::select! {
+                        biased;
+                        () = context.cancellation_token().cancelled() => {
+                            return Err(RuntimeError::ToolExecutionCancelled {
+                                session_id: inner.session_id.clone(),
+                                call_id: call_id.clone(),
+                            });
+                        }
+                        proposed = proposer.propose(pending.clone(), context.clone()) => proposed,
+                    };
+                }
+                ToolPermissionReviewOutcome::Resolved(events) => return Ok(events),
+            }
+        }
 
         if context.cancellation_token().is_cancelled() {
             return Err(RuntimeError::ToolExecutionCancelled {
@@ -213,6 +236,13 @@ pub(super) async fn execute_tool_call_with_active_permit(
                 return Err(RuntimeError::ToolExecutionCancelled {
                     session_id: inner.session_id.clone(),
                     call_id: call_id.clone(),
+                });
+            }
+            Err(ToolExecutionError::PermissionRequired(_)) => {
+                return Err(RuntimeError::ToolExecutionFailed {
+                    session_id: inner.session_id.clone(),
+                    call_id: call_id.clone(),
+                    message: "tool preflight still required permission after approval".to_owned(),
                 });
             }
             Err(ToolExecutionError::Infrastructure { message }) => {
@@ -262,10 +292,12 @@ pub(super) async fn execute_tool_call_with_active_permit(
         ToolAdmissionOutcome::ExecuteProcess {
             proposal,
             mut admission,
-            review_reason,
+            review_triggers,
         } => {
-            if let Some(reason) = review_reason {
-                match review_process_action(inner, &pending, &proposal, &context, reason).await? {
+            if !review_triggers.is_empty() {
+                match review_process_action(inner, &pending, &proposal, &context, review_triggers)
+                    .await?
+                {
                     HighRiskActionReview::Approved(review) => {
                         admission = admission.with_permission_review(review);
                     }
@@ -298,31 +330,38 @@ pub(super) async fn execute_tool_call_with_active_permit(
         return Err(error);
     }
 
-    let execution_context =
+    let mut execution_context =
         context_with_approved_proposal(context.clone(), allowed_proposal.as_ref());
     let executor = registered_tool.executor();
     let preserves_control_state =
         registered_tool.action_kind() == crate::ToolActionKind::RuntimeControl;
-    let execution = if allowed_proposal.is_some() || preserves_control_state {
-        if context.cancellation_token().is_cancelled() {
-            return Err(RuntimeError::ToolExecutionCancelled {
-                session_id: inner.session_id.clone(),
-                call_id: call_id.clone(),
-            });
-        }
-        executor.execute(pending, execution_context).await
-    } else {
-        tokio::select! {
-            biased;
-            () = context.cancellation_token().cancelled() => {
-                return Err(RuntimeError::ToolExecutionCancelled {
-                    session_id: inner.session_id.clone(),
-                    call_id: call_id.clone(),
-                });
+    let mut execution = run_generic_tool_executor(
+        inner,
+        call_id,
+        &pending,
+        &executor,
+        execution_context.clone(),
+        allowed_proposal.is_some() || preserves_control_state,
+    )
+    .await?;
+
+    if let Err(ToolExecutionError::PermissionRequired(requirement)) = execution {
+        match review_tool_permission_requirement(inner, &pending, *requirement, &context).await? {
+            ToolPermissionReviewOutcome::Approved { once_grants } => {
+                execution_context = execution_context.with_approved_path_grants(once_grants);
+                execution = run_generic_tool_executor(
+                    inner,
+                    call_id,
+                    &pending,
+                    &executor,
+                    execution_context,
+                    allowed_proposal.is_some() || preserves_control_state,
+                )
+                .await?;
             }
-            execution = executor.execute(pending, execution_context) => execution,
+            ToolPermissionReviewOutcome::Resolved(events) => return Ok(events),
         }
-    };
+    }
 
     let outcome = match execution {
         Ok(outcome) => {
@@ -341,6 +380,13 @@ pub(super) async fn execute_tool_call_with_active_permit(
             return Err(RuntimeError::ToolExecutionCancelled {
                 session_id: inner.session_id.clone(),
                 call_id: call_id.clone(),
+            });
+        }
+        Err(ToolExecutionError::PermissionRequired(_)) => {
+            return Err(RuntimeError::ToolExecutionFailed {
+                session_id: inner.session_id.clone(),
+                call_id: call_id.clone(),
+                message: "tool execution still required permission after approval".to_owned(),
             });
         }
         Err(ToolExecutionError::Infrastructure { message }) => {
@@ -645,4 +691,32 @@ pub(super) fn admit_action_to_generic_executor(
     }
 
     Ok(())
+}
+
+async fn run_generic_tool_executor(
+    inner: &Arc<RuntimeInner>,
+    call_id: &ToolCallId,
+    pending: &PendingToolCall,
+    executor: &Arc<dyn crate::ToolExecutor>,
+    execution_context: ToolExecutionContext,
+    preserve_uninterruptible: bool,
+) -> Result<crate::ToolExecutionResult, RuntimeError> {
+    if preserve_uninterruptible {
+        if execution_context.cancellation_token().is_cancelled() {
+            return Err(RuntimeError::ToolExecutionCancelled {
+                session_id: inner.session_id.clone(),
+                call_id: call_id.clone(),
+            });
+        }
+        return Ok(executor.execute(pending.clone(), execution_context).await);
+    }
+    let token = execution_context.cancellation_token().clone();
+    tokio::select! {
+        biased;
+        () = token.cancelled() => Err(RuntimeError::ToolExecutionCancelled {
+            session_id: inner.session_id.clone(),
+            call_id: call_id.clone(),
+        }),
+        execution = executor.execute(pending.clone(), execution_context) => Ok(execution),
+    }
 }

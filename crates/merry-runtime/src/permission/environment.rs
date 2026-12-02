@@ -84,7 +84,9 @@ pub(crate) async fn probe_environment_metadata(
         return None;
     }
 
-    let PermissionedAction::Process(intent) = request.action();
+    let PermissionedAction::Process(intent) = request.action() else {
+        return None;
+    };
     let command = shell_command_for_argv(intent.argv());
     let probe_kind = classify_git_probe_need(&command);
     if probe_kind == GitProbeNeed::None {

@@ -80,6 +80,9 @@ fn structured_permission_review_renders_hierarchy_badges_queue_and_scrolls() {
             },
             PermissionCapabilityBadge::HostIntegration("ssh-agent".to_owned()),
         ],
+        triggers: Vec::new(),
+        allows_session_scope: false,
+        is_high_risk: true,
         review_only: false,
         agent_reason: Some("Push verified commits to the remote branch.".to_owned()),
         fallback: Some(PermissionFallbackNotice::ModelDenied {

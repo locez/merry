@@ -1,72 +1,122 @@
 use super::home;
 use crate::config::{MerryConfig, XdgPaths};
-use merry::permissions::{PathAccess, PathAccessRuleSource};
+use merry::permissions::{CapabilityPolicy, HostIntegration, PathAccess, PathAccessRuleSource};
 use std::path::{Path, PathBuf};
 
 #[test]
-fn network_option_defaults_to_open_and_preserves_false() {
+fn network_option_supports_three_state_policy_and_legacy_booleans() {
     let paths = XdgPaths::from_parts(home(), None, None);
-    for (text, allowed) in [
-        ("", true),
-        ("[permissions]\n", true),
-        ("[permissions]\nnetwork = true\n", true),
-        ("[permissions]\nnetwork = false\n", false),
+    for (text, policy, allowed) in [
+        ("", CapabilityPolicy::Ask, true),
+        ("[permissions]\n", CapabilityPolicy::Ask, true),
+        (
+            "[permissions]\nnetwork = true\n",
+            CapabilityPolicy::Ask,
+            true,
+        ),
+        (
+            "[permissions]\nnetwork = false\n",
+            CapabilityPolicy::Deny,
+            false,
+        ),
+        (
+            "[permissions]\nnetwork = \"ask\"\n",
+            CapabilityPolicy::Ask,
+            true,
+        ),
+        (
+            "[permissions]\nnetwork = \"allow\"\n",
+            CapabilityPolicy::Allow,
+            true,
+        ),
+        (
+            "[permissions]\nnetwork = \"deny\"\n",
+            CapabilityPolicy::Deny,
+            false,
+        ),
     ] {
         let config = MerryConfig::load_optional_from_text(Some(text), &paths)
             .unwrap()
             .unwrap();
+        assert_eq!(config.network_policy(), policy, "{text}");
         assert_eq!(config.network_requests_allowed(), allowed, "{text}");
     }
-    for value in ["0", "\"false\"", "[]"] {
+    for value in ["0", "\"false\"", "\"maybe\"", "[]"] {
         let text = format!("[permissions]\nnetwork = {value}\n");
         assert!(MerryConfig::load_optional_from_text(Some(&text), &paths).is_err());
     }
 }
 
 #[test]
-fn review_paths_are_rejected() {
+fn host_integrations_support_three_state_policy_and_legacy_booleans() {
     let paths = XdgPaths::from_parts(home(), None, None);
     let config = MerryConfig::load_optional_from_text(
         Some(
             r#"
 [permissions]
-readonly_paths = ["/abc"]
-readwrite_paths = ["/shared"]
-review_paths = ["/abc/d", "/shared/private"]
+ssh_agent = "allow"
+dbus = "deny"
+gpg_agent = "ask"
 "#,
         ),
         &paths,
     )
-    .unwrap()
-    .unwrap();
-    let message = config
-        .trusted_global_path_rules()
-        .expect_err("review paths")
-        .to_string();
-    assert!(
-        message.contains("review_paths (/abc/d, /shared/private)"),
-        "{message}"
+    .expect("three-state integration config should parse")
+    .expect("config present");
+
+    assert_eq!(
+        config.host_integration_policy(HostIntegration::SshAgent),
+        CapabilityPolicy::Allow
     );
-    assert!(
-        message.contains("readonly_paths or readwrite_paths"),
-        "{message}"
+    assert_eq!(
+        config.host_integration_policy(HostIntegration::SessionBus),
+        CapabilityPolicy::Deny
     );
-    assert!(!message.contains("readonly_paths (/abc)"), "{message}");
+    assert_eq!(
+        config.host_integration_policy(HostIntegration::GpgAgent),
+        CapabilityPolicy::Ask
+    );
+    assert_eq!(config.host_integrations(), vec![HostIntegration::SshAgent]);
+    assert_eq!(
+        config.denied_host_integrations(),
+        vec![HostIntegration::SessionBus]
+    );
+
+    let legacy_false = MerryConfig::load_optional_from_text(
+        Some("[permissions]\nssh_agent = false\ndbus = false\ngpg_agent = false\n"),
+        &paths,
+    )
+    .expect("legacy false should parse")
+    .expect("config present");
+    for integration in [
+        HostIntegration::SshAgent,
+        HostIntegration::SessionBus,
+        HostIntegration::GpgAgent,
+    ] {
+        assert_eq!(
+            legacy_false.host_integration_policy(integration),
+            CapabilityPolicy::Ask
+        );
+    }
+    assert!(legacy_false.host_integrations().is_empty());
+    assert!(legacy_false.denied_host_integrations().is_empty());
 }
 
 #[test]
-fn review_paths_cannot_create_grants_or_override_denial() {
+fn review_paths_is_rejected_as_unknown_field() {
     let paths = XdgPaths::from_parts(home(), None, None);
-    for input in [
-        "readonly_paths = ['/abc']\nreview_paths = ['/elsewhere']",
-        "readonly_paths = ['/abc']\ndeny_paths = ['/abc/d']\nreview_paths = ['/abc/d/secret']",
-    ] {
-        let config =
-            MerryConfig::load_optional_from_text(Some(&format!("[permissions]\n{input}")), &paths)
-                .unwrap()
-                .unwrap();
-        assert!(config.trusted_global_path_rules().is_err());
-    }
+    let error = MerryConfig::load_optional_from_text(
+        Some(
+            r#"
+[permissions]
+readonly_paths = ["/abc"]
+review_paths = ["/abc/d"]
+"#,
+        ),
+        &paths,
+    )
+    .expect_err("review_paths must be rejected by strict config parsing");
+    assert!(error.to_string().contains("review_paths"), "{error}");
 }
 
 #[test]

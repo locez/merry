@@ -33,9 +33,7 @@ impl PermissionedProcessRunnerFactory for Backend {
                     return None;
                 };
                 let path_ref = Path::new(path.path());
-                let constraint = if path_ref.starts_with("/reviewed") {
-                    ProcessPathGrantConstraint::ReviewRequired
-                } else if path_ref.starts_with("/metadata") {
+                let constraint = if path_ref.starts_with("/metadata") {
                     ProcessPathGrantConstraint::ProtectedMetadata
                 } else {
                     ProcessPathGrantConstraint::Ordinary
@@ -77,7 +75,7 @@ fn request(requested: serde_json::Value) -> PermissionRequest {
 }
 
 #[test]
-fn runtime_retains_only_ordinary_paths_and_host_integrations() {
+fn runtime_retains_capabilities_only_under_explicit_session_scope() {
     let permissions = ProcessSessionPermissions::new();
     let view = permissions.view();
     let factory = permissions.with_factory(Backend { reject: false });
@@ -86,7 +84,6 @@ fn runtime_retains_only_ordinary_paths_and_host_integrations() {
         "host_integrations": ["ssh-agent"],
         "paths": [
             { "path": "/ordinary", "access": "ro" },
-            { "path": "/reviewed", "access": "ro" },
             { "path": "/metadata", "access": "rw" }
         ]
     }));
@@ -97,16 +94,22 @@ fn runtime_retains_only_ordinary_paths_and_host_integrations() {
             .unwrap()
     );
     assert!(view.snapshot().unwrap().path_rules().is_empty());
+
+    // Default `runner_for` / `ApprovalScope::Once` must not retain anything.
     let _runner = factory.runner_for(&request);
+    let snapshot = view.snapshot().unwrap();
+    assert!(snapshot.path_rules().is_empty());
+    assert!(snapshot.host_integrations().is_empty());
+    assert!(!snapshot.network_allowed());
+
+    // Explicit `ApprovalScope::Session` retains ordinary paths, integrations, and network,
+    // while still filtering out reviewed and protected metadata paths.
+    let _runner = factory.runner_for_decision(&request, ApprovalScope::Session);
     let snapshot = view.snapshot().unwrap();
     assert_eq!(snapshot.path_rules().len(), 1);
     assert_eq!(snapshot.path_rules()[0].path(), Path::new("/ordinary"));
     assert_eq!(snapshot.host_integrations(), &[HostIntegration::SshAgent]);
-    assert!(
-        !factory
-            .request_capabilities_are_satisfied(&request)
-            .unwrap()
-    );
+    assert!(snapshot.network_allowed());
 }
 
 #[test]
@@ -122,7 +125,7 @@ fn repeated_grants_upgrade_and_coalesce_without_cross_session_leaks() {
         ("/ordinary/child", "rw"),
     ] {
         let request = request(json!({"paths": [{"path": path, "access": access}]}));
-        let _runner = factory.runner_for(&request);
+        let _runner = factory.runner_for_decision(&request, ApprovalScope::Session);
     }
     let snapshot = view.snapshot().unwrap();
     assert_eq!(snapshot.path_rules().len(), 1);
@@ -140,8 +143,10 @@ async fn rejected_preparation_does_not_retain_any_capability() {
         "host_integrations": ["ssh-agent"],
         "paths": [{"path": "/ordinary", "access": "rw"}]
     }));
-    let crate::PermissionedAction::Process(intent) = request.action();
-    let runner = factory.runner_for(&request);
+    let crate::PermissionedAction::Process(intent) = request.action() else {
+        panic!("expected process action");
+    };
+    let runner = factory.runner_for_decision(&request, ApprovalScope::Session);
     let error = runner
         .run(
             intent.clone(),

@@ -50,6 +50,8 @@ fn process_backend() -> Arc<dyn merry_process::ProcessBackend> {
     Arc::new(LocalProcessBackend::from_session(session))
 }
 
+mod access_policy;
+
 mod composition;
 
 mod process_policy;

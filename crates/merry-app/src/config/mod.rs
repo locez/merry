@@ -1,5 +1,6 @@
 use merry::permissions::{
-    HostIntegration, PathAccess, PathAccessRule, PathAccessRuleSource, PermissionReviewRules,
+    CapabilityPolicy, HostIntegration, PathAccess, PathAccessRule, PathAccessRuleSource,
+    PermissionReviewRules,
 };
 use serde::Deserialize;
 use std::{
@@ -206,9 +207,9 @@ impl MerryConfig {
 
     /// Returns extra path grants from trusted global config.
     ///
-    /// `readonly_paths` and `readwrite_paths` add trees. `deny_paths`,
-    /// `review_paths`, and `paths` are rejected because the workspace sandbox
-    /// cannot withhold a subdirectory of an allowed path.
+    /// `readonly_paths` and `readwrite_paths` add trees. `deny_paths` and
+    /// `paths` are rejected because the workspace sandbox cannot withhold a
+    /// subdirectory of an allowed path.
     pub fn trusted_global_path_rules(&self) -> Result<Vec<PathAccessRule>, ConfigError> {
         let Some(permissions) = self.raw.permissions.as_ref() else {
             return Ok(Vec::new());
@@ -218,12 +219,6 @@ impl MerryConfig {
             removed.push(format!(
                 "deny_paths ({})",
                 permissions.deny_paths.join(", ")
-            ));
-        }
-        if !permissions.review_paths.is_empty() {
-            removed.push(format!(
-                "review_paths ({})",
-                permissions.review_paths.join(", ")
             ));
         }
         if !permissions.paths.is_empty() {
@@ -262,38 +257,68 @@ impl MerryConfig {
         Ok(rules)
     }
 
-    /// Returns whether sandboxed actions may request network.
+    /// Returns the three-state network policy (`deny`, `ask`, or `allow`).
     ///
-    /// Defaults to true so a new install can fetch dependencies after review.
-    /// `network = false` closes that sandbox option. Each action still has to
-    /// request network and pass permission review. Merry's own model and MCP
-    /// connections are outside this switch.
-    pub fn network_requests_allowed(&self) -> bool {
+    /// Defaults to [`CapabilityPolicy::Ask`]. Legacy `network = true` maps to
+    /// `Ask` and `network = false` maps to `Deny`.
+    pub fn network_policy(&self) -> CapabilityPolicy {
         self.raw
             .permissions
             .as_ref()
             .and_then(|permissions| permissions.network)
-            .unwrap_or(true)
+            .unwrap_or(CapabilityPolicy::Ask)
     }
 
-    /// Returns host IPC integrations explicitly enabled by trusted global
-    /// configuration.
+    /// Returns whether sandboxed actions may request network (`ask` or `allow`).
+    pub fn network_requests_allowed(&self) -> bool {
+        self.network_policy().allows_requests()
+    }
+
+    /// Returns the three-state policy for one host integration (`deny`, `ask`,
+    /// or `allow`).
     ///
-    /// When a validated endpoint exists, ordinary sandboxed actions use it
-    /// without another permission request.
-    pub fn host_integrations(&self) -> Vec<HostIntegration> {
+    /// Defaults to [`CapabilityPolicy::Ask`]. Legacy `true` maps to `Allow` and
+    /// `false` maps to `Ask`.
+    pub fn host_integration_policy(&self, integration: HostIntegration) -> CapabilityPolicy {
         let Some(permissions) = self.raw.permissions.as_ref() else {
-            return Vec::new();
+            return CapabilityPolicy::Ask;
         };
+        let configured = match integration {
+            HostIntegration::SshAgent => permissions.ssh_agent,
+            HostIntegration::SessionBus => permissions.dbus,
+            HostIntegration::GpgAgent => permissions.gpg_agent,
+        };
+        configured.unwrap_or(CapabilityPolicy::Ask)
+    }
+
+    /// Returns host IPC integrations explicitly preauthorized (`allow`) by
+    /// trusted global configuration.
+    pub fn host_integrations(&self) -> Vec<HostIntegration> {
         let mut integrations = Vec::new();
-        if permissions.ssh_agent.unwrap_or(false) {
-            integrations.push(HostIntegration::SshAgent);
+        for integration in [
+            HostIntegration::SshAgent,
+            HostIntegration::SessionBus,
+            HostIntegration::GpgAgent,
+        ] {
+            if self.host_integration_policy(integration).is_preauthorized() {
+                integrations.push(integration);
+            }
         }
-        if permissions.dbus.unwrap_or(false) {
-            integrations.push(HostIntegration::SessionBus);
-        }
-        if permissions.gpg_agent.unwrap_or(false) {
-            integrations.push(HostIntegration::GpgAgent);
+        integrations
+    }
+
+    /// Returns host IPC integrations hard-denied (`deny`) by trusted global
+    /// configuration.
+    pub fn denied_host_integrations(&self) -> Vec<HostIntegration> {
+        let mut integrations = Vec::new();
+        for integration in [
+            HostIntegration::SshAgent,
+            HostIntegration::SessionBus,
+            HostIntegration::GpgAgent,
+        ] {
+            if self.host_integration_policy(integration).is_denied() {
+                integrations.push(integration);
+            }
         }
         integrations
     }
@@ -651,21 +676,60 @@ struct GlobalToml {
     profile: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CapabilityPolicyInput {
+    Policy(CapabilityPolicy),
+    Bool(bool),
+}
+
+pub(crate) fn deserialize_opt_network_policy<'de, D>(
+    deserializer: D,
+) -> Result<Option<CapabilityPolicy>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(
+        Option::<CapabilityPolicyInput>::deserialize(deserializer)?.map(|input| match input {
+            CapabilityPolicyInput::Policy(policy) => policy,
+            CapabilityPolicyInput::Bool(true) => CapabilityPolicy::Ask,
+            CapabilityPolicyInput::Bool(false) => CapabilityPolicy::Deny,
+        }),
+    )
+}
+
+pub(crate) fn deserialize_opt_integration_policy<'de, D>(
+    deserializer: D,
+) -> Result<Option<CapabilityPolicy>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(
+        Option::<CapabilityPolicyInput>::deserialize(deserializer)?.map(|input| match input {
+            CapabilityPolicyInput::Policy(policy) => policy,
+            CapabilityPolicyInput::Bool(true) => CapabilityPolicy::Allow,
+            CapabilityPolicyInput::Bool(false) => CapabilityPolicy::Ask,
+        }),
+    )
+}
+
 #[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct PermissionsToml {
-    network: Option<bool>,
-    ssh_agent: Option<bool>,
-    dbus: Option<bool>,
-    gpg_agent: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_opt_network_policy")]
+    network: Option<CapabilityPolicy>,
+    #[serde(default, deserialize_with = "deserialize_opt_integration_policy")]
+    ssh_agent: Option<CapabilityPolicy>,
+    #[serde(default, deserialize_with = "deserialize_opt_integration_policy")]
+    dbus: Option<CapabilityPolicy>,
+    #[serde(default, deserialize_with = "deserialize_opt_integration_policy")]
+    gpg_agent: Option<CapabilityPolicy>,
     #[serde(default)]
     readonly_paths: Vec<String>,
     #[serde(default)]
     readwrite_paths: Vec<String>,
     #[serde(default)]
     deny_paths: Vec<String>,
-    #[serde(default)]
-    review_paths: Vec<String>,
     #[serde(default)]
     paths: Vec<PathRuleToml>,
     #[serde(default)]

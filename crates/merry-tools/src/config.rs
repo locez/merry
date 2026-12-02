@@ -6,6 +6,7 @@ use std::{
 
 use crate::external_tree::ExternalTreePolicy;
 use merry_core::HostPathPolicy;
+use merry_runtime::LiveWorkspaceAccessPolicy;
 use thiserror::Error;
 
 /// Limits applied by workspace tools.
@@ -44,6 +45,7 @@ pub struct WorkspaceToolsConfig {
     pub(crate) forbidden_paths: Vec<PathBuf>,
     pub(crate) write_forbidden_paths: Vec<PathBuf>,
     pub(crate) host_path_policy: HostPathPolicy,
+    pub(crate) access_policy: Option<LiveWorkspaceAccessPolicy>,
     pub(crate) external_tree_policy: Option<Arc<dyn ExternalTreePolicy>>,
 }
 
@@ -52,7 +54,7 @@ impl WorkspaceToolsConfig {
     ///
     /// A workspace has exactly one root, so a relative path never has to be
     /// guessed between candidates. Anything outside that root is named by its
-    /// own absolute path, where the sandbox decides reachability.
+    /// own absolute path, where the configured access policy decides reachability.
     #[must_use]
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
@@ -64,8 +66,17 @@ impl WorkspaceToolsConfig {
             forbidden_paths: Vec::new(),
             write_forbidden_paths: Vec::new(),
             host_path_policy: HostPathPolicy::new(),
+            access_policy: None,
             external_tree_policy: None,
         }
+    }
+
+    /// Attaches the live unified [`LiveWorkspaceAccessPolicy`] shared with the
+    /// process sandbox and runtime permission review.
+    #[must_use]
+    pub fn with_live_access_policy(mut self, policy: LiveWorkspaceAccessPolicy) -> Self {
+        self.access_policy = Some(policy);
+        self
     }
 
     /// Attaches an external writable-tree policy enforced by read and patch tools.

@@ -12,6 +12,7 @@ use super::{
     PermissionAdmissionError, PermissionAdmissionFuture, PermissionAdmissionSource,
     PermissionRequest, validate_optional_reason,
 };
+use merry_core::ApprovalScope;
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -74,16 +75,26 @@ impl PermissionReviewRequest {
         self.cancellation_token.is_cancelled()
     }
 
-    /// Resolves this request as an approval.
+    /// Resolves this request as a one-shot approval.
     pub fn approve(
         self,
         rationale: impl Into<String>,
     ) -> Result<(), PermissionReviewResponseError> {
+        self.approve_with_scope(ApprovalScope::Once, rationale)
+    }
+
+    /// Resolves this request as an approval with an explicit lifetime scope.
+    pub fn approve_with_scope(
+        self,
+        scope: ApprovalScope,
+        rationale: impl Into<String>,
+    ) -> Result<(), PermissionReviewResponseError> {
         let approval_id = self.approval_id();
         let fingerprint = self.fingerprint();
-        self.respond(PermissionReviewResponse::allow(
+        self.respond(PermissionReviewResponse::allow_with_scope(
             approval_id,
             fingerprint,
+            scope,
             rationale,
         ))
     }
@@ -122,21 +133,34 @@ pub struct PermissionReviewResponse {
     approval_id: String,
     fingerprint: String,
     decision: PermissionReviewResponseDecision,
+    scope: ApprovalScope,
     rationale: String,
 }
 
 impl PermissionReviewResponse {
-    /// Creates an approval response for an exact request.
+    /// Creates a one-shot approval response for an exact request.
     #[must_use]
     pub fn allow(
         approval_id: impl Into<String>,
         fingerprint: impl Into<String>,
         rationale: impl Into<String>,
     ) -> Self {
+        Self::allow_with_scope(approval_id, fingerprint, ApprovalScope::Once, rationale)
+    }
+
+    /// Creates an approval response for an exact request with an explicit scope.
+    #[must_use]
+    pub fn allow_with_scope(
+        approval_id: impl Into<String>,
+        fingerprint: impl Into<String>,
+        scope: ApprovalScope,
+        rationale: impl Into<String>,
+    ) -> Self {
         Self {
             approval_id: approval_id.into(),
             fingerprint: fingerprint.into(),
             decision: PermissionReviewResponseDecision::Allow,
+            scope,
             rationale: rationale.into(),
         }
     }
@@ -152,6 +176,7 @@ impl PermissionReviewResponse {
             approval_id: approval_id.into(),
             fingerprint: fingerprint.into(),
             decision: PermissionReviewResponseDecision::Deny,
+            scope: ApprovalScope::Once,
             rationale: rationale.into(),
         }
     }
@@ -229,7 +254,10 @@ impl PermissionAdmissionSource for ChannelPermissionAdmissionSource {
                     validate_optional_reason(&response.rationale)?;
                     let decision = match response.decision {
                         PermissionReviewResponseDecision::Allow => {
-                            PermissionAdmissionDecision::approved(response.rationale)
+                            PermissionAdmissionDecision::approved_with_scope(
+                                response.scope,
+                                response.rationale,
+                            )
                         }
                         PermissionReviewResponseDecision::Deny => {
                             PermissionAdmissionDecision::denied(response.rationale)

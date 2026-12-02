@@ -6,9 +6,10 @@ use merry_core::{HostPathPolicy, ToolName};
 use merry_llm::ModelRetryPolicy;
 use merry_process::ProcessSession;
 use merry_runtime::{
-    AcceptedLocalWorkspaceProcessAdmission, DurableMemory, MemoryWriteKind,
-    PermissionAdmissionError, PermissionedProcessRunnerFactory, ProcessCommandToolError,
-    ProcessRunner, RuntimeProfileBuilder, StaticPermissionedProcessRunnerFactory, ToolBuildError,
+    AcceptedLocalWorkspaceProcessAdmission, DurableMemory, LocalWorkspaceProcessSandboxProfile,
+    MemoryWriteKind, PermissionAdmissionError, PermissionedProcessRunnerFactory,
+    ProcessCommandToolError, ProcessRunner, ProcessSessionPermissions, RuntimeProfileBuilder,
+    StaticPermissionedProcessRunnerFactory, ToolBuildError, WorkspaceAccessPolicy,
     process_command_tool, read_background_process_tool, request_permissions_tool,
     stop_background_process_tool,
 };
@@ -169,6 +170,44 @@ impl WorkspaceCodingProfileBuilder {
         self,
         mut builder: RuntimeProfileBuilder,
     ) -> Result<RuntimeProfileBuilder, WorkspaceCodingProfileBuildError> {
+        let workspace_writable = self
+            .patch_write_scope
+            .as_ref()
+            .is_none_or(|scope| !scope.is_empty());
+        let (live_access_policy, session_permissions) = match &self.process_runner {
+            Some(WorkspaceProcessRunnerConfig::Accepted(session)) => {
+                if let Some(permissions) = session.session_permissions() {
+                    (
+                        session.live_workspace_access_policy(&self.root, workspace_writable),
+                        permissions,
+                    )
+                } else {
+                    let permissions = ProcessSessionPermissions::new();
+                    let policy = if session.admission().sandbox_profile()
+                        == LocalWorkspaceProcessSandboxProfile::Host
+                    {
+                        merry_runtime::LiveWorkspaceAccessPolicy::new(None)
+                    } else {
+                        merry_runtime::LiveWorkspaceAccessPolicy::new(Some(
+                            session
+                                .workspace_access_policy(&self.root, workspace_writable)
+                                .with_session_permissions(permissions.view()),
+                        ))
+                    };
+                    (policy, permissions)
+                }
+            }
+            _ => {
+                let permissions = ProcessSessionPermissions::new();
+                (
+                    merry_runtime::LiveWorkspaceAccessPolicy::new(Some(
+                        WorkspaceAccessPolicy::new(&self.root, workspace_writable)
+                            .with_session_permissions(permissions.view()),
+                    )),
+                    permissions,
+                )
+            }
+        };
         let mut config = WorkspaceToolsConfig::new(self.root.clone())
             .with_readonly_resource_roots(self.readonly_resource_roots)
             .with_limits(self.limits)
@@ -176,10 +215,12 @@ impl WorkspaceCodingProfileBuilder {
             .with_patch_write_scope(self.patch_write_scope)
             .with_forbidden_paths(self.forbidden_paths)
             .with_write_forbidden_paths(vec![PathBuf::from(".git")])
-            .with_host_path_policy(self.host_path_policy);
+            .with_host_path_policy(self.host_path_policy)
+            .with_live_access_policy(live_access_policy);
         if let Some(memory) = self.durable_memory.clone() {
             config = config.with_external_tree_policy(Arc::new(DurableMemoryTreePolicy(memory)));
         }
+        builder = builder.session_permissions(session_permissions);
         let project_summary = project_capability_summary_for_root(config.root());
         let workspace_tools = WorkspaceTools::new(config)?;
 

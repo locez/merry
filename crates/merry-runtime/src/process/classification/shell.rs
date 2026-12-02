@@ -337,11 +337,6 @@ pub(super) struct BashSecurityAnalysis {
     /// True if any inline assignment, `export`/`declare`, or `env` invocation
     /// sets an execution-injecting environment variable or uses `env -S`.
     pub(super) env_injection: bool,
-    /// True if the AST contains command or process substitution (`$(...)`,
-    /// `` `...` ``, `<(...)`, `>(...)`).
-    pub(super) has_command_substitution: bool,
-    /// Non-comment command words and redirect destinations for host-path checks.
-    pub(super) path_check_tokens: Vec<String>,
 }
 
 const INJECTION_ENV_KEYS: &[&str] = &[

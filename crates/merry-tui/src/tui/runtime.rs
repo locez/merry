@@ -47,10 +47,10 @@ use tokio::sync::mpsc;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ActiveSandboxSnapshot {
     sandbox_mode: SandboxMode,
-    network: Option<bool>,
-    ssh_agent: Option<bool>,
-    gpg_agent: Option<bool>,
-    dbus: Option<bool>,
+    network: Option<merry::permissions::CapabilityPolicy>,
+    ssh_agent: Option<merry::permissions::CapabilityPolicy>,
+    gpg_agent: Option<merry::permissions::CapabilityPolicy>,
+    dbus: Option<merry::permissions::CapabilityPolicy>,
 }
 
 impl ActiveSandboxSnapshot {
@@ -82,8 +82,7 @@ enum LocalProcessController {
     Direct {
         live_process_backend: Arc<LiveProcessBackend>,
         base_options: Box<merry::process::ProcessBackendOptions>,
-        active_sandbox: SandboxMode,
-        active_network: Option<bool>,
+        active_sandbox: ActiveSandboxSnapshot,
     },
 }
 

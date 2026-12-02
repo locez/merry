@@ -5,9 +5,10 @@ use std::{
 
 use merry_core::PendingToolCall;
 use merry_runtime::{
-    ActionProposal, ActionProposalError, ActionProposalEvidence, ToolActionKind,
-    ToolActionPreflight, ToolExecutionError, ToolExecutionOutcome, WorkspacePatchChangeEvidence,
-    WorkspacePatchProposal,
+    ActionProposal, ActionProposalError, ActionProposalEvidence, PathAccess, PathAccessRule,
+    PermissionedAction, RequestedCapability, RequestedPathCapability, ToolActionKind,
+    ToolActionPreflight, ToolExecutionError, ToolExecutionOutcome, ToolPermissionRequirement,
+    WorkspacePatchChangeEvidence, WorkspacePatchProposal,
 };
 
 use crate::{
@@ -44,7 +45,7 @@ pub(crate) fn apply_patch_blocking(
     state: &WorkspaceToolState,
     args: ApplyPatchInput,
 ) -> ToolExecutionOutcome {
-    apply_patch_blocking_checked(state, args, None, &|| false)
+    apply_patch_blocking_checked(state, args, None, &[], &|| false)
         .expect("uncancelled workspace patch should not return cancellation")
 }
 
@@ -52,9 +53,10 @@ pub(crate) fn propose_apply_patch_blocking_checked(
     state: &WorkspaceToolState,
     args: ApplyPatchInput,
     call: &PendingToolCall,
+    approved_path_grants: &[PathAccessRule],
     is_cancelled: &dyn Fn() -> bool,
 ) -> Result<ToolActionPreflight, ToolExecutionError> {
-    match plan_apply_patch_blocking_checked(state, args, is_cancelled) {
+    match plan_apply_patch_blocking_checked(state, args, approved_path_grants, is_cancelled) {
         Ok(WorkspacePatchPlanOutcome::Planned(plan)) => {
             let changes = plan
                 .changes
@@ -87,9 +89,10 @@ pub(crate) fn apply_patch_blocking_checked(
     state: &WorkspaceToolState,
     args: ApplyPatchInput,
     approved_proposal: Option<&WorkspacePatchProposal>,
+    approved_path_grants: &[PathAccessRule],
     is_cancelled: &dyn Fn() -> bool,
 ) -> Result<ToolExecutionOutcome, ToolExecutionError> {
-    match plan_apply_patch_blocking_checked(state, args, is_cancelled)? {
+    match plan_apply_patch_blocking_checked(state, args, approved_path_grants, is_cancelled)? {
         WorkspacePatchPlanOutcome::Planned(plan) => {
             if let Some(approved) = approved_proposal
                 && match_approved_patch_proposal(approved, &plan).is_err()
@@ -119,6 +122,7 @@ pub(crate) fn apply_patch_blocking_checked(
 fn plan_apply_patch_blocking_checked(
     state: &WorkspaceToolState,
     args: ApplyPatchInput,
+    approved_path_grants: &[PathAccessRule],
     is_cancelled: &dyn Fn() -> bool,
 ) -> Result<WorkspacePatchPlanOutcome, ToolExecutionError> {
     if is_cancelled() {
@@ -166,6 +170,16 @@ fn plan_apply_patch_blocking_checked(
             )));
         }
     };
+
+    match collect_patch_write_permission_requirement(state, &patch.files, approved_path_grants) {
+        Ok(Some(requirement)) => return Err(ToolExecutionError::permission_required(requirement)),
+        Ok(None) => {}
+        Err(error) => {
+            return Ok(WorkspacePatchPlanOutcome::Failure(Box::new(
+                failed_outcome(APPLY_PATCH_TOOL, error.code, error.message, None::<String>),
+            )));
+        }
+    }
 
     let mut changes = Vec::with_capacity(patch.files.len());
     for file_patch in patch.files {
@@ -478,7 +492,7 @@ fn ensure_not_denied_absolute_path(
     path: &Path,
     display: &str,
 ) -> Result<(), WorkspacePatchFilePlanError> {
-    if state.is_denied_for_write(path) {
+    if !state.has_runtime_permission_review() && state.is_denied_for_write(path) {
         return Err(WorkspacePatchFilePlanError::Domain {
             error: DomainError::new(ERROR_PATH_DENIED, "path is denied by Merry security policy"),
             path: display.to_owned(),
@@ -492,7 +506,10 @@ fn validate_patch_write_boundary(
     path: &ValidatedToolPath,
 ) -> Result<(), DomainError> {
     let candidate = Path::new(path.display.as_str());
-    if candidate.is_absolute() && state.is_denied_for_write(candidate) {
+    if !state.has_runtime_permission_review()
+        && candidate.is_absolute()
+        && state.is_denied_for_write(candidate)
+    {
         return Err(DomainError::new(
             ERROR_PATH_DENIED,
             "path is denied by Merry security policy",
@@ -729,4 +746,86 @@ pub(super) fn read_patch_preimage_for_path(
         return Err(DomainError::new(ERROR_NOT_UTF8, "workspace file appears to be binary").into());
     }
     Ok(decode_utf8(bytes)?)
+}
+
+fn collect_patch_write_permission_requirement(
+    state: &WorkspaceToolState,
+    files: &[WorkspacePatchFile],
+    approved_path_grants: &[PathAccessRule],
+) -> Result<Option<ToolPermissionRequirement>, DomainError> {
+    if !state.has_runtime_permission_review() {
+        return Ok(None);
+    }
+    let restricted = state.access_policy_is_restricted();
+    let mut missing_paths = Vec::new();
+    let mut requested = Vec::new();
+    let mut protected_target = false;
+    for file_patch in files {
+        let Ok(relative) = validate_workspace_path_argument(&file_patch.path, &state.root) else {
+            continue;
+        };
+        if validate_patch_write_boundary(state, &relative).is_err() {
+            continue;
+        }
+        let candidate = match relative.relative_spelling() {
+            Some(rel) => state.root.join(rel),
+            None => PathBuf::from(&relative.display),
+        };
+        if state.is_denied_for_write(&candidate) {
+            if state.once_grants_cover(approved_path_grants, &candidate, PathAccess::ReadWrite) {
+                continue;
+            }
+            protected_target = true;
+        } else if restricted {
+            match state.evaluate_write_access_policy(&candidate, approved_path_grants) {
+                merry_runtime::PathAccessDecision::Allow => continue,
+                merry_runtime::PathAccessDecision::Deny => {
+                    return Err(DomainError::new(
+                        ERROR_PATH_DENIED,
+                        format!(
+                            "patch target `{}` is denied by configured workspace access policy",
+                            candidate.display()
+                        ),
+                    ));
+                }
+                merry_runtime::PathAccessDecision::RequireReview => {}
+            }
+        } else {
+            continue;
+        }
+        let target = candidate.to_string_lossy().into_owned();
+        if !missing_paths.contains(&target) {
+            let cap = RequestedPathCapability::new(target.clone(), PathAccess::ReadWrite).map_err(
+                |error| {
+                    DomainError::new(
+                        ERROR_PATH_DENIED,
+                        format!(
+                            "external patch target `{target}` is outside the active workspace access policy and cannot be requested for approval: {error}"
+                        ),
+                    )
+                },
+            )?;
+            requested.push(RequestedCapability::Path(cap));
+            missing_paths.push(target);
+        }
+    }
+    if missing_paths.is_empty() {
+        return Ok(None);
+    }
+    let reason = if protected_target {
+        "apply_patch targeted Merry protected path"
+    } else {
+        "apply_patch targeted path(s) outside the active workspace access policy"
+    };
+    let mut requirement = ToolPermissionRequirement::new(
+        PermissionedAction::FileWrite {
+            paths: missing_paths,
+        },
+        requested,
+        Some(reason.to_owned()),
+    );
+    if protected_target {
+        requirement = requirement.with_protected_target();
+    }
+    Ok(Some(requirement))
 }

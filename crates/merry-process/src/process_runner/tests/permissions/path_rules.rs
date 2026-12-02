@@ -5,6 +5,7 @@ use crate::process_runner::tests::{permission_request, request_process_intent};
 use crate::process_runner::{
     ProcessSessionPermissions, WorkspaceProcessRunner, WorkspaceProcessRunnerFactory,
 };
+use merry_core::ApprovalScope;
 use merry_runtime::{
     PathAccess, PathAccessRule, PathAccessRuleSource, PermissionedProcessRunnerFactory,
 };
@@ -129,12 +130,26 @@ fn permissioned_factory_keeps_approved_paths_for_later_actions() {
         "for_action": { "command": "cat /var/lib/merry-demo.txt", "cwd": null }
     }));
 
+    // `runner_for` / ApprovalScope::Once must NOT silently retain path grants.
     let _ = factory.runner_for(&first_request);
+    let after_once = base_runner
+        .plan_for(request_process_intent(&later_request))
+        .expect("later ordinary process plan after once should build");
+    let resolved_demo = crate::resolve_host_path(std::path::Path::new("/var/lib/merry-demo.txt"));
+    assert!(
+        !contains_path(
+            after_once.read_only(),
+            resolved_demo.to_str().expect("utf-8 path")
+        ),
+        "ApprovalScope::Once must not leak path grants to later actions"
+    );
+
+    // Explicit ApprovalScope::Session retains the path grant for later actions.
+    let _ = factory.runner_for_decision(&first_request, ApprovalScope::Session);
     let launch = base_runner
         .plan_for(request_process_intent(&later_request))
         .expect("later ordinary process plan should build");
 
-    let resolved_demo = crate::resolve_host_path(std::path::Path::new("/var/lib/merry-demo.txt"));
     let resolved_tmp = crate::resolve_host_path(std::path::Path::new("/tmp"));
     let resolved_var_tmp = crate::resolve_host_path(std::path::Path::new("/var/tmp"));
     assert!(contains_path(
@@ -180,7 +195,7 @@ fn permissioned_factory_reuses_parent_path_grants_for_descendants() {
         "for_action": { "command": "curl https://example.invalid", "cwd": null }
     }));
 
-    let _ = factory.runner_for(&parent_request);
+    let _ = factory.runner_for_decision(&parent_request, ApprovalScope::Session);
     assert!(
         factory
             .request_capabilities_are_satisfied(&descendant_read_write_request)
@@ -207,7 +222,8 @@ fn permissioned_factory_reuses_parent_path_grants_for_descendants() {
         "for_action": { "command": "cat /var/merry-parent/hello.txt", "cwd": null }
     }));
 
-    let _ = read_only_factory.runner_for(&read_only_parent_request);
+    let _ =
+        read_only_factory.runner_for_decision(&read_only_parent_request, ApprovalScope::Session);
     assert!(
         read_only_factory
             .request_capabilities_are_satisfied(&descendant_read_only_request)
@@ -418,8 +434,12 @@ fn permissioned_factory_blocks_parent_bypasses_and_keeps_product_readonly_writes
         "/home/alice/.local/state/merry"
     ));
 
-    // Nested secret inside ProductReadOnly blocks both direct reads and parent writes.
+    // Nested built-in ProductPrivate secret inside ProductReadOnly:
+    // - Direct request is allowed to enter permission review (built-in rules never hard-deny),
+    //   and is tagged ProtectedMetadata so it is never retained in session permissions.
+    // - Broad parent write covering the secret is still rejected before review.
     let nested_secret = state_dir.join("external.key");
+    let nested_session_permissions = ProcessSessionPermissions::new();
     let nested_factory = WorkspaceProcessRunnerFactory::new_at_workspace_root("/workspace/merry")
         .with_path_rules([
             PathAccessRule::new(
@@ -432,24 +452,30 @@ fn permissioned_factory_blocks_parent_bypasses_and_keeps_product_readonly_writes
                 PathAccess::Deny,
                 PathAccessRuleSource::ProductPrivate,
             ),
-        ]);
+        ])
+        .with_session_permissions(nested_session_permissions.clone());
     let read_nested_secret = permission_request(json!({
         "requested": {
             "paths": [{ "path": "/home/alice/.local/state/merry/external.key", "access": "ro" }]
         },
         "for_action": { "command": "cat /home/alice/.local/state/merry/external.key", "cwd": "." }
     }));
-    let secret_err = nested_factory
+    nested_factory
         .validate_request(&read_nested_secret)
-        .expect_err("nested ProductPrivate deny inside ProductReadOnly must stay rejected");
+        .expect("direct request on built-in ProductPrivate must be reviewable, not hard-denied");
+    let _ = nested_factory.runner_for_decision(&read_nested_secret, ApprovalScope::Session);
     assert!(
-        secret_err
-            .to_string()
-            .contains("denied by configured path policy")
+        nested_session_permissions
+            .view()
+            .snapshot()
+            .expect("snapshot")
+            .path_rules()
+            .is_empty(),
+        "approved built-in ProductPrivate grant must never persist into session permissions"
     );
     let state_write_covering_secret = nested_factory
         .validate_request(&direct_state_write)
-        .expect_err("writing state_dir when it contains a denied secret must be rejected");
+        .expect_err("writing state_dir when it contains a protected secret must be rejected");
     assert!(
         state_write_covering_secret
             .to_string()

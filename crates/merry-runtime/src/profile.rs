@@ -91,7 +91,6 @@ pub struct PathAccessRule {
     path: PathBuf,
     access: PathAccess,
     source: PathAccessRuleSource,
-    review_required: bool,
 }
 
 impl PathAccessRule {
@@ -102,23 +101,7 @@ impl PathAccessRule {
             path: path.into(),
             access,
             source,
-            review_required: false,
         }
-    }
-
-    /// Requires a fresh approval before each action may use this path subtree.
-    ///
-    /// This restricts the declared access; it does not increase its ceiling.
-    #[must_use]
-    pub const fn with_review_required(mut self) -> Self {
-        self.review_required = true;
-        self
-    }
-
-    /// Returns whether this subtree is unavailable without action-scoped review.
-    #[must_use]
-    pub const fn review_required(&self) -> bool {
-        self.review_required
     }
 
     /// Returns the configured path.
@@ -275,6 +258,7 @@ pub struct RuntimeProfile {
     permission_review_mode: Option<PermissionReviewMode>,
     permission_admission_source: Option<Arc<dyn PermissionAdmissionSource>>,
     permissioned_process_runner_factory: Option<Arc<dyn PermissionedProcessRunnerFactory>>,
+    session_permissions: Option<crate::ProcessSessionPermissions>,
     background_process_control: Option<Arc<dyn BackgroundProcessControl>>,
     skill_catalog: Option<SkillCatalog>,
     project_rules: Option<ProjectRules>,
@@ -432,6 +416,7 @@ impl RuntimeProfile {
             permission_review_mode: self.permission_review_mode,
             permission_admission_source: self.permission_admission_source,
             permissioned_process_runner_factory: self.permissioned_process_runner_factory,
+            session_permissions: self.session_permissions,
             background_process_control: self.background_process_control,
             skill_catalog: self.skill_catalog,
             project_rules: self.project_rules,
@@ -459,6 +444,7 @@ pub(crate) struct RuntimeProfileParts {
     pub(crate) permission_admission_source: Option<Arc<dyn PermissionAdmissionSource>>,
     pub(crate) permissioned_process_runner_factory:
         Option<Arc<dyn PermissionedProcessRunnerFactory>>,
+    pub(crate) session_permissions: Option<crate::ProcessSessionPermissions>,
     pub(crate) background_process_control: Option<Arc<dyn BackgroundProcessControl>>,
     pub(crate) skill_catalog: Option<SkillCatalog>,
     pub(crate) project_rules: Option<ProjectRules>,
@@ -483,6 +469,7 @@ pub struct RuntimeProfileBuilder {
     permission_review_mode: Option<PermissionReviewMode>,
     permission_admission_source: Option<Arc<dyn PermissionAdmissionSource>>,
     permissioned_process_runner_factory: Option<Arc<dyn PermissionedProcessRunnerFactory>>,
+    session_permissions: Option<crate::ProcessSessionPermissions>,
     background_process_control: Option<Arc<dyn BackgroundProcessControl>>,
     skill_catalog: Option<SkillCatalog>,
     project_rules: Option<ProjectRules>,
@@ -510,6 +497,7 @@ impl RuntimeProfileBuilder {
             permission_review_mode: None,
             permission_admission_source: None,
             permissioned_process_runner_factory: None,
+            session_permissions: None,
             background_process_control: None,
             skill_catalog: None,
             project_rules: None,
@@ -650,6 +638,13 @@ impl RuntimeProfileBuilder {
         self
     }
 
+    /// Sets the shared session-scoped capability store.
+    #[must_use]
+    pub fn session_permissions(mut self, permissions: crate::ProcessSessionPermissions) -> Self {
+        self.session_permissions = Some(permissions);
+        self
+    }
+
     /// Sets the profile skill catalog.
     #[must_use]
     pub fn skill_catalog(mut self, catalog: SkillCatalog) -> Self {
@@ -707,6 +702,7 @@ impl RuntimeProfileBuilder {
             permission_review_mode: self.permission_review_mode,
             permission_admission_source: self.permission_admission_source,
             permissioned_process_runner_factory: self.permissioned_process_runner_factory,
+            session_permissions: self.session_permissions,
             background_process_control: self.background_process_control,
             skill_catalog: self.skill_catalog,
             project_rules: self.project_rules,

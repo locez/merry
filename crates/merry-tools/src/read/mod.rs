@@ -11,7 +11,7 @@ use std::{
 
 use merry_core::PendingToolCall;
 use merry_runtime::{
-    ToolExecutionContext, ToolExecutionError, ToolExecutionOutcome, ToolExecutor,
+    PathAccessRule, ToolExecutionContext, ToolExecutionError, ToolExecutionOutcome, ToolExecutor,
     ToolExecutorFuture,
 };
 use serde::Serialize;
@@ -95,12 +95,13 @@ impl ToolExecutor for ReadFileExecutor {
             let state = Arc::clone(&self.state);
             let worker_token = context.cancellation_token().child_token();
             let _cancel_on_drop = worker_token.clone().drop_guard();
+            let approved_path_grants = context.approved_path_grants().to_vec();
             let path_for_timeout = args.path.clone();
             let deadline = Instant::now() + READ_FILE_TIMEOUT;
             let timed_out = Arc::new(AtomicBool::new(false));
             let worker_timed_out = Arc::clone(&timed_out);
             let result = match tokio::task::spawn_blocking(move || {
-                read_file_blocking_checked(&state, args, &|| {
+                read_file_blocking_checked(&state, args, &approved_path_grants, &|| {
                     if worker_token.is_cancelled() {
                         return true;
                     }
@@ -188,13 +189,14 @@ pub(crate) fn read_file_blocking(
     state: &WorkspaceToolState,
     args: ReadFileInput,
 ) -> ToolExecutionOutcome {
-    read_file_blocking_checked(state, args, &|| false)
+    read_file_blocking_checked(state, args, &[], &|| false)
         .expect("uncancelled file read should return an outcome")
 }
 
 fn read_file_blocking_checked(
     state: &WorkspaceToolState,
     args: ReadFileInput,
+    approved_path_grants: &[PathAccessRule],
     is_cancelled: &dyn Fn() -> bool,
 ) -> Result<ToolExecutionOutcome, ToolExecutionError> {
     if is_cancelled() {
@@ -224,6 +226,16 @@ fn read_file_blocking_checked(
     if is_cancelled() {
         return Err(ToolExecutionError::Cancelled);
     }
+    if relative.relative_spelling().is_none()
+        && state.is_hard_denied_for_read(Path::new(&relative.display), approved_path_grants)
+    {
+        return Ok(failed_outcome(
+            READ_FILE_TOOL,
+            crate::errors::ERROR_PATH_DENIED,
+            "path is denied by Merry security policy",
+            Some(relative.display),
+        ));
+    }
     let resolved = match resolve_existing_path(&relative, state.read_roots()) {
         Ok(Some(resolved)) => resolved,
         Ok(None) => {
@@ -250,6 +262,20 @@ fn read_file_blocking_checked(
             error.message,
             Some(relative.display),
         ));
+    }
+    match state.authorize_read_access_policy(&resolved, approved_path_grants) {
+        Ok(()) => {}
+        Err(crate::state::ReadAccessPolicyError::Denied(error)) => {
+            return Ok(failed_outcome(
+                READ_FILE_TOOL,
+                error.code,
+                error.message,
+                Some(relative.display),
+            ));
+        }
+        Err(crate::state::ReadAccessPolicyError::PermissionRequired(requirement)) => {
+            return Err(ToolExecutionError::PermissionRequired(requirement));
+        }
     }
     let options = ReadFileOptions {
         start_line,

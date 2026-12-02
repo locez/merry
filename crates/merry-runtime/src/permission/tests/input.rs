@@ -24,7 +24,9 @@ fn permission_request_parses_process_action_and_network_capability() {
         request.requested(),
         [RequestedCapability::Network]
     ));
-    let PermissionedAction::Process(intent) = request.action();
+    let PermissionedAction::Process(intent) = request.action() else {
+        panic!("expected process action");
+    };
     assert_eq!(
         intent.argv(),
         crate::process::shell_command_argv("cargo test")
@@ -216,7 +218,9 @@ fn permission_request_treats_empty_process_cwd_as_workspace_root() {
     )
     .expect("request should parse");
 
-    let PermissionedAction::Process(intent) = request.action();
+    let PermissionedAction::Process(intent) = request.action() else {
+        panic!("expected process action");
+    };
     assert_eq!(
         intent.argv(),
         crate::process::shell_command_argv("ping -c 1 baidu.com")
@@ -301,6 +305,8 @@ fn permission_request_defaults_omitted_process_cwd_to_workspace_root() {
     )
     .expect("request should parse");
 
-    let PermissionedAction::Process(intent) = request.action();
+    let PermissionedAction::Process(intent) = request.action() else {
+        panic!("expected process action");
+    };
     assert_eq!(intent.cwd(), None);
 }

@@ -62,7 +62,9 @@ async fn disabled_network_ceiling_rejects_every_grant_entrypoint_and_child_sessi
             assert!(error.to_string().contains("network requests are disabled"));
             assert!(factory.request_capabilities_are_satisfied(request).is_err());
             assert!(factory.prepare_approved_request(request).is_err());
-            let PermissionedAction::Process(intent) = request.action();
+            let PermissionedAction::Process(intent) = request.action() else {
+                panic!("expected process action");
+            };
             let error = factory
                 .runner_for(request)
                 .run(
@@ -126,7 +128,9 @@ async fn network_ceiling_blocks_baseline_sockets_until_an_action_is_approved() {
 const SOCKET_PROBE: &str = "python3 -c 'import socket\ntry:\n socket.socket(socket.AF_INET, socket.SOCK_STREAM)\nexcept OSError:\n print(\"denied\")\nelse:\n print(\"allowed\")'";
 
 async fn socket_probe(runner: &dyn ProcessRunner, request: &PermissionRequest) -> String {
-    let PermissionedAction::Process(intent) = request.action();
+    let PermissionedAction::Process(intent) = request.action() else {
+        panic!("expected process action");
+    };
     let output = runner
         .run(
             intent.clone(),

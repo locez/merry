@@ -62,9 +62,16 @@ impl ToolExecutor for ApplyPatchExecutor {
             let state = Arc::clone(&self.state);
             let token = context.cancellation_token().clone();
             let worker_token = token.clone();
+            let approved_path_grants = context.approved_path_grants().to_vec();
             let handle = tokio::task::spawn_blocking(move || {
                 let is_cancelled = || worker_token.is_cancelled();
-                propose_apply_patch_blocking_checked(&state, args, &call, &is_cancelled)
+                propose_apply_patch_blocking_checked(
+                    &state,
+                    args,
+                    &call,
+                    &approved_path_grants,
+                    &is_cancelled,
+                )
             });
 
             tokio::select! {
@@ -120,12 +127,14 @@ impl ToolExecutor for ApplyPatchExecutor {
             let token = context.cancellation_token().clone();
             let worker_token = token.clone();
             let approved_proposal = context.approved_apply_patch().cloned();
+            let approved_path_grants = context.approved_path_grants().to_vec();
             let handle = tokio::task::spawn_blocking(move || {
                 let is_cancelled = || worker_token.is_cancelled();
                 apply_patch_blocking_checked(
                     &state,
                     args,
                     approved_proposal.as_ref(),
+                    &approved_path_grants,
                     &is_cancelled,
                 )
             });

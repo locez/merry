@@ -21,6 +21,7 @@
 //! adapters normalize requests and events in `merry-llm`/provider crates
 //! rather than storing provider response formats here.
 
+mod access_policy;
 mod action_policy;
 mod agent_loop;
 mod bridge;
@@ -65,6 +66,7 @@ mod trajectory;
 mod user_input;
 mod workspace_scope;
 
+pub use access_policy::{LiveWorkspaceAccessPolicy, PathAccessDecision, WorkspaceAccessPolicy};
 pub use agent_loop::{
     AgentLoopBlockedReason, AgentLoopConfig, AgentLoopConfigError, AgentLoopError, AgentLoopResult,
     AgentLoopStatus, AgentRun, AgentRunMessage, DEFAULT_AGENT_LOOP_MAX_MODEL_TURNS,
@@ -105,8 +107,8 @@ pub use interactive::{
     InteractiveSubagentSettings, InterruptReason, QueuedInputId,
 };
 pub use merry_core::{
-    ContextWindowSource, ImageSummary, ToolOutput, ToolOutputKind, ToolOutputPreview,
-    ToolOutputStream, ToolSpec,
+    ApprovalScope, CapabilityPolicy, ContextWindowSource, ImageSummary, ToolOutput, ToolOutputKind,
+    ToolOutputPreview, ToolOutputStream, ToolSpec,
 };
 pub use model_config::RuntimeModelRole;
 pub use permission::{
@@ -120,19 +122,20 @@ pub use permission::{
 };
 pub use plan::PlanError;
 pub use process::{
-    AcceptedLocalWorkspaceProcessAdmission, BackgroundProcessControl, BackgroundProcessId,
-    BackgroundProcessLookupError, BackgroundProcessOutput, BackgroundProcessState,
-    BackgroundProcessStop, BackgroundProcessSummary, DEFAULT_PROCESS_WAIT_TIMEOUT_SECS,
-    LocalWorkspaceProcessSandboxProfile, MAX_PROCESS_ARG_BYTES, MAX_PROCESS_ARGV_ITEMS,
-    MAX_PROCESS_CWD_BYTES, MAX_PROCESS_OUTPUT_LIMIT_BYTES, MAX_PROCESS_STDIN_TEXT_BYTES,
-    MAX_PROCESS_WAIT_TIMEOUT_SECS, PermissionedProcessRunnerFactory, ProcessActionError,
-    ProcessActionIntent, ProcessEnvPolicy, ProcessExecutionEvidence, ProcessExitStatus,
-    ProcessOutputChunk, ProcessOutputEnvelope, ProcessOutputSink, ProcessOutputStream,
-    ProcessPermissionProfileId, ProcessRunner, ProcessRunnerContext, ProcessRunnerError,
-    ProcessRunnerFuture, ProcessRunnerOutput, ProcessRunnerResult,
-    StaticPermissionedProcessRunnerFactory, host_shell_chain_separator,
-    host_shell_has_unix_utilities, host_shell_name, is_low_risk_process_action_intent,
-    is_read_only_shell_process_action_intent, shell_command_for_argv,
+    AcceptedLocalWorkspaceProcessAdmission, ActionReviewTrigger, BackgroundProcessControl,
+    BackgroundProcessId, BackgroundProcessLookupError, BackgroundProcessOutput,
+    BackgroundProcessState, BackgroundProcessStop, BackgroundProcessSummary,
+    DEFAULT_PROCESS_WAIT_TIMEOUT_SECS, LocalWorkspaceProcessSandboxProfile, MAX_PROCESS_ARG_BYTES,
+    MAX_PROCESS_ARGV_ITEMS, MAX_PROCESS_CWD_BYTES, MAX_PROCESS_OUTPUT_LIMIT_BYTES,
+    MAX_PROCESS_STDIN_TEXT_BYTES, MAX_PROCESS_WAIT_TIMEOUT_SECS, PermissionedProcessRunnerFactory,
+    ProcessActionError, ProcessActionIntent, ProcessEnvPolicy, ProcessExecutionEvidence,
+    ProcessExitStatus, ProcessOutputChunk, ProcessOutputEnvelope, ProcessOutputSink,
+    ProcessOutputStream, ProcessPermissionProfileId, ProcessRunner, ProcessRunnerContext,
+    ProcessRunnerError, ProcessRunnerFuture, ProcessRunnerOutput, ProcessRunnerResult,
+    StaticPermissionedProcessRunnerFactory, classify_process_action_review_triggers,
+    host_shell_chain_separator, host_shell_has_unix_utilities, host_shell_name,
+    is_low_risk_process_action_intent, is_read_only_shell_process_action_intent,
+    shell_command_for_argv, summarize_action_review_triggers,
 };
 pub use process::{
     PreparedProcessPermission, ProcessPathGrant, ProcessPathGrantConstraint,
@@ -175,8 +178,9 @@ pub use tool::{
     ActionExecutionEvidence, ActionProposal, ActionProposalError, ActionProposalEvidence,
     RegisteredTool, ToolActionKind, ToolActionPreflight, ToolActionProposalFuture,
     ToolActionProposalResult, ToolConcurrency, ToolExecutionContext, ToolExecutionError,
-    ToolExecutionOutcome, ToolExecutionResult, ToolExecutor, ToolExecutorFuture, ToolRunner,
-    WorkspacePatchChangeEvidence, WorkspacePatchExecutionEvidence, WorkspacePatchProposal,
+    ToolExecutionOutcome, ToolExecutionResult, ToolExecutor, ToolExecutorFuture,
+    ToolPermissionRequirement, ToolRunner, WorkspacePatchChangeEvidence,
+    WorkspacePatchExecutionEvidence, WorkspacePatchProposal,
 };
 pub use tool_admission::ToolAdmission;
 pub use tool_api::{Tool, ToolBuildError};
