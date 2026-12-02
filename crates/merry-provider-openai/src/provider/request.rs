@@ -10,6 +10,7 @@ const SSE_ACCEPT_HEADER_VALUE: &str = "text/event-stream";
 const USER_AGENT_HEADER: &str = "User-Agent";
 const OPENAI_ORGANIZATION_HEADER: &str = "OpenAI-Organization";
 const OPENAI_PROJECT_HEADER: &str = "OpenAI-Project";
+const OPENCODE_SESSION_HEADER: &str = "x-opencode-session";
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct OpenAiHttpRequest {
@@ -34,7 +35,10 @@ pub(super) struct OpenAiHttpHeader {
     pub(super) value: String,
 }
 
-fn request_headers(config: &OpenAiProviderConfig) -> Vec<OpenAiHttpHeader> {
+fn request_headers(
+    config: &OpenAiProviderConfig,
+    context: &ModelStreamContext,
+) -> Vec<OpenAiHttpHeader> {
     let mut headers = vec![
         OpenAiHttpHeader {
             name: AUTHORIZATION_HEADER,
@@ -61,8 +65,38 @@ fn request_headers(config: &OpenAiProviderConfig) -> Vec<OpenAiHttpHeader> {
             value: project.to_owned(),
         });
     }
+    if let Some(session_id) = opencode_session_id(config.base_url(), context) {
+        headers.push(OpenAiHttpHeader {
+            name: OPENCODE_SESSION_HEADER,
+            value: session_id.to_owned(),
+        });
+    }
 
     headers
+}
+
+/// Returns the runtime session ID to send as OpenCode's routing header.
+///
+/// OpenCode inference rejects requests without `x-opencode-session`; other
+/// OpenAI-compatible hosts must keep their existing request shape.
+fn opencode_session_id<'a>(base_url: &str, context: &'a ModelStreamContext) -> Option<&'a str> {
+    if !is_opencode_base_url(base_url) {
+        return None;
+    }
+    context
+        .prompt_cache_key()
+        .map(merry_core::SessionId::as_str)
+}
+
+/// Returns whether `base_url` targets an OpenCode hosted gateway.
+///
+/// OpenCode has served inference from both `/zen` and `/inference` paths, so
+/// the host identifies the gateway rather than a path that may change.
+fn is_opencode_base_url(base_url: &str) -> bool {
+    reqwest::Url::parse(base_url).is_ok_and(|url| {
+        url.host_str()
+            .is_some_and(|host| host.eq_ignore_ascii_case("opencode.ai"))
+    })
 }
 
 pub(super) fn build_openai_http_request(
@@ -92,7 +126,7 @@ pub(super) fn build_openai_http_request(
     };
     Ok(OpenAiHttpRequest {
         endpoint,
-        headers: request_headers(config),
+        headers: request_headers(config, context),
         body,
     })
 }

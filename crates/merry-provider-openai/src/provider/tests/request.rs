@@ -184,6 +184,49 @@ fn builds_responses_http_request_with_prompt_cache_key_from_stream_context() {
 }
 
 #[test]
+fn opencode_gateway_requests_use_runtime_session_as_opencode_session_header() {
+    for (base_url, protocol) in [
+        (
+            "https://opencode.ai/inference/go/openai/v1",
+            OpenAiProtocol::Responses,
+        ),
+        (
+            "https://opencode.ai/zen/go/v1",
+            OpenAiProtocol::ChatCompletions,
+        ),
+    ] {
+        let config = OpenAiProviderConfig::new("sk-test")
+            .expect("valid config")
+            .with_base_url(base_url)
+            .expect("valid base url")
+            .with_protocol(protocol);
+        let context = ModelStreamContext::default()
+            .with_prompt_cache_key(SessionId::new("ses_test-123").expect("valid session id"));
+
+        let request = build_openai_http_request(&config, &model_request(), &context)
+            .expect("request should build");
+
+        assert_eq!(request.header("x-opencode-session"), Some("ses_test-123"));
+    }
+}
+
+#[test]
+fn opencode_session_header_is_scoped_to_opencode_hosts() {
+    let context = ModelStreamContext::default()
+        .with_prompt_cache_key(SessionId::new("ses_test-123").expect("valid session id"));
+
+    let config = OpenAiProviderConfig::new("sk-test")
+        .expect("valid config")
+        .with_base_url("https://api.example.test/v1")
+        .expect("valid base url");
+
+    let request = build_openai_http_request(&config, &model_request(), &context)
+        .expect("request should build");
+
+    assert_eq!(request.header("x-opencode-session"), None);
+}
+
+#[test]
 fn builds_chat_completions_http_request_without_responses_state() {
     let config = OpenAiProviderConfig::new("sk-test")
         .expect("valid config")
