@@ -458,4 +458,38 @@ mod tests {
         );
         parser.finish().expect("stream should finish");
     }
+
+    #[test]
+    fn treats_null_delta_and_arrays_as_empty() {
+        let mut parser = ChatStreamParser::new();
+        let lines = [
+            r#"data: {"choices":null,"usage":null}"#,
+            r#"data: {"choices":[{"index":0,"delta":null,"finish_reason":null}],"usage":null}"#,
+            r#"data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"done","tool_calls":null},"finish_reason":"stop"}],"usage":null}"#,
+            "data: [DONE]",
+        ];
+        let mut events = Vec::new();
+        for line in lines {
+            events.extend(parser.parse_sse_line(line).expect("line should parse"));
+        }
+        parser.finish().expect("stream should finish");
+
+        let completed = events
+            .iter()
+            .find_map(|event| match event {
+                ModelEvent::Completed { response } => Some(response),
+                _ => None,
+            })
+            .expect("completion should be emitted");
+        assert_eq!(completed.finish_reason(), FinishReason::Stop);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            ModelEvent::OutputTextDelta { delta } if delta == "done"
+        )));
+        assert!(
+            events
+                .iter()
+                .all(|event| !matches!(event, ModelEvent::ToolCallRequested { .. }))
+        );
+    }
 }

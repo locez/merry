@@ -1,5 +1,5 @@
 use schemars::Schema;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::borrow::Cow;
 
 #[derive(Debug, Serialize)]
@@ -112,7 +112,7 @@ pub(crate) struct ChatJsonSchema<'a> {
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct ChatChunk {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub(crate) choices: Vec<ChatChoice>,
     pub(crate) usage: Option<ChatUsage>,
 }
@@ -120,7 +120,7 @@ pub(crate) struct ChatChunk {
 #[derive(Debug, Deserialize)]
 pub(crate) struct ChatChoice {
     pub(crate) index: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub(crate) delta: ChatDelta,
     pub(crate) finish_reason: Option<String>,
 }
@@ -130,7 +130,7 @@ pub(crate) struct ChatDelta {
     pub(crate) content: Option<String>,
     pub(crate) reasoning_content: Option<String>,
     pub(crate) reasoning: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub(crate) tool_calls: Vec<ChatToolCallDelta>,
 }
 
@@ -164,4 +164,17 @@ pub(crate) struct ChatPromptTokenDetails {
 #[derive(Debug, Deserialize)]
 pub(crate) struct ChatCompletionTokenDetails {
     pub(crate) reasoning_tokens: Option<u64>,
+}
+
+/// Deserializes a value that may be omitted, explicitly `null`, or present.
+///
+/// Some OpenAI-compatible providers serialize empty collections or deltas as
+/// `null`. `#[serde(default)]` only handles omitted fields, so an explicit
+/// `null` would otherwise fail with `invalid type: null, expected ...`.
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Option::unwrap_or_default)
 }
