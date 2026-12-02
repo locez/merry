@@ -406,6 +406,7 @@ pub(super) async fn review_permission_request(
                 inner.permissions.review_rules.clone(),
                 recorded_decisions,
                 environment,
+                Some(inner.models.prompt_cache_key.clone()),
             )?;
             let model_result = source
                 .review(

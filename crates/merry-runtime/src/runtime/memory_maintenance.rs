@@ -9,6 +9,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use merry_core::SessionId;
 use merry_llm::{
     GenerationConfig, ModelContent, ModelInputItem, ModelMessage, ModelMessageRole, ModelRequest,
     ModelResponseFormat, ModelStreamContext, ModelStructuredOutputFormat,
@@ -67,6 +68,7 @@ async fn maintain(inner: &Arc<RuntimeInner>, memory: &Arc<DurableMemory>) {
         )
     };
     let session_id = inner.session_id.as_str().to_owned();
+    let prompt_cache_key = inner.models.prompt_cache_key.clone();
     let turns = pruned_external_turns.saturating_add(count_external_turns(&transcript));
     let cursor = match blocking(Arc::clone(memory), {
         let session_id = session_id.clone();
@@ -125,11 +127,12 @@ async fn maintain(inner: &Arc<RuntimeInner>, memory: &Arc<DurableMemory>) {
                 from_turn: cursor.saturating_add(1),
                 through_turn: turns,
             },
+            &prompt_cache_key,
         )
         .await;
     }
     if needs_dream || capture_added_notes(memory).await {
-        consolidate(memory, &config, &owner).await;
+        consolidate(memory, &config, &owner, &prompt_cache_key).await;
     }
 }
 
@@ -156,6 +159,7 @@ async fn capture_range(
     owner: &str,
     session_id: &str,
     slice: CaptureSlice<'_>,
+    prompt_cache_key: &SessionId,
 ) {
     let CaptureSlice {
         transcript,
@@ -204,6 +208,7 @@ async fn capture_range(
             &system,
             &user,
             CAPTURE_TIMEOUT,
+            prompt_cache_key,
         )
         .await
         {
@@ -263,7 +268,12 @@ async fn capture_range(
     advance_cursor(memory, session_id, through_turn).await;
 }
 
-async fn consolidate(memory: &Arc<DurableMemory>, config: &ModelProviderConfig, owner: &str) {
+async fn consolidate(
+    memory: &Arc<DurableMemory>,
+    config: &ModelProviderConfig,
+    owner: &str,
+    prompt_cache_key: &SessionId,
+) {
     for _pass in 0..DREAM_PASSES {
         if !refresh_lease(memory, owner).await {
             return;
@@ -305,6 +315,7 @@ async fn consolidate(memory: &Arc<DurableMemory>, config: &ModelProviderConfig, 
             dream::DREAM_SYSTEM_PROMPT,
             &input,
             DREAM_TIMEOUT,
+            prompt_cache_key,
         )
         .await
         {
@@ -373,6 +384,7 @@ async fn complete_memory(
     system: &str,
     user: &str,
     timeout: Duration,
+    prompt_cache_key: &SessionId,
 ) -> Result<String, String> {
     let schema =
         Schema::try_from(schema).map_err(|error| format!("memory schema was invalid: {error}"))?;
@@ -406,7 +418,7 @@ async fn complete_memory(
     let completion = complete_single_text(
         provider.as_ref(),
         request,
-        ModelStreamContext::new(token.clone()),
+        ModelStreamContext::new(token.clone()).with_prompt_cache_key(prompt_cache_key.clone()),
         &token,
     );
     match tokio::time::timeout(timeout, completion).await {
@@ -454,5 +466,44 @@ impl Drop for LeaseGuard {
         if let Err(error) = self.memory.release_lease(&self.owner) {
             tracing::warn!(error = %error, "durable memory lease was not released");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use merry_llm::{
+        FinishReason, ModelEvent, ModelName, ModelOutput, ModelResponse, ModelRetryPolicy,
+        testing::FakeModelProvider,
+    };
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn memory_completion_uses_runtime_prompt_cache_key() {
+        let provider = Arc::new(FakeModelProvider::new(vec![Ok(ModelEvent::Completed {
+            response: ModelResponse::new(vec![ModelOutput::text("{}")], FinishReason::Stop, None),
+        })]));
+        let config = ModelProviderConfig::new(
+            provider.clone(),
+            ModelName::new("fake/memory").expect("valid model"),
+            ModelRetryPolicy::default(),
+        );
+        let prompt_cache_key = SessionId::new("memory-session").expect("valid prompt cache key");
+
+        complete_memory(
+            &config,
+            "memory_capture",
+            json!({"type": "object"}),
+            "system",
+            "user",
+            Duration::from_secs(1),
+            &prompt_cache_key,
+        )
+        .await
+        .expect("memory completion succeeds");
+
+        let contexts = provider.recorded_contexts();
+        assert_eq!(contexts.len(), 1);
+        assert_eq!(contexts[0].prompt_cache_key(), Some(&prompt_cache_key));
     }
 }

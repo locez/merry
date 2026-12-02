@@ -20,6 +20,7 @@ pub struct FakeModelProvider {
     capabilities: ModelCapabilities,
     script: FakeProviderScript,
     recorded_requests: Arc<Mutex<Vec<ModelRequest>>>,
+    recorded_contexts: Arc<Mutex<Vec<ModelStreamContext>>>,
 }
 
 impl FakeModelProvider {
@@ -84,6 +85,7 @@ impl FakeModelProvider {
             capabilities,
             script,
             recorded_requests: Arc::new(Mutex::new(Vec::new())),
+            recorded_contexts: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -93,6 +95,15 @@ impl FakeModelProvider {
         self.recorded_requests
             .lock()
             .expect("fake provider request mutex should not be poisoned")
+            .clone()
+    }
+
+    /// Returns the stream contexts recorded after non-cancelled setup.
+    #[must_use]
+    pub fn recorded_contexts(&self) -> Vec<ModelStreamContext> {
+        self.recorded_contexts
+            .lock()
+            .expect("fake provider context mutex should not be poisoned")
             .clone()
     }
 
@@ -139,6 +150,10 @@ impl ModelProvider for FakeModelProvider {
                 .lock()
                 .expect("fake provider request mutex should not be poisoned")
                 .push(request);
+            self.recorded_contexts
+                .lock()
+                .expect("fake provider context mutex should not be poisoned")
+                .push(context.clone());
 
             let stream = FakeEventStream {
                 script,

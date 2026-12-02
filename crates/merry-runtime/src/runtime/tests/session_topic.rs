@@ -44,6 +44,14 @@ async fn first_user_turn_names_the_session_once_and_resume_keeps_it() {
         runtime.session_topic().await.as_deref(),
         Some("Persistence refactor")
     );
+    let summary_contexts = summary.recorded_contexts();
+    assert_eq!(summary_contexts.len(), 1);
+    assert_eq!(
+        summary_contexts[0]
+            .prompt_cache_key()
+            .map(merry_core::SessionId::as_str),
+        Some("runtime-session-topic")
+    );
 
     collect_step(&runtime, "a later question", crate::StepContext::default()).await;
     assert_eq!(summary.calls.load(std::sync::atomic::Ordering::SeqCst), 1);

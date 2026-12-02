@@ -30,6 +30,7 @@ use crate::model_completion::{
     ModelCompletionError, complete_single_text, is_cancelled_model_error,
 };
 use crate::model_config::ModelProviderConfig;
+use merry_core::SessionId;
 use merry_llm::{
     FinishReason, GenerationConfig, ModelContent, ModelError, ModelMessage, ModelMessageRole,
     ModelName, ModelProvider, ModelRequest, ModelStreamContext, ReasoningEffort,
@@ -64,6 +65,7 @@ pub(crate) struct ModelBackedPermissionAdmissionSource {
     review_rules: PermissionReviewRules,
     recorded_decisions: Vec<RecordedPermissionDecision>,
     environment: Option<PermissionReviewEnvironmentMetadata>,
+    prompt_cache_key: Option<SessionId>,
 }
 
 impl ModelBackedPermissionAdmissionSource {
@@ -71,7 +73,13 @@ impl ModelBackedPermissionAdmissionSource {
     pub(crate) fn from_config(
         config: ModelProviderConfig,
     ) -> Result<Self, PermissionAdmissionError> {
-        Self::from_config_with_context(config, PermissionReviewRules::default(), Vec::new(), None)
+        Self::from_config_with_context(
+            config,
+            PermissionReviewRules::default(),
+            Vec::new(),
+            None,
+            None,
+        )
     }
 
     pub(crate) fn from_config_with_context(
@@ -79,6 +87,7 @@ impl ModelBackedPermissionAdmissionSource {
         review_rules: PermissionReviewRules,
         recorded_decisions: Vec<RecordedPermissionDecision>,
         environment: Option<PermissionReviewEnvironmentMetadata>,
+        prompt_cache_key: Option<SessionId>,
     ) -> Result<Self, PermissionAdmissionError> {
         let reasoning_effort = match config.reasoning_effort() {
             Some(effort) => effort.clone(),
@@ -96,6 +105,7 @@ impl ModelBackedPermissionAdmissionSource {
             review_rules,
             recorded_decisions,
             environment,
+            prompt_cache_key,
         })
     }
 }
@@ -116,7 +126,10 @@ impl PermissionAdmissionSource for ModelBackedPermissionAdmissionSource {
                 &self.recorded_decisions,
                 self.environment.as_ref(),
             )?;
-            let stream_context = ModelStreamContext::new(token.clone());
+            let mut stream_context = ModelStreamContext::new(token.clone());
+            if let Some(prompt_cache_key) = self.prompt_cache_key.clone() {
+                stream_context = stream_context.with_prompt_cache_key(prompt_cache_key);
+            }
             let text = complete_single_text(
                 self.provider.as_ref(),
                 model_request,

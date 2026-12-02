@@ -239,7 +239,7 @@ async fn request_permissions_model_denial_escalates_to_host_fallback() {
                 .permission_admission_source(Arc::new(admission.clone()))
                 .model_provider_for_role(
                     RuntimeModelRole::ApprovalReview,
-                    Arc::new(review_provider),
+                    Arc::new(review_provider.clone()),
                     named_model("fake/approval-review"),
                 )
                 .allow_permissioned_process_actions(Arc::new(runner.clone()))
@@ -271,6 +271,14 @@ async fn request_permissions_model_denial_escalates_to_host_fallback() {
     assert_eq!(
         resolved_tool_result(&events).status(),
         ToolCallResultStatus::Succeeded
+    );
+    let review_contexts = review_provider.recorded_contexts();
+    assert_eq!(review_contexts.len(), 1);
+    assert_eq!(
+        review_contexts[0]
+            .prompt_cache_key()
+            .map(merry_core::SessionId::as_str),
+        Some("runtime-permission-denial-human-fallback")
     );
 }
 
