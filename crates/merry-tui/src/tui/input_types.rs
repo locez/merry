@@ -10,6 +10,9 @@ pub(crate) struct DraftImage {
 }
 
 impl DraftImage {
+    // Constructed only by desktop `clipboard_image` and unit tests; ungate once
+    // mobile host image paste is wired into `merry-tui`.
+    #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
     pub(crate) fn new(
         png_bytes: impl Into<Arc<[u8]>>,
         width: u32,

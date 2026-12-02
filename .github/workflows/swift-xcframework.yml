@@ -76,25 +76,32 @@ jobs:
         run: swift test
 
   swift-xcframework:
-    name: Apple XCFramework build & smoke test (macOS + iOS)
-    runs-on: macos-15
-    timeout-minutes: 45
+    name: Apple XCFramework build & audit (iOS + Catalyst + visionOS + macOS)
+    runs-on: macos-26
+    timeout-minutes: 60
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
 
-      - name: Install Rust and Apple targets
-        uses: dtolnay/rust-toolchain@stable
+      - name: Show Xcode and installed Apple SDKs
+        run: |
+          xcodebuild -version
+          xcodebuild -showsdks
+
+      - name: Install Rust nightly with rust-src
+        uses: dtolnay/rust-toolchain@nightly
         with:
-          targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios,aarch64-apple-darwin,x86_64-apple-darwin
+          components: rust-src
 
       - name: Restore Rust build cache
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "merry-uniffi-xcframework"
+          shared-key: "merry-uniffi-xcframework-apple-v2"
 
-      - name: Build MerryFFI.xcframework
-        run: bash sdks/swift/scripts/build-xcframework.sh
+      - name: Build and audit MerryFFI.xcframework (RootShell preset + macOS)
+        env:
+          MERRY_XCFRAMEWORK_SLICES: "ios,ios-sim,maccatalyst,visionos,visionos-sim,macos"
+        run: bash sdks/swift/scripts/build-xcframework.sh --preset rootshell
 
       - name: Run Swift SDK tests against packaged XCFramework
         working-directory: sdks/swift

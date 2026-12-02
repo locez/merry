@@ -14,9 +14,10 @@ let cMerryFFITarget: Target
 let merryFFILinkerSettings: [LinkerSetting]
 
 let staticLibLinkerSettings: [LinkerSetting] = [
-    .linkedLibrary("sqlite3", .when(platforms: [.iOS, .macOS, .visionOS])),
-    .linkedFramework("Security", .when(platforms: [.iOS, .macOS, .visionOS])),
-    .linkedFramework("SystemConfiguration", .when(platforms: [.iOS, .macOS, .visionOS])),
+    .linkedLibrary("sqlite3", .when(platforms: [.iOS, .macCatalyst, .macOS, .visionOS])),
+    .linkedFramework("CoreFoundation", .when(platforms: [.iOS, .macCatalyst, .macOS, .visionOS])),
+    .linkedFramework("Security", .when(platforms: [.iOS, .macCatalyst, .macOS, .visionOS])),
+    .linkedFramework("SystemConfiguration", .when(platforms: [.iOS, .macCatalyst, .macOS, .visionOS])),
     .linkedFramework("AppKit", .when(platforms: [.macOS])),
     .linkedFramework("CoreGraphics", .when(platforms: [.macOS])),
 ]
@@ -57,7 +58,7 @@ if let xcframeworkPath, !xcframeworkPath.isEmpty {
             "-lmerry_uniffi",
             "-Xlinker", "-rpath", "-Xlinker", libDir,
         ]),
-        .linkedLibrary("sqlite3", .when(platforms: [.iOS, .macOS, .visionOS])),
+        .linkedLibrary("sqlite3", .when(platforms: [.iOS, .macCatalyst, .macOS, .visionOS])),
     ]
 }
 
@@ -65,6 +66,7 @@ let package = Package(
     name: "Merry",
     platforms: [
         .iOS(.v17),
+        .macCatalyst(.v17),
         .macOS(.v14),
         .visionOS(.v1),
     ],

@@ -1,6 +1,6 @@
 # Merry Swift SDK
 
-Idiomatic Swift 6 package wrapping Merry's UniFFI bindings (`crates/merry-uniffi`) for iOS 17+, macOS 14+, and visionOS 1+.
+Idiomatic Swift 6 package wrapping Merry's UniFFI bindings (`crates/merry-uniffi`) for iOS 17+, Mac Catalyst 17+, macOS 14+, and visionOS 1+.
 
 It exposes two host-configured product modes while keeping all runtime state, ledger persistence, compaction, tool admission, retry policy, and background process supervision in Rust:
 
@@ -135,15 +135,42 @@ await renderTask.value
 
 ## Packaging an Apple XCFramework
 
-On macOS with Xcode and Rust Apple targets installed (`aarch64-apple-ios`, `aarch64-apple-ios-sim`, `x86_64-apple-ios`, `aarch64-apple-darwin`, `x86_64-apple-darwin`):
+### Default Apple SDK Build (Tier 2, stable Rust)
+
+On macOS with Xcode 16+ and Rust Tier 2 Apple targets (`aarch64-apple-ios`, `aarch64-apple-ios-sim`, `x86_64-apple-ios`, `aarch64-apple-darwin`, `x86_64-apple-darwin`):
 
 ```bash
 bash sdks/swift/scripts/build-xcframework.sh
 ```
 
-Then test `Package.swift` against the packaged binary target:
+This builds and audits `ios-arm64` (iOS 17.0+), `ios-arm64_x86_64-simulator` (iOS 17.0+), and `macos-arm64_x86_64` (macOS 14.0+). Then test `Package.swift` against the packaged binary target:
 
 ```bash
 cd sdks/swift
 MERRY_FFI_XCFRAMEWORK_PATH=build/MerryFFI.xcframework swift test
 ```
+
+### RootShell Distribution Preset (iOS 18 + Mac Catalyst + visionOS 26)
+
+On macOS with Xcode 26+ (including the visionOS SDK) and Rust nightly with `rust-src` (`rustup toolchain install nightly --component rust-src`, required for Tier 3 Mac Catalyst and visionOS targets via `-Z build-std`):
+
+```bash
+bash sdks/swift/scripts/build-xcframework.sh --preset rootshell
+```
+
+This builds and audits the 5 Apple app slices expected by RootShell:
+
+- `ios-arm64` (iOS 18.0+)
+- `ios-arm64-simulator` (iOS Simulator arm64, 18.0+; set `MERRY_IOS_SIM_UNIVERSAL=1` for universal simulator)
+- `ios-arm64_x86_64-maccatalyst` (Mac Catalyst universal, 18.0+)
+- `xros-arm64` (visionOS device, 26.0+)
+- `xros-arm64-simulator` (visionOS Simulator, 26.0+)
+
+To also include a universal macOS slice when running `swift test` against the RootShell-preset XCFramework:
+
+```bash
+MERRY_XCFRAMEWORK_SLICES="ios,ios-sim,maccatalyst,visionos,visionos-sim,macos" \
+  bash sdks/swift/scripts/build-xcframework.sh --preset rootshell
+```
+
+Both presets automatically invoke `sdks/swift/scripts/audit-xcframework.sh` to verify `Info.plist`, slice architectures, Mach-O `minos` deployment targets, exported UniFFI symbols, system `libsqlite3` symbol hygiene, absence of leaked build-machine paths, C/Swift module imports, and a real per-architecture `clang` staticlib link against Apple system frameworks.
