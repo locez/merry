@@ -242,29 +242,15 @@ impl BrowserSessionManager {
         &self,
         host: &str,
         once_domains: &[String],
+        active_authorized_host: Option<&str>,
     ) -> NetworkAccessDecision {
         match self.config.live_network_policy.as_ref() {
-            Some(policy) => policy.evaluate_network_host(host, once_domains),
-            None => NetworkAccessDecision::Allow,
-        }
-    }
-
-    #[must_use]
-    pub(crate) fn evaluate_tab_host_admission(
-        &self,
-        host: &str,
-        once_domains: &[String],
-    ) -> NetworkAccessDecision {
-        match self.config.live_network_policy.as_ref() {
-            Some(policy) => {
-                let active_host = self.active_authorized_host();
-                evaluate_network_host_with_active_tab(
-                    policy,
-                    host,
-                    once_domains,
-                    active_host.as_deref(),
-                )
-            }
+            Some(policy) => evaluate_network_host_with_active_tab(
+                policy,
+                host,
+                once_domains,
+                active_authorized_host,
+            ),
             None => NetworkAccessDecision::Allow,
         }
     }

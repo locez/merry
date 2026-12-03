@@ -187,10 +187,10 @@ pub(crate) fn evaluate_network_host_with_active_tab(
     once_domains: &[String],
     active_authorized_host: Option<&str>,
 ) -> NetworkAccessDecision {
-    if let Some(active) = active_authorized_host
-        && normalize_network_domain(raw_host).as_deref() == Some(active)
+    if let Some(active) = active_authorized_host.and_then(normalize_network_domain)
+        && normalize_network_domain(raw_host).as_deref() == Some(active.as_str())
     {
-        let active_once = [active.to_owned()];
+        let active_once = [active];
         return policy.evaluate_network_host(raw_host, &active_once);
     }
     policy.evaluate_network_host(raw_host, once_domains)
@@ -665,7 +665,7 @@ async fn evaluate_cdp_fetch_url(
     }
 }
 
-fn evaluate_cdp_fetch_policy(
+pub(crate) fn evaluate_cdp_fetch_policy(
     raw_host: &str,
     is_document: bool,
     guard: &CdpNetworkGuard,
@@ -938,63 +938,5 @@ mod tests {
 
         let int_id: Sample = serde_json::from_str(r#"{"request_id":42}"#).expect("int id parses");
         assert_eq!(int_id.request_id, "42");
-    }
-
-    #[test]
-    fn cdp_fetch_policy_respects_active_authorized_host_and_deny_floor() {
-        use merry_core::CapabilityPolicy;
-        use merry_runtime::{LivePolicyBaseline, NetworkAccessPolicy};
-
-        let policy =
-            LivePolicyHandle::for_network(NetworkAccessPolicy::new(CapabilityPolicy::Ask, true));
-        let active_host = Arc::new(Mutex::new(Some("docs.example.com".to_owned())));
-        let guard = CdpNetworkGuard {
-            allow_local: true,
-            live_network_policy: Some(policy.clone()),
-            once_domains: Arc::new(Mutex::new(Vec::new())),
-            active_authorized_host: Arc::clone(&active_host),
-        };
-
-        // Same-host Document (e.g. async same-origin iframe or in-page link) is allowed.
-        assert_eq!(
-            evaluate_cdp_fetch_policy("DOCS.EXAMPLE.COM", true, &guard),
-            None
-        );
-        // Cross-host Document still requires domain review.
-        assert_eq!(
-            evaluate_cdp_fetch_policy("evil.example.com", true, &guard),
-            Some(BlockedNavigationReason::RequireReview {
-                host: "evil.example.com".to_owned(),
-            })
-        );
-        // Hot-switching network policy to Deny overrides active_authorized_host.
-        policy.replace_baseline(LivePolicyBaseline::new(
-            false,
-            None,
-            Vec::new(),
-            NetworkAccessPolicy::new(CapabilityPolicy::Deny, true),
-        ));
-        assert!(matches!(
-            evaluate_cdp_fetch_policy("docs.example.com", true, &guard),
-            Some(BlockedNavigationReason::NetworkDenied(_))
-        ));
-        assert!(matches!(
-            evaluate_cdp_fetch_policy("docs.example.com", false, &guard),
-            Some(BlockedNavigationReason::NetworkDenied(_))
-        ));
-        // Clearing active_authorized_host restores Ask review for docs.example.com.
-        policy.replace_baseline(LivePolicyBaseline::new(
-            false,
-            None,
-            Vec::new(),
-            NetworkAccessPolicy::new(CapabilityPolicy::Ask, true),
-        ));
-        *active_host.lock().expect("lock") = None;
-        assert_eq!(
-            evaluate_cdp_fetch_policy("docs.example.com", true, &guard),
-            Some(BlockedNavigationReason::RequireReview {
-                host: "docs.example.com".to_owned(),
-            })
-        );
     }
 }
