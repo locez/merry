@@ -49,8 +49,8 @@ bash-ast = ["merry/bash-ast", "merry-tui?/bash-ast"]
 bindgen-cli = ["uniffi/cli", "uniffi/cargo-metadata"]
 
 [dependencies]
-merry = { path = "../merry", version = "0.1.2", default-features = false }
-merry-tui = { path = "../merry-tui", version = "0.1.2", default-features = false, optional = true }
+merry = { path = "../merry", version = "0.1.3", default-features = false }
+merry-tui = { path = "../merry-tui", version = "0.1.3", default-features = false, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

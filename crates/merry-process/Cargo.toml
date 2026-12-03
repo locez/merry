@@ -18,8 +18,8 @@ default = ["sandbox"]
 sandbox = ["dep:landlock", "dep:seccompiler"]
 
 [dependencies]
-merry-core = { path = "../merry-core", version = "0.1.2" }
-merry-runtime = { path = "../merry-runtime", version = "0.1.2", default-features = false }
+merry-core = { path = "../merry-core", version = "0.1.3" }
+merry-runtime = { path = "../merry-runtime", version = "0.1.3", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
