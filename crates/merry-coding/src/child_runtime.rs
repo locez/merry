@@ -128,7 +128,6 @@ impl ChildRuntimeFactory for CodingChildRuntimeFactory {
             .map_err(|source| RuntimeError::ChildRuntimeBuild {
                 message: source.to_string(),
             })?;
-        let runner = process_session.runner();
         let allow_local_workspace_process = resolved
             .allowed_tools
             .iter()
@@ -232,10 +231,7 @@ impl ChildRuntimeFactory for CodingChildRuntimeFactory {
         profile = if use_accepted_session {
             profile.accepted_process_session(process_session)
         } else {
-            profile
-                .live_network_policy(process_session.live_network_access_policy())
-                .browser_process_spawner(process_session.browser_spawner(effective_workspace_root))
-                .read_only_process_runner(runner)
+            profile.read_only_process_session(process_session)
         };
         let profile = profile
             .build()

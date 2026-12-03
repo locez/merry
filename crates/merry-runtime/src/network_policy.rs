@@ -5,13 +5,12 @@
 //! Pure Rust with zero `fork`/`exec`, so desktop CLI/TUI, Python SDK, Windows,
 //! and Apple App Sandbox (`rootshell`) evaluate the exact same network policy.
 
-use crate::ProcessSessionPermissionView;
-use merry_core::CapabilityPolicy;
-use std::{
-    collections::BTreeSet,
-    net::IpAddr,
-    sync::{Arc, RwLock},
+use crate::{
+    LivePolicyBaseline, LivePolicyHandle, ProcessSessionPermissionSnapshot,
+    ProcessSessionPermissionView,
 };
+use merry_core::CapabilityPolicy;
+use std::{collections::BTreeSet, net::IpAddr};
 
 const MAX_DOMAIN_HOST_BYTES: usize = 253;
 
@@ -166,6 +165,23 @@ impl NetworkAccessPolicy {
     /// session grants, and optional single-action `once_domains`.
     #[must_use]
     pub fn evaluate_host(&self, host: &str, once_domains: &[String]) -> NetworkAccessDecision {
+        let session = self
+            .session_permissions
+            .as_ref()
+            .and_then(|view| view.snapshot().ok());
+        self.evaluate_host_with_session(host, session.as_ref(), once_domains)
+    }
+
+    /// Pure evaluation of outbound HTTP(S) access to `host` against an
+    /// explicitly supplied session permission snapshot and single-action
+    /// `once_domains`.
+    #[must_use]
+    pub fn evaluate_host_with_session(
+        &self,
+        host: &str,
+        session: Option<&ProcessSessionPermissionSnapshot>,
+        once_domains: &[String],
+    ) -> NetworkAccessDecision {
         let Some(normalized) = normalize_network_domain(host) else {
             return NetworkAccessDecision::Deny;
         };
@@ -188,10 +204,7 @@ impl NetworkAccessPolicy {
                 if self.allowed_domains.contains(&normalized) {
                     return NetworkAccessDecision::Allow;
                 }
-                if let Some(snapshot) = self
-                    .session_permissions
-                    .as_ref()
-                    .and_then(|view| view.snapshot().ok())
+                if let Some(snapshot) = session
                     && (snapshot.network_allowed() || snapshot.allows_domain(&normalized))
                 {
                     return NetworkAccessDecision::Allow;
@@ -204,24 +217,33 @@ impl NetworkAccessPolicy {
 
 /// Shared live handle to the active [`NetworkAccessPolicy`].
 ///
-/// Updated atomically by `LiveProcessBackend` whenever sandbox/network
-/// preferences or `workspace-permissions.json` (`network` / `allowed_domains`)
-/// change mid-session, so `web_fetch`, `browser_tab`, and `browser_network`
-/// pick up changes without mutating provider-visible tool definitions.
+/// Backed directly by [`LivePolicyHandle`] (zero separate lock), so updates to
+/// sandbox/network preferences or `workspace-permissions.json` (`network` /
+/// `allowed_domains`) take effect atomically across `web_fetch`, `browser_tab`,
+/// `browser_network`, and child sessions without mutating provider-visible tool
+/// definitions.
 #[derive(Debug, Clone)]
 pub struct LiveNetworkAccessPolicy {
-    state: Arc<RwLock<NetworkAccessPolicy>>,
-    session_permissions_override: Option<ProcessSessionPermissionView>,
+    handle: LivePolicyHandle,
 }
 
 impl LiveNetworkAccessPolicy {
-    /// Creates a live handle initialized with `policy`.
+    /// Creates a live projection backed by a shared [`LivePolicyHandle`].
+    #[must_use]
+    pub fn from_live_handle(handle: LivePolicyHandle) -> Self {
+        Self { handle }
+    }
+
+    /// Creates a standalone live handle initialized with `policy`.
     #[must_use]
     pub fn new(policy: NetworkAccessPolicy) -> Self {
-        Self {
-            state: Arc::new(RwLock::new(policy)),
-            session_permissions_override: None,
+        let session_view = policy.session_permissions.clone();
+        let baseline = LivePolicyBaseline::new(false, None, Vec::new(), policy);
+        let mut handle = LivePolicyHandle::new(baseline);
+        if let Some(view) = session_view {
+            handle = handle.with_session_permissions(view);
         }
+        Self { handle }
     }
 
     /// Derives a live handle that tracks the same underlying network policy
@@ -230,31 +252,27 @@ impl LiveNetworkAccessPolicy {
     #[must_use]
     pub fn with_session_permissions(&self, view: ProcessSessionPermissionView) -> Self {
         Self {
-            state: Arc::clone(&self.state),
-            session_permissions_override: Some(view),
+            handle: self.handle.for_child(Some(view), None),
         }
     }
 
     /// Returns a point-in-time snapshot of the active network policy.
     #[must_use]
     pub fn snapshot(&self) -> NetworkAccessPolicy {
-        let mut policy = self
-            .state
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        if let Some(view) = &self.session_permissions_override {
-            policy = policy.with_session_permissions(view.clone());
-        }
-        policy
+        self.handle.network_access_snapshot()
     }
 
-    /// Atomically replaces the active network policy.
+    /// Atomically replaces the active network policy while preserving the
+    /// current filesystem baseline.
     pub fn replace(&self, policy: NetworkAccessPolicy) {
-        *self
-            .state
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = policy;
+        let current = self.handle.baseline_snapshot();
+        let next = LivePolicyBaseline::new(
+            current.is_restricted(),
+            current.workspace_access().cloned(),
+            current.product_private_paths().to_vec(),
+            policy,
+        );
+        self.handle.replace_baseline(next);
     }
 }
 

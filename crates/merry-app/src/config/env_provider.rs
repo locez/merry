@@ -248,6 +248,19 @@ impl EnvProviderConfig {
             EnvProviderTarget::Inherit | EnvProviderTarget::Named(_) => Vec::new(),
         }
     }
+
+    /// Resolves `MERRY_API_KEY_FILE` from the current process environment when
+    /// set so surfaces that do not construct an inline env provider (such as
+    /// the desktop TUI) still protect that secret file in `HostPathPolicy`.
+    #[must_use]
+    pub fn denied_secret_paths_from_env(home: &Path, cwd: Option<&Path>) -> Vec<PathBuf> {
+        let Ok(raw) = env::var(ENV_API_KEY_FILE) else {
+            return Vec::new();
+        };
+        resolve_env_secret_file(&raw, home, cwd)
+            .map(|path| vec![path])
+            .unwrap_or_default()
+    }
 }
 
 struct RawInlineEnv<'a> {

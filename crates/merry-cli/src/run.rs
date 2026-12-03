@@ -24,8 +24,7 @@ use crate::{
         HeadlessRunPersistence, headless_session_metadata, run_agent_loop_with_persistence,
     },
     runtime_config::{
-        apply_workspace_permissions_to_backend_options, host_path_policy_with_extra_denied,
-        prepared_action_process_backend_options_with_overrides,
+        host_path_policy_with_extra_denied, prepared_action_process_backend_options_with_overrides,
     },
     runtime_selection::{
         ResolvedRuntimeSelection, load_tui_preferences, resolve_runtime_selection,
@@ -490,12 +489,11 @@ async fn run_with_herdr(
     let mut backend_options = prepared_action_process_backend_options_with_overrides(
         merry_config,
         effective_sandbox,
+        Some(&workspace_permissions),
         &permission_preferences,
         &denied_secret_paths,
     )
     .await?;
-    backend_options =
-        apply_workspace_permissions_to_backend_options(backend_options, &workspace_permissions);
     if !workspace.writable {
         backend_options = backend_options.read_only_workspace();
     }

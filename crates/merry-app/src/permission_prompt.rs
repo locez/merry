@@ -312,16 +312,9 @@ impl PermissionReviewView {
         // accidental Enter confirmation on risky or intercepted operations.
         let default_deny =
             is_high_risk || matches!(fallback, Some(PermissionFallbackNotice::ModelDenied { .. }));
-        let is_critical = matches!(
-            fallback,
-            Some(PermissionFallbackNotice::ModelDenied {
-                risk: PermissionReviewRisk::Critical,
-                ..
-            })
-        );
         let allows_workspace_persistence = presentation.can_persist_workspace
-            && !is_critical
-            && permission_request.allows_workspace_persistence();
+            && permission_request
+                .allows_workspace_persistence_for_fallback(request.host_fallback_reason());
         let title = dynamic_title(
             permission_request.action(),
             &capabilities,
@@ -716,16 +709,13 @@ pub fn validate_host_user_note(note: &str) -> Result<Option<String>, &'static st
     if trimmed.is_empty() {
         return Ok(None);
     }
-    if trimmed.len() > merry::permissions::MAX_PERMISSION_USER_NOTE_BYTES {
-        return Err("Note exceeds the 2048-byte limit. ");
+    match merry::permissions::validate_permission_user_note(trimmed) {
+        Ok(validated) => Ok(Some(validated)),
+        Err(_) if trimmed.len() > merry::permissions::MAX_PERMISSION_USER_NOTE_BYTES => {
+            Err("Note exceeds the 2048-byte limit. ")
+        }
+        Err(_) => Err("Note must not contain control characters. "),
     }
-    if trimmed
-        .chars()
-        .any(|ch| ch.is_control() && ch != '\n' && ch != '\t')
-    {
-        return Err("Note must not contain control characters. ");
-    }
-    Ok(Some(trimmed.to_owned()))
 }
 
 /// Normalizes a TUI-entered optional note so it always satisfies the runtime

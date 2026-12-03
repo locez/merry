@@ -21,7 +21,8 @@ mod host_resources;
 mod process_runner;
 
 pub use backend::{
-    LiveProcessBackend, LocalProcessBackend, UnrestrictedPermissionedProcessRunnerFactory,
+    LiveProcessBackend, LocalProcessBackend, PreparedLiveReplace, SessionGrantClearPolicy,
+    UnrestrictedPermissionedProcessRunnerFactory,
 };
 pub use baseline::{default_development_path_rules, default_development_path_rules_with_env};
 pub use browser_spawner::BrowserProcessSpawner;
@@ -120,12 +121,11 @@ pub struct ProcessSession {
     session_permissions: Option<ProcessSessionPermissions>,
     static_path_rules: Vec<PathAccessRule>,
     workspace_writable: bool,
-    live_access_policy: Option<merry_runtime::LiveWorkspaceAccessPolicy>,
     network_policy: CapabilityPolicy,
     allowed_domains: Vec<String>,
     browser_allow_local: bool,
-    live_network_policy: Option<merry_runtime::LiveNetworkAccessPolicy>,
-    live_sandbox_mode: Option<Arc<std::sync::RwLock<ProcessBackendMode>>>,
+    live_policy: Option<merry_runtime::LivePolicyHandle>,
+    live_env_isolation: Option<Arc<std::sync::RwLock<ProcessEnvIsolation>>>,
     env_isolation: ProcessEnvIsolation,
 }
 
@@ -150,12 +150,11 @@ impl ProcessSession {
             session_permissions: None,
             static_path_rules: Vec::new(),
             workspace_writable: true,
-            live_access_policy: None,
             network_policy: CapabilityPolicy::Ask,
             allowed_domains: Vec::new(),
             browser_allow_local: true,
-            live_network_policy: None,
-            live_sandbox_mode: None,
+            live_policy: None,
+            live_env_isolation: None,
             env_isolation: ProcessEnvIsolation::default(),
         }
     }
@@ -190,17 +189,6 @@ impl ProcessSession {
         self
     }
 
-    /// Attaches a live access-policy handle shared with a [`LiveProcessBackend`]
-    /// so mid-session sandbox toggles update in-process file tools atomically.
-    #[must_use]
-    pub fn with_live_access_policy(
-        mut self,
-        policy: merry_runtime::LiveWorkspaceAccessPolicy,
-    ) -> Self {
-        self.live_access_policy = Some(policy);
-        self
-    }
-
     /// Attaches static outbound network and browser-local policy inputs backing
     /// this session so in-process web/browser tools share the same rules.
     #[must_use]
@@ -216,26 +204,25 @@ impl ProcessSession {
         self
     }
 
-    /// Attaches a live network access-policy handle shared with a
-    /// [`LiveProcessBackend`] so mid-session network/domain changes update
-    /// `web_fetch`, `browser_tab`, and `browser_network` atomically.
+    /// Attaches a unified single-lock [`merry_runtime::LivePolicyHandle`] shared
+    /// with a [`LiveProcessBackend`] so mid-session sandbox, path, protected-path,
+    /// and network changes update file tools, web/browser tools, and child
+    /// sessions atomically.
     #[must_use]
-    pub fn with_live_network_policy(
-        mut self,
-        policy: merry_runtime::LiveNetworkAccessPolicy,
-    ) -> Self {
-        self.live_network_policy = Some(policy);
+    pub fn with_live_policy(mut self, policy: merry_runtime::LivePolicyHandle) -> Self {
+        self.live_policy = Some(policy);
         self
     }
 
-    /// Attaches a live sandbox-mode handle shared with a [`LiveProcessBackend`]
-    /// so browser launches follow live `workspace` <-> `off` toggles.
+    /// Attaches a live environment-isolation handle shared with a
+    /// [`LiveProcessBackend`] so browser spawns always observe the latest
+    /// isolated environment configuration.
     #[must_use]
-    pub fn with_live_sandbox_mode(
+    pub fn with_live_env_isolation(
         mut self,
-        mode: Arc<std::sync::RwLock<ProcessBackendMode>>,
+        env_isolation: Arc<std::sync::RwLock<ProcessEnvIsolation>>,
     ) -> Self {
-        self.live_sandbox_mode = Some(mode);
+        self.live_env_isolation = Some(env_isolation);
         self
     }
 
@@ -245,6 +232,25 @@ impl ProcessSession {
     pub fn with_env_isolation(mut self, env_isolation: ProcessEnvIsolation) -> Self {
         self.env_isolation = env_isolation;
         self
+    }
+
+    /// Returns whether writes inside the workspace are allowed by this session.
+    #[must_use]
+    pub const fn workspace_writable(&self) -> bool {
+        self.workspace_writable
+    }
+
+    /// Returns whether this session is backed by a live-swappable
+    /// [`merry_runtime::LivePolicyHandle`] (from [`LiveProcessBackend`]).
+    #[must_use]
+    pub fn has_live_policy(&self) -> bool {
+        self.live_policy.is_some()
+    }
+
+    /// Returns the static environment isolation configured on this session.
+    #[must_use]
+    pub fn env_isolation(&self) -> &ProcessEnvIsolation {
+        &self.env_isolation
     }
 
     /// Returns the runtime admission selected for this process boundary.
@@ -297,31 +303,51 @@ impl ProcessSession {
         policy
     }
 
+    /// Returns the unified single-lock [`merry_runtime::LivePolicyHandle`]
+    /// backing this session, synthesizing a static handle if this session was
+    /// not produced by [`LiveProcessBackend`].
+    #[must_use]
+    pub fn live_policy_handle(
+        &self,
+        workspace_root: &Path,
+        workspace_writable: bool,
+    ) -> merry_runtime::LivePolicyHandle {
+        if let Some(live) = &self.live_policy {
+            return live.clone();
+        }
+        let restricted = self.admission.sandbox_profile()
+            != merry_runtime::LocalWorkspaceProcessSandboxProfile::Host;
+        let workspace_access = restricted.then(|| {
+            merry_runtime::WorkspaceAccessPolicy::new(
+                workspace_root,
+                self.workspace_writable && workspace_writable,
+            )
+            .with_static_rules(self.static_path_rules.iter().cloned())
+        });
+        let baseline = merry_runtime::LivePolicyBaseline::new(
+            restricted,
+            workspace_access,
+            self.product_private_paths(),
+            merry_runtime::NetworkAccessPolicy::new(self.network_policy, self.browser_allow_local)
+                .with_allowed_domains(&self.allowed_domains),
+        );
+        let mut handle = merry_runtime::LivePolicyHandle::new(baseline);
+        if let Some(view) = self.permission_view.clone() {
+            handle = handle.with_session_permissions(view);
+        }
+        handle
+    }
+
     /// Returns the live [`merry_runtime::LiveWorkspaceAccessPolicy`] backing
     /// this session.
-    ///
-    /// Sessions produced by [`LiveProcessBackend`] share its live handle so
-    /// mid-session sandbox toggles update `read_file` and `apply_patch`
-    /// atomically. Static sessions return a fixed handle initialized to `None`
-    /// in unrestricted host mode or `Some(policy)` in isolated sandbox mode.
     #[must_use]
     pub fn live_workspace_access_policy(
         &self,
         workspace_root: &Path,
         workspace_writable: bool,
     ) -> merry_runtime::LiveWorkspaceAccessPolicy {
-        if let Some(live) = &self.live_access_policy {
-            return live.clone();
-        }
-        if self.admission.sandbox_profile()
-            == merry_runtime::LocalWorkspaceProcessSandboxProfile::Host
-        {
-            merry_runtime::LiveWorkspaceAccessPolicy::new(None)
-        } else {
-            merry_runtime::LiveWorkspaceAccessPolicy::new(Some(
-                self.workspace_access_policy(workspace_root, workspace_writable),
-            ))
-        }
+        self.live_policy_handle(workspace_root, workspace_writable)
+            .workspace_policy()
     }
 
     /// Builds a unified [`merry_runtime::NetworkAccessPolicy`] sharing this
@@ -342,24 +368,10 @@ impl ProcessSession {
     /// this session.
     #[must_use]
     pub fn live_network_access_policy(&self) -> merry_runtime::LiveNetworkAccessPolicy {
-        if let Some(live) = &self.live_network_policy {
-            return live.clone();
+        if let Some(live) = &self.live_policy {
+            return live.network_policy();
         }
         merry_runtime::LiveNetworkAccessPolicy::new(self.network_access_policy())
-    }
-
-    /// Returns a live handle reflecting whether this session currently runs in
-    /// isolated workspace sandbox mode or unrestricted host mode.
-    #[must_use]
-    pub fn live_sandbox_mode(&self) -> Arc<std::sync::RwLock<ProcessBackendMode>> {
-        if let Some(live) = &self.live_sandbox_mode {
-            return Arc::clone(live);
-        }
-        let mode = match self.admission.sandbox_profile() {
-            merry_runtime::LocalWorkspaceProcessSandboxProfile::Host => ProcessBackendMode::Host,
-            _ => ProcessBackendMode::Isolated,
-        };
-        Arc::new(std::sync::RwLock::new(mode))
     }
 
     /// Returns Merry built-in `ProductPrivate` paths (such as `providers/` and
@@ -377,15 +389,16 @@ impl ProcessSession {
     }
 
     /// Creates a desktop headless browser spawner bound to this session's live
-    /// sandbox mode, private-path deny list, and environment isolation policy.
+    /// policy handle and environment isolation policy.
     #[must_use]
     pub fn browser_spawner(&self, workspace_root: impl Into<PathBuf>) -> BrowserProcessSpawner {
-        BrowserProcessSpawner::new(
-            self.live_sandbox_mode(),
-            workspace_root.into(),
-            self.product_private_paths(),
-            self.env_isolation.clone(),
-        )
+        let workspace_root = workspace_root.into();
+        let live_policy = self.live_policy_handle(&workspace_root, self.workspace_writable);
+        let live_env = self
+            .live_env_isolation
+            .clone()
+            .unwrap_or_else(|| Arc::new(std::sync::RwLock::new(self.env_isolation.clone())));
+        BrowserProcessSpawner::new(live_policy, workspace_root, live_env)
     }
 }
 

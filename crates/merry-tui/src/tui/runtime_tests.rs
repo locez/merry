@@ -265,6 +265,9 @@ async fn test_tui_runtime_session(
     TuiRuntimeSession {
         workspace_root: workspace.to_path_buf(),
         workspace_writable: true,
+        state_dir: sessions_dir.to_path_buf(),
+        denied_secret_paths: Vec::new(),
+        skip_workspace_trust: false,
         model_label: "test-model".to_owned(),
         reasoning_effort_label: None,
         metadata,
@@ -870,6 +873,173 @@ async fn allow_workspace_persists_to_state_dir_with_0600_hot_reloads_and_deletes
             assert_eq!(review.approval_scope(), ApprovalScope::Session);
         }
         other => panic!("expected session approval fallback, got {other:?}"),
+    }
+
+    session.control.close().await.expect("close session");
+}
+
+#[tokio::test]
+async fn surgical_hot_reload_preserves_unrelated_grants_and_off_to_workspace_checks_trust() {
+    use merry::events::{PendingToolCall, ToolCallArguments, ToolCallId, ToolName};
+    use merry::permissions::{ApprovalScope, parse_permission_request};
+    use merry::process::{PermissionedProcessRunnerFactory, ProcessBackend};
+
+    let workspace = tempfile::tempdir().expect("workspace tempdir");
+    let sessions = tempfile::tempdir().expect("sessions tempdir");
+    let provider_cfg = TuiProviderConfig::from_provider(
+        Arc::new(crate::testing::ScriptedProvider::new(Vec::new())),
+        merry::providers::ModelName::new("test-model").expect("model"),
+    );
+    let config = crate::TuiConfig::new(workspace.path(), sessions.path(), provider_cfg)
+        .with_process(crate::TuiProcessConfig::local(SandboxMode::Off))
+        .with_permission_mode(PermissionMode::AlwaysApprove)
+        .with_skip_workspace_trust(false);
+    let session_store = TuiSessionStore::new(sessions.path().join("sessions"));
+    let mut session = start_tui_runtime_session_with_config(
+        &config,
+        session_store,
+        SessionPickerSelection::New,
+        &TuiPreferences::default(),
+    )
+    .await
+    .map_err(|_| "start failed")
+    .expect("local TUI session starts");
+
+    let live_backend = match session.local_process.as_ref() {
+        Some(LocalProcessController::Direct {
+            live_process_backend,
+            ..
+        }) => Arc::clone(live_process_backend),
+        _ => panic!("expected Direct local process controller"),
+    };
+
+    // Seed an external domain session grant + ssh_agent session grant via live backend's session.
+    let backend_session = live_backend.new_session();
+    let perms = backend_session
+        .session_permissions()
+        .expect("session permissions");
+    perms
+        .retain_domain_grants(["docs.rs".to_owned()])
+        .expect("retain domain grant");
+    let ssh_req = parse_permission_request(&PendingToolCall::new(
+        ToolCallId::new("call-ssh-tui").expect("call id"),
+        ToolName::new("request_permissions").expect("tool name"),
+        ToolCallArguments::try_from(serde_json::json!({
+            "requested": { "host_integrations": ["ssh-agent"] },
+            "for_action": { "command": "ssh-add -l", "cwd": null }
+        }))
+        .expect("args"),
+    ))
+    .expect("ssh req");
+    struct AcceptAllFactory(Arc<dyn merry::process::ProcessRunner>);
+    impl merry::process::PermissionedProcessRunnerFactory for AcceptAllFactory {
+        fn runner_for(
+            &self,
+            _request: &merry::permissions::PermissionRequest,
+        ) -> Arc<dyn merry::process::ProcessRunner> {
+            Arc::clone(&self.0)
+        }
+    }
+    let _ = perms
+        .clone()
+        .with_factory(AcceptAllFactory(backend_session.runner()))
+        .runner_for_decision(&ssh_req, ApprovalScope::Session);
+    assert_eq!(session.active_permission_grants().grants().len(), 2);
+
+    // 1. Toggling ssh_agent to Deny surgically revokes ONLY ssh_agent, preserving the path grant.
+    let mut deny_ssh = TuiPreferences::default();
+    deny_ssh.permissions.ssh_agent = Some(merry::permissions::CapabilityPolicy::Deny);
+    let outcome = session
+        .apply_preferences(&deny_ssh)
+        .await
+        .expect("apply ssh_agent=deny");
+    assert!(outcome.notice.is_none());
+    let grants = session.active_permission_grants();
+    assert_eq!(
+        grants.grants().len(),
+        1,
+        "unrelated external path grant must survive ssh_agent=deny toggle"
+    );
+    assert!(matches!(
+        grants.grants()[0].kind(),
+        merry::permissions::SessionPermissionGrantKind::NetworkDomain(d) if d == "docs.rs"
+    ));
+
+    // 2. Deleting a saved ReviewNote updates review notes without clearing remaining session grants.
+    session
+        .workspace_permissions_store
+        .mutate_for_workspace(workspace.path(), |entry| {
+            entry.add_review_note("Keep this session grant intact")?;
+            Ok(())
+        })
+        .expect("seed review note");
+    session
+        .remove_saved_workspace_review_note("Keep this session grant intact")
+        .await
+        .expect("remove review note");
+    assert!(
+        session
+            .saved_workspace_permissions()
+            .review_notes
+            .is_empty()
+    );
+    assert_eq!(
+        session.active_permission_grants().grants().len(),
+        1,
+        "deleting a saved review note must not wipe session grants"
+    );
+
+    // 3. Switching off -> workspace on an untrusted directory enters workspace (ro) with a notice,
+    //    and trust_workspace_read_write() promotes it live and persists workspace-trust.json.
+    if merry::process::probe_workspace_sandbox().is_ok() {
+        let mut to_workspace = deny_ssh.clone();
+        to_workspace.permissions.sandbox = Some(SandboxMode::Workspace);
+        let ws_outcome = session
+            .apply_preferences(&to_workspace)
+            .await
+            .expect("switch off -> workspace");
+        assert!(
+            session.is_workspace_read_only_sandbox(),
+            "untrusted directory must enter workspace (ro) on off -> workspace"
+        );
+        assert!(
+            ws_outcome
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.contains("read-only")),
+            "untrusted off -> workspace must emit read-only notice: {ws_outcome:?}"
+        );
+        assert!(
+            !backend_session
+                .live_policy_handle(workspace.path(), true)
+                .workspace_writable(),
+            "live policy must reflect read-only workspace"
+        );
+
+        session
+            .trust_workspace_read_write()
+            .await
+            .expect("promote workspace trust to rw");
+        assert!(
+            !session.is_workspace_read_only_sandbox(),
+            "trust promotion must flip workspace to rw live"
+        );
+        assert!(
+            backend_session
+                .live_policy_handle(workspace.path(), true)
+                .workspace_writable(),
+            "live policy must reflect rw workspace after trust promotion"
+        );
+        let (_, stored_trust) = crate::workspace_trust::lookup_stored_trust_async(
+            workspace.path().to_path_buf(),
+            sessions.path().to_path_buf(),
+        )
+        .await
+        .expect("lookup trust");
+        assert_eq!(
+            stored_trust,
+            Some(crate::workspace_trust::TrustWorkspace::Yes)
+        );
     }
 
     session.control.close().await.expect("close session");

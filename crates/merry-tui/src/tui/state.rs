@@ -120,6 +120,7 @@ pub(crate) struct TuiState {
     settings_defaults: TuiSettingsDefaults,
     active_permission_grants: merry::permissions::ActivePermissionGrants,
     saved_workspace_permissions: crate::workspace_permissions::WorkspacePermissions,
+    workspace_read_only_sandbox: bool,
     plan: PlanUiState,
     comments: comments::CommentSession,
 }
@@ -227,6 +228,7 @@ impl TuiState {
             active_permission_grants: merry::permissions::ActivePermissionGrants::default(),
             saved_workspace_permissions:
                 crate::workspace_permissions::WorkspacePermissions::default(),
+            workspace_read_only_sandbox: false,
             plan: PlanUiState::default(),
             comments: comments::CommentSession::default(),
         }
@@ -255,6 +257,15 @@ impl TuiState {
         saved: crate::workspace_permissions::WorkspacePermissions,
     ) {
         self.saved_workspace_permissions = saved;
+        self.clamp_permissions_settings_selection();
+    }
+
+    pub(crate) const fn is_workspace_read_only_sandbox(&self) -> bool {
+        self.workspace_read_only_sandbox
+    }
+
+    pub(crate) fn set_workspace_read_only_sandbox(&mut self, read_only: bool) {
+        self.workspace_read_only_sandbox = read_only;
         self.clamp_permissions_settings_selection();
     }
 

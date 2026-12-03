@@ -670,3 +670,117 @@ async fn child_uses_dedicated_subagent_prompt_handoff_and_shared_role_cache_key(
         "sibling children of the same role must share a byte-identical stable prefix"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn read_only_child_retains_connected_session_permissions_and_static_path_rules() {
+    use merry_runtime::{
+        CapabilityPolicy, ChildWorkspacePolicyOverride, LivePolicyBaseline, LivePolicyHandle,
+        NetworkAccessPolicy, ProcessSessionPermissions, WorkspaceAccessPolicy,
+    };
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let workspace = temp.path().join("workspace");
+    let allowed_ext = temp.path().join("allowed-ext");
+    std::fs::create_dir_all(&workspace).expect("workspace");
+    std::fs::create_dir_all(&allowed_ext).expect("allowed external dir");
+    std::fs::write(allowed_ext.join("doc.txt"), "hello external\n").expect("write external doc");
+
+    let access = WorkspaceAccessPolicy::new(&workspace, true).with_static_rules([
+        merry_runtime::PathAccessRule::new(
+            &allowed_ext,
+            merry_runtime::PathAccess::ReadOnly,
+            merry_runtime::PathAccessRuleSource::TrustedGlobalConfig,
+        ),
+    ]);
+    let live_handle = LivePolicyHandle::new(LivePolicyBaseline::new(
+        true,
+        Some(access),
+        Vec::new(),
+        NetworkAccessPolicy::new(CapabilityPolicy::Ask, true),
+    ));
+    let child_perms = ProcessSessionPermissions::new();
+    let child_handle = live_handle.for_child(
+        Some(child_perms.view()),
+        Some(ChildWorkspacePolicyOverride::new(false)),
+    );
+    let runner: Arc<dyn RuntimeProcessRunner> = Arc::new(TokioProcessRunner::new());
+    let permissioned_factory = Arc::new(StaticPermissionedProcessRunnerFactory::new(Arc::clone(
+        &runner,
+    )));
+    let child_session = ProcessSession::from_parts(
+        AcceptedLocalWorkspaceProcessAdmission::accept_local_workspace(),
+        runner,
+        permissioned_factory,
+    )
+    .with_session_permissions(child_perms.clone())
+    .with_live_policy(child_handle.clone());
+
+    // Build a CodingAgentProfile using read_only_process_session (no run_process tool).
+    let profile = CodingAgentProfileBuilder::new(&workspace)
+        .read_only_process_session(child_session)
+        .build()
+        .expect("profile should build");
+    let read_call_event = ModelEvent::Completed {
+        response: ModelResponse::new(
+            vec![ModelOutput::ToolCall {
+                call: ModelToolCall::new(
+                    ModelToolCallId::new("call-ro-ext").expect("call id"),
+                    ToolName::new("read_file").expect("tool name"),
+                    ToolArguments::try_from(serde_json::json!({
+                        "path": allowed_ext.join("doc.txt").display().to_string()
+                    }))
+                    .expect("args"),
+                ),
+            }],
+            FinishReason::ToolCalls,
+            None,
+        ),
+    };
+    let builder = Runtime::builder(SessionId::new("child-ro-connected").expect("session id"))
+        .model_provider(
+            Arc::new(FakeModelProvider::new(vec![Ok(read_call_event)])),
+            ModelName::new("test-model").expect("model"),
+        );
+    let runtime = profile
+        .apply_to(builder)
+        .expect("apply profile")
+        .build()
+        .expect("build runtime");
+
+    // 1. Static path rules from the live handle are still enforced on read_file!
+    let _ = run_text_step(&runtime, "read external doc").await;
+    let call_id = merry_core::ToolCallId::new("call-ro-ext").expect("id");
+    let read_events = runtime
+        .execute_tool_call(&call_id, merry_runtime::ToolExecutionContext::default())
+        .await
+        .expect("execute read_file");
+    assert!(
+        resolved_success(&read_events),
+        "read-only child must retain static path rules from LivePolicyHandle: {read_events:?}"
+    );
+
+    // 2. Runtime's ProcessSessionPermissions is connected to child_handle's LiveNetworkAccessPolicy:
+    //    retaining a domain grant via session permissions immediately permits that host.
+    assert_eq!(
+        child_handle.evaluate_network_host("docs.rs", &[]),
+        merry_runtime::NetworkAccessDecision::RequireReview
+    );
+    child_perms
+        .retain_domain_grants(["docs.rs".to_owned()])
+        .expect("retain session domain grant");
+    assert_eq!(
+        child_handle.evaluate_network_host("docs.rs", &[]),
+        merry_runtime::NetworkAccessDecision::Allow
+    );
+    assert!(
+        runtime
+            .active_permission_grants()
+            .grants()
+            .iter()
+            .any(|g| matches!(
+                g.kind(),
+                merry_runtime::SessionPermissionGrantKind::NetworkDomain(d) if d == "docs.rs"
+            )),
+        "runtime must share the exact same ProcessSessionPermissions as child_handle"
+    );
+}

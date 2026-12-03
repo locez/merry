@@ -289,6 +289,7 @@ where
                     .record_approved_request_async(
                         persistence.workspace_root.clone(),
                         request.request().clone(),
+                        request.host_fallback_reason().cloned(),
                         note.clone(),
                         persistence.host_path_policy.clone(),
                     )

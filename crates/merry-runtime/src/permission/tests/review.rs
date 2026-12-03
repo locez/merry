@@ -694,3 +694,34 @@ async fn session_review_guidance_preserves_static_prefix_caps_at_32_and_never_by
     assert_eq!(remaining.len(), MAX_SESSION_REVIEW_GUIDANCE - 1);
     assert_eq!(remaining[0].id(), second_id);
 }
+
+#[test]
+fn workspace_persistence_fallback_gate_rejects_critical_and_localhost() {
+    let call = merry_core::PendingToolCall::new(
+        merry_core::ToolCallId::new("call-persist-gate").expect("id"),
+        merry_core::ToolName::new("web_fetch").expect("tool"),
+        merry_core::ToolCallArguments::try_from(json!({ "url": "https://docs.rs" })).expect("args"),
+    );
+    let req =
+        PermissionRequest::for_network_url(&call, "web_fetch", "https://docs.rs", "docs.rs", None)
+            .expect("domain req");
+    assert!(req.allows_workspace_persistence_for_fallback(None));
+
+    let critical_decision = parse_permission_review_model_output(
+        r#"{"schema_version":"permission_review.v1","decision":"deny","risk":"critical","user_authorization":"high","rationale":"critical risk"}"#,
+    )
+    .expect("critical review");
+    assert!(!req.allows_workspace_persistence_for_fallback(Some(
+        &crate::HostFallbackReason::ModelDenied(critical_decision.review().clone()),
+    )));
+
+    let local_req = PermissionRequest::for_network_url(
+        &call,
+        "browser_tab",
+        "http://localhost:3000/",
+        "localhost",
+        None,
+    )
+    .expect("local req");
+    assert!(!local_req.allows_workspace_persistence_for_fallback(None));
+}

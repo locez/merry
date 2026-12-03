@@ -387,7 +387,7 @@ fn records_normalizes_and_validates_allowed_domains_for_workspace() {
         .expect("duplicate domain should succeed");
     assert_eq!(deduped.allowed_domains, vec!["docs.rs"]);
 
-    // Localhost must not be persisted into workspace allowed_domains.
+    // Localhost must not be offered or persisted into workspace allowed_domains.
     let local_req = PermissionRequest::for_network_url(
         &call,
         "browser_tab",
@@ -396,10 +396,21 @@ fn records_normalizes_and_validates_allowed_domains_for_workspace() {
         None,
     )
     .expect("local request");
-    let err = store
-        .record_approved_request(&repo, &local_req, None, &policy)
-        .expect_err("localhost must not persist");
-    assert!(err.to_string().contains("localhost"), "{err}");
+    assert!(
+        !local_req.allows_workspace_persistence(),
+        "localhost must not be eligible for workspace persistence"
+    );
+    assert!(
+        store
+            .record_approved_request(&repo, &local_req, None, &policy)
+            .is_err(),
+        "localhost must not persist"
+    );
+    let mut direct_entry = WorkspacePermissions::default();
+    let direct_err = direct_entry
+        .upsert_allowed_domain("localhost")
+        .expect_err("direct upsert of localhost must also fail");
+    assert!(direct_err.to_string().contains("localhost"), "{direct_err}");
 
     // Removing the domain clears the workspace record.
     let cleared = store

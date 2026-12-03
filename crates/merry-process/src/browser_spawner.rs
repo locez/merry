@@ -7,7 +7,7 @@
 //! browser process in the user-visible `BackgroundSupervisor`.
 
 use crate::{ProcessBackendMode, ProcessEnvIsolation, confinement};
-use merry_runtime::ProcessRunnerError;
+use merry_runtime::{LivePolicyHandle, ProcessRunnerError};
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
@@ -15,38 +15,51 @@ use std::{
 };
 
 /// Spawns private headless browser child processes according to the owning
-/// process session's live sandbox mode.
+/// process session's live sandbox mode, protected private paths, and
+/// environment isolation policy.
 #[derive(Debug, Clone)]
 pub struct BrowserProcessSpawner {
-    live_sandbox_mode: Arc<RwLock<ProcessBackendMode>>,
-    denied_paths: Vec<PathBuf>,
-    env_isolation: ProcessEnvIsolation,
+    live_policy: LivePolicyHandle,
+    workspace_root: PathBuf,
+    live_env_isolation: Arc<RwLock<ProcessEnvIsolation>>,
 }
 
 impl BrowserProcessSpawner {
     pub(crate) fn new(
-        live_sandbox_mode: Arc<RwLock<ProcessBackendMode>>,
+        live_policy: LivePolicyHandle,
         workspace_root: PathBuf,
-        mut product_private_paths: Vec<PathBuf>,
-        env_isolation: ProcessEnvIsolation,
+        live_env_isolation: Arc<RwLock<ProcessEnvIsolation>>,
     ) -> Self {
-        let mut denied_paths = Vec::with_capacity(product_private_paths.len() + 1);
-        denied_paths.push(workspace_root);
-        denied_paths.append(&mut product_private_paths);
         Self {
-            live_sandbox_mode,
-            denied_paths,
-            env_isolation,
+            live_policy,
+            workspace_root,
+            live_env_isolation,
         }
     }
 
     /// Returns the currently active sandbox mode observed by this spawner.
     #[must_use]
     pub fn current_mode(&self) -> ProcessBackendMode {
-        *self
-            .live_sandbox_mode
+        if self.live_policy.is_restricted() {
+            ProcessBackendMode::Isolated
+        } else {
+            ProcessBackendMode::Host
+        }
+    }
+
+    fn current_denied_paths(&self) -> Vec<PathBuf> {
+        let mut private = self.live_policy.product_private_paths();
+        let mut denied_paths = Vec::with_capacity(private.len() + 1);
+        denied_paths.push(self.workspace_root.clone());
+        denied_paths.append(&mut private);
+        denied_paths
+    }
+
+    fn current_env_isolation(&self) -> ProcessEnvIsolation {
+        self.live_env_isolation
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Spawns a private headless browser child process.
@@ -62,10 +75,11 @@ impl BrowserProcessSpawner {
         args: &[String],
         profile_dir: Option<&Path>,
     ) -> Result<tokio::process::Child, ProcessRunnerError> {
+        let env_isolation = self.current_env_isolation();
         match self.current_mode() {
             ProcessBackendMode::Host => {
                 let mut cmd = tokio::process::Command::new(executable);
-                for name in self.env_isolation.resolve_removed_names() {
+                for name in env_isolation.resolve_removed_names() {
                     cmd.env_remove(name);
                 }
                 cmd.args(args)
@@ -86,12 +100,13 @@ impl BrowserProcessSpawner {
                         "sandboxed browser launch requires an isolated temporary profile directory",
                     ));
                 };
+                let denied_paths = self.current_denied_paths();
                 confinement::spawn_sandboxed_browser(
                     executable,
                     args,
                     profile_dir,
-                    &self.denied_paths,
-                    &self.env_isolation,
+                    &denied_paths,
+                    &env_isolation,
                 )
                 .await
             }
@@ -171,12 +186,16 @@ mod tests {
     #[tokio::test]
     async fn browser_spawner_without_sandbox_feature_fails_closed_in_isolated_mode() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let mode = Arc::new(RwLock::new(ProcessBackendMode::Isolated));
-        let spawner = BrowserProcessSpawner::new(
-            Arc::clone(&mode),
-            temp.path().to_path_buf(),
+        let live_policy = LivePolicyHandle::new(merry_runtime::LivePolicyBaseline::new(
+            true,
+            None,
             Vec::new(),
-            ProcessEnvIsolation::default(),
+            merry_runtime::NetworkAccessPolicy::default(),
+        ));
+        let spawner = BrowserProcessSpawner::new(
+            live_policy.clone(),
+            temp.path().to_path_buf(),
+            Arc::new(RwLock::new(ProcessEnvIsolation::default())),
         );
         let err = spawner
             .spawn(
@@ -191,7 +210,12 @@ mod tests {
             "expected sandbox unavailable error, got: {err}"
         );
 
-        *mode.write().expect("mode lock") = ProcessBackendMode::Host;
+        live_policy.replace_baseline(merry_runtime::LivePolicyBaseline::new(
+            false,
+            None,
+            Vec::new(),
+            merry_runtime::NetworkAccessPolicy::default(),
+        ));
         assert_eq!(spawner.current_mode(), ProcessBackendMode::Host);
     }
 }

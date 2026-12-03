@@ -525,6 +525,9 @@ fn overlay_key_effect(result: OverlayKeyResult, state: &mut TuiState) -> Control
         OverlayKeyResult::ActivatePermissionEntry(index) => {
             use crate::tui::settings_permissions::PermissionManagedItem;
             match state.managed_permission_items().get(index) {
+                Some(PermissionManagedItem::TrustWorkspaceReadWrite) => {
+                    ControllerEffect::TrustWorkspaceReadWrite
+                }
                 Some(PermissionManagedItem::ClearAllSessionGrants { .. }) => {
                     ControllerEffect::ClearSessionGrants
                 }
@@ -586,6 +589,9 @@ fn overlay_key_effect(result: OverlayKeyResult, state: &mut TuiState) -> Control
 fn revoke_permission_entry_effect(index: usize, state: &TuiState) -> ControllerEffect {
     use crate::tui::settings_permissions::PermissionManagedItem;
     match state.managed_permission_items().into_iter().nth(index) {
+        Some(PermissionManagedItem::TrustWorkspaceReadWrite) => {
+            ControllerEffect::TrustWorkspaceReadWrite
+        }
         Some(PermissionManagedItem::ActiveSessionGrant { id, .. }) => {
             ControllerEffect::RevokeSessionGrant(id)
         }

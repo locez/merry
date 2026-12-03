@@ -2,15 +2,15 @@ use super::{background::BackgroundSupervisor, environment::WorkspaceProcessEnvir
 use crate::resolve_host_path;
 use merry_core::CapabilityPolicy;
 use merry_runtime::{
-    HostIntegration, PathAccess, PathAccessRule, PathAccessRuleSource, PermissionRequest,
-    PermissionedProcessRunnerFactory, PreparedProcessPermission, ProcessActionIntent,
-    ProcessPathGrant, ProcessPathGrantConstraint, ProcessRunner, ProcessRunnerError,
+    HostIntegration, PathAccess, PathAccessDecision, PathAccessRule, PathAccessRuleSource,
+    PathDenialReason, PermissionRequest, PermissionedProcessRunnerFactory,
+    PreparedProcessPermission, ProcessActionIntent, ProcessPathGrant, ProcessPathGrantConstraint,
+    ProcessRunner, ProcessRunnerError, ProcessSessionPermissionSnapshot,
     ProcessSessionPermissionView, ProcessSessionPermissions, RequestedCapability,
-    SessionPermissionedProcessRunnerFactory,
+    SessionPermissionedProcessRunnerFactory, WorkspaceAccessPolicy,
 };
 use std::{
-    ffi::OsStr,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -260,10 +260,16 @@ impl WorkspaceProcessRunnerFactory {
         permissions.with_factory(self)
     }
 
+    fn access_policy(&self) -> WorkspaceAccessPolicy {
+        WorkspaceAccessPolicy::new(&self.cwd_root, self.workspace_writable)
+            .with_static_rules(self.path_rules.iter().cloned())
+    }
+
     fn requested_path_rules_for_request(
         &self,
         request: &PermissionRequest,
-        effective_rules: &[PathAccessRule],
+        policy: &WorkspaceAccessPolicy,
+        snapshot: &ProcessSessionPermissionSnapshot,
     ) -> Result<(Vec<PathAccessRule>, Vec<PathAccessRule>), ProcessRunnerError> {
         let mut new_rules = Vec::new();
         let mut action_required = Vec::new();
@@ -273,14 +279,14 @@ impl WorkspaceProcessRunnerFactory {
             };
             let path = materialize_requested_path(&self.cwd_root, requested.path());
             let effective_access =
-                effective_requested_path_access(&path, requested.access(), effective_rules)?;
+                effective_requested_path_access(policy, &path, requested.access(), snapshot)?;
             let rule = PathAccessRule::new(
                 path.clone(),
                 effective_access,
                 PathAccessRuleSource::PermissionReview,
             );
             action_required.push(rule.clone());
-            if !path_rule_covers(effective_rules, &path, effective_access) {
+            if !policy.explicit_rules_cover(&path, effective_access, Some(snapshot)) {
                 new_rules.push(rule);
             }
         }
@@ -328,19 +334,17 @@ impl WorkspaceProcessRunnerFactory {
             .map(ProcessSessionPermissionView::snapshot)
             .transpose()?
             .unwrap_or_default();
+        let policy = self.access_policy();
         let mut path_rules = self.path_rules.clone();
         path_rules.extend(snapshot.path_rules().iter().cloned());
         path_rules = normalize_path_rules(path_rules);
         let (requested_rules, action_required_rules) =
-            self.requested_path_rules_for_request(request, &path_rules)?;
+            self.requested_path_rules_for_request(request, &policy, &snapshot)?;
         let grants = requested_rules
             .iter()
             .map(|rule| {
-                let constraint = if is_git_metadata_path(rule.path())
-                    || (rule.access() == PathAccess::ReadWrite
-                        && is_product_readonly_write_target(&self.path_rules, rule.path()))
-                    || is_product_private_target(&self.path_rules, rule.path())
-                {
+                let eval = policy.evaluate_path(rule.path(), rule.access(), None, &[]);
+                let constraint = if eval.git_metadata || eval.protected_target {
                     ProcessPathGrantConstraint::ProtectedMetadata
                 } else {
                     ProcessPathGrantConstraint::Ordinary
@@ -446,9 +450,7 @@ impl PermissionedProcessRunnerFactory for WorkspaceProcessRunnerFactory {
             return Ok(false);
         }
 
-        let mut rules = self.path_rules.clone();
-        rules.extend(snapshot.path_rules().iter().cloned());
-        let rules = normalize_path_rules(rules);
+        let policy = self.access_policy();
         for capability in request.requested() {
             let satisfied = match capability {
                 RequestedCapability::Network => network_satisfied,
@@ -458,7 +460,10 @@ impl PermissionedProcessRunnerFactory for WorkspaceProcessRunnerFactory {
                 RequestedCapability::HostIntegration(_) => true,
                 RequestedCapability::Path(requested) => {
                     let path = materialize_requested_path(&self.cwd_root, requested.path());
-                    path_rule_covers(&rules, &path, requested.access())
+                    policy
+                        .evaluate_directory_grant(&path, requested.access(), Some(&snapshot), &[])
+                        .decision
+                        == PathAccessDecision::Allow
                 }
             };
             if !satisfied {
@@ -469,14 +474,13 @@ impl PermissionedProcessRunnerFactory for WorkspaceProcessRunnerFactory {
     }
 
     fn targets_protected_metadata(&self, request: &PermissionRequest) -> bool {
+        let policy = self.access_policy();
         request.requested().iter().any(|capability| {
             let RequestedCapability::Path(requested) = capability else {
                 return false;
             };
             let path = materialize_requested_path(&self.cwd_root, requested.path());
-            is_product_private_target(&self.path_rules, &path)
-                || (requested.access() == PathAccess::ReadWrite
-                    && is_product_readonly_write_target(&self.path_rules, &path))
+            policy.is_protected_target(&path, requested.access())
         })
     }
 
@@ -503,209 +507,56 @@ fn materialize_requested_path(root: &Path, requested: &str) -> PathBuf {
 }
 
 fn effective_requested_path_access(
+    policy: &WorkspaceAccessPolicy,
     requested_path: &Path,
     requested_access: PathAccess,
-    configured_rules: &[PathAccessRule],
+    snapshot: &ProcessSessionPermissionSnapshot,
 ) -> Result<PathAccess, ProcessRunnerError> {
-    let requested_path = resolve_host_path(requested_path);
-    if let Some(rule) = effective_deny_rule(configured_rules, &requested_path)
-        && rule.source() != PathAccessRuleSource::ProductPrivate
-    {
-        return Err(ProcessRunnerError::infrastructure(format!(
-            "requested path `{}` is denied by configured path policy `{}`",
-            requested_path.display(),
-            rule.path().display()
-        )));
-    }
-    if let Some(denied_child) = covers_denied_descendant(configured_rules, &requested_path) {
-        return Err(ProcessRunnerError::infrastructure(format!(
-            "requested path `{}` covers denied path `{}`; narrow the request so it excludes protected paths",
-            requested_path.display(),
-            denied_child.path().display()
-        )));
-    }
-    if requested_access == PathAccess::ReadWrite
-        && let Some(readonly_child) =
-            covers_protected_readonly_descendant(configured_rules, &requested_path)
-    {
-        return Err(ProcessRunnerError::infrastructure(format!(
-            "requested writable path `{}` covers Merry protected read-only path `{}`; request write access on `{}` directly or narrow the request",
-            requested_path.display(),
-            readonly_child.path().display(),
-            readonly_child.path().display()
-        )));
-    }
-
-    if is_trusted_global_read_only(configured_rules, &requested_path) {
-        // Explicit global read-only rules are a hard ceiling. Git metadata
-        // baselines and Merry's default `ProductReadOnly` directories are
-        // intentionally different: a reviewed action may temporarily overlay
-        // them directly, but the grant is never session-persistent.
-        return Ok(PathAccess::ReadOnly);
-    }
-
-    Ok(requested_access)
-}
-
-fn path_rule_covers(
-    rules: &[PathAccessRule],
-    requested_path: &Path,
-    requested_access: PathAccess,
-) -> bool {
-    if requested_access == PathAccess::Deny {
-        return false;
-    }
-    let resolved_target = resolve_host_path(requested_path);
-    if effective_deny_rule(rules, &resolved_target).is_some()
-        || covers_denied_descendant(rules, &resolved_target).is_some()
-    {
-        return false;
-    }
-    if requested_access == PathAccess::ReadWrite
-        && (is_trusted_global_read_only(rules, &resolved_target)
-            || covers_protected_readonly_descendant(rules, &resolved_target).is_some())
-    {
-        return false;
-    }
-
-    rules
-        .iter()
-        .filter(|rule| {
-            path_matches_resolved(&resolved_target, rule.path())
-                && rule.access() != PathAccess::Deny
-        })
-        .max_by_key(|rule| resolved_path_depth(rule.path()))
-        .is_some_and(|rule| rule.access().covers(requested_access))
-}
-
-fn effective_deny_rule<'a>(
-    rules: &'a [PathAccessRule],
-    resolved_target: &Path,
-) -> Option<&'a PathAccessRule> {
-    let deny_rule = deepest_matching_rule(rules, resolved_target, |rule| {
-        rule.access() == PathAccess::Deny
-    })?;
-    let deny_depth = resolved_path_depth(deny_rule.path());
-    let ro_depth = deepest_matching_rule(rules, resolved_target, |rule| {
-        rule.access() == PathAccess::ReadOnly
-            && rule.source() == PathAccessRuleSource::ProductReadOnly
-    })
-    .map(|rule| resolved_path_depth(rule.path()));
-    (!matches!(ro_depth, Some(depth) if depth > deny_depth)).then_some(deny_rule)
-}
-
-fn covers_denied_descendant<'a>(
-    rules: &'a [PathAccessRule],
-    resolved_target: &Path,
-) -> Option<&'a PathAccessRule> {
-    strict_descendant_rule(
-        rules,
-        resolved_target,
-        |rule| rule.access() == PathAccess::Deny,
-        |_| true,
-    )
-}
-
-fn covers_protected_readonly_descendant<'a>(
-    rules: &'a [PathAccessRule],
-    resolved_target: &Path,
-) -> Option<&'a PathAccessRule> {
-    strict_descendant_rule(
-        rules,
-        resolved_target,
-        |rule| {
-            rule.access() == PathAccess::ReadOnly
-                && rule.source() == PathAccessRuleSource::ProductReadOnly
-        },
-        |rule_path| !is_explicitly_writable_by_trusted_config(rules, rule_path),
-    )
-}
-
-fn strict_descendant_rule<'a>(
-    rules: &'a [PathAccessRule],
-    resolved_target: &Path,
-    matches_rule: impl Fn(&PathAccessRule) -> bool,
-    matches_resolved: impl Fn(&Path) -> bool,
-) -> Option<&'a PathAccessRule> {
-    rules.iter().find(|rule| {
-        if !matches_rule(rule) {
-            return false;
+    let resolved = resolve_host_path(requested_path);
+    let eval = policy.evaluate_directory_grant(&resolved, requested_access, Some(snapshot), &[]);
+    match eval.denial_reason {
+        Some(PathDenialReason::UserHardDeny) => {
+            let blocking = policy
+                .blocking_rule_path(&resolved, requested_access)
+                .unwrap_or_else(|| resolved.clone());
+            Err(ProcessRunnerError::infrastructure(format!(
+                "requested path `{}` is denied by configured path policy `{}`",
+                resolved.display(),
+                blocking.display()
+            )))
         }
-        let rule_path = resolve_host_path(rule.path());
-        rule_path != resolved_target
-            && rule_path.starts_with(resolved_target)
-            && matches_resolved(&rule_path)
-    })
-}
-
-fn is_trusted_global_read_only(rules: &[PathAccessRule], resolved_target: &Path) -> bool {
-    rules.iter().any(|rule| {
-        path_matches_resolved(resolved_target, rule.path())
-            && rule.access() == PathAccess::ReadOnly
-            && rule.source() == PathAccessRuleSource::TrustedGlobalConfig
-    })
-}
-
-fn is_explicitly_writable_by_trusted_config(
-    rules: &[PathAccessRule],
-    resolved_target: &Path,
-) -> bool {
-    rules.iter().any(|rule| {
-        path_matches_resolved(resolved_target, rule.path())
-            && rule.access() == PathAccess::ReadWrite
-            && rule.source() == PathAccessRuleSource::TrustedGlobalConfig
-    })
-}
-
-fn is_product_readonly_write_target(rules: &[PathAccessRule], requested_path: &Path) -> bool {
-    let resolved_target = resolve_host_path(requested_path);
-    let Some(ro_rule) = deepest_matching_rule(rules, &resolved_target, |rule| {
-        rule.access() == PathAccess::ReadOnly
-            && rule.source() == PathAccessRuleSource::ProductReadOnly
-    }) else {
-        return false;
-    };
-    let ro_depth = resolved_path_depth(ro_rule.path());
-    let writable_override_depth = deepest_matching_rule(rules, &resolved_target, |rule| {
-        rule.access() == PathAccess::ReadWrite
-            && matches!(
-                rule.source(),
-                PathAccessRuleSource::TrustedGlobalConfig
-                    | PathAccessRuleSource::DurableMemory
-                    | PathAccessRuleSource::ProductConfig
-            )
-    })
-    .map(|rule| resolved_path_depth(rule.path()));
-    let writable_beats_ro = matches!(
-        writable_override_depth,
-        Some(depth)
-            if depth > ro_depth
-                || (depth == ro_depth
-                    && is_explicitly_writable_by_trusted_config(rules, &resolved_target))
-    );
-    !writable_beats_ro
-}
-
-fn is_product_private_target(rules: &[PathAccessRule], target: &Path) -> bool {
-    let resolved_target = resolve_host_path(target);
-    effective_deny_rule(rules, &resolved_target)
-        .is_some_and(|rule| rule.source() == PathAccessRuleSource::ProductPrivate)
-}
-
-fn deepest_matching_rule<'a>(
-    rules: &'a [PathAccessRule],
-    resolved_target: &Path,
-    predicate: impl Fn(&PathAccessRule) -> bool,
-) -> Option<&'a PathAccessRule> {
-    rules
-        .iter()
-        .filter(|rule| predicate(rule) && path_matches_resolved(resolved_target, rule.path()))
-        .max_by_key(|rule| resolved_path_depth(rule.path()))
-}
-
-fn path_matches_resolved(resolved_target: &Path, rule_path: &Path) -> bool {
-    let rule_path = resolve_host_path(rule_path);
-    resolved_target == rule_path || resolved_target.starts_with(&rule_path)
+        Some(PathDenialReason::CoversDeniedDescendant) => {
+            let blocking = policy
+                .blocking_rule_path(&resolved, requested_access)
+                .unwrap_or_else(|| resolved.clone());
+            Err(ProcessRunnerError::infrastructure(format!(
+                "requested path `{}` covers denied path `{}`; narrow the request so it excludes protected paths",
+                resolved.display(),
+                blocking.display()
+            )))
+        }
+        Some(PathDenialReason::CoversProtectedReadOnlyDescendant) => {
+            let blocking = policy
+                .blocking_rule_path(&resolved, requested_access)
+                .unwrap_or_else(|| resolved.clone());
+            Err(ProcessRunnerError::infrastructure(format!(
+                "requested writable path `{}` covers Merry protected read-only path `{}`; request write access on `{}` directly or narrow the request",
+                resolved.display(),
+                blocking.display(),
+                blocking.display()
+            )))
+        }
+        Some(PathDenialReason::UserReadOnlyCeiling) => {
+            // Explicit global read-only rules are a hard ceiling. Git metadata
+            // baselines and Merry's default `ProductReadOnly` directories are
+            // intentionally different: a reviewed action may temporarily overlay
+            // them directly, but the grant is never session-persistent.
+            Ok(PathAccess::ReadOnly)
+        }
+        Some(PathDenialReason::ReadOnlyWorkspace | PathDenialReason::InvalidAccess) | None => {
+            Ok(requested_access)
+        }
+    }
 }
 
 fn normalize_path_rules(rules: Vec<PathAccessRule>) -> Vec<PathAccessRule> {
@@ -801,16 +652,6 @@ fn merged_path_rule(
         (_, PathAccess::ReadWrite) => (right_access, right_source),
         _ => (PathAccess::ReadOnly, left_source),
     }
-}
-
-pub(super) fn is_git_metadata_path(path: &Path) -> bool {
-    resolve_host_path(path)
-        .components()
-        .any(|component| matches!(component, Component::Normal(name) if name == OsStr::new(".git")))
-}
-
-fn resolved_path_depth(path: &Path) -> usize {
-    path_depth(&resolve_host_path(path))
 }
 
 fn path_depth(path: &Path) -> usize {

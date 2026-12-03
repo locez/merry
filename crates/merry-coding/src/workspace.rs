@@ -7,12 +7,11 @@ use merry_llm::ModelRetryPolicy;
 use merry_process::{BrowserProcessSpawner, ProcessSession};
 use merry_runtime::{
     AcceptedLocalWorkspaceProcessAdmission, DurableMemory, LiveNetworkAccessPolicy,
-    LocalWorkspaceProcessSandboxProfile, MemoryWriteKind, NetworkAccessPolicy,
-    PermissionAdmissionError, PermissionedProcessRunnerFactory, ProcessCommandToolError,
-    ProcessRunner, ProcessSessionPermissions, RuntimeProfileBuilder,
-    StaticPermissionedProcessRunnerFactory, ToolBuildError, WorkspaceAccessPolicy,
-    process_command_tool, read_background_process_tool, request_permissions_tool,
-    stop_background_process_tool,
+    MemoryWriteKind, NetworkAccessPolicy, PermissionAdmissionError,
+    PermissionedProcessRunnerFactory, ProcessCommandToolError, ProcessRunner,
+    ProcessSessionPermissions, RuntimeProfileBuilder, StaticPermissionedProcessRunnerFactory,
+    ToolBuildError, WorkspaceAccessPolicy, process_command_tool, read_background_process_tool,
+    request_permissions_tool, stop_background_process_tool,
 };
 use merry_tools::{
     BrowserConfig, BrowserLaunchSpec, BrowserLauncherFuture, BrowserNetworkTool,
@@ -48,6 +47,7 @@ const WEB_CAPABILITY_SUMMARY: &str = concat!(
 #[derive(Clone)]
 pub(crate) enum WorkspaceProcessRunnerConfig {
     ReadOnly(Arc<dyn ProcessRunner>),
+    ReadOnlySession(ProcessSession),
     Accepted(ProcessSession),
 }
 
@@ -64,8 +64,6 @@ pub(crate) struct WorkspaceCodingProfileBuilder {
     pub(crate) enable_patch_tool: bool,
     pub(crate) enable_web_tools: bool,
     pub(crate) process_runner: Option<WorkspaceProcessRunnerConfig>,
-    pub(crate) live_network_policy: Option<LiveNetworkAccessPolicy>,
-    pub(crate) browser_process_spawner: Option<BrowserProcessSpawner>,
     pub(crate) browser_process_launcher: Option<Arc<dyn BrowserProcessLauncher>>,
     pub(crate) durable_memory: Option<Arc<DurableMemory>>,
 }
@@ -85,8 +83,6 @@ impl WorkspaceCodingProfileBuilder {
             enable_patch_tool: false,
             enable_web_tools: false,
             process_runner: None,
-            live_network_policy: None,
-            browser_process_spawner: None,
             browser_process_launcher: None,
             durable_memory: None,
         }
@@ -169,18 +165,13 @@ impl WorkspaceCodingProfileBuilder {
         self
     }
 
+    pub(crate) fn read_only_process_session(mut self, session: ProcessSession) -> Self {
+        self.process_runner = Some(WorkspaceProcessRunnerConfig::ReadOnlySession(session));
+        self
+    }
+
     pub(crate) fn accepted_process_session(mut self, session: ProcessSession) -> Self {
         self.process_runner = Some(WorkspaceProcessRunnerConfig::Accepted(session));
-        self
-    }
-
-    pub(crate) fn live_network_policy(mut self, policy: LiveNetworkAccessPolicy) -> Self {
-        self.live_network_policy = Some(policy);
-        self
-    }
-
-    pub(crate) fn browser_process_spawner(mut self, spawner: BrowserProcessSpawner) -> Self {
-        self.browser_process_spawner = Some(spawner);
         self
     }
 
@@ -202,47 +193,45 @@ impl WorkspaceCodingProfileBuilder {
             .is_none_or(|scope| !scope.is_empty());
         let (live_access_policy, live_network_policy, session_browser_spawner, session_permissions) =
             match &self.process_runner {
-                Some(WorkspaceProcessRunnerConfig::Accepted(session)) => {
-                    let network_policy = session.live_network_access_policy();
+                Some(
+                    WorkspaceProcessRunnerConfig::Accepted(session)
+                    | WorkspaceProcessRunnerConfig::ReadOnlySession(session),
+                ) => {
                     let browser_spawner = Some(session.browser_spawner(&self.root));
                     if let Some(permissions) = session.session_permissions() {
+                        let live_policy =
+                            session.live_policy_handle(&self.root, workspace_writable);
                         (
-                            session.live_workspace_access_policy(&self.root, workspace_writable),
-                            network_policy,
+                            live_policy.workspace_policy(),
+                            live_policy.network_policy(),
                             browser_spawner,
                             permissions,
                         )
                     } else {
                         let permissions = ProcessSessionPermissions::new();
-                        let policy = if session.admission().sandbox_profile()
-                            == LocalWorkspaceProcessSandboxProfile::Host
-                        {
-                            merry_runtime::LiveWorkspaceAccessPolicy::new(None)
-                        } else {
-                            merry_runtime::LiveWorkspaceAccessPolicy::new(Some(
-                                session
-                                    .workspace_access_policy(&self.root, workspace_writable)
-                                    .with_session_permissions(permissions.view()),
-                            ))
-                        };
-                        (policy, network_policy, browser_spawner, permissions)
+                        let live_policy = session
+                            .live_policy_handle(&self.root, workspace_writable)
+                            .with_session_permissions(permissions.view());
+                        (
+                            live_policy.workspace_policy(),
+                            live_policy.network_policy(),
+                            browser_spawner,
+                            permissions,
+                        )
                     }
                 }
                 _ => {
                     let permissions = ProcessSessionPermissions::new();
-                    let network_policy = self.live_network_policy.unwrap_or_else(|| {
-                        LiveNetworkAccessPolicy::new(
-                            NetworkAccessPolicy::default()
-                                .with_session_permissions(permissions.view()),
-                        )
-                    });
+                    let network_policy = LiveNetworkAccessPolicy::new(
+                        NetworkAccessPolicy::default().with_session_permissions(permissions.view()),
+                    );
                     (
                         merry_runtime::LiveWorkspaceAccessPolicy::new(Some(
                             WorkspaceAccessPolicy::new(&self.root, workspace_writable)
                                 .with_session_permissions(permissions.view()),
                         )),
                         network_policy,
-                        self.browser_process_spawner,
+                        None,
                         permissions,
                     )
                 }
@@ -294,6 +283,17 @@ impl WorkspaceCodingProfileBuilder {
         if let Some(process_runner) = self.process_runner {
             let (runner, accepted_admission, permissioned_factory) = match process_runner {
                 WorkspaceProcessRunnerConfig::ReadOnly(runner) => {
+                    let permissioned_factory = Arc::new(
+                        StaticPermissionedProcessRunnerFactory::new(Arc::clone(&runner)),
+                    );
+                    (
+                        runner,
+                        None,
+                        permissioned_factory as Arc<dyn PermissionedProcessRunnerFactory>,
+                    )
+                }
+                WorkspaceProcessRunnerConfig::ReadOnlySession(session) => {
+                    let runner = session.runner();
                     let permissioned_factory = Arc::new(
                         StaticPermissionedProcessRunnerFactory::new(Arc::clone(&runner)),
                     );
@@ -442,7 +442,10 @@ impl WorkspaceCodingProfileBuilder {
         }
         let process_runner_label = match &self.process_runner {
             None => "none",
-            Some(WorkspaceProcessRunnerConfig::ReadOnly(_)) => "read-only",
+            Some(
+                WorkspaceProcessRunnerConfig::ReadOnly(_)
+                | WorkspaceProcessRunnerConfig::ReadOnlySession(_),
+            ) => "read-only",
             Some(WorkspaceProcessRunnerConfig::Accepted(session)) => {
                 let admission = session.admission();
                 append_hash_field(

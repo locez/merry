@@ -51,7 +51,9 @@ pub(crate) use input::{
     requested_capabilities_schema_for_schemars, validate_optional_reason,
     validate_optional_user_note,
 };
-pub use input::{parse_permission_request, request_permissions_tool};
+pub use input::{
+    parse_permission_request, request_permissions_tool, validate_permission_user_note,
+};
 pub(crate) use payload::{
     permission_blocked_outcome, permission_denied_outcome, permission_invalid_arguments_outcome,
     permission_review_error_outcome,
@@ -550,8 +552,9 @@ impl PermissionRequest {
     /// persistence in `$XDG_STATE_HOME/merry/workspace-permissions.json`.
     ///
     /// Protected targets (`providers/`, `MERRY_API_KEY_FILE`, sandboxed
-    /// `config.toml`/`state/`), `.git` metadata, action-review triggers, and
-    /// host integrations are never eligible for per-workspace persistence.
+    /// `config.toml`/`state/`), `.git` metadata, local loopback hosts,
+    /// action-review triggers, and host integrations are never eligible for
+    /// per-workspace persistence.
     #[must_use]
     pub fn allows_workspace_persistence(&self) -> bool {
         if !self.allows_session_scope()
@@ -562,12 +565,34 @@ impl PermissionRequest {
             return false;
         }
         self.requested.iter().all(|capability| match capability {
-            RequestedCapability::Network | RequestedCapability::NetworkDomain(_) => true,
+            RequestedCapability::Network => true,
+            RequestedCapability::NetworkDomain(domain) => {
+                !crate::is_explicit_local_network_host(domain)
+            }
             RequestedCapability::Path(path) => {
                 path.access() != PathAccess::Deny && !is_git_metadata_path_str(path.path())
             }
             RequestedCapability::HostIntegration(_) => false,
         })
+    }
+
+    /// Returns whether this request is eligible for explicit per-workspace
+    /// persistence given an optional AI fallback reason.
+    ///
+    /// In addition to [`Self::allows_workspace_persistence`], requests flagged
+    /// as [`PermissionReviewRisk::Critical`] by the AI reviewer are never
+    /// eligible for per-workspace persistence.
+    #[must_use]
+    pub fn allows_workspace_persistence_for_fallback(
+        &self,
+        fallback_reason: Option<&HostFallbackReason>,
+    ) -> bool {
+        let is_critical = matches!(
+            fallback_reason,
+            Some(HostFallbackReason::ModelDenied(review))
+                if review.risk() == PermissionReviewRisk::Critical
+        );
+        !is_critical && self.allows_workspace_persistence()
     }
 
     /// Returns whether this request is classified as high-risk (and should
@@ -655,9 +680,7 @@ impl PermissionReviewContextEntry {
 }
 
 fn is_git_metadata_path_str(path: &str) -> bool {
-    std::path::Path::new(path)
-        .components()
-        .any(|component| matches!(component, std::path::Component::Normal(name) if name == ".git"))
+    crate::is_git_metadata_path(std::path::Path::new(path))
 }
 
 #[cfg(test)]

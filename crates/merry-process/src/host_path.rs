@@ -2,31 +2,12 @@ use std::path::{Path, PathBuf};
 
 /// Resolves a host path through the last existing prefix.
 ///
-/// Symlink components that already exist are followed. A missing leaf keeps
-/// the unresolved suffix so a grant can name a path that has not been created
-/// yet. If nothing on the path exists, the original path is returned.
+/// Delegates to [`merry_runtime::resolve_path_with_existing_ancestor`] so
+/// process sandboxes, in-process file tools, and workspace persistence all
+/// share one lexical-and-symlink path resolution contract.
 #[must_use]
 pub fn resolve_host_path(path: &Path) -> PathBuf {
-    let mut current = path.to_path_buf();
-    let mut unresolved = Vec::new();
-
-    loop {
-        if let Ok(resolved) = merry_core::host_paths::canonicalize_clean(&current) {
-            let mut result = resolved;
-            for component in unresolved.iter().rev() {
-                result.push(component);
-            }
-            return result;
-        }
-
-        let Some(component) = current.file_name() else {
-            return path.to_path_buf();
-        };
-        unresolved.push(component.to_owned());
-        if !current.pop() {
-            return path.to_path_buf();
-        }
-    }
+    merry_runtime::resolve_path_with_existing_ancestor(path)
 }
 
 #[cfg(all(test, unix))]

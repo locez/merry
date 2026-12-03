@@ -34,6 +34,7 @@ mod events;
 mod final_output;
 mod hooks;
 mod interactive;
+mod live_policy;
 mod memory;
 mod model_completion;
 mod model_config;
@@ -67,7 +68,12 @@ mod trajectory;
 mod user_input;
 mod workspace_scope;
 
-pub use access_policy::{LiveWorkspaceAccessPolicy, PathAccessDecision, WorkspaceAccessPolicy};
+pub use access_policy::{
+    LiveWorkspaceAccessPolicy, PathAccessDecision, PathDenialReason, PathEvaluation,
+    WorkspaceAccessPolicy, is_git_metadata_path, is_protected_host_path_for_persistence,
+    is_protected_in_unrestricted_mode, normalize_path_lexically, once_grants_cover_path,
+    resolve_path_with_existing_ancestor,
+};
 pub use agent_loop::{
     AgentLoopBlockedReason, AgentLoopConfig, AgentLoopConfigError, AgentLoopError, AgentLoopResult,
     AgentLoopStatus, AgentRun, AgentRunMessage, DEFAULT_AGENT_LOOP_MAX_MODEL_TURNS,
@@ -107,6 +113,7 @@ pub use interactive::{
     InteractiveRunEventStream, InteractiveRunId, InteractiveRunMessage, InteractiveSettingsUpdate,
     InteractiveSubagentSettings, InterruptReason, QueuedInputId,
 };
+pub use live_policy::{ChildWorkspacePolicyOverride, LivePolicyBaseline, LivePolicyHandle};
 pub use merry_core::{
     ApprovalScope, CapabilityPolicy, ContextWindowSource, ImageSummary, ToolOutput, ToolOutputKind,
     ToolOutputPreview, ToolOutputStream, ToolSpec,
@@ -126,7 +133,7 @@ pub use permission::{
     PermissionReviewRules, PermissionUserAuthorization, PermissionedAction, RequestedCapability,
     RequestedPathCapability, ReviewGuidanceDecision, ReviewGuidanceEntry, ReviewGuidanceId,
     RuntimeTrustLevel, SessionReviewGuidance, WorkspaceReviewNotes, parse_permission_request,
-    request_permissions_tool,
+    request_permissions_tool, validate_permission_user_note,
 };
 pub use plan::PlanError;
 pub use process::{

@@ -4,8 +4,9 @@ pub use merry_process::{
     CallbackBackgroundSupervisor, CallbackProcessExecutor, CallbackProcessOutput,
     CallbackProcessRequest, CallbackProcessResponder, CallbackProcessRunner,
     CallbackProcessTerminalStatus, DEFAULT_REMOVED_ENV_PREFIX, GpgAgentSockets, LiveProcessBackend,
-    LocalProcessBackend, ProcessBackend, ProcessBackendError, ProcessBackendMode,
-    ProcessBackendOptions, ProcessEnvIsolation, ProcessSession, default_development_path_rules,
+    LocalProcessBackend, PreparedLiveReplace, ProcessBackend, ProcessBackendError,
+    ProcessBackendMode, ProcessBackendOptions, ProcessEnvIsolation, ProcessSession,
+    SessionGrantClearPolicy, default_development_path_rules,
     default_development_path_rules_with_env, probe_workspace_sandbox,
 };
 pub use merry_runtime::{

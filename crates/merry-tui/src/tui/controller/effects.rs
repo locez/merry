@@ -304,6 +304,22 @@ pub(super) async fn dispatch_effect(
         ControllerEffect::RefreshPermissions => {
             state.sync_active_permission_grants(session.active_permission_grants());
             state.sync_saved_workspace_permissions(session.saved_workspace_permissions().clone());
+            state.set_workspace_read_only_sandbox(session.is_workspace_read_only_sandbox());
+            Ok(None)
+        }
+        ControllerEffect::TrustWorkspaceReadWrite => {
+            match session.trust_workspace_read_write().await {
+                Ok(()) => {
+                    state.set_workspace_read_only_sandbox(session.is_workspace_read_only_sandbox());
+                    state.sync_active_permission_grants(session.active_permission_grants());
+                    state.set_settings_notice(Some(
+                        "Workspace trusted for read-write access".to_owned(),
+                    ));
+                }
+                Err(error) => {
+                    state.set_settings_notice(Some(format!("Could not trust workspace: {error}")));
+                }
+            }
             Ok(None)
         }
         ControllerEffect::RevokeSessionGrant(id) => {
@@ -510,12 +526,15 @@ pub(super) async fn dispatch_effect(
             Ok(None)
         }
         ControllerEffect::ApplyRuntimePreferences(preferences) => {
-            if let Err(error) = session.apply_preferences(&preferences).await {
-                tracing::warn!(error = %error, "failed to apply TUI runtime preferences live");
-                state.restore_preferences(session.last_applied_preferences().clone());
-                state.set_settings_notice(Some(format!("Not applied: {error}")));
-                return Ok(None);
-            }
+            let outcome = match session.apply_preferences(&preferences).await {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    tracing::warn!(error = %error, "failed to apply TUI runtime preferences live");
+                    state.restore_preferences(session.last_applied_preferences().clone());
+                    state.set_settings_notice(Some(format!("Not applied: {error}")));
+                    return Ok(None);
+                }
+            };
             preferences_store
                 .save(&preferences)
                 .await
@@ -524,6 +543,10 @@ pub(super) async fn dispatch_effect(
             state.set_reasoning_effort_label(session.reasoning_effort_label.clone());
             state.sync_active_permission_grants(session.active_permission_grants());
             state.sync_saved_workspace_permissions(session.saved_workspace_permissions().clone());
+            state.set_workspace_read_only_sandbox(session.is_workspace_read_only_sandbox());
+            if let Some(notice) = outcome.notice {
+                state.set_settings_notice(Some(notice));
+            }
             Ok(None)
         }
         ControllerEffect::SetPlanMode { .. }

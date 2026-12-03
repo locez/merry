@@ -377,26 +377,18 @@ impl CodingAgentProfileBuilder {
         self
     }
 
+    /// Includes read-only process execution lanes backed by a full
+    /// [`ProcessSession`] so live filesystem/network policies and session
+    /// permissions remain connected to the runtime.
+    pub(crate) fn read_only_process_session(mut self, session: ProcessSession) -> Self {
+        self.workspace = self.workspace.read_only_process_session(session);
+        self
+    }
+
     /// Includes one host-process session and its reviewed-action capability.
     #[must_use]
     pub fn accepted_process_session(mut self, session: ProcessSession) -> Self {
         self.workspace = self.workspace.accepted_process_session(session);
-        self
-    }
-
-    pub(crate) fn live_network_policy(
-        mut self,
-        policy: merry_runtime::LiveNetworkAccessPolicy,
-    ) -> Self {
-        self.workspace = self.workspace.live_network_policy(policy);
-        self
-    }
-
-    pub(crate) fn browser_process_spawner(
-        mut self,
-        spawner: merry_process::BrowserProcessSpawner,
-    ) -> Self {
-        self.workspace = self.workspace.browser_process_spawner(spawner);
         self
     }
 

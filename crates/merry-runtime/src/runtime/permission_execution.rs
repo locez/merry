@@ -500,9 +500,7 @@ pub(super) async fn review_tool_permission_requirement(
                     PathAccessRuleSource::PermissionReview,
                 );
                 once_grants.push(rule.clone());
-                let is_git = std::path::Path::new(path.path()).components().any(
-                    |component| matches!(component, std::path::Component::Normal(name) if name == ".git"),
-                );
+                let is_git = crate::is_git_metadata_path(std::path::Path::new(path.path()));
                 let constraint = if protected_target || is_git {
                     ProcessPathGrantConstraint::ProtectedMetadata
                 } else {

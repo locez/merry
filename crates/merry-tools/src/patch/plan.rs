@@ -756,7 +756,6 @@ fn collect_patch_write_permission_requirement(
     if !state.has_runtime_permission_review() {
         return Ok(None);
     }
-    let restricted = state.access_policy_is_restricted();
     let mut missing_paths = Vec::new();
     let mut requested = Vec::new();
     let mut protected_target = false;
@@ -771,27 +770,27 @@ fn collect_patch_write_permission_requirement(
             Some(rel) => state.root.join(rel),
             None => PathBuf::from(&relative.display),
         };
-        if state.is_denied_for_write(&candidate) {
-            if state.once_grants_cover(approved_path_grants, &candidate, PathAccess::ReadWrite) {
-                continue;
+        let eval = state.evaluate_write_access_policy(&candidate, approved_path_grants);
+        match eval.decision {
+            merry_runtime::PathAccessDecision::Allow => continue,
+            merry_runtime::PathAccessDecision::Deny => {
+                let message = match eval.denial_reason {
+                    Some(merry_runtime::PathDenialReason::ReadOnlyWorkspace) => format!(
+                        "patch target `{}` is blocked because the workspace is currently read-only",
+                        candidate.display()
+                    ),
+                    _ => format!(
+                        "patch target `{}` is denied by configured workspace access policy",
+                        candidate.display()
+                    ),
+                };
+                return Err(DomainError::new(ERROR_PATH_DENIED, message));
             }
-            protected_target = true;
-        } else if restricted {
-            match state.evaluate_write_access_policy(&candidate, approved_path_grants) {
-                merry_runtime::PathAccessDecision::Allow => continue,
-                merry_runtime::PathAccessDecision::Deny => {
-                    return Err(DomainError::new(
-                        ERROR_PATH_DENIED,
-                        format!(
-                            "patch target `{}` is denied by configured workspace access policy",
-                            candidate.display()
-                        ),
-                    ));
+            merry_runtime::PathAccessDecision::RequireReview => {
+                if eval.protected_target {
+                    protected_target = true;
                 }
-                merry_runtime::PathAccessDecision::RequireReview => {}
             }
-        } else {
-            continue;
         }
         let target = candidate.to_string_lossy().into_owned();
         if !missing_paths.contains(&target) {

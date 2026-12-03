@@ -3,17 +3,21 @@
 pub use merry_core::{ApprovalScope, CapabilityPolicy};
 pub use merry_runtime::{
     ActionReviewTrigger, ActivePermissionGrants, ChannelPermissionAdmissionSource,
-    HostFallbackReason, HostIntegration, LiveNetworkAccessPolicy, MAX_PERMISSION_USER_NOTE_BYTES,
-    MAX_SESSION_REVIEW_GUIDANCE, NetworkAccessDecision, NetworkAccessPolicy, PathAccess,
-    PathAccessRule, PathAccessRuleSource, PermissionActor, PermissionAdmissionContext,
+    ChildWorkspacePolicyOverride, HostFallbackReason, HostIntegration, LiveNetworkAccessPolicy,
+    LivePolicyBaseline, LivePolicyHandle, LiveWorkspaceAccessPolicy,
+    MAX_PERMISSION_USER_NOTE_BYTES, MAX_SESSION_REVIEW_GUIDANCE, NetworkAccessDecision,
+    NetworkAccessPolicy, PathAccess, PathAccessDecision, PathAccessRule, PathAccessRuleSource,
+    PathDenialReason, PathEvaluation, PermissionActor, PermissionAdmissionContext,
     PermissionAdmissionDecision, PermissionAdmissionFuture, PermissionAdmissionSource,
     PermissionRequest, PermissionReviewMode, PermissionReviewRequest, PermissionReviewResponse,
     PermissionReviewResponseError, PermissionReviewRisk, PermissionReviewRules,
     PermissionUserAuthorization, PermissionedAction, RequestedCapability, ReviewGuidanceDecision,
     ReviewGuidanceEntry, ReviewGuidanceId, SessionGrantId, SessionPermissionGrant,
     SessionPermissionGrantKind, SessionReviewGuidance, WorkspaceAccessPolicy, WorkspaceReviewNotes,
-    is_explicit_local_network_host, normalize_network_domain, parse_permission_request,
-    request_permissions_tool,
+    is_explicit_local_network_host, is_git_metadata_path, is_protected_host_path_for_persistence,
+    is_protected_in_unrestricted_mode, normalize_network_domain, normalize_path_lexically,
+    parse_permission_request, request_permissions_tool, resolve_path_with_existing_ancestor,
+    validate_permission_user_note,
 };
 use std::sync::Arc;
 use tokio::sync::mpsc;

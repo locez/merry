@@ -375,6 +375,7 @@ pub(crate) enum ControllerEffect {
         note: Option<String>,
     },
     RefreshPermissions,
+    TrustWorkspaceReadWrite,
     RevokeSessionGrant(merry::permissions::SessionGrantId),
     ClearSessionGrants,
     RevokeReviewGuidance(merry::permissions::ReviewGuidanceId),
@@ -540,6 +541,7 @@ pub(crate) async fn run_controller(
         state.sync_background_processes(session.handle().background_processes());
         state.sync_active_permission_grants(session.active_permission_grants());
         state.sync_saved_workspace_permissions(session.saved_workspace_permissions().clone());
+        state.set_workspace_read_only_sandbox(session.is_workspace_read_only_sandbox());
         let mut refresh_interval = new_refresh_interval();
         refresh_interval.tick().await;
         render_once(terminal, &mut state)?;

@@ -46,6 +46,7 @@ pub(crate) enum SavedWorkspacePermissionItem {
 /// `Settings → Permissions`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PermissionManagedItem {
+    TrustWorkspaceReadWrite,
     ActiveSessionGrant {
         id: SessionGrantId,
         badge: String,
@@ -67,6 +68,7 @@ impl PermissionManagedItem {
     /// Concise footer action label shown on the right-aligned action chip.
     pub(crate) const fn action_label(&self) -> &'static str {
         match self {
+            Self::TrustWorkspaceReadWrite => "Trust rw",
             Self::ActiveSessionGrant { .. } | Self::SessionReviewNote { .. } => "Revoke",
             Self::ClearAllSessionGrants { .. } => "Clear all",
             Self::SavedWorkspace(_) => "Delete",
@@ -76,6 +78,7 @@ impl PermissionManagedItem {
     /// Right-aligned inline row chip label (clickable to revoke/delete).
     pub(crate) const fn inline_chip(&self) -> &'static str {
         match self {
+            Self::TrustWorkspaceReadWrite => "[Trust rw]",
             Self::ActiveSessionGrant { .. } | Self::SessionReviewNote { .. } => "[× Revoke]",
             Self::ClearAllSessionGrants { .. } => "[Clear all]",
             Self::SavedWorkspace(_) => "[× Delete]",
@@ -85,6 +88,10 @@ impl PermissionManagedItem {
     /// Full untruncated description shown in the Settings footer when selected.
     pub(crate) fn footer_description(&self) -> String {
         match self {
+            Self::TrustWorkspaceReadWrite => {
+                "Workspace sandbox is read-only. Press Enter to trust this workspace and enable read-write access."
+                    .to_owned()
+            }
             Self::ActiveSessionGrant { badge, detail, .. } => {
                 format!("Active session grant ({badge}): {detail} — Backspace/Delete to revoke.")
             }
@@ -163,6 +170,10 @@ pub(crate) fn managed_permission_items(state: &TuiState) -> Vec<PermissionManage
     let saved = state.saved_workspace_permissions();
     let mut items = Vec::new();
 
+    if state.is_workspace_read_only_sandbox() {
+        items.push(PermissionManagedItem::TrustWorkspaceReadWrite);
+    }
+
     for grant in active.grants() {
         let (badge, detail) = format_session_grant(grant.kind());
         items.push(PermissionManagedItem::ActiveSessionGrant {
@@ -230,6 +241,20 @@ pub(crate) fn build_permissions_rows(state: &TuiState) -> Vec<PermissionsPaneRow
 
     let mut next_selectable = static_items.len();
     let mut next_managed = 0usize;
+
+    if state.is_workspace_read_only_sandbox() {
+        rows.push(PermissionsPaneRow::Spacer);
+        rows.push(PermissionsPaneRow::SectionHeader {
+            title: "WORKSPACE TRUST".to_owned(),
+        });
+        rows.push(PermissionsPaneRow::Managed {
+            selectable_index: next_selectable,
+            managed_index: next_managed,
+            item: PermissionManagedItem::TrustWorkspaceReadWrite,
+        });
+        next_selectable += 1;
+        next_managed += 1;
+    }
 
     // 1. Active Session Grants
     let grants = active.grants();
@@ -624,6 +649,11 @@ fn render_managed_row(
     };
 
     let (tag, detail, tag_color) = match item {
+        PermissionManagedItem::TrustWorkspaceReadWrite => (
+            "Workspace (ro): ".to_owned(),
+            "Trust workspace (rw) to enable writes".to_owned(),
+            SemanticColor::Success,
+        ),
         PermissionManagedItem::ActiveSessionGrant { badge, detail, .. } => {
             (format!("{badge}: "), detail.clone(), SemanticColor::Warning)
         }

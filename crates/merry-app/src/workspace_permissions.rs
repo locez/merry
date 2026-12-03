@@ -19,16 +19,17 @@ use crate::config::XdgPaths;
 use crate::workspace_trust::canonical_workspace_root;
 use merry::paths::HostPathPolicy;
 use merry::permissions::{
-    CapabilityPolicy, MAX_PERMISSION_USER_NOTE_BYTES, PathAccess, PathAccessRule,
-    PathAccessRuleSource, PermissionRequest, RequestedCapability, is_explicit_local_network_host,
-    normalize_network_domain,
+    CapabilityPolicy, HostFallbackReason, PathAccess, PathAccessRule, PathAccessRuleSource,
+    PermissionRequest, RequestedCapability, is_explicit_local_network_host, is_git_metadata_path,
+    is_protected_host_path_for_persistence, normalize_network_domain, normalize_path_lexically,
+    resolve_path_with_existing_ancestor, validate_permission_user_note,
 };
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs,
     io::{self, Write},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -406,7 +407,21 @@ impl WorkspacePermissionsStore {
         note: Option<&str>,
         host_path_policy: &HostPathPolicy,
     ) -> Result<WorkspacePermissions, CliError> {
-        if !request.allows_workspace_persistence() {
+        self.record_approved_request_with_fallback(workspace, request, None, note, host_path_policy)
+    }
+
+    /// Persists all eligible capabilities (and optional review note) from an
+    /// approved [`PermissionRequest`] for `workspace`, additionally checking
+    /// any AI reviewer [`HostFallbackReason`] (such as `Critical` risk holds).
+    pub fn record_approved_request_with_fallback(
+        &self,
+        workspace: &Path,
+        request: &PermissionRequest,
+        fallback_reason: Option<&HostFallbackReason>,
+        note: Option<&str>,
+        host_path_policy: &HostPathPolicy,
+    ) -> Result<WorkspacePermissions, CliError> {
+        if !request.allows_workspace_persistence_for_fallback(fallback_reason) {
             return Err(unexpected(
                 "this permission request is not eligible for workspace persistence",
             ));
@@ -445,7 +460,11 @@ impl WorkspacePermissionsStore {
                             resolved.display()
                         )));
                     }
-                    if is_protected_host_path(&resolved, requested.access(), host_path_policy) {
+                    if is_protected_host_path_for_persistence(
+                        &resolved,
+                        requested.access(),
+                        host_path_policy,
+                    ) {
                         return Err(unexpected(format!(
                             "refusing to persist protected Merry path `{}`",
                             resolved.display()
@@ -534,18 +553,25 @@ impl WorkspacePermissionsStore {
             .map_err(unexpected)?
     }
 
-    /// Async wrapper around [`Self::record_approved_request`] that offloads
-    /// blocking lock/read/fsync/rename IO to Tokio's blocking pool.
+    /// Async wrapper around [`Self::record_approved_request_with_fallback`]
+    /// that offloads blocking lock/read/fsync/rename IO to Tokio's blocking pool.
     pub async fn record_approved_request_async(
         &self,
         workspace: PathBuf,
         request: PermissionRequest,
+        fallback_reason: Option<HostFallbackReason>,
         note: Option<String>,
         host_path_policy: HostPathPolicy,
     ) -> Result<WorkspacePermissions, CliError> {
         let store = self.clone();
         tokio::task::spawn_blocking(move || {
-            store.record_approved_request(&workspace, &request, note.as_deref(), &host_path_policy)
+            store.record_approved_request_with_fallback(
+                &workspace,
+                &request,
+                fallback_reason.as_ref(),
+                note.as_deref(),
+                &host_path_policy,
+            )
         })
         .await
         .map_err(unexpected)?
@@ -749,21 +775,7 @@ fn write_store(path: &Path, file: &WorkspacePermissionsFile) -> Result<(), CliEr
 }
 
 fn validate_review_note(note: &str) -> Result<String, CliError> {
-    let trimmed = note.trim();
-    if trimmed.is_empty() {
-        return Err(unexpected("review note must not be blank"));
-    }
-    if trimmed.len() > MAX_PERMISSION_USER_NOTE_BYTES {
-        return Err(unexpected(format!(
-            "review note exceeds {MAX_PERMISSION_USER_NOTE_BYTES} bytes"
-        )));
-    }
-    if trimmed.chars().any(|ch| ch.is_control() && ch != '\t') {
-        return Err(unexpected(
-            "review note must not contain control characters",
-        ));
-    }
-    Ok(trimmed.to_owned())
+    validate_permission_user_note(note).map_err(|error| unexpected(format!("review note: {error}")))
 }
 
 fn resolve_requested_path(workspace: &Path, raw: &str) -> PathBuf {
@@ -773,94 +785,7 @@ fn resolve_requested_path(workspace: &Path, raw: &str) -> PathBuf {
     } else {
         workspace.join(candidate)
     };
-    let lexical = normalize_path_lexically(&joined);
-    resolve_with_existing_ancestor(&lexical)
-}
-
-fn resolve_with_existing_ancestor(path: &Path) -> PathBuf {
-    if let Ok(canonical) = fs::canonicalize(path) {
-        return simplify_verbatim_path(&canonical);
-    }
-    let mut suffix = Vec::new();
-    let mut current = path;
-    while let Some(parent) = current.parent() {
-        if let Some(name) = current.file_name() {
-            suffix.push(name.to_os_string());
-        }
-        if let Ok(canonical_parent) = fs::canonicalize(parent) {
-            let mut resolved = simplify_verbatim_path(&canonical_parent);
-            for part in suffix.into_iter().rev() {
-                resolved.push(part);
-            }
-            return resolved;
-        }
-        current = parent;
-    }
-    path.to_path_buf()
-}
-
-fn simplify_verbatim_path(path: &Path) -> PathBuf {
-    #[cfg(windows)]
-    {
-        if let Some(text) = path.to_str()
-            && let Some(stripped) = text.strip_prefix(r"\\?\")
-        {
-            return PathBuf::from(stripped);
-        }
-    }
-    path.to_path_buf()
-}
-
-fn normalize_path_lexically(path: &Path) -> PathBuf {
-    let mut normalized = PathBuf::new();
-    let is_absolute = path.is_absolute();
-    for component in path.components() {
-        match component {
-            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
-            Component::RootDir => normalized.push(component.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !normalized.pop() && !is_absolute {
-                    normalized.push("..");
-                }
-            }
-            Component::Normal(part) => normalized.push(part),
-        }
-    }
-    normalized
-}
-
-fn is_git_metadata_path(path: &Path) -> bool {
-    path.components()
-        .any(|component| matches!(component, Component::Normal(name) if name == ".git"))
-}
-
-fn is_protected_host_path(path: &Path, access: PathAccess, policy: &HostPathPolicy) -> bool {
-    let resolved = resolve_with_existing_ancestor(&normalize_path_lexically(path));
-    let within = |root: &Path| {
-        let resolved_root = resolve_with_existing_ancestor(&normalize_path_lexically(root));
-        resolved == resolved_root || resolved.starts_with(&resolved_root)
-    };
-    let overlaps = |root: &Path| {
-        let resolved_root = resolve_with_existing_ancestor(&normalize_path_lexically(root));
-        resolved == resolved_root
-            || resolved.starts_with(&resolved_root)
-            || resolved_root.starts_with(&resolved)
-    };
-    if policy.denied().iter().any(|root| overlaps(root)) {
-        return true;
-    }
-    if access == PathAccess::ReadWrite
-        && policy.product_readonly().iter().any(|root| overlaps(root))
-        && !policy
-            .product_writable_config()
-            .iter()
-            .any(|root| within(root))
-        && !policy.durable_memory_root().is_some_and(within)
-    {
-        return true;
-    }
-    false
+    resolve_path_with_existing_ancestor(&joined)
 }
 
 #[cfg(test)]

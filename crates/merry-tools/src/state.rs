@@ -7,8 +7,9 @@ use std::{
 
 use merry_core::HostPathPolicy;
 use merry_runtime::{
-    LiveWorkspaceAccessPolicy, PathAccess, PathAccessDecision, PathAccessRule, PermissionedAction,
-    RequestedCapability, RequestedPathCapability, ToolPermissionRequirement,
+    LiveWorkspaceAccessPolicy, PathAccess, PathAccessDecision, PathAccessRule, PathEvaluation,
+    PermissionedAction, RequestedCapability, RequestedPathCapability, ToolPermissionRequirement,
+    normalize_path_lexically, once_grants_cover_path, resolve_path_with_existing_ancestor,
 };
 
 use crate::{
@@ -184,13 +185,6 @@ impl WorkspaceToolState {
         self.access_policy.is_some()
     }
 
-    /// Returns whether workspace sandbox restrictions are currently active.
-    pub(crate) fn access_policy_is_restricted(&self) -> bool {
-        self.access_policy
-            .as_ref()
-            .is_some_and(LiveWorkspaceAccessPolicy::is_restricted)
-    }
-
     /// Returns whether any single-action grant in `once_grants` directly covers
     /// `path` with at least `requested` access.
     pub(crate) fn once_grants_cover(
@@ -199,17 +193,7 @@ impl WorkspaceToolState {
         path: &std::path::Path,
         requested: PathAccess,
     ) -> bool {
-        if once_grants.is_empty() {
-            return false;
-        }
-        let resolved = resolve_path_with_existing_ancestor(&normalize_path_lexically(path));
-        once_grants.iter().any(|rule| {
-            rule.access().covers(requested) && {
-                let rule_resolved =
-                    resolve_path_with_existing_ancestor(&normalize_path_lexically(rule.path()));
-                resolved == rule_resolved || resolved.starts_with(&rule_resolved)
-            }
-        })
+        once_grants_cover_path(once_grants, path, requested)
     }
 
     /// Returns whether `path` is hard-denied for reads before touching the
@@ -222,29 +206,42 @@ impl WorkspaceToolState {
         if !self.has_runtime_permission_review() {
             return self.is_denied_for_read(path);
         }
-        let Some(policy) = self
-            .access_policy
-            .as_ref()
-            .and_then(LiveWorkspaceAccessPolicy::snapshot)
-        else {
+        let Some(live) = self.access_policy.as_ref() else {
             return false;
         };
-        policy.evaluate_read(path, once_grants) == PathAccessDecision::Deny
+        live.evaluate_read(path, once_grants).decision == PathAccessDecision::Deny
     }
 
     /// Evaluates whether `resolved` is authorized for read access under the
     /// unified [`LiveWorkspaceAccessPolicy`], returning either a hard denial or
     /// a [`ToolPermissionRequirement`] for runtime review.
+    ///
+    /// Hard user ceilings (`Deny`) are evaluated first so `HostPathPolicy`
+    /// never shadows an explicit user `TrustedGlobalConfig` deny ceiling.
     pub(crate) fn authorize_read_access_policy(
         &self,
         resolved: &std::path::Path,
         once_grants: &[PathAccessRule],
     ) -> Result<(), ReadAccessPolicyError> {
-        if !self.has_runtime_permission_review() {
+        let Some(live) = self.access_policy.as_ref() else {
             return Ok(());
+        };
+        let eval = live.evaluate_read(resolved, once_grants);
+        if eval.decision == PathAccessDecision::Deny {
+            return Err(ReadAccessPolicyError::Denied(DomainError::new(
+                ERROR_PATH_DENIED,
+                "path is denied by configured workspace access policy",
+            )));
         }
-        if self.is_denied_for_read(resolved) {
-            if self.once_grants_cover(once_grants, resolved, PathAccess::ReadOnly) {
+        if eval.protected_target || self.is_denied_for_read(resolved) {
+            if eval.decision == PathAccessDecision::Allow
+                && self.once_grants_cover(once_grants, resolved, PathAccess::ReadOnly)
+            {
+                return Ok(());
+            }
+            if !eval.protected_target
+                && self.once_grants_cover(once_grants, resolved, PathAccess::ReadOnly)
+            {
                 return Ok(());
             }
             return Err(build_read_permission_requirement(
@@ -253,13 +250,9 @@ impl WorkspaceToolState {
                 true,
             ));
         }
-        let Some(policy) = self
-            .access_policy
-            .as_ref()
-            .and_then(LiveWorkspaceAccessPolicy::snapshot)
-        else {
+        if eval.decision == PathAccessDecision::Allow {
             return Ok(());
-        };
+        }
         if self.is_readonly_product_path(resolved)
             || self
                 .readonly_resource_roots
@@ -272,50 +265,70 @@ impl WorkspaceToolState {
         {
             return Ok(());
         }
-        match policy.evaluate_read(resolved, once_grants) {
-            PathAccessDecision::Allow => Ok(()),
-            PathAccessDecision::Deny => Err(ReadAccessPolicyError::Denied(DomainError::new(
-                ERROR_PATH_DENIED,
-                "path is denied by configured workspace access policy",
-            ))),
-            PathAccessDecision::RequireReview => Err(build_read_permission_requirement(
-                resolved,
-                "read_file targeted a path outside the active workspace access policy",
-                false,
-            )),
-        }
+        Err(build_read_permission_requirement(
+            resolved,
+            "read_file targeted a path outside the active workspace access policy",
+            false,
+        ))
     }
 
     /// Evaluates whether `resolved` is authorized for write access under the
     /// unified [`LiveWorkspaceAccessPolicy`].
+    ///
+    /// Hard user ceilings (`Deny`) and read-only workspace boundaries are
+    /// evaluated first, followed by built-in protected paths (`protected_target`),
+    /// then governed external trees and writable product config roots.
     pub(crate) fn evaluate_write_access_policy(
         &self,
         resolved: &std::path::Path,
         once_grants: &[PathAccessRule],
-    ) -> PathAccessDecision {
-        let Some(policy) = self
-            .access_policy
-            .as_ref()
-            .and_then(LiveWorkspaceAccessPolicy::snapshot)
-        else {
-            return PathAccessDecision::Allow;
+    ) -> PathEvaluation {
+        let Some(live) = self.access_policy.as_ref() else {
+            return PathEvaluation {
+                decision: PathAccessDecision::Allow,
+                protected_target: false,
+                git_metadata: merry_runtime::is_git_metadata_path(resolved),
+                denial_reason: None,
+            };
         };
+        let eval = live.evaluate_write(resolved, once_grants);
+        if eval.decision == PathAccessDecision::Deny {
+            return eval;
+        }
+        if eval.protected_target || self.is_denied_for_write(resolved) {
+            let allowed = self.once_grants_cover(once_grants, resolved, PathAccess::ReadWrite);
+            return PathEvaluation {
+                decision: if allowed {
+                    PathAccessDecision::Allow
+                } else {
+                    PathAccessDecision::RequireReview
+                },
+                protected_target: true,
+                git_metadata: eval.git_metadata,
+                denial_reason: None,
+            };
+        }
+        if eval.decision == PathAccessDecision::Allow {
+            return eval;
+        }
         if self
             .external_tree_policy
             .as_ref()
             .is_some_and(|tree| tree.governs_path(resolved))
+            || self
+                .host_path_policy
+                .product_writable_config()
+                .iter()
+                .any(|root| resolved.starts_with(root))
         {
-            return PathAccessDecision::Allow;
+            return PathEvaluation {
+                decision: PathAccessDecision::Allow,
+                protected_target: false,
+                git_metadata: eval.git_metadata,
+                denial_reason: None,
+            };
         }
-        if self
-            .host_path_policy
-            .product_writable_config()
-            .iter()
-            .any(|root| resolved.starts_with(root))
-        {
-            return PathAccessDecision::Allow;
-        }
-        policy.evaluate_write(resolved, once_grants)
+        eval
     }
 
     /// Validates that a resolved path is permitted by read security boundaries.
@@ -502,28 +515,6 @@ fn normalize_host_paths(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf
     normalized.into_iter().collect()
 }
 
-fn resolve_path_with_existing_ancestor(path: &std::path::Path) -> PathBuf {
-    if let Ok(canonical) = fs::canonicalize(path) {
-        return canonical;
-    }
-    let mut suffix = Vec::new();
-    let mut current = path;
-    while let Some(parent) = current.parent() {
-        if let Some(name) = current.file_name() {
-            suffix.push(name.to_os_string());
-        }
-        if let Ok(canonical_parent) = fs::canonicalize(parent) {
-            let mut resolved = canonical_parent;
-            for part in suffix.into_iter().rev() {
-                resolved.push(part);
-            }
-            return resolved;
-        }
-        current = parent;
-    }
-    path.to_path_buf()
-}
-
 fn build_read_permission_requirement(
     resolved: &std::path::Path,
     reason: &str,
@@ -550,23 +541,4 @@ fn build_read_permission_requirement(
         requirement = requirement.with_protected_target();
     }
     ReadAccessPolicyError::PermissionRequired(Box::new(requirement))
-}
-
-fn normalize_path_lexically(path: &std::path::Path) -> PathBuf {
-    let mut normalized = PathBuf::new();
-    let is_absolute = path.is_absolute();
-    for component in path.components() {
-        match component {
-            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
-            Component::RootDir => normalized.push(component.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !normalized.pop() && !is_absolute {
-                    normalized.push("..");
-                }
-            }
-            Component::Normal(part) => normalized.push(part),
-        }
-    }
-    normalized
 }

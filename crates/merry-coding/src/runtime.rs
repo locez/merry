@@ -698,9 +698,6 @@ impl CodingRuntimeBuilder {
             .host_path_policy(host_path_policy)
             .limits(workspace_tool_limits)
             .register_tools(extra_tools);
-        if !workspace_writable {
-            profile_builder = profile_builder.read_only_patch_scope();
-        }
         if let Some(project_rules) = project_rules {
             profile_builder = profile_builder.project_rules(project_rules);
         }
@@ -724,6 +721,14 @@ impl CodingRuntimeBuilder {
             let process_session = process_backend.new_session();
             let parent_process_permissions = process_session.permission_view();
             profile_builder = profile_builder.patch_tool().web_tools();
+            // For static non-live backends without a live policy handle, keep
+            // `read_only_patch_scope()` enforced when starting read-only; live
+            // backends (`LiveProcessBackend`) govern `workspace_writable`
+            // dynamically via `LivePolicyHandle` so toggling `workspace (ro)
+            // <-> off` unlocks/locks `apply_patch` immediately.
+            if !workspace_writable && !process_session.has_live_policy() {
+                profile_builder = profile_builder.read_only_patch_scope();
+            }
             let child_profile_builder = profile_builder.clone();
             profile_builder = profile_builder.accepted_process_session(process_session);
 

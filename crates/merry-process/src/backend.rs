@@ -149,15 +149,14 @@ impl LocalProcessBackend {
         .with_access_policy_inputs(path_rules.clone(), workspace_writable)
         .with_network_policy_inputs(network_policy, allowed_domains.clone(), browser_allow_local)
         .with_env_isolation(env_isolation.clone());
-        let fallback_session = default_session.clone();
         Ok(Self {
             new_session: Arc::new(move || default_session.clone()),
             new_session_with: Arc::new(move |request| {
-                let Some(root_override) = request.workspace_root else {
-                    return Ok(fallback_session.clone());
-                };
+                let effective_root = request
+                    .workspace_root
+                    .unwrap_or_else(|| workspace_root.clone());
                 let runner = Arc::new(
-                    TokioProcessRunner::new_at_workspace_root(root_override.clone())
+                    TokioProcessRunner::new_at_workspace_root(effective_root.clone())
                         .with_env_isolation(env_isolation.clone())?
                         .with_environment_overrides(environment_overrides.clone())?,
                 );
@@ -168,7 +167,7 @@ impl LocalProcessBackend {
                     UnrestrictedPermissionedProcessRunnerFactory::new(
                         Arc::clone(&runner) as Arc<dyn ProcessRunner>
                     )
-                    .with_product_private_paths(root_override, child_private_paths),
+                    .with_product_private_paths(effective_root, child_private_paths),
                 );
                 let child_permissions = match request.inherited_permissions.as_ref() {
                     Some(view) => ProcessSessionPermissions::from_inherited_view(view)?,
@@ -459,13 +458,92 @@ impl ProcessBackend for LocalProcessBackend {
 /// bound to the same background supervisor and permission view so retained
 /// background processes remain inspectable/stoppable and future subagents
 /// inherit only post-reload grants.
+/// Policy governing how existing session-scoped permission grants are treated
+/// when [`LiveProcessBackend`] swaps its active configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionGrantClearPolicy {
+    /// Clear all session grants (used when switching `SandboxMode`).
+    ClearAll,
+    /// Preserve all existing session grants (used when adding/removing saved
+    /// workspace rules).
+    PreserveAll,
+    /// Selectively revoke only grants invalidated by newly denied capability
+    /// policies, keeping unrelated path/domain grants intact.
+    RevokeDenied {
+        /// Whether outbound network is now `CapabilityPolicy::Deny`.
+        network_denied: bool,
+        /// Host integrations that are now `CapabilityPolicy::Deny`.
+        denied_host_integrations: Vec<merry_runtime::HostIntegration>,
+    },
+}
+
+/// Validated, uncommitted live backend replacement produced by
+/// [`LiveProcessBackend::prepare_replace`].
+///
+/// Dropping this handle without calling [`Self::commit`] leaves the active
+/// backend, live policy baseline, and retained session permissions untouched.
+pub struct PreparedLiveReplace<'a> {
+    backend: &'a LiveProcessBackend,
+    next_backend: LocalProcessBackend,
+    next_session: ProcessSession,
+    next_baseline: merry_runtime::LivePolicyBaseline,
+    next_env_isolation: crate::ProcessEnvIsolation,
+    clear_policy: SessionGrantClearPolicy,
+}
+
+impl PreparedLiveReplace<'_> {
+    /// Borrows the prepared parent [`ProcessSession`] (with runners and
+    /// factories ready for `InteractiveProcessExecutionUpdate`) before commit.
+    #[must_use]
+    pub fn session(&self) -> &ProcessSession {
+        &self.next_session
+    }
+
+    /// Atomically commits the prepared backend, live policy baseline,
+    /// environment isolation, and session grant clear policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProcessBackendError`] if the session permission lock was poisoned.
+    pub fn commit(self) -> Result<ProcessSession, ProcessBackendError> {
+        match &self.clear_policy {
+            SessionGrantClearPolicy::ClearAll => {
+                self.backend.session_permissions.clear()?;
+            }
+            SessionGrantClearPolicy::PreserveAll => {}
+            SessionGrantClearPolicy::RevokeDenied {
+                network_denied,
+                denied_host_integrations,
+            } => {
+                self.backend
+                    .session_permissions
+                    .revoke_denied_capabilities(*network_denied, denied_host_integrations)?;
+            }
+        }
+        if let Some(live) = &self.backend.live_policy {
+            live.replace_baseline(self.next_baseline);
+        }
+        if let Some(live_env) = &self.backend.live_env_isolation {
+            *live_env
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = self.next_env_isolation;
+        }
+        let mut guard = self
+            .backend
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = self.next_backend;
+        Ok(self.next_session)
+    }
+}
+
 pub struct LiveProcessBackend {
     state: std::sync::RwLock<LocalProcessBackend>,
     session_background: crate::process_runner::BackgroundSupervisor,
     session_permissions: ProcessSessionPermissions,
-    live_access_policy: Option<merry_runtime::LiveWorkspaceAccessPolicy>,
-    live_network_policy: Option<merry_runtime::LiveNetworkAccessPolicy>,
-    live_sandbox_mode: Option<Arc<std::sync::RwLock<ProcessBackendMode>>>,
+    live_policy: Option<merry_runtime::LivePolicyHandle>,
+    live_env_isolation: Option<Arc<std::sync::RwLock<crate::ProcessEnvIsolation>>>,
 }
 
 impl LiveProcessBackend {
@@ -491,17 +569,18 @@ impl LiveProcessBackend {
             Some(session_permissions.clone()),
         )?;
         let initial_session = backend.new_session();
-        let initial_policy = live_access_policy_snapshot(&workspace_root, mode, &initial_session);
-        let initial_network = initial_session.network_access_policy();
+        let initial_baseline = live_policy_baseline(&workspace_root, mode, &initial_session);
+        let live_policy = merry_runtime::LivePolicyHandle::new(initial_baseline)
+            .with_session_permissions(session_permissions.view());
+        let live_env_isolation = Arc::new(std::sync::RwLock::new(
+            initial_session.env_isolation().clone(),
+        ));
         Ok(Self {
             state: std::sync::RwLock::new(backend),
             session_background,
             session_permissions,
-            live_access_policy: Some(merry_runtime::LiveWorkspaceAccessPolicy::new(
-                initial_policy,
-            )),
-            live_network_policy: Some(merry_runtime::LiveNetworkAccessPolicy::new(initial_network)),
-            live_sandbox_mode: Some(Arc::new(std::sync::RwLock::new(mode))),
+            live_policy: Some(live_policy),
+            live_env_isolation: Some(live_env_isolation),
         })
     }
 
@@ -512,15 +591,56 @@ impl LiveProcessBackend {
             state: std::sync::RwLock::new(LocalProcessBackend::from_session(session)),
             session_background: crate::process_runner::BackgroundSupervisor::new(),
             session_permissions: ProcessSessionPermissions::new(),
-            live_access_policy: None,
-            live_network_policy: None,
-            live_sandbox_mode: None,
+            live_policy: None,
+            live_env_isolation: None,
         }
+    }
+
+    /// Validates and prepares a replacement backend configuration without
+    /// mutating live state or clearing session grants until
+    /// [`PreparedLiveReplace::commit`] is called.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProcessBackendError`] when the new configuration is invalid
+    /// or the requested isolated sandbox is unavailable.
+    pub fn prepare_replace(
+        &self,
+        workspace_root: impl Into<PathBuf>,
+        mode: ProcessBackendMode,
+        options: ProcessBackendOptions,
+        clear_policy: SessionGrantClearPolicy,
+    ) -> Result<PreparedLiveReplace<'_>, ProcessBackendError> {
+        let workspace_root = workspace_root.into();
+        let next_backend = LocalProcessBackend::new_with_shared_state(
+            workspace_root.clone(),
+            mode,
+            options,
+            Some(self.session_background.clone()),
+            Some(self.session_permissions.clone()),
+        )?;
+        let mut next_session = next_backend.new_session();
+        let next_baseline = live_policy_baseline(&workspace_root, mode, &next_session);
+        let next_env_isolation = next_session.env_isolation().clone();
+        if let Some(live) = &self.live_policy {
+            next_session = next_session.with_live_policy(live.clone());
+        }
+        if let Some(live_env) = &self.live_env_isolation {
+            next_session = next_session.with_live_env_isolation(Arc::clone(live_env));
+        }
+        Ok(PreparedLiveReplace {
+            backend: self,
+            next_backend,
+            next_session,
+            next_baseline,
+            next_env_isolation,
+            clear_policy,
+        })
     }
 
     /// Validates and installs a replacement backend configuration, returning a
     /// new parent [`ProcessSession`] sharing the existing background supervisor,
-    /// live access-policy handle, and a freshly cleared session permission store.
+    /// unified live policy handle, and a freshly cleared session permission store.
     ///
     /// If validation fails, the active backend and retained session permissions
     /// remain unchanged.
@@ -535,16 +655,17 @@ impl LiveProcessBackend {
         mode: ProcessBackendMode,
         options: ProcessBackendOptions,
     ) -> Result<ProcessSession, ProcessBackendError> {
-        self.replace_inner(workspace_root, mode, options, true)
+        self.prepare_replace(
+            workspace_root,
+            mode,
+            options,
+            SessionGrantClearPolicy::ClearAll,
+        )?
+        .commit()
     }
 
     /// Validates and installs a replacement backend configuration while
     /// preserving any active session-scoped grants in `session_permissions`.
-    ///
-    /// Used when adding or deleting a per-workspace persisted rule in
-    /// `workspace-permissions.json` so unrelated session grants remain intact
-    /// while the live sandbox baseline and [`merry_runtime::LiveWorkspaceAccessPolicy`]
-    /// refresh atomically.
     ///
     /// # Errors
     ///
@@ -556,61 +677,30 @@ impl LiveProcessBackend {
         mode: ProcessBackendMode,
         options: ProcessBackendOptions,
     ) -> Result<ProcessSession, ProcessBackendError> {
-        self.replace_inner(workspace_root, mode, options, false)
-    }
-
-    fn replace_inner(
-        &self,
-        workspace_root: impl Into<PathBuf>,
-        mode: ProcessBackendMode,
-        options: ProcessBackendOptions,
-        clear_session_grants: bool,
-    ) -> Result<ProcessSession, ProcessBackendError> {
-        let workspace_root = workspace_root.into();
-        let next = LocalProcessBackend::new_with_shared_state(
-            workspace_root.clone(),
+        self.prepare_replace(
+            workspace_root,
             mode,
             options,
-            Some(self.session_background.clone()),
-            Some(self.session_permissions.clone()),
-        )?;
-        if clear_session_grants {
-            self.session_permissions.clear()?;
-        }
-        let mut next_session = next.new_session();
-        if let Some(live) = &self.live_access_policy {
-            let next_policy = live_access_policy_snapshot(&workspace_root, mode, &next_session);
-            live.replace(next_policy);
-            next_session = next_session.with_live_access_policy(live.clone());
-        }
-        if let Some(live_net) = &self.live_network_policy {
-            live_net.replace(next_session.network_access_policy());
-            next_session = next_session.with_live_network_policy(live_net.clone());
-        }
-        if let Some(live_mode) = &self.live_sandbox_mode {
-            *live_mode
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = mode;
-            next_session = next_session.with_live_sandbox_mode(Arc::clone(live_mode));
-        }
-        let mut guard = self
-            .state
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = next;
-        Ok(next_session)
+            SessionGrantClearPolicy::PreserveAll,
+        )?
+        .commit()
     }
 }
 
-fn live_access_policy_snapshot(
+fn live_policy_baseline(
     workspace_root: &std::path::Path,
     mode: ProcessBackendMode,
     session: &ProcessSession,
-) -> Option<merry_runtime::WorkspaceAccessPolicy> {
-    match mode {
-        ProcessBackendMode::Host => None,
-        ProcessBackendMode::Isolated => Some(session.workspace_access_policy(workspace_root, true)),
-    }
+) -> merry_runtime::LivePolicyBaseline {
+    let restricted = matches!(mode, ProcessBackendMode::Isolated);
+    let workspace_access = restricted
+        .then(|| session.workspace_access_policy(workspace_root, session.workspace_writable()));
+    merry_runtime::LivePolicyBaseline::new(
+        restricted,
+        workspace_access,
+        session.product_private_paths(),
+        session.network_access_policy(),
+    )
 }
 
 impl ProcessBackend for LiveProcessBackend {
@@ -620,14 +710,11 @@ impl ProcessBackend for LiveProcessBackend {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .new_session();
-        if let Some(live) = &self.live_access_policy {
-            session = session.with_live_access_policy(live.clone());
+        if let Some(live) = &self.live_policy {
+            session = session.with_live_policy(live.clone());
         }
-        if let Some(live_net) = &self.live_network_policy {
-            session = session.with_live_network_policy(live_net.clone());
-        }
-        if let Some(live_mode) = &self.live_sandbox_mode {
-            session = session.with_live_sandbox_mode(Arc::clone(live_mode));
+        if let Some(live_env) = &self.live_env_isolation {
+            session = session.with_live_env_isolation(Arc::clone(live_env));
         }
         session
     }
@@ -636,20 +723,26 @@ impl ProcessBackend for LiveProcessBackend {
         &self,
         request: ProcessSessionRequest,
     ) -> Result<ProcessSession, ProcessBackendError> {
+        let mut child_override =
+            merry_runtime::ChildWorkspacePolicyOverride::new(request.workspace_writable);
+        if let Some(root) = request.workspace_root.as_ref() {
+            child_override = child_override.with_workspace_root(root);
+        }
+        if !request.extra_path_rules.is_empty() {
+            child_override =
+                child_override.with_extra_path_rules(request.extra_path_rules.iter().cloned());
+        }
         let mut session = self
             .state
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .new_session_with(request)?;
-        if let Some(live_net) = &self.live_network_policy {
-            let child_live_net = match session.permission_view() {
-                Some(view) => live_net.with_session_permissions(view),
-                None => live_net.clone(),
-            };
-            session = session.with_live_network_policy(child_live_net);
+        if let Some(live) = &self.live_policy {
+            let child_live = live.for_child(session.permission_view(), Some(child_override));
+            session = session.with_live_policy(child_live);
         }
-        if let Some(live_mode) = &self.live_sandbox_mode {
-            session = session.with_live_sandbox_mode(Arc::clone(live_mode));
+        if let Some(live_env) = &self.live_env_isolation {
+            session = session.with_live_env_isolation(Arc::clone(live_env));
         }
         Ok(session)
     }
@@ -725,12 +818,10 @@ impl PermissionedProcessRunnerFactory for UnrestrictedPermissionedProcessRunnerF
             } else {
                 raw.to_path_buf()
             };
-            let resolved = crate::resolve_host_path(&materialized);
-            self.product_private_paths.iter().any(|private| {
-                resolved == *private
-                    || resolved.starts_with(private)
-                    || private.starts_with(&resolved)
-            })
+            merry_runtime::is_protected_in_unrestricted_mode(
+                &self.product_private_paths,
+                &materialized,
+            )
         })
     }
 
@@ -808,6 +899,165 @@ mod tests {
         assert!(
             !factory.targets_protected_metadata(&path_request(&external.join("notes.txt"), "rw")),
             "ordinary external paths are not protected metadata"
+        );
+    }
+
+    #[test]
+    fn live_backend_tracks_read_only_workspace_isolates_host_children_and_supports_atomic_surgical_replace()
+     {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let workspace = temp.path().join("workspace");
+        let external = temp.path().join("external");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        std::fs::create_dir_all(&external).expect("external");
+
+        // 1. LiveProcessBackend in Sandboxed mode respects read_only_workspace() in LivePolicyHandle
+        //    (no longer hardcoded to true).
+        #[cfg(all(feature = "sandbox", any(target_os = "linux", target_os = "macos")))]
+        if crate::probe_workspace_sandbox().is_ok() {
+            let ro_sandbox = LiveProcessBackend::new(
+                &workspace,
+                ProcessBackendMode::Isolated,
+                ProcessBackendOptions::new().read_only_workspace(),
+            )
+            .expect("live sandboxed ro backend");
+            let ro_session = ro_sandbox.new_session();
+            let ro_handle = ro_session.live_policy_handle(&workspace, true);
+            assert!(
+                !ro_handle.workspace_writable(),
+                "read_only_workspace() must be reflected in Sandboxed LivePolicyHandle baseline"
+            );
+            // Dropping uncommitted PreparedLiveReplace leaves live policy untouched.
+            {
+                let _uncommitted = ro_sandbox
+                    .prepare_replace(
+                        &workspace,
+                        ProcessBackendMode::Isolated,
+                        ProcessBackendOptions::new(),
+                        SessionGrantClearPolicy::ClearAll,
+                    )
+                    .expect("prepare rw replace");
+            }
+            assert!(
+                !ro_handle.workspace_writable(),
+                "dropped PreparedLiveReplace must not mutate Sandboxed live policy"
+            );
+        }
+
+        // 2. Host mode non-worktree child gets isolated ProcessSessionPermissions.
+        let backend = LiveProcessBackend::new(
+            &workspace,
+            ProcessBackendMode::Host,
+            ProcessBackendOptions::new(),
+        )
+        .expect("live host backend");
+        let parent_session = backend.new_session();
+        let live_handle = parent_session.live_policy_handle(&workspace, true);
+        let child_session = backend
+            .new_session_with(ProcessSessionRequest::new().with_workspace_root(&workspace))
+            .expect("child session");
+        let parent_perms = parent_session
+            .session_permissions()
+            .expect("parent session permissions");
+        let child_perms = child_session
+            .session_permissions()
+            .expect("child session permissions");
+        parent_perms
+            .retain_path_grants(vec![merry_runtime::ProcessPathGrant::new(
+                PathAccessRule::new(
+                    &external,
+                    PathAccess::ReadOnly,
+                    PathAccessRuleSource::PermissionReview,
+                ),
+                merry_runtime::ProcessPathGrantConstraint::Ordinary,
+            )])
+            .expect("retain parent path grant");
+        let ssh_req = parse_permission_request(&PendingToolCall::new(
+            ToolCallId::new("call-ssh-session").expect("call id"),
+            ToolName::new("request_permissions").expect("tool name"),
+            ToolCallArguments::try_from(serde_json::json!({
+                "requested": { "host_integrations": ["ssh-agent"] },
+                "for_action": { "command": "ssh-add -l", "cwd": null }
+            }))
+            .expect("args"),
+        ))
+        .expect("ssh request");
+        struct AcceptAllFactory(Arc<dyn merry_runtime::ProcessRunner>);
+        impl PermissionedProcessRunnerFactory for AcceptAllFactory {
+            fn runner_for(
+                &self,
+                _request: &PermissionRequest,
+            ) -> Arc<dyn merry_runtime::ProcessRunner> {
+                Arc::clone(&self.0)
+            }
+        }
+        let _ = parent_perms
+            .clone()
+            .with_factory(AcceptAllFactory(parent_session.runner()))
+            .runner_for_decision(&ssh_req, merry_runtime::ApprovalScope::Session);
+        parent_perms
+            .retain_domain_grants(["docs.rs".to_owned()])
+            .expect("retain parent domain grant");
+        let child_snap = child_perms.view().snapshot().expect("child snapshot");
+        assert!(
+            child_snap.path_rules().is_empty()
+                && child_snap.allowed_domains().is_empty()
+                && child_snap.host_integrations().is_empty(),
+            "Host mode non-worktree child must not share parent's ProcessSessionPermissions"
+        );
+
+        // 3. Dropping PreparedLiveReplace without commit() mutates neither live policy nor grants.
+        {
+            let _uncommitted = backend
+                .prepare_replace(
+                    &workspace,
+                    ProcessBackendMode::Host,
+                    ProcessBackendOptions::new()
+                        .with_network_policy(merry_runtime::CapabilityPolicy::Deny),
+                    SessionGrantClearPolicy::ClearAll,
+                )
+                .expect("prepare replace");
+        }
+        assert_ne!(
+            live_handle.evaluate_network_host("example.com", &[]),
+            merry_runtime::NetworkAccessDecision::Deny,
+            "dropped PreparedLiveReplace must not mutate live network policy"
+        );
+        assert_eq!(
+            parent_perms.grants().expect("parent grants").len(),
+            3,
+            "dropped PreparedLiveReplace must not clear session grants"
+        );
+
+        // 4. Committing with RevokeDenied revokes only newly-denied capabilities while keeping
+        //    unrelated external path & domain grants intact.
+        let prepared = backend
+            .prepare_replace(
+                &workspace,
+                ProcessBackendMode::Host,
+                ProcessBackendOptions::new()
+                    .with_denied_host_integrations([merry_runtime::HostIntegration::SshAgent]),
+                SessionGrantClearPolicy::RevokeDenied {
+                    network_denied: false,
+                    denied_host_integrations: vec![merry_runtime::HostIntegration::SshAgent],
+                },
+            )
+            .expect("prepare surgical replace");
+        prepared.commit().expect("commit surgical replace");
+        let remaining = parent_perms.view().snapshot().expect("remaining snapshot");
+        assert!(
+            remaining.host_integrations().is_empty(),
+            "newly denied ssh_agent grant must be revoked"
+        );
+        assert_eq!(
+            remaining.path_rules().len(),
+            1,
+            "unrelated external path grant must survive capability toggle"
+        );
+        assert_eq!(
+            remaining.allowed_domains(),
+            ["docs.rs"],
+            "unrelated domain grant must survive ssh_agent toggle"
         );
     }
 }

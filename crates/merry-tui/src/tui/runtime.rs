@@ -10,14 +10,14 @@ use crate::coding::{
     AutoFallback, CodingPermissionPolicy, CodingRuntimeError, HeadlessCodingRuntimeInput,
     PermissionMode, SandboxMode, build_coding_session_builder, coding_agent_process_admission,
 };
-use crate::config::MerryConfig;
+use crate::config::{EnvProviderConfig, MerryConfig};
 use crate::mcp_tools::discover_configured_mcp_tools;
 use crate::provider_config::{
     RuntimePrimaryProviderConfig, RuntimeProviderBundle, RuntimeRoleOverrides,
     build_coding_subagents_config, runtime_provider_bundle_from_config_with_overrides,
 };
 use crate::runtime_config::{
-    apply_workspace_permissions_to_backend_options, host_path_policy, main_reasoning_effort,
+    host_path_policy_with_extra_denied, main_reasoning_effort,
     prepared_action_process_backend_options_with_overrides,
 };
 use crate::runtime_selection::{
@@ -91,6 +91,9 @@ enum LocalProcessController {
 pub(crate) struct TuiRuntimeSession {
     pub(crate) workspace_root: PathBuf,
     workspace_writable: bool,
+    state_dir: PathBuf,
+    denied_secret_paths: Vec<PathBuf>,
+    skip_workspace_trust: bool,
     pub(crate) model_label: String,
     pub(crate) reasoning_effort_label: Option<String>,
     pub(crate) metadata: TuiSessionMetadata,
@@ -117,6 +120,15 @@ pub(crate) struct TuiRuntimeSession {
     permission_source: Arc<ChannelPermissionAdmissionSource>,
     pub(crate) permission_requests: mpsc::Receiver<PermissionReviewRequest>,
     pending_permission_reviews: VecDeque<PermissionReviewRequest>,
+}
+
+/// Outcome of applying updated TUI preferences to the live runtime.
+#[derive(Debug, Default)]
+pub(crate) struct ApplyPreferencesOutcome {
+    /// Optional informational notice to display in the Settings footer
+    /// (for example when enabling the workspace sandbox on an untrusted
+    /// directory enters read-only mode).
+    pub(crate) notice: Option<String>,
 }
 
 /// Outcome of resolving one pending permission review in the TUI runtime.
@@ -211,20 +223,27 @@ pub(crate) async fn start_tui_runtime_session(
     metadata.model = Some(model_label.clone());
     metadata.reasoning_effort = reasoning_effort_label.clone();
     let xdg_paths = crate::config::XdgPaths::from_env().map_err(unexpected)?;
+    let state_dir = xdg_paths.state_dir().to_path_buf();
+    let home_dir = merry_config
+        .map(MerryConfig::home)
+        .unwrap_or_else(|| xdg_paths.home());
+    let denied_secret_paths =
+        EnvProviderConfig::denied_secret_paths_from_env(home_dir, Some(&workspace_root));
     let workspace_permissions_store = WorkspacePermissionsStore::from_xdg_paths(&xdg_paths);
     let workspace_permissions = workspace_permissions_store
         .load_for_workspace_async(workspace_root.clone())
         .await?;
-    let resolved_host_path_policy = host_path_policy(merry_config).map_err(unexpected)?;
+    let resolved_host_path_policy =
+        host_path_policy_with_extra_denied(merry_config, &denied_secret_paths)
+            .map_err(unexpected)?;
     let mut backend_options = prepared_action_process_backend_options_with_overrides(
         merry_config,
         sandbox_mode,
+        Some(&workspace_permissions),
         &preferences.permissions,
-        &[],
+        &denied_secret_paths,
     )
     .await?;
-    backend_options =
-        apply_workspace_permissions_to_backend_options(backend_options, &workspace_permissions);
     if !workspace_writable {
         backend_options = backend_options.read_only_workspace();
     }
@@ -367,6 +386,9 @@ pub(crate) async fn start_tui_runtime_session(
     Ok(TuiRuntimeSession {
         workspace_root,
         workspace_writable,
+        state_dir,
+        denied_secret_paths,
+        skip_workspace_trust: false,
         model_label,
         reasoning_effort_label,
         metadata,
@@ -443,6 +465,17 @@ impl TuiRuntimeSession {
         .with_workspace_persistence(self.local_process.is_some())
     }
 
+    pub(crate) fn is_workspace_read_only_sandbox(&self) -> bool {
+        let sandbox_mode = match self.local_process.as_ref() {
+            Some(
+                LocalProcessController::CliConfig { active_sandbox, .. }
+                | LocalProcessController::Direct { active_sandbox, .. },
+            ) => active_sandbox.sandbox_mode,
+            None => return false,
+        };
+        sandbox_mode == SandboxMode::Workspace && !self.workspace_writable
+    }
+
     pub(crate) fn active_permission_grants(&self) -> merry::permissions::ActivePermissionGrants {
         self.session.handle().active_permission_grants()
     }
@@ -513,7 +546,12 @@ impl TuiRuntimeSession {
             .workspace_permissions_store
             .remove_review_note_async(self.workspace_root.clone(), note.to_owned())
             .await?;
-        let _ = self.reload_workspace_permissions(updated).await?;
+        // Review notes only affect AI reviewer context; avoid rebuilding
+        // LiveProcessBackend or touching process sandbox state.
+        self.session
+            .handle()
+            .set_workspace_review_notes(updated.review_notes.clone());
+        self.workspace_permissions = updated;
         Ok(())
     }
 
@@ -596,6 +634,7 @@ impl TuiRuntimeSession {
                     .record_approved_request_async(
                         self.workspace_root.clone(),
                         request.request().clone(),
+                        request.host_fallback_reason().cloned(),
                         note.clone(),
                         self.host_path_policy.clone(),
                     )
@@ -783,9 +822,12 @@ impl TuiRuntimeSession {
             .is_ok_and(|items| !items.is_empty())
     }
 
-    /// Releases the reservation and removes the session directory when an
-    /// untouched new session exits without writing any persisted files.
+    /// Stops the interactive run (if still active), releases the reservation,
+    /// and removes the session directory when an untouched new session exits
+    /// without writing any persisted files.
     pub(crate) async fn discard_if_empty(&mut self) {
+        self.stream.request_cancel();
+        let _ = self.stream.wait_until_closed().await;
         self.session.discard_if_empty().await;
     }
 

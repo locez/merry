@@ -632,3 +632,97 @@ fn apply_patch_cancellation_after_write_returns_durable_outcome() {
     assert_eq!(evidence.relative_path(), "note.txt");
     assert_eq!(evidence.file_bytes_after(), "alpha\nnew\nomega\n".len());
 }
+
+#[test]
+fn apply_patch_follows_live_workspace_writability_and_config_deny_beats_product_private() {
+    use merry_runtime::{
+        CapabilityPolicy, LivePolicyBaseline, LivePolicyHandle, NetworkAccessPolicy, PathAccess,
+        PathAccessRule, PathAccessRuleSource, WorkspaceAccessPolicy,
+    };
+
+    let temp = TempWorkspace::new("patch-live-policy");
+    temp.write_text("note.txt", "alpha\nold\nomega\n");
+    let external = TempWorkspace::new("patch-live-external");
+    let providers = external.path().join("providers");
+    fs::create_dir_all(&providers).expect("providers dir");
+    let secret = providers.join("providers.toml");
+    fs::write(&secret, "secret\n").expect("write secret");
+
+    let make_ro_baseline = || {
+        let access = WorkspaceAccessPolicy::new(temp.path(), false).with_static_rules([
+            PathAccessRule::new(
+                external.path(),
+                PathAccess::Deny,
+                PathAccessRuleSource::TrustedGlobalConfig,
+            ),
+            PathAccessRule::new(
+                &providers,
+                PathAccess::Deny,
+                PathAccessRuleSource::ProductPrivate,
+            ),
+        ]);
+        LivePolicyBaseline::new(
+            true,
+            Some(access),
+            vec![providers.clone()],
+            NetworkAccessPolicy::new(CapabilityPolicy::Ask, true),
+        )
+    };
+    let handle = LivePolicyHandle::new(make_ro_baseline());
+    let tools = WorkspaceTools::new(
+        WorkspaceToolsConfig::new(temp.path().to_path_buf())
+            .with_host_path_policy(
+                merry_core::HostPathPolicy::new().extend_denied([providers.clone()]),
+            )
+            .with_live_access_policy(handle.workspace_policy()),
+    )
+    .expect("workspace tools");
+
+    // 1. In workspace (ro), apply_patch refuses direct write (read-only workspace).
+    let ro_outcome = patch_outcome(&tools, "note.txt", "old", "new");
+    assert_eq!(ro_outcome.status(), ToolCallResultStatus::Failed);
+    assert_eq!(
+        read_text(&temp.path().join("note.txt")),
+        "alpha\nold\nomega\n"
+    );
+
+    // 2. Flip LivePolicyHandle to --sandbox off (restricted = false) without rebuilding tools:
+    //    apply_patch immediately unlocks!
+    handle.replace_baseline(LivePolicyBaseline::new(
+        false,
+        None,
+        vec![providers.clone()],
+        NetworkAccessPolicy::new(CapabilityPolicy::Ask, true),
+    ));
+    let outcome = patch_outcome(&tools, "note.txt", "old", "new");
+    assert_eq!(outcome.status(), ToolCallResultStatus::Succeeded);
+    assert_eq!(
+        read_text(&temp.path().join("note.txt")),
+        "alpha\nnew\nomega\n"
+    );
+
+    // 3. Flip back to workspace (ro) with user Deny ceiling: apply_patch re-locks AND
+    //    user TrustedGlobalConfig Deny on ancestor of providers/ hard-denies read_file
+    //    instead of downgrading to a ProductPrivate review prompt.
+    handle.replace_baseline(make_ro_baseline());
+    let relocked_outcome = patch_outcome(&tools, "note.txt", "new", "again");
+    assert_eq!(relocked_outcome.status(), ToolCallResultStatus::Failed);
+    assert_eq!(
+        read_text(&temp.path().join("note.txt")),
+        "alpha\nnew\nomega\n"
+    );
+    let read_res = read_outcome(&tools, &secret.display().to_string());
+    assert_eq!(read_res.status(), ToolCallResultStatus::Failed);
+    assert_eq!(
+        read_res.diagnostic().expect("diagnostic").code(),
+        ERROR_PATH_DENIED,
+        "user TrustedGlobalConfig Deny must hard-deny before ProductPrivate review"
+    );
+    assert!(
+        matches!(
+            tools.state.authorize_read_access_policy(&secret, &[]),
+            Err(crate::state::ReadAccessPolicyError::Denied(_))
+        ),
+        "authorize_read_access_policy must return Denied, not PermissionRequired"
+    );
+}

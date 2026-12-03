@@ -175,6 +175,42 @@ pub fn canonical_workspace_root(cwd: &Path) -> Result<PathBuf, CliError> {
     trust_root(cwd)
 }
 
+/// Asynchronously looks up any saved [`TrustWorkspace`] choice for `cwd`
+/// inside `state_dir/workspace-trust.json`, offloading blocking filesystem IO
+/// to Tokio's blocking pool.
+pub async fn lookup_stored_trust_async(
+    cwd: PathBuf,
+    state_dir: PathBuf,
+) -> Result<(PathBuf, Option<TrustWorkspace>), CliError> {
+    tokio::task::spawn_blocking(move || {
+        let root = trust_root(&cwd)?;
+        let store_path = state_dir.join(TRUST_FILE_NAME);
+        let stored = load_store(&store_path)?;
+        let choice = stored_choice(&stored, &root);
+        Ok((root, choice))
+    })
+    .await
+    .map_err(unexpected)?
+}
+
+/// Asynchronously saves a [`TrustWorkspace`] choice for `cwd` (indexed by
+/// canonical repository root) inside `state_dir/workspace-trust.json`,
+/// offloading blocking filesystem IO to Tokio's blocking pool.
+pub async fn remember_trust_async(
+    cwd: PathBuf,
+    state_dir: PathBuf,
+    choice: TrustWorkspace,
+) -> Result<PathBuf, CliError> {
+    tokio::task::spawn_blocking(move || {
+        let root = trust_root(&cwd)?;
+        let store_path = state_dir.join(TRUST_FILE_NAME);
+        remember(&store_path, &root, choice)?;
+        Ok(root)
+    })
+    .await
+    .map_err(unexpected)?
+}
+
 fn trust_root(cwd: &Path) -> Result<PathBuf, CliError> {
     let start = cwd.canonicalize().map_err(|error| {
         unexpected(format!(

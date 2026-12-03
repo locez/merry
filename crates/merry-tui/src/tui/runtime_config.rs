@@ -2,9 +2,9 @@
 //! [`TuiRuntimeSession`].
 
 use super::{
-    ActiveSandboxSnapshot, LocalProcessController, TuiProviderSource, TuiRuntimeSession,
-    TuiSessionStartError, generation_config_with_preferences, permission_review_mode_for,
-    preference_model_override, runtime_role_overrides, session_start,
+    ActiveSandboxSnapshot, ApplyPreferencesOutcome, LocalProcessController, TuiProviderSource,
+    TuiRuntimeSession, TuiSessionStartError, generation_config_with_preferences,
+    permission_review_mode_for, preference_model_override, runtime_role_overrides, session_start,
 };
 use crate::{
     cli_error::{CliError, unexpected, usage_error},
@@ -15,7 +15,7 @@ use crate::{
     config::MerryConfig,
     provider_config::{RuntimeProviderBundle, runtime_provider_bundle_from_config_with_overrides},
     runtime_config::{
-        apply_workspace_permissions_to_backend_options,
+        apply_permission_layers_to_backend_options,
         prepared_action_process_backend_options_with_overrides,
     },
     runtime_selection::{
@@ -29,6 +29,7 @@ use crate::{
         session_picker::SessionPickerSelection,
     },
     workspace_permissions::{WorkspacePermissions, WorkspacePermissionsStore},
+    workspace_trust::{TrustWorkspace, lookup_stored_trust_async, remember_trust_async},
 };
 use merry::{
     InteractivePrimaryModel, InteractiveProcessExecutionUpdate, InteractiveSettingsUpdate,
@@ -38,8 +39,11 @@ use merry::{
     },
     mcp::McpToolset,
     paths::HostPathPolicy,
-    permissions::{PermissionReviewChannel, PermissionReviewRules},
-    process::{LiveProcessBackend, ProcessBackend, ProcessBackendOptions},
+    permissions::{CapabilityPolicy, PermissionReviewChannel, PermissionReviewRules},
+    process::{
+        LiveProcessBackend, PreparedLiveReplace, ProcessBackend, ProcessBackendOptions,
+        SessionGrantClearPolicy,
+    },
     providers::GenerationConfig,
 };
 use std::{collections::VecDeque, num::NonZeroUsize, path::Path, sync::Arc};
@@ -211,6 +215,9 @@ pub(crate) async fn start_tui_runtime_session_with_config(
     Ok(TuiRuntimeSession {
         workspace_root,
         workspace_writable,
+        state_dir: config.state_dir().to_path_buf(),
+        denied_secret_paths: Vec::new(),
+        skip_workspace_trust: config.skip_workspace_trust(),
         model_label,
         reasoning_effort_label,
         metadata,
@@ -244,7 +251,7 @@ impl TuiRuntimeSession {
     pub(crate) async fn apply_preferences(
         &mut self,
         preferences: &TuiPreferences,
-    ) -> Result<(), CliError> {
+    ) -> Result<ApplyPreferencesOutcome, CliError> {
         let configured_provider = match &self.provider_source {
             TuiProviderSource::Configured(provider) => Some(Arc::clone(provider)),
             TuiProviderSource::CliConfig(_) => None,
@@ -284,49 +291,62 @@ impl TuiRuntimeSession {
         );
         let next_sandbox =
             ActiveSandboxSnapshot::from_effective(effective_sandbox, &preferences.permissions);
-        let needs_process_replace = match &self.local_process {
+        let (previous_sandbox, needs_process_replace, backend_arc) = match &self.local_process {
             Some(LocalProcessController::CliConfig {
+                live_process_backend,
                 active_sandbox,
                 sandbox_config_dirty,
-                ..
-            }) => *sandbox_config_dirty || next_sandbox != *active_sandbox,
+            }) => (
+                active_sandbox.sandbox_mode,
+                *sandbox_config_dirty || next_sandbox != *active_sandbox,
+                Arc::clone(live_process_backend),
+            ),
             _ => unreachable!("CLI config sessions always own a CLI local process controller"),
         };
-        if needs_process_replace {
+        let (next_workspace_writable, notice) = resolve_workspace_writability_for_sandbox_switch(
+            previous_sandbox,
+            effective_sandbox,
+            self.workspace_writable,
+            self.skip_workspace_trust,
+            &self.workspace_root,
+            &self.state_dir,
+        )
+        .await?;
+        let prepared = if needs_process_replace {
             let mut backend_options = prepared_action_process_backend_options_with_overrides(
                 Some(merry_config),
                 effective_sandbox,
+                Some(&self.workspace_permissions),
                 &preferences.permissions,
-                &[],
+                &self.denied_secret_paths,
             )
             .await?;
-            backend_options = apply_workspace_permissions_to_backend_options(
-                backend_options,
-                &self.workspace_permissions,
-            );
-            if !self.workspace_writable {
+            if !next_workspace_writable {
                 backend_options = backend_options.read_only_workspace();
             }
-            let Some(LocalProcessController::CliConfig {
-                live_process_backend,
-                ..
-            }) = self.local_process.as_ref()
-            else {
-                unreachable!("CLI config sessions always own a CLI local process controller");
-            };
-            update = update.with_process_execution(replace_live_process_execution(
-                live_process_backend,
+            let clear_policy =
+                clear_policy_for_preferences(previous_sandbox, effective_sandbox, &backend_options);
+            let (prepared, exec_update) = prepare_live_process_execution(
+                &backend_arc,
                 &self.workspace_root,
                 effective_sandbox,
                 backend_options,
-                true,
-            )?);
-        }
+                clear_policy,
+            )?;
+            update = update.with_process_execution(exec_update);
+            Some(prepared)
+        } else {
+            None
+        };
         self.control
             .update_settings(update)
             .await
             .map_err(unexpected)?;
+        if let Some(prepared) = prepared {
+            prepared.commit().map_err(CodingRuntimeError::from)?;
+        }
 
+        self.workspace_writable = next_workspace_writable;
         if let Some(LocalProcessController::CliConfig {
             active_sandbox,
             sandbox_config_dirty,
@@ -337,7 +357,7 @@ impl TuiRuntimeSession {
             *sandbox_config_dirty = false;
         }
         self.record_applied_preferences(preferences, &model, &generation);
-        Ok(())
+        Ok(ApplyPreferencesOutcome { notice })
     }
 
     fn build_base_settings_update(
@@ -388,9 +408,8 @@ impl TuiRuntimeSession {
         next: WorkspacePermissions,
     ) -> Result<bool, CliError> {
         let mut update = InteractiveSettingsUpdate::default();
-        let mut needs_update = false;
-
-        match (&self.provider_source, self.local_process.as_ref()) {
+        let backend_arc;
+        let prepared = match (&self.provider_source, self.local_process.as_ref()) {
             (
                 TuiProviderSource::CliConfig(merry_config),
                 Some(LocalProcessController::CliConfig {
@@ -402,23 +421,24 @@ impl TuiRuntimeSession {
                 let mut backend_options = prepared_action_process_backend_options_with_overrides(
                     Some(merry_config),
                     active_sandbox.sandbox_mode,
+                    Some(&next),
                     &self.last_applied_preferences.permissions,
-                    &[],
+                    &self.denied_secret_paths,
                 )
                 .await?;
-                backend_options =
-                    apply_workspace_permissions_to_backend_options(backend_options, &next);
                 if !self.workspace_writable {
                     backend_options = backend_options.read_only_workspace();
                 }
-                update = update.with_process_execution(replace_live_process_execution(
-                    live_process_backend,
+                backend_arc = Arc::clone(live_process_backend);
+                let (prepared, exec_update) = prepare_live_process_execution(
+                    &backend_arc,
                     &self.workspace_root,
                     active_sandbox.sandbox_mode,
                     backend_options,
-                    false,
-                )?);
-                needs_update = true;
+                    SessionGrantClearPolicy::PreserveAll,
+                )?;
+                update = update.with_process_execution(exec_update);
+                Some(prepared)
             }
             (
                 _,
@@ -434,29 +454,113 @@ impl TuiRuntimeSession {
                     &self.last_applied_preferences.permissions,
                     &next,
                 );
-                update = update.with_process_execution(replace_live_process_execution(
-                    live_process_backend,
+                backend_arc = Arc::clone(live_process_backend);
+                let (prepared, exec_update) = prepare_live_process_execution(
+                    &backend_arc,
                     &self.workspace_root,
                     active_sandbox.sandbox_mode,
                     options,
-                    false,
-                )?);
-                needs_update = true;
+                    SessionGrantClearPolicy::PreserveAll,
+                )?;
+                update = update.with_process_execution(exec_update);
+                Some(prepared)
             }
-            _ => {}
-        }
+            _ => None,
+        };
 
-        if needs_update {
+        let needs_update = prepared.is_some();
+        if let Some(prepared) = prepared {
             self.control
                 .update_settings(update)
                 .await
                 .map_err(unexpected)?;
+            prepared.commit().map_err(CodingRuntimeError::from)?;
         }
         self.session
             .handle()
             .set_workspace_review_notes(next.review_notes.clone());
         self.workspace_permissions = next;
         Ok(needs_update)
+    }
+
+    /// Promotes a read-only workspace sandbox to read-write live, saving
+    /// `TrustWorkspace::Yes` in `workspace-trust.json` when trust persistence
+    /// is enabled.
+    pub(crate) async fn trust_workspace_read_write(&mut self) -> Result<(), CliError> {
+        if !self.skip_workspace_trust {
+            remember_trust_async(
+                self.workspace_root.clone(),
+                self.state_dir.clone(),
+                TrustWorkspace::Yes,
+            )
+            .await?;
+        }
+        let mut update = InteractiveSettingsUpdate::default();
+        let backend_arc;
+        let prepared = match (&self.provider_source, self.local_process.as_ref()) {
+            (
+                TuiProviderSource::CliConfig(merry_config),
+                Some(LocalProcessController::CliConfig {
+                    live_process_backend,
+                    active_sandbox,
+                    ..
+                }),
+            ) => {
+                let backend_options = prepared_action_process_backend_options_with_overrides(
+                    Some(merry_config),
+                    active_sandbox.sandbox_mode,
+                    Some(&self.workspace_permissions),
+                    &self.last_applied_preferences.permissions,
+                    &self.denied_secret_paths,
+                )
+                .await?;
+                backend_arc = Arc::clone(live_process_backend);
+                let (prepared, exec_update) = prepare_live_process_execution(
+                    &backend_arc,
+                    &self.workspace_root,
+                    active_sandbox.sandbox_mode,
+                    backend_options,
+                    SessionGrantClearPolicy::PreserveAll,
+                )?;
+                update = update.with_process_execution(exec_update);
+                Some(prepared)
+            }
+            (
+                _,
+                Some(LocalProcessController::Direct {
+                    live_process_backend,
+                    base_options,
+                    active_sandbox,
+                }),
+            ) => {
+                let options = apply_local_process_options(
+                    base_options.as_ref().clone(),
+                    true,
+                    &self.last_applied_preferences.permissions,
+                    &self.workspace_permissions,
+                );
+                backend_arc = Arc::clone(live_process_backend);
+                let (prepared, exec_update) = prepare_live_process_execution(
+                    &backend_arc,
+                    &self.workspace_root,
+                    active_sandbox.sandbox_mode,
+                    options,
+                    SessionGrantClearPolicy::PreserveAll,
+                )?;
+                update = update.with_process_execution(exec_update);
+                Some(prepared)
+            }
+            _ => None,
+        };
+        if let Some(prepared) = prepared {
+            self.control
+                .update_settings(update)
+                .await
+                .map_err(unexpected)?;
+            prepared.commit().map_err(CodingRuntimeError::from)?;
+        }
+        self.workspace_writable = true;
+        Ok(())
     }
 
     fn record_applied_preferences(
@@ -479,7 +583,7 @@ async fn apply_configured_preferences(
     session: &mut TuiRuntimeSession,
     provider_cfg: &TuiProviderConfig,
     preferences: &TuiPreferences,
-) -> Result<(), CliError> {
+) -> Result<ApplyPreferencesOutcome, CliError> {
     let provider = provider_cfg.primary_provider();
     let model = provider_cfg.primary_model().clone();
     let retry_policy = provider_cfg.retry_policy().unwrap_or_default();
@@ -505,7 +609,10 @@ async fn apply_configured_preferences(
     );
 
     let mut updated_local_state = None;
-    if let Some(LocalProcessController::Direct {
+    let mut next_workspace_writable = session.workspace_writable;
+    let mut notice = None;
+    let backend_arc;
+    let prepared = if let Some(LocalProcessController::Direct {
         live_process_backend,
         base_options,
         active_sandbox,
@@ -519,20 +626,41 @@ async fn apply_configured_preferences(
         let next_sandbox =
             ActiveSandboxSnapshot::from_effective(effective_sandbox, &preferences.permissions);
         if next_sandbox != *active_sandbox {
+            let (writable, transition_notice) = resolve_workspace_writability_for_sandbox_switch(
+                active_sandbox.sandbox_mode,
+                effective_sandbox,
+                session.workspace_writable,
+                session.skip_workspace_trust,
+                &session.workspace_root,
+                &session.state_dir,
+            )
+            .await?;
+            next_workspace_writable = writable;
+            notice = transition_notice;
             let options = apply_local_process_options(
                 base_options.as_ref().clone(),
-                session.workspace_writable,
+                next_workspace_writable,
                 &preferences.permissions,
                 &session.workspace_permissions,
             );
-            update = update.with_process_execution(replace_live_process_execution(
-                live_process_backend,
+            let clear_policy = clear_policy_for_preferences(
+                active_sandbox.sandbox_mode,
+                effective_sandbox,
+                &options,
+            );
+            backend_arc = Arc::clone(live_process_backend);
+            let (prepared, exec_update) = prepare_live_process_execution(
+                &backend_arc,
                 &session.workspace_root,
                 effective_sandbox,
                 options,
-                true,
-            )?);
+                clear_policy,
+            )?;
+            update = update.with_process_execution(exec_update);
             updated_local_state = Some(next_sandbox);
+            Some(prepared)
+        } else {
+            None
         }
     } else {
         let sandbox_changed =
@@ -549,50 +677,102 @@ async fn apply_configured_preferences(
                 "local sandbox network settings require TuiProcessConfig::Local; process execution is managed externally or disabled in this session",
             ));
         }
-    }
+        None
+    };
 
     session
         .control
         .update_settings(update)
         .await
         .map_err(unexpected)?;
+    if let Some(prepared) = prepared {
+        prepared.commit().map_err(CodingRuntimeError::from)?;
+    }
 
+    session.workspace_writable = next_workspace_writable;
     if let (Some(next_sandbox), Some(LocalProcessController::Direct { active_sandbox, .. })) =
         (updated_local_state, session.local_process.as_mut())
     {
         *active_sandbox = next_sandbox;
     }
     session.record_applied_preferences(preferences, &model, &generation);
-    Ok(())
+    Ok(ApplyPreferencesOutcome { notice })
 }
 
-fn replace_live_process_execution(
-    live_process_backend: &LiveProcessBackend,
+async fn resolve_workspace_writability_for_sandbox_switch(
+    previous_sandbox: SandboxMode,
+    next_sandbox: SandboxMode,
+    current_writable: bool,
+    skip_workspace_trust: bool,
+    workspace_root: &Path,
+    state_dir: &Path,
+) -> Result<(bool, Option<String>), CliError> {
+    if previous_sandbox == SandboxMode::Off
+        && next_sandbox == SandboxMode::Workspace
+        && !skip_workspace_trust
+    {
+        let (_, stored) =
+            lookup_stored_trust_async(workspace_root.to_path_buf(), state_dir.to_path_buf())
+                .await?;
+        return match stored {
+            Some(TrustWorkspace::Yes) => Ok((true, None)),
+            Some(TrustWorkspace::No) => Ok((
+                false,
+                Some("Workspace sandbox enabled in read-only mode (saved trust choice).".to_owned()),
+            )),
+            None => Ok((
+                false,
+                Some(
+                    "Workspace is untrusted — sandbox entered read-only mode. Select 'Trust workspace (rw)' below to enable writes."
+                        .to_owned(),
+                ),
+            )),
+        };
+    }
+    Ok((current_writable, None))
+}
+
+fn clear_policy_for_preferences(
+    previous_sandbox: SandboxMode,
+    next_sandbox: SandboxMode,
+    options: &ProcessBackendOptions,
+) -> SessionGrantClearPolicy {
+    if previous_sandbox != next_sandbox {
+        SessionGrantClearPolicy::ClearAll
+    } else {
+        SessionGrantClearPolicy::RevokeDenied {
+            network_denied: options.network_policy() == CapabilityPolicy::Deny,
+            denied_host_integrations: options.denied_host_integrations().to_vec(),
+        }
+    }
+}
+
+fn prepare_live_process_execution<'a>(
+    live_process_backend: &'a LiveProcessBackend,
     workspace_root: &Path,
     effective_sandbox: SandboxMode,
     options: ProcessBackendOptions,
-    clear_session_grants: bool,
-) -> Result<InteractiveProcessExecutionUpdate, CliError> {
+    clear_policy: SessionGrantClearPolicy,
+) -> Result<(PreparedLiveReplace<'a>, InteractiveProcessExecutionUpdate), CliError> {
     if effective_sandbox == SandboxMode::Workspace
         && let Err(error) = merry::process::probe_workspace_sandbox()
     {
         return Err(usage_error(error));
     }
-    let next_session = if clear_session_grants {
-        live_process_backend.replace(workspace_root, effective_sandbox.backend_mode(), options)
-    } else {
-        live_process_backend.replace_preserving_session_grants(
+    let prepared = live_process_backend
+        .prepare_replace(
             workspace_root,
             effective_sandbox.backend_mode(),
             options,
+            clear_policy,
         )
-    }
-    .map_err(CodingRuntimeError::from)?;
-    Ok(InteractiveProcessExecutionUpdate::new(
-        next_session.admission(),
-        next_session.runner(),
-        next_session.permissioned_factory(),
-    ))
+        .map_err(CodingRuntimeError::from)?;
+    let exec_update = InteractiveProcessExecutionUpdate::new(
+        prepared.session().admission(),
+        prepared.session().runner(),
+        prepared.session().permissioned_factory(),
+    );
+    Ok((prepared, exec_update))
 }
 
 pub(super) fn attach_live_role_models(
@@ -710,29 +890,17 @@ fn build_process_backend(
 }
 
 fn apply_local_process_options(
-    mut options: ProcessBackendOptions,
+    options: ProcessBackendOptions,
     workspace_writable: bool,
     overrides: &crate::tui::preferences::TuiPermissionPreferences,
     workspace_permissions: &WorkspacePermissions,
 ) -> ProcessBackendOptions {
-    use merry::permissions::HostIntegration;
-
+    let mut options =
+        apply_permission_layers_to_backend_options(options, Some(workspace_permissions), overrides);
     if !workspace_writable {
         options = options.read_only_workspace();
     }
-    if let Some(policy) = overrides.network {
-        options = options.with_network_policy(policy);
-    }
-    for (integration, policy) in [
-        (HostIntegration::SshAgent, overrides.ssh_agent),
-        (HostIntegration::GpgAgent, overrides.gpg_agent),
-        (HostIntegration::SessionBus, overrides.dbus),
-    ] {
-        if let Some(policy) = policy {
-            options = options.with_host_integration_policy(integration, policy);
-        }
-    }
-    apply_workspace_permissions_to_backend_options(options, workspace_permissions)
+    options
 }
 
 pub(crate) fn configured_generation_config(

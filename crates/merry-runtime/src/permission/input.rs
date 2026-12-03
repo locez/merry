@@ -413,6 +413,18 @@ pub(crate) fn validate_optional_reason(reason: &str) -> Result<(), PermissionAdm
     validate_optional_text_field("reason", reason, MAX_PERMISSION_REASON_BYTES)
 }
 
+/// Validates and normalizes a human-supplied permission review note across
+/// interactive TUI, headless CLI, runtime admission, and workspace persistence.
+///
+/// Allows UTF-8 text up to [`super::MAX_PERMISSION_USER_NOTE_BYTES`] bytes
+/// including newlines and tabs; rejects blank strings and other control
+/// characters.
+pub fn validate_permission_user_note(note: &str) -> Result<String, PermissionAdmissionError> {
+    let trimmed = note.trim();
+    validate_optional_user_note(trimmed)?;
+    Ok(trimmed.to_owned())
+}
+
 pub(crate) fn validate_optional_user_note(note: &str) -> Result<(), PermissionAdmissionError> {
     validate_optional_text_field("user_note", note, super::MAX_PERMISSION_USER_NOTE_BYTES)
 }

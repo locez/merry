@@ -508,6 +508,34 @@ impl ProcessSessionPermissions {
         Ok(())
     }
 
+    /// Selectively revokes only session grants invalidated by tightening
+    /// individual capability policies (such as setting `network = "deny"` or
+    /// disabling a specific host integration), preserving unrelated path and
+    /// domain grants.
+    ///
+    /// # Errors
+    ///
+    /// Fails closed if the session permission lock was poisoned.
+    pub fn revoke_denied_capabilities(
+        &self,
+        network_denied: bool,
+        denied_host_integrations: &[HostIntegration],
+    ) -> Result<(), ProcessRunnerError> {
+        let mut state = self.state.write().map_err(|_| {
+            ProcessRunnerError::infrastructure("runtime session permission state lock was poisoned")
+        })?;
+        if network_denied {
+            state.network_grant_id = None;
+            state.domain_grants.clear();
+        }
+        if !denied_host_integrations.is_empty() {
+            state
+                .host_integrations
+                .retain(|(_, integration)| !denied_host_integrations.contains(integration));
+        }
+        Ok(())
+    }
+
     /// Retains eligible ordinary path grants for the remainder of this session.
     ///
     /// Protected metadata and deny rules are filtered out and never retained.

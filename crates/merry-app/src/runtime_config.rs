@@ -193,11 +193,11 @@ pub fn host_path_policy_with_extra_denied(
         .with_durable_memory_root(memory_root))
 }
 
-/// Applies per-workspace persisted permissions (`extra_paths` and `network`)
-/// onto already-prepared [`ActionProcessBackendOptions`].
+/// Applies per-workspace persisted permissions (`extra_paths`, `allowed_domains`,
+/// and `network`) onto base [`ActionProcessBackendOptions`].
 ///
-/// Global `Deny` ceilings (from `config.toml` or TUI permission preferences)
-/// are preserved: a workspace `network = "allow"` cannot override a global
+/// Base `Deny` ceilings (from `config.toml` or `TuiProcessConfig::Local`) are
+/// preserved: a workspace `network = "allow"` cannot override a base
 /// `network = "deny"`, and saved workspace paths use
 /// [`merry::permissions::PathAccessRuleSource::WorkspacePermissions`] so they
 /// cannot override `TrustedGlobalConfig` hard ceilings or built-in product
@@ -220,15 +220,32 @@ pub fn apply_workspace_permissions_to_backend_options(
     options.with_network_policy(effective_network)
 }
 
-pub async fn prepared_action_process_backend_options_with_overrides(
-    config: Option<&MerryConfig>,
-    mode: crate::coding::SandboxMode,
+/// Applies permission overrides onto base [`ActionProcessBackendOptions`] in
+/// strict monotonic precedence order:
+///
+/// `base (config.toml / host Deny ceiling) < workspace-permissions.json < tui-preferences.toml`
+///
+/// Any `CapabilityPolicy::Deny` configured in `base` acts as an unliftable
+/// hard ceiling for both `workspace_permissions` and `overrides`. Otherwise,
+/// explicit `overrides` (TUI preferences) strictly override saved workspace
+/// permissions without allowing a lower layer to silently revive a relaxed
+/// setting.
+#[must_use]
+pub fn apply_permission_layers_to_backend_options(
+    mut options: ActionProcessBackendOptions,
+    workspace_permissions: Option<&crate::workspace_permissions::WorkspacePermissions>,
     overrides: &crate::preferences::TuiPermissionPreferences,
-    extra_denied_paths: &[PathBuf],
-) -> Result<ActionProcessBackendOptions, CliError> {
-    let mut options =
-        action_process_backend_options(config, extra_denied_paths).map_err(unexpected)?;
-    if let Some(network) = overrides.network {
+) -> ActionProcessBackendOptions {
+    let base_network_denied = options.network_policy() == CapabilityPolicy::Deny;
+    let base_denied_integrations = options.denied_host_integrations().to_vec();
+
+    if let Some(workspace) = workspace_permissions {
+        options = apply_workspace_permissions_to_backend_options(options, workspace);
+    }
+
+    if let Some(network) = overrides.network
+        && !base_network_denied
+    {
         options = options.with_network_policy(network);
     }
     for (integration, override_policy) in [
@@ -236,10 +253,25 @@ pub async fn prepared_action_process_backend_options_with_overrides(
         (HostIntegration::GpgAgent, overrides.gpg_agent),
         (HostIntegration::SessionBus, overrides.dbus),
     ] {
-        if let Some(policy) = override_policy {
+        if let Some(policy) = override_policy
+            && !base_denied_integrations.contains(&integration)
+        {
             options = options.with_host_integration_policy(integration, policy);
         }
     }
+    options
+}
+
+pub async fn prepared_action_process_backend_options_with_overrides(
+    config: Option<&MerryConfig>,
+    mode: crate::coding::SandboxMode,
+    workspace_permissions: Option<&crate::workspace_permissions::WorkspacePermissions>,
+    overrides: &crate::preferences::TuiPermissionPreferences,
+    extra_denied_paths: &[PathBuf],
+) -> Result<ActionProcessBackendOptions, CliError> {
+    let base = action_process_backend_options(config, extra_denied_paths).map_err(unexpected)?;
+    let options =
+        apply_permission_layers_to_backend_options(base, workspace_permissions, overrides);
     if !mode.uses_action_sandbox() {
         return Ok(options);
     }
@@ -247,12 +279,9 @@ pub async fn prepared_action_process_backend_options_with_overrides(
     let home = config
         .map(MerryConfig::home)
         .unwrap_or_else(|| paths.home());
-    let effective_gpg_policy = overrides.gpg_agent.unwrap_or_else(|| {
-        config.map_or(CapabilityPolicy::Ask, |config| {
-            config.host_integration_policy(HostIntegration::GpgAgent)
-        })
-    });
-    let gpg_enabled = effective_gpg_policy.is_preauthorized();
+    let gpg_enabled = options
+        .host_integrations()
+        .contains(&HostIntegration::GpgAgent);
     match GpgAgentSockets::discover(home, options.environment_overrides())
         .await
         .map_err(unexpected)?
@@ -718,5 +747,80 @@ api_key_file = "secrets/anthropic.key"
         let merged = super::apply_workspace_permissions_to_backend_options(base, &ws);
         assert!(!merged.browser_allow_local());
         assert_eq!(merged.allowed_domains(), ["docs.rs", "crates.io"]);
+    }
+
+    #[test]
+    fn permission_layering_enforces_strict_monotonic_precedence_and_config_deny_ceilings() {
+        use crate::preferences::TuiPermissionPreferences;
+        use crate::workspace_permissions::WorkspacePermissions;
+        use merry::permissions::{CapabilityPolicy, HostIntegration};
+
+        let paths = XdgPaths::from_parts(PathBuf::from("/home/alice"), None, None);
+
+        // 1. config.toml Deny ceiling cannot be lifted by workspace-permissions.json or TUI prefs.
+        let denied_cfg = MerryConfig::load_optional_from_text(
+            Some("[permissions]\nnetwork = \"deny\"\nssh_agent = \"deny\"\n"),
+            &paths,
+        )
+        .expect("parse")
+        .expect("present");
+        let base_denied = action_process_backend_options(Some(&denied_cfg), &[]).expect("options");
+        let ws_allow = WorkspacePermissions {
+            network: Some(CapabilityPolicy::Allow),
+            ..Default::default()
+        };
+        let tui_allow = TuiPermissionPreferences {
+            network: Some(CapabilityPolicy::Allow),
+            ssh_agent: Some(CapabilityPolicy::Allow),
+            ..Default::default()
+        };
+        let effective = super::apply_permission_layers_to_backend_options(
+            base_denied,
+            Some(&ws_allow),
+            &tui_allow,
+        );
+        assert_eq!(
+            effective.network_policy(),
+            CapabilityPolicy::Deny,
+            "config.toml network=deny ceiling must not be lifted by workspace or TUI preferences"
+        );
+        assert!(
+            effective
+                .denied_host_integrations()
+                .contains(&HostIntegration::SshAgent),
+            "config.toml ssh_agent=deny ceiling must not be lifted by TUI preferences"
+        );
+
+        // 2. When config.toml is Ask, explicit TUI preference (Ask) strictly overrides
+        //    saved workspace-permissions.json (Allow) with zero silent revival.
+        let ask_cfg = MerryConfig::load_optional_from_text(
+            Some("[permissions]\nnetwork = \"ask\"\n"),
+            &paths,
+        )
+        .expect("parse")
+        .expect("present");
+        let base_ask = action_process_backend_options(Some(&ask_cfg), &[]).expect("options");
+        let tui_ask = TuiPermissionPreferences {
+            network: Some(CapabilityPolicy::Ask),
+            ..Default::default()
+        };
+        let overridden = super::apply_permission_layers_to_backend_options(
+            base_ask.clone(),
+            Some(&ws_allow),
+            &tui_ask,
+        );
+        assert_eq!(
+            overridden.network_policy(),
+            CapabilityPolicy::Ask,
+            "explicit TUI network=ask must override saved workspace network=allow"
+        );
+
+        // 3. When TUI preference is Inherit (None), saved workspace network=allow applies.
+        let inherited = super::apply_permission_layers_to_backend_options(
+            base_ask,
+            Some(&ws_allow),
+            &TuiPermissionPreferences::default(),
+        );
+        assert_eq!(inherited.network_policy(), CapabilityPolicy::Allow);
     }
 }
