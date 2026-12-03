@@ -9,7 +9,7 @@ use std::{fmt, num::NonZeroU64};
 const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 const DEFAULT_API_VERSION: &str = "2023-06-01";
 const DEFAULT_PROVIDER_NAME: &str = "anthropic";
-const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 4096;
+const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 32_000;
 
 /// Public Anthropic Messages provider configuration.
 #[derive(Clone)]
@@ -167,7 +167,7 @@ mod tests {
         let config = AnthropicProviderConfig::new("sk-ant-test").expect("valid config");
         assert_eq!(config.base_url(), DEFAULT_BASE_URL);
         assert_eq!(config.api_version(), DEFAULT_API_VERSION);
-        assert_eq!(config.default_max_output_tokens().get(), 4096);
+        assert_eq!(config.default_max_output_tokens().get(), 32_000);
         assert_eq!(config.provider_name().as_str(), "anthropic");
         assert!(config.capabilities().supports_parallel_tool_calls());
         let debug = format!("{config:?}");
