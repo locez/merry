@@ -454,10 +454,10 @@ mod tests {
             ..ProcessExecutionLanes::default()
         };
 
-        let read_only = call("run_process", json!({ "command": "git status" }));
-        let read_outcome = evaluate_tool_admission(
+        let direct_read_only = call("run_process", json!({ "command": "git status" }));
+        let direct_read_outcome = evaluate_tool_admission(
             &ToolAdmissionInput {
-                pending: &read_only,
+                pending: &direct_read_only,
                 action_kind: ToolActionKind::CommandExec,
                 low_risk_workspace_patch_lane: false,
                 allow_low_risk_workspace_patches: false,
@@ -467,11 +467,40 @@ mod tests {
                 fully_trusted: true,
                 process_lanes: &lanes,
             },
-            Some(process_proposal(&read_only, &["sh", "-c", "git status"])),
+            Some(process_proposal(&direct_read_only, &["git", "status"])),
         );
         assert!(matches!(
-            read_outcome,
+            direct_read_outcome,
             ToolAdmissionOutcome::ExecuteProcess { .. }
+        ));
+
+        let shell_read_only = call("run_process", json!({ "command": "git status" }));
+        let shell_read_outcome = evaluate_tool_admission(
+            &ToolAdmissionInput {
+                pending: &shell_read_only,
+                action_kind: ToolActionKind::CommandExec,
+                low_risk_workspace_patch_lane: false,
+                allow_low_risk_workspace_patches: false,
+                permissioned_network_lane: false,
+                allow_permissioned_network_tools: false,
+                plan_mode_active: true,
+                fully_trusted: true,
+                process_lanes: &lanes,
+            },
+            Some(process_proposal(
+                &shell_read_only,
+                &["sh", "-c", "git status"],
+            )),
+        );
+        #[cfg(feature = "bash-ast")]
+        assert!(matches!(
+            shell_read_outcome,
+            ToolAdmissionOutcome::ExecuteProcess { .. }
+        ));
+        #[cfg(not(feature = "bash-ast"))]
+        assert!(matches!(
+            shell_read_outcome,
+            ToolAdmissionOutcome::DenyPlanModeReadOnly
         ));
 
         let mutating = call("run_process", json!({ "command": "rm -rf target" }));

@@ -262,6 +262,12 @@ async fn test_tui_runtime_session(
     let mut metadata = TuiSessionMetadata::new(session_id, workspace.to_path_buf(), now_unix_ms());
     metadata.model = Some("test-model".to_owned());
 
+    let sandbox_mode = if merry::process::probe_workspace_sandbox().is_ok() {
+        SandboxMode::Workspace
+    } else {
+        SandboxMode::Off
+    };
+
     TuiRuntimeSession {
         workspace_root: workspace.to_path_buf(),
         workspace_writable: true,
@@ -282,7 +288,7 @@ async fn test_tui_runtime_session(
         control,
         skills,
         flag_overrides: TuiFlagOverrides::default(),
-        configured_sandbox_mode: SandboxMode::Workspace,
+        configured_sandbox_mode: sandbox_mode,
         configured_permission_mode: PermissionMode::AlwaysApprove,
         configured_auto_fallback: AutoFallback::Deny,
         provider_source: TuiProviderSource::CliConfig(Box::new(
@@ -296,7 +302,7 @@ async fn test_tui_runtime_session(
         local_process: Some(LocalProcessController::CliConfig {
             live_process_backend,
             active_sandbox: ActiveSandboxSnapshot::from_effective(
-                SandboxMode::Workspace,
+                sandbox_mode,
                 &TuiPermissionPreferences::default(),
             ),
             sandbox_config_dirty: false,
