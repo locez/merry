@@ -454,11 +454,20 @@ pub(crate) fn normalize_requested_capabilities(
     requested: Vec<RequestedCapability>,
 ) -> Result<Vec<RequestedCapability>, PermissionAdmissionError> {
     let mut network = false;
+    let mut domains = std::collections::BTreeSet::new();
     let mut paths = BTreeMap::new();
     let mut integrations = std::collections::BTreeSet::new();
     for capability in requested {
         match capability {
             RequestedCapability::Network => network = true,
+            RequestedCapability::NetworkDomain(domain) => {
+                let normalized = crate::normalize_network_domain(&domain).ok_or_else(|| {
+                    PermissionAdmissionError::InvalidArguments {
+                        message: format!("requested network domain {domain:?} is invalid"),
+                    }
+                })?;
+                domains.insert(normalized);
+            }
             RequestedCapability::Path(path) => {
                 if let Some(previous) = paths.insert(path.path.clone(), path.access)
                     && previous != path.access
@@ -478,10 +487,11 @@ pub(crate) fn normalize_requested_capabilities(
     }
 
     let mut normalized =
-        Vec::with_capacity(paths.len() + integrations.len() + usize::from(network));
+        Vec::with_capacity(domains.len() + paths.len() + integrations.len() + usize::from(network));
     if network {
         normalized.push(RequestedCapability::Network);
     }
+    normalized.extend(domains.into_iter().map(RequestedCapability::NetworkDomain));
     normalized.extend(
         paths.into_iter().map(|(path, access)| {
             RequestedCapability::Path(RequestedPathCapability { path, access })

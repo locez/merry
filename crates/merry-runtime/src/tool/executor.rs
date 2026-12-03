@@ -46,6 +46,7 @@ pub struct ToolExecutionContext {
     pub(super) cancellation_token: CancellationToken,
     pub(super) approved_apply_patch: Option<WorkspacePatchProposal>,
     pub(super) approved_path_grants: Vec<PathAccessRule>,
+    pub(super) approved_network_domains: Vec<String>,
     pub(super) output_sender: Option<tokio::sync::mpsc::Sender<crate::ProcessOutputChunk>>,
 }
 
@@ -57,6 +58,7 @@ impl ToolExecutionContext {
             cancellation_token,
             approved_apply_patch: None,
             approved_path_grants: Vec::new(),
+            approved_network_domains: Vec::new(),
             output_sender: None,
         }
     }
@@ -85,6 +87,13 @@ impl ToolExecutionContext {
         &self.approved_path_grants
     }
 
+    /// Returns single-action exact network domain grants approved for this
+    /// exact tool execution.
+    #[must_use]
+    pub fn approved_network_domains(&self) -> &[String] {
+        &self.approved_network_domains
+    }
+
     pub(crate) fn with_approved_apply_patch(mut self, patch: WorkspacePatchProposal) -> Self {
         self.approved_apply_patch = Some(patch);
         self
@@ -95,6 +104,14 @@ impl ToolExecutionContext {
         grants: impl IntoIterator<Item = PathAccessRule>,
     ) -> Self {
         self.approved_path_grants.extend(grants);
+        self
+    }
+
+    pub(crate) fn with_approved_network_domains(
+        mut self,
+        domains: impl IntoIterator<Item = String>,
+    ) -> Self {
+        self.approved_network_domains.extend(domains);
         self
     }
 
@@ -119,6 +136,7 @@ impl Default for ToolExecutionContext {
             cancellation_token: CancellationToken::new(),
             approved_apply_patch: None,
             approved_path_grants: Vec::new(),
+            approved_network_domains: Vec::new(),
             output_sender: None,
         }
     }

@@ -48,3 +48,15 @@ pub(crate) fn setup_failure(stderr: &[u8]) -> Option<String> {
         .find(|line| line.starts_with("merry-sandbox:"))
         .map(|line| line.trim().to_owned())
 }
+
+pub(crate) async fn spawn_sandboxed_browser(
+    _executable: &std::path::Path,
+    _args: &[String],
+    _profile_dir: &std::path::Path,
+    _denied_paths: &[std::path::PathBuf],
+    _env_isolation: &crate::ProcessEnvIsolation,
+) -> Result<tokio::process::Child, merry_runtime::ProcessRunnerError> {
+    Err(merry_runtime::ProcessRunnerError::infrastructure(
+        unavailable_reason(),
+    ))
+}

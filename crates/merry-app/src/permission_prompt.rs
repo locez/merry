@@ -97,6 +97,7 @@ pub struct PermissionOption {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PermissionCapabilityBadge {
     Network,
+    NetworkDomain(String),
     Path { path: String, access: PathAccess },
     HostIntegration(String),
 }
@@ -107,6 +108,7 @@ impl PermissionCapabilityBadge {
     pub fn human_label(&self) -> String {
         match self {
             Self::Network => "+ Network (outbound IP)".to_owned(),
+            Self::NetworkDomain(host) => format!("+ Network domain: {host}"),
             Self::Path {
                 path,
                 access: PathAccess::ReadOnly,
@@ -266,6 +268,9 @@ impl PermissionReviewView {
                 ".".to_owned(),
                 true,
             ),
+            PermissionedAction::NetworkUrl { tool, url, .. } => {
+                (format!("{tool} {url}"), ".".to_owned(), true)
+            }
         };
         let capabilities: Vec<PermissionCapabilityBadge> = permission_request
             .requested()
@@ -454,13 +459,20 @@ pub fn build_permission_options_with_workspace(
     allows_workspace_persistence: bool,
     default_deny: bool,
 ) -> Vec<PermissionOption> {
+    let single_domain = single_network_domain(capabilities);
     let mut options = Vec::with_capacity(
         2 + usize::from(allows_session_scope) + usize::from(allows_workspace_persistence),
     );
     options.push(PermissionOption {
         action: PermissionOptionAction::AllowOnce,
         label: "Allow once".to_owned(),
-        scope_hint: if allows_session_scope {
+        scope_hint: if single_domain.is_some() {
+            if allows_session_scope {
+                "This request only".to_owned()
+            } else {
+                "This request only (once-only)".to_owned()
+            }
+        } else if allows_session_scope {
             "This action only".to_owned()
         } else {
             "This action only (once-only)".to_owned()
@@ -468,17 +480,25 @@ pub fn build_permission_options_with_workspace(
         default_selected: !default_deny,
     });
     if allows_session_scope {
+        let label = match single_domain {
+            Some(host) => format!("Allow domain {host} for this session"),
+            None => "Allow for session".to_owned(),
+        };
         options.push(PermissionOption {
             action: PermissionOptionAction::AllowSession,
-            label: "Allow for session".to_owned(),
+            label,
             scope_hint: session_scope_hint(capabilities).to_owned(),
             default_selected: false,
         });
     }
     if allows_workspace_persistence {
+        let label = match single_domain {
+            Some(host) => format!("Allow domain {host} for workspace"),
+            None => "Allow for workspace".to_owned(),
+        };
         options.push(PermissionOption {
             action: PermissionOptionAction::AllowWorkspace,
-            label: "Allow for workspace".to_owned(),
+            label,
             scope_hint: workspace_scope_hint(capabilities).to_owned(),
             default_selected: false,
         });
@@ -492,16 +512,27 @@ pub fn build_permission_options_with_workspace(
     options
 }
 
+fn single_network_domain(capabilities: &[PermissionCapabilityBadge]) -> Option<&str> {
+    match capabilities {
+        [PermissionCapabilityBadge::NetworkDomain(host)] => Some(host.as_str()),
+        _ => None,
+    }
+}
+
 fn workspace_scope_hint(capabilities: &[PermissionCapabilityBadge]) -> &'static str {
     let has_network = capabilities
         .iter()
         .any(|c| matches!(c, PermissionCapabilityBadge::Network));
+    let has_domain = capabilities
+        .iter()
+        .any(|c| matches!(c, PermissionCapabilityBadge::NetworkDomain(_)));
     let has_path = capabilities
         .iter()
         .any(|c| matches!(c, PermissionCapabilityBadge::Path { .. }));
-    match (has_network, has_path) {
-        (true, false) => "Save outbound network for this workspace",
-        (false, true) => "Save this path access for this workspace",
+    match (has_network, has_domain, has_path) {
+        (true, false, false) => "Save outbound network for this workspace",
+        (false, true, false) => "Save domain for this workspace",
+        (false, false, true) => "Save this path access for this workspace",
         _ => "Save these capabilities for this workspace",
     }
 }
@@ -510,16 +541,20 @@ fn session_scope_hint(capabilities: &[PermissionCapabilityBadge]) -> &'static st
     let has_network = capabilities
         .iter()
         .any(|c| matches!(c, PermissionCapabilityBadge::Network));
+    let has_domain = capabilities
+        .iter()
+        .any(|c| matches!(c, PermissionCapabilityBadge::NetworkDomain(_)));
     let has_path = capabilities
         .iter()
         .any(|c| matches!(c, PermissionCapabilityBadge::Path { .. }));
     let has_host = capabilities
         .iter()
         .any(|c| matches!(c, PermissionCapabilityBadge::HostIntegration(_)));
-    match (has_network, has_path, has_host) {
-        (true, false, false) => "Reuse outbound network in this session",
-        (false, true, false) => "Reuse this path access in this session",
-        (false, false, true) => "Reuse this host integration in this session",
+    match (has_network, has_domain, has_path, has_host) {
+        (true, false, false, false) => "Reuse outbound network in this session",
+        (false, true, false, false) => "Reuse for this host in this session",
+        (false, false, true, false) => "Reuse this path access in this session",
+        (false, false, false, true) => "Reuse this host integration in this session",
         _ => "Reuse these capabilities in this session",
     }
 }
@@ -565,6 +600,9 @@ fn dynamic_title(
     match action {
         PermissionedAction::FileRead { .. } => return "External file read".to_owned(),
         PermissionedAction::FileWrite { .. } => return "External file write".to_owned(),
+        PermissionedAction::NetworkUrl { host, .. } => {
+            return format!("Network domain: {host}");
+        }
         PermissionedAction::Process(_) => {}
     }
     if capabilities.iter().any(|badge| {
@@ -584,10 +622,15 @@ fn dynamic_title(
     {
         return "External file read".to_owned();
     }
-    if capabilities
-        .iter()
-        .any(|badge| matches!(badge, PermissionCapabilityBadge::Network))
-    {
+    if let Some(host) = single_network_domain(capabilities) {
+        return format!("Network domain: {host}");
+    }
+    if capabilities.iter().any(|badge| {
+        matches!(
+            badge,
+            PermissionCapabilityBadge::Network | PermissionCapabilityBadge::NetworkDomain(_)
+        )
+    }) {
         return "Network access".to_owned();
     }
     "Permission review".to_owned()
@@ -777,6 +820,9 @@ fn format_permission_actor(actor: &PermissionActor) -> Option<String> {
 fn capability_badge(capability: &RequestedCapability) -> PermissionCapabilityBadge {
     match capability {
         RequestedCapability::Network => PermissionCapabilityBadge::Network,
+        RequestedCapability::NetworkDomain(host) => {
+            PermissionCapabilityBadge::NetworkDomain(host.clone())
+        }
         RequestedCapability::Path(path) => PermissionCapabilityBadge::Path {
             path: path.path().to_owned(),
             access: path.access(),

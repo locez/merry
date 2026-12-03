@@ -363,6 +363,7 @@ fn format_session_grant(kind: &SessionPermissionGrantKind) -> (String, String) {
         SessionPermissionGrantKind::Network => {
             ("Network".to_owned(), "outbound IP access".to_owned())
         }
+        SessionPermissionGrantKind::NetworkDomain(domain) => ("Domain".to_owned(), domain.clone()),
         SessionPermissionGrantKind::HostIntegration(integration) => {
             ("Host".to_owned(), integration.as_str().to_owned())
         }
@@ -378,7 +379,7 @@ fn format_session_grant(kind: &SessionPermissionGrantKind) -> (String, String) {
 }
 
 /// Formats a restrained status-bar badge label when the active session holds
-/// elevated runtime grants (network, host integrations, or external paths).
+/// elevated runtime grants (network, domains, host integrations, or external paths).
 ///
 /// Returns `None` when no session grants are active so the status bar stays
 /// clean during normal sandboxed work.
@@ -389,12 +390,16 @@ pub(crate) fn elevated_permission_badge_label(grants: &ActivePermissionGrants) -
     }
     let mut tags: Vec<&'static str> = Vec::new();
     let mut path_count = 0usize;
+    let mut domain_count = 0usize;
     for grant in active {
         match grant.kind() {
             SessionPermissionGrantKind::Network => {
                 if !tags.contains(&"net") {
                     tags.push("net");
                 }
+            }
+            SessionPermissionGrantKind::NetworkDomain(_) => {
+                domain_count += 1;
             }
             SessionPermissionGrantKind::HostIntegration(HostIntegration::SshAgent) => {
                 if !tags.contains(&"ssh") {
@@ -416,13 +421,28 @@ pub(crate) fn elevated_permission_badge_label(grants: &ActivePermissionGrants) -
             }
         }
     }
+    let extra_count = path_count + domain_count;
     if !tags.is_empty() {
         let joined = tags.join(",");
-        if path_count > 0 {
-            Some(format!("perms: {joined} +{path_count}"))
+        if extra_count > 0 {
+            Some(format!("perms: {joined} +{extra_count}"))
         } else {
             Some(format!("perms: {joined}"))
         }
+    } else if path_count > 0 && domain_count > 0 {
+        let p_unit = if path_count == 1 { "path" } else { "paths" };
+        let d_unit = if domain_count == 1 {
+            "domain"
+        } else {
+            "domains"
+        };
+        Some(format!(
+            "perms: {path_count} {p_unit}, {domain_count} {d_unit}"
+        ))
+    } else if domain_count == 1 {
+        Some("perms: 1 domain".to_owned())
+    } else if domain_count > 1 {
+        Some(format!("perms: {domain_count} domains"))
     } else if path_count == 1 {
         Some("perms: 1 path".to_owned())
     } else {

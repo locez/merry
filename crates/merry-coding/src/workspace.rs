@@ -4,19 +4,21 @@ use crate::{
 };
 use merry_core::{HostPathPolicy, ToolName};
 use merry_llm::ModelRetryPolicy;
-use merry_process::ProcessSession;
+use merry_process::{BrowserProcessSpawner, ProcessSession};
 use merry_runtime::{
-    AcceptedLocalWorkspaceProcessAdmission, DurableMemory, LocalWorkspaceProcessSandboxProfile,
-    MemoryWriteKind, PermissionAdmissionError, PermissionedProcessRunnerFactory,
-    ProcessCommandToolError, ProcessRunner, ProcessSessionPermissions, RuntimeProfileBuilder,
+    AcceptedLocalWorkspaceProcessAdmission, DurableMemory, LiveNetworkAccessPolicy,
+    LocalWorkspaceProcessSandboxProfile, MemoryWriteKind, NetworkAccessPolicy,
+    PermissionAdmissionError, PermissionedProcessRunnerFactory, ProcessCommandToolError,
+    ProcessRunner, ProcessSessionPermissions, RuntimeProfileBuilder,
     StaticPermissionedProcessRunnerFactory, ToolBuildError, WorkspaceAccessPolicy,
     process_command_tool, read_background_process_tool, request_permissions_tool,
     stop_background_process_tool,
 };
 use merry_tools::{
-    BrowserConfig, BrowserNetworkTool, BrowserSessionManager, BrowserTabTool, ExternalTreePolicy,
-    ExternalWriteKind, WebFetchConfig, WebFetchTool, WorkspaceToolConfigError, WorkspaceToolLimits,
-    WorkspaceTools, WorkspaceToolsConfig,
+    BrowserConfig, BrowserLaunchSpec, BrowserLauncherFuture, BrowserNetworkTool,
+    BrowserProcessHandle, BrowserProcessLauncher, BrowserSessionManager, BrowserTabTool,
+    ExternalTreePolicy, ExternalWriteKind, WebFetchConfig, WebFetchTool, WorkspaceToolConfigError,
+    WorkspaceToolLimits, WorkspaceTools, WorkspaceToolsConfig, child_browser_process_handle,
 };
 use std::{
     path::{Path, PathBuf},
@@ -62,6 +64,9 @@ pub(crate) struct WorkspaceCodingProfileBuilder {
     pub(crate) enable_patch_tool: bool,
     pub(crate) enable_web_tools: bool,
     pub(crate) process_runner: Option<WorkspaceProcessRunnerConfig>,
+    pub(crate) live_network_policy: Option<LiveNetworkAccessPolicy>,
+    pub(crate) browser_process_spawner: Option<BrowserProcessSpawner>,
+    pub(crate) browser_process_launcher: Option<Arc<dyn BrowserProcessLauncher>>,
     pub(crate) durable_memory: Option<Arc<DurableMemory>>,
 }
 
@@ -80,6 +85,9 @@ impl WorkspaceCodingProfileBuilder {
             enable_patch_tool: false,
             enable_web_tools: false,
             process_runner: None,
+            live_network_policy: None,
+            browser_process_spawner: None,
+            browser_process_launcher: None,
             durable_memory: None,
         }
     }
@@ -166,6 +174,24 @@ impl WorkspaceCodingProfileBuilder {
         self
     }
 
+    pub(crate) fn live_network_policy(mut self, policy: LiveNetworkAccessPolicy) -> Self {
+        self.live_network_policy = Some(policy);
+        self
+    }
+
+    pub(crate) fn browser_process_spawner(mut self, spawner: BrowserProcessSpawner) -> Self {
+        self.browser_process_spawner = Some(spawner);
+        self
+    }
+
+    pub(crate) fn browser_process_launcher(
+        mut self,
+        launcher: Arc<dyn BrowserProcessLauncher>,
+    ) -> Self {
+        self.browser_process_launcher = Some(launcher);
+        self
+    }
+
     pub(crate) fn apply_to_runtime_profile(
         self,
         mut builder: RuntimeProfileBuilder,
@@ -174,40 +200,53 @@ impl WorkspaceCodingProfileBuilder {
             .patch_write_scope
             .as_ref()
             .is_none_or(|scope| !scope.is_empty());
-        let (live_access_policy, session_permissions) = match &self.process_runner {
-            Some(WorkspaceProcessRunnerConfig::Accepted(session)) => {
-                if let Some(permissions) = session.session_permissions() {
+        let (live_access_policy, live_network_policy, session_browser_spawner, session_permissions) =
+            match &self.process_runner {
+                Some(WorkspaceProcessRunnerConfig::Accepted(session)) => {
+                    let network_policy = session.live_network_access_policy();
+                    let browser_spawner = Some(session.browser_spawner(&self.root));
+                    if let Some(permissions) = session.session_permissions() {
+                        (
+                            session.live_workspace_access_policy(&self.root, workspace_writable),
+                            network_policy,
+                            browser_spawner,
+                            permissions,
+                        )
+                    } else {
+                        let permissions = ProcessSessionPermissions::new();
+                        let policy = if session.admission().sandbox_profile()
+                            == LocalWorkspaceProcessSandboxProfile::Host
+                        {
+                            merry_runtime::LiveWorkspaceAccessPolicy::new(None)
+                        } else {
+                            merry_runtime::LiveWorkspaceAccessPolicy::new(Some(
+                                session
+                                    .workspace_access_policy(&self.root, workspace_writable)
+                                    .with_session_permissions(permissions.view()),
+                            ))
+                        };
+                        (policy, network_policy, browser_spawner, permissions)
+                    }
+                }
+                _ => {
+                    let permissions = ProcessSessionPermissions::new();
+                    let network_policy = self.live_network_policy.unwrap_or_else(|| {
+                        LiveNetworkAccessPolicy::new(
+                            NetworkAccessPolicy::default()
+                                .with_session_permissions(permissions.view()),
+                        )
+                    });
                     (
-                        session.live_workspace_access_policy(&self.root, workspace_writable),
+                        merry_runtime::LiveWorkspaceAccessPolicy::new(Some(
+                            WorkspaceAccessPolicy::new(&self.root, workspace_writable)
+                                .with_session_permissions(permissions.view()),
+                        )),
+                        network_policy,
+                        self.browser_process_spawner,
                         permissions,
                     )
-                } else {
-                    let permissions = ProcessSessionPermissions::new();
-                    let policy = if session.admission().sandbox_profile()
-                        == LocalWorkspaceProcessSandboxProfile::Host
-                    {
-                        merry_runtime::LiveWorkspaceAccessPolicy::new(None)
-                    } else {
-                        merry_runtime::LiveWorkspaceAccessPolicy::new(Some(
-                            session
-                                .workspace_access_policy(&self.root, workspace_writable)
-                                .with_session_permissions(permissions.view()),
-                        ))
-                    };
-                    (policy, permissions)
                 }
-            }
-            _ => {
-                let permissions = ProcessSessionPermissions::new();
-                (
-                    merry_runtime::LiveWorkspaceAccessPolicy::new(Some(
-                        WorkspaceAccessPolicy::new(&self.root, workspace_writable)
-                            .with_session_permissions(permissions.view()),
-                    )),
-                    permissions,
-                )
-            }
-        };
+            };
         let mut config = WorkspaceToolsConfig::new(self.root.clone())
             .with_readonly_resource_roots(self.readonly_resource_roots)
             .with_limits(self.limits)
@@ -305,15 +344,28 @@ impl WorkspaceCodingProfileBuilder {
             builder = builder.register_tool(tool);
         }
         if self.enable_web_tools {
-            // Do not wire the default network-denied `WorkspaceProcessRunner`
-            // into `BrowserConfig`: headless Chromium needs a loopback DevTools
-            // socket and outbound HTTP(S) (governed by `browser_tab`'s SSRF
-            // guard), and should not leak into the user-visible background
-            // process supervisor. Hosts that want custom browser launching can
-            // inject a `BrowserProcessLauncher` explicitly on `BrowserConfig`.
-            let browser_manager = Arc::new(BrowserSessionManager::new(BrowserConfig::default()));
+            // Route web and browser tools through the runtime's permissioned
+            // network admission lane while keeping headless Chromium private to
+            // `BrowserSessionManager` (never registered in the user-visible
+            // background process supervisor). On desktop `--sandbox workspace`,
+            // `SessionBrowserProcessLauncher` confines Chromium with
+            // `BrowserSandboxProfile` (zero workspace / `$HOME` / `providers/`).
+            // Hosts such as `rootshell` may still override or disable launching
+            // by supplying an explicit `BrowserProcessLauncher`.
+            let mut browser_config =
+                BrowserConfig::default().with_live_network_policy(live_network_policy.clone());
+            if let Some(launcher) = self.browser_process_launcher {
+                browser_config = browser_config.with_process_launcher(launcher);
+            } else if let Some(spawner) = session_browser_spawner {
+                browser_config = browser_config
+                    .with_process_launcher(Arc::new(SessionBrowserProcessLauncher::new(spawner)));
+            }
+            let browser_manager = Arc::new(BrowserSessionManager::new(browser_config));
+            let web_fetch_config =
+                WebFetchConfig::default().with_live_network_policy(live_network_policy);
             builder = builder
-                .register_tool(WebFetchTool::new(WebFetchConfig::default()).into_registered_tool()?)
+                .allow_permissioned_network_tools()
+                .register_tool(WebFetchTool::new(web_fetch_config).into_registered_tool()?)
                 .register_tool(
                     BrowserTabTool::new(Arc::clone(&browser_manager)).into_registered_tool()?,
                 )
@@ -420,6 +472,33 @@ fn append_hash_field(material: &mut Vec<u8>, name: &str, value: &str) {
     material.push(0);
     material.extend_from_slice(&(value.len() as u64).to_be_bytes());
     material.extend_from_slice(value.as_bytes());
+}
+
+#[derive(Debug)]
+struct SessionBrowserProcessLauncher {
+    spawner: BrowserProcessSpawner,
+}
+
+impl SessionBrowserProcessLauncher {
+    fn new(spawner: BrowserProcessSpawner) -> Self {
+        Self { spawner }
+    }
+}
+
+impl BrowserProcessLauncher for SessionBrowserProcessLauncher {
+    fn launch(
+        &self,
+        spec: BrowserLaunchSpec,
+    ) -> BrowserLauncherFuture<'_, Result<Box<dyn BrowserProcessHandle>, String>> {
+        Box::pin(async move {
+            let child = self
+                .spawner
+                .spawn(&spec.executable, &spec.args, spec.profile_dir.as_deref())
+                .await
+                .map_err(|error| error.to_string())?;
+            child_browser_process_handle(child)
+        })
+    }
 }
 
 #[derive(Debug)]

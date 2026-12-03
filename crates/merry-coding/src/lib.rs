@@ -55,7 +55,10 @@ use merry_runtime::{
     RuntimeBuilder, RuntimeError, RuntimeProfile, RuntimeProfileError, SkillCatalog, TaskAnchor,
     Tool, ToolBuildError,
 };
-pub use merry_tools::{WorkspaceToolConfigError, WorkspaceToolLimits};
+pub use merry_tools::{
+    BrowserLaunchSpec, BrowserLauncherFuture, BrowserProcessHandle, BrowserProcessLauncher,
+    WorkspaceToolConfigError, WorkspaceToolLimits,
+};
 use serde_json::Error as JsonError;
 use std::{path::PathBuf, sync::Arc};
 use thiserror::Error;
@@ -378,6 +381,31 @@ impl CodingAgentProfileBuilder {
     #[must_use]
     pub fn accepted_process_session(mut self, session: ProcessSession) -> Self {
         self.workspace = self.workspace.accepted_process_session(session);
+        self
+    }
+
+    pub(crate) fn live_network_policy(
+        mut self,
+        policy: merry_runtime::LiveNetworkAccessPolicy,
+    ) -> Self {
+        self.workspace = self.workspace.live_network_policy(policy);
+        self
+    }
+
+    pub(crate) fn browser_process_spawner(
+        mut self,
+        spawner: merry_process::BrowserProcessSpawner,
+    ) -> Self {
+        self.workspace = self.workspace.browser_process_spawner(spawner);
+        self
+    }
+
+    /// Overrides the headless browser process launcher used by `browser_tab`
+    /// when web tools are enabled (for custom host runners or disabling local
+    /// browser launches).
+    #[must_use]
+    pub fn browser_process_launcher(mut self, launcher: Arc<dyn BrowserProcessLauncher>) -> Self {
+        self.workspace = self.workspace.browser_process_launcher(launcher);
         self
     }
 

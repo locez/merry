@@ -171,11 +171,24 @@ pub(super) async fn execute_tool_call_with_active_permit(
         };
 
         if let Err(ToolExecutionError::PermissionRequired(requirement)) = proposed {
-            match review_tool_permission_requirement(inner, &pending, *requirement, &context)
-                .await?
+            let empty_fingerprints = std::collections::BTreeSet::new();
+            match review_tool_permission_requirement(
+                inner,
+                &pending,
+                *requirement,
+                &context,
+                &empty_fingerprints,
+            )
+            .await?
             {
-                ToolPermissionReviewOutcome::Approved { once_grants } => {
-                    context = context.with_approved_path_grants(once_grants);
+                ToolPermissionReviewOutcome::Approved {
+                    once_grants,
+                    once_domains,
+                    ..
+                } => {
+                    context = context
+                        .with_approved_path_grants(once_grants)
+                        .with_approved_network_domains(once_domains);
                     proposed = tokio::select! {
                         biased;
                         () = context.cancellation_token().cancelled() => {
@@ -271,6 +284,8 @@ pub(super) async fn execute_tool_call_with_active_permit(
             action_kind: registered_tool.action_kind(),
             low_risk_workspace_patch_lane: registered_tool.low_risk_workspace_patch_lane(),
             allow_low_risk_workspace_patches: inner.tools.allow_low_risk_workspace_patches,
+            permissioned_network_lane: registered_tool.permissioned_network_lane(),
+            allow_permissioned_network_tools: inner.tools.allow_permissioned_network_tools,
             plan_mode_active,
             fully_trusted,
             process_lanes: &process_lanes,
@@ -345,16 +360,36 @@ pub(super) async fn execute_tool_call_with_active_permit(
     )
     .await?;
 
-    if let Err(ToolExecutionError::PermissionRequired(requirement)) = execution {
-        match review_tool_permission_requirement(inner, &pending, *requirement, &context).await? {
-            ToolPermissionReviewOutcome::Approved { once_grants } => {
-                execution_context = execution_context.with_approved_path_grants(once_grants);
+    const MAX_PERMISSION_REVIEW_ROUNDS: usize = 4;
+    let mut approved_fingerprints = std::collections::BTreeSet::new();
+    for _ in 0..MAX_PERMISSION_REVIEW_ROUNDS {
+        let Err(ToolExecutionError::PermissionRequired(requirement)) = execution else {
+            break;
+        };
+        match review_tool_permission_requirement(
+            inner,
+            &pending,
+            *requirement,
+            &context,
+            &approved_fingerprints,
+        )
+        .await?
+        {
+            ToolPermissionReviewOutcome::Approved {
+                fingerprint,
+                once_grants,
+                once_domains,
+            } => {
+                approved_fingerprints.insert(fingerprint);
+                execution_context = execution_context
+                    .with_approved_path_grants(once_grants)
+                    .with_approved_network_domains(once_domains);
                 execution = run_generic_tool_executor(
                     inner,
                     call_id,
                     &pending,
                     &executor,
-                    execution_context,
+                    execution_context.clone(),
                     allowed_proposal.is_some() || preserves_control_state,
                 )
                 .await?;
@@ -682,7 +717,12 @@ pub(super) fn admit_action_to_generic_executor(
         && action_kind == crate::ToolActionKind::WorkspaceWrite
         && proposal.is_some_and(|proposal| is_low_risk_apply_patch_proposal(action_kind, proposal));
 
-    if !low_risk_apply_patch_admitted {
+    let permissioned_network_admitted = decision.is_allowed()
+        && decision.action_kind() == crate::ToolActionKind::Network
+        && decision.risk_tier() == crate::action_policy::ActionRiskTier::Network
+        && action_kind == crate::ToolActionKind::Network;
+
+    if !low_risk_apply_patch_admitted && !permissioned_network_admitted {
         return Err(RuntimeError::MutatingActionCommitLifecycleRequired {
             session_id: session_id.clone(),
             call_id: pending.id().clone(),

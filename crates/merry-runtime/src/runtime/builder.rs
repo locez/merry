@@ -72,6 +72,7 @@ pub struct RuntimeBuilder {
     memory_activation_source: Arc<dyn MemoryActivationSource>,
     allow_bridge_tools: bool,
     allow_low_risk_apply_patches: bool,
+    allow_permissioned_network_tools: bool,
     low_risk_process_runner: Option<Arc<dyn ProcessRunner>>,
     read_only_shell_process_runner: Option<Arc<dyn ProcessRunner>>,
     accepted_local_workspace_process_runner: Option<AcceptedLocalWorkspaceProcessRunner>,
@@ -126,6 +127,7 @@ impl RuntimeBuilder {
             memory_activation_source: Arc::new(StoredMemoryActivationSource),
             allow_bridge_tools: false,
             allow_low_risk_apply_patches: false,
+            allow_permissioned_network_tools: false,
             low_risk_process_runner: None,
             read_only_shell_process_runner: None,
             accepted_local_workspace_process_runner: None,
@@ -369,6 +371,9 @@ impl RuntimeBuilder {
         if parts.allow_low_risk_apply_patches {
             self = self.allow_low_risk_apply_patches();
         }
+        if parts.allow_permissioned_network_tools {
+            self = self.allow_permissioned_network_tools();
+        }
         if let Some(runner) = parts.low_risk_process_runner {
             self = self.allow_low_risk_process_actions(runner);
         }
@@ -492,6 +497,14 @@ impl RuntimeBuilder {
     #[must_use]
     pub fn allow_low_risk_apply_patches(mut self) -> Self {
         self.allow_low_risk_apply_patches = true;
+        self
+    }
+
+    /// Opts in to executing registered [`crate::ToolActionKind::Network`] tools
+    /// marked with [`crate::RegisteredTool::with_permissioned_network_lane`].
+    #[must_use]
+    pub fn allow_permissioned_network_tools(mut self) -> Self {
+        self.allow_permissioned_network_tools = true;
         self
     }
 
@@ -980,6 +993,7 @@ impl RuntimeBuilder {
                     max_parallel_calls: AtomicUsize::new(self.max_parallel_tool_calls.get()),
                     batch_active: AtomicBool::new(false),
                     allow_low_risk_workspace_patches: self.allow_low_risk_apply_patches,
+                    allow_permissioned_network_tools: self.allow_permissioned_network_tools,
                     hook_handler: self.hook_handler,
                     bridge_hook_subscriptions: self.bridge_hook_subscriptions,
                 },

@@ -195,6 +195,7 @@ in
             permission_mode = "auto";
             auto_fallback = "ask";
           };
+          browser.allow_local = true;
           skills.roots = [ "skills" ];
           tui.theme.preset = "sakura";
         }

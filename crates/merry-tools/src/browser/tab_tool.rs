@@ -1,13 +1,17 @@
 //! Interactive headless browser tab tool over Chrome DevTools Protocol.
 
-use super::session::BrowserSessionManager;
-use crate::ssrf::{check_ssrf_url, validate_browser_data_url};
+use super::{
+    cdp::{BlockedNavigation, BlockedNavigationReason},
+    session::BrowserSessionManager,
+};
+use crate::ssrf::{check_ssrf_url, check_ssrf_url_static, validate_browser_data_url};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use merry_core::{ErrorInfo, PendingToolCall};
 use merry_runtime::{
-    MAX_USER_IMAGE_DIMENSION, MAX_USER_IMAGE_PNG_BYTES, RegisteredTool, ToolActionKind,
-    ToolBuildError, ToolExecutionContext, ToolExecutionError, ToolExecutionOutcome, ToolExecutor,
-    ToolExecutorFuture, UserImageInput,
+    MAX_USER_IMAGE_DIMENSION, MAX_USER_IMAGE_PNG_BYTES, NetworkAccessDecision, PermissionedAction,
+    RegisteredTool, RequestedCapability, ToolActionKind, ToolBuildError, ToolExecutionContext,
+    ToolExecutionError, ToolExecutionOutcome, ToolExecutor, ToolExecutorFuture,
+    ToolPermissionRequirement, UserImageInput, normalize_network_domain,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -125,11 +129,10 @@ impl BrowserTabTool {
     /// Converts this tool into a registered runtime tool.
     pub fn into_registered_tool(self) -> Result<RegisteredTool, ToolBuildError> {
         let spec = BrowserTabInput::tool_spec()?;
-        Ok(RegisteredTool::new(
-            spec,
-            Arc::new(self),
-            ToolActionKind::TrustedExternal,
-        ))
+        Ok(
+            RegisteredTool::new(spec, Arc::new(self), ToolActionKind::Network)
+                .with_permissioned_network_lane(),
+        )
     }
 }
 
@@ -155,7 +158,7 @@ impl ToolExecutor for BrowserTabTool {
             tokio::select! {
                 biased;
                 () = context.cancellation_token().cancelled() => Err(ToolExecutionError::Cancelled),
-                outcome = execute_tab_action(&self.manager, input) => Ok(outcome),
+                result = execute_tab_action(&self.manager, input, context.approved_network_domains()) => result,
             }
         })
     }
@@ -164,7 +167,8 @@ impl ToolExecutor for BrowserTabTool {
 async fn execute_tab_action(
     manager: &BrowserSessionManager,
     input: BrowserTabInput,
-) -> ToolExecutionOutcome {
+    approved_once_domains: &[String],
+) -> Result<ToolExecutionOutcome, ToolExecutionError> {
     let timeout = manager.config().default_timeout;
     match input.action {
         BrowserTabAction::Close => {
@@ -174,10 +178,10 @@ async fn execute_tab_action(
             } else {
                 "No browser session was active.".to_owned()
             };
-            ToolExecutionOutcome::succeeded_json(
+            Ok(ToolExecutionOutcome::succeeded_json(
                 json!({ "ok": true, "closed": was_open }).to_string(),
             )
-            .with_model_text(summary)
+            .with_model_text(summary))
         }
         BrowserTabAction::Open | BrowserTabAction::Navigate => {
             let Some(raw_url) = input
@@ -186,44 +190,83 @@ async fn execute_tab_action(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             else {
-                return browser_failed(
+                return Ok(browser_failed(
                     "browser_tab_invalid_arguments",
                     "`url` is required for open/navigate".to_owned(),
-                );
+                ));
             };
             let parsed = match Url::parse(raw_url) {
                 Ok(u) => u,
                 Err(e) => {
-                    return browser_failed(
+                    return Ok(browser_failed(
                         "browser_tab_invalid_url",
                         format!("invalid URL {raw_url:?}: {e}"),
-                    );
+                    ));
                 }
             };
+            let effective_allow_local = manager.effective_allow_local();
             if parsed.scheme() == "data" {
                 if let Err(reason) = validate_browser_data_url(raw_url) {
-                    return browser_failed("browser_tab_invalid_url", reason);
+                    return Ok(browser_failed("browser_tab_invalid_url", reason));
                 }
-            } else if let Err(reason) = check_ssrf_url(&parsed, manager.config().allow_local).await
-            {
-                return browser_failed("browser_tab_ssrf_blocked", reason);
+                if manager.evaluate_data_url_admission() == NetworkAccessDecision::Deny {
+                    return Ok(browser_failed(
+                        "browser_tab_network_denied",
+                        "local browser data: documents are disabled by browser.allow_local"
+                            .to_owned(),
+                    ));
+                }
+            } else {
+                // 1. Unbypassable static SSRF check before any policy review or DNS lookup.
+                if let Err(reason) = check_ssrf_url_static(&parsed, effective_allow_local) {
+                    return Ok(browser_failed("browser_tab_ssrf_blocked", reason));
+                }
+                // 2. Unified network & domain admission before DNS lookup or browser launch.
+                if let Some(raw_host) = parsed.host_str() {
+                    match manager.evaluate_host_admission(raw_host, approved_once_domains) {
+                        NetworkAccessDecision::Allow => {}
+                        NetworkAccessDecision::Deny => {
+                            return Ok(browser_failed(
+                                "browser_tab_network_denied",
+                                format!(
+                                    "outbound browser access to {raw_host:?} is denied by current network policy"
+                                ),
+                            ));
+                        }
+                        NetworkAccessDecision::RequireReview => {
+                            return Err(domain_permission_required(parsed.as_str(), raw_host));
+                        }
+                    }
+                }
+                // 3. Full DNS-resolving SSRF gate (blocks DNS rebinding to private/loopback/metadata).
+                if let Err(reason) = check_ssrf_url(&parsed, effective_allow_local).await {
+                    return Ok(browser_failed("browser_tab_ssrf_blocked", reason));
+                }
             }
             let navigation_url = if parsed.scheme() == "data" {
                 raw_url.to_owned()
             } else {
                 parsed.as_str().to_owned()
             };
+            let _once_scope = manager.scope_once_domains(approved_once_domains);
             let cdp = match manager.session(true).await {
                 Ok(cdp) => cdp,
-                Err(e) => return browser_failed("browser_tab_unavailable", e),
+                Err(e) => return Ok(browser_failed("browser_tab_unavailable", e)),
             };
+            cdp.clear_blocked_navigation();
             if let Err(e) = cdp
                 .call("Page.navigate", json!({ "url": navigation_url }), timeout)
                 .await
             {
-                return browser_failed("browser_tab_navigation_failed", e);
+                if let Some(blocked) = cdp.take_blocked_navigation() {
+                    return handle_blocked_navigation(manager, &cdp, timeout, blocked).await;
+                }
+                return Ok(browser_failed("browser_tab_navigation_failed", e));
             }
             let _ = wait_for_document_ready(&cdp, timeout).await;
+            if let Some(blocked) = cdp.take_blocked_navigation() {
+                return handle_blocked_navigation(manager, &cdp, timeout, blocked).await;
+            }
             let meta = eval_value(
                 &cdp,
                 "({ url: window.location.href, title: document.title || '' })",
@@ -237,6 +280,25 @@ async fn execute_tab_action(
                 .and_then(Value::as_str)
                 .unwrap_or(parsed.as_str())
                 .to_owned();
+            // Post-navigation SSRF + domain-consistency check catches server
+            // redirects and client-side location changes even when CDP Fetch
+            // interception did not fire.
+            if let Some(redirect_result) = verify_post_navigation_url(
+                manager,
+                &cdp,
+                timeout,
+                &parsed,
+                &url_now,
+                approved_once_domains,
+            )
+            .await
+            {
+                return redirect_result;
+            }
+            let authorized_host = Url::parse(url_now.trim())
+                .ok()
+                .and_then(|u| u.host_str().and_then(normalize_network_domain));
+            manager.set_active_authorized_host(authorized_host);
             let title_now = meta
                 .as_ref()
                 .ok()
@@ -244,23 +306,25 @@ async fn execute_tab_action(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
-            ToolExecutionOutcome::succeeded_json(
+            Ok(ToolExecutionOutcome::succeeded_json(
                 json!({ "ok": true, "action": "navigate", "url": url_now, "title": title_now })
                     .to_string(),
             )
-            .with_model_text(format!("Navigated to {url_now} (title: {title_now:?})"))
+            .with_model_text(format!("Navigated to {url_now} (title: {title_now:?})")))
         }
         BrowserTabAction::Click => {
             let Some(selector) = input.selector.as_deref().filter(|s| !s.trim().is_empty()) else {
-                return browser_failed(
+                return Ok(browser_failed(
                     "browser_tab_invalid_arguments",
                     "`selector` is required for click".to_owned(),
-                );
+                ));
             };
+            let _once_scope = manager.scope_once_domains(approved_once_domains);
             let cdp = match manager.session(false).await {
                 Ok(cdp) => cdp,
-                Err(e) => return browser_failed("browser_tab_no_session", e),
+                Err(e) => return Ok(browser_failed("browser_tab_no_session", e)),
             };
+            cdp.clear_blocked_navigation();
             let selector_json = serde_json::to_string(selector).expect("string serializes");
             let js = format!(
                 r#"(() => {{
@@ -271,7 +335,7 @@ async fn execute_tab_action(
                   return {{ found: true, tag: el.tagName.toLowerCase(), text: (el.innerText || '').trim().slice(0, 80) }};
                 }})()"#
             );
-            match eval_value(&cdp, &js, timeout).await {
+            let result = match eval_value(&cdp, &js, timeout).await {
                 Ok(v) if v.get("found") == Some(&Value::Bool(true)) => {
                     ToolExecutionOutcome::succeeded_json(
                         json!({ "ok": true, "action": "click", "selector": selector, "element": v })
@@ -284,25 +348,31 @@ async fn execute_tab_action(
                     format!("No element matched selector `{selector}`"),
                 ),
                 Err(e) => browser_failed("browser_tab_click_failed", e),
+            };
+            if let Some(blocked) = cdp.take_blocked_navigation() {
+                return handle_blocked_navigation(manager, &cdp, timeout, blocked).await;
             }
+            Ok(result)
         }
         BrowserTabAction::Fill => {
             let Some(selector) = input.selector.as_deref().filter(|s| !s.trim().is_empty()) else {
-                return browser_failed(
+                return Ok(browser_failed(
                     "browser_tab_invalid_arguments",
                     "`selector` is required for fill".to_owned(),
-                );
+                ));
             };
             let Some(text) = input.text.as_deref() else {
-                return browser_failed(
+                return Ok(browser_failed(
                     "browser_tab_invalid_arguments",
                     "`text` is required for fill".to_owned(),
-                );
+                ));
             };
+            let _once_scope = manager.scope_once_domains(approved_once_domains);
             let cdp = match manager.session(false).await {
                 Ok(cdp) => cdp,
-                Err(e) => return browser_failed("browser_tab_no_session", e),
+                Err(e) => return Ok(browser_failed("browser_tab_no_session", e)),
             };
+            cdp.clear_blocked_navigation();
             let sel_json = serde_json::to_string(selector).expect("string serializes");
             let val_json = serde_json::to_string(text).expect("string serializes");
             let js = format!(
@@ -316,7 +386,7 @@ async fn execute_tab_action(
                   return {{ found: true, tag: el.tagName.toLowerCase() }};
                 }})()"#
             );
-            match eval_value(&cdp, &js, timeout).await {
+            let result = match eval_value(&cdp, &js, timeout).await {
                 Ok(v) if v.get("found") == Some(&Value::Bool(true)) => {
                     ToolExecutionOutcome::succeeded_json(
                         json!({ "ok": true, "action": "fill", "selector": selector }).to_string(),
@@ -328,19 +398,25 @@ async fn execute_tab_action(
                     format!("No element matched selector `{selector}`"),
                 ),
                 Err(e) => browser_failed("browser_tab_fill_failed", e),
+            };
+            if let Some(blocked) = cdp.take_blocked_navigation() {
+                return handle_blocked_navigation(manager, &cdp, timeout, blocked).await;
             }
+            Ok(result)
         }
         BrowserTabAction::Press => {
             let Some(key) = input.key.as_deref().filter(|s| !s.trim().is_empty()) else {
-                return browser_failed(
+                return Ok(browser_failed(
                     "browser_tab_invalid_arguments",
                     "`key` is required for press".to_owned(),
-                );
+                ));
             };
+            let _once_scope = manager.scope_once_domains(approved_once_domains);
             let cdp = match manager.session(false).await {
                 Ok(cdp) => cdp,
-                Err(e) => return browser_failed("browser_tab_no_session", e),
+                Err(e) => return Ok(browser_failed("browser_tab_no_session", e)),
             };
+            cdp.clear_blocked_navigation();
             if let Some(selector) = input.selector.as_deref().filter(|s| !s.trim().is_empty()) {
                 let sel_json = serde_json::to_string(selector).expect("string serializes");
                 let focus_js = format!("document.querySelector({sel_json})?.focus()");
@@ -354,7 +430,7 @@ async fn execute_tab_action(
                 )
                 .await
             {
-                return browser_failed("browser_tab_press_failed", e);
+                return Ok(browser_failed("browser_tab_press_failed", e));
             }
             if let Err(e) = cdp
                 .call(
@@ -364,25 +440,30 @@ async fn execute_tab_action(
                 )
                 .await
             {
-                return browser_failed("browser_tab_press_failed", e);
+                return Ok(browser_failed("browser_tab_press_failed", e));
             }
-            ToolExecutionOutcome::succeeded_json(
+            if let Some(blocked) = cdp.take_blocked_navigation() {
+                return handle_blocked_navigation(manager, &cdp, timeout, blocked).await;
+            }
+            Ok(ToolExecutionOutcome::succeeded_json(
                 json!({ "ok": true, "action": "press", "key": key }).to_string(),
             )
-            .with_model_text(format!("Pressed key `{key}`."))
+            .with_model_text(format!("Pressed key `{key}`.")))
         }
         BrowserTabAction::Evaluate => {
             let Some(expr) = input.expression.as_deref().filter(|s| !s.trim().is_empty()) else {
-                return browser_failed(
+                return Ok(browser_failed(
                     "browser_tab_invalid_arguments",
                     "`expression` is required for evaluate".to_owned(),
-                );
+                ));
             };
+            let _once_scope = manager.scope_once_domains(approved_once_domains);
             let cdp = match manager.session(false).await {
                 Ok(cdp) => cdp,
-                Err(e) => return browser_failed("browser_tab_no_session", e),
+                Err(e) => return Ok(browser_failed("browser_tab_no_session", e)),
             };
-            match eval_value(&cdp, expr, timeout).await {
+            cdp.clear_blocked_navigation();
+            let result = match eval_value(&cdp, expr, timeout).await {
                 Ok(value) => {
                     let pretty =
                         serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
@@ -392,16 +473,34 @@ async fn execute_tab_action(
                     .with_model_text(pretty)
                 }
                 Err(e) => browser_failed("browser_tab_eval_failed", e),
+            };
+            if let Some(blocked) = cdp.take_blocked_navigation() {
+                return handle_blocked_navigation(manager, &cdp, timeout, blocked).await;
             }
+            Ok(result)
         }
         BrowserTabAction::Snapshot => {
+            let _once_scope = manager.scope_once_domains(approved_once_domains);
             let cdp = match manager.session(false).await {
                 Ok(cdp) => cdp,
-                Err(e) => return browser_failed("browser_tab_no_session", e),
+                Err(e) => return Ok(browser_failed("browser_tab_no_session", e)),
             };
+            if let Some(blocked) = cdp.take_blocked_navigation() {
+                return handle_blocked_navigation(manager, &cdp, timeout, blocked).await;
+            }
             let dom = eval_value(&cdp, SNAPSHOT_JS, timeout)
                 .await
                 .unwrap_or_else(|e| json!({ "dom_error": e }));
+            if let Some(blocked) = cdp.take_blocked_navigation() {
+                return handle_blocked_navigation(manager, &cdp, timeout, blocked).await;
+            }
+            if let Some(url) = dom.get("url").and_then(Value::as_str)
+                && let Some(guard_result) =
+                    verify_snapshot_page_url(manager, &cdp, timeout, url, approved_once_domains)
+                        .await
+            {
+                return guard_result;
+            }
             let console = cdp.console_entries(false);
             let error_count = console
                 .iter()
@@ -480,12 +579,12 @@ async fn execute_tab_action(
             if let Some(img) = attached_image {
                 outcome = outcome.with_image(img);
             }
-            outcome
+            Ok(outcome)
         }
         BrowserTabAction::Console => {
             let cdp = match manager.session(false).await {
                 Ok(cdp) => cdp,
-                Err(e) => return browser_failed("browser_tab_no_session", e),
+                Err(e) => return Ok(browser_failed("browser_tab_no_session", e)),
             };
             let clear = input.clear.unwrap_or(false);
             let entries: Vec<_> = cdp
@@ -505,18 +604,18 @@ async fn execute_tab_action(
                 "entries": entries,
             });
             let pretty = serde_json::to_string_pretty(&payload).expect("console json serializes");
-            ToolExecutionOutcome::succeeded_json(payload.to_string()).with_model_text(pretty)
+            Ok(ToolExecutionOutcome::succeeded_json(payload.to_string()).with_model_text(pretty))
         }
         BrowserTabAction::Resize => {
             let (Some(width), Some(height)) = (input.width, input.height) else {
-                return browser_failed(
+                return Ok(browser_failed(
                     "browser_tab_invalid_arguments",
                     "`width` and `height` are required for resize".to_owned(),
-                );
+                ));
             };
             let cdp = match manager.session(false).await {
                 Ok(cdp) => cdp,
-                Err(e) => return browser_failed("browser_tab_no_session", e),
+                Err(e) => return Ok(browser_failed("browser_tab_no_session", e)),
             };
             if let Err(e) = cdp
                 .call(
@@ -531,15 +630,214 @@ async fn execute_tab_action(
                 )
                 .await
             {
-                return browser_failed("browser_tab_resize_failed", e);
+                return Ok(browser_failed("browser_tab_resize_failed", e));
             }
-            ToolExecutionOutcome::succeeded_json(
+            Ok(ToolExecutionOutcome::succeeded_json(
                 json!({ "ok": true, "action": "resize", "width": width, "height": height })
                     .to_string(),
             )
-            .with_model_text(format!("Resized viewport to {width}x{height}."))
+            .with_model_text(format!("Resized viewport to {width}x{height}.")))
         }
     }
+}
+
+fn domain_permission_required(url: &str, raw_host: &str) -> ToolExecutionError {
+    let normalized_host = normalize_network_domain(raw_host).unwrap_or_else(|| raw_host.to_owned());
+    ToolExecutionError::permission_required(ToolPermissionRequirement::new(
+        PermissionedAction::NetworkUrl {
+            tool: BROWSER_TAB_TOOL.to_owned(),
+            url: url.to_owned(),
+            host: normalized_host.clone(),
+        },
+        vec![RequestedCapability::NetworkDomain(normalized_host)],
+        Some(format!("Open {url} in headless browser")),
+    ))
+}
+
+async fn clear_page_to_blank(
+    manager: &BrowserSessionManager,
+    cdp: &super::cdp::CdpSession,
+    timeout: Duration,
+) {
+    manager.set_active_authorized_host(None);
+    let _ = cdp
+        .call(
+            "Page.navigate",
+            json!({ "url": "about:blank" }),
+            timeout.min(Duration::from_secs(2)),
+        )
+        .await;
+}
+
+async fn handle_blocked_navigation(
+    manager: &BrowserSessionManager,
+    cdp: &super::cdp::CdpSession,
+    timeout: Duration,
+    blocked: BlockedNavigation,
+) -> Result<ToolExecutionOutcome, ToolExecutionError> {
+    clear_page_to_blank(manager, cdp, timeout).await;
+    match blocked.reason {
+        BlockedNavigationReason::Ssrf(reason) => Ok(browser_failed(
+            "browser_tab_ssrf_blocked",
+            format!("blocked browser navigation to {}: {reason}", blocked.url),
+        )),
+        BlockedNavigationReason::NetworkDenied(reason) => {
+            Ok(browser_failed("browser_tab_network_denied", reason))
+        }
+        BlockedNavigationReason::RequireReview { host } => {
+            Err(domain_permission_required(&blocked.url, &host))
+        }
+    }
+}
+
+async fn verify_post_navigation_url(
+    manager: &BrowserSessionManager,
+    cdp: &super::cdp::CdpSession,
+    timeout: Duration,
+    initial: &Url,
+    url_now: &str,
+    approved_once_domains: &[String],
+) -> Option<Result<ToolExecutionOutcome, ToolExecutionError>> {
+    let trimmed = url_now.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("about:blank")
+        || trimmed.eq_ignore_ascii_case("about:srcdoc")
+    {
+        return None;
+    }
+    let landed = match Url::parse(trimmed) {
+        Ok(url) => url,
+        Err(error) => {
+            clear_page_to_blank(manager, cdp, timeout).await;
+            return Some(Ok(browser_failed(
+                "browser_tab_ssrf_blocked",
+                format!("browser navigated to invalid URL {trimmed:?}: {error}"),
+            )));
+        }
+    };
+    let same_origin_host = initial.scheme() == landed.scheme()
+        && initial.host_str().and_then(normalize_network_domain)
+            == landed.host_str().and_then(normalize_network_domain);
+    if same_origin_host {
+        return None;
+    }
+    verify_landed_url(
+        manager,
+        cdp,
+        timeout,
+        &landed,
+        trimmed,
+        approved_once_domains,
+        true,
+    )
+    .await
+}
+
+async fn verify_snapshot_page_url(
+    manager: &BrowserSessionManager,
+    cdp: &super::cdp::CdpSession,
+    timeout: Duration,
+    url_now: &str,
+    approved_once_domains: &[String],
+) -> Option<Result<ToolExecutionOutcome, ToolExecutionError>> {
+    let trimmed = url_now.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("about:blank")
+        || trimmed.eq_ignore_ascii_case("about:srcdoc")
+    {
+        return None;
+    }
+    let landed = match Url::parse(trimmed) {
+        Ok(url) => url,
+        Err(error) => {
+            clear_page_to_blank(manager, cdp, timeout).await;
+            return Some(Ok(browser_failed(
+                "browser_tab_ssrf_blocked",
+                format!("browser tab is at invalid URL {trimmed:?}: {error}"),
+            )));
+        }
+    };
+    let mut effective_once = approved_once_domains.to_vec();
+    let landed_host = landed.host_str().and_then(normalize_network_domain);
+    let matches_active_authorized = landed_host
+        .as_deref()
+        .is_some_and(|host| manager.active_authorized_host().as_deref() == Some(host));
+    if matches_active_authorized
+        && let Some(host) = landed_host
+        && !effective_once.iter().any(|existing| existing == &host)
+    {
+        effective_once.push(host);
+    }
+    // Re-check DNS SSRF whenever the tab moved to a new host; same-host
+    // snapshots still re-check static SSRF and live network policy (`deny`).
+    verify_landed_url(
+        manager,
+        cdp,
+        timeout,
+        &landed,
+        trimmed,
+        &effective_once,
+        !matches_active_authorized,
+    )
+    .await
+}
+
+async fn verify_landed_url(
+    manager: &BrowserSessionManager,
+    cdp: &super::cdp::CdpSession,
+    timeout: Duration,
+    landed: &Url,
+    trimmed: &str,
+    approved_once_domains: &[String],
+    verify_dns_ssrf: bool,
+) -> Option<Result<ToolExecutionOutcome, ToolExecutionError>> {
+    let effective_allow_local = manager.effective_allow_local();
+    if landed.scheme() == "data" {
+        if let Err(reason) = validate_browser_data_url(trimmed) {
+            clear_page_to_blank(manager, cdp, timeout).await;
+            return Some(Ok(browser_failed("browser_tab_invalid_url", reason)));
+        }
+        if manager.evaluate_data_url_admission() == NetworkAccessDecision::Deny {
+            clear_page_to_blank(manager, cdp, timeout).await;
+            return Some(Ok(browser_failed(
+                "browser_tab_network_denied",
+                "local browser data: documents are disabled by browser.allow_local".to_owned(),
+            )));
+        }
+        return None;
+    }
+
+    if let Err(reason) = check_ssrf_url_static(landed, effective_allow_local) {
+        clear_page_to_blank(manager, cdp, timeout).await;
+        return Some(Ok(browser_failed(
+            "browser_tab_ssrf_blocked",
+            format!("blocked redirect to {trimmed}: {reason}"),
+        )));
+    }
+    if let Some(raw_host) = landed.host_str() {
+        match manager.evaluate_host_admission(raw_host, approved_once_domains) {
+            NetworkAccessDecision::Allow => {}
+            NetworkAccessDecision::Deny => {
+                clear_page_to_blank(manager, cdp, timeout).await;
+                return Some(Ok(browser_failed(
+                    "browser_tab_network_denied",
+                    format!("redirect to {raw_host:?} is denied by current network policy"),
+                )));
+            }
+            NetworkAccessDecision::RequireReview => {
+                clear_page_to_blank(manager, cdp, timeout).await;
+                return Some(Err(domain_permission_required(trimmed, raw_host)));
+            }
+        }
+    }
+    if verify_dns_ssrf && let Err(reason) = check_ssrf_url(landed, effective_allow_local).await {
+        clear_page_to_blank(manager, cdp, timeout).await;
+        return Some(Ok(browser_failed(
+            "browser_tab_ssrf_blocked",
+            format!("blocked redirect to {trimmed}: {reason}"),
+        )));
+    }
+    None
 }
 
 async fn wait_for_document_ready(

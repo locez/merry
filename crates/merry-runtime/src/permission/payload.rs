@@ -97,10 +97,10 @@ pub(crate) fn permission_review_error_outcome(
 
 pub(crate) fn permission_request_review_summary(review: &PermissionAdmissionReview) -> Value {
     let mut summary = json!({
-        "source": review.source.as_str(),
-        "risk": review.risk.as_str(),
-        "user_authorization": review.user_authorization.as_str(),
-        "rationale": review.rationale,
+        "source": review.source().as_str(),
+        "risk": review.risk().as_str(),
+        "user_authorization": review.user_authorization().as_str(),
+        "rationale": review.rationale(),
     });
     if let Some(note) = review.user_note() {
         summary["user_note"] = json!(note);

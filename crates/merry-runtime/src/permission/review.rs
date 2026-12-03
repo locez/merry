@@ -226,7 +226,7 @@ fn permission_review_system_prompt(review_rules: &PermissionReviewRules) -> Stri
             "   - Privilege escalation (`sudo`, `su`, modifying system users/auth/firewall), silently disabling security/sandbox/audit controls, or destructive operations on system paths (`/`, `/etc`, `/usr`) or shared/production infrastructure.\n",
             "\n",
             "## Capability Proportionality\n",
-            "Verify that requested capabilities (`network`, `paths`, `host_integrations`) are minimum-scoped and necessary for the exact planned action. Deny unrelated or overly broad capabilities.\n",
+            "Verify that requested capabilities (`network`, `domains`, `paths`, `host_integrations`) are minimum-scoped and necessary for the exact planned action. Deny unrelated or overly broad capabilities.\n",
             "\n",
             "## Field Calibration\n",
             "- `risk`:\n",

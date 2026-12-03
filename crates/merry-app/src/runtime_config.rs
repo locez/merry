@@ -152,8 +152,10 @@ fn action_process_backend_options(
         .map(|(name, value)| (OsString::from(name), OsString::from(value)))
         .collect();
     let network_policy = config.map_or(CapabilityPolicy::Ask, MerryConfig::network_policy);
+    let browser_allow_local = config.is_none_or(MerryConfig::browser_allow_local);
     Ok(options
         .with_network_policy(network_policy)
+        .with_browser_allow_local(browser_allow_local)
         .with_environment_overrides(environment_overrides)
         .with_env_isolation(action_process_env_isolation())
         // Trusted global config is the user's own preauthorization or denial
@@ -211,6 +213,10 @@ pub fn apply_workspace_permissions_to_backend_options(
     }
     let effective_network =
         workspace_permissions.effective_network_policy(options.network_policy());
+    if !workspace_permissions.allowed_domains.is_empty() {
+        options =
+            options.with_allowed_domains(workspace_permissions.allowed_domains.iter().cloned());
+    }
     options.with_network_policy(effective_network)
 }
 
@@ -691,5 +697,26 @@ api_key_file = "secrets/anthropic.key"
             .is_err(),
             "backend should enforce Herdr env isolation"
         );
+    }
+
+    #[test]
+    fn action_backend_options_forward_browser_allow_local_and_workspace_allowed_domains() {
+        let paths = XdgPaths::from_parts(PathBuf::from("/home/alice"), None, None);
+        let config = MerryConfig::load_optional_from_text(
+            Some("[permissions]\nnetwork = \"ask\"\n[browser]\nallow_local = false\n"),
+            &paths,
+        )
+        .expect("config parses")
+        .expect("config exists");
+        let base = action_process_backend_options(Some(&config), &[]).expect("options build");
+        assert!(!base.browser_allow_local());
+
+        let ws = crate::workspace_permissions::WorkspacePermissions {
+            allowed_domains: vec!["docs.rs".to_owned(), "crates.io".to_owned()],
+            ..Default::default()
+        };
+        let merged = super::apply_workspace_permissions_to_backend_options(base, &ws);
+        assert!(!merged.browser_allow_local());
+        assert_eq!(merged.allowed_domains(), ["docs.rs", "crates.io"]);
     }
 }

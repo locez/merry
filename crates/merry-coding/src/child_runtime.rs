@@ -229,7 +229,10 @@ impl ChildRuntimeFactory for CodingChildRuntimeFactory {
         profile = if use_accepted_session {
             profile.accepted_process_session(process_session)
         } else {
-            profile.read_only_process_runner(runner)
+            profile
+                .live_network_policy(process_session.live_network_access_policy())
+                .browser_process_spawner(process_session.browser_spawner(effective_workspace_root))
+                .read_only_process_runner(runner)
         };
         let profile = profile
             .build()

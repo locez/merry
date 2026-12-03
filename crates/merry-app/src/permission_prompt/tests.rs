@@ -270,3 +270,76 @@ fn workspace_persistence_option_enforces_redlines_for_protected_git_host_and_cri
         PermissionOptionAction::Deny
     );
 }
+
+#[test]
+fn network_domain_review_view_uses_domain_labels_target_section_and_four_options() {
+    use merry::permissions::PermissionRequest;
+
+    let call = PendingToolCall::new(
+        ToolCallId::new("call-domain-view").expect("valid id"),
+        ToolName::new("web_fetch").expect("valid name"),
+        ToolCallArguments::try_from(serde_json::json!({ "url": "https://docs.rs/tokio" }))
+            .expect("valid args"),
+    );
+    let req = PermissionRequest::for_network_url(
+        &call,
+        "web_fetch",
+        "https://docs.rs/tokio",
+        "docs.rs",
+        Some("Fetch docs.rs page".to_owned()),
+    )
+    .expect("valid network domain request");
+
+    let (source, mut rx) = ChannelPermissionAdmissionSource::channel(1);
+    let fut = source.review(
+        req,
+        PermissionAdmissionContext::new(CancellationToken::new()),
+    );
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("rt");
+    let pending = rt.block_on(async {
+        let mut fut = std::pin::pin!(fut);
+        tokio::select! {
+            _ = &mut fut => panic!("should wait for host response"),
+            pending = rx.recv() => pending.expect("request arrived"),
+        }
+    });
+
+    let presentation = PermissionReviewPresentation::new(
+        Some(PermissionSandboxSummary::from_mode(
+            SandboxMode::Workspace,
+            true,
+        )),
+        false,
+    )
+    .with_workspace_persistence(true);
+    let view = PermissionReviewView::from_request_with_presentation(&pending, 1, presentation);
+
+    assert_eq!(view.title, "Network domain: docs.rs");
+    assert!(view.is_file_action);
+    assert_eq!(view.command, "web_fetch https://docs.rs/tokio");
+    assert_eq!(
+        view.capabilities,
+        vec![PermissionCapabilityBadge::NetworkDomain(
+            "docs.rs".to_owned()
+        )]
+    );
+    let labels: Vec<&str> = view.options.iter().map(|o| o.label.as_str()).collect();
+    assert_eq!(
+        labels,
+        vec![
+            "Allow once",
+            "Allow domain docs.rs for this session",
+            "Allow domain docs.rs for workspace",
+            "Deny",
+        ]
+    );
+    let lines = permission_review_lines_for_view(&view).join("\n");
+    assert!(lines.contains("+ Network domain: docs.rs"), "{lines}");
+    assert!(
+        lines.contains("Target:   web_fetch https://docs.rs/tokio"),
+        "{lines}"
+    );
+    assert!(!lines.contains("Cwd:"), "{lines}");
+}

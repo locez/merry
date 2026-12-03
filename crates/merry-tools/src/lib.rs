@@ -42,6 +42,7 @@ pub use browser::{
     BROWSER_NETWORK_TOOL, BROWSER_TAB_TOOL, BrowserConfig, BrowserLaunchSpec,
     BrowserLauncherFuture, BrowserNetworkTool, BrowserProcessHandle, BrowserProcessLauncher,
     BrowserSessionManager, BrowserTabTool, ProcessRunnerBrowserLauncher,
+    child_browser_process_handle,
 };
 pub use config::{WorkspaceToolConfigError, WorkspaceToolLimits, WorkspaceToolsConfig};
 pub use external_tree::{ExternalTreePolicy, ExternalWriteKind};

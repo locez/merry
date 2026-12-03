@@ -175,7 +175,9 @@ async fn execute_permissioned_process_request(
         PermissionedAction::Process(intent) => {
             !crate::process::classify_process_action_review_triggers(intent).is_empty()
         }
-        PermissionedAction::FileRead { .. } | PermissionedAction::FileWrite { .. } => false,
+        PermissionedAction::FileRead { .. }
+        | PermissionedAction::FileWrite { .. }
+        | PermissionedAction::NetworkUrl { .. } => false,
     };
     let review_mode = *inner.permissions.review_mode.read().await;
     let may_reuse_existing_grant = capabilities_are_satisfied
@@ -378,8 +380,12 @@ pub(super) async fn review_process_action(
 
 /// Result of reviewing a permission requirement raised by an in-process tool.
 pub(super) enum ToolPermissionReviewOutcome {
-    /// Approved; retry the tool call with these single-action path grants.
-    Approved { once_grants: Vec<PathAccessRule> },
+    /// Approved; retry the tool call with these single-action path/domain grants.
+    Approved {
+        fingerprint: String,
+        once_grants: Vec<PathAccessRule>,
+        once_domains: Vec<String>,
+    },
     /// Denied or failed; the pending tool call was durably resolved.
     Resolved(Vec<RuntimeJournalEvent>),
 }
@@ -392,6 +398,7 @@ pub(super) async fn review_tool_permission_requirement(
     pending: &PendingToolCall,
     requirement: ToolPermissionRequirement,
     context: &ToolExecutionContext,
+    approved_fingerprints: &std::collections::BTreeSet<String>,
 ) -> Result<ToolPermissionReviewOutcome, RuntimeError> {
     if context.cancellation_token().is_cancelled() {
         return Err(RuntimeError::ToolExecutionCancelled {
@@ -425,6 +432,14 @@ pub(super) async fn review_tool_permission_requirement(
             return Ok(ToolPermissionReviewOutcome::Resolved(events));
         }
     };
+    let fingerprint = request.fingerprint();
+    if approved_fingerprints.contains(&fingerprint) {
+        return Err(RuntimeError::ToolExecutionFailed {
+            session_id: inner.session_id.clone(),
+            call_id: pending.id().clone(),
+            message: "tool execution repeatedly required permission after approval".to_owned(),
+        });
+    }
 
     let decision = match review_permission_request(inner, request.clone(), context).await {
         Ok(decision) => decision,
@@ -474,38 +489,66 @@ pub(super) async fn review_tool_permission_requirement(
     let effective_scope = clamp_approval_scope(&request, &decision);
     let mut once_grants = Vec::new();
     let mut session_grants = Vec::new();
+    let mut once_domains = Vec::new();
+    let mut session_domains = Vec::new();
     for capability in request.requested() {
-        if let RequestedCapability::Path(path) = capability {
-            let rule = PathAccessRule::new(
-                path.path(),
-                path.access(),
-                PathAccessRuleSource::PermissionReview,
-            );
-            once_grants.push(rule.clone());
-            let is_git = std::path::Path::new(path.path()).components().any(
-                |component| matches!(component, std::path::Component::Normal(name) if name == ".git"),
-            );
-            let constraint = if protected_target || is_git {
-                ProcessPathGrantConstraint::ProtectedMetadata
-            } else {
-                ProcessPathGrantConstraint::Ordinary
-            };
-            session_grants.push(ProcessPathGrant::new(rule, constraint));
+        match capability {
+            RequestedCapability::Path(path) => {
+                let rule = PathAccessRule::new(
+                    path.path(),
+                    path.access(),
+                    PathAccessRuleSource::PermissionReview,
+                );
+                once_grants.push(rule.clone());
+                let is_git = std::path::Path::new(path.path()).components().any(
+                    |component| matches!(component, std::path::Component::Normal(name) if name == ".git"),
+                );
+                let constraint = if protected_target || is_git {
+                    ProcessPathGrantConstraint::ProtectedMetadata
+                } else {
+                    ProcessPathGrantConstraint::Ordinary
+                };
+                session_grants.push(ProcessPathGrant::new(rule, constraint));
+            }
+            RequestedCapability::NetworkDomain(domain) => {
+                once_domains.push(domain.clone());
+                if !protected_target {
+                    session_domains.push(domain.clone());
+                }
+            }
+            RequestedCapability::Network | RequestedCapability::HostIntegration(_) => {}
         }
     }
-    if effective_scope == ApprovalScope::Session && !session_grants.is_empty() {
-        inner
-            .permissions
-            .session_permissions
-            .retain_path_grants(session_grants)
-            .map_err(|error| RuntimeError::ToolExecutionFailed {
-                session_id: inner.session_id.clone(),
-                call_id: pending.id().clone(),
-                message: error.to_string(),
-            })?;
+    if effective_scope == ApprovalScope::Session {
+        if !session_grants.is_empty() {
+            inner
+                .permissions
+                .session_permissions
+                .retain_path_grants(session_grants)
+                .map_err(|error| RuntimeError::ToolExecutionFailed {
+                    session_id: inner.session_id.clone(),
+                    call_id: pending.id().clone(),
+                    message: error.to_string(),
+                })?;
+        }
+        if !session_domains.is_empty() {
+            inner
+                .permissions
+                .session_permissions
+                .retain_domain_grants(session_domains)
+                .map_err(|error| RuntimeError::ToolExecutionFailed {
+                    session_id: inner.session_id.clone(),
+                    call_id: pending.id().clone(),
+                    message: error.to_string(),
+                })?;
+        }
     }
 
-    Ok(ToolPermissionReviewOutcome::Approved { once_grants })
+    Ok(ToolPermissionReviewOutcome::Approved {
+        fingerprint,
+        once_grants,
+        once_domains,
+    })
 }
 
 fn review_mode_may_reuse_session_grant(mode: crate::PermissionReviewMode) -> bool {

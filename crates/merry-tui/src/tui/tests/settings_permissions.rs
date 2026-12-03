@@ -383,3 +383,53 @@ fn permissions_slash_command_lists_active_and_saved_grants_supports_revocation_a
         ))
     );
 }
+
+#[test]
+fn session_domain_grants_render_in_permissions_workbench_and_status_badge() {
+    use crate::tui::render::{prepare_viewport, render_to_buffer};
+    use merry::permissions::{
+        ActivePermissionGrants, SessionGrantId, SessionPermissionGrant, SessionPermissionGrantKind,
+    };
+    use ratatui::layout::Size;
+
+    let mut state = TuiState::new(
+        "/repo".into(),
+        "gpt-5".to_owned(),
+        Keymap::default(),
+        TuiTheme::default(),
+    );
+    let size = Size::new(112, 34);
+    let domain_id = SessionGrantId::from_u64(42);
+    state.sync_active_permission_grants(ActivePermissionGrants::new(
+        vec![SessionPermissionGrant::new(
+            domain_id,
+            SessionPermissionGrantKind::NetworkDomain("docs.rs".to_owned()),
+        )],
+        Vec::new(),
+    ));
+
+    prepare_viewport(&mut state, size);
+    let rendered = render_to_text(&state, size.width, size.height);
+    assert!(rendered.contains("[perms: 1 domain]"), "{rendered}");
+
+    // Open Permissions workbench and verify the domain grant row and revocation effect.
+    let _ = handle_key_event(
+        KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT),
+        &mut state,
+    );
+    state.open_settings_category(SettingsCategory::Permissions);
+    for _ in 0..SettingsCategory::Permissions.items().len() {
+        let _ = handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &mut state);
+    }
+    let modal = render_to_text(&state, size.width, size.height);
+    assert!(modal.contains("ACTIVE SESSION GRANTS (1)"), "{modal}");
+    assert!(modal.contains("Domain: docs.rs"), "{modal}");
+    assert_eq!(
+        handle_key_event(
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+            &mut state
+        ),
+        ControllerEffect::RevokeSessionGrant(domain_id)
+    );
+    let _ = render_to_buffer(&state, size.width, size.height);
+}

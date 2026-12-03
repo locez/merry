@@ -48,6 +48,8 @@ pub enum SessionPermissionGrantKind {
     },
     /// Outbound network access for the remainder of the session.
     Network,
+    /// Exact external domain authorized for web/browser tools in this session.
+    NetworkDomain(String),
     /// Forwarded native host integration (SSH agent, GPG agent, or D-Bus).
     HostIntegration(HostIntegration),
 }
@@ -123,6 +125,7 @@ pub struct ProcessSessionPermissionSnapshot {
     path_rules: Vec<PathAccessRule>,
     host_integrations: Vec<HostIntegration>,
     network_allowed: bool,
+    allowed_domains: Vec<String>,
     grants: Vec<SessionPermissionGrant>,
 }
 
@@ -145,6 +148,23 @@ impl ProcessSessionPermissionSnapshot {
         self.network_allowed
     }
 
+    /// Returns exact external hostnames granted for web/browser tools in this session.
+    #[must_use]
+    pub fn allowed_domains(&self) -> &[String] {
+        &self.allowed_domains
+    }
+
+    /// Returns whether `host` matches an exact domain granted in this session.
+    #[must_use]
+    pub fn allows_domain(&self, host: &str) -> bool {
+        let Some(normalized) = crate::normalize_network_domain(host) else {
+            return false;
+        };
+        self.allowed_domains
+            .iter()
+            .any(|domain| domain == &normalized)
+    }
+
     /// Returns all active session grants with their stable revocation identifiers.
     #[must_use]
     pub fn grants(&self) -> &[SessionPermissionGrant] {
@@ -158,6 +178,7 @@ struct ProcessSessionPermissionState {
     path_grants: Vec<(SessionGrantId, PathAccessRule)>,
     host_integrations: Vec<(SessionGrantId, HostIntegration)>,
     network_grant_id: Option<SessionGrantId>,
+    domain_grants: Vec<(SessionGrantId, String)>,
 }
 
 impl Default for ProcessSessionPermissionState {
@@ -167,6 +188,7 @@ impl Default for ProcessSessionPermissionState {
             path_grants: Vec::new(),
             host_integrations: Vec::new(),
             network_grant_id: None,
+            domain_grants: Vec::new(),
         }
     }
 }
@@ -183,6 +205,7 @@ impl ProcessSessionPermissionState {
         if snapshot.network_allowed {
             state.network_grant_id = Some(state.allocate_id());
         }
+        state.retain_domains(snapshot.allowed_domains);
         let mut integrations = snapshot.host_integrations;
         integrations.sort_unstable();
         integrations.dedup();
@@ -210,11 +233,17 @@ impl ProcessSessionPermissionState {
             .map(|(_, integration)| *integration)
             .collect();
         let network_allowed = self.network_grant_id.is_some();
+        let allowed_domains = self
+            .domain_grants
+            .iter()
+            .map(|(_, domain)| domain.clone())
+            .collect();
         let grants = self.ordered_grants();
         ProcessSessionPermissionSnapshot {
             path_rules,
             host_integrations,
             network_allowed,
+            allowed_domains,
             grants,
         }
     }
@@ -222,6 +251,7 @@ impl ProcessSessionPermissionState {
     fn ordered_grants(&self) -> Vec<SessionPermissionGrant> {
         let mut grants = Vec::with_capacity(
             usize::from(self.network_grant_id.is_some())
+                + self.domain_grants.len()
                 + self.host_integrations.len()
                 + self.path_grants.len(),
         );
@@ -229,6 +259,12 @@ impl ProcessSessionPermissionState {
             grants.push(SessionPermissionGrant::new(
                 id,
                 SessionPermissionGrantKind::Network,
+            ));
+        }
+        for (id, domain) in &self.domain_grants {
+            grants.push(SessionPermissionGrant::new(
+                *id,
+                SessionPermissionGrantKind::NetworkDomain(domain.clone()),
             ));
         }
         for &(id, integration) in &self.host_integrations {
@@ -282,9 +318,36 @@ impl ProcessSessionPermissionState {
         }
     }
 
+    fn retain_domains(&mut self, incoming: impl IntoIterator<Item = String>) {
+        for domain in incoming {
+            let Some(normalized) = crate::normalize_network_domain(&domain) else {
+                continue;
+            };
+            if self
+                .domain_grants
+                .iter()
+                .any(|(_, existing)| existing == &normalized)
+            {
+                continue;
+            }
+            let id = self.allocate_id();
+            self.domain_grants.push((id, normalized));
+        }
+        self.domain_grants
+            .sort_by(|(_, left), (_, right)| left.cmp(right));
+    }
+
     fn revoke(&mut self, id: SessionGrantId) -> bool {
         if self.network_grant_id == Some(id) {
             self.network_grant_id = None;
+            return true;
+        }
+        if let Some(index) = self
+            .domain_grants
+            .iter()
+            .position(|(entry_id, _)| *entry_id == id)
+        {
+            self.domain_grants.remove(index);
             return true;
         }
         if let Some(index) = self
@@ -310,6 +373,7 @@ impl ProcessSessionPermissionState {
         self.path_grants.clear();
         self.host_integrations.clear();
         self.network_grant_id = None;
+        self.domain_grants.clear();
     }
 }
 
@@ -462,6 +526,19 @@ impl ProcessSessionPermissions {
         Ok(())
     }
 
+    /// Retains exact external domain grants for web/browser tools for the
+    /// remainder of this session.
+    pub fn retain_domain_grants(
+        &self,
+        domains: impl IntoIterator<Item = String>,
+    ) -> Result<(), ProcessRunnerError> {
+        let mut state = self.state.write().map_err(|_| {
+            ProcessRunnerError::infrastructure("runtime session permission state lock was poisoned")
+        })?;
+        state.retain_domains(domains);
+        Ok(())
+    }
+
     fn retain(
         &self,
         request: &PermissionRequest,
@@ -475,10 +552,20 @@ impl ProcessSessionPermissions {
                 && grant.rule.access() != PathAccess::Deny)
                 .then_some(grant.rule)
         }));
+        let mut domains = Vec::new();
         for capability in request.requested() {
-            if let RequestedCapability::HostIntegration(integration) = capability {
-                state.retain_host_integration(*integration);
+            match capability {
+                RequestedCapability::HostIntegration(integration) => {
+                    state.retain_host_integration(*integration);
+                }
+                RequestedCapability::NetworkDomain(domain) => {
+                    domains.push(domain.clone());
+                }
+                RequestedCapability::Network | RequestedCapability::Path(_) => {}
             }
+        }
+        if !domains.is_empty() {
+            state.retain_domains(domains);
         }
         if request.requests_network() {
             state.retain_network();

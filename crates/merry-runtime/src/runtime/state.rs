@@ -88,6 +88,7 @@ pub(super) struct ToolDispatchState {
     pub(super) max_parallel_calls: AtomicUsize,
     pub(super) batch_active: AtomicBool,
     pub(super) allow_low_risk_workspace_patches: bool,
+    pub(super) allow_permissioned_network_tools: bool,
     pub(super) hook_handler: Option<Arc<dyn crate::RuntimeHookHandler>>,
     pub(super) bridge_hook_subscriptions: crate::HookSubscriptions,
 }

@@ -678,3 +678,26 @@ fn does_not_overwrite_existing_providers_dir_when_legacy_managed_dir_also_exists
         "legacy directory should be left untouched when target already exists"
     );
 }
+
+#[test]
+fn parses_browser_allow_local_with_default_true_and_rejects_unknown_keys() {
+    let paths = XdgPaths::from_parts(home(), None, None);
+
+    let default_cfg = MerryConfig::load_optional_from_text(Some("[global]\n"), &paths)
+        .expect("config should parse")
+        .expect("config should exist");
+    assert!(default_cfg.browser_allow_local());
+
+    let disabled_cfg =
+        MerryConfig::load_optional_from_text(Some("[browser]\nallow_local = false\n"), &paths)
+            .expect("config should parse")
+            .expect("config should exist");
+    assert!(!disabled_cfg.browser_allow_local());
+
+    let err = MerryConfig::load_optional_from_text(
+        Some("[browser]\nallow_local = true\nextra = 1\n"),
+        &paths,
+    )
+    .expect_err("unknown [browser] key must be rejected");
+    assert!(err.to_string().contains("unknown field"), "{err}");
+}

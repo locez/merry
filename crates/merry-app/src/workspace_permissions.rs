@@ -20,7 +20,8 @@ use crate::workspace_trust::canonical_workspace_root;
 use merry::paths::HostPathPolicy;
 use merry::permissions::{
     CapabilityPolicy, MAX_PERMISSION_USER_NOTE_BYTES, PathAccess, PathAccessRule,
-    PathAccessRuleSource, PermissionRequest, RequestedCapability,
+    PathAccessRuleSource, PermissionRequest, RequestedCapability, is_explicit_local_network_host,
+    normalize_network_domain,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -203,9 +204,39 @@ impl WorkspacePermissions {
         self.review_notes.len() != before
     }
 
+    /// Adds one normalized external domain to the workspace allowlist when not
+    /// already present.
+    pub fn upsert_allowed_domain(&mut self, domain: &str) -> Result<(), CliError> {
+        let normalized = normalize_network_domain(domain).ok_or_else(|| {
+            unexpected(format!(
+                "refusing to persist invalid network domain {domain:?}"
+            ))
+        })?;
+        if is_explicit_local_network_host(&normalized) {
+            return Err(unexpected(format!(
+                "local loopback host `{normalized}` is controlled by [browser].allow_local and is not persisted in allowed_domains"
+            )));
+        }
+        if !self
+            .allowed_domains
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&normalized))
+        {
+            if self.allowed_domains.len() >= MAX_WORKSPACE_ALLOWED_DOMAINS {
+                return Err(unexpected(format!(
+                    "workspace allowed_domains cannot exceed {MAX_WORKSPACE_ALLOWED_DOMAINS} entries"
+                )));
+            }
+            self.allowed_domains.push(normalized);
+            self.allowed_domains.sort();
+        }
+        Ok(())
+    }
+
     /// Removes one saved allowed domain, returning `true` when found.
     pub fn remove_allowed_domain(&mut self, domain: &str) -> bool {
-        let target = domain.trim().to_ascii_lowercase();
+        let target =
+            normalize_network_domain(domain).unwrap_or_else(|| domain.trim().to_ascii_lowercase());
         let before = self.allowed_domains.len();
         self.allowed_domains
             .retain(|existing| existing.to_ascii_lowercase() != target);
@@ -242,14 +273,16 @@ impl WorkspacePermissions {
             )));
         }
         for domain in &self.allowed_domains {
-            let trimmed = domain.trim();
-            if trimmed.is_empty()
-                || trimmed
-                    .chars()
-                    .any(|ch| ch.is_whitespace() || ch.is_control())
-            {
+            let Some(normalized) = normalize_network_domain(domain) else {
                 return Err(unexpected(format!(
                     "workspace permissions file {} contains an invalid allowed_domains entry {:?}",
+                    store_path.display(),
+                    domain
+                )));
+            };
+            if is_explicit_local_network_host(&normalized) {
+                return Err(unexpected(format!(
+                    "workspace permissions file {} must not persist local host {:?}",
                     store_path.display(),
                     domain
                 )));
@@ -380,11 +413,25 @@ impl WorkspacePermissionsStore {
         }
 
         let mut paths_to_save = Vec::new();
+        let mut domains_to_save = Vec::new();
         let mut grant_network = false;
         for capability in request.requested() {
             match capability {
                 RequestedCapability::Network => {
                     grant_network = true;
+                }
+                RequestedCapability::NetworkDomain(domain) => {
+                    let normalized = normalize_network_domain(domain).ok_or_else(|| {
+                        unexpected(format!(
+                            "refusing to persist invalid network domain {domain:?}"
+                        ))
+                    })?;
+                    if is_explicit_local_network_host(&normalized) {
+                        return Err(unexpected(format!(
+                            "refusing to persist local loopback host `{normalized}`"
+                        )));
+                    }
+                    domains_to_save.push(normalized);
                 }
                 RequestedCapability::Path(requested) => {
                     let access = WorkspacePathAccess::from_path_access(requested.access())
@@ -417,6 +464,9 @@ impl WorkspacePermissionsStore {
         self.mutate_for_workspace(workspace, |entry| {
             for (path, access) in paths_to_save {
                 entry.upsert_extra_path(path, access);
+            }
+            for domain in domains_to_save {
+                entry.upsert_allowed_domain(&domain)?;
             }
             if grant_network {
                 entry.network = Some(CapabilityPolicy::Allow);

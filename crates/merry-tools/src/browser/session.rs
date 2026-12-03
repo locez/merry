@@ -1,17 +1,23 @@
 //! Session-scoped headless Chrome/Chromium lifecycle management for browser tools.
 
 use super::{
-    cdp::CdpSession,
+    cdp::{CdpNetworkGuard, CdpSession},
     launcher::{
         BrowserLaunchSpec, BrowserProcessHandle, BrowserProcessLauncher,
         LocalBrowserProcessLauncher, ProcessRunnerBrowserLauncher,
     },
     ws::connect_tcp_ws,
 };
-use merry_runtime::ProcessRunner;
+use merry_runtime::{
+    LiveNetworkAccessPolicy, NetworkAccessDecision, NetworkAccessPolicy, ProcessRunner,
+};
 use serde::Deserialize;
 use serde_json::json;
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex as StdMutex},
+    time::Duration,
+};
 use tempfile::TempDir;
 use tokio::sync::Mutex;
 
@@ -29,6 +35,7 @@ pub struct BrowserConfig {
     pub(crate) viewport_width: u32,
     pub(crate) viewport_height: u32,
     pub(crate) process_launcher: Option<Arc<dyn BrowserProcessLauncher>>,
+    pub(crate) live_network_policy: Option<LiveNetworkAccessPolicy>,
 }
 
 impl Default for BrowserConfig {
@@ -41,6 +48,7 @@ impl Default for BrowserConfig {
             viewport_width: DEFAULT_VIEWPORT_WIDTH,
             viewport_height: DEFAULT_VIEWPORT_HEIGHT,
             process_launcher: None,
+            live_network_policy: None,
         }
     }
 }
@@ -50,6 +58,14 @@ impl BrowserConfig {
     #[must_use]
     pub fn with_allow_local(mut self, allow_local: bool) -> Self {
         self.allow_local = allow_local;
+        self
+    }
+
+    /// Attaches the live unified [`LiveNetworkAccessPolicy`] shared with
+    /// session permissions, workspace `allowed_domains`, and `network` policy.
+    #[must_use]
+    pub fn with_live_network_policy(mut self, policy: LiveNetworkAccessPolicy) -> Self {
+        self.live_network_policy = Some(policy);
         self
     }
 
@@ -110,10 +126,28 @@ impl ActiveBrowserSession {
     }
 }
 
+/// RAII scope installing single-action approved domain grants for one in-flight
+/// `browser_tab` call so the CDP `Fetch` interceptor allows those exact hosts
+/// during the call and clears them on exit.
+pub(crate) struct OnceDomainScope {
+    slot: Arc<StdMutex<Vec<String>>>,
+}
+
+impl Drop for OnceDomainScope {
+    fn drop(&mut self) {
+        self.slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+}
+
 /// Shared session-scoped headless browser manager shared by `browser_tab` and `browser_network`.
 pub struct BrowserSessionManager {
     config: BrowserConfig,
     state: Mutex<Option<ActiveBrowserSession>>,
+    once_approved_domains: Arc<StdMutex<Vec<String>>>,
+    active_authorized_host: StdMutex<Option<String>>,
 }
 
 impl std::fmt::Debug for BrowserSessionManager {
@@ -131,6 +165,8 @@ impl BrowserSessionManager {
         Self {
             config,
             state: Mutex::new(None),
+            once_approved_domains: Arc::new(StdMutex::new(Vec::new())),
+            active_authorized_host: StdMutex::new(None),
         }
     }
 
@@ -142,12 +178,104 @@ impl BrowserSessionManager {
                 cdp: Arc::new(cdp),
                 process: None,
             })),
+            once_approved_domains: Arc::new(StdMutex::new(Vec::new())),
+            active_authorized_host: StdMutex::new(None),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_ws<R, W>(
+        config: BrowserConfig,
+        ws_r: super::ws::WsReader<R>,
+        ws_w: super::ws::WsWriter<W>,
+    ) -> Self
+    where
+        R: tokio::io::AsyncRead + Unpin + Send + 'static,
+        W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let once_approved_domains = Arc::new(StdMutex::new(Vec::new()));
+        let network_guard = CdpNetworkGuard {
+            allow_local: config.allow_local,
+            live_network_policy: config.live_network_policy.clone(),
+            once_domains: Arc::clone(&once_approved_domains),
+        };
+        let cdp = CdpSession::from_ws_with_guard(ws_r, ws_w, Some(network_guard));
+        Self {
+            config,
+            state: Mutex::new(Some(ActiveBrowserSession {
+                cdp: Arc::new(cdp),
+                process: None,
+            })),
+            once_approved_domains,
+            active_authorized_host: StdMutex::new(None),
         }
     }
 
     #[must_use]
     pub(crate) fn config(&self) -> &BrowserConfig {
         &self.config
+    }
+
+    #[must_use]
+    pub(crate) fn network_policy_snapshot(&self) -> Option<NetworkAccessPolicy> {
+        self.config
+            .live_network_policy
+            .as_ref()
+            .map(LiveNetworkAccessPolicy::snapshot)
+    }
+
+    #[must_use]
+    pub(crate) fn effective_allow_local(&self) -> bool {
+        self.config.allow_local
+            && self
+                .network_policy_snapshot()
+                .is_none_or(|policy| policy.allow_local())
+    }
+
+    #[must_use]
+    pub(crate) fn evaluate_data_url_admission(&self) -> NetworkAccessDecision {
+        if self.effective_allow_local() {
+            NetworkAccessDecision::Allow
+        } else {
+            NetworkAccessDecision::Deny
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn evaluate_host_admission(
+        &self,
+        host: &str,
+        once_domains: &[String],
+    ) -> NetworkAccessDecision {
+        match self.network_policy_snapshot() {
+            Some(policy) => policy.evaluate_host(host, once_domains),
+            None => NetworkAccessDecision::Allow,
+        }
+    }
+
+    pub(crate) fn scope_once_domains(&self, domains: &[String]) -> OnceDomainScope {
+        *self
+            .once_approved_domains
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = domains.to_vec();
+        OnceDomainScope {
+            slot: Arc::clone(&self.once_approved_domains),
+        }
+    }
+
+    pub(crate) fn set_active_authorized_host(&self, host: Option<String>) {
+        *self
+            .active_authorized_host
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = host;
+    }
+
+    #[must_use]
+    pub(crate) fn active_authorized_host(&self) -> Option<String> {
+        self.active_authorized_host
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Returns the active CDP session, returning an error if no tab has been opened yet and `auto_launch` is false.
@@ -167,7 +295,12 @@ impl BrowserSessionManager {
                     .to_owned(),
             );
         }
-        let active = launch_headless_browser(&self.config).await?;
+        let network_guard = CdpNetworkGuard {
+            allow_local: self.config.allow_local,
+            live_network_policy: self.config.live_network_policy.clone(),
+            once_domains: Arc::clone(&self.once_approved_domains),
+        };
+        let active = launch_headless_browser(&self.config, network_guard).await?;
         let cdp = Arc::clone(&active.cdp);
         *guard = Some(active);
         Ok(cdp)
@@ -175,6 +308,7 @@ impl BrowserSessionManager {
 
     /// Closes and terminates the active browser session if running.
     pub async fn close(&self) -> bool {
+        self.set_active_authorized_host(None);
         let mut guard = self.state.lock().await;
         let Some(active) = guard.take() else {
             return false;
@@ -199,7 +333,10 @@ struct DevToolsTarget {
     web_socket_debugger_url: Option<String>,
 }
 
-async fn launch_headless_browser(config: &BrowserConfig) -> Result<ActiveBrowserSession, String> {
+async fn launch_headless_browser(
+    config: &BrowserConfig,
+    network_guard: CdpNetworkGuard,
+) -> Result<ActiveBrowserSession, String> {
     let executable = discover_chrome_executable(config.chrome_executable.as_deref())?;
     let profile_dir = tempfile::Builder::new()
         .prefix("merry-browser-")
@@ -226,7 +363,11 @@ async fn launch_headless_browser(config: &BrowserConfig) -> Result<ActiveBrowser
         "about:blank".to_owned(),
     ]);
 
-    let spec = BrowserLaunchSpec { executable, args };
+    let spec = BrowserLaunchSpec {
+        executable,
+        args,
+        profile_dir: Some(profile_dir.path().to_path_buf()),
+    };
     let mut handle = match config.process_launcher.as_ref() {
         Some(launcher) => launcher.launch(spec).await?,
         None => LocalBrowserProcessLauncher.launch(spec).await?,
@@ -250,7 +391,11 @@ async fn launch_headless_browser(config: &BrowserConfig) -> Result<ActiveBrowser
     let page_ws_url =
         discover_or_create_page_ws_url(&ws_browser_url, config.default_timeout).await?;
     let (ws_reader, ws_writer) = connect_tcp_ws(&page_ws_url).await?;
-    let cdp = Arc::new(CdpSession::from_ws(ws_reader, ws_writer));
+    let cdp = Arc::new(CdpSession::from_ws_with_guard(
+        ws_reader,
+        ws_writer,
+        Some(network_guard),
+    ));
 
     let _ = cdp
         .call("Page.enable", json!({}), config.default_timeout)
@@ -261,6 +406,18 @@ async fn launch_headless_browser(config: &BrowserConfig) -> Result<ActiveBrowser
     let _ = cdp
         .call("Network.enable", json!({}), config.default_timeout)
         .await?;
+    // Best-effort enable CDP Fetch request interception so redirects and
+    // sub-requests undergo SSRF + domain-consistency enforcement before
+    // crossing the wire.
+    let _ = cdp
+        .call(
+            "Fetch.enable",
+            json!({
+                "patterns": [{ "urlPattern": "*", "requestStage": "Request" }]
+            }),
+            config.default_timeout,
+        )
+        .await;
     let _ = cdp
         .call(
             "Emulation.setDeviceMetricsOverride",

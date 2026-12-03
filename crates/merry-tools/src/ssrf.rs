@@ -195,17 +195,40 @@ pub fn check_ssrf_for_addrs(
     Ok(())
 }
 
-/// Validates URL scheme, hostname, and resolved IP addresses against SSRF policy.
+/// Synchronously validates URL scheme, hostname syntax, and literal IP
+/// addresses against SSRF policy before any DNS lookup or permission review.
 ///
-/// Returns the validated socket addresses so HTTP callers can pin resolution
-/// or verify each redirect hop cleanly.
-pub async fn check_ssrf_url(url: &url::Url, allow_local: bool) -> Result<Vec<SocketAddr>, String> {
+/// Rejects non-HTTP(S) schemes (such as `file://`), missing hosts/ports, and
+/// literal non-public/cloud-metadata/loopback IPs (unless `allow_local` is true
+/// for an explicit loopback literal).
+pub fn check_ssrf_url_static(url: &url::Url, allow_local: bool) -> Result<(), String> {
     if !matches!(url.scheme(), "http" | "https") {
         return Err(format!(
             "unsupported URL scheme {:?}: only http and https are allowed",
             url.scheme()
         ));
     }
+    let host = url
+        .host_str()
+        .ok_or_else(|| "URL must contain a host".to_owned())?;
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| "URL must specify a valid port".to_owned())?;
+    let unbracketed = strip_brackets(host);
+
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        let addrs = vec![SocketAddr::new(ip, port)];
+        check_ssrf_for_addrs(&addrs, host, allow_local)?;
+    }
+    Ok(())
+}
+
+/// Validates URL scheme, hostname, and resolved IP addresses against SSRF policy.
+///
+/// Returns the validated socket addresses so HTTP callers can pin resolution
+/// or verify each redirect hop cleanly.
+pub async fn check_ssrf_url(url: &url::Url, allow_local: bool) -> Result<Vec<SocketAddr>, String> {
+    check_ssrf_url_static(url, allow_local)?;
     let host = url
         .host_str()
         .ok_or_else(|| "URL must contain a host".to_owned())?;

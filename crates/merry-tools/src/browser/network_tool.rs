@@ -69,7 +69,8 @@ impl BrowserNetworkTool {
     pub fn into_registered_tool(self) -> Result<RegisteredTool, ToolBuildError> {
         let spec = BrowserNetworkInput::tool_spec()?;
         Ok(
-            RegisteredTool::new(spec, Arc::new(self), ToolActionKind::TrustedExternal)
+            RegisteredTool::new(spec, Arc::new(self), ToolActionKind::Network)
+                .with_permissioned_network_lane()
                 .with_parallel_safe_execution(),
         )
     }

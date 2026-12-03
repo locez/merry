@@ -1,10 +1,12 @@
 //! Lightweight HTTP fetcher with dual-gate SSRF protection and HTML-to-Markdown conversion.
 
-use crate::ssrf::{check_ssrf_url, is_explicit_local_host, strip_brackets};
+use crate::ssrf::{check_ssrf_url, check_ssrf_url_static, is_explicit_local_host, strip_brackets};
 use merry_core::{ErrorInfo, PendingToolCall};
 use merry_runtime::{
-    RegisteredTool, ToolActionKind, ToolBuildError, ToolExecutionContext, ToolExecutionError,
-    ToolExecutionOutcome, ToolExecutor, ToolExecutorFuture,
+    LiveNetworkAccessPolicy, NetworkAccessDecision, PermissionedAction, RegisteredTool,
+    RequestedCapability, ToolActionKind, ToolBuildError, ToolExecutionContext, ToolExecutionError,
+    ToolExecutionOutcome, ToolExecutor, ToolExecutorFuture, ToolPermissionRequirement,
+    normalize_network_domain,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -23,12 +25,13 @@ const DEFAULT_MAX_OUTPUT_CHARS: usize = 32_000;
 const MAX_REDIRECTS: usize = 10;
 
 /// Configuration for [`WebFetchTool`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct WebFetchConfig {
     allow_local: bool,
     timeout: Duration,
     max_response_bytes: usize,
     max_output_chars: usize,
+    live_network_policy: Option<LiveNetworkAccessPolicy>,
 }
 
 impl Default for WebFetchConfig {
@@ -38,6 +41,7 @@ impl Default for WebFetchConfig {
             timeout: Duration::from_secs(DEFAULT_TIMEOUT_SECS),
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             max_output_chars: DEFAULT_MAX_OUTPUT_CHARS,
+            live_network_policy: None,
         }
     }
 }
@@ -47,6 +51,14 @@ impl WebFetchConfig {
     #[must_use]
     pub fn with_allow_local(mut self, allow_local: bool) -> Self {
         self.allow_local = allow_local;
+        self
+    }
+
+    /// Attaches the live unified [`LiveNetworkAccessPolicy`] shared with
+    /// session permissions, workspace `allowed_domains`, and `network` policy.
+    #[must_use]
+    pub fn with_live_network_policy(mut self, policy: LiveNetworkAccessPolicy) -> Self {
+        self.live_network_policy = Some(policy);
         self
     }
 
@@ -112,7 +124,8 @@ impl WebFetchTool {
     pub fn into_registered_tool(self) -> Result<RegisteredTool, ToolBuildError> {
         let spec = WebFetchInput::tool_spec()?;
         Ok(
-            RegisteredTool::new(spec, Arc::new(self), ToolActionKind::TrustedExternal)
+            RegisteredTool::new(spec, Arc::new(self), ToolActionKind::Network)
+                .with_permissioned_network_lane()
                 .with_parallel_safe_execution(),
         )
     }
@@ -147,21 +160,25 @@ impl ToolExecutor for WebFetchTool {
             tokio::select! {
                 biased;
                 () = context.cancellation_token().cancelled() => Err(ToolExecutionError::Cancelled),
-                outcome = execute_fetch(&self.config, input) => Ok(outcome),
+                result = execute_fetch(&self.config, input, context.approved_network_domains()) => result,
             }
         })
     }
 }
 
-async fn execute_fetch(config: &WebFetchConfig, input: WebFetchInput) -> ToolExecutionOutcome {
+async fn execute_fetch(
+    config: &WebFetchConfig,
+    input: WebFetchInput,
+    approved_once_domains: &[String],
+) -> Result<ToolExecutionOutcome, ToolExecutionError> {
     let mut url = match Url::parse(input.url.trim()) {
         Ok(url) => url,
         Err(error) => {
-            return web_fetch_failed(
+            return Ok(web_fetch_failed(
                 "web_fetch_invalid_url",
                 format!("invalid URL {:?}: {error}", input.url),
                 None,
-            );
+            ));
         }
     };
 
@@ -172,22 +189,89 @@ async fn execute_fetch(config: &WebFetchConfig, input: WebFetchInput) -> ToolExe
         let _ = url.set_scheme("https");
     }
 
-    let initial_addrs = match check_ssrf_url(&url, config.allow_local).await {
+    let policy_snapshot = config
+        .live_network_policy
+        .as_ref()
+        .map(LiveNetworkAccessPolicy::snapshot);
+    let effective_allow_local = config.allow_local
+        && policy_snapshot
+            .as_ref()
+            .is_none_or(merry_runtime::NetworkAccessPolicy::allow_local);
+
+    // 1. Unbypassable static SSRF checks before any policy prompt or DNS lookup.
+    if let Err(reason) = check_ssrf_url_static(&url, effective_allow_local) {
+        return Ok(web_fetch_failed(
+            "web_fetch_ssrf_blocked",
+            reason,
+            Some(url.as_str()),
+        ));
+    }
+
+    // 2. Unified network & domain admission before issuing DNS or HTTP traffic.
+    if let Some(policy) = policy_snapshot.as_ref()
+        && let Some(raw_host) = url.host_str()
+    {
+        match policy.evaluate_host(raw_host, approved_once_domains) {
+            NetworkAccessDecision::Allow => {}
+            NetworkAccessDecision::Deny => {
+                return Ok(web_fetch_failed(
+                    "web_fetch_network_denied",
+                    format!(
+                        "outbound network access to {:?} is denied by current network policy",
+                        raw_host
+                    ),
+                    Some(url.as_str()),
+                ));
+            }
+            NetworkAccessDecision::RequireReview => {
+                let normalized_host =
+                    normalize_network_domain(raw_host).unwrap_or_else(|| raw_host.to_owned());
+                return Err(ToolExecutionError::permission_required(
+                    ToolPermissionRequirement::new(
+                        PermissionedAction::NetworkUrl {
+                            tool: WEB_FETCH_TOOL.to_owned(),
+                            url: url.to_string(),
+                            host: normalized_host.clone(),
+                        },
+                        vec![RequestedCapability::NetworkDomain(normalized_host)],
+                        Some(format!("Fetch {url}")),
+                    ),
+                ));
+            }
+        }
+    }
+
+    // 3. Full DNS-resolving SSRF gate and pinned connection.
+    let initial_addrs = match check_ssrf_url(&url, effective_allow_local).await {
         Ok(addrs) => addrs,
         Err(reason) => {
-            return web_fetch_failed("web_fetch_ssrf_blocked", reason, Some(url.as_str()));
+            return Ok(web_fetch_failed(
+                "web_fetch_ssrf_blocked",
+                reason,
+                Some(url.as_str()),
+            ));
         }
     };
 
     let client = match build_pinned_client(config, &url, &initial_addrs) {
         Ok(client) => client,
         Err(error) => {
-            return web_fetch_failed("web_fetch_client_error", error, Some(url.as_str()));
+            return Ok(web_fetch_failed(
+                "web_fetch_client_error",
+                error,
+                Some(url.as_str()),
+            ));
         }
     };
 
     let mut current_url = url.clone();
-    let response = match follow_same_host_redirects(&client, config, &mut current_url).await {
+    let response = match follow_same_host_redirects(
+        &client,
+        effective_allow_local,
+        &mut current_url,
+    )
+    .await
+    {
         Ok(RedirectStep::Response(resp)) => resp,
         Ok(RedirectStep::CrossHostRedirect {
             status_code,
@@ -196,9 +280,9 @@ async fn execute_fetch(config: &WebFetchConfig, input: WebFetchInput) -> ToolExe
             let summary = format!(
                 "Stopped at cross-host redirect ({status_code}) from {current_url} to {redirect_url}. Inspect the destination URL and fetch it directly if intended."
             );
-            return ToolExecutionOutcome::succeeded_text(summary);
+            return Ok(ToolExecutionOutcome::succeeded_text(summary));
         }
-        Err(outcome) => return *outcome,
+        Err(outcome) => return Ok(*outcome),
     };
 
     let status_code = response.status().as_u16();
@@ -208,14 +292,17 @@ async fn execute_fetch(config: &WebFetchConfig, input: WebFetchInput) -> ToolExe
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
 
-    let (raw_bytes, body_truncated) = match read_bounded_body(response, config.max_response_bytes)
-        .await
-    {
-        Ok(data) => data,
-        Err(error) => {
-            return web_fetch_failed("web_fetch_read_failed", error, Some(current_url.as_str()));
-        }
-    };
+    let (raw_bytes, body_truncated) =
+        match read_bounded_body(response, config.max_response_bytes).await {
+            Ok(data) => data,
+            Err(error) => {
+                return Ok(web_fetch_failed(
+                    "web_fetch_read_failed",
+                    error,
+                    Some(current_url.as_str()),
+                ));
+            }
+        };
 
     let (title, full_extracted) = format_response_content(&raw_bytes, content_type.as_deref());
     let limit = input
@@ -227,7 +314,11 @@ async fn execute_fetch(config: &WebFetchConfig, input: WebFetchInput) -> ToolExe
 
     if status_code >= 400 {
         let detail = format!("HTTP {status_code} fetching {current_url}\n\n{model_body}");
-        return web_fetch_failed("web_fetch_http_error", detail, Some(current_url.as_str()));
+        return Ok(web_fetch_failed(
+            "web_fetch_http_error",
+            detail,
+            Some(current_url.as_str()),
+        ));
     }
 
     let mut model_summary = format!("URL: {current_url}\nStatus: {status_code}\n");
@@ -240,7 +331,7 @@ async fn execute_fetch(config: &WebFetchConfig, input: WebFetchInput) -> ToolExe
         model_summary.push_str("\n\n[truncated]");
     }
 
-    ToolExecutionOutcome::succeeded_text(model_summary)
+    Ok(ToolExecutionOutcome::succeeded_text(model_summary))
 }
 
 enum RedirectStep {
@@ -253,7 +344,7 @@ enum RedirectStep {
 
 async fn follow_same_host_redirects(
     client: &reqwest::Client,
-    config: &WebFetchConfig,
+    allow_local: bool,
     current_url: &mut Url,
 ) -> Result<RedirectStep, Box<ToolExecutionOutcome>> {
     for hop in 0..=MAX_REDIRECTS {
@@ -286,7 +377,10 @@ async fn follow_same_host_redirects(
                 Some(current_url.as_str()),
             ))
         })?;
-        if !same_host(current_url, &next_url) {
+        let https_downgrade = current_url.scheme() == "https"
+            && next_url.scheme() == "http"
+            && !next_url.host_str().is_some_and(is_explicit_local_host);
+        if !same_host(current_url, &next_url) || https_downgrade {
             return Ok(RedirectStep::CrossHostRedirect {
                 status_code: status.as_u16(),
                 redirect_url: next_url.to_string(),
@@ -299,7 +393,7 @@ async fn follow_same_host_redirects(
                 Some(next_url.as_str()),
             )));
         }
-        if let Err(reason) = check_ssrf_url(&next_url, config.allow_local).await {
+        if let Err(reason) = check_ssrf_url(&next_url, allow_local).await {
             return Err(Box::new(web_fetch_failed(
                 "web_fetch_ssrf_blocked",
                 reason,
@@ -333,11 +427,8 @@ fn build_pinned_client(
 }
 
 fn same_host(a: &Url, b: &Url) -> bool {
-    let normalize = |u: &Url| {
-        u.host_str()
-            .map(|h| h.trim_start_matches("www.").to_ascii_lowercase())
-    };
-    normalize(a).is_some() && normalize(a) == normalize(b)
+    let normalize = |u: &Url| u.host_str().and_then(normalize_network_domain);
+    matches!((normalize(a), normalize(b)), (Some(left), Some(right)) if left == right)
 }
 
 async fn read_bounded_body(
@@ -545,6 +636,146 @@ mod tests {
                 .contains("https://other.example.com/target")
         );
 
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn web_fetch_enforces_live_network_policy_domain_grants_and_ssrf_floor() {
+        use merry_core::CapabilityPolicy;
+        use merry_runtime::{
+            LiveNetworkAccessPolicy, NetworkAccessPolicy, PermissionedAction,
+            ProcessSessionPermissions, RequestedCapability, ToolExecutionError,
+        };
+
+        // 1. network = "deny" hard-denies external domains before review (and without DNS).
+        let deny_policy =
+            LiveNetworkAccessPolicy::new(NetworkAccessPolicy::new(CapabilityPolicy::Deny, true));
+        let deny_tool =
+            WebFetchTool::new(WebFetchConfig::default().with_live_network_policy(deny_policy));
+        let denied = deny_tool
+            .execute(
+                test_call(json!({"url": "https://docs.rs/serde"})),
+                ToolExecutionContext::new(CancellationToken::new()),
+            )
+            .await
+            .expect("network deny returns failed outcome without review");
+        assert_eq!(denied.status(), ToolCallResultStatus::Failed);
+        assert_eq!(
+            denied.diagnostic().expect("diag").code(),
+            "web_fetch_network_denied"
+        );
+
+        // 2. network = "ask" triggers structured domain-level PermissionRequired.
+        let session_permissions = ProcessSessionPermissions::new();
+        let ask_policy = LiveNetworkAccessPolicy::new(
+            NetworkAccessPolicy::new(CapabilityPolicy::Ask, true)
+                .with_session_permissions(session_permissions.view()),
+        );
+        let ask_tool = WebFetchTool::new(
+            WebFetchConfig::default().with_live_network_policy(ask_policy.clone()),
+        );
+        let err = ask_tool
+            .execute(
+                test_call(json!({"url": "https://Docs.RS/serde"})),
+                ToolExecutionContext::new(CancellationToken::new()),
+            )
+            .await
+            .expect_err("ask policy should require domain approval");
+        match err {
+            ToolExecutionError::PermissionRequired(requirement) => {
+                assert_eq!(
+                    requirement.action(),
+                    &PermissionedAction::NetworkUrl {
+                        tool: WEB_FETCH_TOOL.to_owned(),
+                        url: "https://docs.rs/serde".to_owned(),
+                        host: "docs.rs".to_owned(),
+                    }
+                );
+                assert_eq!(
+                    requirement.requested(),
+                    &[RequestedCapability::NetworkDomain("docs.rs".to_owned())]
+                );
+            }
+            other => panic!("expected PermissionRequired, got {other:?}"),
+        }
+
+        // 3. Exact hostname match only: approving docs.rs does NOT approve www.docs.rs.
+        session_permissions
+            .retain_domain_grants(["docs.rs".to_owned()])
+            .expect("domain grant recorded");
+        let www_err = ask_tool
+            .execute(
+                test_call(json!({"url": "https://www.docs.rs/serde"})),
+                ToolExecutionContext::new(CancellationToken::new()),
+            )
+            .await
+            .expect_err("www.docs.rs must not inherit docs.rs grant");
+        assert!(matches!(www_err, ToolExecutionError::PermissionRequired(_)));
+
+        // 4. SSRF floor cannot be bypassed even when network = "allow".
+        let allow_policy =
+            LiveNetworkAccessPolicy::new(NetworkAccessPolicy::new(CapabilityPolicy::Allow, true));
+        let allow_tool =
+            WebFetchTool::new(WebFetchConfig::default().with_live_network_policy(allow_policy));
+        for blocked_url in [
+            "file:///etc/passwd",
+            "http://169.254.169.254/latest/meta-data",
+            "http://10.0.0.1/secret",
+        ] {
+            let outcome = allow_tool
+                .execute(
+                    test_call(json!({"url": blocked_url})),
+                    ToolExecutionContext::new(CancellationToken::new()),
+                )
+                .await
+                .expect("ssrf returns failed outcome");
+            assert_eq!(outcome.status(), ToolCallResultStatus::Failed);
+            assert!(
+                matches!(
+                    outcome.diagnostic().expect("diag").code(),
+                    "web_fetch_ssrf_blocked" | "web_fetch_invalid_url"
+                ),
+                "unexpected code for {blocked_url}: {:?}",
+                outcome.diagnostic()
+            );
+        }
+
+        // 5. allow_local = true still permits explicit loopback even when network = "deny".
+        let app = Router::new().route("/ping", get(|| async { Html("<h1>pong</h1>") }));
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve");
+        });
+        let local_ok = deny_tool
+            .execute(
+                test_call(json!({"url": format!("http://127.0.0.1:{}/ping", addr.port())})),
+                ToolExecutionContext::new(CancellationToken::new()),
+            )
+            .await
+            .expect("loopback stays allowed when allow_local=true");
+        assert_eq!(local_ok.status(), ToolCallResultStatus::Succeeded);
+        assert!(local_ok.content().as_str().contains("pong"));
+
+        // 6. Disabling allow_local in the live network policy blocks loopback.
+        let no_local_policy =
+            LiveNetworkAccessPolicy::new(NetworkAccessPolicy::new(CapabilityPolicy::Allow, false));
+        let no_local_tool =
+            WebFetchTool::new(WebFetchConfig::default().with_live_network_policy(no_local_policy));
+        let local_blocked = no_local_tool
+            .execute(
+                test_call(json!({"url": format!("http://127.0.0.1:{}/ping", addr.port())})),
+                ToolExecutionContext::new(CancellationToken::new()),
+            )
+            .await
+            .expect("loopback denied when allow_local=false");
+        assert_eq!(local_blocked.status(), ToolCallResultStatus::Failed);
+        assert_eq!(
+            local_blocked.diagnostic().expect("diag").code(),
+            "web_fetch_ssrf_blocked"
+        );
         server.abort();
     }
 }

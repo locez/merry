@@ -37,6 +37,7 @@ mod interactive;
 mod memory;
 mod model_completion;
 mod model_config;
+mod network_policy;
 mod permission;
 mod plan;
 mod process;
@@ -111,6 +112,10 @@ pub use merry_core::{
     ToolOutputPreview, ToolOutputStream, ToolSpec,
 };
 pub use model_config::RuntimeModelRole;
+pub use network_policy::{
+    LiveNetworkAccessPolicy, NetworkAccessDecision, NetworkAccessPolicy,
+    is_explicit_local_network_host, normalize_network_domain,
+};
 pub use permission::{
     ActivePermissionGrants, ChannelPermissionAdmissionSource, HostFallbackReason, HostIntegration,
     MAX_PERMISSION_USER_NOTE_BYTES, MAX_SESSION_REVIEW_GUIDANCE, PermissionActor,

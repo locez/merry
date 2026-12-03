@@ -258,6 +258,7 @@ pub struct RuntimeProfile {
     registered_tools: Vec<RegisteredTool>,
     allow_bridge_tools: bool,
     allow_low_risk_apply_patches: bool,
+    allow_permissioned_network_tools: bool,
     low_risk_process_runner: Option<Arc<dyn ProcessRunner>>,
     read_only_shell_process_runner: Option<Arc<dyn ProcessRunner>>,
     accepted_local_workspace_process_runner: Option<AcceptedLocalWorkspaceProcessRunnerProfile>,
@@ -332,6 +333,12 @@ impl RuntimeProfile {
     #[must_use]
     pub const fn allow_low_risk_apply_patches(&self) -> bool {
         self.allow_low_risk_apply_patches
+    }
+
+    /// Returns whether registered permissioned network tools are allowed.
+    #[must_use]
+    pub const fn allow_permissioned_network_tools(&self) -> bool {
+        self.allow_permissioned_network_tools
     }
 
     /// Returns the low-risk process action runner.
@@ -416,6 +423,7 @@ impl RuntimeProfile {
             registered_tools: self.registered_tools,
             allow_bridge_tools: self.allow_bridge_tools,
             allow_low_risk_apply_patches: self.allow_low_risk_apply_patches,
+            allow_permissioned_network_tools: self.allow_permissioned_network_tools,
             low_risk_process_runner: self.low_risk_process_runner,
             read_only_shell_process_runner: self.read_only_shell_process_runner,
             accepted_local_workspace_process_runner: self.accepted_local_workspace_process_runner,
@@ -442,6 +450,7 @@ pub(crate) struct RuntimeProfileParts {
     pub(crate) registered_tools: Vec<RegisteredTool>,
     pub(crate) allow_bridge_tools: bool,
     pub(crate) allow_low_risk_apply_patches: bool,
+    pub(crate) allow_permissioned_network_tools: bool,
     pub(crate) low_risk_process_runner: Option<Arc<dyn ProcessRunner>>,
     pub(crate) read_only_shell_process_runner: Option<Arc<dyn ProcessRunner>>,
     pub(crate) accepted_local_workspace_process_runner:
@@ -469,6 +478,7 @@ pub struct RuntimeProfileBuilder {
     registered_tools: Vec<RegisteredTool>,
     allow_bridge_tools: bool,
     allow_low_risk_apply_patches: bool,
+    allow_permissioned_network_tools: bool,
     low_risk_process_runner: Option<Arc<dyn ProcessRunner>>,
     read_only_shell_process_runner: Option<Arc<dyn ProcessRunner>>,
     accepted_local_workspace_process_runner: Option<AcceptedLocalWorkspaceProcessRunnerProfile>,
@@ -497,6 +507,7 @@ impl RuntimeProfileBuilder {
             registered_tools: Vec::new(),
             allow_bridge_tools: false,
             allow_low_risk_apply_patches: false,
+            allow_permissioned_network_tools: false,
             low_risk_process_runner: None,
             read_only_shell_process_runner: None,
             accepted_local_workspace_process_runner: None,
@@ -571,6 +582,13 @@ impl RuntimeProfileBuilder {
     #[must_use]
     pub fn allow_low_risk_apply_patches(mut self) -> Self {
         self.allow_low_risk_apply_patches = true;
+        self
+    }
+
+    /// Allows registered tools opted into the unified runtime network-admission lane.
+    #[must_use]
+    pub fn allow_permissioned_network_tools(mut self) -> Self {
+        self.allow_permissioned_network_tools = true;
         self
     }
 
@@ -702,6 +720,7 @@ impl RuntimeProfileBuilder {
             registered_tools: self.registered_tools,
             allow_bridge_tools: self.allow_bridge_tools,
             allow_low_risk_apply_patches: self.allow_low_risk_apply_patches,
+            allow_permissioned_network_tools: self.allow_permissioned_network_tools,
             low_risk_process_runner: self.low_risk_process_runner,
             read_only_shell_process_runner: self.read_only_shell_process_runner,
             accepted_local_workspace_process_runner: self.accepted_local_workspace_process_runner,

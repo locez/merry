@@ -26,7 +26,24 @@ use std::{
 use crate::process_runner::{WorkspaceProcessEnvironment, process_current_dir};
 use crate::resolve_host_path;
 
+mod browser;
 mod seatbelt;
+
+pub use browser::BrowserSandboxProfile;
+
+pub(crate) async fn spawn_sandboxed_browser(
+    executable: &Path,
+    args: &[String],
+    profile_dir: &Path,
+    denied_paths: &[PathBuf],
+    env_isolation: &crate::ProcessEnvIsolation,
+) -> Result<tokio::process::Child, ProcessRunnerError> {
+    BrowserSandboxProfile::new(executable, profile_dir)
+        .with_env_isolation(env_isolation.clone())
+        .with_denied_paths(denied_paths.iter().cloned())
+        .spawn(args)
+        .await
+}
 
 const HELPER_ENV: &str = "MERRY_SANDBOX_HELPER";
 const POLICY_ENV: &str = "MERRY_SANDBOX_POLICY";

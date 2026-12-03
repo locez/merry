@@ -8,6 +8,7 @@
 
 mod backend;
 mod baseline;
+mod browser_spawner;
 mod callback_runner;
 #[cfg(all(feature = "sandbox", any(target_os = "linux", target_os = "macos")))]
 mod confinement;
@@ -23,11 +24,14 @@ pub use backend::{
     LiveProcessBackend, LocalProcessBackend, UnrestrictedPermissionedProcessRunnerFactory,
 };
 pub use baseline::{default_development_path_rules, default_development_path_rules_with_env};
+pub use browser_spawner::BrowserProcessSpawner;
 pub use callback_runner::{
     CallbackBackgroundSupervisor, CallbackProcessExecutor, CallbackProcessOutput,
     CallbackProcessRequest, CallbackProcessResponder, CallbackProcessRunner,
     CallbackProcessTerminalStatus,
 };
+#[cfg(all(feature = "sandbox", any(target_os = "linux", target_os = "macos")))]
+pub use confinement::BrowserSandboxProfile;
 pub use confinement::{probe_workspace_sandbox, sandbox_helper_main, sandbox_helper_requested};
 pub use gpg::GpgAgentSockets;
 pub use host_path::resolve_host_path;
@@ -117,6 +121,12 @@ pub struct ProcessSession {
     static_path_rules: Vec<PathAccessRule>,
     workspace_writable: bool,
     live_access_policy: Option<merry_runtime::LiveWorkspaceAccessPolicy>,
+    network_policy: CapabilityPolicy,
+    allowed_domains: Vec<String>,
+    browser_allow_local: bool,
+    live_network_policy: Option<merry_runtime::LiveNetworkAccessPolicy>,
+    live_sandbox_mode: Option<Arc<std::sync::RwLock<ProcessBackendMode>>>,
+    env_isolation: ProcessEnvIsolation,
 }
 
 impl ProcessSession {
@@ -141,6 +151,12 @@ impl ProcessSession {
             static_path_rules: Vec::new(),
             workspace_writable: true,
             live_access_policy: None,
+            network_policy: CapabilityPolicy::Ask,
+            allowed_domains: Vec::new(),
+            browser_allow_local: true,
+            live_network_policy: None,
+            live_sandbox_mode: None,
+            env_isolation: ProcessEnvIsolation::default(),
         }
     }
 
@@ -182,6 +198,52 @@ impl ProcessSession {
         policy: merry_runtime::LiveWorkspaceAccessPolicy,
     ) -> Self {
         self.live_access_policy = Some(policy);
+        self
+    }
+
+    /// Attaches static outbound network and browser-local policy inputs backing
+    /// this session so in-process web/browser tools share the same rules.
+    #[must_use]
+    pub fn with_network_policy_inputs(
+        mut self,
+        network_policy: CapabilityPolicy,
+        allowed_domains: Vec<String>,
+        browser_allow_local: bool,
+    ) -> Self {
+        self.network_policy = network_policy;
+        self.allowed_domains = allowed_domains;
+        self.browser_allow_local = browser_allow_local;
+        self
+    }
+
+    /// Attaches a live network access-policy handle shared with a
+    /// [`LiveProcessBackend`] so mid-session network/domain changes update
+    /// `web_fetch`, `browser_tab`, and `browser_network` atomically.
+    #[must_use]
+    pub fn with_live_network_policy(
+        mut self,
+        policy: merry_runtime::LiveNetworkAccessPolicy,
+    ) -> Self {
+        self.live_network_policy = Some(policy);
+        self
+    }
+
+    /// Attaches a live sandbox-mode handle shared with a [`LiveProcessBackend`]
+    /// so browser launches follow live `workspace` <-> `off` toggles.
+    #[must_use]
+    pub fn with_live_sandbox_mode(
+        mut self,
+        mode: Arc<std::sync::RwLock<ProcessBackendMode>>,
+    ) -> Self {
+        self.live_sandbox_mode = Some(mode);
+        self
+    }
+
+    /// Attaches the environment isolation policy stripped from browser and
+    /// child processes spawned under this session.
+    #[must_use]
+    pub fn with_env_isolation(mut self, env_isolation: ProcessEnvIsolation) -> Self {
+        self.env_isolation = env_isolation;
         self
     }
 
@@ -260,6 +322,70 @@ impl ProcessSession {
                 self.workspace_access_policy(workspace_root, workspace_writable),
             ))
         }
+    }
+
+    /// Builds a unified [`merry_runtime::NetworkAccessPolicy`] sharing this
+    /// session's configured `network` policy, `browser.allow_local`, workspace
+    /// `allowed_domains`, and live session-scoped domain/network grants.
+    #[must_use]
+    pub fn network_access_policy(&self) -> merry_runtime::NetworkAccessPolicy {
+        let mut policy =
+            merry_runtime::NetworkAccessPolicy::new(self.network_policy, self.browser_allow_local)
+                .with_allowed_domains(&self.allowed_domains);
+        if let Some(view) = self.permission_view.clone() {
+            policy = policy.with_session_permissions(view);
+        }
+        policy
+    }
+
+    /// Returns the live [`merry_runtime::LiveNetworkAccessPolicy`] backing
+    /// this session.
+    #[must_use]
+    pub fn live_network_access_policy(&self) -> merry_runtime::LiveNetworkAccessPolicy {
+        if let Some(live) = &self.live_network_policy {
+            return live.clone();
+        }
+        merry_runtime::LiveNetworkAccessPolicy::new(self.network_access_policy())
+    }
+
+    /// Returns a live handle reflecting whether this session currently runs in
+    /// isolated workspace sandbox mode or unrestricted host mode.
+    #[must_use]
+    pub fn live_sandbox_mode(&self) -> Arc<std::sync::RwLock<ProcessBackendMode>> {
+        if let Some(live) = &self.live_sandbox_mode {
+            return Arc::clone(live);
+        }
+        let mode = match self.admission.sandbox_profile() {
+            merry_runtime::LocalWorkspaceProcessSandboxProfile::Host => ProcessBackendMode::Host,
+            _ => ProcessBackendMode::Isolated,
+        };
+        Arc::new(std::sync::RwLock::new(mode))
+    }
+
+    /// Returns Merry built-in `ProductPrivate` paths (such as `providers/` and
+    /// `MERRY_API_KEY_FILE`) configured on this session.
+    #[must_use]
+    pub fn product_private_paths(&self) -> Vec<PathBuf> {
+        self.static_path_rules
+            .iter()
+            .filter(|rule| {
+                rule.access() == PathAccess::Deny
+                    && rule.source() == PathAccessRuleSource::ProductPrivate
+            })
+            .map(|rule| resolve_host_path(rule.path()))
+            .collect()
+    }
+
+    /// Creates a desktop headless browser spawner bound to this session's live
+    /// sandbox mode, private-path deny list, and environment isolation policy.
+    #[must_use]
+    pub fn browser_spawner(&self, workspace_root: impl Into<PathBuf>) -> BrowserProcessSpawner {
+        BrowserProcessSpawner::new(
+            self.live_sandbox_mode(),
+            workspace_root.into(),
+            self.product_private_paths(),
+            self.env_isolation.clone(),
+        )
     }
 }
 
@@ -398,6 +524,10 @@ pub struct ProcessBackendOptions {
     pub(crate) path_rules: Vec<PathAccessRule>,
     /// Three-state policy for outbound network capability (`deny`, `ask`, `allow`).
     pub(crate) network_policy: CapabilityPolicy,
+    /// Workspace-persisted exact external hostnames allowed for web/browser tools.
+    pub(crate) allowed_domains: Vec<String>,
+    /// Whether explicit local loopback/data browser targets are allowed without review.
+    pub(crate) browser_allow_local: bool,
     /// When false, the workspace itself is readable and not writable.
     pub(crate) workspace_writable: bool,
     /// Host integrations pre-authorized (`allow`) by the embedding application.
@@ -416,6 +546,8 @@ impl Default for ProcessBackendOptions {
         Self {
             path_rules: Vec::new(),
             network_policy: CapabilityPolicy::Ask,
+            allowed_domains: Vec::new(),
+            browser_allow_local: true,
             workspace_writable: true,
             host_integrations: Vec::new(),
             denied_host_integrations: Vec::new(),
@@ -496,6 +628,25 @@ impl ProcessBackendOptions {
     #[must_use]
     pub fn with_network_policy(mut self, policy: CapabilityPolicy) -> Self {
         self.network_policy = policy;
+        self
+    }
+
+    /// Sets workspace-persisted exact allowed domains for web/browser tools.
+    #[must_use]
+    pub fn with_allowed_domains<I, S>(mut self, domains: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.allowed_domains = domains.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Sets whether explicit local browser targets (`localhost`, `127.0.0.1`,
+    /// `::1`, `data:text/html`) are permitted without permission review.
+    #[must_use]
+    pub fn with_browser_allow_local(mut self, allow_local: bool) -> Self {
+        self.browser_allow_local = allow_local;
         self
     }
 
@@ -600,6 +751,18 @@ impl ProcessBackendOptions {
     #[must_use]
     pub const fn network_policy(&self) -> CapabilityPolicy {
         self.network_policy
+    }
+
+    /// Returns workspace-persisted allowed domains for web/browser tools.
+    #[must_use]
+    pub fn allowed_domains(&self) -> &[String] {
+        &self.allowed_domains
+    }
+
+    /// Returns whether local browser targets are allowed without review.
+    #[must_use]
+    pub const fn browser_allow_local(&self) -> bool {
+        self.browser_allow_local
     }
 
     /// Returns whether isolated sessions allow network requests (`ask` or `allow`).

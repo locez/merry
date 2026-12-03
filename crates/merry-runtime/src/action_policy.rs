@@ -181,6 +181,19 @@ impl ActionPolicyDecision {
         )
     }
 
+    /// Allows a permissioned network tool (`web_fetch`, `browser_tab`,
+    /// `browser_network`) whose executor enforces SSRF + [`crate::LiveNetworkAccessPolicy`]
+    /// and escalates unapproved external domains through runtime review.
+    #[must_use]
+    pub(crate) const fn allow_permissioned_network_action() -> Self {
+        Self::new(
+            ToolActionKind::Network,
+            ActionRiskTier::Network,
+            ActionPolicyDisposition::Allow,
+            false,
+        )
+    }
+
     /// Allows a registered tool in explicit fully trusted mode.
     pub(crate) fn allow_fully_trusted_action(action_kind: ToolActionKind) -> Self {
         let risk_tier = if action_kind == ToolActionKind::Network {

@@ -1,6 +1,8 @@
 //! Async Chrome DevTools Protocol (CDP) JSON-RPC client and telemetry ring buffers.
 
 use super::ws::{WsMessage, WsReader, WsWriter};
+use crate::ssrf::{check_ssrf_url, check_ssrf_url_static, validate_browser_data_url};
+use merry_runtime::{LiveNetworkAccessPolicy, NetworkAccessDecision, normalize_network_domain};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -16,9 +18,12 @@ use tokio::{
     sync::{mpsc, oneshot},
     task::JoinHandle,
 };
+use url::Url;
 
 const MAX_CONSOLE_ENTRIES: usize = 200;
 const MAX_NETWORK_ENTRIES: usize = 200;
+const FETCH_PAUSE_QUEUE_CAPACITY: usize = 256;
+const FETCH_SSRF_DNS_TIMEOUT: Duration = Duration::from_secs(5);
 
 type CdpPending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
 
@@ -145,27 +150,83 @@ enum OutgoingCommand {
     Close,
 }
 
+/// Reason a browser document navigation or redirect was intercepted by CDP.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BlockedNavigationReason {
+    /// Blocked by unbypassable SSRF or `data:` validation.
+    Ssrf(String),
+    /// Hard-denied by configured `network = "deny"` or `allow_local = false`.
+    NetworkDenied(String),
+    /// Redirected/navigated to an unapproved external domain requiring approval.
+    RequireReview { host: String },
+}
+
+/// Captured intercepted document navigation/redirect reported back to `browser_tab`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BlockedNavigation {
+    pub(crate) url: String,
+    pub(crate) reason: BlockedNavigationReason,
+}
+
+/// Shared network admission guard installed on a [`CdpSession`] to inspect
+/// `Fetch.requestPaused` events for SSRF and domain consistency.
+#[derive(Clone)]
+pub(crate) struct CdpNetworkGuard {
+    pub(crate) allow_local: bool,
+    pub(crate) live_network_policy: Option<LiveNetworkAccessPolicy>,
+    pub(crate) once_domains: Arc<Mutex<Vec<String>>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FetchRequestPausedParams {
+    #[serde(deserialize_with = "deserialize_lenient_string")]
+    request_id: String,
+    request: CdpRequestPayload,
+    #[serde(default)]
+    resource_type: Option<String>,
+}
+
 /// Active multiplexed CDP session.
 pub(crate) struct CdpSession {
-    next_id: AtomicU64,
+    next_id: Arc<AtomicU64>,
     closed: Arc<AtomicBool>,
     outgoing_tx: mpsc::Sender<OutgoingCommand>,
     pending: CdpPending,
     telemetry: Arc<Mutex<TelemetryState>>,
+    blocked_navigation: Arc<Mutex<Option<BlockedNavigation>>>,
     tasks: Vec<JoinHandle<()>>,
 }
 
 impl CdpSession {
     /// Starts the CDP multiplex tasks over an established WebSocket connection.
-    pub(crate) fn from_ws<R, W>(mut ws_reader: WsReader<R>, mut ws_writer: WsWriter<W>) -> Self
+    #[cfg(test)]
+    pub(crate) fn from_ws<R, W>(ws_reader: WsReader<R>, ws_writer: WsWriter<W>) -> Self
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        Self::from_ws_with_guard(ws_reader, ws_writer, None)
+    }
+
+    /// Starts the CDP multiplex tasks with an optional async `Fetch.requestPaused`
+    /// network/SSRF guard.
+    pub(crate) fn from_ws_with_guard<R, W>(
+        mut ws_reader: WsReader<R>,
+        mut ws_writer: WsWriter<W>,
+        network_guard: Option<CdpNetworkGuard>,
+    ) -> Self
     where
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
         let (outgoing_tx, mut outgoing_rx) = mpsc::channel::<OutgoingCommand>(64);
+        let next_id = Arc::new(AtomicU64::new(1));
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let telemetry = Arc::new(Mutex::new(TelemetryState::default()));
+        let blocked_navigation = Arc::new(Mutex::new(None));
         let closed = Arc::new(AtomicBool::new(false));
+        let mut tasks = Vec::with_capacity(3);
 
         let writer_closed = Arc::clone(&closed);
         let writer_handle = tokio::spawn(async move {
@@ -189,16 +250,49 @@ impl CdpSession {
             }
             writer_closed.store(true, Ordering::SeqCst);
         });
+        tasks.push(writer_handle);
+
+        let fetch_tx = if let Some(guard) = network_guard {
+            let (tx, mut rx) =
+                mpsc::channel::<FetchRequestPausedParams>(FETCH_PAUSE_QUEUE_CAPACITY);
+            let worker_outgoing = outgoing_tx.clone();
+            let worker_next_id = Arc::clone(&next_id);
+            let worker_blocked = Arc::clone(&blocked_navigation);
+            let worker_handle = tokio::spawn(async move {
+                while let Some(paused) = rx.recv().await {
+                    handle_paused_fetch_request(
+                        paused,
+                        &guard,
+                        &worker_outgoing,
+                        &worker_next_id,
+                        &worker_blocked,
+                    )
+                    .await;
+                }
+            });
+            tasks.push(worker_handle);
+            Some(tx)
+        } else {
+            None
+        };
 
         let reader_pending = Arc::clone(&pending);
         let reader_telemetry = Arc::clone(&telemetry);
         let reader_closed = Arc::clone(&closed);
         let reader_outgoing = outgoing_tx.clone();
+        let reader_next_id = Arc::clone(&next_id);
         let reader_handle = tokio::spawn(async move {
             loop {
                 match ws_reader.next_message().await {
                     Ok(WsMessage::Text(text)) => {
-                        handle_cdp_message(&text, &reader_pending, &reader_telemetry);
+                        handle_cdp_message(
+                            &text,
+                            &reader_pending,
+                            &reader_telemetry,
+                            fetch_tx.as_ref(),
+                            &reader_outgoing,
+                            &reader_next_id,
+                        );
                     }
                     Ok(WsMessage::Ping(payload)) => {
                         let _ = reader_outgoing.try_send(OutgoingCommand::Pong(payload));
@@ -215,15 +309,34 @@ impl CdpSession {
                 let _ = tx.send(Err("CDP WebSocket connection closed".to_owned()));
             }
         });
+        tasks.push(reader_handle);
 
         Self {
-            next_id: AtomicU64::new(1),
+            next_id,
             closed,
             outgoing_tx,
             pending,
             telemetry,
-            tasks: vec![writer_handle, reader_handle],
+            blocked_navigation,
+            tasks,
         }
+    }
+
+    /// Takes the latest blocked document navigation/redirect recorded by the
+    /// `Fetch.requestPaused` guard, if any.
+    pub(crate) fn take_blocked_navigation(&self) -> Option<BlockedNavigation> {
+        self.blocked_navigation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    /// Clears any previously recorded blocked navigation before a new action.
+    pub(crate) fn clear_blocked_navigation(&self) {
+        *self
+            .blocked_navigation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     pub(crate) fn is_closed(&self) -> bool {
@@ -348,7 +461,14 @@ struct CdpRpcError {
     message: String,
 }
 
-fn handle_cdp_message(raw: &str, pending: &CdpPending, telemetry: &Arc<Mutex<TelemetryState>>) {
+fn handle_cdp_message(
+    raw: &str,
+    pending: &CdpPending,
+    telemetry: &Arc<Mutex<TelemetryState>>,
+    fetch_tx: Option<&mpsc::Sender<FetchRequestPausedParams>>,
+    outgoing: &mpsc::Sender<OutgoingCommand>,
+    next_id: &AtomicU64,
+) {
     let Ok(msg) = serde_json::from_str::<CdpInbound>(raw) else {
         return;
     };
@@ -370,7 +490,185 @@ fn handle_cdp_message(raw: &str, pending: &CdpPending, telemetry: &Arc<Mutex<Tel
     }
 
     if let (Some(method), Some(params)) = (msg.method, msg.params) {
+        if method == "Fetch.requestPaused"
+            && let Some(tx) = fetch_tx
+        {
+            match serde_json::from_value::<FetchRequestPausedParams>(params.clone()) {
+                Ok(paused) => {
+                    if let Err(err) = tx.try_send(paused) {
+                        let dropped = match err {
+                            mpsc::error::TrySendError::Full(paused)
+                            | mpsc::error::TrySendError::Closed(paused) => paused,
+                        };
+                        let cmd = fetch_fail_request_command(next_id, &dropped.request_id);
+                        let _ = outgoing.try_send(OutgoingCommand::Text(cmd));
+                    }
+                }
+                Err(_) => {
+                    // Fail closed without stalling Chromium when a paused event
+                    // carries an unexpected shape.
+                    if let Some(request_id) = extract_lenient_request_id(&params) {
+                        let cmd = fetch_fail_request_command(next_id, &request_id);
+                        let _ = outgoing.try_send(OutgoingCommand::Text(cmd));
+                    }
+                }
+            }
+            return;
+        }
         record_cdp_event(&method, params, telemetry);
+    }
+}
+
+fn fetch_fail_request_command(next_id: &AtomicU64, request_id: &str) -> String {
+    let id = next_id.fetch_add(1, Ordering::Relaxed);
+    json!({
+        "id": id,
+        "method": "Fetch.failRequest",
+        "params": {
+            "requestId": request_id,
+            "errorReason": "BlockedByClient",
+        },
+    })
+    .to_string()
+}
+
+fn extract_lenient_request_id(params: &Value) -> Option<String> {
+    match params.get("requestId")? {
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+async fn handle_paused_fetch_request(
+    paused: FetchRequestPausedParams,
+    guard: &CdpNetworkGuard,
+    outgoing: &mpsc::Sender<OutgoingCommand>,
+    next_id: &AtomicU64,
+    blocked_navigation: &Arc<Mutex<Option<BlockedNavigation>>>,
+) {
+    let is_document = paused
+        .resource_type
+        .as_deref()
+        .is_some_and(|kind| kind.eq_ignore_ascii_case("document"));
+    let url_str = paused.request.url.trim();
+
+    let block_reason = evaluate_cdp_fetch_url(url_str, is_document, guard).await;
+    let id = next_id.fetch_add(1, Ordering::Relaxed);
+    let command = match block_reason {
+        None => json!({
+            "id": id,
+            "method": "Fetch.continueRequest",
+            "params": { "requestId": paused.request_id },
+        }),
+        Some(reason) => {
+            if is_document {
+                let mut slot = blocked_navigation
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if slot.is_none() {
+                    *slot = Some(BlockedNavigation {
+                        url: url_str.to_owned(),
+                        reason,
+                    });
+                }
+            }
+            json!({
+                "id": id,
+                "method": "Fetch.failRequest",
+                "params": {
+                    "requestId": paused.request_id,
+                    "errorReason": "BlockedByClient",
+                },
+            })
+        }
+    };
+    let _ = outgoing
+        .send(OutgoingCommand::Text(command.to_string()))
+        .await;
+}
+
+async fn evaluate_cdp_fetch_url(
+    raw_url: &str,
+    is_document: bool,
+    guard: &CdpNetworkGuard,
+) -> Option<BlockedNavigationReason> {
+    if raw_url.eq_ignore_ascii_case("about:blank") || raw_url.eq_ignore_ascii_case("about:srcdoc") {
+        return None;
+    }
+    let parsed = match Url::parse(raw_url) {
+        Ok(url) => url,
+        Err(error) => {
+            return Some(BlockedNavigationReason::Ssrf(format!(
+                "invalid browser request URL {raw_url:?}: {error}"
+            )));
+        }
+    };
+    let policy_snapshot = guard
+        .live_network_policy
+        .as_ref()
+        .map(LiveNetworkAccessPolicy::snapshot);
+    let effective_allow_local = guard.allow_local
+        && policy_snapshot
+            .as_ref()
+            .is_none_or(merry_runtime::NetworkAccessPolicy::allow_local);
+
+    if parsed.scheme() == "data" {
+        if let Err(reason) = validate_browser_data_url(raw_url) {
+            return Some(BlockedNavigationReason::Ssrf(reason));
+        }
+        if !effective_allow_local {
+            return Some(BlockedNavigationReason::NetworkDenied(
+                "local browser data: documents are disabled by browser.allow_local".to_owned(),
+            ));
+        }
+        return None;
+    }
+
+    if let Err(reason) = check_ssrf_url_static(&parsed, effective_allow_local) {
+        return Some(BlockedNavigationReason::Ssrf(reason));
+    }
+
+    if let Some(policy) = policy_snapshot.as_ref()
+        && let Some(raw_host) = parsed.host_str()
+    {
+        let once_domains = guard
+            .once_domains
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        match policy.evaluate_host(raw_host, &once_domains) {
+            NetworkAccessDecision::Allow => {}
+            NetworkAccessDecision::Deny => {
+                return Some(BlockedNavigationReason::NetworkDenied(format!(
+                    "outbound browser navigation to {raw_host:?} is denied by current network policy"
+                )));
+            }
+            NetworkAccessDecision::RequireReview => {
+                // By design, under `network = "ask"` only top-level `Document`
+                // navigations/redirects require domain approval; subresources
+                // on an already-authorized page proceed after passing SSRF and
+                // explicit `network = "deny"` floors to avoid CDN prompt fatigue.
+                if is_document {
+                    let host =
+                        normalize_network_domain(raw_host).unwrap_or_else(|| raw_host.to_owned());
+                    return Some(BlockedNavigationReason::RequireReview { host });
+                }
+            }
+        }
+    }
+
+    match tokio::time::timeout(
+        FETCH_SSRF_DNS_TIMEOUT,
+        check_ssrf_url(&parsed, effective_allow_local),
+    )
+    .await
+    {
+        Ok(Ok(_)) => None,
+        Ok(Err(reason)) => Some(BlockedNavigationReason::Ssrf(reason)),
+        Err(_) => Some(BlockedNavigationReason::Ssrf(format!(
+            "DNS resolution timed out during SSRF validation for {raw_url:?}"
+        ))),
     }
 }
 
@@ -413,6 +711,7 @@ struct RequestWillBeSentParams {
 
 #[derive(Deserialize)]
 struct CdpRequestPayload {
+    #[serde(default)]
     method: String,
     url: String,
 }

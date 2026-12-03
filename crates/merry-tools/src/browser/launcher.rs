@@ -28,6 +28,8 @@ pub struct BrowserLaunchSpec {
     pub executable: PathBuf,
     /// Ordered command-line arguments passed to the browser executable.
     pub args: Vec<String>,
+    /// Ephemeral isolated `--user-data-dir` profile directory owned by the session.
+    pub profile_dir: Option<PathBuf>,
 }
 
 /// Boxed async future used across object-safe browser launcher boundaries.
@@ -255,23 +257,31 @@ impl BrowserProcessLauncher for LocalBrowserProcessLauncher {
                 .stderr(Stdio::piped())
                 .kill_on_drop(true);
 
-            let mut child = cmd.spawn().map_err(|error| {
+            let child = cmd.spawn().map_err(|error| {
                 format!(
                     "failed spawning Chrome/Chromium ({}): {error}",
                     spec.executable.display()
                 )
             })?;
-            let stderr = child
-                .stderr
-                .take()
-                .ok_or_else(|| "Chrome/Chromium stderr pipe unavailable".to_owned())?;
-
-            Ok(Box::new(LocalBrowserProcessHandle {
-                child,
-                stderr: Some(stderr),
-            }) as Box<dyn BrowserProcessHandle>)
+            child_browser_process_handle(child)
         })
     }
+}
+
+/// Wraps an already-spawned headless browser [`Child`] whose stderr is piped
+/// into a [`BrowserProcessHandle`] owned exclusively by [`super::BrowserSessionManager`].
+pub fn child_browser_process_handle(
+    mut child: Child,
+) -> Result<Box<dyn BrowserProcessHandle>, String> {
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "Chrome/Chromium stderr pipe unavailable".to_owned())?;
+
+    Ok(Box::new(LocalBrowserProcessHandle {
+        child,
+        stderr: Some(stderr),
+    }) as Box<dyn BrowserProcessHandle>)
 }
 
 struct LocalBrowserProcessHandle {
@@ -476,6 +486,7 @@ mod tests {
             .launch(BrowserLaunchSpec {
                 executable: PathBuf::from("/usr/bin/chromium"),
                 args: vec!["--headless=new".to_owned(), "about:blank".to_owned()],
+                profile_dir: None,
             })
             .await
             .expect("launch through process runner should succeed");
@@ -519,6 +530,7 @@ mod tests {
             .launch(BrowserLaunchSpec {
                 executable: PathBuf::from("/usr/bin/chromium"),
                 args: vec!["--headless=new".to_owned()],
+                profile_dir: None,
             })
             .await
             .err()

@@ -407,10 +407,243 @@ fn workspace_profile_web_tools_registers_web_and_browser_tools_in_order() {
         names,
         vec!["read_file", "web_fetch", "browser_tab", "browser_network"]
     );
+    for web_name in ["web_fetch", "browser_tab", "browser_network"] {
+        let tool = with_web
+            .registered_tools()
+            .iter()
+            .find(|tool| tool.spec().name().as_str() == web_name)
+            .expect("web tool registered");
+        assert_eq!(tool.action_kind(), merry_runtime::ToolActionKind::Network);
+        assert!(tool.permissioned_network_lane());
+    }
     assert_ne!(bare.profile_hash(), with_web.profile_hash());
     assert!(CODING_AGENT_POLICY_PROMPT.contains("browser_tab"));
     assert!(CODING_AGENT_POLICY_PROMPT.contains("web_fetch"));
     assert!(CODING_AGENT_POLICY_PROMPT.contains("data:text/html"));
     assert!(CODING_AGENT_POLICY_PROMPT.contains("A failed open does not start a session"));
     assert!(CODING_AGENT_POLICY_PROMPT.contains("policy refusal"));
+}
+
+#[test]
+fn network_policy_and_allowed_domains_preserve_profile_hash_and_tool_specs_for_kv_cache() {
+    use merry_core::CapabilityPolicy;
+    use merry_process::{
+        LocalProcessBackend, ProcessBackend, ProcessBackendMode, ProcessBackendOptions,
+    };
+
+    let temp = tempfile::tempdir().expect("tempdir should be created");
+    let backend_ask = LocalProcessBackend::new(
+        temp.path(),
+        ProcessBackendMode::Host,
+        ProcessBackendOptions::new().with_network_policy(CapabilityPolicy::Ask),
+    )
+    .expect("host backend");
+    let backend_allow_domains = LocalProcessBackend::new(
+        temp.path(),
+        ProcessBackendMode::Host,
+        ProcessBackendOptions::new()
+            .with_network_policy(CapabilityPolicy::Deny)
+            .with_allowed_domains(["docs.rs", "crates.io"])
+            .with_browser_allow_local(false),
+    )
+    .expect("host backend");
+
+    let profile_ask = coding_agent(temp.path())
+        .web_tools()
+        .accepted_process_session(backend_ask.new_session())
+        .build()
+        .expect("ask profile");
+    let profile_deny = coding_agent(temp.path())
+        .web_tools()
+        .accepted_process_session(backend_allow_domains.new_session())
+        .build()
+        .expect("deny profile");
+
+    assert_eq!(profile_ask.profile_hash(), profile_deny.profile_hash());
+    assert_eq!(profile_ask.tool_names(), profile_deny.tool_names());
+    assert_eq!(
+        profile_ask
+            .registered_tools()
+            .iter()
+            .map(|t| t.spec().clone())
+            .collect::<Vec<_>>(),
+        profile_deny
+            .registered_tools()
+            .iter()
+            .map(|t| t.spec().clone())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn web_fetch_session_domain_grant_can_be_inspected_and_revoked_live() {
+    use merry_core::{ApprovalScope, CapabilityPolicy, SessionId};
+    use merry_llm::{
+        FinishReason, ModelEvent, ModelName, ModelOutput, ModelResponse, ModelToolCall,
+        ModelToolCallId, ToolArguments, testing::FakeModelProvider,
+    };
+    use merry_process::{LocalProcessBackend, ProcessBackendMode, ProcessBackendOptions};
+    use merry_runtime::{
+        AgentLoopConfig, AgentLoopStatus, PermissionAdmissionContext, PermissionAdmissionDecision,
+        PermissionAdmissionFuture, PermissionAdmissionSource, PermissionedAction,
+        RequestedCapability, SessionPermissionGrantKind, StepContext, StepInput,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct DomainGrantAdmission {
+        prompts: Arc<AtomicUsize>,
+    }
+
+    impl PermissionAdmissionSource for DomainGrantAdmission {
+        fn review<'a>(
+            &'a self,
+            request: merry_runtime::PermissionRequest,
+            _context: PermissionAdmissionContext,
+        ) -> PermissionAdmissionFuture<'a> {
+            Box::pin(async move {
+                let turn = self.prompts.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(
+                    request.requested(),
+                    &[RequestedCapability::NetworkDomain("docs.rs".to_owned())]
+                );
+                assert!(matches!(
+                    request.action(),
+                    PermissionedAction::NetworkUrl { tool, host, .. }
+                        if tool == "web_fetch" && host == "docs.rs"
+                ));
+                if turn == 0 {
+                    Ok(PermissionAdmissionDecision::approved_with_scope(
+                        ApprovalScope::Session,
+                        "session domain allow",
+                    ))
+                } else {
+                    Ok(PermissionAdmissionDecision::denied("revoked domain"))
+                }
+            })
+        }
+    }
+
+    let make_web_fetch_turn = |call_id: &str| {
+        let call = ModelToolCall::new(
+            ModelToolCallId::new(call_id).expect("valid call id"),
+            ToolName::new("web_fetch").expect("valid tool name"),
+            ToolArguments::try_from(json!({ "url": "https://docs.rs/serde" })).expect("valid args"),
+        );
+        ModelEvent::Completed {
+            response: ModelResponse::new(
+                vec![ModelOutput::tool_call(call)],
+                FinishReason::ToolCalls,
+                None,
+            ),
+        }
+    };
+    let done_turn = |text: &str| ModelEvent::Completed {
+        response: ModelResponse::new(vec![ModelOutput::text(text)], FinishReason::Stop, None),
+    };
+
+    let temp = tempfile::tempdir().expect("tempdir should be created");
+    let backend = Arc::new(
+        LocalProcessBackend::new(
+            temp.path(),
+            ProcessBackendMode::Host,
+            ProcessBackendOptions::new().with_network_policy(CapabilityPolicy::Ask),
+        )
+        .expect("host backend"),
+    );
+
+    let provider = Arc::new(FakeModelProvider::new_turns(vec![
+        vec![Ok(make_web_fetch_turn("call-1"))],
+        vec![Ok(done_turn("after first fetch"))],
+        vec![Ok(make_web_fetch_turn("call-2"))],
+        vec![Ok(done_turn("after cached fetch"))],
+        vec![Ok(make_web_fetch_turn("call-3"))],
+        vec![Ok(done_turn("after revoked fetch"))],
+    ]));
+
+    let prompt_count = Arc::new(AtomicUsize::new(0));
+    let admission: Arc<dyn PermissionAdmissionSource> = Arc::new(DomainGrantAdmission {
+        prompts: Arc::clone(&prompt_count),
+    });
+
+    let coding = crate::CodingRuntimeBuilder::new(
+        crate::CodingRuntimeInput::new(
+            SessionId::new("session-web-domain-grant").expect("valid session id"),
+            temp.path(),
+            provider,
+            ModelName::new("test-model").expect("valid model"),
+            backend,
+        )
+        .with_automatic_compaction(merry_runtime::CompactionConfig::disabled())
+        .with_retry_policy(ModelRetryPolicy::disabled()),
+    )
+    .permission_policy(crate::CodingPermissionPolicy::host_decision_only(admission))
+    .build()
+    .expect("coding runtime builds");
+
+    let runtime = coding.runtime();
+
+    // 1. First turn prompts host, approves docs.rs for session, and records grant.
+    let turn1 = runtime
+        .run_agent_loop(
+            StepInput::user_text("Fetch docs 1").expect("input"),
+            StepContext::default(),
+            AgentLoopConfig::new(4).expect("loop config"),
+        )
+        .await
+        .expect("turn 1 finishes");
+    assert_eq!(turn1.status(), &AgentLoopStatus::Completed);
+    assert_eq!(prompt_count.load(Ordering::SeqCst), 1);
+
+    let active = runtime.active_permission_grants();
+    assert!(active.has_elevated_network());
+    let domain_grant = active
+        .grants()
+        .iter()
+        .find(|grant| {
+            matches!(
+                grant.kind(),
+                SessionPermissionGrantKind::NetworkDomain(host) if host == "docs.rs"
+            )
+        })
+        .expect("docs.rs session grant should be visible in active_permission_grants");
+    let grant_id = domain_grant.id();
+
+    // 2. Second turn reuses the session grant without prompting again.
+    let turn2 = runtime
+        .run_agent_loop(
+            StepInput::user_text("Fetch docs 2").expect("input"),
+            StepContext::default(),
+            AgentLoopConfig::new(4).expect("loop config"),
+        )
+        .await
+        .expect("turn 2 finishes");
+    assert_eq!(turn2.status(), &AgentLoopStatus::Completed);
+    assert_eq!(
+        prompt_count.load(Ordering::SeqCst),
+        1,
+        "session domain grant must bypass a second prompt"
+    );
+
+    // 3. Revoking the grant immediately forces the next call back into review.
+    assert!(
+        runtime
+            .revoke_session_grant(grant_id)
+            .expect("revoke session grant")
+    );
+    assert!(!runtime.active_permission_grants().has_elevated_network());
+
+    let turn3 = runtime
+        .run_agent_loop(
+            StepInput::user_text("Fetch docs 3").expect("input"),
+            StepContext::default(),
+            AgentLoopConfig::new(4).expect("loop config"),
+        )
+        .await
+        .expect("turn 3 finishes");
+    assert_eq!(turn3.status(), &AgentLoopStatus::Completed);
+    assert_eq!(
+        prompt_count.load(Ordering::SeqCst),
+        2,
+        "revoked domain grant must re-prompt on the very next web_fetch call"
+    );
 }

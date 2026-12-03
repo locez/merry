@@ -14,11 +14,13 @@ use serde_json::{Value, json};
 /// instead of "requested as false".
 pub(crate) fn requested_capabilities_json(requested: &[RequestedCapability]) -> Value {
     let mut network = false;
+    let mut domains = Vec::new();
     let mut paths = Vec::new();
     let mut integrations = Vec::new();
     for capability in requested {
         match capability {
             RequestedCapability::Network => network = true,
+            RequestedCapability::NetworkDomain(domain) => domains.push(domain.as_str()),
             RequestedCapability::Path(path) => {
                 paths.push(json!({
                     "path": path.path(),
@@ -33,6 +35,9 @@ pub(crate) fn requested_capabilities_json(requested: &[RequestedCapability]) -> 
     let mut payload = json!({});
     if network {
         payload["network"] = json!(true);
+    }
+    if !domains.is_empty() {
+        payload["domains"] = json!(domains);
     }
     if !paths.is_empty() {
         payload["paths"] = Value::Array(paths);
@@ -60,6 +65,13 @@ pub(crate) fn permissioned_action_json(action: &PermissionedAction) -> Value {
         PermissionedAction::FileWrite { paths } => json!({
             "kind": "file_write",
             "paths": paths,
+            "summary": action.summary(),
+        }),
+        PermissionedAction::NetworkUrl { tool, url, host } => json!({
+            "kind": "network_url",
+            "tool": tool,
+            "url": url,
+            "host": host,
             "summary": action.summary(),
         }),
     }

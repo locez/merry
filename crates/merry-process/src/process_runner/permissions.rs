@@ -452,6 +452,9 @@ impl PermissionedProcessRunnerFactory for WorkspaceProcessRunnerFactory {
         for capability in request.requested() {
             let satisfied = match capability {
                 RequestedCapability::Network => network_satisfied,
+                RequestedCapability::NetworkDomain(domain) => {
+                    network_satisfied || snapshot.allows_domain(domain)
+                }
                 RequestedCapability::HostIntegration(_) => true,
                 RequestedCapability::Path(requested) => {
                     let path = materialize_requested_path(&self.cwd_root, requested.path());

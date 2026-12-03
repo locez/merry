@@ -136,6 +136,9 @@ impl LocalProcessBackend {
             .with_product_private_paths(workspace_root.clone(), product_private_paths.clone()),
         );
         let workspace_writable = options.workspace_writable;
+        let network_policy = options.network_policy;
+        let allowed_domains = options.allowed_domains;
+        let browser_allow_local = options.browser_allow_local;
         let permissions = shared_permissions.unwrap_or_default();
         let default_session = ProcessSession::from_parts(
             AcceptedLocalWorkspaceProcessAdmission::accept_host(),
@@ -143,7 +146,9 @@ impl LocalProcessBackend {
             permissioned_factory,
         )
         .with_session_permissions(permissions.clone())
-        .with_access_policy_inputs(path_rules.clone(), workspace_writable);
+        .with_access_policy_inputs(path_rules.clone(), workspace_writable)
+        .with_network_policy_inputs(network_policy, allowed_domains.clone(), browser_allow_local)
+        .with_env_isolation(env_isolation.clone());
         let fallback_session = default_session.clone();
         Ok(Self {
             new_session: Arc::new(move || default_session.clone()),
@@ -178,7 +183,13 @@ impl LocalProcessBackend {
                 .with_access_policy_inputs(
                     combined_rules,
                     workspace_writable && request.workspace_writable,
-                ))
+                )
+                .with_network_policy_inputs(
+                    network_policy,
+                    allowed_domains.clone(),
+                    browser_allow_local,
+                )
+                .with_env_isolation(env_isolation.clone()))
             }),
         })
     }
@@ -233,6 +244,8 @@ impl LocalProcessBackend {
             environment,
             path_rules: options.path_rules,
             network_policy: options.network_policy,
+            allowed_domains: options.allowed_domains,
+            browser_allow_local: options.browser_allow_local,
             denied_host_integrations: options.denied_host_integrations,
             workspace_writable: options.workspace_writable,
             shared_background,
@@ -246,6 +259,8 @@ impl LocalProcessBackend {
             environment,
             path_rules,
             network_policy,
+            allowed_domains,
+            browser_allow_local,
             denied_host_integrations,
             workspace_writable,
             shared_background,
@@ -254,6 +269,7 @@ impl LocalProcessBackend {
         let child_workspace_root = workspace_root.clone();
         let child_environment = environment.clone();
         let child_path_rules = path_rules.clone();
+        let child_allowed_domains = allowed_domains.clone();
         let child_denied_integrations = denied_host_integrations.clone();
         let scoped_workspace_root = workspace_root;
         let scoped_environment = environment;
@@ -265,6 +281,8 @@ impl LocalProcessBackend {
                     environment: &child_environment,
                     path_rules: &child_path_rules,
                     network_policy,
+                    allowed_domains: &child_allowed_domains,
+                    browser_allow_local,
                     denied_host_integrations: &child_denied_integrations,
                     workspace_writable,
                     session_permissions: shared_permissions.clone().unwrap_or_default(),
@@ -309,6 +327,8 @@ impl LocalProcessBackend {
                     environment: &validated_env,
                     path_rules: &combined_rules,
                     network_policy,
+                    allowed_domains: &allowed_domains,
+                    browser_allow_local,
                     denied_host_integrations: &denied_host_integrations,
                     workspace_writable: effective_writable,
                     session_permissions,
@@ -324,6 +344,8 @@ impl LocalProcessBackend {
             environment,
             path_rules,
             network_policy,
+            allowed_domains,
+            browser_allow_local,
             denied_host_integrations,
             workspace_writable,
             session_permissions,
@@ -357,6 +379,12 @@ impl LocalProcessBackend {
         )
         .with_session_permissions(session_permissions)
         .with_access_policy_inputs(path_rules.to_vec(), workspace_writable)
+        .with_network_policy_inputs(
+            network_policy,
+            allowed_domains.to_vec(),
+            browser_allow_local,
+        )
+        .with_env_isolation(environment.env_isolation().clone())
     }
 }
 
@@ -366,6 +394,8 @@ struct SandboxedBackendParts {
     environment: WorkspaceProcessEnvironment,
     path_rules: Vec<PathAccessRule>,
     network_policy: CapabilityPolicy,
+    allowed_domains: Vec<String>,
+    browser_allow_local: bool,
     denied_host_integrations: Vec<HostIntegration>,
     workspace_writable: bool,
     shared_background: Option<crate::process_runner::BackgroundSupervisor>,
@@ -378,6 +408,8 @@ struct SandboxedSessionParts<'a> {
     environment: &'a WorkspaceProcessEnvironment,
     path_rules: &'a [PathAccessRule],
     network_policy: CapabilityPolicy,
+    allowed_domains: &'a [String],
+    browser_allow_local: bool,
     denied_host_integrations: &'a [HostIntegration],
     workspace_writable: bool,
     session_permissions: ProcessSessionPermissions,
@@ -432,6 +464,8 @@ pub struct LiveProcessBackend {
     session_background: crate::process_runner::BackgroundSupervisor,
     session_permissions: ProcessSessionPermissions,
     live_access_policy: Option<merry_runtime::LiveWorkspaceAccessPolicy>,
+    live_network_policy: Option<merry_runtime::LiveNetworkAccessPolicy>,
+    live_sandbox_mode: Option<Arc<std::sync::RwLock<ProcessBackendMode>>>,
 }
 
 impl LiveProcessBackend {
@@ -458,6 +492,7 @@ impl LiveProcessBackend {
         )?;
         let initial_session = backend.new_session();
         let initial_policy = live_access_policy_snapshot(&workspace_root, mode, &initial_session);
+        let initial_network = initial_session.network_access_policy();
         Ok(Self {
             state: std::sync::RwLock::new(backend),
             session_background,
@@ -465,6 +500,8 @@ impl LiveProcessBackend {
             live_access_policy: Some(merry_runtime::LiveWorkspaceAccessPolicy::new(
                 initial_policy,
             )),
+            live_network_policy: Some(merry_runtime::LiveNetworkAccessPolicy::new(initial_network)),
+            live_sandbox_mode: Some(Arc::new(std::sync::RwLock::new(mode))),
         })
     }
 
@@ -476,6 +513,8 @@ impl LiveProcessBackend {
             session_background: crate::process_runner::BackgroundSupervisor::new(),
             session_permissions: ProcessSessionPermissions::new(),
             live_access_policy: None,
+            live_network_policy: None,
+            live_sandbox_mode: None,
         }
     }
 
@@ -544,6 +583,16 @@ impl LiveProcessBackend {
             live.replace(next_policy);
             next_session = next_session.with_live_access_policy(live.clone());
         }
+        if let Some(live_net) = &self.live_network_policy {
+            live_net.replace(next_session.network_access_policy());
+            next_session = next_session.with_live_network_policy(live_net.clone());
+        }
+        if let Some(live_mode) = &self.live_sandbox_mode {
+            *live_mode
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = mode;
+            next_session = next_session.with_live_sandbox_mode(Arc::clone(live_mode));
+        }
         let mut guard = self
             .state
             .write()
@@ -566,25 +615,43 @@ fn live_access_policy_snapshot(
 
 impl ProcessBackend for LiveProcessBackend {
     fn new_session(&self) -> ProcessSession {
-        let session = self
+        let mut session = self
             .state
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .new_session();
-        match &self.live_access_policy {
-            Some(live) => session.with_live_access_policy(live.clone()),
-            None => session,
+        if let Some(live) = &self.live_access_policy {
+            session = session.with_live_access_policy(live.clone());
         }
+        if let Some(live_net) = &self.live_network_policy {
+            session = session.with_live_network_policy(live_net.clone());
+        }
+        if let Some(live_mode) = &self.live_sandbox_mode {
+            session = session.with_live_sandbox_mode(Arc::clone(live_mode));
+        }
+        session
     }
 
     fn new_session_with(
         &self,
         request: ProcessSessionRequest,
     ) -> Result<ProcessSession, ProcessBackendError> {
-        self.state
+        let mut session = self
+            .state
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .new_session_with(request)
+            .new_session_with(request)?;
+        if let Some(live_net) = &self.live_network_policy {
+            let child_live_net = match session.permission_view() {
+                Some(view) => live_net.with_session_permissions(view),
+                None => live_net.clone(),
+            };
+            session = session.with_live_network_policy(child_live_net);
+        }
+        if let Some(live_mode) = &self.live_sandbox_mode {
+            session = session.with_live_sandbox_mode(Arc::clone(live_mode));
+        }
+        Ok(session)
     }
 }
 

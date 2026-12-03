@@ -72,6 +72,7 @@ pub struct RegisteredTool {
     pub(super) executor: Arc<dyn ToolExecutor>,
     pub(super) action_kind: ToolActionKind,
     pub(super) proposal_mode: ToolActionProposalMode,
+    pub(super) permissioned_network_lane: bool,
     pub(super) intrinsic: Option<RuntimeIntrinsicTool>,
     pub(super) runner: ToolRunner,
     pub(super) concurrency: ToolConcurrency,
@@ -95,6 +96,7 @@ impl RegisteredTool {
             executor,
             action_kind,
             proposal_mode: ToolActionProposalMode::Disabled,
+            permissioned_network_lane: false,
             intrinsic: None,
             runner: ToolRunner::Runtime,
             concurrency: ToolConcurrency::Exclusive,
@@ -114,6 +116,7 @@ impl RegisteredTool {
             executor: Arc::new(IntrinsicToolExecutor),
             action_kind: ToolActionKind::RuntimeControl,
             proposal_mode: ToolActionProposalMode::Disabled,
+            permissioned_network_lane: false,
             intrinsic: Some(intrinsic),
             runner: ToolRunner::Runtime,
             concurrency: ToolConcurrency::Exclusive,
@@ -159,6 +162,16 @@ impl RegisteredTool {
         self
     }
 
+    /// Opts a [`ToolActionKind::Network`] tool into the unified runtime
+    /// network-admission lane (SSRF + [`crate::LiveNetworkAccessPolicy`] +
+    /// domain-level permission review) when the runtime enables
+    /// [`crate::RuntimeBuilder::allow_permissioned_network_tools`].
+    #[must_use]
+    pub fn with_permissioned_network_lane(mut self) -> Self {
+        self.permissioned_network_lane = true;
+        self
+    }
+
     /// Opts this tool into bounded concurrent execution within one model batch.
     ///
     /// Use this only when concurrent calls cannot race through writes,
@@ -188,6 +201,7 @@ impl RegisteredTool {
             executor: Arc::new(BridgeExecutor),
             action_kind: ToolActionKind::ReadOnly,
             proposal_mode: ToolActionProposalMode::Disabled,
+            permissioned_network_lane: false,
             intrinsic: None,
             runner: ToolRunner::Bridge,
             concurrency: ToolConcurrency::Exclusive,
@@ -231,6 +245,12 @@ impl RegisteredTool {
             self.proposal_mode,
             ToolActionProposalMode::LowRiskWorkspacePatch
         )
+    }
+
+    /// Returns whether this tool opted into the unified runtime network-admission lane.
+    #[must_use]
+    pub const fn permissioned_network_lane(&self) -> bool {
+        self.permissioned_network_lane
     }
 
     /// Returns the typed proposal policy for this tool.

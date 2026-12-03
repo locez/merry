@@ -341,3 +341,69 @@ fn concurrent_mutations_across_workspaces_do_not_lose_updates() {
         assert_eq!(loaded.review_notes, vec![format!("note-{idx}")]);
     }
 }
+
+#[test]
+fn records_normalizes_and_validates_allowed_domains_for_workspace() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = temp.path().join("repo");
+    let state_dir = temp.path().join("state");
+    fs::create_dir_all(&repo).expect("repo");
+    fs::create_dir_all(&state_dir).expect("state");
+
+    let store = WorkspacePermissionsStore::in_state_dir(&state_dir);
+    let policy = HostPathPolicy::new();
+
+    let call = PendingToolCall::new(
+        ToolCallId::new("call-ws-domain").expect("call id"),
+        ToolName::new("web_fetch").expect("tool name"),
+        ToolCallArguments::try_from(serde_json::json!({ "url": "https://Docs.RS/serde" }))
+            .expect("valid args"),
+    );
+    let domain_req = PermissionRequest::for_network_url(
+        &call,
+        "web_fetch",
+        "https://Docs.RS/serde",
+        "Docs.RS",
+        Some("Read Rust crate docs".to_owned()),
+    )
+    .expect("valid domain request");
+
+    let saved = store
+        .record_approved_request(&repo, &domain_req, None, &policy)
+        .expect("domain should persist");
+    assert_eq!(saved.allowed_domains, vec!["docs.rs"]);
+
+    // Duplicate record with trailing dot/case is deduplicated cleanly.
+    let dup_req = PermissionRequest::for_network_url(
+        &call,
+        "browser_tab",
+        "https://docs.rs./tokio",
+        "docs.rs.",
+        None,
+    )
+    .expect("valid duplicate domain request");
+    let deduped = store
+        .record_approved_request(&repo, &dup_req, None, &policy)
+        .expect("duplicate domain should succeed");
+    assert_eq!(deduped.allowed_domains, vec!["docs.rs"]);
+
+    // Localhost must not be persisted into workspace allowed_domains.
+    let local_req = PermissionRequest::for_network_url(
+        &call,
+        "browser_tab",
+        "http://localhost:3000/",
+        "localhost",
+        None,
+    )
+    .expect("local request");
+    let err = store
+        .record_approved_request(&repo, &local_req, None, &policy)
+        .expect_err("localhost must not persist");
+    assert!(err.to_string().contains("localhost"), "{err}");
+
+    // Removing the domain clears the workspace record.
+    let cleared = store
+        .remove_allowed_domain(&repo, "DOCS.RS")
+        .expect("remove domain");
+    assert!(cleared.is_empty());
+}

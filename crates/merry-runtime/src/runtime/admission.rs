@@ -27,6 +27,8 @@ pub(super) struct ToolAdmissionInput<'a> {
     pub(super) action_kind: ToolActionKind,
     pub(super) low_risk_workspace_patch_lane: bool,
     pub(super) allow_low_risk_workspace_patches: bool,
+    pub(super) permissioned_network_lane: bool,
+    pub(super) allow_permissioned_network_tools: bool,
     pub(super) plan_mode_active: bool,
     pub(super) fully_trusted: bool,
     pub(super) process_lanes: &'a ProcessExecutionLanes,
@@ -97,6 +99,19 @@ pub(super) fn evaluate_tool_admission(
         };
         return ToolAdmissionOutcome::ExecuteGeneric {
             decision,
+            approved_proposal: None,
+        };
+    }
+
+    // Unified permissioned network lane (`web_fetch`, `browser_tab`,
+    // `browser_network`): executors enforce SSRF + `LiveNetworkAccessPolicy`
+    // and escalate unapproved external domains through runtime review.
+    if input.action_kind == ToolActionKind::Network
+        && input.permissioned_network_lane
+        && input.allow_permissioned_network_tools
+    {
+        return ToolAdmissionOutcome::ExecuteGeneric {
+            decision: ActionPolicyDecision::allow_permissioned_network_action(),
             approved_proposal: None,
         };
     }
@@ -312,6 +327,8 @@ mod tests {
                 action_kind: ToolActionKind::WorkspaceWrite,
                 low_risk_workspace_patch_lane: true,
                 allow_low_risk_workspace_patches: true,
+                permissioned_network_lane: false,
+                allow_permissioned_network_tools: false,
                 plan_mode_active: true,
                 fully_trusted: true,
                 process_lanes: &lanes,
@@ -337,6 +354,8 @@ mod tests {
                 action_kind: ToolActionKind::CommandExec,
                 low_risk_workspace_patch_lane: false,
                 allow_low_risk_workspace_patches: false,
+                permissioned_network_lane: false,
+                allow_permissioned_network_tools: false,
                 plan_mode_active: false,
                 fully_trusted: false,
                 process_lanes: &lanes,
@@ -370,6 +389,8 @@ mod tests {
                 action_kind: ToolActionKind::CommandExec,
                 low_risk_workspace_patch_lane: false,
                 allow_low_risk_workspace_patches: false,
+                permissioned_network_lane: false,
+                allow_permissioned_network_tools: false,
                 plan_mode_active: false,
                 fully_trusted: false,
                 process_lanes: &lanes,
@@ -390,6 +411,8 @@ mod tests {
                 action_kind: ToolActionKind::CommandExec,
                 low_risk_workspace_patch_lane: false,
                 allow_low_risk_workspace_patches: false,
+                permissioned_network_lane: false,
+                allow_permissioned_network_tools: false,
                 plan_mode_active: false,
                 fully_trusted: true,
                 process_lanes: &lanes,

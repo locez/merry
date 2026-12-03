@@ -638,7 +638,9 @@ fn build_body_lines(
 
 fn capability_style(state: &TuiState, cap: &PermissionCapabilityBadge) -> Style {
     let slot = match cap {
-        PermissionCapabilityBadge::Network => SemanticColor::Warning,
+        PermissionCapabilityBadge::Network | PermissionCapabilityBadge::NetworkDomain(_) => {
+            SemanticColor::Warning
+        }
         PermissionCapabilityBadge::Path {
             access: PathAccess::ReadOnly,
             ..

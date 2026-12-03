@@ -110,6 +110,14 @@ readwrite_paths = [
 #   "Running any command against production kubeconfig contexts",
 # ]
 
+[browser]
+# Allow built-in web/browser tools (`web_fetch`, `browser_tab`, `browser_network`)
+# to access local loopback targets (`localhost`, `127.0.0.1`, `::1`, and
+# `data:text/html` / `data:text/plain`) without approval. External domains follow
+# `[permissions].network` (`deny` / `ask` / `allow`) plus saved workspace domains.
+# SSRF protections (private networks, cloud metadata, `file://`) always apply.
+allow_local = true
+
 [skills]
 # Skill metadata is projected into the cacheable stable prefix. Full SKILL.md
 # bodies remain on disk and are read through bounded read_file ranges only when used.

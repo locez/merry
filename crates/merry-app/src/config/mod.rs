@@ -274,6 +274,17 @@ impl MerryConfig {
         self.network_policy().allows_requests()
     }
 
+    /// Returns whether web/browser tools may access local loopback targets
+    /// (`localhost`, `127.0.0.1`, `::1`, `data:text/html`) without approval.
+    ///
+    /// Defaults to `true` when `[browser]` or `browser.allow_local` is omitted.
+    pub fn browser_allow_local(&self) -> bool {
+        self.raw
+            .browser
+            .as_ref()
+            .is_none_or(|browser| browser.allow_local)
+    }
+
     /// Returns the three-state policy for one host integration (`deny`, `ask`,
     /// or `allow`).
     ///
@@ -660,6 +671,7 @@ struct MerryConfigToml {
     global: GlobalToml,
     cli: Option<CliToml>,
     permissions: Option<PermissionsToml>,
+    browser: Option<BrowserToml>,
     runtime: Option<RuntimeToml>,
     subagents: Option<SubagentsToml>,
     skills: Option<SkillsToml>,
@@ -782,6 +794,13 @@ impl PathAccessToml {
             Self::Deny => "deny",
         }
     }
+}
+
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct BrowserToml {
+    #[serde(default = "default_true")]
+    allow_local: bool,
 }
 
 #[derive(Debug, Deserialize, Clone, PartialEq, Eq)]

@@ -20,7 +20,7 @@ use merry_runtime::{
     Runtime, RuntimeBuilder, RuntimeError, RuntimeModelRole, SkillCatalog, SkillError,
     SubagentConfig, SubagentError, SubagentManager, subagent_registered_tools_with_roles,
 };
-use merry_tools::WorkspaceToolLimits;
+use merry_tools::{BrowserProcessLauncher, WorkspaceToolLimits};
 pub use permission_policy::{
     CodingAutoFallback, CodingPermissionMode, CodingPermissionPolicy, CodingPermissionPolicyError,
 };
@@ -267,6 +267,7 @@ pub struct CodingRuntimeInput {
     /// `apply_patch` cannot write.
     workspace_writable: bool,
     durable_memory: Option<Arc<DurableMemory>>,
+    browser_process_launcher: Option<Arc<dyn BrowserProcessLauncher>>,
     permission_review_rules: PermissionReviewRules,
     workspace_review_notes: Vec<String>,
     max_parallel_tool_calls: Option<std::num::NonZeroUsize>,
@@ -300,6 +301,7 @@ impl CodingRuntimeInput {
             workspace_tool_limits: WorkspaceToolLimits::default(),
             workspace_writable: true,
             durable_memory: None,
+            browser_process_launcher: None,
             permission_review_rules: PermissionReviewRules::default(),
             workspace_review_notes: Vec::new(),
             max_parallel_tool_calls: None,
@@ -352,6 +354,7 @@ impl CodingRuntimeInput {
             workspace_tool_limits: WorkspaceToolLimits::default(),
             workspace_writable: true,
             durable_memory: None,
+            browser_process_launcher: None,
             permission_review_rules: PermissionReviewRules::default(),
             workspace_review_notes: Vec::new(),
             max_parallel_tool_calls: None,
@@ -366,6 +369,18 @@ impl CodingRuntimeInput {
     #[must_use]
     pub fn durable_memory(mut self, memory: Arc<DurableMemory>) -> Self {
         self.durable_memory = Some(memory);
+        self
+    }
+
+    /// Overrides the headless browser process launcher used by `browser_tab`
+    /// for this runtime and its spawned subagents (for example in `rootshell`
+    /// hosts that disable local browser launches or supply a custom launcher).
+    #[must_use]
+    pub fn with_browser_process_launcher(
+        mut self,
+        launcher: Arc<dyn BrowserProcessLauncher>,
+    ) -> Self {
+        self.browser_process_launcher = Some(launcher);
         self
     }
 
@@ -612,6 +627,7 @@ impl CodingRuntimeBuilder {
             workspace_tool_limits,
             workspace_writable,
             durable_memory,
+            browser_process_launcher,
             permission_review_rules,
             workspace_review_notes,
             max_parallel_tool_calls,
@@ -685,6 +701,9 @@ impl CodingRuntimeBuilder {
         }
         if let Some(memory) = durable_memory.clone() {
             profile_builder = profile_builder.durable_memory(memory);
+        }
+        if let Some(launcher) = browser_process_launcher {
+            profile_builder = profile_builder.browser_process_launcher(launcher);
         }
 
         let mut profile_tools = Vec::new();

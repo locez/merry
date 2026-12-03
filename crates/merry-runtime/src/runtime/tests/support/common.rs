@@ -162,6 +162,7 @@ pub(in crate::runtime::tests) fn runtime_inner_with(
             max_parallel_calls: AtomicUsize::new(4),
             batch_active: AtomicBool::new(false),
             allow_low_risk_workspace_patches: false,
+            allow_permissioned_network_tools: false,
             hook_handler: None,
             bridge_hook_subscriptions: crate::HookSubscriptions::none(),
         },
