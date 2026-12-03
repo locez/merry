@@ -254,6 +254,9 @@ async fn execute_tab_action(
                 Err(e) => return Ok(browser_failed("browser_tab_unavailable", e)),
             };
             cdp.clear_blocked_navigation();
+            // Clear the previous page's active-tab host grant before starting
+            // an explicit navigation so redirects cannot ride on stale state.
+            manager.set_active_authorized_host(None);
             if let Err(e) = cdp
                 .call("Page.navigate", json!({ "url": navigation_url }), timeout)
                 .await
@@ -728,9 +731,14 @@ async fn verify_post_navigation_url(
         &landed,
         trimmed,
         approved_once_domains,
-        true,
+        LandedUrlCheck::PostNavigation,
     )
     .await
+}
+
+enum LandedUrlCheck {
+    PostNavigation,
+    Snapshot { matches_active_authorized: bool },
 }
 
 async fn verify_snapshot_page_url(
@@ -757,17 +765,10 @@ async fn verify_snapshot_page_url(
             )));
         }
     };
-    let mut effective_once = approved_once_domains.to_vec();
     let landed_host = landed.host_str().and_then(normalize_network_domain);
     let matches_active_authorized = landed_host
         .as_deref()
         .is_some_and(|host| manager.active_authorized_host().as_deref() == Some(host));
-    if matches_active_authorized
-        && let Some(host) = landed_host
-        && !effective_once.iter().any(|existing| existing == &host)
-    {
-        effective_once.push(host);
-    }
     // Re-check DNS SSRF whenever the tab moved to a new host; same-host
     // snapshots still re-check static SSRF and live network policy (`deny`).
     verify_landed_url(
@@ -776,8 +777,10 @@ async fn verify_snapshot_page_url(
         timeout,
         &landed,
         trimmed,
-        &effective_once,
-        !matches_active_authorized,
+        approved_once_domains,
+        LandedUrlCheck::Snapshot {
+            matches_active_authorized,
+        },
     )
     .await
 }
@@ -789,7 +792,7 @@ async fn verify_landed_url(
     landed: &Url,
     trimmed: &str,
     approved_once_domains: &[String],
-    verify_dns_ssrf: bool,
+    mode: LandedUrlCheck,
 ) -> Option<Result<ToolExecutionOutcome, ToolExecutionError>> {
     let effective_allow_local = manager.effective_allow_local();
     if landed.scheme() == "data" {
@@ -815,7 +818,15 @@ async fn verify_landed_url(
         )));
     }
     if let Some(raw_host) = landed.host_str() {
-        match manager.evaluate_host_admission(raw_host, approved_once_domains) {
+        let decision = match mode {
+            LandedUrlCheck::Snapshot { .. } => {
+                manager.evaluate_tab_host_admission(raw_host, approved_once_domains)
+            }
+            LandedUrlCheck::PostNavigation => {
+                manager.evaluate_host_admission(raw_host, approved_once_domains)
+            }
+        };
+        match decision {
             NetworkAccessDecision::Allow => {}
             NetworkAccessDecision::Deny => {
                 clear_page_to_blank(manager, cdp, timeout).await;
@@ -830,6 +841,12 @@ async fn verify_landed_url(
             }
         }
     }
+    let verify_dns_ssrf = match mode {
+        LandedUrlCheck::PostNavigation => true,
+        LandedUrlCheck::Snapshot {
+            matches_active_authorized,
+        } => !matches_active_authorized,
+    };
     if verify_dns_ssrf && let Err(reason) = check_ssrf_url(landed, effective_allow_local).await {
         clear_page_to_blank(manager, cdp, timeout).await;
         return Some(Ok(browser_failed(

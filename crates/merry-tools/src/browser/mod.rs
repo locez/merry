@@ -777,4 +777,139 @@ mod tests {
 
         server_task.abort();
     }
+
+    #[tokio::test]
+    async fn browser_tab_once_active_host_allows_same_host_snapshot_but_enforces_navigate_and_deny()
+    {
+        use merry_core::CapabilityPolicy;
+        use merry_runtime::{
+            LivePolicyBaseline, LivePolicyHandle, NetworkAccessPolicy, RequestedCapability,
+            ToolExecutionError,
+        };
+        use std::sync::Mutex as StdMutex;
+
+        let (client_stream, server_stream) = tokio::io::duplex(32 * 1024);
+        let seen_methods = Arc::new(StdMutex::new(Vec::<(String, Value)>::new()));
+        let seen_methods_server = Arc::clone(&seen_methods);
+        let server_task = tokio::spawn(async move {
+            let (mut s_read, mut s_write) = tokio::io::split(server_stream);
+            let mut buf = [0u8; 1024];
+            let _ = s_read.read(&mut buf).await.expect("upgrade");
+            s_write
+                .write_all(
+                    b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+                )
+                .await
+                .expect("101");
+
+            while let Some(raw) = read_masked_client_text(&mut s_read).await {
+                let req: Value = serde_json::from_str(&raw).expect("valid rpc json");
+                let id = req["id"].as_u64().expect("id");
+                let method = req["method"].as_str().expect("method").to_owned();
+                let params = req.get("params").cloned().unwrap_or(Value::Null);
+                seen_methods_server
+                    .lock()
+                    .expect("lock")
+                    .push((method.clone(), params.clone()));
+
+                let result = match method.as_str() {
+                    "Runtime.evaluate" => json!({
+                        "result": {
+                            "value": {
+                                "url": "https://docs.example.com/guide",
+                                "title": "Docs",
+                                "text": "Hello docs",
+                                "interactive_elements": []
+                            }
+                        }
+                    }),
+                    _ => json!({}),
+                };
+                write_server_text_frame(
+                    &mut s_write,
+                    &json!({ "id": id, "result": result }).to_string(),
+                )
+                .await;
+            }
+        });
+
+        let (ws_r, ws_w) = handshake_ws(client_stream, "127.0.0.1:9222", "/devtools/page/1")
+            .await
+            .expect("handshake");
+        let policy =
+            LivePolicyHandle::for_network(NetworkAccessPolicy::new(CapabilityPolicy::Ask, true));
+        let manager = Arc::new(BrowserSessionManager::with_test_ws(
+            BrowserConfig::default().with_live_network_policy(policy.clone()),
+            ws_r,
+            ws_w,
+        ));
+        manager.set_active_authorized_host(Some("DOCS.EXAMPLE.COM".to_owned()));
+        let tab_tool = BrowserTabTool::new(Arc::clone(&manager));
+
+        // 1. Snapshot on the active Once-authorized host succeeds without re-prompting.
+        let snapshot = tab_tool
+            .execute(
+                call(
+                    BROWSER_TAB_TOOL,
+                    json!({ "action": "snapshot", "include_screenshot": false }),
+                ),
+                ToolExecutionContext::new(CancellationToken::new()),
+            )
+            .await
+            .expect("same-host snapshot on active authorized host must succeed");
+        assert_eq!(snapshot.status(), ToolCallResultStatus::Succeeded);
+
+        // 2. Explicit new navigate to the same host without a fresh Once grant still requires review.
+        let nav_err = tab_tool
+            .execute(
+                call(
+                    BROWSER_TAB_TOOL,
+                    json!({ "action": "navigate", "url": "https://docs.example.com/other" }),
+                ),
+                ToolExecutionContext::new(CancellationToken::new()),
+            )
+            .await
+            .expect_err("explicit navigate must not bypass approval via active_authorized_host");
+        match nav_err {
+            ToolExecutionError::PermissionRequired(requirement) => {
+                assert_eq!(
+                    requirement.requested(),
+                    &[RequestedCapability::NetworkDomain(
+                        "docs.example.com".to_owned()
+                    )]
+                );
+            }
+            other => panic!("expected PermissionRequired, got {other:?}"),
+        }
+
+        // 3. Hot-switching policy to Deny overrides active_authorized_host and clears tab.
+        policy.replace_baseline(LivePolicyBaseline::new(
+            false,
+            None,
+            Vec::new(),
+            NetworkAccessPolicy::new(CapabilityPolicy::Deny, true),
+        ));
+        let denied = tab_tool
+            .execute(
+                call(
+                    BROWSER_TAB_TOOL,
+                    json!({ "action": "snapshot", "include_screenshot": false }),
+                ),
+                ToolExecutionContext::new(CancellationToken::new()),
+            )
+            .await
+            .expect("deny returns failed outcome");
+        assert_eq!(denied.status(), ToolCallResultStatus::Failed);
+        assert_eq!(manager.active_authorized_host(), None);
+        assert!(
+            seen_methods
+                .lock()
+                .expect("lock")
+                .iter()
+                .any(|(m, p)| { m == "Page.navigate" && p["url"].as_str() == Some("about:blank") }),
+            "denied snapshot must clear tab to about:blank"
+        );
+
+        server_task.abort();
+    }
 }

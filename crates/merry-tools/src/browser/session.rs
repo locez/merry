@@ -1,14 +1,16 @@
 //! Session-scoped headless Chrome/Chromium lifecycle management for browser tools.
 
 use super::{
-    cdp::{CdpNetworkGuard, CdpSession},
+    cdp::{CdpNetworkGuard, CdpSession, evaluate_network_host_with_active_tab},
     launcher::{
         BrowserLaunchSpec, BrowserProcessHandle, BrowserProcessLauncher,
         LocalBrowserProcessLauncher, ProcessRunnerBrowserLauncher,
     },
     ws::connect_tcp_ws,
 };
-use merry_runtime::{LivePolicyHandle, NetworkAccessDecision, ProcessRunner};
+use merry_runtime::{
+    LivePolicyHandle, NetworkAccessDecision, ProcessRunner, normalize_network_domain,
+};
 use serde::Deserialize;
 use serde_json::json;
 use std::{
@@ -145,7 +147,7 @@ pub struct BrowserSessionManager {
     config: BrowserConfig,
     state: Mutex<Option<ActiveBrowserSession>>,
     once_approved_domains: Arc<StdMutex<Vec<String>>>,
-    active_authorized_host: StdMutex<Option<String>>,
+    active_authorized_host: Arc<StdMutex<Option<String>>>,
 }
 
 impl std::fmt::Debug for BrowserSessionManager {
@@ -164,7 +166,7 @@ impl BrowserSessionManager {
             config,
             state: Mutex::new(None),
             once_approved_domains: Arc::new(StdMutex::new(Vec::new())),
-            active_authorized_host: StdMutex::new(None),
+            active_authorized_host: Arc::new(StdMutex::new(None)),
         }
     }
 
@@ -177,7 +179,7 @@ impl BrowserSessionManager {
                 process: None,
             })),
             once_approved_domains: Arc::new(StdMutex::new(Vec::new())),
-            active_authorized_host: StdMutex::new(None),
+            active_authorized_host: Arc::new(StdMutex::new(None)),
         }
     }
 
@@ -192,10 +194,12 @@ impl BrowserSessionManager {
         W: tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
         let once_approved_domains = Arc::new(StdMutex::new(Vec::new()));
+        let active_authorized_host = Arc::new(StdMutex::new(None));
         let network_guard = CdpNetworkGuard {
             allow_local: config.allow_local,
             live_network_policy: config.live_network_policy.clone(),
             once_domains: Arc::clone(&once_approved_domains),
+            active_authorized_host: Arc::clone(&active_authorized_host),
         };
         let cdp = CdpSession::from_ws_with_guard(ws_r, ws_w, Some(network_guard));
         Self {
@@ -205,7 +209,7 @@ impl BrowserSessionManager {
                 process: None,
             })),
             once_approved_domains,
-            active_authorized_host: StdMutex::new(None),
+            active_authorized_host,
         }
     }
 
@@ -245,6 +249,26 @@ impl BrowserSessionManager {
         }
     }
 
+    #[must_use]
+    pub(crate) fn evaluate_tab_host_admission(
+        &self,
+        host: &str,
+        once_domains: &[String],
+    ) -> NetworkAccessDecision {
+        match self.config.live_network_policy.as_ref() {
+            Some(policy) => {
+                let active_host = self.active_authorized_host();
+                evaluate_network_host_with_active_tab(
+                    policy,
+                    host,
+                    once_domains,
+                    active_host.as_deref(),
+                )
+            }
+            None => NetworkAccessDecision::Allow,
+        }
+    }
+
     pub(crate) fn scope_once_domains(&self, domains: &[String]) -> OnceDomainScope {
         *self
             .once_approved_domains
@@ -256,10 +280,11 @@ impl BrowserSessionManager {
     }
 
     pub(crate) fn set_active_authorized_host(&self, host: Option<String>) {
+        let normalized = host.and_then(|value| normalize_network_domain(&value));
         *self
             .active_authorized_host
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = host;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = normalized;
     }
 
     #[must_use]
@@ -278,6 +303,7 @@ impl BrowserSessionManager {
                 return Ok(Arc::clone(&active.cdp));
             }
             if let Some(dead) = guard.take() {
+                self.set_active_authorized_host(None);
                 dead.shutdown().await;
             }
         }
@@ -291,6 +317,7 @@ impl BrowserSessionManager {
             allow_local: self.config.allow_local,
             live_network_policy: self.config.live_network_policy.clone(),
             once_domains: Arc::clone(&self.once_approved_domains),
+            active_authorized_host: Arc::clone(&self.active_authorized_host),
         };
         let active = launch_headless_browser(&self.config, network_guard).await?;
         let cdp = Arc::clone(&active.cdp);
