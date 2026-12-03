@@ -4,10 +4,11 @@
 use super::{
     ActiveModelSelection, DiscoveryChannels, apply_active_provider_model_effect,
     apply_role_model_effect, apply_settings_reasoning_effect, cancel_model_discovery,
-    model_list_items,
+    map_catalog_discovery_error, model_list_items,
 };
 use crate::{
     cli_error::CliError,
+    config::ConfiguredProviderKind,
     tui::{
         config::TuiProviderConfig,
         controller::{ControllerEffect, ModelDiscoveryCompletion},
@@ -72,8 +73,16 @@ pub(super) async fn dispatch_host_managed_provider_effect(
                 return Ok(false);
             };
             if let Some(catalog) = provider_cfg.model_catalog_provider() {
+                let is_anthropic =
+                    provider_cfg.provider_kind() == Some(ConfiguredProviderKind::Anthropic);
                 state.mark_model_picker_loading(&alias);
-                start_catalog_model_discovery(alias, catalog, discovery, background_tasks);
+                start_catalog_model_discovery(
+                    alias,
+                    is_anthropic,
+                    catalog,
+                    discovery,
+                    background_tasks,
+                );
             } else {
                 cancel_model_discovery(discovery.discovery_token);
                 let seed = host_managed_seed_models(&provider_cfg, state);
@@ -247,7 +256,14 @@ fn open_host_managed_model_picker(
         state.open_model_picker(alias.to_owned(), display_name, seed.clone());
     }
     if let Some(catalog) = provider_cfg.model_catalog_provider() {
-        start_catalog_model_discovery(alias.to_owned(), catalog, discovery, background_tasks);
+        let is_anthropic = provider_cfg.provider_kind() == Some(ConfiguredProviderKind::Anthropic);
+        start_catalog_model_discovery(
+            alias.to_owned(),
+            is_anthropic,
+            catalog,
+            discovery,
+            background_tasks,
+        );
     } else {
         cancel_model_discovery(discovery.discovery_token);
         state.update_model_picker(alias, Ok(seed));
@@ -256,6 +272,7 @@ fn open_host_managed_model_picker(
 
 fn start_catalog_model_discovery(
     alias: String,
+    is_anthropic: bool,
     catalog: Arc<dyn ModelCatalogProvider>,
     discovery: &mut DiscoveryChannels<'_>,
     background_tasks: &mut JoinSet<()>,
@@ -271,7 +288,7 @@ fn start_catalog_model_discovery(
             .list_models(token)
             .await
             .map(model_list_items)
-            .map_err(|error| error.to_string());
+            .map_err(|error| map_catalog_discovery_error(error, is_anthropic));
         let _ = model_discovery_tx
             .send(ModelDiscoveryCompletion {
                 generation,

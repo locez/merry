@@ -289,9 +289,27 @@ impl SseLineParser for AnthropicStreamParser {
     }
 }
 
+pub(crate) fn anthropic_endpoint_url(base_url: &str, leaf: &str) -> Result<reqwest::Url, String> {
+    let mut endpoint = reqwest::Url::parse(base_url).map_err(|error| error.to_string())?;
+    let ends_with_v1 = endpoint
+        .path_segments()
+        .and_then(|mut segments| segments.rfind(|segment| !segment.is_empty()))
+        == Some("v1");
+    {
+        let mut segments = endpoint
+            .path_segments_mut()
+            .map_err(|()| "base URL cannot contain path segments".to_owned())?;
+        segments.pop_if_empty();
+        if !ends_with_v1 {
+            segments.push("v1");
+        }
+        segments.push(leaf);
+    }
+    Ok(endpoint)
+}
+
 fn messages_endpoint(base_url: &str) -> Result<reqwest::Url, ModelError> {
-    let endpoint = format!("{}/v1/messages", base_url.trim_end_matches('/'));
-    reqwest::Url::parse(&endpoint).map_err(|error| {
+    anthropic_endpoint_url(base_url, "messages").map_err(|error| {
         AnthropicProviderError::invalid_config(format!(
             "base_url does not form a valid Messages endpoint: {error}"
         ))
@@ -403,6 +421,18 @@ mod tests {
                 .expect("valid endpoint")
                 .as_str(),
             "https://api.example.test/v1/messages"
+        );
+        assert_eq!(
+            messages_endpoint("https://opencode.ai/zen/v1/")
+                .expect("valid v1-suffixed endpoint")
+                .as_str(),
+            "https://opencode.ai/zen/v1/messages"
+        );
+        assert_eq!(
+            messages_endpoint("https://api.deepseek.com/anthropic")
+                .expect("valid prefixed endpoint")
+                .as_str(),
+            "https://api.deepseek.com/anthropic/v1/messages"
         );
         let details = extract_json_error_details(
             br#"{"error":{"type":"invalid_request_error","message":"safe server explanation"}}"#,

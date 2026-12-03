@@ -79,7 +79,7 @@ impl ModelCatalogProvider for AnthropicProvider {
                             ),
                         )
                     })?;
-                    models.push(ModelCatalogEntry::new(id, None)?);
+                    models.push(ModelCatalogEntry::new(id, model.owned_by.as_deref())?);
                 }
                 if !page.has_more {
                     return Ok(ModelCatalog::new(models));
@@ -105,6 +105,7 @@ impl ModelCatalogProvider for AnthropicProvider {
 #[derive(Debug, Deserialize)]
 struct ModelsPage {
     data: Vec<ModelWire>,
+    #[serde(default)]
     has_more: bool,
     #[serde(default)]
     last_id: Option<String>,
@@ -113,27 +114,17 @@ struct ModelsPage {
 #[derive(Debug, Deserialize)]
 struct ModelWire {
     id: String,
+    #[serde(default)]
+    owned_by: Option<String>,
 }
 
 fn models_endpoint(base_url: &str) -> Result<reqwest::Url, ModelCatalogError> {
-    let mut endpoint = reqwest::Url::parse(base_url).map_err(|_| {
+    crate::provider::anthropic_endpoint_url(base_url, "models").map_err(|_| {
         ModelCatalogError::new(
             ModelCatalogErrorKind::Protocol,
             "Anthropic model catalog base URL is invalid",
         )
-    })?;
-    endpoint
-        .path_segments_mut()
-        .map_err(|()| {
-            ModelCatalogError::new(
-                ModelCatalogErrorKind::Protocol,
-                "Anthropic model catalog base URL cannot contain path segments",
-            )
-        })?
-        .pop_if_empty()
-        .push("v1")
-        .push("models");
-    Ok(endpoint)
+    })
 }
 
 async fn read_bounded_body(
@@ -180,10 +171,14 @@ fn invalid_cursor() -> ModelCatalogError {
 
 fn status_error(status: reqwest::StatusCode) -> ModelCatalogError {
     let kind = classify_model_catalog_status_code(status.as_u16());
-    ModelCatalogError::new(
-        kind,
-        &format!("Anthropic model catalog returned HTTP {status}"),
-    )
+    let message = if kind == ModelCatalogErrorKind::Unsupported {
+        format!(
+            "Anthropic model catalog returned HTTP {status} (endpoint does not expose /v1/models; enter a model ID manually or use an OpenAI-compatible endpoint for model discovery)"
+        )
+    } else {
+        format!("Anthropic model catalog returned HTTP {status}")
+    };
+    ModelCatalogError::new(kind, &message)
 }
 
 fn transport_error(error: &reqwest::Error, request_host: Option<&str>) -> ModelCatalogError {
@@ -271,6 +266,7 @@ mod tests {
 
         for (status, expected) in [
             ("401 Unauthorized", ModelCatalogErrorKind::Authentication),
+            ("404 Not Found", ModelCatalogErrorKind::Unsupported),
             ("429 Too Many Requests", ModelCatalogErrorKind::RateLimited),
             (
                 "500 Internal Server Error",
@@ -285,7 +281,34 @@ mod tests {
                 .expect_err("status should fail");
             assert_eq!(error.kind(), expected);
             assert!(!error.diagnostic().contains("provider secret body"));
+            if expected == ModelCatalogErrorKind::Unsupported {
+                assert!(error.diagnostic().contains("OpenAI-compatible"));
+            }
         }
+    }
+
+    #[tokio::test]
+    async fn lists_single_page_compatible_models_without_has_more_and_dedups_v1_suffix() {
+        let page = Arc::new(
+            br#"{"object":"list","data":[{"id":"anthropic/claude-sonnet-4","owned_by":"openrouter"}]}"#
+                .to_vec(),
+        );
+        let (base_url, requests) = serve_pages(vec![("200 OK", page)]).await;
+        let provider = provider_for(&format!("{base_url}/zen/v1"));
+
+        let catalog = provider
+            .list_models(CancellationToken::new())
+            .await
+            .expect("compatible single-page catalog without has_more should parse");
+        let requests = requests.await.expect("requests should be captured");
+
+        assert!(requests[0].starts_with("GET /zen/v1/models HTTP/1.1\r\n"));
+        assert_eq!(catalog.models().len(), 1);
+        assert_eq!(
+            catalog.models()[0].id().as_str(),
+            "anthropic/claude-sonnet-4"
+        );
+        assert_eq!(catalog.models()[0].owner(), Some("openrouter"));
     }
 
     #[tokio::test]

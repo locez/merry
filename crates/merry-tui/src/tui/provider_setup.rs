@@ -1,11 +1,15 @@
 //! First-run TUI provider setup wizard when no default provider/model is configured.
 
 use super::{
-    controller, overlay,
+    controller,
+    controller_provider::{
+        load_form_seed_models, map_management_discovery_error, seed_model_items,
+    },
+    overlay,
     preferences::{TuiPreferences, TuiPreferencesStore},
     provider_overlay::{
-        ModelListItem, ModelPickerTarget, ProviderDraftMode, ProviderFormSeed, ProviderListItem,
-        ProviderOverlayAction,
+        ModelDiscoveryFailure, ModelListItem, ModelPickerTarget, ProviderDraftMode,
+        ProviderFormSeed, ProviderListItem, ProviderOverlayAction,
     },
     render,
     state::TuiState,
@@ -13,7 +17,7 @@ use super::{
 };
 use crate::{
     cli_error::CliError,
-    config::{MerryConfig, ProviderAlias, derive_provider_alias},
+    config::{ConfiguredProviderKind, MerryConfig, ProviderAlias, derive_provider_alias},
     provider_management::{ProviderDiscoveryDraft, ProviderManagementService},
 };
 use crossterm::event::KeyCode;
@@ -53,7 +57,7 @@ pub(super) fn has_runtime_selection(
 struct SetupDiscovery {
     generation: u64,
     alias: String,
-    result: Result<Vec<ModelListItem>, String>,
+    result: Result<Vec<ModelListItem>, ModelDiscoveryFailure>,
 }
 
 pub(super) async fn run_provider_setup(
@@ -240,9 +244,18 @@ pub(super) async fn run_provider_setup(
                                     }
                                 };
                                 let alias = draft.alias().as_str().to_owned();
+                                let is_anthropic =
+                                    values.kind == ConfiguredProviderKind::Anthropic;
+                                let initial_models = load_form_seed_models(
+                                    provider_management,
+                                    original_alias.as_deref(),
+                                    &values,
+                                )
+                                .await?;
                                 if !state.open_provider_form_model_picker(
                                     alias.clone(),
                                     values.display_name.clone(),
+                                    initial_models,
                                 ) {
                                     state.set_provider_overlay_error(
                                         "provider form is no longer available for model discovery"
@@ -252,6 +265,7 @@ pub(super) async fn run_provider_setup(
                                 }
                                 start_setup_form_discovery(
                                     alias,
+                                    is_anthropic,
                                     draft,
                                     provider_management.clone(),
                                     &discovery_tx,
@@ -280,9 +294,12 @@ pub(super) async fn run_provider_setup(
                                     }
                                 };
                                 let alias = draft.alias().as_str().to_owned();
+                                let is_anthropic =
+                                    values.kind == ConfiguredProviderKind::Anthropic;
                                 state.mark_model_picker_loading(&alias);
                                 start_setup_form_discovery(
                                     alias,
+                                    is_anthropic,
                                     draft,
                                     provider_management.clone(),
                                     &discovery_tx,
@@ -526,10 +543,18 @@ async fn open_setup_model_picker(
         .map_err(crate::cli_error::unexpected)?
         .map(setup_model_items)
         .unwrap_or_default();
+    let initial_models = seed_model_items(
+        cached,
+        &[
+            state.preferences().model_for_provider(alias.as_str()),
+            profile.default_model().map(|model| model.as_str()),
+        ],
+    );
+    let is_anthropic = profile.kind() == ConfiguredProviderKind::Anthropic;
     state.open_model_picker(
         alias.as_str().to_owned(),
         profile.display_name().to_owned(),
-        cached,
+        initial_models,
     );
     cancel_setup_discovery(discovery_token);
     *discovery_generation = discovery_generation.wrapping_add(1);
@@ -544,7 +569,7 @@ async fn open_setup_model_picker(
             .discover_and_cache(&alias, token)
             .await
             .map(setup_model_items)
-            .map_err(|error| error.to_string());
+            .map_err(|error| map_management_discovery_error(error, is_anthropic));
         let _ = sender
             .send(SetupDiscovery {
                 generation,
@@ -566,6 +591,7 @@ fn setup_model_items(catalog: merry::providers::ModelCatalog) -> Vec<ModelListIt
 
 fn start_setup_form_discovery(
     alias: String,
+    is_anthropic: bool,
     draft: ProviderDiscoveryDraft,
     provider_management: ProviderManagementService,
     discovery_tx: &mpsc::Sender<SetupDiscovery>,
@@ -583,7 +609,7 @@ fn start_setup_form_discovery(
             .discover_from_draft(draft, token)
             .await
             .map(setup_model_items)
-            .map_err(|error| error.to_string());
+            .map_err(|error| map_management_discovery_error(error, is_anthropic));
         let _ = sender
             .send(SetupDiscovery {
                 generation,

@@ -351,6 +351,7 @@ impl TuiState {
         &mut self,
         alias: String,
         display_name: String,
+        models: Vec<ModelListItem>,
     ) -> bool {
         let back = match self.overlays.overlay.take() {
             Some(Overlay::ProviderForm(form)) => ProviderFormBack::Standalone(form),
@@ -366,7 +367,7 @@ impl TuiState {
         self.overlays.overlay = Some(Overlay::ModelPicker(ModelPickerOverlay::for_provider_form(
             alias,
             display_name,
-            Vec::new(),
+            models,
         )));
         true
     }
@@ -475,7 +476,7 @@ impl TuiState {
     pub(crate) fn update_model_picker(
         &mut self,
         alias: &str,
-        result: Result<Vec<ModelListItem>, String>,
+        result: Result<Vec<ModelListItem>, crate::tui::provider_overlay::ModelDiscoveryFailure>,
     ) {
         match result {
             Ok(models) => {
@@ -485,10 +486,24 @@ impl TuiState {
                     picker.set_models(models);
                 }
             }
-            Err(error) => {
-                if self.overlays.overlay.as_ref().is_some_and(
-                    |overlay| matches!(overlay, Overlay::ModelPicker(picker) if picker.alias() == alias),
-                ) {
+            Err(crate::tui::provider_overlay::ModelDiscoveryFailure::Unsupported(notice)) => {
+                if let Some(Overlay::ModelPicker(picker)) = self.overlays.overlay.as_mut()
+                    && picker.alias() == alias
+                {
+                    picker.set_notice(notice);
+                }
+            }
+            Err(crate::tui::provider_overlay::ModelDiscoveryFailure::Error(error)) => {
+                let matches_picker = if let Some(Overlay::ModelPicker(picker)) =
+                    self.overlays.overlay.as_mut()
+                    && picker.alias() == alias
+                {
+                    picker.set_error(error.clone());
+                    true
+                } else {
+                    false
+                };
+                if matches_picker {
                     self.show_error_dialog("Model discovery failed", error);
                 }
             }

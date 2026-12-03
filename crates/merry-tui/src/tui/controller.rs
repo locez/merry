@@ -159,7 +159,10 @@ fn needs_pre_dispatch_render(effect: &ControllerEffect) -> bool {
 pub(super) struct ModelDiscoveryCompletion {
     pub(super) generation: u64,
     pub(super) alias: String,
-    pub(super) result: Result<Vec<super::provider_overlay::ModelListItem>, String>,
+    pub(super) result: Result<
+        Vec<super::provider_overlay::ModelListItem>,
+        super::provider_overlay::ModelDiscoveryFailure,
+    >,
 }
 
 struct ClipboardImageCompletion {

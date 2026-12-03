@@ -7,15 +7,15 @@ use super::{
     controller::{ControllerEffect, ModelDiscoveryCompletion, ProviderController},
     preferences::{TuiPreferencesStore, TuiSettingsDefaults},
     provider_overlay::{
-        ModelListItem, ModelPickerTarget, ProviderDraftMode, ProviderFormSeed, ProviderFormValues,
-        ProviderListItem, ProviderOverlayAction,
+        ModelDiscoveryFailure, ModelListItem, ModelPickerTarget, ProviderDraftMode,
+        ProviderFormSeed, ProviderFormValues, ProviderListItem, ProviderOverlayAction,
     },
     runtime::TuiRuntimeSession,
     state::TuiState,
 };
 use crate::{
     cli_error::{CliError, unexpected},
-    config::{ProviderAlias, derive_provider_alias},
+    config::{ConfiguredProviderKind, ProviderAlias, derive_provider_alias},
     provider_management::{
         ProviderDiscoveryDraft, ProviderManagementError, ProviderManagementService,
     },
@@ -152,7 +152,7 @@ pub(super) async fn dispatch_provider_effect(
         )
         .await;
     };
-    let providers = ManagedProviders {
+    let mut providers = ManagedProviders {
         management,
         discovery_tx,
         discovery_generation,
@@ -240,7 +240,15 @@ pub(super) async fn dispatch_provider_effect(
                 }
             };
             let alias = draft.alias().as_str().to_owned();
-            if !state.open_provider_form_model_picker(alias.clone(), values.display_name.clone()) {
+            let is_anthropic = values.kind == ConfiguredProviderKind::Anthropic;
+            let initial_models =
+                load_form_seed_models(providers.management, original_alias.as_deref(), &values)
+                    .await?;
+            if !state.open_provider_form_model_picker(
+                alias.clone(),
+                values.display_name.clone(),
+                initial_models,
+            ) {
                 state.set_provider_overlay_error(
                     "provider form is no longer available for model discovery".to_owned(),
                 );
@@ -248,25 +256,22 @@ pub(super) async fn dispatch_provider_effect(
             }
             start_form_model_discovery(
                 alias,
+                is_anthropic,
                 draft,
-                providers.management.clone(),
-                providers.discovery_tx.clone(),
-                providers.discovery_generation,
-                providers.discovery_token,
+                &mut providers,
                 background_tasks,
             );
             Ok(false)
         }
         ControllerEffect::RefreshModels(alias) => {
+            let alias_id = ProviderAlias::new(&alias).map_err(unexpected)?;
+            let is_anthropic = providers
+                .management
+                .config()
+                .and_then(|config| config.provider_profile(alias_id.as_str()).ok())
+                .is_some_and(|profile| profile.kind() == ConfiguredProviderKind::Anthropic);
             state.mark_model_picker_loading(&alias);
-            start_model_discovery(
-                ProviderAlias::new(&alias).map_err(unexpected)?,
-                providers.management.clone(),
-                providers.discovery_tx.clone(),
-                providers.discovery_generation,
-                providers.discovery_token,
-                background_tasks,
-            );
+            start_model_discovery(alias_id, is_anthropic, &mut providers, background_tasks);
             Ok(false)
         }
         ControllerEffect::RefreshFormModels => {
@@ -284,14 +289,13 @@ pub(super) async fn dispatch_provider_effect(
                 }
             };
             let alias = draft.alias().as_str().to_owned();
+            let is_anthropic = values.kind == ConfiguredProviderKind::Anthropic;
             state.mark_model_picker_loading(&alias);
             start_form_model_discovery(
                 alias,
+                is_anthropic,
                 draft,
-                providers.management.clone(),
-                providers.discovery_tx.clone(),
-                providers.discovery_generation,
-                providers.discovery_token,
+                &mut providers,
                 background_tasks,
             );
             Ok(false)
@@ -730,7 +734,7 @@ async fn apply_role_model_effect(
 async fn open_model_picker(
     alias: &str,
     settings_target: Option<ModelPickerTarget>,
-    providers: ManagedProviders<'_>,
+    mut providers: ManagedProviders<'_>,
     state: &mut TuiState,
     background_tasks: &mut JoinSet<()>,
 ) -> Result<(), CliError> {
@@ -748,51 +752,52 @@ async fn open_model_picker(
         .map_err(unexpected)?
         .map(model_list_items)
         .unwrap_or_default();
+    let initial_models = seed_model_items(
+        cached,
+        &[
+            state.preferences().model_for_provider(alias.as_str()),
+            profile.default_model().map(|model| model.as_str()),
+        ],
+    );
+    let is_anthropic = profile.kind() == ConfiguredProviderKind::Anthropic;
     if let Some(target) = settings_target {
         state.open_targeted_model_picker(
             alias.as_str().to_owned(),
             profile.display_name().to_owned(),
-            cached,
+            initial_models,
             target,
         );
     } else {
         state.open_model_picker(
             alias.as_str().to_owned(),
             profile.display_name().to_owned(),
-            cached,
+            initial_models,
         );
     }
-    start_model_discovery(
-        alias,
-        providers.management.clone(),
-        providers.discovery_tx.clone(),
-        providers.discovery_generation,
-        providers.discovery_token,
-        background_tasks,
-    );
+    start_model_discovery(alias, is_anthropic, &mut providers, background_tasks);
     Ok(())
 }
 
 fn start_model_discovery(
     alias: ProviderAlias,
-    provider_management: ProviderManagementService,
-    model_discovery_tx: mpsc::Sender<ModelDiscoveryCompletion>,
-    model_discovery_generation: &mut u64,
-    model_discovery_token: &mut Option<CancellationToken>,
+    is_anthropic: bool,
+    providers: &mut ManagedProviders<'_>,
     background_tasks: &mut JoinSet<()>,
 ) {
-    cancel_model_discovery(model_discovery_token);
-    *model_discovery_generation = model_discovery_generation.wrapping_add(1);
-    let generation = *model_discovery_generation;
+    cancel_model_discovery(providers.discovery_token);
+    *providers.discovery_generation = providers.discovery_generation.wrapping_add(1);
+    let generation = *providers.discovery_generation;
     let token = CancellationToken::new();
-    *model_discovery_token = Some(token.clone());
+    *providers.discovery_token = Some(token.clone());
+    let provider_management = providers.management.clone();
+    let model_discovery_tx = providers.discovery_tx.clone();
     background_tasks.spawn(async move {
         let alias_text = alias.as_str().to_owned();
         let result = provider_management
             .discover_and_cache(&alias, token)
             .await
             .map(model_list_items)
-            .map_err(|error| error.to_string());
+            .map_err(|error| map_management_discovery_error(error, is_anthropic));
         let _ = model_discovery_tx
             .send(ModelDiscoveryCompletion {
                 generation,
@@ -822,24 +827,24 @@ pub(super) fn provider_discovery_draft(
 
 fn start_form_model_discovery(
     alias: String,
+    is_anthropic: bool,
     draft: ProviderDiscoveryDraft,
-    provider_management: ProviderManagementService,
-    model_discovery_tx: mpsc::Sender<ModelDiscoveryCompletion>,
-    model_discovery_generation: &mut u64,
-    model_discovery_token: &mut Option<CancellationToken>,
+    providers: &mut ManagedProviders<'_>,
     background_tasks: &mut JoinSet<()>,
 ) {
-    cancel_model_discovery(model_discovery_token);
-    *model_discovery_generation = model_discovery_generation.wrapping_add(1);
-    let generation = *model_discovery_generation;
+    cancel_model_discovery(providers.discovery_token);
+    *providers.discovery_generation = providers.discovery_generation.wrapping_add(1);
+    let generation = *providers.discovery_generation;
     let token = CancellationToken::new();
-    *model_discovery_token = Some(token.clone());
+    *providers.discovery_token = Some(token.clone());
+    let provider_management = providers.management.clone();
+    let model_discovery_tx = providers.discovery_tx.clone();
     background_tasks.spawn(async move {
         let result = provider_management
             .discover_from_draft(draft, token)
             .await
             .map(model_list_items)
-            .map_err(|error| error.to_string());
+            .map_err(|error| map_management_discovery_error(error, is_anthropic));
         let _ = model_discovery_tx
             .send(ModelDiscoveryCompletion {
                 generation,
@@ -848,6 +853,67 @@ fn start_form_model_discovery(
             })
             .await;
     });
+}
+
+pub(super) async fn load_form_seed_models(
+    provider_management: &ProviderManagementService,
+    original_alias: Option<&str>,
+    values: &ProviderFormValues,
+) -> Result<Vec<ModelListItem>, CliError> {
+    let cached = match original_alias.and_then(|alias| ProviderAlias::new(alias).ok()) {
+        Some(alias) => provider_management
+            .load_model_cache(&alias)
+            .await
+            .map_err(unexpected)?
+            .map(model_list_items)
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let form_model = values.model.trim();
+    let valid_form_model = (!form_model.is_empty()
+        && merry::providers::ModelName::new(form_model).is_ok())
+    .then_some(form_model);
+    Ok(seed_model_items(cached, &[valid_form_model]))
+}
+
+pub(super) fn seed_model_items(
+    mut items: Vec<ModelListItem>,
+    candidates: &[Option<&str>],
+) -> Vec<ModelListItem> {
+    for candidate in candidates.iter().flatten() {
+        if !items.iter().any(|item| item.id() == *candidate) {
+            items.push(ModelListItem::new(candidate, None));
+        }
+    }
+    items
+}
+
+pub(super) fn map_catalog_discovery_error(
+    error: merry::providers::ModelCatalogError,
+    is_anthropic: bool,
+) -> ModelDiscoveryFailure {
+    if error.kind() == merry::providers::ModelCatalogErrorKind::Unsupported {
+        let notice = if is_anthropic {
+            "No /v1/models here — type a model ID, or use an OpenAI endpoint for discovery"
+        } else {
+            "No /models on this endpoint — type a model ID and press Enter"
+        };
+        ModelDiscoveryFailure::Unsupported(notice.to_owned())
+    } else {
+        ModelDiscoveryFailure::Error(error.to_string())
+    }
+}
+
+pub(super) fn map_management_discovery_error(
+    error: ProviderManagementError,
+    is_anthropic: bool,
+) -> ModelDiscoveryFailure {
+    match error {
+        ProviderManagementError::Catalog(catalog) => {
+            map_catalog_discovery_error(catalog, is_anthropic)
+        }
+        other => ModelDiscoveryFailure::Error(other.to_string()),
+    }
 }
 
 fn cancel_model_discovery(token: &mut Option<CancellationToken>) {

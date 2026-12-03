@@ -26,14 +26,31 @@ impl ModelListItem {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ModelDiscoveryFailure {
+    /// Endpoint does not expose a model catalog (e.g. HTTP 404/405): keep the
+    /// picker open with an inline guidance notice instead of a blocking dialog.
+    Unsupported(String),
+    /// Unexpected discovery error: stop loading, record inline status, and show
+    /// the error dialog.
+    Error(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ModelPickerStatus {
+    Loading,
+    Ready,
+    Notice(String),
+    Error(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ModelPickerOverlay {
     alias: String,
     display_name: String,
     models: Vec<ModelListItem>,
     query: TextInput,
     selected: usize,
-    loading: bool,
-    error: Option<String>,
+    status: ModelPickerStatus,
     target: ModelPickerTarget,
 }
 
@@ -89,8 +106,11 @@ impl ModelPickerOverlay {
             models,
             query: TextInput::default(),
             selected: 0,
-            loading,
-            error: None,
+            status: if loading {
+                ModelPickerStatus::Loading
+            } else {
+                ModelPickerStatus::Ready
+            },
             target,
         }
     }
@@ -127,11 +147,21 @@ impl ModelPickerOverlay {
     }
 
     pub(crate) fn is_loading(&self) -> bool {
-        self.loading
+        matches!(self.status, ModelPickerStatus::Loading)
+    }
+
+    pub(crate) fn notice(&self) -> Option<&str> {
+        match &self.status {
+            ModelPickerStatus::Notice(message) => Some(message.as_str()),
+            _ => None,
+        }
     }
 
     pub(crate) fn error(&self) -> Option<&str> {
-        self.error.as_deref()
+        match &self.status {
+            ModelPickerStatus::Error(message) => Some(message.as_str()),
+            _ => None,
+        }
     }
 
     pub(crate) fn visible_models(&self) -> Vec<&ModelListItem> {
@@ -163,14 +193,20 @@ impl ModelPickerOverlay {
 
     pub(crate) fn set_models(&mut self, models: Vec<ModelListItem>) {
         self.models = models;
-        self.loading = false;
-        self.error = None;
+        self.status = ModelPickerStatus::Ready;
         self.selected = self.selected.min(self.row_count().saturating_sub(1));
     }
 
     pub(crate) fn set_loading(&mut self) {
-        self.loading = true;
-        self.error = None;
+        self.status = ModelPickerStatus::Loading;
+    }
+
+    pub(crate) fn set_notice(&mut self, notice: String) {
+        self.status = ModelPickerStatus::Notice(notice);
+    }
+
+    pub(crate) fn set_error(&mut self, error: String) {
+        self.status = ModelPickerStatus::Error(error);
     }
 
     pub(crate) fn handle_key(&mut self, key: KeyEvent) -> ProviderOverlayAction {

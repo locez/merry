@@ -8,7 +8,7 @@ pub(crate) use form::{
 };
 pub(crate) use manager::{ProviderListItem, ProviderManagerOverlay, ProviderWorkbenchFocus};
 use merry::providers::ReasoningEffort;
-pub(crate) use model_picker::{ModelListItem, ModelPickerOverlay};
+pub(crate) use model_picker::{ModelDiscoveryFailure, ModelListItem, ModelPickerOverlay};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ProviderOverlayAction {

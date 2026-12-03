@@ -587,7 +587,9 @@ fn model_discovery_error_dialog_returns_to_model_picker() {
 
     state.update_model_picker(
         "opencode",
-        Err("the model endpoint returned a response that could not be parsed".to_owned()),
+        Err(crate::tui::provider_overlay::ModelDiscoveryFailure::Error(
+            "the model endpoint returned a response that could not be parsed".to_owned(),
+        )),
     );
 
     assert!(render_to_text(&state, 60, 18).contains("Model discovery failed"));
@@ -597,8 +599,29 @@ fn model_discovery_error_dialog_returns_to_model_picker() {
     );
     assert!(matches!(
         state.overlay(),
-        Some(crate::tui::overlay::Overlay::ModelPicker(_))
+        Some(crate::tui::overlay::Overlay::ModelPicker(picker)) if !picker.is_loading() && picker.error().is_some()
     ));
+    let rendered = render_to_text(&state, 90, 22);
+    assert!(!rendered.contains("Refreshing models from provider API..."));
+
+    // Unsupported (e.g. HTTP 404 on Anthropic-compatible endpoint) stays in
+    // ModelPicker with inline guidance instead of a blocking error modal.
+    let notice = crate::tui::controller_provider::map_catalog_discovery_error(
+        merry::providers::ModelCatalogError::new(
+            merry::providers::ModelCatalogErrorKind::Unsupported,
+            "Anthropic model catalog returned HTTP 404 Not Found",
+        ),
+        true,
+    );
+    state.mark_model_picker_loading("opencode");
+    state.update_model_picker("opencode", Err(notice));
+    assert!(matches!(
+        state.overlay(),
+        Some(crate::tui::overlay::Overlay::ModelPicker(picker)) if !picker.is_loading() && picker.notice().is_some()
+    ));
+    let rendered = render_to_text(&state, 90, 22);
+    assert!(rendered.contains("OpenAI endpoint"), "{rendered}");
+    assert!(!rendered.contains("Model discovery failed"), "{rendered}");
 }
 
 #[test]
@@ -758,7 +781,11 @@ fn provider_form_model_picker_returns_selection_to_the_form() {
         Default::default(),
     );
 
-    assert!(state.open_provider_form_model_picker("opencode".to_owned(), "OpenCode".to_owned(),));
+    assert!(state.open_provider_form_model_picker(
+        "opencode".to_owned(),
+        "OpenCode".to_owned(),
+        vec![ModelListItem::new("model-a", None)],
+    ));
     state.update_model_picker("opencode", Ok(vec![ModelListItem::new("model-b", None)]));
     assert_eq!(
         handle_key_event(
@@ -818,6 +845,7 @@ fn provider_form_model_picker_escape_preserves_unsaved_form() {
     assert!(state.open_provider_form_model_picker(
         "unsaved-provider".to_owned(),
         "Unsaved Provider".to_owned(),
+        Vec::new(),
     ));
 
     let effect = handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &mut state);

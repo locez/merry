@@ -129,20 +129,23 @@ pub(in crate::tui) fn render_model_picker(
         .take(list_height)
         .collect::<Vec<_>>();
     frame.render_widget(Paragraph::new(lines).style(surface), rows[2]);
-    let status = if picker.is_loading() {
-        "Refreshing models from provider API..."
+    let (status, status_color) = if picker.is_loading() {
+        (
+            "Refreshing models from provider API...",
+            SemanticColor::Muted,
+        )
+    } else if let Some(notice) = picker.notice() {
+        (notice, SemanticColor::Warning)
+    } else if let Some(error) = picker.error() {
+        (error, SemanticColor::Error)
     } else {
-        picker.error().unwrap_or("")
+        ("", SemanticColor::Muted)
     };
     frame.render_widget(
         Paragraph::new(vec![
             Line::from(Span::styled(
                 status,
-                if picker.error().is_some() {
-                    semantic_style(state, SemanticColor::Error).patch(surface)
-                } else {
-                    semantic_style(state, SemanticColor::Muted).patch(surface)
-                },
+                semantic_style(state, status_color).patch(surface),
             )),
             action_hint_line(
                 state,
