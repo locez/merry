@@ -119,12 +119,16 @@ impl McpConnection {
         let mut state = self.state.lock().await;
         match &mut *state {
             ConnectionState::Ready(ready) => {
-                if force_refresh || ready.client.take_tools_dirty() {
+                let dirty_epoch = ready.client.pending_tools_dirty_epoch();
+                if force_refresh || dirty_epoch.is_some() {
                     let deadline = Instant::now() + DISCOVERY_TIMEOUT;
                     if let Err(failure) =
                         self.refresh_ready_or_reconnect(&mut state, deadline).await
                     {
                         return ServerToolsState::Unavailable { failure };
+                    }
+                    if let (Some(epoch), ConnectionState::Ready(ready)) = (dirty_epoch, &*state) {
+                        ready.client.mark_tools_synced(epoch);
                     }
                 }
             }
@@ -184,10 +188,16 @@ impl McpConnection {
                     .map_err(CallLookupError::Unavailable)?;
                 refreshed = true;
             }
-            ConnectionState::Ready(ready) if force_refresh || ready.client.take_tools_dirty() => {
+            ConnectionState::Ready(ready)
+                if force_refresh || ready.client.pending_tools_dirty_epoch().is_some() =>
+            {
+                let dirty_epoch = ready.client.pending_tools_dirty_epoch();
                 self.refresh_ready_or_reconnect(&mut state, Instant::now() + DISCOVERY_TIMEOUT)
                     .await
                     .map_err(CallLookupError::Unavailable)?;
+                if let (Some(epoch), ConnectionState::Ready(ready)) = (dirty_epoch, &*state) {
+                    ready.client.mark_tools_synced(epoch);
+                }
                 refreshed = true;
             }
             ConnectionState::Ready(_) => {}

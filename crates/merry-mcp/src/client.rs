@@ -22,7 +22,7 @@ use std::{
     future::Future,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -41,11 +41,33 @@ const LEGACY_FALLBACK_VERSIONS: &[ProtocolVersion] = &[
     ProtocolVersion::V_2024_11_05,
 ];
 
+#[derive(Default)]
+struct ToolsDirtyTracker {
+    dirty_epoch: AtomicU64,
+    synced_epoch: AtomicU64,
+}
+
+impl ToolsDirtyTracker {
+    fn mark_dirty(&self) {
+        self.dirty_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn pending_epoch(&self) -> Option<u64> {
+        let dirty = self.dirty_epoch.load(Ordering::Acquire);
+        let synced = self.synced_epoch.load(Ordering::Acquire);
+        (dirty != synced).then_some(dirty)
+    }
+
+    fn mark_synced(&self, epoch: u64) {
+        self.synced_epoch.fetch_max(epoch, Ordering::AcqRel);
+    }
+}
+
 #[derive(Clone)]
 struct MerryClientHandler {
     server_id: Arc<str>,
     protocol_version: ProtocolVersion,
-    tools_dirty: Arc<AtomicBool>,
+    tools_dirty: Arc<ToolsDirtyTracker>,
 }
 
 impl ClientHandler for MerryClientHandler {
@@ -61,7 +83,7 @@ impl ClientHandler for MerryClientHandler {
         &self,
         _context: NotificationContext<RoleClient>,
     ) -> impl Future<Output = ()> + Send + '_ {
-        self.tools_dirty.store(true, Ordering::Release);
+        self.tools_dirty.mark_dirty();
         tracing::debug!(
             server = %self.server_id,
             "MCP server notified notifications/tools/list_changed"
@@ -76,7 +98,7 @@ impl ClientHandler for MerryClientHandler {
 pub(crate) struct McpHttpClient {
     server: McpServerConfig,
     service: RunningService<RoleClient, MerryClientHandler>,
-    tools_dirty: Arc<AtomicBool>,
+    tools_dirty: Arc<ToolsDirtyTracker>,
     // Cancels `rmcp`'s background transport worker when this client is dropped.
     _cancel_on_drop: DropGuard,
 }
@@ -174,9 +196,17 @@ impl McpHttpClient {
         }
     }
 
-    /// Atomically reads and clears whether the server pushed `notifications/tools/list_changed`.
-    pub(crate) fn take_tools_dirty(&self) -> bool {
-        self.tools_dirty.swap(false, Ordering::AcqRel)
+    /// Returns the latest unsynced `notifications/tools/list_changed` epoch
+    /// without clearing it, so cancelling an in-flight refresh cannot drop
+    /// dirty state.
+    pub(crate) fn pending_tools_dirty_epoch(&self) -> Option<u64> {
+        self.tools_dirty.pending_epoch()
+    }
+
+    /// Marks tool notifications up through `epoch` as reflected in the local
+    /// snapshot after a refresh succeeds.
+    pub(crate) fn mark_tools_synced(&self, epoch: u64) {
+        self.tools_dirty.mark_synced(epoch);
     }
 }
 
@@ -196,7 +226,7 @@ async fn try_connect(
     let transport = StreamableHttpClientTransport::with_client(http.clone(), transport_config);
     let ct = CancellationToken::new();
     let cancel_on_drop = ct.clone().drop_guard();
-    let tools_dirty = Arc::new(AtomicBool::new(false));
+    let tools_dirty = Arc::new(ToolsDirtyTracker::default());
     let handler = MerryClientHandler {
         server_id: Arc::from(server.id()),
         protocol_version: client_protocol_version,
@@ -433,5 +463,35 @@ impl std::fmt::Debug for McpHttpClient {
             .debug_struct("McpHttpClient")
             .field("server", &self.server)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ToolsDirtyTracker;
+
+    #[test]
+    fn tools_dirty_tracker_preserves_dirty_state_on_cancel_and_concurrent_notification() {
+        let tracker = ToolsDirtyTracker::default();
+        assert_eq!(tracker.pending_epoch(), None);
+
+        tracker.mark_dirty();
+        let observed = tracker.pending_epoch().expect("dirty epoch");
+        assert_eq!(observed, 1);
+
+        // Simulated cancellation before mark_synced keeps dirty epoch pending.
+        assert_eq!(tracker.pending_epoch(), Some(1));
+
+        // Concurrent notification arriving during refresh bumps epoch to 2.
+        tracker.mark_dirty();
+        tracker.mark_synced(observed);
+        assert_eq!(
+            tracker.pending_epoch(),
+            Some(2),
+            "syncing epoch 1 must not lose notification epoch 2"
+        );
+
+        tracker.mark_synced(2);
+        assert_eq!(tracker.pending_epoch(), None);
     }
 }

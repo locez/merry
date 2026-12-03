@@ -17,8 +17,7 @@ use merry_llm::{GenerationConfig, ModelName, ModelProvider};
 use merry_runtime::{
     AgentLoopConfig, CitationCompactionPolicy, CompactionConfig, CompactionOutcome,
     FileSessionStore, FinalOutputContract, HistoryRetention, Runtime, RuntimeBuilder,
-    RuntimeModelRole, RuntimeProfile, SessionReservation, StepContext, StepInput,
-    StructuredOutputRetryPolicy,
+    RuntimeModelRole, RuntimeProfile, StepContext, StepInput, StructuredOutputRetryPolicy,
 };
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
@@ -325,7 +324,6 @@ impl AgentBuilder {
             loop_config,
             generation_config,
             profile,
-            _session_reservation: None,
         })
     }
 
@@ -350,7 +348,6 @@ impl AgentBuilder {
             loop_config,
             generation_config,
             profile,
-            _session_reservation: None,
         })
     }
 }
@@ -365,7 +362,6 @@ pub struct Agent {
     loop_config: AgentLoopConfig,
     generation_config: GenerationConfig,
     profile: Option<Arc<dyn AgentProfile>>,
-    _session_reservation: Option<Arc<SessionReservation>>,
 }
 
 impl Agent {
@@ -380,16 +376,7 @@ impl Agent {
             loop_config,
             generation_config,
             profile,
-            _session_reservation: None,
         }
-    }
-
-    pub(crate) fn with_session_reservation(
-        mut self,
-        reservation: Option<SessionReservation>,
-    ) -> Self {
-        self._session_reservation = reservation.map(Arc::new);
-        self
     }
 
     pub(crate) fn runtime(&self) -> &Runtime {

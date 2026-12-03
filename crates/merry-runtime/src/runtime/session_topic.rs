@@ -114,6 +114,15 @@ pub(super) async fn topic(inner: &RuntimeInner) -> Option<String> {
     inner.session.lock().await.topic().map(str::to_owned)
 }
 
+pub(super) async fn cancel(inner: &RuntimeInner) {
+    let task = inner.session.lock().await.take_topic_task();
+    if let Some(mut task) = task {
+        task.cancel.cancel();
+        task.handle.abort();
+        let _ = (&mut task.handle).await;
+    }
+}
+
 async fn generate(
     weak_inner: std::sync::Weak<RuntimeInner>,
     config: ModelProviderConfig,

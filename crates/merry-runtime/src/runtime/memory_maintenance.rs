@@ -38,20 +38,69 @@ const DREAM_TIMEOUT: Duration = Duration::from_secs(240);
 const MAX_OUTPUT_TOKENS: u64 = 16_384;
 
 pub(super) fn schedule(inner: &Arc<RuntimeInner>) {
-    if !inner.memory.maintenance_enabled {
+    if !inner.memory.maintenance_enabled
+        || inner.closed.load(std::sync::atomic::Ordering::Acquire)
+        || inner.memory.close_token.is_cancelled()
+    {
         return;
     }
     let Some(memory) = inner.memory.durable.clone() else {
         return;
     };
-    let inner = Arc::clone(inner);
-    tokio::spawn(async move {
-        let _queued = memory.maintenance().lock().await;
-        maintain(&inner, &memory).await;
+    let cancel = inner.memory.close_token.child_token();
+    let weak_inner = Arc::downgrade(inner);
+    let handle = tokio::spawn(async move {
+        let _queued = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return,
+            guard = memory.maintenance().lock() => guard,
+        };
+        if cancel.is_cancelled() {
+            return;
+        }
+        let Some(inner) = weak_inner.upgrade() else {
+            return;
+        };
+        maintain(&inner, &memory, &cancel).await;
     });
+    let mut tasks = inner
+        .memory
+        .maintenance_tasks
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    tasks.retain(|existing| !existing.is_finished());
+    tasks.push(handle);
 }
 
-async fn maintain(inner: &Arc<RuntimeInner>, memory: &Arc<DurableMemory>) {
+pub(super) async fn shutdown(inner: &RuntimeInner) {
+    inner.memory.close_token.cancel();
+    let handles = {
+        let mut tasks = inner
+            .memory
+            .maintenance_tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::mem::take(&mut *tasks)
+    };
+    for mut handle in handles {
+        if tokio::time::timeout(Duration::from_secs(2), &mut handle)
+            .await
+            .is_err()
+        {
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+}
+
+async fn maintain(
+    inner: &Arc<RuntimeInner>,
+    memory: &Arc<DurableMemory>,
+    cancel: &CancellationToken,
+) {
+    if cancel.is_cancelled() {
+        return;
+    }
     let Some(config) = inner
         .model_config_with_primary_fallback(RuntimeModelRole::SummaryMemory)
         .await
@@ -109,11 +158,12 @@ async fn maintain(inner: &Arc<RuntimeInner>, memory: &Arc<DurableMemory>) {
         tracing::info!("durable memory maintenance coalesced behind another lease");
         return;
     }
-    let _lease = LeaseGuard {
+    let lease = LeaseGuard {
         memory: Arc::clone(memory),
         owner: owner.clone(),
+        released: false,
     };
-    if needs_capture {
+    if needs_capture && !cancel.is_cancelled() {
         capture_range(
             memory,
             &config,
@@ -125,12 +175,14 @@ async fn maintain(inner: &Arc<RuntimeInner>, memory: &Arc<DurableMemory>) {
                 from_turn: cursor.saturating_add(1),
                 through_turn: turns,
             },
+            cancel,
         )
         .await;
     }
-    if needs_dream || capture_added_notes(memory).await {
-        consolidate(memory, &config, &owner).await;
+    if !cancel.is_cancelled() && (needs_dream || capture_added_notes(memory).await) {
+        consolidate(memory, &config, &owner, cancel).await;
     }
+    lease.release().await;
 }
 
 async fn capture_added_notes(memory: &Arc<DurableMemory>) -> bool {
@@ -156,6 +208,7 @@ async fn capture_range(
     owner: &str,
     session_id: &str,
     slice: CaptureSlice<'_>,
+    cancel: &CancellationToken,
 ) {
     let CaptureSlice {
         transcript,
@@ -163,6 +216,9 @@ async fn capture_range(
         from_turn,
         through_turn,
     } = slice;
+    if cancel.is_cancelled() {
+        return;
+    }
     if blocking(Arc::clone(memory), {
         let session_id = session_id.to_owned();
         move |memory| Ok(memory.observation_exists(&session_id, from_turn, through_turn))
@@ -174,7 +230,7 @@ async fn capture_range(
         return;
     }
     for attempt in 1..=CAPTURE_ATTEMPTS {
-        if !refresh_lease(memory, owner).await {
+        if cancel.is_cancelled() || !refresh_lease(memory, owner).await {
             return;
         }
         let condensed = match condense::condense_turn_range_with_offset(
@@ -204,11 +260,15 @@ async fn capture_range(
             &system,
             &user,
             CAPTURE_TIMEOUT,
+            cancel,
         )
         .await
         {
             Ok(text) => text,
             Err(error) => {
+                if cancel.is_cancelled() {
+                    return;
+                }
                 tracing::warn!(attempt, error = %error, "durable memory capture attempt failed");
                 continue;
             }
@@ -263,9 +323,14 @@ async fn capture_range(
     advance_cursor(memory, session_id, through_turn).await;
 }
 
-async fn consolidate(memory: &Arc<DurableMemory>, config: &ModelProviderConfig, owner: &str) {
+async fn consolidate(
+    memory: &Arc<DurableMemory>,
+    config: &ModelProviderConfig,
+    owner: &str,
+    cancel: &CancellationToken,
+) {
     for _pass in 0..DREAM_PASSES {
-        if !refresh_lease(memory, owner).await {
+        if cancel.is_cancelled() || !refresh_lease(memory, owner).await {
             return;
         }
         let scan = match blocking(Arc::clone(memory), |memory| memory.scan_inbox()).await {
@@ -305,6 +370,7 @@ async fn consolidate(memory: &Arc<DurableMemory>, config: &ModelProviderConfig, 
             dream::DREAM_SYSTEM_PROMPT,
             &input,
             DREAM_TIMEOUT,
+            cancel,
         )
         .await
         {
@@ -373,6 +439,7 @@ async fn complete_memory(
     system: &str,
     user: &str,
     timeout: Duration,
+    cancel: &CancellationToken,
 ) -> Result<String, String> {
     let schema =
         Schema::try_from(schema).map_err(|error| format!("memory schema was invalid: {error}"))?;
@@ -401,7 +468,7 @@ async fn complete_memory(
         Some(ModelResponseFormat::StructuredOutput(format)),
     )
     .map_err(|error| error.to_string())?;
-    let token = CancellationToken::new();
+    let token = cancel.child_token();
     let provider = config.provider();
     let completion = complete_single_text(
         provider.as_ref(),
@@ -447,11 +514,34 @@ async fn blocking<T: Send + 'static>(
 struct LeaseGuard {
     memory: Arc<DurableMemory>,
     owner: String,
+    released: bool,
+}
+
+impl LeaseGuard {
+    async fn release(mut self) {
+        self.released = true;
+        let memory = Arc::clone(&self.memory);
+        let owner = self.owner.clone();
+        if let Err(error) = blocking(memory, move |memory| memory.release_lease(&owner)).await {
+            tracing::warn!(error = %error, "durable memory lease was not released");
+        }
+    }
 }
 
 impl Drop for LeaseGuard {
     fn drop(&mut self) {
-        if let Err(error) = self.memory.release_lease(&self.owner) {
+        if self.released {
+            return;
+        }
+        let memory = Arc::clone(&self.memory);
+        let owner = self.owner.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || {
+                if let Err(error) = memory.release_lease(&owner) {
+                    tracing::warn!(error = %error, "durable memory lease was not released");
+                }
+            });
+        } else if let Err(error) = memory.release_lease(&owner) {
             tracing::warn!(error = %error, "durable memory lease was not released");
         }
     }

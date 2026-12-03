@@ -570,10 +570,21 @@ impl CodingRuntimeBuilder {
 
     /// Builds a new parent runtime and its stable coding loop policy.
     pub fn build(self) -> Result<CodingRuntime, CodingRuntimeBuildError> {
+        let mut reservation = None;
+        self.build_with_reservation(&mut reservation)
+    }
+
+    /// Builds a new parent runtime and transfers an already-acquired
+    /// [`merry_runtime::SessionReservation`] into the runtime once validation
+    /// succeeds.
+    pub fn build_with_reservation(
+        self,
+        reservation: &mut Option<merry_runtime::SessionReservation>,
+    ) -> Result<CodingRuntime, CodingRuntimeBuildError> {
         let (builder, profile) = self.compose()?;
         let loop_config = profile.loop_config()?;
         let runtime = builder
-            .build()
+            .build_with_reservation(reservation)
             .map_err(|source| CodingRuntimeBuildError::RuntimeBuild { source })?;
         Ok(CodingRuntime {
             runtime,
@@ -712,10 +723,9 @@ impl CodingRuntimeBuilder {
                 process_backend.ok_or(CodingRuntimeBuildError::MissingProcessBackend)?;
             let process_session = process_backend.new_session();
             let parent_process_permissions = process_session.permission_view();
-            profile_builder = profile_builder
-                .patch_tool()
-                .web_tools()
-                .accepted_process_session(process_session);
+            profile_builder = profile_builder.patch_tool().web_tools();
+            let child_profile_builder = profile_builder.clone();
+            profile_builder = profile_builder.accepted_process_session(process_session);
 
             if subagents.is_installed() {
                 let subagent_config = subagents.limits().with_model_turn_bounds(
@@ -735,7 +745,7 @@ impl CodingRuntimeBuilder {
                 let role_catalog = subagents.role_catalog().clone();
                 let role_summaries = role_catalog.enabled_role_summaries();
                 let composition = CodingRuntimeComposition {
-                    profile_builder: profile_builder.clone(),
+                    profile_builder: child_profile_builder,
                     provider: Arc::clone(&provider),
                     model: model.clone(),
                     process_backend,

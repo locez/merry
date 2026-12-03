@@ -155,6 +155,8 @@ pub(in crate::runtime::tests) fn runtime_inner_with(
             durable: None,
             maintenance_enabled: false,
             frozen_context: None,
+            close_token: tokio_util::sync::CancellationToken::new(),
+            maintenance_tasks: std::sync::Mutex::new(Vec::new()),
         },
         tools: ToolDispatchState {
             registry: ToolRegistry::default(),

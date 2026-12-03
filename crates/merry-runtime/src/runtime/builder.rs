@@ -55,6 +55,7 @@ pub struct RuntimeBuilder {
     max_parallel_tool_calls: NonZeroUsize,
     model_configs: RuntimeModelConfigs,
     model_retry_policy: ModelRetryPolicy,
+    model_retry_policy_explicit: bool,
     automatic_compaction: CompactionConfig,
     history_retention: HistoryRetention,
     context_window_tokens: Option<NonZeroU64>,
@@ -110,6 +111,7 @@ impl RuntimeBuilder {
                 .expect("default parallel tool-call limit is non-zero"),
             model_configs: RuntimeModelConfigs::default(),
             model_retry_policy: ModelRetryPolicy::default(),
+            model_retry_policy_explicit: false,
             automatic_compaction: CompactionConfig::default(),
             history_retention: HistoryRetention::default(),
             context_window_tokens: None,
@@ -262,7 +264,7 @@ impl RuntimeBuilder {
         retry_policy: ModelRetryPolicy,
     ) -> Self {
         self.model_configs
-            .insert(role, provider, model, retry_policy);
+            .insert_with_explicit_retry(role, provider, model, retry_policy);
         self
     }
 
@@ -271,7 +273,16 @@ impl RuntimeBuilder {
     #[must_use]
     pub fn model_retry_policy(mut self, policy: ModelRetryPolicy) -> Self {
         self.model_retry_policy = policy;
+        self.model_retry_policy_explicit = true;
         self.model_configs.set_retry_policy(policy);
+        self
+    }
+
+    fn default_model_retry_policy(mut self, policy: ModelRetryPolicy) -> Self {
+        if !self.model_retry_policy_explicit {
+            self.model_retry_policy = policy;
+            self.model_configs.set_default_retry_policy(policy);
+        }
         self
     }
 
@@ -356,7 +367,7 @@ impl RuntimeBuilder {
         self.capabilities = parts.capabilities;
         self.prompt_profile = parts.prompt_profile;
         if let Some(policy) = parts.model_retry_policy {
-            self = self.model_retry_policy(policy);
+            self = self.default_model_retry_policy(policy);
         }
         self.progress_commentary = parts.progress_commentary;
         for (id, text) in parts.initial_context_summaries {
@@ -801,7 +812,10 @@ impl RuntimeBuilder {
         self.build_with_reservation(&mut reservation)
     }
 
-    fn build_with_reservation(
+    /// Builds the runtime, transferring an already-acquired exclusive
+    /// [`crate::SessionReservation`] into the constructed runtime only after
+    /// all configuration and session validation succeeds.
+    pub fn build_with_reservation(
         self,
         reservation: &mut Option<crate::SessionReservation>,
     ) -> Result<Runtime, RuntimeError> {
@@ -986,6 +1000,8 @@ impl RuntimeBuilder {
                     durable: self.durable_memory,
                     maintenance_enabled: self.memory_maintenance,
                     frozen_context: memory_context,
+                    close_token: tokio_util::sync::CancellationToken::new(),
+                    maintenance_tasks: std::sync::Mutex::new(Vec::new()),
                 },
                 tools: ToolDispatchState {
                     registry: tool_registry,

@@ -79,6 +79,8 @@ pub(super) struct MemoryState {
     pub(super) durable: Option<Arc<crate::DurableMemory>>,
     pub(super) maintenance_enabled: bool,
     pub(super) frozen_context: Option<Arc<str>>,
+    pub(super) close_token: tokio_util::sync::CancellationToken,
+    pub(super) maintenance_tasks: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 /// Registered tool surface, admission, concurrency, and hook routing state.

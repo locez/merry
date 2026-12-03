@@ -36,6 +36,7 @@ pub(crate) struct ModelProviderConfig {
     provider: Arc<dyn ModelProvider>,
     model: ModelName,
     retry_policy: ModelRetryPolicy,
+    explicit_retry_policy: bool,
     reasoning_effort: Option<ReasoningEffort>,
 }
 
@@ -49,8 +50,14 @@ impl ModelProviderConfig {
             provider,
             model,
             retry_policy,
+            explicit_retry_policy: false,
             reasoning_effort: None,
         }
+    }
+
+    pub(crate) fn with_explicit_retry_policy(mut self, explicit: bool) -> Self {
+        self.explicit_retry_policy = explicit;
+        self
     }
 
     pub(crate) fn with_reasoning_effort(
@@ -71,6 +78,10 @@ impl ModelProviderConfig {
 
     pub(crate) fn retry_policy(&self) -> ModelRetryPolicy {
         self.retry_policy
+    }
+
+    pub(crate) fn has_explicit_retry_policy(&self) -> bool {
+        self.explicit_retry_policy
     }
 
     pub(crate) fn reasoning_effort(&self) -> Option<&ReasoningEffort> {
@@ -99,6 +110,20 @@ impl RuntimeModelConfigs {
         self.insert_with_reasoning_effort(role, provider, model, retry_policy, None);
     }
 
+    pub(crate) fn insert_with_explicit_retry(
+        &mut self,
+        role: RuntimeModelRole,
+        provider: Arc<dyn ModelProvider>,
+        model: ModelName,
+        retry_policy: ModelRetryPolicy,
+    ) {
+        self.configs.insert(
+            role,
+            ModelProviderConfig::new(provider, model, retry_policy)
+                .with_explicit_retry_policy(true),
+        );
+    }
+
     pub(crate) fn insert_with_reasoning_effort(
         &mut self,
         role: RuntimeModelRole,
@@ -125,6 +150,14 @@ impl RuntimeModelConfigs {
     pub(crate) fn set_retry_policy(&mut self, retry_policy: ModelRetryPolicy) {
         for config in self.configs.values_mut() {
             config.set_retry_policy(retry_policy);
+        }
+    }
+
+    pub(crate) fn set_default_retry_policy(&mut self, retry_policy: ModelRetryPolicy) {
+        for config in self.configs.values_mut() {
+            if !config.has_explicit_retry_policy() {
+                config.set_retry_policy(retry_policy);
+            }
         }
     }
 

@@ -128,23 +128,32 @@ pub(super) async fn execute_tool_call_with_active_permit(
         return Ok(events);
     }
 
-    if registered_tool.runtime_intrinsic() == Some(RuntimeIntrinsicTool::RequestPermissions) {
-        return execute_permission_request_tool_call(inner, &pending, context, false).await;
-    }
-
-    let plan_mode_active = if registered_tool.action_kind() == crate::ToolActionKind::WorkspaceWrite
-    {
+    let plan_mode_active = if registered_tool.runtime_intrinsic()
+        == Some(RuntimeIntrinsicTool::RequestPermissions)
+        || matches!(
+            registered_tool.action_kind(),
+            crate::ToolActionKind::WorkspaceWrite
+                | crate::ToolActionKind::CommandExec
+                | crate::ToolActionKind::RuntimeControl
+        ) {
         inner.session.lock().await.plan_state().is_active()
     } else {
         false
     };
+    if registered_tool.runtime_intrinsic() == Some(RuntimeIntrinsicTool::RequestPermissions) {
+        if plan_mode_active {
+            return resolve_plan_mode_read_only_denial(inner, &pending).await;
+        }
+        return execute_permission_request_tool_call(inner, &pending, context, false).await;
+    }
+
     let fully_trusted = inner
         .permissions
         .review_mode
         .read()
         .await
         .is_fully_trusted();
-    let mut context = context;
+    let mut context = context.with_plan_mode_read_only(plan_mode_active);
     let proposal = if requires_action_preflight(
         registered_tool.action_kind(),
         registered_tool.proposals_enabled(),

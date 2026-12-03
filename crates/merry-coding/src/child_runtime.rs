@@ -215,6 +215,9 @@ impl ChildRuntimeFactory for CodingChildRuntimeFactory {
             .patch_write_scope(effective_write_scope)
             .forbidden_paths(workspace_scope.forbidden_paths().to_vec())
             .register_tools([spawn_tool, send_tool, wait_tool, cancel_tool]);
+        if let Some(retry_policy) = resolved.retry_policy {
+            profile = profile.retry_policy(retry_policy);
+        }
         if !workspace_scope
             .read_scope()
             .iter()

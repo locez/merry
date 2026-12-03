@@ -48,6 +48,7 @@ pub struct ToolExecutionContext {
     pub(super) approved_path_grants: Vec<PathAccessRule>,
     pub(super) approved_network_domains: Vec<String>,
     pub(super) output_sender: Option<tokio::sync::mpsc::Sender<crate::ProcessOutputChunk>>,
+    pub(super) plan_mode_read_only: bool,
 }
 
 impl ToolExecutionContext {
@@ -60,6 +61,7 @@ impl ToolExecutionContext {
             approved_path_grants: Vec::new(),
             approved_network_domains: Vec::new(),
             output_sender: None,
+            plan_mode_read_only: false,
         }
     }
 
@@ -128,6 +130,15 @@ impl ToolExecutionContext {
     ) -> Option<&tokio::sync::mpsc::Sender<crate::ProcessOutputChunk>> {
         self.output_sender.as_ref()
     }
+
+    pub(crate) const fn with_plan_mode_read_only(mut self, active: bool) -> Self {
+        self.plan_mode_read_only = active;
+        self
+    }
+
+    pub(crate) const fn is_plan_mode_read_only(&self) -> bool {
+        self.plan_mode_read_only
+    }
 }
 
 impl Default for ToolExecutionContext {
@@ -138,6 +149,7 @@ impl Default for ToolExecutionContext {
             approved_path_grants: Vec::new(),
             approved_network_domains: Vec::new(),
             output_sender: None,
+            plan_mode_read_only: false,
         }
     }
 }

@@ -36,6 +36,12 @@ impl Runtime {
             Err(error) => return Err(error),
         };
         self.inner.closed.store(true, Ordering::Release);
+        self.inner.memory.close_token.cancel();
+        super::session_topic::cancel(&self.inner).await;
+        super::memory_maintenance::shutdown(&self.inner).await;
+        self.shutdown_subagents().await;
+        self.shutdown_background_processes();
+        self.close_trajectory();
         let reservation = self
             .inner
             .persistence

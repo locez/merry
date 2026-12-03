@@ -117,6 +117,9 @@ pub(super) fn evaluate_tool_admission(
     }
 
     let Some(proposal) = proposal else {
+        if input.plan_mode_active && input.action_kind == ToolActionKind::CommandExec {
+            return ToolAdmissionOutcome::DenyPlanModeReadOnly;
+        }
         return if input.fully_trusted {
             ToolAdmissionOutcome::ExecuteGeneric {
                 decision: ActionPolicyDecision::allow_fully_trusted_action(input.action_kind),
@@ -130,6 +133,9 @@ pub(super) fn evaluate_tool_admission(
     if let ActionProposalEvidence::ProcessAction(intent) = proposal.evidence()
         && process_call_requests_permission(input.pending)
     {
+        if input.plan_mode_active {
+            return ToolAdmissionOutcome::DenyPlanModeReadOnly;
+        }
         return ToolAdmissionOutcome::RequireProcessPermissionRequest {
             intent: intent.clone(),
         };
@@ -173,6 +179,13 @@ pub(super) fn evaluate_tool_admission(
             ),
             review_triggers: Vec::new(),
         };
+    }
+
+    // Plan Mode read-only gate for shell commands: read-only inspection
+    // commands admitted above may proceed, while mutating or unclassified
+    // commands stay blocked even under fully-trusted permission mode.
+    if input.plan_mode_active && input.action_kind == ToolActionKind::CommandExec {
+        return ToolAdmissionOutcome::DenyPlanModeReadOnly;
     }
 
     if let Some(accepted) = input.process_lanes.accepted_local_workspace_runner.as_ref()
@@ -425,6 +438,86 @@ mod tests {
                 review_triggers,
                 ..
             } if review_triggers.is_empty()
+        ));
+    }
+
+    #[test]
+    fn plan_mode_blocks_mutating_and_permissioned_commands_but_allows_read_only() {
+        let runner: Arc<dyn ProcessRunner> = Arc::new(NoopRunner);
+        let lanes = ProcessExecutionLanes {
+            low_risk_runner: Some(Arc::clone(&runner)),
+            read_only_shell_runner: Some(Arc::clone(&runner)),
+            accepted_local_workspace_runner: Some(AcceptedLocalWorkspaceProcessRunner {
+                admission: AcceptedLocalWorkspaceProcessAdmission::accept_local_workspace(),
+                runner,
+            }),
+            ..ProcessExecutionLanes::default()
+        };
+
+        let read_only = call("run_process", json!({ "command": "git status" }));
+        let read_outcome = evaluate_tool_admission(
+            &ToolAdmissionInput {
+                pending: &read_only,
+                action_kind: ToolActionKind::CommandExec,
+                low_risk_workspace_patch_lane: false,
+                allow_low_risk_workspace_patches: false,
+                permissioned_network_lane: false,
+                allow_permissioned_network_tools: false,
+                plan_mode_active: true,
+                fully_trusted: true,
+                process_lanes: &lanes,
+            },
+            Some(process_proposal(&read_only, &["sh", "-c", "git status"])),
+        );
+        assert!(matches!(
+            read_outcome,
+            ToolAdmissionOutcome::ExecuteProcess { .. }
+        ));
+
+        let mutating = call("run_process", json!({ "command": "rm -rf target" }));
+        let mutating_outcome = evaluate_tool_admission(
+            &ToolAdmissionInput {
+                pending: &mutating,
+                action_kind: ToolActionKind::CommandExec,
+                low_risk_workspace_patch_lane: false,
+                allow_low_risk_workspace_patches: false,
+                permissioned_network_lane: false,
+                allow_permissioned_network_tools: false,
+                plan_mode_active: true,
+                fully_trusted: true,
+                process_lanes: &lanes,
+            },
+            Some(process_proposal(&mutating, &["sh", "-c", "rm -rf target"])),
+        );
+        assert!(matches!(
+            mutating_outcome,
+            ToolAdmissionOutcome::DenyPlanModeReadOnly
+        ));
+
+        let permissioned = call(
+            "run_process",
+            json!({ "command": "curl https://example.com", "permissions": { "network": true } }),
+        );
+        let perm_outcome = evaluate_tool_admission(
+            &ToolAdmissionInput {
+                pending: &permissioned,
+                action_kind: ToolActionKind::CommandExec,
+                low_risk_workspace_patch_lane: false,
+                allow_low_risk_workspace_patches: false,
+                permissioned_network_lane: false,
+                allow_permissioned_network_tools: false,
+                plan_mode_active: true,
+                fully_trusted: true,
+                process_lanes: &lanes,
+            },
+            Some(process_proposal(
+                &permissioned,
+                &["sh", "-c", "curl https://example.com"],
+            )),
+        );
+        assert!(matches!(
+            perm_outcome,
+            ToolAdmissionOutcome::DenyPlanModeReadOnly
         ));
     }
 }

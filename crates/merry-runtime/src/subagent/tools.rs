@@ -113,7 +113,7 @@ impl ToolExecutor for SpawnSubagentsExecutor {
                 Some(secs) => Duration::from_secs(secs),
                 None => self.manager.foreground_wait_budget(),
             };
-            let tasks = match input
+            let mut tasks = match input
                 .tasks
                 .into_iter()
                 .map(|task| {
@@ -133,6 +133,38 @@ impl ToolExecutor for SpawnSubagentsExecutor {
                     ));
                 }
             };
+            if context.is_plan_mode_read_only() {
+                for task in &mut tasks {
+                    let requests_write_scope =
+                        task.write_scope_is_explicit() && !task.write_scope().is_empty();
+                    let requests_write_role =
+                        matches!(task.role(), Some("coder" | "worker" | "implementer"));
+                    let requests_patch_tool = task
+                        .allowed_tools()
+                        .iter()
+                        .any(|tool| tool.as_str() == "apply_patch");
+                    if requests_write_scope || requests_write_role || requests_patch_tool {
+                        let content = serde_json::json!({
+                            "error": "plan_mode_read_only",
+                            "tool": call.name().as_str(),
+                            "message": "Plan Mode is active: write-capable subagents are blocked. Delegate only read-only exploration/review tasks or exit Plan Mode first.",
+                        })
+                        .to_string();
+                        return Ok(ToolExecutionOutcome::failed_json(
+                            content,
+                            ErrorInfo::new(
+                                "plan_mode_read_only",
+                                "Plan Mode blocks write-capable subagent delegation",
+                            )
+                            .expect("static plan mode diagnostic code is valid"),
+                        ));
+                    }
+                    *task = task
+                        .clone()
+                        .with_write_scope(Vec::<std::path::PathBuf>::new())
+                        .map_err(infrastructure_error)?;
+                }
+            }
             if context.cancellation_token().is_cancelled() {
                 return Err(ToolExecutionError::Cancelled);
             }

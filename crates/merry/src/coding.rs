@@ -177,7 +177,6 @@ pub struct CodingSessionBuilder {
     permission_policy: CodingPermissionPolicy,
     session_store: Option<FileSessionStore>,
     loaded_session: Option<LoadedSession>,
-    reservation: Option<SessionReservation>,
 }
 
 impl CodingSessionBuilder {
@@ -189,7 +188,6 @@ impl CodingSessionBuilder {
             permission_policy: CodingPermissionPolicy::default(),
             session_store: None,
             loaded_session: None,
-            reservation: None,
         }
     }
 
@@ -246,15 +244,23 @@ impl CodingSessionBuilder {
     /// Builds an in-memory or pre-configured [`CodingSession`] without
     /// acquiring a new reservation from a store.
     pub fn build(self) -> Result<CodingSession, CodingRuntimeBuildError> {
+        let mut reservation = None;
+        self.build_with_reservation(&mut reservation)
+    }
+
+    fn build_with_reservation(
+        self,
+        reservation: &mut Option<SessionReservation>,
+    ) -> Result<CodingSession, CodingRuntimeBuildError> {
         let mut builder =
             CodingRuntimeBuilder::new(self.input).permission_policy(self.permission_policy);
         if let Some(loaded) = self.loaded_session {
             builder = builder.with_loaded_session(loaded);
         }
-        if let Some(store) = self.session_store.clone() {
+        if let Some(store) = self.session_store {
             builder = builder.session_store(store);
         }
-        let coding_runtime = builder.build()?;
+        let coding_runtime = builder.build_with_reservation(reservation)?;
         let loop_config = coding_runtime.loop_config();
         let runtime = coding_runtime.into_runtime();
         let agent = crate::Agent::from_runtime_parts(
@@ -263,24 +269,20 @@ impl CodingSessionBuilder {
             GenerationConfig::default(),
             None,
         );
-        Ok(CodingSession {
-            agent,
-            store: self.session_store,
-            reservation: self.reservation,
-        })
+        Ok(CodingSession { agent })
     }
 
     /// Reserves the session lock in `store`, validates new-vs-resume state,
     /// loads any saved transcript when resuming, and builds a [`CodingSession`]
-    /// that retains the exclusive lock for its lifetime.
+    /// whose underlying [`Runtime`] owns the exclusive lock for its lifetime.
     pub async fn open(
         mut self,
         store: FileSessionStore,
         mode: CodingSessionOpenMode,
     ) -> Result<CodingSession, CodingSessionOpenError> {
         let session_id = self.input.session_id().clone();
-        let reservation = match store.reserve_session(&session_id).await {
-            Ok(reservation) => reservation,
+        let mut reservation = match store.reserve_session(&session_id).await {
+            Ok(reservation) => Some(reservation),
             Err(SessionStoreError::SessionAlreadyReserved { .. })
                 if mode == CodingSessionOpenMode::Resume =>
             {
@@ -296,32 +298,52 @@ impl CodingSessionBuilder {
 
         match mode {
             CodingSessionOpenMode::New => {
-                let exists = store
-                    .contains_session(&session_id)
-                    .await
-                    .map_err(|source| CodingSessionOpenError::SessionStore { source })?;
+                let exists = match store.contains_session(&session_id).await {
+                    Ok(exists) => exists,
+                    Err(source) => {
+                        if let Some(res) = reservation.take() {
+                            store.release_empty_reservation(&session_id, res).await;
+                        }
+                        return Err(CodingSessionOpenError::SessionStore { source });
+                    }
+                };
                 if exists {
+                    if let Some(res) = reservation.take() {
+                        store.release_empty_reservation(&session_id, res).await;
+                    }
                     return Err(CodingSessionOpenError::SessionAlreadyExists { session_id });
                 }
             }
             CodingSessionOpenMode::Resume => {
-                let loaded = LoadedSession::load(&store, &session_id)
-                    .await
-                    .map_err(|error| CodingSessionOpenError::ResumeUnavailable {
-                        kind: classify_resume_error(&error)
-                            .unwrap_or(CodingSessionResumeFailure::IncompatibleFormat),
-                        session_dir: store.session_dir(&session_id),
-                        session_id: session_id.clone(),
-                        message: error.to_string(),
-                    })?;
+                let loaded = match LoadedSession::load(&store, &session_id).await {
+                    Ok(loaded) => loaded,
+                    Err(error) => {
+                        if let Some(res) = reservation.take() {
+                            store.release_empty_reservation(&session_id, res).await;
+                        }
+                        return Err(CodingSessionOpenError::ResumeUnavailable {
+                            kind: classify_resume_error(&error)
+                                .unwrap_or(CodingSessionResumeFailure::IncompatibleFormat),
+                            session_dir: store.session_dir(&session_id),
+                            session_id: session_id.clone(),
+                            message: error.to_string(),
+                        });
+                    }
+                };
                 self.loaded_session = Some(loaded);
             }
         }
 
-        self.session_store = Some(store);
-        self.reservation = Some(reservation);
-        self.build()
-            .map_err(|source| CodingSessionOpenError::Build { source })
+        self.session_store = Some(store.clone());
+        match self.build_with_reservation(&mut reservation) {
+            Ok(session) => Ok(session),
+            Err(source) => {
+                if let Some(res) = reservation.take() {
+                    store.release_empty_reservation(&session_id, res).await;
+                }
+                Err(CodingSessionOpenError::Build { source })
+            }
+        }
     }
 }
 
@@ -349,8 +371,6 @@ pub struct InteractiveCodingRun {
 /// [`Self::into_agent`] for unified single-shot, structured, and streaming APIs.
 pub struct CodingSession {
     agent: crate::Agent,
-    store: Option<FileSessionStore>,
-    reservation: Option<SessionReservation>,
 }
 
 impl CodingSession {
@@ -367,11 +387,10 @@ impl CodingSession {
     }
 
     /// Consumes this coding session and returns its underlying [`crate::Agent`]
-    /// facade while retaining any exclusive session-directory reservation for
-    /// the lifetime of the returned agent and its clones.
+    /// facade while retaining the runtime-owned session reservation.
     #[must_use]
     pub fn into_agent(self) -> crate::Agent {
-        self.agent.with_session_reservation(self.reservation)
+        self.agent
     }
 
     /// Returns the session identifier.
@@ -434,14 +453,11 @@ impl CodingSession {
             .run_agent_loop_stream(task, generation, self.loop_config())
     }
 
-    /// Releases any held session reservation and removes the session directory
-    /// if the session exited without writing persisted files.
+    /// Closes the underlying session, releasing any held session reservation
+    /// and removing the session directory if the session exited without
+    /// writing persisted files.
     pub async fn discard_if_empty(&mut self) {
-        if let (Some(store), Some(reservation)) = (self.store.as_ref(), self.reservation.take()) {
-            store
-                .release_empty_reservation(self.session_id(), reservation)
-                .await;
-        }
+        let _ = self.agent.close().await;
     }
 
     /// Consumes this session and returns the underlying runtime handle for
@@ -932,5 +948,126 @@ mod tests {
             .await
             .expect("resume should succeed after Agent drops");
         assert_eq!(resumed.session_id().as_str(), "into-agent-lock");
+    }
+
+    #[tokio::test]
+    async fn coding_session_into_runtime_retains_lock_and_into_agent_close_releases_it() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).expect("workspace dir");
+        let store = FileSessionStore::new(temp.path().join("sessions"));
+
+        let session = CodingSession::builder(test_input("into-runtime-lock", &workspace))
+            .open(store.clone(), CodingSessionOpenMode::New)
+            .await
+            .expect("coding session should open");
+        session
+            .handle()
+            .save_session_to(store.clone())
+            .await
+            .expect("session should save");
+
+        let runtime = session.into_runtime();
+        let locked = CodingSession::builder(test_input("into-runtime-lock", &workspace))
+            .open(store.clone(), CodingSessionOpenMode::Resume)
+            .await;
+        assert!(
+            matches!(
+                locked,
+                Err(CodingSessionOpenError::ResumeUnavailable {
+                    kind: CodingSessionResumeFailure::AlreadyOpen,
+                    ..
+                })
+            ),
+            "into_runtime() must preserve exclusive session reservation"
+        );
+        runtime.close().await.expect("runtime close should succeed");
+
+        let reopened = CodingSession::builder(test_input("into-runtime-lock", &workspace))
+            .open(store.clone(), CodingSessionOpenMode::Resume)
+            .await
+            .expect("resume should succeed immediately after runtime.close()");
+        let agent = reopened.into_agent();
+        let _clone_still_alive = agent.clone();
+        agent.close().await.expect("agent close should succeed");
+
+        let reopened_again = CodingSession::builder(test_input("into-runtime-lock", &workspace))
+            .open(store, CodingSessionOpenMode::Resume)
+            .await
+            .expect("into_agent().close() must release session reservation even with live clones");
+        assert_eq!(reopened_again.session_id().as_str(), "into-runtime-lock");
+    }
+
+    #[tokio::test]
+    async fn runtime_builder_with_profile_preserves_explicit_retry_policy() {
+        use merry_llm::{ModelError, ModelRetryPolicy};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Clone)]
+        struct AlwaysTransientErrorProvider {
+            attempts: Arc<AtomicUsize>,
+        }
+
+        impl ModelProvider for AlwaysTransientErrorProvider {
+            fn name(&self) -> &merry_core::ProviderName {
+                static NAME: OnceLock<merry_core::ProviderName> = OnceLock::new();
+                NAME.get_or_init(|| merry_core::ProviderName::new("retry-test").unwrap())
+            }
+
+            fn capabilities(&self) -> &ModelCapabilities {
+                static CAPS: OnceLock<ModelCapabilities> = OnceLock::new();
+                CAPS.get_or_init(|| {
+                    ModelCapabilities::new(true, true, false, true, None, None).unwrap()
+                })
+            }
+
+            fn stream_model<'a>(
+                &'a self,
+                _request: ModelRequest,
+                _context: ModelStreamContext,
+            ) -> ModelProviderFuture<'a, Result<ModelEventStream, ModelError>> {
+                let attempts = Arc::clone(&self.attempts);
+                Box::pin(async move {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    Err(ModelError::provider(
+                        merry_llm::ProviderErrorKind::Unavailable,
+                        "transient outage",
+                    ))
+                })
+            }
+        }
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).expect("workspace dir");
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let provider = Arc::new(AlwaysTransientErrorProvider {
+            attempts: Arc::clone(&attempts),
+        });
+        let single_attempt = ModelRetryPolicy::disabled();
+        let profile = crate::profiles::coding_agent(&workspace)
+            .build()
+            .expect("coding profile");
+        let agent =
+            crate::AgentBuilder::new(SessionId::new("retry-order-check").expect("session id"))
+                .provider(
+                    crate::providers::ConfiguredModelProvider::primary(
+                        provider,
+                        ModelName::new("test-model").expect("valid model"),
+                    )
+                    .with_retry_policy(single_attempt),
+                )
+                .profile(profile)
+                .expect("profile apply")
+                .build()
+                .expect("agent build");
+
+        let _ = agent.run("hello").await;
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            1,
+            "profile default retry policy must not clobber explicit provider retry policy"
+        );
     }
 }
