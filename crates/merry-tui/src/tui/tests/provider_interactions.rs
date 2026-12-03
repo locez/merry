@@ -123,7 +123,10 @@ fn structured_permission_review_renders_hierarchy_badges_defaults_and_blocks_acc
     assert!(rendered.contains("[HIGH RISK]"), "{rendered}");
     assert!(rendered.contains("1/3"), "{rendered}");
     assert!(rendered.contains("TRIGGER / ACCESS"), "{rendered}");
-    assert!(rendered.contains("+ Network (outbound IP)"), "{rendered}");
+    assert!(
+        rendered.contains("+ Network (IP / loopback & outbound)"),
+        "{rendered}"
+    );
     assert!(
         rendered.contains("+ Write external path: /tmp"),
         "{rendered}"

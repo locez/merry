@@ -4,7 +4,10 @@
 //! - Zero workspace access, zero host `$HOME` access, zero Merry `providers/` access.
 //! - Read-only access limited to system libraries, fonts, CA bundles, and the
 //!   browser installation; read-write access limited to the ephemeral empty
-//!   profile directory (`TempDir`), `/tmp`, `/var/tmp`, `/dev/shm`, and `/dev`.
+//!   profile directory (`TempDir`), `/tmp`, `/var/tmp`, `/dev/shm`, `/dev`,
+//!   and (on Linux) `/proc` so Chromium's own `CLONE_NEWUSER` namespace sandbox
+//!   can write `/proc/<pid>/{setgroups,uid_map,gid_map,oom_score_adj}` under
+//!   Landlock's mandatory `PR_SET_NO_NEW_PRIVS`.
 //! - Allows loopback CDP and outbound HTTP(S) (governed by upper-layer SSRF
 //!   and domain admission); Linux applies Landlock filesystem confinement only
 //!   without seccomp so Chromium's own renderer sandbox remains compatible.
@@ -35,7 +38,6 @@ const BROWSER_READ_ONLY_DIRECTORIES: &[&str] = &[
     "/nix/store",
     "/nix/var/nix/profiles",
     "/run/current-system/sw",
-    "/proc",
     "/sys",
     "/etc/ld.so.conf.d",
     "/etc/ssl",
@@ -181,6 +183,13 @@ impl BrowserSandboxProfile {
                 push_directory(&mut read_write, candidate);
             }
         }
+        // On Linux, Landlock sets `PR_SET_NO_NEW_PRIVS`, which disables Chrome's
+        // setuid sandbox helper and requires its unprivileged user-namespace
+        // sandbox (`CLONE_NEWUSER`) instead. Setting up that namespace writes
+        // `/proc/<pid>/{setgroups,uid_map,gid_map,oom_score_adj}`, which fails
+        // with exit code 82 if `/proc` is Landlock read-only.
+        #[cfg(target_os = "linux")]
+        push_if_exists(&mut read_write, Path::new("/proc"));
 
         // If the ephemeral `profile_dir` itself sits inside a denied ancestor
         // (for example `TMPDIR=$HOME/tmp`), keep `$HOME` in `deny` and re-allow

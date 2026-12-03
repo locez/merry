@@ -107,7 +107,7 @@ impl PermissionCapabilityBadge {
     #[must_use]
     pub fn human_label(&self) -> String {
         match self {
-            Self::Network => "+ Network (outbound IP)".to_owned(),
+            Self::Network => "+ Network (IP / loopback & outbound)".to_owned(),
             Self::NetworkDomain(host) => format!("+ Network domain: {host}"),
             Self::Path {
                 path,
@@ -523,7 +523,7 @@ fn workspace_scope_hint(capabilities: &[PermissionCapabilityBadge]) -> &'static 
         .iter()
         .any(|c| matches!(c, PermissionCapabilityBadge::Path { .. }));
     match (has_network, has_domain, has_path) {
-        (true, false, false) => "Save outbound network for this workspace",
+        (true, false, false) => "Save IP network access for this workspace",
         (false, true, false) => "Save domain for this workspace",
         (false, false, true) => "Save this path access for this workspace",
         _ => "Save these capabilities for this workspace",
@@ -544,7 +544,7 @@ fn session_scope_hint(capabilities: &[PermissionCapabilityBadge]) -> &'static st
         .iter()
         .any(|c| matches!(c, PermissionCapabilityBadge::HostIntegration(_)));
     match (has_network, has_domain, has_path, has_host) {
-        (true, false, false, false) => "Reuse outbound network in this session",
+        (true, false, false, false) => "Reuse IP network access in this session",
         (false, true, false, false) => "Reuse for this host in this session",
         (false, false, true, false) => "Reuse this path access in this session",
         (false, false, false, true) => "Reuse this host integration in this session",

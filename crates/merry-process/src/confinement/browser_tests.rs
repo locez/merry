@@ -57,6 +57,17 @@ fn browser_sandbox_profile_isolates_workspace_home_and_providers_in_launch_and_s
         launch.network(),
         "browser sandbox must allow loopback CDP + HTTP(S)"
     );
+    #[cfg(target_os = "linux")]
+    {
+        assert!(
+            launch.read_write().iter().any(|p| p == "/proc"),
+            "Linux browser sandbox must allow /proc writes for Chromium CLONE_NEWUSER uid_map/gid_map setup"
+        );
+        assert!(
+            !launch.read_only().iter().any(|p| p == "/proc"),
+            "/proc must not stay read-only in Linux browser sandbox"
+        );
+    }
     assert!(
         launch
             .read_write()
@@ -186,10 +197,22 @@ async fn linux_browser_sandbox_blocks_workspace_home_and_providers_while_allowin
         providers.clone(),
     ]);
 
+    let host_supports_userns = std::process::Command::new("unshare")
+        .args(["-Ur", "true"])
+        .status()
+        .is_ok_and(|status| status.success());
+
     let script = format!(
         concat!(
             "set -u\n",
             "printf 'ok' > \"$HOME/profile-write-check.txt\" || exit 10\n",
+            "if [ -e /proc/self/oom_score_adj ]; then\n",
+            "  oom=$(cat /proc/self/oom_score_adj) || exit 11\n",
+            "  printf '%s\\n' \"$oom\" > /proc/self/oom_score_adj || exit 12\n",
+            "fi\n",
+            "if command -v unshare >/dev/null 2>&1 && unshare -Ur true 2>/dev/null; then\n",
+            "  echo USERNS_OK >&2\n",
+            "fi\n",
             "if cat '{ws}' >/dev/null 2>&1; then echo LEAK_WORKSPACE >&2; exit 21; fi\n",
             "if cat '{hm}' >/dev/null 2>&1; then echo LEAK_HOME >&2; exit 22; fi\n",
             "if cat '{pr}' >/dev/null 2>&1; then echo LEAK_PROVIDERS >&2; exit 23; fi\n",
@@ -223,6 +246,12 @@ async fn linux_browser_sandbox_blocks_workspace_home_and_providers_while_allowin
         stderr.contains("Seccomp:\t0"),
         "Linux browser sandbox must apply Landlock only (no seccomp filter) to stay compatible with Chromium renderer sandbox; stderr={stderr}"
     );
+    if host_supports_userns {
+        assert!(
+            stderr.contains("USERNS_OK"),
+            "Linux browser sandbox must permit Chromium unprivileged user-namespace uid_map writes under /proc; stderr={stderr}"
+        );
+    }
     let resolved_profile = resolve_host_path(profile_dir.path());
     assert!(
         stderr.contains(&format!("HOME={}", resolved_profile.display())),

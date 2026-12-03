@@ -386,7 +386,7 @@ pub(crate) fn build_permissions_rows(state: &TuiState) -> Vec<PermissionsPaneRow
 fn format_session_grant(kind: &SessionPermissionGrantKind) -> (String, String) {
     match kind {
         SessionPermissionGrantKind::Network => {
-            ("Network".to_owned(), "outbound IP access".to_owned())
+            ("Network".to_owned(), "IP / loopback & outbound".to_owned())
         }
         SessionPermissionGrantKind::NetworkDomain(domain) => ("Domain".to_owned(), domain.clone()),
         SessionPermissionGrantKind::HostIntegration(integration) => {
