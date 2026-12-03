@@ -454,8 +454,15 @@ fn map_transport_error(
     protocol: OpenAiProtocol,
     request_host: Option<&str>,
 ) -> ModelError {
-    let message =
-        format_transport_error_message(openai_provider_protocol(protocol), request_host, error);
+    let protocol_name = openai_provider_protocol(protocol);
+    let message = format_transport_error_message(protocol_name, request_host, error);
+    tracing::warn!(
+        event = "runtime.provider.transport_error",
+        protocol = protocol_name,
+        request_host = request_host.unwrap_or(""),
+        detail = %message,
+        "provider transport request failed"
+    );
     ModelError::from(OpenAiProviderError::provider(
         ProviderErrorKind::Unavailable,
         message,
@@ -487,7 +494,7 @@ impl AsyncByteChunkSource for ReqwestChunkSource {
     }
 }
 
-fn bounded_url_host(url: &reqwest::Url) -> Option<String> {
+pub(crate) fn bounded_url_host(url: &reqwest::Url) -> Option<String> {
     provider_support::bounded_endpoint_host(url.host_str()?, url.port())
 }
 

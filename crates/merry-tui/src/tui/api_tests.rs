@@ -51,14 +51,28 @@ impl VirtualScreenCapture {
         String::from_utf8_lossy(&guard).into_owned()
     }
 
+    fn snapshot_from(&self, byte_offset: usize) -> String {
+        let guard = self.bytes.lock().expect("capture lock");
+        let slice = guard.get(byte_offset..).unwrap_or_default();
+        String::from_utf8_lossy(slice).into_owned()
+    }
+
+    fn byte_len(&self) -> usize {
+        self.bytes.lock().expect("capture lock").len()
+    }
+
     async fn wait_until_contains(&self, needle: &str) {
+        self.wait_until_contains_after(0, needle).await;
+    }
+
+    async fn wait_until_contains_after(&self, byte_offset: usize, needle: &str) {
         let timeout = std::time::Duration::from_secs(10);
         tokio::time::timeout(timeout, async {
             loop {
                 let notified = self.flushed.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
-                if self.snapshot().contains(needle) {
+                if self.snapshot_from(byte_offset).contains(needle) {
                     return;
                 }
                 notified.await;
@@ -67,8 +81,8 @@ impl VirtualScreenCapture {
         .await
         .unwrap_or_else(|_| {
             panic!(
-                "timed out waiting for virtual terminal output to contain {needle:?}; got: {:?}",
-                self.snapshot()
+                "timed out waiting for virtual terminal output after offset {byte_offset} to contain {needle:?}; got: {:?}",
+                self.snapshot_from(byte_offset)
             )
         });
     }
@@ -721,6 +735,134 @@ async fn tui_api_live_preferences_update_roles_and_enforce_process_backend_bound
     tokio::time::timeout(
         std::time::Duration::from_secs(2),
         local_session.stream.wait_until_closed(),
+    )
+    .await
+    .expect("close must not hang")
+    .expect("clean close");
+}
+
+#[tokio::test]
+async fn host_managed_custom_provider_supports_manual_model_selection_without_catalog() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let workspace_root = temp.path().join("workspace");
+    let state_dir = temp.path().join("state");
+    std::fs::create_dir_all(&workspace_root).expect("workspace dir");
+
+    let provider = ScriptedProvider::new(Vec::new());
+    let config = TuiConfig::new(
+        &workspace_root,
+        &state_dir,
+        TuiProviderConfig::from_provider(Arc::new(provider), model_name()),
+    )
+    .with_skip_workspace_trust(true)
+    .without_durable_memory();
+
+    let capture = VirtualScreenCapture::default();
+    let (mut terminal, handle) =
+        TerminalSession::enter_virtual(VirtualTerminalConfig::new(100, 30), capture.sink())
+            .expect("enter virtual");
+    let run_task = tokio::spawn(async move { run_with_config(&mut terminal, config).await });
+
+    capture
+        .wait_until_contains("\x1b]7501;state=idle:app=merry\x1b\\")
+        .await;
+    handle
+        .send_input(b"/model\r".to_vec())
+        .expect("send /model");
+    capture
+        .wait_until_contains("Search models or type custom ID")
+        .await;
+    assert!(
+        !capture
+            .snapshot()
+            .contains("Refreshing models from provider API"),
+        "custom provider without ModelCatalogProvider must not stall on loading"
+    );
+    handle
+        .send_input(b"custom-manual-model\r".to_vec())
+        .expect("enter manual model");
+    capture.wait_until_contains("Thinking mode").await;
+    let before_confirm = capture.byte_len();
+    handle
+        .send_input(b"\r".to_vec())
+        .expect("confirm reasoning");
+    capture
+        .wait_until_contains_after(before_confirm, "custom-manual-model")
+        .await;
+
+    handle.shutdown();
+    tokio::time::timeout(std::time::Duration::from_secs(5), run_task)
+        .await
+        .expect("TUI shutdown must not hang")
+        .expect("join")
+        .expect("TUI clean exit");
+
+    let persisted = std::fs::read_to_string(state_dir.join("tui-preferences.toml"))
+        .expect("preferences file should persist manual model");
+    assert!(persisted.contains("custom-manual-model"));
+}
+
+#[tokio::test]
+async fn configured_session_falls_back_on_invalid_persisted_model_and_applies_role_overrides() {
+    use crate::tui::{
+        preferences::{RoleModelOverride, TuiPreferences},
+        session_list::TuiSessionStore,
+        session_picker::SessionPickerSelection,
+    };
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let workspace_root = temp.path().join("workspace");
+    let state_dir = temp.path().join("state");
+    std::fs::create_dir_all(&workspace_root).expect("workspace dir");
+
+    let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+    let provider_cfg = TuiProviderConfig::from_provider(provider, model_name());
+    let config = TuiConfig::new(&workspace_root, &state_dir, provider_cfg)
+        .with_process(TuiProcessConfig::disabled());
+
+    // Corrupt persisted primary and role models must warn and fall back rather than bricking startup.
+    let corrupt_prefs: TuiPreferences = serde_json::from_value(serde_json::json!({
+        "provider_states": { "primary": { "model": "   " } },
+        "context_compaction_model": { "provider": "primary", "model": "   " }
+    }))
+    .expect("corrupt preferences");
+    let session_store = TuiSessionStore::new(state_dir.join("sessions"));
+    let mut session = start_tui_runtime_session_with_config(
+        &config,
+        session_store,
+        SessionPickerSelection::New,
+        &corrupt_prefs,
+    )
+    .await
+    .map_err(|_| "start failed")
+    .expect("corrupt persisted model must fall back to configured primary model");
+    assert_eq!(session.model_label, model_name().as_str());
+
+    // Valid primary and role model overrides apply live.
+    let mut valid_prefs = TuiPreferences::default();
+    valid_prefs
+        .set_model_for_provider("primary", Some("gpt-live-override"))
+        .expect("valid primary model");
+    valid_prefs.context_compaction_model = Some(RoleModelOverride {
+        provider: Some("primary".to_owned()),
+        model: Some("gpt-compact-role".to_owned()),
+        reasoning_effort: None,
+    });
+    valid_prefs.approval_review_model = Some(RoleModelOverride {
+        provider: Some("primary".to_owned()),
+        model: Some("gpt-review-role".to_owned()),
+        reasoning_effort: None,
+    });
+    session
+        .apply_preferences(&valid_prefs)
+        .await
+        .expect("valid primary and role overrides must apply cleanly");
+    assert_eq!(session.model_label, "gpt-live-override");
+
+    session.stream.request_cancel();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        session.stream.wait_until_closed(),
     )
     .await
     .expect("close must not hang")

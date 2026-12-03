@@ -49,13 +49,27 @@ impl ScreenCapture {
         String::from_utf8_lossy(&guard).into_owned()
     }
 
+    fn snapshot_from(&self, byte_offset: usize) -> String {
+        let guard = self.bytes.lock().expect("capture lock");
+        let slice = guard.get(byte_offset..).unwrap_or_default();
+        String::from_utf8_lossy(slice).into_owned()
+    }
+
+    fn byte_len(&self) -> usize {
+        self.bytes.lock().expect("capture lock").len()
+    }
+
     async fn wait_until_contains(&self, needle: &str) {
+        self.wait_until_contains_after(0, needle).await;
+    }
+
+    async fn wait_until_contains_after(&self, byte_offset: usize, needle: &str) {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let notified = self.flushed.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
-                if self.snapshot().contains(needle) {
+                if self.snapshot_from(byte_offset).contains(needle) {
                     return;
                 }
                 notified.await;
@@ -64,8 +78,8 @@ impl ScreenCapture {
         .await
         .unwrap_or_else(|_| {
             panic!(
-                "timed out waiting for virtual terminal output to contain {needle:?}; got: {:?}",
-                self.snapshot()
+                "timed out waiting for virtual terminal output after offset {byte_offset} to contain {needle:?}; got: {:?}",
+                self.snapshot_from(byte_offset)
             )
         });
     }
@@ -126,6 +140,7 @@ impl ProcessRunner for TaggingShellRunner {
 /// - Requests carrying the shell output reply with a deterministic final answer.
 struct MockOpenAiServer {
     base_url: String,
+    recorded_models: Arc<Mutex<Vec<String>>>,
     cancel: CancellationToken,
     task: JoinHandle<()>,
 }
@@ -138,6 +153,8 @@ impl MockOpenAiServer {
         let addr = listener.local_addr().expect("local addr");
         let cancel = CancellationToken::new();
         let server_cancel = cancel.clone();
+        let recorded_models = Arc::new(Mutex::new(Vec::new()));
+        let server_models = Arc::clone(&recorded_models);
         let task = tokio::spawn(async move {
             let mut connections = JoinSet::new();
             loop {
@@ -147,7 +164,7 @@ impl MockOpenAiServer {
                         let Ok((stream, _)) = accepted else {
                             break;
                         };
-                        connections.spawn(handle_http_connection(stream));
+                        connections.spawn(handle_http_connection(stream, Arc::clone(&server_models)));
                     }
                     Some(_) = connections.join_next(), if !connections.is_empty() => {}
                 }
@@ -157,9 +174,14 @@ impl MockOpenAiServer {
         });
         Self {
             base_url: format!("http://{addr}/v1"),
+            recorded_models,
             cancel,
             task,
         }
+    }
+
+    fn recorded_models(&self) -> Vec<String> {
+        self.recorded_models.lock().expect("models lock").clone()
     }
 
     async fn shutdown(self) {
@@ -168,10 +190,70 @@ impl MockOpenAiServer {
     }
 }
 
-async fn handle_http_connection(mut stream: TcpStream) {
-    let Ok(body) = read_http_request_body(&mut stream).await else {
+async fn handle_http_connection(mut stream: TcpStream, recorded_models: Arc<Mutex<Vec<String>>>) {
+    let Ok((request_line, body)) = read_http_request(&mut stream).await else {
         return;
     };
+    if request_line.starts_with("GET /v1/models") {
+        let json = serde_json::json!({
+            "data": [
+                { "id": "gpt-catalog-alpha", "owned_by": "mock" },
+                { "id": "gpt-catalog-beta", "owned_by": "mock" }
+            ]
+        })
+        .to_string();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            json.len(),
+            json
+        );
+        let _ = stream.write_all(response.as_bytes()).await;
+        let _ = stream.shutdown().await;
+        return;
+    }
+
+    let requested_model = serde_json::from_str::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|value| value.get("model")?.as_str().map(str::to_owned));
+    if let Some(model) = requested_model.as_ref() {
+        recorded_models
+            .lock()
+            .expect("models lock")
+            .push(model.clone());
+    }
+
+    if body.contains("MODEL_SWITCH_PING") {
+        let model = requested_model.as_deref().unwrap_or("unknown");
+        let text = format!("replied-for-{model}");
+        let chunk = serde_json::json!({
+            "id": "chatcmpl-model-switch",
+            "object": "chat.completion.chunk",
+            "choices": [{
+                "index": 0,
+                "delta": { "role": "assistant", "content": text },
+                "finish_reason": null
+            }]
+        });
+        let finish = serde_json::json!({
+            "id": "chatcmpl-model-switch",
+            "object": "chat.completion.chunk",
+            "choices": [{
+                "index": 0,
+                "delta": {},
+                "finish_reason": "stop"
+            }]
+        });
+        let sse_body = format!("data: {chunk}\n\ndata: {finish}\n\ndata: [DONE]\n\n");
+        let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            sse_body.len(),
+            sse_body
+        );
+        let _ = stream.write_all(response.as_bytes()).await;
+        let _ = stream.shutdown().await;
+        return;
+    }
+
     let is_alpha = body.contains("ALPHA");
     let tag = if is_alpha { "alpha" } else { "beta" };
     let expected_shell_output = format!("shell-output-from-{tag}");
@@ -244,13 +326,13 @@ async fn handle_http_connection(mut stream: TcpStream) {
     let _ = stream.shutdown().await;
 }
 
-async fn read_http_request_body(stream: &mut TcpStream) -> std::io::Result<String> {
+async fn read_http_request(stream: &mut TcpStream) -> std::io::Result<(String, String)> {
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 2048];
     let header_end = loop {
         let n = stream.read(&mut tmp).await?;
         if n == 0 {
-            return Ok(String::new());
+            return Ok((String::new(), String::new()));
         }
         buf.extend_from_slice(&tmp[..n]);
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -258,6 +340,7 @@ async fn read_http_request_body(stream: &mut TcpStream) -> std::io::Result<Strin
         }
     };
     let headers = String::from_utf8_lossy(&buf[..header_end]);
+    let request_line = headers.lines().next().unwrap_or_default().to_owned();
     let content_length = headers
         .lines()
         .find_map(|line| {
@@ -274,7 +357,10 @@ async fn read_http_request_body(stream: &mut TcpStream) -> std::io::Result<Strin
         }
         buf.extend_from_slice(&tmp[..n]);
     }
-    Ok(String::from_utf8_lossy(&buf[header_end..]).into_owned())
+    Ok((
+        request_line,
+        String::from_utf8_lossy(&buf[header_end..]).into_owned(),
+    ))
 }
 
 #[tokio::test]
@@ -436,5 +522,122 @@ async fn concurrent_virtual_tui_sessions_run_independently_over_http_and_custom_
         "spawn_virtual must reject invalid TuiUiConfig synchronously"
     );
 
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn host_managed_virtual_session_discovers_switches_and_persists_models() {
+    let server = MockOpenAiServer::start().await;
+    let temp = tempfile::tempdir().expect("tempdir");
+    let workspace = temp.path().join("ws");
+    let state_dir = temp.path().join("state");
+    std::fs::create_dir_all(&workspace).expect("workspace");
+
+    let openai_default = TuiProviderConfig::openai_compatible(
+        "sk-host-managed",
+        Some(&server.base_url),
+        OpenAiProtocol::ChatCompletions,
+        "gpt-initial",
+    )
+    .expect("openai provider");
+    let anthropic_default = TuiProviderConfig::anthropic(
+        "sk-ant-host-managed",
+        Some(&server.base_url),
+        "claude-haiku-4-5",
+    )
+    .expect("anthropic provider");
+    assert_eq!(openai_default.alias(), "openai");
+    assert_eq!(anthropic_default.alias(), "anthropic");
+
+    let build_config = || {
+        TuiConfig::new(&workspace, &state_dir, openai_default.clone())
+            .with_process(TuiProcessConfig::disabled())
+            .with_skip_workspace_trust(true)
+            .without_durable_memory()
+    };
+
+    // First session: `/model` discovers live catalog models from the host-injected
+    // provider, switches the active model live, and uses it on the next request.
+    let capture = ScreenCapture::default();
+    let session = TuiSession::spawn_virtual(
+        build_config(),
+        VirtualTerminalConfig::new(100, 30),
+        capture.sink(),
+    )
+    .expect("spawn session 1");
+    capture
+        .wait_until_contains("\x1b]7501;state=idle:app=merry\x1b\\")
+        .await;
+
+    session.send_input(b"/model\r").expect("open model picker");
+    capture.wait_until_contains("gpt-catalog-beta").await;
+    assert!(
+        !capture
+            .snapshot()
+            .contains("Providers are managed by the host"),
+        "/model must open model discovery instead of rejecting host-managed sessions"
+    );
+
+    // Filter to `gpt-catalog-beta`, select it, then confirm the thinking mode picker.
+    session
+        .send_input(b"beta\r")
+        .expect("select discovered model");
+    capture.wait_until_contains("Thinking mode").await;
+    let before_confirm = capture.byte_len();
+    session.send_input(b"\r").expect("confirm reasoning effort");
+    capture
+        .wait_until_contains_after(before_confirm, "catalog-beta minimal")
+        .await;
+
+    session
+        .send_input(b"MODEL_SWITCH_PING\r")
+        .expect("send turn with switched model");
+    capture
+        .wait_until_contains("replied-for-gpt-catalog-beta")
+        .await;
+    capture
+        .wait_until_contains("\x1b]7501;state=done:app=merry\x1b\\")
+        .await;
+
+    session.shutdown();
+    tokio::time::timeout(Duration::from_secs(5), session.wait())
+        .await
+        .expect("session 1 shutdown timeout")
+        .expect("session 1 clean exit");
+
+    // Second session against the same state_dir: starts directly on the persisted
+    // model selection even though the host config still passes `gpt-initial`.
+    let capture_2 = ScreenCapture::default();
+    let session_2 = TuiSession::spawn_virtual(
+        build_config(),
+        VirtualTerminalConfig::new(100, 30),
+        capture_2.sink(),
+    )
+    .expect("spawn session 2");
+    capture_2
+        .wait_until_contains("\x1b]7501;state=idle:app=merry\x1b\\")
+        .await;
+    capture_2.wait_until_contains("gpt-catalog-beta").await;
+
+    session_2
+        .send_input(b"MODEL_SWITCH_PING\r")
+        .expect("send turn in restarted session");
+    capture_2
+        .wait_until_contains("replied-for-gpt-catalog-beta")
+        .await;
+    capture_2
+        .wait_until_contains("\x1b]7501;state=done:app=merry\x1b\\")
+        .await;
+
+    session_2.shutdown();
+    tokio::time::timeout(Duration::from_secs(5), session_2.wait())
+        .await
+        .expect("session 2 shutdown timeout")
+        .expect("session 2 clean exit");
+
+    assert_eq!(
+        server.recorded_models(),
+        vec!["gpt-catalog-beta".to_owned(), "gpt-catalog-beta".to_owned()]
+    );
     server.shutdown().await;
 }

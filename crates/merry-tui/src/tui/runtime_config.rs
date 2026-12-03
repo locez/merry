@@ -60,9 +60,46 @@ pub(crate) async fn start_tui_runtime_session_with_config(
     let workspace_writable = config.workspace_writable();
     let provider_cfg = Arc::new(config.provider().clone());
     let provider = provider_cfg.primary_provider();
-    let model = provider_cfg.primary_model().clone();
+    let model = configured_primary_model(&provider_cfg, preferences).unwrap_or_else(|error| {
+        tracing::warn!(
+            alias = provider_cfg.alias(),
+            error = %error,
+            "ignoring invalid persisted primary model preference; falling back to configured model"
+        );
+        provider_cfg.primary_model().clone()
+    });
     let model_label = model.as_str().to_owned();
     let generation = configured_generation_config(&provider_cfg, preferences);
+    let context_compaction = configured_role_provider(
+        RuntimeModelRole::ContextCompaction,
+        &provider_cfg,
+        &provider,
+        provider_cfg.context_compaction(),
+        preferences.context_compaction_model.as_ref(),
+    )
+    .unwrap_or_else(|error| {
+        tracing::warn!(
+            role = "context_compaction",
+            error = %error,
+            "ignoring invalid persisted role model preference; falling back to configured role"
+        );
+        provider_cfg.context_compaction().cloned()
+    });
+    let approval_review = configured_role_provider(
+        RuntimeModelRole::ApprovalReview,
+        &provider_cfg,
+        &provider,
+        provider_cfg.approval_review(),
+        preferences.approval_review_model.as_ref(),
+    )
+    .unwrap_or_else(|error| {
+        tracing::warn!(
+            role = "approval_review",
+            error = %error,
+            "ignoring invalid persisted role model preference; falling back to configured role"
+        );
+        provider_cfg.approval_review().cloned()
+    });
     let reasoning_effort_label = generation
         .reasoning_effort()
         .map(|effort| effort.as_str().to_owned());
@@ -122,8 +159,8 @@ pub(crate) async fn start_tui_runtime_session_with_config(
         automatic_compaction,
         history_retention: merry::HistoryRetention::default(),
         retry_policy: provider_cfg.retry_policy(),
-        context_compaction: provider_cfg.context_compaction().cloned(),
-        approval_review: provider_cfg.approval_review().cloned(),
+        context_compaction: context_compaction.clone(),
+        approval_review: approval_review.clone(),
         context_window_tokens,
         skill_roots: Vec::new(),
         host_path_policy: direct_host_path_policy.clone(),
@@ -202,8 +239,8 @@ pub(crate) async fn start_tui_runtime_session_with_config(
             &provider,
             &model,
             provider_cfg.retry_policy().unwrap_or_default(),
-            provider_cfg.context_compaction(),
-            provider_cfg.approval_review(),
+            context_compaction.as_ref(),
+            approval_review.as_ref(),
             preferences,
         );
         control
@@ -248,15 +285,18 @@ pub(crate) async fn start_tui_runtime_session_with_config(
 }
 
 impl TuiRuntimeSession {
+    pub(crate) fn configured_provider(&self) -> Option<Arc<TuiProviderConfig>> {
+        match &self.provider_source {
+            TuiProviderSource::Configured(provider) => Some(Arc::clone(provider)),
+            TuiProviderSource::CliConfig(_) => None,
+        }
+    }
+
     pub(crate) async fn apply_preferences(
         &mut self,
         preferences: &TuiPreferences,
     ) -> Result<ApplyPreferencesOutcome, CliError> {
-        let configured_provider = match &self.provider_source {
-            TuiProviderSource::Configured(provider) => Some(Arc::clone(provider)),
-            TuiProviderSource::CliConfig(_) => None,
-        };
-        if let Some(provider_cfg) = configured_provider {
+        if let Some(provider_cfg) = self.configured_provider() {
             return apply_configured_preferences(self, &provider_cfg, preferences).await;
         }
         let TuiProviderSource::CliConfig(merry_config) = &self.provider_source else {
@@ -543,9 +583,23 @@ async fn apply_configured_preferences(
     preferences: &TuiPreferences,
 ) -> Result<ApplyPreferencesOutcome, CliError> {
     let provider = provider_cfg.primary_provider();
-    let model = provider_cfg.primary_model().clone();
+    let model = configured_primary_model(provider_cfg, preferences)?;
     let retry_policy = provider_cfg.retry_policy().unwrap_or_default();
     let generation = configured_generation_config(provider_cfg, preferences);
+    let context_compaction = configured_role_provider(
+        RuntimeModelRole::ContextCompaction,
+        provider_cfg,
+        &provider,
+        provider_cfg.context_compaction(),
+        preferences.context_compaction_model.as_ref(),
+    )?;
+    let approval_review = configured_role_provider(
+        RuntimeModelRole::ApprovalReview,
+        provider_cfg,
+        &provider,
+        provider_cfg.approval_review(),
+        preferences.approval_review_model.as_ref(),
+    )?;
 
     let mut update = session.build_base_settings_update(
         None,
@@ -561,8 +615,8 @@ async fn apply_configured_preferences(
         &provider,
         &model,
         retry_policy,
-        provider_cfg.context_compaction(),
-        provider_cfg.approval_review(),
+        context_compaction.as_ref(),
+        approval_review.as_ref(),
         preferences,
     );
 
@@ -859,6 +913,45 @@ fn apply_local_process_options(
         options = options.read_only_workspace();
     }
     options
+}
+
+fn configured_primary_model(
+    provider: &TuiProviderConfig,
+    preferences: &TuiPreferences,
+) -> Result<merry::providers::ModelName, CliError> {
+    match preferences.model_for_provider(provider.alias()) {
+        Some(model) => {
+            merry::providers::ModelName::new(model).map_err(|error| usage_error(error.to_string()))
+        }
+        None => Ok(provider.primary_model().clone()),
+    }
+}
+
+fn configured_role_provider(
+    role: RuntimeModelRole,
+    provider_cfg: &TuiProviderConfig,
+    primary_provider: &Arc<dyn merry::providers::ModelProvider>,
+    configured_role: Option<&merry::profiles::CodingModelRoleConfig>,
+    override_binding: Option<&crate::tui::preferences::RoleModelOverride>,
+) -> Result<Option<merry::profiles::CodingModelRoleConfig>, CliError> {
+    if let Some(binding) = override_binding
+        && let Some(model) = binding.model.as_deref()
+        && binding
+            .provider
+            .as_deref()
+            .is_none_or(|alias| alias == provider_cfg.alias())
+    {
+        let model = merry::providers::ModelName::new(model)
+            .map_err(|error| usage_error(error.to_string()))?;
+        return merry::profiles::CodingModelRoleConfig::new(
+            role,
+            Arc::clone(primary_provider),
+            model,
+        )
+        .map(Some)
+        .map_err(|error| usage_error(error.to_string()));
+    }
+    Ok(configured_role.cloned())
 }
 
 pub(crate) fn configured_generation_config(

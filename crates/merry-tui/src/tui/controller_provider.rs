@@ -1,5 +1,8 @@
 //! Provider overlay effects and model discovery for the TUI controller.
 
+mod host_managed;
+use host_managed::dispatch_host_managed_provider_effect;
+
 use super::{
     controller::{ControllerEffect, ModelDiscoveryCompletion, ProviderController},
     preferences::{TuiPreferencesStore, TuiSettingsDefaults},
@@ -106,6 +109,12 @@ pub(super) fn is_provider_effect(effect: &ControllerEffect) -> bool {
     )
 }
 
+struct DiscoveryChannels<'a> {
+    discovery_tx: &'a mpsc::Sender<ModelDiscoveryCompletion>,
+    discovery_generation: &'a mut u64,
+    discovery_token: &'a mut Option<CancellationToken>,
+}
+
 struct ManagedProviders<'a> {
     management: &'a mut ProviderManagementService,
     discovery_tx: &'a mpsc::Sender<ModelDiscoveryCompletion>,
@@ -128,9 +137,20 @@ pub(super) async fn dispatch_provider_effect(
         discovery_token,
     } = providers;
     let Some(management) = management else {
-        cancel_model_discovery(discovery_token);
-        return dispatch_host_managed_provider_effect(effect, session, state, preferences_store)
-            .await;
+        let mut discovery = DiscoveryChannels {
+            discovery_tx,
+            discovery_generation,
+            discovery_token,
+        };
+        return dispatch_host_managed_provider_effect(
+            effect,
+            session,
+            state,
+            preferences_store,
+            &mut discovery,
+            background_tasks,
+        )
+        .await;
     };
     let providers = ManagedProviders {
         management,
@@ -445,36 +465,20 @@ pub(super) async fn dispatch_provider_effect(
             ModelPickerTarget::ActiveProvider
             | ModelPickerTarget::QuickSwitch
             | ModelPickerTarget::SettingsActiveModel => {
-                let quick_switch = matches!(target, ModelPickerTarget::QuickSwitch);
-                let from_settings = matches!(target, ModelPickerTarget::SettingsActiveModel);
-                let alias = ProviderAlias::new(&alias).map_err(unexpected)?;
-                let mut preferences = state.preferences().clone();
-                preferences.provider = Some(alias.as_str().to_owned());
-                preferences
-                    .set_model_and_reasoning_for_provider(alias.as_str(), &model, reasoning_effort)
-                    .map_err(unexpected)?;
-                if let Err(error) = session.apply_preferences(&preferences).await {
-                    state.set_provider_overlay_error(format!("switch failed: {error:?}"));
-                    return Ok(false);
-                }
-                preferences_store
-                    .save(&preferences)
-                    .await
-                    .map_err(unexpected)?;
-                state.replace_preferences(preferences);
-                state.set_model_label(session.model_label.clone());
-                state.set_reasoning_effort_label(session.reasoning_effort_label.clone());
-                if quick_switch {
-                    cancel_model_discovery(providers.discovery_token);
-                    state.close_overlay();
-                } else if from_settings && state.restore_settings_after_role_picker() {
-                    state.set_settings_notice(Some("Applied".to_owned()));
-                } else if !state.restore_settings_after_reasoning_picker() {
-                    cancel_model_discovery(providers.discovery_token);
-                    let items = provider_list_items(providers.management, state)?;
-                    state.open_provider_manager(items);
-                }
-                Ok(false)
+                apply_active_provider_model_effect(
+                    ActiveModelSelection {
+                        alias: &alias,
+                        model: &model,
+                        reasoning_effort,
+                        target,
+                    },
+                    Some(providers.management),
+                    providers.discovery_token,
+                    session,
+                    state,
+                    preferences_store,
+                )
+                .await
             }
             ModelPickerTarget::ProviderForm => {
                 cancel_model_discovery(providers.discovery_token);
@@ -488,19 +492,16 @@ pub(super) async fn dispatch_provider_effect(
                 Ok(false)
             }
             ModelPickerTarget::RoleBinding(role_target) => {
-                cancel_model_discovery(providers.discovery_token);
-                let _ = state.restore_settings_after_role_picker();
-                state.apply_role_model_binding(
+                apply_role_binding_with_reasoning_effect(
                     &role_target,
                     &alias,
                     &model,
-                    Some(reasoning_effort),
-                );
-                preferences_store
-                    .save(state.preferences())
-                    .await
-                    .map_err(unexpected)?;
-                Ok(false)
+                    reasoning_effort,
+                    providers.discovery_token,
+                    state,
+                    preferences_store,
+                )
+                .await
             }
             ModelPickerTarget::SettingsReasoning(reasoning_target) => {
                 apply_settings_reasoning_effect(
@@ -519,27 +520,16 @@ pub(super) async fn dispatch_provider_effect(
             model,
             target,
         } => {
-            use crate::tui::provider_selection::ModelBindingTarget;
-            cancel_model_discovery(providers.discovery_token);
-            let _ = state.restore_settings_after_role_picker();
-            let previous = state.preferences().clone();
-            state.apply_role_model_binding(&target, &alias, &model, None);
-            if matches!(
+            apply_role_model_effect(
                 target,
-                ModelBindingTarget::ContextCompaction | ModelBindingTarget::ApprovalReview
-            ) {
-                let updated = state.preferences().clone();
-                if let Err(error) = session.apply_preferences(&updated).await {
-                    state.replace_preferences(previous);
-                    state.set_settings_notice(Some(format!("apply failed: {error:?}")));
-                    return Ok(false);
-                }
-            }
-            preferences_store
-                .save(state.preferences())
-                .await
-                .map_err(unexpected)?;
-            Ok(false)
+                &alias,
+                &model,
+                providers.discovery_token,
+                session,
+                state,
+                preferences_store,
+            )
+            .await
         }
         _ => unreachable!("non-provider effect passed to provider dispatcher"),
     }
@@ -632,55 +622,109 @@ async fn apply_settings_reasoning_effect(
     Ok(false)
 }
 
-async fn dispatch_host_managed_provider_effect(
-    effect: ControllerEffect,
+struct ActiveModelSelection<'a> {
+    alias: &'a str,
+    model: &'a str,
+    reasoning_effort: merry::providers::ReasoningEffort,
+    target: ModelPickerTarget,
+}
+
+async fn apply_active_provider_model_effect(
+    selection: ActiveModelSelection<'_>,
+    management: Option<&ProviderManagementService>,
+    discovery_token: &mut Option<CancellationToken>,
     session: &mut TuiRuntimeSession,
     state: &mut TuiState,
     preferences_store: &TuiPreferencesStore,
 ) -> Result<bool, CliError> {
-    match effect {
-        ControllerEffect::OpenReasoningPicker {
-            alias,
-            model,
-            target,
-        } => {
-            if !state.open_reasoning_picker(alias, model, target) {
-                state.set_settings_notice(Some(
-                    "model selection is no longer available for reasoning mode selection"
-                        .to_owned(),
-                ));
-            }
-            Ok(false)
-        }
-        ControllerEffect::ApplyProviderModel {
-            alias,
-            reasoning_effort,
-            target: ModelPickerTarget::SettingsReasoning(reasoning_target),
-            ..
-        } => {
-            apply_settings_reasoning_effect(
-                reasoning_target,
-                &alias,
-                reasoning_effort,
-                session,
-                state,
-                preferences_store,
-            )
-            .await
-        }
-        _ => {
-            let notice = "Providers are managed by the host application.".to_owned();
-            if state.overlay().is_some() {
-                state.set_settings_notice(Some(notice));
-            } else {
-                state.push_timeline_item(crate::tui::state::TimelineItem::LocalCommand {
-                    title: "Providers".to_owned(),
-                    body: notice,
-                });
-            }
-            Ok(false)
+    let quick_switch = matches!(selection.target, ModelPickerTarget::QuickSwitch);
+    let from_settings = matches!(selection.target, ModelPickerTarget::SettingsActiveModel);
+    let alias = ProviderAlias::new(selection.alias).map_err(unexpected)?;
+    let mut preferences = state.preferences().clone();
+    preferences.provider = Some(alias.as_str().to_owned());
+    preferences
+        .set_model_and_reasoning_for_provider(
+            alias.as_str(),
+            selection.model,
+            selection.reasoning_effort,
+        )
+        .map_err(unexpected)?;
+    if let Err(error) = session.apply_preferences(&preferences).await {
+        state.set_provider_overlay_error(format!("switch failed: {error:?}"));
+        return Ok(false);
+    }
+    preferences_store
+        .save(&preferences)
+        .await
+        .map_err(unexpected)?;
+    state.replace_preferences(preferences);
+    state.set_model_label(session.model_label.clone());
+    state.set_reasoning_effort_label(session.reasoning_effort_label.clone());
+    cancel_model_discovery(discovery_token);
+    if quick_switch {
+        state.close_overlay();
+    } else if from_settings && state.restore_settings_after_role_picker() {
+        state.set_settings_notice(Some("Applied".to_owned()));
+    } else if !state.restore_settings_after_reasoning_picker() {
+        if let Some(management) = management {
+            let items = provider_list_items(management, state)?;
+            state.open_provider_manager(items);
+        } else {
+            state.close_overlay();
         }
     }
+    Ok(false)
+}
+
+async fn apply_role_binding_with_reasoning_effect(
+    role_target: &crate::tui::provider_selection::ModelBindingTarget,
+    alias: &str,
+    model: &str,
+    reasoning_effort: merry::providers::ReasoningEffort,
+    discovery_token: &mut Option<CancellationToken>,
+    state: &mut TuiState,
+    preferences_store: &TuiPreferencesStore,
+) -> Result<bool, CliError> {
+    cancel_model_discovery(discovery_token);
+    let _ = state.restore_settings_after_role_picker();
+    state.apply_role_model_binding(role_target, alias, model, Some(reasoning_effort));
+    preferences_store
+        .save(state.preferences())
+        .await
+        .map_err(unexpected)?;
+    Ok(false)
+}
+
+async fn apply_role_model_effect(
+    target: crate::tui::provider_selection::ModelBindingTarget,
+    alias: &str,
+    model: &str,
+    discovery_token: &mut Option<CancellationToken>,
+    session: &mut TuiRuntimeSession,
+    state: &mut TuiState,
+    preferences_store: &TuiPreferencesStore,
+) -> Result<bool, CliError> {
+    use crate::tui::provider_selection::ModelBindingTarget;
+    cancel_model_discovery(discovery_token);
+    let _ = state.restore_settings_after_role_picker();
+    let previous = state.preferences().clone();
+    state.apply_role_model_binding(&target, alias, model, None);
+    if matches!(
+        target,
+        ModelBindingTarget::ContextCompaction | ModelBindingTarget::ApprovalReview
+    ) {
+        let updated = state.preferences().clone();
+        if let Err(error) = session.apply_preferences(&updated).await {
+            state.replace_preferences(previous);
+            state.set_settings_notice(Some(format!("apply failed: {error:?}")));
+            return Ok(false);
+        }
+    }
+    preferences_store
+        .save(state.preferences())
+        .await
+        .map_err(unexpected)?;
+    Ok(false)
 }
 
 async fn open_model_picker(

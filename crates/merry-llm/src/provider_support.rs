@@ -31,10 +31,10 @@ pub const PROVIDER_USER_AGENT: &str = concat!("merry/", env!("CARGO_PKG_VERSION"
 const MAX_ENDPOINT_HOST_CHARS: usize = 256;
 const MAX_PROVIDER_METADATA_BYTES: usize = 128;
 const MAX_PROVIDER_ERROR_MESSAGE_CHARS: usize = 1_024;
+const MAX_TRANSPORT_ERROR_CAUSE_DEPTH: usize = 8;
 
-const SECRET_MARKERS: [&str; 8] = [
-    "sk-",
-    "rk-",
+const BOUNDARY_SECRET_MARKERS: [&str; 2] = ["sk-", "rk-"];
+const SUBSTRING_SECRET_MARKERS: [&str; 6] = [
     "bearer ",
     "api_key",
     "apikey",
@@ -131,7 +131,7 @@ pub fn bounded_endpoint_host(host: &str, port: Option<u16>) -> Option<String> {
 #[must_use]
 pub fn bounded_provider_error_message(value: &str) -> Option<String> {
     let lower = value.to_ascii_lowercase();
-    if SECRET_MARKERS.iter().any(|marker| lower.contains(marker)) {
+    if contains_secret_marker(&lower) {
         return None;
     }
 
@@ -151,6 +151,24 @@ pub fn bounded_provider_error_message(value: &str) -> Option<String> {
             .chars()
             .take(MAX_PROVIDER_ERROR_MESSAGE_CHARS)
             .collect()
+    })
+}
+
+fn contains_secret_marker(lower: &str) -> bool {
+    SUBSTRING_SECRET_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
+        || BOUNDARY_SECRET_MARKERS
+            .iter()
+            .any(|marker| contains_at_token_boundary(lower, marker))
+}
+
+fn contains_at_token_boundary(haystack: &str, needle: &str) -> bool {
+    haystack.match_indices(needle).any(|(idx, _)| {
+        haystack[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|prev| !prev.is_ascii_alphanumeric())
     })
 }
 
@@ -243,19 +261,62 @@ pub fn format_http_error_message(
     message
 }
 
-/// Formats a transport error diagnostic string for a provider protocol.
+/// Formats a transport error diagnostic string for a provider protocol,
+/// including a bounded, sanitized `std::error::Error::source()` chain so
+/// underlying DNS, socket, TLS, or proxy failures remain visible.
 #[must_use]
 pub fn format_transport_error_message(
     provider_protocol: &str,
     request_host: Option<&str>,
-    error: &dyn fmt::Display,
+    error: &dyn std::error::Error,
 ) -> String {
+    let detail = format_error_source_chain(error);
     request_host.map_or_else(
-        || format!("{provider_protocol} transport failed: {error}"),
+        || format!("{provider_protocol} transport failed: {detail}"),
         |host| {
-            format!("{provider_protocol} request to host {host} failed during transport: {error}")
+            format!("{provider_protocol} request to host {host} failed during transport: {detail}")
         },
     )
+}
+
+fn format_error_source_chain(error: &dyn std::error::Error) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut current: Option<&dyn std::error::Error> = Some(error);
+    let mut depth = 0usize;
+    while let Some(err) = current {
+        if depth > MAX_TRANSPORT_ERROR_CAUSE_DEPTH {
+            break;
+        }
+        let raw = err.to_string();
+        let segment = if raw.trim().is_empty() {
+            None
+        } else {
+            Some(bounded_provider_error_message(&raw).unwrap_or_else(|| "<redacted>".to_owned()))
+        };
+        if let Some(segment) = segment
+            && parts.last().map(String::as_str) != Some(segment.as_str())
+        {
+            parts.push(segment);
+        }
+        current = err.source();
+        depth += 1;
+    }
+
+    if parts.is_empty() {
+        return "unknown transport error".to_owned();
+    }
+
+    let joined = parts.join(": ");
+    if joined.chars().count() <= MAX_PROVIDER_ERROR_MESSAGE_CHARS {
+        joined
+    } else {
+        let mut truncated: String = joined
+            .chars()
+            .take(MAX_PROVIDER_ERROR_MESSAGE_CHARS.saturating_sub(3))
+            .collect();
+        truncated.push_str("...");
+        truncated
+    }
 }
 
 /// Prefixes a stream-time [`ModelError`] with provider protocol and endpoint
@@ -822,5 +883,66 @@ mod tests {
         ]));
         let too_large_streamed = read_bounded_exact(None, 8, &token, &mut stream_chunks).await;
         assert_eq!(too_large_streamed, Err(BoundedReadError::TooLarge));
+    }
+
+    #[derive(Debug)]
+    struct ChainedError {
+        message: &'static str,
+        source: Option<Box<ChainedError>>,
+    }
+
+    impl fmt::Display for ChainedError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.message)
+        }
+    }
+
+    impl std::error::Error for ChainedError {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            self.source
+                .as_deref()
+                .map(|err| err as &(dyn std::error::Error + 'static))
+        }
+    }
+
+    #[test]
+    fn format_transport_error_message_includes_deduped_and_redacted_source_chain() {
+        let chained = ChainedError {
+            message: "error sending request for url (https://api.anthropic.com/v1/messages)",
+            source: Some(Box::new(ChainedError {
+                message: "network-unreachable on disk-backed socket",
+                source: Some(Box::new(ChainedError {
+                    message: "network-unreachable on disk-backed socket",
+                    source: Some(Box::new(ChainedError {
+                        message: "proxy rejected key=sk-ant-secret-token",
+                        source: Some(Box::new(ChainedError {
+                            message: "rk-live-token rejected",
+                            source: Some(Box::new(ChainedError {
+                                message: "invalid peer certificate: UnknownIssuer",
+                                source: None,
+                            })),
+                        })),
+                    })),
+                })),
+            })),
+        };
+
+        let formatted = format_transport_error_message(
+            "Anthropic Messages",
+            Some("api.anthropic.com"),
+            &chained,
+        );
+        assert!(formatted.contains("host api.anthropic.com failed during transport:"));
+        assert!(formatted.contains("network-unreachable on disk-backed socket"));
+        assert_eq!(
+            formatted
+                .matches("network-unreachable on disk-backed socket")
+                .count(),
+            1
+        );
+        assert!(formatted.contains("<redacted>"));
+        assert!(!formatted.contains("sk-ant-secret-token"));
+        assert!(!formatted.contains("rk-live-token"));
+        assert!(formatted.contains("invalid peer certificate: UnknownIssuer"));
     }
 }

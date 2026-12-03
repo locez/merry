@@ -21,8 +21,9 @@ use merry::{
         StaticPermissionedProcessRunnerFactory,
     },
     providers::{
-        AnthropicProvider, AnthropicProviderConfig, GenerationConfig, ModelName, ModelProvider,
-        ModelRetryPolicy, OpenAiProtocol, OpenAiProvider, OpenAiProviderConfig,
+        AnthropicProvider, AnthropicProviderConfig, GenerationConfig, ModelCatalogProvider,
+        ModelName, ModelProvider, ModelRetryPolicy, OpenAiProtocol, OpenAiProvider,
+        OpenAiProviderConfig,
     },
 };
 use std::{
@@ -31,6 +32,8 @@ use std::{
 };
 
 const DEFAULT_PROVIDER_ALIAS: &str = "primary";
+const DEFAULT_OPENAI_PROVIDER_ALIAS: &str = "openai";
+const DEFAULT_ANTHROPIC_PROVIDER_ALIAS: &str = "anthropic";
 
 pub use merry_app::coding::TuiFlagOverrides;
 
@@ -243,11 +246,11 @@ enum TuiPrimaryProviderSpec {
     Custom(Arc<dyn ModelProvider>),
     OpenAi {
         config: OpenAiProviderConfig,
-        cached: Arc<OnceLock<Arc<dyn ModelProvider>>>,
+        cached: Arc<OnceLock<Arc<OpenAiProvider>>>,
     },
     Anthropic {
         config: AnthropicProviderConfig,
-        cached: Arc<OnceLock<Arc<dyn ModelProvider>>>,
+        cached: Arc<OnceLock<Arc<AnthropicProvider>>>,
     },
 }
 
@@ -298,7 +301,7 @@ impl TuiProviderConfig {
         let mut config = OpenAiProviderConfig::new(api_key)
             .map_err(|error| usage_error(error.to_string()))?
             .with_protocol(protocol)
-            .with_provider_name(DEFAULT_PROVIDER_ALIAS)
+            .with_provider_name(DEFAULT_OPENAI_PROVIDER_ALIAS)
             .map_err(|error| usage_error(error.to_string()))?;
         if let Some(url) = base_url {
             config = config
@@ -307,8 +310,8 @@ impl TuiProviderConfig {
         }
         let model = ModelName::new(model).map_err(|error| usage_error(error.to_string()))?;
         Ok(Self {
-            alias: ProviderAlias::new(DEFAULT_PROVIDER_ALIAS)
-                .expect("static default provider alias is valid"),
+            alias: ProviderAlias::new(DEFAULT_OPENAI_PROVIDER_ALIAS)
+                .expect("static default openai provider alias is valid"),
             primary_spec: TuiPrimaryProviderSpec::OpenAi {
                 config,
                 cached: Arc::new(OnceLock::new()),
@@ -330,7 +333,7 @@ impl TuiProviderConfig {
     pub fn anthropic(api_key: &str, base_url: Option<&str>, model: &str) -> Result<Self, CliError> {
         let mut config = AnthropicProviderConfig::new(api_key)
             .map_err(|error| usage_error(error.to_string()))?
-            .with_provider_name(DEFAULT_PROVIDER_ALIAS)
+            .with_provider_name(DEFAULT_ANTHROPIC_PROVIDER_ALIAS)
             .map_err(|error| usage_error(error.to_string()))?;
         if let Some(url) = base_url {
             config = config
@@ -339,8 +342,8 @@ impl TuiProviderConfig {
         }
         let model = ModelName::new(model).map_err(|error| usage_error(error.to_string()))?;
         Ok(Self {
-            alias: ProviderAlias::new(DEFAULT_PROVIDER_ALIAS)
-                .expect("static default provider alias is valid"),
+            alias: ProviderAlias::new(DEFAULT_ANTHROPIC_PROVIDER_ALIAS)
+                .expect("static default anthropic provider alias is valid"),
             primary_spec: TuiPrimaryProviderSpec::Anthropic {
                 config,
                 cached: Arc::new(OnceLock::new()),
@@ -457,10 +460,38 @@ impl TuiProviderConfig {
             TuiPrimaryProviderSpec::Custom(provider) => Arc::clone(provider),
             TuiPrimaryProviderSpec::OpenAi { config, cached } => {
                 Arc::clone(cached.get_or_init(|| Arc::new(OpenAiProvider::new(config.clone()))))
+                    as Arc<dyn ModelProvider>
             }
             TuiPrimaryProviderSpec::Anthropic { config, cached } => {
                 Arc::clone(cached.get_or_init(|| Arc::new(AnthropicProvider::new(config.clone()))))
+                    as Arc<dyn ModelProvider>
             }
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn model_catalog_provider(&self) -> Option<Arc<dyn ModelCatalogProvider>> {
+        match &self.primary_spec {
+            TuiPrimaryProviderSpec::Custom(_) => None,
+            TuiPrimaryProviderSpec::OpenAi { config, cached } => Some(Arc::clone(
+                cached.get_or_init(|| Arc::new(OpenAiProvider::new(config.clone()))),
+            )
+                as Arc<dyn ModelCatalogProvider>),
+            TuiPrimaryProviderSpec::Anthropic { config, cached } => Some(Arc::clone(
+                cached.get_or_init(|| Arc::new(AnthropicProvider::new(config.clone()))),
+            )
+                as Arc<dyn ModelCatalogProvider>),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn display_name(&self) -> &str {
+        match (&self.primary_spec, self.alias.as_str()) {
+            (TuiPrimaryProviderSpec::Anthropic { .. }, DEFAULT_ANTHROPIC_PROVIDER_ALIAS) => {
+                "Anthropic"
+            }
+            (TuiPrimaryProviderSpec::OpenAi { .. }, DEFAULT_OPENAI_PROVIDER_ALIAS) => "OpenAI",
+            _ => self.alias.as_str(),
         }
     }
 

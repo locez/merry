@@ -1,10 +1,11 @@
-use crate::OpenAiProvider;
+use crate::{OpenAiProvider, provider::bounded_url_host};
 use merry_llm::{
     ModelCatalog, ModelCatalogEntry, ModelCatalogError, ModelCatalogErrorKind, ModelCatalogFuture,
     ModelCatalogProvider, ModelName,
     provider_support::{
         BoundedReadError, MAX_MODEL_CATALOG_BODY_BYTES, MAX_MODEL_CATALOG_ENTRIES,
-        PROVIDER_USER_AGENT, classify_model_catalog_status_code, read_bounded_exact,
+        PROVIDER_USER_AGENT, classify_model_catalog_status_code, format_transport_error_message,
+        read_bounded_exact,
     },
 };
 use serde::Deserialize;
@@ -18,6 +19,7 @@ impl ModelCatalogProvider for OpenAiProvider {
             }
 
             let endpoint = models_endpoint(self.config().base_url())?;
+            let request_host = bounded_url_host(&endpoint);
             let mut request = self
                 .client
                 .get(endpoint)
@@ -35,7 +37,9 @@ impl ModelCatalogProvider for OpenAiProvider {
                 () = cancellation_token.cancelled() => {
                     return Err(ModelCatalogError::cancelled());
                 }
-                response = request.send() => response.map_err(|_| transport_error())?,
+                response = request.send() => response.map_err(|error| {
+                    transport_error(&error, request_host.as_deref())
+                })?,
             };
             let status = response.status();
             if !status.is_success() {
@@ -108,6 +112,7 @@ async fn read_bounded_body(
     response: reqwest::Response,
     cancellation_token: &CancellationToken,
 ) -> Result<Vec<u8>, ModelCatalogError> {
+    let request_host = bounded_url_host(response.url());
     let content_length = response.content_length();
     let mut source = crate::provider::ReqwestChunkSource(response);
     read_bounded_exact(
@@ -120,7 +125,7 @@ async fn read_bounded_body(
     .map_err(|error| match error {
         BoundedReadError::Cancelled => ModelCatalogError::cancelled(),
         BoundedReadError::TooLarge => catalog_too_large(),
-        BoundedReadError::Source(_) => transport_error(),
+        BoundedReadError::Source(error) => transport_error(&error, request_host.as_deref()),
     })
 }
 
@@ -132,11 +137,10 @@ fn status_error(status: reqwest::StatusCode) -> ModelCatalogError {
     )
 }
 
-fn transport_error() -> ModelCatalogError {
-    ModelCatalogError::new(
-        ModelCatalogErrorKind::Transport,
-        "OpenAI-compatible model catalog transport failed",
-    )
+fn transport_error(error: &reqwest::Error, request_host: Option<&str>) -> ModelCatalogError {
+    let message =
+        format_transport_error_message("OpenAI-compatible model catalog", request_host, error);
+    ModelCatalogError::new(ModelCatalogErrorKind::Transport, &message)
 }
 
 fn catalog_too_large() -> ModelCatalogError {
@@ -252,6 +256,38 @@ mod tests {
             .expect_err("pre-cancelled discovery should stop");
 
         assert_eq!(error.kind(), ModelCatalogErrorKind::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn openai_catalog_transport_error_includes_host_and_underlying_cause() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("ephemeral listener");
+        let address = listener.local_addr().expect("ephemeral addr");
+        drop(listener);
+
+        let error = provider_for(&format!("http://{address}"))
+            .list_models(CancellationToken::new())
+            .await
+            .expect_err("closed port should fail transport");
+
+        assert_eq!(error.kind(), ModelCatalogErrorKind::Transport);
+        assert!(
+            error.diagnostic().contains(&address.to_string()),
+            "expected host in diagnostic, got: {}",
+            error.diagnostic()
+        );
+        let url_suffix = format!("(http://{address}/v1/models): ");
+        let cause = error
+            .diagnostic()
+            .split_once(&url_suffix)
+            .map(|(_, tail)| tail.trim())
+            .unwrap_or_default();
+        assert!(
+            !cause.is_empty(),
+            "expected underlying cause chain after reqwest URL wrapper, got: {}",
+            error.diagnostic()
+        );
     }
 
     fn provider_for(base_url: &str) -> OpenAiProvider {

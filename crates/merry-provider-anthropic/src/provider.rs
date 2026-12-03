@@ -361,6 +361,13 @@ async fn map_status_error(
 
 fn map_transport_error(error: &reqwest::Error, request_host: Option<&str>) -> ModelError {
     let message = format_transport_error_message(ANTHROPIC_PROVIDER_PROTOCOL, request_host, error);
+    tracing::warn!(
+        event = "runtime.provider.transport_error",
+        protocol = ANTHROPIC_PROVIDER_PROTOCOL,
+        request_host = request_host.unwrap_or(""),
+        detail = %message,
+        "provider transport request failed"
+    );
     AnthropicProviderError::provider_with_retry_after(ProviderErrorKind::Unavailable, message, None)
         .into()
 }
@@ -376,7 +383,7 @@ impl AsyncByteChunkSource for ReqwestChunkSource {
     }
 }
 
-fn bounded_url_host(url: &reqwest::Url) -> Option<String> {
+pub(crate) fn bounded_url_host(url: &reqwest::Url) -> Option<String> {
     provider_support::bounded_endpoint_host(url.host_str()?, url.port())
 }
 
