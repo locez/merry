@@ -104,6 +104,40 @@ fn browser_sandbox_profile_isolates_workspace_home_and_providers_in_launch_and_s
         .seatbelt_profile_for_test(&["--headless=new".to_owned()])
         .expect("seatbelt profile renders");
     assert!(seatbelt.contains("(allow network*)"));
+    assert!(
+        seatbelt.contains(
+            "(allow mach-register (global-name-regex #\"\\.MachPortRendezvousServer\\.[0-9]+$\"))"
+        ),
+        "macOS browser sandbox must allow scoped Chromium MachPortRendezvousServer registration:\n{seatbelt}"
+    );
+    assert!(
+        !seatbelt.contains("(allow mach-register)\n"),
+        "macOS browser sandbox must not grant unscoped mach-register:\n{seatbelt}"
+    );
+    assert!(is_darwin_user_temp_dir(Path::new(
+        "/private/var/folders/pp/tfktnmsx7dx1xcbx05v7rzn40000gn/T"
+    )));
+    for rejected in [
+        "/private/var/folders",
+        "/private/var/folders/pp/tfktnmsx7dx1xcbx05v7rzn40000gn/C",
+        "/private/var/folders/pp/tfktnmsx7dx1xcbx05v7rzn40000gn/T/nested",
+    ] {
+        assert!(
+            !is_darwin_user_temp_dir(Path::new(rejected)),
+            "must reject non-Darwin-user-temp path {rejected}"
+        );
+    }
+    #[cfg(target_os = "macos")]
+    assert_eq!(
+        launch.args.first().map(String::as_str),
+        Some("--no-sandbox"),
+        "macOS Seatbelt browser launches must pass --no-sandbox to avoid nested sandbox_init EPERM"
+    );
+    #[cfg(not(target_os = "macos"))]
+    assert!(
+        !launch.args.iter().any(|arg| arg == "--no-sandbox"),
+        "non-macOS browser launches must keep Chromium's own renderer sandbox enabled"
+    );
     assert!(seatbelt.contains(&format!(
         "(allow file-write* (subpath \"{resolved_profile_str}\"))"
     )));

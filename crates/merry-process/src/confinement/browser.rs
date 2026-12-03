@@ -9,8 +9,12 @@
 //!   can write `/proc/<pid>/{setgroups,uid_map,gid_map,oom_score_adj}` under
 //!   Landlock's mandatory `PR_SET_NO_NEW_PRIVS`.
 //! - Allows loopback CDP and outbound HTTP(S) (governed by upper-layer SSRF
-//!   and domain admission); Linux applies Landlock filesystem confinement only
-//!   without seccomp so Chromium's own renderer sandbox remains compatible.
+//!   and domain admission). On Linux, applies Landlock filesystem confinement
+//!   without seccomp (with `/proc` writable) so Chromium's own user-namespace
+//!   renderer sandbox stays active. On macOS, applies an outer Seatbelt profile
+//!   with scoped `MachPortRendezvousServer` registration, Darwin user temp dir
+//!   access, and `--no-sandbox` (since XNU Seatbelt forbids nested
+//!   `sandbox_init`).
 //! - Spawns private child processes owned exclusively by the browser session
 //!   manager, never registering them in the user-visible `BackgroundSupervisor`.
 
@@ -190,6 +194,17 @@ impl BrowserSandboxProfile {
         // with exit code 82 if `/proc` is Landlock read-only.
         #[cfg(target_os = "linux")]
         push_if_exists(&mut read_write, Path::new("/proc"));
+        // On macOS, Chrome's `ProcessSingleton` creates its lock socket under
+        // `NSTemporaryDirectory()` (`confstr(_CS_DARWIN_USER_TEMP_DIR)` =
+        // `/private/var/folders/.../T`), ignoring `$TMPDIR`. Grant that per-user
+        // Darwin temp directory when it does not overlap any denied subtree.
+        #[cfg(target_os = "macos")]
+        if let Some(darwin_temp) = macos_darwin_user_temp_dir() {
+            let resolved = resolve_host_path(&darwin_temp);
+            if !overlaps_any(&resolved, &deny) && resolved.is_dir() {
+                push_directory(&mut read_write, &resolved);
+            }
+        }
 
         // If the ephemeral `profile_dir` itself sits inside a denied ancestor
         // (for example `TMPDIR=$HOME/tmp`), keep `$HOME` in `deny` and re-allow
@@ -258,9 +273,11 @@ impl BrowserSandboxProfile {
             ("PWD".to_owned(), profile_str.clone()),
         ];
 
+        let launch_args = browser_launch_args(args);
+
         Ok(SandboxLaunch {
             program: path_to_string(&self.executable, "browser executable")?,
-            args: args.to_vec(),
+            args: launch_args,
             cwd: profile_str,
             env: env_vars,
             remove_env,
@@ -276,6 +293,7 @@ impl BrowserSandboxProfile {
             approved_private_read_only: Vec::new(),
             approved_private_read_write: strings_from_paths(&approved_private_read_write)?,
             required_paths: Vec::new(),
+            allow_browser_mach_rendezvous: true,
         })
     }
 
@@ -400,6 +418,67 @@ fn overlaps_any(target: &Path, denied: &[PathBuf]) -> bool {
 
 fn path_overlaps(left: &Path, right: &Path) -> bool {
     left == right || left.starts_with(right) || right.starts_with(left)
+}
+
+fn browser_launch_args(args: &[String]) -> Vec<String> {
+    #[cfg(target_os = "macos")]
+    {
+        // macOS Seatbelt (`sandbox-exec`) forbids nested `sandbox_init` calls
+        // from Chromium helper/renderer processes, causing them to abort with
+        // `Operation not permitted`. Merry's outer Seatbelt profile already
+        // confines the entire browser process tree (zero workspace, zero
+        // `$HOME`, zero `providers/`), while `--sandbox off` runs Chrome
+        // directly without `--no-sandbox`.
+        let mut launch_args = Vec::with_capacity(args.len() + 1);
+        if !args.iter().any(|arg| arg == "--no-sandbox") {
+            launch_args.push("--no-sandbox".to_owned());
+        }
+        launch_args.extend(args.iter().cloned());
+        launch_args
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        args.to_vec()
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_darwin_user_temp_dir() -> Option<PathBuf> {
+    let env_tmp = resolve_host_path(&env::temp_dir());
+    if is_darwin_user_temp_dir(&env_tmp) {
+        return Some(env_tmp);
+    }
+    let output = std::process::Command::new("/usr/bin/getconf")
+        .arg("DARWIN_USER_TEMP_DIR")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let trimmed = String::from_utf8(output.stdout).ok()?;
+    let trimmed = trimmed.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let resolved = resolve_host_path(Path::new(trimmed));
+    is_darwin_user_temp_dir(&resolved).then_some(resolved)
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn is_darwin_user_temp_dir(path: &Path) -> bool {
+    use std::{ffi::OsStr, path::Component};
+
+    let mut components = path.components();
+    let is_literal = |component: Option<Component<'_>>, expected: &str| matches!(component, Some(Component::Normal(value)) if value == OsStr::new(expected));
+    let is_non_empty = |component: Option<Component<'_>>| matches!(component, Some(Component::Normal(value)) if !value.is_empty());
+    matches!(components.next(), Some(Component::RootDir))
+        && is_literal(components.next(), "private")
+        && is_literal(components.next(), "var")
+        && is_literal(components.next(), "folders")
+        && is_non_empty(components.next())
+        && is_non_empty(components.next())
+        && is_literal(components.next(), "T")
+        && components.next().is_none()
 }
 
 #[cfg(test)]

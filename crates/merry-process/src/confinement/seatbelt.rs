@@ -22,6 +22,16 @@ pub(crate) fn profile(launch: &SandboxLaunch) -> String {
         "(allow file-read-metadata)".to_owned(),
         "(allow file-read-data (literal \"/\"))".to_owned(),
     ];
+    if launch.allow_browser_mach_rendezvous {
+        // Chromium-based browsers on macOS register a per-PID Mach bootstrap
+        // rendezvous service (`<bundle-id>.MachPortRendezvousServer.<pid>`) to
+        // hand off IPC ports to helper/renderer processes. Keep `mach-register`
+        // strictly scoped to that rendezvous suffix and browser launches only.
+        lines.push(
+            "(allow mach-register (global-name-regex #\"\\.MachPortRendezvousServer\\.[0-9]+$\"))"
+                .to_owned(),
+        );
+    }
     if launch.network() {
         lines.push("(allow network*)".to_owned());
     } else {

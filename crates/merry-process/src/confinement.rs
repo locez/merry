@@ -121,6 +121,8 @@ pub(crate) struct SandboxLaunch {
     approved_private_read_write: Vec<String>,
     #[serde(default)]
     required_paths: Vec<String>,
+    #[serde(default)]
+    allow_browser_mach_rendezvous: bool,
 }
 
 impl SandboxLaunch {
@@ -288,6 +290,7 @@ pub(crate) fn prepare_launch(
         approved_private_read_only: strings_from_paths(&approved_private_read_only)?,
         approved_private_read_write: strings_from_paths(&approved_private_read_write)?,
         required_paths: strings_from_paths(&required_paths)?,
+        allow_browser_mach_rendezvous: false,
     })
 }
 
