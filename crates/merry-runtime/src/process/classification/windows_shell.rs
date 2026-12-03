@@ -266,8 +266,6 @@ pub(crate) struct PowerShellSecurityAnalysis {
     /// (`Remove-Item`, `ri`, `del`, `erase`, `rd`, `rmdir`) with recursive or
     /// broad targets.
     pub(crate) has_destructive_delete: bool,
-    /// Non-comment command words for host-path review checks.
-    pub(crate) path_check_tokens: Vec<String>,
 }
 
 /// Parses a plain, expansion-free PowerShell command sequence joined by `;`,
@@ -311,24 +309,20 @@ pub(crate) fn analyze_powershell_script(script: &str) -> Option<PowerShellSecuri
     let mut in_double = false;
     let mut env_or_eval_injection = false;
     let mut has_command_substitution = false;
-    let mut path_check_tokens = Vec::new();
 
     let chars: Vec<char> = script.chars().collect();
     let mut i = 0;
 
-    let flush_word = |current_word: &mut String,
-                      has_word: &mut bool,
-                      current_cmd: &mut Vec<String>,
-                      path_check_tokens: &mut Vec<String>| {
-        if *has_word {
-            let word = std::mem::take(current_word);
-            if !word.is_empty() {
-                path_check_tokens.push(word.clone());
-                current_cmd.push(word);
+    let flush_word =
+        |current_word: &mut String, has_word: &mut bool, current_cmd: &mut Vec<String>| {
+            if *has_word {
+                let word = std::mem::take(current_word);
+                if !word.is_empty() {
+                    current_cmd.push(word);
+                }
+                *has_word = false;
             }
-            *has_word = false;
-        }
-    };
+        };
 
     let flush_cmd = |current_cmd: &mut Vec<String>, commands: &mut Vec<Vec<String>>| {
         if !current_cmd.is_empty() {
@@ -443,48 +437,28 @@ pub(crate) fn analyze_powershell_script(script: &str) -> Option<PowerShellSecuri
 
         // Command separators: `;`, `\n`, `\r`, `|`, `||`, `&&`
         if matches!(ch, ';' | '\n' | '\r') {
-            flush_word(
-                &mut current_word,
-                &mut has_word,
-                &mut current_cmd,
-                &mut path_check_tokens,
-            );
+            flush_word(&mut current_word, &mut has_word, &mut current_cmd);
             flush_cmd(&mut current_cmd, &mut commands);
             i += 1;
             continue;
         }
 
         if ch == '|' {
-            flush_word(
-                &mut current_word,
-                &mut has_word,
-                &mut current_cmd,
-                &mut path_check_tokens,
-            );
+            flush_word(&mut current_word, &mut has_word, &mut current_cmd);
             flush_cmd(&mut current_cmd, &mut commands);
             i += if next == Some('|') { 2 } else { 1 };
             continue;
         }
 
         if ch == '&' && next == Some('&') {
-            flush_word(
-                &mut current_word,
-                &mut has_word,
-                &mut current_cmd,
-                &mut path_check_tokens,
-            );
+            flush_word(&mut current_word, &mut has_word, &mut current_cmd);
             flush_cmd(&mut current_cmd, &mut commands);
             i += 2;
             continue;
         }
 
         if ch.is_whitespace() {
-            flush_word(
-                &mut current_word,
-                &mut has_word,
-                &mut current_cmd,
-                &mut path_check_tokens,
-            );
+            flush_word(&mut current_word, &mut has_word, &mut current_cmd);
             i += 1;
             continue;
         }
@@ -498,12 +472,7 @@ pub(crate) fn analyze_powershell_script(script: &str) -> Option<PowerShellSecuri
         return None;
     }
 
-    flush_word(
-        &mut current_word,
-        &mut has_word,
-        &mut current_cmd,
-        &mut path_check_tokens,
-    );
+    flush_word(&mut current_word, &mut has_word, &mut current_cmd);
     flush_cmd(&mut current_cmd, &mut commands);
 
     let mut has_destructive_delete = false;
@@ -521,7 +490,6 @@ pub(crate) fn analyze_powershell_script(script: &str) -> Option<PowerShellSecuri
         env_or_eval_injection,
         has_command_substitution,
         has_destructive_delete,
-        path_check_tokens,
     })
 }
 
@@ -729,7 +697,7 @@ mod tests {
         assert!(!safe.has_command_substitution);
         assert!(!safe.has_destructive_delete);
         assert_eq!(safe.commands.len(), 2);
-        assert!(safe.path_check_tokens.iter().any(|t| t == r"src\main.rs"));
+        assert!(safe.commands.iter().flatten().any(|t| t == r"src\main.rs"));
 
         let iex = analyze_powershell_script("Invoke-Expression $payload").expect("parses");
         assert!(iex.env_or_eval_injection);
