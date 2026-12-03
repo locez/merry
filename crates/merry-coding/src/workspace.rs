@@ -6,7 +6,7 @@ use merry_core::{HostPathPolicy, ToolName};
 use merry_llm::ModelRetryPolicy;
 use merry_process::{BrowserProcessSpawner, ProcessSession};
 use merry_runtime::{
-    AcceptedLocalWorkspaceProcessAdmission, DurableMemory, LiveNetworkAccessPolicy,
+    AcceptedLocalWorkspaceProcessAdmission, DurableMemory, LivePolicyBaseline, LivePolicyHandle,
     MemoryWriteKind, NetworkAccessPolicy, PermissionAdmissionError,
     PermissionedProcessRunnerFactory, ProcessCommandToolError, ProcessRunner,
     ProcessSessionPermissions, RuntimeProfileBuilder, StaticPermissionedProcessRunnerFactory,
@@ -191,51 +191,38 @@ impl WorkspaceCodingProfileBuilder {
             .patch_write_scope
             .as_ref()
             .is_none_or(|scope| !scope.is_empty());
-        let (live_access_policy, live_network_policy, session_browser_spawner, session_permissions) =
-            match &self.process_runner {
-                Some(
-                    WorkspaceProcessRunnerConfig::Accepted(session)
-                    | WorkspaceProcessRunnerConfig::ReadOnlySession(session),
-                ) => {
-                    let browser_spawner = Some(session.browser_spawner(&self.root));
-                    if let Some(permissions) = session.session_permissions() {
-                        let live_policy =
-                            session.live_policy_handle(&self.root, workspace_writable);
-                        (
-                            live_policy.workspace_policy(),
-                            live_policy.network_policy(),
-                            browser_spawner,
-                            permissions,
-                        )
-                    } else {
-                        let permissions = ProcessSessionPermissions::new();
-                        let live_policy = session
-                            .live_policy_handle(&self.root, workspace_writable)
-                            .with_session_permissions(permissions.view());
-                        (
-                            live_policy.workspace_policy(),
-                            live_policy.network_policy(),
-                            browser_spawner,
-                            permissions,
-                        )
-                    }
-                }
-                _ => {
+        let (live_policy, session_browser_spawner, session_permissions) = match &self.process_runner
+        {
+            Some(
+                WorkspaceProcessRunnerConfig::Accepted(session)
+                | WorkspaceProcessRunnerConfig::ReadOnlySession(session),
+            ) => {
+                let browser_spawner = Some(session.browser_spawner(&self.root));
+                if let Some(permissions) = session.session_permissions() {
+                    let live_policy = session.live_policy_handle(&self.root, workspace_writable);
+                    (live_policy, browser_spawner, permissions)
+                } else {
                     let permissions = ProcessSessionPermissions::new();
-                    let network_policy = LiveNetworkAccessPolicy::new(
-                        NetworkAccessPolicy::default().with_session_permissions(permissions.view()),
-                    );
-                    (
-                        merry_runtime::LiveWorkspaceAccessPolicy::new(Some(
-                            WorkspaceAccessPolicy::new(&self.root, workspace_writable)
-                                .with_session_permissions(permissions.view()),
-                        )),
-                        network_policy,
-                        None,
-                        permissions,
-                    )
+                    let live_policy = session
+                        .live_policy_handle(&self.root, workspace_writable)
+                        .with_session_permissions(permissions.view());
+                    (live_policy, browser_spawner, permissions)
                 }
-            };
+            }
+            _ => {
+                let permissions = ProcessSessionPermissions::new();
+                let workspace_access = WorkspaceAccessPolicy::new(&self.root, workspace_writable);
+                let baseline = LivePolicyBaseline::new(
+                    true,
+                    Some(workspace_access),
+                    Vec::new(),
+                    NetworkAccessPolicy::default(),
+                );
+                let live_policy =
+                    LivePolicyHandle::new(baseline).with_session_permissions(permissions.view());
+                (live_policy, None, permissions)
+            }
+        };
         let mut config = WorkspaceToolsConfig::new(self.root.clone())
             .with_readonly_resource_roots(self.readonly_resource_roots)
             .with_limits(self.limits)
@@ -244,7 +231,7 @@ impl WorkspaceCodingProfileBuilder {
             .with_forbidden_paths(self.forbidden_paths)
             .with_write_forbidden_paths(vec![PathBuf::from(".git")])
             .with_host_path_policy(self.host_path_policy)
-            .with_live_access_policy(live_access_policy);
+            .with_live_access_policy(live_policy.clone());
         if let Some(memory) = self.durable_memory.clone() {
             config = config.with_external_tree_policy(Arc::new(DurableMemoryTreePolicy(memory)));
         }
@@ -353,7 +340,7 @@ impl WorkspaceCodingProfileBuilder {
             // Hosts such as `rootshell` may still override or disable launching
             // by supplying an explicit `BrowserProcessLauncher`.
             let mut browser_config =
-                BrowserConfig::default().with_live_network_policy(live_network_policy.clone());
+                BrowserConfig::default().with_live_network_policy(live_policy.clone());
             if let Some(launcher) = self.browser_process_launcher {
                 browser_config = browser_config.with_process_launcher(launcher);
             } else if let Some(spawner) = session_browser_spawner {
@@ -361,8 +348,7 @@ impl WorkspaceCodingProfileBuilder {
                     .with_process_launcher(Arc::new(SessionBrowserProcessLauncher::new(spawner)));
             }
             let browser_manager = Arc::new(BrowserSessionManager::new(browser_config));
-            let web_fetch_config =
-                WebFetchConfig::default().with_live_network_policy(live_network_policy);
+            let web_fetch_config = WebFetchConfig::default().with_live_network_policy(live_policy);
             builder = builder
                 .allow_permissioned_network_tools()
                 .register_tool(WebFetchTool::new(web_fetch_config).into_registered_tool()?)

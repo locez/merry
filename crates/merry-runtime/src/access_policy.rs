@@ -1,107 +1,19 @@
-//! Unified filesystem access policy shared by in-process workspace tools and
-//! host-process sandbox backends.
+//! Unified filesystem access policy shared by in-process workspace tools,
+//! host-process sandbox backends, and workspace persistence guards.
 //!
 //! This module is pure Rust with zero process spawning (`fork`/`exec`), so it
 //! works identically across desktop CLI, headless SDKs, Windows, and Apple App
 //! Sandbox targets (`rootshell` on iOS / Mac Catalyst / visionOS).
 
 use crate::{
-    ChildWorkspacePolicyOverride, LivePolicyBaseline, LivePolicyHandle, NetworkAccessPolicy,
-    PathAccess, PathAccessRule, PathAccessRuleSource, ProcessSessionPermissionSnapshot,
-    ProcessSessionPermissionView,
+    ChildWorkspacePolicyOverride, PathAccess, PathAccessRule, PathAccessRuleSource,
+    ProcessSessionPermissionSnapshot, ProcessSessionPermissionView,
 };
 use merry_core::HostPathPolicy;
 use std::{
     fs,
     path::{Component, Path, PathBuf},
 };
-
-/// Shared live view of the active workspace filesystem access policy.
-///
-/// Backed directly by [`LivePolicyHandle`] (zero separate lock), so updates to
-/// sandbox mode, workspace path rules, protected credential paths, and network
-/// policy take effect together in one atomic baseline swap.
-#[derive(Debug, Clone)]
-pub struct LiveWorkspaceAccessPolicy {
-    handle: LivePolicyHandle,
-}
-
-impl LiveWorkspaceAccessPolicy {
-    /// Creates a live projection backed by a shared [`LivePolicyHandle`].
-    #[must_use]
-    pub fn from_live_handle(handle: LivePolicyHandle) -> Self {
-        Self { handle }
-    }
-
-    /// Creates a standalone live handle initialized with `policy` (primarily
-    /// for standalone tools and unit tests).
-    #[must_use]
-    pub fn new(policy: Option<WorkspaceAccessPolicy>) -> Self {
-        let product_private_paths = policy
-            .as_ref()
-            .map(WorkspaceAccessPolicy::product_private_paths)
-            .unwrap_or_default();
-        let baseline = LivePolicyBaseline::new(
-            policy.is_some(),
-            policy,
-            product_private_paths,
-            NetworkAccessPolicy::default(),
-        );
-        Self {
-            handle: LivePolicyHandle::new(baseline),
-        }
-    }
-
-    /// Returns a point-in-time snapshot of the active policy, or `None` in
-    /// unrestricted host mode (`--sandbox off`).
-    #[must_use]
-    pub fn snapshot(&self) -> Option<WorkspaceAccessPolicy> {
-        self.handle.workspace_access_snapshot()
-    }
-
-    /// Returns whether workspace sandbox restrictions are currently active.
-    #[must_use]
-    pub fn is_restricted(&self) -> bool {
-        self.handle.is_restricted()
-    }
-
-    /// Returns whether writes inside the workspace are currently allowed.
-    #[must_use]
-    pub fn workspace_writable(&self) -> bool {
-        self.handle.workspace_writable()
-    }
-
-    /// Evaluates read access for `path` in either `--sandbox workspace` or
-    /// `--sandbox off` mode using the single authoritative evaluator.
-    #[must_use]
-    pub fn evaluate_read(&self, path: &Path, once_grants: &[PathAccessRule]) -> PathEvaluation {
-        self.handle.evaluate_read(path, once_grants)
-    }
-
-    /// Evaluates write access for `path` in either `--sandbox workspace` or
-    /// `--sandbox off` mode using the single authoritative evaluator.
-    #[must_use]
-    pub fn evaluate_write(&self, path: &Path, once_grants: &[PathAccessRule]) -> PathEvaluation {
-        self.handle.evaluate_write(path, once_grants)
-    }
-
-    /// Atomically replaces the active workspace access policy while preserving
-    /// the current network baseline.
-    pub fn replace(&self, policy: Option<WorkspaceAccessPolicy>) {
-        let current = self.handle.baseline_snapshot();
-        let product_private_paths = policy
-            .as_ref()
-            .map(WorkspaceAccessPolicy::product_private_paths)
-            .unwrap_or_else(|| current.product_private_paths().to_vec());
-        let next = LivePolicyBaseline::new(
-            policy.is_some(),
-            policy,
-            product_private_paths,
-            current.network_access().clone(),
-        );
-        self.handle.replace_baseline(next);
-    }
-}
 
 /// Three-state decision produced by [`WorkspaceAccessPolicy`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,19 +60,80 @@ pub struct PathEvaluation {
     pub denial_reason: Option<PathDenialReason>,
 }
 
+impl PathEvaluation {
+    #[must_use]
+    pub(crate) const fn allow(git_metadata: bool) -> Self {
+        Self {
+            decision: PathAccessDecision::Allow,
+            protected_target: false,
+            git_metadata,
+            denial_reason: None,
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn require_review(git_metadata: bool) -> Self {
+        Self {
+            decision: PathAccessDecision::RequireReview,
+            protected_target: false,
+            git_metadata,
+            denial_reason: None,
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn deny(reason: PathDenialReason, git_metadata: bool) -> Self {
+        Self {
+            decision: PathAccessDecision::Deny,
+            protected_target: false,
+            git_metadata,
+            denial_reason: Some(reason),
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn protected(decision: PathAccessDecision, git_metadata: bool) -> Self {
+        Self {
+            decision,
+            protected_target: true,
+            git_metadata,
+            denial_reason: None,
+        }
+    }
+}
+
+/// Pre-resolved static path rule so hot-path evaluations never repeat
+/// `fs::canonicalize()` syscalls across multiple precedence passes.
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedPathRule {
+    pub(crate) resolved: PathBuf,
+    pub(crate) depth: usize,
+    pub(crate) access: PathAccess,
+    pub(crate) source: PathAccessRuleSource,
+}
+
+impl ResolvedPathRule {
+    pub(crate) fn from_rule(rule: &PathAccessRule) -> Self {
+        let resolved = resolve_rule_path(rule.path());
+        let depth = resolved.components().count();
+        Self {
+            resolved,
+            depth,
+            access: rule.access(),
+            source: rule.source(),
+        }
+    }
+}
+
 /// Single-source-of-truth filesystem allowlist evaluated by in-process file
 /// tools (`read_file`, `apply_patch`), host-process sandboxes (`merry-process`),
 /// and persistence guards (`merry-app`).
-///
-/// The workspace root, configured trusted paths, built-in development baseline,
-/// Merry product roots, and live session-approved grants all flow through this
-/// evaluator.
 #[derive(Debug, Clone)]
 pub struct WorkspaceAccessPolicy {
     workspace_root: PathBuf,
     workspace_root_canonical: PathBuf,
     workspace_writable: bool,
-    static_rules: Vec<PathAccessRule>,
+    static_rules: Vec<ResolvedPathRule>,
     session_permissions: Option<ProcessSessionPermissionView>,
 }
 
@@ -179,10 +152,14 @@ impl WorkspaceAccessPolicy {
         }
     }
 
-    /// Installs static baseline, trusted-config, and product path rules.
+    /// Installs static baseline, trusted-config, and product path rules,
+    /// canonicalizing each rule path once up front.
     #[must_use]
     pub fn with_static_rules(mut self, rules: impl IntoIterator<Item = PathAccessRule>) -> Self {
-        self.static_rules = rules.into_iter().collect();
+        self.static_rules = rules
+            .into_iter()
+            .map(|rule| ResolvedPathRule::from_rule(&rule))
+            .collect();
         self
     }
 
@@ -191,33 +168,6 @@ impl WorkspaceAccessPolicy {
     pub fn with_session_permissions(mut self, view: ProcessSessionPermissionView) -> Self {
         self.session_permissions = Some(view);
         self
-    }
-
-    /// Applies a child session override (worktree root, intersected writability,
-    /// and extra worktree rules) to produce a derived child policy.
-    #[must_use]
-    pub fn with_child_override(&self, child: &ChildWorkspacePolicyOverride) -> Self {
-        let mut derived = if let Some(root) = child.workspace_root() {
-            let workspace_root = normalize_path_lexically(root);
-            let workspace_root_canonical = resolve_path_with_existing_ancestor(&workspace_root);
-            Self {
-                workspace_root,
-                workspace_root_canonical,
-                workspace_writable: self.workspace_writable && child.workspace_writable(),
-                static_rules: self.static_rules.clone(),
-                session_permissions: self.session_permissions.clone(),
-            }
-        } else {
-            let mut copy = self.clone();
-            copy.workspace_writable = self.workspace_writable && child.workspace_writable();
-            copy
-        };
-        if !child.extra_path_rules().is_empty() {
-            derived
-                .static_rules
-                .extend(child.extra_path_rules().iter().cloned());
-        }
-        derived
     }
 
     /// Returns the workspace root path.
@@ -232,22 +182,16 @@ impl WorkspaceAccessPolicy {
         self.workspace_writable
     }
 
-    /// Returns the static path rules installed on this policy.
-    #[must_use]
-    pub fn static_rules(&self) -> &[PathAccessRule] {
-        &self.static_rules
-    }
-
-    /// Extracts canonicalized `ProductPrivate` paths from static rules.
+    /// Returns canonicalized `ProductPrivate` paths configured in static rules.
     #[must_use]
     pub fn product_private_paths(&self) -> Vec<PathBuf> {
         self.static_rules
             .iter()
-            .filter(|rule| {
-                rule.access() == PathAccess::Deny
-                    && rule.source() == PathAccessRuleSource::ProductPrivate
+            .filter(|entry| {
+                entry.access == PathAccess::Deny
+                    && entry.source == PathAccessRuleSource::ProductPrivate
             })
-            .map(|rule| resolve_rule_path(rule.path()))
+            .map(|entry| entry.resolved.clone())
             .collect()
     }
 
@@ -289,7 +233,21 @@ impl WorkspaceAccessPolicy {
         session: Option<&ProcessSessionPermissionSnapshot>,
         once_grants: &[PathAccessRule],
     ) -> PathEvaluation {
-        self.evaluate_inner(path, requested, session, once_grants, false)
+        self.evaluate_inner(None, path, requested, session, once_grants, false)
+    }
+
+    /// Evaluates a single path with an optional child-session override without
+    /// cloning `static_rules` or re-canonicalizing rule paths.
+    #[must_use]
+    pub(crate) fn evaluate_with_child_override(
+        &self,
+        child: Option<&ChildWorkspacePolicyOverride>,
+        path: &Path,
+        requested: PathAccess,
+        session: Option<&ProcessSessionPermissionSnapshot>,
+        once_grants: &[PathAccessRule],
+    ) -> PathEvaluation {
+        self.evaluate_inner(child, path, requested, session, once_grants, false)
     }
 
     /// Pure directory-grant evaluation (used by process sandboxes) that also
@@ -302,7 +260,7 @@ impl WorkspaceAccessPolicy {
         session: Option<&ProcessSessionPermissionSnapshot>,
         once_grants: &[PathAccessRule],
     ) -> PathEvaluation {
-        self.evaluate_inner(path, requested, session, once_grants, true)
+        self.evaluate_inner(None, path, requested, session, once_grants, true)
     }
 
     /// Returns whether `path` is already covered at `requested` access by
@@ -320,13 +278,13 @@ impl WorkspaceAccessPolicy {
         if eval.decision != PathAccessDecision::Allow {
             return false;
         }
-        let lexical = normalize_path_lexically(path);
-        let resolved = resolve_path_with_existing_ancestor(&lexical);
+        let resolved = resolve_rule_path(path);
         let session_rules = session
             .map(ProcessSessionPermissionSnapshot::path_rules)
             .unwrap_or(&[]);
-        rules_cover_path(
-            self.static_rules.iter().chain(session_rules.iter()),
+        resolved_and_dynamic_rules_cover_path(
+            self.static_rules.iter(),
+            session_rules.iter(),
             &resolved,
             requested,
         )
@@ -336,25 +294,25 @@ impl WorkspaceAccessPolicy {
     /// (`ProductPrivate` or `ProductReadOnly` write).
     #[must_use]
     pub fn is_protected_target(&self, path: &Path, requested: PathAccess) -> bool {
-        let lexical = normalize_path_lexically(path);
-        let resolved = resolve_path_with_existing_ancestor(&lexical);
-        self.requires_built_in_product_review(&resolved, requested)
+        let resolved = resolve_rule_path(path);
+        requires_built_in_product_review(&self.static_rules, &[], &resolved, requested)
     }
 
     /// Returns the blocking rule path when a directory grant is rejected by a
     /// hard deny or descendant coverage rule, for actionable error messages.
     #[must_use]
     pub fn blocking_rule_path(&self, path: &Path, requested: PathAccess) -> Option<PathBuf> {
-        let lexical = normalize_path_lexically(path);
-        let resolved = resolve_path_with_existing_ancestor(&lexical);
-        if let Some(rule_path) = self.effective_user_hard_deny_path(&resolved) {
+        let resolved = resolve_rule_path(path);
+        if let Some(rule_path) = effective_user_hard_deny_path(&self.static_rules, &[], &resolved) {
             return Some(rule_path);
         }
-        if let Some(child_path) = self.covered_denied_descendant_path(&resolved) {
+        if let Some(child_path) = covered_denied_descendant_path(&self.static_rules, &[], &resolved)
+        {
             return Some(child_path);
         }
         if requested == PathAccess::ReadWrite
-            && let Some(child_path) = self.covered_protected_readonly_descendant_path(&resolved)
+            && let Some(child_path) =
+                covered_protected_readonly_descendant_path(&self.static_rules, &[], &resolved)
         {
             return Some(child_path);
         }
@@ -363,6 +321,7 @@ impl WorkspaceAccessPolicy {
 
     fn evaluate_inner(
         &self,
+        child: Option<&ChildWorkspacePolicyOverride>,
         path: &Path,
         requested: PathAccess,
         session: Option<&ProcessSessionPermissionSnapshot>,
@@ -374,293 +333,285 @@ impl WorkspaceAccessPolicy {
         let git_metadata = is_git_metadata_path_parts(&lexical, &resolved);
 
         if requested == PathAccess::Deny {
-            return PathEvaluation {
-                decision: PathAccessDecision::Deny,
-                protected_target: false,
-                git_metadata,
-                denial_reason: Some(PathDenialReason::InvalidAccess),
-            };
+            return PathEvaluation::deny(PathDenialReason::InvalidAccess, git_metadata);
         }
 
-        let in_workspace = self.is_in_workspace(&resolved);
+        let (effective_root, effective_writable, extra_rules) = match child {
+            Some(override_cfg) => (
+                override_cfg
+                    .workspace_root_canonical()
+                    .unwrap_or(&self.workspace_root_canonical),
+                self.workspace_writable && override_cfg.workspace_writable(),
+                override_cfg.extra_resolved_rules(),
+            ),
+            None => (
+                self.workspace_root_canonical.as_path(),
+                self.workspace_writable,
+                &[][..],
+            ),
+        };
+        let in_workspace = path_within(&resolved, effective_root);
 
-        // 1. User-configured hard ceilings (`Deny` from non-ProductPrivate
-        //    sources, or `TrustedGlobalConfig` `ReadOnly` write ceilings)
-        //    always win over built-in product review and runtime approvals.
-        if let Some(reason) = self.user_hard_ceiling_reason(&resolved, requested, in_workspace) {
-            return PathEvaluation {
-                decision: PathAccessDecision::Deny,
-                protected_target: false,
-                git_metadata,
-                denial_reason: Some(reason),
-            };
+        // 1. User-configured hard ceilings always win over built-in product
+        //    review and runtime approvals.
+        if let Some(reason) = user_hard_ceiling_reason(
+            &self.static_rules,
+            extra_rules,
+            &resolved,
+            requested,
+            in_workspace,
+            effective_writable,
+            effective_root.components().count(),
+        ) {
+            return PathEvaluation::deny(reason, git_metadata);
         }
 
         // 2. Directory grants (process sandbox) must not cover strictly nested
         //    denied or protected read-only paths.
         if check_descendants {
-            if self.covered_denied_descendant_path(&resolved).is_some() {
-                return PathEvaluation {
-                    decision: PathAccessDecision::Deny,
-                    protected_target: false,
+            if covered_denied_descendant_path(&self.static_rules, extra_rules, &resolved).is_some()
+            {
+                return PathEvaluation::deny(
+                    PathDenialReason::CoversDeniedDescendant,
                     git_metadata,
-                    denial_reason: Some(PathDenialReason::CoversDeniedDescendant),
-                };
+                );
             }
             if requested == PathAccess::ReadWrite
-                && self
-                    .covered_protected_readonly_descendant_path(&resolved)
-                    .is_some()
+                && covered_protected_readonly_descendant_path(
+                    &self.static_rules,
+                    extra_rules,
+                    &resolved,
+                )
+                .is_some()
             {
-                return PathEvaluation {
-                    decision: PathAccessDecision::Deny,
-                    protected_target: false,
+                return PathEvaluation::deny(
+                    PathDenialReason::CoversProtectedReadOnlyDescendant,
                     git_metadata,
-                    denial_reason: Some(PathDenialReason::CoversProtectedReadOnlyDescendant),
-                };
+                );
             }
         }
 
-        // 3. Merry built-in product protections (`ProductPrivate` credentials
-        //    and `ProductReadOnly` config/state writes) never hard-deny: they
-        //    require explicit single-action approval (`once_grants`).
-        if self.requires_built_in_product_review(&resolved, requested) {
-            let decision = if rules_cover_path(once_grants.iter(), &resolved, requested) {
+        // 3. Built-in Merry product protections (`ProductPrivate` credentials
+        //    and `ProductReadOnly` writes) require explicit single-action review.
+        if requires_built_in_product_review(&self.static_rules, extra_rules, &resolved, requested) {
+            let decision = if dynamic_rules_cover_path(once_grants.iter(), &resolved, requested) {
                 PathAccessDecision::Allow
             } else {
                 PathAccessDecision::RequireReview
             };
-            return PathEvaluation {
-                decision,
-                protected_target: true,
-                git_metadata,
-                denial_reason: None,
-            };
+            return PathEvaluation::protected(decision, git_metadata);
         }
 
-        // 4. Only the resolved canonical target determines workspace membership:
-        //    a symlink placed inside the workspace pointing outside never
-        //    inherits workspace access. `.git` metadata writes inside a
-        //    workspace are excluded from automatic workspace writability so
-        //    explicit rules (e.g. worktree metadata) or single-action review
-        //    govern them consistently.
+        // 4. Only the resolved canonical target determines workspace membership;
+        //    `.git` writes are excluded from automatic workspace writability.
         if in_workspace && !(requested == PathAccess::ReadWrite && git_metadata) {
             return match requested {
-                PathAccess::ReadOnly => PathEvaluation {
-                    decision: PathAccessDecision::Allow,
-                    protected_target: false,
-                    git_metadata,
-                    denial_reason: None,
-                },
-                PathAccess::ReadWrite if self.workspace_writable => PathEvaluation {
-                    decision: PathAccessDecision::Allow,
-                    protected_target: false,
-                    git_metadata,
-                    denial_reason: None,
-                },
-                PathAccess::ReadWrite | PathAccess::Deny => PathEvaluation {
-                    decision: PathAccessDecision::Deny,
-                    protected_target: false,
-                    git_metadata,
-                    denial_reason: Some(PathDenialReason::ReadOnlyWorkspace),
-                },
+                PathAccess::ReadOnly => PathEvaluation::allow(git_metadata),
+                PathAccess::ReadWrite if effective_writable => PathEvaluation::allow(git_metadata),
+                PathAccess::ReadWrite | PathAccess::Deny => {
+                    PathEvaluation::deny(PathDenialReason::ReadOnlyWorkspace, git_metadata)
+                }
             };
         }
 
         let session_rules = session
             .map(ProcessSessionPermissionSnapshot::path_rules)
             .unwrap_or(&[]);
-
-        let combined_rules = self
-            .static_rules
-            .iter()
-            .chain(once_grants.iter())
-            .chain(session_rules.iter());
-        let decision = if rules_cover_path(combined_rules, &resolved, requested) {
-            PathAccessDecision::Allow
+        if resolved_and_dynamic_rules_cover_path(
+            self.static_rules.iter().chain(extra_rules.iter()),
+            once_grants.iter().chain(session_rules.iter()),
+            &resolved,
+            requested,
+        ) {
+            PathEvaluation::allow(git_metadata)
         } else {
-            PathAccessDecision::RequireReview
-        };
-        PathEvaluation {
-            decision,
-            protected_target: false,
-            git_metadata,
-            denial_reason: None,
+            PathEvaluation::require_review(git_metadata)
         }
     }
+}
 
-    fn effective_user_hard_deny_path(&self, resolved: &Path) -> Option<PathBuf> {
-        self.static_rules
-            .iter()
-            .filter(|rule| {
-                rule.access() == PathAccess::Deny
-                    && rule.source() != PathAccessRuleSource::ProductPrivate
-            })
-            .filter_map(|rule| {
-                let rule_resolved = resolve_rule_path(rule.path());
-                path_within(resolved, &rule_resolved)
-                    .then(|| (rule_resolved.components().count(), rule_resolved))
-            })
-            .max_by_key(|(depth, _)| *depth)
-            .map(|(_, path)| path)
+fn chained_rules<'a>(
+    base: &'a [ResolvedPathRule],
+    extra: &'a [ResolvedPathRule],
+) -> impl Iterator<Item = &'a ResolvedPathRule> + Clone {
+    base.iter().chain(extra.iter())
+}
+
+fn effective_user_hard_deny_path(
+    base: &[ResolvedPathRule],
+    extra: &[ResolvedPathRule],
+    resolved: &Path,
+) -> Option<PathBuf> {
+    chained_rules(base, extra)
+        .filter(|entry| {
+            entry.access == PathAccess::Deny && entry.source != PathAccessRuleSource::ProductPrivate
+        })
+        .filter(|entry| path_within(resolved, &entry.resolved))
+        .max_by_key(|entry| entry.depth)
+        .map(|entry| entry.resolved.clone())
+}
+
+fn user_hard_ceiling_reason(
+    base: &[ResolvedPathRule],
+    extra: &[ResolvedPathRule],
+    resolved: &Path,
+    requested: PathAccess,
+    in_workspace: bool,
+    workspace_writable: bool,
+    workspace_depth: usize,
+) -> Option<PathDenialReason> {
+    if effective_user_hard_deny_path(base, extra, resolved).is_some() {
+        return Some(PathDenialReason::UserHardDeny);
     }
 
-    fn user_hard_ceiling_reason(
-        &self,
-        resolved: &Path,
-        requested: PathAccess,
-        in_workspace: bool,
-    ) -> Option<PathDenialReason> {
-        if self.effective_user_hard_deny_path(resolved).is_some() {
-            return Some(PathDenialReason::UserHardDeny);
-        }
-
-        // Trusted global `ReadOnly` rules act as a hard write ceiling that
-        // session/once grants cannot escalate, unless a strictly deeper
-        // writable workspace or strictly deeper trusted global `ReadWrite`
-        // rule overrides it.
-        if requested == PathAccess::ReadWrite {
-            let deepest_trusted_ro_depth = self
-                .static_rules
-                .iter()
-                .filter(|rule| {
-                    rule.access() == PathAccess::ReadOnly
-                        && rule.source() == PathAccessRuleSource::TrustedGlobalConfig
-                })
-                .filter_map(|rule| {
-                    let rule_resolved = resolve_rule_path(rule.path());
-                    path_within(resolved, &rule_resolved)
-                        .then(|| rule_resolved.components().count())
-                })
-                .max();
-            if let Some(ro_depth) = deepest_trusted_ro_depth {
-                let deeper_writable_workspace = in_workspace
-                    && self.workspace_writable
-                    && self.workspace_root_canonical.components().count() > ro_depth;
-                let deeper_trusted_rw = self.static_rules.iter().any(|rule| {
-                    rule.access() == PathAccess::ReadWrite
-                        && rule.source() == PathAccessRuleSource::TrustedGlobalConfig
-                        && {
-                            let rule_resolved = resolve_rule_path(rule.path());
-                            path_within(resolved, &rule_resolved)
-                                && rule_resolved.components().count() > ro_depth
-                        }
-                });
-                if !deeper_writable_workspace && !deeper_trusted_rw {
-                    return Some(PathDenialReason::UserReadOnlyCeiling);
-                }
+    if requested == PathAccess::ReadWrite {
+        let deepest_trusted_ro_depth = chained_rules(base, extra)
+            .filter(|entry| {
+                entry.access == PathAccess::ReadOnly
+                    && entry.source == PathAccessRuleSource::TrustedGlobalConfig
+                    && path_within(resolved, &entry.resolved)
+            })
+            .map(|entry| entry.depth)
+            .max();
+        if let Some(ro_depth) = deepest_trusted_ro_depth {
+            let deeper_writable_workspace =
+                in_workspace && workspace_writable && workspace_depth > ro_depth;
+            let deeper_trusted_rw = chained_rules(base, extra).any(|entry| {
+                entry.access == PathAccess::ReadWrite
+                    && entry.source == PathAccessRuleSource::TrustedGlobalConfig
+                    && entry.depth > ro_depth
+                    && path_within(resolved, &entry.resolved)
+            });
+            if !deeper_writable_workspace && !deeper_trusted_rw {
+                return Some(PathDenialReason::UserReadOnlyCeiling);
             }
         }
-
-        None
     }
 
-    fn covered_denied_descendant_path(&self, resolved: &Path) -> Option<PathBuf> {
-        self.static_rules
-            .iter()
-            .filter(|rule| rule.access() == PathAccess::Deny)
-            .find_map(|rule| {
-                let rule_resolved = resolve_rule_path(rule.path());
-                (rule_resolved != resolved && rule_resolved.starts_with(resolved))
-                    .then_some(rule_resolved)
-            })
+    None
+}
+
+fn covered_denied_descendant_path(
+    base: &[ResolvedPathRule],
+    extra: &[ResolvedPathRule],
+    resolved: &Path,
+) -> Option<PathBuf> {
+    chained_rules(base, extra)
+        .filter(|entry| entry.access == PathAccess::Deny)
+        .find_map(|entry| {
+            (entry.resolved != resolved && entry.resolved.starts_with(resolved))
+                .then(|| entry.resolved.clone())
+        })
+}
+
+fn trusted_global_rw_overrides_product_ro<'a>(
+    mut rules: impl Iterator<Item = &'a ResolvedPathRule>,
+    target: &Path,
+    ro_depth: usize,
+) -> bool {
+    rules.any(|entry| {
+        entry.access == PathAccess::ReadWrite
+            && entry.source == PathAccessRuleSource::TrustedGlobalConfig
+            && entry.depth >= ro_depth
+            && path_within(target, &entry.resolved)
+    })
+}
+
+fn covered_protected_readonly_descendant_path(
+    base: &[ResolvedPathRule],
+    extra: &[ResolvedPathRule],
+    resolved: &Path,
+) -> Option<PathBuf> {
+    let rules = chained_rules(base, extra);
+    rules
+        .clone()
+        .filter(|entry| {
+            entry.access == PathAccess::ReadOnly
+                && entry.source == PathAccessRuleSource::ProductReadOnly
+        })
+        .find_map(|entry| {
+            let covered = entry.resolved != resolved && entry.resolved.starts_with(resolved);
+            if !covered {
+                return None;
+            }
+            let explicitly_writable =
+                trusted_global_rw_overrides_product_ro(rules.clone(), &entry.resolved, entry.depth);
+            (!explicitly_writable).then(|| entry.resolved.clone())
+        })
+}
+
+fn requires_built_in_product_review(
+    base: &[ResolvedPathRule],
+    extra: &[ResolvedPathRule],
+    resolved: &Path,
+    requested: PathAccess,
+) -> bool {
+    let rules = chained_rules(base, extra);
+    let deepest_private_depth = rules
+        .clone()
+        .filter(|entry| {
+            entry.access == PathAccess::Deny
+                && entry.source == PathAccessRuleSource::ProductPrivate
+                && path_within(resolved, &entry.resolved)
+        })
+        .map(|entry| entry.depth)
+        .max();
+    if let Some(private_depth) = deepest_private_depth {
+        let deeper_product_ro = requested == PathAccess::ReadOnly
+            && rules.clone().any(|entry| {
+                entry.access == PathAccess::ReadOnly
+                    && entry.source == PathAccessRuleSource::ProductReadOnly
+                    && entry.depth > private_depth
+                    && path_within(resolved, &entry.resolved)
+            });
+        if !deeper_product_ro {
+            return true;
+        }
     }
 
-    fn covered_protected_readonly_descendant_path(&self, resolved: &Path) -> Option<PathBuf> {
-        self.static_rules
-            .iter()
-            .filter(|rule| {
-                rule.access() == PathAccess::ReadOnly
-                    && rule.source() == PathAccessRuleSource::ProductReadOnly
+    if requested == PathAccess::ReadWrite {
+        let deepest_product_ro_depth = rules
+            .clone()
+            .filter(|entry| {
+                entry.access == PathAccess::ReadOnly
+                    && entry.source == PathAccessRuleSource::ProductReadOnly
+                    && path_within(resolved, &entry.resolved)
             })
-            .find_map(|rule| {
-                let rule_resolved = resolve_rule_path(rule.path());
-                let covered = rule_resolved != resolved && rule_resolved.starts_with(resolved);
-                if !covered {
-                    return None;
-                }
-                let explicitly_writable = self.static_rules.iter().any(|other| {
-                    other.access() == PathAccess::ReadWrite
-                        && other.source() == PathAccessRuleSource::TrustedGlobalConfig
-                        && path_within(&rule_resolved, &resolve_rule_path(other.path()))
-                });
-                (!explicitly_writable).then_some(rule_resolved)
-            })
-    }
-
-    fn requires_built_in_product_review(&self, resolved: &Path, requested: PathAccess) -> bool {
-        let deepest_private_depth = self
-            .static_rules
-            .iter()
-            .filter(|rule| {
-                rule.access() == PathAccess::Deny
-                    && rule.source() == PathAccessRuleSource::ProductPrivate
-            })
-            .filter_map(|rule| {
-                let rule_resolved = resolve_rule_path(rule.path());
-                path_within(resolved, &rule_resolved).then(|| rule_resolved.components().count())
-            })
+            .map(|entry| entry.depth)
             .max();
-        if let Some(private_depth) = deepest_private_depth {
-            let deeper_product_ro = requested == PathAccess::ReadOnly
-                && self.static_rules.iter().any(|rule| {
-                    rule.access() == PathAccess::ReadOnly
-                        && rule.source() == PathAccessRuleSource::ProductReadOnly
-                        && {
-                            let rule_resolved = resolve_rule_path(rule.path());
-                            path_within(resolved, &rule_resolved)
-                                && rule_resolved.components().count() > private_depth
-                        }
-                });
-            if !deeper_product_ro {
+        if let Some(ro_depth) = deepest_product_ro_depth {
+            let writable_beats_ro =
+                trusted_global_rw_overrides_product_ro(rules.clone(), resolved, ro_depth)
+                    || rules.clone().any(|entry| {
+                        entry.access == PathAccess::ReadWrite
+                            && matches!(
+                                entry.source,
+                                PathAccessRuleSource::ProductConfig
+                                    | PathAccessRuleSource::DurableMemory
+                            )
+                            && entry.depth > ro_depth
+                            && path_within(resolved, &entry.resolved)
+                    });
+            if !writable_beats_ro {
                 return true;
             }
         }
-
-        if requested == PathAccess::ReadWrite {
-            let deepest_product_ro_depth = self
-                .static_rules
-                .iter()
-                .filter(|rule| {
-                    rule.access() == PathAccess::ReadOnly
-                        && rule.source() == PathAccessRuleSource::ProductReadOnly
-                })
-                .filter_map(|rule| {
-                    let rule_resolved = resolve_rule_path(rule.path());
-                    path_within(resolved, &rule_resolved)
-                        .then(|| rule_resolved.components().count())
-                })
-                .max();
-            if let Some(ro_depth) = deepest_product_ro_depth {
-                let writable_beats_ro = self.static_rules.iter().any(|rule| {
-                    if rule.access() != PathAccess::ReadWrite {
-                        return false;
-                    }
-                    let rule_resolved = resolve_rule_path(rule.path());
-                    if !path_within(resolved, &rule_resolved) {
-                        return false;
-                    }
-                    let depth = rule_resolved.components().count();
-                    match rule.source() {
-                        PathAccessRuleSource::TrustedGlobalConfig => depth >= ro_depth,
-                        PathAccessRuleSource::ProductConfig
-                        | PathAccessRuleSource::DurableMemory => depth > ro_depth,
-                        _ => false,
-                    }
-                });
-                if !writable_beats_ro {
-                    return true;
-                }
-            }
-        }
-
-        false
     }
 
-    fn is_in_workspace(&self, resolved_candidate: &Path) -> bool {
-        resolved_candidate == self.workspace_root_canonical
-            || resolved_candidate.starts_with(&self.workspace_root_canonical)
-    }
+    false
+}
+
+/// Extracts canonicalized `ProductPrivate` paths from a slice of path rules.
+#[must_use]
+pub fn extract_product_private_paths(rules: &[PathAccessRule]) -> Vec<PathBuf> {
+    rules
+        .iter()
+        .filter(|rule| {
+            rule.access() == PathAccess::Deny
+                && rule.source() == PathAccessRuleSource::ProductPrivate
+        })
+        .map(|rule| resolve_rule_path(rule.path()))
+        .collect()
 }
 
 /// Checks whether single-action `once_grants` cover `path` at `requested` access.
@@ -670,9 +621,8 @@ pub fn once_grants_cover_path(
     path: &Path,
     requested: PathAccess,
 ) -> bool {
-    let lexical = normalize_path_lexically(path);
-    let resolved = resolve_path_with_existing_ancestor(&lexical);
-    rules_cover_path(once_grants.iter(), &resolved, requested)
+    let resolved = resolve_rule_path(path);
+    dynamic_rules_cover_path(once_grants.iter(), &resolved, requested)
 }
 
 /// Returns whether `path` hits or overlaps (as descendant OR ancestor) any
@@ -746,35 +696,60 @@ fn has_git_component(path: &Path) -> bool {
         .any(|component| matches!(component, Component::Normal(name) if name == ".git"))
 }
 
-fn rules_cover_path<'a>(
+fn update_best_match(
+    best_match: &mut Option<(usize, PathAccess, PathAccessRuleSource)>,
+    depth: usize,
+    access: PathAccess,
+    source: PathAccessRuleSource,
+) {
+    let should_replace = match *best_match {
+        None => true,
+        Some((best_depth, best_access, best_source)) => {
+            depth > best_depth
+                || (depth == best_depth
+                    && precedence(access, source) > precedence(best_access, best_source))
+        }
+    };
+    if should_replace {
+        *best_match = Some((depth, access, source));
+    }
+}
+
+fn dynamic_rules_cover_path<'a>(
     rules: impl IntoIterator<Item = &'a PathAccessRule>,
     resolved: &Path,
     requested: PathAccess,
 ) -> bool {
+    resolved_and_dynamic_rules_cover_path(std::iter::empty(), rules, resolved, requested)
+}
+
+fn resolved_and_dynamic_rules_cover_path<'a>(
+    static_rules: impl IntoIterator<Item = &'a ResolvedPathRule>,
+    dynamic_rules: impl IntoIterator<Item = &'a PathAccessRule>,
+    resolved: &Path,
+    requested: PathAccess,
+) -> bool {
     let mut best_match: Option<(usize, PathAccess, PathAccessRuleSource)> = None;
-    for rule in rules {
-        let rule_resolved = resolve_rule_path(rule.path());
-        if !path_within(resolved, &rule_resolved) {
-            continue;
+    for entry in static_rules {
+        if path_within(resolved, &entry.resolved) {
+            update_best_match(&mut best_match, entry.depth, entry.access, entry.source);
         }
-        let depth = rule_resolved.components().count();
-        match best_match {
-            None => best_match = Some((depth, rule.access(), rule.source())),
-            Some((best_depth, best_access, best_source)) => {
-                let should_replace = depth > best_depth
-                    || (depth == best_depth
-                        && precedence(rule.access(), rule.source())
-                            > precedence(best_access, best_source));
-                if should_replace {
-                    best_match = Some((depth, rule.access(), rule.source()));
-                }
-            }
+    }
+    for rule in dynamic_rules {
+        let rule_resolved = resolve_rule_path(rule.path());
+        if path_within(resolved, &rule_resolved) {
+            update_best_match(
+                &mut best_match,
+                rule_resolved.components().count(),
+                rule.access(),
+                rule.source(),
+            );
         }
     }
     best_match.is_some_and(|(_, access, _)| access.covers(requested))
 }
 
-fn resolve_rule_path(path: &Path) -> PathBuf {
+pub(crate) fn resolve_rule_path(path: &Path) -> PathBuf {
     resolve_path_with_existing_ancestor(&normalize_path_lexically(path))
 }
 
@@ -847,415 +822,5 @@ pub fn normalize_path_lexically(path: &Path) -> PathBuf {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{PathAccessDecision, WorkspaceAccessPolicy};
-    use crate::{
-        PathAccess, PathAccessRule, PathAccessRuleSource, ProcessPathGrant,
-        ProcessPathGrantConstraint, ProcessSessionPermissions,
-    };
-    use std::path::PathBuf;
-
-    #[test]
-    fn workspace_access_policy_enforces_workspace_baseline_session_and_once_grants() {
-        let workspace = tempfile::tempdir().expect("workspace");
-        let outside = tempfile::tempdir().expect("outside");
-        let session = ProcessSessionPermissions::new();
-
-        let policy = WorkspaceAccessPolicy::new(workspace.path(), true)
-            .with_static_rules([PathAccessRule::new(
-                outside.path().join("readonly"),
-                PathAccess::ReadOnly,
-                PathAccessRuleSource::TrustedGlobalConfig,
-            )])
-            .with_session_permissions(session.view());
-
-        assert_eq!(
-            policy.evaluate_read(&workspace.path().join("src/lib.rs"), &[]),
-            PathAccessDecision::Allow
-        );
-        assert_eq!(
-            policy.evaluate_write(&workspace.path().join("src/lib.rs"), &[]),
-            PathAccessDecision::Allow
-        );
-
-        let ro_file = outside.path().join("readonly/doc.txt");
-        assert_eq!(
-            policy.evaluate_read(&ro_file, &[]),
-            PathAccessDecision::Allow
-        );
-        assert_eq!(
-            policy.evaluate_write(&ro_file, &[]),
-            PathAccessDecision::Deny
-        );
-
-        let secret = outside.path().join("secret/id_rsa");
-        assert_eq!(
-            policy.evaluate_read(&secret, &[]),
-            PathAccessDecision::RequireReview
-        );
-        assert_eq!(
-            policy.evaluate_write(&secret, &[]),
-            PathAccessDecision::RequireReview
-        );
-
-        let once = [PathAccessRule::new(
-            &secret,
-            PathAccess::ReadOnly,
-            PathAccessRuleSource::PermissionReview,
-        )];
-        assert_eq!(
-            policy.evaluate_read(&secret, &once),
-            PathAccessDecision::Allow
-        );
-        assert_eq!(
-            policy.evaluate_write(&secret, &once),
-            PathAccessDecision::RequireReview
-        );
-        assert_eq!(
-            policy.evaluate_read(&secret, &[]),
-            PathAccessDecision::RequireReview
-        );
-
-        let session_dir = outside.path().join("shared");
-        session
-            .retain_path_grants(vec![ProcessPathGrant::new(
-                PathAccessRule::new(
-                    &session_dir,
-                    PathAccess::ReadWrite,
-                    PathAccessRuleSource::PermissionReview,
-                ),
-                ProcessPathGrantConstraint::Ordinary,
-            )])
-            .expect("retain session path");
-        assert_eq!(
-            policy.evaluate_read(&session_dir.join("a.txt"), &[]),
-            PathAccessDecision::Allow
-        );
-        assert_eq!(
-            policy.evaluate_write(&session_dir.join("a.txt"), &[]),
-            PathAccessDecision::Allow
-        );
-
-        session.clear().expect("clear session");
-        assert_eq!(
-            policy.evaluate_read(&session_dir.join("a.txt"), &[]),
-            PathAccessDecision::RequireReview
-        );
-    }
-
-    #[test]
-    fn read_only_workspace_denies_workspace_writes() {
-        let workspace = tempfile::tempdir().expect("workspace");
-        let policy = WorkspaceAccessPolicy::new(workspace.path(), false);
-        assert_eq!(
-            policy.evaluate_read(&workspace.path().join("README.md"), &[]),
-            PathAccessDecision::Allow
-        );
-        assert_eq!(
-            policy.evaluate_write(&workspace.path().join("README.md"), &[]),
-            PathAccessDecision::Deny
-        );
-        assert_eq!(
-            policy.workspace_root(),
-            PathBuf::from(workspace.path()).as_path()
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn symlink_inside_workspace_or_allowed_dir_cannot_escape_policy() {
-        use std::os::unix::fs::symlink;
-
-        let root = tempfile::tempdir().expect("root");
-        let workspace = root.path().join("workspace");
-        let allowed = root.path().join("allowed");
-        let secret_dir = root.path().join("secret");
-        std::fs::create_dir_all(&workspace).expect("workspace");
-        std::fs::create_dir_all(&allowed).expect("allowed");
-        std::fs::create_dir_all(&secret_dir).expect("secret");
-        let secret_file = secret_dir.join("id_rsa");
-        std::fs::write(&secret_file, "private").expect("seed secret");
-
-        let ws_escape = workspace.join("escape");
-        symlink(&secret_file, &ws_escape).expect("workspace symlink");
-        let allowed_escape = allowed.join("escape");
-        symlink(&secret_file, &allowed_escape).expect("allowed symlink");
-
-        let policy =
-            WorkspaceAccessPolicy::new(&workspace, true).with_static_rules([PathAccessRule::new(
-                &allowed,
-                PathAccess::ReadWrite,
-                PathAccessRuleSource::TrustedGlobalConfig,
-            )]);
-
-        assert_eq!(
-            policy.evaluate_read(&ws_escape, &[]),
-            PathAccessDecision::RequireReview,
-            "symlink inside workspace pointing outside must not inherit workspace access"
-        );
-        assert_eq!(
-            policy.evaluate_write(&ws_escape, &[]),
-            PathAccessDecision::RequireReview,
-            "symlink inside workspace pointing outside must not inherit workspace write access"
-        );
-        assert_eq!(
-            policy.evaluate_read(&allowed_escape, &[]),
-            PathAccessDecision::RequireReview,
-            "symlink inside allowed rule pointing outside must not inherit rule access"
-        );
-    }
-
-    #[test]
-    fn static_deny_and_trusted_readonly_ceilings_return_deny_while_allowing_deeper_overrides() {
-        let root = tempfile::tempdir().expect("root");
-        let parent = root.path().join("parent");
-        let workspace = parent.join("workspace");
-        let external = root.path().join("external");
-        let secret = external.join("providers/api.key");
-        let ro_dir = external.join("readonly");
-        let deeper_rw = ro_dir.join("writable");
-        std::fs::create_dir_all(&workspace).expect("workspace");
-        std::fs::create_dir_all(secret.parent().expect("parent")).expect("providers");
-        std::fs::create_dir_all(&deeper_rw).expect("deeper rw");
-        std::fs::write(&secret, "secret").expect("secret");
-        let ro_file = ro_dir.join("config.txt");
-        std::fs::write(&ro_file, "readonly").expect("ro file");
-        let rw_file = deeper_rw.join("output.txt");
-        std::fs::write(&rw_file, "writable").expect("rw file");
-
-        let session = ProcessSessionPermissions::new();
-        session
-            .retain_path_grants(vec![ProcessPathGrant::new(
-                PathAccessRule::new(
-                    &external,
-                    PathAccess::ReadWrite,
-                    PathAccessRuleSource::PermissionReview,
-                ),
-                ProcessPathGrantConstraint::Ordinary,
-            )])
-            .expect("retain broad external session grant");
-
-        let policy = WorkspaceAccessPolicy::new(&workspace, true)
-            .with_static_rules([
-                PathAccessRule::new(
-                    &parent,
-                    PathAccess::ReadOnly,
-                    PathAccessRuleSource::TrustedGlobalConfig,
-                ),
-                PathAccessRule::new(
-                    external.join("providers"),
-                    PathAccess::Deny,
-                    PathAccessRuleSource::ProductPrivate,
-                ),
-                PathAccessRule::new(
-                    external.join("user-denied"),
-                    PathAccess::Deny,
-                    PathAccessRuleSource::TrustedGlobalConfig,
-                ),
-                PathAccessRule::new(
-                    &ro_dir,
-                    PathAccess::ReadOnly,
-                    PathAccessRuleSource::TrustedGlobalConfig,
-                ),
-                PathAccessRule::new(
-                    &deeper_rw,
-                    PathAccess::ReadWrite,
-                    PathAccessRuleSource::TrustedGlobalConfig,
-                ),
-            ])
-            .with_session_permissions(session.view());
-
-        // Built-in ProductPrivate never hard-denies: it requires explicit
-        // single-action review (session grants on a broad parent cannot open
-        // it, while a direct `once_grant` allows that single call).
-        assert_eq!(
-            policy.evaluate_read(&secret, &[]),
-            PathAccessDecision::RequireReview,
-            "ProductPrivate must require review even when a broad session grant exists"
-        );
-        let once_secret = [PathAccessRule::new(
-            &secret,
-            PathAccess::ReadWrite,
-            PathAccessRuleSource::PermissionReview,
-        )];
-        assert_eq!(
-            policy.evaluate_read(&secret, &once_secret),
-            PathAccessDecision::Allow,
-            "ProductPrivate must allow access when the user explicitly grants once"
-        );
-        assert_eq!(
-            policy.evaluate_write(&secret, &once_secret),
-            PathAccessDecision::Allow,
-            "ProductPrivate must allow write when the user explicitly grants once"
-        );
-
-        // User-configured TrustedGlobalConfig Deny always hard-denies even with once/session grants.
-        let user_denied_file = external.join("user-denied/file.txt");
-        let once_user_denied = [PathAccessRule::new(
-            &user_denied_file,
-            PathAccess::ReadWrite,
-            PathAccessRuleSource::PermissionReview,
-        )];
-        assert_eq!(
-            policy.evaluate_read(&user_denied_file, &once_user_denied),
-            PathAccessDecision::Deny,
-            "user-configured Deny must fail closed even with once/session grants"
-        );
-
-        let once_ro = [PathAccessRule::new(
-            &ro_file,
-            PathAccess::ReadWrite,
-            PathAccessRuleSource::PermissionReview,
-        )];
-        assert_eq!(
-            policy.evaluate_read(&ro_file, &[]),
-            PathAccessDecision::Allow
-        );
-        assert_eq!(
-            policy.evaluate_write(&ro_file, &once_ro),
-            PathAccessDecision::Deny,
-            "TrustedGlobalConfig ReadOnly ceiling must hard-deny write escalation via session or once grants"
-        );
-
-        // Strictly deeper writable workspace and deeper readwrite_paths override
-        // a broader TrustedGlobalConfig ReadOnly ancestor.
-        assert_eq!(
-            policy.evaluate_write(&workspace.join("src/lib.rs"), &[]),
-            PathAccessDecision::Allow
-        );
-        assert_eq!(
-            policy.evaluate_write(&rw_file, &[]),
-            PathAccessDecision::Allow
-        );
-    }
-
-    #[test]
-    fn unified_path_precedence_eliminates_all_four_legacy_drifts_and_note_redlines() {
-        let root = tempfile::tempdir().expect("tempdir");
-        let workspace = root.path().join("workspace");
-        let cfg_ro = root.path().join("cfg-ro");
-        let cfg_rw_child = cfg_ro.join("writable");
-        let denied_root = root.path().join("denied-root");
-        let product_ro_under_denied = denied_root.join("config-merry");
-        let shared_equal_depth = root.path().join("shared-equal");
-        let product_private = root.path().join("providers");
-        let ws_equal_depth = root.path().join("ws-equal");
-        for dir in [
-            &workspace,
-            &cfg_rw_child,
-            &product_ro_under_denied,
-            &shared_equal_depth,
-            &ws_equal_depth,
-            &product_private,
-        ] {
-            std::fs::create_dir_all(dir).expect("create dir");
-        }
-
-        let policy = WorkspaceAccessPolicy::new(&workspace, true).with_static_rules([
-            PathAccessRule::new(
-                &cfg_ro,
-                PathAccess::ReadOnly,
-                PathAccessRuleSource::TrustedGlobalConfig,
-            ),
-            PathAccessRule::new(
-                &cfg_rw_child,
-                PathAccess::ReadWrite,
-                PathAccessRuleSource::TrustedGlobalConfig,
-            ),
-            PathAccessRule::new(
-                &denied_root,
-                PathAccess::Deny,
-                PathAccessRuleSource::TrustedGlobalConfig,
-            ),
-            PathAccessRule::new(
-                &product_ro_under_denied,
-                PathAccess::ReadOnly,
-                PathAccessRuleSource::ProductReadOnly,
-            ),
-            PathAccessRule::new(
-                &shared_equal_depth,
-                PathAccess::ReadWrite,
-                PathAccessRuleSource::TrustedGlobalConfig,
-            ),
-            PathAccessRule::new(
-                &shared_equal_depth,
-                PathAccess::ReadOnly,
-                PathAccessRuleSource::ProductReadOnly,
-            ),
-            PathAccessRule::new(
-                &ws_equal_depth,
-                PathAccess::ReadWrite,
-                PathAccessRuleSource::WorkspacePermissions,
-            ),
-            PathAccessRule::new(
-                &ws_equal_depth,
-                PathAccess::ReadOnly,
-                PathAccessRuleSource::ProductReadOnly,
-            ),
-            PathAccessRule::new(
-                &product_private,
-                PathAccess::Deny,
-                PathAccessRuleSource::TrustedGlobalConfig,
-            ),
-            PathAccessRule::new(
-                &product_private,
-                PathAccess::Deny,
-                PathAccessRuleSource::ProductPrivate,
-            ),
-        ]);
-
-        // Drift 1: TrustedGlobalConfig RO ancestor + deeper TrustedGlobalConfig RW -> Allow write.
-        assert_eq!(
-            policy.evaluate_write(&cfg_rw_child.join("out.txt"), &[]),
-            PathAccessDecision::Allow
-        );
-
-        // Drift 2: ProductReadOnly under TrustedGlobalConfig Deny -> Deny on BOTH read and write.
-        assert_eq!(
-            policy.evaluate_read(&product_ro_under_denied.join("config.toml"), &[]),
-            PathAccessDecision::Deny
-        );
-        assert_eq!(
-            policy.evaluate_write(&product_ro_under_denied.join("config.toml"), &[]),
-            PathAccessDecision::Deny
-        );
-
-        // Drift 3: Equal-depth TrustedGlobalConfig RW overrides default ProductReadOnly,
-        // while equal-depth WorkspacePermissions RW cannot override ProductReadOnly.
-        let trusted_equal = policy.evaluate_path(
-            &shared_equal_depth.join("file.txt"),
-            PathAccess::ReadWrite,
-            None,
-            &[],
-        );
-        assert_eq!(trusted_equal.decision, PathAccessDecision::Allow);
-        assert!(!trusted_equal.protected_target);
-
-        let ws_equal = policy.evaluate_path(
-            &ws_equal_depth.join("file.txt"),
-            PathAccess::ReadWrite,
-            None,
-            &[],
-        );
-        assert_eq!(ws_equal.decision, PathAccessDecision::RequireReview);
-        assert!(ws_equal.protected_target);
-
-        // Drift 4: User TrustedGlobalConfig Deny vs ProductPrivate -> hard Deny even with once grant.
-        let once_private = [PathAccessRule::new(
-            &product_private,
-            PathAccess::ReadOnly,
-            PathAccessRuleSource::PermissionReview,
-        )];
-        assert_eq!(
-            policy.evaluate_read(&product_private.join("secret.key"), &once_private),
-            PathAccessDecision::Deny
-        );
-
-        // Unified user_note validation accepts multiline/tab notes and rejects control chars.
-        assert_eq!(
-            crate::validate_permission_user_note("  line 1\n\tline 2  ").expect("multiline note"),
-            "line 1\n\tline 2"
-        );
-        assert!(crate::validate_permission_user_note("bad\u{0000}note").is_err());
-    }
-}
+#[path = "access_policy_tests.rs"]
+mod tests;

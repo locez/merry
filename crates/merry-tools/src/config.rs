@@ -6,7 +6,7 @@ use std::{
 
 use crate::external_tree::ExternalTreePolicy;
 use merry_core::HostPathPolicy;
-use merry_runtime::LiveWorkspaceAccessPolicy;
+use merry_runtime::LivePolicyHandle;
 use thiserror::Error;
 
 /// Limits applied by workspace tools.
@@ -45,7 +45,7 @@ pub struct WorkspaceToolsConfig {
     pub(crate) forbidden_paths: Vec<PathBuf>,
     pub(crate) write_forbidden_paths: Vec<PathBuf>,
     pub(crate) host_path_policy: HostPathPolicy,
-    pub(crate) access_policy: Option<LiveWorkspaceAccessPolicy>,
+    pub(crate) access_policy: Option<LivePolicyHandle>,
     pub(crate) external_tree_policy: Option<Arc<dyn ExternalTreePolicy>>,
 }
 
@@ -71,10 +71,10 @@ impl WorkspaceToolsConfig {
         }
     }
 
-    /// Attaches the live unified [`LiveWorkspaceAccessPolicy`] shared with the
-    /// process sandbox and runtime permission review.
+    /// Attaches the live unified [`LivePolicyHandle`] shared with the process
+    /// sandbox and runtime permission review.
     #[must_use]
-    pub fn with_live_access_policy(mut self, policy: LiveWorkspaceAccessPolicy) -> Self {
+    pub fn with_live_access_policy(mut self, policy: LivePolicyHandle) -> Self {
         self.access_policy = Some(policy);
         self
     }

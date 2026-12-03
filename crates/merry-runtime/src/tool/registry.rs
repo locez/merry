@@ -163,7 +163,7 @@ impl RegisteredTool {
     }
 
     /// Opts a [`ToolActionKind::Network`] tool into the unified runtime
-    /// network-admission lane (SSRF + [`crate::LiveNetworkAccessPolicy`] +
+    /// network-admission lane (SSRF + [`crate::LivePolicyHandle`] +
     /// domain-level permission review) when the runtime enables
     /// [`crate::RuntimeBuilder::allow_permissioned_network_tools`].
     #[must_use]

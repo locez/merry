@@ -3,7 +3,7 @@
 use crate::ssrf::{check_ssrf_url, check_ssrf_url_static, is_explicit_local_host, strip_brackets};
 use merry_core::{ErrorInfo, PendingToolCall};
 use merry_runtime::{
-    LiveNetworkAccessPolicy, NetworkAccessDecision, PermissionedAction, RegisteredTool,
+    LivePolicyHandle, NetworkAccessDecision, PermissionedAction, RegisteredTool,
     RequestedCapability, ToolActionKind, ToolBuildError, ToolExecutionContext, ToolExecutionError,
     ToolExecutionOutcome, ToolExecutor, ToolExecutorFuture, ToolPermissionRequirement,
     normalize_network_domain,
@@ -31,7 +31,7 @@ pub struct WebFetchConfig {
     timeout: Duration,
     max_response_bytes: usize,
     max_output_chars: usize,
-    live_network_policy: Option<LiveNetworkAccessPolicy>,
+    live_network_policy: Option<LivePolicyHandle>,
 }
 
 impl Default for WebFetchConfig {
@@ -54,10 +54,10 @@ impl WebFetchConfig {
         self
     }
 
-    /// Attaches the live unified [`LiveNetworkAccessPolicy`] shared with
+    /// Attaches the live unified [`LivePolicyHandle`] shared with
     /// session permissions, workspace `allowed_domains`, and `network` policy.
     #[must_use]
-    pub fn with_live_network_policy(mut self, policy: LiveNetworkAccessPolicy) -> Self {
+    pub fn with_live_network_policy(mut self, policy: LivePolicyHandle) -> Self {
         self.live_network_policy = Some(policy);
         self
     }
@@ -189,14 +189,11 @@ async fn execute_fetch(
         let _ = url.set_scheme("https");
     }
 
-    let policy_snapshot = config
-        .live_network_policy
-        .as_ref()
-        .map(LiveNetworkAccessPolicy::snapshot);
     let effective_allow_local = config.allow_local
-        && policy_snapshot
+        && config
+            .live_network_policy
             .as_ref()
-            .is_none_or(merry_runtime::NetworkAccessPolicy::allow_local);
+            .is_none_or(LivePolicyHandle::network_allow_local);
 
     // 1. Unbypassable static SSRF checks before any policy prompt or DNS lookup.
     if let Err(reason) = check_ssrf_url_static(&url, effective_allow_local) {
@@ -208,10 +205,10 @@ async fn execute_fetch(
     }
 
     // 2. Unified network & domain admission before issuing DNS or HTTP traffic.
-    if let Some(policy) = policy_snapshot.as_ref()
+    if let Some(policy) = config.live_network_policy.as_ref()
         && let Some(raw_host) = url.host_str()
     {
-        match policy.evaluate_host(raw_host, approved_once_domains) {
+        match policy.evaluate_network_host(raw_host, approved_once_domains) {
             NetworkAccessDecision::Allow => {}
             NetworkAccessDecision::Deny => {
                 return Ok(web_fetch_failed(
@@ -643,13 +640,13 @@ mod tests {
     async fn web_fetch_enforces_live_network_policy_domain_grants_and_ssrf_floor() {
         use merry_core::CapabilityPolicy;
         use merry_runtime::{
-            LiveNetworkAccessPolicy, NetworkAccessPolicy, PermissionedAction,
-            ProcessSessionPermissions, RequestedCapability, ToolExecutionError,
+            LivePolicyHandle, NetworkAccessPolicy, PermissionedAction, ProcessSessionPermissions,
+            RequestedCapability, ToolExecutionError,
         };
 
         // 1. network = "deny" hard-denies external domains before review (and without DNS).
         let deny_policy =
-            LiveNetworkAccessPolicy::new(NetworkAccessPolicy::new(CapabilityPolicy::Deny, true));
+            LivePolicyHandle::for_network(NetworkAccessPolicy::new(CapabilityPolicy::Deny, true));
         let deny_tool =
             WebFetchTool::new(WebFetchConfig::default().with_live_network_policy(deny_policy));
         let denied = deny_tool
@@ -667,7 +664,7 @@ mod tests {
 
         // 2. network = "ask" triggers structured domain-level PermissionRequired.
         let session_permissions = ProcessSessionPermissions::new();
-        let ask_policy = LiveNetworkAccessPolicy::new(
+        let ask_policy = LivePolicyHandle::for_network(
             NetworkAccessPolicy::new(CapabilityPolicy::Ask, true)
                 .with_session_permissions(session_permissions.view()),
         );
@@ -714,7 +711,7 @@ mod tests {
 
         // 4. SSRF floor cannot be bypassed even when network = "allow".
         let allow_policy =
-            LiveNetworkAccessPolicy::new(NetworkAccessPolicy::new(CapabilityPolicy::Allow, true));
+            LivePolicyHandle::for_network(NetworkAccessPolicy::new(CapabilityPolicy::Allow, true));
         let allow_tool =
             WebFetchTool::new(WebFetchConfig::default().with_live_network_policy(allow_policy));
         for blocked_url in [
@@ -761,7 +758,7 @@ mod tests {
 
         // 6. Disabling allow_local in the live network policy blocks loopback.
         let no_local_policy =
-            LiveNetworkAccessPolicy::new(NetworkAccessPolicy::new(CapabilityPolicy::Allow, false));
+            LivePolicyHandle::for_network(NetworkAccessPolicy::new(CapabilityPolicy::Allow, false));
         let no_local_tool =
             WebFetchTool::new(WebFetchConfig::default().with_live_network_policy(no_local_policy));
         let local_blocked = no_local_tool

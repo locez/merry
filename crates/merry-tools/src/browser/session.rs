@@ -8,9 +8,7 @@ use super::{
     },
     ws::connect_tcp_ws,
 };
-use merry_runtime::{
-    LiveNetworkAccessPolicy, NetworkAccessDecision, NetworkAccessPolicy, ProcessRunner,
-};
+use merry_runtime::{LivePolicyHandle, NetworkAccessDecision, ProcessRunner};
 use serde::Deserialize;
 use serde_json::json;
 use std::{
@@ -35,7 +33,7 @@ pub struct BrowserConfig {
     pub(crate) viewport_width: u32,
     pub(crate) viewport_height: u32,
     pub(crate) process_launcher: Option<Arc<dyn BrowserProcessLauncher>>,
-    pub(crate) live_network_policy: Option<LiveNetworkAccessPolicy>,
+    pub(crate) live_network_policy: Option<LivePolicyHandle>,
 }
 
 impl Default for BrowserConfig {
@@ -61,10 +59,10 @@ impl BrowserConfig {
         self
     }
 
-    /// Attaches the live unified [`LiveNetworkAccessPolicy`] shared with
+    /// Attaches the live unified [`LivePolicyHandle`] shared with
     /// session permissions, workspace `allowed_domains`, and `network` policy.
     #[must_use]
-    pub fn with_live_network_policy(mut self, policy: LiveNetworkAccessPolicy) -> Self {
+    pub fn with_live_network_policy(mut self, policy: LivePolicyHandle) -> Self {
         self.live_network_policy = Some(policy);
         self
     }
@@ -217,19 +215,13 @@ impl BrowserSessionManager {
     }
 
     #[must_use]
-    pub(crate) fn network_policy_snapshot(&self) -> Option<NetworkAccessPolicy> {
-        self.config
-            .live_network_policy
-            .as_ref()
-            .map(LiveNetworkAccessPolicy::snapshot)
-    }
-
-    #[must_use]
     pub(crate) fn effective_allow_local(&self) -> bool {
         self.config.allow_local
             && self
-                .network_policy_snapshot()
-                .is_none_or(|policy| policy.allow_local())
+                .config
+                .live_network_policy
+                .as_ref()
+                .is_none_or(LivePolicyHandle::network_allow_local)
     }
 
     #[must_use]
@@ -247,8 +239,8 @@ impl BrowserSessionManager {
         host: &str,
         once_domains: &[String],
     ) -> NetworkAccessDecision {
-        match self.network_policy_snapshot() {
-            Some(policy) => policy.evaluate_host(host, once_domains),
+        match self.config.live_network_policy.as_ref() {
+            Some(policy) => policy.evaluate_network_host(host, once_domains),
             None => NetworkAccessDecision::Allow,
         }
     }

@@ -674,7 +674,7 @@ fn apply_patch_follows_live_workspace_writability_and_config_deny_beats_product_
             .with_host_path_policy(
                 merry_core::HostPathPolicy::new().extend_denied([providers.clone()]),
             )
-            .with_live_access_policy(handle.workspace_policy()),
+            .with_live_access_policy(handle.clone()),
     )
     .expect("workspace tools");
 

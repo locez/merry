@@ -2,7 +2,7 @@
 
 use super::ws::{WsMessage, WsReader, WsWriter};
 use crate::ssrf::{check_ssrf_url, check_ssrf_url_static, validate_browser_data_url};
-use merry_runtime::{LiveNetworkAccessPolicy, NetworkAccessDecision, normalize_network_domain};
+use merry_runtime::{LivePolicyHandle, NetworkAccessDecision, normalize_network_domain};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -173,7 +173,7 @@ pub(crate) struct BlockedNavigation {
 #[derive(Clone)]
 pub(crate) struct CdpNetworkGuard {
     pub(crate) allow_local: bool,
-    pub(crate) live_network_policy: Option<LiveNetworkAccessPolicy>,
+    pub(crate) live_network_policy: Option<LivePolicyHandle>,
     pub(crate) once_domains: Arc<Mutex<Vec<String>>>,
 }
 
@@ -604,14 +604,11 @@ async fn evaluate_cdp_fetch_url(
             )));
         }
     };
-    let policy_snapshot = guard
-        .live_network_policy
-        .as_ref()
-        .map(LiveNetworkAccessPolicy::snapshot);
     let effective_allow_local = guard.allow_local
-        && policy_snapshot
+        && guard
+            .live_network_policy
             .as_ref()
-            .is_none_or(merry_runtime::NetworkAccessPolicy::allow_local);
+            .is_none_or(LivePolicyHandle::network_allow_local);
 
     if parsed.scheme() == "data" {
         if let Err(reason) = validate_browser_data_url(raw_url) {
@@ -629,7 +626,7 @@ async fn evaluate_cdp_fetch_url(
         return Some(BlockedNavigationReason::Ssrf(reason));
     }
 
-    if let Some(policy) = policy_snapshot.as_ref()
+    if let Some(policy) = guard.live_network_policy.as_ref()
         && let Some(raw_host) = parsed.host_str()
     {
         let once_domains = guard
@@ -637,7 +634,7 @@ async fn evaluate_cdp_fetch_url(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        match policy.evaluate_host(raw_host, &once_domains) {
+        match policy.evaluate_network_host(raw_host, &once_domains) {
             NetworkAccessDecision::Allow => {}
             NetworkAccessDecision::Deny => {
                 return Some(BlockedNavigationReason::NetworkDenied(format!(

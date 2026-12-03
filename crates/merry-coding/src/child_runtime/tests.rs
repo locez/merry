@@ -759,7 +759,7 @@ async fn read_only_child_retains_connected_session_permissions_and_static_path_r
         "read-only child must retain static path rules from LivePolicyHandle: {read_events:?}"
     );
 
-    // 2. Runtime's ProcessSessionPermissions is connected to child_handle's LiveNetworkAccessPolicy:
+    // 2. Runtime's ProcessSessionPermissions is connected to child_handle's live network policy:
     //    retaining a domain grant via session permissions immediately permits that host.
     assert_eq!(
         child_handle.evaluate_network_host("docs.rs", &[]),

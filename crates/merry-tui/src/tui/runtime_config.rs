@@ -403,9 +403,11 @@ impl TuiRuntimeSession {
             .with_permission_review_mode(review_mode))
     }
 
-    pub(super) async fn reload_workspace_permissions(
-        &mut self,
-        next: WorkspacePermissions,
+    async fn apply_local_process_update(
+        &self,
+        workspace_writable: bool,
+        workspace_permissions: &WorkspacePermissions,
+        clear_policy: SessionGrantClearPolicy,
     ) -> Result<bool, CliError> {
         let mut update = InteractiveSettingsUpdate::default();
         let backend_arc;
@@ -421,12 +423,12 @@ impl TuiRuntimeSession {
                 let mut backend_options = prepared_action_process_backend_options_with_overrides(
                     Some(merry_config),
                     active_sandbox.sandbox_mode,
-                    Some(&next),
+                    Some(workspace_permissions),
                     &self.last_applied_preferences.permissions,
                     &self.denied_secret_paths,
                 )
                 .await?;
-                if !self.workspace_writable {
+                if !workspace_writable {
                     backend_options = backend_options.read_only_workspace();
                 }
                 backend_arc = Arc::clone(live_process_backend);
@@ -435,7 +437,7 @@ impl TuiRuntimeSession {
                     &self.workspace_root,
                     active_sandbox.sandbox_mode,
                     backend_options,
-                    SessionGrantClearPolicy::PreserveAll,
+                    clear_policy,
                 )?;
                 update = update.with_process_execution(exec_update);
                 Some(prepared)
@@ -450,9 +452,9 @@ impl TuiRuntimeSession {
             ) => {
                 let options = apply_local_process_options(
                     base_options.as_ref().clone(),
-                    self.workspace_writable,
+                    workspace_writable,
                     &self.last_applied_preferences.permissions,
-                    &next,
+                    workspace_permissions,
                 );
                 backend_arc = Arc::clone(live_process_backend);
                 let (prepared, exec_update) = prepare_live_process_execution(
@@ -460,27 +462,40 @@ impl TuiRuntimeSession {
                     &self.workspace_root,
                     active_sandbox.sandbox_mode,
                     options,
-                    SessionGrantClearPolicy::PreserveAll,
+                    clear_policy,
                 )?;
                 update = update.with_process_execution(exec_update);
                 Some(prepared)
             }
             _ => None,
         };
+        let Some(prepared) = prepared else {
+            return Ok(false);
+        };
+        self.control
+            .update_settings(update)
+            .await
+            .map_err(unexpected)?;
+        prepared.commit().map_err(CodingRuntimeError::from)?;
+        Ok(true)
+    }
 
-        let needs_update = prepared.is_some();
-        if let Some(prepared) = prepared {
-            self.control
-                .update_settings(update)
-                .await
-                .map_err(unexpected)?;
-            prepared.commit().map_err(CodingRuntimeError::from)?;
-        }
+    pub(super) async fn reload_workspace_permissions(
+        &mut self,
+        next: WorkspacePermissions,
+    ) -> Result<bool, CliError> {
+        let updated = self
+            .apply_local_process_update(
+                self.workspace_writable,
+                &next,
+                SessionGrantClearPolicy::PreserveAll,
+            )
+            .await?;
         self.session
             .handle()
             .set_workspace_review_notes(next.review_notes.clone());
         self.workspace_permissions = next;
-        Ok(needs_update)
+        Ok(updated)
     }
 
     /// Promotes a read-only workspace sandbox to read-write live, saving
@@ -495,70 +510,13 @@ impl TuiRuntimeSession {
             )
             .await?;
         }
-        let mut update = InteractiveSettingsUpdate::default();
-        let backend_arc;
-        let prepared = match (&self.provider_source, self.local_process.as_ref()) {
-            (
-                TuiProviderSource::CliConfig(merry_config),
-                Some(LocalProcessController::CliConfig {
-                    live_process_backend,
-                    active_sandbox,
-                    ..
-                }),
-            ) => {
-                let backend_options = prepared_action_process_backend_options_with_overrides(
-                    Some(merry_config),
-                    active_sandbox.sandbox_mode,
-                    Some(&self.workspace_permissions),
-                    &self.last_applied_preferences.permissions,
-                    &self.denied_secret_paths,
-                )
-                .await?;
-                backend_arc = Arc::clone(live_process_backend);
-                let (prepared, exec_update) = prepare_live_process_execution(
-                    &backend_arc,
-                    &self.workspace_root,
-                    active_sandbox.sandbox_mode,
-                    backend_options,
-                    SessionGrantClearPolicy::PreserveAll,
-                )?;
-                update = update.with_process_execution(exec_update);
-                Some(prepared)
-            }
-            (
-                _,
-                Some(LocalProcessController::Direct {
-                    live_process_backend,
-                    base_options,
-                    active_sandbox,
-                }),
-            ) => {
-                let options = apply_local_process_options(
-                    base_options.as_ref().clone(),
-                    true,
-                    &self.last_applied_preferences.permissions,
-                    &self.workspace_permissions,
-                );
-                backend_arc = Arc::clone(live_process_backend);
-                let (prepared, exec_update) = prepare_live_process_execution(
-                    &backend_arc,
-                    &self.workspace_root,
-                    active_sandbox.sandbox_mode,
-                    options,
-                    SessionGrantClearPolicy::PreserveAll,
-                )?;
-                update = update.with_process_execution(exec_update);
-                Some(prepared)
-            }
-            _ => None,
-        };
-        if let Some(prepared) = prepared {
-            self.control
-                .update_settings(update)
-                .await
-                .map_err(unexpected)?;
-            prepared.commit().map_err(CodingRuntimeError::from)?;
-        }
+        let _ = self
+            .apply_local_process_update(
+                true,
+                &self.workspace_permissions,
+                SessionGrantClearPolicy::PreserveAll,
+            )
+            .await?;
         self.workspace_writable = true;
         Ok(())
     }

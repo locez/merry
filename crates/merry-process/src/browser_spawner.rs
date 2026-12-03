@@ -117,7 +117,10 @@ impl BrowserProcessSpawner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{LiveProcessBackend, ProcessBackend, ProcessBackendOptions, ProcessSessionRequest};
+    use crate::{
+        LiveProcessBackend, ProcessBackend, ProcessBackendOptions, ProcessSessionRequest,
+        SessionGrantClearPolicy,
+    };
     use merry_core::CapabilityPolicy;
     use merry_runtime::NetworkAccessDecision;
 
@@ -139,45 +142,48 @@ mod tests {
             .expect("child session");
         let parent_spawner = parent_session.browser_spawner(temp.path());
         let child_spawner = child_session.browser_spawner(temp.path());
-        let child_net = child_session.live_network_access_policy();
+        let child_policy = child_session.live_policy_handle(temp.path(), true);
 
         assert_eq!(parent_spawner.current_mode(), ProcessBackendMode::Host);
         assert_eq!(child_spawner.current_mode(), ProcessBackendMode::Host);
         assert_eq!(
-            child_net.snapshot().evaluate_host("docs.rs", &[]),
+            child_policy.evaluate_network_host("docs.rs", &[]),
             NetworkAccessDecision::Allow
         );
 
-        // Live-update network policy to Deny and remove docs.rs: running child
-        // session must observe the new baseline immediately.
         let _ = backend
-            .replace_preserving_session_grants(
+            .prepare_replace(
                 temp.path(),
                 ProcessBackendMode::Host,
                 ProcessBackendOptions::new().with_network_policy(CapabilityPolicy::Deny),
+                SessionGrantClearPolicy::PreserveAll,
             )
-            .expect("replace preserving session grants");
+            .expect("prepare deny replace")
+            .commit()
+            .expect("commit deny replace");
         assert_eq!(
-            child_net.snapshot().evaluate_host("docs.rs", &[]),
+            child_policy.evaluate_network_host("docs.rs", &[]),
             NetworkAccessDecision::Deny
         );
 
-        // Live-update back to Ask + new allowed domain: child observes immediately.
         let _ = backend
-            .replace_preserving_session_grants(
+            .prepare_replace(
                 temp.path(),
                 ProcessBackendMode::Host,
                 ProcessBackendOptions::new()
                     .with_network_policy(CapabilityPolicy::Ask)
                     .with_allowed_domains(["crates.io"]),
+                SessionGrantClearPolicy::PreserveAll,
             )
-            .expect("replace with crates.io");
+            .expect("prepare ask replace")
+            .commit()
+            .expect("commit ask replace");
         assert_eq!(
-            child_net.snapshot().evaluate_host("crates.io", &[]),
+            child_policy.evaluate_network_host("crates.io", &[]),
             NetworkAccessDecision::Allow
         );
         assert_eq!(
-            child_net.snapshot().evaluate_host("docs.rs", &[]),
+            child_policy.evaluate_network_host("docs.rs", &[]),
             NetworkAccessDecision::RequireReview
         );
     }

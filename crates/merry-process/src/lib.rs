@@ -328,26 +328,13 @@ impl ProcessSession {
             restricted,
             workspace_access,
             self.product_private_paths(),
-            merry_runtime::NetworkAccessPolicy::new(self.network_policy, self.browser_allow_local)
-                .with_allowed_domains(&self.allowed_domains),
+            self.network_access_policy(),
         );
         let mut handle = merry_runtime::LivePolicyHandle::new(baseline);
         if let Some(view) = self.permission_view.clone() {
             handle = handle.with_session_permissions(view);
         }
         handle
-    }
-
-    /// Returns the live [`merry_runtime::LiveWorkspaceAccessPolicy`] backing
-    /// this session.
-    #[must_use]
-    pub fn live_workspace_access_policy(
-        &self,
-        workspace_root: &Path,
-        workspace_writable: bool,
-    ) -> merry_runtime::LiveWorkspaceAccessPolicy {
-        self.live_policy_handle(workspace_root, workspace_writable)
-            .workspace_policy()
     }
 
     /// Builds a unified [`merry_runtime::NetworkAccessPolicy`] sharing this
@@ -364,28 +351,11 @@ impl ProcessSession {
         policy
     }
 
-    /// Returns the live [`merry_runtime::LiveNetworkAccessPolicy`] backing
-    /// this session.
-    #[must_use]
-    pub fn live_network_access_policy(&self) -> merry_runtime::LiveNetworkAccessPolicy {
-        if let Some(live) = &self.live_policy {
-            return live.network_policy();
-        }
-        merry_runtime::LiveNetworkAccessPolicy::new(self.network_access_policy())
-    }
-
     /// Returns Merry built-in `ProductPrivate` paths (such as `providers/` and
     /// `MERRY_API_KEY_FILE`) configured on this session.
     #[must_use]
     pub fn product_private_paths(&self) -> Vec<PathBuf> {
-        self.static_path_rules
-            .iter()
-            .filter(|rule| {
-                rule.access() == PathAccess::Deny
-                    && rule.source() == PathAccessRuleSource::ProductPrivate
-            })
-            .map(|rule| resolve_host_path(rule.path()))
-            .collect()
+        merry_runtime::extract_product_private_paths(&self.static_path_rules)
     }
 
     /// Creates a desktop headless browser spawner bound to this session's live

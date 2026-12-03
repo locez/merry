@@ -69,8 +69,8 @@ mod user_input;
 mod workspace_scope;
 
 pub use access_policy::{
-    LiveWorkspaceAccessPolicy, PathAccessDecision, PathDenialReason, PathEvaluation,
-    WorkspaceAccessPolicy, is_git_metadata_path, is_protected_host_path_for_persistence,
+    PathAccessDecision, PathDenialReason, PathEvaluation, WorkspaceAccessPolicy,
+    extract_product_private_paths, is_git_metadata_path, is_protected_host_path_for_persistence,
     is_protected_in_unrestricted_mode, normalize_path_lexically, once_grants_cover_path,
     resolve_path_with_existing_ancestor,
 };
@@ -120,8 +120,8 @@ pub use merry_core::{
 };
 pub use model_config::RuntimeModelRole;
 pub use network_policy::{
-    LiveNetworkAccessPolicy, NetworkAccessDecision, NetworkAccessPolicy,
-    is_explicit_local_network_host, normalize_network_domain,
+    NetworkAccessDecision, NetworkAccessPolicy, is_explicit_local_network_host,
+    normalize_network_domain,
 };
 pub use permission::{
     ActivePermissionGrants, ChannelPermissionAdmissionSource, HostFallbackReason, HostIntegration,

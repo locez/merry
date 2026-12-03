@@ -428,8 +428,7 @@ mod sandbox_tests {
             .expect("background id")
             .clone();
         assert_eq!(initial_control.list().len(), 1);
-        let live_access_policy =
-            initial_session.live_workspace_access_policy(workspace.path(), true);
+        let live_access_policy = initial_session.live_policy_handle(workspace.path(), true);
         assert!(
             live_access_policy.is_restricted(),
             "isolated backend starts with an active WorkspaceAccessPolicy"

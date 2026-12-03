@@ -1,4 +1,4 @@
-//! Atomic single-lock live policy baseline and per-session projection handles.
+//! Atomic single-lock live policy baseline and per-session evaluation handle.
 //!
 //! `LivePolicyHandle` replaces the previously separate `RwLock`s for workspace
 //! filesystem access, network/domain admission, sandbox mode, and protected
@@ -8,12 +8,14 @@
 //! [`LivePolicyHandle::for_child`]: they share the parent's live baseline lock
 //! (tracking sandbox/config/workspace-permission reloads automatically) while
 //! evaluating session-scoped grants strictly against their own
-//! [`ProcessSessionPermissionView`] and optional worktree/read-only overrides.
+//! [`ProcessSessionPermissionView`] and pre-resolved child overrides.
 
 use crate::{
-    LiveNetworkAccessPolicy, LiveWorkspaceAccessPolicy, NetworkAccessDecision, NetworkAccessPolicy,
-    PathAccess, PathAccessRule, PathEvaluation, ProcessSessionPermissionSnapshot,
-    ProcessSessionPermissionView, WorkspaceAccessPolicy, is_protected_in_unrestricted_mode,
+    NetworkAccessDecision, NetworkAccessPolicy, PathAccess, PathAccessDecision, PathAccessRule,
+    PathDenialReason, PathEvaluation, ProcessSessionPermissionSnapshot,
+    ProcessSessionPermissionView, WorkspaceAccessPolicy,
+    access_policy::{ResolvedPathRule, resolve_rule_path},
+    is_protected_in_unrestricted_mode,
 };
 use std::{
     path::{Path, PathBuf},
@@ -78,9 +80,9 @@ impl LivePolicyBaseline {
 /// live baseline without disconnecting live reload propagation.
 #[derive(Debug, Clone)]
 pub struct ChildWorkspacePolicyOverride {
-    workspace_root: Option<PathBuf>,
+    workspace_root_canonical: Option<PathBuf>,
     workspace_writable: bool,
-    extra_path_rules: Vec<PathAccessRule>,
+    extra_resolved_rules: Vec<ResolvedPathRule>,
 }
 
 impl ChildWorkspacePolicyOverride {
@@ -88,33 +90,37 @@ impl ChildWorkspacePolicyOverride {
     #[must_use]
     pub fn new(workspace_writable: bool) -> Self {
         Self {
-            workspace_root: None,
+            workspace_root_canonical: None,
             workspace_writable,
-            extra_path_rules: Vec::new(),
+            extra_resolved_rules: Vec::new(),
         }
     }
 
-    /// Overrides the effective workspace root (used by worktree-isolated subagents).
+    /// Overrides the effective workspace root (used by worktree-isolated subagents),
+    /// canonicalizing the root path once up front.
     #[must_use]
     pub fn with_workspace_root(mut self, root: impl Into<PathBuf>) -> Self {
-        self.workspace_root = Some(root.into());
+        self.workspace_root_canonical = Some(resolve_rule_path(&root.into()));
         self
     }
 
-    /// Appends child-specific static path rules (such as worktree `.git` baseline rules).
+    /// Appends child-specific static path rules (such as worktree `.git` baseline
+    /// rules), canonicalizing each path once up front.
     #[must_use]
     pub fn with_extra_path_rules(
         mut self,
         rules: impl IntoIterator<Item = PathAccessRule>,
     ) -> Self {
-        self.extra_path_rules = rules.into_iter().collect();
+        self.extra_resolved_rules = rules
+            .into_iter()
+            .map(|rule| ResolvedPathRule::from_rule(&rule))
+            .collect();
         self
     }
 
-    /// Returns the optional child workspace root override.
     #[must_use]
-    pub fn workspace_root(&self) -> Option<&Path> {
-        self.workspace_root.as_deref()
+    pub(crate) fn workspace_root_canonical(&self) -> Option<&Path> {
+        self.workspace_root_canonical.as_deref()
     }
 
     /// Returns whether the child session is permitted to write to its workspace.
@@ -123,10 +129,9 @@ impl ChildWorkspacePolicyOverride {
         self.workspace_writable
     }
 
-    /// Returns extra static path rules scoped to this child session.
     #[must_use]
-    pub fn extra_path_rules(&self) -> &[PathAccessRule] {
-        &self.extra_path_rules
+    pub(crate) fn extra_resolved_rules(&self) -> &[ResolvedPathRule] {
+        &self.extra_resolved_rules
     }
 }
 
@@ -148,6 +153,34 @@ impl LivePolicyHandle {
             session_permissions: None,
             child_override: None,
         }
+    }
+
+    /// Creates a standalone handle initialized from an optional
+    /// [`WorkspaceAccessPolicy`] (primarily for standalone tools and tests).
+    #[must_use]
+    pub fn for_workspace(policy: Option<WorkspaceAccessPolicy>) -> Self {
+        let product_private_paths = policy
+            .as_ref()
+            .map(WorkspaceAccessPolicy::product_private_paths)
+            .unwrap_or_default();
+        Self::new(LivePolicyBaseline::new(
+            policy.is_some(),
+            policy,
+            product_private_paths,
+            NetworkAccessPolicy::default(),
+        ))
+    }
+
+    /// Creates a standalone handle initialized from a [`NetworkAccessPolicy`]
+    /// (preserving any attached session permission view).
+    #[must_use]
+    pub fn for_network(policy: NetworkAccessPolicy) -> Self {
+        let session_view = policy.session_permissions_view();
+        let mut handle = Self::new(LivePolicyBaseline::new(false, None, Vec::new(), policy));
+        if let Some(view) = session_view {
+            handle = handle.with_session_permissions(view);
+        }
+        handle
     }
 
     /// Attaches a live read-only view of session-scoped permission grants.
@@ -202,69 +235,30 @@ impl LivePolicyHandle {
     #[must_use]
     pub fn workspace_writable(&self) -> bool {
         let baseline = self.baseline_snapshot();
+        let child_writable = self
+            .child_override
+            .as_ref()
+            .is_none_or(|override_cfg| override_cfg.workspace_writable);
         if !baseline.restricted {
-            return self
-                .child_override
-                .as_ref()
-                .is_none_or(|override_cfg| override_cfg.workspace_writable);
+            return child_writable;
         }
         let parent_writable = baseline
             .workspace_access
             .as_ref()
             .is_none_or(WorkspaceAccessPolicy::workspace_writable);
-        match &self.child_override {
-            Some(override_cfg) => parent_writable && override_cfg.workspace_writable,
-            None => parent_writable,
-        }
+        parent_writable && child_writable
+    }
+
+    /// Returns whether the active network baseline allows local loopback targets.
+    #[must_use]
+    pub fn network_allow_local(&self) -> bool {
+        self.baseline_snapshot().network_access.allow_local()
     }
 
     /// Returns the currently active `ProductPrivate` protected credential paths.
     #[must_use]
     pub fn product_private_paths(&self) -> Vec<PathBuf> {
         self.baseline_snapshot().product_private_paths.clone()
-    }
-
-    /// Returns the effective [`WorkspaceAccessPolicy`] snapshot (with any child
-    /// overrides and attached session permissions applied), or `None` when
-    /// running in unrestricted `--sandbox off` mode.
-    #[must_use]
-    pub fn workspace_access_snapshot(&self) -> Option<WorkspaceAccessPolicy> {
-        let baseline = self.baseline_snapshot();
-        if !baseline.restricted {
-            return None;
-        }
-        let mut policy = baseline.workspace_access.as_ref()?.clone();
-        if let Some(override_cfg) = &self.child_override {
-            policy = policy.with_child_override(override_cfg);
-        }
-        if let Some(view) = &self.session_permissions {
-            policy = policy.with_session_permissions(view.clone());
-        }
-        Some(policy)
-    }
-
-    /// Returns the effective [`NetworkAccessPolicy`] snapshot (with this
-    /// handle's session permissions attached).
-    #[must_use]
-    pub fn network_access_snapshot(&self) -> NetworkAccessPolicy {
-        let baseline = self.baseline_snapshot();
-        let mut policy = baseline.network_access.clone();
-        if let Some(view) = &self.session_permissions {
-            policy = policy.with_session_permissions(view.clone());
-        }
-        policy
-    }
-
-    /// Projects a [`LiveWorkspaceAccessPolicy`] backed by this same single lock.
-    #[must_use]
-    pub fn workspace_policy(&self) -> LiveWorkspaceAccessPolicy {
-        LiveWorkspaceAccessPolicy::from_live_handle(self.clone())
-    }
-
-    /// Projects a [`LiveNetworkAccessPolicy`] backed by this same single lock.
-    #[must_use]
-    pub fn network_policy(&self) -> LiveNetworkAccessPolicy {
-        LiveNetworkAccessPolicy::from_live_handle(self.clone())
     }
 
     /// Evaluates filesystem read access for `path` against the active baseline,
@@ -296,16 +290,11 @@ impl LivePolicyHandle {
             if is_protected_in_unrestricted_mode(&baseline.product_private_paths, path) {
                 let decision =
                     if crate::access_policy::once_grants_cover_path(once_grants, path, requested) {
-                        crate::PathAccessDecision::Allow
+                        PathAccessDecision::Allow
                     } else {
-                        crate::PathAccessDecision::RequireReview
+                        PathAccessDecision::RequireReview
                     };
-                return PathEvaluation {
-                    decision,
-                    protected_target: true,
-                    git_metadata,
-                    denial_reason: None,
-                };
+                return PathEvaluation::protected(decision, git_metadata);
             }
             if requested == PathAccess::ReadWrite
                 && self
@@ -313,37 +302,22 @@ impl LivePolicyHandle {
                     .as_ref()
                     .is_some_and(|override_cfg| !override_cfg.workspace_writable)
             {
-                return PathEvaluation {
-                    decision: crate::PathAccessDecision::Deny,
-                    protected_target: false,
-                    git_metadata,
-                    denial_reason: Some(crate::PathDenialReason::ReadOnlyWorkspace),
-                };
+                return PathEvaluation::deny(PathDenialReason::ReadOnlyWorkspace, git_metadata);
             }
-            return PathEvaluation {
-                decision: crate::PathAccessDecision::Allow,
-                protected_target: false,
-                git_metadata,
-                denial_reason: None,
-            };
+            return PathEvaluation::allow(git_metadata);
         }
 
         let Some(base_policy) = baseline.workspace_access.as_ref() else {
-            return PathEvaluation {
-                decision: crate::PathAccessDecision::Allow,
-                protected_target: false,
-                git_metadata: crate::is_git_metadata_path(path),
-                denial_reason: None,
-            };
-        };
-        let policy = match &self.child_override {
-            Some(override_cfg) => {
-                std::borrow::Cow::Owned(base_policy.with_child_override(override_cfg))
-            }
-            None => std::borrow::Cow::Borrowed(base_policy),
+            return PathEvaluation::allow(crate::is_git_metadata_path(path));
         };
         let session = self.session_snapshot();
-        policy.evaluate_path(path, requested, session.as_ref(), once_grants)
+        base_policy.evaluate_with_child_override(
+            self.child_override.as_deref(),
+            path,
+            requested,
+            session.as_ref(),
+            once_grants,
+        )
     }
 
     /// Evaluates outbound HTTP(S) access to `host` against the active baseline,
@@ -377,7 +351,7 @@ impl LivePolicyHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{PathAccessDecision, PathAccessRuleSource, ProcessSessionPermissions};
+    use crate::{PathAccessRuleSource, ProcessSessionPermissions};
     use merry_core::CapabilityPolicy;
 
     #[test]

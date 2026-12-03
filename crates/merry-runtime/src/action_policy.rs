@@ -182,7 +182,7 @@ impl ActionPolicyDecision {
     }
 
     /// Allows a permissioned network tool (`web_fetch`, `browser_tab`,
-    /// `browser_network`) whose executor enforces SSRF + [`crate::LiveNetworkAccessPolicy`]
+    /// `browser_network`) whose executor enforces SSRF + [`crate::LivePolicyHandle`]
     /// and escalates unapproved external domains through runtime review.
     #[must_use]
     pub(crate) const fn allow_permissioned_network_action() -> Self {

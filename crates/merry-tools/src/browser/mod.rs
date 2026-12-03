@@ -346,14 +346,14 @@ mod tests {
     async fn browser_tab_enforces_domain_admission_local_flag_and_cdp_redirect_checks() {
         use merry_core::CapabilityPolicy;
         use merry_runtime::{
-            LiveNetworkAccessPolicy, NetworkAccessPolicy, PermissionedAction, RequestedCapability,
+            LivePolicyHandle, NetworkAccessPolicy, PermissionedAction, RequestedCapability,
             ToolExecutionError,
         };
         use std::sync::Mutex as StdMutex;
 
         // 1. network = "deny" hard-denies external URLs before launching or prompting.
         let deny_policy =
-            LiveNetworkAccessPolicy::new(NetworkAccessPolicy::new(CapabilityPolicy::Deny, true));
+            LivePolicyHandle::for_network(NetworkAccessPolicy::new(CapabilityPolicy::Deny, true));
         let deny_manager = Arc::new(BrowserSessionManager::new(
             BrowserConfig::default().with_live_network_policy(deny_policy),
         ));
@@ -376,7 +376,7 @@ mod tests {
 
         // 2. browser.allow_local = false denies data:text/html and loopback.
         let no_local_policy =
-            LiveNetworkAccessPolicy::new(NetworkAccessPolicy::new(CapabilityPolicy::Allow, false));
+            LivePolicyHandle::for_network(NetworkAccessPolicy::new(CapabilityPolicy::Allow, false));
         let no_local_manager = Arc::new(BrowserSessionManager::new(
             BrowserConfig::default().with_live_network_policy(no_local_policy),
         ));
@@ -538,7 +538,7 @@ mod tests {
             .await
             .expect("handshake");
         let ask_policy =
-            LiveNetworkAccessPolicy::new(NetworkAccessPolicy::new(CapabilityPolicy::Ask, true));
+            LivePolicyHandle::for_network(NetworkAccessPolicy::new(CapabilityPolicy::Ask, true));
         let manager = Arc::new(BrowserSessionManager::with_test_ws(
             BrowserConfig::default().with_live_network_policy(ask_policy),
             ws_r,
@@ -655,7 +655,7 @@ mod tests {
     async fn browser_tab_snapshot_blocks_delayed_redirect_and_malformed_fetch_fails_closed() {
         use merry_core::CapabilityPolicy;
         use merry_runtime::{
-            LiveNetworkAccessPolicy, NetworkAccessPolicy, RequestedCapability, ToolExecutionError,
+            LivePolicyHandle, NetworkAccessPolicy, RequestedCapability, ToolExecutionError,
         };
         use std::sync::Mutex as StdMutex;
 
@@ -727,7 +727,7 @@ mod tests {
             .await
             .expect("handshake");
         let ask_policy =
-            LiveNetworkAccessPolicy::new(NetworkAccessPolicy::new(CapabilityPolicy::Ask, true));
+            LivePolicyHandle::for_network(NetworkAccessPolicy::new(CapabilityPolicy::Ask, true));
         let manager = Arc::new(BrowserSessionManager::with_test_ws(
             BrowserConfig::default().with_live_network_policy(ask_policy),
             ws_r,

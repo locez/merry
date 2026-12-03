@@ -104,7 +104,7 @@ pub(super) fn evaluate_tool_admission(
     }
 
     // Unified permissioned network lane (`web_fetch`, `browser_tab`,
-    // `browser_network`): executors enforce SSRF + `LiveNetworkAccessPolicy`
+    // `browser_network`): executors enforce SSRF + `LivePolicyHandle`
     // and escalate unapproved external domains through runtime review.
     if input.action_kind == ToolActionKind::Network
         && input.permissioned_network_lane

@@ -7,7 +7,7 @@ use std::{
 
 use merry_core::HostPathPolicy;
 use merry_runtime::{
-    LiveWorkspaceAccessPolicy, PathAccess, PathAccessDecision, PathAccessRule, PathEvaluation,
+    LivePolicyHandle, PathAccess, PathAccessDecision, PathAccessRule, PathEvaluation,
     PermissionedAction, RequestedCapability, RequestedPathCapability, ToolPermissionRequirement,
     normalize_path_lexically, once_grants_cover_path, resolve_path_with_existing_ancestor,
 };
@@ -29,11 +29,11 @@ pub(crate) struct WorkspaceToolState {
     pub(crate) read_forbidden_paths: Vec<String>,
     pub(crate) forbidden_paths: Vec<String>,
     pub(crate) host_path_policy: HostPathPolicy,
-    pub(crate) access_policy: Option<LiveWorkspaceAccessPolicy>,
+    pub(crate) access_policy: Option<LivePolicyHandle>,
     pub(crate) external_tree_policy: Option<Arc<dyn ExternalTreePolicy>>,
 }
 
-/// Outcome returned when `read_file` checks [`LiveWorkspaceAccessPolicy`].
+/// Outcome returned when `read_file` checks [`LivePolicyHandle`].
 pub(crate) enum ReadAccessPolicyError {
     /// Hard-denied by a static policy ceiling or non-requestable path.
     Denied(DomainError),
@@ -135,7 +135,7 @@ impl WorkspaceToolState {
     fn enforce_product_readonly(&self) -> bool {
         self.access_policy
             .as_ref()
-            .is_none_or(LiveWorkspaceAccessPolicy::is_restricted)
+            .is_none_or(LivePolicyHandle::is_restricted)
     }
 
     /// Returns whether `path` is denied for writes by Merry's host path policy.
@@ -213,7 +213,7 @@ impl WorkspaceToolState {
     }
 
     /// Evaluates whether `resolved` is authorized for read access under the
-    /// unified [`LiveWorkspaceAccessPolicy`], returning either a hard denial or
+    /// unified [`LivePolicyHandle`], returning either a hard denial or
     /// a [`ToolPermissionRequirement`] for runtime review.
     ///
     /// Hard user ceilings (`Deny`) are evaluated first so `HostPathPolicy`
@@ -273,7 +273,7 @@ impl WorkspaceToolState {
     }
 
     /// Evaluates whether `resolved` is authorized for write access under the
-    /// unified [`LiveWorkspaceAccessPolicy`].
+    /// unified [`LivePolicyHandle`].
     ///
     /// Hard user ceilings (`Deny`) and read-only workspace boundaries are
     /// evaluated first, followed by built-in protected paths (`protected_target`),

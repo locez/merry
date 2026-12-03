@@ -5,10 +5,7 @@
 //! Pure Rust with zero `fork`/`exec`, so desktop CLI/TUI, Python SDK, Windows,
 //! and Apple App Sandbox (`rootshell`) evaluate the exact same network policy.
 
-use crate::{
-    LivePolicyBaseline, LivePolicyHandle, ProcessSessionPermissionSnapshot,
-    ProcessSessionPermissionView,
-};
+use crate::{ProcessSessionPermissionSnapshot, ProcessSessionPermissionView};
 use merry_core::CapabilityPolicy;
 use std::{collections::BTreeSet, net::IpAddr};
 
@@ -137,6 +134,11 @@ impl NetworkAccessPolicy {
         self
     }
 
+    #[must_use]
+    pub(crate) fn session_permissions_view(&self) -> Option<ProcessSessionPermissionView> {
+        self.session_permissions.clone()
+    }
+
     /// Returns the effective three-state outbound network policy.
     #[must_use]
     pub const fn network_policy(&self) -> CapabilityPolicy {
@@ -212,67 +214,6 @@ impl NetworkAccessPolicy {
                 NetworkAccessDecision::RequireReview
             }
         }
-    }
-}
-
-/// Shared live handle to the active [`NetworkAccessPolicy`].
-///
-/// Backed directly by [`LivePolicyHandle`] (zero separate lock), so updates to
-/// sandbox/network preferences or `workspace-permissions.json` (`network` /
-/// `allowed_domains`) take effect atomically across `web_fetch`, `browser_tab`,
-/// `browser_network`, and child sessions without mutating provider-visible tool
-/// definitions.
-#[derive(Debug, Clone)]
-pub struct LiveNetworkAccessPolicy {
-    handle: LivePolicyHandle,
-}
-
-impl LiveNetworkAccessPolicy {
-    /// Creates a live projection backed by a shared [`LivePolicyHandle`].
-    #[must_use]
-    pub fn from_live_handle(handle: LivePolicyHandle) -> Self {
-        Self { handle }
-    }
-
-    /// Creates a standalone live handle initialized with `policy`.
-    #[must_use]
-    pub fn new(policy: NetworkAccessPolicy) -> Self {
-        let session_view = policy.session_permissions.clone();
-        let baseline = LivePolicyBaseline::new(false, None, Vec::new(), policy);
-        let mut handle = LivePolicyHandle::new(baseline);
-        if let Some(view) = session_view {
-            handle = handle.with_session_permissions(view);
-        }
-        Self { handle }
-    }
-
-    /// Derives a live handle that tracks the same underlying network policy
-    /// updates (`network`, `allow_local`, `allowed_domains`) while evaluating
-    /// session grants against `view` (used by child subagent sessions).
-    #[must_use]
-    pub fn with_session_permissions(&self, view: ProcessSessionPermissionView) -> Self {
-        Self {
-            handle: self.handle.for_child(Some(view), None),
-        }
-    }
-
-    /// Returns a point-in-time snapshot of the active network policy.
-    #[must_use]
-    pub fn snapshot(&self) -> NetworkAccessPolicy {
-        self.handle.network_access_snapshot()
-    }
-
-    /// Atomically replaces the active network policy while preserving the
-    /// current filesystem baseline.
-    pub fn replace(&self, policy: NetworkAccessPolicy) {
-        let current = self.handle.baseline_snapshot();
-        let next = LivePolicyBaseline::new(
-            current.is_restricted(),
-            current.workspace_access().cloned(),
-            current.product_private_paths().to_vec(),
-            policy,
-        );
-        self.handle.replace_baseline(next);
     }
 }
 
