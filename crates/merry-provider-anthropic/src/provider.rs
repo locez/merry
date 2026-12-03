@@ -290,7 +290,8 @@ impl SseLineParser for AnthropicStreamParser {
 }
 
 pub(crate) fn anthropic_endpoint_url(base_url: &str, leaf: &str) -> Result<reqwest::Url, String> {
-    let mut endpoint = reqwest::Url::parse(base_url).map_err(|error| error.to_string())?;
+    let trimmed = base_url.trim_end_matches('/');
+    let mut endpoint = reqwest::Url::parse(trimmed).map_err(|error| error.to_string())?;
     let ends_with_v1 = endpoint
         .path_segments()
         .and_then(|mut segments| segments.rfind(|segment| !segment.is_empty()))
@@ -423,10 +424,16 @@ mod tests {
             "https://api.example.test/v1/messages"
         );
         assert_eq!(
-            messages_endpoint("https://opencode.ai/zen/v1/")
+            messages_endpoint("https://opencode.ai/zen/v1///")
                 .expect("valid v1-suffixed endpoint")
                 .as_str(),
             "https://opencode.ai/zen/v1/messages"
+        );
+        assert_eq!(
+            messages_endpoint("https://api.example.test///")
+                .expect("valid multi-slash root endpoint")
+                .as_str(),
+            "https://api.example.test/v1/messages"
         );
         assert_eq!(
             messages_endpoint("https://api.deepseek.com/anthropic")

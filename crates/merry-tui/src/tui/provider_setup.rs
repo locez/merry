@@ -60,6 +60,36 @@ struct SetupDiscovery {
     result: Result<Vec<ModelListItem>, ModelDiscoveryFailure>,
 }
 
+struct SetupDiscoveryState {
+    tx: mpsc::Sender<SetupDiscovery>,
+    generation: u64,
+    token: Option<CancellationToken>,
+}
+
+impl SetupDiscoveryState {
+    fn new(tx: mpsc::Sender<SetupDiscovery>) -> Self {
+        Self {
+            tx,
+            generation: 0,
+            token: None,
+        }
+    }
+
+    fn cancel(&mut self) {
+        if let Some(token) = self.token.take() {
+            token.cancel();
+        }
+    }
+
+    fn begin(&mut self) -> (u64, CancellationToken, mpsc::Sender<SetupDiscovery>) {
+        self.cancel();
+        self.generation = self.generation.wrapping_add(1);
+        let token = CancellationToken::new();
+        self.token = Some(token.clone());
+        (self.generation, token, self.tx.clone())
+    }
+}
+
 pub(super) async fn run_provider_setup(
     terminal: &mut TerminalSession,
     state: &mut TuiState,
@@ -69,8 +99,7 @@ pub(super) async fn run_provider_setup(
 ) -> Result<Option<TuiPreferences>, CliError> {
     open_setup_provider_manager(state, provider_management)?;
     let (discovery_tx, mut discovery_rx) = mpsc::channel(2);
-    let mut discovery_generation = 0_u64;
-    let mut discovery_token: Option<CancellationToken> = None;
+    let mut discovery = SetupDiscoveryState::new(discovery_tx);
 
     loop {
         terminal
@@ -128,11 +157,11 @@ pub(super) async fn run_provider_setup(
                         match action {
                             ProviderOverlayAction::Consumed | ProviderOverlayAction::Back => {}
                             ProviderOverlayAction::OpenProviderManager => {
-                                cancel_setup_discovery(&mut discovery_token);
+                                discovery.cancel();
                                 open_setup_provider_manager(state, provider_management)?;
                             }
                             ProviderOverlayAction::OpenProviderForm => {
-                                cancel_setup_discovery(&mut discovery_token);
+                                discovery.cancel();
                                 let used = provider_management
                                     .profiles()
                                     .map_err(crate::cli_error::unexpected)?
@@ -144,7 +173,7 @@ pub(super) async fn run_provider_setup(
                                 state.open_provider_form(alias.as_str().to_owned(), used);
                             }
                             ProviderOverlayAction::OpenProviderEditor(alias) => {
-                                cancel_setup_discovery(&mut discovery_token);
+                                discovery.cancel();
                                 let alias = ProviderAlias::new(&alias)
                                     .map_err(crate::cli_error::unexpected)?;
                                 let editable = match provider_management.editable_provider(&alias) {
@@ -181,14 +210,12 @@ pub(super) async fn run_provider_setup(
                                     state,
                                     provider_management,
                                     &alias,
-                                    &discovery_tx,
-                                    &mut discovery_generation,
-                                    &mut discovery_token,
+                                    &mut discovery,
                                 )
                                 .await?;
                             }
                             ProviderOverlayAction::BackToProviderForm => {
-                                cancel_setup_discovery(&mut discovery_token);
+                                discovery.cancel();
                                 state.back_overlay();
                             }
                             ProviderOverlayAction::CopyApiKey => {
@@ -232,7 +259,7 @@ pub(super) async fn run_provider_setup(
                                 original_alias,
                                 values,
                             } => {
-                                cancel_setup_discovery(&mut discovery_token);
+                                discovery.cancel();
                                 let draft = match controller::provider_discovery_draft(
                                     original_alias.as_deref(),
                                     &values,
@@ -268,9 +295,7 @@ pub(super) async fn run_provider_setup(
                                     is_anthropic,
                                     draft,
                                     provider_management.clone(),
-                                    &discovery_tx,
-                                    &mut discovery_generation,
-                                    &mut discovery_token,
+                                    &mut discovery,
                                 );
                             }
                             ProviderOverlayAction::RefreshFormModels => {
@@ -302,9 +327,7 @@ pub(super) async fn run_provider_setup(
                                     is_anthropic,
                                     draft,
                                     provider_management.clone(),
-                                    &discovery_tx,
-                                    &mut discovery_generation,
-                                    &mut discovery_token,
+                                    &mut discovery,
                                 );
                             }
                             ProviderOverlayAction::DeleteProvider(alias) => {
@@ -389,7 +412,7 @@ pub(super) async fn run_provider_setup(
                                     .save(&preferences)
                                     .await
                                     .map_err(crate::cli_error::unexpected)?;
-                                cancel_setup_discovery(&mut discovery_token);
+                                discovery.cancel();
                                 return Ok(Some(preferences));
                             }
                             ProviderOverlayAction::SelectModel {
@@ -424,7 +447,7 @@ pub(super) async fn run_provider_setup(
                                     .save(&preferences)
                                     .await
                                     .map_err(crate::cli_error::unexpected)?;
-                                cancel_setup_discovery(&mut discovery_token);
+                                discovery.cancel();
                                 return Ok(Some(preferences));
                             }
                             ProviderOverlayAction::SelectReasoning {
@@ -433,7 +456,7 @@ pub(super) async fn run_provider_setup(
                                 target: ModelPickerTarget::ProviderForm,
                                 ..
                             } => {
-                                cancel_setup_discovery(&mut discovery_token);
+                                discovery.cancel();
                                 if !state.select_provider_form_model_with_reasoning(
                                     &model,
                                     reasoning_effort.as_str(),
@@ -465,7 +488,7 @@ pub(super) async fn run_provider_setup(
             }
             completion = discovery_rx.recv() => {
                 if let Some(completion) = completion
-                    && completion.generation == discovery_generation
+                    && completion.generation == discovery.generation
                 {
                     state.update_model_picker(&completion.alias, completion.result);
                 }
@@ -527,9 +550,7 @@ async fn open_setup_model_picker(
     state: &mut TuiState,
     provider_management: &ProviderManagementService,
     alias: &str,
-    discovery_tx: &mpsc::Sender<SetupDiscovery>,
-    discovery_generation: &mut u64,
-    discovery_token: &mut Option<CancellationToken>,
+    discovery: &mut SetupDiscoveryState,
 ) -> Result<(), CliError> {
     let alias = ProviderAlias::new(alias).map_err(crate::cli_error::unexpected)?;
     let profile = provider_management
@@ -556,13 +577,8 @@ async fn open_setup_model_picker(
         profile.display_name().to_owned(),
         initial_models,
     );
-    cancel_setup_discovery(discovery_token);
-    *discovery_generation = discovery_generation.wrapping_add(1);
-    let generation = *discovery_generation;
-    let token = CancellationToken::new();
-    *discovery_token = Some(token.clone());
+    let (generation, token, sender) = discovery.begin();
     let service = provider_management.clone();
-    let sender = discovery_tx.clone();
     tokio::spawn(async move {
         let alias_text = alias.as_str().to_owned();
         let result = service
@@ -594,16 +610,9 @@ fn start_setup_form_discovery(
     is_anthropic: bool,
     draft: ProviderDiscoveryDraft,
     provider_management: ProviderManagementService,
-    discovery_tx: &mpsc::Sender<SetupDiscovery>,
-    discovery_generation: &mut u64,
-    discovery_token: &mut Option<CancellationToken>,
+    discovery: &mut SetupDiscoveryState,
 ) {
-    cancel_setup_discovery(discovery_token);
-    *discovery_generation = discovery_generation.wrapping_add(1);
-    let generation = *discovery_generation;
-    let token = CancellationToken::new();
-    *discovery_token = Some(token.clone());
-    let sender = discovery_tx.clone();
+    let (generation, token, sender) = discovery.begin();
     tokio::spawn(async move {
         let result = provider_management
             .discover_from_draft(draft, token)
@@ -618,12 +627,6 @@ fn start_setup_form_discovery(
             })
             .await;
     });
-}
-
-fn cancel_setup_discovery(token: &mut Option<CancellationToken>) {
-    if let Some(token) = token.take() {
-        token.cancel();
-    }
 }
 
 #[cfg(test)]

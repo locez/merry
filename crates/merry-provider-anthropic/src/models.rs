@@ -79,7 +79,12 @@ impl ModelCatalogProvider for AnthropicProvider {
                             ),
                         )
                     })?;
-                    models.push(ModelCatalogEntry::new(id, model.owned_by.as_deref())?);
+                    let owner = model
+                        .owned_by
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|owner| !owner.is_empty());
+                    models.push(ModelCatalogEntry::new(id, owner)?);
                 }
                 if !page.has_more {
                     return Ok(ModelCatalog::new(models));
@@ -290,11 +295,11 @@ mod tests {
     #[tokio::test]
     async fn lists_single_page_compatible_models_without_has_more_and_dedups_v1_suffix() {
         let page = Arc::new(
-            br#"{"object":"list","data":[{"id":"anthropic/claude-sonnet-4","owned_by":"openrouter"}]}"#
+            br#"{"object":"list","data":[{"id":"anthropic/claude-sonnet-4","owned_by":"openrouter"},{"id":"deepseek-v4-pro","owned_by":"   "}]}"#
                 .to_vec(),
         );
         let (base_url, requests) = serve_pages(vec![("200 OK", page)]).await;
-        let provider = provider_for(&format!("{base_url}/zen/v1"));
+        let provider = provider_for(&format!("{base_url}/zen/v1///"));
 
         let catalog = provider
             .list_models(CancellationToken::new())
@@ -303,12 +308,14 @@ mod tests {
         let requests = requests.await.expect("requests should be captured");
 
         assert!(requests[0].starts_with("GET /zen/v1/models HTTP/1.1\r\n"));
-        assert_eq!(catalog.models().len(), 1);
+        assert_eq!(catalog.models().len(), 2);
         assert_eq!(
             catalog.models()[0].id().as_str(),
             "anthropic/claude-sonnet-4"
         );
         assert_eq!(catalog.models()[0].owner(), Some("openrouter"));
+        assert_eq!(catalog.models()[1].id().as_str(), "deepseek-v4-pro");
+        assert_eq!(catalog.models()[1].owner(), None);
     }
 
     #[tokio::test]

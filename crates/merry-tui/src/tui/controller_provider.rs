@@ -861,13 +861,24 @@ pub(super) async fn load_form_seed_models(
     values: &ProviderFormValues,
 ) -> Result<Vec<ModelListItem>, CliError> {
     let cached = match original_alias.and_then(|alias| ProviderAlias::new(alias).ok()) {
-        Some(alias) => provider_management
-            .load_model_cache(&alias)
-            .await
-            .map_err(unexpected)?
-            .map(model_list_items)
-            .unwrap_or_default(),
-        None => Vec::new(),
+        Some(alias)
+            if provider_management
+                .editable_provider(&alias)
+                .ok()
+                .is_some_and(|saved| {
+                    saved.kind == values.kind
+                        && saved.base_url.trim().trim_end_matches('/')
+                            == values.base_url.trim().trim_end_matches('/')
+                }) =>
+        {
+            provider_management
+                .load_model_cache(&alias)
+                .await
+                .map_err(unexpected)?
+                .map(model_list_items)
+                .unwrap_or_default()
+        }
+        _ => Vec::new(),
     };
     let form_model = values.model.trim();
     let valid_form_model = (!form_model.is_empty()
@@ -894,7 +905,7 @@ pub(super) fn map_catalog_discovery_error(
 ) -> ModelDiscoveryFailure {
     if error.kind() == merry::providers::ModelCatalogErrorKind::Unsupported {
         let notice = if is_anthropic {
-            "No /v1/models here — type a model ID, or use an OpenAI endpoint for discovery"
+            "No /v1/models — type a model ID, or use an OpenAI endpoint"
         } else {
             "No /models on this endpoint — type a model ID and press Enter"
         };
@@ -929,3 +940,7 @@ fn model_list_items(catalog: merry::providers::ModelCatalog) -> Vec<ModelListIte
         .map(|model| ModelListItem::new(model.id().as_str(), model.owner()))
         .collect()
 }
+
+#[cfg(test)]
+#[path = "controller_provider/tests.rs"]
+mod tests;
