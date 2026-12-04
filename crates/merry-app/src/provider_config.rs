@@ -275,10 +275,17 @@ fn provider_handles(
 /// Builds a [`CodingSubagentsConfig`] by combining built-in roles, project
 /// `.merry/roles/*.toml` files, user `[subagents.default]` / `[subagents.roles.*]`
 /// config overrides, and `[subagents.toggle]` flags.
+///
+/// `workspace_writable` carries the resolved workspace trust decision. An
+/// untrusted (read-only) workspace skips project-local `.merry/roles/*.toml`
+/// discovery entirely, mirroring how `AGENTS.md` stays unloaded in
+/// `merry-coding`'s runtime. User-owned `[subagents.roles.*]` and
+/// `[subagents.toggle]` layers keep working in both cases.
 pub fn build_coding_subagents_config(
     merry_config: Option<&MerryConfig>,
     subagents: &SubagentsConfig,
     workspace_root: &Path,
+    workspace_writable: bool,
     runtime_controlled: bool,
     map_usage_error: fn(String) -> CliError,
 ) -> Result<CodingSubagentsConfig, CliError> {
@@ -310,9 +317,14 @@ pub fn build_coding_subagents_config(
     let mut limits = subagents.limits();
     let mut highest_turns = limits.max_model_turns();
 
-    // Layer 1: project-local `.merry/roles/*.toml`
-    let project_roles = load_project_subagent_roles(workspace_root, merry_config)
-        .map_err(|error| map_usage_error(error.to_string()))?;
+    // Layer 1: project-local `.merry/roles/*.toml`. Repository-controlled role
+    // files stay undiscovered and unparsed while workspace trust is declined.
+    let project_roles = if workspace_writable {
+        load_project_subagent_roles(workspace_root, merry_config)
+            .map_err(|error| map_usage_error(error.to_string()))?
+    } else {
+        BTreeMap::new()
+    };
     for (name, role_cfg) in project_roles {
         if let Some(turns) = role_cfg.max_model_turns {
             highest_turns = highest_turns.max(turns);
@@ -351,9 +363,32 @@ pub fn build_coding_subagents_config(
     }
 
     // Layer 3: `[subagents.toggle]`
-    catalog
-        .apply_toggles(subagents.toggle())
-        .map_err(|error| map_usage_error(error.to_string()))?;
+    if workspace_writable {
+        catalog
+            .apply_toggles(subagents.toggle())
+            .map_err(|error| map_usage_error(error.to_string()))?;
+    } else {
+        // A toggle naming a skipped project role has nothing to disable, and
+        // `apply_toggles` rejects unknown names. `[subagents.toggle]` is
+        // written automatically by TUI Settings, so a stale entry naming a
+        // repository-owned role must not fail a read-only session. Dropped
+        // entries are recorded as structured warnings when file logging is on.
+        let mut known: BTreeMap<String, bool> = BTreeMap::new();
+        for (name, enabled) in subagents.toggle() {
+            if catalog.role(name).is_some() {
+                known.insert(name.clone(), *enabled);
+            } else {
+                tracing::warn!(
+                    event = "subagents.toggle.skipped",
+                    role = %name,
+                    "skipping subagent toggle naming a role unavailable in a read-only workspace"
+                );
+            }
+        }
+        catalog
+            .apply_toggles(&known)
+            .map_err(|error| map_usage_error(error.to_string()))?;
+    }
 
     if highest_turns > limits.max_model_turns() {
         limits = limits
@@ -490,6 +525,9 @@ struct ProviderHandles {
     inference: Arc<dyn ModelProvider>,
     model_catalog: Arc<dyn ModelCatalogProvider>,
 }
+
+#[cfg(test)]
+mod subagent_tests;
 
 #[cfg(test)]
 mod tests {

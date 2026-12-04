@@ -264,6 +264,7 @@ pub(crate) async fn start_tui_runtime_session(
         merry_config,
         &subagents,
         &workspace_root,
+        workspace_writable,
         true,
         usage_error,
     )?;
