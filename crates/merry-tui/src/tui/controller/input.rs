@@ -261,7 +261,7 @@ fn handle_key_event_inner(key: KeyEvent, state: &mut TuiState) -> ControllerEffe
         match key.code {
             KeyCode::Enter if slash_completion => {
                 state.accept_completion();
-                if input_is_known_slash(state) {
+                if input_is_auto_submittable_slash(state) {
                     return handle_key_action(KeyAction::Submit, state);
                 }
                 return ControllerEffect::None;
@@ -376,11 +376,12 @@ pub(super) fn preferences_effect(
     }
 }
 
-pub(super) fn input_is_known_slash(state: &TuiState) -> bool {
+pub(super) fn input_is_auto_submittable_slash(state: &TuiState) -> bool {
     state.plain_input_text().is_some_and(|text| {
         matches!(
             crate::tui::command::match_slash_input(text),
-            crate::tui::command::SlashCommandMatch::Known(_, None)
+            crate::tui::command::SlashCommandMatch::Known(command, None)
+                if !command.requires_args()
         )
     })
 }

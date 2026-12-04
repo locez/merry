@@ -33,8 +33,11 @@ pub enum TuiSessionListError {
     },
 }
 
+/// Persisted picker metadata stored in each session's `meta.json`.
+///
+/// Unknown fields are intentionally ignored during deserialization so sessions
+/// written by newer Merry versions remain readable across upgrades/downgrades.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TuiSessionMetadata {
     pub session_id: SessionId,
     pub workspace_root: PathBuf,
@@ -244,11 +247,28 @@ impl TuiSessionStore {
                 continue;
             }
             let meta_path = entry.path().join(META_FILE);
-            let metadata = match fs::read(&meta_path) {
-                Ok(bytes) => serde_json::from_slice::<TuiSessionMetadata>(&bytes)
-                    .map_err(|source| json_error(&meta_path, source))?,
+            let bytes = match fs::read(&meta_path) {
+                Ok(bytes) => bytes,
                 Err(source) if source.kind() == io::ErrorKind::NotFound => continue,
-                Err(source) => return Err(io_error(meta_path, source)),
+                Err(source) => {
+                    tracing::warn!(
+                        path = %meta_path.display(),
+                        error = %source,
+                        "skipping unreadable session metadata"
+                    );
+                    continue;
+                }
+            };
+            let metadata = match serde_json::from_slice::<TuiSessionMetadata>(&bytes) {
+                Ok(metadata) => metadata,
+                Err(source) => {
+                    tracing::warn!(
+                        path = %meta_path.display(),
+                        error = %source,
+                        "skipping invalid session metadata"
+                    );
+                    continue;
+                }
             };
             sessions.push(metadata);
         }
@@ -498,6 +518,54 @@ mod tests {
                 .map(|item| item.session_id.as_str())
                 .collect::<Vec<_>>(),
             vec!["ws-b", "ws-a"]
+        );
+    }
+
+    #[test]
+    fn metadata_ignores_unknown_future_fields_and_all_sessions_skips_corrupt_entries() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = TuiSessionStore::new(temp.path().to_path_buf());
+
+        let future_id = session_id("future-meta");
+        write_state_placeholder(&store, &future_id);
+        fs::write(
+            store.metadata_path(&future_id),
+            r#"{
+                "session_id": "future-meta",
+                "workspace_root": "/repo-future",
+                "created_at_unix_ms": 100,
+                "last_active_at_unix_ms": 200,
+                "topic": "Forward compatible",
+                "topic_custom": true,
+                "model": "gpt-test",
+                "reasoning_effort": null,
+                "headless": false,
+                "future_flag": true,
+                "future_object": {"nested": [1, 2, 3]}
+            }"#,
+        )
+        .expect("future metadata writes");
+
+        let corrupt_id = session_id("corrupt-meta");
+        write_state_placeholder(&store, &corrupt_id);
+        fs::write(store.metadata_path(&corrupt_id), "{ not valid json")
+            .expect("corrupt metadata writes");
+
+        let loaded = store
+            .read_metadata(&future_id)
+            .expect("future metadata should deserialize")
+            .expect("future metadata exists");
+        assert_eq!(loaded.topic.as_deref(), Some("Forward compatible"));
+        assert!(loaded.topic_custom);
+
+        let all = store
+            .all_sessions()
+            .expect("corrupt single session must not break all_sessions");
+        assert_eq!(
+            all.iter()
+                .map(|item| item.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["future-meta"]
         );
     }
 }

@@ -33,6 +33,13 @@ pub(crate) enum PaletteCommand {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlashArgs {
+    None,
+    Optional(&'static str),
+    Required(&'static str),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CommandSpec {
     pub(crate) command: PaletteCommand,
     pub(crate) category: &'static str,
@@ -42,7 +49,7 @@ pub(crate) struct CommandSpec {
     slash_name: Option<&'static str>,
     slash_aliases: &'static [&'static str],
     slash_description: Option<&'static str>,
-    arg_hint: Option<&'static str>,
+    slash_args: SlashArgs,
 }
 
 impl CommandSpec {
@@ -61,7 +68,7 @@ impl CommandSpec {
             slash_name: None,
             slash_aliases: &[],
             slash_description: None,
-            arg_hint: None,
+            slash_args: SlashArgs::None,
         }
     }
 
@@ -87,10 +94,18 @@ impl CommandSpec {
         arg_hint: &'static str,
         description: &'static str,
     ) -> Self {
-        self.slash_name = Some(name);
-        self.slash_description = Some(description);
-        self.arg_hint = Some(arg_hint);
-        self
+        self.slash_args = SlashArgs::Optional(arg_hint);
+        self.with_slash(name, description)
+    }
+
+    const fn with_slash_required_args(
+        mut self,
+        name: &'static str,
+        arg_hint: &'static str,
+        description: &'static str,
+    ) -> Self {
+        self.slash_args = SlashArgs::Required(arg_hint);
+        self.with_slash(name, description)
     }
 
     pub(crate) const fn show_in_palette(&self) -> bool {
@@ -116,11 +131,18 @@ impl CommandSpec {
     }
 
     pub(crate) const fn arg_hint(&self) -> Option<&'static str> {
-        self.arg_hint
+        match self.slash_args {
+            SlashArgs::None => None,
+            SlashArgs::Optional(hint) | SlashArgs::Required(hint) => Some(hint),
+        }
     }
 
     pub(crate) const fn accepts_args(&self) -> bool {
-        self.arg_hint.is_some()
+        !matches!(self.slash_args, SlashArgs::None)
+    }
+
+    pub(crate) const fn requires_args(&self) -> bool {
+        matches!(self.slash_args, SlashArgs::Required(_))
     }
 }
 
@@ -211,7 +233,7 @@ const COMMANDS: &[CommandSpec] = &[
         "Rename session",
         None,
     )
-    .with_slash_args("rename", "<title>", "Rename the current session"),
+    .with_slash_required_args("rename", "<title>", "Rename the current session"),
     CommandSpec::new(
         PaletteCommand::CompactContext,
         "Session",
@@ -355,27 +377,46 @@ pub(crate) fn find_slash_matches(query: &str) -> Vec<&'static CommandSpec> {
 }
 
 pub(crate) fn match_slash_input(input: &str) -> SlashCommandMatch<'_> {
-    if input.contains(['\n', '\r']) {
+    let trimmed = input.trim_end();
+    if trimmed.contains(['\n', '\r']) {
         return SlashCommandMatch::NotCommand;
     }
-    let Some(rest) = input.trim_end().strip_prefix('/') else {
+    let (rest, fullwidth_prefix) = if let Some(rest) = trimmed.strip_prefix('/') {
+        (rest, false)
+    } else if let Some(rest) = trimmed.strip_prefix('／') {
+        (rest, true)
+    } else {
         return SlashCommandMatch::NotCommand;
     };
-    let name_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-    let name = &rest[..name_end];
-    if !name
+    let token_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    let token = &rest[..token_end];
+    let ascii_name_end = token
+        .find(|character: char| {
+            !(character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
+        })
+        .unwrap_or(token.len());
+    let (name, arguments, known_only) = if ascii_name_end == token.len() {
+        (token, rest[token_end..].trim(), fullwidth_prefix)
+    } else if token[ascii_name_end..]
         .chars()
-        .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
+        .next()
+        .is_some_and(|ch| !ch.is_ascii())
     {
+        (
+            &token[..ascii_name_end],
+            rest[ascii_name_end..].trim(),
+            true,
+        )
+    } else {
         return SlashCommandMatch::NotCommand;
-    }
-    let arguments = rest[name_end..].trim();
+    };
     match (find_slash_exact(name), arguments.is_empty()) {
         (Some(command), true) => SlashCommandMatch::Known(command, None),
         (Some(command), false) if command.accepts_args() => {
             SlashCommandMatch::Known(command, Some(arguments))
         }
         (Some(_), false) => SlashCommandMatch::ArgumentsNotSupported(name),
+        (None, _) if known_only => SlashCommandMatch::NotCommand,
         (None, _) => SlashCommandMatch::Unknown(name),
     }
 }
@@ -607,6 +648,40 @@ mod tests {
         assert_eq!(match_slash_input("/tmp"), SlashCommandMatch::Unknown("tmp"));
         assert_eq!(
             match_slash_input("/save\nexplain why"),
+            SlashCommandMatch::NotCommand
+        );
+        assert!(matches!(
+            match_slash_input("/rename 只读\n"),
+            SlashCommandMatch::Known(command, Some("只读"))
+                if command.command == PaletteCommand::RenameSession
+        ));
+        assert!(matches!(
+            match_slash_input("/rename 只读\r\n  "),
+            SlashCommandMatch::Known(command, Some("只读"))
+                if command.command == PaletteCommand::RenameSession
+        ));
+        assert!(matches!(
+            match_slash_input("/rename只读"),
+            SlashCommandMatch::Known(command, Some("只读"))
+                if command.command == PaletteCommand::RenameSession
+        ));
+        assert!(matches!(
+            match_slash_input("／rename 只读"),
+            SlashCommandMatch::Known(command, Some("只读"))
+                if command.command == PaletteCommand::RenameSession
+        ));
+        assert!(matches!(
+            match_slash_input("／rename只读"),
+            SlashCommandMatch::Known(command, Some("只读"))
+                if command.command == PaletteCommand::RenameSession
+        ));
+        assert_eq!(
+            match_slash_input("/save只读"),
+            SlashCommandMatch::ArgumentsNotSupported("save")
+        );
+        assert_eq!(match_slash_input("／你好"), SlashCommandMatch::NotCommand);
+        assert_eq!(
+            match_slash_input(" /rename 只读"),
             SlashCommandMatch::NotCommand
         );
     }

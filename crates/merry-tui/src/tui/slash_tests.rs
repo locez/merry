@@ -237,6 +237,29 @@ fn enter_executes_a_slash_completion_once_while_tab_only_completes() {
         ),
         ControllerEffect::Interrupt
     );
+
+    // Commands with required arguments (e.g. `/rename <title>`) complete on Enter
+    // instead of firing immediately with empty arguments.
+    let mut rename_complete = state();
+    rename_complete.insert_input_str("/ren");
+    assert_eq!(
+        handle_key_event(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut rename_complete,
+        ),
+        ControllerEffect::None
+    );
+    assert_eq!(rename_complete.input_text(), "/rename ");
+    assert!(rename_complete.completion_menu().is_none());
+    rename_complete.insert_input_str("只读");
+    assert_eq!(
+        handle_key_event(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut rename_complete,
+        ),
+        ControllerEffect::RenameSession("只读".to_owned())
+    );
+    assert_eq!(rename_complete.input_text(), "");
 }
 
 #[test]
@@ -905,12 +928,21 @@ fn new_resume_and_compact_slash_commands_respect_run_state_and_aliases() {
         ControllerEffect::ResumeSession
     );
 
-    let mut rename_with_title = state();
-    rename_with_title.insert_input_str("/rename Custom UI Redesign");
-    assert_eq!(
-        handle_key_action(KeyAction::Submit, &mut rename_with_title),
-        ControllerEffect::RenameSession("Custom UI Redesign".to_owned())
-    );
+    for (input, expected) in [
+        ("/rename Custom UI Redesign", "Custom UI Redesign"),
+        ("/rename 只读\n", "只读"),
+        ("/rename只读", "只读"),
+        ("／rename 只读", "只读"),
+    ] {
+        let mut rename_with_title = state();
+        rename_with_title.set_run_state(InteractiveRunState::RunningModel);
+        rename_with_title.insert_input_str(input);
+        assert_eq!(
+            handle_key_action(KeyAction::Submit, &mut rename_with_title),
+            ControllerEffect::RenameSession(expected.to_owned()),
+            "input {input:?} must rename instead of submitting as a query"
+        );
+    }
 
     let mut rename_empty = state().with_session_topic(Some("Existing title".to_owned()));
     rename_empty.insert_input_str("/rename");

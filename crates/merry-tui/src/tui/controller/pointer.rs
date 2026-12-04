@@ -1,7 +1,7 @@
 //! Pointer, click, and mouse-wheel translation for the TUI controller.
 
 use super::input::{
-    commit_pending_edit_effect, handle_key_action, input_is_known_slash, press_overlay,
+    commit_pending_edit_effect, handle_key_action, input_is_auto_submittable_slash, press_overlay,
 };
 use crate::tui::{
     click_target::{OverlayPointer, PointerTarget, StatusAction, pointer_target},
@@ -543,7 +543,7 @@ fn accept_completion_at(
         return ControllerEffect::None;
     }
     state.accept_completion();
-    if slash && input_is_known_slash(state) {
+    if slash && input_is_auto_submittable_slash(state) {
         handle_key_action(KeyAction::Submit, state)
     } else {
         ControllerEffect::None
