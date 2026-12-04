@@ -9,7 +9,7 @@ use crate::{
         overlay_render,
         render::composer::{completion_lines, composer_inner_columns, pane_heights, render_input},
         state::TuiState,
-        status::build_header_layout,
+        status::build_header_layout_for_state,
         text_wrap::semantic_style,
         theme::SemanticColor,
     },
@@ -187,20 +187,7 @@ fn render_header(frame: &mut Frame<'_>, state: &TuiState, region: Rect) {
     if region.is_empty() {
         return;
     }
-    let model = state.model_display_label();
-    let rate = state.output_rate_label();
-    let layout = build_header_layout(
-        crate::tui::status::HeaderInputs {
-            workspace: state.workspace_root(),
-            topic: state.session_topic(),
-            model: &model,
-            usage: state.usage(),
-            rate: &rate,
-            active_run: state.is_active_run(),
-            configured_items: state.header_items(),
-        },
-        region.width,
-    );
+    let layout = build_header_layout_for_state(state, region.width);
     let bg_style = header_background_style(state);
     let sep_style = semantic_style(state, SemanticColor::Muted).patch(bg_style);
     let mut spans = Vec::new();

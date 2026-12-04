@@ -1,14 +1,17 @@
 use crate::config::HeaderItemKind;
 use crate::tui::theme::SemanticColor;
 use merry::events::{ContextWindowSource, SessionUsage};
-use std::path::Path;
+use std::ffi::OsStr;
+use std::path::{Component, Path};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub(crate) const HEADER_BRAND_MARK: &str = crate::tui::glyphs::BRAND_PAW;
-const BRAND_AND_SEPARATORS_WIDTH: usize = 11;
-const MIN_WORKSPACE_WIDTH: usize = 8;
+/// Upper bound on the width reserved for the workspace label before the model
+/// segment claims the remaining header space; sized to cover typical
+/// fish-style abbreviated paths such as `~/W/merry`.
+const MIN_WORKSPACE_WIDTH: usize = 10;
 const MIN_TOPIC_WIDTH: usize = 6;
-const MAX_TOPIC_WIDTH: usize = 28;
+pub(crate) const MAX_TOPIC_WIDTH: usize = 28;
 
 /// A styled segment produced for the configurable top header bar.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,9 +33,12 @@ pub(crate) struct HeaderLayout {
 }
 
 /// Inputs used to resolve the top header bar segments and clickable model range.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct HeaderInputs<'a> {
     pub(crate) workspace: &'a Path,
+    /// User home directory used to collapse the workspace path to a
+    /// fish-style `~`-prefixed abbreviation on narrow widths.
+    pub(crate) home: Option<&'a Path>,
     pub(crate) topic: Option<&'a str>,
     pub(crate) model: &'a str,
     pub(crate) usage: Option<&'a SessionUsage>,
@@ -41,11 +47,35 @@ pub(crate) struct HeaderInputs<'a> {
     pub(crate) configured_items: &'a [HeaderItemKind],
 }
 
+/// Builds the top header layout from `state` so rendering and pointer hit-testing
+/// always compute identical segments and model bounds.
+pub(crate) fn build_header_layout_for_state(
+    state: &crate::tui::state::TuiState,
+    width: u16,
+) -> HeaderLayout {
+    let model = state.model_display_label();
+    let rate = state.output_rate_label();
+    build_header_layout(
+        HeaderInputs {
+            workspace: state.workspace_root(),
+            home: state.home_dir(),
+            topic: state.session_topic(),
+            model: &model,
+            usage: state.usage(),
+            rate: &rate,
+            active_run: state.is_active_run(),
+            configured_items: state.header_items(),
+        },
+        width,
+    )
+}
+
 /// Builds the configurable header segments with semantic coloring and graceful
 /// narrow-width degradation while tracking the exact clickable model range.
 pub(crate) fn build_header_layout(inputs: HeaderInputs<'_>, width: u16) -> HeaderLayout {
     let HeaderInputs {
         workspace,
+        home,
         topic,
         model,
         usage,
@@ -88,12 +118,16 @@ pub(crate) fn build_header_layout(inputs: HeaderInputs<'_>, width: u16) -> Heade
         })
         .collect();
 
-    let workspace_raw = workspace.display().to_string();
-    let min_ws = if want_workspace {
-        display_width(&workspace_raw).min(MIN_WORKSPACE_WIDTH)
-    } else {
-        0
-    };
+    let workspace_labels = want_workspace.then(|| {
+        let raw = workspace.display().to_string();
+        // The fish-style abbreviated form is the compact fallback on narrow
+        // widths; reserve room for it before the model claims the rest.
+        let abbrev = abbreviate_workspace(workspace, home);
+        (raw, abbrev)
+    });
+    let min_ws = workspace_labels.as_ref().map_or(0, |(_, abbrev)| {
+        display_width(abbrev).min(MIN_WORKSPACE_WIDTH)
+    });
     let desired_topic = topic_raw
         .filter(|_| want_topic)
         .map_or(0, |value| display_width(value).min(MAX_TOPIC_WIDTH));
@@ -173,25 +207,28 @@ pub(crate) fn build_header_layout(inputs: HeaderInputs<'_>, width: u16) -> Heade
         None
     };
 
-    let (ws_text, model_text) = match (want_workspace, want_model) {
-        (true, true) => {
+    let (ws_text, model_text) = match (workspace_labels.as_ref(), want_model) {
+        (Some((workspace_raw, workspace_abbrev)), true) => {
             let budget = remaining_left.saturating_sub(4);
             let reserved_ws = budget.min(min_ws);
             let model_budget = budget.saturating_sub(reserved_ws).min(model_width);
             let fitted_model = compact_middle(model, model_budget);
             let ws_budget = budget.saturating_sub(display_width(&fitted_model));
-            let fitted_ws = compact_middle(&workspace_raw, ws_budget);
+            let fitted_ws = fit_workspace(workspace_raw, workspace_abbrev, ws_budget);
             (Some(fitted_ws), Some(fitted_model))
         }
-        (true, false) => {
+        (Some((workspace_raw, workspace_abbrev)), false) => {
             let budget = remaining_left.saturating_sub(2);
-            (Some(compact_middle(&workspace_raw, budget)), None)
+            (
+                Some(fit_workspace(workspace_raw, workspace_abbrev, budget)),
+                None,
+            )
         }
-        (false, true) => {
+        (None, true) => {
             let budget = remaining_left.saturating_sub(2);
             (None, Some(compact_middle(model, budget)))
         }
-        (false, false) => (None, None),
+        (None, false) => (None, None),
     };
 
     if let Some(ws) = ws_text
@@ -410,89 +447,17 @@ fn telemetry_display_width(segments: &[HeaderSegment]) -> usize {
 }
 
 pub(crate) fn format_session_usage_full(usage: Option<&SessionUsage>, rate: &str) -> String {
-    usage
-        .map(|usage| format_session_usage(usage, rate))
-        .unwrap_or_else(|| SessionUsageDisplay::unavailable(rate))
-        .full
+    usage.map_or_else(
+        || format!("usage - · {rate}"),
+        |usage| format_session_usage(usage, rate),
+    )
 }
 
-#[allow(dead_code)]
-pub(crate) fn format_header_status_parts(
-    workspace: &Path,
-    model: &str,
-    usage: Option<&SessionUsage>,
-    rate: &str,
-    width: u16,
-) -> [String; 3] {
-    let workspace = workspace.display().to_string();
-    let usage = usage
-        .map(|usage| format_session_usage(usage, rate))
-        .unwrap_or_else(|| SessionUsageDisplay::unavailable(rate));
-    let width = usize::from(width);
-    let minimum_workspace_width = display_width(&workspace).min(MIN_WORKSPACE_WIDTH);
-    let model_width = display_width(model);
-    let usage = usage
-        .variants()
-        .find(|candidate| {
-            BRAND_AND_SEPARATORS_WIDTH
-                + minimum_workspace_width
-                + model_width
-                + display_width(candidate)
-                <= width
-        })
-        .unwrap_or(usage.minimal.as_str())
-        .to_owned();
-
-    let remaining = width.saturating_sub(BRAND_AND_SEPARATORS_WIDTH + display_width(&usage));
-    let reserved_workspace = remaining.min(minimum_workspace_width);
-    let model_budget = remaining
-        .saturating_sub(reserved_workspace)
-        .min(model_width);
-    let model = compact_middle(model, model_budget);
-    let workspace_budget = remaining.saturating_sub(display_width(&model));
-    let workspace = compact_middle(&workspace, workspace_budget);
-
-    [workspace, model, usage]
-}
-
-struct SessionUsageDisplay {
-    full: String,
-    medium: String,
-    compact: String,
-    minimal: String,
-}
-
-impl SessionUsageDisplay {
-    fn unavailable(rate: &str) -> Self {
-        Self {
-            full: format!("usage - · {rate}"),
-            medium: format!("usage - · {rate}"),
-            compact: format!("usage - · {rate}"),
-            minimal: "usage -".to_owned(),
-        }
-    }
-
-    fn variants(&self) -> impl Iterator<Item = &str> {
-        [
-            self.full.as_str(),
-            self.medium.as_str(),
-            self.compact.as_str(),
-            self.minimal.as_str(),
-        ]
-        .into_iter()
-    }
-}
-
-fn format_session_usage(usage: &SessionUsage, rate: &str) -> SessionUsageDisplay {
+fn format_session_usage(usage: &SessionUsage, rate: &str) -> String {
     let minimal = format_context_pressure(usage);
-    let compact = format!("{minimal} · {rate}");
     let cache = format_cache_ratio(usage.last.input_tokens(), usage.last.cached_input_tokens());
-    let medium = cache.as_ref().map_or_else(
-        || compact.clone(),
-        |cache| format!("{minimal} · {cache} · {rate}"),
-    );
 
-    let mut context_parts = vec![minimal.clone()];
+    let mut context_parts = vec![minimal];
     if let Some(context) = usage.context {
         context_parts.push(format!(
             "win {} {}",
@@ -503,20 +468,13 @@ fn format_session_usage(usage: &SessionUsage, rate: &str) -> SessionUsageDisplay
     if let Some(cache) = cache {
         context_parts.push(cache);
     }
-    let full = format!(
+    format!(
         "{} | last in {} out {} | total {} tok | {rate}",
         context_parts.join(" · "),
         format_token_count(usage.last.input_tokens()),
         format_token_count(usage.last.output_tokens()),
         format_token_count(usage.total.total_tokens())
-    );
-
-    SessionUsageDisplay {
-        full,
-        medium,
-        compact,
-        minimal,
-    }
+    )
 }
 
 fn format_context_pressure(usage: &SessionUsage) -> String {
@@ -564,6 +522,77 @@ fn context_window_source_label(source: ContextWindowSource) -> &'static str {
         ContextWindowSource::BundledCatalog => "catalog",
         ContextWindowSource::Fallback => "fallback",
     }
+}
+
+/// Chooses the most specific workspace label that fits `budget`: the full
+/// path when it fits, otherwise the fish-style abbreviated form, otherwise
+/// the abbreviated form center-truncated.
+fn fit_workspace(raw: &str, abbreviated: &str, budget: usize) -> String {
+    if display_width(raw) <= budget {
+        return raw.to_owned();
+    }
+    if display_width(abbreviated) <= budget {
+        return abbreviated.to_owned();
+    }
+    compact_middle(abbreviated, budget)
+}
+
+/// Renders a fish-style compact display form of `workspace`: a non-root home
+/// directory collapses to `~`, every directory component except the last
+/// collapses to its first character (hidden components keep their leading dots
+/// plus one visible character), and the final component is never shortened.
+/// With home `/home/alice`: `/home/alice/WorkSpace/merry` -> `~/W/merry`,
+/// `/usr/local/share` -> `/u/l/share`.
+pub(crate) fn abbreviate_workspace(workspace: &Path, home: Option<&Path>) -> String {
+    let path = home
+        .filter(|home| home.parent().is_some())
+        .and_then(|home| workspace.strip_prefix(home).ok())
+        .map_or_else(|| workspace.to_path_buf(), |rest| Path::new("~").join(rest));
+
+    let components: Vec<_> = path.components().collect();
+    let last_normal = components
+        .iter()
+        .rposition(|component| matches!(component, Component::Normal(_)));
+    let mut out = String::new();
+    let mut needs_separator = false;
+    for (index, component) in components.iter().enumerate() {
+        let text: String = match component {
+            Component::Prefix(prefix) => {
+                out.push_str(&prefix.as_os_str().to_string_lossy());
+                needs_separator = false;
+                continue;
+            }
+            Component::RootDir => {
+                out.push('/');
+                needs_separator = false;
+                continue;
+            }
+            Component::CurDir => ".".to_owned(),
+            Component::ParentDir => "..".to_owned(),
+            Component::Normal(name) if Some(index) == last_normal => {
+                name.to_string_lossy().into_owned()
+            }
+            Component::Normal(name) => abbreviate_component(name),
+        };
+        if needs_separator {
+            out.push('/');
+        }
+        out.push_str(&text);
+        needs_separator = true;
+    }
+    if out.is_empty() {
+        return path.display().to_string();
+    }
+    out
+}
+
+/// Collapses a directory component to its first character, keeping any leading
+/// dots plus one visible character for hidden directories (`.config` -> `.c`,
+/// `..cache` -> `..c`).
+fn abbreviate_component(name: &OsStr) -> String {
+    let text = name.to_string_lossy();
+    let leading_dots = text.chars().take_while(|&ch| ch == '.').count();
+    text.chars().take(leading_dots + 1).collect()
 }
 
 fn compact_middle(value: &str, max_width: usize) -> String {
@@ -633,68 +662,5 @@ fn format_token_count(tokens: u64) -> String {
         format!("{whole}k")
     } else {
         format!("{whole}.{decimal}k")
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn header_with_topic(topic: Option<&str>, width: u16) -> HeaderLayout {
-        let items = [
-            HeaderItemKind::Workspace,
-            HeaderItemKind::Topic,
-            HeaderItemKind::Model,
-            HeaderItemKind::Context,
-        ];
-        build_header_layout(
-            HeaderInputs {
-                workspace: Path::new("/repo"),
-                topic,
-                model: "gpt-5.4",
-                usage: None,
-                rate: "",
-                active_run: false,
-                configured_items: &items,
-            },
-            width,
-        )
-    }
-
-    #[test]
-    fn header_layout_renders_topic_when_configured_and_preserves_clickable_model_range() {
-        let with = header_with_topic(Some("Redesign resume UI"), 100);
-        let seg = with
-            .segments
-            .iter()
-            .find(|s| s.kind == HeaderItemKind::Topic)
-            .unwrap();
-        assert_eq!(seg.text, "Redesign resume UI");
-
-        let without = header_with_topic(None, 100);
-        assert!(
-            without
-                .segments
-                .iter()
-                .all(|s| s.kind != HeaderItemKind::Topic)
-        );
-
-        let (s_with, w_with) = with.model_range.unwrap();
-        let (s_without, w_without) = without.model_range.unwrap();
-        assert_eq!(
-            (w_with, s_with - s_without),
-            (w_without, (display_width("Redesign resume UI") + 2) as u16)
-        );
-
-        let cjk = header_with_topic(
-            Some("这是一个非常长的中文会话标题用来测试顶栏截断显示效果"),
-            120,
-        );
-        let cjk_seg = cjk
-            .segments
-            .iter()
-            .find(|s| s.kind == HeaderItemKind::Topic)
-            .unwrap();
-        assert!(display_width(&cjk_seg.text) <= MAX_TOPIC_WIDTH && cjk_seg.text.ends_with('…'));
     }
 }

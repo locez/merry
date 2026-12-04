@@ -58,6 +58,7 @@ pub(crate) enum TurnOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TuiState {
     workspace_root: PathBuf,
+    home_dir: Option<PathBuf>,
     model_label: String,
     reasoning_effort_label: Option<String>,
     configured_keymap: Keymap,
@@ -167,6 +168,7 @@ impl TuiState {
     ) -> Self {
         Self {
             workspace_root: workspace_root.clone(),
+            home_dir: merry::paths::user_home_dir(),
             model_label,
             reasoning_effort_label: None,
             configured_keymap: keymap.clone(),
@@ -427,6 +429,16 @@ impl TuiState {
 
     pub(crate) fn workspace_root(&self) -> &std::path::Path {
         &self.workspace_root
+    }
+
+    pub(crate) fn home_dir(&self) -> Option<&std::path::Path> {
+        self.home_dir.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_home_dir(mut self, home_dir: Option<PathBuf>) -> Self {
+        self.home_dir = home_dir;
+        self
     }
 
     pub(crate) fn model_display_label(&self) -> String {
