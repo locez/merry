@@ -5,10 +5,11 @@ use crate::web::{RuntimeWebService, open_in_browser};
 use crate::{
     cli_error::{CliError, unexpected},
     tui::{
+        clipboard::write_system_clipboard,
         controller::{
             ArchiveSegmentCompletion, ClipboardImageCompletion, CommandOutputCompletion,
             CompactionCompletion, ControllerEffect, ControllerExit, OpenUrlCompletion,
-            ProviderController,
+            ProviderController, SessionPickerCompletion,
         },
         input_history_store::InputHistoryStore,
         links::{open_external_url, validate_external_url},
@@ -35,6 +36,9 @@ pub(super) struct ControllerServices<'a> {
     pub(super) archive_segment_tx: &'a mpsc::Sender<ArchiveSegmentCompletion>,
     pub(super) compaction_tx: &'a mpsc::Sender<CompactionCompletion>,
     pub(super) open_url_tx: &'a mpsc::Sender<OpenUrlCompletion>,
+    pub(super) session_picker_tx: &'a mpsc::Sender<SessionPickerCompletion>,
+    pub(super) session_picker_search_generation: &'a mut u64,
+    pub(super) allow_cross_workspace_resume: bool,
     pub(super) terminal: &'a mut crate::tui::terminal::TerminalSession,
     #[cfg(feature = "web")]
     pub(super) web_service: &'a mut RuntimeWebService,
@@ -60,6 +64,9 @@ pub(super) async fn dispatch_effect(
         archive_segment_tx,
         compaction_tx,
         open_url_tx,
+        session_picker_tx,
+        session_picker_search_generation,
+        allow_cross_workspace_resume,
         terminal,
         #[cfg(feature = "web")]
         web_service,
@@ -186,6 +193,7 @@ pub(super) async fn dispatch_effect(
                 .submit_message(message, &history_text)
                 .await
                 .map_err(unexpected)?;
+            state.set_session_topic(session.metadata.topic.clone());
             persist_submitted_input_history(
                 input_history.store,
                 state,
@@ -558,8 +566,46 @@ pub(super) async fn dispatch_effect(
             Ok(Some(ControllerExit::NewSession))
         }
         ControllerEffect::ResumeSession => {
-            close_session(session, state).await?;
-            Ok(Some(ControllerExit::ResumeSession))
+            super::session_picker::open_session_picker_overlay(
+                session,
+                state,
+                allow_cross_workspace_resume,
+                session_picker_tx,
+                background_tasks,
+            )
+            .await?;
+            Ok(None)
+        }
+        ControllerEffect::RenameSession(title) => {
+            match session.rename_topic(Some(title)).await {
+                Ok(updated) => {
+                    state.set_session_topic(updated.clone());
+                    let display = updated.as_deref().unwrap_or("Untitled session");
+                    state.push_timeline_item(TimelineItem::LocalCommand {
+                        title: "Session renamed".to_owned(),
+                        body: display.to_owned(),
+                    });
+                }
+                Err(error) => {
+                    state.push_timeline_item(TimelineItem::Diagnostic {
+                        title: "Rename failed".to_owned(),
+                        body: error.to_string(),
+                    });
+                }
+            }
+            Ok(None)
+        }
+        ControllerEffect::SessionPickerAction(command) => {
+            super::session_picker::dispatch_session_picker_command(
+                command,
+                session,
+                state,
+                terminal,
+                session_picker_tx,
+                session_picker_search_generation,
+                background_tasks,
+            )
+            .await
         }
         ControllerEffect::Quit => {
             close_session(session, state).await?;
@@ -569,7 +615,10 @@ pub(super) async fn dispatch_effect(
     }
 }
 
-async fn close_session(session: &mut TuiRuntimeSession, state: &TuiState) -> Result<(), CliError> {
+pub(super) async fn close_session(
+    session: &mut TuiRuntimeSession,
+    state: &TuiState,
+) -> Result<(), CliError> {
     let should_save =
         state.first_user_input_topic().is_some() || session.has_persistable_activity().await;
     if should_save {
@@ -587,31 +636,6 @@ async fn close_session(session: &mut TuiRuntimeSession, state: &TuiState) -> Res
         session.discard_if_empty().await;
     }
     Ok(())
-}
-
-pub(in crate::tui) async fn write_system_clipboard(text: &str) -> Result<(), String> {
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-    {
-        let _ = text;
-        Err("system clipboard is unavailable".to_owned())
-    }
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-    {
-        let text = text.to_owned();
-        match tokio::time::timeout(
-            std::time::Duration::from_millis(300),
-            tokio::task::spawn_blocking(move || {
-                let mut clipboard = arboard::Clipboard::new().map_err(|error| error.to_string())?;
-                clipboard.set_text(text).map_err(|error| error.to_string())
-            }),
-        )
-        .await
-        {
-            Ok(Ok(result)) => result,
-            Ok(Err(error)) => Err(format!("clipboard task failed: {error}")),
-            Err(_) => Err("clipboard timed out".to_owned()),
-        }
-    }
 }
 
 fn show_copy_feedback(state: &mut TuiState, feedback: String, failed: bool) {

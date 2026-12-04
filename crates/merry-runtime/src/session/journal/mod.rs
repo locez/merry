@@ -24,8 +24,10 @@ pub(crate) use self::archive::{
 };
 pub(crate) use self::images::{JournalImageFile, images_dir, is_image_id};
 pub(crate) use self::replay::{
-    ReplayedJournal, extract_search_snapshot, journal_file_has_header, session_from_journal,
+    ReplayedJournal, extract_search_snapshot, extract_session_preview, journal_file_has_header,
+    session_from_journal,
 };
+pub use self::replay::{SessionPreview, SessionPreviewMessage, SessionPreviewRole};
 
 #[cfg(test)]
 pub(crate) fn last_commit_json(bytes: &[u8]) -> serde_json::Value {

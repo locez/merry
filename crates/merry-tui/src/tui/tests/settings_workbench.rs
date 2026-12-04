@@ -214,7 +214,13 @@ fn settings_workbench_applies_new_ui_and_execution_controls_live_and_resets() {
     );
     assert_eq!(state.preferences().text_sizing, Some(TextSizingMode::Auto));
 
-    // Header item toggle shows Tokens pill live, and 'r' resets header items to defaults.
+    // Header item toggle shows Topic and Tokens pills live, and 'r' resets header items to defaults.
+    select_setting(&mut state, SettingItem::HeaderItem(HeaderItemKind::Topic));
+    let _ = handle_key_event(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &mut state,
+    );
+    assert!(state.header_items().contains(&HeaderItemKind::Topic));
     select_setting(&mut state, SettingItem::HeaderItem(HeaderItemKind::Tokens));
     let _ = handle_key_event(
         KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
@@ -225,6 +231,7 @@ fn settings_workbench_applies_new_ui_and_execution_controls_live_and_resets() {
         KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
         &mut state,
     );
+    assert!(!state.header_items().contains(&HeaderItemKind::Topic));
     assert!(!state.header_items().contains(&HeaderItemKind::Tokens));
     assert_eq!(state.preferences().header_items, None);
 

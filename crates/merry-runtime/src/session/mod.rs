@@ -29,9 +29,10 @@ mod usage;
 pub(crate) use self::checkpoint_window::PreparedCompactionInstall;
 pub(crate) use self::journal::{
     JournalCursor, JournalImageFile, PreparedJournalRotation, PrunedCompactionSegment,
-    commit_journal_rotation, extract_search_snapshot, is_image_id, list_archived_segment_numbers,
-    read_archived_segment_transcript, read_archived_tool_output,
+    commit_journal_rotation, extract_search_snapshot, extract_session_preview, is_image_id,
+    list_archived_segment_numbers, read_archived_segment_transcript, read_archived_tool_output,
 };
+pub use self::journal::{SessionPreview, SessionPreviewMessage, SessionPreviewRole};
 pub(crate) use self::{
     model_turns::{ModelTurn, ModelTurnId, ModelTurnStatus, PromptHistoryProjection},
     persistence::journal_destination_has_header,

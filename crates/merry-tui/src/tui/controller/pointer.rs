@@ -31,6 +31,14 @@ fn overlay_pointer_effect(pointer: OverlayPointer, state: &mut TuiState) -> Cont
             }
             press_overlay(state, KeyCode::Enter)
         }
+        OverlayPointer::SessionPicker(pointer) => {
+            let command = if let Some(Overlay::SessionPicker(picker)) = state.overlay_mut() {
+                picker.handle_pointer(pointer, std::time::Instant::now())
+            } else {
+                crate::tui::session_picker::SessionPickerCommand::None
+            };
+            super::input::session_picker_command_effect(command, state)
+        }
         OverlayPointer::Settings(pointer) => {
             use crate::tui::settings_render::SettingsPointer;
             if settings_editor_open(state) {
@@ -921,6 +929,14 @@ fn handle_mouse_scroll_by_inner(
     if matches!(state.overlay(), Some(Overlay::PlanView(_))) {
         let area = Rect::new(0, 0, terminal_size.width, terminal_size.height);
         return crate::tui::plan_view::handle_mouse_scroll(state, area, position, up, lines);
+    }
+    if let Some(Overlay::SessionPicker(picker)) = state.overlay_mut() {
+        let command = if up {
+            picker.scroll_up()
+        } else {
+            picker.scroll_down()
+        };
+        return super::input::session_picker_command_effect(command, state);
     }
     if scroll_active_overlay(state, up, lines) || state.overlay().is_some() {
         return ControllerEffect::None;

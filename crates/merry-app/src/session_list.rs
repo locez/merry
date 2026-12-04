@@ -42,10 +42,18 @@ pub struct TuiSessionMetadata {
     pub last_active_at_unix_ms: u128,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topic: Option<String>,
+    /// True when the user explicitly renamed this session, preventing automatic
+    /// background topic generation from overwriting the custom title.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub topic_custom: bool,
     pub model: Option<String>,
     pub reasoning_effort: Option<String>,
     #[serde(default)]
     pub headless: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl TuiSessionMetadata {
@@ -56,6 +64,7 @@ impl TuiSessionMetadata {
             created_at_unix_ms: now_unix_ms,
             last_active_at_unix_ms: now_unix_ms,
             topic: None,
+            topic_custom: false,
             model: None,
             reasoning_effort: None,
             headless: false,
@@ -67,11 +76,45 @@ impl TuiSessionMetadata {
     }
 
     pub fn set_topic_if_empty(&mut self, topic: Option<String>) {
-        if self.topic.is_some() {
+        if self.topic.is_some() || self.topic_custom {
             return;
         }
         if let Some(topic) = topic.filter(|topic| !topic.is_empty()) {
             self.topic = Some(topic);
+        }
+    }
+
+    /// Sets or clears an explicit user-chosen session title.
+    ///
+    /// A non-empty title marks `topic_custom = true` so background auto-topic
+    /// generation preserves it; passing `None` or whitespace clears the title
+    /// and re-enables automatic naming.
+    pub fn set_custom_topic(&mut self, topic: Option<String>) {
+        let cleaned = topic
+            .as_deref()
+            .map(compact_session_text)
+            .filter(|value| !value.is_empty());
+        match cleaned {
+            Some(value) => {
+                self.topic = Some(value);
+                self.topic_custom = true;
+            }
+            None => {
+                self.topic = None;
+                self.topic_custom = false;
+            }
+        }
+    }
+
+    /// Applies an automatically generated topic unless the user has set a
+    /// custom title.
+    pub fn apply_auto_topic(&mut self, topic: String) {
+        if self.topic_custom {
+            return;
+        }
+        let cleaned = compact_session_text(&topic);
+        if !cleaned.is_empty() {
+            self.topic = Some(cleaned);
         }
     }
 }
@@ -164,10 +207,30 @@ impl TuiSessionStore {
         result
     }
 
-    pub fn sessions_for_workspace(
+    /// Atomically updates the custom topic in `meta.json` for an existing
+    /// session and returns the persisted metadata.
+    pub fn rename_session(
         &self,
-        workspace_root: &Path,
-    ) -> Result<Vec<TuiSessionMetadata>, TuiSessionListError> {
+        session_id: &SessionId,
+        topic: Option<String>,
+    ) -> Result<TuiSessionMetadata, TuiSessionListError> {
+        let Some(mut metadata) = self.read_metadata(session_id)? else {
+            return Err(io_error(
+                self.metadata_path(session_id),
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("session metadata not found for {}", session_id.as_str()),
+                ),
+            ));
+        };
+        metadata.set_custom_topic(topic);
+        self.write_metadata(&metadata)?;
+        Ok(metadata)
+    }
+
+    /// Lists all persisted sessions across every workspace, ordered by most
+    /// recently active first.
+    pub fn all_sessions(&self) -> Result<Vec<TuiSessionMetadata>, TuiSessionListError> {
         let mut sessions = Vec::new();
         let entries = match fs::read_dir(&self.sessions_dir) {
             Ok(entries) => entries,
@@ -187,9 +250,7 @@ impl TuiSessionStore {
                 Err(source) if source.kind() == io::ErrorKind::NotFound => continue,
                 Err(source) => return Err(io_error(meta_path, source)),
             };
-            if metadata.workspace_root == workspace_root {
-                sessions.push(metadata);
-            }
+            sessions.push(metadata);
         }
 
         sessions.sort_by(|left, right| {
@@ -200,6 +261,17 @@ impl TuiSessionStore {
                 .then_with(|| left.session_id.as_str().cmp(right.session_id.as_str()))
         });
         Ok(sessions)
+    }
+
+    pub fn sessions_for_workspace(
+        &self,
+        workspace_root: &Path,
+    ) -> Result<Vec<TuiSessionMetadata>, TuiSessionListError> {
+        Ok(self
+            .all_sessions()?
+            .into_iter()
+            .filter(|metadata| metadata.workspace_root == workspace_root)
+            .collect())
     }
 }
 
@@ -349,6 +421,83 @@ mod tests {
                     .file_name()
                     .to_string_lossy()
                     .starts_with(METADATA_TEMP_PREFIX))
+        );
+    }
+
+    #[test]
+    fn rename_session_persists_custom_topic_and_blocks_auto_topic_overwrite() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = TuiSessionStore::new(temp.path().to_path_buf());
+        let id = session_id("renamed-session");
+        write_state_placeholder(&store, &id);
+        store
+            .write_metadata(&TuiSessionMetadata::new(id.clone(), "/repo".into(), 10))
+            .expect("initial metadata writes");
+
+        let renamed = store
+            .rename_session(&id, Some("  My   Custom\nTitle ".to_owned()))
+            .expect("rename succeeds");
+        assert_eq!(renamed.topic.as_deref(), Some("My Custom Title"));
+        assert!(renamed.topic_custom);
+
+        let mut loaded = store
+            .read_metadata(&id)
+            .expect("reads metadata")
+            .expect("metadata exists");
+        loaded.apply_auto_topic("Auto generated title".to_owned());
+        assert_eq!(
+            loaded.topic.as_deref(),
+            Some("My Custom Title"),
+            "auto topic must not overwrite custom renamed topic"
+        );
+
+        let cleared = store
+            .rename_session(&id, Some("   ".to_owned()))
+            .expect("clearing rename resets custom lock");
+        assert_eq!(cleared.topic, None);
+        assert!(!cleared.topic_custom);
+
+        let mut reset = cleared;
+        reset.apply_auto_topic("Auto generated title".to_owned());
+        assert_eq!(reset.topic.as_deref(), Some("Auto generated title"));
+    }
+
+    #[test]
+    fn legacy_metadata_without_topic_custom_deserializes_and_all_sessions_lists_every_workspace() {
+        let legacy_json = r#"{
+            "session_id": "legacy-meta",
+            "workspace_root": "/repo-a",
+            "created_at_unix_ms": 10,
+            "last_active_at_unix_ms": 20,
+            "topic": "Old title",
+            "model": "gpt-test",
+            "reasoning_effort": "medium",
+            "headless": false
+        }"#;
+        let parsed: TuiSessionMetadata =
+            serde_json::from_str(legacy_json).expect("legacy metadata JSON must parse");
+        assert!(!parsed.topic_custom);
+        assert_eq!(parsed.topic.as_deref(), Some("Old title"));
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = TuiSessionStore::new(temp.path().to_path_buf());
+        let id_a = session_id("ws-a");
+        let id_b = session_id("ws-b");
+        write_state_placeholder(&store, &id_a);
+        write_state_placeholder(&store, &id_b);
+        store
+            .write_metadata(&TuiSessionMetadata::new(id_a, "/repo-a".into(), 10))
+            .expect("ws-a writes");
+        store
+            .write_metadata(&TuiSessionMetadata::new(id_b, "/repo-b".into(), 50))
+            .expect("ws-b writes");
+
+        let all = store.all_sessions().expect("all sessions list");
+        assert_eq!(
+            all.iter()
+                .map(|item| item.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ws-b", "ws-a"]
         );
     }
 }

@@ -282,7 +282,7 @@ copy_button_position = "top-right"
 
 [tui.header]
 # Ordered segments shown in the top bar. Supported values:
-#   "workspace", "model", "context", "cache", "rate", "tokens"
+#   "workspace", "topic", "model", "context", "cache", "rate", "tokens"
 items = ["workspace", "model", "context", "cache", "rate"]
 
 [tui.theme]

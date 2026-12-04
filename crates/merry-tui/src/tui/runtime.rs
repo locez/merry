@@ -717,6 +717,30 @@ impl TuiRuntimeSession {
         self.session_store.session_dir(&self.metadata.session_id)
     }
 
+    pub(crate) fn session_store(&self) -> &TuiSessionStore {
+        &self.session_store
+    }
+
+    pub(crate) fn workspace_root(&self) -> &std::path::Path {
+        &self.workspace_root
+    }
+
+    /// Renames the active session's topic, marking it custom so background
+    /// auto-topic generation preserves it, and persists `meta.json` + FTS5
+    /// labels immediately when the session already has durable state.
+    pub(crate) async fn rename_topic(
+        &mut self,
+        topic: Option<String>,
+    ) -> Result<Option<String>, CliError> {
+        self.metadata.set_custom_topic(topic);
+        if self.metadata_written || self.has_persistable_activity().await {
+            self.metadata.mark_active(now_unix_ms());
+            write_session_metadata(&self.session_store, &self.metadata).await?;
+            self.metadata_written = true;
+        }
+        Ok(self.metadata.topic.clone())
+    }
+
     pub(crate) const fn flag_overrides(&self) -> TuiFlagOverrides {
         self.flag_overrides
     }
@@ -768,7 +792,7 @@ impl TuiRuntimeSession {
     /// without blocking the TUI loop on background topic generation.
     pub(crate) async fn sync_metadata_on_turn_settled(&mut self, fallback_topic: Option<String>) {
         if let Some(topic) = self.session.handle().cached_session_topic().await {
-            self.metadata.topic = Some(topic);
+            self.metadata.apply_auto_topic(topic);
         } else {
             self.metadata.set_topic_if_empty(fallback_topic);
         }
@@ -845,7 +869,7 @@ impl TuiRuntimeSession {
 
     async fn apply_generated_topic(&mut self) {
         if let Some(topic) = self.session.handle().session_topic().await {
-            self.metadata.topic = Some(topic);
+            self.metadata.apply_auto_topic(topic);
         }
     }
 

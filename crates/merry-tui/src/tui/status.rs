@@ -7,6 +7,8 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 pub(crate) const HEADER_BRAND_MARK: &str = crate::tui::glyphs::BRAND_PAW;
 const BRAND_AND_SEPARATORS_WIDTH: usize = 11;
 const MIN_WORKSPACE_WIDTH: usize = 8;
+const MIN_TOPIC_WIDTH: usize = 6;
+const MAX_TOPIC_WIDTH: usize = 28;
 
 /// A styled segment produced for the configurable top header bar.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,17 +29,30 @@ pub(crate) struct HeaderLayout {
     pub(crate) model_range: Option<(u16, u16)>,
 }
 
+/// Inputs used to resolve the top header bar segments and clickable model range.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HeaderInputs<'a> {
+    pub(crate) workspace: &'a Path,
+    pub(crate) topic: Option<&'a str>,
+    pub(crate) model: &'a str,
+    pub(crate) usage: Option<&'a SessionUsage>,
+    pub(crate) rate: &'a str,
+    pub(crate) active_run: bool,
+    pub(crate) configured_items: &'a [HeaderItemKind],
+}
+
 /// Builds the configurable header segments with semantic coloring and graceful
 /// narrow-width degradation while tracking the exact clickable model range.
-pub(crate) fn build_header_layout(
-    workspace: &Path,
-    model: &str,
-    usage: Option<&SessionUsage>,
-    rate: &str,
-    active_run: bool,
-    configured_items: &[HeaderItemKind],
-    width: u16,
-) -> HeaderLayout {
+pub(crate) fn build_header_layout(inputs: HeaderInputs<'_>, width: u16) -> HeaderLayout {
+    let HeaderInputs {
+        workspace,
+        topic,
+        model,
+        usage,
+        rate,
+        active_run,
+        configured_items,
+    } = inputs;
     let total_width = usize::from(width);
     let outer_pad = if width >= 80 {
         2usize
@@ -56,6 +71,8 @@ pub(crate) fn build_header_layout(
     };
 
     let want_workspace = items.contains(&HeaderItemKind::Workspace);
+    let topic_raw = topic.map(str::trim).filter(|value| !value.is_empty());
+    let want_topic = items.contains(&HeaderItemKind::Topic) && topic_raw.is_some();
     let want_model = items.contains(&HeaderItemKind::Model);
     let telemetry_kinds: Vec<HeaderItemKind> = items
         .iter()
@@ -77,6 +94,10 @@ pub(crate) fn build_header_layout(
     } else {
         0
     };
+    let desired_topic = topic_raw
+        .filter(|_| want_topic)
+        .map_or(0, |value| display_width(value).min(MAX_TOPIC_WIDTH));
+    let min_topic = desired_topic.min(MIN_TOPIC_WIDTH);
     let model_width = if want_model { display_width(model) } else { 0 };
 
     // Build candidate telemetry segments in configured order, then drop lower-priority
@@ -85,6 +106,7 @@ pub(crate) fn build_header_layout(
         build_telemetry_segments(usage, rate, active_run, &telemetry_kinds);
     let fixed_left = brand_width
         + if want_workspace { 2 + min_ws } else { 0 }
+        + if want_topic { 2 + min_topic } else { 0 }
         + if want_model { 2 + model_width } else { 0 };
 
     while telemetry_segments.len() > 1
@@ -116,7 +138,7 @@ pub(crate) fn build_header_layout(
     } else {
         2 + telemetry_display_width(&telemetry_segments)
     };
-    let remaining_for_ws_model = inner_width
+    let mut remaining_left = inner_width
         .saturating_sub(brand_width)
         .saturating_sub(telemetry_width);
 
@@ -124,9 +146,36 @@ pub(crate) fn build_header_layout(
     let mut cursor_x = outer_pad + brand_width;
     let mut model_range = None;
 
+    // Allocate Topic budget only when it fits comfortably alongside Workspace and Model.
+    let topic_text = if let Some(raw_topic) = topic_raw.filter(|_| want_topic) {
+        let min_ws_need = if want_workspace { 2 + min_ws } else { 0 };
+        let min_model_need = if want_model {
+            2 + model_width.min(12)
+        } else {
+            0
+        };
+        let available_for_topic = remaining_left
+            .saturating_sub(min_ws_need + min_model_need)
+            .saturating_sub(2);
+        if available_for_topic >= 4 {
+            let budget = available_for_topic.min(desired_topic);
+            let fitted = truncate_end(raw_topic, budget);
+            if !fitted.is_empty() {
+                remaining_left = remaining_left.saturating_sub(2 + display_width(&fitted));
+                Some(fitted)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let (ws_text, model_text) = match (want_workspace, want_model) {
         (true, true) => {
-            let budget = remaining_for_ws_model.saturating_sub(4);
+            let budget = remaining_left.saturating_sub(4);
             let reserved_ws = budget.min(min_ws);
             let model_budget = budget.saturating_sub(reserved_ws).min(model_width);
             let fitted_model = compact_middle(model, model_budget);
@@ -135,11 +184,11 @@ pub(crate) fn build_header_layout(
             (Some(fitted_ws), Some(fitted_model))
         }
         (true, false) => {
-            let budget = remaining_for_ws_model.saturating_sub(2);
+            let budget = remaining_left.saturating_sub(2);
             (Some(compact_middle(&workspace_raw, budget)), None)
         }
         (false, true) => {
-            let budget = remaining_for_ws_model.saturating_sub(2);
+            let budget = remaining_left.saturating_sub(2);
             (None, Some(compact_middle(model, budget)))
         }
         (false, false) => (None, None),
@@ -154,6 +203,21 @@ pub(crate) fn build_header_layout(
             kind: HeaderItemKind::Workspace,
             text: ws,
             color: SemanticColor::Command,
+            bold: false,
+            underlined: false,
+            dim: false,
+        });
+    }
+
+    if let Some(topic_str) = topic_text
+        && !topic_str.is_empty()
+    {
+        cursor_x += 2;
+        cursor_x += display_width(&topic_str);
+        segments.push(HeaderSegment {
+            kind: HeaderItemKind::Topic,
+            text: topic_str,
+            color: SemanticColor::Heading,
             bold: false,
             underlined: false,
             dim: false,
@@ -186,6 +250,31 @@ pub(crate) fn build_header_layout(
         segments,
         model_range,
     }
+}
+
+fn truncate_end(value: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    if display_width(value) <= max_width {
+        return value.to_owned();
+    }
+    if max_width == 1 {
+        return "…".to_owned();
+    }
+    let mut out = String::new();
+    let mut used = 0usize;
+    let target = max_width - 1;
+    for ch in value.chars() {
+        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + w > target {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.push('…');
+    out
 }
 
 fn build_telemetry_segments(
@@ -288,7 +377,7 @@ fn build_telemetry_segments(
                     dim: false,
                 });
             }
-            HeaderItemKind::Workspace | HeaderItemKind::Model => {}
+            HeaderItemKind::Workspace | HeaderItemKind::Topic | HeaderItemKind::Model => {}
         }
     }
     segments
@@ -544,5 +633,89 @@ fn format_token_count(tokens: u64) -> String {
         format!("{whole}k")
     } else {
         format!("{whole}.{decimal}k")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_layout_renders_topic_when_configured_and_preserves_clickable_model_range() {
+        let items = [
+            HeaderItemKind::Workspace,
+            HeaderItemKind::Topic,
+            HeaderItemKind::Model,
+            HeaderItemKind::Context,
+        ];
+        let with_topic = build_header_layout(
+            HeaderInputs {
+                workspace: Path::new("/repo"),
+                topic: Some("Redesign resume UI"),
+                model: "gpt-5.4",
+                usage: None,
+                rate: "",
+                active_run: false,
+                configured_items: &items,
+            },
+            100,
+        );
+        let topic_seg = with_topic
+            .segments
+            .iter()
+            .find(|seg| seg.kind == HeaderItemKind::Topic)
+            .expect("topic segment should be present");
+        assert_eq!(topic_seg.text, "Redesign resume UI");
+
+        let without_topic = build_header_layout(
+            HeaderInputs {
+                workspace: Path::new("/repo"),
+                topic: None,
+                model: "gpt-5.4",
+                usage: None,
+                rate: "",
+                active_run: false,
+                configured_items: &items,
+            },
+            100,
+        );
+        assert!(
+            without_topic
+                .segments
+                .iter()
+                .all(|seg| seg.kind != HeaderItemKind::Topic),
+            "empty topic should not emit a placeholder segment"
+        );
+
+        let (start_with, width_with) = with_topic.model_range.expect("model range with topic");
+        let (start_without, width_without) = without_topic
+            .model_range
+            .expect("model range without topic");
+        assert_eq!(width_with, width_without);
+        assert_eq!(
+            start_with - start_without,
+            u16::try_from(display_width("Redesign resume UI") + 2).expect("fits u16")
+        );
+
+        // Long CJK topics truncate cleanly without exceeding MAX_TOPIC_WIDTH.
+        let long_cjk = build_header_layout(
+            HeaderInputs {
+                workspace: Path::new("/repo"),
+                topic: Some("这是一个非常长的中文会话标题用来测试顶栏截断显示效果"),
+                model: "gpt-5.4",
+                usage: None,
+                rate: "",
+                active_run: false,
+                configured_items: &items,
+            },
+            120,
+        );
+        let cjk_seg = long_cjk
+            .segments
+            .iter()
+            .find(|seg| seg.kind == HeaderItemKind::Topic)
+            .expect("cjk topic present");
+        assert!(display_width(&cjk_seg.text) <= MAX_TOPIC_WIDTH);
+        assert!(cjk_seg.text.ends_with('…'));
     }
 }

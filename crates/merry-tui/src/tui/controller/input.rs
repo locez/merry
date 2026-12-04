@@ -563,6 +563,7 @@ fn overlay_key_effect(result: OverlayKeyResult, state: &mut TuiState) -> Control
             state.insert_skill_token(&name);
             ControllerEffect::None
         }
+        OverlayKeyResult::SessionPicker(command) => session_picker_command_effect(command, state),
         OverlayKeyResult::Provider(action) => {
             crate::tui::controller_provider::provider_overlay_effect(action)
         }
@@ -620,14 +621,36 @@ pub(super) fn press_overlay(state: &mut TuiState, code: KeyCode) -> ControllerEf
     overlay_key_effect(result, state)
 }
 
-pub(crate) fn handle_paste_event(text: &str, state: &mut TuiState) {
-    state.clear_text_selection();
-    let handled = state.overlay().is_none()
-        && (state.history_search_paste(text) || state.paste_into_pending_edit(text));
-    if !handled && !state.insert_overlay_paste(text) {
-        state.insert_input_paste(text);
+pub(super) fn session_picker_command_effect(
+    command: crate::tui::session_picker::SessionPickerCommand,
+    state: &mut TuiState,
+) -> ControllerEffect {
+    use crate::tui::session_picker::SessionPickerCommand;
+    match command {
+        SessionPickerCommand::None => ControllerEffect::None,
+        SessionPickerCommand::Close => {
+            state.close_overlay();
+            ControllerEffect::None
+        }
+        other => ControllerEffect::SessionPickerAction(other),
     }
+}
+
+pub(crate) fn handle_paste_event(text: &str, state: &mut TuiState) -> ControllerEffect {
+    state.clear_text_selection();
+    let effect = if let Some(Overlay::SessionPicker(picker)) = state.overlay_mut() {
+        let command = picker.handle_paste(text);
+        session_picker_command_effect(command, state)
+    } else {
+        let handled = state.overlay().is_none()
+            && (state.history_search_paste(text) || state.paste_into_pending_edit(text));
+        if !handled && !state.insert_overlay_paste(text) {
+            state.insert_input_paste(text);
+        }
+        ControllerEffect::None
+    };
     state.note_timeline_review_activity();
+    effect
 }
 
 pub(super) fn commit_pending_edit_effect(state: &mut TuiState, resume: bool) -> ControllerEffect {

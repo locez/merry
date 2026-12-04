@@ -25,6 +25,7 @@ pub(crate) fn slash_input_effect(state: &mut TuiState) -> Option<ControllerEffec
                     })
                 }
                 PaletteCommand::CompactContext => Some(compact_effect(state, owned_args)),
+                PaletteCommand::RenameSession => Some(rename_session_effect(state, owned_args)),
                 PaletteCommand::CodeReview => Some(workflow_submit_effect(
                     state,
                     CodingWorkflowCommand::CodeReview,
@@ -201,6 +202,7 @@ pub(crate) fn run_palette_command(
                 ControllerEffect::ResumeSession
             }
         }
+        PaletteCommand::RenameSession => rename_session_effect(state, None),
         PaletteCommand::CompactContext => compact_effect(state, None),
         PaletteCommand::CopyLastResponse => copy_last_response_effect(state),
         PaletteCommand::SaveSession => {
@@ -254,6 +256,26 @@ fn copy_last_response_effect(state: &mut TuiState) -> ControllerEffect {
             ControllerEffect::None
         }
     }
+}
+
+fn rename_session_effect(state: &mut TuiState, title: Option<String>) -> ControllerEffect {
+    prepare_timeline_feedback(state);
+    let cleaned = title
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if let Some(title) = cleaned {
+        return ControllerEffect::RenameSession(title.to_owned());
+    }
+    let current = state
+        .session_topic()
+        .filter(|topic| !topic.trim().is_empty())
+        .unwrap_or("Untitled session");
+    state.push_timeline_item(TimelineItem::LocalCommand {
+        title: "Rename session".to_owned(),
+        body: format!("Current title: {current}\nUsage: /rename <new title>"),
+    });
+    ControllerEffect::None
 }
 
 fn compact_effect(state: &mut TuiState, focus: Option<String>) -> ControllerEffect {

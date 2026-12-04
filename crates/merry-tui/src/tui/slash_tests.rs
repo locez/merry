@@ -905,6 +905,25 @@ fn new_resume_and_compact_slash_commands_respect_run_state_and_aliases() {
         ControllerEffect::ResumeSession
     );
 
+    let mut rename_with_title = state();
+    rename_with_title.insert_input_str("/rename Custom UI Redesign");
+    assert_eq!(
+        handle_key_action(KeyAction::Submit, &mut rename_with_title),
+        ControllerEffect::RenameSession("Custom UI Redesign".to_owned())
+    );
+
+    let mut rename_empty = state().with_session_topic(Some("Existing title".to_owned()));
+    rename_empty.insert_input_str("/rename");
+    assert_eq!(
+        handle_key_action(KeyAction::Submit, &mut rename_empty),
+        ControllerEffect::None
+    );
+    assert!(matches!(
+        rename_empty.timeline().last(),
+        Some(TimelineItem::LocalCommand { title, body })
+            if title == "Rename session" && body.contains("Existing title")
+    ));
+
     let mut resume_running = state();
     resume_running.set_run_state(InteractiveRunState::RunningTool);
     resume_running.insert_input_str("/resume");

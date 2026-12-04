@@ -28,6 +28,7 @@ pub(crate) enum Overlay {
     CommandPalette(CommandPalette),
     Settings(SettingsOverlay),
     Skills(super::skills_overlay::SkillsOverlay),
+    SessionPicker(super::session_picker::SessionPickerOverlay),
     ProviderManager(ProviderManagerOverlay),
     ProviderForm(ProviderFormOverlay),
     ModelPicker(ModelPickerOverlay),
@@ -345,6 +346,7 @@ pub(crate) enum OverlayKeyResult {
         note: Option<String>,
     },
     InsertSkill(String),
+    SessionPicker(super::session_picker::SessionPickerCommand),
     Provider(ProviderOverlayAction),
     SubagentPrevious,
     SubagentNext,
@@ -483,6 +485,7 @@ impl Overlay {
                     OverlayKeyResult::InsertSkill(name)
                 }
             },
+            Self::SessionPicker(picker) => OverlayKeyResult::SessionPicker(picker.handle_key(key)),
             Self::ProviderManager(manager) => match manager.handle_key(key) {
                 ProviderOverlayAction::Back => OverlayKeyResult::Back,
                 action => OverlayKeyResult::Provider(action),
@@ -589,6 +592,12 @@ impl Overlay {
             Self::CommandPalette(palette) => palette.insert_paste(text),
             Self::Settings(settings) => settings.insert_paste(text),
             Self::Skills(picker) => picker.insert_paste(text),
+            Self::SessionPicker(picker) => {
+                // `controller/input.rs::handle_paste_event` intercepts `SessionPicker`
+                // directly so pasted search text dispatches FTS queries; this arm
+                // remains a fallback for non-controller callers.
+                let _ = picker.handle_paste(text);
+            }
             Self::ProviderForm(form) => form.insert_paste(text),
             Self::ProviderManager(manager) => manager.insert_paste(text),
             Self::SubagentInspect(takeover) => takeover.insert_paste(text),

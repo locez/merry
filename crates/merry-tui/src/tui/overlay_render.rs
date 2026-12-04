@@ -122,6 +122,14 @@ pub(crate) fn render_overlay(frame: &mut Frame<'_>, state: &TuiState) {
         Overlay::Skills(picker) => {
             super::skills_overlay::render_skills_overlay(frame, state, picker)
         }
+        Overlay::SessionPicker(picker) => super::session_picker::render_session_picker(
+            frame,
+            frame.area(),
+            picker,
+            state.theme(),
+            state.primary_brand_badge(),
+            super::session_list::now_unix_ms(),
+        ),
         Overlay::ProviderManager(manager) => {
             super::provider_render::render_provider_manager(frame, state, manager)
         }
@@ -322,6 +330,13 @@ pub(crate) fn overlay_pointer(
                 None => None,
             }
         }
+        Overlay::SessionPicker(picker) => super::session_picker::session_picker_pointer(
+            area,
+            picker,
+            position,
+            super::session_list::now_unix_ms(),
+        )
+        .map(OverlayPointer::SessionPicker),
         Overlay::PlanView(_) => {
             super::plan_view::plan_view_pointer(state, area, position).map(OverlayPointer::PlanView)
         }

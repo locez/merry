@@ -119,7 +119,7 @@ pub(super) async fn persist_settled_session(
     // Wait for the side call before the journal commit so the topic is in
     // the side state this save writes. A miss here is not retried.
     if let Some(topic) = session.session_topic().await {
-        metadata.topic = Some(topic);
+        metadata.apply_auto_topic(topic);
     } else if metadata.topic.is_none()
         && let Ok(items) = session.session_transcript().await
     {

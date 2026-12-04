@@ -182,12 +182,15 @@ fn render_header(frame: &mut Frame<'_>, state: &TuiState, region: Rect) {
     let model = state.model_display_label();
     let rate = state.output_rate_label();
     let layout = build_header_layout(
-        state.workspace_root(),
-        &model,
-        state.usage(),
-        &rate,
-        state.is_active_run(),
-        state.header_items(),
+        crate::tui::status::HeaderInputs {
+            workspace: state.workspace_root(),
+            topic: state.session_topic(),
+            model: &model,
+            usage: state.usage(),
+            rate: &rate,
+            active_run: state.is_active_run(),
+            configured_items: state.header_items(),
+        },
         region.width,
     );
     let bg_style = header_background_style(state);

@@ -27,7 +27,6 @@ use crate::{
 };
 #[cfg(test)]
 pub(super) use effects::persist_submitted_input_history;
-pub(super) use effects::write_system_clipboard;
 pub(super) use input::project_local_effect;
 pub(crate) use input::{
     apply_clipboard_image_completion, handle_key_action, handle_key_event, handle_paste_event,
@@ -45,6 +44,9 @@ use tokio_util::sync::CancellationToken;
 mod effects;
 mod input;
 mod pointer;
+mod session_picker;
+
+use session_picker::{SessionPickerCompletion, spawn_overlay_preview};
 
 const TUI_REFRESH_INTERVAL: Duration = crate::tui::motion::ACTIVE_MOTION_INTERVAL;
 const MAX_DRAINED_TERMINAL_EVENTS: usize = 64;
@@ -185,11 +187,11 @@ impl OpenUrlCompletion {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ControllerExit {
     Quit,
     NewSession,
-    ResumeSession,
+    SwitchSession(merry_app::session_list::TuiSessionMetadata),
 }
 
 pub(super) struct CompactionCompletion {
@@ -385,6 +387,8 @@ pub(crate) enum ControllerEffect {
     DeleteSavedWorkspacePermission(crate::tui::settings_permissions::SavedWorkspacePermissionItem),
     NewSession,
     ResumeSession,
+    RenameSession(String),
+    SessionPickerAction(crate::tui::session_picker::SessionPickerCommand),
     CompactContext {
         focus: Option<String>,
     },
@@ -506,15 +510,27 @@ fn sync_tui_status(
     herdr.report_state(herdr_state, message);
 }
 
+pub(crate) struct ControllerHost<'a> {
+    pub(crate) preferences_store: &'a TuiPreferencesStore,
+    pub(crate) input_history_store: &'a InputHistoryStore,
+    pub(crate) provider_management: Option<&'a mut ProviderManagementService>,
+    pub(crate) herdr: HerdrHandle,
+    pub(crate) allow_cross_workspace_resume: bool,
+}
+
 pub(crate) async fn run_controller(
     terminal: &mut TerminalSession,
     mut session: TuiRuntimeSession,
     mut state: TuiState,
-    preferences_store: &TuiPreferencesStore,
-    input_history_store: &InputHistoryStore,
-    mut provider_management: Option<&mut ProviderManagementService>,
-    herdr: HerdrHandle,
+    host: ControllerHost<'_>,
 ) -> Result<ControllerExit, CliError> {
+    let ControllerHost {
+        preferences_store,
+        input_history_store,
+        mut provider_management,
+        herdr,
+        allow_cross_workspace_resume,
+    } = host;
     let mut projector = TuiProjector::default();
     let mut background_tasks = JoinSet::new();
     let (model_discovery_tx, mut model_discovery_rx) = mpsc::channel(4);
@@ -523,8 +539,10 @@ pub(crate) async fn run_controller(
     let (archive_segment_tx, mut archive_segment_rx) = mpsc::channel(4);
     let (compaction_tx, mut compaction_rx) = mpsc::channel(2);
     let (open_url_tx, mut open_url_rx) = mpsc::channel(4);
+    let (session_picker_tx, mut session_picker_rx) = mpsc::channel(16);
     let mut model_discovery_generation = 0_u64;
     let mut model_discovery_token: Option<CancellationToken> = None;
+    let mut session_picker_search_generation = 0_u64;
     let mut subagent_activity_open = true;
     let mut permission_requests_open = true;
     let mut input_history_warning_shown = false;
@@ -636,8 +654,8 @@ pub(crate) async fn run_controller(
                                 (effect != ControllerEffect::None).then_some(effect)
                             }
                             CoalescedTerminalEvent::Event(TerminalEvent::Paste(text)) => {
-                                handle_paste_event(&text, &mut state);
-                                None
+                                let effect = handle_paste_event(&text, &mut state);
+                                (effect != ControllerEffect::None).then_some(effect)
                             }
                             CoalescedTerminalEvent::Event(TerminalEvent::Resize) => {
                                 state.clear_text_selection();
@@ -671,6 +689,9 @@ pub(crate) async fn run_controller(
                                 archive_segment_tx: &archive_segment_tx,
                                 compaction_tx: &compaction_tx,
                                 open_url_tx: &open_url_tx,
+                                session_picker_tx: &session_picker_tx,
+                                session_picker_search_generation: &mut session_picker_search_generation,
+                                allow_cross_workspace_resume,
                                 terminal,
                                 #[cfg(feature = "web")]
                                 web_service: &mut web_service,
@@ -749,12 +770,14 @@ pub(crate) async fn run_controller(
                                     session
                                         .ensure_metadata_written(state.first_user_input_topic())
                                         .await;
+                                    state.set_session_topic(session.metadata.topic.clone());
                                 }
                             }
                             if was_active && !state.is_active_run() {
                                 session
                                     .sync_metadata_on_turn_settled(state.first_user_input_topic())
                                     .await;
+                                state.set_session_topic(session.metadata.topic.clone());
                             }
                             sync_tui_status(terminal, &herdr, &session, &state, &mut herdr_session_reported);
                             if !stream_progress || !state.is_active_run() {
@@ -833,6 +856,19 @@ pub(crate) async fn run_controller(
                     completion.apply(&mut state);
                     render_once(terminal, &mut state)?;
                 }
+                Some(completion) = session_picker_rx.recv() => {
+                    if let Some(next_preview_id) =
+                        completion.apply(&mut state, session_picker_search_generation)
+                    {
+                        spawn_overlay_preview(
+                            session.session_store().clone(),
+                            next_preview_id,
+                            session_picker_tx.clone(),
+                            &mut background_tasks,
+                        );
+                    }
+                    render_once(terminal, &mut state)?;
+                }
             }
         }
 
@@ -849,6 +885,7 @@ pub(crate) async fn run_controller(
     archive_segment_rx.close();
     compaction_rx.close();
     open_url_rx.close();
+    session_picker_rx.close();
     let session_result = session.stream.wait_until_closed().await.map_err(unexpected);
     session.discard_if_empty().await;
     let tasks_result = drain_background_tasks(&mut background_tasks).await;

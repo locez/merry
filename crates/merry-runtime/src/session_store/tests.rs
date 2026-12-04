@@ -440,3 +440,139 @@ async fn load_truncates_incomplete_trailing_line_so_subsequent_append_stays_vali
         ]
     );
 }
+
+#[tokio::test]
+async fn session_lock_probe_and_delete_refuse_active_reservation_and_clean_search_index() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let store = FileSessionStore::new(temp.path());
+    let session_id = SessionId::new("deletable-session").expect("valid session id");
+
+    let mut session = crate::session::SessionState::new(session_id.clone());
+    let turn = session.begin_model_turn().expect("turn begins");
+    session
+        .record_user_message_body(turn, "searchable unique delete token")
+        .expect("user message");
+    session
+        .close_model_response(turn, false)
+        .expect("turn closes");
+    session.save_to(&store).await.expect("session saves");
+
+    assert!(
+        !store
+            .is_session_reserved(&session_id)
+            .await
+            .expect("probe unlocked"),
+        "unlocked session should not report reserved"
+    );
+    assert_eq!(
+        store.search_session_ids("searchable").await,
+        vec![session_id.clone()]
+    );
+
+    let reservation = store
+        .reserve_session(&session_id)
+        .await
+        .expect("reservation acquires");
+    assert!(
+        store
+            .is_session_reserved(&session_id)
+            .await
+            .expect("probe locked"),
+        "reserved session should report locked"
+    );
+    let err = store
+        .delete_session(&session_id)
+        .await
+        .expect_err("locked session must refuse deletion");
+    assert!(matches!(
+        err,
+        SessionStoreError::SessionAlreadyReserved { .. }
+    ));
+    assert!(
+        store.session_dir(&session_id).exists(),
+        "failed delete must keep directory intact"
+    );
+
+    drop(reservation);
+    store
+        .delete_session(&session_id)
+        .await
+        .expect("unlocked session deletes cleanly");
+    assert!(
+        !store.session_dir(&session_id).exists(),
+        "deleted session directory should be removed"
+    );
+    assert!(
+        store.search_session_ids("searchable").await.is_empty(),
+        "deleted session must be purged from FTS search index"
+    );
+}
+
+#[tokio::test]
+async fn load_session_preview_extracts_turns_and_marks_incompatible_journals() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let store = FileSessionStore::new(temp.path());
+    let session_id = SessionId::new("preview-session").expect("valid session id");
+
+    let mut session = crate::session::SessionState::new(session_id.clone());
+    let turn1 = session.begin_model_turn().expect("turn 1");
+    session
+        .record_user_message_body(turn1, "first question\nwith newline")
+        .expect("user 1");
+    session
+        .record_assistant_text_output(turn1, "first answer".to_owned(), None)
+        .expect("assistant 1");
+    session
+        .close_model_response(turn1, false)
+        .expect("turn 1 closes");
+    let turn2 = session.begin_model_turn().expect("turn 2");
+    session
+        .record_user_message_body(turn2, "second question")
+        .expect("user 2");
+    session
+        .record_assistant_text_output(turn2, "second answer".to_owned(), None)
+        .expect("assistant 2");
+    session
+        .close_model_response(turn2, false)
+        .expect("turn 2 closes");
+    session.save_to(&store).await.expect("session saves");
+
+    let preview = store
+        .load_session_preview(&session_id, 3)
+        .await
+        .expect("preview loads");
+    assert!(preview.compatible);
+    assert_eq!(preview.turn_count, 2);
+    assert_eq!(
+        preview.messages,
+        vec![
+            crate::SessionPreviewMessage {
+                role: crate::SessionPreviewRole::Assistant,
+                excerpt: "first answer".to_owned(),
+            },
+            crate::SessionPreviewMessage {
+                role: crate::SessionPreviewRole::User,
+                excerpt: "second question".to_owned(),
+            },
+            crate::SessionPreviewMessage {
+                role: crate::SessionPreviewRole::Assistant,
+                excerpt: "second answer".to_owned(),
+            },
+        ]
+    );
+
+    let legacy_id = SessionId::new("legacy-only-session").expect("valid id");
+    let legacy_dir = store.session_dir(&legacy_id);
+    tokio::fs::create_dir_all(&legacy_dir)
+        .await
+        .expect("legacy dir");
+    tokio::fs::write(legacy_dir.join("state.json"), b"{}")
+        .await
+        .expect("legacy state");
+    let legacy_preview = store
+        .load_session_preview(&legacy_id, 4)
+        .await
+        .expect("legacy preview does not error");
+    assert!(!legacy_preview.compatible);
+    assert!(legacy_preview.messages.is_empty());
+}

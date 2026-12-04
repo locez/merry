@@ -250,6 +250,7 @@ pub fn is_known_keymap_action(key: &str) -> bool {
 #[serde(rename_all = "snake_case")]
 pub enum HeaderItemKind {
     Workspace,
+    Topic,
     Model,
     Context,
     Cache,
@@ -258,8 +259,9 @@ pub enum HeaderItemKind {
 }
 
 impl HeaderItemKind {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Workspace,
+        Self::Topic,
         Self::Model,
         Self::Context,
         Self::Cache,
@@ -512,4 +514,29 @@ pub fn validate_tui_config(config: &TuiUiConfig) -> Result<(), ConfigError> {
     config.theme.validate()?;
     config.keymap.validate()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tui_header_toml_accepts_topic_item_and_rejects_unknown_items() {
+        let parsed: TuiHeaderToml =
+            toml::from_str(r#"items = ["workspace", "topic", "model", "tokens"]"#)
+                .expect("header config with topic should parse");
+        assert_eq!(
+            parsed.items,
+            Some(vec![
+                HeaderItemKind::Workspace,
+                HeaderItemKind::Topic,
+                HeaderItemKind::Model,
+                HeaderItemKind::Tokens,
+            ])
+        );
+        assert!(
+            toml::from_str::<TuiHeaderToml>(r#"items = ["unknown_pill"]"#).is_err(),
+            "unknown header items must be rejected"
+        );
+    }
 }

@@ -5,7 +5,8 @@ use super::{
     images::load_images,
     wire::{
         CURRENT_SESSION_JOURNAL_FORMAT_VERSION, FieldPatch, JournalContextEntry, JournalItem,
-        JournalRecord, JournalTaskAnchor, complete_journal_lines, complete_journal_prefix,
+        JournalRecord, JournalTaskAnchor, JournalUserInputOrigin, complete_journal_lines,
+        complete_journal_prefix,
     },
 };
 use crate::{
@@ -373,6 +374,28 @@ pub(crate) fn journal_file_has_header(
     }
 }
 
+/// Role label for a compact message excerpt shown in session previews.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionPreviewRole {
+    User,
+    Assistant,
+}
+
+/// One compact message excerpt extracted from a persisted session journal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionPreviewMessage {
+    pub role: SessionPreviewRole,
+    pub excerpt: String,
+}
+
+/// Lightweight read-only summary extracted from `journal.jsonl` for session pickers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionPreview {
+    pub turn_count: usize,
+    pub messages: Vec<SessionPreviewMessage>,
+    pub compatible: bool,
+}
+
 /// Extracts user message text and the latest stored topic from `journal.jsonl`
 /// for full-text search index rebuilds.
 pub(crate) fn extract_search_snapshot(
@@ -405,6 +428,100 @@ pub(crate) fn extract_search_snapshot(
         topic,
         user_text: texts.join("\n"),
     })
+}
+
+/// Extracts a bounded conversation preview and user turn count from `journal.jsonl`.
+///
+/// Validates the journal header (format version and session ID) so callers can
+/// surface incompatibility before attempting a full resume.
+pub(crate) fn extract_session_preview(
+    bytes: &[u8],
+    session_id: &SessionId,
+    max_messages: usize,
+) -> Result<SessionPreview, SessionStoreError> {
+    if !journal_file_has_header(bytes, session_id)? {
+        return Ok(SessionPreview {
+            turn_count: 0,
+            messages: Vec::new(),
+            compatible: false,
+        });
+    }
+    let (complete_bytes, _) = complete_journal_prefix(bytes);
+    let mut seen_item_ids = BTreeSet::new();
+    let mut turn_count = 0usize;
+    let mut messages = Vec::new();
+    for record in parse_journal_records(complete_bytes)? {
+        let JournalRecord::Commit { items, .. } = record else {
+            continue;
+        };
+        for item in items {
+            if !seen_item_ids.insert(item.id()) {
+                continue;
+            }
+            match item {
+                JournalItem::UserMessage {
+                    text,
+                    images,
+                    origin: JournalUserInputOrigin::ExternalUser,
+                    ..
+                } => {
+                    turn_count += 1;
+                    let excerpt = compact_preview_excerpt(&text, !images.is_empty());
+                    if !excerpt.is_empty() {
+                        messages.push(SessionPreviewMessage {
+                            role: SessionPreviewRole::User,
+                            excerpt,
+                        });
+                    }
+                }
+                JournalItem::AssistantText { text, .. } => {
+                    let excerpt = compact_preview_excerpt(&text, false);
+                    if !excerpt.is_empty() {
+                        messages.push(SessionPreviewMessage {
+                            role: SessionPreviewRole::Assistant,
+                            excerpt,
+                        });
+                    }
+                }
+                JournalItem::UserMessage { .. }
+                | JournalItem::AssistantReasoning { .. }
+                | JournalItem::ToolCall { .. }
+                | JournalItem::ToolResult { .. } => {}
+            }
+        }
+    }
+    if max_messages == 0 {
+        messages.clear();
+    } else if messages.len() > max_messages {
+        let drop_count = messages.len() - max_messages;
+        messages.drain(..drop_count);
+    }
+    Ok(SessionPreview {
+        turn_count,
+        messages,
+        compatible: true,
+    })
+}
+
+fn compact_preview_excerpt(text: &str, has_images: bool) -> String {
+    const MAX_PREVIEW_CHARS: usize = 160;
+    let compact = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.is_empty() {
+        return if has_images {
+            "[image]".to_owned()
+        } else {
+            String::new()
+        };
+    }
+    if compact.chars().count() <= MAX_PREVIEW_CHARS {
+        return compact;
+    }
+    let mut bounded = compact
+        .chars()
+        .take(MAX_PREVIEW_CHARS.saturating_sub(1))
+        .collect::<String>();
+    bounded.push('…');
+    bounded
 }
 
 /// Replays the transcript items from a single archived `seg_NNNN.jsonl` file

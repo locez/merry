@@ -38,6 +38,7 @@ pub(crate) enum OverlayPointer {
     CloseModal,
     Palette(usize),
     Skill(usize),
+    SessionPicker(crate::tui::session_picker::SessionPickerPointer),
     Settings(crate::tui::settings_render::SettingsPointer),
     PlanView(crate::tui::plan_view::PlanViewPointer),
     Permission(crate::tui::permission_render::PermissionReviewPointer),
@@ -257,12 +258,15 @@ pub(crate) fn header_model_rect(region: Rect, state: &TuiState) -> Option<Rect> 
     let model = state.model_display_label();
     let rate = state.output_rate_label();
     let layout = crate::tui::status::build_header_layout(
-        state.workspace_root(),
-        &model,
-        state.usage(),
-        &rate,
-        state.is_active_run(),
-        state.header_items(),
+        crate::tui::status::HeaderInputs {
+            workspace: state.workspace_root(),
+            topic: state.session_topic(),
+            model: &model,
+            usage: state.usage(),
+            rate: &rate,
+            active_run: state.is_active_run(),
+            configured_items: state.header_items(),
+        },
         region.width,
     );
     let (offset, width) = layout.model_range?;

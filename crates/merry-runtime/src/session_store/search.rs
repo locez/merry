@@ -131,6 +131,29 @@ impl FileSessionStore {
             tracing::warn!(error = %error, "session search label update failed");
         }
     }
+
+    /// Removes a deleted session from the search index when the index exists.
+    pub async fn delete_session_search_entry(&self, session_id: &SessionId) {
+        let path = self.search_index_path();
+        if !tokio::fs::try_exists(&path).await.unwrap_or(false) {
+            return;
+        }
+        let sessions_dir = self.sessions_dir.clone();
+        let session_id = session_id.as_str().to_owned();
+        let result = tokio::task::spawn_blocking(move || {
+            with_recoverable_index(&path, &sessions_dir, |connection| {
+                connection.execute(
+                    "DELETE FROM session_search WHERE session_id = ?1",
+                    params![session_id],
+                )?;
+                Ok(())
+            })
+        })
+        .await;
+        if let Err(error) = flatten_join(result) {
+            tracing::warn!(error = %error, "session search entry deletion failed");
+        }
+    }
 }
 
 pub(super) async fn upsert_user_text(update: SessionSearchUpdate) {

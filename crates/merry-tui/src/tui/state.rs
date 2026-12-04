@@ -87,6 +87,7 @@ pub(crate) struct TuiState {
     text_sizing_active: bool,
     brand_mark: crate::config::BrandMarkMode,
     header_items: Vec<crate::config::HeaderItemKind>,
+    session_topic: Option<String>,
     subagents: Vec<crate::tui::subagent_view::SubagentEntry>,
     task_dock: crate::tui::task_dock::TaskDockState,
     todo_dock: TodoDockState,
@@ -194,6 +195,7 @@ impl TuiState {
             text_sizing_active: false,
             brand_mark: crate::config::BrandMarkMode::Emoji,
             header_items: crate::config::HeaderItemKind::DEFAULT_ITEMS.to_vec(),
+            session_topic: None,
             subagents: Vec::new(),
             task_dock: crate::tui::task_dock::TaskDockState::default(),
             todo_dock: TodoDockState::default(),
@@ -400,6 +402,19 @@ impl TuiState {
 
     pub(crate) fn header_items(&self) -> &[crate::config::HeaderItemKind] {
         &self.header_items
+    }
+
+    pub(crate) fn with_session_topic(mut self, topic: Option<String>) -> Self {
+        self.session_topic = topic;
+        self
+    }
+
+    pub(crate) fn set_session_topic(&mut self, topic: Option<String>) {
+        self.session_topic = topic;
+    }
+
+    pub(crate) fn session_topic(&self) -> Option<&str> {
+        self.session_topic.as_deref()
     }
 
     pub(crate) fn usage(&self) -> Option<&SessionUsage> {

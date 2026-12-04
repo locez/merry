@@ -238,7 +238,8 @@ pub(super) async fn run_provider_setup(
                                     match secret {
                                         Ok(key) => {
                                             let system =
-                                                controller::write_system_clipboard(&key).await;
+                                                crate::tui::clipboard::write_system_clipboard(&key)
+                                                    .await;
                                             let terminal_result = terminal.copy_text(&key);
                                             let notice = if system.is_ok()
                                                 || terminal_result.is_ok()

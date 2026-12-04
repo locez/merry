@@ -167,7 +167,10 @@ pub use profile::{
 pub use prompt::{PromptBlock, PromptError, PromptProfile, subagent_base_instructions};
 pub use runtime::{ArchiveConfig, CompactionConfig, HistoryRetention, Runtime, RuntimeBuilder};
 pub use session_projection::SessionTranscriptItem;
-pub use session_store::{FileSessionStore, SessionReservation, SessionStoreError};
+pub use session_store::{
+    FileSessionStore, SessionPreview, SessionPreviewMessage, SessionPreviewRole,
+    SessionReservation, SessionStoreError,
+};
 pub use skill::{
     FrontmatterError, SkillCatalog, SkillError, SkillLoadWarning, SkillLoadWarningReason,
     SkillMetadata,

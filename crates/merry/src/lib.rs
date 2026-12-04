@@ -121,7 +121,8 @@ pub use merry_runtime::{
     HookInvocation, HookInvocationId, HookPoint, HookRegistry, HookRequest, HookSubscriptions,
     InteractivePrimaryModel, InteractiveProcessExecutionUpdate, InteractiveSettingsUpdate,
     InterruptReason, PromptBlock, PromptError, PromptProfile, QueuedInputId, RuntimeHookHandler,
-    RuntimeModelRole, StructuredOutputRetryPolicy, ToolHookFilter,
+    RuntimeModelRole, SessionPreview, SessionPreviewMessage, SessionPreviewRole,
+    StructuredOutputRetryPolicy, ToolHookFilter,
 };
 pub use profile::{AgentProfile, AgentProfileContext};
 pub use stream::{AgentEventStream, StructuredAgentEventStream, StructuredRunResult};

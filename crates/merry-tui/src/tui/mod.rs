@@ -23,6 +23,7 @@ use terminal::TerminalSession;
 use theme::TuiTheme;
 
 mod click_target;
+mod clipboard;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 mod clipboard_image;
 mod command;
@@ -217,6 +218,7 @@ pub async fn run_with_config(
         .map_err(unexpected)?;
     let mut current_picker_theme =
         resolve_picker_theme(&preferences, &settings_defaults, &configured_theme);
+    let mut current_picker_brand = resolve_picker_brand_mark(&preferences, ui.brand_mark);
 
     let effective_config = if config.skip_workspace_trust() {
         config
@@ -242,6 +244,12 @@ pub async fn run_with_config(
                 &session_store,
                 &workspace_root,
                 &current_picker_theme,
+                session_picker::SessionPickerLaunchOptions {
+                    brand_mark: current_picker_brand,
+                    allow_cross_workspace_resume: false,
+                    notice: None,
+                    feedback: None,
+                },
             )
             .await?
         }
@@ -277,12 +285,17 @@ pub async fn run_with_config(
                     kind,
                     session_dir: session_dir.clone(),
                 };
-                selection = session_picker::pick_session_with_notice(
+                selection = session_picker::pick_session(
                     terminal,
                     &session_store,
                     &workspace_root,
                     &current_picker_theme,
-                    Some(notice),
+                    session_picker::SessionPickerLaunchOptions {
+                        brand_mark: current_picker_brand,
+                        allow_cross_workspace_resume: false,
+                        notice: Some(notice),
+                        feedback: None,
+                    },
                 )
                 .await?;
                 if matches!(selection, SessionPickerSelection::New) {
@@ -312,10 +325,13 @@ pub async fn run_with_config(
             terminal,
             session,
             state,
-            &preferences_store,
-            &input_history_store,
-            None,
-            HerdrHandle::disabled(),
+            controller::ControllerHost {
+                preferences_store: &preferences_store,
+                input_history_store: &input_history_store,
+                provider_management: None,
+                herdr: HerdrHandle::disabled(),
+                allow_cross_workspace_resume: false,
+            },
         )
         .await?;
 
@@ -325,6 +341,7 @@ pub async fn run_with_config(
             .map_err(unexpected)?;
         current_picker_theme =
             resolve_picker_theme(&preferences, &settings_defaults, &configured_theme);
+        current_picker_brand = resolve_picker_brand_mark(&preferences, ui.brand_mark);
 
         match exit {
             controller::ControllerExit::Quit => return Ok(()),
@@ -333,16 +350,10 @@ pub async fn run_with_config(
                 announce_new_session = true;
                 selection = SessionPickerSelection::New;
             }
-            controller::ControllerExit::ResumeSession => {
+            controller::ControllerExit::SwitchSession(metadata) => {
                 terminal.report_program_status(ProgramStatusReport::idle());
                 announce_new_session = false;
-                selection = session_picker::pick_session(
-                    terminal,
-                    &session_store,
-                    &workspace_root,
-                    &current_picker_theme,
-                )
-                .await?;
+                selection = SessionPickerSelection::Resume(metadata);
             }
         }
     }
@@ -407,7 +418,8 @@ async fn run_with_herdr(options: TuiRunOptions<'_>, herdr: &HerdrReporter) -> Re
     else {
         return Ok(());
     };
-    let workspace_root = workspace.root;
+    let mut workspace_root = workspace.root;
+    let mut workspace_writable = workspace.writable;
     let session_store = TuiSessionStore::new(
         merry::FileSessionStore::default_sessions_dir().map_err(crate::cli_error::unexpected)?,
     );
@@ -442,7 +454,10 @@ async fn run_with_herdr(options: TuiRunOptions<'_>, herdr: &HerdrReporter) -> Re
             .map_err(crate::cli_error::unexpected)?
             .with_explicit_cli_flags(flag_overrides);
     }
-    let input_history_store = InputHistoryStore::for_workspace(paths.state_dir(), &workspace_root);
+    let mut input_history_store =
+        InputHistoryStore::for_workspace(paths.state_dir(), &workspace_root);
+    let mut current_picker_theme = startup_theme;
+    let mut current_picker_brand = resolve_picker_brand_mark(&preferences, ui_config.brand_mark);
     let mut selection = match launch_mode {
         LaunchMode::New => SessionPickerSelection::New,
         LaunchMode::ResumePicker => {
@@ -453,7 +468,13 @@ async fn run_with_herdr(options: TuiRunOptions<'_>, herdr: &HerdrReporter) -> Re
                 &mut terminal,
                 &session_store,
                 &workspace_root,
-                &startup_theme,
+                &current_picker_theme,
+                session_picker::SessionPickerLaunchOptions {
+                    brand_mark: current_picker_brand,
+                    allow_cross_workspace_resume: true,
+                    notice: None,
+                    feedback: None,
+                },
             )
             .await?
         }
@@ -464,7 +485,6 @@ async fn run_with_herdr(options: TuiRunOptions<'_>, herdr: &HerdrReporter) -> Re
     let mut announce_new_session = false;
     let mut pending_resume_hint: Option<(runtime::ResumeFailureKind, String, std::path::PathBuf)> =
         None;
-    let mut current_picker_theme = startup_theme;
     loop {
         if matches!(selection, SessionPickerSelection::Quit) {
             return Ok(());
@@ -475,6 +495,78 @@ async fn run_with_herdr(options: TuiRunOptions<'_>, herdr: &HerdrReporter) -> Re
             resolve_effective_permission_mode(flag_overrides, &preferences, permission_mode);
         let effective_auto_fallback =
             resolve_effective_auto_fallback(flag_overrides, &preferences, auto_fallback);
+
+        if let SessionPickerSelection::Resume(ref mut metadata) = selection
+            && metadata.workspace_root != workspace_root
+        {
+            enum WorkspaceSwitchOutcome {
+                Switched(workspace_trust::ResolvedWorkspace),
+                Cancelled,
+                Failed(String),
+            }
+
+            let target_dir = metadata.workspace_root.clone();
+            let switch_paths = paths.clone();
+            let prepared = tokio::task::spawn_blocking(move || {
+                if !target_dir.is_dir() {
+                    return Err(format!("Directory not found: {}", target_dir.display()));
+                }
+                workspace_trust::prepare_product_workspace_at(
+                    Some(&target_dir),
+                    effective_sandbox,
+                    None,
+                    &switch_paths,
+                )
+                .map_err(|error| error.to_string())
+            })
+            .await
+            .map_err(unexpected)?;
+            let outcome = match prepared {
+                Ok(launch) => {
+                    match open_workspace(&mut terminal, launch, &current_picker_theme, herdr)
+                        .await?
+                    {
+                        Some(next) => WorkspaceSwitchOutcome::Switched(next),
+                        None => WorkspaceSwitchOutcome::Cancelled,
+                    }
+                }
+                Err(message) => WorkspaceSwitchOutcome::Failed(message),
+            };
+            let feedback = match outcome {
+                WorkspaceSwitchOutcome::Switched(next) => {
+                    metadata.workspace_root = next.root.clone();
+                    workspace_root = next.root;
+                    workspace_writable = next.writable;
+                    input_history_store =
+                        InputHistoryStore::for_workspace(paths.state_dir(), &workspace_root);
+                    None
+                }
+                WorkspaceSwitchOutcome::Cancelled => {
+                    Some(("Directory switch cancelled".to_owned(), false))
+                }
+                WorkspaceSwitchOutcome::Failed(message) => Some((message, true)),
+            };
+            if let Some(feedback) = feedback {
+                herdr.clear_session();
+                herdr.report_state(HerdrState::Idle, None);
+                terminal.report_program_status(ProgramStatusReport::idle());
+                selection = session_picker::pick_session(
+                    &mut terminal,
+                    &session_store,
+                    &workspace_root,
+                    &current_picker_theme,
+                    session_picker::SessionPickerLaunchOptions {
+                        brand_mark: current_picker_brand,
+                        allow_cross_workspace_resume: true,
+                        notice: None,
+                        feedback: Some(feedback),
+                    },
+                )
+                .await?;
+                continue;
+            }
+        }
+
         let session = match runtime::start_tui_runtime_session(
             active_config.as_ref(),
             session_store.clone(),
@@ -489,7 +581,7 @@ async fn run_with_herdr(options: TuiRunOptions<'_>, herdr: &HerdrReporter) -> Re
                 configured_auto_fallback: auto_fallback,
                 flag_overrides,
                 workspace_root: workspace_root.clone(),
-                workspace_writable: workspace.writable,
+                workspace_writable,
             },
         )
         .await
@@ -508,12 +600,17 @@ async fn run_with_herdr(options: TuiRunOptions<'_>, herdr: &HerdrReporter) -> Re
                     kind,
                     session_dir: session_dir.clone(),
                 };
-                selection = session_picker::pick_session_with_notice(
+                selection = session_picker::pick_session(
                     &mut terminal,
                     &session_store,
                     &workspace_root,
                     &current_picker_theme,
-                    Some(notice),
+                    session_picker::SessionPickerLaunchOptions {
+                        brand_mark: current_picker_brand,
+                        allow_cross_workspace_resume: true,
+                        notice: Some(notice),
+                        feedback: None,
+                    },
                 )
                 .await?;
                 if matches!(selection, SessionPickerSelection::New) {
@@ -543,10 +640,13 @@ async fn run_with_herdr(options: TuiRunOptions<'_>, herdr: &HerdrReporter) -> Re
             &mut terminal,
             session,
             state,
-            &preferences_store,
-            &input_history_store,
-            Some(&mut provider_management),
-            herdr.handle(),
+            controller::ControllerHost {
+                preferences_store: &preferences_store,
+                input_history_store: &input_history_store,
+                provider_management: Some(&mut provider_management),
+                herdr: herdr.handle(),
+                allow_cross_workspace_resume: true,
+            },
         )
         .await?;
 
@@ -563,6 +663,7 @@ async fn run_with_herdr(options: TuiRunOptions<'_>, herdr: &HerdrReporter) -> Re
             .map_err(crate::cli_error::unexpected)?;
         current_picker_theme =
             resolve_picker_theme(&preferences, &settings_defaults, &configured_theme);
+        current_picker_brand = resolve_picker_brand_mark(&preferences, ui_config.brand_mark);
 
         match exit {
             controller::ControllerExit::Quit => return Ok(()),
@@ -573,21 +674,22 @@ async fn run_with_herdr(options: TuiRunOptions<'_>, herdr: &HerdrReporter) -> Re
                 announce_new_session = true;
                 selection = SessionPickerSelection::New;
             }
-            controller::ControllerExit::ResumeSession => {
+            controller::ControllerExit::SwitchSession(metadata) => {
                 herdr.clear_session();
                 herdr.report_state(HerdrState::Idle, None);
                 terminal.report_program_status(ProgramStatusReport::idle());
                 announce_new_session = false;
-                selection = session_picker::pick_session(
-                    &mut terminal,
-                    &session_store,
-                    &workspace_root,
-                    &current_picker_theme,
-                )
-                .await?;
+                selection = SessionPickerSelection::Resume(metadata);
             }
         }
     }
+}
+
+fn resolve_picker_brand_mark(
+    preferences: &TuiPreferences,
+    configured: crate::config::BrandMarkMode,
+) -> crate::config::BrandMarkMode {
+    preferences.brand_mark.unwrap_or(configured)
 }
 
 fn resolve_picker_theme(
@@ -634,7 +736,8 @@ async fn hydrate_tui_state(
     .with_max_reading_width(ui_config.max_reading_width)
     .with_text_sizing(ui_config.text_sizing)
     .with_brand_mark(ui_config.brand_mark)
-    .with_header_items(ui_config.header_items.clone());
+    .with_header_items(ui_config.header_items.clone())
+    .with_session_topic(session.metadata.topic.clone());
     state.set_input_history(ctx.input_history_store.load().await);
     state.set_reasoning_effort_label(session.reasoning_effort_label.clone());
     state.set_completion_skills(session.skills.clone());

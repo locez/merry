@@ -1,3 +1,4 @@
+pub use crate::session::{SessionPreview, SessionPreviewMessage, SessionPreviewRole};
 use merry_core::SessionId;
 use std::{
     env,
@@ -427,6 +428,122 @@ impl FileSessionStore {
         let _ = tokio::fs::remove_dir(&session_dir).await;
     }
 
+    /// Reports whether another live handle currently holds the exclusive OS lock
+    /// for `session_id` without creating directories or lock files.
+    pub async fn is_session_reserved(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<bool, SessionStoreError> {
+        let lock_path = self.session_dir(session_id).join(SESSION_LOCK_FILE_NAME);
+        let probe_path = lock_path.clone();
+        tokio::task::spawn_blocking(move || probe_session_lock(&probe_path))
+            .await
+            .map_err(|source| {
+                io_error(
+                    lock_path,
+                    std::io::Error::other(format!("session lock probe task failed: {source}")),
+                )
+            })?
+    }
+
+    /// Loads a lightweight read-only conversation preview from `journal.jsonl`.
+    ///
+    /// Offloads bounded file IO (up to 16 MiB) and JSONL parsing to a blocking
+    /// worker thread; journals larger than the cap preview only the leading
+    /// prefix so memory and CPU stay bounded. Returns `compatible = false` with
+    /// empty messages when the session has no compatible journal (for example,
+    /// legacy `state.json` only or an unsupported format version) instead of
+    /// failing the picker UI.
+    pub async fn load_session_preview(
+        &self,
+        session_id: &SessionId,
+        max_messages: usize,
+    ) -> Result<SessionPreview, SessionStoreError> {
+        const MAX_PREVIEW_JOURNAL_BYTES: u64 = 16 * 1024 * 1024;
+        let path = self.journal_path(session_id);
+        let read_path = path.clone();
+        let session_id = session_id.clone();
+        tokio::task::spawn_blocking(move || {
+            let file = match File::open(&read_path) {
+                Ok(file) => file,
+                Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(SessionPreview {
+                        turn_count: 0,
+                        messages: Vec::new(),
+                        compatible: false,
+                    });
+                }
+                Err(source) => return Err(io_error(read_path, source)),
+            };
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(
+                &mut std::io::Read::take(file, MAX_PREVIEW_JOURNAL_BYTES),
+                &mut bytes,
+            )
+            .map_err(|source| io_error(read_path.clone(), source))?;
+            match crate::session::extract_session_preview(&bytes, &session_id, max_messages) {
+                Ok(preview) => Ok(preview),
+                Err(
+                    SessionStoreError::UnsupportedFormatVersion { .. }
+                    | SessionStoreError::SessionIdMismatch { .. }
+                    | SessionStoreError::InvalidDocument { .. }
+                    | SessionStoreError::Json { .. },
+                ) => Ok(SessionPreview {
+                    turn_count: 0,
+                    messages: Vec::new(),
+                    compatible: false,
+                }),
+                Err(other) => Err(other),
+            }
+        })
+        .await
+        .map_err(|source| {
+            io_error(
+                path,
+                std::io::Error::other(format!("session preview task failed: {source}")),
+            )
+        })?
+    }
+
+    /// Deletes a persisted session directory and its search index entry after
+    /// verifying that no live handle holds the session's exclusive OS lock.
+    ///
+    /// Fails closed with [`SessionStoreError::SessionAlreadyReserved`] when
+    /// another window or process currently has the session open.
+    pub async fn delete_session(&self, session_id: &SessionId) -> Result<(), SessionStoreError> {
+        let _guard = self.write_lock.lock().await;
+        let session_dir = self.session_dir(session_id);
+        if !tokio::fs::try_exists(&session_dir)
+            .await
+            .map_err(|source| io_error(session_dir.clone(), source))?
+        {
+            self.delete_session_search_entry(session_id).await;
+            return Ok(());
+        }
+        let lock_path = session_dir.join(SESSION_LOCK_FILE_NAME);
+        let probe_path = lock_path.clone();
+        let reserved = tokio::task::spawn_blocking(move || probe_session_lock(&probe_path))
+            .await
+            .map_err(|source| {
+                io_error(
+                    lock_path,
+                    std::io::Error::other(format!("session lock probe task failed: {source}")),
+                )
+            })??;
+        if reserved {
+            return Err(SessionStoreError::SessionAlreadyReserved {
+                session_id: session_id.clone(),
+            });
+        }
+        match tokio::fs::remove_dir_all(&session_dir).await {
+            Ok(()) => {}
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => return Err(io_error(session_dir, source)),
+        }
+        self.delete_session_search_entry(session_id).await;
+        Ok(())
+    }
+
     /// Reports whether this store already holds committed state for a session id.
     ///
     /// Saving appends `journal.jsonl`, so a new run that reuses an id would
@@ -726,6 +843,21 @@ pub(crate) fn sessions_dir_from_env(
     }
 
     Err(SessionStoreError::StateHomeUnavailable)
+}
+
+fn probe_session_lock(lock_path: &Path) -> Result<bool, SessionStoreError> {
+    let mut options = StdOpenOptions::new();
+    options.read(true).write(true);
+    let file = match options.open(lock_path) {
+        Ok(file) => file,
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(source) => return Err(io_error(lock_path.to_path_buf(), source)),
+    };
+    match file.try_lock() {
+        Ok(()) => Ok(false),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+        Err(std::fs::TryLockError::Error(source)) => Err(io_error(lock_path.to_path_buf(), source)),
+    }
 }
 
 fn non_empty_os_str(value: Option<&OsStr>) -> Option<&OsStr> {

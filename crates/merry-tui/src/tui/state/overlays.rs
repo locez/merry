@@ -104,6 +104,16 @@ impl TuiState {
         true
     }
 
+    pub(crate) fn open_session_picker(
+        &mut self,
+        picker: crate::tui::session_picker::SessionPickerOverlay,
+    ) {
+        self.completion_menu = None;
+        self.overlays.dialog_back = None;
+        self.overlays.provider_overlay_back = None;
+        self.overlays.overlay = Some(Overlay::SessionPicker(picker));
+    }
+
     pub(crate) fn open_command_details(
         &mut self,
         details: crate::tui::command_details::CommandDetails,
@@ -264,7 +274,8 @@ impl TuiState {
                 | Overlay::CommandDetails(_)
                 | Overlay::SubagentInspect(_)
                 | Overlay::BackgroundTaskInspect(_)
-                | Overlay::Skills(_),
+                | Overlay::Skills(_)
+                | Overlay::SessionPicker(_),
             )
             | None => {}
         }

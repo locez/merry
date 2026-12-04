@@ -477,6 +477,73 @@ async fn submit_writes_metadata_immediately_so_mid_turn_crash_is_resumable() {
         .expect("mid-turn savepoint should load cleanly for resume");
 }
 
+#[tokio::test]
+async fn renamed_session_topic_survives_turn_settlement_and_save() {
+    use crate::testing::ScriptedProvider;
+    use merry::coding::InteractiveRunMessage;
+    use merry::events::{InteractiveRunState, RuntimeEvent, UserMessageInput};
+    use merry::providers::{FinishReason, ModelEvent, ModelOutput, ModelResponse};
+
+    let workspace = tempfile::tempdir().expect("workspace tempdir");
+    let sessions = tempfile::tempdir().expect("sessions tempdir");
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![Ok(
+        ModelEvent::Completed {
+            response: ModelResponse::new(vec![ModelOutput::text("done")], FinishReason::Stop, None),
+        },
+    )]]));
+    let mut session = test_tui_runtime_session(
+        workspace.path(),
+        sessions.path(),
+        "renamed-runtime-session",
+        provider,
+    )
+    .await;
+    let session_id = session.metadata.session_id.clone();
+    let store = TuiSessionStore::new(sessions.path().to_path_buf());
+
+    let updated = session
+        .rename_topic(Some("User Pinned Title".to_owned()))
+        .await
+        .expect("rename before first message succeeds");
+    assert_eq!(updated.as_deref(), Some("User Pinned Title"));
+    assert!(session.metadata.topic_custom);
+
+    session
+        .submit_message(
+            UserMessageInput::text_only("first user message").expect("valid input"),
+            "first user message",
+        )
+        .await
+        .expect("submit succeeds");
+    let mut saw_running = false;
+    while let Some(message) = session.stream.next_message().await.expect("stream yields") {
+        match message {
+            InteractiveRunMessage::Event(RuntimeEvent::InteractiveRunStateChanged {
+                state: InteractiveRunState::RunningModel,
+            }) => {
+                saw_running = true;
+            }
+            InteractiveRunMessage::Event(RuntimeEvent::InteractiveRunStateChanged {
+                state: InteractiveRunState::WaitingForInput,
+            }) if saw_running => {
+                break;
+            }
+            _ => {}
+        }
+    }
+    session
+        .sync_metadata_on_turn_settled(Some("fallback user message".to_owned()))
+        .await;
+    session.save_now().await.expect("save succeeds");
+
+    let persisted = store
+        .read_metadata(&session_id)
+        .expect("metadata reads")
+        .expect("metadata exists");
+    assert_eq!(persisted.topic.as_deref(), Some("User Pinned Title"));
+    assert!(persisted.topic_custom);
+}
+
 #[cfg(all(feature = "sandbox", any(target_os = "linux", target_os = "macos")))]
 #[tokio::test]
 async fn live_sandbox_update_switches_between_workspace_and_host_without_restart() {
