@@ -820,22 +820,32 @@ fn preview_lines(
         Some(PreviewState::Loaded(pr)) if pr.messages.is_empty() => {
             vec![p.ln("No conversation messages recorded yet.", p.muted)]
         }
-        Some(PreviewState::Loaded(pr)) => pr
-            .messages
-            .iter()
-            .enumerate()
-            .flat_map(|(i, m)| {
+        Some(PreviewState::Loaded(pr)) => {
+            let shown_turns = pr
+                .messages
+                .iter()
+                .filter(|m| m.role == SessionPreviewRole::User)
+                .count();
+            let hidden = pr.turn_count.saturating_sub(shown_turns);
+            let mut out = Vec::new();
+            if hidden > 0 {
+                let lbl = format!("… {hidden} earlier {}", pick(hidden == 1, "turn", "turns"));
+                out.extend([p.ln(lbl, p.muted), Line::from("")]);
+            }
+            for (i, m) in pr.messages.iter().enumerate() {
+                if i > 0 {
+                    out.push(Line::from(""));
+                }
                 let (spk, col) = match m.role {
                     SessionPreviewRole::User => ("You: ", p.accent),
                     SessionPreviewRole::Assistant => ("Merry: ", p.status),
                 };
-                let line = Line::from(vec![p.sb(spk, col), p.sp(m.excerpt.clone(), p.text)]);
-                if i > 0 {
-                    vec![Line::from(""), line]
-                } else {
-                    vec![line]
-                }
-            })
-            .collect(),
+                out.push(Line::from(vec![
+                    p.sb(spk, col),
+                    p.sp(m.excerpt.clone(), p.text),
+                ]));
+            }
+            out
+        }
     }
 }

@@ -931,6 +931,7 @@ fn new_resume_and_compact_slash_commands_respect_run_state_and_aliases() {
     for (input, expected) in [
         ("/rename Custom UI Redesign", "Custom UI Redesign"),
         ("/rename 只读\n", "只读"),
+        ("/rename  nihc\nnih", "nihc\nnih"),
         ("/rename只读", "只读"),
         ("／rename 只读", "只读"),
     ] {

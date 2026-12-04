@@ -378,9 +378,7 @@ pub(crate) fn find_slash_matches(query: &str) -> Vec<&'static CommandSpec> {
 
 pub(crate) fn match_slash_input(input: &str) -> SlashCommandMatch<'_> {
     let trimmed = input.trim_end();
-    if trimmed.contains(['\n', '\r']) {
-        return SlashCommandMatch::NotCommand;
-    }
+    let has_newline = trimmed.contains(['\n', '\r']);
     let (rest, fullwidth_prefix) = if let Some(rest) = trimmed.strip_prefix('/') {
         (rest, false)
     } else if let Some(rest) = trimmed.strip_prefix('／') {
@@ -415,8 +413,9 @@ pub(crate) fn match_slash_input(input: &str) -> SlashCommandMatch<'_> {
         (Some(command), false) if command.accepts_args() => {
             SlashCommandMatch::Known(command, Some(arguments))
         }
+        (Some(_), false) if has_newline => SlashCommandMatch::NotCommand,
         (Some(_), false) => SlashCommandMatch::ArgumentsNotSupported(name),
-        (None, _) if known_only => SlashCommandMatch::NotCommand,
+        (None, _) if known_only || has_newline => SlashCommandMatch::NotCommand,
         (None, _) => SlashCommandMatch::Unknown(name),
     }
 }
@@ -680,6 +679,24 @@ mod tests {
             SlashCommandMatch::ArgumentsNotSupported("save")
         );
         assert_eq!(match_slash_input("／你好"), SlashCommandMatch::NotCommand);
+        assert_eq!(
+            match_slash_input("/rename  nihc\nnih"),
+            SlashCommandMatch::Known(
+                find_slash_exact("rename").expect("rename exists"),
+                Some("nihc\nnih")
+            )
+        );
+        assert_eq!(
+            match_slash_input("/plan refactor auth\nkeep tests green"),
+            SlashCommandMatch::Known(
+                find_slash_exact("plan").expect("plan exists"),
+                Some("refactor auth\nkeep tests green")
+            )
+        );
+        assert_eq!(
+            match_slash_input("/unknown\nline 2"),
+            SlashCommandMatch::NotCommand
+        );
         assert_eq!(
             match_slash_input(" /rename 只读"),
             SlashCommandMatch::NotCommand

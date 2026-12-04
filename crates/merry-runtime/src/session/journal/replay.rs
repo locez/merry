@@ -477,10 +477,16 @@ pub(crate) fn extract_session_preview(
                 JournalItem::AssistantText { text, .. } => {
                     let excerpt = compact_preview_excerpt(&text, false);
                     if !excerpt.is_empty() {
-                        messages.push(SessionPreviewMessage {
-                            role: SessionPreviewRole::Assistant,
-                            excerpt,
-                        });
+                        if let Some(last) = messages.last_mut()
+                            && last.role == SessionPreviewRole::Assistant
+                        {
+                            last.excerpt = excerpt;
+                        } else {
+                            messages.push(SessionPreviewMessage {
+                                role: SessionPreviewRole::Assistant,
+                                excerpt,
+                            });
+                        }
                     }
                 }
                 JournalItem::UserMessage { .. }
@@ -495,6 +501,13 @@ pub(crate) fn extract_session_preview(
     } else if messages.len() > max_messages {
         let drop_count = messages.len() - max_messages;
         messages.drain(..drop_count);
+        if messages.len() > 1
+            && messages
+                .first()
+                .is_some_and(|m| m.role == SessionPreviewRole::Assistant)
+        {
+            messages.remove(0);
+        }
     }
     Ok(SessionPreview {
         turn_count,

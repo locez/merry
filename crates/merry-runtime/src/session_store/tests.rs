@@ -482,28 +482,49 @@ async fn load_session_preview_extracts_turns_and_marks_incompatible_journals() {
     let id = SessionId::new("preview-session").unwrap();
 
     let mut session = crate::session::SessionState::new(id.clone());
-    for (u, a) in [
-        ("first question\nwith newline", "first answer"),
-        ("second question", "second answer"),
+    for (u, a_mid, a_final) in [
+        (
+            "first question\nwith newline",
+            Some("checking files..."),
+            "first answer",
+        ),
+        ("second question", None, "second answer"),
     ] {
         let t = session.begin_model_turn().unwrap();
         session.record_user_message_body(t, u).unwrap();
+        if let Some(mid) = a_mid {
+            session
+                .record_assistant_text_output(t, mid.into(), None)
+                .unwrap();
+        }
         session
-            .record_assistant_text_output(t, a.into(), None)
+            .record_assistant_text_output(t, a_final.into(), None)
             .unwrap();
         session.close_model_response(t, false).unwrap();
     }
     session.save_to(&store).await.unwrap();
 
-    let preview = store.load_session_preview(&id, 3).await.unwrap();
     let msg = |role, excerpt: &str| crate::SessionPreviewMessage {
         role,
         excerpt: excerpt.into(),
     };
-    assert!((preview.compatible, preview.turn_count) == (true, 2));
+    let tail_turn = store.load_session_preview(&id, 3).await.unwrap();
+    assert!((tail_turn.compatible, tail_turn.turn_count) == (true, 2));
     assert_eq!(
-        preview.messages,
+        tail_turn.messages,
         vec![
+            msg(crate::SessionPreviewRole::User, "second question"),
+            msg(crate::SessionPreviewRole::Assistant, "second answer"),
+        ]
+    );
+    let two_turns = store.load_session_preview(&id, 4).await.unwrap();
+    assert_eq!(
+        two_turns.messages,
+        vec![
+            msg(
+                crate::SessionPreviewRole::User,
+                "first question with newline"
+            ),
             msg(crate::SessionPreviewRole::Assistant, "first answer"),
             msg(crate::SessionPreviewRole::User, "second question"),
             msg(crate::SessionPreviewRole::Assistant, "second answer"),
