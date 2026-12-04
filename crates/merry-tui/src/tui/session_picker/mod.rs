@@ -16,7 +16,10 @@ mod tests;
 pub(crate) use model::{
     SessionPickerCommand, SessionPickerNotice, SessionPickerPointer, SessionPickerSelection,
 };
-pub(crate) use render::{render_session_picker, session_picker_pointer};
+pub(crate) use render::{
+    render_session_picker, session_picker_is_detail_pane, session_picker_pointer,
+    session_picker_viewport_metrics,
+};
 pub(crate) use runner::{SessionPickerLaunchOptions, pick_session};
 pub(crate) use state::SessionPickerOverlay;
 pub(crate) use store::{

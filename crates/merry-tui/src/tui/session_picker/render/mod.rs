@@ -1,233 +1,46 @@
-//! Pure theme-driven renderer and shared mouse hit-tester for the Session Picker.
+//! Pure theme-driven responsive renderer and shared mouse hit-tester for the
+//! Session Picker (Desktop Wide, iPad Stacked, and iPhone Compact).
 //!
 //! Strictly lower-triangular: depends only on `model`, `state`, `time`,
 //! `tui::theme`, `ratatui`, and `unicode_width` (never on `TuiState`,
 //! `modal_frame`, `tokio`, or `controller`).
 
 mod detail;
+mod layout;
 mod list;
 mod modals;
 mod style;
 
 use self::{
-    detail::render_detail_pane,
+    detail::{detail_preview_max_scroll, render_detail_pane},
+    layout::{
+        FooterChipTone, LayoutMode, PickerLayout, RenameButtonRects, compute_layout,
+        format_count_label,
+    },
     list::{compute_visible_cards, render_list_pane},
     modals::{
         SwitchModalProps, confirm_delete_rects, confirm_switch_rects, notice_modal_rects,
         render_confirm_delete_modal, render_confirm_switch_modal, render_notice_modal,
     },
-    style::{Palette, render_horizontal_divider, render_vertical_divider, truncate_display},
+    style::{
+        Palette, render_horizontal_divider, render_vertical_divider, short_session_tag,
+        truncate_display,
+    },
 };
 use super::{
-    model::SessionPickerPointer,
+    model::{SessionPickerPointer, SessionPickerScope},
     state::{ListDisplayRow, PickerMode, SessionPickerOverlay},
 };
 use crate::tui::theme::TuiTheme;
 use merry::events::SessionId;
 use ratatui::{
     Frame,
-    layout::{Alignment, Constraint, Direction, Layout, Position, Rect},
+    layout::{Alignment, Position, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
     widgets::{Block, BorderType, Borders, Clear, Paragraph},
 };
 use unicode_width::UnicodeWidthStr;
-
-const MAX_PICKER_WIDTH: u16 = 110;
-const MAX_PICKER_HEIGHT: u16 = 30;
-const TWO_COLUMN_MIN_INNER_WIDTH: u16 = 80;
-
-#[derive(Debug, Clone)]
-struct PickerLayout {
-    region: Rect,
-    inner: Rect,
-    close_button: Option<Rect>,
-    top_bar: Rect,
-    top_divider: Rect,
-    two_column: bool,
-    list_pane: Rect,
-    mid_divider: Rect,
-    detail_pane: Rect,
-    footer_divider: Rect,
-    footer: Rect,
-    scope_chip: Option<Rect>,
-    origin_chip: Option<Rect>,
-    footer_chips: Vec<(SessionPickerPointer, Rect)>,
-}
-
-fn compute_layout(area: Rect, picker: &SessionPickerOverlay) -> PickerLayout {
-    let width = area.width.saturating_sub(4).clamp(1, MAX_PICKER_WIDTH);
-    let height = area.height.saturating_sub(2).clamp(1, MAX_PICKER_HEIGHT);
-    let region = Rect::new(
-        area.x + area.width.saturating_sub(width) / 2,
-        area.y + area.height.saturating_sub(height) / 2,
-        width,
-        height,
-    );
-    let h_pad: u16 = if region.width >= 76 {
-        3
-    } else if region.width >= 32 {
-        2
-    } else {
-        1
-    };
-    let v_pad: u16 = 1;
-    let inner = Rect::new(
-        region.x.saturating_add(h_pad),
-        region.y.saturating_add(v_pad),
-        region.width.saturating_sub(h_pad.saturating_mul(2)),
-        region.height.saturating_sub(v_pad.saturating_mul(2)),
-    );
-    let close_button = (region.width >= 16 && region.height >= 3)
-        .then(|| Rect::new(region.right().saturating_sub(5), region.y, 3, 1));
-
-    if inner.width == 0 || inner.height == 0 {
-        return PickerLayout {
-            region,
-            inner,
-            close_button,
-            top_bar: Rect::default(),
-            top_divider: Rect::default(),
-            two_column: false,
-            list_pane: Rect::default(),
-            mid_divider: Rect::default(),
-            detail_pane: Rect::default(),
-            footer_divider: Rect::default(),
-            footer: Rect::default(),
-            scope_chip: None,
-            origin_chip: None,
-            footer_chips: Vec::new(),
-        };
-    }
-
-    let top_height: u16 = if matches!(picker.mode(), PickerMode::Rename { .. }) {
-        3
-    } else {
-        1
-    };
-    let has_dividers = inner.height >= top_height + 5;
-    let divider_h = u16::from(has_dividers);
-    let footer_h: u16 = 1;
-
-    let [top_bar, top_divider, body, footer_divider, footer] = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(top_height),
-            Constraint::Length(divider_h),
-            Constraint::Min(1),
-            Constraint::Length(divider_h),
-            Constraint::Length(footer_h),
-        ])
-        .areas(inner);
-
-    let (two_column, list_pane, mid_divider, detail_pane) = if body.width
-        >= TWO_COLUMN_MIN_INNER_WIDTH
-    {
-        let left_width = ((u32::from(body.width) * 48) / 100)
-            .clamp(34, u32::from(body.width.saturating_sub(32))) as u16;
-        let [left, gap, right] = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([
-                Constraint::Length(left_width),
-                Constraint::Length(3),
-                Constraint::Min(1),
-            ])
-            .areas(body);
-        let divider = Rect::new(gap.x + 1, gap.y, 1, gap.height);
-        (true, left, divider, right)
-    } else {
-        (false, body, Rect::default(), Rect::default())
-    };
-
-    let (scope_chip, origin_chip) = if matches!(picker.mode(), PickerMode::Rename { .. }) {
-        (None, None)
-    } else {
-        compute_top_chips(top_bar, picker)
-    };
-    let footer_chips = compute_footer_chips(footer, picker, two_column);
-
-    PickerLayout {
-        region,
-        inner,
-        close_button,
-        top_bar,
-        top_divider,
-        two_column,
-        list_pane,
-        mid_divider,
-        detail_pane,
-        footer_divider,
-        footer,
-        scope_chip,
-        origin_chip,
-        footer_chips,
-    }
-}
-
-fn compute_top_chips(top_bar: Rect, picker: &SessionPickerOverlay) -> (Option<Rect>, Option<Rect>) {
-    if top_bar.width < 32 || top_bar.height == 0 {
-        return (None, None);
-    }
-    let count_text = format!(
-        "{}/{}",
-        picker.visible_sessions().len(),
-        picker.scoped_total_count()
-    );
-    let scope_label = format!("[{}]", picker.scope().label());
-    let origin_label = format!("[{}]", picker.origin().label());
-    let count_w = UnicodeWidthStr::width(count_text.as_str()) as u16;
-    let origin_w = UnicodeWidthStr::width(origin_label.as_str()) as u16;
-    let scope_w = UnicodeWidthStr::width(scope_label.as_str()) as u16;
-    let total_right = scope_w + 1 + origin_w + 2 + count_w;
-    if total_right + 12 > top_bar.width {
-        return (None, None);
-    }
-    let start_x = top_bar.right().saturating_sub(total_right);
-    let scope_rect = Rect::new(start_x, top_bar.y, scope_w, 1);
-    let origin_rect = Rect::new(start_x + scope_w + 1, top_bar.y, origin_w, 1);
-    (Some(scope_rect), Some(origin_rect))
-}
-
-fn footer_action_specs(two_column: bool) -> &'static [(&'static str, SessionPickerPointer)] {
-    if two_column {
-        &[
-            ("[Enter Resume]", SessionPickerPointer::FooterResume),
-            ("[Alt+N New]", SessionPickerPointer::FooterNew),
-            ("[F2 Rename]", SessionPickerPointer::FooterRename),
-            ("[Del Delete]", SessionPickerPointer::FooterDelete),
-            ("[Ctrl+Y Copy ID]", SessionPickerPointer::FooterCopyId),
-            ("[Tab Scope]", SessionPickerPointer::ToggleScope),
-        ]
-    } else {
-        &[
-            ("[Enter Resume]", SessionPickerPointer::FooterResume),
-            ("[Alt+N New]", SessionPickerPointer::FooterNew),
-            ("[F2 Rename]", SessionPickerPointer::FooterRename),
-            ("[Del Del]", SessionPickerPointer::FooterDelete),
-        ]
-    }
-}
-
-fn compute_footer_chips(
-    footer: Rect,
-    picker: &SessionPickerOverlay,
-    two_column: bool,
-) -> Vec<(SessionPickerPointer, Rect)> {
-    if footer.is_empty() || picker.feedback().is_some() {
-        return Vec::new();
-    }
-    let mut x = footer.x;
-    let mut chips = Vec::new();
-    for (label, pointer) in footer_action_specs(two_column) {
-        let width = UnicodeWidthStr::width(*label) as u16;
-        if x.saturating_add(width) > footer.right() {
-            break;
-        }
-        chips.push((pointer.clone(), Rect::new(x, footer.y, width, 1)));
-        x = x.saturating_add(width + 2);
-    }
-    chips
-}
 
 /// Renders the complete Session Picker modal (both standalone and in-session overlay).
 pub(crate) fn render_session_picker(
@@ -246,25 +59,66 @@ pub(crate) fn render_session_picker(
         frame.render_widget(Block::default().style(palette.surface_style()), area);
     }
 
-    render_modal_container(frame, &layout, palette, brand_badge);
+    render_modal_container(frame, &layout, picker, palette, brand_badge);
     if layout.inner.is_empty() {
         return;
     }
 
     match picker.mode() {
         PickerMode::Rename { session_id, input } => {
-            render_rename_bar(frame, layout.top_bar, session_id, input, palette);
+            render_rename_bar(
+                frame,
+                layout.top_bar,
+                session_id,
+                input,
+                layout.rename_buttons,
+                palette,
+            );
         }
-        _ => {
+        _ if !layout.compact_detail => {
             render_search_bar(frame, &layout, picker, palette);
         }
+        _ => {}
     }
     render_horizontal_divider(frame, layout.top_divider, palette);
 
-    render_list_pane(frame, layout.list_pane, picker, palette, now_unix_ms);
-    if layout.two_column {
-        render_vertical_divider(frame, layout.mid_divider, palette);
-        render_detail_pane(frame, layout.detail_pane, picker, palette, now_unix_ms);
+    if !layout.list_pane.is_empty() {
+        render_list_pane(frame, layout.list_pane, picker, palette, now_unix_ms);
+    }
+    match layout.mode {
+        LayoutMode::Wide => {
+            render_vertical_divider(frame, layout.mid_divider, palette);
+            render_detail_pane(
+                frame,
+                layout.detail_pane,
+                picker,
+                palette,
+                now_unix_ms,
+                true,
+            );
+        }
+        LayoutMode::Stacked => {
+            render_horizontal_divider(frame, layout.mid_divider, palette);
+            render_detail_pane(
+                frame,
+                layout.detail_pane,
+                picker,
+                palette,
+                now_unix_ms,
+                true,
+            );
+        }
+        LayoutMode::Compact if layout.compact_detail => {
+            render_detail_pane(
+                frame,
+                layout.detail_pane,
+                picker,
+                palette,
+                now_unix_ms,
+                false,
+            );
+        }
+        LayoutMode::Compact => {}
     }
 
     render_horizontal_divider(frame, layout.footer_divider, palette);
@@ -312,6 +166,32 @@ pub(crate) fn render_session_picker(
     }
 }
 
+/// Returns `(is_compact_layout, preview_max_scroll)` for `area` so hosts can
+/// keep `SessionPickerOverlay` bounds synchronized on resize, render, and scroll.
+pub(crate) fn session_picker_viewport_metrics(
+    area: Rect,
+    picker: &SessionPickerOverlay,
+    now_unix_ms: u128,
+) -> (bool, u16) {
+    let layout = compute_layout(area, picker);
+    let max_scroll = detail_preview_max_scroll(layout.detail_pane, picker, now_unix_ms);
+    (layout.mode == LayoutMode::Compact, max_scroll)
+}
+
+/// Returns true when `position` lies within the visible detail/preview pane so
+/// mouse wheel events scroll the conversation preview rather than the list.
+pub(crate) fn session_picker_is_detail_pane(
+    area: Rect,
+    picker: &SessionPickerOverlay,
+    position: Position,
+) -> bool {
+    if !matches!(picker.mode(), PickerMode::Browse) {
+        return false;
+    }
+    let layout = compute_layout(area, picker);
+    !layout.detail_pane.is_empty() && layout.detail_pane.contains(position)
+}
+
 /// Hit-tests a pointer click at `position` against the exact rectangles rendered
 /// by `render_session_picker`.
 pub(crate) fn session_picker_pointer(
@@ -323,6 +203,9 @@ pub(crate) fn session_picker_pointer(
     match picker.mode() {
         PickerMode::ConfirmDelete { .. } => {
             let rects = confirm_delete_rects(area);
+            if !rects.popup.contains(position) {
+                return Some(SessionPickerPointer::DismissBackdrop);
+            }
             if rects.cancel.contains(position) {
                 return Some(SessionPickerPointer::ConfirmDeleteCancel);
             }
@@ -333,6 +216,9 @@ pub(crate) fn session_picker_pointer(
         }
         PickerMode::ConfirmSwitchWorkspace { .. } => {
             let rects = confirm_switch_rects(area);
+            if !rects.popup.contains(position) {
+                return Some(SessionPickerPointer::DismissBackdrop);
+            }
             if rects.accept.contains(position) {
                 return Some(SessionPickerPointer::ConfirmSwitchAccept);
             }
@@ -343,6 +229,9 @@ pub(crate) fn session_picker_pointer(
         }
         PickerMode::Notice(_) => {
             let rects = notice_modal_rects(area, picker.is_standalone());
+            if !rects.popup.contains(position) {
+                return Some(SessionPickerPointer::DismissBackdrop);
+            }
             if rects.new_btn.contains(position) {
                 return Some(SessionPickerPointer::NoticeNew);
             }
@@ -356,8 +245,22 @@ pub(crate) fn session_picker_pointer(
         }
         PickerMode::Rename { .. } => {
             let layout = compute_layout(area, picker);
+            if !layout.region.contains(position) {
+                return Some(SessionPickerPointer::DismissBackdrop);
+            }
             if layout.close_button.is_some_and(|r| r.contains(position)) {
                 return Some(SessionPickerPointer::Close);
+            }
+            if let Some(buttons) = layout.rename_buttons {
+                if buttons.save.contains(position) {
+                    return Some(SessionPickerPointer::RenameSave);
+                }
+                if buttons.reset.contains(position) {
+                    return Some(SessionPickerPointer::RenameReset);
+                }
+                if buttons.cancel.contains(position) {
+                    return Some(SessionPickerPointer::RenameCancel);
+                }
             }
             return None;
         }
@@ -365,8 +268,20 @@ pub(crate) fn session_picker_pointer(
     }
 
     let layout = compute_layout(area, picker);
+    if !layout.region.contains(position) {
+        return Some(SessionPickerPointer::DismissBackdrop);
+    }
     if layout.close_button.is_some_and(|r| r.contains(position)) {
         return Some(SessionPickerPointer::Close);
+    }
+    if layout.back_button.is_some_and(|r| r.contains(position)) {
+        return Some(SessionPickerPointer::CloseDetail);
+    }
+    if layout
+        .clear_search_button
+        .is_some_and(|r| r.contains(position))
+    {
+        return Some(SessionPickerPointer::ClearSearch);
     }
     if layout.scope_chip.is_some_and(|r| r.contains(position)) {
         return Some(SessionPickerPointer::ToggleScope);
@@ -374,17 +289,20 @@ pub(crate) fn session_picker_pointer(
     if layout.origin_chip.is_some_and(|r| r.contains(position)) {
         return Some(SessionPickerPointer::CycleOrigin);
     }
-    for (pointer, rect) in &layout.footer_chips {
+    if layout.detail_chip.is_some_and(|r| r.contains(position)) {
+        return Some(SessionPickerPointer::OpenDetail);
+    }
+    for (spec, rect) in &layout.footer_chips {
         if rect.contains(position) {
-            return Some(pointer.clone());
+            return Some(spec.pointer.clone());
         }
     }
     if layout.list_pane.contains(position) {
         let rows = picker.display_rows(now_unix_ms);
-        let placements =
+        let window =
             compute_visible_cards(rows, picker.selected_session_id(), layout.list_pane.height);
         let rel_y = position.y.saturating_sub(layout.list_pane.y);
-        for placement in placements {
+        for placement in window.placements {
             if rel_y >= placement.y_offset
                 && rel_y < placement.y_offset.saturating_add(placement.height)
                 && let ListDisplayRow::Session(item) = placement.row
@@ -401,13 +319,33 @@ pub(crate) fn session_picker_pointer(
 fn render_modal_container(
     frame: &mut Frame<'_>,
     layout: &PickerLayout,
+    picker: &SessionPickerOverlay,
     palette: Palette,
     brand_badge: &str,
 ) {
     frame.render_widget(Clear, layout.region);
     let surface = palette.surface_style();
-    let mut block = Block::default()
-        .title(Line::from(vec![
+    let title_line = if layout.compact_detail {
+        Line::from(vec![
+            Span::styled(
+                " ‹ Back ",
+                Style::default()
+                    .fg(palette.accent)
+                    .add_modifier(Modifier::BOLD)
+                    .patch(surface),
+            ),
+            Span::styled(" ", surface),
+        ])
+    } else {
+        let context_label = match picker.scope() {
+            SessionPickerScope::AllWorkspaces => Some("All dirs".to_owned()),
+            SessionPickerScope::CurrentWorkspace => picker
+                .workspace_root()
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .filter(|name| !name.is_empty()),
+        };
+        let mut spans = vec![
             Span::styled(
                 brand_badge.to_owned(),
                 Style::default()
@@ -416,13 +354,28 @@ fn render_modal_container(
                     .patch(surface),
             ),
             Span::styled(
-                "Sessions ",
+                "Sessions",
                 Style::default()
                     .fg(palette.heading)
                     .add_modifier(Modifier::BOLD)
                     .patch(surface),
             ),
-        ]))
+        ];
+        if let Some(ctx) = context_label {
+            let max_ctx = usize::from(layout.region.width).saturating_sub(20);
+            if max_ctx >= 4 {
+                spans.push(Span::styled(
+                    format!(" · {}", truncate_display(&ctx, max_ctx)),
+                    Style::default().fg(palette.muted).patch(surface),
+                ));
+            }
+        }
+        spans.push(Span::styled(" ", surface));
+        Line::from(spans)
+    };
+
+    let mut block = Block::default()
+        .title(title_line)
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(
@@ -431,20 +384,26 @@ fn render_modal_container(
                 .add_modifier(Modifier::BOLD),
         )
         .style(surface);
+
     if layout.close_button.is_some() {
-        block = block.title(
-            Line::from(vec![
-                Span::styled(
-                    "[×]",
-                    Style::default()
-                        .fg(palette.muted)
-                        .add_modifier(Modifier::BOLD)
-                        .patch(surface),
-                ),
-                Span::styled(" ", surface),
-            ])
-            .alignment(Alignment::Right),
-        );
+        let mut right_spans = Vec::new();
+        if layout.compact_detail
+            && let Some(entry) = picker.selected_entry()
+        {
+            right_spans.push(Span::styled(
+                format!("{} ", short_session_tag(&entry.metadata.session_id)),
+                Style::default().fg(palette.muted).patch(surface),
+            ));
+        }
+        right_spans.push(Span::styled(
+            " × ",
+            Style::default()
+                .fg(palette.muted)
+                .add_modifier(Modifier::BOLD)
+                .patch(surface),
+        ));
+        right_spans.push(Span::styled(" ", surface));
+        block = block.title(Line::from(right_spans).alignment(Alignment::Right));
     }
     frame.render_widget(block, layout.region);
 }
@@ -460,18 +419,31 @@ fn render_search_bar(
         return;
     }
     let surface = palette.surface_style();
-    let count_text = format!(
-        "{}/{}",
-        picker.visible_sessions().len(),
-        picker.scoped_total_count()
-    );
-    let right_reserved = if let Some(scope_rect) = layout.scope_chip {
-        area.right().saturating_sub(scope_rect.x).saturating_add(2)
+    let count_text = format_count_label(picker);
+    let count_w = UnicodeWidthStr::width(count_text.as_str()) as u16;
+    let is_two_row = layout.mode == LayoutMode::Compact && area.height >= 2;
+
+    let row0 = Rect::new(area.x, area.y, area.width, 1);
+    let right_reserved = if is_two_row {
+        count_w.saturating_add(if layout.clear_search_button.is_some() {
+            4
+        } else {
+            2
+        })
+    } else if let Some(scope_rect) = layout.scope_chip {
+        let clear_extra = if layout.clear_search_button.is_some() {
+            4
+        } else {
+            2
+        };
+        row0.right()
+            .saturating_sub(scope_rect.x)
+            .saturating_add(clear_extra)
     } else {
-        0
+        count_w.saturating_add(2)
     };
-    let input_width = area.width.saturating_sub(right_reserved).max(4);
-    let prefix = "Search: ";
+    let input_width = row0.width.saturating_sub(right_reserved).max(4);
+    let prefix = "⌕ ";
     let prefix_w = UnicodeWidthStr::width(prefix) as u16;
     let query_box_w = usize::from(input_width.saturating_sub(prefix_w)).max(1);
     let viewport = picker.query_viewport(query_box_w);
@@ -484,7 +456,12 @@ fn render_search_bar(
             .patch(surface),
     )];
     if picker.query().is_empty() {
-        let placeholder = truncate_display("topic, messages, id, model...", query_box_w);
+        let placeholder_raw = if is_two_row {
+            "Search…"
+        } else {
+            "Search sessions…"
+        };
+        let placeholder = truncate_display(placeholder_raw, query_box_w);
         spans.push(Span::styled(
             placeholder,
             Style::default()
@@ -499,12 +476,42 @@ fn render_search_bar(
         ));
     }
 
-    if let (Some(scope_rect), Some(origin_rect)) = (layout.scope_chip, layout.origin_chip) {
+    if let Some(clear_rect) = layout.clear_search_button {
         let used_w: usize = spans
             .iter()
             .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
             .sum();
-        let target_x = usize::from(scope_rect.x.saturating_sub(area.x));
+        let target_x = usize::from(clear_rect.x.saturating_sub(row0.x));
+        let gap = target_x.saturating_sub(used_w).max(1);
+        spans.push(Span::styled(" ".repeat(gap), surface));
+        spans.push(Span::styled(
+            "×",
+            Style::default()
+                .fg(palette.muted)
+                .add_modifier(Modifier::BOLD)
+                .patch(surface),
+        ));
+    }
+
+    if is_two_row {
+        let used_w: usize = spans
+            .iter()
+            .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
+            .sum();
+        let gap = usize::from(row0.width)
+            .saturating_sub(used_w + usize::from(count_w))
+            .max(1);
+        spans.push(Span::styled(" ".repeat(gap), surface));
+        spans.push(Span::styled(
+            count_text,
+            Style::default().fg(palette.muted).patch(surface),
+        ));
+    } else if let Some(scope_rect) = layout.scope_chip {
+        let used_w: usize = spans
+            .iter()
+            .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
+            .sum();
+        let target_x = usize::from(scope_rect.x.saturating_sub(row0.x));
         let gap = target_x.saturating_sub(used_w).max(1);
         spans.push(Span::styled(" ".repeat(gap), surface));
         spans.push(Span::styled(
@@ -514,28 +521,81 @@ fn render_search_bar(
                 .add_modifier(Modifier::BOLD)
                 .patch(surface),
         ));
-        let between = usize::from(origin_rect.x.saturating_sub(scope_rect.right())).max(1);
-        spans.push(Span::styled(" ".repeat(between), surface));
-        spans.push(Span::styled(
-            format!("[{}]", picker.origin().label()),
-            Style::default().fg(palette.text).patch(surface),
-        ));
+        if let Some(origin_rect) = layout.origin_chip {
+            let between = usize::from(origin_rect.x.saturating_sub(scope_rect.right())).max(1);
+            spans.push(Span::styled(" ".repeat(between), surface));
+            spans.push(Span::styled(
+                format!("[{}]", picker.origin().label()),
+                Style::default().fg(palette.text).patch(surface),
+            ));
+        }
         spans.push(Span::styled("  ", surface));
+        spans.push(Span::styled(
+            count_text,
+            Style::default().fg(palette.muted).patch(surface),
+        ));
+    } else {
+        let used_w: usize = spans
+            .iter()
+            .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
+            .sum();
+        let gap = usize::from(row0.width)
+            .saturating_sub(used_w + usize::from(count_w))
+            .max(1);
+        spans.push(Span::styled(" ".repeat(gap), surface));
         spans.push(Span::styled(
             count_text,
             Style::default().fg(palette.muted).patch(surface),
         ));
     }
 
-    frame.render_widget(Paragraph::new(Line::from(spans)).style(surface), area);
+    frame.render_widget(Paragraph::new(Line::from(spans)).style(surface), row0);
+
+    if is_two_row {
+        let row1 = Rect::new(area.x, area.y.saturating_add(1), area.width, 1);
+        let mut r1_spans = Vec::new();
+        if layout.scope_chip.is_some() {
+            r1_spans.push(Span::styled(
+                format!("[{}]", picker.scope().label()),
+                Style::default()
+                    .fg(palette.accent)
+                    .add_modifier(Modifier::BOLD)
+                    .patch(surface),
+            ));
+        }
+        if layout.origin_chip.is_some() {
+            r1_spans.push(Span::styled(" ", surface));
+            r1_spans.push(Span::styled(
+                format!("[{}]", picker.origin().label()),
+                Style::default().fg(palette.text).patch(surface),
+            ));
+        }
+        if let Some(detail_rect) = layout.detail_chip {
+            let used_w: usize = r1_spans
+                .iter()
+                .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
+                .sum();
+            let target_x = usize::from(detail_rect.x.saturating_sub(row1.x));
+            let gap = target_x.saturating_sub(used_w).max(1);
+            r1_spans.push(Span::styled(" ".repeat(gap), surface));
+            r1_spans.push(Span::styled(
+                "[Detail ›]",
+                Style::default()
+                    .fg(palette.heading)
+                    .add_modifier(Modifier::BOLD)
+                    .patch(surface),
+            ));
+        }
+        frame.render_widget(Paragraph::new(Line::from(r1_spans)).style(surface), row1);
+    }
 
     if matches!(picker.mode(), PickerMode::Browse) {
-        let cursor_x = area
+        let cursor_x = row0
             .x
             .saturating_add(prefix_w)
             .saturating_add(viewport.cursor_column as u16)
-            .min(area.x.saturating_add(input_width).saturating_sub(1));
-        frame.set_cursor_position(Position::new(cursor_x, area.y));
+            .min(row0.x.saturating_add(input_width).saturating_sub(1));
+        frame.set_cursor_position(Position::new(cursor_x, row0.y));
     }
 }
 
@@ -544,16 +604,50 @@ fn render_rename_bar(
     area: Rect,
     session_id: &SessionId,
     input: &crate::tui::input::TextInput,
+    buttons: Option<RenameButtonRects>,
     palette: Palette,
 ) {
     if area.is_empty() {
         return;
     }
     let surface = palette.surface_style();
-    let prompt_prefix = "> ";
+    let prompt_prefix = "▌ ";
     let prefix_w = UnicodeWidthStr::width(prompt_prefix);
     let field_w = usize::from(area.width).saturating_sub(prefix_w).max(1);
     let viewport = input.viewport(field_w);
+
+    let action_line = if let Some(btns) = buttons {
+        let gap1 = usize::from(btns.reset.x.saturating_sub(btns.save.right())).max(1);
+        let gap2 = usize::from(btns.cancel.x.saturating_sub(btns.reset.right())).max(1);
+        Line::from(vec![
+            Span::styled(
+                "[Save]",
+                Style::default()
+                    .fg(palette.heading)
+                    .bg(palette.selection_bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" ".repeat(gap1), surface),
+            Span::styled(
+                if btns.compact {
+                    "[Reset]"
+                } else {
+                    "[Reset auto]"
+                },
+                Style::default().fg(palette.accent).patch(surface),
+            ),
+            Span::styled(" ".repeat(gap2), surface),
+            Span::styled(
+                "[Cancel]",
+                Style::default().fg(palette.muted).patch(surface),
+            ),
+        ])
+    } else {
+        Line::from(Span::styled(
+            "Enter save · Esc cancel",
+            Style::default().fg(palette.muted).patch(surface),
+        ))
+    };
 
     let lines = vec![
         Line::from(vec![
@@ -565,7 +659,7 @@ fn render_rename_bar(
                     .patch(surface),
             ),
             Span::styled(
-                format!("({})", session_id.as_str()),
+                format!("({})", short_session_tag(session_id)),
                 Style::default().fg(palette.muted).patch(surface),
             ),
         ]),
@@ -585,10 +679,7 @@ fn render_rename_bar(
                     .patch(surface),
             ),
         ]),
-        Line::from(Span::styled(
-            "Enter save  ·  clear to reset auto title  ·  Esc cancel",
-            Style::default().fg(palette.muted).patch(surface),
-        )),
+        action_line,
     ];
     frame.render_widget(Paragraph::new(lines).style(surface), area);
 
@@ -613,7 +704,9 @@ fn render_footer(
         return;
     }
     let surface = palette.surface_style();
-    if let Some(feedback) = picker.feedback() {
+    if let Some(feedback) = picker.feedback()
+        && !layout.footer_feedback_inline
+    {
         let color = if feedback.is_error {
             palette.error
         } else {
@@ -621,7 +714,7 @@ fn render_footer(
         };
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                feedback.message.clone(),
+                truncate_display(&feedback.message, usize::from(area.width)),
                 Style::default()
                     .fg(color)
                     .add_modifier(Modifier::BOLD)
@@ -633,28 +726,56 @@ fn render_footer(
         return;
     }
 
-    let mut spans = Vec::new();
-    for (idx, (label, _)) in footer_action_specs(layout.two_column)
-        .iter()
-        .take(layout.footer_chips.len())
-        .enumerate()
-    {
-        if idx > 0 {
-            spans.push(Span::styled("  ", surface));
-        }
-        spans.push(Span::styled(
-            (*label).to_owned(),
-            Style::default().fg(palette.text).patch(surface),
-        ));
-    }
-    let esc_hint = if picker.is_standalone() {
-        "  Esc quit"
+    let gap = if layout.mode == LayoutMode::Compact {
+        "  "
     } else {
-        "  Esc close"
+        "   "
     };
-    spans.push(Span::styled(
-        esc_hint,
-        Style::default().fg(palette.muted).patch(surface),
-    ));
+    let mut spans = Vec::new();
+    for (idx, (spec, _)) in layout.footer_chips.iter().enumerate() {
+        if idx > 0 {
+            spans.push(Span::styled(gap, surface));
+        }
+        let style = match spec.tone {
+            FooterChipTone::Primary => Style::default()
+                .fg(palette.heading)
+                .bg(palette.selection_bg)
+                .add_modifier(Modifier::BOLD),
+            FooterChipTone::Normal => Style::default().fg(palette.text).patch(surface),
+            FooterChipTone::Destructive => Style::default().fg(palette.error).patch(surface),
+        };
+        spans.push(Span::styled(spec.label, style));
+    }
+
+    if let Some(feedback) = picker.feedback()
+        && layout.footer_feedback_inline
+    {
+        let used_w: usize = spans
+            .iter()
+            .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
+            .sum();
+        let budget = usize::from(area.width).saturating_sub(used_w + 2);
+        if budget >= 4 {
+            let text = truncate_display(&feedback.message, budget);
+            let text_w = UnicodeWidthStr::width(text.as_str());
+            let pad = usize::from(area.width)
+                .saturating_sub(used_w + text_w)
+                .max(2);
+            let color = if feedback.is_error {
+                palette.error
+            } else {
+                palette.status
+            };
+            spans.push(Span::styled(" ".repeat(pad), surface));
+            spans.push(Span::styled(
+                text,
+                Style::default()
+                    .fg(color)
+                    .add_modifier(Modifier::BOLD)
+                    .patch(surface),
+            ));
+        }
+    }
+
     frame.render_widget(Paragraph::new(Line::from(spans)).style(surface), area);
 }

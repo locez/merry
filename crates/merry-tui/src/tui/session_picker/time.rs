@@ -41,6 +41,9 @@ pub(crate) fn time_bucket(ts_unix_ms: u128, now_unix_ms: u128) -> TimeBucket {
 }
 
 /// Formats a compact right-aligned relative or calendar timestamp for list cards.
+///
+/// Under the `YESTERDAY` bucket header, displays the UTC `HH:MM` time instead
+/// of repeating `"Yesterday"` on every row.
 #[must_use]
 pub(crate) fn relative_time_label(ts_unix_ms: u128, now_unix_ms: u128) -> String {
     if ts_unix_ms == 0 {
@@ -57,7 +60,10 @@ pub(crate) fn relative_time_label(ts_unix_ms: u128, now_unix_ms: u128) -> String
                 format!("{}h ago", elapsed_ms / MS_PER_HOUR)
             }
         }
-        TimeBucket::Yesterday => "Yesterday".to_owned(),
+        TimeBucket::Yesterday => {
+            let (hour, minute) = utc_hour_minute(ts_unix_ms);
+            format!("{hour:02}:{minute:02}")
+        }
         TimeBucket::Earlier => {
             let (year, month, day) = civil_from_unix_days((ts_unix_ms / MS_PER_DAY) as i64);
             let (now_year, _, _) = civil_from_unix_days((now_unix_ms / MS_PER_DAY) as i64);
@@ -70,25 +76,28 @@ pub(crate) fn relative_time_label(ts_unix_ms: u128, now_unix_ms: u128) -> String
     }
 }
 
-/// Formats a fuller UTC timestamp (`Today 12:25`, `Yesterday 18:10`, `2026-11-30 09:15`)
-/// for the right-hand detail pane.
+/// Formats a compact UTC timestamp (`Today 12:25`, `Yesterday 18:10`,
+/// `2026-11-30 09:15`) for the detail pane subtitle.
 #[must_use]
 pub(crate) fn detail_timestamp_label(ts_unix_ms: u128, now_unix_ms: u128) -> String {
     if ts_unix_ms == 0 {
         return "-".to_owned();
     }
-    let total_seconds = (ts_unix_ms / 1_000) as i64;
-    let seconds_in_day = total_seconds.rem_euclid(86_400);
-    let hour = seconds_in_day / 3_600;
-    let minute = (seconds_in_day % 3_600) / 60;
+    let (hour, minute) = utc_hour_minute(ts_unix_ms);
     match time_bucket(ts_unix_ms, now_unix_ms) {
-        TimeBucket::Today => format!("Today {hour:02}:{minute:02} UTC"),
-        TimeBucket::Yesterday => format!("Yesterday {hour:02}:{minute:02} UTC"),
+        TimeBucket::Today => format!("Today {hour:02}:{minute:02}"),
+        TimeBucket::Yesterday => format!("Yesterday {hour:02}:{minute:02}"),
         TimeBucket::Earlier => {
             let (year, month, day) = civil_from_unix_days((ts_unix_ms / MS_PER_DAY) as i64);
-            format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} UTC")
+            format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}")
         }
     }
+}
+
+fn utc_hour_minute(ts_unix_ms: u128) -> (i64, i64) {
+    let total_seconds = (ts_unix_ms / 1_000) as i64;
+    let seconds_in_day = total_seconds.rem_euclid(86_400);
+    (seconds_in_day / 3_600, (seconds_in_day % 3_600) / 60)
 }
 
 /// Howard Hinnant's civil-from-days algorithm converting days since 1970-01-01

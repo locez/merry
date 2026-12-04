@@ -69,7 +69,7 @@ fn time_buckets_and_relative_labels_are_deterministic() {
     assert_eq!(relative_time_label(NOW_MS - 120_000, NOW_MS), "2m ago");
     assert_eq!(relative_time_label(NOW_MS - 2 * HOUR_MS, NOW_MS), "2h ago");
     assert_eq!(time_bucket(NOW_MS - DAY_MS, NOW_MS), TimeBucket::Yesterday);
-    assert_eq!(relative_time_label(NOW_MS - DAY_MS, NOW_MS), "Yesterday");
+    assert_eq!(relative_time_label(NOW_MS - DAY_MS, NOW_MS), "12:15");
     assert_eq!(
         time_bucket(NOW_MS - 4 * DAY_MS, NOW_MS),
         TimeBucket::Earlier
@@ -123,18 +123,21 @@ fn wide_layout_renders_time_groups_cards_and_preview_while_compact_falls_back() 
     assert!(wide.contains("YESTERDAY"));
     assert!(wide.contains("Redesign resume picker"));
     assert!(wide.contains("2m ago"));
+    assert!(wide.contains("12:15"));
     assert!(wide.contains("current"));
-    assert!(wide.contains("headless"));
+    assert!(wide.contains("CLI"));
     assert!(wide.contains("in use"));
-    assert!(wide.contains("Preview (2 turns)"));
+    assert!(wide.contains("2 turns"));
     assert!(wide.contains("You: Redesign the session picker"));
     assert!(wide.contains("Merry: Here is the Master-Detail layout"));
+    assert!(!wide.contains("Ready to resume"));
     assert!(!wide.contains("Ctrl-C Ctrl-C"));
 
+    // Short 70x20 uses Compact mode (single pane list until Detail is opened).
     let compact = render_text(&picker, 70, 20);
     assert!(compact.contains("TODAY"));
     assert!(compact.contains("Redesign resume picker"));
-    assert!(!compact.contains("Preview (2 turns)"));
+    assert!(!compact.contains("You: Redesign the session picker"));
 }
 
 #[test]
@@ -493,4 +496,254 @@ fn scrolled_list_aligns_to_row_boundaries_without_overlap_and_cjk_highlight_neve
     assert!(narrowed.contains("中"));
     assert!(narrowed.contains("…"));
     assert!(narrowed.contains("Nov 30"));
+}
+
+fn find_pointer(
+    area: Rect,
+    picker: &SessionPickerOverlay,
+    target: &SessionPickerPointer,
+) -> Option<Position> {
+    for y in 0..area.height {
+        for x in 0..area.width {
+            let pos = Position::new(x, y);
+            if session_picker_pointer(area, picker, pos, NOW_MS).as_ref() == Some(target) {
+                return Some(pos);
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn responsive_layouts_cover_desktop_wide_ipad_stacked_and_iphone_compact_interactions() {
+    let local = entry(
+        "ses-local-01",
+        "/home/user/source/rust/merry",
+        "Responsive layout polish",
+        NOW_MS - 120_000,
+    );
+    let remote = entry(
+        "ses-remote-02",
+        "/home/user/source/rust/other-project",
+        "Cross directory task",
+        NOW_MS - 240_000,
+    );
+    let mut picker = SessionPickerOverlay::new(
+        PathBuf::from("/home/user/source/rust/merry"),
+        vec![local.clone(), remote.clone()],
+        None,
+        false,
+    )
+    .with_allow_cross_workspace_resume(true);
+    picker.apply_preview_result(
+        local.metadata.session_id.clone(),
+        Ok(SessionPreview {
+            turn_count: 3,
+            messages: vec![
+                SessionPreviewMessage {
+                    role: SessionPreviewRole::User,
+                    excerpt: "Line 1 user prompt".to_owned(),
+                },
+                SessionPreviewMessage {
+                    role: SessionPreviewRole::Assistant,
+                    excerpt: "Line 2 assistant reply with detail".to_owned(),
+                },
+            ],
+            compatible: true,
+        }),
+    );
+
+    // 1. Desktop wide (150x42): hides origin chip when no headless sessions exist,
+    // keeps footer chips hit-testable alongside inline feedback, and identifies detail pane.
+    let desktop = Rect::new(0, 0, 150, 42);
+    picker.set_feedback("Copied ID", false);
+    let desktop_text = render_text(&picker, desktop.width, desktop.height);
+    assert!(desktop_text.contains("Sessions · merry"));
+    assert!(!desktop_text.contains("[TUI+CLI]"));
+    assert!(desktop_text.contains("Copied ID"));
+    assert!(find_pointer(desktop, &picker, &SessionPickerPointer::FooterResume).is_some());
+    assert!(find_pointer(desktop, &picker, &SessionPickerPointer::FooterDelete).is_some());
+    assert!(super::render::session_picker_is_detail_pane(
+        desktop,
+        &picker,
+        Position::new(110, 20),
+    ));
+    assert!(!super::render::session_picker_is_detail_pane(
+        desktop,
+        &picker,
+        Position::new(20, 20),
+    ));
+
+    // Clicking outside the modal backdrop closes in-session overlay.
+    let backdrop = session_picker_pointer(desktop, &picker, Position::new(0, 0), NOW_MS);
+    assert_eq!(backdrop, Some(SessionPickerPointer::DismissBackdrop));
+    assert_eq!(
+        picker.handle_pointer(SessionPickerPointer::DismissBackdrop, Instant::now()),
+        SessionPickerCommand::Close
+    );
+
+    // 2. iPad stacked (80x32): shows BOTH list and bottom preview simultaneously.
+    let ipad = Rect::new(0, 0, 80, 32);
+    let ipad_text = render_text(&picker, ipad.width, ipad.height);
+    assert!(ipad_text.contains("TODAY"));
+    assert!(ipad_text.contains("Line 1 user prompt"));
+    assert!(ipad_text.contains("Line 2 assistant reply"));
+    assert!(super::render::session_picker_is_detail_pane(
+        ipad,
+        &picker,
+        Position::new(40, 24),
+    ));
+
+    // 3. iPhone compact (42x24): full-bleed, keeps scope + Detail + all 4 footer buttons reachable.
+    picker.handle_pointer(SessionPickerPointer::ClearSearch, Instant::now());
+    let iphone = Rect::new(0, 0, 42, 24);
+    let iphone_list = render_text(&picker, iphone.width, iphone.height);
+    assert!(iphone_list.contains("[This dir]"));
+    assert!(iphone_list.contains("[Detail ›]"));
+    for target in [
+        SessionPickerPointer::ToggleScope,
+        SessionPickerPointer::OpenDetail,
+        SessionPickerPointer::FooterResume,
+        SessionPickerPointer::FooterNew,
+        SessionPickerPointer::FooterRename,
+        SessionPickerPointer::FooterDelete,
+    ] {
+        assert!(
+            find_pointer(iphone, &picker, &target).is_some(),
+            "iPhone compact view must expose clickable {target:?}"
+        );
+    }
+
+    // Tapping `[Detail ›]` opens compact detail sub-view with clickable `‹ Back`.
+    picker.handle_pointer(SessionPickerPointer::OpenDetail, Instant::now());
+    assert!(picker.is_compact_detail_open());
+    let iphone_detail = render_text(&picker, iphone.width, iphone.height);
+    assert!(iphone_detail.contains("‹ Back"));
+    assert!(iphone_detail.contains("Line 1 user prompt"));
+    assert!(find_pointer(iphone, &picker, &SessionPickerPointer::CloseDetail).is_some());
+    assert!(find_pointer(iphone, &picker, &SessionPickerPointer::FooterCopyId).is_some());
+    picker.handle_pointer(SessionPickerPointer::CloseDetail, Instant::now());
+    assert!(!picker.is_compact_detail_open());
+
+    // Inline rename exposes clickable [Save], [Reset auto], [Cancel] on iPhone.
+    picker.handle_pointer(SessionPickerPointer::FooterRename, Instant::now());
+    for target in [
+        SessionPickerPointer::RenameSave,
+        SessionPickerPointer::RenameReset,
+        SessionPickerPointer::RenameCancel,
+    ] {
+        assert!(
+            find_pointer(iphone, &picker, &target).is_some(),
+            "Rename mode must expose clickable {target:?}"
+        );
+    }
+    picker.handle_pointer(SessionPickerPointer::RenameCancel, Instant::now());
+    assert!(matches!(picker.mode(), PickerMode::Browse));
+
+    // Cross-workspace switch modal on 42-col iPhone uses compact [Switch]/[Cancel]
+    // and tail-preserving path truncation without clipping Cancel.
+    picker.handle_pointer(SessionPickerPointer::ToggleScope, Instant::now());
+    picker.handle_pointer(
+        SessionPickerPointer::SelectRow(remote.metadata.session_id.clone()),
+        Instant::now(),
+    );
+    picker.handle_key(key(KeyCode::Enter));
+    let switch_text = render_text(&picker, iphone.width, iphone.height);
+    assert!(switch_text.contains("[Switch]"));
+    assert!(switch_text.contains("[Cancel]"));
+    assert!(switch_text.contains("other-project"));
+    assert!(find_pointer(iphone, &picker, &SessionPickerPointer::ConfirmSwitchAccept).is_some());
+    assert!(find_pointer(iphone, &picker, &SessionPickerPointer::ConfirmSwitchCancel).is_some());
+}
+
+#[test]
+fn viewport_sync_clamps_preview_scroll_guards_compact_detail_and_covers_pointer_actions() {
+    let first = entry(
+        "ses-scroll-01",
+        "/repo",
+        "Long preview session",
+        NOW_MS - 60_000,
+    );
+    let second = entry("ses-scroll-02", "/repo", "Second session", NOW_MS - 120_000);
+    let mut picker = SessionPickerOverlay::new(
+        PathBuf::from("/repo"),
+        vec![first.clone(), second],
+        None,
+        true,
+    );
+    let long_messages = (0..12)
+        .map(|i| SessionPreviewMessage {
+            role: if i % 2 == 0 {
+                SessionPreviewRole::User
+            } else {
+                SessionPreviewRole::Assistant
+            },
+            excerpt: format!("Message line {i} with enough text to wrap across narrow preview"),
+        })
+        .collect();
+    picker.apply_preview_result(
+        first.metadata.session_id.clone(),
+        Ok(SessionPreview {
+            turn_count: 6,
+            messages: long_messages,
+            compatible: true,
+        }),
+    );
+
+    // 1. Preview scroll clamps cleanly at max_scroll so a single scroll-up responds immediately.
+    let desktop = Rect::new(0, 0, 100, 18);
+    let (is_compact, max_scroll) =
+        super::render::session_picker_viewport_metrics(desktop, &picker, NOW_MS);
+    assert!(!is_compact);
+    assert!(max_scroll > 0);
+    picker.sync_viewport(is_compact, max_scroll);
+    for _ in 0..20 {
+        picker.scroll_preview_down(3);
+    }
+    assert_eq!(picker.preview_scroll(), max_scroll);
+    picker.scroll_preview_up(1);
+    assert_eq!(picker.preview_scroll(), max_scroll - 1);
+
+    // 2. Alt+P on Desktop must NOT activate invisible compact_detail_open or hijack Esc/Down.
+    picker.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::ALT));
+    assert!(!picker.is_compact_detail_open());
+    assert_eq!(
+        picker.handle_key(key(KeyCode::Esc)),
+        SessionPickerCommand::Close
+    );
+
+    // 3. Compact detail opened on iPhone aligns `‹ Back` at x=1 and clears on resize to Desktop.
+    let iphone = Rect::new(0, 0, 40, 20);
+    picker.handle_pointer(SessionPickerPointer::OpenDetail, Instant::now());
+    assert!(picker.is_compact_detail_open());
+    assert_eq!(
+        session_picker_pointer(iphone, &picker, Position::new(1, 0), NOW_MS),
+        Some(SessionPickerPointer::CloseDetail)
+    );
+    let (now_compact, now_max) =
+        super::render::session_picker_viewport_metrics(desktop, &picker, NOW_MS);
+    picker.sync_viewport(now_compact, now_max);
+    assert!(!picker.is_compact_detail_open());
+
+    // 4. ClearSearch pointer click clears query; narrow RenameSave pointer emits Rename.
+    picker.handle_key(key(KeyCode::Char('l')));
+    assert_eq!(picker.query(), "l");
+    assert!(find_pointer(desktop, &picker, &SessionPickerPointer::ClearSearch).is_some());
+    picker.handle_pointer(SessionPickerPointer::ClearSearch, Instant::now());
+    assert_eq!(picker.query(), "");
+
+    picker.handle_pointer(SessionPickerPointer::FooterRename, Instant::now());
+    let ultra_narrow = Rect::new(0, 0, 26, 16);
+    let rename_text = render_text(&picker, ultra_narrow.width, ultra_narrow.height);
+    assert!(rename_text.contains("[Save]"));
+    assert!(rename_text.contains("[Reset]"));
+    assert!(rename_text.contains("[Cancel]"));
+    assert!(find_pointer(ultra_narrow, &picker, &SessionPickerPointer::RenameSave).is_some());
+    assert_eq!(
+        picker.handle_pointer(SessionPickerPointer::RenameSave, Instant::now()),
+        SessionPickerCommand::Rename {
+            session_id: first.metadata.session_id,
+            topic: Some("Long preview session".to_owned()),
+        }
+    );
 }

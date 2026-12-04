@@ -1,6 +1,6 @@
 //! Left-pane time-grouped session list layout, card rendering, and hit placement.
 
-use super::style::{Palette, truncate_display};
+use super::style::{Palette, render_scrollbar, truncate_display};
 use crate::tui::session_picker::{
     model::{SessionPickerScope, session_display_title},
     state::{ListDisplayRow, SessionPickerOverlay, VisibleSession},
@@ -24,6 +24,13 @@ pub(super) struct VisibleCardPlacement<'a> {
     pub(super) height: u16,
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct VisibleCardsWindow<'a> {
+    pub(super) placements: Vec<VisibleCardPlacement<'a>>,
+    pub(super) scroll_y: u16,
+    pub(super) total_height: u16,
+}
+
 /// Computes non-overlapping, row-boundary-aligned placements for the visible
 /// slice of `rows`, keeping the selected session (and its preceding bucket
 /// header when it fits) within `list_height`.
@@ -31,9 +38,13 @@ pub(super) fn compute_visible_cards<'a>(
     rows: Vec<ListDisplayRow<'a>>,
     selected_id: Option<&SessionId>,
     list_height: u16,
-) -> Vec<VisibleCardPlacement<'a>> {
+) -> VisibleCardsWindow<'a> {
     if list_height == 0 || rows.is_empty() {
-        return Vec::new();
+        return VisibleCardsWindow {
+            placements: Vec::new(),
+            scroll_y: 0,
+            total_height: 0,
+        };
     }
     let heights: Vec<u16> = rows
         .iter()
@@ -88,7 +99,11 @@ pub(super) fn compute_visible_cards<'a>(
             height: visible_h,
         });
     }
-    placements
+    VisibleCardsWindow {
+        placements,
+        scroll_y,
+        total_height: total_y,
+    }
 }
 
 pub(super) fn render_list_pane(
@@ -139,15 +154,21 @@ pub(super) fn render_list_pane(
         return;
     }
 
-    let placements = compute_visible_cards(rows, picker.selected_session_id(), area.height);
+    let window = compute_visible_cards(rows, picker.selected_session_id(), area.height);
+    let has_scrollbar = window.total_height > area.height && area.width >= 16;
+    let content_width = if has_scrollbar {
+        area.width.saturating_sub(2)
+    } else {
+        area.width
+    };
     let show_dir_tag = picker.scope() == SessionPickerScope::AllWorkspaces;
-    let width = usize::from(area.width);
+    let width = usize::from(content_width);
 
-    for placement in placements {
+    for placement in window.placements {
         let row_rect = Rect::new(
             area.x,
             area.y.saturating_add(placement.y_offset),
-            area.width,
+            content_width,
             placement.height,
         );
         match placement.row {
@@ -184,6 +205,18 @@ pub(super) fn render_list_pane(
                 frame.render_widget(Paragraph::new(lines).style(card_bg), row_rect);
             }
         }
+    }
+
+    if has_scrollbar {
+        let bar_rect = Rect::new(area.right().saturating_sub(1), area.y, 1, area.height);
+        render_scrollbar(
+            frame,
+            bar_rect,
+            usize::from(window.scroll_y),
+            usize::from(area.height),
+            usize::from(window.total_height),
+            palette,
+        );
     }
 }
 
@@ -237,29 +270,51 @@ fn render_session_card_lines(
         Style::default().fg(palette.muted).patch(bg),
     ));
 
-    let model = item.entry.metadata.model.as_deref().unwrap_or("-");
-    let effort = item.entry.metadata.reasoning_effort.as_deref();
-    let model_label = match effort {
-        Some(effort) if !effort.is_empty() => format!("{model} · {effort}"),
-        _ => model.to_owned(),
-    };
-    let origin = if item.entry.metadata.headless {
-        "headless"
-    } else {
-        "TUI"
-    };
-
-    let mut line2 = vec![
-        Span::styled("  ", bg),
-        Span::styled(
-            truncate_display(&model_label, width.saturating_sub(18).max(8)),
+    let mut line2 = vec![Span::styled("  ", bg)];
+    let mut has_meta_token = false;
+    if let Some(model) = item
+        .entry
+        .metadata
+        .model
+        .as_deref()
+        .filter(|m| !m.is_empty())
+    {
+        let effort = item
+            .entry
+            .metadata
+            .reasoning_effort
+            .as_deref()
+            .filter(|e| !e.is_empty());
+        let model_label = match effort {
+            Some(effort) => format!("{model} · {effort}"),
+            None => model.to_owned(),
+        };
+        line2.push(Span::styled(
+            truncate_display(&model_label, width.saturating_sub(14).max(8)),
             Style::default().fg(palette.accent).patch(bg),
-        ),
-        Span::styled("  ", bg),
-        Span::styled(origin, Style::default().fg(palette.muted).patch(bg)),
-    ];
+        ));
+        has_meta_token = true;
+    }
+    if item.entry.metadata.headless {
+        if has_meta_token {
+            line2.push(Span::styled(
+                " · ",
+                Style::default().fg(palette.muted).patch(bg),
+            ));
+        }
+        line2.push(Span::styled(
+            "CLI",
+            Style::default().fg(palette.muted).patch(bg),
+        ));
+        has_meta_token = true;
+    }
     if item.is_current {
-        line2.push(Span::styled("  ", bg));
+        if has_meta_token {
+            line2.push(Span::styled(
+                " · ",
+                Style::default().fg(palette.muted).patch(bg),
+            ));
+        }
         line2.push(Span::styled(
             "current",
             Style::default()
@@ -267,8 +322,14 @@ fn render_session_card_lines(
                 .add_modifier(Modifier::BOLD)
                 .patch(bg),
         ));
+        has_meta_token = true;
     } else if item.entry.in_use {
-        line2.push(Span::styled("  ", bg));
+        if has_meta_token {
+            line2.push(Span::styled(
+                " · ",
+                Style::default().fg(palette.muted).patch(bg),
+            ));
+        }
         line2.push(Span::styled(
             "in use",
             Style::default()
@@ -276,9 +337,15 @@ fn render_session_card_lines(
                 .add_modifier(Modifier::BOLD)
                 .patch(bg),
         ));
+        has_meta_token = true;
     }
     if item.matched_in_messages {
-        line2.push(Span::styled("  ", bg));
+        if has_meta_token {
+            line2.push(Span::styled(
+                " · ",
+                Style::default().fg(palette.muted).patch(bg),
+            ));
+        }
         line2.push(Span::styled(
             "in messages",
             Style::default().fg(palette.focus).patch(bg),
@@ -286,7 +353,12 @@ fn render_session_card_lines(
     } else if show_dir_tag
         && let Some(dir_name) = workspace_basename(&item.entry.metadata.workspace_root)
     {
-        line2.push(Span::styled("  ", bg));
+        if has_meta_token {
+            line2.push(Span::styled(
+                " · ",
+                Style::default().fg(palette.muted).patch(bg),
+            ));
+        }
         line2.push(Span::styled(
             truncate_display(&dir_name, 16),
             Style::default().fg(palette.muted).patch(bg),

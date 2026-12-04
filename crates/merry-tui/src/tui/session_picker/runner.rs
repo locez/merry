@@ -6,7 +6,10 @@
 
 use super::{
     model::{SessionPickerCommand, SessionPickerNotice, SessionPickerSelection},
-    render::{render_session_picker, session_picker_pointer},
+    render::{
+        render_session_picker, session_picker_is_detail_pane, session_picker_pointer,
+        session_picker_viewport_metrics,
+    },
     state::SessionPickerOverlay,
     store::{
         delete_session_persisted, load_picker_entries, load_session_preview,
@@ -78,7 +81,7 @@ pub(crate) async fn pick_session(
     }
 
     let badge = primary_badge(options.brand_mark);
-    draw_picker(terminal, &picker, theme, badge)?;
+    draw_picker(terminal, &mut picker, theme, badge)?;
 
     let result = loop {
         tokio::select! {
@@ -100,12 +103,12 @@ pub(crate) async fn pick_session(
                                     async_tx.clone(),
                                 );
                             }
-                            draw_picker(terminal, &picker, theme, badge)?;
+                            draw_picker(terminal, &mut picker, theme, badge)?;
                         }
                     }
                     AsyncPickerEvent::PreviewLoaded { session_id, result } => {
                         picker.apply_preview_result(session_id, result);
-                        draw_picker(terminal, &picker, theme, badge)?;
+                        draw_picker(terminal, &mut picker, theme, badge)?;
                     }
                 }
             }
@@ -116,8 +119,32 @@ pub(crate) async fn pick_session(
                 let command = match event {
                     TerminalEvent::Key(key) => picker.handle_key(key),
                     TerminalEvent::Paste(text) => picker.handle_paste(&text),
-                    TerminalEvent::MouseScrollDown(_) => picker.scroll_down(),
-                    TerminalEvent::MouseScrollUp(_) => picker.scroll_up(),
+                    TerminalEvent::MouseScrollDown(position) => {
+                        let size = terminal.size().map_err(unexpected)?;
+                        let area = Rect::new(0, 0, size.width, size.height);
+                        let (is_compact, max_scroll) =
+                            session_picker_viewport_metrics(area, &picker, now_unix_ms());
+                        picker.sync_viewport(is_compact, max_scroll);
+                        if session_picker_is_detail_pane(area, &picker, position) {
+                            picker.scroll_preview_down(3);
+                            SessionPickerCommand::None
+                        } else {
+                            picker.scroll_down()
+                        }
+                    }
+                    TerminalEvent::MouseScrollUp(position) => {
+                        let size = terminal.size().map_err(unexpected)?;
+                        let area = Rect::new(0, 0, size.width, size.height);
+                        let (is_compact, max_scroll) =
+                            session_picker_viewport_metrics(area, &picker, now_unix_ms());
+                        picker.sync_viewport(is_compact, max_scroll);
+                        if session_picker_is_detail_pane(area, &picker, position) {
+                            picker.scroll_preview_up(3);
+                            SessionPickerCommand::None
+                        } else {
+                            picker.scroll_up()
+                        }
+                    }
                     TerminalEvent::Mouse(MouseInput::Down(position)) => {
                         let size = terminal.size().map_err(unexpected)?;
                         let area = Rect::new(0, 0, size.width, size.height);
@@ -130,7 +157,7 @@ pub(crate) async fn pick_session(
                         }
                     }
                     TerminalEvent::Resize => {
-                        draw_picker(terminal, &picker, theme, badge)?;
+                        draw_picker(terminal, &mut picker, theme, badge)?;
                         continue;
                     }
                     TerminalEvent::Mouse(_) => continue,
@@ -158,7 +185,7 @@ pub(crate) async fn pick_session(
                         async_tx.clone(),
                     );
                 }
-                draw_picker(terminal, &picker, theme, badge)?;
+                draw_picker(terminal, &mut picker, theme, badge)?;
             }
         }
     };
@@ -253,11 +280,15 @@ fn spawn_preview_load(
 
 fn draw_picker(
     terminal: &mut TerminalSession,
-    picker: &SessionPickerOverlay,
+    picker: &mut SessionPickerOverlay,
     theme: &TuiTheme,
     brand_badge: &str,
 ) -> Result<(), CliError> {
     let now = now_unix_ms();
+    let size = terminal.size().map_err(unexpected)?;
+    let area = Rect::new(0, 0, size.width, size.height);
+    let (is_compact, max_scroll) = session_picker_viewport_metrics(area, picker, now);
+    picker.sync_viewport(is_compact, max_scroll);
     terminal
         .draw(|frame| {
             render_session_picker(frame, frame.area(), picker, theme, brand_badge, now);

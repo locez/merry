@@ -931,6 +931,22 @@ fn handle_mouse_scroll_by_inner(
         return crate::tui::plan_view::handle_mouse_scroll(state, area, position, up, lines);
     }
     if let Some(Overlay::SessionPicker(picker)) = state.overlay_mut() {
+        let area = Rect::new(0, 0, terminal_size.width, terminal_size.height);
+        let (is_compact, max_scroll) = crate::tui::session_picker::session_picker_viewport_metrics(
+            area,
+            picker,
+            crate::tui::session_list::now_unix_ms(),
+        );
+        picker.sync_viewport(is_compact, max_scroll);
+        if crate::tui::session_picker::session_picker_is_detail_pane(area, picker, position) {
+            let delta = (lines.min(usize::from(u16::MAX)) as u16).max(1);
+            if up {
+                picker.scroll_preview_up(delta);
+            } else {
+                picker.scroll_preview_down(delta);
+            }
+            return ControllerEffect::None;
+        }
         let command = if up {
             picker.scroll_up()
         } else {

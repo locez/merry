@@ -1,6 +1,9 @@
 //! Child confirmation and notice modal renderers and hit rectangles for the Session Picker.
 
-use super::style::{Palette, centered_rect, detail_kv_line, inset_rect, render_horizontal_divider};
+use super::style::{
+    Palette, centered_rect, detail_kv_line, inset_rect, render_horizontal_divider,
+    truncate_path_display,
+};
 use crate::tui::session_picker::model::SessionPickerNotice;
 use merry::{coding::CodingSessionResumeFailure, events::SessionId};
 use ratatui::{
@@ -21,6 +24,7 @@ pub(super) struct ConfirmDeleteRects {
     pub(super) actions: Rect,
     pub(super) cancel: Rect,
     pub(super) delete: Rect,
+    pub(super) compact: bool,
 }
 
 pub(super) fn confirm_delete_rects(area: Rect) -> ConfirmDeleteRects {
@@ -34,10 +38,16 @@ pub(super) fn confirm_delete_rects(area: Rect) -> ConfirmDeleteRects {
             Constraint::Length(1),
         ])
         .areas(inner);
-    let cancel_w = UnicodeWidthStr::width("[Cancel (Esc)]") as u16;
-    let delete_w = UnicodeWidthStr::width("[Delete (Enter)]") as u16;
+    let compact = actions.width < 34;
+    let (cancel_label, delete_label, gap) = if compact {
+        ("[Cancel]", "[Delete]", 3u16)
+    } else {
+        ("[Cancel (Esc)]", "[Delete (Enter)]", 4u16)
+    };
+    let cancel_w = UnicodeWidthStr::width(cancel_label) as u16;
+    let delete_w = UnicodeWidthStr::width(delete_label) as u16;
     let cancel = Rect::new(actions.x, actions.y, cancel_w.min(actions.width), 1);
-    let delete_x = actions.x.saturating_add(cancel_w + 4);
+    let delete_x = actions.x.saturating_add(cancel_w + gap);
     let delete = Rect::new(
         delete_x,
         actions.y,
@@ -51,6 +61,7 @@ pub(super) fn confirm_delete_rects(area: Rect) -> ConfirmDeleteRects {
         actions,
         cancel,
         delete,
+        compact,
     }
 }
 
@@ -127,11 +138,16 @@ pub(super) fn render_confirm_delete_modal(
     } else {
         Style::default().fg(palette.error).patch(surface)
     };
+    let (cancel_label, delete_label, gap) = if rects.compact {
+        ("[Cancel]", "[Delete]", "   ")
+    } else {
+        ("[Cancel (Esc)]", "[Delete (Enter)]", "    ")
+    };
     frame.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled("[Cancel (Esc)]", cancel_style),
-            Span::styled("    ", surface),
-            Span::styled("[Delete (Enter)]", delete_style),
+            Span::styled(cancel_label, cancel_style),
+            Span::styled(gap, surface),
+            Span::styled(delete_label, delete_style),
         ]))
         .style(surface),
         rects.actions,
@@ -146,6 +162,7 @@ pub(super) struct ConfirmSwitchRects {
     pub(super) actions: Rect,
     pub(super) accept: Rect,
     pub(super) cancel: Rect,
+    pub(super) compact: bool,
 }
 
 pub(super) fn confirm_switch_rects(area: Rect) -> ConfirmSwitchRects {
@@ -159,10 +176,16 @@ pub(super) fn confirm_switch_rects(area: Rect) -> ConfirmSwitchRects {
             Constraint::Length(1),
         ])
         .areas(inner);
-    let accept_w = UnicodeWidthStr::width("[Switch & Resume (Enter)]") as u16;
-    let cancel_w = UnicodeWidthStr::width("[Cancel (Esc)]") as u16;
+    let compact = actions.width < 43;
+    let (accept_label, cancel_label, gap) = if compact {
+        ("[Switch]", "[Cancel]", 3u16)
+    } else {
+        ("[Switch & Resume (Enter)]", "[Cancel (Esc)]", 4u16)
+    };
+    let accept_w = UnicodeWidthStr::width(accept_label) as u16;
+    let cancel_w = UnicodeWidthStr::width(cancel_label) as u16;
     let accept = Rect::new(actions.x, actions.y, accept_w.min(actions.width), 1);
-    let cancel_x = actions.x.saturating_add(accept_w + 4);
+    let cancel_x = actions.x.saturating_add(accept_w + gap);
     let cancel = Rect::new(
         cancel_x,
         actions.y,
@@ -176,6 +199,7 @@ pub(super) fn confirm_switch_rects(area: Rect) -> ConfirmSwitchRects {
         actions,
         accept,
         cancel,
+        compact,
     }
 }
 
@@ -217,11 +241,16 @@ pub(super) fn render_confirm_switch_modal(
     frame.render_widget(block, rects.popup);
 
     let width = usize::from(rects.body.width);
-    let from_text = from_dir.display().to_string();
-    let to_text = to_dir.display().to_string();
+    let path_budget = width.saturating_sub(10).max(8);
+    let from_text = truncate_path_display(&from_dir.display().to_string(), path_budget);
+    let to_text = truncate_path_display(&to_dir.display().to_string(), path_budget);
     let lines = vec![
         Line::from(Span::styled(
-            "This session belongs to another directory. Switch workspace and resume?",
+            if rects.compact {
+                "Open this session in its directory?"
+            } else {
+                "This session belongs to another directory. Switch workspace and resume?"
+            },
             Style::default()
                 .fg(palette.heading)
                 .add_modifier(Modifier::BOLD)
@@ -263,11 +292,16 @@ pub(super) fn render_confirm_switch_modal(
     } else {
         Style::default().fg(palette.muted).patch(surface)
     };
+    let (accept_label, cancel_label, gap) = if rects.compact {
+        ("[Switch]", "[Cancel]", "   ")
+    } else {
+        ("[Switch & Resume (Enter)]", "[Cancel (Esc)]", "    ")
+    };
     frame.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled("[Switch & Resume (Enter)]", accept_style),
-            Span::styled("    ", surface),
-            Span::styled("[Cancel (Esc)]", cancel_style),
+            Span::styled(accept_label, accept_style),
+            Span::styled(gap, surface),
+            Span::styled(cancel_label, cancel_style),
         ]))
         .style(surface),
         rects.actions,
@@ -283,6 +317,7 @@ pub(super) struct NoticeModalRects {
     pub(super) new_btn: Rect,
     pub(super) back_btn: Rect,
     pub(super) quit_btn: Option<Rect>,
+    pub(super) compact: bool,
 }
 
 pub(super) fn notice_modal_rects(area: Rect, standalone: bool) -> NoticeModalRects {
@@ -296,10 +331,23 @@ pub(super) fn notice_modal_rects(area: Rect, standalone: bool) -> NoticeModalRec
             Constraint::Length(1),
         ])
         .areas(inner);
-    let new_w = UnicodeWidthStr::width("n New session") as u16;
-    let sep_w = UnicodeWidthStr::width("   ·   ") as u16;
-    let back_w = UnicodeWidthStr::width("Enter / Esc Back") as u16;
-    let quit_w = UnicodeWidthStr::width("q Quit") as u16;
+    let wide_needed = if standalone { 49 } else { 36 };
+    let compact = actions.width < wide_needed;
+    let (new_w, sep_w, back_w, quit_w) = if compact {
+        (
+            UnicodeWidthStr::width("[New]") as u16,
+            2u16,
+            UnicodeWidthStr::width("[Back]") as u16,
+            UnicodeWidthStr::width("[Quit]") as u16,
+        )
+    } else {
+        (
+            UnicodeWidthStr::width("n New session") as u16,
+            UnicodeWidthStr::width("   ·   ") as u16,
+            UnicodeWidthStr::width("Enter / Esc Back") as u16,
+            UnicodeWidthStr::width("q Quit") as u16,
+        )
+    };
     let new_btn = Rect::new(actions.x, actions.y, new_w.min(actions.width), 1);
     let back_x = actions.x.saturating_add(new_w + sep_w);
     let back_btn = Rect::new(
@@ -325,6 +373,7 @@ pub(super) fn notice_modal_rects(area: Rect, standalone: bool) -> NoticeModalRec
         new_btn,
         back_btn,
         quit_btn,
+        compact,
     }
 }
 
@@ -364,7 +413,9 @@ pub(super) fn render_notice_modal(
         .style(surface);
     frame.render_widget(block, rects.popup);
 
-    let path_display = notice.session_dir.display().to_string();
+    let path_budget = usize::from(rects.body.width).saturating_sub(2).max(8);
+    let path_display =
+        truncate_path_display(&notice.session_dir.display().to_string(), path_budget);
     let lines = vec![
         Line::from(Span::styled(
             headline,
@@ -391,41 +442,64 @@ pub(super) fn render_notice_modal(
     );
     render_horizontal_divider(frame, rects.rule, palette);
 
-    let mut action_spans = vec![
-        Span::styled(
-            "n",
-            Style::default()
-                .fg(palette.warning)
-                .add_modifier(Modifier::BOLD)
-                .patch(surface),
-        ),
-        Span::styled(
-            " New session",
-            Style::default().fg(palette.text).patch(surface),
-        ),
-        Span::styled("   ·   ", Style::default().fg(palette.muted).patch(surface)),
-        Span::styled(
-            "Enter / Esc",
-            Style::default()
-                .fg(palette.warning)
-                .add_modifier(Modifier::BOLD)
-                .patch(surface),
-        ),
-        Span::styled(" Back", Style::default().fg(palette.text).patch(surface)),
-    ];
-    if standalone {
-        action_spans.extend([
-            Span::styled("   ·   ", Style::default().fg(palette.muted).patch(surface)),
+    let action_spans = if rects.compact {
+        let mut spans = vec![
             Span::styled(
-                "q",
+                "[New]",
                 Style::default()
                     .fg(palette.warning)
                     .add_modifier(Modifier::BOLD)
                     .patch(surface),
             ),
-            Span::styled(" Quit", Style::default().fg(palette.text).patch(surface)),
-        ]);
-    }
+            Span::styled("  ", surface),
+            Span::styled("[Back]", Style::default().fg(palette.text).patch(surface)),
+        ];
+        if standalone {
+            spans.push(Span::styled("  ", surface));
+            spans.push(Span::styled(
+                "[Quit]",
+                Style::default().fg(palette.muted).patch(surface),
+            ));
+        }
+        spans
+    } else {
+        let mut spans = vec![
+            Span::styled(
+                "n",
+                Style::default()
+                    .fg(palette.warning)
+                    .add_modifier(Modifier::BOLD)
+                    .patch(surface),
+            ),
+            Span::styled(
+                " New session",
+                Style::default().fg(palette.text).patch(surface),
+            ),
+            Span::styled("   ·   ", Style::default().fg(palette.muted).patch(surface)),
+            Span::styled(
+                "Enter / Esc",
+                Style::default()
+                    .fg(palette.warning)
+                    .add_modifier(Modifier::BOLD)
+                    .patch(surface),
+            ),
+            Span::styled(" Back", Style::default().fg(palette.text).patch(surface)),
+        ];
+        if standalone {
+            spans.extend([
+                Span::styled("   ·   ", Style::default().fg(palette.muted).patch(surface)),
+                Span::styled(
+                    "q",
+                    Style::default()
+                        .fg(palette.warning)
+                        .add_modifier(Modifier::BOLD)
+                        .patch(surface),
+                ),
+                Span::styled(" Quit", Style::default().fg(palette.text).patch(surface)),
+            ]);
+        }
+        spans
+    };
     frame.render_widget(
         Paragraph::new(Line::from(action_spans)).style(surface),
         rects.actions,

@@ -1,414 +1,18 @@
-//! Pure synchronous state machine for the Session Picker workbench.
-//!
-//! Strictly lower-triangular: depends only on `model`, `time`, `tui::input`,
-//! `tui::fuzzy`, and `crossterm` (no `ratatui`, no `tokio`, no IO, no `TuiState`).
+//! Keyboard, pointer, paste, and scroll event handling for [`SessionPickerOverlay`].
 
-use super::{
-    model::{
-        PickerFeedback, PreviewState, SessionOriginFilter, SessionPickerCommand,
-        SessionPickerEntry, SessionPickerNotice, SessionPickerPointer, SessionPickerScope,
-        session_display_title,
-    },
-    time::{TimeBucket, time_bucket},
-};
+use super::{PickerMode, SessionPickerOverlay};
 use crate::tui::{
-    fuzzy,
-    input::{TextInput, TextInputViewport},
+    input::TextInput,
+    session_picker::model::{SessionPickerCommand, SessionPickerPointer, session_display_title},
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use merry::SessionPreview;
 use merry::events::SessionId;
-use merry_app::session_list::TuiSessionMetadata;
-use std::{
-    collections::{BTreeSet, HashMap},
-    path::{Path, PathBuf},
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(450);
-
-/// Sub-mode active inside the Session Picker modal.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum PickerMode {
-    Browse,
-    Rename {
-        session_id: SessionId,
-        input: TextInput,
-    },
-    ConfirmDelete {
-        session_id: SessionId,
-        title: String,
-        meta_summary: String,
-        confirm_focused: bool,
-    },
-    ConfirmSwitchWorkspace {
-        metadata: TuiSessionMetadata,
-        title: String,
-        confirm_focused: bool,
-    },
-    Notice(SessionPickerNotice),
-}
-
-/// One filtered session row ready for rendering, including optional fuzzy match
-/// highlight positions on the display title.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct VisibleSession<'a> {
-    pub(crate) entry: &'a SessionPickerEntry,
-    pub(crate) is_current: bool,
-    pub(crate) title_positions: Vec<usize>,
-    pub(crate) matched_in_messages: bool,
-}
-
-/// Grouped visual row in the left session list pane.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ListDisplayRow<'a> {
-    BucketHeader(TimeBucket),
-    Session(VisibleSession<'a>),
-}
-
-/// Self-contained Session Picker state shared by standalone `merry resume` and
-/// the in-session `/resume` overlay.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SessionPickerOverlay {
-    workspace_root: PathBuf,
-    current_session_id: Option<SessionId>,
-    standalone: bool,
-    allow_cross_workspace_resume: bool,
-    all_entries: Vec<SessionPickerEntry>,
-    search: TextInput,
-    scope: SessionPickerScope,
-    origin: SessionOriginFilter,
-    fts_query: Option<String>,
-    fts_matches: BTreeSet<String>,
-    selected_id: Option<SessionId>,
-    previews: HashMap<SessionId, PreviewState>,
-    mode: PickerMode,
-    feedback: Option<PickerFeedback>,
-    last_click: Option<(SessionId, Instant)>,
-}
+const PREVIEW_SCROLL_STEP: u16 = 3;
 
 impl SessionPickerOverlay {
-    /// Creates a new Session Picker populated with `entries`.
-    #[must_use]
-    pub(crate) fn new(
-        workspace_root: PathBuf,
-        entries: Vec<SessionPickerEntry>,
-        current_session_id: Option<SessionId>,
-        standalone: bool,
-    ) -> Self {
-        let mut picker = Self {
-            workspace_root,
-            current_session_id,
-            standalone,
-            allow_cross_workspace_resume: false,
-            all_entries: entries,
-            search: TextInput::default(),
-            scope: SessionPickerScope::CurrentWorkspace,
-            origin: SessionOriginFilter::All,
-            fts_query: None,
-            fts_matches: BTreeSet::new(),
-            selected_id: None,
-            previews: HashMap::new(),
-            mode: PickerMode::Browse,
-            feedback: None,
-            last_click: None,
-        };
-        picker.ensure_valid_selection();
-        picker
-    }
-
-    #[must_use]
-    pub(crate) fn with_allow_cross_workspace_resume(mut self, allow: bool) -> Self {
-        self.allow_cross_workspace_resume = allow;
-        self
-    }
-
-    #[must_use]
-    pub(crate) fn with_notice(mut self, notice: Option<SessionPickerNotice>) -> Self {
-        if let Some(notice) = notice {
-            self.mode = PickerMode::Notice(notice);
-        }
-        self
-    }
-
-    #[must_use]
-    pub(crate) fn with_feedback(mut self, feedback: Option<(String, bool)>) -> Self {
-        if let Some((message, is_error)) = feedback {
-            self.set_feedback(message, is_error);
-        }
-        self
-    }
-
-    #[must_use]
-    pub(crate) fn workspace_root(&self) -> &Path {
-        &self.workspace_root
-    }
-
-    #[must_use]
-    pub(crate) const fn is_standalone(&self) -> bool {
-        self.standalone
-    }
-
-    #[must_use]
-    pub(crate) const fn scope(&self) -> SessionPickerScope {
-        self.scope
-    }
-
-    #[must_use]
-    pub(crate) const fn origin(&self) -> SessionOriginFilter {
-        self.origin
-    }
-
-    #[must_use]
-    pub(crate) fn query(&self) -> &str {
-        self.search.text()
-    }
-
-    #[must_use]
-    pub(crate) fn query_viewport(&self, width: usize) -> TextInputViewport {
-        self.search.viewport(width)
-    }
-
-    #[must_use]
-    pub(crate) const fn mode(&self) -> &PickerMode {
-        &self.mode
-    }
-
-    #[must_use]
-    pub(crate) fn feedback(&self) -> Option<&PickerFeedback> {
-        self.feedback.as_ref()
-    }
-
-    pub(crate) fn set_feedback(&mut self, message: impl Into<String>, is_error: bool) {
-        self.feedback = Some(PickerFeedback {
-            message: message.into(),
-            is_error,
-        });
-    }
-
-    #[must_use]
-    pub(crate) fn is_current(&self, session_id: &SessionId) -> bool {
-        self.current_session_id
-            .as_ref()
-            .is_some_and(|current| current == session_id)
-    }
-
-    /// Total number of sessions matching the active scope and origin filters
-    /// before text search is applied.
-    #[must_use]
-    pub(crate) fn scoped_total_count(&self) -> usize {
-        self.all_entries
-            .iter()
-            .filter(|entry| self.matches_filters(entry))
-            .count()
-    }
-
-    /// Returns true when sessions exist in other workspaces even if the current
-    /// workspace list is empty.
-    #[must_use]
-    pub(crate) fn has_other_workspace_sessions(&self) -> bool {
-        self.all_entries
-            .iter()
-            .any(|entry| entry.metadata.workspace_root != self.workspace_root)
-    }
-
-    /// Computes filtered and ranked sessions for the current scope, origin,
-    /// fuzzy query, and latest FTS5 results.
-    #[must_use]
-    pub(crate) fn visible_sessions(&self) -> Vec<VisibleSession<'_>> {
-        let query = self.search.text().trim();
-        let fts_ready = self
-            .fts_query
-            .as_deref()
-            .is_some_and(|cached| cached == query);
-
-        if query.is_empty() {
-            return self
-                .all_entries
-                .iter()
-                .filter(|entry| self.matches_filters(entry))
-                .map(|entry| VisibleSession {
-                    is_current: self.is_current(&entry.metadata.session_id),
-                    entry,
-                    title_positions: Vec::new(),
-                    matched_in_messages: false,
-                })
-                .collect();
-        }
-
-        let mut ranked = Vec::new();
-        for (original_index, entry) in self
-            .all_entries
-            .iter()
-            .filter(|entry| self.matches_filters(entry))
-            .enumerate()
-        {
-            let title = session_display_title(&entry.metadata);
-            let title_match = fuzzy::fuzzy_match(title, query);
-            let id_match = fuzzy::fuzzy_match(entry.metadata.session_id.as_str(), query);
-            let model_match = entry
-                .metadata
-                .model
-                .as_deref()
-                .and_then(|model| fuzzy::fuzzy_match(model, query));
-            let workspace_match = entry
-                .metadata
-                .workspace_root
-                .file_name()
-                .and_then(|name| name.to_str())
-                .and_then(|name| fuzzy::fuzzy_match(name, query));
-            let fts_hit = fts_ready
-                && self
-                    .fts_matches
-                    .contains(entry.metadata.session_id.as_str());
-
-            let (tier, score, title_positions, matched_in_messages) =
-                if let Some(matched) = title_match {
-                    (0_u8, matched.score, matched.positions, false)
-                } else if let Some(best_meta) = [id_match, model_match, workspace_match]
-                    .into_iter()
-                    .flatten()
-                    .max_by_key(|matched| matched.score)
-                {
-                    (1_u8, best_meta.score, Vec::new(), false)
-                } else if fts_hit {
-                    (2_u8, 0, Vec::new(), true)
-                } else {
-                    continue;
-                };
-
-            ranked.push((
-                tier,
-                score,
-                original_index,
-                VisibleSession {
-                    is_current: self.is_current(&entry.metadata.session_id),
-                    entry,
-                    title_positions,
-                    matched_in_messages,
-                },
-            ));
-        }
-
-        ranked.sort_by(|left, right| {
-            left.0
-                .cmp(&right.0)
-                .then_with(|| right.1.cmp(&left.1))
-                .then_with(|| left.2.cmp(&right.2))
-        });
-        ranked.into_iter().map(|(_, _, _, item)| item).collect()
-    }
-
-    /// Builds grouped display rows (`TODAY` / `YESTERDAY` / `EARLIER` + session cards).
-    #[must_use]
-    pub(crate) fn display_rows(&self, now_unix_ms: u128) -> Vec<ListDisplayRow<'_>> {
-        let visible = self.visible_sessions();
-        let mut rows = Vec::with_capacity(visible.len() + 3);
-        let mut last_bucket = None;
-        for item in visible {
-            let bucket = time_bucket(item.entry.metadata.last_active_at_unix_ms, now_unix_ms);
-            if last_bucket != Some(bucket) {
-                rows.push(ListDisplayRow::BucketHeader(bucket));
-                last_bucket = Some(bucket);
-            }
-            rows.push(ListDisplayRow::Session(item));
-        }
-        rows
-    }
-
-    #[must_use]
-    pub(crate) fn selected_session_id(&self) -> Option<&SessionId> {
-        self.selected_id.as_ref()
-    }
-
-    #[must_use]
-    pub(crate) fn selected_entry(&self) -> Option<&SessionPickerEntry> {
-        let selected = self.selected_id.as_ref()?;
-        self.visible_sessions()
-            .into_iter()
-            .find(|item| &item.entry.metadata.session_id == selected)
-            .map(|item| item.entry)
-    }
-
-    #[must_use]
-    pub(crate) fn preview_for(&self, session_id: &SessionId) -> Option<&PreviewState> {
-        self.previews.get(session_id)
-    }
-
-    /// Returns a `LoadPreview` command when the currently selected session has
-    /// no cached or in-flight preview yet.
-    pub(crate) fn take_pending_preview_request(&mut self) -> Option<SessionId> {
-        let session_id = self.selected_entry()?.metadata.session_id.clone();
-        if self.previews.contains_key(&session_id) {
-            return None;
-        }
-        self.previews
-            .insert(session_id.clone(), PreviewState::Loading);
-        Some(session_id)
-    }
-
-    pub(crate) fn apply_preview_result(
-        &mut self,
-        session_id: SessionId,
-        result: Result<SessionPreview, String>,
-    ) {
-        let state = match result {
-            Ok(preview) => PreviewState::Loaded(preview),
-            Err(message) => PreviewState::Unavailable(message),
-        };
-        self.previews.insert(session_id, state);
-    }
-
-    pub(crate) fn apply_fts_results(&mut self, query: String, ids: Vec<SessionId>) {
-        if self.search.text().trim() != query {
-            return;
-        }
-        self.fts_query = Some(query);
-        self.fts_matches = ids
-            .into_iter()
-            .map(|session_id| session_id.as_str().to_owned())
-            .collect();
-        self.ensure_valid_selection();
-    }
-
-    pub(crate) fn apply_renamed_metadata(&mut self, updated: TuiSessionMetadata) {
-        if let Some(entry) = self
-            .all_entries
-            .iter_mut()
-            .find(|entry| entry.metadata.session_id == updated.session_id)
-        {
-            entry.metadata = updated.clone();
-        }
-        let label = session_display_title(&updated).to_owned();
-        self.set_feedback(format!("Renamed to \"{label}\""), false);
-        self.ensure_valid_selection();
-    }
-
-    pub(crate) fn apply_deleted_session(&mut self, session_id: &SessionId) {
-        let visible_ids: Vec<SessionId> = self
-            .visible_sessions()
-            .into_iter()
-            .map(|item| item.entry.metadata.session_id.clone())
-            .collect();
-        let next_selected = visible_ids
-            .iter()
-            .position(|id| id == session_id)
-            .and_then(|pos| {
-                visible_ids
-                    .get(pos + 1)
-                    .or_else(|| pos.checked_sub(1).and_then(|prev| visible_ids.get(prev)))
-                    .cloned()
-            });
-
-        self.all_entries
-            .retain(|entry| &entry.metadata.session_id != session_id);
-        self.previews.remove(session_id);
-        self.fts_matches.remove(session_id.as_str());
-        self.selected_id = next_selected;
-        self.ensure_valid_selection();
-        self.set_feedback(format!("Deleted {}", session_id.as_str()), false);
-    }
-
     pub(crate) fn handle_paste(&mut self, text: &str) -> SessionPickerCommand {
         let single_line = crate::text::single_line_paste_collapsed(text);
         if single_line.is_empty() {
@@ -417,6 +21,7 @@ impl SessionPickerOverlay {
         match &mut self.mode {
             PickerMode::Browse => {
                 self.feedback = None;
+                self.compact_detail_open = false;
                 self.search.insert_str(&single_line);
                 self.on_search_changed()
             }
@@ -432,6 +37,10 @@ impl SessionPickerOverlay {
 
     pub(crate) fn scroll_down(&mut self) -> SessionPickerCommand {
         if matches!(self.mode, PickerMode::Browse) {
+            if self.compact_detail_open {
+                self.scroll_preview_down(PREVIEW_SCROLL_STEP);
+                return SessionPickerCommand::None;
+            }
             self.step_selection(1);
             return self.preview_command_if_needed();
         }
@@ -440,10 +49,29 @@ impl SessionPickerOverlay {
 
     pub(crate) fn scroll_up(&mut self) -> SessionPickerCommand {
         if matches!(self.mode, PickerMode::Browse) {
+            if self.compact_detail_open {
+                self.scroll_preview_up(PREVIEW_SCROLL_STEP);
+                return SessionPickerCommand::None;
+            }
             self.step_selection(-1);
             return self.preview_command_if_needed();
         }
         SessionPickerCommand::None
+    }
+
+    pub(crate) fn scroll_preview_down(&mut self, lines: u16) {
+        if matches!(self.mode, PickerMode::Browse) {
+            self.preview_scroll = self
+                .preview_scroll
+                .saturating_add(lines.max(1))
+                .min(self.preview_max_scroll);
+        }
+    }
+
+    pub(crate) fn scroll_preview_up(&mut self, lines: u16) {
+        if matches!(self.mode, PickerMode::Browse) {
+            self.preview_scroll = self.preview_scroll.saturating_sub(lines.max(1));
+        }
     }
 
     pub(crate) fn handle_pointer(
@@ -462,6 +90,18 @@ impl SessionPickerOverlay {
                     SessionPickerCommand::None
                 }
             },
+            SessionPickerPointer::DismissBackdrop => match self.mode {
+                PickerMode::Browse if !self.standalone => SessionPickerCommand::Close,
+                PickerMode::Browse => SessionPickerCommand::None,
+                PickerMode::Rename { .. }
+                | PickerMode::ConfirmDelete { .. }
+                | PickerMode::ConfirmSwitchWorkspace { .. }
+                | PickerMode::Notice(_) => {
+                    self.mode = PickerMode::Browse;
+                    SessionPickerCommand::None
+                }
+            },
+            SessionPickerPointer::ClearSearch => self.clear_search(),
             SessionPickerPointer::ToggleScope => {
                 self.toggle_scope();
                 self.preview_command_if_needed()
@@ -470,11 +110,26 @@ impl SessionPickerOverlay {
                 self.cycle_origin();
                 self.preview_command_if_needed()
             }
+            SessionPickerPointer::OpenDetail => {
+                if self.selected_entry().is_some() {
+                    self.compact_viewport = true;
+                    self.compact_detail_open = true;
+                    self.preview_scroll = 0;
+                    self.feedback = None;
+                    return self.preview_command_if_needed();
+                }
+                SessionPickerCommand::None
+            }
+            SessionPickerPointer::CloseDetail => {
+                self.compact_detail_open = false;
+                self.preview_scroll = 0;
+                SessionPickerCommand::None
+            }
             SessionPickerPointer::SelectRow(session_id) => {
                 let is_double_click = self.last_click.as_ref().is_some_and(|(prev, at)| {
                     prev == &session_id && now.duration_since(*at) <= DOUBLE_CLICK_WINDOW
                 });
-                self.selected_id = Some(session_id.clone());
+                self.set_selected_id(Some(session_id.clone()));
                 self.feedback = None;
                 if is_double_click {
                     self.last_click = None;
@@ -494,6 +149,12 @@ impl SessionPickerOverlay {
                 SessionPickerCommand::None
             }
             SessionPickerPointer::FooterCopyId => self.copy_selected_id(),
+            SessionPickerPointer::RenameSave => self.commit_rename(false),
+            SessionPickerPointer::RenameReset => self.commit_rename(true),
+            SessionPickerPointer::RenameCancel => {
+                self.mode = PickerMode::Browse;
+                SessionPickerCommand::None
+            }
             SessionPickerPointer::ConfirmDeleteCancel => {
                 self.mode = PickerMode::Browse;
                 SessionPickerCommand::None
@@ -660,16 +321,7 @@ impl SessionPickerOverlay {
                 self.mode = PickerMode::Browse;
                 SessionPickerCommand::None
             }
-            KeyCode::Enter => {
-                let PickerMode::Rename { session_id, input } =
-                    std::mem::replace(&mut self.mode, PickerMode::Browse)
-                else {
-                    return SessionPickerCommand::None;
-                };
-                let trimmed = input.text().trim();
-                let topic = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-                SessionPickerCommand::Rename { session_id, topic }
-            }
+            KeyCode::Enter => self.commit_rename(false),
             _ => {
                 if let PickerMode::Rename { input, .. } = &mut self.mode {
                     input.handle_key(key);
@@ -679,20 +331,59 @@ impl SessionPickerOverlay {
         }
     }
 
+    fn commit_rename(&mut self, reset_auto: bool) -> SessionPickerCommand {
+        let PickerMode::Rename { session_id, input } =
+            std::mem::replace(&mut self.mode, PickerMode::Browse)
+        else {
+            return SessionPickerCommand::None;
+        };
+        let topic = if reset_auto {
+            None
+        } else {
+            let trimmed = input.text().trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        };
+        SessionPickerCommand::Rename { session_id, topic }
+    }
+
     fn handle_browse_key(&mut self, key: KeyEvent) -> SessionPickerCommand {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let super_key = key.modifiers.contains(KeyModifiers::SUPER);
 
+        if self.compact_detail_open && self.compact_viewport {
+            match key.code {
+                KeyCode::Esc | KeyCode::Left | KeyCode::Backspace
+                    if !control && !alt && !super_key =>
+                {
+                    self.compact_detail_open = false;
+                    self.preview_scroll = 0;
+                    return SessionPickerCommand::None;
+                }
+                KeyCode::Down if !control && !alt && !super_key => {
+                    self.scroll_preview_down(1);
+                    return SessionPickerCommand::None;
+                }
+                KeyCode::Up if !control && !alt && !super_key => {
+                    self.scroll_preview_up(1);
+                    return SessionPickerCommand::None;
+                }
+                KeyCode::PageDown if !control && !alt && !super_key => {
+                    self.scroll_preview_down(6);
+                    return SessionPickerCommand::None;
+                }
+                KeyCode::PageUp if !control && !alt && !super_key => {
+                    self.scroll_preview_up(6);
+                    return SessionPickerCommand::None;
+                }
+                _ => {}
+            }
+        }
+
         match key.code {
             KeyCode::Esc => {
                 if !self.search.text().is_empty() {
-                    self.search.clear();
-                    self.fts_query = None;
-                    self.fts_matches.clear();
-                    self.feedback = None;
-                    self.ensure_valid_selection();
-                    self.preview_command_if_needed()
+                    self.clear_search()
                 } else {
                     SessionPickerCommand::Close
                 }
@@ -703,6 +394,29 @@ impl SessionPickerOverlay {
             KeyCode::Enter => self.accept_selected(),
             KeyCode::Char('n' | 'N') if alt && !control && !super_key => {
                 SessionPickerCommand::NewSession
+            }
+            KeyCode::Char('p' | 'P') if alt && !control && !super_key => {
+                if !self.compact_viewport {
+                    SessionPickerCommand::None
+                } else if self.compact_detail_open {
+                    self.compact_detail_open = false;
+                    self.preview_scroll = 0;
+                    SessionPickerCommand::None
+                } else if self.selected_entry().is_some() {
+                    self.compact_detail_open = true;
+                    self.preview_scroll = 0;
+                    self.preview_command_if_needed()
+                } else {
+                    SessionPickerCommand::None
+                }
+            }
+            KeyCode::Down if alt && !control && !super_key => {
+                self.scroll_preview_down(PREVIEW_SCROLL_STEP);
+                SessionPickerCommand::None
+            }
+            KeyCode::Up if alt && !control && !super_key => {
+                self.scroll_preview_up(PREVIEW_SCROLL_STEP);
+                SessionPickerCommand::None
             }
             KeyCode::Tab => {
                 self.toggle_scope();
@@ -775,12 +489,22 @@ impl SessionPickerOverlay {
                 self.search.handle_key(key);
                 if self.search.text() != before {
                     self.feedback = None;
+                    self.compact_detail_open = false;
                     self.on_search_changed()
                 } else {
                     SessionPickerCommand::None
                 }
             }
         }
+    }
+
+    fn clear_search(&mut self) -> SessionPickerCommand {
+        self.search.clear();
+        self.fts_query = None;
+        self.fts_matches.clear();
+        self.feedback = None;
+        self.ensure_valid_selection();
+        self.preview_command_if_needed()
     }
 
     fn on_search_changed(&mut self) -> SessionPickerCommand {
@@ -879,15 +603,20 @@ impl SessionPickerOverlay {
             );
             return;
         }
-        let origin = if entry.metadata.headless {
-            "headless"
-        } else {
-            "TUI"
-        };
-        let model = entry.metadata.model.as_deref().unwrap_or("-");
         let session_id = entry.metadata.session_id.clone();
         let title = session_display_title(&entry.metadata).to_owned();
-        let meta_summary = format!("{model} · {origin}");
+        let mut parts = Vec::new();
+        if let Some(model) = entry.metadata.model.as_deref().filter(|m| !m.is_empty()) {
+            parts.push(model);
+        }
+        if entry.metadata.headless {
+            parts.push("CLI");
+        }
+        let meta_summary = if parts.is_empty() {
+            "Saved session".to_owned()
+        } else {
+            parts.join(" · ")
+        };
         self.feedback = None;
         self.mode = PickerMode::ConfirmDelete {
             session_id,
@@ -921,7 +650,7 @@ impl SessionPickerOverlay {
             .map(|item| item.entry.metadata.session_id.clone())
             .collect();
         if ids.is_empty() {
-            self.selected_id = None;
+            self.set_selected_id(None);
             return;
         }
         let current = self
@@ -934,50 +663,17 @@ impl SessionPickerOverlay {
         } else {
             current.saturating_sub(delta.unsigned_abs())
         };
-        self.selected_id = Some(ids[next].clone());
+        self.set_selected_id(Some(ids[next].clone()));
     }
 
     fn select_edge(&mut self, first: bool) {
         let visible = self.visible_sessions();
-        self.selected_id = if first {
+        let next = if first {
             visible.first()
         } else {
             visible.last()
         }
         .map(|item| item.entry.metadata.session_id.clone());
-    }
-
-    fn ensure_valid_selection(&mut self) {
-        let ids: Vec<SessionId> = self
-            .visible_sessions()
-            .into_iter()
-            .map(|item| item.entry.metadata.session_id.clone())
-            .collect();
-        if ids.is_empty() {
-            self.selected_id = None;
-            return;
-        }
-        if let Some(selected) = &self.selected_id
-            && ids.iter().any(|id| id == selected)
-        {
-            return;
-        }
-        self.selected_id = Some(ids[0].clone());
-    }
-
-    fn matches_filters(&self, entry: &SessionPickerEntry) -> bool {
-        let scope_ok = match self.scope {
-            SessionPickerScope::CurrentWorkspace => {
-                entry.metadata.workspace_root == self.workspace_root
-            }
-            SessionPickerScope::AllWorkspaces => true,
-        };
-        scope_ok && self.origin.matches(entry.metadata.headless)
-    }
-
-    fn preview_command_if_needed(&mut self) -> SessionPickerCommand {
-        self.take_pending_preview_request()
-            .map(SessionPickerCommand::LoadPreview)
-            .unwrap_or(SessionPickerCommand::None)
+        self.set_selected_id(next);
     }
 }

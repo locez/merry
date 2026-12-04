@@ -1,6 +1,7 @@
 //! Theme palette and shared pure geometry/divider helpers for Session Picker renderers.
 
 use crate::tui::theme::{SemanticColor, TuiTheme};
+use merry::events::SessionId;
 use ratatui::{
     Frame,
     layout::Rect,
@@ -132,9 +133,10 @@ pub(super) fn inset_rect(area: Rect, horizontal: u16, vertical: u16) -> Rect {
 }
 
 pub(super) fn centered_rect(area: Rect, max_width: u16, max_height: u16) -> Rect {
+    let h_margin = if area.width < 60 { 2 } else { 4 };
     let width = area
         .width
-        .saturating_sub(4)
+        .saturating_sub(h_margin)
         .clamp(1, max_width)
         .min(area.width);
     let height = area
@@ -147,6 +149,52 @@ pub(super) fn centered_rect(area: Rect, max_width: u16, max_height: u16) -> Rect
         .y
         .saturating_add(area.height.saturating_sub(height) / 2);
     Rect::new(x, y, width, height)
+}
+
+/// Renders a subtle 1-column vertical scrollbar (`│` track + `┃` thumb) when
+/// `total_len > viewport_len`.
+pub(super) fn render_scrollbar(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    scroll_offset: usize,
+    viewport_len: usize,
+    total_len: usize,
+    palette: Palette,
+) {
+    if area.is_empty() || viewport_len == 0 || total_len <= viewport_len {
+        return;
+    }
+    let track_h = usize::from(area.height);
+    let thumb_h = ((viewport_len * track_h) / total_len).clamp(1, track_h);
+    let max_scroll = total_len.saturating_sub(viewport_len).max(1);
+    let clamped_scroll = scroll_offset.min(max_scroll);
+    let max_thumb_top = track_h.saturating_sub(thumb_h);
+    let thumb_top = (clamped_scroll * max_thumb_top) / max_scroll;
+    let thumb_bottom = thumb_top + thumb_h;
+
+    let surface = palette.surface_style();
+    let track_style = Style::default().fg(palette.border).patch(surface);
+    let thumb_style = Style::default().fg(palette.focus).patch(surface);
+    let lines: Vec<Line<'static>> = (0..track_h)
+        .map(|row| {
+            if row >= thumb_top && row < thumb_bottom {
+                Line::styled("┃", thumb_style)
+            } else {
+                Line::styled("│", track_style)
+            }
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+pub(super) fn short_session_tag(session_id: &SessionId) -> String {
+    let raw = session_id.as_str();
+    if raw.len() <= 12 {
+        format!("#{raw}")
+    } else {
+        let prefix: String = raw.chars().take(10).collect();
+        format!("#{prefix}…")
+    }
 }
 
 pub(super) fn truncate_display(text: &str, max_width: usize) -> String {
@@ -169,4 +217,56 @@ pub(super) fn truncate_display(text: &str, max_width: usize) -> String {
     }
     out.push('…');
     out
+}
+
+/// Truncates a filesystem path while preserving the trailing directory/file
+/// components (e.g. `…/rust/merry`) so narrow viewports keep the recognizable
+/// project name visible.
+pub(super) fn truncate_path_display(path: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    if UnicodeWidthStr::width(path) <= max_width {
+        return path.to_owned();
+    }
+    let sep = if path.contains('\\') && !path.contains('/') {
+        '\\'
+    } else {
+        '/'
+    };
+    let segments: Vec<&str> = path.split(sep).filter(|seg| !seg.is_empty()).collect();
+    if !segments.is_empty() {
+        let mut kept: Vec<&str> = Vec::new();
+        let prefix_w = 2usize; // "…/"
+        let mut used = prefix_w;
+        for &seg in segments.iter().rev() {
+            let seg_w = UnicodeWidthStr::width(seg);
+            let sep_w = usize::from(!kept.is_empty());
+            if used + sep_w + seg_w <= max_width {
+                kept.push(seg);
+                used += sep_w + seg_w;
+            } else {
+                break;
+            }
+        }
+        if !kept.is_empty() {
+            kept.reverse();
+            return format!("…{sep}{}", kept.join(&sep.to_string()));
+        }
+    }
+    // Single segment exceeds max_width: keep trailing characters with leading `…`.
+    let target = max_width.saturating_sub(1);
+    let mut tail: Vec<char> = Vec::new();
+    let mut used = 0usize;
+    for ch in path.chars().rev() {
+        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + w > target {
+            break;
+        }
+        tail.push(ch);
+        used += w;
+    }
+    tail.reverse();
+    let suffix: String = tail.into_iter().collect();
+    format!("…{suffix}")
 }

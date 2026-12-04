@@ -65,6 +65,14 @@ pub(crate) fn prepare_viewport(state: &mut TuiState, size: ratatui::layout::Size
     let area = Rect::new(0, 0, size.width, size.height);
     super::command_details::prepare_viewport(state, area);
     super::plan_view::prepare_viewport(state, area);
+    if let Some(super::overlay::Overlay::SessionPicker(picker)) = state.overlay_mut() {
+        let (is_compact, max_scroll) = super::session_picker::session_picker_viewport_metrics(
+            area,
+            picker,
+            super::session_list::now_unix_ms(),
+        );
+        picker.sync_viewport(is_compact, max_scroll);
+    }
     let heights = pane_heights_for_area(state, area);
     let rects = cockpit_layout(
         area,

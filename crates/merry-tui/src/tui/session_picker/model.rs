@@ -78,9 +78,9 @@ impl SessionOriginFilter {
     #[must_use]
     pub(crate) const fn label(self) -> &'static str {
         match self {
-            Self::All => "All",
+            Self::All => "TUI+CLI",
             Self::Tui => "TUI",
-            Self::Headless => "Headless",
+            Self::Headless => "CLI",
         }
     }
 
@@ -134,14 +134,21 @@ pub(crate) enum SessionPickerCommand {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SessionPickerPointer {
     Close,
+    DismissBackdrop,
+    ClearSearch,
     ToggleScope,
     CycleOrigin,
+    OpenDetail,
+    CloseDetail,
     SelectRow(SessionId),
     FooterResume,
     FooterNew,
     FooterRename,
     FooterDelete,
     FooterCopyId,
+    RenameSave,
+    RenameReset,
+    RenameCancel,
     ConfirmDeleteCancel,
     ConfirmDeleteAccept,
     ConfirmSwitchCancel,
