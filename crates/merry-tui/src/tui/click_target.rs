@@ -255,20 +255,7 @@ pub(crate) fn header_model_rect(region: Rect, state: &TuiState) -> Option<Rect> 
     if region.height == 0 || region.width == 0 {
         return None;
     }
-    let model = state.model_display_label();
-    let rate = state.output_rate_label();
-    let layout = crate::tui::status::build_header_layout(
-        crate::tui::status::HeaderInputs {
-            workspace: state.workspace_root(),
-            topic: state.session_topic(),
-            model: &model,
-            usage: state.usage(),
-            rate: &rate,
-            active_run: state.is_active_run(),
-            configured_items: state.header_items(),
-        },
-        region.width,
-    );
+    let layout = crate::tui::status::build_header_layout_for_state(state, region.width);
     let (offset, width) = layout.model_range?;
     if offset >= region.width || width == 0 {
         return None;

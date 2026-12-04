@@ -96,6 +96,8 @@ mod slash_stop_tests;
 #[cfg(test)]
 mod slash_tests;
 #[cfg(test)]
+mod status_tests;
+#[cfg(test)]
 mod tests;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
