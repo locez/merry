@@ -1,9 +1,9 @@
 //! Workspace-trust gating for project-local `.merry/roles/*.toml` discovery.
 //!
-//! These tests pin the asymmetry fixed for issue #111: an untrusted
-//! (read-only) workspace must not discover, read, or parse repository-owned
-//! role files, while user-owned `[subagents.roles.*]` and `[subagents.toggle]`
-//! layers keep working in both trust modes.
+//! An untrusted (read-only) workspace must not discover, read, or parse
+//! repository-owned role files. User-owned `[subagents.roles.*]` and
+//! `[subagents.toggle]` configuration layers must remain functional
+//! regardless of workspace trust.
 
 use super::build_coding_subagents_config;
 use crate::cli_error::usage_error;
