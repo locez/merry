@@ -16,6 +16,9 @@ pub use session::{BrowserConfig, BrowserSessionManager};
 pub use tab_tool::{BROWSER_TAB_TOOL, BrowserTabTool};
 
 #[cfg(test)]
+mod private_network_tests;
+
+#[cfg(test)]
 mod tests {
     use super::cdp::CdpSession;
     use super::ws::handshake_ws;
@@ -751,7 +754,9 @@ mod tests {
 
     #[test]
     fn cdp_fetch_policy_respects_active_authorized_host_and_deny_floor() {
-        use super::cdp::{BlockedNavigationReason, CdpNetworkGuard, evaluate_cdp_fetch_policy};
+        use super::cdp::{
+            BlockedNavigationReason, CdpNetworkGuard, CdpPolicyOutcome, evaluate_cdp_fetch_policy,
+        };
         use merry_core::CapabilityPolicy;
         use merry_runtime::{LivePolicyBaseline, LivePolicyHandle, NetworkAccessPolicy};
         use std::sync::Mutex as StdMutex;
@@ -769,11 +774,11 @@ mod tests {
 
         assert_eq!(
             evaluate_cdp_fetch_policy("docs.example.com", true, &guard),
-            None
+            CdpPolicyOutcome::Allowed
         );
         assert_eq!(
             evaluate_cdp_fetch_policy("evil.example.com", true, &guard),
-            Some(BlockedNavigationReason::RequireReview {
+            CdpPolicyOutcome::Blocked(BlockedNavigationReason::RequireReview {
                 host: "evil.example.com".to_owned(),
             })
         );
@@ -785,11 +790,11 @@ mod tests {
         ));
         assert!(matches!(
             evaluate_cdp_fetch_policy("docs.example.com", true, &guard),
-            Some(BlockedNavigationReason::NetworkDenied(_))
+            CdpPolicyOutcome::Blocked(BlockedNavigationReason::NetworkDenied(_))
         ));
         assert!(matches!(
             evaluate_cdp_fetch_policy("docs.example.com", false, &guard),
-            Some(BlockedNavigationReason::NetworkDenied(_))
+            CdpPolicyOutcome::Blocked(BlockedNavigationReason::NetworkDenied(_))
         ));
         policy.replace_baseline(LivePolicyBaseline::new(
             false,
@@ -800,7 +805,7 @@ mod tests {
         *active_host.lock().expect("lock") = None;
         assert_eq!(
             evaluate_cdp_fetch_policy("docs.example.com", true, &guard),
-            Some(BlockedNavigationReason::RequireReview {
+            CdpPolicyOutcome::Blocked(BlockedNavigationReason::RequireReview {
                 host: "docs.example.com".to_owned(),
             })
         );

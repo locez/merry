@@ -1,6 +1,8 @@
 //! Lightweight HTTP fetcher with dual-gate SSRF protection and HTML-to-Markdown conversion.
 
-use crate::ssrf::{check_ssrf_url, check_ssrf_url_static, is_explicit_local_host, strip_brackets};
+use crate::ssrf::{
+    SsrfPolicy, check_ssrf_url, check_ssrf_url_static, is_explicit_local_host, strip_brackets,
+};
 use merry_core::{ErrorInfo, PendingToolCall};
 use merry_runtime::{
     LivePolicyHandle, NetworkAccessDecision, PermissionedAction, RegisteredTool,
@@ -87,7 +89,7 @@ impl WebFetchConfig {
 #[merry_tools_macros::tool(
     crate = "crate",
     name = "web_fetch",
-    description = "Fetch a static web page, API JSON endpoint, or plain text document over HTTP/HTTPS and return clean extracted Markdown or text. Use this instead of browser tools when reading documentation or non-interactive URLs. Authenticated or private URLs fail. An SSRF refusal is final for that URL. Cross-host redirects stop and return the redirect URL instead of following automatically."
+    description = "Fetch a static web page, API JSON endpoint, or plain text document over HTTP/HTTPS and return clean extracted Markdown or text. Use this instead of browser tools when reading documentation or non-interactive URLs. Unauthenticated requests only; external and private-network URLs follow the active network policy. An SSRF refusal is final for that URL. Cross-host redirects stop and return the redirect URL instead of following automatically."
 )]
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -171,7 +173,7 @@ async fn execute_fetch(
     input: WebFetchInput,
     approved_once_domains: &[String],
 ) -> Result<ToolExecutionOutcome, ToolExecutionError> {
-    let mut url = match Url::parse(input.url.trim()) {
+    let url = match Url::parse(input.url.trim()) {
         Ok(url) => url,
         Err(error) => {
             return Ok(web_fetch_failed(
@@ -182,21 +184,17 @@ async fn execute_fetch(
         }
     };
 
-    if url.scheme() == "http"
-        && let Some(host) = url.host_str()
-        && !is_explicit_local_host(host)
-    {
-        let _ = url.set_scheme("https");
-    }
-
     let effective_allow_local = config.allow_local
         && config
             .live_network_policy
             .as_ref()
             .is_none_or(LivePolicyHandle::network_allow_local);
+    // Private/intranet targets are governed by the unified network permission
+    // policy when attached; standalone callers without a policy stay fail-closed.
+    let ssrf_policy = SsrfPolicy::new(effective_allow_local, config.live_network_policy.is_some());
 
     // 1. Unbypassable static SSRF checks before any policy prompt or DNS lookup.
-    if let Err(reason) = check_ssrf_url_static(&url, effective_allow_local) {
+    if let Err(reason) = check_ssrf_url_static(&url, ssrf_policy) {
         return Ok(web_fetch_failed(
             "web_fetch_ssrf_blocked",
             reason,
@@ -239,7 +237,7 @@ async fn execute_fetch(
     }
 
     // 3. Full DNS-resolving SSRF gate and pinned connection.
-    let initial_addrs = match check_ssrf_url(&url, effective_allow_local).await {
+    let initial_addrs = match check_ssrf_url(&url, ssrf_policy).await {
         Ok(addrs) => addrs,
         Err(reason) => {
             return Ok(web_fetch_failed(
@@ -262,13 +260,7 @@ async fn execute_fetch(
     };
 
     let mut current_url = url.clone();
-    let response = match follow_same_host_redirects(
-        &client,
-        effective_allow_local,
-        &mut current_url,
-    )
-    .await
-    {
+    let response = match follow_same_host_redirects(&client, ssrf_policy, &mut current_url).await {
         Ok(RedirectStep::Response(resp)) => resp,
         Ok(RedirectStep::CrossHostRedirect {
             status_code,
@@ -341,7 +333,7 @@ enum RedirectStep {
 
 async fn follow_same_host_redirects(
     client: &reqwest::Client,
-    allow_local: bool,
+    ssrf_policy: SsrfPolicy,
     current_url: &mut Url,
 ) -> Result<RedirectStep, Box<ToolExecutionOutcome>> {
     for hop in 0..=MAX_REDIRECTS {
@@ -390,7 +382,7 @@ async fn follow_same_host_redirects(
                 Some(next_url.as_str()),
             )));
         }
-        if let Err(reason) = check_ssrf_url(&next_url, allow_local).await {
+        if let Err(reason) = check_ssrf_url(&next_url, ssrf_policy).await {
             return Err(Box::new(web_fetch_failed(
                 "web_fetch_ssrf_blocked",
                 reason,
@@ -709,7 +701,69 @@ mod tests {
             .expect_err("www.docs.rs must not inherit docs.rs grant");
         assert!(matches!(www_err, ToolExecutionError::PermissionRequired(_)));
 
-        // 4. SSRF floor cannot be bypassed even when network = "allow".
+        // 3b. Private/intranet targets flow through the same network policy:
+        // network = "deny" denies them, network = "ask" prompts per host and preserves http://.
+        let private_denied = deny_tool
+            .execute(
+                test_call(json!({"url": "http://10.0.0.1/secret"})),
+                ToolExecutionContext::new(CancellationToken::new()),
+            )
+            .await
+            .expect("private IP denied by network=deny");
+        assert_eq!(private_denied.status(), ToolCallResultStatus::Failed);
+        assert_eq!(
+            private_denied.diagnostic().expect("diag").code(),
+            "web_fetch_network_denied"
+        );
+        for (url, expected_host) in [
+            ("http://192.168.1.10:8080/api", "192.168.1.10"),
+            ("http://100.64.0.5:3000/status", "100.64.0.5"),
+            (
+                "http://[fd7a:115c:a1e0::1]:8080/status",
+                "fd7a:115c:a1e0::1",
+            ),
+            ("http://example.com:8080/plain", "example.com"),
+        ] {
+            let private_err = ask_tool
+                .execute(
+                    test_call(json!({"url": url})),
+                    ToolExecutionContext::new(CancellationToken::new()),
+                )
+                .await
+                .expect_err("private IP under network=ask should require domain approval");
+            match private_err {
+                ToolExecutionError::PermissionRequired(requirement) => {
+                    assert_eq!(
+                        requirement.action(),
+                        &PermissionedAction::NetworkUrl {
+                            tool: WEB_FETCH_TOOL.to_owned(),
+                            url: url.to_owned(),
+                            host: expected_host.to_owned(),
+                        }
+                    );
+                    assert_eq!(
+                        requirement.requested(),
+                        &[RequestedCapability::NetworkDomain(expected_host.to_owned())]
+                    );
+                }
+                other => panic!("expected PermissionRequired for {url}, got {other:?}"),
+            }
+        }
+        // Without a live network policy attached, private IPs remain fail-closed.
+        let standalone_private = WebFetchTool::default()
+            .execute(
+                test_call(json!({"url": "http://10.0.0.1/secret"})),
+                ToolExecutionContext::new(CancellationToken::new()),
+            )
+            .await
+            .expect("standalone tool blocks private IP");
+        assert_eq!(standalone_private.status(), ToolCallResultStatus::Failed);
+        assert_eq!(
+            standalone_private.diagnostic().expect("diag").code(),
+            "web_fetch_ssrf_blocked"
+        );
+
+        // 4. Hard SSRF floor (non-HTTP schemes and cloud metadata) cannot be bypassed even when network = "allow".
         let allow_policy =
             LivePolicyHandle::for_network(NetworkAccessPolicy::new(CapabilityPolicy::Allow, true));
         let allow_tool =
@@ -717,7 +771,7 @@ mod tests {
         for blocked_url in [
             "file:///etc/passwd",
             "http://169.254.169.254/latest/meta-data",
-            "http://10.0.0.1/secret",
+            "http://100.100.100.200/latest/meta-data",
         ] {
             let outcome = allow_tool
                 .execute(

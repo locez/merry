@@ -1,7 +1,7 @@
 //! Async Chrome DevTools Protocol (CDP) JSON-RPC client and telemetry ring buffers.
 
 use super::ws::{WsMessage, WsReader, WsWriter};
-use crate::ssrf::{check_ssrf_url, check_ssrf_url_static, validate_browser_data_url};
+use crate::ssrf::{SsrfPolicy, check_ssrf_url, check_ssrf_url_static, validate_browser_data_url};
 use merry_runtime::{LivePolicyHandle, NetworkAccessDecision, normalize_network_domain};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
@@ -607,7 +607,24 @@ async fn handle_paused_fetch_request(
         .await;
 }
 
-async fn evaluate_cdp_fetch_url(
+/// Outcome of evaluating a paused CDP request against the unified network policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CdpPolicyOutcome {
+    /// Host is explicitly authorized (matching `network = "allow"`, active
+    /// authorized tab host, once/session grant, or workspace `allowed_domains`).
+    /// Routable private-network targets are permitted (hard SSRF floors still apply).
+    Allowed,
+    /// Unapproved non-document subresource under `network = "ask"`: public CDN
+    /// subresources may proceed without prompt fatigue, while private-network
+    /// subresources stay blocked by SSRF to prevent LAN scanning.
+    AllowedPublicSubresourceOnly,
+    /// No live network policy is installed; fall back to fail-closed private SSRF.
+    NoPolicy,
+    /// Hard-denied or requires top-level document approval.
+    Blocked(BlockedNavigationReason),
+}
+
+pub(crate) async fn evaluate_cdp_fetch_url(
     raw_url: &str,
     is_document: bool,
     guard: &CdpNetworkGuard,
@@ -641,19 +658,26 @@ async fn evaluate_cdp_fetch_url(
         return None;
     }
 
-    if let Err(reason) = check_ssrf_url_static(&parsed, effective_allow_local) {
+    let static_ssrf_policy =
+        SsrfPolicy::new(effective_allow_local, guard.live_network_policy.is_some());
+    if let Err(reason) = check_ssrf_url_static(&parsed, static_ssrf_policy) {
         return Some(BlockedNavigationReason::Ssrf(reason));
     }
 
-    if let Some(raw_host) = parsed.host_str()
-        && let Some(blocked) = evaluate_cdp_fetch_policy(raw_host, is_document, guard)
-    {
-        return Some(blocked);
-    }
+    let allow_private = if let Some(raw_host) = parsed.host_str() {
+        match evaluate_cdp_fetch_policy(raw_host, is_document, guard) {
+            CdpPolicyOutcome::Allowed => true,
+            CdpPolicyOutcome::AllowedPublicSubresourceOnly | CdpPolicyOutcome::NoPolicy => false,
+            CdpPolicyOutcome::Blocked(blocked) => return Some(blocked),
+        }
+    } else {
+        false
+    };
 
+    let dns_ssrf_policy = SsrfPolicy::new(effective_allow_local, allow_private);
     match tokio::time::timeout(
         FETCH_SSRF_DNS_TIMEOUT,
-        check_ssrf_url(&parsed, effective_allow_local),
+        check_ssrf_url(&parsed, dns_ssrf_policy),
     )
     .await
     {
@@ -669,8 +693,10 @@ pub(crate) fn evaluate_cdp_fetch_policy(
     raw_host: &str,
     is_document: bool,
     guard: &CdpNetworkGuard,
-) -> Option<BlockedNavigationReason> {
-    let policy = guard.live_network_policy.as_ref()?;
+) -> CdpPolicyOutcome {
+    let Some(policy) = guard.live_network_policy.as_ref() else {
+        return CdpPolicyOutcome::NoPolicy;
+    };
     let once_domains = guard
         .once_domains
         .lock()
@@ -687,21 +713,24 @@ pub(crate) fn evaluate_cdp_fetch_policy(
         &once_domains,
         active_authorized_host.as_deref(),
     ) {
-        NetworkAccessDecision::Allow => None,
-        NetworkAccessDecision::Deny => Some(BlockedNavigationReason::NetworkDenied(format!(
-            "outbound browser navigation to {raw_host:?} is denied by current network policy"
-        ))),
+        NetworkAccessDecision::Allow => CdpPolicyOutcome::Allowed,
+        NetworkAccessDecision::Deny => {
+            CdpPolicyOutcome::Blocked(BlockedNavigationReason::NetworkDenied(format!(
+                "outbound browser navigation to {raw_host:?} is denied by current network policy"
+            )))
+        }
         NetworkAccessDecision::RequireReview => {
             // By design, under `network = "ask"` only top-level `Document`
             // navigations/redirects require domain approval; subresources
-            // on an already-authorized page proceed after passing SSRF and
-            // explicit `network = "deny"` floors to avoid CDN prompt fatigue.
+            // on an already-authorized page may proceed for public CDN hosts
+            // only (unapproved private-network subresources remain blocked by
+            // the DNS SSRF gate to prevent LAN/Tailscale scanning).
             if is_document {
                 let host =
                     normalize_network_domain(raw_host).unwrap_or_else(|| raw_host.to_owned());
-                Some(BlockedNavigationReason::RequireReview { host })
+                CdpPolicyOutcome::Blocked(BlockedNavigationReason::RequireReview { host })
             } else {
-                None
+                CdpPolicyOutcome::AllowedPublicSubresourceOnly
             }
         }
     }

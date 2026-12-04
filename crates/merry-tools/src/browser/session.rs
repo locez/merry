@@ -8,6 +8,7 @@ use super::{
     },
     ws::connect_tcp_ws,
 };
+use crate::ssrf::SsrfPolicy;
 use merry_runtime::{
     LivePolicyHandle, NetworkAccessDecision, ProcessRunner, normalize_network_domain,
 };
@@ -226,6 +227,14 @@ impl BrowserSessionManager {
                 .live_network_policy
                 .as_ref()
                 .is_none_or(LivePolicyHandle::network_allow_local)
+    }
+
+    #[must_use]
+    pub(crate) fn ssrf_policy(&self) -> SsrfPolicy {
+        SsrfPolicy::new(
+            self.effective_allow_local(),
+            self.config.live_network_policy.is_some(),
+        )
     }
 
     #[must_use]

@@ -204,7 +204,7 @@ async fn execute_tab_action(
                     ));
                 }
             };
-            let effective_allow_local = manager.effective_allow_local();
+            let ssrf_policy = manager.ssrf_policy();
             if parsed.scheme() == "data" {
                 if let Err(reason) = validate_browser_data_url(raw_url) {
                     return Ok(browser_failed("browser_tab_invalid_url", reason));
@@ -218,7 +218,7 @@ async fn execute_tab_action(
                 }
             } else {
                 // 1. Unbypassable static SSRF check before any policy review or DNS lookup.
-                if let Err(reason) = check_ssrf_url_static(&parsed, effective_allow_local) {
+                if let Err(reason) = check_ssrf_url_static(&parsed, ssrf_policy) {
                     return Ok(browser_failed("browser_tab_ssrf_blocked", reason));
                 }
                 // 2. Unified network & domain admission before DNS lookup or browser launch.
@@ -238,8 +238,8 @@ async fn execute_tab_action(
                         }
                     }
                 }
-                // 3. Full DNS-resolving SSRF gate (blocks DNS rebinding to private/loopback/metadata).
-                if let Err(reason) = check_ssrf_url(&parsed, effective_allow_local).await {
+                // 3. Full DNS-resolving SSRF gate (blocks DNS rebinding to loopback/metadata).
+                if let Err(reason) = check_ssrf_url(&parsed, ssrf_policy).await {
                     return Ok(browser_failed("browser_tab_ssrf_blocked", reason));
                 }
             }
@@ -786,7 +786,7 @@ async fn verify_landed_url(
     approved_once_domains: &[String],
     mode: LandedUrlCheck,
 ) -> Option<Result<ToolExecutionOutcome, ToolExecutionError>> {
-    let effective_allow_local = manager.effective_allow_local();
+    let ssrf_policy = manager.ssrf_policy();
     if landed.scheme() == "data" {
         if let Err(reason) = validate_browser_data_url(trimmed) {
             clear_page_to_blank(manager, cdp, timeout).await;
@@ -802,7 +802,7 @@ async fn verify_landed_url(
         return None;
     }
 
-    if let Err(reason) = check_ssrf_url_static(landed, effective_allow_local) {
+    if let Err(reason) = check_ssrf_url_static(landed, ssrf_policy) {
         clear_page_to_blank(manager, cdp, timeout).await;
         return Some(Ok(browser_failed(
             "browser_tab_ssrf_blocked",
@@ -837,9 +837,7 @@ async fn verify_landed_url(
     // host; same-host snapshots still re-check static SSRF and live policy.
     let matches_active_authorized = active_host.is_some()
         && landed.host_str().and_then(normalize_network_domain) == active_host;
-    if !matches_active_authorized
-        && let Err(reason) = check_ssrf_url(landed, effective_allow_local).await
-    {
+    if !matches_active_authorized && let Err(reason) = check_ssrf_url(landed, ssrf_policy).await {
         clear_page_to_blank(manager, cdp, timeout).await;
         return Some(Ok(browser_failed(
             "browser_tab_ssrf_blocked",

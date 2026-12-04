@@ -113,9 +113,10 @@ readwrite_paths = [
 [browser]
 # Allow built-in web/browser tools (`web_fetch`, `browser_tab`, `browser_network`)
 # to access local loopback targets (`localhost`, `127.0.0.1`, `::1`, and
-# `data:text/html` / `data:text/plain`) without approval. External domains follow
-# `[permissions].network` (`deny` / `ask` / `allow`) plus saved workspace domains.
-# SSRF protections (private networks, cloud metadata, `file://`) always apply.
+# `data:text/html` / `data:text/plain`) without approval. External and private-network
+# hosts (RFC 1918, CGNAT/Tailscale, IPv6 ULA) follow `[permissions].network`
+# (`deny` / `ask` / `allow`) plus saved workspace domains. Hard SSRF protections
+# (cloud metadata, link-local, `file://`, loopback DNS rebinding) always apply.
 allow_local = true
 
 [skills]
