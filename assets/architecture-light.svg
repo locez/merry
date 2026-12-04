@@ -1,0 +1,104 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="368" viewBox="0 0 960 368" role="img" aria-label="Merry runtime-first architecture diagram">
+  <defs>
+    <linearGradient id="a-bg-l" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFBFD"/>
+      <stop offset="100%" stop-color="#F8F3F8"/>
+    </linearGradient>
+    <linearGradient id="core-stroke-l" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#D43F8D"/>
+      <stop offset="50%" stop-color="#8B5CF6"/>
+      <stop offset="100%" stop-color="#0F9D7A"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="1" y="1" width="958" height="366" rx="16" fill="url(#a-bg-l)" stroke="#E4D3E0" stroke-width="1.3"/>
+
+  <!-- Header -->
+  <text x="36" y="36" fill="#2A1B27" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="16.5" font-weight="700">Runtime-First Architecture</text>
+  <text x="924" y="35" text-anchor="end" fill="#776373" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5">One Rust core · zero duplicated policy</text>
+
+  <!-- Tier 1: Surfaces & Bindings -->
+  <g>
+    <rect x="36" y="56" width="210" height="62" rx="10" fill="#FFFFFF" stroke="#DFCEDA" stroke-width="1.1"/>
+    <text x="141" y="81" text-anchor="middle" fill="#2A1B27" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700">Interactive TUI</text>
+    <text x="141" y="101" text-anchor="middle" fill="#6F5B6B" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">merry-tui · ratatui</text>
+
+    <rect x="262" y="56" width="210" height="62" rx="10" fill="#FFFFFF" stroke="#DFCEDA" stroke-width="1.1"/>
+    <text x="367" y="81" text-anchor="middle" fill="#2A1B27" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700">Headless &amp; CI CLI</text>
+    <text x="367" y="101" text-anchor="middle" fill="#6F5B6B" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">merry-cli · run / cmd</text>
+
+    <rect x="488" y="56" width="210" height="62" rx="10" fill="#FFFFFF" stroke="#DFCEDA" stroke-width="1.1"/>
+    <text x="593" y="81" text-anchor="middle" fill="#2A1B27" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700">Web Trajectory Viewer</text>
+    <text x="593" y="101" text-anchor="middle" fill="#6F5B6B" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">merry-web · Alt+G</text>
+
+    <rect x="714" y="56" width="210" height="62" rx="10" fill="#FFFFFF" stroke="#DFCEDA" stroke-width="1.1"/>
+    <text x="819" y="81" text-anchor="middle" fill="#2A1B27" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700">Native SDKs</text>
+    <text x="819" y="101" text-anchor="middle" fill="#6D3BC4" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">Rust · Python · Swift 6</text>
+  </g>
+
+  <!-- Connector arrows Tier 1 -> Tier 2 -->
+  <g stroke="#B49CB0" stroke-width="1.4" fill="none">
+    <line x1="141" y1="118" x2="141" y2="145"/>
+    <line x1="367" y1="118" x2="367" y2="145"/>
+    <line x1="593" y1="118" x2="593" y2="145"/>
+    <line x1="819" y1="118" x2="819" y2="145"/>
+  </g>
+  <g fill="#D43F8D">
+    <polygon points="141,148 136.5,141 145.5,141"/>
+    <polygon points="367,148 362.5,141 371.5,141"/>
+    <polygon points="593,148 588.5,141 597.5,141"/>
+    <polygon points="819,148 814.5,141 823.5,141"/>
+  </g>
+
+  <!-- Tier 2: Unified Rust Core -->
+  <rect x="36" y="150" width="888" height="104" rx="13" fill="#FDF2F8" stroke="url(#core-stroke-l)" stroke-width="1.5"/>
+  <text x="54" y="172" fill="#B82D75" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.8" font-weight="700" letter-spacing="1.8">UNIFIED RUST ENGINE  ·  SINGLE SOURCE OF TRUTH</text>
+
+  <!-- Inner Core Boxes -->
+  <g>
+    <rect x="52" y="182" width="276" height="58" rx="9" fill="#FFFFFF" stroke="#E5C8D8" stroke-width="1"/>
+    <text x="190" y="205" text-anchor="middle" fill="#2A1B27" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700">Coding (merry-coding)</text>
+    <text x="190" y="224" text-anchor="middle" fill="#6F5B6B" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5">Plan · Subagents · Worktrees · Skills</text>
+
+    <rect x="342" y="182" width="276" height="58" rx="9" fill="#FFFFFF" stroke="#D43F8D" stroke-opacity="0.7" stroke-width="1.2"/>
+    <text x="480" y="205" text-anchor="middle" fill="#2A1B27" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700">Core Runtime (merry-runtime)</text>
+    <text x="480" y="224" text-anchor="middle" fill="#0B7A5E" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5">Ledger · Prompt Cache · Compaction · Policy</text>
+
+    <rect x="632" y="182" width="276" height="58" rx="9" fill="#FFFFFF" stroke="#E5C8D8" stroke-width="1"/>
+    <text x="770" y="205" text-anchor="middle" fill="#2A1B27" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700">Model Boundary (merry-llm)</text>
+    <text x="770" y="224" text-anchor="middle" fill="#6D3BC4" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5">OpenAI Responses/Chat · Anthropic</text>
+  </g>
+
+  <!-- Connector arrows Tier 2 -> Tier 3 -->
+  <g stroke="#B49CB0" stroke-width="1.4" fill="none">
+    <line x1="141" y1="254" x2="141" y2="281"/>
+    <line x1="367" y1="254" x2="367" y2="281"/>
+    <line x1="593" y1="254" x2="593" y2="281"/>
+    <line x1="819" y1="254" x2="819" y2="281"/>
+  </g>
+  <g fill="#0F9D7A">
+    <polygon points="141,284 136.5,277 145.5,277"/>
+    <polygon points="367,284 362.5,277 371.5,277"/>
+    <polygon points="593,284 588.5,277 597.5,277"/>
+    <polygon points="819,284 814.5,277 823.5,277"/>
+  </g>
+
+  <!-- Tier 3: Isolated Execution & Storage -->
+  <g>
+    <rect x="36" y="286" width="210" height="60" rx="10" fill="#F3FAF7" stroke="#C1DFD4" stroke-width="1.1"/>
+    <text x="141" y="310" text-anchor="middle" fill="#18362D" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700">OS Sandbox &amp; Process</text>
+    <text x="141" y="329" text-anchor="middle" fill="#0B7A5E" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5">Landlock · Seatbelt · Jobs</text>
+
+    <rect x="262" y="286" width="210" height="60" rx="10" fill="#FFFFFF" stroke="#D5DCE0" stroke-width="1.1"/>
+    <text x="367" y="310" text-anchor="middle" fill="#2A1B27" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700">Tools &amp; Browser</text>
+    <text x="367" y="329" text-anchor="middle" fill="#5D6B73" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5">read · patch · web · browser</text>
+
+    <rect x="488" y="286" width="210" height="60" rx="10" fill="#FFFFFF" stroke="#D5DCE0" stroke-width="1.1"/>
+    <text x="593" y="310" text-anchor="middle" fill="#2A1B27" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700">MCP Client</text>
+    <text x="593" y="329" text-anchor="middle" fill="#5D6B73" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5">merry-mcp · HTTP MCP</text>
+
+    <rect x="714" y="286" width="210" height="60" rx="10" fill="#FFFFFF" stroke="#D5DCE0" stroke-width="1.1"/>
+    <text x="819" y="310" text-anchor="middle" fill="#2A1B27" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700">Contracts &amp; Storage</text>
+    <text x="819" y="329" text-anchor="middle" fill="#5D6B73" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5">SQLite · JSONL · Archives</text>
+  </g>
+</svg>

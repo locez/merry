@@ -1,0 +1,97 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="248" viewBox="0 0 960 248" role="img" aria-label="Merry — Lightweight terminal coding agent powered by a unified Rust runtime">
+  <defs>
+    <linearGradient id="bg-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1E1B24"/>
+      <stop offset="55%" stop-color="#1B1D22"/>
+      <stop offset="100%" stop-color="#221926"/>
+    </linearGradient>
+    <radialGradient id="glow-sakura" cx="14%" cy="42%" r="42%">
+      <stop offset="0%" stop-color="#FF7AC8" stop-opacity="0.22"/>
+      <stop offset="65%" stop-color="#FF7AC8" stop-opacity="0.05"/>
+      <stop offset="100%" stop-color="#FF7AC8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow-violet" cx="88%" cy="22%" r="40%">
+      <stop offset="0%" stop-color="#D8B4FF" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#D8B4FF" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="petal-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFA6D8"/>
+      <stop offset="55%" stop-color="#FF7AC8"/>
+      <stop offset="100%" stop-color="#D8B4FF"/>
+    </linearGradient>
+    <linearGradient id="ribbon-tail-grad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#E85EB0"/>
+      <stop offset="100%" stop-color="#B98CE8"/>
+    </linearGradient>
+    <linearGradient id="ribbon-knot-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFD1EC"/>
+      <stop offset="100%" stop-color="#FF7AC8"/>
+    </linearGradient>
+    <linearGradient id="wordmark-grad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#FFF5FA"/>
+      <stop offset="68%" stop-color="#FFD6EC"/>
+      <stop offset="100%" stop-color="#E5CCFF"/>
+    </linearGradient>
+    <pattern id="dot-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="12" cy="12" r="1" fill="#FF7AC8" fill-opacity="0.09"/>
+    </pattern>
+  </defs>
+
+  <!-- Card frame -->
+  <rect x="1" y="1" width="958" height="246" rx="18" fill="url(#bg-grad)" stroke="#473A4C" stroke-width="1.5"/>
+  <rect x="2" y="2" width="956" height="244" rx="17" fill="url(#dot-grid)"/>
+  <rect x="2" y="2" width="956" height="244" rx="17" fill="url(#glow-sakura)"/>
+  <rect x="2" y="2" width="956" height="244" rx="17" fill="url(#glow-violet)"/>
+
+  <!-- Top sakura hairline accent -->
+  <rect x="36" y="1" width="164" height="2.5" rx="1.25" fill="url(#petal-grad)"/>
+
+  <!-- Geometric Merry Ribbon Emblem (🎀) -->
+  <g transform="translate(106, 122)">
+    <circle cx="0" cy="0" r="54" fill="#2A1F2E" fill-opacity="0.72" stroke="#5A435F" stroke-width="1.2"/>
+    <circle cx="0" cy="0" r="46" fill="none" stroke="#FF7AC8" stroke-opacity="0.22" stroke-width="1" stroke-dasharray="3 4"/>
+    <g transform="translate(0, -7)">
+      <!-- Flowing swallowtail ribbon tails -->
+      <path d="M -3,4 L -26,34 L -14,28 L -9,37 L 1,9 Z" fill="url(#ribbon-tail-grad)" opacity="0.92"/>
+      <path d="M 3,4 L 26,34 L 14,28 L 9,37 L -1,9 Z" fill="url(#ribbon-tail-grad)" opacity="0.92"/>
+      <!-- Left & right bow loops -->
+      <path d="M -5,-2 C -15,-20 -35,-24 -37,-7 C -39,9 -21,17 -5,5 Z" fill="url(#petal-grad)"/>
+      <path d="M 5,-2 C 15,-20 35,-24 37,-7 C 39,9 21,17 5,5 Z" fill="url(#petal-grad)"/>
+      <!-- Inner fold accents for crisp depth -->
+      <path d="M -9,0 C -17,-7 -26,-8 -27,-2 C -28,4 -19,7 -9,3 Z" fill="#2A1F2E" fill-opacity="0.42"/>
+      <path d="M 9,0 C 17,-7 26,-8 27,-2 C 28,4 19,7 9,3 Z" fill="#2A1F2E" fill-opacity="0.42"/>
+      <!-- Center knot -->
+      <rect x="-8.5" y="-8.5" width="17" height="17" rx="6" fill="url(#ribbon-knot-grad)" stroke="#2A1F2E" stroke-width="2"/>
+      <circle cx="0" cy="0" r="2.6" fill="#FFF5FA" fill-opacity="0.9"/>
+    </g>
+  </g>
+
+  <!-- Eyebrow -->
+  <text x="192" y="58" fill="#FF7AC8" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" letter-spacing="2.4">RUST-NATIVE CODING AGENT &amp; RUNTIME</text>
+
+  <!-- Wordmark -->
+  <text x="190" y="114" fill="url(#wordmark-grad)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="56" font-weight="800" letter-spacing="-1.2">Merry</text>
+
+  <!-- Tagline -->
+  <text x="192" y="148" fill="#D5C5D2" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="16" font-weight="400">One unified Rust runtime for interactive TUI, headless CI, and Rust · Python · Swift SDKs.</text>
+
+  <!-- Metric & Spec Chips -->
+  <g font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="600">
+    <!-- Chip 1: Highlighted RSS -->
+    <rect x="192" y="176" width="158" height="34" rx="17" fill="#341F32" stroke="#FF7AC8" stroke-opacity="0.72" stroke-width="1.2"/>
+    <circle cx="211" cy="193" r="4" fill="#9BF0DC"/>
+    <text x="223" y="197.5" fill="#FFF3F9">23.4 MiB Idle RSS</text>
+
+    <!-- Chip 2 -->
+    <rect x="362" y="176" width="166" height="34" rx="17" fill="#27262E" stroke="#4F4455" stroke-width="1.1"/>
+    <text x="445" y="197.5" text-anchor="middle" fill="#E8DAE5">Single Rust Binary</text>
+
+    <!-- Chip 3 -->
+    <rect x="540" y="176" width="168" height="34" rx="17" fill="#27262E" stroke="#4F4455" stroke-width="1.1"/>
+    <text x="624" y="197.5" text-anchor="middle" fill="#E8DAE5">Landlock · Seatbelt</text>
+
+    <!-- Chip 4 -->
+    <rect x="720" y="176" width="184" height="34" rx="17" fill="#27262E" stroke="#4F4455" stroke-width="1.1"/>
+    <text x="812" y="197.5" text-anchor="middle" fill="#D8B4FF">Rust · Python · Swift</text>
+  </g>
+</svg>
