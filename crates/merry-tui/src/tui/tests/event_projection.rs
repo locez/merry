@@ -486,3 +486,38 @@ fn projector_finishes_replayed_reasoning_so_resumed_thoughts_are_foldable() {
         "{expanded}"
     );
 }
+
+#[test]
+fn projector_discards_blank_streaming_assistant_delta_when_tool_starts() {
+    let mut state = TuiState::new(
+        "/repo".into(),
+        "gpt-test".to_owned(),
+        Keymap::default(),
+        TuiTheme::default(),
+    );
+    let mut projector = TuiProjector::default();
+
+    projector.apply(
+        RuntimeEvent::AssistantMessageDelta {
+            delta: "\n\n".to_owned(),
+            source: source(),
+        },
+        &mut state,
+    );
+    assert_eq!(state.timeline().len(), 1);
+
+    let call = pending_call_with_args("call-read", "read_file", json!({"path": "Cargo.toml"}));
+    projector.apply(
+        RuntimeEvent::ToolCallStarted {
+            call,
+            source: source(),
+        },
+        &mut state,
+    );
+
+    assert_eq!(state.timeline().len(), 1);
+    assert!(
+        !matches!(state.timeline()[0], TimelineItem::Assistant { .. }),
+        "blank pre-tool delta must not leave an empty assistant timeline item"
+    );
+}

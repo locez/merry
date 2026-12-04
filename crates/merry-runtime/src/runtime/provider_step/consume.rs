@@ -53,7 +53,6 @@ pub(super) async fn consume_model_stream(
         final_output_contract,
     } = run;
     let mut commentary_text = String::new();
-    let mut emitted_text_delta = false;
     let mut output_rate = OutputRateTracker::default();
     let mut streamed_tool_calls: Vec<PendingToolCall> = Vec::new();
 
@@ -71,7 +70,6 @@ pub(super) async fn consume_model_stream(
             ModelStreamPoll::Item(item) => item,
             ModelStreamPoll::RetryScheduled => {
                 commentary_text.clear();
-                emitted_text_delta = false;
                 streamed_tool_calls.clear();
                 output_rate = OutputRateTracker::default();
                 continue;
@@ -113,23 +111,7 @@ pub(super) async fn consume_model_stream(
                         "runtime model stream event received"
                     );
                     commentary_text.push_str(&delta);
-                    let delta_to_emit = if emitted_text_delta {
-                        Some(delta)
-                    } else if !commentary_text.trim().is_empty() {
-                        emitted_text_delta = true;
-                        Some(commentary_text.clone())
-                    } else {
-                        None
-                    };
-                    if let Some(delta_to_emit) = delta_to_emit
-                        && !send_assistant_text_output_delta_event(
-                            inner,
-                            sender,
-                            token,
-                            delta_to_emit,
-                        )
-                        .await
-                    {
+                    if !send_assistant_text_output_delta_event(inner, sender, token, delta).await {
                         cancel_model_turn(inner, sender, turn_id).await;
                         return;
                     }

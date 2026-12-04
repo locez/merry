@@ -216,7 +216,12 @@ async fn provider_stop_with_blank_text_fails_turn_without_poisoning_next_step() 
     let first_events = collect_step(&runtime, "Return blank stop output.").await;
     assert_eq!(
         event_kind_names(&first_events),
-        ["SessionStarted", "StepStarted", "Failed"]
+        [
+            "SessionStarted",
+            "StepStarted",
+            "AssistantOutputDelta",
+            "Failed"
+        ]
     );
     assert_eq!(failed_code(&first_events), Some("model_output_unsupported"));
     assert_no_artifact_recorded(&first_events);

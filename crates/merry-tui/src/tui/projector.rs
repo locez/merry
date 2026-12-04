@@ -500,7 +500,7 @@ impl TuiProjector {
                 state.record_run_failed(diagnostic.message());
                 state.finish_reasoning();
                 self.finish_pending_commands(state, "failed");
-                self.streaming_assistant_index = None;
+                self.discard_blank_streaming_assistant(state);
                 let item = TimelineItem::Diagnostic {
                     title: if self.compaction_timeline_index.is_some() {
                         "compaction failed".to_owned()
@@ -519,7 +519,7 @@ impl TuiProjector {
                 state.record_run_cancelled();
                 state.finish_reasoning();
                 self.finish_pending_commands(state, "cancelled");
-                self.streaming_assistant_index = None;
+                self.discard_blank_streaming_assistant(state);
                 let had_compaction = if let Some(index) = self.compaction_timeline_index.take() {
                     state.replace_timeline_item(
                         index,
@@ -543,7 +543,7 @@ impl TuiProjector {
             RuntimeEvent::Closed => {
                 state.finish_reasoning();
                 self.finish_pending_commands(state, "interrupted");
-                self.streaming_assistant_index = None;
+                self.discard_blank_streaming_assistant(state);
                 state.push_timeline_item(TimelineItem::Muted {
                     title: "closed".to_owned(),
                     detail: "runtime stream closed".to_owned(),
@@ -572,8 +572,19 @@ impl TuiProjector {
         }
     }
 
+    fn discard_blank_streaming_assistant(&mut self, state: &mut TuiState) {
+        if let Some(index) = self.streaming_assistant_index.take()
+            && matches!(
+                state.timeline().get(index),
+                Some(TimelineItem::Assistant { text }) if text.trim().is_empty()
+            )
+        {
+            state.discard_streaming_assistant(index);
+        }
+    }
+
     fn start_tool(&mut self, call: merry::events::PendingToolCall, state: &mut TuiState) {
-        self.streaming_assistant_index = None;
+        self.discard_blank_streaming_assistant(state);
         let call_id = call.id().clone();
         let tool_name = call.name().clone();
         let (title, detail) =
