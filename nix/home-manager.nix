@@ -8,10 +8,10 @@
 let
   inherit (lib)
     filterAttrs
-    isAttrs
-    isList
+    flatten
     literalExpression
     mapAttrs
+    mapAttrsToList
     mkEnableOption
     mkIf
     mkOption
@@ -21,27 +21,16 @@ let
   cfg = config.programs.merry;
   tomlFormat = pkgs.formats.toml { };
 
-  # TOML has no null value. Optional options are represented as `null` in Nix
-  # and omitted from the generated document.
-  stripNulls =
-    value:
-    if isAttrs value then
-      mapAttrs (_: stripNulls) (filterAttrs (_: item: item != null) value)
-    else if isList value then
-      builtins.filter (item: item != null) (map stripNulls value)
-    else
-      value;
-
   providerType = types.submodule {
     options = {
       displayName = mkOption {
-        type = types.nullOr types.str;
+        type = types.nullOr types.nonEmptyStr;
         default = null;
         description = "Human-readable provider name shown in Merry. Defaults to the alias.";
       };
 
       defaultModel = mkOption {
-        type = types.nullOr types.str;
+        type = types.nullOr types.nonEmptyStr;
         default = null;
         description = "Default model for this provider.";
       };
@@ -67,13 +56,13 @@ let
       };
 
       baseUrl = mkOption {
-        type = types.nullOr types.str;
+        type = types.nullOr types.nonEmptyStr;
         default = null;
         description = "Provider API base URL.";
       };
 
       apiVersion = mkOption {
-        type = types.nullOr types.str;
+        type = types.nullOr types.nonEmptyStr;
         default = null;
         description = "Anthropic API version header value.";
       };
@@ -85,45 +74,57 @@ let
       };
 
       reasoningEffort = mkOption {
-        type = types.nullOr types.str;
+        type = types.nullOr types.nonEmptyStr;
         default = null;
         description = "Provider reasoning effort preset or custom value.";
       };
 
       serviceTier = mkOption {
-        type = types.nullOr types.str;
+        type = types.nullOr (
+          types.enum [
+            "ultrafast"
+            "auto"
+            "default"
+            "fast"
+            "flex"
+            "priority"
+            "scale"
+          ]
+        );
         default = null;
         description = "OpenAI service tier request value.";
       };
 
       apiKeyFile = mkOption {
-        type = types.nullOr types.str;
-        default = null;
+        type = types.nonEmptyStr;
         description = ''
           Runtime path to a file containing the API key. Relative paths are
           resolved under `$XDG_DATA_HOME/merry/providers`; use an absolute
           runtime path (for example an agenix or sops-nix secret) to keep the
-          key out of the Nix store. Set this with `lib.mkForce` when the
-          module-managed providers file is shared with other configuration.
+          key out of the Nix store.
         '';
       };
     };
   };
 
+  # TOML has no null value, so unset optional provider attributes are omitted.
   providerConfig = {
     version = 1;
-    providers = mapAttrs (_: provider: {
-      display_name = provider.displayName;
-      default_model = provider.defaultModel;
-      reasoning_effort = provider.reasoningEffort;
-      service_tier = provider.serviceTier;
-      type = provider.type;
-      protocol = provider.protocol;
-      base_url = provider.baseUrl;
-      api_version = provider.apiVersion;
-      default_max_output_tokens = provider.defaultMaxOutputTokens;
-      api_key_file = provider.apiKeyFile;
-    }) cfg.providers;
+    providers = mapAttrs (
+      _: provider:
+      filterAttrs (_: value: value != null) {
+        display_name = provider.displayName;
+        default_model = provider.defaultModel;
+        reasoning_effort = provider.reasoningEffort;
+        service_tier = provider.serviceTier;
+        type = provider.type;
+        protocol = provider.protocol;
+        base_url = provider.baseUrl;
+        api_version = provider.apiVersion;
+        default_max_output_tokens = provider.defaultMaxOutputTokens;
+        api_key_file = provider.apiKeyFile;
+      }
+    ) cfg.providers;
   };
 
   providerAliasPattern = "[a-z][a-z0-9]*(-[a-z0-9]+)*";
@@ -133,8 +134,8 @@ let
     "retry"
   ];
 
-  providerAssertions = lib.flatten (
-    lib.mapAttrsToList (alias: provider: [
+  providerAssertions = flatten (
+    mapAttrsToList (alias: provider: [
       {
         assertion = builtins.match providerAliasPattern alias != null;
         message = "programs.merry.providers.${alias}: provider aliases must start with a lowercase letter and contain only lowercase letters, digits, or single hyphens.";
@@ -148,16 +149,16 @@ let
         message = "programs.merry.providers.${alias}: provider aliases may not be named \"default\", \"managed\", or \"retry\".";
       }
       {
-        assertion = provider.apiKeyFile != null;
-        message = "programs.merry.providers.${alias}.apiKeyFile must be set.";
-      }
-      {
         assertion = provider.protocol == null || provider.type == "openai-compatible";
         message = "programs.merry.providers.${alias}.protocol is only valid for openai-compatible providers.";
       }
       {
         assertion = provider.serviceTier == null || provider.type == "openai-compatible";
         message = "programs.merry.providers.${alias}.serviceTier is only valid for openai-compatible providers.";
+      }
+      {
+        assertion = provider.serviceTier != "ultrafast" || provider.protocol != "chat_completions";
+        message = "programs.merry.providers.${alias}.serviceTier = \"ultrafast\" requires protocol = \"responses\".";
       }
       {
         assertion = provider.apiVersion == null || provider.type == "anthropic";
@@ -175,10 +176,10 @@ in
     enable = mkEnableOption "Merry terminal coding agent";
 
     package = mkOption {
-      type = types.package;
-      default = if pkgs ? merry then pkgs.merry else pkgs.callPackage ./package.nix { };
-      defaultText = literalExpression "pkgs.callPackage ./package.nix { }";
-      description = "Merry package to install.";
+      type = types.nullOr types.package;
+      default = pkgs.merry or (pkgs.callPackage ./package.nix { });
+      defaultText = literalExpression "pkgs.merry or (pkgs.callPackage ./package.nix { })";
+      description = "Merry package to install. Set to `null` to manage configuration files only.";
     };
 
     settings = mkOption {
@@ -228,16 +229,14 @@ in
   config = mkIf cfg.enable {
     assertions = providerAssertions;
 
-    home.packages = [ cfg.package ];
+    home.packages = mkIf (cfg.package != null) [ cfg.package ];
 
-    xdg.configFile = lib.optionalAttrs (cfg.settings != { }) {
-      "merry/config.toml".source = tomlFormat.generate "merry-config.toml" (stripNulls cfg.settings);
+    xdg.configFile."merry/config.toml" = mkIf (cfg.settings != { }) {
+      source = tomlFormat.generate "merry-config.toml" cfg.settings;
     };
 
-    xdg.dataFile = lib.optionalAttrs (cfg.providers != { }) {
-      "merry/providers/providers.toml".source = tomlFormat.generate "merry-providers.toml" (
-        stripNulls providerConfig
-      );
+    xdg.dataFile."merry/providers/providers.toml" = mkIf (cfg.providers != { }) {
+      source = tomlFormat.generate "merry-providers.toml" providerConfig;
     };
   };
 }

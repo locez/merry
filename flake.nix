@@ -1,5 +1,5 @@
 {
-  description = "Merry development environment";
+  description = "Merry - lightweight terminal coding agent (CLI & interactive TUI)";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
@@ -9,32 +9,27 @@
     {
       self,
       nixpkgs,
-      ...
     }:
     let
       systems = [
         "aarch64-darwin"
         "aarch64-linux"
-        "x86_64-darwin"
         "x86_64-linux"
       ];
 
       forEachSystem =
-        function:
-        nixpkgs.lib.genAttrs systems (
-          system:
-          function (
-            import nixpkgs {
-              inherit system;
-            }
-          )
-        );
+        function: nixpkgs.lib.genAttrs systems (system: function nixpkgs.legacyPackages.${system});
 
       homeManagerModule =
         { lib, pkgs, ... }:
+        let
+          inherit (pkgs.stdenv.hostPlatform) system;
+        in
         {
           imports = [ ./nix/home-manager.nix ];
-          programs.merry.package = lib.mkDefault (self.packages.${pkgs.stdenv.hostPlatform.system}.merry);
+          programs.merry.package = lib.mkIf (self.packages ? ${system}) (
+            lib.mkDefault self.packages.${system}.merry
+          );
         };
     in
     {
@@ -58,45 +53,39 @@
         merry = homeManagerModule;
       };
 
-      devShells = forEachSystem (
-        pkgs:
-        let
-          shellPackages = [
+      formatter = forEachSystem (pkgs: pkgs.nixfmt-rs);
+
+      devShells = forEachSystem (pkgs: {
+        default = pkgs.mkShell {
+          packages = [
             pkgs.cargo
             pkgs.clippy
             pkgs.git
             pkgs.maturin
             pkgs.nodejs_22
-            pkgs.nixfmt
+            pkgs.nixfmt-rs
             pkgs.pkg-config
             pkgs.python312
             pkgs.ripgrep
             pkgs.rust-analyzer
             pkgs.rustc
             pkgs.rustfmt
-            pkgs.stdenv.cc
             pkgs.uv
-          ]
-          ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
-            pkgs.bubblewrap
           ];
-        in
-        {
-          default = pkgs.mkShell {
-            packages = shellPackages;
 
+          buildInputs = [
+            pkgs.oniguruma
+          ];
+
+          env = {
             CARGO_TERM_COLOR = "always";
-            PYO3_PYTHON = "${pkgs.python312}/bin/python3";
+            PYO3_PYTHON = nixpkgs.lib.getExe pkgs.python312;
             RUST_BACKTRACE = "1";
-            UV_PYTHON = "${pkgs.python312}/bin/python3";
-
-            shellHook = ''
-              export PATH="${pkgs.lib.makeBinPath shellPackages}:$PATH"
-              export CC="${pkgs.stdenv.cc}/bin/cc"
-              export CXX="${pkgs.stdenv.cc}/bin/c++"
-            '';
+            RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
+            RUSTONIG_SYSTEM_LIBONIG = "1";
+            UV_PYTHON = nixpkgs.lib.getExe pkgs.python312;
           };
-        }
-      );
+        };
+      });
     };
 }
