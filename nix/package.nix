@@ -2,10 +2,11 @@
   lib,
   stdenv,
   rustPlatform,
+  installShellFiles,
   pkg-config,
+  aws-lc,
   oniguruma,
-  wayland,
-  libxkbcommon,
+  sqlite,
 }:
 
 let
@@ -15,31 +16,40 @@ rustPlatform.buildRustPackage {
   pname = "merry";
   version = cargoToml.workspace.package.version;
 
-  src = lib.cleanSource ../.;
+  src = lib.fileset.toSource {
+    root = ../.;
+    fileset = lib.fileset.unions [
+      ../Cargo.toml
+      ../Cargo.lock
+      (lib.fileset.fromSource (lib.cleanSource ../crates))
+    ];
+  };
 
   cargoLock.lockFile = ../Cargo.lock;
 
   cargoBuildFlags = [
     "--package"
     "merry-cli"
+    "--bin"
+    "merry"
   ];
   doCheck = false;
 
-  nativeBuildInputs = [ pkg-config ];
+  nativeBuildInputs = [
+    installShellFiles
+    pkg-config
+  ];
   buildInputs = [
+    aws-lc
     oniguruma
-  ]
-  ++ lib.optionals stdenv.hostPlatform.isLinux [
-    wayland
-    libxkbcommon
+    sqlite
   ];
 
-  # Only the `merry` binary is installed from the workspace. nixpkgs passes an
-  # explicit target triple, so the release directory is platform-qualified.
-  installPhase = ''
-    runHook preInstall
-    install -Dm755 "$(find target -type f -path '*/release/merry' -print -quit)" "$out/bin/merry"
-    runHook postInstall
+  postInstall = lib.optionalString (stdenv.buildPlatform.canExecute stdenv.hostPlatform) ''
+    installShellCompletion --cmd merry \
+      --bash <($out/bin/merry completions bash) \
+      --fish <($out/bin/merry completions fish) \
+      --zsh <($out/bin/merry completions zsh)
   '';
 
   meta = {
@@ -53,7 +63,6 @@ rustPlatform.buildRustPackage {
     platforms = [
       "aarch64-darwin"
       "aarch64-linux"
-      "x86_64-darwin"
       "x86_64-linux"
     ];
   };
