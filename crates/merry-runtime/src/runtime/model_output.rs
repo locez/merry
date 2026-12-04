@@ -80,7 +80,7 @@ pub(super) fn tool_call_commentary_text(
     outputs: &[ModelOutput],
     streamed_text: &str,
 ) -> Option<String> {
-    if !streamed_text.is_empty() {
+    if !streamed_text.trim().is_empty() {
         return Some(streamed_text.to_owned());
     }
 
@@ -93,7 +93,7 @@ pub(super) fn tool_call_commentary_text(
         }
     }
 
-    (!text.is_empty()).then_some(text)
+    (!text.trim().is_empty()).then_some(text)
 }
 
 pub(super) fn pending_tool_call_from_model(

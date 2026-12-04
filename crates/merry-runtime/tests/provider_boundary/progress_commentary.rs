@@ -176,3 +176,98 @@ async fn tool_progress_commentary_is_replayed_to_next_provider_step() {
         "note result\n"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn whitespace_only_tool_commentary_is_ignored_and_next_step_compiles() {
+    let provider = ScriptedModelProvider::new(vec![
+        vec![
+            Ok(ModelEvent::OutputTextDelta {
+                delta: "\n\n".to_owned(),
+            }),
+            Ok(ModelEvent::ToolCallRequested {
+                call: model_tool_call(),
+            }),
+            Ok(completed_outputs_event(
+                vec![
+                    ModelOutput::text("\n\n"),
+                    ModelOutput::tool_call(model_tool_call()),
+                ],
+                FinishReason::ToolCalls,
+            )),
+        ],
+        vec![Ok(completed_text_event("continued"))],
+    ]);
+    let runtime =
+        runtime_with_scripted_provider("provider-blank-commentary-replay", provider.clone());
+
+    let pending_events = collect_step(&runtime, "Need notes.").await;
+    assert_eq!(
+        event_kind_names(&pending_events),
+        ["SessionStarted", "StepStarted", "ToolCallPending"]
+    );
+    let call = pending_tool_call(&pending_events).clone();
+    runtime
+        .submit_tool_result(
+            ToolCallResult::succeeded(call.id().clone()),
+            ToolOutput::text("note result\n"),
+        )
+        .await
+        .expect("tool result should resolve");
+    let final_events = collect_step(&runtime, "Continue.").await;
+
+    assert_eq!(
+        event_kind_names(&final_events),
+        ["StepStarted", "AssistantOutputRecorded", "StepCompleted"]
+    );
+    assert_no_failed(&final_events);
+    let requests = provider.recorded_requests();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        !requests[1]
+            .messages()
+            .iter()
+            .any(|message| message.role() == ModelMessageRole::Assistant),
+        "whitespace-only tool commentary must not become an assistant message"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn leading_whitespace_delta_flushes_once_non_blank_commentary_arrives() {
+    let provider = FakeModelProvider::new(vec![
+        Ok(ModelEvent::OutputTextDelta {
+            delta: "\n\n".to_owned(),
+        }),
+        Ok(ModelEvent::OutputTextDelta {
+            delta: "Inspecting".to_owned(),
+        }),
+        Ok(ModelEvent::OutputTextDelta {
+            delta: " now.".to_owned(),
+        }),
+        Ok(ModelEvent::ToolCallRequested {
+            call: model_tool_call(),
+        }),
+        Ok(completed_outputs_event(
+            vec![
+                ModelOutput::text("\n\nInspecting now."),
+                ModelOutput::tool_call(model_tool_call()),
+            ],
+            FinishReason::ToolCalls,
+        )),
+    ]);
+    let runtime = runtime_with_provider("provider-leading-whitespace-commentary", provider);
+
+    let events = collect_step(&runtime, "Emit leading whitespace then text.").await;
+
+    assert_eq!(
+        event_kind_names(&events),
+        [
+            "SessionStarted",
+            "StepStarted",
+            "AssistantOutputDelta",
+            "AssistantOutputDelta",
+            "AssistantOutputRecorded",
+            "ToolCallPending"
+        ]
+    );
+    assert_eq!(assistant_output_text(&events), "\n\nInspecting now.");
+}

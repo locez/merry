@@ -3,8 +3,11 @@ use crate::support::{
         assert_no_artifact_recorded, assert_no_completion, assert_no_failed, event_kind_names,
         failed_code,
     },
-    models::{completed_event_with_finish, completed_outputs_event, model_tool_call},
-    runtime::{collect_step, runtime_with_provider},
+    models::{
+        ScriptedModelProvider, completed_event_with_finish, completed_outputs_event,
+        completed_text_event, model_tool_call,
+    },
+    runtime::{collect_step, runtime_with_provider, runtime_with_scripted_provider},
 };
 use merry_core::RuntimeJournalPayload;
 use merry_llm::{
@@ -192,4 +195,37 @@ async fn provider_stop_with_tool_output_emits_model_output_unsupported_failed() 
     assert_eq!(failed_code(&events), Some("model_output_unsupported"));
     assert_no_artifact_recorded(&events);
     assert_no_completion(&events);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn provider_stop_with_blank_text_fails_turn_without_poisoning_next_step() {
+    let provider = ScriptedModelProvider::new(vec![
+        vec![
+            Ok(ModelEvent::OutputTextDelta {
+                delta: " \n\t".to_owned(),
+            }),
+            Ok(completed_outputs_event(
+                vec![ModelOutput::text(" \n\t")],
+                FinishReason::Stop,
+            )),
+        ],
+        vec![Ok(completed_text_event("recovered"))],
+    ]);
+    let runtime = runtime_with_scripted_provider("provider-stop-blank-text", provider);
+
+    let first_events = collect_step(&runtime, "Return blank stop output.").await;
+    assert_eq!(
+        event_kind_names(&first_events),
+        ["SessionStarted", "StepStarted", "Failed"]
+    );
+    assert_eq!(failed_code(&first_events), Some("model_output_unsupported"));
+    assert_no_artifact_recorded(&first_events);
+    assert_no_completion(&first_events);
+
+    let next_events = collect_step(&runtime, "Try again.").await;
+    assert_eq!(
+        event_kind_names(&next_events),
+        ["StepStarted", "AssistantOutputRecorded", "StepCompleted"]
+    );
+    assert_no_failed(&next_events);
 }

@@ -381,3 +381,106 @@ fn session_records_user_tool_result_assistant_and_second_user_in_transcript_orde
         ]
     );
 }
+
+#[test]
+fn provider_transcript_projection_skips_blank_assistant_items_and_compiles() {
+    use crate::session::TranscriptItemSnapshot;
+    use crate::step::{
+        DynamicContextSlots, StablePrefixParts, StepInput, StepModelRequestParts,
+        compile_step_model_request,
+    };
+    use crate::{ContextCompiler, PromptProfile};
+    use merry_llm::{GenerationConfig, ModelName};
+
+    let mut session = SessionState::new(session_id());
+
+    // Turn 1: reasoning + blank assistant commentary + tool call + tool result.
+    let call = pending_tool_call("call-legacy-blank");
+    let turn1 = session.begin_model_turn().expect("turn 1 begins");
+    session
+        .record_user_message_body(turn1, "first user")
+        .expect("turn 1 user");
+    session
+        .record_model_tool_call_response(
+            turn1,
+            Some(" \n\n ".to_owned()),
+            vec![call.clone()],
+            Some("turn 1 thought".to_owned()),
+        )
+        .expect("turn 1 tool call response");
+    session
+        .submit_tool_result(
+            ToolCallResult::succeeded(call.id().clone()),
+            ToolOutput::text("tool output"),
+        )
+        .expect("turn 1 tool result");
+
+    // Turn 2: reasoning + blank assistant text with no tool calls (orphaned reasoning).
+    let turn2 = session.begin_model_turn().expect("turn 2 begins");
+    session
+        .record_user_message_body(turn2, "second user")
+        .expect("turn 2 user");
+    session
+        .record_assistant_text_output(
+            turn2,
+            "\n\t ".to_owned(),
+            Some("orphaned thought".to_owned()),
+        )
+        .expect("turn 2 blank assistant");
+    session
+        .close_model_response(turn2, false)
+        .expect("turn 2 closes");
+
+    // Turn 3: blank reasoning + non-blank assistant answer.
+    let turn3 = session.begin_model_turn().expect("turn 3 begins");
+    session
+        .record_user_message_body(turn3, "third user")
+        .expect("turn 3 user");
+    session
+        .record_assistant_text_output(turn3, "final answer".to_owned(), Some("   ".to_owned()))
+        .expect("turn 3 assistant");
+    session
+        .close_model_response(turn3, false)
+        .expect("turn 3 closes");
+
+    let snapshot = session.provider_transcript_snapshot();
+    assert!(snapshot.iter().all(|item| match item {
+        TranscriptItemSnapshot::AssistantText { text } => !text.trim().is_empty(),
+        TranscriptItemSnapshot::AssistantReasoning { text } => text == "turn 1 thought",
+        _ => true,
+    }));
+    assert!(snapshot.iter().any(|item| matches!(
+        item,
+        TranscriptItemSnapshot::AssistantReasoning { text } if text == "turn 1 thought"
+    )));
+    assert!(snapshot.iter().any(|item| matches!(
+        item,
+        TranscriptItemSnapshot::AssistantText { text } if text == "final answer"
+    )));
+
+    let context = ContextCompiler::new()
+        .compile(&session.context_snapshot())
+        .expect("context compiles");
+    let model = ModelName::new("test/model").expect("valid model name");
+    let input = StepInput::user_text("next question").expect("valid step input");
+    compile_step_model_request(StepModelRequestParts {
+        input: &input,
+        model: &model,
+        stable_prefix: StablePrefixParts {
+            prompt_profile: &PromptProfile::default(),
+            progress_commentary: false,
+            skill_catalog: None,
+            project_rules: None,
+        },
+        dynamic_slots: DynamicContextSlots {
+            memory_context: None,
+            task_anchor: None,
+            plan_control: None,
+            context: &context,
+        },
+        transcript: &snapshot,
+        tool_specs: Vec::new(),
+        generation_config: GenerationConfig::default(),
+    })
+    .expect("request compilation succeeds after skipping legacy blank assistant items");
+}

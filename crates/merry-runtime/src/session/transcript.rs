@@ -227,15 +227,15 @@ impl TranscriptItem {
         )
     }
 
-    pub(super) const fn is_visible_assistant_output(&self) -> bool {
-        matches!(
-            self,
-            Self::AssistantText { .. }
-                | Self::ToolCall {
-                    prompt_projection: ToolCallPromptProjection::Full,
-                    ..
-                }
-        )
+    pub(super) fn is_visible_assistant_output(&self) -> bool {
+        match self {
+            Self::AssistantText { text, .. } => !text.trim().is_empty(),
+            Self::ToolCall {
+                prompt_projection: ToolCallPromptProjection::Full,
+                ..
+            } => true,
+            _ => false,
+        }
     }
 
     pub(crate) fn to_full_snapshot(&self) -> TranscriptItemSnapshot {
@@ -734,6 +734,10 @@ impl SessionState {
                         prompt_projection: ToolResultPromptProjection::Hidden,
                         ..
                     } => None,
+                    TranscriptItem::AssistantText { text, .. } if text.trim().is_empty() => None,
+                    TranscriptItem::AssistantReasoning { text, .. } if text.trim().is_empty() => {
+                        None
+                    }
                     TranscriptItem::AssistantReasoning { model_turn_id, .. }
                         if !turn_has_visible_assistant_output(
                             &visible_items[index + 1..],
