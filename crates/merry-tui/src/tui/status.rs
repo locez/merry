@@ -640,82 +640,61 @@ fn format_token_count(tokens: u64) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn header_layout_renders_topic_when_configured_and_preserves_clickable_model_range() {
+    fn header_with_topic(topic: Option<&str>, width: u16) -> HeaderLayout {
         let items = [
             HeaderItemKind::Workspace,
             HeaderItemKind::Topic,
             HeaderItemKind::Model,
             HeaderItemKind::Context,
         ];
-        let with_topic = build_header_layout(
+        build_header_layout(
             HeaderInputs {
                 workspace: Path::new("/repo"),
-                topic: Some("Redesign resume UI"),
+                topic,
                 model: "gpt-5.4",
                 usage: None,
                 rate: "",
                 active_run: false,
                 configured_items: &items,
             },
-            100,
-        );
-        let topic_seg = with_topic
+            width,
+        )
+    }
+
+    #[test]
+    fn header_layout_renders_topic_when_configured_and_preserves_clickable_model_range() {
+        let with = header_with_topic(Some("Redesign resume UI"), 100);
+        let seg = with
             .segments
             .iter()
-            .find(|seg| seg.kind == HeaderItemKind::Topic)
-            .expect("topic segment should be present");
-        assert_eq!(topic_seg.text, "Redesign resume UI");
+            .find(|s| s.kind == HeaderItemKind::Topic)
+            .unwrap();
+        assert_eq!(seg.text, "Redesign resume UI");
 
-        let without_topic = build_header_layout(
-            HeaderInputs {
-                workspace: Path::new("/repo"),
-                topic: None,
-                model: "gpt-5.4",
-                usage: None,
-                rate: "",
-                active_run: false,
-                configured_items: &items,
-            },
-            100,
-        );
+        let without = header_with_topic(None, 100);
         assert!(
-            without_topic
+            without
                 .segments
                 .iter()
-                .all(|seg| seg.kind != HeaderItemKind::Topic),
-            "empty topic should not emit a placeholder segment"
+                .all(|s| s.kind != HeaderItemKind::Topic)
         );
 
-        let (start_with, width_with) = with_topic.model_range.expect("model range with topic");
-        let (start_without, width_without) = without_topic
-            .model_range
-            .expect("model range without topic");
-        assert_eq!(width_with, width_without);
+        let (s_with, w_with) = with.model_range.unwrap();
+        let (s_without, w_without) = without.model_range.unwrap();
         assert_eq!(
-            start_with - start_without,
-            u16::try_from(display_width("Redesign resume UI") + 2).expect("fits u16")
+            (w_with, s_with - s_without),
+            (w_without, (display_width("Redesign resume UI") + 2) as u16)
         );
 
-        // Long CJK topics truncate cleanly without exceeding MAX_TOPIC_WIDTH.
-        let long_cjk = build_header_layout(
-            HeaderInputs {
-                workspace: Path::new("/repo"),
-                topic: Some("这是一个非常长的中文会话标题用来测试顶栏截断显示效果"),
-                model: "gpt-5.4",
-                usage: None,
-                rate: "",
-                active_run: false,
-                configured_items: &items,
-            },
+        let cjk = header_with_topic(
+            Some("这是一个非常长的中文会话标题用来测试顶栏截断显示效果"),
             120,
         );
-        let cjk_seg = long_cjk
+        let cjk_seg = cjk
             .segments
             .iter()
-            .find(|seg| seg.kind == HeaderItemKind::Topic)
-            .expect("cjk topic present");
-        assert!(display_width(&cjk_seg.text) <= MAX_TOPIC_WIDTH);
-        assert!(cjk_seg.text.ends_with('…'));
+            .find(|s| s.kind == HeaderItemKind::Topic)
+            .unwrap();
+        assert!(display_width(&cjk_seg.text) <= MAX_TOPIC_WIDTH && cjk_seg.text.ends_with('…'));
     }
 }

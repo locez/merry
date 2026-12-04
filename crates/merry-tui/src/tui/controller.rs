@@ -46,7 +46,8 @@ mod input;
 mod pointer;
 mod session_picker;
 
-use session_picker::{SessionPickerCompletion, spawn_overlay_preview};
+use crate::tui::session_picker::{SessionPickerAsyncEvent, spawn_preview_load};
+use session_picker::apply_overlay_picker_event;
 
 const TUI_REFRESH_INTERVAL: Duration = crate::tui::motion::ACTIVE_MOTION_INTERVAL;
 const MAX_DRAINED_TERMINAL_EVENTS: usize = 64;
@@ -858,13 +859,13 @@ pub(crate) async fn run_controller(
                 }
                 Some(completion) = session_picker_rx.recv() => {
                     if let Some(next_preview_id) =
-                        completion.apply(&mut state, session_picker_search_generation)
+                        apply_overlay_picker_event(completion, &mut state, session_picker_search_generation)
                     {
-                        spawn_overlay_preview(
+                        spawn_preview_load(
+                            &mut background_tasks,
                             session.session_store().clone(),
                             next_preview_id,
                             session_picker_tx.clone(),
-                            &mut background_tasks,
                         );
                     }
                     render_once(terminal, &mut state)?;

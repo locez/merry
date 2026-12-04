@@ -446,126 +446,74 @@ mod tests {
 
     #[test]
     fn rename_session_persists_custom_topic_and_blocks_auto_topic_overwrite() {
-        let temp = tempfile::tempdir().expect("tempdir");
+        let temp = tempfile::tempdir().unwrap();
         let store = TuiSessionStore::new(temp.path().to_path_buf());
         let id = session_id("renamed-session");
         write_state_placeholder(&store, &id);
         store
             .write_metadata(&TuiSessionMetadata::new(id.clone(), "/repo".into(), 10))
-            .expect("initial metadata writes");
+            .unwrap();
 
         let renamed = store
-            .rename_session(&id, Some("  My   Custom\nTitle ".to_owned()))
-            .expect("rename succeeds");
-        assert_eq!(renamed.topic.as_deref(), Some("My Custom Title"));
-        assert!(renamed.topic_custom);
-
-        let mut loaded = store
-            .read_metadata(&id)
-            .expect("reads metadata")
-            .expect("metadata exists");
-        loaded.apply_auto_topic("Auto generated title".to_owned());
+            .rename_session(&id, Some("  My   Custom\nTitle ".into()))
+            .unwrap();
         assert_eq!(
-            loaded.topic.as_deref(),
-            Some("My Custom Title"),
-            "auto topic must not overwrite custom renamed topic"
+            (renamed.topic.as_deref(), renamed.topic_custom),
+            (Some("My Custom Title"), true)
         );
 
-        let cleared = store
-            .rename_session(&id, Some("   ".to_owned()))
-            .expect("clearing rename resets custom lock");
-        assert_eq!(cleared.topic, None);
-        assert!(!cleared.topic_custom);
+        let mut loaded = store.read_metadata(&id).unwrap().unwrap();
+        loaded.apply_auto_topic("Auto generated title".into());
+        assert_eq!(loaded.topic.as_deref(), Some("My Custom Title"));
 
-        let mut reset = cleared;
-        reset.apply_auto_topic("Auto generated title".to_owned());
+        let mut reset = store.rename_session(&id, Some("   ".into())).unwrap();
+        assert_eq!((reset.topic.as_deref(), reset.topic_custom), (None, false));
+        reset.apply_auto_topic("Auto generated title".into());
         assert_eq!(reset.topic.as_deref(), Some("Auto generated title"));
     }
 
     #[test]
-    fn legacy_metadata_without_topic_custom_deserializes_and_all_sessions_lists_every_workspace() {
-        let legacy_json = r#"{
-            "session_id": "legacy-meta",
-            "workspace_root": "/repo-a",
-            "created_at_unix_ms": 10,
-            "last_active_at_unix_ms": 20,
-            "topic": "Old title",
-            "model": "gpt-test",
-            "reasoning_effort": "medium",
-            "headless": false
-        }"#;
-        let parsed: TuiSessionMetadata =
-            serde_json::from_str(legacy_json).expect("legacy metadata JSON must parse");
-        assert!(!parsed.topic_custom);
-        assert_eq!(parsed.topic.as_deref(), Some("Old title"));
-
-        let temp = tempfile::tempdir().expect("tempdir");
-        let store = TuiSessionStore::new(temp.path().to_path_buf());
-        let id_a = session_id("ws-a");
-        let id_b = session_id("ws-b");
-        write_state_placeholder(&store, &id_a);
-        write_state_placeholder(&store, &id_b);
-        store
-            .write_metadata(&TuiSessionMetadata::new(id_a, "/repo-a".into(), 10))
-            .expect("ws-a writes");
-        store
-            .write_metadata(&TuiSessionMetadata::new(id_b, "/repo-b".into(), 50))
-            .expect("ws-b writes");
-
-        let all = store.all_sessions().expect("all sessions list");
+    fn legacy_and_future_metadata_parse_and_all_sessions_skips_corrupt_entries() {
+        let legacy: TuiSessionMetadata = serde_json::from_str(
+            r#"{"session_id":"legacy-meta","workspace_root":"/repo-a","created_at_unix_ms":10,"last_active_at_unix_ms":20,"topic":"Old title","model":"gpt-test","reasoning_effort":"medium","headless":false}"#,
+        )
+        .unwrap();
         assert_eq!(
-            all.iter()
-                .map(|item| item.session_id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["ws-b", "ws-a"]
+            (legacy.topic.as_deref(), legacy.topic_custom),
+            (Some("Old title"), false)
         );
-    }
 
-    #[test]
-    fn metadata_ignores_unknown_future_fields_and_all_sessions_skips_corrupt_entries() {
-        let temp = tempfile::tempdir().expect("tempdir");
+        let temp = tempfile::tempdir().unwrap();
         let store = TuiSessionStore::new(temp.path().to_path_buf());
-
+        for (raw, dir, ts) in [("ws-a", "/repo-a", 10), ("ws-b", "/repo-b", 50)] {
+            let id = session_id(raw);
+            write_state_placeholder(&store, &id);
+            store
+                .write_metadata(&TuiSessionMetadata::new(id, dir.into(), ts))
+                .unwrap();
+        }
         let future_id = session_id("future-meta");
         write_state_placeholder(&store, &future_id);
         fs::write(
             store.metadata_path(&future_id),
-            r#"{
-                "session_id": "future-meta",
-                "workspace_root": "/repo-future",
-                "created_at_unix_ms": 100,
-                "last_active_at_unix_ms": 200,
-                "topic": "Forward compatible",
-                "topic_custom": true,
-                "model": "gpt-test",
-                "reasoning_effort": null,
-                "headless": false,
-                "future_flag": true,
-                "future_object": {"nested": [1, 2, 3]}
-            }"#,
+            r#"{"session_id":"future-meta","workspace_root":"/repo-future","created_at_unix_ms":100,"last_active_at_unix_ms":200,"topic":"Forward compatible","topic_custom":true,"model":"gpt-test","reasoning_effort":null,"headless":false,"future_flag":true,"future_object":{"nested":[1,2,3]}}"#,
         )
-        .expect("future metadata writes");
-
+        .unwrap();
         let corrupt_id = session_id("corrupt-meta");
         write_state_placeholder(&store, &corrupt_id);
-        fs::write(store.metadata_path(&corrupt_id), "{ not valid json")
-            .expect("corrupt metadata writes");
+        fs::write(store.metadata_path(&corrupt_id), "{ not valid json").unwrap();
 
-        let loaded = store
-            .read_metadata(&future_id)
-            .expect("future metadata should deserialize")
-            .expect("future metadata exists");
-        assert_eq!(loaded.topic.as_deref(), Some("Forward compatible"));
-        assert!(loaded.topic_custom);
-
-        let all = store
-            .all_sessions()
-            .expect("corrupt single session must not break all_sessions");
+        let loaded = store.read_metadata(&future_id).unwrap().unwrap();
         assert_eq!(
-            all.iter()
-                .map(|item| item.session_id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["future-meta"]
+            (loaded.topic.as_deref(), loaded.topic_custom),
+            (Some("Forward compatible"), true)
         );
+        let ids: Vec<_> = store
+            .all_sessions()
+            .unwrap()
+            .into_iter()
+            .map(|m| m.session_id.as_str().to_owned())
+            .collect();
+        assert_eq!(ids, vec!["future-meta", "ws-b", "ws-a"]);
     }
 }

@@ -9,7 +9,7 @@ use crate::{
         controller::{
             ArchiveSegmentCompletion, ClipboardImageCompletion, CommandOutputCompletion,
             CompactionCompletion, ControllerEffect, ControllerExit, OpenUrlCompletion,
-            ProviderController, SessionPickerCompletion,
+            ProviderController, SessionPickerAsyncEvent,
         },
         input_history_store::InputHistoryStore,
         links::{open_external_url, validate_external_url},
@@ -36,7 +36,7 @@ pub(super) struct ControllerServices<'a> {
     pub(super) archive_segment_tx: &'a mpsc::Sender<ArchiveSegmentCompletion>,
     pub(super) compaction_tx: &'a mpsc::Sender<CompactionCompletion>,
     pub(super) open_url_tx: &'a mpsc::Sender<OpenUrlCompletion>,
-    pub(super) session_picker_tx: &'a mpsc::Sender<SessionPickerCompletion>,
+    pub(super) session_picker_tx: &'a mpsc::Sender<SessionPickerAsyncEvent>,
     pub(super) session_picker_search_generation: &'a mut u64,
     pub(super) allow_cross_workspace_resume: bool,
     pub(super) terminal: &'a mut crate::tui::terminal::TerminalSession,
