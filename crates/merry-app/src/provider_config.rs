@@ -275,10 +275,14 @@ fn provider_handles(
 /// Builds a [`CodingSubagentsConfig`] by combining built-in roles, project
 /// `.merry/roles/*.toml` files, user `[subagents.default]` / `[subagents.roles.*]`
 /// config overrides, and `[subagents.toggle]` flags.
+///
+/// When `workspace_writable` is `false`, project-local `.merry/roles/*.toml`
+/// discovery and workspace-relative `prompt_file` loading are skipped.
 pub fn build_coding_subagents_config(
     merry_config: Option<&MerryConfig>,
     subagents: &SubagentsConfig,
     workspace_root: &Path,
+    workspace_writable: bool,
     runtime_controlled: bool,
     map_usage_error: fn(String) -> CliError,
 ) -> Result<CodingSubagentsConfig, CliError> {
@@ -309,10 +313,15 @@ pub fn build_coding_subagents_config(
     let mut catalog = SubagentRoleCatalog::builtin().with_default_override(default_override);
     let mut limits = subagents.limits();
     let mut highest_turns = limits.max_model_turns();
+    let prompt_file_root = workspace_writable.then_some(workspace_root);
 
-    // Layer 1: project-local `.merry/roles/*.toml`
-    let project_roles = load_project_subagent_roles(workspace_root, merry_config)
-        .map_err(|error| map_usage_error(error.to_string()))?;
+    // Layer 1: project-local `.merry/roles/*.toml` (trusted workspaces only)
+    let project_roles = if workspace_writable {
+        load_project_subagent_roles(workspace_root, merry_config)
+            .map_err(|error| map_usage_error(error.to_string()))?
+    } else {
+        BTreeMap::new()
+    };
     for (name, role_cfg) in project_roles {
         if let Some(turns) = role_cfg.max_model_turns {
             highest_turns = highest_turns.max(turns);
@@ -321,7 +330,7 @@ pub fn build_coding_subagents_config(
             &name,
             &role_cfg,
             merry_config,
-            workspace_root,
+            prompt_file_root,
             retry_policy,
             &mut provider_cache,
             map_usage_error,
@@ -340,7 +349,7 @@ pub fn build_coding_subagents_config(
             name,
             role_cfg,
             merry_config,
-            workspace_root,
+            prompt_file_root,
             retry_policy,
             &mut provider_cache,
             map_usage_error,
@@ -375,7 +384,7 @@ fn build_role_overlay(
     name: &str,
     role_cfg: &EffectiveSubagentRoleConfig,
     merry_config: Option<&MerryConfig>,
-    workspace_root: &Path,
+    prompt_file_root: Option<&Path>,
     retry_policy: Option<ModelRetryPolicy>,
     provider_cache: &mut BTreeMap<String, Arc<dyn ModelProvider>>,
     map_usage_error: fn(String) -> CliError,
@@ -388,14 +397,22 @@ fn build_role_overlay(
         provider_cache,
         map_usage_error,
     )?;
-    let prompt_from_file = role_cfg
-        .prompt_file
-        .as_deref()
-        .map(|path| {
-            load_workspace_prompt_file(workspace_root, name, path)
-                .map_err(|error| map_usage_error(error.to_string()))
-        })
-        .transpose()?;
+    let prompt_from_file = match (prompt_file_root, role_cfg.prompt_file.as_deref()) {
+        (Some(root), Some(path)) => Some(
+            load_workspace_prompt_file(root, name, path)
+                .map_err(|error| map_usage_error(error.to_string()))?,
+        ),
+        (None, Some(path)) => {
+            tracing::warn!(
+                event = "subagents.prompt_file.skipped",
+                role = %name,
+                prompt_file = %path,
+                "skipping workspace-relative prompt_file in untrusted workspace"
+            );
+            None
+        }
+        (_, None) => None,
+    };
     let instructions = match (prompt_from_file, role_cfg.instructions.as_deref()) {
         (Some(file_text), Some(inline)) if !inline.trim().is_empty() => {
             Some(format!("{}\n\n{}", file_text.trim(), inline.trim()))
@@ -490,6 +507,9 @@ struct ProviderHandles {
     inference: Arc<dyn ModelProvider>,
     model_catalog: Arc<dyn ModelCatalogProvider>,
 }
+
+#[cfg(test)]
+mod subagent_tests;
 
 #[cfg(test)]
 mod tests {

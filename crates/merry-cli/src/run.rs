@@ -505,8 +505,14 @@ async fn run_with_herdr(
     write_startup_warnings(&mut tokio::io::stderr(), mcp.warnings())
         .await
         .map_err(unexpected)?;
-    let coding_subagents =
-        build_coding_subagents_config(merry_config, &subagents_cfg, &root, false, usage_error)?;
+    let coding_subagents = build_coding_subagents_config(
+        merry_config,
+        &subagents_cfg,
+        &root,
+        workspace.writable,
+        false,
+        usage_error,
+    )?;
     let runtime_input = HeadlessCodingRuntimeInput {
         session_id: session.id().as_str(),
         root: &root,
