@@ -441,7 +441,7 @@ fn resolve_path(
         && let Some(p) = merry_core::host_paths::expand_home_tilde_path_with_home(tok, home)
     {
         p
-    } else if Path::new(tok).is_absolute() {
+    } else if Path::new(tok).has_root() {
         PathBuf::from(tok)
     } else if rel || tok == ".." || tok.starts_with("../") || tok.starts_with("..\\") {
         cwd.join(tok)
@@ -455,7 +455,7 @@ fn resolve_path(
         .take_while(|c| !matches!(c, Component::Normal(p) if is_glob(&p.to_string_lossy())))
         .collect();
     let norm = normalize_path_lexically(&prefix);
-    if (had_glob && home == Some(norm.as_path())) || !norm.is_absolute() || norm == Path::new("/") {
+    if (had_glob && home == Some(norm.as_path())) || !norm.has_root() || norm.parent().is_none() {
         return None;
     }
     Some(norm)

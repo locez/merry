@@ -741,10 +741,10 @@ fn tilde_home_path_expands_for_read_and_triggers_permission_review_outside_works
     let temp = TempWorkspace::new("tilde-path-expansion");
     let v =
         crate::path::validate_workspace_path_argument("~/.merry-x/c.toml", temp.path()).unwrap();
-    let want = home.join(".merry-x/c.toml");
+    let want = home.join(".merry-x").join("c.toml");
     assert_eq!(
-        (v.display.as_str(), v.relative_spelling()),
-        (want.to_str().unwrap(), None)
+        (Path::new(&v.display), v.relative_spelling()),
+        (want.as_path(), None)
     );
     let policy = merry_runtime::LivePolicyHandle::new(merry_runtime::LivePolicyBaseline::new(
         true,
@@ -762,6 +762,6 @@ fn tilde_home_path_expands_for_read_and_triggers_permission_review_outside_works
         panic!("expected review")
     };
     assert!(
-        matches!(req.requested(), [merry_runtime::RequestedCapability::Path(c)] if c.path() == want.to_str().unwrap() && c.access() == merry_runtime::PathAccess::ReadOnly)
+        matches!(req.requested(), [merry_runtime::RequestedCapability::Path(c)] if Path::new(c.path()) == want && c.access() == merry_runtime::PathAccess::ReadOnly)
     );
 }

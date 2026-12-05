@@ -399,11 +399,9 @@ async fn run_process_preflight_escalates_merges_and_respects_plan_and_trust_boun
     let r2 = exec_proc(&rt2, "c2", "git -C ~/.cfg fetch", true).await;
     let req2 = fac2.observed_requests.lock().unwrap()[0].clone();
     assert!(r2.status() == S::Succeeded && req2.requests_network());
-    assert!(
-        req2.requested()
-            .iter()
-            .any(|c| matches!(c, CapPath(x) if x.path() == p))
-    );
+    assert!(req2.requested().iter().any(
+        |c| matches!(c, CapPath(x) if std::path::Path::new(x.path()) == std::path::Path::new(p))
+    ));
 
     let (plan_rt, _, _, plan_adm) = mk(&[(p, A::ReadWrite)], M::HostDecisionOnly, None);
     plan_rt.set_plan_mode(true, true).await.unwrap();
