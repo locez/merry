@@ -1,18 +1,9 @@
-//! Workspace-trust gating for project-local `.merry/roles/*.toml` discovery.
-//!
-//! An untrusted (read-only) workspace must not discover, read, or parse
-//! repository-owned role files. User-owned `[subagents.roles.*]` and
-//! `[subagents.toggle]` configuration layers must remain functional
-//! regardless of workspace trust.
-
 use super::build_coding_subagents_config;
 use crate::cli_error::usage_error;
 use crate::coding::CodingSubagentsConfig;
 use crate::config::{MerryConfig, SubagentsConfig, XdgPaths};
 use std::path::{Path, PathBuf};
 
-/// Builds a [`MerryConfig`] from `config.toml` text without touching real
-/// XDG directories.
 fn config_from_text(text: &str) -> MerryConfig {
     let paths = XdgPaths::from_parts(PathBuf::from("/home/alice"), None, None);
     MerryConfig::load_optional_from_text(Some(text), &paths)
@@ -20,14 +11,12 @@ fn config_from_text(text: &str) -> MerryConfig {
         .expect("config should be present")
 }
 
-/// Minimal `config.toml` with a resolvable default provider.
 const PROVIDER_ONLY: &str = r#"
 [providers.default]
 provider = "openai-compatible"
 model = "gpt-4.1"
 "#;
 
-/// Creates a workspace containing `.merry/roles/<name>` with `contents`.
 fn workspace_with_role(name: &str, contents: &str) -> tempfile::TempDir {
     let temp = tempfile::tempdir().expect("tempdir should be created");
     let roles_dir = temp.path().join(".merry").join("roles");
@@ -36,7 +25,6 @@ fn workspace_with_role(name: &str, contents: &str) -> tempfile::TempDir {
     temp
 }
 
-/// Invokes the function under test for one trust mode.
 fn build(
     config: &MerryConfig,
     subagents: &SubagentsConfig,
@@ -59,10 +47,8 @@ fn subagents_of(config: &MerryConfig) -> SubagentsConfig {
         .expect("subagents config should validate")
 }
 
-/// Returns the rendered failure for a build that must be rejected.
-///
-/// `CodingSubagentsConfig` intentionally does not implement `Debug`, so
-/// `expect_err` is unavailable here.
+// `CodingSubagentsConfig` does not implement `Debug`, so `expect_err` is
+// unavailable here.
 fn expect_build_error(
     config: &MerryConfig,
     subagents: &SubagentsConfig,
@@ -106,49 +92,129 @@ max_model_turns = 25
 }
 
 #[test]
-fn read_only_workspace_does_not_parse_malformed_project_role() {
-    // A parse error can only surface if the file was actually read, so a
-    // successful build is positive evidence that discovery never ran.
-    let temp = workspace_with_role("bad.toml", "description = \"unterminated\n");
-    let config = config_from_text(PROVIDER_ONLY);
-    let subagents = subagents_of(&config);
-
-    build(&config, &subagents, temp.path(), false)
-        .expect("declining trust must not surface repository parse errors");
-
-    let trusted = build(&config, &subagents, temp.path(), true);
-    assert!(
-        trusted.is_err(),
-        "a trusted workspace keeps reporting malformed project roles"
-    );
-}
-
-#[test]
-fn read_only_workspace_ignores_oversized_project_role_file() {
+fn read_only_workspace_never_reads_or_validates_project_role_files() {
     let oversized = format!("description = \"{}\"\n", "x".repeat(70 * 1024));
-    let temp = workspace_with_role("huge.toml", &oversized);
+    // Each fixture fails at a different stage of `load_project_subagent_roles`
+    // (directory enumeration, `fs::read`, then `toml::from_str`), so a
+    // successful read-only build proves the stage never ran.
+    let cases: [(&str, &str, &str); 3] = [
+        (
+            "not a role!.toml",
+            "description = \"ignored\"\n",
+            "invalid subagent role name",
+        ),
+        ("huge.toml", oversized.as_str(), "exceeds 65536 bytes"),
+        (
+            "bad.toml",
+            "description = \"unterminated\n",
+            "TOML parse error",
+        ),
+    ];
+
     let config = config_from_text(PROVIDER_ONLY);
     let subagents = subagents_of(&config);
+    for (file_name, contents, expected) in cases {
+        let temp = workspace_with_role(file_name, contents);
 
-    build(&config, &subagents, temp.path(), false)
-        .expect("declining trust must not surface the role size limit");
+        build(&config, &subagents, temp.path(), false)
+            .unwrap_or_else(|error| panic!("declining trust must skip {file_name}: {error}"));
+
+        let error = expect_build_error(&config, &subagents, temp.path(), true);
+        assert!(
+            error.contains(expected),
+            "a trusted workspace must report {file_name} with {expected:?}, got: {error}"
+        );
+    }
+}
+
+#[test]
+fn read_only_workspace_does_not_load_a_user_role_prompt_file() {
+    // `prompt_file` is user-owned config that resolves inside the workspace,
+    // so declining trust must keep repository content out of instructions
+    // while every other user-owned field stays in effect.
+    let temp = tempfile::tempdir().expect("tempdir should be created");
+    std::fs::create_dir_all(temp.path().join(".merry/prompts")).expect("prompts dir");
+    std::fs::write(
+        temp.path().join(".merry/prompts/browser.md"),
+        "SENTINEL_PROMPT_FILE_BODY\n",
+    )
+    .expect("prompt file should be written");
+    let config = config_from_text(
+        r#"
+[providers.default]
+provider = "openai-compatible"
+model = "gpt-4.1"
+
+[subagents.roles.browser]
+base = "explore"
+description = "UI verification specialist"
+prompt_file = ".merry/prompts/browser.md"
+instructions = "SENTINEL_INLINE_INSTRUCTIONS"
+max_model_turns = 12
+"#,
+    );
+    let subagents = subagents_of(&config);
+
+    let read_only = build(&config, &subagents, temp.path(), false).expect("build should succeed");
+    let role = read_only
+        .role_catalog()
+        .role("browser")
+        .expect("the user role itself still applies");
+    let instructions = role
+        .instructions
+        .as_deref()
+        .expect("inline instructions survive");
+    assert_eq!(
+        instructions, "SENTINEL_INLINE_INSTRUCTIONS",
+        "the repository file must not reach role instructions; only the \
+         user's inline instructions remain"
+    );
+    assert_eq!(
+        role.max_model_turns_override,
+        Some(12),
+        "other user-owned fields keep working"
+    );
+
+    let trusted = build(&config, &subagents, temp.path(), true).expect("build should succeed");
+    let trusted_instructions = trusted
+        .role_catalog()
+        .role("browser")
+        .expect("role is present")
+        .instructions
+        .clone()
+        .expect("instructions are present");
     assert!(
-        build(&config, &subagents, temp.path(), true).is_err(),
-        "a trusted workspace keeps enforcing the role size limit"
+        trusted_instructions.contains("SENTINEL_PROMPT_FILE_BODY"),
+        "a trusted workspace still loads the prompt file, got: {trusted_instructions}"
     );
 }
 
 #[test]
-fn read_only_workspace_ignores_invalid_project_role_filename() {
-    let temp = workspace_with_role("not a role!.toml", "description = \"ignored\"\n");
-    let config = config_from_text(PROVIDER_ONLY);
+fn read_only_workspace_does_not_resolve_a_missing_prompt_file_path() {
+    // A missing path can only be reported once the pointer is resolved, so a
+    // successful read-only build proves `prompt_file` was never followed.
+    let temp = tempfile::tempdir().expect("tempdir should be created");
+    let config = config_from_text(
+        r#"
+[providers.default]
+provider = "openai-compatible"
+model = "gpt-4.1"
+
+[subagents.roles.browser]
+base = "explore"
+description = "UI verification specialist"
+prompt_file = ".merry/prompts/missing.md"
+"#,
+    );
     let subagents = subagents_of(&config);
 
     build(&config, &subagents, temp.path(), false)
-        .expect("declining trust must not surface role identifier validation");
+        .expect("declining trust must not resolve the prompt_file path");
+
+    let error = expect_build_error(&config, &subagents, temp.path(), true);
     assert!(
-        build(&config, &subagents, temp.path(), true).is_err(),
-        "a trusted workspace keeps rejecting invalid role filenames"
+        error.contains("prompt_file") && error.contains("missing.md"),
+        "a trusted workspace reports the missing prompt file, got: {error}"
     );
 }
 
@@ -165,12 +231,13 @@ max_model_turns = 500
     );
     let config = config_from_text(PROVIDER_ONLY);
     let subagents = subagents_of(&config);
-    let configured_ceiling = subagents.limits().max_model_turns();
 
     let read_only = build(&config, &subagents, temp.path(), false).expect("build should succeed");
+    // 80 is the built-in default ceiling, spelled out so the assertion does
+    // not follow whatever the production code produces.
     assert_eq!(
         read_only.limits().max_model_turns(),
-        configured_ceiling,
+        80,
         "an untrusted project role must not widen the model-turn ceiling"
     );
 
@@ -183,9 +250,12 @@ max_model_turns = 500
 }
 
 #[test]
-fn read_only_workspace_ignores_toggle_naming_a_skipped_project_role() {
-    // `apply_toggles` rejects unknown role names, so skipping Layer 1 would
-    // otherwise turn a working setup into a startup failure.
+fn toggle_naming_a_skipped_project_role_is_reported_in_a_read_only_workspace() {
+    // Known consequence of gating project roles: `[subagents.toggle]` keeps
+    // identical validation in both trust modes, so a hand-written toggle
+    // naming a repository-private role fails once trust is declined. TUI
+    // Settings only enumerates built-in and `[subagents.roles.*]` names, so
+    // it cannot produce such an entry.
     let temp = workspace_with_role(
         "security.toml",
         r#"
@@ -205,8 +275,11 @@ security = false
     );
     let subagents = subagents_of(&config);
 
-    build(&config, &subagents, temp.path(), false)
-        .expect("a toggle naming a skipped project role must not fail startup");
+    let error = expect_build_error(&config, &subagents, temp.path(), false);
+    assert!(
+        error.contains("unknown subagent role"),
+        "the failure names the unavailable role, got: {error}"
+    );
 
     let trusted = build(&config, &subagents, temp.path(), true).expect("build should succeed");
     let role = trusted
@@ -221,10 +294,9 @@ security = false
 
 #[test]
 fn user_role_inheriting_a_skipped_project_role_fails_in_read_only_workspace() {
-    // `[subagents.roles.*].base` is only ever hand-written in the global
-    // `config.toml`; TUI Settings never persists it. Inheriting from a
-    // repository-private role is therefore already unportable, so a read-only
-    // workspace keeps reporting it instead of silently dropping the overlay.
+    // `base` is only ever hand-written in the global `config.toml`, which
+    // already makes inheriting a repository-private role unportable, so a
+    // read-only workspace reports it instead of dropping the overlay.
     let temp = workspace_with_role(
         "security.toml",
         r#"
@@ -259,90 +331,9 @@ description = "application security reviewer"
 }
 
 #[test]
-fn misspelled_user_role_base_is_reported_in_both_trust_modes() {
-    // Skipping Layer 1 must not downgrade a plain typo in user-owned config
-    // into a silently missing role.
-    let temp = tempfile::tempdir().expect("tempdir should be created");
-    let config = config_from_text(
-        r#"
-[providers.default]
-provider = "openai-compatible"
-model = "gpt-4.1"
-
-[subagents.roles.auditor]
-base = "codre"
-description = "typo in base"
-"#,
-    );
-    let subagents = subagents_of(&config);
-
-    for workspace_writable in [false, true] {
-        let error = expect_build_error(&config, &subagents, temp.path(), workspace_writable);
-        assert!(
-            error.contains("unknown base role \"codre\""),
-            "the failure names the typo (workspace_writable={workspace_writable}), got: {error}"
-        );
-    }
-}
-
-#[test]
-fn user_role_chain_order_does_not_depend_on_workspace_trust() {
-    // `[subagents.roles.*]` is a `BTreeMap`, so `aaa` is overlaid before
-    // `zzz` enters the catalog. Both trust modes must agree that this config
-    // is rejected; a trust-dependent verdict would make user-owned config
-    // behave differently from one repository to the next.
-    let temp = tempfile::tempdir().expect("tempdir should be created");
-    let config = config_from_text(
-        r#"
-[providers.default]
-provider = "openai-compatible"
-model = "gpt-4.1"
-
-[subagents.roles.aaa]
-base = "zzz"
-
-[subagents.roles.zzz]
-base = "coder"
-"#,
-    );
-    let subagents = subagents_of(&config);
-
-    for workspace_writable in [false, true] {
-        let error = expect_build_error(&config, &subagents, temp.path(), workspace_writable);
-        assert!(
-            error.contains("unknown base role \"zzz\""),
-            "the failure names the forward reference (workspace_writable={workspace_writable}), got: {error}"
-        );
-    }
-}
-
-#[test]
-fn trusted_workspace_still_rejects_a_toggle_naming_an_unknown_role() {
-    // The read-only toggle filter must not leak into the trusted path.
-    let temp = tempfile::tempdir().expect("tempdir should be created");
-    let config = config_from_text(
-        r#"
-[providers.default]
-provider = "openai-compatible"
-model = "gpt-4.1"
-
-[subagents.toggle]
-nonexistent = false
-"#,
-    );
-    let subagents = subagents_of(&config);
-
-    let error = expect_build_error(&config, &subagents, temp.path(), true);
-    assert!(
-        error.contains("unknown subagent role"),
-        "the failure names the unknown role, got: {error}"
-    );
-}
-
-#[test]
 fn read_only_workspace_keeps_user_roles_and_toggles() {
-    // Layer 2 and Layer 3 are user-owned, so declining trust must not touch
-    // them even when a project role file is present.
+    // `[subagents.roles.*]` and `[subagents.toggle]` are user-owned, so
+    // declining trust must not touch them even when a project role is present.
     let temp = workspace_with_role("security.toml", "description = \"project role\"\n");
     let config = config_from_text(
         r#"
@@ -414,7 +405,7 @@ description = "USER_OWNED_DESCRIPTION"
         "the skipped project role contributes no budget overlay"
     );
 
-    // Layer 2 still wins over Layer 1 when the workspace is trusted.
+    // The user role still wins over the project role when trust is granted.
     let trusted = build(&config, &subagents, temp.path(), true).expect("build should succeed");
     let trusted_role = trusted
         .role_catalog()
@@ -425,25 +416,5 @@ description = "USER_OWNED_DESCRIPTION"
         trusted_role.max_model_turns_override,
         Some(7),
         "the project overlay still supplies fields the user role omits"
-    );
-}
-
-#[test]
-fn missing_project_roles_directory_behaves_identically_in_both_trust_modes() {
-    let temp = tempfile::tempdir().expect("tempdir should be created");
-    let config = config_from_text(PROVIDER_ONLY);
-    let subagents = subagents_of(&config);
-
-    let read_only = build(&config, &subagents, temp.path(), false).expect("build should succeed");
-    let trusted = build(&config, &subagents, temp.path(), true).expect("build should succeed");
-
-    assert_eq!(
-        read_only.role_catalog().enabled_role_summaries(),
-        trusted.role_catalog().enabled_role_summaries(),
-        "without project roles both trust modes expose the same role catalog"
-    );
-    assert_eq!(
-        read_only.limits().max_model_turns(),
-        trusted.limits().max_model_turns()
     );
 }

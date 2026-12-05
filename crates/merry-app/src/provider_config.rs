@@ -278,9 +278,10 @@ fn provider_handles(
 ///
 /// `workspace_writable` carries the resolved workspace trust decision. An
 /// untrusted (read-only) workspace skips project-local `.merry/roles/*.toml`
-/// discovery entirely, mirroring how `AGENTS.md` stays unloaded in
-/// `merry-coding`'s runtime. User-owned `[subagents.roles.*]` and
-/// `[subagents.toggle]` layers keep working in both cases.
+/// discovery entirely and leaves `[subagents.roles.*].prompt_file` unread,
+/// mirroring how `AGENTS.md` stays unloaded in `merry-coding`'s runtime.
+/// Every other user-owned field in `[subagents.roles.*]`, and all of
+/// `[subagents.toggle]`, keeps its usual meaning and validation.
 pub fn build_coding_subagents_config(
     merry_config: Option<&MerryConfig>,
     subagents: &SubagentsConfig,
@@ -316,6 +317,9 @@ pub fn build_coding_subagents_config(
     let mut catalog = SubagentRoleCatalog::builtin().with_default_override(default_override);
     let mut limits = subagents.limits();
     let mut highest_turns = limits.max_model_turns();
+    // Shared by both role layers: a declined trust decision leaves every
+    // workspace-relative `prompt_file` unread.
+    let prompt_file_root = workspace_writable.then_some(workspace_root);
 
     // Layer 1: project-local `.merry/roles/*.toml`. Repository-controlled role
     // files stay undiscovered and unparsed while workspace trust is declined.
@@ -333,7 +337,7 @@ pub fn build_coding_subagents_config(
             &name,
             &role_cfg,
             merry_config,
-            workspace_root,
+            prompt_file_root,
             retry_policy,
             &mut provider_cache,
             map_usage_error,
@@ -352,7 +356,7 @@ pub fn build_coding_subagents_config(
             name,
             role_cfg,
             merry_config,
-            workspace_root,
+            prompt_file_root,
             retry_policy,
             &mut provider_cache,
             map_usage_error,
@@ -363,32 +367,9 @@ pub fn build_coding_subagents_config(
     }
 
     // Layer 3: `[subagents.toggle]`
-    if workspace_writable {
-        catalog
-            .apply_toggles(subagents.toggle())
-            .map_err(|error| map_usage_error(error.to_string()))?;
-    } else {
-        // A toggle naming a skipped project role has nothing to disable, and
-        // `apply_toggles` rejects unknown names. `[subagents.toggle]` is
-        // written automatically by TUI Settings, so a stale entry naming a
-        // repository-owned role must not fail a read-only session. Dropped
-        // entries are recorded as structured warnings when file logging is on.
-        let mut known: BTreeMap<String, bool> = BTreeMap::new();
-        for (name, enabled) in subagents.toggle() {
-            if catalog.role(name).is_some() {
-                known.insert(name.clone(), *enabled);
-            } else {
-                tracing::warn!(
-                    event = "subagents.toggle.skipped",
-                    role = %name,
-                    "skipping subagent toggle naming a role unavailable in a read-only workspace"
-                );
-            }
-        }
-        catalog
-            .apply_toggles(&known)
-            .map_err(|error| map_usage_error(error.to_string()))?;
-    }
+    catalog
+        .apply_toggles(subagents.toggle())
+        .map_err(|error| map_usage_error(error.to_string()))?;
 
     if highest_turns > limits.max_model_turns() {
         limits = limits
@@ -410,7 +391,7 @@ fn build_role_overlay(
     name: &str,
     role_cfg: &EffectiveSubagentRoleConfig,
     merry_config: Option<&MerryConfig>,
-    workspace_root: &Path,
+    prompt_file_root: Option<&Path>,
     retry_policy: Option<ModelRetryPolicy>,
     provider_cache: &mut BTreeMap<String, Arc<dyn ModelProvider>>,
     map_usage_error: fn(String) -> CliError,
@@ -423,14 +404,17 @@ fn build_role_overlay(
         provider_cache,
         map_usage_error,
     )?;
-    let prompt_from_file = role_cfg
-        .prompt_file
-        .as_deref()
-        .map(|path| {
-            load_workspace_prompt_file(workspace_root, name, path)
-                .map_err(|error| map_usage_error(error.to_string()))
-        })
-        .transpose()?;
+    // `prompt_file` resolves inside the workspace, so `prompt_file_root` is
+    // `None` once trust is declined: repository content stays out of role
+    // instructions even though the pointer itself is user-owned config.
+    // Every other user-owned field keeps its effect.
+    let prompt_from_file = match (prompt_file_root, role_cfg.prompt_file.as_deref()) {
+        (Some(root), Some(path)) => Some(
+            load_workspace_prompt_file(root, name, path)
+                .map_err(|error| map_usage_error(error.to_string()))?,
+        ),
+        _ => None,
+    };
     let instructions = match (prompt_from_file, role_cfg.instructions.as_deref()) {
         (Some(file_text), Some(inline)) if !inline.trim().is_empty() => {
             Some(format!("{}\n\n{}", file_text.trim(), inline.trim()))
