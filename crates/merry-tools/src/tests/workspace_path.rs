@@ -732,3 +732,36 @@ fn host_path_policy_allows_nested_memory_writes_and_denies_nested_providers_unde
 
     fs::remove_dir_all(&shared_merry_dir).expect("shared dir should be removable");
 }
+
+#[test]
+fn tilde_home_path_expands_for_read_and_triggers_permission_review_outside_workspace() {
+    let Some(home) = merry_core::host_paths::user_home_dir() else {
+        return;
+    };
+    let temp = TempWorkspace::new("tilde-path-expansion");
+    let v =
+        crate::path::validate_workspace_path_argument("~/.merry-x/c.toml", temp.path()).unwrap();
+    let want = home.join(".merry-x/c.toml");
+    assert_eq!(
+        (v.display.as_str(), v.relative_spelling()),
+        (want.to_str().unwrap(), None)
+    );
+    let policy = merry_runtime::LivePolicyHandle::new(merry_runtime::LivePolicyBaseline::new(
+        true,
+        Some(merry_runtime::WorkspaceAccessPolicy::new(temp.path(), true)),
+        vec![],
+        merry_runtime::NetworkAccessPolicy::new(merry_core::CapabilityPolicy::Ask, false),
+    ));
+    let tools =
+        WorkspaceTools::new(WorkspaceToolsConfig::new(temp.path()).with_live_access_policy(policy))
+            .unwrap();
+    let Err(crate::state::ReadAccessPolicyError::PermissionRequired(req)) = tools
+        .state
+        .authorize_read_access_policy(Path::new(&v.display), &[])
+    else {
+        panic!("expected review")
+    };
+    assert!(
+        matches!(req.requested(), [merry_runtime::RequestedCapability::Path(c)] if c.path() == want.to_str().unwrap() && c.access() == merry_runtime::PathAccess::ReadOnly)
+    );
+}

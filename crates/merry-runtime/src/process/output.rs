@@ -157,7 +157,7 @@ impl<'a> ProcessOutputEnvelope<'a> {
 
 /// Renders the compact model-facing text view from a live process runner output.
 #[must_use]
-pub(crate) fn render_process_model_text(output: &ProcessRunnerOutput) -> String {
+pub(crate) fn render_process_model_text(output: &ProcessRunnerOutput, sandboxed: bool) -> String {
     let header = match output.status() {
         ProcessExitStatus::Exited(code) => format!("exit {code}"),
         ProcessExitStatus::Cancelled => "cancelled".to_owned(),
@@ -176,7 +176,7 @@ pub(crate) fn render_process_model_text(output: &ProcessRunnerOutput) -> String 
             }
         }
     };
-    let recovery = recovery_guidance_for_output(output);
+    let recovery = recovery_guidance_for_output(output, sandboxed);
     render_model_text_parts(
         header,
         ModelTextStreams {
@@ -243,8 +243,11 @@ pub(crate) fn recovery_guidance(status: ProcessExitStatus) -> Option<&'static st
     }
 }
 
+pub(crate) const SANDBOX_FAILURE_GUIDANCE: &str = "This command ran inside Merry's filesystem/network sandbox, where paths outside the workspace (including ~/...) and outbound network are isolated by default. If the failure was caused by missing access, retry the exact run_process call with the needed permissions (permissions.paths accepts absolute paths and ~/..., and permissions.network enables outbound network).";
+
 pub(crate) fn recovery_guidance_for_output(
     output: &ProcessRunnerOutput,
+    sandboxed: bool,
 ) -> Option<Cow<'static, str>> {
     if output.status() == ProcessExitStatus::Running
         && let Some(secs) = output.wait_timed_out_secs()
@@ -253,7 +256,34 @@ pub(crate) fn recovery_guidance_for_output(
             "The command did not exit within {secs}s and was NOT killed; it is still running in the background. Use read_background_process with this id to check whether it is still making progress or read later output, or use stop_background_process to terminate it and adjust/retry if it is stuck. If this is a long-lived service (such as a web API, dev server, or daemon), leave it running and use background=true with a short display_name next time; for slow finite commands, pass a larger timeout_secs on future run_process calls."
         )));
     }
+    if sandboxed
+        && matches!(output.status(), ProcessExitStatus::Exited(code) if code != 0)
+        && output_looks_like_sandbox_denial(output)
+    {
+        return Some(Cow::Borrowed(SANDBOX_FAILURE_GUIDANCE));
+    }
     recovery_guidance(output.status()).map(Cow::Borrowed)
+}
+
+fn output_looks_like_sandbox_denial(output: &ProcessRunnerOutput) -> bool {
+    const MARKERS: &[&str] = &[
+        "permission denied",
+        "operation not permitted",
+        "read-only file system",
+        "eacces",
+        "eperm",
+        "erofs",
+        "network is unreachable",
+        "temporary failure in name resolution",
+        "could not resolve host",
+    ];
+    let text = if output.stderr_text().is_empty() {
+        output.stdout_text()
+    } else {
+        output.stderr_text()
+    };
+    let lower = text.to_ascii_lowercase();
+    MARKERS.iter().any(|m| lower.contains(m))
 }
 
 struct ModelTextStreams<'a> {

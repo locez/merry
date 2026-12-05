@@ -13,7 +13,7 @@ use crate::process::{
         ProcessPermissionProfileId,
     },
 };
-pub use shell::shell_command_for_argv;
+pub use shell::{ShellPathReference, extract_shell_path_references, shell_command_for_argv};
 pub(crate) use shell::{shell_command_argv, shell_process_input, stable_process_input_fingerprint};
 use std::path::Path;
 pub use windows_shell::{

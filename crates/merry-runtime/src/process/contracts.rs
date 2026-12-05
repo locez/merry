@@ -355,6 +355,19 @@ pub trait PermissionedProcessRunnerFactory: Send + Sync {
         false
     }
 
+    /// Infers explicit workspace-external paths not already authorized by a sandboxed backend.
+    fn infer_missing_path_capabilities(
+        &self,
+        _intent: &ProcessActionIntent,
+    ) -> Result<Vec<crate::RequestedPathCapability>, ProcessRunnerError> {
+        Ok(Vec::new())
+    }
+
+    /// Returns whether this backend enforces an OS filesystem sandbox.
+    fn enforces_filesystem_sandbox(&self) -> bool {
+        false
+    }
+
     /// Prepares one validated action and its normalized path evidence without
     /// changing permission state. Adapters can share a single filesystem view
     /// across validation and materialization. The default retains no paths.

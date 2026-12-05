@@ -299,6 +299,17 @@ fn dangerous_git_global_override(argv: &[String]) -> Option<&str> {
     None
 }
 
+/// Returns whether `argv` invokes a read-only git subcommand (skipping global
+/// flags such as `-C <dir>`).
+#[cfg(feature = "bash-ast")]
+pub(super) fn is_read_only_git_invocation(argv: &[String]) -> bool {
+    let Some((subcommand, args)) = git_subcommand_and_args(argv) else {
+        return false;
+    };
+    SAFE_READ_ONLY_GIT_SUBCOMMANDS.contains(&subcommand)
+        || is_read_only_git_command(subcommand, args)
+}
+
 /// Returns the git subcommand and its trailing arguments, skipping recognized
 /// global git options before the subcommand.
 fn git_subcommand_and_args(argv: &[String]) -> Option<(&str, &[String])> {

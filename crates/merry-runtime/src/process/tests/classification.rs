@@ -498,6 +498,14 @@ fn without_bash_ast_shell_wrappers_fail_closed() {
     );
     assert!(!crate::is_read_only_shell_process_action_intent(&intent));
     assert!(requires_process_action_review(&intent));
+    assert!(
+        crate::extract_shell_path_references(
+            &intent,
+            std::path::Path::new("/h/w"),
+            Some(std::path::Path::new("/h")),
+        )
+        .is_empty()
+    );
 }
 
 #[test]

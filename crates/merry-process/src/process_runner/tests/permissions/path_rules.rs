@@ -502,3 +502,92 @@ fn permissioned_factory_blocks_parent_bypasses_and_keeps_product_readonly_writes
             .expect("explicit config.toml readwrite_paths should override default ProductReadOnly")
     );
 }
+
+#[test]
+fn infer_missing_path_capabilities_handles_external_paths_and_filters_false_positives() {
+    use PathAccess::{Deny, ReadOnly as Ro, ReadWrite as Rw};
+    use PathAccessRuleSource as Src;
+    use std::path::Path;
+
+    let temp = tempfile::tempdir_in(super::super::sandbox_execution::fixture_root()).unwrap();
+    let root = crate::resolve_host_path(temp.path());
+    let (ws, home) = (root.join("w"), root.join("h"));
+    let (app, denied, priv_d) = (home.join(".c/a"), home.join(".deny"), home.join(".priv"));
+    let (cfg, sib, deny_f, priv_f, cargo) = (
+        app.join("c"),
+        root.join("o/r"),
+        denied.join("t"),
+        priv_d.join("k"),
+        home.join(".cargo/c"),
+    );
+    for f in [&ws.join("C"), &cfg, &sib, &deny_f, &priv_f, &cargo] {
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, "x\n").unwrap();
+    }
+
+    let env = crate::WorkspaceProcessEnvironment::new("/usr/bin", &home, "/tmp").unwrap();
+    let fac = WorkspaceProcessRunnerFactory::new_at_workspace_root(&ws)
+        .with_environment(env)
+        .with_path_rules([
+            PathAccessRule::new(cargo.clone(), Ro, Src::DefaultDevelopmentBaseline),
+            PathAccessRule::new(denied, Deny, Src::TrustedGlobalConfig),
+            PathAccessRule::new(priv_d, Deny, Src::ProductPrivate),
+        ])
+        .with_session_permissions(ProcessSessionPermissions::new());
+    assert!(fac.enforces_filesystem_sandbox());
+
+    let infer = |xs: &[(&Path, PathAccess)]| {
+        let refs: Vec<_> = xs
+            .iter()
+            .map(|(p, a)| merry_runtime::ShellPathReference {
+                path: p.into(),
+                access: *a,
+            })
+            .collect();
+        fac.backend()
+            .missing_external_path_capabilities(&refs)
+            .unwrap()
+    };
+
+    let got = infer(&[(&cfg, Ro), (&sib, Ro)]);
+    assert_eq!(
+        got.iter()
+            .map(|c| (c.path(), c.access()))
+            .collect::<Vec<_>>(),
+        vec![(cfg.to_str().unwrap(), Ro), (sib.to_str().unwrap(), Ro)]
+    );
+    for (p, a) in [
+        (Path::new("/api/v1"), Ro),
+        (Path::new("/tmp/x"), Rw),
+        (Path::new("/dev/null"), Rw),
+        (Path::new("/etc/hosts"), Ro),
+        (Path::new("/usr/bin/env"), Ro),
+        (&ws.join("C"), Ro),
+        (&cargo, Ro),
+        (&deny_f, Ro),
+    ] {
+        assert!(infer(&[(p, a)]).is_empty(), "{p:?}");
+    }
+    let p_caps = infer(&[(&priv_f, Ro)]);
+    assert_eq!(
+        (p_caps.len(), p_caps[0].path()),
+        (1, priv_f.to_str().unwrap())
+    );
+
+    let n_caps = infer(&[(&app.join("n"), Rw)]);
+    assert_eq!((n_caps.len(), n_caps[0].access()), (1, Rw));
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(n_caps[0].path(), app.to_str().unwrap());
+        assert!(infer(&[(&home.join("top"), Rw)]).is_empty());
+    }
+    #[cfg(not(target_os = "linux"))]
+    assert_eq!(n_caps[0].path(), app.join("n").to_str().unwrap());
+
+    let req = permission_request(json!({
+        "requested": { "paths": [{ "path": cfg.to_str().unwrap(), "access": "ro" }] },
+        "for_action": { "command": "cat ~/.c/a/c", "cwd": "." }
+    }));
+    let _ = fac.runner_for_decision(&req, ApprovalScope::Session);
+    assert!(infer(&[(&cfg, Ro)]).is_empty());
+}

@@ -1,7 +1,13 @@
-//! Tree-sitter Bash AST parsing for read-only shell classification and
-//! security-summary extraction.
+//! Tree-sitter Bash AST parsing for read-only shell classification,
+//! security-summary extraction, and pre-execution external path discovery.
 
-use super::shell::{BashSecurityAnalysis, command_words_have_env_injection, is_injection_env_key};
+use super::git::is_read_only_git_invocation;
+use super::shell::{
+    BashSecurityAnalysis, ShellPathReference, command_words_have_env_injection, executable_name,
+    is_injection_env_key,
+};
+use crate::{PathAccess, access_policy::normalize_path_lexically};
+use std::path::{Component, Path, PathBuf};
 use tree_sitter::{Node, Parser, Tree};
 use tree_sitter_bash::LANGUAGE as BASH_LANGUAGE;
 
@@ -193,13 +199,7 @@ pub(super) fn parse_bash_security_analysis(script: &str) -> Option<BashSecurityA
         let mut words = Vec::new();
         let mut cursor = command_node.walk();
         for child in command_node.children(&mut cursor) {
-            if !child.is_named() {
-                continue;
-            }
-            if matches!(
-                child.kind(),
-                "variable_assignment" | "file_redirect" | "heredoc_redirect" | "comment"
-            ) {
+            if !child.is_named() || is_non_arg_child(child) {
                 continue;
             }
             let decoded = decode_security_word(child, script);
@@ -278,5 +278,232 @@ fn decode_security_word(node: Node<'_>, src: &str) -> String {
             out
         }
         _ => node.utf8_text(src.as_bytes()).unwrap_or("").to_owned(),
+    }
+}
+
+fn is_non_arg_child(node: Node<'_>) -> bool {
+    matches!(
+        node.kind(),
+        "variable_assignment" | "file_redirect" | "heredoc_redirect" | "comment"
+    )
+}
+
+/// Extracts normalized absolute filesystem paths explicitly named by a bash script.
+pub(super) fn extract_shell_path_references_from_script(
+    script: &str,
+    initial_cwd: &Path,
+    home: Option<&Path>,
+) -> Vec<ShellPathReference> {
+    let Some(tree) = try_parse_bash(script).filter(|t| !t.root_node().has_error()) else {
+        return Vec::new();
+    };
+    let (mut nodes, mut stack) = (Vec::new(), vec![tree.root_node()]);
+    while let Some(node) = stack.pop() {
+        if matches!(node.kind(), "command" | "file_redirect") {
+            nodes.push(node);
+        }
+        let mut cursor = node.walk();
+        stack.extend(node.children(&mut cursor));
+    }
+    nodes.sort_by_key(Node::start_byte);
+
+    let (init, home_buf) = (
+        normalize_path_lexically(initial_cwd),
+        home.map(normalize_path_lexically),
+    );
+    let home = home_buf.as_deref();
+    let (mut cwd, mut refs) = (init.clone(), Vec::new());
+    for node in nodes {
+        let rel = !cwd.starts_with(&init);
+        if node.kind() == "file_redirect" {
+            let mut c = node.walk();
+            let ro = node
+                .children(&mut c)
+                .any(|n| !n.is_named() && n.utf8_text(script.as_bytes()) == Ok("<"));
+            if let Some((t, u)) = node
+                .child_by_field_name("destination")
+                .and_then(|d| decode_path_word(d, script, home))
+                && let Some(p) = resolve_path(&t, u, &cwd, home, rel)
+            {
+                record_ref(&mut refs, p, !ro);
+            }
+        } else {
+            extract_cmd_paths(node, script, &mut cwd, home, rel, &mut refs);
+        }
+    }
+    refs
+}
+
+fn extract_cmd_paths(
+    node: Node<'_>,
+    src: &str,
+    cwd: &mut PathBuf,
+    home: Option<&Path>,
+    rel: bool,
+    out: &mut Vec<ShellPathReference>,
+) {
+    const WRAPPERS: &[&str] = &["command", "nohup", "time", "env"];
+    const WRITES: &[&str] = &[
+        "mv", "rm", "rmdir", "touch", "mkdir", "tee", "chmod", "chown", "chgrp", "truncate",
+        "shred",
+    ];
+    let mut c = node.walk();
+    let words: Vec<Option<(String, bool)>> = node
+        .children(&mut c)
+        .filter(|n| n.is_named() && !is_non_arg_child(*n))
+        .map(|n| decode_path_word(n, src, home))
+        .filter(|w| w.as_ref().is_none_or(|(t, _)| !t.is_empty()))
+        .collect();
+    let mut cmd = words.as_slice();
+    while let Some(Some((w, _))) = cmd.first()
+        && WRAPPERS.contains(&executable_name(w).as_str())
+    {
+        let is_env = executable_name(w) == "env";
+        cmd = &cmd[1..];
+        let skip = cmd.iter().take_while(
+            |w| matches!(w, Some((t, _)) if t.starts_with('-') || (is_env && t.contains('='))),
+        );
+        let n = skip.count();
+        cmd = &cmd[n..];
+    }
+    let Some(Some((first, first_u))) = cmd.first() else {
+        return;
+    };
+    let exec = executable_name(first);
+    if (first.contains('/') || first.starts_with('~'))
+        && let Some(p) = resolve_path(first, *first_u, cwd, home, rel)
+    {
+        record_ref(out, p, false);
+    }
+    if exec == "cd" {
+        if let Some(Some((t, u))) = cmd[1..]
+            .iter()
+            .find(|w| w.as_ref().is_none_or(|(t, _)| !t.starts_with('-')))
+            && t != "-"
+            && !t.contains(['*', '?', '['])
+            && let Some(dir) = resolve_path(t, *u, cwd, home, true)
+        {
+            record_ref(out, dir.clone(), false);
+            *cwd = dir;
+        }
+        return;
+    }
+    let write_all = WRITES.contains(&exec.as_str())
+        || (exec == "sed"
+            && cmd[1..]
+                .iter()
+                .flatten()
+                .any(|(t, _)| t.starts_with("-i") || t.starts_with("--in-place")))
+        || (exec == "git"
+            && !is_read_only_git_invocation(
+                &cmd.iter()
+                    .map(|w| w.as_ref().map_or_else(String::new, |(t, _)| t.clone()))
+                    .collect::<Vec<_>>(),
+            ));
+    let dest_only = matches!(exec.as_str(), "cp" | "install" | "ln");
+    let paths: Vec<PathBuf> = cmd[1..]
+        .iter()
+        .flatten()
+        .filter_map(|(t, u)| resolve_path(t, *u, cwd, home, rel))
+        .collect();
+    let last = paths.len().saturating_sub(1);
+    for (i, p) in paths.into_iter().enumerate() {
+        record_ref(out, p, write_all || (dest_only && i == last && last > 0));
+    }
+}
+
+fn resolve_path(
+    raw_tok: &str,
+    tilde: bool,
+    cwd: &Path,
+    home: Option<&Path>,
+    rel: bool,
+) -> Option<PathBuf> {
+    let tok = if let Some((_, v)) = raw_tok
+        .starts_with("--")
+        .then(|| raw_tok.split_once('='))
+        .flatten()
+    {
+        v
+    } else if raw_tok.len() > 2
+        && raw_tok.as_bytes()[0] == b'-'
+        && raw_tok.as_bytes()[1].is_ascii_alphabetic()
+        && matches!(&raw_tok[2..], r if r.starts_with('/') || r.starts_with("~/") || r == "~")
+    {
+        &raw_tok[2..]
+    } else {
+        raw_tok
+    };
+    if tok.is_empty() || tok.starts_with('-') || tok.contains("://") {
+        return None;
+    }
+    let raw = if tilde
+        && let Some(p) = merry_core::host_paths::expand_home_tilde_path_with_home(tok, home)
+    {
+        p
+    } else if Path::new(tok).is_absolute() {
+        PathBuf::from(tok)
+    } else if rel || tok == ".." || tok.starts_with("../") || tok.starts_with("..\\") {
+        cwd.join(tok)
+    } else {
+        return None;
+    };
+    let is_glob = |s: &str| s.contains(['*', '?', '[']);
+    let had_glob = is_glob(&raw.to_string_lossy());
+    let prefix: PathBuf = raw
+        .components()
+        .take_while(|c| !matches!(c, Component::Normal(p) if is_glob(&p.to_string_lossy())))
+        .collect();
+    let norm = normalize_path_lexically(&prefix);
+    if (had_glob && home == Some(norm.as_path())) || !norm.is_absolute() || norm == Path::new("/") {
+        return None;
+    }
+    Some(norm)
+}
+
+fn record_ref(out: &mut Vec<ShellPathReference>, path: PathBuf, rw: bool) {
+    let access = if rw {
+        PathAccess::ReadWrite
+    } else {
+        PathAccess::ReadOnly
+    };
+    match out.iter_mut().find(|e| e.path == path) {
+        Some(e) if rw => e.access = PathAccess::ReadWrite,
+        Some(_) => {}
+        None => out.push(ShellPathReference { path, access }),
+    }
+}
+
+fn decode_path_word(node: Node<'_>, src: &str, home: Option<&Path>) -> Option<(String, bool)> {
+    let txt = |n: Node<'_>| n.utf8_text(src.as_bytes()).ok();
+    match node.kind() {
+        "command_name" => decode_path_word(node.named_child(0)?, src, home),
+        "word" | "number" => Some((txt(node)?.to_owned(), true)),
+        "string_content" => Some((txt(node)?.to_owned(), false)),
+        "raw_string" => Some((
+            txt(node)?
+                .strip_prefix('\'')?
+                .strip_suffix('\'')?
+                .to_owned(),
+            false,
+        )),
+        "simple_expansion" | "expansion" => match (txt(node)?, home) {
+            ("$HOME" | "${HOME}", Some(h)) => Some((h.to_string_lossy().into_owned(), true)),
+            _ => None,
+        },
+        "string" | "concatenation" => {
+            let concat = node.kind() == "concatenation";
+            let (mut out, mut unq) = (String::new(), false);
+            let mut c = node.walk();
+            for (i, ch) in node.children(&mut c).filter(Node::is_named).enumerate() {
+                let (part, pu) = decode_path_word(ch, src, home)?;
+                if i == 0 {
+                    unq = concat && pu;
+                }
+                out.push_str(&part);
+            }
+            Some((out, unq))
+        }
+        _ => None,
     }
 }

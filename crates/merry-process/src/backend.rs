@@ -778,7 +778,10 @@ impl PermissionedProcessRunnerFactory for UnrestrictedPermissionedProcessRunnerF
             let merry_runtime::RequestedCapability::Path(requested) = capability else {
                 return false;
             };
-            let raw = std::path::Path::new(requested.path());
+            let expanded_tilde = merry_core::host_paths::expand_home_tilde_path(requested.path());
+            let raw = expanded_tilde
+                .as_deref()
+                .unwrap_or_else(|| std::path::Path::new(requested.path()));
             let materialized = if raw.is_absolute() {
                 raw.to_path_buf()
             } else if let Some(root) = &self.cwd_root {

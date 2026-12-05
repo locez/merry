@@ -312,7 +312,10 @@ pub(in crate::runtime::tests) struct RecordingPermissionedProcessRunnerFactory {
     pub(in crate::runtime::tests) runner: Arc<dyn ProcessRunner>,
     pub(in crate::runtime::tests) calls: Arc<AtomicUsize>,
     pub(in crate::runtime::tests) observed_network_requests: Arc<StdMutex<Vec<bool>>>,
+    pub(in crate::runtime::tests) observed_requests: Arc<StdMutex<Vec<crate::PermissionRequest>>>,
     pub(in crate::runtime::tests) capabilities_satisfied: Arc<AtomicBool>,
+    pub(in crate::runtime::tests) inferred_paths: Vec<crate::RequestedPathCapability>,
+    pub(in crate::runtime::tests) sandboxed: bool,
 }
 
 impl RecordingPermissionedProcessRunnerFactory {
@@ -321,8 +324,22 @@ impl RecordingPermissionedProcessRunnerFactory {
             runner,
             calls: Arc::new(AtomicUsize::new(0)),
             observed_network_requests: Arc::new(StdMutex::new(Vec::new())),
+            observed_requests: Arc::new(StdMutex::new(Vec::new())),
             capabilities_satisfied: Arc::new(AtomicBool::new(false)),
+            inferred_paths: Vec::new(),
+            sandboxed: false,
         }
+    }
+
+    #[cfg(feature = "bash-ast")]
+    pub(in crate::runtime::tests) fn with_preflight(
+        mut self,
+        paths: Vec<crate::RequestedPathCapability>,
+        sandboxed: bool,
+    ) -> Self {
+        self.inferred_paths = paths;
+        self.sandboxed = sandboxed;
+        self
     }
 
     #[cfg(feature = "bash-ast")]
@@ -351,12 +368,24 @@ impl PermissionedProcessRunnerFactory for RecordingPermissionedProcessRunnerFact
         Ok(self.capabilities_satisfied.load(Ordering::SeqCst))
     }
 
+    fn infer_missing_path_capabilities(
+        &self,
+        _intent: &ProcessActionIntent,
+    ) -> Result<Vec<crate::RequestedPathCapability>, ProcessRunnerError> {
+        Ok(self.inferred_paths.clone())
+    }
+
+    fn enforces_filesystem_sandbox(&self) -> bool {
+        self.sandboxed
+    }
+
     fn runner_for(&self, request: &crate::PermissionRequest) -> Arc<dyn ProcessRunner> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.observed_network_requests
             .lock()
             .expect("observed permission requests mutex should not be poisoned")
             .push(request.requests_network());
+        self.observed_requests.lock().unwrap().push(request.clone());
         Arc::clone(&self.runner)
     }
 }

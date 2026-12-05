@@ -395,6 +395,31 @@ pub fn strip_home_tilde_prefix(value: &str) -> Option<&str> {
         .or_else(|| value.strip_prefix("~\\"))
 }
 
+/// Expands `~`, `~/...`, or `~\...` against an explicit `home` directory.
+#[must_use]
+pub fn expand_home_tilde_path_with_home(value: &str, home: Option<&Path>) -> Option<PathBuf> {
+    let home = home?;
+    let suffix = if value == "~" {
+        ""
+    } else {
+        strip_home_tilde_prefix(value)?
+    };
+    Some(if suffix.is_empty() {
+        home.to_path_buf()
+    } else {
+        home.join(suffix)
+    })
+}
+
+/// Expands `~`, `~/...`, or `~\...` against [`user_home_dir`].
+#[must_use]
+pub fn expand_home_tilde_path(value: &str) -> Option<PathBuf> {
+    (value == "~" || strip_home_tilde_prefix(value).is_some())
+        .then(user_home_dir)
+        .flatten()
+        .and_then(|h| expand_home_tilde_path_with_home(value, Some(&h)))
+}
+
 /// Returns whether `path` is an absolute path without `.` or `..` components.
 ///
 /// Accepts Windows drive/UNC prefixes (`Component::Prefix`) alongside
@@ -905,5 +930,25 @@ mod tests {
 
         assert!(policy.is_denied_for_read(&secret_in_memory));
         assert!(policy.is_denied_for_write(&secret_in_memory));
+    }
+
+    #[test]
+    fn expand_home_tilde_path_with_home_handles_user_home_only() {
+        let h = PathBuf::from("/h");
+        for (inp, want) in [
+            ("~", Some("/h")),
+            ("~/", Some("/h")),
+            ("~/.cfg/a", Some("/h/.cfg/a")),
+            ("~\\a\\b", Some("/h/a\\b")),
+            ("~bob/.ssh", None),
+            ("rel/p", None),
+            ("/etc/hosts", None),
+        ] {
+            assert_eq!(
+                expand_home_tilde_path_with_home(inp, Some(&h)),
+                want.map(PathBuf::from)
+            );
+        }
+        assert_eq!(expand_home_tilde_path_with_home("~/.cfg", None), None);
     }
 }

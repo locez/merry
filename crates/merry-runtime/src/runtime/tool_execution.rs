@@ -14,6 +14,7 @@ use crate::{
             HighRiskActionReview, ToolPermissionReviewOutcome,
             execute_permission_request_tool_call, execute_process_permission_request_tool_call,
             review_process_action, review_tool_permission_requirement,
+            try_execute_inferred_external_path_request,
         },
         plan_tool_execution::execute_plan_or_todo_tool_call,
         process_execution::execute_admitted_process_action,
@@ -318,6 +319,17 @@ pub(super) async fn execute_tool_call_with_active_permit(
             mut admission,
             review_triggers,
         } => {
+            if let Some(events) = try_execute_inferred_external_path_request(
+                inner,
+                &pending,
+                &proposal,
+                context.clone(),
+                plan_mode_active,
+            )
+            .await?
+            {
+                return Ok(events);
+            }
             if !review_triggers.is_empty() {
                 match review_process_action(inner, &pending, &proposal, &context, review_triggers)
                     .await?
@@ -575,7 +587,7 @@ async fn resolve_policy_denial(
     Ok(events)
 }
 
-async fn resolve_plan_mode_read_only_denial(
+pub(super) async fn resolve_plan_mode_read_only_denial(
     inner: &RuntimeInner,
     pending: &PendingToolCall,
 ) -> Result<Vec<RuntimeJournalEvent>, RuntimeError> {

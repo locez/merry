@@ -173,12 +173,22 @@ fn approval_event() -> ModelEvent {
 #[derive(Clone)]
 struct CountingAdmission {
     calls: Arc<AtomicUsize>,
+    scope: merry_core::ApprovalScope,
 }
 
 impl CountingAdmission {
     fn approving() -> Self {
         Self {
             calls: Arc::new(AtomicUsize::new(0)),
+            scope: merry_core::ApprovalScope::Once,
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn approving_session() -> Self {
+        Self {
+            calls: Arc::new(AtomicUsize::new(0)),
+            scope: merry_core::ApprovalScope::Session,
         }
     }
 
@@ -195,7 +205,10 @@ impl PermissionAdmissionSource for CountingAdmission {
     ) -> PermissionAdmissionFuture<'a> {
         Box::pin(async move {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            Ok(PermissionAdmissionDecision::approved("host approved"))
+            Ok(PermissionAdmissionDecision::approved_with_scope(
+                self.scope,
+                "host approved",
+            ))
         })
     }
 }
@@ -442,4 +455,70 @@ async fn parent_builder_passes_fully_trusted_to_a_real_child_runtime() {
 
     assert!(approval.recorded_requests().is_empty());
     assert!(primary.recorded_requests().len() >= 3);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "current_thread")]
+async fn sandboxed_run_process_auto_preflights_external_path_and_reuses_session_grant() {
+    if merry_process::probe_workspace_sandbox().is_err() {
+        return;
+    }
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+    std::fs::create_dir_all(&root).unwrap();
+    let temp = tempfile::tempdir_in(std::fs::canonicalize(&root).unwrap()).unwrap();
+    let (ws, ext) = (temp.path().join("w"), temp.path().join("e/n.txt"));
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(ext.parent().unwrap()).unwrap();
+    std::fs::write(&ext, "outside-workspace-ok\n").unwrap();
+    let cmd = format!("cat {}", ext.display());
+    let turn = |id: &str| {
+        let args = ToolArguments::try_from(json!({"command": cmd, "cwd": "."})).unwrap();
+        let c = ModelToolCall::new(
+            ModelToolCallId::new(id).unwrap(),
+            ToolName::new("run_process").unwrap(),
+            args,
+        );
+        vec![Ok(ModelEvent::Completed {
+            response: ModelResponse::new(
+                vec![ModelOutput::tool_call(c)],
+                FinishReason::ToolCalls,
+                None,
+            ),
+        })]
+    };
+    let primary = Arc::new(FakeModelProvider::new_turns(vec![
+        turn("e1"),
+        turn("e2"),
+        vec![Ok(completed_text("done"))],
+    ]));
+    let approver = CountingAdmission::approving_session();
+    let be = merry_process::LocalProcessBackend::sandboxed(&ws, Default::default()).unwrap();
+    let rt = CodingRuntimeBuilder::new(CodingRuntimeInput::new(
+        SessionId::new("ext-pf").unwrap(),
+        &ws,
+        primary.clone(),
+        ModelName::new("m").unwrap(),
+        Arc::new(be),
+    ))
+    .permission_policy(CodingPermissionPolicy::host_decision_only(Arc::new(
+        approver.clone(),
+    )))
+    .build()
+    .unwrap();
+    let res = rt
+        .runtime()
+        .run_agent_loop(
+            StepInput::user_text("Read").unwrap(),
+            StepContext::default(),
+            AgentLoopConfig::new(4).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (res.status(), approver.calls()),
+        (&AgentLoopStatus::Completed, 1)
+    );
+    let reqs = primary.recorded_requests();
+    assert!(format!("{:?}", reqs[1].continuations()).contains("outside-workspace-ok"));
+    assert!(format!("{:?}", reqs[2].continuations()).contains("outside-workspace-ok"));
 }

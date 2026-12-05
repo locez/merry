@@ -493,6 +493,23 @@ impl PermissionRequest {
         }
     }
 
+    /// Appends inferred external path capabilities not already covered by an existing path entry.
+    pub(crate) fn extend_requested_paths(&mut self, paths: Vec<RequestedPathCapability>) {
+        for cand in paths {
+            let cp = std::path::Path::new(cand.path());
+            let covered = self.requested.iter().any(|e| match e {
+                RequestedCapability::Path(p) => {
+                    cp.starts_with(p.path())
+                        && (p.access() == cand.access() || p.access() == PathAccess::ReadWrite)
+                }
+                _ => false,
+            });
+            if !covered {
+                self.requested.push(RequestedCapability::Path(cand));
+            }
+        }
+    }
+
     #[must_use]
     pub fn tool_call_id(&self) -> &merry_core::ToolCallId {
         &self.tool_call_id

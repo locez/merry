@@ -130,11 +130,20 @@ pub(super) async fn execute_admitted_process_action(
         permission_profile_id,
         &output,
     );
+    let sandboxed = permission_profile_id != ProcessPermissionProfileId::LOCAL_WORKSPACE_HOST
+        && inner
+            .process_lanes
+            .read()
+            .await
+            .permissioned_runner_factory
+            .as_ref()
+            .is_some_and(|factory| factory.enforces_filesystem_sandbox());
     let content = output::result_content(
         &intent,
         &output,
         permission_profile_id,
         permission_review.as_ref(),
+        sandboxed,
     );
     let status = if output.ok() {
         ToolCallResultStatus::Succeeded

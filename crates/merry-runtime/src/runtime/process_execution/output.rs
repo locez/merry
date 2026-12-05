@@ -20,19 +20,23 @@ pub(super) fn result_content(
     output: &ProcessRunnerOutput,
     permission_profile_id: ProcessPermissionProfileId,
     permission_review: Option<&PermissionAdmissionReview>,
+    sandboxed: bool,
 ) -> ToolResultContent {
     ToolResultContent::from(full_output(
         intent,
         output,
         permission_profile_id,
         permission_review,
+        sandboxed,
     ))
-    .with_model(ToolOutput::text(render_process_model_text(output)))
+    .with_model(ToolOutput::text(render_process_model_text(
+        output, sandboxed,
+    )))
 }
 
 #[cfg(test)]
 fn model_text(output: &ProcessRunnerOutput) -> String {
-    render_process_model_text(output)
+    render_process_model_text(output, false)
 }
 
 fn full_output(
@@ -40,9 +44,10 @@ fn full_output(
     output: &ProcessRunnerOutput,
     permission_profile_id: ProcessPermissionProfileId,
     permission_review: Option<&PermissionAdmissionReview>,
+    sandboxed: bool,
 ) -> ToolOutput {
     let shell_input = shell_process_input(intent);
-    let recovery = recovery_guidance_for_output(output);
+    let recovery = recovery_guidance_for_output(output, sandboxed);
     let truncated = output.stdout_truncated() || output.stderr_truncated();
     let truncation = truncated.then(|| ProcessTruncationRecord {
         kind: "process_output_truncated",
@@ -205,6 +210,18 @@ mod tests {
             model_text(&output),
             "exit 2\nstdout:\npartial\nstderr:\ninvalid syntax\n"
         );
+        assert!(!render_process_model_text(&output, true).contains("permissions.paths"));
+        let eperm = ProcessRunnerOutput::new(
+            &intent(),
+            ProcessExitStatus::Exited(1),
+            "",
+            false,
+            "Permission denied\n",
+            false,
+        )
+        .expect("output");
+        assert!(!render_process_model_text(&eperm, false).contains("permissions.paths"));
+        assert!(render_process_model_text(&eperm, true).contains("permissions.paths"));
     }
 
     #[test]
@@ -361,6 +378,7 @@ mod tests {
             &exited,
             crate::ProcessPermissionProfileId::READ_ONLY,
             None,
+            false,
         );
         let sanitized = crate::process::sanitize_process_output_for_journal(content.full());
         assert!(!sanitized.as_str().contains("permission_profile_id"));
@@ -386,6 +404,7 @@ mod tests {
             &running,
             crate::ProcessPermissionProfileId::READ_ONLY,
             None,
+            false,
         );
         assert_eq!(
             crate::process::derived_process_model_text(running_content.full().as_str()),

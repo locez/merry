@@ -62,6 +62,16 @@ fn unrestricted_backend_keeps_product_private_paths_protected_while_leaving_conf
         !factory.targets_protected_metadata(&path_request(&external.join("notes.txt"), "rw")),
         "ordinary external paths are not protected metadata"
     );
+    assert!(!factory.enforces_filesystem_sandbox());
+    let req = path_request(&external.join("notes.txt"), "ro");
+    if let merry_runtime::PermissionedAction::Process(intent) = req.action() {
+        assert!(
+            factory
+                .infer_missing_path_capabilities(intent)
+                .unwrap()
+                .is_empty()
+        );
+    }
 }
 
 #[test]

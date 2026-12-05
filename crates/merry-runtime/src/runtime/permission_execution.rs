@@ -1,5 +1,6 @@
 use super::RuntimeInner;
 use super::process_execution::{ProcessExecutionAdmission, execute_admitted_process_action};
+use super::tool_execution::resolve_plan_mode_read_only_denial;
 use crate::{
     ActionProposal, ActionReviewTrigger, PathAccessRule, PathAccessRuleSource, ProcessActionIntent,
     ProcessPathGrant, ProcessPathGrantConstraint, ProcessPermissionProfileId, RequestedCapability,
@@ -70,7 +71,7 @@ pub(super) async fn execute_process_permission_request_tool_call(
         let session = inner.session.lock().await;
         session.permission_review_context_snapshot()?
     };
-    let request =
+    let mut request =
         match permission_request_from_process_call(pending, intent.clone(), review_context) {
             Ok(request) => request,
             Err(error) => {
@@ -91,8 +92,74 @@ pub(super) async fn execute_process_permission_request_tool_call(
             }
         };
 
+    request.extend_requested_paths(infer_missing_paths_for_review(inner, intent).await);
+
     execute_permissioned_process_request(inner, pending, request, context, attribute_plan_effect)
         .await
+}
+
+async fn infer_missing_paths_for_review(
+    inner: &RuntimeInner,
+    intent: &ProcessActionIntent,
+) -> Vec<crate::RequestedPathCapability> {
+    let mode = *inner.permissions.review_mode.read().await;
+    if mode.is_fully_trusted() || mode.is_deny_all() {
+        return Vec::new();
+    }
+    inner
+        .process_lanes
+        .read()
+        .await
+        .permissioned_runner_factory
+        .as_ref()
+        .and_then(|f| f.infer_missing_path_capabilities(intent).ok())
+        .unwrap_or_default()
+}
+
+pub(super) async fn try_execute_inferred_external_path_request(
+    inner: &Arc<RuntimeInner>,
+    pending: &PendingToolCall,
+    proposal: &ActionProposal,
+    context: ToolExecutionContext,
+    plan_mode_active: bool,
+) -> Result<Option<Vec<RuntimeJournalEvent>>, RuntimeError> {
+    let ActionProposalEvidence::ProcessAction(intent) = proposal.evidence() else {
+        return Ok(None);
+    };
+    let inferred = infer_missing_paths_for_review(inner, intent).await;
+    if inferred.is_empty() {
+        return Ok(None);
+    }
+    if plan_mode_active
+        && inferred
+            .iter()
+            .any(|p| p.access() == crate::PathAccess::ReadWrite)
+    {
+        return resolve_plan_mode_read_only_denial(inner, pending)
+            .await
+            .map(Some);
+    }
+    let review_context = inner
+        .session
+        .lock()
+        .await
+        .permission_review_context_snapshot()?;
+    let requested = inferred
+        .into_iter()
+        .map(RequestedCapability::Path)
+        .collect();
+    let Ok(request) = PermissionRequest::new(
+        pending,
+        Some("Command references path(s) outside the workspace sandbox".to_owned()),
+        requested,
+        PermissionedAction::Process(intent.clone()),
+        review_context,
+    ) else {
+        return Ok(None);
+    };
+    execute_permissioned_process_request(inner, pending, request, context, false)
+        .await
+        .map(Some)
 }
 
 async fn execute_permissioned_process_request(

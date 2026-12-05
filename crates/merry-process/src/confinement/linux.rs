@@ -49,7 +49,7 @@ pub(super) fn ensure_required_paths_exist(
     Ok(())
 }
 
-fn safe_existing_parent_for_landlock(
+pub(crate) fn safe_existing_parent_for_landlock(
     target: &Path,
     environment: &WorkspaceProcessEnvironment,
     path_rules: &[PathAccessRule],

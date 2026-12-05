@@ -7,7 +7,8 @@ use merry_runtime::{
     PreparedProcessPermission, ProcessActionIntent, ProcessPathGrant, ProcessPathGrantConstraint,
     ProcessRunner, ProcessRunnerError, ProcessSessionPermissionSnapshot,
     ProcessSessionPermissionView, ProcessSessionPermissions, RequestedCapability,
-    SessionPermissionedProcessRunnerFactory, WorkspaceAccessPolicy,
+    RequestedPathCapability, SessionPermissionedProcessRunnerFactory, ShellPathReference,
+    WorkspaceAccessPolicy,
 };
 use std::{
     path::{Path, PathBuf},
@@ -277,7 +278,11 @@ impl WorkspaceProcessRunnerFactory {
             let RequestedCapability::Path(requested) = capability else {
                 continue;
             };
-            let path = materialize_requested_path(&self.cwd_root, requested.path());
+            let path = materialize_requested_path(
+                &self.cwd_root,
+                self.environment.home_path(),
+                requested.path(),
+            );
             let effective_access =
                 effective_requested_path_access(policy, &path, requested.access(), snapshot)?;
             let rule = PathAccessRule::new(
@@ -328,12 +333,7 @@ impl WorkspaceProcessRunnerFactory {
         let integrations = self.requested_host_integrations_for_request(request);
         self.validate_denied_host_integrations(&integrations)?;
         environment.validate_requested_host_integrations(&integrations)?;
-        let snapshot = self
-            .session_permissions
-            .as_ref()
-            .map(ProcessSessionPermissionView::snapshot)
-            .transpose()?
-            .unwrap_or_default();
+        let snapshot = self.session_snapshot()?;
         let policy = self.access_policy();
         let mut path_rules = self.path_rules.clone();
         path_rules.extend(snapshot.path_rules().iter().cloned());
@@ -396,6 +396,86 @@ impl WorkspaceProcessRunnerFactory {
         Ok(())
     }
 
+    fn session_snapshot(&self) -> Result<ProcessSessionPermissionSnapshot, ProcessRunnerError> {
+        Ok(self
+            .session_permissions
+            .as_ref()
+            .map(ProcessSessionPermissionView::snapshot)
+            .transpose()?
+            .unwrap_or_default())
+    }
+
+    pub(crate) fn missing_external_path_capabilities(
+        &self,
+        references: &[ShellPathReference],
+    ) -> Result<Vec<RequestedPathCapability>, ProcessRunnerError> {
+        if references.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (snapshot, policy) = (self.session_snapshot()?, self.access_policy());
+        let needs_review = |resolved: &Path, access: PathAccess| {
+            let eval = policy.evaluate_path(resolved, access, Some(&snapshot), &[]);
+            eval.decision == PathAccessDecision::RequireReview
+                && (eval.protected_target
+                    || !crate::confinement::is_os_baseline_path(
+                        resolved,
+                        access,
+                        self.environment.temporary_directory(),
+                    ))
+        };
+        #[cfg(target_os = "linux")]
+        let rules: Vec<_> = self
+            .path_rules
+            .iter()
+            .chain(snapshot.path_rules())
+            .cloned()
+            .collect();
+
+        let mut inferred: Vec<(PathBuf, PathAccess)> = Vec::new();
+        for r in references {
+            let resolved = resolve_host_path(&r.path);
+            if !needs_review(&resolved, r.access) {
+                continue;
+            }
+            let target = if resolved.exists() {
+                r.path.clone()
+            } else if r.access == PathAccess::ReadWrite {
+                #[cfg(target_os = "linux")]
+                let Some(t) = crate::confinement::safe_existing_parent_for_landlock(
+                    &resolved,
+                    &self.environment,
+                    &rules,
+                    true,
+                )
+                .filter(|p| needs_review(p, PathAccess::ReadWrite)) else {
+                    continue;
+                };
+                #[cfg(not(target_os = "linux"))]
+                let Some(t) = resolved
+                    .parent()
+                    .filter(|p| *p != Path::new("/") && p.is_dir())
+                    .map(|_| r.path.clone())
+                else {
+                    continue;
+                };
+                t
+            } else {
+                continue;
+            };
+            if let Some((_, a)) = inferred.iter_mut().find(|(p, _)| p == &target) {
+                if r.access == PathAccess::ReadWrite {
+                    *a = PathAccess::ReadWrite;
+                }
+            } else {
+                inferred.push((target, r.access));
+            }
+        }
+        Ok(inferred
+            .into_iter()
+            .filter_map(|(p, a)| RequestedPathCapability::new(p.to_str()?.to_owned(), a).ok())
+            .collect())
+    }
+
     fn validate_denied_host_integrations(
         &self,
         requested: &[HostIntegration],
@@ -423,12 +503,7 @@ impl PermissionedProcessRunnerFactory for WorkspaceProcessRunnerFactory {
     ) -> Result<bool, ProcessRunnerError> {
         self.validate_network_request(request)?;
         let environment = self.environment.validate_for_workspace(&self.cwd_root)?;
-        let snapshot = self
-            .session_permissions
-            .as_ref()
-            .map(ProcessSessionPermissionView::snapshot)
-            .transpose()?
-            .unwrap_or_default();
+        let snapshot = self.session_snapshot()?;
 
         let requested_integrations = self.requested_host_integrations_for_request(request);
         self.validate_denied_host_integrations(&requested_integrations)?;
@@ -459,7 +534,11 @@ impl PermissionedProcessRunnerFactory for WorkspaceProcessRunnerFactory {
                 }
                 RequestedCapability::HostIntegration(_) => true,
                 RequestedCapability::Path(requested) => {
-                    let path = materialize_requested_path(&self.cwd_root, requested.path());
+                    let path = materialize_requested_path(
+                        &self.cwd_root,
+                        self.environment.home_path(),
+                        requested.path(),
+                    );
                     policy
                         .evaluate_directory_grant(&path, requested.access(), Some(&snapshot), &[])
                         .decision
@@ -479,9 +558,29 @@ impl PermissionedProcessRunnerFactory for WorkspaceProcessRunnerFactory {
             let RequestedCapability::Path(requested) = capability else {
                 return false;
             };
-            let path = materialize_requested_path(&self.cwd_root, requested.path());
+            let path = materialize_requested_path(
+                &self.cwd_root,
+                self.environment.home_path(),
+                requested.path(),
+            );
             policy.is_protected_target(&path, requested.access())
         })
+    }
+
+    fn infer_missing_path_capabilities(
+        &self,
+        intent: &ProcessActionIntent,
+    ) -> Result<Vec<RequestedPathCapability>, ProcessRunnerError> {
+        let references = merry_runtime::extract_shell_path_references(
+            intent,
+            &self.cwd_root,
+            Some(self.environment.home_path()),
+        );
+        self.missing_external_path_capabilities(&references)
+    }
+
+    fn enforces_filesystem_sandbox(&self) -> bool {
+        true
     }
 
     fn runner_for(&self, request: &PermissionRequest) -> Arc<dyn ProcessRunner> {
@@ -497,7 +596,11 @@ impl PermissionedProcessRunnerFactory for WorkspaceProcessRunnerFactory {
     }
 }
 
-fn materialize_requested_path(root: &Path, requested: &str) -> PathBuf {
+fn materialize_requested_path(root: &Path, home: &Path, requested: &str) -> PathBuf {
+    if let Some(p) = merry_core::host_paths::expand_home_tilde_path_with_home(requested, Some(home))
+    {
+        return p;
+    }
     let path = Path::new(requested);
     if path.is_absolute() {
         path.to_path_buf()

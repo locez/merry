@@ -636,6 +636,17 @@ impl<Factory: PermissionedProcessRunnerFactory> PermissionedProcessRunnerFactory
         self.backend.targets_protected_metadata(request)
     }
 
+    fn infer_missing_path_capabilities(
+        &self,
+        intent: &ProcessActionIntent,
+    ) -> Result<Vec<crate::RequestedPathCapability>, ProcessRunnerError> {
+        self.backend.infer_missing_path_capabilities(intent)
+    }
+
+    fn enforces_filesystem_sandbox(&self) -> bool {
+        self.backend.enforces_filesystem_sandbox()
+    }
+
     fn runner_for(&self, request: &PermissionRequest) -> Arc<dyn ProcessRunner> {
         self.runner_for_decision(request, ApprovalScope::Once)
     }

@@ -27,9 +27,16 @@ use crate::process_runner::{WorkspaceProcessEnvironment, process_current_dir};
 use crate::resolve_host_path;
 
 mod browser;
+mod os_baseline;
 mod seatbelt;
 
 pub use browser::BrowserSandboxProfile;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::safe_existing_parent_for_landlock;
+#[cfg(target_os = "macos")]
+use os_baseline::MACOS_READ_ONLY_DIRECTORIES;
+pub(crate) use os_baseline::is_os_baseline_path;
+use os_baseline::{READ_ONLY_DIRECTORIES, READ_ONLY_FILES, READ_WRITE_DIRECTORIES};
 
 pub(crate) async fn spawn_sandboxed_browser(
     executable: &Path,
@@ -51,53 +58,6 @@ const STDIN_POLICY_SENTINEL: &str = "stdin";
 const SETUP_EXIT_CODE: i32 = 126;
 
 static SELF_EXEC_HELPER_REGISTERED: AtomicBool = AtomicBool::new(false);
-
-const READ_ONLY_DIRECTORIES: &[&str] = &[
-    "/usr",
-    "/bin",
-    "/sbin",
-    "/lib",
-    "/lib64",
-    "/opt",
-    "/nix/store",
-    "/nix/var/nix/profiles",
-    "/run/current-system/sw",
-    "/home/linuxbrew/.linuxbrew",
-    "/proc",
-    "/sys",
-    "/etc/ld.so.conf.d",
-    "/etc/ssl",
-    "/etc/ca-certificates",
-    "/etc/pki",
-    "/etc/alternatives",
-];
-
-const READ_ONLY_FILES: &[&str] = &[
-    "/etc/ld.so.cache",
-    "/etc/ld.so.conf",
-    "/etc/resolv.conf",
-    "/etc/hosts",
-    "/etc/nsswitch.conf",
-    "/etc/protocols",
-    "/etc/services",
-    "/etc/gai.conf",
-    "/etc/mime.types",
-    "/etc/passwd",
-    "/etc/group",
-    "/etc/localtime",
-    "/etc/gitconfig",
-];
-
-const READ_WRITE_DIRECTORIES: &[&str] = &["/tmp", "/var/tmp", "/dev", "/dev/shm", "/dev/pts"];
-
-#[cfg(target_os = "macos")]
-const MACOS_READ_ONLY_DIRECTORIES: &[&str] = &[
-    "/System",
-    "/Library",
-    "/private/etc",
-    "/private/var/select",
-    "/Applications/Xcode.app",
-];
 
 /// One command plus the confinement the helper applies before `exec`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

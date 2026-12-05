@@ -134,3 +134,52 @@ fn tree_sitter_bash_analysis_detects_env_injection_and_ignores_comments_or_quote
         );
     }
 }
+
+#[test]
+fn extract_shell_path_references_handles_home_external_globs_and_access_levels() {
+    use crate::{PathAccess as A, ShellPathReference as R, extract_shell_path_references};
+    use std::path::{Path, PathBuf};
+    const RO: A = A::ReadOnly;
+    const RW: A = A::ReadWrite;
+
+    let (ws, home) = (Path::new("/h/w/m"), Path::new("/h"));
+    let cases: &[(&str, &[(&str, A)])] = &[
+        (
+            "cat ~/.cfg/g $HOME/.z \"${HOME}/a b\"",
+            &[("/h/.cfg/g", RO), ("/h/.z", RO), ("/h/a b", RO)],
+        ),
+        (
+            "diff --cfg=/o/c -C/s/r ../../sib/f",
+            &[("/o/c", RO), ("/s/r", RO), ("/h/sib/f", RO)],
+        ),
+        ("echo '$HOME/.s' '~/.s' https://x.io/a $X/f", &[]),
+        ("ls ~/.cfg/g/*.c", &[("/h/.cfg/g", RO)]),
+        ("ls ~/*", &[]),
+        ("echo hi > ~/.cfg/out", &[("/h/.cfg/out", RW)]),
+        (
+            "cp ~/.cfg/a ~/.cfg/b",
+            &[("/h/.cfg/a", RO), ("/h/.cfg/b", RW)],
+        ),
+        ("sed -i 's/a/b/' ~/.cfg/c", &[("/h/.cfg/c", RW)]),
+        ("git -C /o/r status", &[("/o/r", RO)]),
+        (
+            "git -C /o/r status && git -C /o/r checkout main",
+            &[("/o/r", RW)],
+        ),
+        (
+            "cd ~/.cfg/nv && cat init.lua",
+            &[("/h/.cfg/nv", RO), ("/h/.cfg/nv/init.lua", RO)],
+        ),
+    ];
+    for (cmd, want) in cases {
+        let got = extract_shell_path_references(&intent_for(&["bash", "-lc", cmd]), ws, Some(home));
+        let want: Vec<_> = want
+            .iter()
+            .map(|(p, a)| R {
+                path: PathBuf::from(p),
+                access: *a,
+            })
+            .collect();
+        assert_eq!(got, want, "cmd: {cmd}");
+    }
+}

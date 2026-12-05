@@ -116,7 +116,10 @@ pub(crate) fn validate_workspace_path_argument(
         ));
     }
 
-    let requested = Path::new(raw_path);
+    let expanded_tilde = merry_core::host_paths::expand_home_tilde_path(raw_path);
+    let requested = expanded_tilde
+        .as_deref()
+        .unwrap_or_else(|| Path::new(raw_path));
     let (anchored, relative_text, clamp) = if requested.is_absolute() {
         match strip_workspace_root(requested, workspace_root)? {
             Some(stripped) => (None, Cow::Owned(stripped), false),

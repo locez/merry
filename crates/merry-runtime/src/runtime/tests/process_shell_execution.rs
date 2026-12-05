@@ -307,3 +307,125 @@ async fn read_only_shell_process_runner_failure_keeps_pending_without_output() {
             .is_none()
     );
 }
+
+async fn exec_proc(
+    rt: &crate::Runtime,
+    id: &str,
+    cmd: &str,
+    net: bool,
+) -> merry_core::ToolCallResult {
+    use crate::runtime::tests::support::common::RuntimeSessionStateTestExt;
+    use merry_core::{PendingToolCall, ToolCallArguments, ToolCallId, ToolName};
+    let mut args = json!({"command": cmd, "cwd": "."});
+    if net {
+        args["permissions"] = json!({"network": true});
+    }
+    let c = PendingToolCall::new(
+        ToolCallId::new(id).unwrap(),
+        ToolName::new("run_process").unwrap(),
+        ToolCallArguments::try_from(args).unwrap(),
+    );
+    rt.inner
+        .session
+        .lock()
+        .await
+        .record_test_tool_call_pending(c.clone())
+        .unwrap();
+    let ev = rt
+        .execute_tool_call(c.id(), ToolExecutionContext::default())
+        .await
+        .unwrap();
+    resolved_tool_result(&ev).clone()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn run_process_preflight_escalates_merges_and_respects_plan_and_trust_boundaries() {
+    use crate::{
+        AcceptedLocalWorkspaceProcessAdmission as LocalAdm, PathAccess as A,
+        PermissionReviewMode as M,
+        RequestedCapability::Path as CapPath,
+        RequestedPathCapability as PathCap, Runtime, process_command_tool,
+        runtime::tests::support::{common::session_id, process::*},
+    };
+    use merry_core::{ToolCallResultStatus as S, ToolName};
+
+    let mk = |paths: &[(&str, A)], mode: M, err: Option<&str>| {
+        let base = Arc::new(err.map_or_else(FakeProcessRunner::succeeding, |e| {
+            FakeProcessRunner::with_response(FakeProcessRunnerResponse::Failure {
+                stdout_text: String::new(),
+                stdout_truncated: false,
+                stderr_text: e.into(),
+                stderr_truncated: false,
+            })
+        }));
+        let caps = paths
+            .iter()
+            .map(|(p, a)| PathCap::new((*p).into(), *a).unwrap())
+            .collect();
+        let fac = Arc::new(
+            RecordingPermissionedProcessRunnerFactory::new(Arc::new(
+                FakeProcessRunner::succeeding(),
+            ))
+            .with_preflight(caps, true),
+        );
+        let adm = Arc::new(StaticPermissionAdmissionSource::approving());
+        let rt = Runtime::builder(session_id("pf"))
+            .register_tool(
+                process_command_tool(ToolName::new("run_process").unwrap(), "R").unwrap(),
+            )
+            .allow_read_only_shell_process_actions(base.clone())
+            .allow_accepted_local_workspace_process_actions(
+                LocalAdm::accept_local_workspace(),
+                base.clone(),
+            )
+            .permissioned_process_runner_factory(fac.clone())
+            .permission_admission_source(adm.clone())
+            .permission_review_mode(mode)
+            .build()
+            .unwrap();
+        (rt, base, fac, adm)
+    };
+
+    let p = "/h/.cfg/a.toml";
+    let (rt, base, fac, adm) = mk(&[(p, A::ReadOnly)], M::HostDecisionOnly, None);
+    let r1 = exec_proc(&rt, "c1", "cat ~/.cfg/a.toml", false).await;
+    assert_eq!(r1.status(), S::Succeeded);
+    assert_eq!(
+        (base.call_count(), fac.call_count(), adm.call_count()),
+        (0, 1, 1)
+    );
+
+    let (rt2, _, fac2, _) = mk(&[(p, A::ReadOnly)], M::HostDecisionOnly, None);
+    let r2 = exec_proc(&rt2, "c2", "git -C ~/.cfg fetch", true).await;
+    let req2 = fac2.observed_requests.lock().unwrap()[0].clone();
+    assert!(r2.status() == S::Succeeded && req2.requests_network());
+    assert!(
+        req2.requested()
+            .iter()
+            .any(|c| matches!(c, CapPath(x) if x.path() == p))
+    );
+
+    let (plan_rt, _, _, plan_adm) = mk(&[(p, A::ReadWrite)], M::HostDecisionOnly, None);
+    plan_rt.set_plan_mode(true, true).await.unwrap();
+    let r3 = exec_proc(&plan_rt, "c3", &format!("cat {p}"), false).await;
+    assert_eq!(
+        (r3.diagnostic().unwrap().code(), plan_adm.call_count()),
+        ("plan_mode_read_only", 0)
+    );
+
+    let (tr_rt, tr_base, tr_fac, _) = mk(
+        &[("/h/out", A::ReadWrite)],
+        M::FullyTrusted,
+        Some("Permission denied\n"),
+    );
+    let r4 = exec_proc(&tr_rt, "c4", "echo x > /h/out", false).await;
+    assert_eq!(
+        (r4.status(), tr_base.call_count(), tr_fac.call_count()),
+        (S::Failed, 1, 0)
+    );
+    let sess = tr_rt.inner.session.lock().await;
+    assert!(sess.transcript().items().iter().any(|i| matches!(
+        i, crate::session::TranscriptItem::ToolResult { payload, .. }
+            if payload.model().is_some_and(|m| m.as_str().contains("permissions.paths"))
+    )));
+}

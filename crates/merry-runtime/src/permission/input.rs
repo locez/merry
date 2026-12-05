@@ -21,8 +21,9 @@ use std::{collections::BTreeMap, path::Path};
 // below and the hand-written JSON schema in `requested_capabilities_schema_json`
 // describe the same fields, so both read these constants instead of repeating
 // the wording and drifting apart.
-const REQUESTED_PATHS_DESCRIPTION: &str = "Exact filesystem paths to authorize. Git metadata writes are approved only for this action. Ordinary path grants may be retained by a session-aware backend. Each item specifies a path and ro, rw, or deny access; approval never overrides a configured read-only ceiling or denial.";
-const REQUESTED_PATH_DESCRIPTION: &str = "Path requested for additional filesystem access.";
+const REQUESTED_PATHS_DESCRIPTION: &str = "Exact filesystem paths outside the workspace to authorize (accepts absolute paths and ~/... home paths; workspace files are already available). Git metadata writes are approved only for this action. Ordinary path grants may be retained by a session-aware backend. Each item specifies a path and ro, rw, or deny access; approval never overrides a configured read-only ceiling or denial.";
+const REQUESTED_PATH_DESCRIPTION: &str =
+    "Exact absolute or ~/... path requested for additional filesystem access.";
 const REQUESTED_ACCESS_DESCRIPTION: &str = "Requested access for this path: ro, rw, or deny.";
 const REQUESTED_NETWORK_DESCRIPTION: &str = "Set true to request network capability for the exact action. Network is never granted implicitly: a command that authenticates, installs, downloads, publishes, or otherwise reaches a remote service needs this set in the same action, while a command that only touches the workspace and the configured local baseline does not.";
 const REQUESTED_HOST_INTEGRATIONS_DESCRIPTION: &str = "Host integrations: ssh-agent, dbus, or gpg-agent. Integrations enabled by trusted global configuration are already available and need no request; request one here only when it is not configured but its endpoint is present. SSH includes its agent and read-only known_hosts; GPG includes read-only public keys and its native agent, not the SSH socket. File sources still obey the sandbox allow list; neither integration authorizes networking. dbus is the session bus used by keyring clients.";
@@ -525,7 +526,10 @@ pub(crate) fn normalize_requested_path(value: &str) -> Result<String, Permission
         });
     }
 
-    let path = Path::new(value);
+    let expanded_tilde = merry_core::host_paths::expand_home_tilde_path(value);
+    let path = expanded_tilde
+        .as_deref()
+        .unwrap_or_else(|| Path::new(value));
     let absolute = path.is_absolute();
     let mut normalized = std::path::PathBuf::new();
     for component in path.components() {

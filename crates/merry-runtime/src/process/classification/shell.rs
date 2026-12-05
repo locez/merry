@@ -1,7 +1,8 @@
 //! Narrow shell-wrapper recognition, tree-sitter-bash AST normalization, and
 //! Windows PowerShell detection/analysis; policy stays in the classifier.
 
-use crate::process::contracts::ProcessActionIntent;
+use crate::{PathAccess, process::contracts::ProcessActionIntent};
+use std::path::{Path, PathBuf};
 
 #[cfg(windows)]
 use super::windows_shell;
@@ -372,6 +373,40 @@ pub(super) fn parse_plain_shell_command_sequence(script: &str) -> Option<Vec<Vec
     {
         let _ = script;
         None
+    }
+}
+
+/// Normalized absolute filesystem path explicitly referenced by a shell command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellPathReference {
+    pub path: PathBuf,
+    pub access: PathAccess,
+}
+
+/// Extracts normalized absolute filesystem paths explicitly named by a bash process action.
+#[must_use]
+pub fn extract_shell_path_references(
+    intent: &ProcessActionIntent,
+    workspace_root: &Path,
+    home_dir: Option<&Path>,
+) -> Vec<ShellPathReference> {
+    #[cfg(not(feature = "bash-ast"))]
+    {
+        let _ = (intent, workspace_root, home_dir);
+        Vec::new()
+    }
+    #[cfg(feature = "bash-ast")]
+    {
+        let Some(input) = shell_like_process_input_from_argv(intent.argv())
+            .filter(|i| i.kind() == ShellKind::Bash)
+        else {
+            return Vec::new();
+        };
+        let cwd = intent
+            .cwd()
+            .filter(|r| !r.is_empty() && *r != ".")
+            .map_or_else(|| workspace_root.to_path_buf(), |r| workspace_root.join(r));
+        super::bash_ast::extract_shell_path_references_from_script(input.script(), &cwd, home_dir)
     }
 }
 
