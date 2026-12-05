@@ -276,12 +276,8 @@ fn provider_handles(
 /// `.merry/roles/*.toml` files, user `[subagents.default]` / `[subagents.roles.*]`
 /// config overrides, and `[subagents.toggle]` flags.
 ///
-/// `workspace_writable` carries the resolved workspace trust decision. An
-/// untrusted (read-only) workspace skips project-local `.merry/roles/*.toml`
-/// discovery entirely and leaves `[subagents.roles.*].prompt_file` unread,
-/// mirroring how `AGENTS.md` stays unloaded in `merry-coding`'s runtime.
-/// Every other user-owned field in `[subagents.roles.*]`, and all of
-/// `[subagents.toggle]`, keeps its usual meaning and validation.
+/// When `workspace_writable` is `false`, project-local `.merry/roles/*.toml`
+/// discovery and workspace-relative `prompt_file` loading are skipped.
 pub fn build_coding_subagents_config(
     merry_config: Option<&MerryConfig>,
     subagents: &SubagentsConfig,
@@ -317,12 +313,9 @@ pub fn build_coding_subagents_config(
     let mut catalog = SubagentRoleCatalog::builtin().with_default_override(default_override);
     let mut limits = subagents.limits();
     let mut highest_turns = limits.max_model_turns();
-    // Shared by both role layers: a declined trust decision leaves every
-    // workspace-relative `prompt_file` unread.
     let prompt_file_root = workspace_writable.then_some(workspace_root);
 
-    // Layer 1: project-local `.merry/roles/*.toml`. Repository-controlled role
-    // files stay undiscovered and unparsed while workspace trust is declined.
+    // Layer 1: project-local `.merry/roles/*.toml` (trusted workspaces only)
     let project_roles = if workspace_writable {
         load_project_subagent_roles(workspace_root, merry_config)
             .map_err(|error| map_usage_error(error.to_string()))?
@@ -404,16 +397,21 @@ fn build_role_overlay(
         provider_cache,
         map_usage_error,
     )?;
-    // `prompt_file` resolves inside the workspace, so `prompt_file_root` is
-    // `None` once trust is declined: repository content stays out of role
-    // instructions even though the pointer itself is user-owned config.
-    // Every other user-owned field keeps its effect.
     let prompt_from_file = match (prompt_file_root, role_cfg.prompt_file.as_deref()) {
         (Some(root), Some(path)) => Some(
             load_workspace_prompt_file(root, name, path)
                 .map_err(|error| map_usage_error(error.to_string()))?,
         ),
-        _ => None,
+        (None, Some(path)) => {
+            tracing::warn!(
+                event = "subagents.prompt_file.skipped",
+                role = %name,
+                prompt_file = %path,
+                "skipping workspace-relative prompt_file in untrusted workspace"
+            );
+            None
+        }
+        (_, None) => None,
     };
     let instructions = match (prompt_from_file, role_cfg.instructions.as_deref()) {
         (Some(file_text), Some(inline)) if !inline.trim().is_empty() => {

@@ -94,9 +94,6 @@ max_model_turns = 25
 #[test]
 fn read_only_workspace_never_reads_or_validates_project_role_files() {
     let oversized = format!("description = \"{}\"\n", "x".repeat(70 * 1024));
-    // Each fixture fails at a different stage of `load_project_subagent_roles`
-    // (directory enumeration, `fs::read`, then `toml::from_str`), so a
-    // successful read-only build proves the stage never ran.
     let cases: [(&str, &str, &str); 3] = [
         (
             "not a role!.toml",
@@ -129,9 +126,6 @@ fn read_only_workspace_never_reads_or_validates_project_role_files() {
 
 #[test]
 fn read_only_workspace_does_not_load_a_user_role_prompt_file() {
-    // `prompt_file` is user-owned config that resolves inside the workspace,
-    // so declining trust must keep repository content out of instructions
-    // while every other user-owned field stays in effect.
     let temp = tempfile::tempdir().expect("tempdir should be created");
     std::fs::create_dir_all(temp.path().join(".merry/prompts")).expect("prompts dir");
     std::fs::write(
@@ -191,8 +185,6 @@ max_model_turns = 12
 
 #[test]
 fn read_only_workspace_does_not_resolve_a_missing_prompt_file_path() {
-    // A missing path can only be reported once the pointer is resolved, so a
-    // successful read-only build proves `prompt_file` was never followed.
     let temp = tempfile::tempdir().expect("tempdir should be created");
     let config = config_from_text(
         r#"
@@ -220,8 +212,6 @@ prompt_file = ".merry/prompts/missing.md"
 
 #[test]
 fn read_only_workspace_keeps_project_roles_from_widening_model_turn_bounds() {
-    // Skipping must happen before `highest_turns` accumulation, otherwise a
-    // repository file still moves the published `spawn_subagents` bounds.
     let temp = workspace_with_role(
         "greedy.toml",
         r#"
@@ -233,8 +223,6 @@ max_model_turns = 500
     let subagents = subagents_of(&config);
 
     let read_only = build(&config, &subagents, temp.path(), false).expect("build should succeed");
-    // 80 is the built-in default ceiling, spelled out so the assertion does
-    // not follow whatever the production code produces.
     assert_eq!(
         read_only.limits().max_model_turns(),
         80,
@@ -251,11 +239,6 @@ max_model_turns = 500
 
 #[test]
 fn toggle_naming_a_skipped_project_role_is_reported_in_a_read_only_workspace() {
-    // Known consequence of gating project roles: `[subagents.toggle]` keeps
-    // identical validation in both trust modes, so a hand-written toggle
-    // naming a repository-private role fails once trust is declined. TUI
-    // Settings only enumerates built-in and `[subagents.roles.*]` names, so
-    // it cannot produce such an entry.
     let temp = workspace_with_role(
         "security.toml",
         r#"
@@ -277,7 +260,7 @@ security = false
 
     let error = expect_build_error(&config, &subagents, temp.path(), false);
     assert!(
-        error.contains("unknown subagent role"),
+        error.contains("unknown subagent role") && error.contains("security"),
         "the failure names the unavailable role, got: {error}"
     );
 
@@ -294,9 +277,6 @@ security = false
 
 #[test]
 fn user_role_inheriting_a_skipped_project_role_fails_in_read_only_workspace() {
-    // `base` is only ever hand-written in the global `config.toml`, which
-    // already makes inheriting a repository-private role unportable, so a
-    // read-only workspace reports it instead of dropping the overlay.
     let temp = workspace_with_role(
         "security.toml",
         r#"
@@ -319,7 +299,7 @@ description = "application security reviewer"
 
     let error = expect_build_error(&config, &subagents, temp.path(), false);
     assert!(
-        error.contains("unknown base role"),
+        error.contains("unknown base role") && error.contains("security"),
         "the failure names the unresolvable base, got: {error}"
     );
 
@@ -332,8 +312,6 @@ description = "application security reviewer"
 
 #[test]
 fn read_only_workspace_keeps_user_roles_and_toggles() {
-    // `[subagents.roles.*]` and `[subagents.toggle]` are user-owned, so
-    // declining trust must not touch them even when a project role is present.
     let temp = workspace_with_role("security.toml", "description = \"project role\"\n");
     let config = config_from_text(
         r#"
@@ -405,7 +383,6 @@ description = "USER_OWNED_DESCRIPTION"
         "the skipped project role contributes no budget overlay"
     );
 
-    // The user role still wins over the project role when trust is granted.
     let trusted = build(&config, &subagents, temp.path(), true).expect("build should succeed");
     let trusted_role = trusted
         .role_catalog()
