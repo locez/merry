@@ -19,6 +19,7 @@ pub(crate) enum ReasoningBindingTarget {
 pub(crate) enum ModelPickerTarget {
     ActiveProvider,
     QuickSwitch,
+    QuickReasoning,
     SettingsActiveModel,
     ProviderForm,
     RoleBinding(ModelBindingTarget),

@@ -59,7 +59,6 @@ impl SettingsCategory {
                 SettingItem::Animations,
                 SettingItem::BrandMark,
                 SettingItem::MaxReadingWidth,
-                SettingItem::TextSizing,
                 SettingItem::HeaderItem(HeaderItemKind::Workspace),
                 SettingItem::HeaderItem(HeaderItemKind::Topic),
                 SettingItem::HeaderItem(HeaderItemKind::Model),
@@ -163,7 +162,6 @@ pub(crate) enum SettingItem {
     Animations,
     BrandMark,
     MaxReadingWidth,
-    TextSizing,
     HeaderItem(HeaderItemKind),
     MouseScrollLines,
     ShowSuccessfulCommandOutput,
@@ -216,7 +214,6 @@ impl SettingItem {
             | Self::Animations
             | Self::BrandMark
             | Self::MaxReadingWidth
-            | Self::TextSizing
             | Self::HeaderItem(_) => SettingsCategory::Appearance,
             Self::MouseScrollLines
             | Self::ShowSuccessfulCommandOutput
@@ -269,7 +266,6 @@ impl SettingItem {
             Self::Animations => "Animations",
             Self::BrandMark => "Brand mark",
             Self::MaxReadingWidth => "Max reading width",
-            Self::TextSizing => "Text sizing",
             Self::HeaderItem(HeaderItemKind::Workspace) => "Header: workspace",
             Self::HeaderItem(HeaderItemKind::Topic) => "Header: topic",
             Self::HeaderItem(HeaderItemKind::Model) => "Header: model",
@@ -351,7 +347,6 @@ impl SettingItem {
             Self::MaxReadingWidth => {
                 "Maximum column width for prose wrapping (0 = unlimited, or 40..240)."
             }
-            Self::TextSizing => "OSC 66 terminal text sizing protocol for headings.",
             Self::HeaderItem(_) => {
                 "Toggle whether this pill appears in the top header bar. Reset restores defaults."
             }
@@ -483,7 +478,6 @@ impl SettingItem {
             Self::CodeTheme
                 | Self::UiTheme
                 | Self::BrandMark
-                | Self::TextSizing
                 | Self::MouseScrollLines
                 | Self::CopyButtonPosition
                 | Self::ServiceTier
@@ -519,7 +513,6 @@ impl SettingItem {
                     | Self::Animations
                     | Self::BrandMark
                     | Self::MaxReadingWidth
-                    | Self::TextSizing
                     | Self::HeaderItem(_)
                     | Self::MouseScrollLines
                     | Self::ShowSuccessfulCommandOutput

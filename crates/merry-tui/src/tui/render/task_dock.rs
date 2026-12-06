@@ -699,19 +699,38 @@ pub(crate) fn render_background_task_overlay(
             .wrap(Wrap { trim: false })
             .line_count(output_area.width);
         let max_scroll = total_rows.saturating_sub(usize::from(output_area.height));
+        overlay.set_max_scroll(max_scroll);
         let scroll = if overlay.follow_tail() {
             max_scroll
         } else {
             overlay.scroll().min(max_scroll)
         };
+        let has_scrollbar = max_scroll > 0 && output_area.width >= 4;
+        let text_area = Rect::new(
+            output_area.x,
+            output_area.y,
+            output_area.width.saturating_sub(u16::from(has_scrollbar)),
+            output_area.height,
+        );
         let scroll_u16 = u16::try_from(scroll).unwrap_or(u16::MAX);
         frame.render_widget(
             Paragraph::new(output_lines)
                 .wrap(Wrap { trim: false })
                 .scroll((scroll_u16, 0))
                 .style(bg_style),
-            output_area,
+            text_area,
         );
+        if has_scrollbar {
+            crate::tui::modal_frame::render_scrollbar(
+                frame,
+                state,
+                output_area,
+                total_rows,
+                usize::from(output_area.height),
+                scroll,
+                true,
+            );
+        }
     }
     if footer_height > 0 {
         let hint = if overlay.is_running() {
@@ -737,7 +756,7 @@ pub(crate) fn background_task_overlay_pointer(
     position: Position,
 ) -> Option<BackgroundTaskPointer> {
     let modal = modal_rects(area, BACKGROUND_MODAL_MAX_WIDTH, BACKGROUND_MODAL_HEIGHT);
-    if modal.close_hit(position) {
+    if modal.close_hit(position) || modal.backdrop_hit(position) {
         return Some(BackgroundTaskPointer::Close);
     }
     let body = modal.inner;
@@ -746,16 +765,20 @@ pub(crate) fn background_task_overlay_pointer(
     }
     // Action bar sits on row 2 of body (after status + command rows).
     if position.y == body.y.saturating_add(2) {
-        let rel_x = usize::from(position.x.saturating_sub(body.x));
-        if rel_x < 10 {
-            return Some(BackgroundTaskPointer::Refresh);
-        }
-        if overlay.is_running() && (12..26).contains(&rel_x) {
-            return Some(BackgroundTaskPointer::Stop);
-        }
-        let close_start = if overlay.is_running() { 28 } else { 12 };
-        if (close_start..close_start + 8).contains(&rel_x) {
-            return Some(BackgroundTaskPointer::Close);
+        let labels: &[&str] = if overlay.is_running() {
+            &["Refresh", "Stop process", "Close"]
+        } else {
+            &["Refresh", "Close"]
+        };
+        if let Some(hit) =
+            crate::tui::click_target::chip_hit(Position::new(body.x, position.y), labels, position)
+        {
+            return match (overlay.is_running(), hit) {
+                (_, 0) => Some(BackgroundTaskPointer::Refresh),
+                (true, 1) => Some(BackgroundTaskPointer::Stop),
+                (true, 2) | (false, 1) => Some(BackgroundTaskPointer::Close),
+                _ => None,
+            };
         }
     }
     let _ = state;
@@ -812,7 +835,7 @@ fn build_background_overlay_lines(
 
     let mut actions = vec![Span::styled("[Refresh]".to_owned(), focus)];
     if overlay.is_running() {
-        actions.push(Span::raw("   "));
+        actions.push(Span::raw("  "));
         actions.push(Span::styled("[Stop process]".to_owned(), error));
     }
     actions.push(Span::raw("  "));

@@ -77,7 +77,11 @@ fn provider_manager_enter_switches_the_resolved_model_and_e_edits() {
     );
     assert_eq!(
         edit_manager.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE)),
-        ProviderOverlayAction::OpenProviderEditor("opencode".to_owned())
+        ProviderOverlayAction::Consumed
+    );
+    assert_eq!(
+        edit_manager.focus(),
+        crate::tui::provider_overlay::ProviderWorkbenchFocus::Detail
     );
     assert_eq!(
         model_manager.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE)),

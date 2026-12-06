@@ -4,7 +4,7 @@ use super::{form_field_index, form_field_label};
 use crate::{
     config::ConfiguredProviderKind,
     tui::{
-        modal_frame::{modal_selection_style, modal_surface_style},
+        modal_frame::{modal_selection_style, modal_surface_style, pad_spans_to_width},
         overlay_render::semantic_style,
         provider_overlay::{ProviderFormField, ProviderFormOverlay},
         state::TuiState,
@@ -29,6 +29,7 @@ pub(super) fn render_form_detail_pane(
     focused: bool,
     show_workbench_chips: bool,
     is_active: bool,
+    is_managed: bool,
     area: Rect,
 ) {
     if area.is_empty() {
@@ -43,17 +44,23 @@ pub(super) fn render_form_detail_pane(
 
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(usize::from(area.height));
 
-    let heading = if form.is_editing() {
+    let heading = if !form.is_editing() {
+        "Add provider"
+    } else if is_managed {
         "Edit provider"
     } else {
-        "Add provider"
+        "Provider config (read-only)"
     };
     let badge = if !form.is_editing() {
         " [draft]"
-    } else if is_active {
+    } else if is_managed && is_active {
         " [active · managed]"
-    } else {
+    } else if is_managed {
         " [managed]"
+    } else if is_active {
+        " [active · config]"
+    } else {
+        " [config]"
     };
     lines.push(Line::from(vec![
         Span::styled(
@@ -108,6 +115,7 @@ pub(super) fn render_form_detail_pane(
                 selected,
                 show_workbench_chips,
                 is_active,
+                is_managed,
                 surface,
             ));
             continue;
@@ -262,7 +270,7 @@ pub(super) fn render_form_detail_pane(
                 spans.push(Span::styled(text, val_style));
             }
         }
-        lines.push(Line::from(spans));
+        lines.push(pad_spans_to_width(spans, area.width, base));
     }
 
     frame.render_widget(Paragraph::new(lines).style(surface), area);
@@ -303,28 +311,48 @@ fn form_action_chips_line(
     save_selected: bool,
     show_workbench_chips: bool,
     is_active: bool,
+    is_managed: bool,
     surface: Style,
 ) -> Line<'static> {
     let chip_bg = state.theme().bg_color(SemanticColor::ChipBackground);
     let sel_bg = state.theme().bg_color(SemanticColor::SelectionBackground);
-    let save_bg = if save_selected {
-        sel_bg.or(chip_bg)
-    } else {
-        chip_bg
-    };
-    let mut save_style = semantic_style(state, SemanticColor::Status).add_modifier(Modifier::BOLD);
-    if let Some(bg) = save_bg {
-        save_style = save_style.bg(bg);
+    let mut spans = vec![Span::styled(
+        if save_selected { "▌ " } else { "  " },
+        semantic_style(state, SemanticColor::Focus)
+            .add_modifier(Modifier::BOLD)
+            .patch(surface),
+    )];
+    let mut pushed_any = false;
+    let push_chip =
+        |spans: &mut Vec<Span<'static>>, pushed: &mut bool, label: &'static str, style: Style| {
+            if *pushed {
+                spans.push(Span::styled("  ", surface));
+            }
+            *pushed = true;
+            spans.push(Span::styled(label, style));
+        };
+
+    if is_managed {
+        let save_bg = if save_selected {
+            sel_bg.or(chip_bg)
+        } else {
+            chip_bg
+        };
+        let mut save_style =
+            semantic_style(state, SemanticColor::Status).add_modifier(Modifier::BOLD);
+        if let Some(bg) = save_bg {
+            save_style = save_style.bg(bg);
+        }
+        push_chip(&mut spans, &mut pushed_any, "[Save provider]", save_style);
     }
-    let mut spans = vec![
-        Span::styled(
-            if save_selected { "▌ " } else { "  " },
-            semantic_style(state, SemanticColor::Focus)
-                .add_modifier(Modifier::BOLD)
-                .patch(surface),
-        ),
-        Span::styled("[Save provider]", save_style),
-    ];
+
+    let mut test_style =
+        semantic_style(state, SemanticColor::ToolKeyword).add_modifier(Modifier::BOLD);
+    if let Some(bg) = chip_bg {
+        test_style = test_style.bg(bg);
+    }
+    push_chip(&mut spans, &mut pushed_any, "[Test]", test_style);
+
     if show_workbench_chips {
         let mut active_style = semantic_style(
             state,
@@ -338,29 +366,31 @@ fn form_action_chips_line(
         if let Some(bg) = chip_bg {
             active_style = active_style.bg(bg);
         }
-        spans.push(Span::styled("  ", surface));
-        spans.push(Span::styled(
+        push_chip(
+            &mut spans,
+            &mut pushed_any,
             if is_active {
                 "[Active]"
             } else {
                 "[Set active]"
             },
             active_style,
-        ));
-        let mut del_style = semantic_style(
-            state,
-            if is_active {
-                SemanticColor::Muted
-            } else {
-                SemanticColor::Error
-            },
-        )
-        .add_modifier(Modifier::BOLD);
-        if let Some(bg) = chip_bg {
-            del_style = del_style.bg(bg);
+        );
+        if is_managed {
+            let mut del_style = semantic_style(
+                state,
+                if is_active {
+                    SemanticColor::Muted
+                } else {
+                    SemanticColor::Error
+                },
+            )
+            .add_modifier(Modifier::BOLD);
+            if let Some(bg) = chip_bg {
+                del_style = del_style.bg(bg);
+            }
+            push_chip(&mut spans, &mut pushed_any, "[Delete]", del_style);
         }
-        spans.push(Span::styled("  ", surface));
-        spans.push(Span::styled("[Delete]", del_style));
     }
     Line::from(spans)
 }

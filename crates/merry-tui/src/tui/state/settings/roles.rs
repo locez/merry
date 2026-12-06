@@ -39,7 +39,7 @@ impl TuiState {
     }
 
     pub(crate) fn active_or_first_provider_alias(&self) -> Option<String> {
-        self.effective_provider_alias()
+        self.current_provider_alias()
             .or_else(|| {
                 self.settings_defaults
                     .provider_aliases
@@ -73,7 +73,7 @@ impl TuiState {
     pub(crate) fn open_settings_reasoning_picker(&mut self, item: SettingItem) -> bool {
         let (alias, model, initial, target) = match item {
             SettingItem::ReasoningEffort => {
-                let Some(alias) = self.effective_provider_alias().map(str::to_owned) else {
+                let Some(alias) = self.current_provider_alias().map(str::to_owned) else {
                     return false;
                 };
                 let model = self
@@ -239,13 +239,13 @@ impl TuiState {
         &mut self,
         target: &ReasoningBindingTarget,
         alias: &str,
-        reasoning_effort: ReasoningEffort,
+        reasoning_effort: Option<ReasoningEffort>,
     ) {
         match target {
             ReasoningBindingTarget::ActiveProvider => {
                 let _ = self
                     .preferences
-                    .set_reasoning_effort_for_provider(alias, Some(reasoning_effort));
+                    .set_reasoning_effort_for_provider(alias, reasoning_effort);
                 self.set_settings_notice(Some("Applied".to_owned()));
             }
             ReasoningBindingTarget::Compaction => {
@@ -253,7 +253,7 @@ impl TuiState {
                     .preferences
                     .context_compaction_model
                     .get_or_insert_with(RoleModelOverride::default);
-                entry.reasoning_effort = Some(reasoning_effort);
+                entry.reasoning_effort = reasoning_effort;
                 self.set_settings_notice(Some("Applied".to_owned()));
             }
             ReasoningBindingTarget::ApprovalReview => {
@@ -261,7 +261,7 @@ impl TuiState {
                     .preferences
                     .approval_review_model
                     .get_or_insert_with(RoleModelOverride::default);
-                entry.reasoning_effort = Some(reasoning_effort);
+                entry.reasoning_effort = reasoning_effort;
                 self.set_settings_notice(Some("Applied".to_owned()));
             }
             ReasoningBindingTarget::SubagentDefault => {
@@ -269,7 +269,7 @@ impl TuiState {
                     .preferences
                     .subagent_default_model
                     .get_or_insert_with(RoleModelOverride::default);
-                entry.reasoning_effort = Some(reasoning_effort);
+                entry.reasoning_effort = reasoning_effort;
                 self.set_settings_notice(Some("Saved (applies on next session)".to_owned()));
             }
             ReasoningBindingTarget::SubagentRole(role) => {
@@ -278,7 +278,7 @@ impl TuiState {
                     .subagent_roles
                     .entry(role.clone())
                     .or_default();
-                entry.reasoning_effort = Some(reasoning_effort);
+                entry.reasoning_effort = reasoning_effort;
                 self.set_settings_notice(Some("Saved (applies on next session)".to_owned()));
             }
         }
@@ -345,7 +345,7 @@ impl TuiState {
         &self,
         target: &ModelBindingTarget,
     ) -> Option<&str> {
-        let fallback = self.effective_provider_alias().or_else(|| {
+        let fallback = self.current_provider_alias().or_else(|| {
             self.settings_defaults
                 .provider_aliases
                 .first()

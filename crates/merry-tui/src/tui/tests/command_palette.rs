@@ -34,8 +34,8 @@ fn controller_alt_x_opens_searchable_command_palette_and_settings() {
     assert!(palette.contains("Commands"));
     assert!(palette.contains("Settings"));
     assert!(palette.contains("Switch model"));
-    assert!(!palette.contains("Providers & models"));
-    assert!(!palette.contains("Keyboard shortcuts"));
+    assert!(palette.contains("Manage providers"));
+    assert!(palette.contains("Keyboard shortcuts"));
     #[cfg(feature = "web")]
     assert!(palette.contains("Open trajectory in browser"));
     #[cfg(not(feature = "web"))]
@@ -292,9 +292,12 @@ fn command_palette_keeps_the_selected_command_visible_in_a_short_terminal() {
             state.overlay(),
             Some(Overlay::CommandPalette(palette))
                 if palette
-                    .visible_commands()
+                    .visible_entries()
                     .get(palette.selected())
-                    .is_some_and(|command| command.command == PaletteCommand::Quit)
+                    .is_some_and(|item| {
+                        item.entry.action
+                            == crate::tui::overlay::PaletteAction::Command(PaletteCommand::Quit)
+                    })
         );
         if selected_quit {
             break;
@@ -406,4 +409,142 @@ fn command_palette_switch_model_opens_quick_model_picker_and_escape_closes() {
     );
     handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &mut state);
     assert!(state.overlay().is_none());
+}
+
+#[test]
+fn alt_x_universal_search_jumps_directly_to_providers_reasoning_settings_and_skills() {
+    use crate::tui::{
+        preferences::{TuiPreferences, TuiSettingsDefaults},
+        provider_selection::ModelPickerTarget,
+        settings_overlay::SettingItem,
+    };
+
+    let mut state = TuiState::new(
+        "/repo".into(),
+        "gpt-test".to_owned(),
+        Keymap::default(),
+        TuiTheme::default(),
+    );
+    state.configure_preferences(
+        TuiPreferences::default(),
+        TuiSettingsDefaults {
+            provider_aliases: vec!["openai".to_owned(), "anthropic".to_owned()],
+            provider: Some("openai".to_owned()),
+            ..TuiSettingsDefaults::default()
+        },
+    );
+    state.set_completion_skills(vec![
+        merry::events::SkillMetadata::new(
+            "rust-audit",
+            "Audit Rust crate safety",
+            std::path::PathBuf::from("skills/rust-audit/SKILL.md"),
+            std::path::PathBuf::from("/repo/skills"),
+        )
+        .expect("valid skill"),
+    ]);
+
+    // 1. Search a provider directly and switch in one Enter.
+    handle_key_event(
+        KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT),
+        &mut state,
+    );
+    handle_paste_event("anthropic", &mut state);
+    assert_eq!(
+        handle_key_event(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut state
+        ),
+        ControllerEffect::SelectProvider {
+            alias: "anthropic".to_owned(),
+        }
+    );
+    assert!(state.overlay().is_none());
+
+    // 2. Search a thinking mode preset directly and apply in one Enter.
+    handle_key_event(
+        KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT),
+        &mut state,
+    );
+    handle_paste_event("xhigh", &mut state);
+    match handle_key_event(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &mut state,
+    ) {
+        ControllerEffect::ApplyProviderReasoning {
+            alias,
+            reasoning_effort,
+            target,
+            ..
+        } => {
+            assert_eq!(alias, "openai");
+            assert_eq!(reasoning_effort.as_ref().map(|e| e.as_str()), Some("xhigh"));
+            assert_eq!(target, ModelPickerTarget::QuickReasoning);
+        }
+        other => panic!("expected ApplyProviderReasoning, got {other:?}"),
+    }
+
+    // 3. Search a nested Settings item and jump straight into Settings on that item.
+    handle_key_event(
+        KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT),
+        &mut state,
+    );
+    handle_paste_event("mouse scroll", &mut state);
+    assert_eq!(
+        handle_key_event(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut state
+        ),
+        ControllerEffect::None
+    );
+    assert!(matches!(
+        state.overlay(),
+        Some(Overlay::Settings(settings))
+            if settings.selected_item() == Some(SettingItem::MouseScrollLines)
+    ));
+
+    // 4. Search a skill directly and insert it into the composer.
+    state.close_overlay();
+    handle_key_event(
+        KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT),
+        &mut state,
+    );
+    handle_paste_event("rust-audit", &mut state);
+    assert_eq!(
+        handle_key_event(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut state
+        ),
+        ControllerEffect::None
+    );
+    assert!(state.overlay().is_none());
+    assert_eq!(state.input_text(), "$rust-audit ");
+}
+
+#[test]
+fn permission_review_preserves_and_restores_interrupted_overlay() {
+    use crate::tui::settings_overlay::SettingItem;
+
+    let mut state = TuiState::new(
+        "/repo".into(),
+        "gpt-test".to_owned(),
+        Keymap::default(),
+        TuiTheme::default(),
+    );
+    state.open_settings_item(SettingItem::MouseScrollLines);
+    assert!(matches!(state.overlay(), Some(Overlay::Settings(_))));
+
+    // An incoming permission prompt stacks above Settings instead of clobbering it.
+    state.open_permission_review("approval-1".to_owned(), "action: cargo test".to_owned());
+    assert!(matches!(
+        state.overlay(),
+        Some(Overlay::PermissionReview(_))
+    ));
+
+    // Dismissing the permission review restores the interrupted Settings overlay intact.
+    state.dismiss_permission_review();
+    assert!(matches!(
+        state.overlay(),
+        Some(Overlay::Settings(settings))
+            if settings.selected_item() == Some(SettingItem::MouseScrollLines)
+    ));
 }

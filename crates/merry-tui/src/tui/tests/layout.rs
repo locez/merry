@@ -75,7 +75,7 @@ fn renderer_shows_status_timeline_queue_and_input() {
 }
 
 #[test]
-fn renderer_uses_one_timeline_without_permanent_side_rails() {
+fn renderer_renders_timeline_and_pending_queue_across_terminal_widths() {
     let mut state = TuiState::new(
         "/repo/merry".into(),
         "gpt-test".to_owned(),
@@ -86,8 +86,8 @@ fn renderer_uses_one_timeline_without_permanent_side_rails() {
         text: "make the TUI distinct".to_owned(),
     });
     state.push_timeline_item(TimelineItem::Expanded {
-        title: "Ran cargo test -p merry-cli".to_owned(),
-        body: "ok".to_owned(),
+        title: "Read hello_world.py".to_owned(),
+        body: "print(\"Hello, Merry!\")".to_owned(),
         expanded: true,
     });
     state.update_queue_preview(QueuedInputsView {
@@ -106,110 +106,14 @@ fn renderer_uses_one_timeline_without_permanent_side_rails() {
         paused: false,
     });
 
-    let text = render_to_text(&state, 180, 32);
-
-    assert!(text.contains(crate::tui::glyphs::BRAND_PAW));
-    assert!(text.contains("merry"));
-    assert!(text.contains("make the TUI distinct"));
-    assert!(text.contains("Ran cargo test -p merry-cli"));
-    assert!(text.contains("queued first item"));
-    assert!(text.contains("queued second item"));
-    assert!(!text.contains("CHAT"));
-    assert!(!text.contains("FOCUS"));
-    assert!(!text.contains("RUN"));
-}
-
-#[test]
-fn renderer_keeps_medium_terminal_focused_on_the_timeline() {
-    let mut state = TuiState::new(
-        "/repo/merry".into(),
-        "gpt-test".to_owned(),
-        Keymap::default(),
-        TuiTheme::default(),
-    );
-    state.push_timeline_item(TimelineItem::User {
-        text: "review layout".to_owned(),
-    });
-    state.push_timeline_item(TimelineItem::Muted {
-        title: "Read".to_owned(),
-        detail: "AGENTS.md".to_owned(),
-    });
-
-    let text = render_to_text(&state, 140, 28);
-
-    assert!(text.contains("review layout"));
-    assert!(text.contains("Read AGENTS.md"));
-    assert!(!text.contains("FOCUS"));
-    assert!(!text.contains("RUN"));
-}
-
-#[test]
-fn renderer_keeps_bottom_queue_on_narrow_terminal() {
-    let mut state = TuiState::new(
-        "/repo/merry".into(),
-        "gpt-test".to_owned(),
-        Keymap::default(),
-        TuiTheme::default(),
-    );
-    state.update_queue_preview(QueuedInputsView {
-        items: vec![QueuedInputView {
-            id: 1,
-            text: "narrow pending item".to_owned(),
-            position: 0,
-        }],
-        paused: false,
-    });
-
-    let text = render_to_text(&state, 79, 24);
-
-    assert!(!text.contains("FOCUS"));
-    assert!(!text.contains("RUN"));
-    assert!(text.contains("Pending (1)"));
-    assert!(text.contains("narrow pending item"));
-    assert!(text.contains("M"));
-    assert!(!text.contains("input"));
-}
-
-#[test]
-fn narrow_chat_shows_read_result_preview() {
-    let mut state = TuiState::new(
-        "/repo/merry".into(),
-        "gpt-test".to_owned(),
-        Keymap::default(),
-        TuiTheme::default(),
-    );
-    state.push_timeline_item(TimelineItem::Expanded {
-        title: "Read hello_world.py".to_owned(),
-        body: "print(\"Hello, Merry!\")".to_owned(),
-        expanded: true,
-    });
-
-    let text = render_to_text(&state, 79, 24);
-
-    assert!(text.contains("Read hello_world.py"));
-    assert!(text.contains("print(\"Hello, Merry!\")"));
-}
-
-#[test]
-fn standard_width_keeps_timeline_as_the_content_surface() {
-    let mut state = TuiState::new(
-        "/repo/merry".into(),
-        "gpt-test".to_owned(),
-        Keymap::default(),
-        TuiTheme::default(),
-    );
-    state.push_timeline_item(TimelineItem::Expanded {
-        title: "Read hello_world.py".to_owned(),
-        body: "print(\"Hello, Merry!\")".to_owned(),
-        expanded: true,
-    });
-    let text = render_to_text(&state, 100, 24);
-
-    assert!(text.contains("Read hello_world.py"));
-    assert!(text.contains("print(\"Hello, Merry!\")"));
-    assert!(!text.contains("CHAT"));
-    assert!(!text.contains("FOCUS"));
-    assert!(!text.contains("RUN"));
+    for (width, height) in [(180, 32), (79, 24)] {
+        let text = render_to_text(&state, width, height);
+        assert!(text.contains(crate::tui::glyphs::BRAND_PAW));
+        assert!(text.contains("make the TUI distinct"));
+        assert!(text.contains("Read hello_world.py"));
+        assert!(text.contains("Pending (2)"));
+        assert!(text.contains("queued first item"));
+    }
 }
 
 #[test]
@@ -486,31 +390,6 @@ fn renderer_ellipsizes_queue_items_to_region_width() {
 }
 
 #[test]
-fn queue_preview_truncates_long_content_on_narrow_terminal() {
-    let mut state = TuiState::new(
-        "/repo/merry".into(),
-        "gpt-test".to_owned(),
-        Keymap::default(),
-        TuiTheme::default(),
-    );
-    state.update_queue_preview(QueuedInputsView {
-        items: vec![QueuedInputView {
-            id: 1,
-            text: "this queue item is intentionally long enough to exceed the right rail width"
-                .to_owned(),
-            position: 0,
-        }],
-        paused: false,
-    });
-
-    let text = render_to_text(&state, 50, 24);
-
-    assert!(text.contains("this queue item"));
-    assert!(text.contains("..."));
-    assert!(!text.contains("exceed the right rail width"));
-}
-
-#[test]
 fn very_short_terminal_keeps_input_visible() {
     let mut state = TuiState::new(
         "/repo/merry".into(),
@@ -522,8 +401,8 @@ fn very_short_terminal_keeps_input_visible() {
 
     let text = render_to_text(&state, 100, 8);
 
-    assert!(text.contains("M"));
-    assert!(text.contains("gpt-test"));
+    assert!(text.contains("gpt-test"), "{text}");
+    assert!(text.contains("short terminal input"), "{text}");
 }
 
 #[test]

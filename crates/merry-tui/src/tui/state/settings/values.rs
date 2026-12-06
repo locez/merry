@@ -2,7 +2,7 @@
 
 use super::TuiState;
 use crate::{
-    config::{BrandMarkMode, ConfiguredProviderKind, TextSizingMode},
+    config::{BrandMarkMode, ConfiguredProviderKind},
     tui::{
         overlay::SettingItem,
         preferences::{CompactionStrategy, SubagentLimitBehaviorPref},
@@ -50,17 +50,6 @@ impl TuiState {
                         format_reading_width(self.settings_defaults.max_reading_width)
                     )
                 }),
-            SettingItem::TextSizing => self
-                .preferences
-                .text_sizing
-                .map(text_sizing_label)
-                .map(str::to_owned)
-                .unwrap_or_else(|| {
-                    format!(
-                        "Inherit ({})",
-                        text_sizing_label(self.settings_defaults.text_sizing)
-                    )
-                }),
             SettingItem::HeaderItem(kind) => {
                 let shown = self.header_items.contains(&kind);
                 if self.preferences.header_items.is_some() {
@@ -97,7 +86,7 @@ impl TuiState {
                 self.settings_defaults.provider.as_deref(),
             ),
             SettingItem::ActiveModel => {
-                let provider = self.effective_provider_alias();
+                let provider = self.current_provider_alias();
                 let value = inherited_value(
                     provider.and_then(|provider| self.preferences.model_for_provider(provider)),
                     self.settings_defaults.default_model_for_provider(provider),
@@ -106,17 +95,17 @@ impl TuiState {
             }
             SettingItem::ReasoningEffort => {
                 let value = inherited_value(
-                    self.effective_provider_alias().and_then(|provider| {
+                    self.current_provider_alias().and_then(|provider| {
                         self.preferences.reasoning_label_for_provider(provider)
                     }),
                     self.settings_defaults
-                        .reasoning_effort_for_provider(self.effective_provider_alias())
+                        .reasoning_effort_for_provider(self.current_provider_alias())
                         .map(merry::providers::ReasoningEffort::as_str),
                 );
                 format!("{value} ▸")
             }
             SettingItem::ServiceTier => {
-                let provider = self.effective_provider_alias();
+                let provider = self.current_provider_alias();
                 if self.settings_defaults.provider_kind(provider)
                     == Some(ConfiguredProviderKind::Anthropic)
                 {
@@ -257,14 +246,6 @@ pub(in crate::tui::state::settings) fn brand_mark_label(mode: BrandMarkMode) -> 
     match mode {
         BrandMarkMode::Emoji => "Emoji",
         BrandMarkMode::Snowflake => "Snowflake",
-    }
-}
-
-pub(in crate::tui::state::settings) fn text_sizing_label(mode: TextSizingMode) -> &'static str {
-    match mode {
-        TextSizingMode::Off => "Off",
-        TextSizingMode::Auto => "Auto",
-        TextSizingMode::On => "On",
     }
 }
 

@@ -278,6 +278,14 @@ fn handle_key_event_inner(key: KeyEvent, state: &mut TuiState) -> ControllerEffe
                 state.select_previous_completion();
                 return ControllerEffect::None;
             }
+            KeyCode::Char('n') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                state.select_next_completion();
+                return ControllerEffect::None;
+            }
+            KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                state.select_previous_completion();
+                return ControllerEffect::None;
+            }
             KeyCode::Esc => {
                 state.close_completion_menu();
                 return ControllerEffect::None;
@@ -454,6 +462,39 @@ fn overlay_key_effect(result: OverlayKeyResult, state: &mut TuiState) -> Control
         OverlayKeyResult::Run(command) => {
             crate::tui::command_controller::run_palette_command(command, state)
         }
+        OverlayKeyResult::SwitchProvider(alias) => {
+            state.close_overlay();
+            ControllerEffect::SelectProvider { alias }
+        }
+        OverlayKeyResult::SetReasoning(effort) => {
+            state.close_overlay();
+            if let Some(alias) = state.active_or_first_provider_alias() {
+                let model = state
+                    .preferences()
+                    .model_for_provider(&alias)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| state.model_label().to_owned());
+                let parsed = effort
+                    .as_deref()
+                    .and_then(|v| merry::providers::ReasoningEffort::new(v).ok());
+                ControllerEffect::ApplyProviderReasoning {
+                    alias,
+                    model,
+                    reasoning_effort: parsed,
+                    target: crate::tui::provider_selection::ModelPickerTarget::QuickReasoning,
+                }
+            } else {
+                ControllerEffect::OpenProviderManager
+            }
+        }
+        OverlayKeyResult::OpenSetting(item) => {
+            state.open_settings_item(item);
+            if item.category() == crate::tui::settings_overlay::SettingsCategory::Permissions {
+                ControllerEffect::RefreshPermissions
+            } else {
+                ControllerEffect::None
+            }
+        }
         OverlayKeyResult::AdjustSetting(item, direction) => {
             if state.adjust_setting(item, direction) {
                 preferences_effect(item, state.preferences().clone())
@@ -552,7 +593,7 @@ fn overlay_key_effect(result: OverlayKeyResult, state: &mut TuiState) -> Control
             action,
             note,
         } => {
-            state.close_overlay();
+            state.dismiss_permission_review();
             ControllerEffect::ResolvePermission {
                 approval_id,
                 action,

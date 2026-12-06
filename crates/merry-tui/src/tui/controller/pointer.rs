@@ -18,12 +18,21 @@ use ratatui::layout::{Position, Rect, Size};
 
 fn overlay_pointer_effect(pointer: OverlayPointer, state: &mut TuiState) -> ControllerEffect {
     match pointer {
-        OverlayPointer::CloseModal => press_overlay(state, KeyCode::Esc),
+        OverlayPointer::CloseModal => {
+            state.back_overlay();
+            ControllerEffect::None
+        }
         OverlayPointer::Palette(index) => {
             if let Some(Overlay::CommandPalette(palette)) = state.overlay_mut() {
                 palette.select(index);
             }
             press_overlay(state, KeyCode::Enter)
+        }
+        OverlayPointer::PaletteClearQuery => {
+            if let Some(Overlay::CommandPalette(palette)) = state.overlay_mut() {
+                palette.clear_query();
+            }
+            ControllerEffect::None
         }
         OverlayPointer::Skill(index) => {
             if let Some(Overlay::Skills(picker)) = state.overlay_mut() {
@@ -41,14 +50,15 @@ fn overlay_pointer_effect(pointer: OverlayPointer, state: &mut TuiState) -> Cont
         }
         OverlayPointer::Settings(pointer) => {
             use crate::tui::settings_render::SettingsPointer;
+            if matches!(pointer, SettingsPointer::Close) {
+                state.close_overlay();
+                return ControllerEffect::None;
+            }
             if settings_editor_open(state) {
                 return ControllerEffect::None;
             }
             match pointer {
-                SettingsPointer::Close => {
-                    state.close_overlay();
-                    ControllerEffect::None
-                }
+                SettingsPointer::Close => unreachable!("handled above"),
                 SettingsPointer::Back => press_overlay(state, KeyCode::Esc),
                 SettingsPointer::Category(category) => {
                     if let Some(Overlay::Settings(settings)) = state.overlay_mut() {
@@ -124,12 +134,24 @@ fn overlay_pointer_effect(pointer: OverlayPointer, state: &mut TuiState) -> Cont
             }
             press_overlay(state, KeyCode::Enter)
         }
-        OverlayPointer::ManualModel => {
+        OverlayPointer::ModelManual => {
             if let Some(Overlay::ModelPicker(picker)) = state.overlay_mut() {
                 let manual_index = picker.visible_models().len();
                 picker.select(manual_index);
             }
             press_overlay(state, KeyCode::Enter)
+        }
+        OverlayPointer::ModelProviderFilter(filter) => {
+            if let Some(Overlay::ModelPicker(picker)) = state.overlay_mut() {
+                picker.set_provider_filter(filter);
+            }
+            ControllerEffect::None
+        }
+        OverlayPointer::ModelClearQuery => {
+            if let Some(Overlay::ModelPicker(picker)) = state.overlay_mut() {
+                picker.clear_query();
+            }
+            ControllerEffect::None
         }
         OverlayPointer::Reasoning(index) => {
             if let Some(Overlay::ReasoningPicker(picker)) = state.overlay_mut() {
@@ -229,34 +251,25 @@ fn provider_workbench_pointer_effect(
 ) -> ControllerEffect {
     use crate::tui::provider_render::ProviderWorkbenchPointer;
     match pointer {
-        ProviderWorkbenchPointer::Close => press_overlay(state, KeyCode::Esc),
-        ProviderWorkbenchPointer::SelectProvider(index) => match state.overlay_mut() {
-            Some(Overlay::ProviderManager(manager)) => {
+        ProviderWorkbenchPointer::Close => {
+            state.back_overlay();
+            ControllerEffect::None
+        }
+        ProviderWorkbenchPointer::SelectProvider(index) => {
+            if let Some(Overlay::ProviderManager(manager)) = state.overlay_mut() {
                 manager.select(index);
-                ControllerEffect::None
             }
-            Some(Overlay::ProviderForm(_)) => {
-                let items = state.provider_workbench_items().to_vec();
-                state.open_provider_manager(items);
-                if let Some(Overlay::ProviderManager(manager)) = state.overlay_mut() {
-                    manager.select(index);
-                }
-                ControllerEffect::None
-            }
-            _ => ControllerEffect::None,
-        },
-        ProviderWorkbenchPointer::AddProvider => match state.overlay_mut() {
-            Some(Overlay::ProviderManager(manager)) => {
+            ControllerEffect::None
+        }
+        ProviderWorkbenchPointer::AddProvider => {
+            if let Some(Overlay::ProviderManager(manager)) = state.overlay_mut() {
                 manager.start_inline_add();
-                ControllerEffect::None
             }
-            Some(Overlay::ProviderForm(_)) => ControllerEffect::OpenProviderForm,
-            _ => ControllerEffect::None,
-        },
+            ControllerEffect::None
+        }
         ProviderWorkbenchPointer::Field(field) => {
             let action = match state.overlay_mut() {
                 Some(Overlay::ProviderManager(manager)) => manager.click_detail_field(field),
-                Some(Overlay::ProviderForm(form)) => form.click_field(field),
                 _ => return ControllerEffect::None,
             };
             crate::tui::controller_provider::provider_overlay_effect(action)
@@ -264,25 +277,13 @@ fn provider_workbench_pointer_effect(
         ProviderWorkbenchPointer::CopyApiKey => {
             let action = match state.overlay_mut() {
                 Some(Overlay::ProviderManager(manager)) => manager.trigger_detail_copy_api_key(),
-                Some(Overlay::ProviderForm(form)) => form.trigger_copy_api_key(),
                 _ => return ControllerEffect::None,
             };
             crate::tui::controller_provider::provider_overlay_effect(action)
         }
         ProviderWorkbenchPointer::BrowseModels => {
             let action = match state.overlay_mut() {
-                Some(Overlay::ProviderManager(manager)) => {
-                    if manager.detail_form().is_some() {
-                        manager.trigger_detail_model_discovery()
-                    } else if let Some(item) = manager.selected_item() {
-                        crate::tui::provider_overlay::ProviderOverlayAction::OpenModelPicker(
-                            item.alias().to_owned(),
-                        )
-                    } else {
-                        return ControllerEffect::None;
-                    }
-                }
-                Some(Overlay::ProviderForm(form)) => form.trigger_model_discovery(),
+                Some(Overlay::ProviderManager(manager)) => manager.trigger_detail_model_discovery(),
                 _ => return ControllerEffect::None,
             };
             crate::tui::controller_provider::provider_overlay_effect(action)
@@ -293,6 +294,13 @@ fn provider_workbench_pointer_effect(
                 return press_overlay(state, KeyCode::Enter);
             }
             ControllerEffect::None
+        }
+        ProviderWorkbenchPointer::TestConnection => {
+            let action = match state.overlay_mut() {
+                Some(Overlay::ProviderManager(manager)) => manager.trigger_test_connection(),
+                _ => return ControllerEffect::None,
+            };
+            crate::tui::controller_provider::provider_overlay_effect(action)
         }
         ProviderWorkbenchPointer::DeleteSelected => {
             let action = match state.overlay_mut() {
@@ -333,7 +341,7 @@ fn scroll_active_overlay(state: &mut TuiState, up: bool, lines: usize) -> bool {
             if up {
                 inspector.scroll_up(step);
             } else {
-                inspector.scroll_down(step, usize::MAX / 2);
+                inspector.scroll_down(step, inspector.last_max_scroll());
             }
             true
         }
@@ -359,10 +367,20 @@ fn settings_editor_open(state: &TuiState) -> bool {
 }
 
 fn open_model_from_header(state: &TuiState) -> ControllerEffect {
-    match state.current_provider_alias() {
-        Some(alias) => ControllerEffect::OpenModelPicker(alias.to_owned()),
+    match state.active_or_first_provider_alias() {
+        Some(alias) => ControllerEffect::OpenTargetedModelPicker {
+            alias,
+            target: crate::tui::provider_selection::ModelPickerTarget::QuickSwitch,
+        },
         None => ControllerEffect::OpenProviderManager,
     }
+}
+
+fn open_reasoning_from_header(state: &mut TuiState) -> ControllerEffect {
+    crate::tui::command_controller::run_palette_command(
+        crate::tui::command::PaletteCommand::SwitchReasoning,
+        state,
+    )
 }
 
 fn plan_view_pointer_effect(
@@ -713,10 +731,12 @@ fn handle_mouse_input_inner(
         return ControllerEffect::None;
     }
     let rects = cockpit_rects(terminal_size, state);
-    state.validate_text_selection_area(crate::tui::render::timeline_text_area(
-        state,
-        rects.timeline,
-    ));
+    if state.text_selection().is_some() {
+        state.validate_text_selection_area(crate::tui::render::timeline_text_area(
+            state,
+            rects.timeline,
+        ));
+    }
     match mouse {
         MouseInput::Move(_) => unreachable!("handled above"),
         MouseInput::Down(position) => {
@@ -727,6 +747,7 @@ fn handle_mouse_input_inner(
                 PointerTarget::Passthrough => {}
                 PointerTarget::Consumed => return ControllerEffect::None,
                 PointerTarget::Model => return open_model_from_header(state),
+                PointerTarget::Reasoning => return open_reasoning_from_header(state),
                 PointerTarget::Status(action) => return status_click(action, state),
                 PointerTarget::Composer => {
                     let effect = if state.is_editing_pending() {

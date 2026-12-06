@@ -3,50 +3,42 @@ use crate::tui::{
         MessageDialogKind, MessageDialogOverlay, Overlay, PlanPaletteContext, SettingsOverlay,
     },
     provider_overlay::{
-        ModelListItem, ModelPickerOverlay, ProviderFormOverlay, ProviderFormSeed,
-        ProviderFormValues, ProviderListItem, ProviderManagerOverlay,
+        ModelDiscoveryFailure, ModelListItem, ModelPickerOverlay, ModelPickerTarget,
+        ProviderFormOverlay, ProviderFormValues, ProviderListItem, ProviderManagerOverlay,
     },
     reasoning_picker::ReasoningPickerOverlay,
     settings_overlay::SettingsCategory,
     state::TuiState,
 };
-use std::collections::BTreeSet;
 
-/// Owns the visible overlay and its navigation return destinations.
+/// Owns the modal overlay stack (`stack.last()` is the visible front overlay).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(super) struct OverlayState {
-    overlay: Option<Overlay>,
-    dialog_back: Option<Box<Overlay>>,
-    provider_overlay_back: Option<ProviderOverlayBack>,
-    provider_form_back: Option<ProviderFormBack>,
-    provider_workbench_items: Vec<ProviderListItem>,
-    reasoning_picker_back: Option<Box<Overlay>>,
-    settings_role_picker_back: Option<Box<SettingsOverlay>>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ProviderFormBack {
-    Standalone(ProviderFormOverlay),
-    Workbench(ProviderManagerOverlay),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ProviderOverlayBack {
-    CommandPalette,
-    Settings(Box<SettingsOverlay>),
+    stack: Vec<Overlay>,
 }
 
 impl TuiState {
     pub(crate) fn overlay(&self) -> Option<&Overlay> {
-        self.overlays.overlay.as_ref()
+        self.overlays.stack.last()
     }
 
     pub(crate) fn overlay_mut(&mut self) -> Option<&mut Overlay> {
-        self.overlays.overlay.as_mut()
+        self.overlays.stack.last_mut()
+    }
+
+    fn open_root_overlay(&mut self, overlay: Overlay) {
+        self.completion_menu = None;
+        self.overlays.stack.clear();
+        self.overlays.stack.push(overlay);
+    }
+
+    fn push_overlay(&mut self, overlay: Overlay) {
+        self.completion_menu = None;
+        self.overlays.stack.push(overlay);
     }
 
     pub(crate) fn insert_overlay_paste(&mut self, text: &str) -> bool {
-        let Some(overlay) = self.overlays.overlay.as_mut() else {
+        let Some(overlay) = self.overlays.stack.last_mut() else {
             return false;
         };
         overlay.insert_paste(text);
@@ -54,10 +46,8 @@ impl TuiState {
     }
 
     pub(crate) fn open_command_palette(&mut self) {
-        self.completion_menu = None;
-        self.overlays.dialog_back = None;
-        self.overlays.provider_overlay_back = None;
-        self.overlays.overlay = Some(self.command_palette_overlay());
+        let palette = self.command_palette_overlay();
+        self.open_root_overlay(palette);
     }
 
     pub(crate) fn sync_viewport_size(&mut self, size: ratatui::layout::Size) {
@@ -65,29 +55,36 @@ impl TuiState {
         let compact = crate::tui::settings_render::settings_uses_compact_layout(
             ratatui::layout::Rect::new(0, 0, size.width, size.height),
         );
-        if let Some(Overlay::Settings(settings)) = self.overlays.overlay.as_mut() {
-            settings.set_compact(compact);
+        for overlay in &mut self.overlays.stack {
+            if let Overlay::Settings(settings) = overlay {
+                settings.set_compact(compact);
+            }
         }
     }
 
     pub(crate) fn open_settings(&mut self) {
-        self.overlays.dialog_back = None;
-        self.overlays.provider_overlay_back = None;
         let compact = crate::tui::settings_render::settings_uses_compact_layout(
             ratatui::layout::Rect::new(0, 0, self.viewport_size.width, self.viewport_size.height),
         );
-        self.overlays.overlay = Some(Overlay::settings_for_viewport(compact));
+        self.open_root_overlay(Overlay::settings_for_viewport(compact));
     }
 
     pub(crate) fn open_settings_category(&mut self, category: SettingsCategory) {
-        self.overlays.dialog_back = None;
-        self.overlays.provider_overlay_back = None;
         let compact = crate::tui::settings_render::settings_uses_compact_layout(
             ratatui::layout::Rect::new(0, 0, self.viewport_size.width, self.viewport_size.height),
         );
         let mut settings = SettingsOverlay::for_viewport(compact);
         settings.select_category(category);
-        self.overlays.overlay = Some(Overlay::Settings(settings));
+        self.open_root_overlay(Overlay::Settings(settings));
+    }
+
+    pub(crate) fn open_settings_item(&mut self, item: crate::tui::settings_overlay::SettingItem) {
+        let compact = crate::tui::settings_render::settings_uses_compact_layout(
+            ratatui::layout::Rect::new(0, 0, self.viewport_size.width, self.viewport_size.height),
+        );
+        let mut settings = SettingsOverlay::for_viewport(compact);
+        settings.select_item(item);
+        self.open_root_overlay(Overlay::Settings(settings));
     }
 
     pub(crate) fn open_skills_picker(&mut self) -> bool {
@@ -95,10 +92,7 @@ impl TuiState {
         if skills.is_empty() {
             return false;
         }
-        self.completion_menu = None;
-        self.overlays.dialog_back = None;
-        self.overlays.provider_overlay_back = None;
-        self.overlays.overlay = Some(Overlay::Skills(
+        self.open_root_overlay(Overlay::Skills(
             crate::tui::skills_overlay::SkillsOverlay::new(skills),
         ));
         true
@@ -108,10 +102,7 @@ impl TuiState {
         &mut self,
         picker: crate::tui::session_picker::SessionPickerOverlay,
     ) {
-        self.completion_menu = None;
-        self.overlays.dialog_back = None;
-        self.overlays.provider_overlay_back = None;
-        self.overlays.overlay = Some(Overlay::SessionPicker(picker));
+        self.open_root_overlay(Overlay::SessionPicker(picker));
     }
 
     pub(crate) fn open_command_details(
@@ -119,9 +110,7 @@ impl TuiState {
         details: crate::tui::command_details::CommandDetails,
     ) {
         self.command_details_generation = self.command_details_generation.saturating_add(1);
-        self.completion_menu = None;
-        self.overlays = OverlayState::default();
-        self.overlays.overlay = Some(Overlay::CommandDetails(details));
+        self.open_root_overlay(Overlay::CommandDetails(details));
     }
 
     pub(crate) fn open_subagent_inspect(&mut self, agent_id: Option<&str>) {
@@ -137,22 +126,15 @@ impl TuiState {
             })
             .unwrap_or_default();
         let overlay = crate::tui::subagent_view::SubagentTakeoverOverlay::new(target, self);
-        self.completion_menu = None;
-        self.overlays.dialog_back = None;
-        self.overlays.provider_overlay_back = None;
-        self.overlays.overlay = Some(Overlay::SubagentInspect(overlay));
+        self.open_root_overlay(Overlay::SubagentInspect(overlay));
     }
 
     pub(crate) fn select_subagent_inspect(&mut self, agent_id: String) {
-        let mut overlay = match self.overlays.overlay.take() {
-            Some(Overlay::SubagentInspect(view)) => view,
-            other => {
-                self.overlays.overlay = other;
-                return;
-            }
+        let Some(Overlay::SubagentInspect(mut view)) = self.overlays.stack.pop() else {
+            return;
         };
-        overlay.select_agent(agent_id, self);
-        self.overlays.overlay = Some(Overlay::SubagentInspect(overlay));
+        view.select_agent(agent_id, self);
+        self.overlays.stack.push(Overlay::SubagentInspect(view));
     }
 
     pub(crate) fn step_subagent_inspect(&mut self, delta: isize) {
@@ -160,7 +142,7 @@ impl TuiState {
         if count == 0 {
             return;
         }
-        let current_id = match self.overlays.overlay.as_ref() {
+        let current_id = match self.overlays.stack.last() {
             Some(Overlay::SubagentInspect(view)) => view.selected_agent_id().to_owned(),
             _ => return,
         };
@@ -179,7 +161,7 @@ impl TuiState {
     }
 
     pub(crate) fn inspected_subagent_id(&self) -> Option<String> {
-        match self.overlays.overlay.as_ref() {
+        match self.overlays.stack.last() {
             Some(Overlay::SubagentInspect(view)) => Some(view.selected_agent_id().to_owned()),
             _ => None,
         }
@@ -192,7 +174,7 @@ impl TuiState {
         transcript: &[merry::events::SessionTranscriptItem],
     ) {
         let fallback = self.subagent_by_id(agent_id).cloned();
-        if let Some(Overlay::SubagentInspect(view)) = self.overlays.overlay.as_mut() {
+        if let Some(Overlay::SubagentInspect(view)) = self.overlays.stack.last_mut() {
             view.load_transcript(agent_id, task, transcript, fallback.as_ref());
         }
     }
@@ -202,7 +184,7 @@ impl TuiState {
         agent_id: &str,
         event: merry::events::RuntimeEvent,
     ) {
-        if let Some(Overlay::SubagentInspect(view)) = self.overlays.overlay.as_mut()
+        if let Some(Overlay::SubagentInspect(view)) = self.overlays.stack.last_mut()
             && view.selected_agent_id() == agent_id
         {
             view.apply_live_event(event);
@@ -210,10 +192,7 @@ impl TuiState {
     }
 
     pub(crate) fn open_background_task_inspect(&mut self, process_id: String) {
-        self.completion_menu = None;
-        self.overlays.dialog_back = None;
-        self.overlays.provider_overlay_back = None;
-        self.overlays.overlay = Some(Overlay::BackgroundTaskInspect(
+        self.open_root_overlay(Overlay::BackgroundTaskInspect(
             crate::tui::task_dock::BackgroundTaskOverlay::loading(process_id),
         ));
     }
@@ -222,7 +201,7 @@ impl TuiState {
         &mut self,
         output: merry::process::BackgroundProcessOutput,
     ) {
-        if let Some(Overlay::BackgroundTaskInspect(inspector)) = self.overlays.overlay.as_mut()
+        if let Some(Overlay::BackgroundTaskInspect(inspector)) = self.overlays.stack.last_mut()
             && inspector.process_id() == output.summary().id().as_str()
         {
             inspector.set_output(output);
@@ -230,7 +209,7 @@ impl TuiState {
     }
 
     pub(crate) fn update_background_task_error(&mut self, process_id: &str, message: String) {
-        if let Some(Overlay::BackgroundTaskInspect(inspector)) = self.overlays.overlay.as_mut()
+        if let Some(Overlay::BackgroundTaskInspect(inspector)) = self.overlays.stack.last_mut()
             && inspector.process_id() == process_id
         {
             inspector.set_error(message);
@@ -238,7 +217,7 @@ impl TuiState {
     }
 
     pub(crate) fn inspected_background_process_id(&self) -> Option<String> {
-        match self.overlays.overlay.as_ref() {
+        match self.overlays.stack.last() {
             Some(Overlay::BackgroundTaskInspect(inspector)) => {
                 Some(inspector.process_id().to_owned())
             }
@@ -251,81 +230,57 @@ impl TuiState {
     }
 
     pub(crate) fn open_provider_manager(&mut self, items: Vec<ProviderListItem>) {
-        self.overlays.provider_form_back = None;
-        self.overlays.reasoning_picker_back = None;
-        match self.overlays.overlay.take() {
-            Some(Overlay::CommandPalette(_)) => {
-                self.overlays.provider_overlay_back = Some(ProviderOverlayBack::CommandPalette);
-            }
-            Some(Overlay::Settings(settings)) => {
-                self.overlays.provider_overlay_back =
-                    Some(ProviderOverlayBack::Settings(Box::new(settings)));
-            }
+        self.open_provider_manager_inner(items, false);
+    }
+
+    pub(crate) fn open_provider_manager_adding(&mut self, items: Vec<ProviderListItem>) {
+        self.open_provider_manager_inner(items, true);
+    }
+
+    fn open_provider_manager_inner(&mut self, items: Vec<ProviderListItem>, adding: bool) {
+        let current = self.current_provider_alias().map(str::to_owned);
+        let manager = if adding {
+            ProviderManagerOverlay::new_adding(items, current.as_deref())
+        } else {
+            ProviderManagerOverlay::new(items, current.as_deref())
+        };
+        while matches!(
+            self.overlays.stack.last(),
             Some(
                 Overlay::ProviderManager(_)
-                | Overlay::ProviderForm(_)
-                | Overlay::ModelPicker(_)
-                | Overlay::ReasoningPicker(_),
-            ) => {}
-            Some(
-                Overlay::PlanView(_)
-                | Overlay::PermissionReview(_)
-                | Overlay::Dialog(_)
-                | Overlay::CommandDetails(_)
-                | Overlay::SubagentInspect(_)
-                | Overlay::BackgroundTaskInspect(_)
-                | Overlay::Skills(_)
-                | Overlay::SessionPicker(_),
+                    | Overlay::ModelPicker(_)
+                    | Overlay::ReasoningPicker(_)
+                    | Overlay::Dialog(_)
             )
-            | None => {}
+        ) {
+            self.overlays.stack.pop();
         }
-        let current = self.current_provider_alias().map(str::to_owned);
-        self.overlays.provider_workbench_items = items.clone();
-        self.overlays.overlay = Some(Overlay::ProviderManager(ProviderManagerOverlay::new(
-            items,
-            current.as_deref(),
-        )));
+        // Keep Settings or CommandPalette underneath when launched from them; otherwise open as root.
+        if !matches!(
+            self.overlays.stack.last(),
+            Some(Overlay::Settings(_) | Overlay::CommandPalette(_))
+        ) {
+            self.overlays.stack.clear();
+        }
+        self.push_overlay(Overlay::ProviderManager(Box::new(manager)));
     }
 
-    pub(crate) fn provider_workbench_items(&self) -> &[ProviderListItem] {
-        &self.overlays.provider_workbench_items
+    pub(crate) fn open_model_picker_overlay(&mut self, picker: ModelPickerOverlay) {
+        if matches!(picker.target(), ModelPickerTarget::QuickSwitch) {
+            self.open_root_overlay(Overlay::ModelPicker(picker));
+        } else {
+            self.push_overlay(Overlay::ModelPicker(picker));
+        }
     }
 
-    pub(crate) fn open_provider_form(&mut self, alias: String, used_aliases: BTreeSet<String>) {
-        self.overlays.provider_form_back = None;
-        self.overlays.overlay = Some(Overlay::ProviderForm(ProviderFormOverlay::new(
-            alias,
-            used_aliases,
-        )));
-    }
-
-    pub(crate) fn open_provider_editor(
-        &mut self,
-        seed: ProviderFormSeed,
-        used_aliases: BTreeSet<String>,
-    ) {
-        self.overlays.provider_form_back = None;
-        self.overlays.overlay = Some(Overlay::ProviderForm(ProviderFormOverlay::edit(
-            seed,
-            used_aliases,
-        )));
-    }
-
+    #[cfg(test)]
     pub(crate) fn open_model_picker(
         &mut self,
         alias: String,
         display_name: String,
         models: Vec<ModelListItem>,
     ) {
-        self.overlays.provider_form_back = None;
-        self.overlays.reasoning_picker_back = None;
-        self.overlays.settings_role_picker_back = None;
-        self.overlays.overlay = Some(Overlay::ModelPicker(ModelPickerOverlay::new(
-            alias,
-            display_name,
-            models,
-            true,
-        )));
+        self.open_model_picker_overlay(ModelPickerOverlay::new(alias, display_name, models, true));
     }
 
     pub(crate) fn open_targeted_model_picker(
@@ -333,29 +288,15 @@ impl TuiState {
         alias: String,
         display_name: String,
         models: Vec<ModelListItem>,
-        target: crate::tui::provider_overlay::ModelPickerTarget,
+        target: ModelPickerTarget,
     ) {
-        self.overlays.provider_form_back = None;
-        self.overlays.reasoning_picker_back = None;
-        if let Some(Overlay::Settings(settings)) = self.overlays.overlay.take() {
-            self.overlays.settings_role_picker_back = Some(Box::new(settings));
-        }
-        self.overlays.overlay = Some(Overlay::ModelPicker(ModelPickerOverlay::for_target(
-            alias,
-            display_name,
-            models,
-            target,
-        )));
-    }
-
-    pub(crate) fn restore_settings_after_role_picker(&mut self) -> bool {
-        self.overlays.reasoning_picker_back = None;
-        if let Some(settings) = self.overlays.settings_role_picker_back.take() {
-            self.overlays.overlay = Some(Overlay::Settings(*settings));
-            true
-        } else {
-            false
-        }
+        let active_model = self
+            .preferences()
+            .model_for_provider(&alias)
+            .map(str::to_owned);
+        let picker = ModelPickerOverlay::for_target(alias.clone(), display_name, models, target)
+            .with_active_selection(Some(&alias), active_model.as_deref());
+        self.open_model_picker_overlay(picker);
     }
 
     pub(crate) fn open_provider_form_model_picker(
@@ -364,18 +305,13 @@ impl TuiState {
         display_name: String,
         models: Vec<ModelListItem>,
     ) -> bool {
-        let back = match self.overlays.overlay.take() {
-            Some(Overlay::ProviderForm(form)) => ProviderFormBack::Standalone(form),
-            Some(Overlay::ProviderManager(manager)) if manager.detail_form().is_some() => {
-                ProviderFormBack::Workbench(manager)
-            }
-            overlay => {
-                self.overlays.overlay = overlay;
-                return false;
-            }
-        };
-        self.overlays.provider_form_back = Some(back);
-        self.overlays.overlay = Some(Overlay::ModelPicker(ModelPickerOverlay::for_provider_form(
+        if !matches!(
+            self.overlays.stack.last(),
+            Some(Overlay::ProviderManager(manager)) if manager.detail_form().is_some()
+        ) {
+            return false;
+        }
+        self.push_overlay(Overlay::ModelPicker(ModelPickerOverlay::for_provider_form(
             alias,
             display_name,
             models,
@@ -383,48 +319,41 @@ impl TuiState {
         true
     }
 
-    pub(crate) fn open_reasoning_picker(
-        &mut self,
-        alias: String,
-        model: String,
-        target: crate::tui::provider_overlay::ModelPickerTarget,
-    ) -> bool {
-        self.open_reasoning_picker_with_initial(alias, model, None, target)
-    }
-
     pub(crate) fn open_reasoning_picker_with_initial(
         &mut self,
         alias: String,
         model: String,
         initial: Option<&str>,
-        target: crate::tui::provider_overlay::ModelPickerTarget,
+        target: ModelPickerTarget,
     ) -> bool {
-        let Some(previous) = self.overlays.overlay.take() else {
-            return false;
-        };
-        self.overlays.reasoning_picker_back = Some(Box::new(previous));
-        self.overlays.overlay = Some(Overlay::ReasoningPicker(
-            ReasoningPickerOverlay::new(alias, model, target).with_initial_value(initial),
-        ));
+        let is_quick = matches!(target, ModelPickerTarget::QuickReasoning);
+        let picker = ReasoningPickerOverlay::new(alias, model, target).with_initial_value(initial);
+        if is_quick {
+            self.open_root_overlay(Overlay::ReasoningPicker(picker));
+        } else {
+            self.push_overlay(Overlay::ReasoningPicker(picker));
+        }
         true
     }
 
     pub(crate) fn provider_form_discovery_request(
         &self,
     ) -> Option<(Option<String>, ProviderFormValues)> {
-        match self.overlays.provider_form_back.as_ref()? {
-            ProviderFormBack::Standalone(form) => Some(form.discovery_request()),
-            ProviderFormBack::Workbench(manager) => manager
-                .detail_form()
-                .map(ProviderFormOverlay::discovery_request),
-        }
+        self.overlays.stack.iter().rev().find_map(|overlay| {
+            if let Overlay::ProviderManager(manager) = overlay {
+                manager
+                    .detail_form()
+                    .map(ProviderFormOverlay::discovery_request)
+            } else {
+                None
+            }
+        })
     }
 
     pub(crate) fn provider_form_api_key_for_copy(
         &self,
     ) -> Option<(Option<String>, Option<String>)> {
-        match self.overlays.overlay.as_ref()? {
-            Overlay::ProviderForm(form) => Some(form.api_key_copy_source()),
+        match self.overlays.stack.last()? {
             Overlay::ProviderManager(manager) => manager
                 .detail_form()
                 .map(ProviderFormOverlay::api_key_copy_source),
@@ -433,97 +362,61 @@ impl TuiState {
     }
 
     pub(crate) fn set_provider_form_notice(&mut self, notice: Option<String>) {
-        match self.overlays.overlay.as_mut() {
-            Some(Overlay::ProviderForm(form)) => form.set_notice(notice),
-            Some(Overlay::ProviderManager(manager)) => {
-                if let Some(form) = manager.detail_form_mut() {
-                    form.set_notice(notice);
-                }
-            }
-            _ => {}
+        if let Some(Overlay::ProviderManager(manager)) = self.overlays.stack.last_mut() {
+            manager.set_notice(notice);
         }
     }
 
-    pub(crate) fn select_provider_form_model_with_reasoning(
-        &mut self,
-        model: &str,
-        reasoning_effort: &str,
-    ) -> bool {
-        let Some(back) = self.overlays.provider_form_back.take() else {
+    pub(crate) fn select_provider_form_model(&mut self, model: &str) -> bool {
+        while matches!(
+            self.overlays.stack.last(),
+            Some(Overlay::ModelPicker(_) | Overlay::ReasoningPicker(_))
+        ) {
+            self.overlays.stack.pop();
+        }
+        if let Some(Overlay::ProviderManager(manager)) = self.overlays.stack.last_mut()
+            && let Some(form) = manager.detail_form_mut()
+        {
+            form.set_model(model);
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn restore_settings_after_picker(&mut self) -> bool {
+        let Some(settings_idx) = self
+            .overlays
+            .stack
+            .iter()
+            .rposition(|overlay| matches!(overlay, Overlay::Settings(_)))
+        else {
             return false;
         };
-        match back {
-            ProviderFormBack::Standalone(mut form) => {
-                form.set_model_and_reasoning(model, reasoning_effort);
-                self.overlays.overlay = Some(Overlay::ProviderForm(form));
-            }
-            ProviderFormBack::Workbench(mut manager) => {
-                if let Some(form) = manager.detail_form_mut() {
-                    form.set_model_and_reasoning(model, reasoning_effort);
-                }
-                self.overlays.overlay = Some(Overlay::ProviderManager(manager));
-            }
-        }
-        self.overlays.reasoning_picker_back = None;
+        self.overlays.stack.truncate(settings_idx + 1);
         true
-    }
-
-    pub(crate) fn restore_settings_after_reasoning_picker(&mut self) -> bool {
-        let Some(back) = self.overlays.reasoning_picker_back.take() else {
-            return false;
-        };
-        match *back {
-            Overlay::Settings(settings) => {
-                self.overlays.overlay = Some(Overlay::Settings(settings));
-                true
-            }
-            overlay => {
-                self.overlays.reasoning_picker_back = Some(Box::new(overlay));
-                false
-            }
-        }
     }
 
     pub(crate) fn update_model_picker(
         &mut self,
         alias: &str,
-        result: Result<Vec<ModelListItem>, crate::tui::provider_overlay::ModelDiscoveryFailure>,
+        result: Result<Vec<ModelListItem>, ModelDiscoveryFailure>,
     ) {
+        let Some(Overlay::ModelPicker(picker)) = self.overlays.stack.last_mut() else {
+            return;
+        };
+        if !picker.is_multi_provider() && picker.alias() != alias {
+            return;
+        }
         match result {
-            Ok(models) => {
-                if let Some(Overlay::ModelPicker(picker)) = self.overlays.overlay.as_mut()
-                    && picker.alias() == alias
-                {
-                    picker.set_models(models);
-                }
-            }
-            Err(crate::tui::provider_overlay::ModelDiscoveryFailure::Unsupported(notice)) => {
-                if let Some(Overlay::ModelPicker(picker)) = self.overlays.overlay.as_mut()
-                    && picker.alias() == alias
-                {
-                    picker.set_notice(notice);
-                }
-            }
-            Err(crate::tui::provider_overlay::ModelDiscoveryFailure::Error(error)) => {
-                let matches_picker = if let Some(Overlay::ModelPicker(picker)) =
-                    self.overlays.overlay.as_mut()
-                    && picker.alias() == alias
-                {
-                    picker.set_error(error.clone());
-                    true
-                } else {
-                    false
-                };
-                if matches_picker {
-                    self.show_error_dialog("Model discovery failed", error);
-                }
-            }
+            Ok(models) => picker.merge_models(alias, models),
+            Err(ModelDiscoveryFailure::Unsupported(notice)) => picker.set_notice(notice),
+            Err(ModelDiscoveryFailure::Error(error)) => picker.set_error(error),
         }
     }
 
     pub(crate) fn mark_model_picker_loading(&mut self, alias: &str) {
-        if let Some(Overlay::ModelPicker(picker)) = self.overlays.overlay.as_mut()
-            && picker.alias() == alias
+        if let Some(Overlay::ModelPicker(picker)) = self.overlays.stack.last_mut()
+            && (picker.is_multi_provider() || picker.alias() == alias)
         {
             picker.set_loading();
         }
@@ -547,25 +440,18 @@ impl TuiState {
             return;
         };
         let overlay = crate::tui::plan_view::PlanViewOverlay::new(&plan, self);
-        self.completion_menu = None;
-        self.overlays.dialog_back = None;
-        self.overlays.provider_overlay_back = None;
-        self.overlays.overlay = Some(Overlay::PlanView(overlay));
+        self.open_root_overlay(Overlay::PlanView(overlay));
     }
 
     pub(crate) fn select_plan_view(&mut self, plan_id: merry::events::PlanId) {
         let Some(plan) = self.plan.plan_by_id(&plan_id).cloned() else {
             return;
         };
-        let mut overlay = match self.overlays.overlay.take() {
-            Some(Overlay::PlanView(view)) => view,
-            other => {
-                self.overlays.overlay = other;
-                return;
-            }
+        let Some(Overlay::PlanView(mut view)) = self.overlays.stack.pop() else {
+            return;
         };
-        overlay.select_plan(&plan, self);
-        self.overlays.overlay = Some(Overlay::PlanView(overlay));
+        view.select_plan(&plan, self);
+        self.overlays.stack.push(Overlay::PlanView(view));
     }
 
     pub(crate) fn step_plan_view(&mut self, delta: isize) {
@@ -574,7 +460,7 @@ impl TuiState {
         if count <= 1 {
             return;
         }
-        let current_id = match self.overlays.overlay.as_ref() {
+        let current_id = match self.overlays.stack.last() {
             Some(Overlay::PlanView(view)) => view.selected_plan_id().clone(),
             _ => return,
         };
@@ -592,23 +478,25 @@ impl TuiState {
     }
 
     pub(crate) fn refresh_open_plan_view(&mut self, plan: &merry::events::PlanDocument) {
-        let mut overlay = match self.overlays.overlay.take() {
-            Some(Overlay::PlanView(view)) => view,
-            other => {
-                self.overlays.overlay = other;
-                return;
-            }
+        let Some(Overlay::PlanView(mut view)) = self.overlays.stack.pop() else {
+            return;
         };
-        overlay.refresh_plan(plan, self);
-        self.overlays.overlay = Some(Overlay::PlanView(overlay));
+        view.refresh_plan(plan, self);
+        self.overlays.stack.push(Overlay::PlanView(view));
     }
 
     #[cfg(test)]
     pub(crate) fn open_permission_review(&mut self, approval_id: String, body: String) {
         self.completion_menu = None;
-        self.overlays.dialog_back = None;
-        self.overlays.provider_overlay_back = None;
-        self.overlays.overlay = Some(Overlay::permission_review(approval_id, body));
+        if matches!(
+            self.overlays.stack.last(),
+            Some(Overlay::PermissionReview(_))
+        ) {
+            self.overlays.stack.pop();
+        }
+        self.overlays
+            .stack
+            .push(Overlay::permission_review(approval_id, body));
     }
 
     pub(crate) fn open_permission_review_view(
@@ -616,13 +504,31 @@ impl TuiState {
         view: crate::permission_prompt::PermissionReviewView,
     ) {
         self.completion_menu = None;
-        self.overlays.dialog_back = None;
-        self.overlays.provider_overlay_back = None;
-        self.overlays.overlay = Some(Overlay::permission_review_view(view));
+        if matches!(
+            self.overlays.stack.last(),
+            Some(Overlay::PermissionReview(_))
+        ) {
+            self.overlays.stack.pop();
+        }
+        self.overlays
+            .stack
+            .push(Overlay::permission_review_view(view));
+    }
+
+    /// Dismisses the top-most `PermissionReview` overlay while preserving any
+    /// underlying overlay (such as `PlanView`, `Settings`, or `ProviderManager`)
+    /// that was interrupted by the permission prompt.
+    pub(crate) fn dismiss_permission_review(&mut self) {
+        if matches!(
+            self.overlays.stack.last(),
+            Some(Overlay::PermissionReview(_))
+        ) {
+            self.overlays.stack.pop();
+        }
     }
 
     pub(crate) fn set_permission_review_queue_total(&mut self, total: usize) {
-        if let Some(Overlay::PermissionReview(review)) = self.overlays.overlay.as_mut() {
+        if let Some(Overlay::PermissionReview(review)) = self.overlays.stack.last_mut() {
             review.set_queue_total(total);
         }
     }
@@ -632,60 +538,155 @@ impl TuiState {
     }
 
     pub(super) fn show_dialog(&mut self, kind: MessageDialogKind, title: &str, message: String) {
-        if !matches!(self.overlays.overlay, Some(Overlay::Dialog(_))) {
-            self.overlays.dialog_back = self.overlays.overlay.take().map(Box::new);
+        if matches!(self.overlays.stack.last(), Some(Overlay::Dialog(_))) {
+            self.overlays.stack.pop();
         }
-        self.overlays.overlay = Some(Overlay::Dialog(MessageDialogOverlay::new(
-            kind, title, message,
-        )));
+        self.overlays
+            .stack
+            .push(Overlay::Dialog(MessageDialogOverlay::new(
+                kind, title, message,
+            )));
     }
 
     pub(crate) fn close_overlay(&mut self) {
-        self.overlays.overlay = None;
-        self.overlays.dialog_back = None;
-        self.overlays.provider_overlay_back = None;
-        self.overlays.provider_form_back = None;
-        self.overlays.reasoning_picker_back = None;
-        self.overlays.settings_role_picker_back = None;
+        self.overlays.stack.clear();
     }
 
     pub(crate) fn back_overlay(&mut self) {
-        let command_palette = self.command_palette_overlay();
-        self.overlays.overlay = match self.overlays.overlay.take() {
-            Some(Overlay::Settings(_)) => None,
-            Some(Overlay::ProviderManager(_)) => match self.overlays.provider_overlay_back.take() {
-                Some(ProviderOverlayBack::Settings(settings)) => Some(Overlay::Settings(*settings)),
-                Some(ProviderOverlayBack::CommandPalette) => Some(command_palette),
-                None => None,
-            },
-            Some(Overlay::PermissionReview(_) | Overlay::Dialog(_)) => {
-                self.overlays.dialog_back.take().map(|overlay| *overlay)
-            }
-            Some(Overlay::ModelPicker(_)) => {
-                if let Some(settings) = self.overlays.settings_role_picker_back.take() {
-                    Some(Overlay::Settings(*settings))
-                } else {
-                    self.overlays
-                        .provider_form_back
-                        .take()
-                        .map(|back| match back {
-                            ProviderFormBack::Standalone(form) => Overlay::ProviderForm(form),
-                            ProviderFormBack::Workbench(manager) => {
-                                Overlay::ProviderManager(manager)
-                            }
-                        })
-                }
-            }
-            Some(Overlay::ReasoningPicker(_)) => self
-                .overlays
-                .reasoning_picker_back
-                .take()
-                .map(|overlay| *overlay),
-            _ => None,
-        };
+        let _ = self.overlays.stack.pop();
     }
 
     pub(super) fn command_palette_overlay(&self) -> Overlay {
-        Overlay::command_palette_for_plan(PlanPaletteContext::from_plan_state(&self.plan))
+        use crate::tui::{
+            overlay::{CommandPalette, PaletteAction, PaletteEntry},
+            preferences::REASONING_EFFORT_PRESETS,
+            reasoning_picker::DEFAULT_REASONING_LABEL,
+        };
+
+        let plan = PlanPaletteContext::from_plan_state(&self.plan);
+        let mut entries = CommandPalette::default_commands_for_plan(plan);
+        // Enrich commands with live keybinding labels from the active keymap.
+        for entry in &mut entries {
+            if let PaletteAction::Command(cmd) = entry.action
+                && let Some(spec) = crate::tui::command::all_commands()
+                    .iter()
+                    .find(|s| s.command == cmd)
+                && let Some(binding) = spec
+                    .key_action
+                    .and_then(|action| self.keymap.binding_label_for(action))
+            {
+                if entry.detail.is_empty() {
+                    entry.detail = binding;
+                } else {
+                    entry.detail = format!("{binding}  {}", entry.detail);
+                }
+            }
+        }
+
+        // Sub-item 1: Configured providers (one-Enter instant switch).
+        let current_provider = self.current_provider_alias();
+        for alias in &self.settings_defaults.provider_aliases {
+            let model = self
+                .preferences
+                .model_for_provider(alias)
+                .or_else(|| {
+                    self.settings_defaults
+                        .provider_models
+                        .get(alias)
+                        .map(String::as_str)
+                })
+                .unwrap_or("");
+            let is_active = current_provider == Some(alias.as_str());
+            let detail = match (is_active, model.is_empty()) {
+                (true, false) => format!("active · {model}"),
+                (true, true) => "active".to_owned(),
+                (false, false) => model.to_owned(),
+                (false, true) => "provider".to_owned(),
+            };
+            entries.push(PaletteEntry {
+                group: "Provider".to_owned(),
+                label: format!("Switch provider: {alias}"),
+                detail,
+                search_text: format!("provider switch {alias} {model}"),
+                action: PaletteAction::SwitchProvider(alias.clone()),
+                is_active,
+                show_when_empty: false,
+            });
+        }
+
+        // Sub-item 2: Thinking / reasoning effort presets (one-Enter live switch).
+        if let Some(active_alias) = self.active_or_first_provider_alias() {
+            let active_effort = self
+                .preferences
+                .reasoning_effort_for_provider(&active_alias)
+                .map(merry::providers::ReasoningEffort::as_str);
+            entries.push(PaletteEntry {
+                group: "Thinking".to_owned(),
+                label: format!("Thinking: {DEFAULT_REASONING_LABEL}"),
+                detail: if active_effort.is_none() {
+                    "active".to_owned()
+                } else {
+                    "reset".to_owned()
+                },
+                search_text: "thinking reasoning effort default auto inherit reset".to_owned(),
+                action: PaletteAction::SetReasoning(None),
+                is_active: active_effort.is_none(),
+                show_when_empty: false,
+            });
+            for preset in REASONING_EFFORT_PRESETS {
+                let is_active = active_effort == Some(preset);
+                entries.push(PaletteEntry {
+                    group: "Thinking".to_owned(),
+                    label: format!("Thinking: {preset}"),
+                    detail: if is_active {
+                        "active".to_owned()
+                    } else {
+                        "effort".to_owned()
+                    },
+                    search_text: format!("thinking reasoning effort {preset}"),
+                    action: PaletteAction::SetReasoning(Some(preset.to_owned())),
+                    is_active,
+                    show_when_empty: false,
+                });
+            }
+        }
+
+        // Sub-item 3: Every Settings item (jumps straight to that exact setting).
+        for category in SettingsCategory::ALL {
+            for &item in category.items() {
+                let raw_value = self.setting_value(item);
+                let clean_value = raw_value.trim_end_matches(" ▸").to_owned();
+                entries.push(PaletteEntry {
+                    group: format!("Settings · {}", category.label()),
+                    label: item.label().to_owned(),
+                    detail: clean_value.clone(),
+                    search_text: format!(
+                        "settings {} {} {} {}",
+                        category.label(),
+                        item.label(),
+                        item.description(),
+                        clean_value
+                    ),
+                    action: PaletteAction::OpenSetting(item),
+                    is_active: false,
+                    show_when_empty: false,
+                });
+            }
+        }
+
+        // Sub-item 4: Loaded skills (inserts `$skill-name` straight into composer).
+        for skill in self.completion_sources.skills() {
+            entries.push(PaletteEntry {
+                group: "Skill".to_owned(),
+                label: format!("${}", skill.name()),
+                detail: skill.description().to_owned(),
+                search_text: format!("skill {} {}", skill.name(), skill.description()),
+                action: PaletteAction::InsertSkill(skill.name().to_owned()),
+                is_active: false,
+                show_when_empty: false,
+            });
+        }
+
+        Overlay::command_palette(entries)
     }
 }

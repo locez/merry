@@ -578,15 +578,25 @@ async fn host_managed_virtual_session_discovers_switches_and_persists_models() {
         "/model must open model discovery instead of rejecting host-managed sessions"
     );
 
-    // Filter to `gpt-catalog-beta`, select it, then confirm the thinking mode picker.
+    // Filter to `gpt-catalog-beta` and apply it in one step (without forcing a
+    // second reasoning modal), then verify `/reasoning` adjusts thinking mode independently.
+    let before_select = capture.byte_len();
     session
         .send_input(b"beta\r")
         .expect("select discovered model");
+    capture
+        .wait_until_contains_after(before_select, "catalog-beta")
+        .await;
+    session
+        .send_input(b"/reasoning\r")
+        .expect("open reasoning picker");
     capture.wait_until_contains("Thinking mode").await;
     let before_confirm = capture.byte_len();
-    session.send_input(b"\r").expect("confirm reasoning effort");
+    session
+        .send_input(b"high\r")
+        .expect("select reasoning effort");
     capture
-        .wait_until_contains_after(before_confirm, "catalog-beta minimal")
+        .wait_until_contains_after(before_confirm, "high")
         .await;
 
     session

@@ -284,7 +284,7 @@ impl TerminalSession {
         enable_raw_mode()?;
 
         let mut stdout = stdout();
-        if let Err(err) = write_enter_sequences(&mut stdout, mouse_capture_enabled(), true) {
+        if let Err(err) = write_enter_sequences(&mut stdout, true, true) {
             restore_terminal();
             return Err(err);
         }
@@ -569,7 +569,7 @@ impl Drop for TerminalSession {
             TerminalTransport::Stdio(stdio) => {
                 self.program_status.clear(stdio.terminal.backend_mut());
                 let _ = disable_raw_mode();
-                write_leave_sequences(stdio.terminal.backend_mut(), mouse_capture_enabled(), true);
+                write_leave_sequences(stdio.terminal.backend_mut(), true, true);
             }
             TerminalTransport::Virtual(virtual_terminal) => {
                 virtual_terminal.cleanup(&mut self.program_status);
@@ -581,11 +581,7 @@ impl Drop for TerminalSession {
 fn restore_terminal() {
     let _ = disable_raw_mode();
     let mut stdout = stdout();
-    write_leave_sequences(&mut stdout, mouse_capture_enabled(), true);
-}
-
-fn mouse_capture_enabled() -> bool {
-    true
+    write_leave_sequences(&mut stdout, true, true);
 }
 
 pub(crate) fn map_mouse_event(mouse: MouseEvent) -> Option<TerminalEvent> {
@@ -609,10 +605,7 @@ pub(crate) fn map_mouse_event(mouse: MouseEvent) -> Option<TerminalEvent> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        ColorSupport, TerminalBackend, TerminalEvent, draw_synchronized, map_mouse_event,
-        mouse_capture_enabled,
-    };
+    use super::{ColorSupport, TerminalBackend, TerminalEvent, draw_synchronized, map_mouse_event};
     use crate::tui::text_interaction::MouseInput;
     use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
     use ratatui::{
@@ -693,11 +686,6 @@ mod tests {
             map_mouse_event(mouse(MouseEventKind::Drag(MouseButton::Right))),
             None
         );
-    }
-
-    #[test]
-    fn enables_mouse_capture_for_app_owned_timeline_scroll() {
-        assert!(mouse_capture_enabled());
     }
 
     #[test]

@@ -26,6 +26,9 @@ pub(crate) fn slash_input_effect(state: &mut TuiState) -> Option<ControllerEffec
                 }
                 PaletteCommand::CompactContext => Some(compact_effect(state, owned_args)),
                 PaletteCommand::RenameSession => Some(rename_session_effect(state, owned_args)),
+                PaletteCommand::SwitchReasoning => {
+                    Some(reasoning_command_effect(state, owned_args))
+                }
                 PaletteCommand::CodeReview => Some(workflow_submit_effect(
                     state,
                     CodingWorkflowCommand::CodeReview,
@@ -102,6 +105,7 @@ pub(crate) fn run_palette_command(
                 ControllerEffect::OpenProviderManager
             }
         }
+        PaletteCommand::SwitchReasoning => reasoning_command_effect(state, None),
         PaletteCommand::OpenSkills => {
             state.close_overlay();
             if !state.open_skills_picker() {
@@ -202,7 +206,13 @@ pub(crate) fn run_palette_command(
                 ControllerEffect::ResumeSession
             }
         }
-        PaletteCommand::RenameSession => rename_session_effect(state, None),
+        PaletteCommand::RenameSession => {
+            state.close_overlay();
+            state.clear_input();
+            state.insert_input_paste("/rename ");
+            state.close_completion_menu();
+            ControllerEffect::None
+        }
         PaletteCommand::CompactContext => compact_effect(state, None),
         PaletteCommand::CopyLastResponse => copy_last_response_effect(state),
         PaletteCommand::SaveSession => {
@@ -256,6 +266,56 @@ fn copy_last_response_effect(state: &mut TuiState) -> ControllerEffect {
             ControllerEffect::None
         }
     }
+}
+
+fn reasoning_command_effect(state: &mut TuiState, arg: Option<String>) -> ControllerEffect {
+    let Some(alias) = state.active_or_first_provider_alias() else {
+        state.close_overlay();
+        return ControllerEffect::OpenProviderManager;
+    };
+    let model = state
+        .preferences()
+        .model_for_provider(&alias)
+        .map(str::to_owned)
+        .unwrap_or_else(|| state.model_label().to_owned());
+    if let Some(raw) = arg.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = raw.to_ascii_lowercase();
+        let effort = if matches!(lower.as_str(), "default" | "inherit" | "off" | "none") {
+            None
+        } else {
+            match merry::providers::ReasoningEffort::new(raw) {
+                Ok(effort) => Some(effort),
+                Err(err) => {
+                    prepare_timeline_feedback(state);
+                    state.push_timeline_item(TimelineItem::Muted {
+                        title: "Invalid reasoning effort".to_owned(),
+                        detail: err.to_string(),
+                    });
+                    return ControllerEffect::None;
+                }
+            }
+        };
+        state.close_overlay();
+        return ControllerEffect::ApplyProviderReasoning {
+            alias,
+            model,
+            reasoning_effort: effort,
+            target: crate::tui::provider_selection::ModelPickerTarget::QuickReasoning,
+        };
+    }
+    let current = state
+        .preferences()
+        .reasoning_effort_for_provider(&alias)
+        .map(merry::providers::ReasoningEffort::as_str)
+        .or_else(|| state.reasoning_effort_label())
+        .map(str::to_owned);
+    state.open_reasoning_picker_with_initial(
+        alias,
+        model,
+        current.as_deref(),
+        crate::tui::provider_selection::ModelPickerTarget::QuickReasoning,
+    );
+    ControllerEffect::None
 }
 
 fn rename_session_effect(state: &mut TuiState, title: Option<String>) -> ControllerEffect {

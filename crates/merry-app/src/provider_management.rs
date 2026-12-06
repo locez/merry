@@ -20,7 +20,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use thiserror::Error;
 use tokio::io::AsyncWriteExt;
@@ -274,6 +274,20 @@ pub struct ProviderManagementService {
     paths: XdgPaths,
     managed_store: ManagedProviderStore,
     config: Option<MerryConfig>,
+}
+
+/// Cached model catalog together with the timestamp when it was fetched.
+#[derive(Debug, Clone)]
+pub struct CachedModelCatalog {
+    pub catalog: ModelCatalog,
+    pub fetched_at_unix_ms: u128,
+}
+
+impl CachedModelCatalog {
+    /// Returns `true` when the cache timestamp is within `max_age` of now.
+    pub fn is_fresh(&self, max_age: Duration) -> bool {
+        now_unix_ms().saturating_sub(self.fetched_at_unix_ms) <= max_age.as_millis()
+    }
 }
 
 impl ProviderManagementService {
@@ -565,6 +579,17 @@ impl ProviderManagementService {
         &self,
         alias: &ProviderAlias,
     ) -> Result<Option<ModelCatalog>, ProviderManagementError> {
+        Ok(self
+            .load_model_cache_entry(alias)
+            .await?
+            .map(|entry| entry.catalog))
+    }
+
+    /// Loads the cached model catalog and its fetch timestamp for `alias`.
+    pub async fn load_model_cache_entry(
+        &self,
+        alias: &ProviderAlias,
+    ) -> Result<Option<CachedModelCatalog>, ProviderManagementError> {
         let path = self.model_cache_path(alias);
         let text = match tokio::fs::read_to_string(&path).await {
             Ok(text) => text,
@@ -589,7 +614,10 @@ impl ProviderManagementService {
                 .map_err(|error| ProviderManagementError::Invalid(error.to_string()))?;
             models.push(ModelCatalogEntry::new(id, model.owner.as_deref())?);
         }
-        Ok(Some(ModelCatalog::new(models)))
+        Ok(Some(CachedModelCatalog {
+            catalog: ModelCatalog::new(models),
+            fetched_at_unix_ms: document.fetched_at_unix_ms,
+        }))
     }
 
     async fn save_model_cache(

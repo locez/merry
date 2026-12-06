@@ -8,8 +8,8 @@ mod workbench_pointer;
 
 pub(crate) use pickers::{model_picker_pointer, reasoning_pointer};
 pub(super) use pickers::{render_model_picker, render_reasoning_picker};
-pub(super) use workbench::{render_provider_form, render_provider_manager};
-pub(crate) use workbench_pointer::{provider_form_pointer, provider_manager_pointer};
+pub(super) use workbench::render_provider_manager;
+pub(crate) use workbench_pointer::provider_manager_pointer;
 
 use super::{
     modal_frame::{ModalRects, modal_rects},
@@ -35,6 +35,8 @@ pub(super) const TWO_COLUMN_MIN_INNER: u16 = 66;
 pub(crate) enum ModelPointer {
     Row(usize),
     Manual,
+    ProviderFilter(Option<usize>),
+    ClearQuery,
     Close,
 }
 
@@ -47,6 +49,7 @@ pub(crate) enum ProviderWorkbenchPointer {
     CopyApiKey,
     BrowseModels,
     SetActive,
+    TestConnection,
     DeleteSelected,
 }
 

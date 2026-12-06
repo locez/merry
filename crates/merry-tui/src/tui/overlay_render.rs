@@ -1,10 +1,13 @@
 use super::{
-    click_target::{OverlayPointer, chip_hit, chip_line},
+    click_target::{OverlayPointer, chip_hit, chip_line, truncate_columns},
     modal_frame::{
-        ModalRects, modal_rects, modal_selection_style, modal_surface_style, render_divider,
-        render_modal_frame,
+        ModalRects, fuzzy_highlight_spans, modal_rects, modal_selection_style, modal_surface_style,
+        pad_spans_to_width, render_divider, render_modal_frame, render_scrollbar,
+        render_search_bar,
     },
-    overlay::{CommandPalette, CommandSpec, MessageDialogKind, MessageDialogOverlay, Overlay},
+    overlay::{
+        CommandPalette, MessageDialogKind, MessageDialogOverlay, Overlay, VisiblePaletteEntry,
+    },
     state::TuiState,
     theme::SemanticColor,
 };
@@ -17,11 +20,14 @@ use ratatui::{
 };
 use unicode_width::UnicodeWidthStr;
 
-const MAX_OVERLAY_WIDTH: u16 = 80;
+const MAX_OVERLAY_WIDTH: u16 = 86;
 
 enum CommandPaletteRow<'a> {
     Category(&'a str),
-    Command { index: usize, spec: &'a CommandSpec },
+    Entry {
+        index: usize,
+        item: VisiblePaletteEntry<'a>,
+    },
 }
 
 pub(crate) fn render_overlay(frame: &mut Frame<'_>, state: &TuiState) {
@@ -34,87 +40,7 @@ pub(crate) fn render_overlay(frame: &mut Frame<'_>, state: &TuiState) {
             super::command_details::render_details(frame, state, details)
         }
         Overlay::CommandPalette(palette) => {
-            let visible = palette.visible_commands();
-            let command_rows = command_palette_rows(&visible);
-            let height = (command_rows.len() as u16 + 5).clamp(8, 22);
-            let modal = modal_rects(frame.area(), MAX_OVERLAY_WIDTH, height);
-            render_modal_frame(
-                frame,
-                state,
-                modal,
-                "Commands",
-                SemanticColor::BorderFocus,
-                true,
-            );
-            let inner = modal.inner;
-            if inner.width == 0 || inner.height == 0 {
-                return;
-            }
-
-            let rows = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([Constraint::Length(2), Constraint::Min(1)])
-                .split(inner);
-            let query = palette.query_viewport(rows[0].width as usize);
-            let query_text = if palette.query().is_empty() {
-                Span::styled(
-                    "Search commands",
-                    semantic_style(state, SemanticColor::Muted).add_modifier(Modifier::DIM),
-                )
-            } else {
-                Span::styled(query.text, semantic_style(state, SemanticColor::Assistant))
-            };
-            frame.render_widget(Paragraph::new(Line::from(query_text)), rows[0]);
-
-            let list_width = rows[1].width as usize;
-            let visible_height = usize::from(rows[1].height).max(1);
-            let selected_row = command_rows
-                .iter()
-                .position(|row| {
-                    matches!(row, CommandPaletteRow::Command { index, .. } if *index == palette.selected())
-                })
-                .unwrap_or(0);
-            let scroll_offset = selected_row
-                .saturating_sub(visible_height.saturating_sub(1))
-                .min(command_rows.len().saturating_sub(visible_height));
-            let lines = command_rows
-                .iter()
-                .skip(scroll_offset)
-                .take(visible_height)
-                .map(|row| match row {
-                    CommandPaletteRow::Category(category) => command_category_line(state, category),
-                    CommandPaletteRow::Command { index, spec } => {
-                        let key_binding = spec
-                            .key_action
-                            .and_then(|action| state.keymap().binding_label_for(action))
-                            .unwrap_or_default();
-                        let slash_alias = spec
-                            .slash_name()
-                            .map(|name| format!("/{name}"))
-                            .unwrap_or_default();
-                        let shortcut = match (key_binding.is_empty(), slash_alias.is_empty()) {
-                            (false, false) => format!("{key_binding}  {slash_alias}"),
-                            (false, true) => key_binding,
-                            (true, false) => slash_alias,
-                            (true, true) => String::new(),
-                        };
-                        command_line(
-                            state,
-                            spec.label,
-                            &shortcut,
-                            list_width,
-                            *index == palette.selected(),
-                        )
-                    }
-                })
-                .collect::<Vec<_>>();
-            frame.render_widget(Paragraph::new(lines), rows[1]);
-
-            let cursor_x = rows[0]
-                .x
-                .saturating_add(query.cursor_column as u16)
-                .min(rows[0].right().saturating_sub(1));
-            frame.set_cursor_position(Position::new(cursor_x, rows[0].y));
+            render_command_palette(frame, state, palette);
         }
         Overlay::Settings(settings) => {
             super::settings_render::render_settings(frame, state, settings)
@@ -132,9 +58,6 @@ pub(crate) fn render_overlay(frame: &mut Frame<'_>, state: &TuiState) {
         ),
         Overlay::ProviderManager(manager) => {
             super::provider_render::render_provider_manager(frame, state, manager)
-        }
-        Overlay::ProviderForm(form) => {
-            super::provider_render::render_provider_form(frame, state, form)
         }
         Overlay::ModelPicker(picker) => {
             super::provider_render::render_model_picker(frame, state, picker)
@@ -191,61 +114,259 @@ fn estimated_wrapped_lines(message: &str, width: usize) -> usize {
         .max(1)
 }
 
-fn command_line(
+fn render_command_palette(frame: &mut Frame<'_>, state: &TuiState, palette: &CommandPalette) {
+    let visible = palette.visible_entries();
+    let grouped = palette.query().trim().is_empty();
+    let command_rows = command_palette_rows(visible, grouped);
+    let height = (command_rows.len() as u16 + 7).clamp(10, 24);
+    let modal = modal_rects(frame.area(), MAX_OVERLAY_WIDTH, height);
+    render_modal_frame(
+        frame,
+        state,
+        modal,
+        "Commands",
+        SemanticColor::BorderFocus,
+        true,
+    );
+    let inner = modal.inner;
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let surface = modal_surface_style(state);
+    let rows = palette_layout(inner);
+
+    let count_label = format!(
+        "{}/{}",
+        command_rows
+            .iter()
+            .filter(|r| matches!(r, CommandPaletteRow::Entry { .. }))
+            .count(),
+        palette.total_entries()
+    );
+    let search_row = Rect::new(rows[0].x, rows[0].y, rows[0].width, 1);
+    let query_budget = usize::from(search_row.width)
+        .saturating_sub(4 + count_label.len() + 4)
+        .max(1);
+    let query_vp = palette.query_viewport(query_budget);
+    render_search_bar(
+        frame,
+        state,
+        search_row,
+        palette.query(),
+        "Search commands, providers, thinking, settings, skills…",
+        &query_vp.text,
+        query_vp.cursor_column,
+        Some(&count_label),
+    );
+    if rows[0].height >= 2 {
+        render_divider(
+            frame,
+            state,
+            Rect::new(rows[0].x, rows[0].y + 1, rows[0].width, 1),
+        );
+    }
+
+    let visible_height = usize::from(rows[1].height).max(1);
+    let has_scrollbar = command_rows.len() > visible_height;
+    let content_width = rows[1].width.saturating_sub(u16::from(has_scrollbar));
+    let selected_row = command_rows
+        .iter()
+        .position(|row| {
+            matches!(row, CommandPaletteRow::Entry { index, .. } if *index == palette.selected())
+        })
+        .unwrap_or(0);
+    let scroll_offset = palette.scroll_offset(selected_row, command_rows.len(), visible_height);
+
+    let lines = if command_rows.is_empty() {
+        vec![Line::from(Span::styled(
+            format!(
+                "  No matching commands, providers, settings, or skills for \"{}\"",
+                palette.query().trim()
+            ),
+            semantic_style(state, SemanticColor::Muted).patch(surface),
+        ))]
+    } else {
+        command_rows
+            .iter()
+            .skip(scroll_offset)
+            .take(visible_height)
+            .map(|row| match row {
+                CommandPaletteRow::Category(category) => {
+                    command_category_line(state, category, surface)
+                }
+                CommandPaletteRow::Entry { index, item } => palette_entry_line(
+                    state,
+                    item,
+                    !grouped,
+                    content_width,
+                    *index == palette.selected(),
+                ),
+            })
+            .collect::<Vec<_>>()
+    };
+    frame.render_widget(
+        Paragraph::new(lines).style(surface),
+        Rect::new(rows[1].x, rows[1].y, content_width, rows[1].height),
+    );
+    if has_scrollbar {
+        render_scrollbar(
+            frame,
+            state,
+            rows[1],
+            command_rows.len(),
+            visible_height,
+            scroll_offset,
+            true,
+        );
+    }
+
+    if rows[2].height >= 2 {
+        render_divider(
+            frame,
+            state,
+            Rect::new(rows[2].x, rows[2].y, rows[2].width, 1),
+        );
+        let footer_area = Rect::new(rows[2].x, rows[2].y + 1, rows[2].width, 1);
+        let esc_label = if palette.query().is_empty() {
+            "Close"
+        } else {
+            "Clear"
+        };
+        let footer = Line::from(vec![
+            Span::styled(
+                "Enter",
+                semantic_style(state, SemanticColor::Focus)
+                    .add_modifier(Modifier::BOLD)
+                    .patch(surface),
+            ),
+            Span::styled(
+                " Run   ",
+                semantic_style(state, SemanticColor::Muted).patch(surface),
+            ),
+            Span::styled(
+                "Ctrl+N/P",
+                semantic_style(state, SemanticColor::Focus)
+                    .add_modifier(Modifier::BOLD)
+                    .patch(surface),
+            ),
+            Span::styled(
+                " Move   ",
+                semantic_style(state, SemanticColor::Muted).patch(surface),
+            ),
+            Span::styled(
+                "Esc",
+                semantic_style(state, SemanticColor::Focus)
+                    .add_modifier(Modifier::BOLD)
+                    .patch(surface),
+            ),
+            Span::styled(
+                format!(" {esc_label}"),
+                semantic_style(state, SemanticColor::Muted).patch(surface),
+            ),
+        ]);
+        frame.render_widget(Paragraph::new(footer).style(surface), footer_area);
+    }
+}
+
+fn palette_layout(inner: Rect) -> std::rc::Rc<[Rect]> {
+    let footer_h = if inner.height >= 6 { 2 } else { 0 };
+    Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Min(1),
+            Constraint::Length(footer_h),
+        ])
+        .split(inner)
+}
+
+fn palette_entry_line(
     state: &TuiState,
-    label: &str,
-    shortcut: &str,
-    width: usize,
+    item: &VisiblePaletteEntry<'_>,
+    show_group_badge: bool,
+    width: u16,
     selected: bool,
 ) -> Line<'static> {
-    let prefix = "    ";
-    let content_width = UnicodeWidthStr::width(prefix)
-        + UnicodeWidthStr::width(label)
-        + UnicodeWidthStr::width(shortcut);
-    let gap = width.saturating_sub(content_width).max(1);
-    let base = selection_style(state, selected);
+    let entry = item.entry;
+    let base = modal_selection_style(state, selected);
     let accent = if selected {
-        state
-            .theme()
-            .color(SemanticColor::Focus)
-            .map_or(base, |color| base.fg(color))
-            .add_modifier(Modifier::BOLD)
+        foreground_on_base(state, SemanticColor::Focus, base).add_modifier(Modifier::BOLD)
     } else {
         base
     };
-    Line::from(vec![
-        Span::styled(if selected { "  ▌ " } else { prefix }, accent),
-        Span::styled(label.to_owned(), base.add_modifier(Modifier::BOLD)),
-        Span::styled(" ".repeat(gap), base),
-        Span::styled(
-            shortcut.to_owned(),
+    let dot_str = if entry.is_active { "● " } else { "" };
+    let dot_style = if entry.is_active {
+        foreground_on_base(state, SemanticColor::Success, base).add_modifier(Modifier::BOLD)
+    } else {
+        base
+    };
+    let prefix = if selected { "  ▌ " } else { "    " };
+    let right_text = if show_group_badge {
+        if entry.detail.is_empty() {
+            format!("[{}]", entry.group)
+        } else {
+            format!("{}  [{}]", truncate_columns(&entry.detail, 24), entry.group)
+        }
+    } else {
+        truncate_columns(&entry.detail, 32)
+    };
+
+    let total_w = usize::from(width);
+    let prefix_w = UnicodeWidthStr::width(prefix) + UnicodeWidthStr::width(dot_str);
+    let right_w = UnicodeWidthStr::width(right_text.as_str());
+    let label_budget = total_w.saturating_sub(prefix_w + right_w + 2).max(10);
+    let label_display = truncate_columns(&entry.label, label_budget);
+    let label_w = UnicodeWidthStr::width(label_display.as_str());
+    let gap = total_w.saturating_sub(prefix_w + label_w + right_w).max(1);
+
+    let label_base = base.add_modifier(Modifier::BOLD);
+    let label_hl = foreground_on_base(state, SemanticColor::Focus, base)
+        .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+
+    let mut spans = vec![Span::styled(prefix, accent)];
+    if !dot_str.is_empty() {
+        spans.push(Span::styled(dot_str, dot_style));
+    }
+    spans.extend(fuzzy_highlight_spans(
+        &label_display,
+        &item.label_positions,
+        label_base,
+        label_hl,
+    ));
+    spans.push(Span::styled(" ".repeat(gap), base));
+    if !right_text.is_empty() {
+        spans.push(Span::styled(
+            right_text,
             foreground_on_base(state, SemanticColor::ToolKeyword, base),
-        ),
-    ])
+        ));
+    }
+    pad_spans_to_width(spans, width, base)
 }
 
-fn command_palette_rows<'a>(commands: &[&'a CommandSpec]) -> Vec<CommandPaletteRow<'a>> {
-    let mut rows = Vec::with_capacity(commands.len().saturating_add(4));
-    let mut previous_category = None;
-    for (index, command) in commands.iter().enumerate() {
-        if previous_category != Some(command.category) {
-            rows.push(CommandPaletteRow::Category(command.category));
-            previous_category = Some(command.category);
+fn command_palette_rows<'a>(
+    entries: Vec<VisiblePaletteEntry<'a>>,
+    grouped: bool,
+) -> Vec<CommandPaletteRow<'a>> {
+    let mut rows = Vec::with_capacity(entries.len().saturating_add(6));
+    let mut previous_category: Option<&'a str> = None;
+    for (index, item) in entries.into_iter().enumerate() {
+        if grouped && previous_category != Some(item.entry.group.as_str()) {
+            previous_category = Some(item.entry.group.as_str());
+            rows.push(CommandPaletteRow::Category(item.entry.group.as_str()));
         }
-        rows.push(CommandPaletteRow::Command {
-            index,
-            spec: command,
-        });
+        rows.push(CommandPaletteRow::Entry { index, item });
     }
     rows
 }
 
-fn command_category_line(state: &TuiState, category: &str) -> Line<'static> {
+fn command_category_line(state: &TuiState, category: &str, surface: Style) -> Line<'static> {
     Line::from(vec![
-        Span::raw("  "),
+        Span::styled("  ", surface),
         Span::styled(
             category.to_owned(),
-            semantic_style(state, SemanticColor::Focus).add_modifier(Modifier::BOLD),
+            semantic_style(state, SemanticColor::Focus)
+                .add_modifier(Modifier::BOLD)
+                .patch(surface),
         ),
     ])
 }
@@ -272,10 +393,6 @@ pub(super) fn inset(region: Rect, horizontal: u16, vertical: u16) -> Rect {
 
 pub(super) fn code_surface_style(state: &TuiState) -> Style {
     modal_surface_style(state)
-}
-
-pub(super) fn selection_style(state: &TuiState, selected: bool) -> Style {
-    modal_selection_style(state, selected)
 }
 
 fn foreground_on_base(state: &TuiState, slot: SemanticColor, base: Style) -> Style {
@@ -306,12 +423,21 @@ pub(crate) fn overlay_pointer(
 ) -> Option<OverlayPointer> {
     match state.overlay()? {
         Overlay::CommandPalette(palette) => {
-            let visible = palette.visible_commands();
-            let command_rows = command_palette_rows(&visible);
-            let height = (command_rows.len() as u16 + 5).clamp(8, 22);
+            let visible = palette.visible_entries();
+            let grouped = palette.query().trim().is_empty();
+            let command_rows = command_palette_rows(visible, grouped);
+            let height = (command_rows.len() as u16 + 7).clamp(10, 24);
             let modal = modal_rects(area, MAX_OVERLAY_WIDTH, height);
-            if modal.close_hit(position) {
+            if modal.close_hit(position) || modal.backdrop_hit(position) {
                 return Some(OverlayPointer::CloseModal);
+            }
+            if !palette.query().is_empty()
+                && !modal.inner.is_empty()
+                && position.y == modal.inner.y
+                && position.x >= modal.inner.right().saturating_sub(2)
+                && position.x < modal.inner.right()
+            {
+                return Some(OverlayPointer::PaletteClearQuery);
             }
             palette_command_at(modal, &command_rows, palette, position).map(OverlayPointer::Palette)
         }
@@ -359,17 +485,19 @@ pub(crate) fn overlay_pointer(
             super::provider_render::provider_manager_pointer(area, manager, position)
                 .map(OverlayPointer::ProviderWorkbench)
         }
-        Overlay::ProviderForm(form) => {
-            super::provider_render::provider_form_pointer(area, state, form, position)
-                .map(OverlayPointer::ProviderWorkbench)
-        }
         Overlay::ModelPicker(picker) => {
             match super::provider_render::model_picker_pointer(area, picker, position) {
                 Some(super::provider_render::ModelPointer::Row(index)) => {
                     Some(OverlayPointer::Model(index))
                 }
                 Some(super::provider_render::ModelPointer::Manual) => {
-                    Some(OverlayPointer::ManualModel)
+                    Some(OverlayPointer::ModelManual)
+                }
+                Some(super::provider_render::ModelPointer::ProviderFilter(filter)) => {
+                    Some(OverlayPointer::ModelProviderFilter(filter))
+                }
+                Some(super::provider_render::ModelPointer::ClearQuery) => {
+                    Some(OverlayPointer::ModelClearQuery)
                 }
                 Some(super::provider_render::ModelPointer::Close) => {
                     Some(OverlayPointer::CloseModal)
@@ -440,10 +568,7 @@ fn palette_command_at(
     if inner.width == 0 || inner.height == 0 {
         return None;
     }
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(2), Constraint::Min(1)])
-        .split(inner);
+    let rows = palette_layout(inner);
     if !rows[1].contains(position) {
         return None;
     }
@@ -451,15 +576,13 @@ fn palette_command_at(
     let selected_row = command_rows
         .iter()
         .position(|row| {
-            matches!(row, CommandPaletteRow::Command { index, .. } if *index == palette.selected())
+            matches!(row, CommandPaletteRow::Entry { index, .. } if *index == palette.selected())
         })
         .unwrap_or(0);
-    let scroll_offset = selected_row
-        .saturating_sub(visible_height.saturating_sub(1))
-        .min(command_rows.len().saturating_sub(visible_height));
+    let scroll_offset = palette.scroll_offset(selected_row, command_rows.len(), visible_height);
     let local = usize::from(position.y.saturating_sub(rows[1].y));
     match command_rows.get(scroll_offset + local)? {
-        CommandPaletteRow::Command { index, .. } => Some(*index),
+        CommandPaletteRow::Entry { index, .. } => Some(*index),
         CommandPaletteRow::Category(_) => None,
     }
 }

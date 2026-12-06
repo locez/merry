@@ -5,7 +5,6 @@ use super::{
     finished_command_indices,
     highlight::{append_highlighted_output, highlight_command_lines},
     inspect_command,
-    output::CapturedStream,
     render::footer_hints,
     shown_pane, stream_has_body,
 };
@@ -14,6 +13,7 @@ use crate::tui::{
     controller::ControllerEffect,
     overlay::Overlay,
     preferences::CodeTheme,
+    process_output::CapturedStream,
     state::{CommandFailure, CommandView, TuiState},
     text_wrap::{StyledTextPart, semantic_style, wrap_styled_parts_preserving_leading_whitespace},
     theme::SemanticColor,

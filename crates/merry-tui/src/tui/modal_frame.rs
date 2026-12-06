@@ -10,6 +10,42 @@ use ratatui::{
     widgets::{Block, BorderType, Borders, Clear, Paragraph},
 };
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use unicode_width::UnicodeWidthStr;
+
+/// Thread-safe (`Send + Sync`) render-updated upper scroll bound shared by
+/// scrollable modal overlays so `scroll_down` never accumulates dead offset.
+#[derive(Debug, Default)]
+pub(crate) struct ScrollLimit(AtomicUsize);
+
+impl ScrollLimit {
+    pub(crate) const fn new(initial: usize) -> Self {
+        Self(AtomicUsize::new(initial))
+    }
+
+    pub(crate) fn get(&self) -> usize {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set(&self, value: usize) {
+        self.0.store(value, Ordering::Relaxed);
+    }
+}
+
+impl Clone for ScrollLimit {
+    fn clone(&self) -> Self {
+        Self::new(self.get())
+    }
+}
+
+impl PartialEq for ScrollLimit {
+    fn eq(&self, other: &Self) -> bool {
+        self.get() == other.get()
+    }
+}
+
+impl Eq for ScrollLimit {}
+
 /// Responsive sizing and inner-padding geometry shared by rendering and mouse
 /// hit-testing for any centered modal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,6 +59,10 @@ impl ModalRects {
     pub(crate) fn close_hit(&self, position: Position) -> bool {
         self.close_button
             .is_some_and(|button| button.contains(position))
+    }
+
+    pub(crate) fn backdrop_hit(&self, position: Position) -> bool {
+        !self.region.contains(position)
     }
 }
 
@@ -164,6 +204,169 @@ pub(crate) fn modal_selection_style(state: &TuiState, selected: bool) -> Style {
         .bg_color(SemanticColor::SelectionBackground)
         .unwrap_or(Color::Magenta);
     Style::default().fg(foreground).bg(background)
+}
+
+/// Renders a subtle vertical `┃`/`│` scrollbar in the rightmost column of `area`
+/// whenever `total > visible`.
+pub(crate) fn render_scrollbar(
+    frame: &mut Frame<'_>,
+    state: &TuiState,
+    area: Rect,
+    total: usize,
+    visible: usize,
+    offset: usize,
+    on_modal_surface: bool,
+) {
+    if area.width == 0 || area.height == 0 || total <= visible || visible == 0 {
+        return;
+    }
+    let track_h = usize::from(area.height);
+    let thumb_h = ((visible * track_h) / total).clamp(1, track_h);
+    let max_offset = total.saturating_sub(visible).max(1);
+    let max_top = track_h.saturating_sub(thumb_h);
+    let thumb_top = (offset.min(max_offset) * max_top) / max_offset;
+    let bg = if on_modal_surface {
+        modal_surface_style(state)
+    } else {
+        Style::default()
+    };
+    let thumb_style = semantic_style(state, SemanticColor::Focus).patch(bg);
+    let track_style = semantic_style(state, SemanticColor::Border).patch(bg);
+    let x = area.right().saturating_sub(1);
+    let bar = Rect::new(x, area.y, 1, area.height);
+    let lines: Vec<Line<'static>> = (0..track_h)
+        .map(|row| {
+            if row >= thumb_top && row < thumb_top + thumb_h {
+                Line::styled("┃", thumb_style)
+            } else {
+                Line::styled("│", track_style)
+            }
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), bar);
+}
+
+/// Pads a row of spans with spaces up to `width` so selection backgrounds fill
+/// the full row cleanly without jagged edges.
+pub(crate) fn pad_spans_to_width(
+    mut spans: Vec<Span<'static>>,
+    width: u16,
+    fill_style: Style,
+) -> Line<'static> {
+    let used: usize = spans
+        .iter()
+        .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
+        .sum();
+    let target = usize::from(width);
+    if used < target {
+        spans.push(Span::styled(" ".repeat(target - used), fill_style));
+    }
+    Line::from(spans)
+}
+
+/// Splits `text` into styled spans where char indices listed in `positions`
+/// receive `highlight` style (for fuzzy-search match highlighting).
+pub(crate) fn fuzzy_highlight_spans(
+    text: &str,
+    positions: &[usize],
+    base: Style,
+    highlight: Style,
+) -> Vec<Span<'static>> {
+    if positions.is_empty() || text.is_empty() {
+        return vec![Span::styled(text.to_owned(), base)];
+    }
+    let mut spans = Vec::new();
+    let mut buf = String::new();
+    let mut cur_hit = false;
+    let mut pos_idx = 0usize;
+    for (char_idx, ch) in text.chars().enumerate() {
+        while pos_idx < positions.len() && positions[pos_idx] < char_idx {
+            pos_idx += 1;
+        }
+        let is_hit = pos_idx < positions.len() && positions[pos_idx] == char_idx;
+        if !buf.is_empty() && is_hit != cur_hit {
+            spans.push(Span::styled(
+                std::mem::take(&mut buf),
+                if cur_hit { highlight } else { base },
+            ));
+        }
+        cur_hit = is_hit;
+        buf.push(ch);
+    }
+    if !buf.is_empty() {
+        spans.push(Span::styled(buf, if cur_hit { highlight } else { base }));
+    }
+    spans
+}
+
+/// Renders the unified modal search bar (`⌕  <query>   [count] [×]`) and places
+/// the terminal cursor on the input line.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_search_bar(
+    frame: &mut Frame<'_>,
+    state: &TuiState,
+    area: Rect,
+    raw_query: &str,
+    placeholder: &str,
+    viewport_text: &str,
+    cursor_column: usize,
+    count_label: Option<&str>,
+) {
+    if area.is_empty() {
+        return;
+    }
+    let surface = modal_surface_style(state);
+    let prefix = "⌕ ";
+    let prefix_w = UnicodeWidthStr::width(prefix);
+    let right_suffix = match (count_label, !raw_query.is_empty()) {
+        (Some(count), true) => format!("  {count}  ×"),
+        (Some(count), false) => format!("  {count}"),
+        (None, true) => "  ×".to_owned(),
+        (None, false) => String::new(),
+    };
+    let right_w = UnicodeWidthStr::width(right_suffix.as_str());
+    let total_w = usize::from(area.width);
+    let input_budget = total_w.saturating_sub(prefix_w + right_w).max(1);
+    let display = if raw_query.is_empty() {
+        crate::tui::click_target::truncate_columns(placeholder, input_budget)
+    } else {
+        crate::tui::click_target::truncate_columns(viewport_text, input_budget)
+    };
+    let display_w = UnicodeWidthStr::width(display.as_str());
+    let gap = total_w.saturating_sub(prefix_w + display_w + right_w);
+
+    let mut spans = vec![
+        Span::styled(
+            prefix,
+            semantic_style(state, SemanticColor::Focus)
+                .add_modifier(Modifier::BOLD)
+                .patch(surface),
+        ),
+        Span::styled(
+            display,
+            if raw_query.is_empty() {
+                semantic_style(state, SemanticColor::Muted).patch(surface)
+            } else {
+                semantic_style(state, SemanticColor::Assistant).patch(surface)
+            },
+        ),
+    ];
+    if gap > 0 {
+        spans.push(Span::styled(" ".repeat(gap), surface));
+    }
+    if !right_suffix.is_empty() {
+        spans.push(Span::styled(
+            right_suffix,
+            semantic_style(state, SemanticColor::Muted).patch(surface),
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)).style(surface), area);
+
+    let cursor_x = area
+        .x
+        .saturating_add(u16::try_from(prefix_w + cursor_column.min(input_budget)).unwrap_or(0))
+        .min(area.right().saturating_sub(1));
+    frame.set_cursor_position(Position::new(cursor_x, area.y));
 }
 
 #[cfg(test)]

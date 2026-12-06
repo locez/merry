@@ -833,9 +833,11 @@ fn command_palette_searches_the_same_slash_aliases() {
         let Overlay::CommandPalette(palette) = state.overlay().expect("command palette") else {
             panic!("expected command palette");
         };
-        let commands = palette.visible_commands();
-        assert!(commands.iter().any(|command| {
-            command.command == PaletteCommand::SaveSession && command.slash_name() == Some("save")
+        let entries = palette.visible_entries();
+        assert!(entries.iter().any(|item| {
+            item.entry.action
+                == crate::tui::overlay::PaletteAction::Command(PaletteCommand::SaveSession)
+                && item.entry.detail.contains("/save")
         }));
     }
 }
@@ -1215,7 +1217,7 @@ fn slash_completion_aligns_description_column_across_commands() {
     let compact_col = col_of("Compact conversation history");
     let quit_col = col_of("Quit Merry");
     let help_col = col_of("List slash commands");
-    let model_col = col_of("Switch model for the active provider");
+    let model_col = col_of("Switch model or provider");
     let new_col = col_of("Start a fresh session");
 
     assert_eq!(compact_col, review_col);

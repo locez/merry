@@ -2,7 +2,6 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use merry::coding::RuntimeError;
 use merry::events::{MAX_USER_IMAGES, UserImageInput, UserMessageInput, user_image_label};
 use std::ops::Range;
-use unicode_width::UnicodeWidthStr;
 
 #[path = "input_history.rs"]
 mod history;
@@ -21,7 +20,6 @@ const PASTE_PLACEHOLDER_THRESHOLD_CHARS: usize = 256;
 const MAX_UNDO_HISTORY: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) struct TextInputViewport {
     pub(crate) text: String,
     pub(crate) image_placeholders: Vec<String>,
@@ -30,6 +28,19 @@ pub(crate) struct TextInputViewport {
     pub(crate) cursor_column: usize,
     pub(crate) cursor_row: usize,
     pub(crate) visible_rows: usize,
+}
+
+impl TextInputViewport {
+    fn empty() -> Self {
+        Self {
+            text: String::new(),
+            image_placeholders: Vec::new(),
+            row_selections: vec![None],
+            cursor_column: 0,
+            cursor_row: 0,
+            visible_rows: 1,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,7 +58,6 @@ struct TextInputSnapshot {
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) struct TextInput {
     text: String,
     cursor: usize,
@@ -75,7 +85,6 @@ enum InputElementPayload {
     Image { image: DraftImage },
 }
 
-#[allow(dead_code)]
 impl TextInput {
     pub(crate) fn text(&self) -> &str {
         &self.text
@@ -103,10 +112,6 @@ impl TextInput {
 
     pub(crate) fn cursor_byte_index(&self) -> usize {
         self.cursor
-    }
-
-    pub(crate) fn cursor_column(&self) -> usize {
-        UnicodeWidthStr::width(&self.text[..self.cursor])
     }
 
     /// Returns the active selected byte range in `self.text`, if non-empty.
@@ -162,19 +167,35 @@ impl TextInput {
     }
 
     pub(crate) fn viewport(&self, max_width: usize) -> TextInputViewport {
-        self.viewport_rows(max_width, usize::MAX)
+        self.viewport_single_line(max_width)
+    }
+
+    /// Single-line horizontal-scrolling viewport that keeps the cursor visible
+    /// within `max_width` terminal columns without wrapping onto multiple rows.
+    pub(crate) fn viewport_single_line(&self, max_width: usize) -> TextInputViewport {
+        if max_width == 0 {
+            return TextInputViewport::empty();
+        }
+        let (visible, start_byte, end_byte, cursor_column) =
+            crate::tui::input_layout::single_line_slice(&self.text, self.cursor, max_width);
+        let row_sel = self.selection_range().and_then(|sel| {
+            let s = sel.start.max(start_byte);
+            let e = sel.end.min(end_byte);
+            (s < e).then_some((s - start_byte)..(e - start_byte))
+        });
+        TextInputViewport {
+            image_placeholders: self.image_placeholders_in(&visible),
+            row_selections: vec![row_sel],
+            text: visible,
+            cursor_column,
+            cursor_row: 0,
+            visible_rows: 1,
+        }
     }
 
     pub(crate) fn viewport_rows(&self, max_width: usize, max_rows: usize) -> TextInputViewport {
         if max_width == 0 {
-            return TextInputViewport {
-                text: String::new(),
-                image_placeholders: Vec::new(),
-                row_selections: vec![None],
-                cursor_column: 0,
-                cursor_row: 0,
-                visible_rows: 1,
-            };
+            return TextInputViewport::empty();
         }
 
         let max_rows = max_rows.max(1);
@@ -494,10 +515,6 @@ impl TextInput {
         true
     }
 
-    pub(crate) fn move_left(&mut self) {
-        self.move_left_with_selection(false);
-    }
-
     pub(crate) fn move_left_with_selection(&mut self, extend_selection: bool) {
         self.preferred_column = None;
         self.last_edit_kind = None;
@@ -515,10 +532,6 @@ impl TextInput {
             return;
         }
         self.cursor = previous_char_boundary(&self.text, self.cursor);
-    }
-
-    pub(crate) fn move_right(&mut self) {
-        self.move_right_with_selection(false);
     }
 
     pub(crate) fn move_right_with_selection(&mut self, extend_selection: bool) {
@@ -562,19 +575,11 @@ impl TextInput {
         self.cursor = next_word_boundary(&self.text, self.cursor, &atoms);
     }
 
-    pub(crate) fn move_home(&mut self) {
-        self.move_home_with_selection(false);
-    }
-
     pub(crate) fn move_home_with_selection(&mut self, extend_selection: bool) {
         self.preferred_column = None;
         self.last_edit_kind = None;
         self.prepare_move(extend_selection);
         self.cursor = self.logical_line_start();
-    }
-
-    pub(crate) fn move_end(&mut self) {
-        self.move_end_with_selection(false);
     }
 
     pub(crate) fn move_end_with_selection(&mut self, extend_selection: bool) {
@@ -609,6 +614,7 @@ impl TextInput {
         self.last_edit_kind = None;
     }
 
+    #[cfg(test)]
     pub(crate) fn take_trimmed(&mut self) -> Option<String> {
         self.take_submission()
             .ok()
@@ -684,10 +690,6 @@ impl TextInput {
         }
         self.redo_stack.clear();
         self.last_edit_kind = Some(kind);
-    }
-
-    fn expanded_text(&self) -> String {
-        self.rendered_text(true)
     }
 
     fn rendered_text(&self, include_images: bool) -> String {

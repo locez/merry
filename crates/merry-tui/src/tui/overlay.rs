@@ -1,14 +1,13 @@
 use super::{
     command::all_commands,
+    fuzzy::fuzzy_match,
     input::{TextInput, TextInputViewport},
-    provider_overlay::{
-        ModelPickerOverlay, ProviderFormOverlay, ProviderManagerOverlay, ProviderOverlayAction,
-    },
+    provider_overlay::{ModelPickerOverlay, ProviderManagerOverlay, ProviderOverlayAction},
     reasoning_picker::{ReasoningPickerAction, ReasoningPickerOverlay},
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-pub(crate) use super::command::{CommandSpec, PaletteCommand};
+pub(crate) use super::command::PaletteCommand;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct PlanPaletteContext {
@@ -29,8 +28,7 @@ pub(crate) enum Overlay {
     Settings(SettingsOverlay),
     Skills(super::skills_overlay::SkillsOverlay),
     SessionPicker(super::session_picker::SessionPickerOverlay),
-    ProviderManager(ProviderManagerOverlay),
-    ProviderForm(ProviderFormOverlay),
+    ProviderManager(Box<ProviderManagerOverlay>),
     ModelPicker(ModelPickerOverlay),
     ReasoningPicker(ReasoningPickerOverlay),
     PlanView(super::plan_view::PlanViewOverlay),
@@ -62,6 +60,7 @@ pub(crate) struct PermissionReviewOverlay {
     note_focused: bool,
     command_expanded: bool,
     scroll: u16,
+    max_scroll: super::modal_frame::ScrollLimit,
 }
 
 impl PermissionReviewOverlay {
@@ -81,6 +80,7 @@ impl PermissionReviewOverlay {
             note_focused: false,
             command_expanded: false,
             scroll: 0,
+            max_scroll: super::modal_frame::ScrollLimit::new(usize::from(u16::MAX)),
         }
     }
 
@@ -122,43 +122,8 @@ impl PermissionReviewOverlay {
     }
 
     pub(crate) fn note_viewport(&self, max_width: usize) -> (String, usize) {
-        use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
-
-        let text = self.note_input.text();
-        let max_width = max_width.max(1);
-        let cursor = self.note_input.cursor_byte_index().min(text.len());
-        let cursor_col = UnicodeWidthStr::width(&text[..cursor]);
-        let total_width = UnicodeWidthStr::width(text);
-        if total_width <= max_width {
-            return (text.to_owned(), cursor_col);
-        }
-
-        let scroll_col = cursor_col.saturating_sub(max_width.saturating_sub(1));
-        let mut col = 0usize;
-        let mut visible = String::new();
-        let mut visible_width = 0usize;
-        let mut actual_start_col = None;
-        for ch in text.chars() {
-            let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
-            if col < scroll_col {
-                col += ch_width;
-                continue;
-            }
-            if actual_start_col.is_none() {
-                actual_start_col = Some(col);
-            }
-            if visible_width + ch_width > max_width {
-                break;
-            }
-            visible.push(ch);
-            visible_width += ch_width;
-            col += ch_width;
-        }
-        let start_col = actual_start_col.unwrap_or(cursor_col);
-        let cursor_offset = cursor_col
-            .saturating_sub(start_col)
-            .min(max_width.saturating_sub(1));
-        (visible, cursor_offset)
+        let vp = self.note_input.viewport_single_line(max_width.max(1));
+        (vp.text, vp.cursor_column)
     }
 
     pub(crate) fn trimmed_note(&self) -> Option<String> {
@@ -177,12 +142,18 @@ impl PermissionReviewOverlay {
         self.scroll
     }
 
+    pub(crate) fn set_max_scroll(&self, max_scroll: u16) {
+        self.max_scroll.set(usize::from(max_scroll));
+    }
+
     pub(crate) fn scroll_up(&mut self, lines: u16) {
-        self.scroll = self.scroll.saturating_sub(lines);
+        let cap = u16::try_from(self.max_scroll.get()).unwrap_or(u16::MAX);
+        self.scroll = self.scroll.min(cap).saturating_sub(lines);
     }
 
     pub(crate) fn scroll_down(&mut self, lines: u16) {
-        self.scroll = self.scroll.saturating_add(lines);
+        let cap = u16::try_from(self.max_scroll.get()).unwrap_or(u16::MAX);
+        self.scroll = self.scroll.saturating_add(lines).min(cap);
     }
 
     pub(crate) fn set_queue_total(&mut self, total: usize) {
@@ -304,11 +275,38 @@ impl MessageDialogOverlay {
 
 pub(crate) use super::settings_overlay::{SettingDirection, SettingItem, SettingsOverlay};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PaletteAction {
+    Command(PaletteCommand),
+    SwitchProvider(String),
+    SetReasoning(Option<String>),
+    OpenSetting(SettingItem),
+    InsertSkill(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PaletteEntry {
+    pub(crate) group: String,
+    pub(crate) label: String,
+    pub(crate) detail: String,
+    pub(crate) search_text: String,
+    pub(crate) action: PaletteAction,
+    pub(crate) is_active: bool,
+    pub(crate) show_when_empty: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct VisiblePaletteEntry<'a> {
+    pub(crate) entry: &'a PaletteEntry,
+    pub(crate) label_positions: Vec<usize>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct CommandPalette {
     query: TextInput,
     selected: usize,
-    plan: PlanPaletteContext,
+    scroll_offset: usize,
+    entries: Vec<PaletteEntry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -320,6 +318,9 @@ pub(crate) enum OverlayKeyResult {
     Close,
     Back,
     Run(PaletteCommand),
+    SwitchProvider(String),
+    SetReasoning(Option<String>),
+    OpenSetting(SettingItem),
     AdjustSetting(SettingItem, SettingDirection),
     ResetSetting(SettingItem),
     BeginSettingEdit(SettingItem),
@@ -361,39 +362,169 @@ pub(crate) enum OverlayKeyResult {
 }
 
 impl CommandPalette {
+    pub(crate) fn new(entries: Vec<PaletteEntry>) -> Self {
+        Self {
+            query: TextInput::default(),
+            selected: 0,
+            scroll_offset: 0,
+            entries,
+        }
+    }
+
     pub(crate) fn query(&self) -> &str {
         self.query.text()
     }
 
     pub(crate) fn query_viewport(&self, width: usize) -> TextInputViewport {
-        self.query.viewport(width)
+        self.query.viewport_single_line(width)
     }
 
     pub(crate) fn selected(&self) -> usize {
         self.selected
     }
 
-    pub(crate) fn select(&mut self, index: usize) {
-        let count = self.visible_commands().len();
-        if count > 0 {
-            self.selected = index.min(count - 1);
+    pub(crate) fn scroll_offset(
+        &self,
+        selected_row: usize,
+        total_rows: usize,
+        viewport_height: usize,
+    ) -> usize {
+        let height = viewport_height.max(1);
+        let mut offset = self.scroll_offset;
+        if selected_row < offset {
+            offset = selected_row;
+        } else if selected_row >= offset.saturating_add(height) {
+            offset = selected_row.saturating_add(1).saturating_sub(height);
+        }
+        let max_offset = total_rows.saturating_sub(height);
+        offset.min(max_offset)
+    }
+
+    pub(crate) fn total_entries(&self) -> usize {
+        if self.query.text().trim().is_empty() {
+            self.entries.iter().filter(|e| e.show_when_empty).count()
+        } else {
+            self.entries.len()
         }
     }
 
-    pub(crate) fn visible_commands(&self) -> Vec<&'static CommandSpec> {
-        let query = self.query.text().trim().to_ascii_lowercase();
-        let slash_query = query.strip_prefix('/').unwrap_or(&query);
+    pub(crate) fn clear_query(&mut self) {
+        if !self.query.text().is_empty() {
+            self.query.clear();
+            self.selected = 0;
+            self.scroll_offset = 0;
+        }
+    }
+
+    pub(crate) fn select(&mut self, index: usize) {
+        let count = self.visible_entries().len();
+        if count > 0 {
+            self.selected = index.min(count - 1);
+            self.scroll_offset = self.scroll_offset(self.selected, count, 14);
+        }
+    }
+
+    pub(crate) fn visible_entries(&self) -> Vec<VisiblePaletteEntry<'_>> {
+        let raw_query = self.query.text().trim();
+        if raw_query.is_empty() {
+            return self
+                .entries
+                .iter()
+                .filter(|entry| entry.show_when_empty)
+                .map(|entry| VisiblePaletteEntry {
+                    entry,
+                    label_positions: Vec::new(),
+                })
+                .collect();
+        }
+        let query = raw_query.strip_prefix('/').unwrap_or(raw_query);
+        let slash_prefixed = raw_query.starts_with('/');
+
+        let mut scored: Vec<(i32, usize, VisiblePaletteEntry<'_>)> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(order, entry)| {
+                if slash_prefixed && !matches!(entry.action, PaletteAction::Command(_)) {
+                    return None;
+                }
+                let label_hit = fuzzy_match(&entry.label, query);
+                let search_hit = fuzzy_match(&entry.search_text, query);
+                let group_hit = fuzzy_match(&entry.group, query);
+                let detail_hit = fuzzy_match(&entry.detail, query);
+
+                let (base_score, label_positions) = match label_hit {
+                    Some(m) => {
+                        let best = m
+                            .score
+                            .saturating_add(24)
+                            .max(search_hit.as_ref().map_or(i32::MIN, |s| s.score + 8));
+                        (best, m.positions)
+                    }
+                    None => {
+                        let fallback = [
+                            search_hit.map(|m| m.score + 4),
+                            detail_hit.map(|m| m.score - 8),
+                            group_hit.map(|m| m.score - 18),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .max()?;
+                        (fallback, Vec::new())
+                    }
+                };
+                // Prioritize top-level commands slightly over nested settings with similar names
+                // (e.g. "settings" selects Settings command first, while "theme" hits UI theme).
+                let kind_boost = match entry.action {
+                    PaletteAction::Command(_) => 20,
+                    PaletteAction::SwitchProvider(_) => 14,
+                    PaletteAction::SetReasoning(_) => 10,
+                    PaletteAction::InsertSkill(_) => 8,
+                    PaletteAction::OpenSetting(_) => 0,
+                };
+                Some((
+                    base_score + kind_boost,
+                    order,
+                    VisiblePaletteEntry {
+                        entry,
+                        label_positions,
+                    },
+                ))
+            })
+            .collect();
+
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        scored.into_iter().map(|(_, _, item)| item).collect()
+    }
+
+    pub(crate) fn default_commands_for_plan(plan: PlanPaletteContext) -> Vec<PaletteEntry> {
         all_commands()
             .iter()
             .filter(|command| command.show_in_palette())
-            .filter(|command| plan_command_is_available(command.command, self.plan))
-            .filter(|command| {
-                query.is_empty()
-                    || fuzzy_matches(command.label, &query)
-                    || fuzzy_matches(command.category, &query)
-                    || command
-                        .all_slash_names()
-                        .any(|name| fuzzy_matches(name, slash_query))
+            .filter(|command| plan_command_is_available(command.command, plan))
+            .map(|spec| {
+                let slash = spec
+                    .slash_name()
+                    .map(|name| format!("/{name}"))
+                    .unwrap_or_default();
+                let mut search = format!("{} {}", spec.category, spec.label);
+                for alias in spec.all_slash_names() {
+                    search.push(' ');
+                    search.push_str(alias);
+                }
+                if let Some(desc) = spec.slash_description() {
+                    search.push(' ');
+                    search.push_str(desc);
+                }
+                PaletteEntry {
+                    group: spec.category.to_owned(),
+                    label: spec.label.to_owned(),
+                    detail: slash,
+                    search_text: search,
+                    action: PaletteAction::Command(spec.command),
+                    is_active: false,
+                    show_when_empty: true,
+                }
             })
             .collect()
     }
@@ -402,32 +533,79 @@ impl CommandPalette {
         let single_line = crate::text::single_line_paste_collapsed(text);
         self.query.insert_str(&single_line);
         self.selected = 0;
+        self.scroll_offset = 0;
+    }
+
+    fn move_selection(&mut self, delta: isize) {
+        let count = self.visible_entries().len();
+        if count == 0 {
+            self.selected = 0;
+            self.scroll_offset = 0;
+            return;
+        }
+        self.selected = if delta < 0 {
+            self.selected.saturating_sub(delta.unsigned_abs())
+        } else {
+            self.selected
+                .saturating_add(delta as usize)
+                .min(count.saturating_sub(1))
+        };
+        self.scroll_offset = self.scroll_offset(self.selected, count, 14);
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> OverlayKeyResult {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
-            KeyCode::Esc => OverlayKeyResult::Close,
-            KeyCode::Enter => self
-                .visible_commands()
-                .get(self.selected)
-                .map_or(OverlayKeyResult::Consumed, |command| {
-                    OverlayKeyResult::Run(command.command)
-                }),
-            KeyCode::Down => {
-                let count = self.visible_commands().len();
-                if count > 0 {
-                    self.selected = (self.selected + 1).min(count - 1);
+            KeyCode::Esc => {
+                if !self.query.text().is_empty() {
+                    self.clear_query();
+                    OverlayKeyResult::Consumed
+                } else {
+                    OverlayKeyResult::Close
                 }
+            }
+            KeyCode::Enter => self.visible_entries().get(self.selected).map_or(
+                OverlayKeyResult::Consumed,
+                |visible| match &visible.entry.action {
+                    PaletteAction::Command(cmd) => OverlayKeyResult::Run(*cmd),
+                    PaletteAction::SwitchProvider(alias) => {
+                        OverlayKeyResult::SwitchProvider(alias.clone())
+                    }
+                    PaletteAction::SetReasoning(effort) => {
+                        OverlayKeyResult::SetReasoning(effort.clone())
+                    }
+                    PaletteAction::OpenSetting(item) => OverlayKeyResult::OpenSetting(*item),
+                    PaletteAction::InsertSkill(name) => OverlayKeyResult::InsertSkill(name.clone()),
+                },
+            ),
+            KeyCode::Down => {
+                self.move_selection(1);
                 OverlayKeyResult::Consumed
             }
             KeyCode::Up => {
-                self.selected = self.selected.saturating_sub(1);
+                self.move_selection(-1);
+                OverlayKeyResult::Consumed
+            }
+            KeyCode::Char('n') if ctrl => {
+                self.move_selection(1);
+                OverlayKeyResult::Consumed
+            }
+            KeyCode::Char('p') if ctrl => {
+                self.move_selection(-1);
+                OverlayKeyResult::Consumed
+            }
+            KeyCode::PageDown => {
+                self.move_selection(8);
+                OverlayKeyResult::Consumed
+            }
+            KeyCode::PageUp => {
+                self.move_selection(-8);
                 OverlayKeyResult::Consumed
             }
             _ => {
                 self.query.handle_key(key);
-                let count = self.visible_commands().len();
-                self.selected = self.selected.min(count.saturating_sub(1));
+                self.selected = 0;
+                self.scroll_offset = 0;
                 OverlayKeyResult::Consumed
             }
         }
@@ -435,11 +613,8 @@ impl CommandPalette {
 }
 
 impl Overlay {
-    pub(crate) fn command_palette_for_plan(plan: PlanPaletteContext) -> Self {
-        Self::CommandPalette(CommandPalette {
-            plan,
-            ..CommandPalette::default()
-        })
+    pub(crate) fn command_palette(entries: Vec<PaletteEntry>) -> Self {
+        Self::CommandPalette(CommandPalette::new(entries))
     }
 
     pub(crate) fn settings_for_viewport(compact: bool) -> Self {
@@ -490,21 +665,7 @@ impl Overlay {
                 ProviderOverlayAction::Back => OverlayKeyResult::Back,
                 action => OverlayKeyResult::Provider(action),
             },
-            Self::ProviderForm(form) => match form.handle_key(key) {
-                ProviderOverlayAction::Back => {
-                    OverlayKeyResult::Provider(ProviderOverlayAction::OpenProviderManager)
-                }
-                action => OverlayKeyResult::Provider(action),
-            },
             Self::ModelPicker(picker) => match picker.handle_key(key) {
-                ProviderOverlayAction::Back
-                    if matches!(
-                        picker.target(),
-                        super::provider_overlay::ModelPickerTarget::ProviderForm
-                    ) =>
-                {
-                    OverlayKeyResult::Provider(ProviderOverlayAction::BackToProviderForm)
-                }
                 ProviderOverlayAction::Back
                     if matches!(
                         picker.target(),
@@ -513,18 +674,7 @@ impl Overlay {
                 {
                     OverlayKeyResult::Close
                 }
-                ProviderOverlayAction::Back
-                    if matches!(
-                        picker.target(),
-                        super::provider_overlay::ModelPickerTarget::SettingsActiveModel
-                            | super::provider_overlay::ModelPickerTarget::RoleBinding(_)
-                    ) =>
-                {
-                    OverlayKeyResult::Back
-                }
-                ProviderOverlayAction::Back => {
-                    OverlayKeyResult::Provider(ProviderOverlayAction::OpenProviderManager)
-                }
+                ProviderOverlayAction::Back => OverlayKeyResult::Back,
                 action => OverlayKeyResult::Provider(action),
             },
             Self::ReasoningPicker(picker) => match picker.handle_key(key) {
@@ -598,37 +748,15 @@ impl Overlay {
                 // remains a fallback for non-controller callers.
                 let _ = picker.handle_paste(text);
             }
-            Self::ProviderForm(form) => form.insert_paste(text),
             Self::ProviderManager(manager) => manager.insert_paste(text),
+            Self::ModelPicker(picker) => picker.insert_paste(text),
             Self::SubagentInspect(takeover) => takeover.insert_paste(text),
             Self::PlanView(plan_view) => plan_view.insert_paste(text),
             Self::PermissionReview(review) => review.insert_paste(text),
-            Self::CommandDetails(_)
-            | Self::BackgroundTaskInspect(_)
-            | Self::ModelPicker(_)
-            | Self::Dialog(_) => {}
+            Self::CommandDetails(_) | Self::BackgroundTaskInspect(_) | Self::Dialog(_) => {}
             Self::ReasoningPicker(picker) => picker.insert_paste(text),
         }
     }
-}
-
-fn fuzzy_matches(candidate: &str, query: &str) -> bool {
-    let candidate = candidate.to_ascii_lowercase();
-    if candidate.contains(query) {
-        return true;
-    }
-
-    let mut query_chars = query.chars();
-    let mut next = query_chars.next();
-    for character in candidate.chars() {
-        if Some(character) == next {
-            next = query_chars.next();
-            if next.is_none() {
-                return true;
-            }
-        }
-    }
-    next.is_none()
 }
 
 fn plan_command_is_available(command: PaletteCommand, context: PlanPaletteContext) -> bool {

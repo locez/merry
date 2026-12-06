@@ -15,11 +15,12 @@ pub(crate) enum ProviderOverlayAction {
     Consumed,
     Back,
     OpenProviderManager,
-    OpenProviderForm,
-    OpenProviderEditor(String),
     OpenModelPicker(String),
-    BackToProviderForm,
     DiscoverFormModels {
+        original_alias: Option<String>,
+        values: ProviderFormValues,
+    },
+    TestConnection {
         original_alias: Option<String>,
         values: ProviderFormValues,
     },
@@ -41,7 +42,7 @@ pub(crate) enum ProviderOverlayAction {
     SelectReasoning {
         alias: String,
         model: String,
-        reasoning_effort: ReasoningEffort,
+        reasoning_effort: Option<ReasoningEffort>,
         target: ModelPickerTarget,
     },
 }

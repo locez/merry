@@ -210,13 +210,6 @@ impl ProviderFormOverlay {
         }
     }
 
-    pub(crate) fn title(&self) -> &'static str {
-        match self.mode {
-            ProviderFormMode::Add => " M  Add provider ",
-            ProviderFormMode::Edit { .. } => " M  Edit provider ",
-        }
-    }
-
     pub(crate) fn is_editing(&self) -> bool {
         matches!(self.mode, ProviderFormMode::Edit { .. })
     }
@@ -370,13 +363,20 @@ impl ProviderFormOverlay {
         self.notice = notice;
     }
 
-    pub(crate) fn set_model_and_reasoning(&mut self, model: &str, reasoning_effort: &str) {
+    pub(crate) fn set_model(&mut self, model: &str) {
         self.fields[4].replace_text(model.to_owned());
-        self.fields[5].replace_text(reasoning_effort.to_owned());
         self.selected = ProviderFormField::ALL
             .iter()
-            .position(|field| *field == ProviderFormField::ReasoningEffort)
-            .expect("reasoning effort field is present");
+            .position(|field| *field == ProviderFormField::Save)
+            .expect("save field is present");
+    }
+
+    pub(crate) fn trigger_test_connection(&self) -> ProviderOverlayAction {
+        let (original_alias, values) = self.discovery_request();
+        ProviderOverlayAction::TestConnection {
+            original_alias,
+            values,
+        }
     }
 
     pub(crate) fn discovery_request(&self) -> (Option<String>, ProviderFormValues) {
@@ -404,6 +404,9 @@ impl ProviderFormOverlay {
             KeyCode::Esc => ProviderOverlayAction::Back,
             KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.save_action()
+            }
+            KeyCode::Char('t') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.trigger_test_connection()
             }
             KeyCode::Char('y' | 'Y')
                 if key.modifiers.contains(KeyModifiers::CONTROL)

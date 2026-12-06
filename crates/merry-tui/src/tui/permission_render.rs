@@ -89,13 +89,33 @@ pub(crate) fn render_permission_review(
     let total_lines = layout.body_render.lines.len();
     let visible_lines = usize::from(layout.body.height).max(1);
     let max_scroll = total_lines.saturating_sub(visible_lines);
+    let max_scroll_u16 = u16::try_from(max_scroll).unwrap_or(u16::MAX);
+    review.set_max_scroll(max_scroll_u16);
     let scroll = usize::from(review.scroll()).min(max_scroll);
+    let has_scrollbar = max_scroll > 0 && layout.body.width >= 4;
+    let body_text_area = Rect::new(
+        layout.body.x,
+        layout.body.y,
+        layout.body.width.saturating_sub(u16::from(has_scrollbar)),
+        layout.body.height,
+    );
 
     frame.render_widget(
         Paragraph::new(layout.body_render.lines)
             .scroll((u16::try_from(scroll).unwrap_or(u16::MAX), 0)),
-        layout.body,
+        body_text_area,
     );
+    if has_scrollbar {
+        crate::tui::modal_frame::render_scrollbar(
+            frame,
+            state,
+            layout.body,
+            total_lines,
+            visible_lines,
+            scroll,
+            true,
+        );
+    }
 
     if let Some(divider) = layout.divider {
         let line = "─".repeat(usize::from(divider.width));

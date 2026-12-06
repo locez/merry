@@ -75,7 +75,6 @@ mod task_dock;
 mod tasks;
 pub mod terminal;
 mod text_interaction;
-mod text_sizing;
 mod text_wrap;
 pub mod theme;
 mod todo_dock;
@@ -712,7 +711,6 @@ async fn hydrate_tui_state(
     .with_mouse_scroll_lines(ui_config.mouse_scroll_lines)
     .with_animations(ui_config.animations)
     .with_max_reading_width(ui_config.max_reading_width)
-    .with_text_sizing(ui_config.text_sizing)
     .with_brand_mark(ui_config.brand_mark)
     .with_header_items(ui_config.header_items.clone())
     .with_session_topic(session.metadata.topic.clone());

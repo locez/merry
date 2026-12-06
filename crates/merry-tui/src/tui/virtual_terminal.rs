@@ -296,7 +296,6 @@ pub(crate) struct VirtualTerminalTransport {
 
 impl VirtualTerminalTransport {
     /// Initializes a virtual terminal transport and returns its host handle.
-    #[allow(dead_code)] // Phase 1 embedded virtual-terminal seam; wired in Phases 2-3.
     pub(crate) fn enter(
         config: VirtualTerminalConfig,
         output: VirtualOutputSink,

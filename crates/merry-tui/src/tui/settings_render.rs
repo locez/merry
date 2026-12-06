@@ -421,23 +421,41 @@ fn render_items_pane(
             Span::styled(value_text, semantic_style(state, value_slot).patch(base)),
         ];
 
-        lines.push(Line::from(spans));
+        lines.push(crate::tui::modal_frame::pad_spans_to_width(
+            spans,
+            area.width
+                .saturating_sub(u16::from(items.len() > visible_slots)),
+            base,
+        ));
     }
 
-    if settings.category() == SettingsCategory::Permissions
-        && lines.len() + 2 <= usize::from(area.height)
-    {
-        lines.push(Line::styled("", surface));
-        lines.push(Line::from(Span::styled(
-            truncate_columns(
-                "  Configure paths, env, rules, skills & MCP in config.toml.",
-                usize::from(area.width),
-            ),
-            semantic_style(state, SemanticColor::Muted).patch(surface),
-        )));
+    let has_scrollbar = items.len() > visible_slots;
+    let content_area = Rect::new(
+        area.x,
+        area.y,
+        area.width.saturating_sub(u16::from(has_scrollbar)),
+        area.height,
+    );
+    frame.render_widget(Paragraph::new(lines).style(surface), content_area);
+    if has_scrollbar {
+        let bar_area = Rect::new(
+            area.x,
+            area.y
+                .saturating_add(u16::try_from(header_lines).unwrap_or(0)),
+            area.width,
+            area.height
+                .saturating_sub(u16::try_from(header_lines).unwrap_or(0)),
+        );
+        crate::tui::modal_frame::render_scrollbar(
+            frame,
+            state,
+            bar_area,
+            items.len(),
+            visible_slots,
+            scroll_offset,
+            true,
+        );
     }
-
-    frame.render_widget(Paragraph::new(lines).style(surface), area);
 
     if let Some((row, col_offset, cursor_col)) = editor_cursor {
         let cursor_x = area
@@ -831,7 +849,7 @@ pub(crate) fn settings_pointer(
     position: Position,
 ) -> Option<SettingsPointer> {
     let layout = settings_layout(area);
-    if layout.modal.close_hit(position) {
+    if layout.modal.close_hit(position) || layout.modal.backdrop_hit(position) {
         return Some(SettingsPointer::Close);
     }
     if settings.is_editing() || settings.is_capturing_shortcut() {

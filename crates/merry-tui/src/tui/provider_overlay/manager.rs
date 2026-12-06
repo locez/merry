@@ -1,8 +1,7 @@
 use super::{ProviderFormField, ProviderFormOverlay, ProviderFormSeed, ProviderOverlayAction};
 use crate::config::{ConfiguredProviderKind, derive_provider_alias};
-use crossterm::event::{KeyCode, KeyEvent};
-use merry::providers::OpenAiProtocol;
-use merry::providers::{ReasoningEffort, ServiceTier};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use merry::providers::{OpenAiProtocol, ReasoningEffort, ServiceTier};
 use std::collections::BTreeSet;
 
 /// Which pane currently owns keyboard input in the two-column Provider Workbench.
@@ -19,10 +18,17 @@ pub(crate) struct ProviderListItem {
     display_name: String,
     kind: ConfiguredProviderKind,
     protocol: Option<OpenAiProtocol>,
+    /// Currently active model for this provider (preference or default).
     model: Option<String>,
+    /// Provider profile's configured default model (used to seed the edit form
+    /// so saving `providers.toml` never snaps back to a stale preference).
+    default_model: Option<String>,
     base_url: Option<String>,
     reasoning_effort: Option<String>,
     service_tier: Option<ServiceTier>,
+    /// True when stored in `providers.toml` (editable/deletable in TUI); false
+    /// when defined via `config.toml` or environment variables.
+    managed: bool,
 }
 
 impl ProviderListItem {
@@ -39,9 +45,11 @@ impl ProviderListItem {
             kind,
             protocol,
             model: model.map(str::to_owned),
+            default_model: model.map(str::to_owned),
             base_url: None,
             reasoning_effort: None,
             service_tier: None,
+            managed: true,
         }
     }
 
@@ -57,6 +65,18 @@ impl ProviderListItem {
 
     pub(crate) fn with_service_tier(mut self, service_tier: Option<ServiceTier>) -> Self {
         self.service_tier = service_tier;
+        self
+    }
+
+    pub(crate) fn with_default_model(mut self, default_model: Option<String>) -> Self {
+        if default_model.is_some() {
+            self.default_model = default_model;
+        }
+        self
+    }
+
+    pub(crate) fn with_managed(mut self, managed: bool) -> Self {
+        self.managed = managed;
         self
     }
 
@@ -80,6 +100,10 @@ impl ProviderListItem {
         self.protocol
     }
 
+    pub(crate) fn is_managed(&self) -> bool {
+        self.managed
+    }
+
     fn to_form_seed(&self) -> ProviderFormSeed {
         let kind = self.kind;
         let default_url = match kind {
@@ -100,7 +124,11 @@ impl ProviderListItem {
                 .base_url
                 .clone()
                 .unwrap_or_else(|| default_url.to_owned()),
-            model: self.model.clone().unwrap_or_default(),
+            model: self
+                .default_model
+                .clone()
+                .or_else(|| self.model.clone())
+                .unwrap_or_default(),
             reasoning_effort,
             service_tier: self.service_tier,
         }
@@ -111,6 +139,7 @@ impl ProviderListItem {
 pub(crate) struct ProviderManagerOverlay {
     items: Vec<ProviderListItem>,
     selected: usize,
+    scroll_offset: usize,
     current_alias: Option<String>,
     notice: Option<String>,
     pending_delete_alias: Option<String>,
@@ -127,6 +156,7 @@ impl ProviderManagerOverlay {
         let mut manager = Self {
             items,
             selected,
+            scroll_offset: 0,
             current_alias: current_alias.map(str::to_owned),
             notice: None,
             pending_delete_alias: None,
@@ -138,6 +168,12 @@ impl ProviderManagerOverlay {
         manager
     }
 
+    pub(crate) fn new_adding(items: Vec<ProviderListItem>, current_alias: Option<&str>) -> Self {
+        let mut manager = Self::new(items, current_alias);
+        manager.start_inline_add();
+        manager
+    }
+
     pub(crate) fn items(&self) -> &[ProviderListItem] {
         &self.items
     }
@@ -146,8 +182,27 @@ impl ProviderManagerOverlay {
         self.selected
     }
 
+    pub(crate) fn scroll_offset(&self, viewport_height: usize) -> usize {
+        let height = viewport_height.max(1);
+        let mut offset = self.scroll_offset;
+        if self.selected < offset {
+            offset = self.selected;
+        } else if self.selected >= offset.saturating_add(height) {
+            offset = self.selected.saturating_add(1).saturating_sub(height);
+        }
+        let max_offset = self.items.len().saturating_sub(height);
+        offset.min(max_offset)
+    }
+
     pub(crate) fn selected_item(&self) -> Option<&ProviderListItem> {
         self.items.get(self.selected)
+    }
+
+    pub(crate) fn selected_is_managed(&self) -> bool {
+        self.adding_new
+            || self
+                .selected_item()
+                .is_some_and(ProviderListItem::is_managed)
     }
 
     pub(crate) fn focus(&self) -> ProviderWorkbenchFocus {
@@ -171,6 +226,7 @@ impl ProviderManagerOverlay {
             return;
         }
         self.selected = index.min(self.items.len() - 1);
+        self.scroll_offset = self.scroll_offset(12);
         self.adding_new = false;
         self.focus = ProviderWorkbenchFocus::List;
         self.pending_delete_alias = None;
@@ -191,6 +247,13 @@ impl ProviderManagerOverlay {
     }
 
     pub(crate) fn focus_detail(&mut self) -> bool {
+        if !self.selected_is_managed() {
+            self.notice = Some(
+                "Defined in config.toml/env (read-only here) — press M for models or T to test"
+                    .to_owned(),
+            );
+            return false;
+        }
         if self.detail_form.is_some() {
             self.focus = ProviderWorkbenchFocus::Detail;
             self.notice = None;
@@ -211,6 +274,10 @@ impl ProviderManagerOverlay {
     }
 
     pub(crate) fn click_detail_field(&mut self, field: ProviderFormField) -> ProviderOverlayAction {
+        if !self.selected_is_managed() {
+            self.notice = Some("Defined in config.toml/env (read-only here)".to_owned());
+            return ProviderOverlayAction::Consumed;
+        }
         let Some(form) = self.detail_form.as_mut() else {
             return ProviderOverlayAction::Consumed;
         };
@@ -220,6 +287,13 @@ impl ProviderManagerOverlay {
     }
 
     pub(crate) fn trigger_detail_model_discovery(&mut self) -> ProviderOverlayAction {
+        if !self.selected_is_managed() {
+            return self
+                .selected_item()
+                .map_or(ProviderOverlayAction::Consumed, |item| {
+                    ProviderOverlayAction::OpenModelPicker(item.alias.clone())
+                });
+        }
         let Some(form) = self.detail_form.as_mut() else {
             return ProviderOverlayAction::Consumed;
         };
@@ -236,8 +310,24 @@ impl ProviderManagerOverlay {
         form.trigger_copy_api_key()
     }
 
+    pub(crate) fn trigger_test_connection(&mut self) -> ProviderOverlayAction {
+        let Some(form) = self.detail_form.as_ref() else {
+            return ProviderOverlayAction::Consumed;
+        };
+        self.notice = Some("Testing provider connection…".to_owned());
+        form.trigger_test_connection()
+    }
+
+    pub(crate) fn set_notice(&mut self, notice: Option<String>) {
+        self.notice = notice.clone();
+        if let Some(form) = self.detail_form.as_mut() {
+            form.set_notice(notice);
+        }
+    }
+
     pub(crate) fn insert_paste(&mut self, text: &str) {
         if self.focus == ProviderWorkbenchFocus::Detail
+            && self.selected_is_managed()
             && let Some(form) = self.detail_form.as_mut()
         {
             form.insert_paste(text);
@@ -248,6 +338,10 @@ impl ProviderManagerOverlay {
         let Some(item) = self.items.get(self.selected) else {
             return ProviderOverlayAction::Consumed;
         };
+        if !item.is_managed() {
+            self.notice = Some("Config/env providers cannot be deleted here".to_owned());
+            return ProviderOverlayAction::Consumed;
+        }
         if self.current_alias() == Some(item.alias()) {
             self.notice = Some("Switch provider before deleting the active one".to_owned());
             return ProviderOverlayAction::Consumed;
@@ -282,57 +376,88 @@ impl ProviderManagerOverlay {
             && let Some(form) = self.detail_form.as_mut()
         {
             if key.code == KeyCode::Esc {
+                if self.items.is_empty() {
+                    return ProviderOverlayAction::Back;
+                }
                 self.focus_list();
                 return ProviderOverlayAction::Consumed;
             }
             return form.handle_key(key);
         }
 
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Esc => ProviderOverlayAction::Back,
-            KeyCode::Up => {
-                self.selected = self.selected.saturating_sub(1);
-                self.adding_new = false;
-                self.pending_delete_alias = None;
-                self.notice = None;
-                self.sync_detail_form();
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.step_selection(-1);
                 ProviderOverlayAction::Consumed
             }
-            KeyCode::Down => {
-                self.selected = (self.selected + 1).min(self.items.len().saturating_sub(1));
-                self.adding_new = false;
-                self.pending_delete_alias = None;
-                self.notice = None;
-                self.sync_detail_form();
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.step_selection(1);
                 ProviderOverlayAction::Consumed
             }
-            KeyCode::Tab | KeyCode::Right => {
+            KeyCode::Char('p') if ctrl => {
+                self.step_selection(-1);
+                ProviderOverlayAction::Consumed
+            }
+            KeyCode::Char('n') if ctrl => {
+                self.step_selection(1);
+                ProviderOverlayAction::Consumed
+            }
+            KeyCode::PageUp => {
+                self.step_selection(-6);
+                ProviderOverlayAction::Consumed
+            }
+            KeyCode::PageDown => {
+                self.step_selection(6);
+                ProviderOverlayAction::Consumed
+            }
+            KeyCode::Tab | KeyCode::Right | KeyCode::Char('e' | 'E') => {
                 let _ = self.focus_detail();
                 ProviderOverlayAction::Consumed
             }
-            KeyCode::Enter => self.items.get(self.selected).map_or(
-                ProviderOverlayAction::OpenProviderForm,
-                |item| match item.model() {
+            KeyCode::Enter => match self.items.get(self.selected) {
+                None => {
+                    self.start_inline_add();
+                    ProviderOverlayAction::Consumed
+                }
+                Some(item) => match item.model() {
                     Some(_) => ProviderOverlayAction::SelectProvider(item.alias().to_owned()),
                     None => ProviderOverlayAction::OpenModelPicker(item.alias().to_owned()),
                 },
-            ),
-            KeyCode::Char('e') => self
-                .items
-                .get(self.selected)
-                .map_or(ProviderOverlayAction::Consumed, |item| {
-                    ProviderOverlayAction::OpenProviderEditor(item.alias().to_owned())
-                }),
-            KeyCode::Char('m') => self
+            },
+            KeyCode::Char('m' | 'M') => self
                 .items
                 .get(self.selected)
                 .map_or(ProviderOverlayAction::Consumed, |item| {
                     ProviderOverlayAction::OpenModelPicker(item.alias.clone())
                 }),
-            KeyCode::Char('n') => ProviderOverlayAction::OpenProviderForm,
-            KeyCode::Char('d') => self.trigger_delete_selected(),
+            KeyCode::Char('t' | 'T') => self.trigger_test_connection(),
+            KeyCode::Char('n' | 'N') => {
+                self.start_inline_add();
+                ProviderOverlayAction::Consumed
+            }
+            KeyCode::Char('d' | 'D') => self.trigger_delete_selected(),
             _ => ProviderOverlayAction::Consumed,
         }
+    }
+
+    fn step_selection(&mut self, delta: isize) {
+        if self.items.is_empty() {
+            return;
+        }
+        self.selected = if delta < 0 {
+            self.selected.saturating_sub(delta.unsigned_abs())
+        } else {
+            self.selected
+                .saturating_add(delta as usize)
+                .min(self.items.len().saturating_sub(1))
+        };
+        self.scroll_offset = self.scroll_offset(12);
+        self.adding_new = false;
+        self.pending_delete_alias = None;
+        self.notice = None;
+        self.sync_detail_form();
     }
 
     fn used_aliases(&self) -> BTreeSet<String> {

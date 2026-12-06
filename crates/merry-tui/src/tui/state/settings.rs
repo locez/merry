@@ -3,16 +3,13 @@ mod permissions;
 mod roles;
 mod values;
 
-use values::{
-    brand_mark_label, inherited_value, opt_bool_value, parse_context_window_tokens,
-    text_sizing_label,
-};
+use values::{brand_mark_label, inherited_value, opt_bool_value, parse_context_window_tokens};
 
 use super::TuiState;
 use crate::{
     config::{
         BrandMarkMode, ConfiguredProviderKind, CopyButtonPosition, HeaderItemKind,
-        MAX_MAX_READING_WIDTH, MAX_MOUSE_SCROLL_LINES, MIN_MAX_READING_WIDTH, TextSizingMode,
+        MAX_MAX_READING_WIDTH, MAX_MOUSE_SCROLL_LINES, MIN_MAX_READING_WIDTH,
     },
     tui::{
         input::TextInput,
@@ -40,12 +37,6 @@ pub(super) const COPY_BUTTON_POSITIONS: [Option<CopyButtonPosition>; 5] = [
     Some(CopyButtonPosition::TopRight),
     Some(CopyButtonPosition::BottomLeft),
     Some(CopyButtonPosition::BottomRight),
-];
-pub(super) const TEXT_SIZINGS: [Option<TextSizingMode>; 4] = [
-    None,
-    Some(TextSizingMode::Off),
-    Some(TextSizingMode::Auto),
-    Some(TextSizingMode::On),
 ];
 pub(super) const COMPACTION_STRATEGIES: [Option<CompactionStrategy>; 4] = [
     None,
@@ -241,11 +232,6 @@ impl TuiState {
                 self.sync_active_ui_preferences();
                 true
             }
-            SettingItem::TextSizing => {
-                cycle_slice(&mut self.preferences.text_sizing, &TEXT_SIZINGS, direction);
-                self.sync_active_ui_preferences();
-                true
-            }
             SettingItem::HeaderItem(kind) => {
                 self.toggle_header_item(kind);
                 self.sync_active_ui_preferences();
@@ -419,11 +405,6 @@ impl TuiState {
                 self.sync_active_ui_preferences();
                 true
             }
-            SettingItem::TextSizing => {
-                self.preferences.text_sizing = None;
-                self.sync_active_ui_preferences();
-                true
-            }
             SettingItem::HeaderItem(_) => {
                 self.preferences.header_items = None;
                 self.sync_active_ui_preferences();
@@ -449,13 +430,13 @@ impl TuiState {
                 true
             }
             SettingItem::ActiveModel => {
-                if let Some(provider) = self.effective_provider_alias().map(str::to_owned) {
+                if let Some(provider) = self.current_provider_alias().map(str::to_owned) {
                     let _ = self.preferences.set_model_for_provider(&provider, None);
                 }
                 true
             }
             SettingItem::ReasoningEffort => {
-                if let Some(provider) = self.effective_provider_alias().map(str::to_owned) {
+                if let Some(provider) = self.current_provider_alias().map(str::to_owned) {
                     let _ = self
                         .preferences
                         .set_reasoning_effort_for_provider(&provider, None);
@@ -463,7 +444,7 @@ impl TuiState {
                 true
             }
             SettingItem::ServiceTier => {
-                if let Some(provider) = self.effective_provider_alias().map(str::to_owned) {
+                if let Some(provider) = self.current_provider_alias().map(str::to_owned) {
                     let _ = self
                         .preferences
                         .set_service_tier_for_provider(&provider, None);
@@ -558,7 +539,7 @@ impl TuiState {
     }
 
     pub(crate) fn is_setting_overridden(&self, item: SettingItem) -> bool {
-        let provider = self.effective_provider_alias();
+        let provider = self.current_provider_alias();
         match item {
             SettingItem::CodeTheme => self.preferences.code_theme != CodeTheme::default(),
             SettingItem::UiTheme => self.preferences.theme_preset.is_some(),
@@ -566,7 +547,6 @@ impl TuiState {
             SettingItem::Animations => self.preferences.animations.is_some(),
             SettingItem::BrandMark => self.preferences.brand_mark.is_some(),
             SettingItem::MaxReadingWidth => self.preferences.max_reading_width.is_some(),
-            SettingItem::TextSizing => self.preferences.text_sizing.is_some(),
             SettingItem::HeaderItem(_) => self.preferences.header_items.is_some(),
             SettingItem::MouseScrollLines => self.preferences.mouse_scroll_lines.is_some(),
             SettingItem::ShowSuccessfulCommandOutput => {
@@ -610,15 +590,8 @@ impl TuiState {
         true
     }
 
-    pub(super) fn effective_provider_alias(&self) -> Option<&str> {
-        self.preferences
-            .provider
-            .as_deref()
-            .or(self.settings_defaults.provider.as_deref())
-    }
-
     fn adjust_reasoning(&mut self, direction: SettingDirection) -> bool {
-        let Some(provider) = self.effective_provider_alias().map(str::to_owned) else {
+        let Some(provider) = self.current_provider_alias().map(str::to_owned) else {
             return false;
         };
         let reasoning_effort = roles::cycle_reasoning_preset(
@@ -646,7 +619,7 @@ impl TuiState {
     }
 
     fn adjust_service_tier(&mut self, direction: SettingDirection) -> bool {
-        let Some(provider) = self.effective_provider_alias().map(str::to_owned) else {
+        let Some(provider) = self.current_provider_alias().map(str::to_owned) else {
             return false;
         };
         if self.settings_defaults.provider_kind(Some(&provider))

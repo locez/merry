@@ -1,5 +1,5 @@
 use crate::{
-    config::{BrandMarkMode, CopyButtonPosition, HeaderItemKind, TextSizingMode},
+    config::{BrandMarkMode, CopyButtonPosition, HeaderItemKind},
     tui::{
         controller::{ControllerEffect, handle_key_event, handle_mouse_input, handle_paste_event},
         keymap::{KeyAction, KeyBinding, Keymap},
@@ -203,17 +203,6 @@ fn settings_workbench_applies_new_ui_and_execution_controls_live_and_resets() {
         Some(BrandMarkMode::Snowflake)
     );
 
-    select_setting(&mut state, SettingItem::TextSizing);
-    let _ = handle_key_event(
-        KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
-        &mut state,
-    );
-    let _ = handle_key_event(
-        KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
-        &mut state,
-    );
-    assert_eq!(state.preferences().text_sizing, Some(TextSizingMode::Auto));
-
     // Header item toggle shows Topic and Tokens pills live, and 'r' resets header items to defaults.
     select_setting(&mut state, SettingItem::HeaderItem(HeaderItemKind::Topic));
     let _ = handle_key_event(
@@ -404,7 +393,7 @@ fn settings_role_bindings_reuse_model_picker_and_configure_subagent_roles() {
             target: ModelBindingTarget::ContextCompaction,
         }
     );
-    assert!(state.restore_settings_after_role_picker());
+    assert!(state.restore_settings_after_picker());
     state.apply_role_model_binding(
         &ModelBindingTarget::ContextCompaction,
         "compat",
@@ -433,19 +422,23 @@ fn settings_role_bindings_reuse_model_picker_and_configure_subagent_roles() {
             KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
             &mut state,
         ),
-        ControllerEffect::ApplyProviderModel {
+        ControllerEffect::ApplyProviderReasoning {
             alias: "compat".to_owned(),
             model: "gpt-5-mini".to_owned(),
-            reasoning_effort: merry::providers::ReasoningEffort::new("high")
-                .expect("preset effort should validate"),
+            reasoning_effort: Some(
+                merry::providers::ReasoningEffort::new("high")
+                    .expect("preset effort should validate")
+            ),
             target: ModelPickerTarget::SettingsReasoning(ReasoningBindingTarget::Compaction),
         }
     );
-    assert!(state.restore_settings_after_reasoning_picker());
+    assert!(state.restore_settings_after_picker());
     state.apply_reasoning_binding(
         &ReasoningBindingTarget::Compaction,
         "compat",
-        merry::providers::ReasoningEffort::new("high").expect("preset effort should validate"),
+        Some(
+            merry::providers::ReasoningEffort::new("high").expect("preset effort should validate"),
+        ),
     );
     assert_eq!(
         state.setting_value(SettingItem::CompactionReasoning),
@@ -504,12 +497,10 @@ fn settings_role_bindings_reuse_model_picker_and_configure_subagent_roles() {
             KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
             &mut state
         ),
-        ControllerEffect::OpenReasoningPicker {
+        ControllerEffect::ApplyRoleModel {
             alias: "anth".to_owned(),
             model: "claude-sonnet".to_owned(),
-            target: ModelPickerTarget::RoleBinding(ModelBindingTarget::SubagentRole(
-                "coder".to_owned()
-            )),
+            target: ModelBindingTarget::SubagentRole("coder".to_owned()),
         }
     );
     // Esc in role model picker restores Settings cleanly.

@@ -7,12 +7,16 @@
 use super::{
     fuzzy,
     input::{TextInput, TextInputViewport},
-    modal_frame::{modal_rects, modal_selection_style, render_divider, render_modal_frame},
+    modal_frame::{
+        fuzzy_highlight_spans, modal_rects, modal_selection_style, modal_surface_style,
+        pad_spans_to_width, render_divider, render_modal_frame, render_scrollbar,
+        render_search_bar,
+    },
     state::TuiState,
     text_wrap::{semantic_style, truncate_chars},
     theme::SemanticColor,
 };
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use merry::events::SkillMetadata;
 use ratatui::{
     Frame,
@@ -24,6 +28,7 @@ use ratatui::{
 use unicode_width::UnicodeWidthStr;
 
 const MAX_SKILLS_OVERLAY_WIDTH: u16 = 84;
+const PAGE_STEP: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SkillPickerItem {
@@ -60,6 +65,7 @@ pub(crate) struct SkillsOverlay {
     query: TextInput,
     skills: Vec<SkillPickerItem>,
     selected: usize,
+    scroll_offset: usize,
 }
 
 impl SkillsOverlay {
@@ -70,6 +76,7 @@ impl SkillsOverlay {
             query: TextInput::default(),
             skills: items,
             selected: 0,
+            scroll_offset: 0,
         }
     }
 
@@ -78,17 +85,41 @@ impl SkillsOverlay {
     }
 
     pub(crate) fn query_viewport(&self, width: usize) -> TextInputViewport {
-        self.query.viewport(width)
+        self.query.viewport_single_line(width)
     }
 
     pub(crate) fn selected(&self) -> usize {
         self.selected
     }
 
+    pub(crate) fn total_skills(&self) -> usize {
+        self.skills.len()
+    }
+
+    pub(crate) fn scroll_offset(&self, visible_len: usize, viewport_height: usize) -> usize {
+        let height = viewport_height.max(1);
+        let mut offset = self.scroll_offset;
+        if self.selected < offset {
+            offset = self.selected;
+        } else if self.selected >= offset.saturating_add(height) {
+            offset = self.selected.saturating_add(1).saturating_sub(height);
+        }
+        offset.min(visible_len.saturating_sub(height))
+    }
+
+    pub(crate) fn clear_query(&mut self) {
+        if !self.query.text().is_empty() {
+            self.query.clear();
+            self.selected = 0;
+            self.scroll_offset = 0;
+        }
+    }
+
     pub(crate) fn select(&mut self, index: usize) {
         let count = self.visible_skills().len();
         if count > 0 {
             self.selected = index.min(count - 1);
+            self.scroll_offset = self.scroll_offset(count, 12);
         }
     }
 
@@ -96,6 +127,7 @@ impl SkillsOverlay {
         let single_line = crate::text::single_line_paste_collapsed(text);
         self.query.insert_str(&single_line);
         self.selected = 0;
+        self.scroll_offset = 0;
     }
 
     pub(crate) fn visible_skills(&self) -> Vec<MatchedSkill<'_>> {
@@ -149,8 +181,16 @@ impl SkillsOverlay {
     }
 
     pub(crate) fn handle_key(&mut self, key: KeyEvent) -> SkillsOverlayAction {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
-            KeyCode::Esc => SkillsOverlayAction::Close,
+            KeyCode::Esc => {
+                if !self.query.text().is_empty() {
+                    self.clear_query();
+                    SkillsOverlayAction::Consumed
+                } else {
+                    SkillsOverlayAction::Close
+                }
+            }
             KeyCode::Enter => self
                 .visible_skills()
                 .get(self.selected)
@@ -158,23 +198,53 @@ impl SkillsOverlay {
                     SkillsOverlayAction::Select(matched.item.name.clone())
                 }),
             KeyCode::Down => {
-                let count = self.visible_skills().len();
-                if count > 0 {
-                    self.selected = (self.selected + 1).min(count - 1);
-                }
+                self.move_selection(1);
                 SkillsOverlayAction::Consumed
             }
             KeyCode::Up => {
-                self.selected = self.selected.saturating_sub(1);
+                self.move_selection(-1);
+                SkillsOverlayAction::Consumed
+            }
+            KeyCode::Char('n') if ctrl => {
+                self.move_selection(1);
+                SkillsOverlayAction::Consumed
+            }
+            KeyCode::Char('p') if ctrl => {
+                self.move_selection(-1);
+                SkillsOverlayAction::Consumed
+            }
+            KeyCode::PageDown => {
+                self.move_selection(PAGE_STEP as isize);
+                SkillsOverlayAction::Consumed
+            }
+            KeyCode::PageUp => {
+                self.move_selection(-(PAGE_STEP as isize));
                 SkillsOverlayAction::Consumed
             }
             _ => {
                 self.query.handle_key(key);
-                let count = self.visible_skills().len();
-                self.selected = self.selected.min(count.saturating_sub(1));
+                self.selected = 0;
+                self.scroll_offset = 0;
                 SkillsOverlayAction::Consumed
             }
         }
+    }
+
+    fn move_selection(&mut self, delta: isize) {
+        let count = self.visible_skills().len();
+        if count == 0 {
+            self.selected = 0;
+            self.scroll_offset = 0;
+            return;
+        }
+        self.selected = if delta < 0 {
+            self.selected.saturating_sub(delta.unsigned_abs())
+        } else {
+            self.selected
+                .saturating_add(delta as usize)
+                .min(count.saturating_sub(1))
+        };
+        self.scroll_offset = self.scroll_offset(count, 12);
     }
 }
 
@@ -203,6 +273,7 @@ pub(crate) fn render_skills_overlay(
     if inner.width == 0 || inner.height == 0 {
         return;
     }
+    let surface = modal_surface_style(state);
 
     let footer_height = u16::from(inner.height >= 6) * 2;
     let divider_height = u16::from(footer_height > 0);
@@ -216,28 +287,40 @@ pub(crate) fn render_skills_overlay(
         ])
         .split(inner);
 
-    let query = picker.query_viewport(rows[0].width as usize);
-    let query_span = if picker.query().is_empty() {
-        Span::styled(
-            "Search skills (inserts $skill-name)",
-            semantic_style(state, SemanticColor::Muted).add_modifier(Modifier::DIM),
-        )
-    } else {
-        Span::styled(query.text, semantic_style(state, SemanticColor::Assistant))
-    };
-    frame.render_widget(Paragraph::new(Line::from(query_span)), rows[0]);
+    let count_label = format!("{}/{}", visible.len(), picker.total_skills());
+    let search_row = Rect::new(rows[0].x, rows[0].y, rows[0].width, 1);
+    let query_budget = usize::from(search_row.width)
+        .saturating_sub(4 + count_label.len() + 4)
+        .max(1);
+    let query_vp = picker.query_viewport(query_budget);
+    render_search_bar(
+        frame,
+        state,
+        search_row,
+        picker.query(),
+        "Search skills (inserts $skill-name)…",
+        &query_vp.text,
+        query_vp.cursor_column,
+        Some(&count_label),
+    );
+    if rows[0].height >= 2 {
+        render_divider(
+            frame,
+            state,
+            Rect::new(rows[0].x, rows[0].y + 1, rows[0].width, 1),
+        );
+    }
 
-    let list_width = usize::from(rows[1].width);
     let visible_height = usize::from(rows[1].height).max(1);
-    let scroll_offset = picker
-        .selected()
-        .saturating_sub(visible_height.saturating_sub(1))
-        .min(visible.len().saturating_sub(visible_height));
+    let has_scrollbar = visible.len() > visible_height;
+    let content_width = rows[1].width.saturating_sub(u16::from(has_scrollbar));
+    let list_width = usize::from(content_width);
+    let scroll_offset = picker.scroll_offset(visible.len(), visible_height);
 
     let lines = if visible.is_empty() {
         vec![Line::from(Span::styled(
             "  No matching skills",
-            semantic_style(state, SemanticColor::Muted).add_modifier(Modifier::DIM),
+            semantic_style(state, SemanticColor::Muted).patch(surface),
         ))]
     } else {
         let name_col = visible
@@ -254,25 +337,18 @@ pub(crate) fn render_skills_overlay(
             .take(visible_height)
             .map(|(index, matched)| {
                 let selected = index == picker.selected();
-                let base_style = if selected {
-                    modal_selection_style(state, true)
-                } else {
-                    semantic_style(state, SemanticColor::TextSecondary)
-                };
-                let highlight_style = if selected {
-                    base_style
-                        .patch(semantic_style(state, SemanticColor::Focus))
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    semantic_style(state, SemanticColor::Focus).add_modifier(Modifier::BOLD)
-                };
+                let base_style = modal_selection_style(state, selected);
+                let focus_style = semantic_style(state, SemanticColor::Focus)
+                    .add_modifier(Modifier::BOLD)
+                    .patch(base_style);
+                let highlight_style = focus_style.add_modifier(Modifier::UNDERLINED);
                 let desc_style = if selected {
                     base_style
                 } else {
-                    semantic_style(state, SemanticColor::Muted)
+                    semantic_style(state, SemanticColor::Muted).patch(base_style)
                 };
 
-                let marker = if selected { "> " } else { "  " };
+                let marker = if selected { "▌ " } else { "  " };
                 let token = format!("${}", matched.item.name);
                 let token_shown = truncate_chars(&token, name_col);
                 let token_width = UnicodeWidthStr::width(token_shown.as_str());
@@ -283,31 +359,43 @@ pub(crate) fn render_skills_overlay(
                 } else {
                     String::new()
                 };
-                let used =
-                    2 + token_width + pad_after_name + UnicodeWidthStr::width(desc_shown.as_str());
-                let trailing = " ".repeat(list_width.saturating_sub(used));
 
                 let shifted_positions = matched
                     .name_positions
                     .iter()
                     .map(|pos| pos + 1)
                     .collect::<Vec<_>>();
-                let mut spans = vec![Span::styled(marker, base_style)];
-                push_position_highlighted_spans(
-                    &mut spans,
+                let mut spans = vec![Span::styled(
+                    marker,
+                    if selected { focus_style } else { base_style },
+                )];
+                spans.extend(fuzzy_highlight_spans(
                     &token_shown,
                     &shifted_positions,
-                    base_style,
+                    base_style.add_modifier(Modifier::BOLD),
                     highlight_style,
-                );
+                ));
                 spans.push(Span::styled(" ".repeat(pad_after_name), desc_style));
                 spans.push(Span::styled(desc_shown, desc_style));
-                spans.push(Span::styled(trailing, desc_style));
-                Line::from(spans)
+                pad_spans_to_width(spans, content_width, base_style)
             })
             .collect::<Vec<_>>()
     };
-    frame.render_widget(Paragraph::new(lines), rows[1]);
+    frame.render_widget(
+        Paragraph::new(lines).style(surface),
+        Rect::new(rows[1].x, rows[1].y, content_width, rows[1].height),
+    );
+    if has_scrollbar {
+        render_scrollbar(
+            frame,
+            state,
+            rows[1],
+            visible.len(),
+            visible_height,
+            scroll_offset,
+            true,
+        );
+    }
 
     if divider_height > 0 {
         render_divider(frame, state, rows[2]);
@@ -323,27 +411,23 @@ pub(crate) fn render_skills_overlay(
             })
             .unwrap_or_default();
         let hint_line = truncate_chars(
-            "Enter Insert $skill   ↑/↓ Select   Esc Close",
+            "Enter Insert $skill   Ctrl+N/P Select   Esc Close",
             usize::from(rows[3].width),
         );
         let footer = vec![
             Line::from(Span::styled(
                 path_line,
-                semantic_style(state, SemanticColor::Muted),
+                semantic_style(state, SemanticColor::Muted).patch(surface),
             )),
             Line::from(Span::styled(
                 hint_line,
-                semantic_style(state, SemanticColor::Muted).add_modifier(Modifier::DIM),
+                semantic_style(state, SemanticColor::Muted)
+                    .add_modifier(Modifier::DIM)
+                    .patch(surface),
             )),
         ];
-        frame.render_widget(Paragraph::new(footer), rows[3]);
+        frame.render_widget(Paragraph::new(footer).style(surface), rows[3]);
     }
-
-    let cursor_x = rows[0]
-        .x
-        .saturating_add(query.cursor_column as u16)
-        .min(rows[0].right().saturating_sub(1));
-    frame.set_cursor_position(Position::new(cursor_x, rows[0].y));
 }
 
 pub(crate) fn skills_overlay_pointer(
@@ -354,7 +438,7 @@ pub(crate) fn skills_overlay_pointer(
     let visible = picker.visible_skills();
     let height = (visible.len() as u16 + 8).clamp(10, 22);
     let modal = modal_rects(area, MAX_SKILLS_OVERLAY_WIDTH, height);
-    if modal.close_hit(position) {
+    if modal.close_hit(position) || modal.backdrop_hit(position) {
         return Some(SkillsPointer::Close);
     }
     let inner = modal.inner;
@@ -376,10 +460,7 @@ pub(crate) fn skills_overlay_pointer(
         return None;
     }
     let visible_height = usize::from(rows[1].height).max(1);
-    let scroll_offset = picker
-        .selected()
-        .saturating_sub(visible_height.saturating_sub(1))
-        .min(visible.len().saturating_sub(visible_height));
+    let scroll_offset = picker.scroll_offset(visible.len(), visible_height);
     let index = scroll_offset + usize::from(position.y.saturating_sub(rows[1].y));
     (index < visible.len()).then_some(SkillsPointer::Row(index))
 }
@@ -393,37 +474,10 @@ pub(crate) fn push_position_highlighted_spans(
     base_style: Style,
     highlight_style: Style,
 ) {
-    if positions.is_empty() {
-        spans.push(Span::styled(text.to_owned(), base_style));
-        return;
-    }
-    let mut current = String::new();
-    let mut current_highlighted = false;
-    let mut pos_idx = 0;
-
-    for (char_idx, ch) in text.chars().enumerate() {
-        while pos_idx < positions.len() && positions[pos_idx] < char_idx {
-            pos_idx += 1;
-        }
-        let highlighted = pos_idx < positions.len() && positions[pos_idx] == char_idx;
-        if !current.is_empty() && highlighted != current_highlighted {
-            let style = if current_highlighted {
-                highlight_style
-            } else {
-                base_style
-            };
-            spans.push(Span::styled(std::mem::take(&mut current), style));
-        }
-        current_highlighted = highlighted;
-        current.push(ch);
-    }
-
-    if !current.is_empty() {
-        let style = if current_highlighted {
-            highlight_style
-        } else {
-            base_style
-        };
-        spans.push(Span::styled(current, style));
-    }
+    spans.extend(fuzzy_highlight_spans(
+        text,
+        positions,
+        base_style,
+        highlight_style,
+    ));
 }

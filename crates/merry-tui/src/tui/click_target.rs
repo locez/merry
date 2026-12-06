@@ -37,6 +37,7 @@ pub(crate) enum StatusAction {
 pub(crate) enum OverlayPointer {
     CloseModal,
     Palette(usize),
+    PaletteClearQuery,
     Skill(usize),
     SessionPicker(crate::tui::session_picker::SessionPickerPointer),
     Settings(crate::tui::settings_render::SettingsPointer),
@@ -45,7 +46,9 @@ pub(crate) enum OverlayPointer {
     DialogClose,
     ProviderWorkbench(crate::tui::provider_render::ProviderWorkbenchPointer),
     Model(usize),
-    ManualModel,
+    ModelManual,
+    ModelProviderFilter(Option<usize>),
+    ModelClearQuery,
     Reasoning(usize),
     CommandPrevious,
     CommandNext,
@@ -63,6 +66,7 @@ pub(crate) enum PointerTarget {
     Passthrough,
     Consumed,
     Model,
+    Reasoning,
     Status(StatusAction),
     Composer,
     PendingQueue(crate::tui::render::PendingQueuePointer),
@@ -82,6 +86,11 @@ pub(crate) fn pointer_target(state: &TuiState, size: Size, position: Position) -
     let rects = cockpit_rects(size, state);
     if let Some(action) = status_action_at(state, rects.status, position) {
         return PointerTarget::Status(action);
+    }
+    if header_reasoning_rect(rects.header, state)
+        .is_some_and(|reasoning| reasoning.contains(position))
+    {
+        return PointerTarget::Reasoning;
     }
     if header_model_rect(rects.header, state).is_some_and(|model| model.contains(position)) {
         return PointerTarget::Model;
@@ -252,11 +261,24 @@ pub(crate) fn status_action_at(
 }
 
 pub(crate) fn header_model_rect(region: Rect, state: &TuiState) -> Option<Rect> {
+    header_range_rect(
+        region,
+        crate::tui::status::build_header_layout_for_state(state, region.width).model_range,
+    )
+}
+
+pub(crate) fn header_reasoning_rect(region: Rect, state: &TuiState) -> Option<Rect> {
+    header_range_rect(
+        region,
+        crate::tui::status::build_header_layout_for_state(state, region.width).reasoning_range,
+    )
+}
+
+fn header_range_rect(region: Rect, range: Option<(u16, u16)>) -> Option<Rect> {
     if region.height == 0 || region.width == 0 {
         return None;
     }
-    let layout = crate::tui::status::build_header_layout_for_state(state, region.width);
-    let (offset, width) = layout.model_range?;
+    let (offset, width) = range?;
     if offset >= region.width || width == 0 {
         return None;
     }

@@ -8,8 +8,8 @@ use super::{
 use crate::tui::{
     click_target::truncate_columns,
     modal_frame::{
-        modal_selection_style, modal_surface_style, render_divider, render_modal_frame,
-        render_vertical_divider,
+        modal_selection_style, modal_surface_style, pad_spans_to_width, render_divider,
+        render_modal_frame, render_scrollbar, render_vertical_divider,
     },
     overlay_render::semantic_style,
     provider_overlay::{
@@ -46,17 +46,11 @@ pub(in crate::tui) fn render_provider_manager(
         return;
     }
 
+    let is_active = manager.current_alias() == manager.selected_item().map(ProviderListItem::alias);
+    let is_managed = manager.selected_is_managed();
+
     if layout.two_column {
-        render_provider_list_column(
-            frame,
-            state,
-            manager.items(),
-            manager.current_alias(),
-            (!manager.is_adding()).then_some(manager.selected()),
-            manager.is_adding(),
-            manager.focus() == ProviderWorkbenchFocus::List,
-            layout.left_pane,
-        );
+        render_provider_list_column(frame, state, manager, layout.left_pane);
         render_vertical_divider(frame, state, layout.divider);
         if let Some(form) = manager.detail_form() {
             render_form_detail_pane(
@@ -65,7 +59,8 @@ pub(in crate::tui) fn render_provider_manager(
                 form,
                 manager.focus() == ProviderWorkbenchFocus::Detail,
                 !manager.is_adding(),
-                manager.current_alias() == manager.selected_item().map(ProviderListItem::alias),
+                is_active,
+                is_managed,
                 layout.right_pane,
             );
         } else {
@@ -80,7 +75,8 @@ pub(in crate::tui) fn render_provider_manager(
             form,
             true,
             !manager.is_adding(),
-            manager.current_alias() == manager.selected_item().map(ProviderListItem::alias),
+            is_active,
+            is_managed,
             layout.right_pane,
         );
     } else {
@@ -96,7 +92,18 @@ pub(in crate::tui) fn render_provider_manager(
         {
             Some(ProviderFormField::ApiKey) => &[
                 ("Ctrl+Y", "Copy key"),
-                ("Tab", "Next"),
+                ("Ctrl+T", "Test"),
+                ("Ctrl+S", "Save"),
+                ("Esc", "List"),
+            ],
+            Some(ProviderFormField::Model) => &[
+                ("Enter", "Models"),
+                ("Ctrl+T", "Test"),
+                ("Ctrl+S", "Save"),
+                ("Esc", "List"),
+            ],
+            Some(ProviderFormField::ReasoningEffort) => &[
+                ("Ctrl+Space", "Presets"),
                 ("Ctrl+S", "Save"),
                 ("Esc", "List"),
             ],
@@ -106,119 +113,57 @@ pub(in crate::tui) fn render_provider_manager(
                 ("Ctrl+S", "Save"),
                 ("Esc", "List"),
             ],
+            Some(ProviderFormField::Save) => {
+                &[("Enter", "Save"), ("Ctrl+T", "Test"), ("Esc", "List")]
+            }
             _ => &[
                 ("Tab", "Next"),
-                ("Left/Right", "Change"),
+                ("Ctrl+T", "Test"),
                 ("Ctrl+S", "Save"),
                 ("Esc", "List"),
             ],
         }
     } else if manager.selected_item().is_some() {
-        &[
-            ("N", "Add"),
-            ("Enter", "Switch"),
-            ("M", "Models"),
-            ("E", "Edit"),
-            ("D", "Delete"),
-            ("Tab", "Inline"),
-            ("Esc", "Back"),
-        ]
+        if is_managed {
+            &[
+                ("Enter", "Switch"),
+                ("M", "Models"),
+                ("E", "Edit"),
+                ("T", "Test"),
+                ("N", "Add"),
+                ("D", "Delete"),
+                ("Esc", "Close"),
+            ]
+        } else {
+            &[
+                ("Enter", "Switch"),
+                ("M", "Models"),
+                ("T", "Test"),
+                ("N", "Add"),
+                ("Esc", "Close"),
+            ]
+        }
     } else {
-        &[("N", "Add"), ("Esc", "Back")]
+        &[("N", "Add"), ("Esc", "Close")]
     };
     render_workbench_footer(frame, state, notice, actions, layout.footer);
 }
 
-pub(in crate::tui) fn render_provider_form(
-    frame: &mut Frame<'_>,
-    state: &TuiState,
-    form: &ProviderFormOverlay,
-) {
-    let layout = workbench_layout(frame.area());
-    render_modal_frame(
-        frame,
-        state,
-        layout.modal,
-        form.title(),
-        SemanticColor::BorderFocus,
-        true,
-    );
-    if layout.modal.inner.is_empty() {
-        return;
-    }
-
-    let items = state.provider_workbench_items();
-    if layout.two_column && !items.is_empty() {
-        let selected_idx = form
-            .editing_alias()
-            .and_then(|alias| items.iter().position(|item| item.alias() == alias));
-        render_provider_list_column(
-            frame,
-            state,
-            items,
-            state.current_provider_alias(),
-            selected_idx,
-            !form.is_editing(),
-            false,
-            layout.left_pane,
-        );
-        render_vertical_divider(frame, state, layout.divider);
-        render_form_detail_pane(frame, state, form, true, false, false, layout.right_pane);
-    } else {
-        render_form_detail_pane(frame, state, form, true, false, false, layout.right_pane);
-    }
-
-    render_divider(frame, state, layout.footer_divider);
-    let actions: &[(&str, &str)] = match form.selected_field() {
-        ProviderFormField::ApiKey => &[
-            ("Ctrl+Y", "Copy key"),
-            ("Tab", "Next"),
-            ("Ctrl+S", "Save"),
-            ("Esc", "Back"),
-        ],
-        ProviderFormField::Model => &[("Enter", "Models"), ("Ctrl+S", "Save"), ("Esc", "Back")],
-        ProviderFormField::ReasoningEffort => &[
-            ("Ctrl+Space", "Presets"),
-            ("Ctrl+S", "Save"),
-            ("Esc", "Back"),
-        ],
-        ProviderFormField::ServiceTier => &[
-            ("Left/Right", "Change"),
-            ("Backspace", "Clear"),
-            ("Ctrl+S", "Save"),
-            ("Esc", "Back"),
-        ],
-        ProviderFormField::Save => &[("Enter", "Save"), ("Esc", "Back")],
-        _ => &[
-            ("Tab", "Next"),
-            ("Left/Right", "Change"),
-            ("Ctrl+S", "Save"),
-            ("Esc", "Back"),
-        ],
-    };
-    render_workbench_footer(
-        frame,
-        state,
-        form.notice().unwrap_or(""),
-        actions,
-        layout.footer,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
 fn render_provider_list_column(
     frame: &mut Frame<'_>,
     state: &TuiState,
-    items: &[ProviderListItem],
-    current_alias: Option<&str>,
-    selected_index: Option<usize>,
-    adding_selected: bool,
-    focused: bool,
+    manager: &ProviderManagerOverlay,
     area: Rect,
 ) {
     if area.is_empty() {
         return;
     }
+    let items = manager.items();
+    let current_alias = manager.current_alias();
+    let selected_index = (!manager.is_adding()).then_some(manager.selected());
+    let adding_selected = manager.is_adding();
+    let focused = manager.focus() == ProviderWorkbenchFocus::List;
+
     let surface = modal_surface_style(state);
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(usize::from(area.height));
     let header_slot = if focused {
@@ -235,10 +180,9 @@ fn render_provider_list_column(
     lines.push(Line::styled("", surface));
 
     let list_capacity = usize::from(area.height.saturating_sub(4)).max(1);
-    let offset = selected_index
-        .unwrap_or(0)
-        .saturating_sub(list_capacity.saturating_sub(1));
-    let width = usize::from(area.width);
+    let offset = manager.scroll_offset(list_capacity);
+    let has_scrollbar = items.len() > list_capacity;
+    let width = usize::from(area.width.saturating_sub(u16::from(has_scrollbar)));
 
     for (index, item) in items.iter().enumerate().skip(offset).take(list_capacity) {
         let selected = selected_index == Some(index);
@@ -258,15 +202,33 @@ fn render_provider_list_column(
         } else {
             base
         };
-        let name_budget = width.saturating_sub(4).max(1);
+        let suffix = item
+            .model()
+            .filter(|_| width >= 22)
+            .map(|m| format!("  {m}"))
+            .unwrap_or_default();
+        let name_budget = if suffix.is_empty() {
+            width.saturating_sub(4).max(1)
+        } else {
+            (width.saturating_sub(4) / 2).max(8)
+        };
         let name = truncate_columns(item.display_name(), name_budget);
-        let pad = width.saturating_sub(4 + UnicodeWidthStr::width(name.as_str()));
-        lines.push(Line::from(vec![
+        let name_w = UnicodeWidthStr::width(name.as_str());
+        let mut spans = vec![
             Span::styled(bar, bar_style),
             Span::styled(dot, dot_style),
             Span::styled(name, base.add_modifier(Modifier::BOLD)),
-            Span::styled(" ".repeat(pad), base),
-        ]));
+        ];
+        if !suffix.is_empty() {
+            let rem = width.saturating_sub(4 + name_w);
+            if rem >= 4 {
+                spans.push(Span::styled(
+                    truncate_columns(&suffix, rem),
+                    semantic_style(state, SemanticColor::Muted).patch(base),
+                ));
+            }
+        }
+        lines.push(pad_spans_to_width(spans, width as u16, base));
     }
     if items.is_empty() {
         lines.push(Line::from(Span::styled(
@@ -281,30 +243,49 @@ fn render_provider_list_column(
     }
     if lines.len() < add_row {
         lines.push(Line::styled(
-            "─".repeat(width),
+            "─".repeat(usize::from(area.width)),
             semantic_style(state, SemanticColor::Border).patch(surface),
         ));
     }
     let add_base = modal_selection_style(state, adding_selected);
-    let add_label = truncate_columns("+ Add provider", width.saturating_sub(2));
-    let add_pad = width.saturating_sub(2 + UnicodeWidthStr::width(add_label.as_str()));
-    lines.push(Line::from(vec![
-        Span::styled(
-            if adding_selected { "▌ " } else { "  " },
-            semantic_style(state, SemanticColor::Focus)
-                .add_modifier(Modifier::BOLD)
-                .patch(add_base),
-        ),
-        Span::styled(
-            add_label,
-            semantic_style(state, SemanticColor::ToolKeyword)
-                .add_modifier(Modifier::BOLD)
-                .patch(add_base),
-        ),
-        Span::styled(" ".repeat(add_pad), add_base),
-    ]));
+    let add_label = truncate_columns("+ Add provider", usize::from(area.width).saturating_sub(2));
+    lines.push(pad_spans_to_width(
+        vec![
+            Span::styled(
+                if adding_selected { "▌ " } else { "  " },
+                semantic_style(state, SemanticColor::Focus)
+                    .add_modifier(Modifier::BOLD)
+                    .patch(add_base),
+            ),
+            Span::styled(
+                add_label,
+                semantic_style(state, SemanticColor::ToolKeyword)
+                    .add_modifier(Modifier::BOLD)
+                    .patch(add_base),
+            ),
+        ],
+        area.width,
+        add_base,
+    ));
 
     frame.render_widget(Paragraph::new(lines).style(surface), area);
+    if has_scrollbar {
+        let bar_area = Rect::new(
+            area.x,
+            area.y.saturating_add(2),
+            area.width,
+            u16::try_from(list_capacity).unwrap_or(1),
+        );
+        render_scrollbar(
+            frame,
+            state,
+            bar_area,
+            items.len(),
+            list_capacity,
+            offset,
+            true,
+        );
+    }
 }
 
 fn render_compact_manager_list(
@@ -335,9 +316,10 @@ fn render_compact_manager_list(
         ),
     ])];
     let visible_height = usize::from(area.height.saturating_sub(1)).max(1);
-    let offset = manager
-        .selected()
-        .saturating_sub(visible_height.saturating_sub(1));
+    let offset = manager.scroll_offset(visible_height);
+    let has_scrollbar = manager.items().len() > visible_height;
+    let content_width = area.width.saturating_sub(u16::from(has_scrollbar));
+
     for (index, item) in manager
         .items()
         .iter()
@@ -355,8 +337,15 @@ fn render_compact_manager_list(
             (false, Some(model)) => model.to_owned(),
             (false, None) => String::new(),
         };
-        lines.push(Line::from(vec![
-            Span::styled(if selected { "▌ " } else { "  " }, base),
+        let spans = vec![
+            Span::styled(
+                if selected { "▌ " } else { "  " },
+                if selected {
+                    semantic_style(state, SemanticColor::Focus).patch(base)
+                } else {
+                    base
+                },
+            ),
             Span::styled(
                 format!("{:<18}", truncate_columns(item.display_name(), 17)),
                 base.add_modifier(Modifier::BOLD),
@@ -366,7 +355,8 @@ fn render_compact_manager_list(
                 model,
                 semantic_style(state, SemanticColor::Success).patch(base),
             ),
-        ]));
+        ];
+        lines.push(pad_spans_to_width(spans, content_width, base));
     }
     if manager.items().is_empty() {
         lines.push(Line::from(Span::styled(
@@ -374,7 +364,27 @@ fn render_compact_manager_list(
             semantic_style(state, SemanticColor::Muted).patch(surface),
         )));
     }
-    frame.render_widget(Paragraph::new(lines).style(surface), area);
+    frame.render_widget(
+        Paragraph::new(lines).style(surface),
+        Rect::new(area.x, area.y, content_width, area.height),
+    );
+    if has_scrollbar {
+        let bar_area = Rect::new(
+            area.x,
+            area.y.saturating_add(1),
+            area.width,
+            area.height.saturating_sub(1),
+        );
+        render_scrollbar(
+            frame,
+            state,
+            bar_area,
+            manager.items().len(),
+            visible_height,
+            offset,
+            true,
+        );
+    }
 }
 
 fn render_workbench_footer(
@@ -390,9 +400,16 @@ fn render_workbench_footer(
     let surface = modal_surface_style(state);
     let mut lines = Vec::new();
     if area.height >= 2 {
+        let notice_slot = if notice.starts_with('✓') {
+            SemanticColor::Success
+        } else if notice.starts_with('✗') {
+            SemanticColor::Error
+        } else {
+            SemanticColor::Muted
+        };
         lines.push(Line::from(Span::styled(
             notice.to_owned(),
-            semantic_style(state, SemanticColor::Muted).patch(surface),
+            semantic_style(state, notice_slot).patch(surface),
         )));
     }
     lines.push(action_hint_line(state, actions, surface));

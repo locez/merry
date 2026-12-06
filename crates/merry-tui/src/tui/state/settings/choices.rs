@@ -1,14 +1,13 @@
 //! Level-3 choice submenu builders and appliers for compact/mobile Settings navigation.
 
 use super::{
-    BRAND_MARKS, COMPACTION_STRATEGIES, COPY_BUTTON_POSITIONS, SUBAGENT_LIMIT_BEHAVIORS,
-    TEXT_SIZINGS, TuiState, brand_mark_label,
+    BRAND_MARKS, COMPACTION_STRATEGIES, COPY_BUTTON_POSITIONS, SUBAGENT_LIMIT_BEHAVIORS, TuiState,
+    brand_mark_label,
     permissions::{
         AUTO_FALLBACKS, CAPABILITY_POLICIES, PERMISSION_MODES, SANDBOX_MODES, auto_fallback_label,
         capability_policy_label, permission_mode_label, sandbox_label,
     },
     roles::{ROLE_MAX_TURNS, ROLE_TIMEOUTS},
-    text_sizing_label,
 };
 use crate::{
     config::{ConfiguredProviderKind, MAX_MOUSE_SCROLL_LINES},
@@ -113,23 +112,6 @@ impl TuiState {
                     })
                     .collect(),
             ),
-            SettingItem::TextSizing => Some(
-                TEXT_SIZINGS
-                    .into_iter()
-                    .map(|mode| {
-                        let label = mode.map_or_else(
-                            || {
-                                format!(
-                                    "Inherit ({})",
-                                    text_sizing_label(self.settings_defaults.text_sizing)
-                                )
-                            },
-                            |m| text_sizing_label(m).to_owned(),
-                        );
-                        choice(label, self.preferences.text_sizing == mode)
-                    })
-                    .collect(),
-            ),
             SettingItem::MouseScrollLines => {
                 let mut choices = vec![choice(
                     format!(
@@ -165,7 +147,7 @@ impl TuiState {
                     .collect(),
             ),
             SettingItem::ServiceTier => {
-                let provider = self.effective_provider_alias()?;
+                let provider = self.current_provider_alias()?;
                 if self.settings_defaults.provider_kind(Some(provider))
                     == Some(ConfiguredProviderKind::Anthropic)
                 {
@@ -486,14 +468,6 @@ impl TuiState {
                 self.sync_active_ui_preferences();
                 true
             }
-            SettingItem::TextSizing => {
-                let Some(&mode) = TEXT_SIZINGS.get(index) else {
-                    return false;
-                };
-                self.preferences.text_sizing = mode;
-                self.sync_active_ui_preferences();
-                true
-            }
             SettingItem::MouseScrollLines => {
                 self.preferences.mouse_scroll_lines = if index == 0 {
                     None
@@ -514,7 +488,7 @@ impl TuiState {
                 true
             }
             SettingItem::ServiceTier => {
-                let Some(provider) = self.effective_provider_alias().map(str::to_owned) else {
+                let Some(provider) = self.current_provider_alias().map(str::to_owned) else {
                     return false;
                 };
                 let choices = self.service_tier_choices(&provider);

@@ -25,7 +25,6 @@ mod mcp_output;
 mod tool_output;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) struct TuiProjector {
     started_tools: HashMap<ToolCallId, StartedToolView>,
     streaming_assistant_index: Option<usize>,
@@ -45,7 +44,6 @@ struct StartedToolView {
     started_at: Option<Instant>,
 }
 
-#[allow(dead_code)]
 impl TuiProjector {
     /// Shifts live timeline indices when older archived segments are prepended.
     pub(crate) fn shift_timeline_indices(&mut self, shift: usize) {

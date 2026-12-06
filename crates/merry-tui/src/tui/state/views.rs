@@ -165,7 +165,6 @@ pub(crate) struct PendingQueueEditor {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) enum PatchLineKind {
     Context,
     Add,
@@ -185,7 +184,6 @@ pub(crate) enum PatchOperationView {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) struct PatchLineView {
     pub(crate) kind: PatchLineKind,
     pub(crate) old_line: Option<usize>,
@@ -193,8 +191,8 @@ pub(crate) struct PatchLineView {
     pub(crate) text: String,
 }
 
-#[allow(dead_code)]
 impl PatchLineView {
+    #[cfg(test)]
     pub(crate) fn context(text: impl Into<String>, line: Option<usize>) -> Self {
         Self {
             kind: PatchLineKind::Context,
@@ -224,7 +222,6 @@ impl PatchLineView {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) struct PatchChangeView {
     pub(crate) path: String,
     pub(crate) operation: PatchOperationView,
@@ -243,7 +240,6 @@ pub(crate) struct PatchChangeView {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) enum TimelineItem {
     User {
         text: String,

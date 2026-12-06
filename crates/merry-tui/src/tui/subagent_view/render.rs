@@ -381,11 +381,15 @@ fn render_subagent_rail(
             .add_modifier(Modifier::BOLD)
             .patch(surface),
     ))];
-    let width = usize::from(area.width);
+    let rail_visible = usize::from(area.height.saturating_sub(1)).max(1);
+    let rail_offset = subagent_rail_offset(selected_index, subagents.len(), rail_visible);
+    let has_scrollbar = subagents.len() > rail_visible && area.width >= 4;
+    let width = usize::from(area.width.saturating_sub(u16::from(has_scrollbar)));
     for (index, entry) in subagents
         .iter()
         .enumerate()
-        .take(usize::from(area.height.saturating_sub(1)))
+        .skip(rail_offset)
+        .take(rail_visible)
     {
         let selected = index == selected_index;
         let base = modal_selection_style(state, selected);
@@ -418,6 +422,23 @@ fn render_subagent_rail(
         lines.push(Line::from(row_spans));
     }
     frame.render_widget(Paragraph::new(lines).style(surface), area);
+    if has_scrollbar {
+        let bar_area = Rect::new(
+            area.x,
+            area.y.saturating_add(1),
+            area.width,
+            area.height.saturating_sub(1),
+        );
+        crate::tui::modal_frame::render_scrollbar(
+            frame,
+            state,
+            bar_area,
+            subagents.len(),
+            rail_visible,
+            rail_offset,
+            true,
+        );
+    }
 }
 
 fn render_takeover_footer(
@@ -474,6 +495,26 @@ fn render_takeover_footer(
     frame.render_widget(Paragraph::new(Line::from(spans)).style(surface), area);
 }
 
+pub(crate) fn prepare_viewport(state: &mut TuiState, area: Rect) {
+    let subagent_count = state.subagents().len();
+    let layout = takeover_layout(area, subagent_count);
+    if let Some(crate::tui::overlay::Overlay::SubagentInspect(takeover)) = state.overlay_mut()
+        && !layout.timeline.is_empty()
+    {
+        crate::tui::render::timeline_layout::prepare_timeline_viewport(
+            takeover.child_state_mut(),
+            layout.timeline,
+        );
+    }
+}
+
+fn subagent_rail_offset(selected_index: usize, total: usize, visible: usize) -> usize {
+    let visible = visible.max(1);
+    selected_index
+        .saturating_sub(visible.saturating_sub(1))
+        .min(total.saturating_sub(visible))
+}
+
 pub(crate) fn subagent_view_timeline_rect(state: &TuiState, area: Rect) -> Rect {
     takeover_layout(area, state.subagents().len()).timeline
 }
@@ -491,9 +532,18 @@ pub(crate) fn subagent_takeover_pointer(
     if let Some(rail) = layout.rail
         && rail.contains(position)
     {
+        let selected_index = match state.overlay() {
+            Some(crate::tui::overlay::Overlay::SubagentInspect(takeover)) => subagents
+                .iter()
+                .position(|entry| entry.agent_id == takeover.selected_agent_id())
+                .unwrap_or(0),
+            _ => 0,
+        };
+        let rail_visible = usize::from(rail.height.saturating_sub(1)).max(1);
+        let rail_offset = subagent_rail_offset(selected_index, subagents.len(), rail_visible);
         let local_y = usize::from(position.y.saturating_sub(rail.y));
         if local_y >= 1
-            && let Some(entry) = subagents.get(local_y - 1)
+            && let Some(entry) = subagents.get(rail_offset + local_y - 1)
         {
             return Some(SubagentTakeoverPointer::SelectAgent(entry.agent_id.clone()));
         }

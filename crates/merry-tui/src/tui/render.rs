@@ -65,6 +65,7 @@ pub(crate) fn prepare_viewport(state: &mut TuiState, size: ratatui::layout::Size
     let area = Rect::new(0, 0, size.width, size.height);
     super::command_details::prepare_viewport(state, area);
     super::plan_view::prepare_viewport(state, area);
+    super::subagent_view::prepare_viewport(state, area);
     if let Some(super::overlay::Overlay::SessionPicker(picker)) = state.overlay_mut() {
         let (is_compact, max_scroll) = super::session_picker::session_picker_viewport_metrics(
             area,
@@ -83,11 +84,12 @@ pub(crate) fn prepare_viewport(state: &mut TuiState, size: ratatui::layout::Size
             status: STATUS_HEIGHT,
         },
     );
-    let selection_matches_size = state.overlay().is_none()
-        && state
-            .text_selection()
-            .is_some_and(|selection| selection.terminal_size() == size);
-    if !selection_matches_size {
+    let selection_needs_validation = state.text_selection().is_some()
+        && !(state.overlay().is_none()
+            && state
+                .text_selection()
+                .is_some_and(|selection| selection.terminal_size() == size));
+    if selection_needs_validation {
         state.validate_text_selection_area(timeline_pointer::timeline_text_area(
             state,
             rects.timeline,

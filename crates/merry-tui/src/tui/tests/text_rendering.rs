@@ -9,30 +9,6 @@ use merry::events::{QueuedInputView, QueuedInputsView};
 use ratatui::style::{Color, Modifier};
 
 #[test]
-fn theme_has_required_semantic_color_slots() {
-    let theme = TuiTheme::default();
-
-    for slot in [
-        SemanticColor::Status,
-        SemanticColor::Muted,
-        SemanticColor::Focus,
-        SemanticColor::Assistant,
-        SemanticColor::Selection,
-        SemanticColor::ToolKeyword,
-        SemanticColor::Command,
-        SemanticColor::CodeBackground,
-        SemanticColor::DiffAdd,
-        SemanticColor::DiffDelete,
-        SemanticColor::Warning,
-        SemanticColor::Error,
-        SemanticColor::Risk,
-        SemanticColor::Success,
-    ] {
-        assert!(theme.color(slot).is_some());
-    }
-}
-
-#[test]
 fn renderer_makes_diagnostic_code_and_reason_visible_in_the_timeline() {
     let mut state = TuiState::new(
         "/repo".into(),

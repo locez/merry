@@ -1,4 +1,4 @@
-//! Pointer hit-testing for the two-column Provider Workbench and form overlays.
+//! Pointer hit-testing for the two-column Provider Workbench overlay.
 
 use super::{ProviderWorkbenchPointer, workbench_layout};
 use crate::tui::{
@@ -7,7 +7,6 @@ use crate::tui::{
         ProviderFormField, ProviderFormOverlay, ProviderListItem, ProviderManagerOverlay,
         ProviderWorkbenchFocus,
     },
-    state::TuiState,
 };
 use ratatui::layout::{Position, Rect};
 use unicode_width::UnicodeWidthStr;
@@ -18,17 +17,15 @@ pub(crate) fn provider_manager_pointer(
     position: Position,
 ) -> Option<ProviderWorkbenchPointer> {
     let layout = workbench_layout(area);
-    if layout.modal.close_hit(position) {
+    if layout.modal.close_hit(position) || layout.modal.backdrop_hit(position) {
         return Some(ProviderWorkbenchPointer::Close);
     }
+    let is_active = manager.current_alias() == manager.selected_item().map(ProviderListItem::alias);
+    let is_managed = manager.selected_is_managed();
+
     if layout.two_column {
         if layout.left_pane.contains(position) {
-            return left_column_pointer(
-                layout.left_pane,
-                manager.items().len(),
-                manager.selected(),
-                position,
-            );
+            return left_column_pointer(layout.left_pane, manager, position);
         }
         if layout.right_pane.contains(position)
             && let Some(form) = manager.detail_form()
@@ -37,7 +34,8 @@ pub(crate) fn provider_manager_pointer(
                 layout.right_pane,
                 form,
                 !manager.is_adding(),
-                manager.current_alias() == manager.selected_item().map(ProviderListItem::alias),
+                is_active,
+                is_managed,
                 position,
             );
         }
@@ -51,7 +49,8 @@ pub(crate) fn provider_manager_pointer(
             layout.right_pane,
             form,
             !manager.is_adding(),
-            manager.current_alias() == manager.selected_item().map(ProviderListItem::alias),
+            is_active,
+            is_managed,
             position,
         );
     }
@@ -59,9 +58,7 @@ pub(crate) fn provider_manager_pointer(
         return None;
     }
     let visible_height = usize::from(layout.left_pane.height.saturating_sub(1)).max(1);
-    let offset = manager
-        .selected()
-        .saturating_sub(visible_height.saturating_sub(1));
+    let offset = manager.scroll_offset(visible_height);
     let shown = manager
         .items()
         .len()
@@ -74,34 +71,9 @@ pub(crate) fn provider_manager_pointer(
     Some(ProviderWorkbenchPointer::SelectProvider(offset + local - 1))
 }
 
-pub(crate) fn provider_form_pointer(
-    area: Rect,
-    state: &TuiState,
-    form: &ProviderFormOverlay,
-    position: Position,
-) -> Option<ProviderWorkbenchPointer> {
-    let layout = workbench_layout(area);
-    if layout.modal.close_hit(position) {
-        return Some(ProviderWorkbenchPointer::Close);
-    }
-    let items = state.provider_workbench_items();
-    if layout.two_column && !items.is_empty() && layout.left_pane.contains(position) {
-        let selected = form
-            .editing_alias()
-            .and_then(|alias| items.iter().position(|item| item.alias() == alias))
-            .unwrap_or(0);
-        return left_column_pointer(layout.left_pane, items.len(), selected, position);
-    }
-    if layout.right_pane.contains(position) {
-        return form_detail_pointer(layout.right_pane, form, false, false, position);
-    }
-    None
-}
-
 fn left_column_pointer(
     pane: Rect,
-    item_count: usize,
-    selected: usize,
+    manager: &ProviderManagerOverlay,
     position: Position,
 ) -> Option<ProviderWorkbenchPointer> {
     let local_y = usize::from(position.y.saturating_sub(pane.y));
@@ -110,8 +82,12 @@ fn left_column_pointer(
         return Some(ProviderWorkbenchPointer::AddProvider);
     }
     let list_capacity = usize::from(pane.height.saturating_sub(4)).max(1);
-    let offset = selected.saturating_sub(list_capacity.saturating_sub(1));
-    let shown = item_count.saturating_sub(offset).min(list_capacity);
+    let offset = manager.scroll_offset(list_capacity);
+    let shown = manager
+        .items()
+        .len()
+        .saturating_sub(offset)
+        .min(list_capacity);
     if local_y >= 2 && local_y < 2 + shown {
         return Some(ProviderWorkbenchPointer::SelectProvider(
             offset + local_y - 2,
@@ -125,6 +101,7 @@ fn form_detail_pointer(
     form: &ProviderFormOverlay,
     show_workbench_chips: bool,
     is_active: bool,
+    is_managed: bool,
     position: Position,
 ) -> Option<ProviderWorkbenchPointer> {
     let local_y = usize::from(position.y.saturating_sub(pane.y));
@@ -179,24 +156,30 @@ fn form_detail_pointer(
 
     let save_row = first_field_row + non_save_count + usize::from(pane.height >= 15);
     if local_y == save_row {
-        let chips: Vec<&str> = if show_workbench_chips {
-            vec![
+        let mut chip_actions: Vec<(&str, ProviderWorkbenchPointer)> = Vec::new();
+        if is_managed {
+            chip_actions.push((
                 "Save provider",
+                ProviderWorkbenchPointer::Field(ProviderFormField::Save),
+            ));
+        }
+        chip_actions.push(("Test", ProviderWorkbenchPointer::TestConnection));
+        if show_workbench_chips {
+            chip_actions.push((
                 if is_active { "Active" } else { "Set active" },
-                "Delete",
-            ]
-        } else {
-            vec!["Save provider"]
-        };
-        match chip_hit(
+                ProviderWorkbenchPointer::SetActive,
+            ));
+            if is_managed {
+                chip_actions.push(("Delete", ProviderWorkbenchPointer::DeleteSelected));
+            }
+        }
+        let labels: Vec<&str> = chip_actions.iter().map(|(label, _)| *label).collect();
+        if let Some(hit) = chip_hit(
             Position::new(pane.x.saturating_add(2), position.y),
-            &chips,
+            &labels,
             position,
         ) {
-            Some(0) => return Some(ProviderWorkbenchPointer::Field(ProviderFormField::Save)),
-            Some(1) => return Some(ProviderWorkbenchPointer::SetActive),
-            Some(2) => return Some(ProviderWorkbenchPointer::DeleteSelected),
-            _ => {}
+            return chip_actions.get(hit).map(|(_, action)| *action);
         }
     }
     None

@@ -149,20 +149,24 @@ fn settings_reasoning_picker_accepts_custom_provider_value_and_filters_presets()
 
     assert_eq!(
         effect,
-        ControllerEffect::ApplyProviderModel {
+        ControllerEffect::ApplyProviderReasoning {
             alias: "compat".to_owned(),
             model: "gpt-5".to_owned(),
-            reasoning_effort: merry::providers::ReasoningEffort::new("model-specific")
-                .expect("custom effort should validate"),
+            reasoning_effort: Some(
+                merry::providers::ReasoningEffort::new("model-specific")
+                    .expect("custom effort should validate")
+            ),
             target: ModelPickerTarget::SettingsReasoning(ReasoningBindingTarget::ActiveProvider),
         }
     );
-    assert!(state.restore_settings_after_reasoning_picker());
+    assert!(state.restore_settings_after_picker());
     state.apply_reasoning_binding(
         &ReasoningBindingTarget::ActiveProvider,
         "compat",
-        merry::providers::ReasoningEffort::new("model-specific")
-            .expect("custom effort should validate"),
+        Some(
+            merry::providers::ReasoningEffort::new("model-specific")
+                .expect("custom effort should validate"),
+        ),
     );
     assert_eq!(
         state
@@ -210,7 +214,9 @@ fn settings_reasoning_display_and_picker_follow_the_selected_provider() {
         Some(Overlay::ReasoningPicker(picker)) => assert_eq!(picker.query(), "max ultra"),
         other => panic!("expected ReasoningPicker overlay, got {other:?}"),
     }
-    // Esc returns cleanly to Settings.
+    // First Esc clears the pre-filled custom effort filter; second Esc returns to Settings.
+    handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &mut state);
+    assert!(matches!(state.overlay(), Some(Overlay::ReasoningPicker(_))));
     handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &mut state);
     assert!(matches!(state.overlay(), Some(Overlay::Settings(_))));
 }
@@ -365,13 +371,15 @@ fn settings_active_model_opens_searchable_editable_picker_and_context_window_own
             KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
             &mut state,
         ),
-        ControllerEffect::OpenReasoningPicker {
+        ControllerEffect::ApplyProviderModel {
             alias: "compat".to_owned(),
             model: "gpt-5-custom".to_owned(),
             target: ModelPickerTarget::SettingsActiveModel,
         }
     );
-    // Esc returns cleanly to Settings.
+    // First Esc clears the filter query; second Esc returns cleanly to Settings.
+    handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &mut state);
+    assert!(matches!(state.overlay(), Some(Overlay::ModelPicker(_))));
     handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &mut state);
     assert!(matches!(state.overlay(), Some(Overlay::Settings(_))));
 

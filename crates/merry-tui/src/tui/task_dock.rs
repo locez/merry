@@ -197,6 +197,7 @@ pub(crate) struct BackgroundTaskOverlay {
     output: Option<BackgroundProcessOutput>,
     error: Option<String>,
     scroll: usize,
+    max_scroll: super::modal_frame::ScrollLimit,
     follow_tail: bool,
 }
 
@@ -222,8 +223,17 @@ impl BackgroundTaskOverlay {
             output: None,
             error: None,
             scroll: 0,
+            max_scroll: super::modal_frame::ScrollLimit::new(0),
             follow_tail: true,
         }
+    }
+
+    pub(crate) fn last_max_scroll(&self) -> usize {
+        self.max_scroll.get()
+    }
+
+    pub(crate) fn set_max_scroll(&self, max_scroll: usize) {
+        self.max_scroll.set(max_scroll);
     }
 
     pub(crate) fn process_id(&self) -> &str {
@@ -265,7 +275,10 @@ impl BackgroundTaskOverlay {
     }
 
     pub(crate) fn scroll_up(&mut self, lines: usize) {
-        self.follow_tail = false;
+        if self.follow_tail {
+            self.scroll = self.max_scroll.get();
+            self.follow_tail = false;
+        }
         self.scroll = self.scroll.saturating_sub(lines);
     }
 
@@ -294,13 +307,11 @@ impl BackgroundTaskOverlay {
                 BackgroundTaskOverlayAction::Consumed
             }
             KeyCode::Down => {
-                self.scroll = self.scroll.saturating_add(1);
-                self.follow_tail = false;
+                self.scroll_down(1, self.max_scroll.get());
                 BackgroundTaskOverlayAction::Consumed
             }
             KeyCode::PageDown => {
-                self.scroll = self.scroll.saturating_add(10);
-                self.follow_tail = false;
+                self.scroll_down(10, self.max_scroll.get());
                 BackgroundTaskOverlayAction::Consumed
             }
             KeyCode::End | KeyCode::Char('G') => {

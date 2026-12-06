@@ -30,6 +30,7 @@ pub(crate) struct HeaderLayout {
     pub(crate) left_pad: u16,
     pub(crate) segments: Vec<HeaderSegment>,
     pub(crate) model_range: Option<(u16, u16)>,
+    pub(crate) reasoning_range: Option<(u16, u16)>,
 }
 
 /// Inputs used to resolve the top header bar segments and clickable model range.
@@ -41,6 +42,7 @@ pub(crate) struct HeaderInputs<'a> {
     pub(crate) home: Option<&'a Path>,
     pub(crate) topic: Option<&'a str>,
     pub(crate) model: &'a str,
+    pub(crate) reasoning_effort: Option<&'a str>,
     pub(crate) usage: Option<&'a SessionUsage>,
     pub(crate) rate: &'a str,
     pub(crate) active_run: bool,
@@ -61,6 +63,7 @@ pub(crate) fn build_header_layout_for_state(
             home: state.home_dir(),
             topic: state.session_topic(),
             model: &model,
+            reasoning_effort: state.reasoning_effort_label(),
             usage: state.usage(),
             rate: &rate,
             active_run: state.is_active_run(),
@@ -78,6 +81,7 @@ pub(crate) fn build_header_layout(inputs: HeaderInputs<'_>, width: u16) -> Heade
         home,
         topic,
         model,
+        reasoning_effort,
         usage,
         rate,
         active_run,
@@ -261,6 +265,7 @@ pub(crate) fn build_header_layout(inputs: HeaderInputs<'_>, width: u16) -> Heade
         });
     }
 
+    let mut reasoning_range = None;
     if let Some(model_str) = model_text
         && !model_str.is_empty()
     {
@@ -268,7 +273,17 @@ pub(crate) fn build_header_layout(inputs: HeaderInputs<'_>, width: u16) -> Heade
         let start = u16::try_from(cursor_x).unwrap_or(u16::MAX);
         let w = u16::try_from(display_width(&model_str)).unwrap_or(0);
         if w > 0 {
-            model_range = Some((start, w));
+            if let Some(effort) = reasoning_effort.filter(|e| !e.is_empty())
+                && let Some(model_only) = model_str.strip_suffix(&format!(" {effort}"))
+                && !model_only.is_empty()
+            {
+                let model_w = u16::try_from(display_width(model_only)).unwrap_or(0);
+                let effort_w = u16::try_from(display_width(effort)).unwrap_or(0);
+                model_range = Some((start, model_w));
+                reasoning_range = Some((start.saturating_add(model_w).saturating_add(1), effort_w));
+            } else {
+                model_range = Some((start, w));
+            }
         }
         segments.push(HeaderSegment {
             kind: HeaderItemKind::Model,
@@ -286,6 +301,7 @@ pub(crate) fn build_header_layout(inputs: HeaderInputs<'_>, width: u16) -> Heade
         left_pad: u16::try_from(outer_pad).unwrap_or(0),
         segments,
         model_range,
+        reasoning_range,
     }
 }
 

@@ -160,8 +160,16 @@ impl TuiState {
         self.output_rate.observe(event);
     }
 
+    pub(crate) fn reasoning_effort_label(&self) -> Option<&str> {
+        self.reasoning_effort_label.as_deref()
+    }
+
     pub(crate) fn set_reasoning_effort_label(&mut self, label: Option<String>) {
         self.reasoning_effort_label = label;
+    }
+
+    pub(crate) fn model_label(&self) -> &str {
+        &self.model_label
     }
 
     pub(crate) fn set_model_label(&mut self, label: String) {

@@ -3,7 +3,6 @@ use merry_app::config::{UiColorSpec, parse_color_spec};
 use ratatui::style::Color;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[allow(dead_code)]
 pub(crate) enum SemanticColor {
     // ─── Surfaces, backgrounds, and borders ───────────────────────────────
     Background,
@@ -41,7 +40,6 @@ pub(crate) enum SemanticColor {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
 pub struct TuiTheme {
     colors: Vec<(SemanticColor, Color)>,
 }
@@ -52,7 +50,6 @@ impl Default for TuiTheme {
     }
 }
 
-#[allow(dead_code)]
 impl TuiTheme {
     pub(crate) fn from_preset(preset: ThemePreset) -> Self {
         match preset {
@@ -348,6 +345,7 @@ impl TuiTheme {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn from_config(
         config: &crate::config::TuiThemeToml,
     ) -> Result<Self, crate::config::ConfigError> {

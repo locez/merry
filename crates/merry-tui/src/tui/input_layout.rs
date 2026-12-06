@@ -270,6 +270,52 @@ pub(crate) fn next_word_boundary(text: &str, cursor: usize, atoms: &[Range<usize
     pos
 }
 
+/// Horizontally slices a single-line input around `cursor` so it stays visible
+/// within `max_width` terminal columns without wrapping onto multiple rows.
+/// Returns `(visible_text, start_byte, end_byte, cursor_column)`.
+pub(crate) fn single_line_slice(
+    text: &str,
+    cursor: usize,
+    max_width: usize,
+) -> (String, usize, usize, usize) {
+    let cursor = cursor.min(text.len());
+    let cursor_col = UnicodeWidthStr::width(&text[..cursor]);
+    if UnicodeWidthStr::width(text) <= max_width {
+        return (text.to_owned(), 0, text.len(), cursor_col);
+    }
+
+    let scroll_col = cursor_col.saturating_sub(max_width.saturating_sub(1));
+    let mut col = 0usize;
+    let mut visible = String::new();
+    let mut visible_width = 0usize;
+    let mut actual_start_col = None;
+    let mut start_byte = 0usize;
+    let mut end_byte = text.len();
+    for (byte_idx, ch) in text.char_indices() {
+        let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if col < scroll_col {
+            col += ch_width;
+            continue;
+        }
+        if actual_start_col.is_none() {
+            actual_start_col = Some(col);
+            start_byte = byte_idx;
+        }
+        if visible_width + ch_width > max_width {
+            end_byte = byte_idx;
+            break;
+        }
+        visible.push(ch);
+        visible_width += ch_width;
+        col += ch_width;
+    }
+    let start_col = actual_start_col.unwrap_or(cursor_col);
+    let cursor_column = cursor_col
+        .saturating_sub(start_col)
+        .min(max_width.saturating_sub(1));
+    (visible, start_byte, end_byte, cursor_column)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{byte_at_column, locate_cursor, visual_rows};

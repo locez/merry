@@ -778,14 +778,10 @@ async fn host_managed_custom_provider_supports_manual_model_selection_without_ca
             .contains("Refreshing models from provider API"),
         "custom provider without ModelCatalogProvider must not stall on loading"
     );
+    let before_confirm = capture.byte_len();
     handle
         .send_input(b"custom-manual-model\r".to_vec())
         .expect("enter manual model");
-    capture.wait_until_contains("Thinking mode").await;
-    let before_confirm = capture.byte_len();
-    handle
-        .send_input(b"\r".to_vec())
-        .expect("confirm reasoning");
     capture
         .wait_until_contains_after(before_confirm, "custom-manual-model")
         .await;

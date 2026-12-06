@@ -36,113 +36,23 @@ pub(crate) use pointer::{
     handle_mouse_input, handle_mouse_scroll_down, handle_mouse_scroll_down_by,
     handle_mouse_scroll_up, handle_mouse_scroll_up_by,
 };
-use ratatui::layout::{Position, Rect, Size};
+use ratatui::layout::{Rect, Size};
 use std::time::Duration;
 use tokio::{sync::mpsc, task::JoinSet, time};
 use tokio_util::sync::CancellationToken;
 
+mod coalesce;
 mod effects;
 mod input;
 mod pointer;
 mod session_picker;
 
 use crate::tui::session_picker::{SessionPickerAsyncEvent, spawn_preview_load};
+use coalesce::{CoalescedTerminalEvent, coalesce_terminal_events};
 use session_picker::apply_overlay_picker_event;
 
 const TUI_REFRESH_INTERVAL: Duration = crate::tui::motion::ACTIVE_MOTION_INTERVAL;
 const MAX_DRAINED_TERMINAL_EVENTS: usize = 64;
-/// Terminals such as Ghostty default to `mouse-scroll-multiplier = 3`, sending
-/// 3-4 wheel sequences per physical detent. Bursts up to this size map to one
-/// configured notch so a single wheel click does not jump 15-20 lines.
-const WHEEL_BURST_NOTCH_EVENTS: usize = 3;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum CoalescedTerminalEvent {
-    Event(TerminalEvent),
-    MouseScroll {
-        position: Position,
-        up: bool,
-        lines: usize,
-    },
-}
-
-/// Coalesces already-queued wheel bursts, mouse drags, and resize events within
-/// one event-loop batch while preserving ordering around keys, clicks, and pastes.
-pub(super) fn coalesce_terminal_events(
-    events: Vec<TerminalEvent>,
-    wheel_lines: usize,
-) -> Vec<CoalescedTerminalEvent> {
-    let wheel_lines = wheel_lines.max(1);
-    let mut out: Vec<CoalescedTerminalEvent> = Vec::with_capacity(events.len());
-    let mut index = 0;
-
-    while index < events.len() {
-        match &events[index] {
-            TerminalEvent::MouseScrollUp(_) | TerminalEvent::MouseScrollDown(_) => {
-                let mut net: isize = 0;
-                let mut last_position = Position::default();
-                while index < events.len() {
-                    match events[index] {
-                        TerminalEvent::MouseScrollUp(position) => {
-                            net = net.saturating_add(1);
-                            last_position = position;
-                            index += 1;
-                        }
-                        TerminalEvent::MouseScrollDown(position) => {
-                            net = net.saturating_sub(1);
-                            last_position = position;
-                            index += 1;
-                        }
-                        _ => break,
-                    }
-                }
-                let magnitude = net.unsigned_abs();
-                if magnitude > 0 {
-                    let lines = if magnitude <= WHEEL_BURST_NOTCH_EVENTS {
-                        wheel_lines
-                    } else {
-                        wheel_lines
-                            .saturating_add(magnitude - WHEEL_BURST_NOTCH_EVENTS)
-                            .min(wheel_lines.saturating_mul(4))
-                    };
-                    out.push(CoalescedTerminalEvent::MouseScroll {
-                        position: last_position,
-                        up: net > 0,
-                        lines,
-                    });
-                }
-            }
-            TerminalEvent::Mouse(
-                mouse @ (crate::tui::text_interaction::MouseInput::Drag(_)
-                | crate::tui::text_interaction::MouseInput::Move(_)),
-            ) => {
-                let kind = std::mem::discriminant(mouse);
-                let mut latest = events[index].clone();
-                index += 1;
-                while let Some(TerminalEvent::Mouse(next)) = events.get(index)
-                    && std::mem::discriminant(next) == kind
-                {
-                    latest = events[index].clone();
-                    index += 1;
-                }
-                out.push(CoalescedTerminalEvent::Event(latest));
-            }
-            TerminalEvent::Resize => {
-                index += 1;
-                while index < events.len() && matches!(events[index], TerminalEvent::Resize) {
-                    index += 1;
-                }
-                out.push(CoalescedTerminalEvent::Event(TerminalEvent::Resize));
-            }
-            _ => {
-                out.push(CoalescedTerminalEvent::Event(events[index].clone()));
-                index += 1;
-            }
-        }
-    }
-
-    out
-}
 
 fn needs_pre_dispatch_render(effect: &ControllerEffect) -> bool {
     matches!(
@@ -159,13 +69,20 @@ fn needs_pre_dispatch_render(effect: &ControllerEffect) -> bool {
     )
 }
 
+pub(super) enum ModelDiscoveryKind {
+    Catalog {
+        alias: String,
+        result: Result<
+            Vec<super::provider_overlay::ModelListItem>,
+            super::provider_overlay::ModelDiscoveryFailure,
+        >,
+    },
+    ConnectionTest(String),
+}
+
 pub(super) struct ModelDiscoveryCompletion {
     pub(super) generation: u64,
-    pub(super) alias: String,
-    pub(super) result: Result<
-        Vec<super::provider_overlay::ModelListItem>,
-        super::provider_overlay::ModelDiscoveryFailure,
-    >,
+    pub(super) kind: ModelDiscoveryKind,
 }
 
 struct ClipboardImageCompletion {
@@ -322,15 +239,16 @@ pub(crate) enum ControllerEffect {
     #[cfg(feature = "web")]
     OpenSessionInBrowser,
     OpenProviderManager,
-    OpenProviderForm,
-    OpenProviderEditor(String),
     OpenModelPicker(String),
     OpenTargetedModelPicker {
         alias: String,
         target: ModelPickerTarget,
     },
-    BackToProviderForm,
     DiscoverFormModels {
+        original_alias: Option<String>,
+        values: ProviderFormValues,
+    },
+    TestProviderConnection {
         original_alias: Option<String>,
         values: ProviderFormValues,
     },
@@ -346,15 +264,15 @@ pub(crate) enum ControllerEffect {
     SelectProvider {
         alias: String,
     },
-    OpenReasoningPicker {
+    ApplyProviderModel {
         alias: String,
         model: String,
         target: ModelPickerTarget,
     },
-    ApplyProviderModel {
+    ApplyProviderReasoning {
         alias: String,
         model: String,
-        reasoning_effort: merry::providers::ReasoningEffort,
+        reasoning_effort: Option<merry::providers::ReasoningEffort>,
         target: ModelPickerTarget,
     },
     ApplyRoleModel {
@@ -564,6 +482,7 @@ pub(crate) async fn run_controller(
         state.sync_active_permission_grants(session.active_permission_grants());
         state.sync_saved_workspace_permissions(session.saved_workspace_permissions().clone());
         state.set_workspace_read_only_sandbox(session.is_workspace_read_only_sandbox());
+        state.warm_completion_paths_in_background(&mut background_tasks);
         let mut refresh_interval = new_refresh_interval();
         refresh_interval.tick().await;
         render_once(terminal, &mut state)?;
@@ -577,11 +496,14 @@ pub(crate) async fn run_controller(
                 }
                 _ = refresh_interval.tick(), if needs_refresh(&state) => {
                     bg_poll_ticks = bg_poll_ticks.wrapping_add(1);
+                    let high_fps = needs_high_fps_refresh(&state);
+                    let mut state_changed = false;
                     if bg_poll_ticks.is_multiple_of(30)
                         && (state.has_running_background_processes()
                             || state.inspected_background_process_id().is_some())
                     {
                         state.sync_background_processes(session.handle().background_processes());
+                        state_changed = true;
                         if let Some(process_id) = state.inspected_background_process_id()
                             && let Ok(id) = merry::process::BackgroundProcessId::new(process_id.clone())
                         {
@@ -596,12 +518,21 @@ pub(crate) async fn run_controller(
                     if let Some(next) = session.prune_cancelled_permission_reviews() {
                         match next {
                             Some(view) => state.open_permission_review_view(view),
-                            None => state.close_overlay(),
+                            None => state.dismiss_permission_review(),
                         }
                         sync_tui_status(terminal, &herdr, &session, &state, &mut herdr_session_reported);
+                        state_changed = true;
                     }
+                    let had_feedback = state.clipboard_feedback().is_some();
                     refresh_interactions(&mut state, terminal.size().map_err(unexpected)?);
-                    render_once(terminal, &mut state)?;
+                    if had_feedback && state.clipboard_feedback().is_none() {
+                        state_changed = true;
+                    }
+                    // Only redraw at 30fps when true animations / autoscroll are active;
+                    // static elapsed clocks and status timers redraw ~4Hz or on state change.
+                    if high_fps || state_changed || bg_poll_ticks.is_multiple_of(8) {
+                        render_once(terminal, &mut state)?;
+                    }
                 }
                 event = terminal.next_event() => {
                     let Some(first_event) = event.map_err(unexpected)? else {
@@ -711,6 +642,7 @@ pub(crate) async fn run_controller(
                         state.note_timeline_review_activity();
                         state.acknowledge_turn_outcome();
                     }
+                    state.poll_completion_refresh(&mut background_tasks);
                     if state.inspected_subagent_id().is_none() {
                         subagent_live_stream = None;
                     }
@@ -830,7 +762,14 @@ pub(crate) async fn run_controller(
                         continue;
                     };
                     if completion.generation == model_discovery_generation {
-                        state.update_model_picker(&completion.alias, completion.result);
+                        match completion.kind {
+                            ModelDiscoveryKind::Catalog { alias, result } => {
+                                state.update_model_picker(&alias, result);
+                            }
+                            ModelDiscoveryKind::ConnectionTest(notice) => {
+                                state.set_provider_form_notice(Some(notice));
+                            }
+                        }
                         render_once(terminal, &mut state)?;
                     }
                 }
@@ -944,6 +883,14 @@ fn render_once(terminal: &mut TerminalSession, state: &mut TuiState) -> Result<(
     Ok(())
 }
 
+fn needs_high_fps_refresh(state: &TuiState) -> bool {
+    let animated_work =
+        state.animations_enabled() && (state.is_active_run() || state.has_active_subagents());
+    animated_work
+        || state.has_active_timeline_scroll_animation()
+        || state.text_selection_is_autoscrolling()
+}
+
 fn needs_refresh(state: &TuiState) -> bool {
     state.is_active_run()
         || state.has_active_subagents()
@@ -983,9 +930,11 @@ fn is_user_activity_event(event: &TerminalEvent) -> bool {
 
 fn refresh_interactions(state: &mut TuiState, size: Size) {
     state.expire_clipboard_feedback();
-    let rects = cockpit_rects(size, state);
-    state.validate_text_selection_area(render::timeline_text_area(state, rects.timeline));
-    state.autoscroll_text_selection();
+    if state.text_selection().is_some() {
+        let rects = cockpit_rects(size, state);
+        state.validate_text_selection_area(render::timeline_text_area(state, rects.timeline));
+        state.autoscroll_text_selection();
+    }
     state.expire_idle_timeline_review();
 }
 

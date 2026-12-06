@@ -105,7 +105,10 @@ fn header_model_click_opens_the_model_picker_for_the_active_provider() {
 
     assert_eq!(
         click(&mut state, size, point(&buffer, "click-model")),
-        ControllerEffect::OpenModelPicker("opencode".to_owned())
+        ControllerEffect::OpenTargetedModelPicker {
+            alias: "opencode".to_owned(),
+            target: ModelPickerTarget::QuickSwitch,
+        }
     );
 }
 
@@ -288,27 +291,23 @@ fn provider_and_model_and_reasoning_rows_activate_on_click() {
     let buffer = draw(&mut state, size);
     assert_eq!(
         click(&mut state, size, point(&buffer, "model-two")),
-        ControllerEffect::OpenReasoningPicker {
+        ControllerEffect::ApplyProviderModel {
             alias: "alias".to_owned(),
             model: "model-two".to_owned(),
             target: ModelPickerTarget::ActiveProvider,
         }
     );
 
-    state.open_model_picker(
-        "alias".to_owned(),
-        "Alias".to_owned(),
-        vec![ModelListItem::new("model-two", None)],
-    );
-    assert!(state.open_reasoning_picker(
+    assert!(state.open_reasoning_picker_with_initial(
         "alias".to_owned(),
         "picked-model".to_owned(),
-        ModelPickerTarget::ActiveProvider,
+        Some("high"),
+        ModelPickerTarget::QuickReasoning,
     ));
     let buffer = draw(&mut state, size);
     let effect = click(&mut state, size, point(&buffer, "medium"));
     match effect {
-        ControllerEffect::ApplyProviderModel {
+        ControllerEffect::ApplyProviderReasoning {
             alias,
             model,
             reasoning_effort,
@@ -316,8 +315,11 @@ fn provider_and_model_and_reasoning_rows_activate_on_click() {
         } => {
             assert_eq!(alias, "alias");
             assert_eq!(model, "picked-model");
-            assert_eq!(reasoning_effort.as_str(), "medium");
-            assert_eq!(target, ModelPickerTarget::ActiveProvider);
+            assert_eq!(
+                reasoning_effort.as_ref().map(|e| e.as_str()),
+                Some("medium")
+            );
+            assert_eq!(target, ModelPickerTarget::QuickReasoning);
         }
         other => panic!("unexpected effect: {other:?}"),
     }

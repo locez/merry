@@ -20,6 +20,14 @@ impl TuiState {
         self.refresh_completion_menu();
     }
 
+    pub(crate) fn warm_completion_paths_in_background(&self, tasks: &mut tokio::task::JoinSet<()>) {
+        self.completion_sources.warm_in_background(tasks);
+    }
+
+    pub(crate) fn poll_completion_refresh(&self, tasks: &mut tokio::task::JoinSet<()>) {
+        self.completion_sources.poll_pending_refresh(tasks);
+    }
+
     #[cfg(test)]
     pub(crate) fn input_text(&self) -> &str {
         self.input.text()

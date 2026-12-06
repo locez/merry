@@ -6,14 +6,13 @@ use crate::tui::{
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use merry::events::ToolCallId;
 
+pub(crate) use crate::tui::process_output::CapturedOutput;
 pub(crate) use layout::{details_pointer, handle_mouse_scroll, prepare_viewport};
-pub(crate) use output::CapturedOutput;
 pub(crate) use render::render_details;
 
 mod ansi;
 mod highlight;
 mod layout;
-mod output;
 mod render;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -226,7 +225,7 @@ impl CommandDetails {
     }
 }
 
-pub(super) fn stream_has_body(stream: &output::CapturedStream) -> bool {
+pub(super) fn stream_has_body(stream: &crate::tui::process_output::CapturedStream) -> bool {
     !stream.text.is_empty() || stream.truncated || stream.utf8 == Some(false)
 }
 

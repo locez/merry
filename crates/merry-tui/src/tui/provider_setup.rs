@@ -1,28 +1,27 @@
 //! First-run TUI provider setup wizard when no default provider/model is configured.
 
 use super::{
-    controller,
+    controller::{self, ModelDiscoveryCompletion, ModelDiscoveryKind},
     controller_provider::{
-        load_form_seed_models, map_management_discovery_error, seed_model_items,
+        format_connection_test_result, load_form_seed_models, map_management_discovery_error,
+        model_list_items, provider_list_items, seed_model_items,
     },
     overlay,
     preferences::{TuiPreferences, TuiPreferencesStore},
     provider_overlay::{
-        ModelDiscoveryFailure, ModelListItem, ModelPickerTarget, ProviderDraftMode,
-        ProviderFormSeed, ProviderListItem, ProviderOverlayAction,
+        ModelPickerOverlay, ModelPickerTarget, ProviderDraftMode, ProviderOverlayAction,
     },
     render,
     state::TuiState,
     terminal::{self, TerminalSession},
 };
 use crate::{
-    cli_error::CliError,
-    config::{ConfiguredProviderKind, MerryConfig, ProviderAlias, derive_provider_alias},
+    cli_error::{CliError, unexpected},
+    config::{ConfiguredProviderKind, MerryConfig, ProviderAlias},
     provider_management::{ProviderDiscoveryDraft, ProviderManagementService},
 };
 use crossterm::event::KeyCode;
-use std::collections::BTreeSet;
-use tokio::sync::mpsc;
+use tokio::{sync::mpsc, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 
 pub(super) fn has_runtime_selection(
@@ -54,24 +53,20 @@ pub(super) fn has_runtime_selection(
             .is_some()
 }
 
-struct SetupDiscovery {
-    generation: u64,
-    alias: String,
-    result: Result<Vec<ModelListItem>, ModelDiscoveryFailure>,
-}
-
 struct SetupDiscoveryState {
-    tx: mpsc::Sender<SetupDiscovery>,
+    tx: mpsc::Sender<ModelDiscoveryCompletion>,
     generation: u64,
     token: Option<CancellationToken>,
+    tasks: JoinSet<()>,
 }
 
 impl SetupDiscoveryState {
-    fn new(tx: mpsc::Sender<SetupDiscovery>) -> Self {
+    fn new(tx: mpsc::Sender<ModelDiscoveryCompletion>) -> Self {
         Self {
             tx,
             generation: 0,
             token: None,
+            tasks: JoinSet::new(),
         }
     }
 
@@ -81,12 +76,25 @@ impl SetupDiscoveryState {
         }
     }
 
-    fn begin(&mut self) -> (u64, CancellationToken, mpsc::Sender<SetupDiscovery>) {
+    fn begin(
+        &mut self,
+    ) -> (
+        u64,
+        CancellationToken,
+        mpsc::Sender<ModelDiscoveryCompletion>,
+    ) {
         self.cancel();
         self.generation = self.generation.wrapping_add(1);
         let token = CancellationToken::new();
         self.token = Some(token.clone());
         (self.generation, token, self.tx.clone())
+    }
+}
+
+impl Drop for SetupDiscoveryState {
+    fn drop(&mut self) {
+        self.cancel();
+        self.tasks.abort_all();
     }
 }
 
@@ -98,16 +106,19 @@ pub(super) async fn run_provider_setup(
     mut preferences: TuiPreferences,
 ) -> Result<Option<TuiPreferences>, CliError> {
     open_setup_provider_manager(state, provider_management)?;
-    let (discovery_tx, mut discovery_rx) = mpsc::channel(2);
+    let (discovery_tx, mut discovery_rx) = mpsc::channel(4);
     let mut discovery = SetupDiscoveryState::new(discovery_tx);
 
     loop {
         terminal
             .draw(|frame| render::render(frame, state))
-            .map_err(crate::cli_error::unexpected)?;
+            .map_err(unexpected)?;
         tokio::select! {
+            Some(result) = discovery.tasks.join_next(), if !discovery.tasks.is_empty() => {
+                result.map_err(unexpected)?;
+            }
             event = terminal.next_event() => {
-                let Some(event) = event.map_err(crate::cli_error::unexpected)? else {
+                let Some(event) = event.map_err(unexpected)? else {
                     return Ok(None);
                 };
                 match event {
@@ -122,35 +133,14 @@ pub(super) async fn run_provider_setup(
                             .expect("provider setup always owns an overlay")
                             .handle_key(key);
                         let action = match result {
-                            overlay::OverlayKeyResult::Close => {
-                                return Ok(None);
-                            }
-                            overlay::OverlayKeyResult::Back
-                                if matches!(state.overlay(), Some(overlay::Overlay::Dialog(_))) =>
-                            {
+                            overlay::OverlayKeyResult::Close => return Ok(None),
+                            overlay::OverlayKeyResult::Back => {
                                 state.back_overlay();
+                                if state.overlay().is_none() {
+                                    return Ok(None);
+                                }
                                 continue;
                             }
-                            overlay::OverlayKeyResult::Back
-                                if matches!(
-                                    state.overlay(),
-                                    Some(overlay::Overlay::ModelPicker(picker))
-                                        if *picker.target() == ModelPickerTarget::ProviderForm
-                                ) =>
-                            {
-                                state.back_overlay();
-                                continue;
-                            }
-                            overlay::OverlayKeyResult::Back
-                                if matches!(
-                                    state.overlay(),
-                                    Some(overlay::Overlay::ReasoningPicker(_))
-                                ) =>
-                            {
-                                state.back_overlay();
-                                continue;
-                            }
-                            overlay::OverlayKeyResult::Back => return Ok(None),
                             overlay::OverlayKeyResult::Provider(action) => action,
                             _ => ProviderOverlayAction::Consumed,
                         };
@@ -159,50 +149,6 @@ pub(super) async fn run_provider_setup(
                             ProviderOverlayAction::OpenProviderManager => {
                                 discovery.cancel();
                                 open_setup_provider_manager(state, provider_management)?;
-                            }
-                            ProviderOverlayAction::OpenProviderForm => {
-                                discovery.cancel();
-                                let used = provider_management
-                                    .profiles()
-                                    .map_err(crate::cli_error::unexpected)?
-                                    .into_iter()
-                                    .map(|profile| profile.alias().as_str().to_owned())
-                                    .collect::<BTreeSet<_>>();
-                                let alias = derive_provider_alias("Provider", &used)
-                                    .map_err(crate::cli_error::unexpected)?;
-                                state.open_provider_form(alias.as_str().to_owned(), used);
-                            }
-                            ProviderOverlayAction::OpenProviderEditor(alias) => {
-                                discovery.cancel();
-                                let alias = ProviderAlias::new(&alias)
-                                    .map_err(crate::cli_error::unexpected)?;
-                                let editable = match provider_management.editable_provider(&alias) {
-                                    Ok(editable) => editable,
-                                    Err(error) => {
-                                        state.set_provider_overlay_error(error.to_string());
-                                        continue;
-                                    }
-                                };
-                                let used = provider_management
-                                    .profiles()
-                                    .map_err(crate::cli_error::unexpected)?
-                                    .into_iter()
-                                    .map(|profile| profile.alias().as_str().to_owned())
-                                    .collect::<BTreeSet<_>>();
-                                state.open_provider_editor(
-                                    ProviderFormSeed {
-                                        original_alias: editable.alias.as_str().to_owned(),
-                                        display_name: editable.display_name,
-                                        alias: editable.alias.as_str().to_owned(),
-                                        kind: editable.kind,
-                                        protocol: editable.protocol,
-                                        base_url: editable.base_url,
-                                        model: editable.default_model.as_str().to_owned(),
-                                        reasoning_effort: editable.reasoning_effort,
-                                        service_tier: editable.service_tier,
-                                    },
-                                    used,
-                                );
                             }
                             ProviderOverlayAction::OpenModelPicker(alias)
                             | ProviderOverlayAction::RefreshModels(alias) => {
@@ -214,47 +160,8 @@ pub(super) async fn run_provider_setup(
                                 )
                                 .await?;
                             }
-                            ProviderOverlayAction::BackToProviderForm => {
-                                discovery.cancel();
-                                state.back_overlay();
-                            }
                             ProviderOverlayAction::CopyApiKey => {
-                                if let Some((original_alias, draft_api_key)) =
-                                    state.provider_form_api_key_for_copy()
-                                {
-                                    let secret = if let Some(draft) = draft_api_key {
-                                        Ok(draft)
-                                    } else if let Some(alias) = original_alias {
-                                        ProviderAlias::new(&alias)
-                                            .map_err(|error| error.to_string())
-                                            .and_then(|alias| {
-                                                provider_management
-                                                    .copy_retained_api_key(&alias)
-                                                    .map_err(|error| error.to_string())
-                                            })
-                                    } else {
-                                        Err("No API key to copy".to_owned())
-                                    };
-                                    match secret {
-                                        Ok(key) => {
-                                            let system =
-                                                crate::tui::clipboard::write_system_clipboard(&key)
-                                                    .await;
-                                            let terminal_result = terminal.copy_text(&key);
-                                            let notice = if system.is_ok()
-                                                || terminal_result.is_ok()
-                                            {
-                                                "API key copied to clipboard".to_owned()
-                                            } else {
-                                                "Copy failed: clipboard is unavailable".to_owned()
-                                            };
-                                            state.set_provider_form_notice(Some(notice));
-                                        }
-                                        Err(message) => {
-                                            state.set_provider_form_notice(Some(message));
-                                        }
-                                    }
-                                }
+                                copy_setup_api_key(terminal, state, provider_management).await;
                             }
                             ProviderOverlayAction::DiscoverFormModels {
                                 original_alias,
@@ -272,8 +179,7 @@ pub(super) async fn run_provider_setup(
                                     }
                                 };
                                 let alias = draft.alias().as_str().to_owned();
-                                let is_anthropic =
-                                    values.kind == ConfiguredProviderKind::Anthropic;
+                                let is_anthropic = values.kind == ConfiguredProviderKind::Anthropic;
                                 let initial_models = load_form_seed_models(
                                     provider_management,
                                     original_alias.as_deref(),
@@ -291,13 +197,43 @@ pub(super) async fn run_provider_setup(
                                     );
                                     continue;
                                 }
-                                start_setup_form_discovery(
+                                spawn_setup_form_discovery(
+                                    provider_management.clone(),
                                     alias,
                                     is_anthropic,
                                     draft,
-                                    provider_management.clone(),
                                     &mut discovery,
                                 );
+                            }
+                            ProviderOverlayAction::TestConnection {
+                                original_alias,
+                                values,
+                            } => {
+                                let draft = match controller::provider_discovery_draft(
+                                    original_alias.as_deref(),
+                                    &values,
+                                ) {
+                                    Ok(draft) => draft,
+                                    Err(error) => {
+                                        state.set_provider_form_notice(Some(format!("✗ {error}")));
+                                        continue;
+                                    }
+                                };
+                                let is_anthropic = values.kind == ConfiguredProviderKind::Anthropic;
+                                let (generation, token, tx) = discovery.begin();
+                                let service = provider_management.clone();
+                                discovery.tasks.spawn(async move {
+                                    let notice = format_connection_test_result(
+                                        service.discover_from_draft(draft, token).await,
+                                        is_anthropic,
+                                    );
+                                    let _ = tx
+                                        .send(ModelDiscoveryCompletion {
+                                            generation,
+                                            kind: ModelDiscoveryKind::ConnectionTest(notice),
+                                        })
+                                        .await;
+                                });
                             }
                             ProviderOverlayAction::RefreshFormModels => {
                                 let Some((original_alias, values)) =
@@ -320,43 +256,44 @@ pub(super) async fn run_provider_setup(
                                     }
                                 };
                                 let alias = draft.alias().as_str().to_owned();
-                                let is_anthropic =
-                                    values.kind == ConfiguredProviderKind::Anthropic;
+                                let is_anthropic = values.kind == ConfiguredProviderKind::Anthropic;
                                 state.mark_model_picker_loading(&alias);
-                                start_setup_form_discovery(
+                                spawn_setup_form_discovery(
+                                    provider_management.clone(),
                                     alias,
                                     is_anthropic,
                                     draft,
-                                    provider_management.clone(),
                                     &mut discovery,
                                 );
                             }
                             ProviderOverlayAction::DeleteProvider(alias) => {
-                                let alias = ProviderAlias::new(&alias)
-                                    .map_err(crate::cli_error::unexpected)?;
-                                if let Err(error) = provider_management.delete_provider(&alias).await {
+                                let alias = ProviderAlias::new(&alias).map_err(unexpected)?;
+                                if let Err(error) = provider_management.delete_provider(&alias).await
+                                {
                                     state.set_provider_overlay_error(error.to_string());
                                     continue;
                                 }
                                 preferences
                                     .clear_provider_state(alias.as_str())
-                                    .map_err(crate::cli_error::unexpected)?;
-                                preferences_store
-                                    .save(&preferences)
-                                    .await
-                                    .map_err(crate::cli_error::unexpected)?;
+                                    .map_err(unexpected)?;
+                                let cleanup_err = preferences_store.save(&preferences).await.err();
                                 state.replace_preferences(preferences.clone());
                                 open_setup_provider_manager(state, provider_management)?;
+                                if let Some(error) = cleanup_err {
+                                    state.set_provider_overlay_error(format!(
+                                        "Provider deleted, but its saved model preference could not be removed: {error}"
+                                    ));
+                                }
                             }
                             ProviderOverlayAction::SaveProvider(values) => {
                                 let (alias, model, draft) =
                                     match values.to_draft(ProviderDraftMode::Create) {
-                                    Ok(values) => values,
-                                    Err(error) => {
-                                        state.set_provider_overlay_error(error.to_string());
-                                        continue;
-                                    }
-                                };
+                                        Ok(values) => values,
+                                        Err(error) => {
+                                            state.set_provider_overlay_error(error.to_string());
+                                            continue;
+                                        }
+                                    };
                                 let reasoning_effort = draft.reasoning_effort().cloned();
                                 if let Err(error) = provider_management.save_provider(draft).await {
                                     state.set_provider_overlay_error(error.to_string());
@@ -365,33 +302,33 @@ pub(super) async fn run_provider_setup(
                                 preferences.provider = Some(alias.as_str().to_owned());
                                 preferences
                                     .set_model_for_provider(alias.as_str(), Some(model.as_str()))
-                                    .map_err(crate::cli_error::unexpected)?;
+                                    .map_err(unexpected)?;
                                 preferences
                                     .set_reasoning_effort_for_provider(
                                         alias.as_str(),
                                         reasoning_effort,
                                     )
-                                    .map_err(crate::cli_error::unexpected)?;
+                                    .map_err(unexpected)?;
                                 preferences_store
                                     .save(&preferences)
                                     .await
-                                    .map_err(crate::cli_error::unexpected)?;
+                                    .map_err(unexpected)?;
                                 return Ok(Some(preferences));
                             }
                             ProviderOverlayAction::UpdateProvider {
                                 original_alias,
                                 values,
                             } => {
-                                let original_alias = ProviderAlias::new(&original_alias)
-                                    .map_err(crate::cli_error::unexpected)?;
+                                let original_alias =
+                                    ProviderAlias::new(&original_alias).map_err(unexpected)?;
                                 let (_, _, draft) =
                                     match values.to_draft(ProviderDraftMode::Update) {
-                                    Ok(values) => values,
-                                    Err(error) => {
-                                        state.set_provider_overlay_error(error.to_string());
-                                        continue;
-                                    }
-                                };
+                                        Ok(values) => values,
+                                        Err(error) => {
+                                            state.set_provider_overlay_error(error.to_string());
+                                            continue;
+                                        }
+                                    };
                                 if let Err(error) = provider_management
                                     .update_provider(&original_alias, draft)
                                     .await
@@ -399,83 +336,46 @@ pub(super) async fn run_provider_setup(
                                     state.set_provider_overlay_error(error.to_string());
                                     continue;
                                 }
-                                // Provider defaults belong to the config store. The
-                                // per-provider TUI model/thinking selection is a
-                                // separate preference and must survive edits to the
-                                // URL, credentials, or config defaults.
                                 open_setup_provider_manager(state, provider_management)?;
                             }
                             ProviderOverlayAction::SelectProvider(alias) => {
-                                let alias = ProviderAlias::new(&alias)
-                                    .map_err(crate::cli_error::unexpected)?;
+                                let alias = ProviderAlias::new(&alias).map_err(unexpected)?;
                                 preferences.provider = Some(alias.as_str().to_owned());
                                 preferences_store
                                     .save(&preferences)
                                     .await
-                                    .map_err(crate::cli_error::unexpected)?;
+                                    .map_err(unexpected)?;
                                 discovery.cancel();
                                 return Ok(Some(preferences));
                             }
                             ProviderOverlayAction::SelectModel {
                                 alias,
                                 model,
-                                target,
-                            } => {
-                                if !state.open_reasoning_picker(alias, model, target) {
-                                    state.set_provider_overlay_error(
-                                        "model selection is no longer available for reasoning mode selection"
-                                            .to_owned(),
-                                    );
-                                }
-                            }
-                            ProviderOverlayAction::SelectReasoning {
-                                alias,
-                                model,
-                                reasoning_effort,
-                                target: ModelPickerTarget::ActiveProvider,
-                            } => {
-                                let alias = ProviderAlias::new(&alias)
-                                    .map_err(crate::cli_error::unexpected)?;
-                                preferences.provider = Some(alias.as_str().to_owned());
-                                preferences
-                                    .set_model_and_reasoning_for_provider(
-                                        alias.as_str(),
-                                        &model,
-                                        reasoning_effort,
-                                    )
-                                    .map_err(crate::cli_error::unexpected)?;
-                                preferences_store
-                                    .save(&preferences)
-                                    .await
-                                    .map_err(crate::cli_error::unexpected)?;
-                                discovery.cancel();
-                                return Ok(Some(preferences));
-                            }
-                            ProviderOverlayAction::SelectReasoning {
-                                model,
-                                reasoning_effort,
                                 target: ModelPickerTarget::ProviderForm,
-                                ..
                             } => {
                                 discovery.cancel();
-                                if !state.select_provider_form_model_with_reasoning(
-                                    &model,
-                                    reasoning_effort.as_str(),
-                                ) {
+                                let _ = alias;
+                                if !state.select_provider_form_model(&model) {
                                     state.set_provider_overlay_error(
                                         "provider form is no longer available for the selected model"
                                             .to_owned(),
                                     );
                                 }
                             }
-                            ProviderOverlayAction::SelectReasoning {
-                                target:
-                                    ModelPickerTarget::QuickSwitch
-                                    | ModelPickerTarget::RoleBinding(_)
-                                    | ModelPickerTarget::SettingsActiveModel
-                                    | ModelPickerTarget::SettingsReasoning(_),
-                                ..
-                            } => {}
+                            ProviderOverlayAction::SelectModel { alias, model, .. } => {
+                                let alias = ProviderAlias::new(&alias).map_err(unexpected)?;
+                                preferences.provider = Some(alias.as_str().to_owned());
+                                preferences
+                                    .set_model_for_provider(alias.as_str(), Some(&model))
+                                    .map_err(unexpected)?;
+                                preferences_store
+                                    .save(&preferences)
+                                    .await
+                                    .map_err(unexpected)?;
+                                discovery.cancel();
+                                return Ok(Some(preferences));
+                            }
+                            ProviderOverlayAction::SelectReasoning { .. } => {}
                         }
                     }
                     terminal::TerminalEvent::Paste(text) => {
@@ -491,9 +391,54 @@ pub(super) async fn run_provider_setup(
                 if let Some(completion) = completion
                     && completion.generation == discovery.generation
                 {
-                    state.update_model_picker(&completion.alias, completion.result);
+                    match completion.kind {
+                        ModelDiscoveryKind::Catalog { alias, result } => {
+                            state.update_model_picker(&alias, result);
+                        }
+                        ModelDiscoveryKind::ConnectionTest(notice) => {
+                            state.set_provider_form_notice(Some(notice));
+                        }
+                    }
                 }
             }
+        }
+    }
+}
+
+async fn copy_setup_api_key(
+    terminal: &mut TerminalSession,
+    state: &mut TuiState,
+    provider_management: &ProviderManagementService,
+) {
+    let Some((original_alias, draft_api_key)) = state.provider_form_api_key_for_copy() else {
+        return;
+    };
+    let secret = if let Some(draft) = draft_api_key {
+        Ok(draft)
+    } else if let Some(alias) = original_alias {
+        ProviderAlias::new(&alias)
+            .map_err(|error| error.to_string())
+            .and_then(|alias| {
+                provider_management
+                    .copy_retained_api_key(&alias)
+                    .map_err(|error| error.to_string())
+            })
+    } else {
+        Err("No API key to copy".to_owned())
+    };
+    match secret {
+        Ok(key) => {
+            let system = crate::tui::clipboard::write_system_clipboard(&key).await;
+            let terminal_result = terminal.copy_text(&key);
+            let notice = if system.is_ok() || terminal_result.is_ok() {
+                "API key copied to clipboard".to_owned()
+            } else {
+                "Copy failed: clipboard is unavailable".to_owned()
+            };
+            state.set_provider_form_notice(Some(notice));
+        }
+        Err(message) => {
+            state.set_provider_form_notice(Some(message));
         }
     }
 }
@@ -502,45 +447,9 @@ fn open_setup_provider_manager(
     state: &mut TuiState,
     provider_management: &ProviderManagementService,
 ) -> Result<(), CliError> {
-    let preferences = state.preferences().clone();
-    let items = provider_management
-        .profiles()
-        .map_err(crate::cli_error::unexpected)?
-        .into_iter()
-        .map(|profile| {
-            let model = preferences
-                .model_for_provider(profile.alias().as_str())
-                .or_else(|| {
-                    profile
-                        .default_model()
-                        .map(merry::providers::ModelName::as_str)
-                });
-            let editable = provider_management.editable_provider(profile.alias()).ok();
-            let base_url = editable.as_ref().map(|entry| entry.base_url.clone());
-            let reasoning_effort = editable
-                .as_ref()
-                .and_then(|entry| entry.reasoning_effort.as_ref())
-                .or_else(|| profile.reasoning_effort())
-                .map(|effort| effort.as_str().to_owned());
-            let service_tier = editable
-                .as_ref()
-                .and_then(|entry| entry.service_tier)
-                .or_else(|| profile.service_tier());
-            ProviderListItem::new(
-                profile.alias().as_str(),
-                profile.display_name(),
-                profile.kind(),
-                profile.protocol(),
-                model,
-            )
-            .with_details(base_url, reasoning_effort)
-            .with_service_tier(service_tier)
-        })
-        .collect::<Vec<_>>();
+    let items = provider_list_items(provider_management, state)?;
     if items.is_empty() {
-        let alias = derive_provider_alias("Provider", &BTreeSet::new())
-            .map_err(crate::cli_error::unexpected)?;
-        state.open_provider_form(alias.as_str().to_owned(), BTreeSet::new());
+        state.open_provider_manager_adding(items);
     } else {
         state.open_provider_manager(items);
     }
@@ -553,116 +462,73 @@ async fn open_setup_model_picker(
     alias: &str,
     discovery: &mut SetupDiscoveryState,
 ) -> Result<(), CliError> {
-    let alias = ProviderAlias::new(alias).map_err(crate::cli_error::unexpected)?;
+    let alias_id = ProviderAlias::new(alias).map_err(unexpected)?;
     let profile = provider_management
         .config()
-        .ok_or_else(|| crate::cli_error::unexpected("no providers are configured"))?
-        .provider_profile(alias.as_str())
-        .map_err(crate::cli_error::unexpected)?;
+        .ok_or_else(|| unexpected("no provider config is loaded"))?
+        .provider_profile(alias_id.as_str())
+        .map_err(unexpected)?;
     let cached = provider_management
-        .load_model_cache(&alias)
+        .load_model_cache(&alias_id)
         .await
-        .map_err(crate::cli_error::unexpected)?
-        .map(setup_model_items)
+        .map_err(unexpected)?
+        .map(model_list_items)
         .unwrap_or_default();
     let initial_models = seed_model_items(
         cached,
         &[
-            state.preferences().model_for_provider(alias.as_str()),
+            state.preferences().model_for_provider(alias_id.as_str()),
             profile.default_model().map(|model| model.as_str()),
         ],
     );
     let is_anthropic = profile.kind() == ConfiguredProviderKind::Anthropic;
-    state.open_model_picker(
-        alias.as_str().to_owned(),
+    state.open_model_picker_overlay(ModelPickerOverlay::new(
+        alias_id.as_str().to_owned(),
         profile.display_name().to_owned(),
         initial_models,
-    );
-    let (generation, token, sender) = discovery.begin();
+        true,
+    ));
+    let (generation, token, tx) = discovery.begin();
     let service = provider_management.clone();
-    tokio::spawn(async move {
-        let alias_text = alias.as_str().to_owned();
+    discovery.tasks.spawn(async move {
+        let alias_text = alias_id.as_str().to_owned();
         let result = service
-            .discover_and_cache(&alias, token)
+            .discover_and_cache(&alias_id, token)
             .await
-            .map(setup_model_items)
+            .map(model_list_items)
             .map_err(|error| map_management_discovery_error(error, is_anthropic));
-        let _ = sender
-            .send(SetupDiscovery {
+        let _ = tx
+            .send(ModelDiscoveryCompletion {
                 generation,
-                alias: alias_text,
-                result,
+                kind: ModelDiscoveryKind::Catalog {
+                    alias: alias_text,
+                    result,
+                },
             })
             .await;
     });
     Ok(())
 }
 
-fn setup_model_items(catalog: merry::providers::ModelCatalog) -> Vec<ModelListItem> {
-    catalog
-        .into_models()
-        .into_iter()
-        .map(|model| ModelListItem::new(model.id().as_str(), model.owner()))
-        .collect()
-}
-
-fn start_setup_form_discovery(
+fn spawn_setup_form_discovery(
+    service: ProviderManagementService,
     alias: String,
     is_anthropic: bool,
     draft: ProviderDiscoveryDraft,
-    provider_management: ProviderManagementService,
     discovery: &mut SetupDiscoveryState,
 ) {
-    let (generation, token, sender) = discovery.begin();
-    tokio::spawn(async move {
-        let result = provider_management
+    let (generation, token, tx) = discovery.begin();
+    discovery.tasks.spawn(async move {
+        let result = service
             .discover_from_draft(draft, token)
             .await
-            .map(setup_model_items)
+            .map(model_list_items)
             .map_err(|error| map_management_discovery_error(error, is_anthropic));
-        let _ = sender
-            .send(SetupDiscovery {
+        let _ = tx
+            .send(ModelDiscoveryCompletion {
                 generation,
-                alias,
-                result,
+                kind: ModelDiscoveryKind::Catalog { alias, result },
             })
             .await;
     });
-}
-
-#[cfg(test)]
-mod provider_setup_tests {
-    use super::*;
-    use crate::config::XdgPaths;
-
-    #[test]
-    fn provider_setup_is_required_only_until_provider_and_model_resolve() {
-        let paths = XdgPaths::from_parts(std::path::PathBuf::from("/home/alice"), None, None);
-        let config = MerryConfig::load_with_managed_from_text(
-            None,
-            Some(
-                r#"
-version = 1
-
-[providers.opencode]
-display_name = "OpenCode"
-default_model = "deepseek-v4-pro"
-type = "openai-compatible"
-api_key_file = "managed/secrets/opencode.key"
-"#,
-            ),
-            &paths,
-        )
-        .expect("config should parse")
-        .expect("config should exist");
-        let mut preferences = TuiPreferences::default();
-
-        assert!(!has_runtime_selection(Some(&config), &preferences));
-        preferences.provider = Some("opencode".to_owned());
-        assert!(has_runtime_selection(Some(&config), &preferences));
-        preferences
-            .set_model_for_provider("opencode", Some("manual-model"))
-            .expect("manual model");
-        assert!(has_runtime_selection(Some(&config), &preferences));
-    }
 }

@@ -85,7 +85,6 @@ pub(crate) struct TuiState {
     mouse_scroll_lines: usize,
     animations: bool,
     max_reading_width: u16,
-    text_sizing_active: bool,
     brand_mark: crate::config::BrandMarkMode,
     header_items: Vec<crate::config::HeaderItemKind>,
     session_topic: Option<String>,
@@ -194,7 +193,6 @@ impl TuiState {
             mouse_scroll_lines: crate::config::DEFAULT_MOUSE_SCROLL_LINES,
             animations: true,
             max_reading_width: crate::config::DEFAULT_MAX_READING_WIDTH,
-            text_sizing_active: false,
             brand_mark: crate::config::BrandMarkMode::Emoji,
             header_items: crate::config::HeaderItemKind::DEFAULT_ITEMS.to_vec(),
             session_topic: None,
@@ -370,11 +368,6 @@ impl TuiState {
         self.max_reading_width
     }
 
-    pub(crate) fn with_text_sizing(mut self, mode: crate::config::TextSizingMode) -> Self {
-        self.text_sizing_active = crate::tui::text_sizing::is_text_sizing_active(mode);
-        self
-    }
-
     pub(crate) fn with_brand_mark(mut self, mode: crate::config::BrandMarkMode) -> Self {
         self.brand_mark = mode;
         self
@@ -390,11 +383,6 @@ impl TuiState {
 
     pub(crate) fn primary_brand_glyph(&self) -> &'static str {
         crate::tui::glyphs::primary_glyph(self.brand_mark)
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn text_sizing_active(&self) -> bool {
-        self.text_sizing_active
     }
 
     pub(crate) fn with_header_items(mut self, items: Vec<crate::config::HeaderItemKind>) -> Self {
@@ -529,11 +517,6 @@ impl TuiState {
             .preferences
             .max_reading_width
             .unwrap_or(self.settings_defaults.max_reading_width);
-        let text_sizing = self
-            .preferences
-            .text_sizing
-            .unwrap_or(self.settings_defaults.text_sizing);
-        self.text_sizing_active = crate::tui::text_sizing::is_text_sizing_active(text_sizing);
         self.header_items = self
             .preferences
             .header_items

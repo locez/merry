@@ -4,7 +4,9 @@ use super::{ModelPointer, PICKER_WIDTH, action_hint_line};
 use crate::tui::{
     click_target::truncate_columns,
     modal_frame::{
-        ModalRects, modal_rects, modal_selection_style, modal_surface_style, render_modal_frame,
+        ModalRects, fuzzy_highlight_spans, modal_rects, modal_selection_style, modal_surface_style,
+        pad_spans_to_width, render_divider, render_modal_frame, render_scrollbar,
+        render_search_bar,
     },
     overlay_render::semantic_style,
     provider_overlay::ModelPickerOverlay,
@@ -19,6 +21,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::Paragraph,
 };
+use unicode_width::UnicodeWidthStr;
 
 pub(in crate::tui) fn render_model_picker(
     frame: &mut Frame<'_>,
@@ -26,114 +29,183 @@ pub(in crate::tui) fn render_model_picker(
     picker: &ModelPickerOverlay,
 ) {
     let (modal, rows) = model_picker_layout(frame.area());
-    render_modal_frame(
-        frame,
-        state,
-        modal,
-        "Models",
-        SemanticColor::BorderFocus,
-        true,
-    );
+    let title = if picker.is_multi_provider() {
+        "Switch model"
+    } else {
+        "Models"
+    };
+    render_modal_frame(frame, state, modal, title, SemanticColor::BorderFocus, true);
     if modal.inner.is_empty() {
         return;
     }
     let surface = modal_surface_style(state);
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(
-                picker.display_name().to_owned(),
-                semantic_style(state, SemanticColor::Focus)
-                    .add_modifier(Modifier::BOLD)
-                    .patch(surface),
-            ),
-            Span::styled(
-                format!("  {}", picker.alias()),
-                semantic_style(state, SemanticColor::Muted).patch(surface),
-            ),
-        ]))
-        .style(surface),
-        rows[0],
-    );
-    let query = picker.query_viewport(rows[1].width.saturating_sub(2) as usize);
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(
-                "❯ ",
-                semantic_style(state, SemanticColor::Focus)
-                    .add_modifier(Modifier::BOLD)
-                    .patch(surface),
-            ),
-            Span::styled(
-                if picker.query().is_empty() {
-                    "Search models or type custom ID".to_owned()
-                } else {
-                    query.text.clone()
-                },
-                if picker.query().is_empty() {
-                    semantic_style(state, SemanticColor::Muted).patch(surface)
-                } else {
-                    semantic_style(state, SemanticColor::Assistant).patch(surface)
-                },
-            ),
-        ]))
-        .style(surface),
-        rows[1],
-    );
-    let visible = picker.visible_models();
+
+    // Header row: provider filter chips when multi-provider, else active provider name.
+    if picker.is_multi_provider() {
+        render_provider_filter_chips(frame, state, picker, rows[0], surface);
+    } else {
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(
+                    picker.display_name().to_owned(),
+                    semantic_style(state, SemanticColor::Focus)
+                        .add_modifier(Modifier::BOLD)
+                        .patch(surface),
+                ),
+                Span::styled(
+                    format!("  {}", picker.alias()),
+                    semantic_style(state, SemanticColor::Muted).patch(surface),
+                ),
+            ]))
+            .style(surface),
+            rows[0],
+        );
+    }
+
+    let visible = picker.visible_rows();
     let manual = picker.manual_model();
+    let total_rows = visible.len() + usize::from(manual.is_some());
+    let count_label = format!("{}/{}", visible.len(), picker.total_models());
+    let search_row = Rect::new(rows[1].x, rows[1].y, rows[1].width, 1);
+    let query_budget = usize::from(search_row.width)
+        .saturating_sub(4 + count_label.len() + 4)
+        .max(1);
+    let query_vp = picker.query_viewport(query_budget);
+    let placeholder = if picker.is_multi_provider() {
+        "Search model or provider, or type custom ID…"
+    } else {
+        "Search models or type custom ID…"
+    };
+    render_search_bar(
+        frame,
+        state,
+        search_row,
+        picker.query(),
+        placeholder,
+        &query_vp.text,
+        query_vp.cursor_column,
+        Some(&count_label),
+    );
+    if rows[1].height >= 2 {
+        render_divider(
+            frame,
+            state,
+            Rect::new(rows[1].x, rows[1].y + 1, rows[1].width, 1),
+        );
+    }
+
     let list_height = usize::from(rows[2].height).max(1);
-    let offset = picker
-        .selected()
-        .saturating_sub(list_height.saturating_sub(1));
-    let id_col = usize::from(rows[2].width).saturating_sub(18).clamp(16, 44);
-    let mut all_lines = visible
-        .iter()
-        .enumerate()
-        .map(|(index, model)| {
-            let selected = index == picker.selected();
-            let base = modal_selection_style(state, selected);
-            Line::from(vec![
-                Span::styled(if selected { "▌ " } else { "  " }, base),
-                Span::styled(
-                    format!(
-                        "{:<width$}",
-                        truncate_columns(model.id(), id_col),
-                        width = id_col
-                    ),
-                    base.add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    model.owner().unwrap_or("").to_owned(),
-                    semantic_style(state, SemanticColor::ToolKeyword).patch(base),
-                ),
-            ])
-        })
-        .collect::<Vec<_>>();
+    let offset = picker.scroll_offset(list_height);
+    let has_scrollbar = total_rows > list_height;
+    let content_width = rows[2].width.saturating_sub(u16::from(has_scrollbar));
+    let multi = picker.is_multi_provider();
+    let right_col_budget: usize = if content_width >= 48 { 20 } else { 12 };
+    let id_col = usize::from(content_width)
+        .saturating_sub(4 + right_col_budget + 2)
+        .max(12);
+
+    let mut all_lines = Vec::with_capacity(total_rows.max(1));
+    for (index, row) in visible.iter().enumerate() {
+        let selected = index == picker.selected();
+        let base = modal_selection_style(state, selected);
+        let focus_style = semantic_style(state, SemanticColor::Focus)
+            .add_modifier(Modifier::BOLD)
+            .patch(base);
+        let bar = if selected { "▌ " } else { "  " };
+        let dot = if row.is_active { "● " } else { "  " };
+        let dot_style = if row.is_active {
+            semantic_style(state, SemanticColor::Success)
+                .add_modifier(Modifier::BOLD)
+                .patch(base)
+        } else {
+            base
+        };
+
+        let id_display = truncate_columns(row.item.id(), id_col);
+        let id_width = UnicodeWidthStr::width(id_display.as_str());
+        let id_pad = id_col.saturating_sub(id_width);
+        let id_base = base.add_modifier(Modifier::BOLD);
+        let id_hl = semantic_style(state, SemanticColor::Focus)
+            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+            .patch(base);
+
+        let mut spans = vec![
+            Span::styled(bar, if selected { focus_style } else { base }),
+            Span::styled(dot, dot_style),
+        ];
+        spans.extend(fuzzy_highlight_spans(
+            &id_display,
+            &row.id_positions,
+            id_base,
+            id_hl,
+        ));
+        if id_pad > 0 {
+            spans.push(Span::styled(" ".repeat(id_pad), base));
+        }
+
+        let right_label = if multi {
+            row.item
+                .provider_display()
+                .or_else(|| row.item.provider_alias())
+                .unwrap_or("")
+        } else {
+            row.item.owner().unwrap_or("")
+        };
+        if !right_label.is_empty() {
+            spans.push(Span::styled("  ", base));
+            spans.push(Span::styled(
+                truncate_columns(right_label, right_col_budget),
+                semantic_style(state, SemanticColor::ToolKeyword).patch(base),
+            ));
+        }
+        all_lines.push(pad_spans_to_width(spans, content_width, base));
+    }
+
     if let Some(manual) = manual {
         let manual_index = visible.len();
         let selected = picker.selected() == manual_index;
         let base = modal_selection_style(state, selected);
-        all_lines.push(Line::from(vec![
-            Span::styled(if selected { "▌ " } else { "  " }, base),
+        let focus_style = semantic_style(state, SemanticColor::Focus)
+            .add_modifier(Modifier::BOLD)
+            .patch(base);
+        let target_label = if multi {
+            format!("Use custom on {}: {manual}", picker.active_filter_alias())
+        } else {
+            format!("Use custom: {manual}")
+        };
+        let spans = vec![
             Span::styled(
-                format!("Use custom: {manual}"),
-                semantic_style(state, SemanticColor::Focus)
-                    .add_modifier(Modifier::BOLD)
-                    .patch(base),
+                if selected { "▌ " } else { "  " },
+                if selected { focus_style } else { base },
             ),
-        ]));
+            Span::styled("  ", base),
+            Span::styled(target_label, focus_style),
+        ];
+        all_lines.push(pad_spans_to_width(spans, content_width, base));
     }
+
+    if all_lines.is_empty() {
+        all_lines.push(Line::from(Span::styled(
+            "  No matching models — type any valid model ID and press Enter",
+            semantic_style(state, SemanticColor::Muted).patch(surface),
+        )));
+    }
+
     let lines = all_lines
         .into_iter()
         .skip(offset)
         .take(list_height)
         .collect::<Vec<_>>();
-    frame.render_widget(Paragraph::new(lines).style(surface), rows[2]);
+    frame.render_widget(
+        Paragraph::new(lines).style(surface),
+        Rect::new(rows[2].x, rows[2].y, content_width, rows[2].height),
+    );
+    if has_scrollbar {
+        render_scrollbar(frame, state, rows[2], total_rows, list_height, offset, true);
+    }
+
     let (status, status_color) = if picker.is_loading() {
-        (
-            "Refreshing models from provider API...",
-            SemanticColor::Muted,
-        )
+        ("Refreshing models in background…", SemanticColor::Muted)
     } else if let Some(notice) = picker.notice() {
         (notice, SemanticColor::Warning)
     } else if let Some(error) = picker.error() {
@@ -141,29 +213,72 @@ pub(in crate::tui) fn render_model_picker(
     } else {
         ("", SemanticColor::Muted)
     };
+    let hints: &[(&str, &str)] = if multi {
+        &[
+            ("Enter", "Switch"),
+            ("Tab", "Provider"),
+            ("Ctrl+R", "Refresh"),
+            ("Esc", "Close"),
+        ]
+    } else {
+        &[("Enter", "Use"), ("Ctrl+R", "Refresh"), ("Esc", "Back")]
+    };
     frame.render_widget(
         Paragraph::new(vec![
             Line::from(Span::styled(
                 status,
                 semantic_style(state, status_color).patch(surface),
             )),
-            action_hint_line(
-                state,
-                &[("Enter", "Use"), ("F5", "Refresh"), ("Esc", "Back")],
-                surface,
-            ),
+            action_hint_line(state, hints, surface),
         ])
         .style(surface),
         rows[3],
     );
-    frame.set_cursor_position(Position::new(
-        rows[1]
-            .x
-            .saturating_add(2)
-            .saturating_add(query.cursor_column as u16)
-            .min(rows[1].right().saturating_sub(1)),
-        rows[1].y,
-    ));
+}
+
+fn render_provider_filter_chips(
+    frame: &mut Frame<'_>,
+    state: &TuiState,
+    picker: &ModelPickerOverlay,
+    area: Rect,
+    surface: ratatui::style::Style,
+) {
+    let mut spans = Vec::new();
+    let chip_bg = state.theme().bg_color(SemanticColor::ChipBackground);
+    let sel_bg = state.theme().bg_color(SemanticColor::SelectionBackground);
+
+    let push_chip = |spans: &mut Vec<Span<'static>>, label: &str, active: bool| {
+        if !spans.is_empty() {
+            spans.push(Span::styled(" ", surface));
+        }
+        let mut style = if active {
+            let mut s = semantic_style(state, SemanticColor::Focus).add_modifier(Modifier::BOLD);
+            if let Some(bg) = sel_bg.or(chip_bg) {
+                s = s.bg(bg);
+            }
+            s
+        } else {
+            let mut s = semantic_style(state, SemanticColor::Muted);
+            if let Some(bg) = chip_bg {
+                s = s.bg(bg);
+            }
+            s
+        };
+        if !active {
+            style = style.patch(surface);
+        }
+        spans.push(Span::styled(format!(" {label} "), style));
+    };
+
+    push_chip(&mut spans, "All", picker.provider_filter().is_none());
+    for (idx, (_, display)) in picker.providers().iter().enumerate() {
+        push_chip(
+            &mut spans,
+            &truncate_columns(display, 18),
+            picker.provider_filter() == Some(idx),
+        );
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)).style(surface), area);
 }
 
 pub(in crate::tui) fn render_reasoning_picker(
@@ -201,74 +316,108 @@ pub(in crate::tui) fn render_reasoning_picker(
         rows[0],
     );
 
-    let query = picker.query_viewport(rows[1].width.saturating_sub(2) as usize);
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(
-                "❯ ",
-                semantic_style(state, SemanticColor::Focus)
-                    .add_modifier(Modifier::BOLD)
-                    .patch(surface),
-            ),
-            Span::styled(
-                if picker.query().is_empty() {
-                    "Filter presets or type custom value".to_owned()
-                } else {
-                    query.text.clone()
-                },
-                if picker.query().is_empty() {
-                    semantic_style(state, SemanticColor::Muted).patch(surface)
-                } else {
-                    semantic_style(state, SemanticColor::Assistant).patch(surface)
-                },
-            ),
-        ]))
-        .style(surface),
-        rows[1],
-    );
-
-    let presets = picker.visible_presets();
+    let options = picker.visible_options();
     let custom = picker.custom_candidate();
+    let total_rows = options.len() + usize::from(custom.is_some());
+    let search_row = Rect::new(rows[1].x, rows[1].y, rows[1].width, 1);
+    let query_vp = picker.query_viewport(usize::from(search_row.width).saturating_sub(6).max(1));
+    render_search_bar(
+        frame,
+        state,
+        search_row,
+        picker.query(),
+        "Filter presets or type custom value…",
+        &query_vp.text,
+        query_vp.cursor_column,
+        None,
+    );
+    if rows[1].height >= 2 {
+        render_divider(
+            frame,
+            state,
+            Rect::new(rows[1].x, rows[1].y + 1, rows[1].width, 1),
+        );
+    }
+
     let list_height = usize::from(rows[2].height).max(1);
-    let offset = picker
-        .selected()
-        .saturating_sub(list_height.saturating_sub(1));
-    let mut all_lines = presets
-        .iter()
-        .enumerate()
-        .map(|(index, label)| {
-            let selected = index == picker.selected();
-            let base = modal_selection_style(state, selected);
-            Line::from(vec![
-                Span::styled(if selected { "▌ " } else { "  " }, base),
-                Span::styled((*label).to_owned(), base.add_modifier(Modifier::BOLD)),
-            ])
-        })
-        .collect::<Vec<_>>();
+    let offset = picker.scroll_offset(list_height);
+    let has_scrollbar = total_rows > list_height;
+    let content_width = rows[2].width.saturating_sub(u16::from(has_scrollbar));
+
+    let mut all_lines = Vec::with_capacity(total_rows);
+    for (index, row) in options.iter().enumerate() {
+        let selected = index == picker.selected();
+        let base = modal_selection_style(state, selected);
+        let focus_style = semantic_style(state, SemanticColor::Focus)
+            .add_modifier(Modifier::BOLD)
+            .patch(base);
+        let dot = if row.is_active { "● " } else { "  " };
+        let dot_style = if row.is_active {
+            semantic_style(state, SemanticColor::Success)
+                .add_modifier(Modifier::BOLD)
+                .patch(base)
+        } else {
+            base
+        };
+        let label_base = if row.value.is_none() {
+            semantic_style(state, SemanticColor::TextSecondary).patch(base)
+        } else {
+            base.add_modifier(Modifier::BOLD)
+        };
+        let label_hl = semantic_style(state, SemanticColor::Focus)
+            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+            .patch(base);
+
+        let mut spans = vec![
+            Span::styled(
+                if selected { "▌ " } else { "  " },
+                if selected { focus_style } else { base },
+            ),
+            Span::styled(dot, dot_style),
+        ];
+        spans.extend(fuzzy_highlight_spans(
+            row.label,
+            &row.positions,
+            label_base,
+            label_hl,
+        ));
+        all_lines.push(pad_spans_to_width(spans, content_width, base));
+    }
+
     if let Some(custom) = custom {
-        let custom_index = presets.len();
+        let custom_index = options.len();
         let selected = picker.selected() == custom_index;
         let base = modal_selection_style(state, selected);
-        all_lines.push(Line::from(vec![
-            Span::styled(if selected { "▌ " } else { "  " }, base),
+        let focus_style = semantic_style(state, SemanticColor::Focus)
+            .add_modifier(Modifier::BOLD)
+            .patch(base);
+        let spans = vec![
             Span::styled(
-                format!("Use custom: {custom}"),
-                semantic_style(state, SemanticColor::Focus)
-                    .add_modifier(Modifier::BOLD)
-                    .patch(base),
+                if selected { "▌ " } else { "  " },
+                if selected { focus_style } else { base },
             ),
-        ]));
+            Span::styled("  ", base),
+            Span::styled(format!("Use custom: {custom}"), focus_style),
+        ];
+        all_lines.push(pad_spans_to_width(spans, content_width, base));
     }
+
     let lines = all_lines
         .into_iter()
         .skip(offset)
         .take(list_height)
         .collect::<Vec<_>>();
-    frame.render_widget(Paragraph::new(lines).style(surface), rows[2]);
+    frame.render_widget(
+        Paragraph::new(lines).style(surface),
+        Rect::new(rows[2].x, rows[2].y, content_width, rows[2].height),
+    );
+    if has_scrollbar {
+        render_scrollbar(frame, state, rows[2], total_rows, list_height, offset, true);
+    }
 
     let status = picker
         .error()
-        .unwrap_or("Pick a preset or type any provider-supported reasoning effort");
+        .unwrap_or("Pick a preset, Default (inherit), or type any custom reasoning effort");
     frame.render_widget(
         Paragraph::new(vec![
             Line::from(Span::styled(
@@ -279,19 +428,11 @@ pub(in crate::tui) fn render_reasoning_picker(
                     semantic_style(state, SemanticColor::Muted).patch(surface)
                 },
             )),
-            action_hint_line(state, &[("Enter", "Use"), ("Esc", "Back")], surface),
+            action_hint_line(state, &[("Enter", "Apply"), ("Esc", "Close")], surface),
         ])
         .style(surface),
         rows[3],
     );
-    frame.set_cursor_position(Position::new(
-        rows[1]
-            .x
-            .saturating_add(2)
-            .saturating_add(query.cursor_column as u16)
-            .min(rows[1].right().saturating_sub(1)),
-        rows[1].y,
-    ));
 }
 
 pub(crate) fn model_picker_pointer(
@@ -300,17 +441,28 @@ pub(crate) fn model_picker_pointer(
     position: Position,
 ) -> Option<ModelPointer> {
     let (modal, rows) = model_picker_layout(area);
-    if modal.close_hit(position) {
+    if modal.close_hit(position) || modal.backdrop_hit(position) {
         return Some(ModelPointer::Close);
+    }
+    if picker.is_multi_provider()
+        && rows[0].contains(position)
+        && let Some(filter) = provider_filter_chip_hit(rows[0], picker, position)
+    {
+        return Some(ModelPointer::ProviderFilter(filter));
+    }
+    if !picker.query().is_empty()
+        && position.y == rows[1].y
+        && position.x >= rows[1].right().saturating_sub(2)
+        && position.x < rows[1].right()
+    {
+        return Some(ModelPointer::ClearQuery);
     }
     if !rows[2].contains(position) {
         return None;
     }
-    let visible = picker.visible_models();
+    let visible = picker.visible_rows();
     let list_height = usize::from(rows[2].height).max(1);
-    let offset = picker
-        .selected()
-        .saturating_sub(list_height.saturating_sub(1));
+    let offset = picker.scroll_offset(list_height);
     let local = usize::from(position.y.saturating_sub(rows[2].y));
     if local >= list_height {
         return None;
@@ -325,22 +477,43 @@ pub(crate) fn model_picker_pointer(
     None
 }
 
+fn provider_filter_chip_hit(
+    row: Rect,
+    picker: &ModelPickerOverlay,
+    position: Position,
+) -> Option<Option<usize>> {
+    let mut cursor_x = row.x;
+    let mut check = |label: &str| -> bool {
+        let w = u16::try_from(UnicodeWidthStr::width(label) + 2).unwrap_or(0);
+        let hit = position.x >= cursor_x && position.x < cursor_x.saturating_add(w);
+        cursor_x = cursor_x.saturating_add(w + 1);
+        hit
+    };
+    if check("All") {
+        return Some(None);
+    }
+    for (idx, (_, display)) in picker.providers().iter().enumerate() {
+        if check(&truncate_columns(display, 18)) {
+            return Some(Some(idx));
+        }
+    }
+    None
+}
+
 pub(crate) fn reasoning_pointer(
     area: Rect,
     picker: &ReasoningPickerOverlay,
     position: Position,
 ) -> Option<Result<usize, ()>> {
     let (modal, rows) = reasoning_layout(area);
-    if modal.close_hit(position) {
+    if modal.close_hit(position) || modal.backdrop_hit(position) {
         return Some(Err(()));
     }
     if !rows[2].contains(position) {
         return None;
     }
     let list_height = usize::from(rows[2].height).max(1);
-    let offset = picker
-        .selected()
-        .saturating_sub(list_height.saturating_sub(1));
+    let offset = picker.scroll_offset(list_height);
     let local = usize::from(position.y.saturating_sub(rows[2].y));
     if local >= list_height {
         return None;
@@ -364,7 +537,7 @@ fn model_picker_layout(area: Rect) -> (ModalRects, std::rc::Rc<[Rect]>) {
 }
 
 fn reasoning_layout(area: Rect) -> (ModalRects, std::rc::Rc<[Rect]>) {
-    let modal = modal_rects(area, PICKER_WIDTH, 20);
+    let modal = modal_rects(area, PICKER_WIDTH, 18);
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([

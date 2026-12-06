@@ -113,7 +113,10 @@ impl TrustDialog {
         frame.render_widget(Clear, region);
         frame.render_widget(
             Block::default()
-                .title(" M  Trust this directory? ")
+                .title(format!(
+                    "{}Trust this directory? ",
+                    crate::tui::glyphs::BRAND_RIBBON_BADGE
+                ))
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(focus).add_modifier(Modifier::BOLD))
@@ -190,6 +193,37 @@ impl TrustDialog {
             _ => PromptedChoice::Exit,
         }
     }
+
+    fn handle_click(
+        &mut self,
+        area: Rect,
+        pos: ratatui::layout::Position,
+    ) -> Option<PromptedChoice> {
+        let region = centered(area, 68, 16);
+        let inner = inset(region, 2, 1);
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Min(1),
+                Constraint::Length(4),
+                Constraint::Length(1),
+            ])
+            .split(inner);
+        if !rows[1].contains(pos) {
+            return None;
+        }
+        let idx = usize::from(pos.y.saturating_sub(rows[1].y));
+        if idx >= 4 {
+            return None;
+        }
+        self.selected = idx;
+        if idx == 2 {
+            self.remember = !self.remember;
+            None
+        } else {
+            Some(self.confirm())
+        }
+    }
 }
 
 pub(crate) async fn ask(
@@ -205,14 +239,23 @@ pub(crate) async fn ask(
         let Some(event) = terminal.next_event().await.map_err(unexpected)? else {
             return Ok(PromptedChoice::Exit);
         };
-        let TerminalEvent::Key(key) = event else {
-            continue;
-        };
-        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
-            return Ok(PromptedChoice::Exit);
-        }
-        if let Some(choice) = dialog.handle_key(key) {
-            return Ok(choice);
+        match event {
+            TerminalEvent::Key(key) => {
+                if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                    return Ok(PromptedChoice::Exit);
+                }
+                if let Some(choice) = dialog.handle_key(key) {
+                    return Ok(choice);
+                }
+            }
+            TerminalEvent::Mouse(crate::tui::text_interaction::MouseInput::Down(pos)) => {
+                let size = terminal.size().map_err(unexpected)?;
+                let area = Rect::new(0, 0, size.width, size.height);
+                if let Some(choice) = dialog.handle_click(area, pos) {
+                    return Ok(choice);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -236,7 +279,7 @@ fn option_line(
     muted: Color,
 ) -> Line<'static> {
     const LABEL_COLUMN: usize = 15;
-    let mark = if selected { "▸ " } else { "  " };
+    let mark = if selected { "▌ " } else { "  " };
     let label_pad = LABEL_COLUMN.saturating_sub(UnicodeWidthStr::width(label));
     let mut head = format!("{mark}{label}{}", " ".repeat(label_pad));
     let note = if note.is_empty() {
@@ -319,13 +362,13 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("/work/repo"), "{text}");
-        assert!(text.contains("▸ Read-only"), "{text}");
+        assert!(text.contains("▌ Read-only"), "{text}");
         assert!(text.contains("can edit files here"), "{text}");
         assert!(text.contains("cannot edit files"), "{text}");
         assert!(!text.contains("AGENTS.md"), "{text}");
         assert!(text.contains("Read-write"), "{text}");
         assert!(text.contains("Exit"), "{text}");
-        assert!(!text.contains("▸ Read-write"), "{text}");
+        assert!(!text.contains("▌ Read-write"), "{text}");
         assert!(!text.contains("keeps the sandbox"), "{text}");
         let again = text
             .lines()
@@ -335,7 +378,7 @@ mod tests {
         assert!(!again.contains("yes"), "{again}");
         let marker = (0..buffer.area.height)
             .flat_map(|y| (0..buffer.area.width).map(move |x| (x, y)))
-            .find(|(x, y)| buffer[(*x, *y)].symbol() == "▸")
+            .find(|(x, y)| buffer[(*x, *y)].symbol() == "▌")
             .expect("selected marker");
         let style = buffer[marker].style();
         assert_eq!(style.bg, TuiTheme::default().color(SemanticColor::Focus));

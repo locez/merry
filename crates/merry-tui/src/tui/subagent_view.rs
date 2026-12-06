@@ -10,7 +10,8 @@ mod render;
 mod tests;
 
 pub(crate) use render::{
-    render_subagent_takeover, subagent_takeover_pointer, subagent_view_timeline_rect,
+    prepare_viewport, render_subagent_takeover, subagent_takeover_pointer,
+    subagent_view_timeline_rect,
 };
 
 use super::{

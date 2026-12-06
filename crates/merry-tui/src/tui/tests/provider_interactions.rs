@@ -576,7 +576,7 @@ fn provider_error_dialog_wraps_and_restores_provider_manager() {
 }
 
 #[test]
-fn model_discovery_error_dialog_returns_to_model_picker() {
+fn model_discovery_error_shows_inline_without_blocking_picker() {
     let mut state = TuiState::new(
         "/repo".into(),
         "gpt-test".to_owned(),
@@ -592,17 +592,13 @@ fn model_discovery_error_dialog_returns_to_model_picker() {
         )),
     );
 
-    assert!(render_to_text(&state, 60, 18).contains("Model discovery failed"));
-    handle_key_event(
-        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-        &mut state,
-    );
     assert!(matches!(
         state.overlay(),
         Some(crate::tui::overlay::Overlay::ModelPicker(picker)) if !picker.is_loading() && picker.error().is_some()
     ));
     let rendered = render_to_text(&state, 90, 22);
-    assert!(!rendered.contains("Refreshing models from provider API..."));
+    assert!(rendered.contains("could not be parsed"), "{rendered}");
+    assert!(!rendered.contains("Refreshing models in background"));
 
     // Unsupported (e.g. HTTP 404 on Anthropic-compatible endpoint) stays in
     // ModelPicker with inline guidance instead of a blocking error modal.
@@ -625,7 +621,7 @@ fn model_discovery_error_dialog_returns_to_model_picker() {
 }
 
 #[test]
-fn model_selection_requires_reasoning_before_it_emits_a_runtime_change() {
+fn model_selection_applies_in_one_step_without_forcing_reasoning_modal() {
     let mut state = TuiState::new(
         "/repo".into(),
         "gpt-test".to_owned(),
@@ -643,16 +639,18 @@ fn model_selection_requires_reasoning_before_it_emits_a_runtime_change() {
             KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
             &mut state,
         ),
-        ControllerEffect::OpenReasoningPicker {
+        ControllerEffect::ApplyProviderModel {
             alias: "opencode".to_owned(),
             model: "model-a".to_owned(),
             target: crate::tui::provider_overlay::ModelPickerTarget::ActiveProvider,
         }
     );
-    assert!(state.open_reasoning_picker(
+
+    assert!(state.open_reasoning_picker_with_initial(
         "opencode".to_owned(),
         "model-a".to_owned(),
-        crate::tui::provider_overlay::ModelPickerTarget::ActiveProvider,
+        Some("high"),
+        crate::tui::provider_overlay::ModelPickerTarget::QuickReasoning,
     ));
 
     assert_eq!(
@@ -660,12 +658,13 @@ fn model_selection_requires_reasoning_before_it_emits_a_runtime_change() {
             KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
             &mut state,
         ),
-        ControllerEffect::ApplyProviderModel {
+        ControllerEffect::ApplyProviderReasoning {
             alias: "opencode".to_owned(),
             model: "model-a".to_owned(),
-            reasoning_effort: merry::providers::ReasoningEffort::new("minimal")
-                .expect("preset is valid"),
-            target: crate::tui::provider_overlay::ModelPickerTarget::ActiveProvider,
+            reasoning_effort: Some(
+                merry::providers::ReasoningEffort::new("high").expect("preset is valid")
+            ),
+            target: crate::tui::provider_overlay::ModelPickerTarget::QuickReasoning,
         }
     );
 }
@@ -702,13 +701,12 @@ fn provider_surfaces_fit_supported_terminal_sizes_without_secret_exposure() {
         assert!(text.contains("OpenCode"));
     }
 
-    state.open_provider_form("provider".to_owned(), Default::default());
+    state.open_provider_manager_adding(Vec::new());
     handle_paste_event("OpenCode", &mut state);
     let form = render_to_text(&state, 100, 30);
     assert!(form.contains("API protocol"));
     assert!(form.contains("Responses"));
     assert!(form.contains("Thinking mode"));
-    assert!(!form.contains("Default"));
     assert!(form.contains("Save provider"));
     assert!(form.contains("Ctrl+S Save"));
     for (width, height) in [(100, 30), (80, 24), (40, 16)] {
@@ -720,20 +718,16 @@ fn provider_surfaces_fit_supported_terminal_sizes_without_secret_exposure() {
         assert!(cursor.y < height);
     }
 
-    state.open_provider_editor(
-        crate::tui::provider_overlay::ProviderFormSeed {
-            original_alias: "opencode".to_owned(),
-            display_name: "OpenCode Gateway".to_owned(),
-            alias: "opencode".to_owned(),
-            kind: crate::config::ConfiguredProviderKind::OpenAiCompatible,
-            protocol: Some(merry::providers::OpenAiProtocol::ChatCompletions),
-            base_url: "https://gateway.example.test/v1".to_owned(),
-            model: "deepseek-v4-pro".to_owned(),
-            reasoning_effort: None,
-            service_tier: None,
-        },
-        Default::default(),
-    );
+    state.open_provider_manager(vec![
+        ProviderListItem::new(
+            "opencode",
+            "OpenCode Gateway",
+            ConfiguredProviderKind::OpenAiCompatible,
+            Some(merry::providers::OpenAiProtocol::ChatCompletions),
+            Some("deepseek-v4-pro"),
+        )
+        .with_details(Some("https://gateway.example.test/v1".to_owned()), None),
+    ]);
     let edit = render_to_text(&state, 100, 30);
     assert!(edit.contains("Edit provider"));
     assert!(edit.contains("Chat Completions"));
@@ -747,7 +741,7 @@ fn provider_surfaces_fit_supported_terminal_sizes_without_secret_exposure() {
     );
     let models = render_to_text(&state, 100, 30);
     assert!(models.contains("Enter Use"));
-    assert!(models.contains("F5 Refresh"));
+    assert!(models.contains("Ctrl+R Refresh"));
     for (width, height) in [(100, 30), (80, 24), (40, 16)] {
         let (buffer, cursor) = render_to_buffer_and_cursor(&state, width, height);
         let text = rendered_buffer_text(&buffer);
@@ -766,20 +760,16 @@ fn provider_form_model_picker_returns_selection_to_the_form() {
         Keymap::default(),
         TuiTheme::default(),
     );
-    state.open_provider_editor(
-        crate::tui::provider_overlay::ProviderFormSeed {
-            original_alias: "opencode".to_owned(),
-            display_name: "OpenCode".to_owned(),
-            alias: "opencode".to_owned(),
-            kind: crate::config::ConfiguredProviderKind::OpenAiCompatible,
-            protocol: Some(merry::providers::OpenAiProtocol::ChatCompletions),
-            base_url: "https://opencode.example.test/v1".to_owned(),
-            model: "model-a".to_owned(),
-            reasoning_effort: None,
-            service_tier: None,
-        },
-        Default::default(),
-    );
+    state.open_provider_manager(vec![
+        ProviderListItem::new(
+            "opencode",
+            "OpenCode",
+            ConfiguredProviderKind::OpenAiCompatible,
+            Some(merry::providers::OpenAiProtocol::ChatCompletions),
+            Some("model-a"),
+        )
+        .with_details(Some("https://opencode.example.test/v1".to_owned()), None),
+    ]);
 
     assert!(state.open_provider_form_model_picker(
         "opencode".to_owned(),
@@ -792,44 +782,28 @@ fn provider_form_model_picker_returns_selection_to_the_form() {
             KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
             &mut state,
         ),
-        ControllerEffect::OpenReasoningPicker {
-            alias: "opencode".to_owned(),
-            model: "model-b".to_owned(),
-            target: crate::tui::provider_overlay::ModelPickerTarget::ProviderForm,
-        }
-    );
-    assert!(state.open_reasoning_picker(
-        "opencode".to_owned(),
-        "model-b".to_owned(),
-        crate::tui::provider_overlay::ModelPickerTarget::ProviderForm,
-    ));
-    assert_eq!(
-        handle_key_event(
-            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-            &mut state,
-        ),
         ControllerEffect::ApplyProviderModel {
             alias: "opencode".to_owned(),
             model: "model-b".to_owned(),
-            reasoning_effort: merry::providers::ReasoningEffort::new("minimal")
-                .expect("preset is valid"),
             target: crate::tui::provider_overlay::ModelPickerTarget::ProviderForm,
         }
     );
-    assert!(state.select_provider_form_model_with_reasoning("model-b", "minimal"));
+    assert!(state.select_provider_form_model("model-b"));
 
-    let Some(Overlay::ProviderForm(form)) = state.overlay() else {
-        panic!("provider form should be restored");
+    let Some(Overlay::ProviderManager(manager)) = state.overlay() else {
+        panic!("provider workbench should be restored");
     };
+    let form = manager
+        .detail_form()
+        .expect("detail form should be present");
     assert_eq!(
         form.field(crate::tui::provider_overlay::ProviderFormField::Model),
         "model-b"
     );
     assert_eq!(
         form.selected_field(),
-        crate::tui::provider_overlay::ProviderFormField::ReasoningEffort
+        crate::tui::provider_overlay::ProviderFormField::Save
     );
-    assert_eq!(form.reasoning_effort_text(), "minimal");
 }
 
 #[test]
@@ -840,7 +814,7 @@ fn provider_form_model_picker_escape_preserves_unsaved_form() {
         Keymap::default(),
         TuiTheme::default(),
     );
-    state.open_provider_form("provider".to_owned(), Default::default());
+    state.open_provider_manager_adding(Vec::new());
     handle_paste_event("Unsaved Provider", &mut state);
     assert!(state.open_provider_form_model_picker(
         "unsaved-provider".to_owned(),
@@ -850,11 +824,13 @@ fn provider_form_model_picker_escape_preserves_unsaved_form() {
 
     let effect = handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &mut state);
 
-    assert_eq!(effect, ControllerEffect::BackToProviderForm);
-    state.back_overlay();
-    let Some(Overlay::ProviderForm(form)) = state.overlay() else {
-        panic!("provider form should be restored");
+    assert_eq!(effect, ControllerEffect::None);
+    let Some(Overlay::ProviderManager(manager)) = state.overlay() else {
+        panic!("provider workbench should be restored");
     };
+    let form = manager
+        .detail_form()
+        .expect("detail form should be present");
     assert_eq!(
         form.field(crate::tui::provider_overlay::ProviderFormField::DisplayName),
         "Unsaved Provider"

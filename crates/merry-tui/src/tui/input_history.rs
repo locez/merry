@@ -3,14 +3,12 @@ use crate::tui::input::TextInput;
 pub(crate) const MAX_INPUT_HISTORY: usize = 200;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) struct InputHistory {
     entries: Vec<String>,
     navigation: Option<usize>,
     draft: TextInput,
 }
 
-#[allow(dead_code)]
 impl InputHistory {
     pub(crate) fn record(&mut self, text: &str) {
         push_input_history_entry(&mut self.entries, text);

@@ -22,9 +22,9 @@ fn image_placeholder_is_atomic_for_cursor_backspace_and_delete() {
     input.insert_str(" after");
 
     input.cursor = image_end;
-    input.move_left();
+    input.move_left_with_selection(false);
     assert_eq!(input.cursor_byte_index(), image_start);
-    input.move_right();
+    input.move_right_with_selection(false);
     assert_eq!(input.cursor_byte_index(), image_end);
 
     input.backspace();

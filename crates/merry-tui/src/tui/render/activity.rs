@@ -156,25 +156,51 @@ fn thinking_body(
     limit: Option<usize>,
 ) -> Vec<Line<'static>> {
     let style = semantic_style(state, SemanticColor::TextSecondary).add_modifier(Modifier::ITALIC);
-    let mut wrapped = Vec::new();
-    for paragraph in text.split('\n') {
-        let paragraph = paragraph.trim_end_matches('\r');
-        if paragraph.is_empty() {
-            continue;
-        }
-        wrapped.extend(wrap_styled_parts(
-            vec![StyledTextPart::new(paragraph.to_owned(), style, false)],
-            region_width,
-        ));
-    }
     let indent = |mut line: Line<'static>| {
         line.spans.insert(0, Span::raw("  "));
         line
     };
     let Some(limit) = limit else {
+        let mut wrapped = Vec::new();
+        for paragraph in text.split('\n') {
+            let paragraph = paragraph.trim_end_matches('\r');
+            if paragraph.is_empty() {
+                continue;
+            }
+            wrapped.extend(wrap_styled_parts(
+                vec![StyledTextPart::new(paragraph.to_owned(), style, false)],
+                region_width,
+            ));
+        }
         return wrapped.into_iter().map(indent).collect();
     };
-    if wrapped.len() <= limit {
+
+    // Fast O(limit) tail path: walk paragraphs from the end so streaming
+    // thinking never re-wraps the full accumulated reasoning transcript 30x/s.
+    let mut tail_chunks: Vec<Vec<Line<'static>>> = Vec::new();
+    let mut collected = 0usize;
+    let mut truncated = false;
+    for paragraph in text.rsplit('\n') {
+        let paragraph = paragraph.trim_end_matches('\r');
+        if paragraph.is_empty() {
+            continue;
+        }
+        if collected > limit {
+            truncated = true;
+            break;
+        }
+        let lines = wrap_styled_parts(
+            vec![StyledTextPart::new(paragraph.to_owned(), style, false)],
+            region_width,
+        );
+        collected = collected.saturating_add(lines.len());
+        tail_chunks.push(lines);
+    }
+    let mut wrapped = Vec::with_capacity(collected);
+    for chunk in tail_chunks.into_iter().rev() {
+        wrapped.extend(chunk);
+    }
+    if !truncated && wrapped.len() <= limit {
         return wrapped.into_iter().map(indent).collect();
     }
     let mut lines = vec![Line::from(Span::styled(

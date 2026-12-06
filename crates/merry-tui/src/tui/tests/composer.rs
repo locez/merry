@@ -71,7 +71,7 @@ fn text_input_deletes_large_paste_placeholder_as_one_block() {
     assert_eq!(input.cursor_byte_index(), 0);
 
     input.insert_paste(&pasted);
-    input.move_home();
+    input.move_home_with_selection(false);
     input.delete();
 
     assert_eq!(input.text(), "");
@@ -597,17 +597,22 @@ fn text_input_viewport_uses_terminal_width_for_wide_chars() {
 
     input.insert_str("a你好b");
 
-    let full_viewport = input.viewport(7);
+    let full_viewport = input.viewport_rows(7, usize::MAX);
     assert_eq!(full_viewport.text, "a你好b");
     assert_eq!(full_viewport.cursor_column, 6);
 
     input.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
 
-    let viewport = input.viewport(4);
+    let viewport = input.viewport_rows(4, usize::MAX);
 
     assert_eq!(viewport.text, "a你\n好b");
     assert_eq!(viewport.cursor_row, 1);
     assert_eq!(viewport.cursor_column, 2);
+
+    // Single-line overlay viewport scrolls horizontally instead of wrapping.
+    let single = input.viewport_single_line(4);
+    assert!(!single.text.contains('\n'));
+    assert_eq!(single.cursor_row, 0);
 }
 
 #[test]

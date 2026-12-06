@@ -6,6 +6,7 @@ pub(crate) enum PaletteCommand {
     OpenSettings,
     OpenPermissions,
     SwitchModel,
+    SwitchReasoning,
     OpenProviders,
     ShowShortcuts,
     ShowHelp,
@@ -70,11 +71,6 @@ impl CommandSpec {
             slash_description: None,
             slash_args: SlashArgs::None,
         }
-    }
-
-    const fn hidden_from_palette(mut self) -> Self {
-        self.show_in_palette = false;
-        self
     }
 
     const fn with_slash(mut self, name: &'static str, description: &'static str) -> Self {
@@ -161,19 +157,39 @@ const COMMANDS: &[CommandSpec] = &[
         "Inspect and revoke active grants and saved workspace permissions",
     )
     .with_slash_aliases(&["perms"]),
-    CommandSpec::new(PaletteCommand::SwitchModel, "Merry", "Switch model", None)
-        .with_slash("model", "Switch model for the active provider"),
-    CommandSpec::new(PaletteCommand::OpenProviders, "Merry", "Providers", None)
-        .hidden_from_palette()
-        .with_slash("providers", "Manage providers")
-        .with_slash_aliases(&["provider"]),
+    CommandSpec::new(
+        PaletteCommand::SwitchModel,
+        "Merry",
+        "Switch model / provider",
+        None,
+    )
+    .with_slash("model", "Switch model or provider"),
+    CommandSpec::new(
+        PaletteCommand::SwitchReasoning,
+        "Merry",
+        "Thinking mode",
+        None,
+    )
+    .with_slash_args(
+        "reasoning",
+        "[effort]",
+        "Switch thinking / reasoning effort",
+    )
+    .with_slash_aliases(&["effort", "thinking"]),
+    CommandSpec::new(
+        PaletteCommand::OpenProviders,
+        "Merry",
+        "Manage providers",
+        None,
+    )
+    .with_slash("providers", "Manage providers")
+    .with_slash_aliases(&["provider"]),
     CommandSpec::new(
         PaletteCommand::ShowShortcuts,
         "Merry",
         "Keyboard shortcuts",
         None,
     )
-    .hidden_from_palette()
     .with_slash("shortcuts", "Open keyboard shortcuts in Settings")
     .with_slash_aliases(&["keys"]),
     CommandSpec::new(PaletteCommand::ShowHelp, "Merry", "Command help", None)
@@ -521,8 +537,8 @@ mod tests {
                 && find_slash_exact("model").is_some_and(CommandSpec::show_in_palette)
         );
         assert!(
-            find_slash_exact("providers").is_some_and(|spec| !spec.show_in_palette())
-                && find_slash_exact("shortcuts").is_some_and(|spec| !spec.show_in_palette())
+            find_slash_exact("providers").is_some_and(|spec| spec.show_in_palette())
+                && find_slash_exact("shortcuts").is_some_and(|spec| spec.show_in_palette())
         );
         assert_eq!(
             find_slash_exact("resume").map(|command| command.command),

@@ -2,16 +2,16 @@
 //! `TuiConfig`-driven sessions where provider credentials live in the host app.
 
 use super::{
-    ActiveModelSelection, DiscoveryChannels, apply_active_provider_model_effect,
-    apply_role_model_effect, apply_settings_reasoning_effect, cancel_model_discovery,
-    map_catalog_discovery_error, model_list_items,
+    DiscoveryChannels, apply_active_provider_model_effect, apply_role_model_effect,
+    apply_settings_reasoning_effect, cancel_model_discovery, map_catalog_discovery_error,
+    model_list_items,
 };
 use crate::{
-    cli_error::CliError,
+    cli_error::{CliError, unexpected},
     config::ConfiguredProviderKind,
     tui::{
         config::TuiProviderConfig,
-        controller::{ControllerEffect, ModelDiscoveryCompletion},
+        controller::{ControllerEffect, ModelDiscoveryCompletion, ModelDiscoveryKind},
         preferences::TuiPreferencesStore,
         provider_overlay::{ModelListItem, ModelPickerTarget},
         provider_selection::ModelBindingTarget,
@@ -36,7 +36,7 @@ pub(super) async fn dispatch_host_managed_provider_effect(
         ControllerEffect::OpenModelPicker(alias) => {
             open_host_managed_model_picker(
                 &alias,
-                None,
+                ModelPickerTarget::ActiveProvider,
                 session,
                 state,
                 discovery,
@@ -55,7 +55,7 @@ pub(super) async fn dispatch_host_managed_provider_effect(
             }
             open_host_managed_model_picker(
                 &alias,
-                Some(target),
+                target,
                 session,
                 state,
                 discovery,
@@ -90,23 +90,9 @@ pub(super) async fn dispatch_host_managed_provider_effect(
             }
             Ok(false)
         }
-        ControllerEffect::OpenReasoningPicker {
-            alias,
-            model,
-            target,
-        } => {
-            if !state.open_reasoning_picker(alias, model, target) {
-                state.set_settings_notice(Some(
-                    "model selection is no longer available for reasoning mode selection"
-                        .to_owned(),
-                ));
-            }
-            Ok(false)
-        }
         ControllerEffect::ApplyProviderModel {
             alias,
             model,
-            reasoning_effort,
             target,
         } => match target {
             ModelPickerTarget::ActiveProvider
@@ -121,12 +107,9 @@ pub(super) async fn dispatch_host_managed_provider_effect(
                     return Ok(false);
                 }
                 apply_active_provider_model_effect(
-                    ActiveModelSelection {
-                        alias: &alias,
-                        model: &model,
-                        reasoning_effort,
-                        target,
-                    },
+                    &alias,
+                    &model,
+                    target,
                     None,
                     discovery.discovery_token,
                     session,
@@ -143,6 +126,39 @@ pub(super) async fn dispatch_host_managed_provider_effect(
                 );
                 Ok(false)
             }
+            ModelPickerTarget::QuickReasoning
+            | ModelPickerTarget::SettingsReasoning(_)
+            | ModelPickerTarget::ProviderForm => {
+                cancel_model_discovery(discovery.discovery_token);
+                show_host_managed_provider_notice(state);
+                Ok(false)
+            }
+        },
+        ControllerEffect::ApplyProviderReasoning {
+            alias,
+            reasoning_effort,
+            target,
+            ..
+        } => match target {
+            ModelPickerTarget::QuickReasoning => {
+                let mut preferences = state.preferences().clone();
+                preferences
+                    .set_reasoning_effort_for_provider(&alias, reasoning_effort)
+                    .map_err(unexpected)?;
+                if let Err(error) = session.apply_preferences(&preferences).await {
+                    state.set_provider_overlay_error(format!("reasoning switch failed: {error:?}"));
+                    return Ok(false);
+                }
+                preferences_store
+                    .save(&preferences)
+                    .await
+                    .map_err(unexpected)?;
+                state.replace_preferences(preferences);
+                state.set_model_label(session.model_label.clone());
+                state.set_reasoning_effort_label(session.reasoning_effort_label.clone());
+                state.close_overlay();
+                Ok(false)
+            }
             ModelPickerTarget::SettingsReasoning(reasoning_target) => {
                 apply_settings_reasoning_effect(
                     reasoning_target,
@@ -154,9 +170,8 @@ pub(super) async fn dispatch_host_managed_provider_effect(
                 )
                 .await
             }
-            ModelPickerTarget::ProviderForm => {
-                cancel_model_discovery(discovery.discovery_token);
-                show_host_managed_provider_notice(state);
+            _ => {
+                state.back_overlay();
                 Ok(false)
             }
         },
@@ -234,7 +249,7 @@ fn host_managed_seed_models(
 
 fn open_host_managed_model_picker(
     alias: &str,
-    settings_target: Option<ModelPickerTarget>,
+    target: ModelPickerTarget,
     session: &TuiRuntimeSession,
     state: &mut TuiState,
     discovery: &mut DiscoveryChannels<'_>,
@@ -250,11 +265,7 @@ fn open_host_managed_model_picker(
     };
     let seed = host_managed_seed_models(&provider_cfg, state);
     let display_name = provider_cfg.display_name().to_owned();
-    if let Some(target) = settings_target {
-        state.open_targeted_model_picker(alias.to_owned(), display_name, seed.clone(), target);
-    } else {
-        state.open_model_picker(alias.to_owned(), display_name, seed.clone());
-    }
+    state.open_targeted_model_picker(alias.to_owned(), display_name, seed.clone(), target);
     if let Some(catalog) = provider_cfg.model_catalog_provider() {
         let is_anthropic = provider_cfg.provider_kind() == Some(ConfiguredProviderKind::Anthropic);
         start_catalog_model_discovery(
@@ -292,8 +303,7 @@ fn start_catalog_model_discovery(
         let _ = model_discovery_tx
             .send(ModelDiscoveryCompletion {
                 generation,
-                alias,
-                result,
+                kind: ModelDiscoveryKind::Catalog { alias, result },
             })
             .await;
     });

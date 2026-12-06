@@ -4,14 +4,17 @@ use std::{
     cmp::Reverse,
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 const MAX_COMPLETION_ITEMS: usize = 32;
 const MAX_WORKSPACE_SCAN_ENTRIES: usize = 20_000;
 const MAX_DIRECT_DIR_SCAN_ENTRIES: usize = 4_000;
-const WORKSPACE_PATH_CACHE_TTL: Duration = Duration::from_secs(3);
+const WORKSPACE_PATH_CACHE_TTL: Duration = Duration::from_secs(5);
 
 /// Heavy generated or dependency directories skipped during `@` file indexing.
 /// Applied to directories only so files such as `build.rs` remain searchable.
@@ -204,6 +207,8 @@ pub(crate) struct CompletionSources {
     workspace_root: PathBuf,
     skills: Vec<SkillMetadata>,
     path_cache: Arc<Mutex<Option<WorkspacePathCache>>>,
+    scan_in_flight: Arc<AtomicBool>,
+    pending_refresh: Arc<Mutex<Option<bool>>>,
 }
 
 impl PartialEq for CompletionSources {
@@ -221,7 +226,41 @@ impl CompletionSources {
             workspace_root,
             skills,
             path_cache: Arc::new(Mutex::new(None)),
+            scan_in_flight: Arc::new(AtomicBool::new(false)),
+            pending_refresh: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Pre-warms the `@` workspace path index on a blocking worker owned by
+    /// `tasks` so the very first `@` keystroke never stalls the UI loop.
+    pub(crate) fn warm_in_background(&self, tasks: &mut tokio::task::JoinSet<()>) {
+        self.spawn_refresh(false, tasks);
+    }
+
+    /// Spawns any stale-while-revalidate path refresh requested during completion
+    /// lookup onto the controller-owned `JoinSet`.
+    pub(crate) fn poll_pending_refresh(&self, tasks: &mut tokio::task::JoinSet<()>) {
+        let include_hidden = self
+            .pending_refresh
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some(include_hidden) = include_hidden {
+            self.spawn_refresh(include_hidden, tasks);
+        }
+    }
+
+    fn spawn_refresh(&self, include_hidden: bool, tasks: &mut tokio::task::JoinSet<()>) {
+        if self.scan_in_flight.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let root = self.workspace_root.clone();
+        let cache = Arc::clone(&self.path_cache);
+        let in_flight = Arc::clone(&self.scan_in_flight);
+        tasks.spawn_blocking(move || {
+            refresh_workspace_path_cache(&root, include_hidden, &cache);
+            in_flight.store(false, Ordering::Release);
+        });
     }
 
     pub(crate) fn skills(&self) -> &[SkillMetadata] {
@@ -296,28 +335,23 @@ impl CompletionSources {
         if let Ok(guard) = self.path_cache.lock()
             && let Some(cache) = guard.as_ref()
             && cache.include_hidden == include_hidden
-            && cache.scanned_at.elapsed() < WORKSPACE_PATH_CACHE_TTL
         {
-            return Arc::clone(&cache.paths);
+            if cache.scanned_at.elapsed() < WORKSPACE_PATH_CACHE_TTL {
+                return Arc::clone(&cache.paths);
+            }
+            // Stale-while-revalidate: serve cached paths immediately and queue a
+            // background refresh for the controller-owned JoinSet to spawn.
+            let stale = Arc::clone(&cache.paths);
+            drop(guard);
+            if !self.scan_in_flight.load(Ordering::Acquire)
+                && let Ok(mut pending) = self.pending_refresh.lock()
+            {
+                *pending = Some(include_hidden);
+            }
+            return stale;
         }
 
-        let mut paths = Vec::new();
-        collect_workspace_paths(
-            &self.workspace_root,
-            Path::new(""),
-            include_hidden,
-            &mut paths,
-            &mut 0,
-        );
-        let shared: Arc<[String]> = paths.into();
-        if let Ok(mut guard) = self.path_cache.lock() {
-            *guard = Some(WorkspacePathCache {
-                include_hidden,
-                scanned_at: Instant::now(),
-                paths: Arc::clone(&shared),
-            });
-        }
-        shared
+        refresh_workspace_path_cache(&self.workspace_root, include_hidden, &self.path_cache)
     }
 
     fn path_items(&self, query: &str) -> Vec<CompletionItem> {
@@ -644,6 +678,30 @@ fn direct_path_items(target: DirectPathTarget) -> Vec<CompletionItem> {
         .into_iter()
         .map(|(_, _, display, positions)| CompletionItem::path(display, positions))
         .collect()
+}
+
+fn refresh_workspace_path_cache(
+    workspace_root: &Path,
+    include_hidden: bool,
+    path_cache: &Mutex<Option<WorkspacePathCache>>,
+) -> Arc<[String]> {
+    let mut paths = Vec::new();
+    collect_workspace_paths(
+        workspace_root,
+        Path::new(""),
+        include_hidden,
+        &mut paths,
+        &mut 0,
+    );
+    let shared: Arc<[String]> = paths.into();
+    if let Ok(mut guard) = path_cache.lock() {
+        *guard = Some(WorkspacePathCache {
+            include_hidden,
+            scanned_at: Instant::now(),
+            paths: Arc::clone(&shared),
+        });
+    }
+    shared
 }
 
 fn collect_workspace_paths(
