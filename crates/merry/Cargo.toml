@@ -32,16 +32,16 @@ bundled-sqlite = ["merry-runtime/bundled-sqlite"]
 bash-ast = ["merry-runtime/bash-ast"]
 
 [dependencies]
-merry-core = { path = "../merry-core", version = "0.1.4" }
-merry-coding = { path = "../merry-coding", version = "0.1.4" }
-merry-llm = { path = "../merry-llm", version = "0.1.4" }
-merry-mcp = { path = "../merry-mcp", version = "0.1.4", optional = true }
-merry-process = { path = "../merry-process", version = "0.1.4", default-features = false }
-merry-tools-macros = { path = "../merry-tools-macros", version = "0.1.4" }
-merry-provider-anthropic = { path = "../merry-provider-anthropic", version = "0.1.4", optional = true }
-merry-provider-openai = { path = "../merry-provider-openai", version = "0.1.4", optional = true }
-merry-runtime = { path = "../merry-runtime", version = "0.1.4", default-features = false }
-merry-tools = { path = "../merry-tools", version = "0.1.4", default-features = false }
+merry-core = { path = "../merry-core", version = "0.1.5" }
+merry-coding = { path = "../merry-coding", version = "0.1.5" }
+merry-llm = { path = "../merry-llm", version = "0.1.5" }
+merry-mcp = { path = "../merry-mcp", version = "0.1.5", optional = true }
+merry-process = { path = "../merry-process", version = "0.1.5", default-features = false }
+merry-tools-macros = { path = "../merry-tools-macros", version = "0.1.5" }
+merry-provider-anthropic = { path = "../merry-provider-anthropic", version = "0.1.5", optional = true }
+merry-provider-openai = { path = "../merry-provider-openai", version = "0.1.5", optional = true }
+merry-runtime = { path = "../merry-runtime", version = "0.1.5", default-features = false }
+merry-tools = { path = "../merry-tools", version = "0.1.5", default-features = false }
 schemars.workspace = true
 serde = { workspace = true }
 serde_json.workspace = true
@@ -51,7 +51,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 futures-util.workspace = true
-merry-llm = { path = "../merry-llm", version = "0.1.4", features = ["test-utils"] }
+merry-llm = { path = "../merry-llm", version = "0.1.5", features = ["test-utils"] }
 tempfile.workspace = true
 tokio.workspace = true
 

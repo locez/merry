@@ -2275,7 +2275,7 @@ dependencies = [
 
 [[package]]
 name = "merry"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "futures-util",
  "merry-coding",
@@ -2299,7 +2299,7 @@ dependencies = [
 
 [[package]]
 name = "merry-app"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "base64 0.23.1",
  "futures-util",
@@ -2319,7 +2319,7 @@ dependencies = [
 
 [[package]]
 name = "merry-cli"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "axum",
  "clap",
@@ -2349,7 +2349,7 @@ dependencies = [
 
 [[package]]
 name = "merry-coding"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "futures-util",
  "libc",
@@ -2369,7 +2369,7 @@ dependencies = [
 
 [[package]]
 name = "merry-core"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "schemars",
  "serde",
@@ -2380,7 +2380,7 @@ dependencies = [
 
 [[package]]
 name = "merry-llm"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "futures-core",
  "futures-executor",
@@ -2396,7 +2396,7 @@ dependencies = [
 
 [[package]]
 name = "merry-mcp"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -2420,7 +2420,7 @@ dependencies = [
 
 [[package]]
 name = "merry-process"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "landlock",
  "libc",
@@ -2440,7 +2440,7 @@ dependencies = [
 
 [[package]]
 name = "merry-provider-anthropic"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "base64 0.23.1",
  "futures-util",
@@ -2458,7 +2458,7 @@ dependencies = [
 
 [[package]]
 name = "merry-provider-openai"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "base64 0.23.1",
  "futures-util",
@@ -2476,7 +2476,7 @@ dependencies = [
 
 [[package]]
 name = "merry-py"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "futures-util",
  "merry",
@@ -2493,7 +2493,7 @@ dependencies = [
 
 [[package]]
 name = "merry-runtime"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "base64 0.23.1",
  "futures-core",
@@ -2523,7 +2523,7 @@ dependencies = [
 
 [[package]]
 name = "merry-tools"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -2552,7 +2552,7 @@ dependencies = [
 
 [[package]]
 name = "merry-tools-macros"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -2562,7 +2562,7 @@ dependencies = [
 
 [[package]]
 name = "merry-tui"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "arboard",
  "crossterm",
@@ -2590,7 +2590,7 @@ dependencies = [
 
 [[package]]
 name = "merry-uniffi"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "axum",
  "merry",
@@ -2607,7 +2607,7 @@ dependencies = [
 
 [[package]]
 name = "merry-web"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "axum",
  "futures-core",

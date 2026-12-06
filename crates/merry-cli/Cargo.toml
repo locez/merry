@@ -38,9 +38,9 @@ self-update = ["dep:flate2", "dep:reqwest", "dep:semver", "dep:sha2", "dep:tempf
 clap.workspace = true
 clap_complete.workspace = true
 flate2 = { workspace = true, optional = true }
-merry = { path = "../merry", version = "0.1.4", default-features = false, features = ["openai-compatible", "anthropic", "mcp"] }
-merry-app = { path = "../merry-app", version = "0.1.4", default-features = false }
-merry-tui = { path = "../merry-tui", version = "0.1.4", default-features = false }
+merry = { path = "../merry", version = "0.1.5", default-features = false, features = ["openai-compatible", "anthropic", "mcp"] }
+merry-app = { path = "../merry-app", version = "0.1.5", default-features = false }
+merry-tui = { path = "../merry-tui", version = "0.1.5", default-features = false }
 reqwest = { workspace = true, optional = true }
 schemars.workspace = true
 semver = { workspace = true, optional = true }
@@ -62,7 +62,7 @@ libc.workspace = true
 [dev-dependencies]
 axum.workspace = true
 futures-util.workspace = true
-merry-app = { path = "../merry-app", version = "0.1.4", default-features = false, features = ["test-utils"] }
+merry-app = { path = "../merry-app", version = "0.1.5", default-features = false, features = ["test-utils"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 

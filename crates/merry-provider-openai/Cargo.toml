@@ -19,8 +19,8 @@ workspace = true
 [dependencies]
 base64.workspace = true
 futures-util.workspace = true
-merry-core = { path = "../merry-core", version = "0.1.4" }
-merry-llm = { path = "../merry-llm", version = "0.1.4" }
+merry-core = { path = "../merry-core", version = "0.1.5" }
+merry-llm = { path = "../merry-llm", version = "0.1.5" }
 reqwest.workspace = true
 schemars.workspace = true
 serde.workspace = true
