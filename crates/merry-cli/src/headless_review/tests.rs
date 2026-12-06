@@ -184,11 +184,9 @@ async fn review_without_an_input_channel_denies_and_reports_why() {
 
     let request = requests.recv().await.expect("the request should arrive");
     let mut output = Vec::new();
-    let herdr = crate::herdr::HerdrHandle::disabled();
     let program_status = crate::program_status::ProgramStatusHandle::disabled();
     let context = HeadlessReviewContext {
         cancellation: &cancellation,
-        herdr: &herdr,
         program_status: &program_status,
         presentation: PermissionReviewPresentation::new(
             Some(PermissionSandboxSummary::WorkspaceReadWrite),
@@ -254,11 +252,9 @@ async fn review_over_an_available_channel_forwards_scope_and_note() {
     };
     let mut input = BufReader::new(Cursor::new(raw_input));
     let mut output = Vec::new();
-    let herdr = crate::herdr::HerdrHandle::disabled();
     let program_status = crate::program_status::ProgramStatusHandle::disabled();
     let context = HeadlessReviewContext {
         cancellation: &cancellation,
-        herdr: &herdr,
         program_status: &program_status,
         presentation: PermissionReviewPresentation::new(
             Some(PermissionSandboxSummary::WorkspaceReadWrite),
@@ -361,52 +357,46 @@ fn cancelling_an_unanswered_terminal_review_denies_it_and_lets_the_runtime_stop(
     drop(terminal);
 }
 
-#[cfg(unix)]
 #[tokio::test]
-async fn review_reports_herdr_blocked_then_working_only_when_input_available() {
-    use std::os::unix::fs::PermissionsExt;
-    use std::time::Duration;
+async fn review_reports_osc7501_blocked_then_working_only_when_input_available() {
     use tokio::io::AsyncWriteExt;
+    use tokio::sync::Notify;
 
-    async fn wait_for_log(log_path: &std::path::Path, predicate: impl Fn(&str) -> bool) -> String {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        loop {
-            if let Ok(content) = std::fs::read_to_string(log_path)
-                && predicate(&content)
-            {
-                return content;
+    #[derive(Clone, Default)]
+    struct TestOscBuffer {
+        bytes: Arc<std::sync::Mutex<Vec<u8>>>,
+        written: Arc<Notify>,
+    }
+    impl TestOscBuffer {
+        fn snapshot(&self) -> String {
+            let guard = self.bytes.lock().expect("osc capture lock");
+            String::from_utf8_lossy(&guard).into_owned()
+        }
+
+        async fn wait_until(&self, predicate: impl Fn(&str) -> bool) -> String {
+            loop {
+                let notified = self.written.notified();
+                let current = self.snapshot();
+                if predicate(&current) {
+                    return current;
+                }
+                notified.await;
             }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "timed out waiting for expected Herdr log in {}",
-                log_path.display()
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
-
-    let temp = tempfile::tempdir().expect("tempdir");
-    let log_path = temp.path().join("herdr-review.log");
-    let bin_path = temp.path().join("fake-herdr.sh");
-    let script = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n",
-        log_path.display()
-    );
-    std::fs::write(&bin_path, script).expect("write script");
-    let mut perms = std::fs::metadata(&bin_path)
-        .expect("metadata")
-        .permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&bin_path, perms).expect("chmod");
-
-    let env = crate::herdr::HerdrEnv::from_vars(
-        Some(std::ffi::OsStr::new("1")),
-        Some(std::ffi::OsStr::new("pane-run")),
-        Some(bin_path.as_os_str()),
-    );
-    let reporter =
-        crate::herdr::HerdrReporter::with_env(env, Duration::from_secs(2), Duration::from_secs(2));
-    let handle = reporter.handle();
+    impl std::io::Write for TestOscBuffer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.bytes
+                .lock()
+                .expect("osc capture lock")
+                .extend_from_slice(buf);
+            self.written.notify_waiters();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
 
     // First: no input channel -> must NOT report blocked.
     let (source, mut requests) = ChannelPermissionAdmissionSource::channel(2);
@@ -424,26 +414,6 @@ async fn review_reports_herdr_blocked_then_working_only_when_input_available() {
                 .await
         }
     });
-    #[derive(Clone, Default)]
-    struct TestOscBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
-    impl TestOscBuffer {
-        fn snapshot(&self) -> String {
-            let guard = self.0.lock().expect("osc capture lock");
-            String::from_utf8_lossy(&guard).into_owned()
-        }
-    }
-    impl std::io::Write for TestOscBuffer {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0
-                .lock()
-                .expect("osc capture lock")
-                .extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
     let osc_output = TestOscBuffer::default();
     let program_status =
         crate::program_status::ProgramStatusHandle::from_writer(osc_output.clone());
@@ -452,7 +422,6 @@ async fn review_reports_herdr_blocked_then_working_only_when_input_available() {
     let mut output = Vec::new();
     let context = HeadlessReviewContext {
         cancellation: &cancellation,
-        herdr: &handle,
         program_status: &program_status,
         presentation: PermissionReviewPresentation::default(),
         workspace_persistence: None,
@@ -461,10 +430,6 @@ async fn review_reports_herdr_blocked_then_working_only_when_input_available() {
         .await
         .expect("no-input review settles");
     let _ = review_no_input.await.expect("join");
-    assert!(
-        !log_path.exists(),
-        "no-input denial must not emit a blocked Herdr state"
-    );
     assert!(
         osc_output.snapshot().is_empty(),
         "no-input denial must not emit an OSC 7501 blocked state"
@@ -488,14 +453,12 @@ async fn review_reports_herdr_blocked_then_working_only_when_input_available() {
     let (mut writer, reader) = tokio::io::duplex(64);
     let review_task = tokio::spawn({
         let cancellation = cancellation.clone();
-        let handle = handle.clone();
         let program_status = program_status.clone();
         async move {
             let mut input = BufReader::new(reader);
             let mut output = Vec::new();
             let context = HeadlessReviewContext {
                 cancellation: &cancellation,
-                herdr: &handle,
                 program_status: &program_status,
                 presentation: PermissionReviewPresentation::default(),
                 workspace_persistence: None,
@@ -504,13 +467,12 @@ async fn review_reports_herdr_blocked_then_working_only_when_input_available() {
         }
     });
 
-    let blocked_log = wait_for_log(&log_path, |log| {
-        log.contains("--state blocked") && log.contains("Approval needed: curl")
-    })
-    .await;
+    let blocked_osc = osc_output
+        .wait_until(|text| text.contains("\x1b]7501;state=blocked:kind=permission:app=merry:msg="))
+        .await;
     assert!(
-        !blocked_log.contains("--state working"),
-        "must remain blocked until user answers:\n{blocked_log}"
+        !blocked_osc.contains("state=working"),
+        "must remain blocked until user answers:\n{blocked_osc:?}"
     );
 
     writer.write_all(b"yes\n").await.expect("write yes");
@@ -519,9 +481,6 @@ async fn review_reports_herdr_blocked_then_working_only_when_input_available() {
         .expect("review task join")
         .expect("interactive review settles");
     let _ = review_interactive.await.expect("join");
-
-    wait_for_log(&log_path, |log| log.contains("--state working")).await;
-    reporter.release().await;
 
     let osc_text = osc_output.snapshot();
     let osc_blocked_pos = osc_text
@@ -533,24 +492,6 @@ async fn review_reports_herdr_blocked_then_working_only_when_input_available() {
     assert!(
         osc_blocked_pos < osc_working_pos,
         "OSC 7501 blocked must precede working:\n{osc_text:?}"
-    );
-
-    let log = std::fs::read_to_string(&log_path).expect("log written");
-    let blocked_pos = log
-        .find("--state blocked")
-        .expect("blocked state should be recorded");
-    let working_pos = log
-        .find("--state working")
-        .expect("working state should be recorded");
-    assert!(
-        blocked_pos < working_pos,
-        "blocked must precede working:\n{log}"
-    );
-    assert!(
-        log.lines()
-            .last()
-            .is_some_and(|line| line.starts_with("pane release-agent pane-run")),
-        "expected release-agent at end:\n{log}"
     );
 }
 
@@ -620,7 +561,6 @@ async fn headless_workspace_choice_persists_to_state_dir_and_honors_redlines() {
     };
     let mut input = BufReader::new(Cursor::new(raw_input));
     let mut output = Vec::new();
-    let herdr = crate::herdr::HerdrHandle::disabled();
     let program_status = crate::program_status::ProgramStatusHandle::disabled();
     let persistence = HeadlessWorkspacePersistence {
         store: store.clone(),
@@ -629,7 +569,6 @@ async fn headless_workspace_choice_persists_to_state_dir_and_honors_redlines() {
     };
     let context = HeadlessReviewContext {
         cancellation: &cancellation,
-        herdr: &herdr,
         program_status: &program_status,
         presentation: PermissionReviewPresentation::new(
             Some(PermissionSandboxSummary::WorkspaceReadWrite),

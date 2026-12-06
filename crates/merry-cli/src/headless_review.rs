@@ -1,9 +1,10 @@
-use crate::herdr::{HerdrHandle, HerdrState, format_permission_blocked_message};
 use crate::permission_prompt::{
     PermissionOptionAction, PermissionReviewPresentation, PermissionReviewView,
     format_permission_prompt_for_view, headless_choice_prompt, validate_host_user_note,
 };
-use crate::program_status::{ProgramStatusHandle, ProgramStatusKind, ProgramStatusReport};
+use crate::program_status::{
+    ProgramStatusHandle, ProgramStatusKind, ProgramStatusReport, format_permission_blocked_message,
+};
 use crate::workspace_permissions::WorkspacePermissionsStore;
 use merry::paths::HostPathPolicy;
 use merry::permissions::{
@@ -62,7 +63,6 @@ pub(crate) struct HeadlessPermissionReviewer {
     source: Arc<ChannelPermissionAdmissionSource>,
     requests: mpsc::Receiver<PermissionReviewRequest>,
     cancellation: CancellationToken,
-    herdr: HerdrHandle,
     program_status: ProgramStatusHandle,
     presentation: PermissionReviewPresentation,
     workspace_persistence: Option<HeadlessWorkspacePersistence>,
@@ -80,16 +80,10 @@ impl HeadlessPermissionReviewer {
             source,
             requests,
             cancellation: CancellationToken::new(),
-            herdr: HerdrHandle::disabled(),
             program_status: ProgramStatusHandle::disabled(),
             presentation: PermissionReviewPresentation::default(),
             workspace_persistence: None,
         }
-    }
-
-    pub(crate) fn with_herdr(mut self, herdr: HerdrHandle) -> Self {
-        self.herdr = herdr;
-        self
     }
 
     pub(crate) fn with_program_status(mut self, program_status: ProgramStatusHandle) -> Self {
@@ -133,7 +127,6 @@ impl HeadlessPermissionReviewer {
         let Self {
             requests,
             cancellation,
-            herdr,
             program_status,
             presentation,
             workspace_persistence,
@@ -142,7 +135,6 @@ impl HeadlessPermissionReviewer {
         let task_cancellation = cancellation.clone();
         let config = HeadlessReviewConfig {
             cancellation: task_cancellation,
-            herdr,
             program_status,
             presentation,
             workspace_persistence,
@@ -188,7 +180,6 @@ fn open_review_input(
 
 struct HeadlessReviewConfig {
     cancellation: CancellationToken,
-    herdr: HerdrHandle,
     program_status: ProgramStatusHandle,
     presentation: PermissionReviewPresentation,
     workspace_persistence: Option<HeadlessWorkspacePersistence>,
@@ -196,7 +187,6 @@ struct HeadlessReviewConfig {
 
 struct HeadlessReviewContext<'a> {
     cancellation: &'a CancellationToken,
-    herdr: &'a HerdrHandle,
     program_status: &'a ProgramStatusHandle,
     presentation: PermissionReviewPresentation,
     workspace_persistence: Option<&'a HeadlessWorkspacePersistence>,
@@ -215,7 +205,6 @@ where
     let mut output = BufWriter::new(output);
     let context = HeadlessReviewContext {
         cancellation: &config.cancellation,
-        herdr: &config.herdr,
         program_status: &config.program_status,
         presentation: config.presentation,
         workspace_persistence: config.workspace_persistence.as_ref(),
@@ -261,13 +250,9 @@ where
                 ProgramStatusKind::Permission,
                 &message,
             ));
-            context
-                .herdr
-                .report_state(HerdrState::Blocked, Some(message));
             let decision =
                 read_headless_decision(input, output, &view, context.cancellation).await?;
             if decision != HeadlessDecision::Cancelled {
-                context.herdr.report_state(HerdrState::Working, None);
                 context
                     .program_status
                     .report(ProgramStatusReport::working());

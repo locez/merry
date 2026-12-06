@@ -5,11 +5,8 @@ pub(super) use super::controller_provider::provider_discovery_draft;
 use crate::web::RuntimeWebService;
 use crate::{
     cli_error::{CliError, unexpected},
-    herdr::{
-        HerdrHandle, HerdrSessionInfo, HerdrSessionStartSource, HerdrState,
-        format_permission_blocked_message,
-    },
-    program_status::{ProgramStatusKind, ProgramStatusReport},
+    program_resume::ProgramResumeReport,
+    program_status::{ProgramStatusKind, ProgramStatusReport, format_permission_blocked_message},
     provider_management::ProviderManagementService,
     tui::{
         controller::effects::{ControllerServices, InputHistoryController, dispatch_effect},
@@ -108,6 +105,7 @@ impl OpenUrlCompletion {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ControllerExit {
     Quit,
+    TerminalClosed,
     NewSession,
     SwitchSession(merry_app::session_list::TuiSessionMetadata),
 }
@@ -338,102 +336,50 @@ fn cockpit_rects(terminal_size: Size, state: &TuiState) -> super::layout::Timeli
     )
 }
 
-enum TuiLifecycleStatus {
-    Idle,
-    Working,
-    Blocked {
-        kind: ProgramStatusKind,
-        message: String,
-    },
-    Done,
-    Error(String),
-}
-
-impl TuiLifecycleStatus {
-    fn derive(state: &TuiState) -> Self {
-        if let Some(crate::tui::overlay::Overlay::PermissionReview(review)) = state.overlay() {
-            return Self::Blocked {
-                kind: ProgramStatusKind::Permission,
-                message: format_permission_blocked_message(&review.view().command),
-            };
-        }
-        if state.is_active_run() {
-            return Self::Working;
-        }
-        if state.plan().is_awaiting_approval() {
-            return Self::Blocked {
-                kind: ProgramStatusKind::Permission,
-                message: "Plan ready for review".to_owned(),
-            };
-        }
-        match state.unseen_turn_outcome() {
-            Some(TurnOutcome::Failed(message)) => Self::Error(message.clone()),
-            Some(TurnOutcome::Completed) => Self::Done,
-            Some(TurnOutcome::Cancelled) | None => Self::Idle,
-        }
-    }
-
-    fn into_herdr(self) -> (HerdrState, Option<String>) {
-        match self {
-            Self::Blocked { message, .. } => (HerdrState::Blocked, Some(message)),
-            Self::Working => (HerdrState::Working, None),
-            Self::Idle | Self::Done | Self::Error(_) => (HerdrState::Idle, None),
-        }
-    }
-
-    fn to_program_status(&self) -> ProgramStatusReport {
-        match self {
-            Self::Idle => ProgramStatusReport::idle(),
-            Self::Working => ProgramStatusReport::working(),
-            Self::Blocked { kind, message } => ProgramStatusReport::blocked(*kind, message),
-            Self::Done => ProgramStatusReport::done(),
-            Self::Error(message) => ProgramStatusReport::error(message),
-        }
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn derive_tui_herdr_state(state: &TuiState) -> (HerdrState, Option<String>) {
-    TuiLifecycleStatus::derive(state).into_herdr()
-}
-
-#[cfg(test)]
 pub(crate) fn derive_tui_program_status(state: &TuiState) -> ProgramStatusReport {
-    TuiLifecycleStatus::derive(state).to_program_status()
+    if let Some(crate::tui::overlay::Overlay::PermissionReview(review)) = state.overlay() {
+        return ProgramStatusReport::blocked(
+            ProgramStatusKind::Permission,
+            &format_permission_blocked_message(&review.view().command),
+        );
+    }
+    if state.is_active_run() {
+        return ProgramStatusReport::working();
+    }
+    if state.plan().is_awaiting_approval() {
+        return ProgramStatusReport::blocked(
+            ProgramStatusKind::Permission,
+            "Plan ready for review",
+        );
+    }
+    match state.unseen_turn_outcome() {
+        Some(TurnOutcome::Failed(message)) => ProgramStatusReport::error(message),
+        Some(TurnOutcome::Completed) => ProgramStatusReport::done(),
+        Some(TurnOutcome::Cancelled) | None => ProgramStatusReport::idle(),
+    }
 }
 
-fn sync_tui_status(
-    terminal: &mut TerminalSession,
-    herdr: &HerdrHandle,
-    session: &TuiRuntimeSession,
-    state: &TuiState,
-    session_reported: &mut bool,
-) {
-    if !*session_reported && (session.resumed || session.is_metadata_written()) {
-        let start_source = if session.resumed {
-            HerdrSessionStartSource::Resume
-        } else {
-            HerdrSessionStartSource::Startup
-        };
-        herdr.report_session(HerdrSessionInfo::for_tui(
-            &session.metadata.session_id,
-            session.session_dir(),
-            start_source,
+fn derive_tui_program_resume(session: &TuiRuntimeSession) -> ProgramResumeReport {
+    if session.resumed || session.is_metadata_written() {
+        ProgramResumeReport::for_tui_session(
             session.flag_overrides(),
-        ));
-        *session_reported = true;
+            &session.metadata.session_id,
+            session.workspace_root(),
+        )
+    } else {
+        ProgramResumeReport::for_tui_new(session.flag_overrides(), session.workspace_root())
     }
-    let lifecycle = TuiLifecycleStatus::derive(state);
-    terminal.report_program_status(lifecycle.to_program_status());
-    let (herdr_state, message) = lifecycle.into_herdr();
-    herdr.report_state(herdr_state, message);
+}
+
+fn sync_tui_status(terminal: &mut TerminalSession, session: &TuiRuntimeSession, state: &TuiState) {
+    terminal.report_program_resume(derive_tui_program_resume(session));
+    terminal.report_program_status(derive_tui_program_status(state));
 }
 
 pub(crate) struct ControllerHost<'a> {
     pub(crate) preferences_store: &'a TuiPreferencesStore,
     pub(crate) input_history_store: &'a InputHistoryStore,
     pub(crate) provider_management: Option<&'a mut ProviderManagementService>,
-    pub(crate) herdr: HerdrHandle,
     pub(crate) allow_cross_workspace_resume: bool,
     pub(crate) update_notice: Option<&'a mut tokio::sync::watch::Receiver<Option<String>>>,
 }
@@ -448,7 +394,6 @@ pub(crate) async fn run_controller(
         preferences_store,
         input_history_store,
         mut provider_management,
-        herdr,
         allow_cross_workspace_resume,
         mut update_notice,
     } = host;
@@ -474,10 +419,6 @@ pub(crate) async fn run_controller(
         String,
         tokio::sync::broadcast::Receiver<merry::events::RuntimeEvent>,
     )> = None;
-    let mut herdr_session_reported = false;
-    if !session.resumed {
-        herdr.clear_session();
-    }
     let run_result: Result<ControllerExit, CliError> = async {
         state.update_subagent_activity(&session.subagent_activity.borrow().clone());
         state.sync_background_processes(session.handle().background_processes());
@@ -491,9 +432,9 @@ pub(crate) async fn run_controller(
         let mut refresh_interval = new_refresh_interval();
         refresh_interval.tick().await;
         render_once(terminal, &mut state)?;
-        sync_tui_status(terminal, &herdr, &session, &state, &mut herdr_session_reported);
+        sync_tui_status(terminal, &session, &state);
 
-        let mut exit_reason = ControllerExit::Quit;
+        let mut exit_reason = ControllerExit::TerminalClosed;
         loop {
             tokio::select! {
                 Some(result) = background_tasks.join_next(), if !background_tasks.is_empty() => {
@@ -525,7 +466,7 @@ pub(crate) async fn run_controller(
                             Some(view) => state.open_permission_review_view(view),
                             None => state.dismiss_permission_review(),
                         }
-                        sync_tui_status(terminal, &herdr, &session, &state, &mut herdr_session_reported);
+                        sync_tui_status(terminal, &session, &state);
                         state_changed = true;
                     }
                     let had_feedback = state.clipboard_feedback().is_some();
@@ -605,6 +546,7 @@ pub(crate) async fn run_controller(
                         {
                             project_local_effect(&effect, &mut state);
                             if needs_pre_dispatch_render(&effect) {
+                                terminal.report_program_status(derive_tui_program_status(&state));
                                 render_once(terminal, &mut state)?;
                             }
                             let providers = ProviderController {
@@ -655,7 +597,7 @@ pub(crate) async fn run_controller(
                         exit_reason = exit;
                         break;
                     }
-                    sync_tui_status(terminal, &herdr, &session, &state, &mut herdr_session_reported);
+                    sync_tui_status(terminal, &session, &state);
                     if !only_mouse_moves || active_hovered_link(&state) != hover_before {
                         render_once(terminal, &mut state)?;
                     }
@@ -717,7 +659,7 @@ pub(crate) async fn run_controller(
                                     .await;
                                 state.set_session_topic(session.metadata.topic.clone());
                             }
-                            sync_tui_status(terminal, &herdr, &session, &state, &mut herdr_session_reported);
+                            sync_tui_status(terminal, &session, &state);
                             if !stream_progress || !state.is_active_run() {
                                 render_once(terminal, &mut state)?;
                             }
@@ -770,7 +712,7 @@ pub(crate) async fn run_controller(
                             session.pending_permission_review_count(),
                         );
                     }
-                    sync_tui_status(terminal, &herdr, &session, &state, &mut herdr_session_reported);
+                    sync_tui_status(terminal, &session, &state);
                     render_once(terminal, &mut state)?;
                 }
                 completion = model_discovery_rx.recv() => {

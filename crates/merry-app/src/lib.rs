@@ -1,6 +1,6 @@
 //! Shared application configuration, provider management, session metadata,
-//! preferences, workspace trust, Herdr integration, and coding host wiring for
-//! Merry's CLI and TUI product surfaces.
+//! preferences, workspace trust, OSC 7501/7577 terminal protocols, and coding
+//! host wiring for Merry's CLI and TUI product surfaces.
 //!
 //! This crate sits strictly above [`merry`] and stays completely free of CLI
 //! argument parsing (`clap`) and terminal rendering (`ratatui`, `crossterm`,
@@ -10,10 +10,10 @@ pub mod apply_patch_argument;
 pub mod cli_error;
 pub mod coding;
 pub mod config;
-pub mod herdr;
 pub mod mcp_tools;
 pub mod permission_prompt;
 pub mod preferences;
+pub mod program_resume;
 pub mod program_status;
 pub mod provider_config;
 pub mod provider_management;

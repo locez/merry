@@ -627,6 +627,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn terminal_session_preserves_osc7577_on_drop_and_clears_only_explicitly() {
+        use crate::coding::TuiFlagOverrides;
+        use crate::program_resume::{ProgramResumeReport, ProgramResumeTracker};
+        use std::ffi::OsStr;
+        use std::path::Path;
+
+        let capture = OutputCapture::default();
+        let (mut session, _handle) =
+            TerminalSession::enter_virtual(VirtualTerminalConfig::new(80, 24), capture.sink())
+                .expect("virtual terminal should enter");
+        session.set_program_resume_for_test(ProgramResumeTracker::from_vars(
+            Some("xterm-ghostty"),
+            Some(OsStr::new("tok-drop-test")),
+        ));
+        let _ = capture.take_utf8();
+
+        session.report_program_resume(ProgramResumeReport::for_tui_new(
+            TuiFlagOverrides::default(),
+            Path::new("/repo"),
+        ));
+        let resume_bytes = capture.take_utf8();
+        assert!(
+            resume_bytes.starts_with("\x1b]7577;pid=") && resume_bytes.ends_with("\x1b\\"),
+            "expected signed OSC 7577 resume sequence, got {resume_bytes:?}"
+        );
+
+        // Involuntary drop (e.g., disconnect/SIGTERM) must NOT clear OSC 7577.
+        drop(session);
+        let drop_bytes = capture.take_utf8();
+        assert!(
+            !drop_bytes.contains("\x1b]7577;"),
+            "drop must preserve OSC 7577 resume record, got {drop_bytes:?}"
+        );
+
+        // Explicit voluntary clear DOES emit clear=1.
+        let capture2 = OutputCapture::default();
+        let (mut session2, _handle2) =
+            TerminalSession::enter_virtual(VirtualTerminalConfig::new(80, 24), capture2.sink())
+                .expect("virtual terminal should enter");
+        session2.set_program_resume_for_test(ProgramResumeTracker::from_vars(
+            Some("xterm-ghostty"),
+            Some(OsStr::new("tok-clear-test")),
+        ));
+        let _ = capture2.take_utf8();
+        session2.report_program_resume(ProgramResumeReport::for_tui_new(
+            TuiFlagOverrides::default(),
+            Path::new("/repo"),
+        ));
+        let _ = capture2.take_utf8();
+        session2.clear_program_resume();
+        let clear_bytes = capture2.take_utf8();
+        assert!(
+            clear_bytes.starts_with("\x1b]7577;pid=")
+                && clear_bytes.contains(":clear=1:mac=")
+                && clear_bytes.ends_with("\x1b\\"),
+            "expected signed OSC 7577 clear sequence, got {clear_bytes:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn virtual_terminal_delivers_vt_input_events_and_drains_queued_batches() {
         let capture = OutputCapture::default();
         let (mut session, handle) =

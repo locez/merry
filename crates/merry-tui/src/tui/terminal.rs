@@ -1,4 +1,5 @@
 use crate::{
+    program_resume::{ProgramResumeReport, ProgramResumeTracker},
     program_status::{ProgramStatusReport, ProgramStatusTracker},
     tui::{
         copy_controls::MAX_CLIPBOARD_BYTES,
@@ -276,6 +277,7 @@ enum TerminalTransport {
 pub struct TerminalSession {
     transport: TerminalTransport,
     program_status: ProgramStatusTracker,
+    program_resume: ProgramResumeTracker,
 }
 
 impl TerminalSession {
@@ -304,6 +306,7 @@ impl TerminalSession {
                 events: EventStream::new(),
             }),
             program_status: ProgramStatusTracker::for_tui_from_env(),
+            program_resume: ProgramResumeTracker::for_tui_from_env(),
         })
     }
 
@@ -319,6 +322,7 @@ impl TerminalSession {
             Self {
                 transport: TerminalTransport::Virtual(Box::new(virtual_transport)),
                 program_status: ProgramStatusTracker::new(emit_program_status),
+                program_resume: ProgramResumeTracker::disabled(),
             },
             handle,
         ))
@@ -414,6 +418,43 @@ impl TerminalSession {
                     .report(virtual_terminal.backend_mut(), report);
             }
         }
+    }
+
+    /// Emits a deduplicated OSC 7577 Program Resume Protocol report on the
+    /// active terminal stream when `OSC7577_TOKEN` was provided by the host.
+    pub(crate) fn report_program_resume(&mut self, report: ProgramResumeReport) {
+        match &mut self.transport {
+            TerminalTransport::Stdio(stdio) => {
+                self.program_resume
+                    .report(stdio.terminal.backend_mut(), report);
+            }
+            TerminalTransport::Virtual(virtual_terminal) => {
+                self.program_resume
+                    .report(virtual_terminal.backend_mut(), report);
+            }
+        }
+    }
+
+    /// Emits an OSC 7577 `clear=1` report on voluntary user exit or when
+    /// leaving a resumable session.
+    ///
+    /// Intentionally NOT invoked from [`Drop`], because signal termination
+    /// (`SIGTERM`/`SIGHUP`) or terminal disconnect must preserve the saved
+    /// resume record per the OSC 7577 specification.
+    pub(crate) fn clear_program_resume(&mut self) {
+        match &mut self.transport {
+            TerminalTransport::Stdio(stdio) => {
+                self.program_resume.clear(stdio.terminal.backend_mut());
+            }
+            TerminalTransport::Virtual(virtual_terminal) => {
+                self.program_resume.clear(virtual_terminal.backend_mut());
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_program_resume_for_test(&mut self, tracker: ProgramResumeTracker) {
+        self.program_resume = tracker;
     }
 }
 

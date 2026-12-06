@@ -1,7 +1,6 @@
 use crate::cli_error::{CliError, unexpected, usage_error};
 use crate::coding::{AutoFallback, PermissionMode, SandboxMode};
 use crate::config::{MerryConfig, TuiUiConfig, XdgPaths};
-use crate::herdr::{HerdrHandle, HerdrReporter, HerdrState};
 use crate::program_status::{ProgramStatusKind, ProgramStatusReport};
 use crate::provider_management::ProviderManagementService;
 use crate::workspace_trust::{self, TrustWorkspace, WorkspaceLaunch};
@@ -110,13 +109,11 @@ async fn open_workspace(
     terminal: &mut TerminalSession,
     launch: WorkspaceLaunch,
     theme: &TuiTheme,
-    herdr: &HerdrReporter,
 ) -> Result<Option<workspace_trust::ResolvedWorkspace>, CliError> {
     match launch {
         WorkspaceLaunch::Ready(workspace) => Ok(Some(workspace)),
         WorkspaceLaunch::Ask(pending) => {
             let message = "Waiting for workspace trust confirmation";
-            herdr.report_state(HerdrState::Blocked, Some(message.to_owned()));
             terminal.report_program_status(ProgramStatusReport::blocked(
                 ProgramStatusKind::Permission,
                 message,
@@ -171,10 +168,7 @@ pub struct DesktopRunOptions<'a> {
 }
 
 pub async fn run(options: DesktopRunOptions<'_>) -> Result<(), CliError> {
-    let herdr = HerdrReporter::from_env();
-    let result = run_with_herdr(options, &herdr).await;
-    herdr.release().await;
-    result
+    run_desktop_session(options).await
 }
 
 /// Runs Merry's interactive TUI on an already-initialized [`TerminalSession`]
@@ -241,6 +235,7 @@ pub async fn run_with_config(
         None;
     loop {
         if matches!(selection, SessionPickerSelection::Quit) {
+            terminal.clear_program_resume();
             return Ok(());
         }
         let session = match runtime::start_tui_runtime_session_with_config(
@@ -307,7 +302,6 @@ pub async fn run_with_config(
                 preferences_store: &preferences_store,
                 input_history_store: &input_history_store,
                 provider_management: None,
-                herdr: HerdrHandle::disabled(),
                 allow_cross_workspace_resume: false,
                 update_notice: None,
             },
@@ -323,8 +317,13 @@ pub async fn run_with_config(
         current_picker_brand = preferences.brand_mark.unwrap_or(ui.brand_mark);
 
         match exit {
-            controller::ControllerExit::Quit => return Ok(()),
+            controller::ControllerExit::Quit => {
+                terminal.clear_program_resume();
+                return Ok(());
+            }
+            controller::ControllerExit::TerminalClosed => return Ok(()),
             controller::ControllerExit::NewSession => {
+                terminal.clear_program_resume();
                 terminal.report_program_status(ProgramStatusReport::idle());
                 announce_new_session = true;
                 selection = SessionPickerSelection::New;
@@ -338,10 +337,7 @@ pub async fn run_with_config(
     }
 }
 
-async fn run_with_herdr(
-    options: DesktopRunOptions<'_>,
-    herdr: &HerdrReporter,
-) -> Result<(), CliError> {
+async fn run_desktop_session(options: DesktopRunOptions<'_>) -> Result<(), CliError> {
     let DesktopRunOptions {
         merry_config,
         launch_mode,
@@ -397,8 +393,7 @@ async fn run_with_herdr(
             });
         }
     };
-    let Some(workspace) = open_workspace(&mut terminal, launch, &startup_theme, herdr).await?
-    else {
+    let Some(workspace) = open_workspace(&mut terminal, launch, &startup_theme).await? else {
         return Ok(());
     };
     let mut workspace_root = workspace.root;
@@ -408,7 +403,6 @@ async fn run_with_herdr(
     );
     if !provider_setup::has_runtime_selection(active_config.as_ref(), &preferences) {
         let message = "Waiting for provider setup";
-        herdr.report_state(HerdrState::Blocked, Some(message.to_owned()));
         terminal.report_program_status(ProgramStatusReport::blocked(
             ProgramStatusKind::Auth,
             message,
@@ -447,7 +441,6 @@ async fn run_with_herdr(
             let opts = session_picker::SessionPickerLaunchOptions::new(current_picker_brand, true);
             pick_session_idle(
                 &mut terminal,
-                herdr,
                 &session_store,
                 &workspace_root,
                 &current_picker_theme,
@@ -464,6 +457,7 @@ async fn run_with_herdr(
         None;
     loop {
         if matches!(selection, SessionPickerSelection::Quit) {
+            terminal.clear_program_resume();
             return Ok(());
         }
         let effective_sandbox =
@@ -494,9 +488,7 @@ async fn run_with_herdr(
             .map_err(unexpected)?;
             let feedback = match prepared {
                 Ok(launch) => {
-                    match open_workspace(&mut terminal, launch, &current_picker_theme, herdr)
-                        .await?
-                    {
+                    match open_workspace(&mut terminal, launch, &current_picker_theme).await? {
                         Some(next) => {
                             metadata.workspace_root = next.root.clone();
                             workspace_root = next.root;
@@ -518,7 +510,6 @@ async fn run_with_herdr(
                 opts.feedback = Some(feedback);
                 selection = pick_session_idle(
                     &mut terminal,
-                    herdr,
                     &session_store,
                     &workspace_root,
                     &current_picker_theme,
@@ -563,7 +554,6 @@ async fn run_with_herdr(
                 });
                 selection = pick_session_idle(
                     &mut terminal,
-                    herdr,
                     &session_store,
                     &workspace_root,
                     &current_picker_theme,
@@ -601,7 +591,6 @@ async fn run_with_herdr(
                 preferences_store: &preferences_store,
                 input_history_store: &input_history_store,
                 provider_management: Some(&mut provider_management),
-                herdr: herdr.handle(),
                 allow_cross_workspace_resume: true,
                 update_notice: update_notice.as_mut(),
             },
@@ -624,17 +613,18 @@ async fn run_with_herdr(
         current_picker_brand = preferences.brand_mark.unwrap_or(ui_config.brand_mark);
 
         match exit {
-            controller::ControllerExit::Quit => return Ok(()),
+            controller::ControllerExit::Quit => {
+                terminal.clear_program_resume();
+                return Ok(());
+            }
+            controller::ControllerExit::TerminalClosed => return Ok(()),
             controller::ControllerExit::NewSession => {
-                herdr.clear_session();
-                herdr.report_state(HerdrState::Idle, None);
+                terminal.clear_program_resume();
                 terminal.report_program_status(ProgramStatusReport::idle());
                 announce_new_session = true;
                 selection = SessionPickerSelection::New;
             }
             controller::ControllerExit::SwitchSession(metadata) => {
-                herdr.clear_session();
-                herdr.report_state(HerdrState::Idle, None);
                 terminal.report_program_status(ProgramStatusReport::idle());
                 announce_new_session = false;
                 selection = SessionPickerSelection::Resume(metadata);
@@ -645,14 +635,12 @@ async fn run_with_herdr(
 
 async fn pick_session_idle(
     terminal: &mut TerminalSession,
-    herdr: &HerdrReporter,
     store: &TuiSessionStore,
     workspace_root: &std::path::Path,
     theme: &TuiTheme,
     options: session_picker::SessionPickerLaunchOptions,
 ) -> Result<SessionPickerSelection, CliError> {
-    herdr.clear_session();
-    herdr.report_state(HerdrState::Idle, None);
+    terminal.clear_program_resume();
     terminal.report_program_status(ProgramStatusReport::idle());
     session_picker::pick_session(terminal, store, workspace_root, theme, options).await
 }

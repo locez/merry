@@ -1,7 +1,7 @@
 use crate::cli_error::{CliError, unexpected};
 use crate::coding::ActionProcessBackendOptions;
 use crate::config::{self, EffectiveLogSettings, MerryConfig, XdgPaths};
-use crate::herdr::HERDR_ISOLATED_ENV_VARS;
+use crate::program_resume::OSC7577_ISOLATED_ENV_VARS;
 use merry::coding::MemoryLayout;
 use merry::paths::{HostPathPolicy, user_home_dir};
 use merry::permissions::{CapabilityPolicy, HostIntegration};
@@ -108,8 +108,8 @@ pub fn main_reasoning_effort(
 
 fn action_process_env_isolation() -> ProcessEnvIsolation {
     ProcessEnvIsolation::default()
-        .extend_removed_vars(HERDR_ISOLATED_ENV_VARS.into_iter().map(OsString::from))
-        .expect("static Herdr environment variable names are valid")
+        .extend_removed_vars(OSC7577_ISOLATED_ENV_VARS.into_iter().map(OsString::from))
+        .expect("static OSC 7577 environment variable names are valid")
 }
 
 /// Builds the action backend inputs that need no asynchronous discovery.
@@ -702,9 +702,9 @@ api_key_file = "secrets/anthropic.key"
     }
 
     #[test]
-    fn action_process_backend_options_isolate_herdr_environment_variables() {
+    fn action_process_backend_options_isolate_osc7577_token_environment_variable() {
         let isolation = super::action_process_env_isolation();
-        for var in crate::herdr::HERDR_ISOLATED_ENV_VARS {
+        for var in crate::program_resume::OSC7577_ISOLATED_ENV_VARS {
             assert!(
                 isolation.is_explicitly_removed(std::ffi::OsStr::new(var)),
                 "expected {var} to be stripped from child process environments"
@@ -714,8 +714,8 @@ api_key_file = "secrets/anthropic.key"
         let options = action_process_backend_options(None, &[])
             .expect("options should build")
             .with_environment_overrides([(
-                std::ffi::OsString::from("HERDR_ENV"),
-                std::ffi::OsString::from("1"),
+                std::ffi::OsString::from(crate::program_resume::OSC7577_TOKEN_ENV_VAR),
+                std::ffi::OsString::from("secret-token"),
             )]);
         assert!(
             merry::process::LocalProcessBackend::new(
@@ -724,7 +724,7 @@ api_key_file = "secrets/anthropic.key"
                 options,
             )
             .is_err(),
-            "backend should enforce Herdr env isolation"
+            "backend should enforce OSC 7577 token env isolation"
         );
     }
 

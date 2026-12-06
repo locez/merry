@@ -144,12 +144,23 @@ const fn format_osc7501_clear() -> &'static str {
 
 /// Returns whether the current `TERM` environment variable supports OSC
 /// sequences (disabled for `TERM=dumb`).
-fn is_terminal_env_supported() -> bool {
+pub(crate) fn is_terminal_env_supported() -> bool {
     is_term_supported(env::var("TERM").ok().as_deref())
 }
 
-fn is_term_supported(term: Option<&str>) -> bool {
+pub(crate) fn is_term_supported(term: Option<&str>) -> bool {
     !term.is_some_and(|value| value.trim().eq_ignore_ascii_case("dumb"))
+}
+
+/// Formats a concise single-line permission approval summary for OSC 7501
+/// `blocked` status messages.
+#[must_use]
+pub fn format_permission_blocked_message(command: &str) -> String {
+    let Some(compact) = sanitize_message(command) else {
+        return "Waiting for permission approval".to_owned();
+    };
+    sanitize_message(&format!("Approval needed: {compact}"))
+        .unwrap_or_else(|| "Waiting for permission approval".to_owned())
 }
 
 /// Strips control characters, collapses whitespace into single spaces, and

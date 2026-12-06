@@ -714,10 +714,6 @@ impl TuiRuntimeSession {
         self.metadata_written
     }
 
-    pub(crate) fn session_dir(&self) -> PathBuf {
-        self.session_store.session_dir(&self.metadata.session_id)
-    }
-
     pub(crate) fn session_store(&self) -> &TuiSessionStore {
         &self.session_store
     }

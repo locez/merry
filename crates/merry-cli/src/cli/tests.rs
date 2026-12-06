@@ -309,7 +309,7 @@ fn cli_value_enum_spellings_match_tui_config_spellings() {
 }
 
 #[test]
-fn herdr_tui_resume_argv_round_trips_through_cli_parser() {
+fn osc7577_tui_argv_round_trips_through_cli_parser() {
     use crate::coding::{AutoFallback, PermissionMode, SandboxMode};
 
     let session_id = merry::events::SessionId::new("sess-123").expect("valid session id");
@@ -318,8 +318,16 @@ fn herdr_tui_resume_argv_round_trips_through_cli_parser() {
         permission_mode: Some(PermissionMode::Auto),
         auto_fallback: Some(AutoFallback::Deny),
     };
-    let argv = crate::herdr::build_tui_resume_argv(flags, &session_id);
-    let parsed = Cli::try_parse_from(&argv).expect("resume argv should parse cleanly");
+
+    let launch_argv = merry_app::program_resume::build_tui_launch_argv(flags);
+    let parsed_launch = Cli::try_parse_from(&launch_argv).expect("launch argv should parse");
+    assert_eq!(parsed_launch.sandbox_mode(), SandboxMode::Off);
+    assert_eq!(parsed_launch.permission_mode(), PermissionMode::Auto);
+    assert_eq!(parsed_launch.auto_fallback(), AutoFallback::Deny);
+    assert!(parsed_launch.command.is_none());
+
+    let resume_argv = merry_app::program_resume::build_tui_resume_argv(flags, &session_id);
+    let parsed = Cli::try_parse_from(&resume_argv).expect("resume argv should parse cleanly");
     assert_eq!(parsed.sandbox_mode(), SandboxMode::Off);
     assert_eq!(parsed.permission_mode(), PermissionMode::Auto);
     assert_eq!(parsed.auto_fallback(), AutoFallback::Deny);

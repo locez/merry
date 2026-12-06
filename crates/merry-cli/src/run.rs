@@ -10,7 +10,6 @@ use crate::{
     },
     config::{EnvProviderConfig, MerryConfig, XdgPaths},
     headless_review::{HeadlessPermissionReviewer, ReviewInputChannel},
-    herdr::{HerdrReporter, HerdrSessionInfo, HerdrSessionStartSource, HerdrState},
     mcp_tools::{discover_configured_mcp_tools, write_startup_warnings},
     preferences::{
         TuiPreferences, resolve_effective_auto_fallback, resolve_effective_permission_mode,
@@ -337,9 +336,8 @@ pub(crate) async fn run(
     explicit_flags: ExplicitCliFlags,
     trust_workspace: Option<TrustWorkspace>,
 ) -> Result<RunExitStatus, CliError> {
-    let herdr = HerdrReporter::from_env();
     let program_status = ProgramStatusHandle::for_stderr_tty();
-    let result = run_with_herdr(
+    let result = run_with_status(
         RunOptions {
             args,
             merry_config,
@@ -349,7 +347,6 @@ pub(crate) async fn run(
             explicit_flags,
             trust_workspace,
         },
-        &herdr,
         &program_status,
     )
     .await;
@@ -369,13 +366,11 @@ pub(crate) async fn run(
             }
         }
     }
-    herdr.release().await;
     result
 }
 
-async fn run_with_herdr(
+async fn run_with_status(
     options: RunOptions<'_>,
-    herdr: &HerdrReporter,
     program_status: &ProgramStatusHandle,
 ) -> Result<RunExitStatus, CliError> {
     let RunOptions {
@@ -415,7 +410,6 @@ async fn run_with_herdr(
         workspace_trust::WorkspaceLaunch::Ready(workspace) => workspace,
         workspace_trust::WorkspaceLaunch::Ask(pending) => {
             let message = "Waiting for workspace trust confirmation";
-            herdr.report_state(HerdrState::Blocked, Some(message.to_owned()));
             program_status.report(ProgramStatusReport::blocked(
                 ProgramStatusKind::Permission,
                 message,
@@ -537,7 +531,6 @@ async fn run_with_herdr(
         workspace_writable: workspace.writable,
     };
     let headless_reviewer = HeadlessPermissionReviewer::new()
-        .with_herdr(herdr.handle())
         .with_program_status(program_status.clone())
         .with_workspace_persistence(
             workspace_permissions_store,
@@ -593,17 +586,6 @@ async fn run_with_herdr(
         final_output_contract,
     )?;
     let session_handle = coding_session.handle();
-    let start_source = match &session {
-        RunSession::New(_) => HerdrSessionStartSource::Startup,
-        RunSession::Resumed(_) => HerdrSessionStartSource::Resume,
-    };
-    let session_dir = session_store.sessions_dir().join(session.id().as_str());
-    herdr.report_session(HerdrSessionInfo::without_resume(
-        session.id(),
-        session_dir,
-        start_source,
-    ));
-    herdr.report_state(HerdrState::Working, None);
     program_status.report(ProgramStatusReport::working());
     let review_task = headless_reviewer.start(review_input_channel_for_task(&args.task));
     let run_cancellation = CancellationToken::new();
