@@ -168,6 +168,15 @@ impl MerryConfig {
         self.raw.global.profile.as_deref()
     }
 
+    /// Returns whether background update checks are enabled for interactive
+    /// sessions (defaults to `true` when `[updates]` is omitted).
+    pub fn update_check_enabled(&self) -> bool {
+        self.raw
+            .updates
+            .as_ref()
+            .is_none_or(|updates| updates.check)
+    }
+
     /// Resolves Merry's unified host path policy without reading secrets.
     ///
     /// Configured skill roots stay writable, Merry's config directory
@@ -670,6 +679,7 @@ struct MerryConfigToml {
     #[serde(default)]
     global: GlobalToml,
     cli: Option<CliToml>,
+    updates: Option<UpdatesToml>,
     permissions: Option<PermissionsToml>,
     browser: Option<BrowserToml>,
     runtime: Option<RuntimeToml>,
@@ -686,6 +696,13 @@ struct MerryConfigToml {
 #[serde(deny_unknown_fields)]
 struct GlobalToml {
     profile: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct UpdatesToml {
+    #[serde(default = "default_true")]
+    check: bool,
 }
 
 #[derive(Deserialize)]

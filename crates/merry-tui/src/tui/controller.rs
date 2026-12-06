@@ -435,6 +435,7 @@ pub(crate) struct ControllerHost<'a> {
     pub(crate) provider_management: Option<&'a mut ProviderManagementService>,
     pub(crate) herdr: HerdrHandle,
     pub(crate) allow_cross_workspace_resume: bool,
+    pub(crate) update_notice: Option<&'a mut tokio::sync::watch::Receiver<Option<String>>>,
 }
 
 pub(crate) async fn run_controller(
@@ -449,6 +450,7 @@ pub(crate) async fn run_controller(
         mut provider_management,
         herdr,
         allow_cross_workspace_resume,
+        mut update_notice,
     } = host;
     let mut projector = TuiProjector::default();
     let mut background_tasks = JoinSet::new();
@@ -482,6 +484,9 @@ pub(crate) async fn run_controller(
         state.sync_active_permission_grants(session.active_permission_grants());
         state.sync_saved_workspace_permissions(session.saved_workspace_permissions().clone());
         state.set_workspace_read_only_sandbox(session.is_workspace_read_only_sandbox());
+        if let Some(rx) = update_notice.as_deref_mut() {
+            state.set_available_update(rx.borrow_and_update().clone());
+        }
         state.warm_completion_paths_in_background(&mut background_tasks);
         let mut refresh_interval = new_refresh_interval();
         refresh_interval.tick().await;
@@ -730,6 +735,17 @@ pub(crate) async fn run_controller(
                         }
                     }
                 }
+                update_event = recv_update_notice(update_notice.as_deref_mut()), if update_notice.is_some() => {
+                    match update_event {
+                        Some(version) => {
+                            state.set_available_update(version);
+                            render_once(terminal, &mut state)?;
+                        }
+                        None => {
+                            update_notice = None;
+                        }
+                    }
+                }
                 activity = session.subagent_activity.changed(), if subagent_activity_open => {
                     match activity {
                         Ok(()) => {
@@ -899,6 +915,14 @@ fn needs_refresh(state: &TuiState) -> bool {
         || state.has_active_timeline_scroll_animation()
         || state.clipboard_feedback().is_some()
         || state.text_selection_is_autoscrolling()
+}
+
+async fn recv_update_notice(
+    rx: Option<&mut tokio::sync::watch::Receiver<Option<String>>>,
+) -> Option<Option<String>> {
+    let rx = rx?;
+    rx.changed().await.ok()?;
+    Some(rx.borrow_and_update().clone())
 }
 
 async fn recv_subagent_live_event(

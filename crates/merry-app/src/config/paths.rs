@@ -151,6 +151,10 @@ impl XdgPaths {
     pub fn model_catalog_cache_dir(&self) -> PathBuf {
         self.state_dir.join("model-catalogs")
     }
+
+    pub fn update_check_file(&self) -> PathBuf {
+        self.state_dir.join("update-check.json")
+    }
 }
 
 #[cfg(any(test, feature = "test-utils"))]

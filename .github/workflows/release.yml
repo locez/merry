@@ -121,7 +121,7 @@ jobs:
         shell: bash
         run: |
           ulimit -n 8192 || true
-          cargo zigbuild --locked --release -p merry-cli --features web --target "${{ matrix.target }}"
+          cargo zigbuild --locked --release -p merry-cli --features web,self-update --target "${{ matrix.target }}"
           file "target/${{ matrix.target }}/release/merry"
 
       - name: Build release binary (macOS)
@@ -135,14 +135,14 @@ jobs:
           else
             export CMAKE_OSX_ARCHITECTURES=arm64
           fi
-          cargo build --locked --release -p merry-cli --features web --target "${{ matrix.target }}"
+          cargo build --locked --release -p merry-cli --features web,self-update --target "${{ matrix.target }}"
           file "target/${{ matrix.target }}/release/merry"
 
       - name: Build release binary (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          cargo build --locked --release -p merry-cli --features web --target "${{ matrix.target }}"
+          cargo build --locked --release -p merry-cli --features web,self-update --target "${{ matrix.target }}"
 
       - name: Package Unix archive
         if: matrix.archive == 'tar.gz'

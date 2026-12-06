@@ -157,8 +157,8 @@ impl CliProviderOverrideArgs {
 #[derive(Debug, Parser)]
 #[command(
     name = "merry",
-    about = "Rust-first agent runtime with a streaming terminal interface.",
-    disable_version_flag = true
+    version,
+    about = "Rust-first agent runtime with a streaming terminal interface."
 )]
 pub(crate) struct Cli {
     #[arg(
@@ -305,6 +305,8 @@ pub(crate) enum CliCommand {
     Cmd(crate::cmd::Args),
     #[command(about = "Print a shell completion script for merry to stdout")]
     Completions(crate::completions::Args),
+    #[command(about = "Check for and install Merry CLI updates")]
+    Update(crate::update::Args),
 }
 
 pub(crate) fn root_usage() -> String {

@@ -2321,17 +2321,22 @@ dependencies = [
 name = "merry-cli"
 version = "0.1.4"
 dependencies = [
+ "axum",
  "clap",
  "clap_complete",
+ "flate2",
  "futures-util",
  "libc",
  "merry",
  "merry-app",
  "merry-tui",
+ "reqwest",
  "rustix",
  "schemars",
+ "semver",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -2339,6 +2344,7 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "zip",
 ]
 
 [[package]]

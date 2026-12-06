@@ -146,6 +146,43 @@ fn existing_subcommands_still_parse_after_tui_entrypoint() {
 
     let cmd = Cli::try_parse_from(["merry", "cmd", "list files"]).expect("cmd parses");
     assert!(matches!(cmd.command, Some(CliCommand::Cmd(_))));
+
+    let update = Cli::try_parse_from(["merry", "update"]).expect("update parses");
+    assert!(!update.is_product_surface());
+    match update.command {
+        Some(CliCommand::Update(args)) => {
+            assert!(!args.check);
+            assert!(args.version.is_none());
+            assert!(!args.force);
+        }
+        other => panic!("expected Update subcommand, got {other:?}"),
+    }
+
+    let update_flags = Cli::try_parse_from([
+        "merry",
+        "update",
+        "--check",
+        "--version",
+        "v0.2.0",
+        "--force",
+    ])
+    .expect("update with flags parses");
+    match update_flags.command {
+        Some(CliCommand::Update(args)) => {
+            assert!(args.check);
+            assert_eq!(args.version.as_deref(), Some("v0.2.0"));
+            assert!(args.force);
+        }
+        other => panic!("expected Update subcommand, got {other:?}"),
+    }
+
+    let version_err = Cli::try_parse_from(["merry", "--version"])
+        .expect_err("--version should trigger clap DisplayVersion");
+    assert_eq!(version_err.kind(), clap::error::ErrorKind::DisplayVersion);
+    assert!(
+        version_err.to_string().contains(env!("CARGO_PKG_VERSION")),
+        "{version_err}"
+    );
 }
 
 #[test]

@@ -310,6 +310,19 @@ fn render_status(frame: &mut Frame<'_>, state: &TuiState, region: Rect) {
                 semantic_style(state, SemanticColor::TextSecondary).patch(bg_style)
             };
             spans.push(Span::styled(state.interaction_status_text(), text_style));
+            if !state.is_commenting()
+                && state.history_search_status().is_none()
+                && let Some(version) = state.available_update()
+            {
+                spans.push(Span::styled(
+                    " · ",
+                    semantic_style(state, SemanticColor::Muted).patch(bg_style),
+                ));
+                spans.push(Span::styled(
+                    format!("update {version} (merry update)"),
+                    semantic_style(state, SemanticColor::Focus).patch(bg_style),
+                ));
+            }
         }
         let fitted = truncate_status_spans(spans, usize::from(text_width));
         frame.render_widget(

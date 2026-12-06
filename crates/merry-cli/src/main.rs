@@ -10,6 +10,7 @@ mod observability;
 mod run;
 #[cfg(test)]
 mod testing;
+mod update;
 
 use merry_app::{
     cli_error, coding, config, herdr, mcp_tools, permission_prompt, preferences, program_status,
@@ -27,6 +28,7 @@ use runtime_config::{effective_log_settings, validate_loaded_config};
 
 fn main() -> CliExit {
     merry::process::maybe_run_sandbox_helper();
+    update::cleanup_stale_binary();
 
     let argv = env::args_os().collect::<Vec<_>>();
     let mut cli = match Cli::try_parse_from(argv.clone()) {
@@ -34,10 +36,14 @@ fn main() -> CliExit {
         Err(error) => return CliExit::Clap(error),
     };
 
-    // Completion scripts come straight from the clap definition; they must
-    // print even when no config exists yet or the current one fails to load.
+    // Completion scripts and `merry update` do not depend on `config.toml`
+    // loading cleanly so users can still generate completions or upgrade when
+    // no config exists yet or an older config fails validation.
     if let Some(cli::CliCommand::Completions(args)) = &cli.command {
         return completions::print_completions(args.shell);
+    }
+    if let Some(cli::CliCommand::Update(args)) = &cli.command {
+        return update::run_cli(args);
     }
 
     let config_paths = match XdgPaths::from_env() {

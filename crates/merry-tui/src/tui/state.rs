@@ -124,6 +124,7 @@ pub(crate) struct TuiState {
     workspace_read_only_sandbox: bool,
     plan: PlanUiState,
     comments: comments::CommentSession,
+    available_update: Option<String>,
 }
 
 /// Explicit timeline jump target owned by detached review mode.
@@ -233,7 +234,16 @@ impl TuiState {
             workspace_read_only_sandbox: false,
             plan: PlanUiState::default(),
             comments: comments::CommentSession::default(),
+            available_update: None,
         }
+    }
+
+    pub(crate) fn available_update(&self) -> Option<&str> {
+        self.available_update.as_deref()
+    }
+
+    pub(crate) fn set_available_update(&mut self, version: Option<String>) {
+        self.available_update = version;
     }
 
     pub(crate) fn active_permission_grants(&self) -> &merry::permissions::ActivePermissionGrants {

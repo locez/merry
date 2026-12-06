@@ -20,33 +20,40 @@ pub(crate) async fn run(
         None | Some(CliCommand::Resume(_)) | Some(CliCommand::Run(_))
     )
     .then(|| tokio::task::spawn_blocking(merry::profiles::cleanup_orphaned_worktrees_default));
+    let mut update_check = if matches!(cli.command, None | Some(CliCommand::Resume(_))) {
+        crate::update::start_tui_update_check(merry_config.as_ref())
+    } else {
+        crate::update::BackgroundUpdateCheck::disabled()
+    };
 
     let exit = match cli.command {
         None => map_result(
-            merry_tui::run_desktop(
-                merry_config.as_ref(),
-                LaunchMode::New,
+            merry_tui::run_desktop(merry_tui::DesktopRunOptions {
+                merry_config: merry_config.as_ref(),
+                launch_mode: LaunchMode::New,
                 sandbox_mode,
                 permission_mode,
                 auto_fallback,
-                explicit_flags,
+                flag_overrides: explicit_flags,
                 trust_workspace,
-            )
+                update_notice: update_check.take_receiver(),
+            })
             .await,
             cli::root_usage,
         ),
         Some(CliCommand::Resume(args)) => map_result(
             match resolve_resume_launch_mode(args) {
                 Ok(mode) => {
-                    merry_tui::run_desktop(
-                        merry_config.as_ref(),
-                        mode,
+                    merry_tui::run_desktop(merry_tui::DesktopRunOptions {
+                        merry_config: merry_config.as_ref(),
+                        launch_mode: mode,
                         sandbox_mode,
                         permission_mode,
                         auto_fallback,
-                        explicit_flags,
+                        flag_overrides: explicit_flags,
                         trust_workspace,
-                    )
+                        update_notice: update_check.take_receiver(),
+                    })
                     .await
                 }
                 Err(error) => Err(error),
@@ -68,10 +75,13 @@ pub(crate) async fn run(
         Some(CliCommand::Cmd(args)) => {
             map_result(cmd::run(&args, merry_config.as_ref()).await, cli::cmd_usage)
         }
-        // `main` answers this before loading config; kept here so the route
+        // `main` answers these before loading config; kept here so the route
         // stays total if that short-circuit ever moves.
         Some(CliCommand::Completions(args)) => crate::completions::print_completions(args.shell),
+        Some(CliCommand::Update(args)) => crate::update::run_cli_async(&args).await,
     };
+
+    update_check.shutdown().await;
 
     if let Some(gc_handle) = worktree_gc {
         match tokio::time::timeout(std::time::Duration::from_secs(2), gc_handle).await {

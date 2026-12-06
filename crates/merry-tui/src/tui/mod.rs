@@ -158,39 +158,21 @@ async fn resolve_direct_resume_selection(
     Ok(SessionPickerSelection::Resume(metadata))
 }
 
-struct TuiRunOptions<'a> {
-    merry_config: Option<&'a MerryConfig>,
-    launch_mode: LaunchMode,
-    sandbox_mode: SandboxMode,
-    permission_mode: PermissionMode,
-    auto_fallback: AutoFallback,
-    flag_overrides: TuiFlagOverrides,
-    trust_workspace: Option<TrustWorkspace>,
+/// Launch parameters for Merry's desktop interactive TUI (`run_desktop`).
+pub struct DesktopRunOptions<'a> {
+    pub merry_config: Option<&'a MerryConfig>,
+    pub launch_mode: LaunchMode,
+    pub sandbox_mode: SandboxMode,
+    pub permission_mode: PermissionMode,
+    pub auto_fallback: AutoFallback,
+    pub flag_overrides: TuiFlagOverrides,
+    pub trust_workspace: Option<TrustWorkspace>,
+    pub update_notice: Option<tokio::sync::watch::Receiver<Option<String>>>,
 }
 
-pub async fn run(
-    merry_config: Option<&MerryConfig>,
-    launch_mode: LaunchMode,
-    sandbox_mode: SandboxMode,
-    permission_mode: PermissionMode,
-    auto_fallback: AutoFallback,
-    flag_overrides: TuiFlagOverrides,
-    trust_workspace: Option<TrustWorkspace>,
-) -> Result<(), CliError> {
+pub async fn run(options: DesktopRunOptions<'_>) -> Result<(), CliError> {
     let herdr = HerdrReporter::from_env();
-    let result = run_with_herdr(
-        TuiRunOptions {
-            merry_config,
-            launch_mode,
-            sandbox_mode,
-            permission_mode,
-            auto_fallback,
-            flag_overrides,
-            trust_workspace,
-        },
-        &herdr,
-    )
-    .await;
+    let result = run_with_herdr(options, &herdr).await;
     herdr.release().await;
     result
 }
@@ -327,6 +309,7 @@ pub async fn run_with_config(
                 provider_management: None,
                 herdr: HerdrHandle::disabled(),
                 allow_cross_workspace_resume: false,
+                update_notice: None,
             },
         )
         .await?;
@@ -355,8 +338,11 @@ pub async fn run_with_config(
     }
 }
 
-async fn run_with_herdr(options: TuiRunOptions<'_>, herdr: &HerdrReporter) -> Result<(), CliError> {
-    let TuiRunOptions {
+async fn run_with_herdr(
+    options: DesktopRunOptions<'_>,
+    herdr: &HerdrReporter,
+) -> Result<(), CliError> {
+    let DesktopRunOptions {
         merry_config,
         launch_mode,
         sandbox_mode,
@@ -364,6 +350,7 @@ async fn run_with_herdr(options: TuiRunOptions<'_>, herdr: &HerdrReporter) -> Re
         auto_fallback,
         flag_overrides,
         trust_workspace,
+        mut update_notice,
     } = options;
     let ui_config = merry_config
         .map(MerryConfig::tui_config)
@@ -616,6 +603,7 @@ async fn run_with_herdr(options: TuiRunOptions<'_>, herdr: &HerdrReporter) -> Re
                 provider_management: Some(&mut provider_management),
                 herdr: herdr.handle(),
                 allow_cross_workspace_resume: true,
+                update_notice: update_notice.as_mut(),
             },
         )
         .await?;

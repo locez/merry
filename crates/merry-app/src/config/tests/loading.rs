@@ -298,6 +298,7 @@ fn example_config_toml_matches_current_schema_and_resolves_user_defaults() {
         .expect("example config should be present");
 
     assert_eq!(config.profile(), Some("default"));
+    assert!(config.update_check_enabled());
     assert_eq!(
         config.cli_defaults().expect("example cli defaults"),
         CliDefaults::new(None, Some(PermissionMode::Auto), Some(AutoFallback::Ask),),
@@ -699,5 +700,30 @@ fn parses_browser_allow_local_with_default_true_and_rejects_unknown_keys() {
         &paths,
     )
     .expect_err("unknown [browser] key must be rejected");
+    assert!(err.to_string().contains("unknown field"), "{err}");
+}
+
+#[test]
+fn parses_updates_check_with_default_true_and_rejects_unknown_keys() {
+    let paths = XdgPaths::from_parts(home(), None, None);
+    assert_eq!(
+        paths.update_check_file(),
+        PathBuf::from("/home/alice/.local/state/merry/update-check.json")
+    );
+
+    let default_cfg = MerryConfig::load_optional_from_text(Some("[global]\n"), &paths)
+        .expect("config should parse")
+        .expect("config should exist");
+    assert!(default_cfg.update_check_enabled());
+
+    let disabled_cfg =
+        MerryConfig::load_optional_from_text(Some("[updates]\ncheck = false\n"), &paths)
+            .expect("config should parse")
+            .expect("config should exist");
+    assert!(!disabled_cfg.update_check_enabled());
+
+    let err =
+        MerryConfig::load_optional_from_text(Some("[updates]\ncheck = true\nextra = 1\n"), &paths)
+            .expect_err("unknown [updates] key must be rejected");
     assert!(err.to_string().contains("unknown field"), "{err}");
 }

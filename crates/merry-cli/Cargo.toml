@@ -31,27 +31,36 @@ bundled-sqlite = ["merry/bundled-sqlite", "merry-app/bundled-sqlite", "merry-tui
 # Recommended for interactive local-shell coding; without it, shell wrappers fail closed to explicit review.
 bash-ast = ["merry/bash-ast", "merry-app/bash-ast", "merry-tui/bash-ast"]
 web = ["merry-tui/web"]
+# Built-in `merry update` self-updater and 24-hour TUI update check (opt-in; enabled in official release builds).
+self-update = ["dep:flate2", "dep:reqwest", "dep:semver", "dep:sha2", "dep:tempfile", "dep:zip"]
 
 [dependencies]
 clap.workspace = true
 clap_complete.workspace = true
+flate2 = { workspace = true, optional = true }
 merry = { path = "../merry", version = "0.1.4", default-features = false, features = ["openai-compatible", "anthropic", "mcp"] }
 merry-app = { path = "../merry-app", version = "0.1.4", default-features = false }
 merry-tui = { path = "../merry-tui", version = "0.1.4", default-features = false }
+reqwest = { workspace = true, optional = true }
 schemars.workspace = true
+semver = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
+sha2 = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-std", "io-util", "net", "process", "signal"] }
 tokio-util.workspace = true
 tracing.workspace = true
 tracing-appender.workspace = true
 tracing-subscriber.workspace = true
+zip = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
 [dev-dependencies]
+axum.workspace = true
 futures-util.workspace = true
 merry-app = { path = "../merry-app", version = "0.1.4", default-features = false, features = ["test-utils"] }
 tempfile.workspace = true

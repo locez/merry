@@ -34,7 +34,7 @@ pub use merry_app::config::{
 pub use merry_app::program_status::{ProgramStatusKind, ProgramStatusReport, ProgramStatusTracker};
 pub use session::TuiSession;
 pub use tui::{
-    LaunchMode,
+    DesktopRunOptions, LaunchMode,
     config::{RunnerProcessBackend, TuiConfig, TuiProcessConfig, TuiProviderConfig},
     run as run_desktop, run_with_config as run,
     terminal::{ColorSupport, TerminalSession},

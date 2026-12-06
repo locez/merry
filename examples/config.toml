@@ -43,6 +43,13 @@ profile = "default"
 permission_mode = "auto"
 auto_fallback = "ask"
 
+[updates]
+# Periodically check for newer Merry releases in the interactive TUI (at most
+# once every 24 hours, cached under $XDG_STATE_HOME/merry/update-check.json).
+# Applies only to builds compiled with `--features self-update` (such as
+# official prebuilt releases). Set `MERRY_NO_UPDATE_CHECK=1` to disable via env.
+check = true
+
 [permissions]
 # Global config is user-trusted. readonly_paths and readwrite_paths add trees
 # outside the workspace, on top of the built-in baseline. deny_paths and paths

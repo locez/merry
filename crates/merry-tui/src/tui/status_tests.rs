@@ -331,3 +331,28 @@ fn header_with_topic_and_abbreviated_workspace_keeps_model_range_aligned() {
         ))
     );
 }
+
+#[test]
+fn idle_status_bar_renders_available_update_notice_and_truncates_on_narrow_width() {
+    let mut state = TuiState::new(
+        PathBuf::from("/repo"),
+        "gpt-5.4".to_owned(),
+        Keymap::default(),
+        TuiTheme::default(),
+    );
+    state.set_available_update(Some("v0.2.0".to_owned()));
+
+    let wide = crate::tui::render::render_to_text(&state, 120, 20);
+    let wide_status = wide.lines().last().expect("status line");
+    assert!(
+        wide_status.contains("update v0.2.0 (merry update)"),
+        "wide idle status bar should display the update hint: {wide_status:?}"
+    );
+
+    let narrow = crate::tui::render::render_to_text(&state, 44, 20);
+    let narrow_status = narrow.lines().last().expect("narrow status line");
+    assert!(
+        narrow_status.contains("Ready"),
+        "narrow status bar should preserve Ready: {narrow_status:?}"
+    );
+}
