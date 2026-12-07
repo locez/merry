@@ -657,3 +657,260 @@ async fn dropping_outer_stream_drops_blocked_provider_stream() {
         .expect("dropping the consumer should drop the provider stream")
         .expect("drop notification sender should remain valid");
 }
+
+fn fast_retry_policy(max_attempts: usize) -> ModelRetryPolicy {
+    ModelRetryPolicy::new(
+        true,
+        max_attempts,
+        Duration::from_millis(1),
+        Duration::from_millis(1),
+        Duration::from_millis(200),
+        false,
+    )
+    .expect("valid retry policy")
+}
+
+async fn collect_retrying_with_events(
+    inner: AttemptScriptProvider,
+    policy: ModelRetryPolicy,
+) -> (
+    Vec<Result<ModelEvent, ModelError>>,
+    Vec<super::ModelRetryEvent>,
+) {
+    let retrying = RetryingModelProvider::new(Arc::new(inner), policy);
+    let (sender, mut receiver) = mpsc::channel(16);
+    let events = retrying
+        .stream_model_with_retry_events(
+            request(),
+            RetryModelStreamContext::new(ModelStreamContext::default()).with_retry_events(sender),
+        )
+        .await
+        .expect("retry stream setup should succeed")
+        .collect::<Vec<_>>()
+        .await;
+    let mut retry_events = Vec::new();
+    while let Ok(event) = receiver.try_recv() {
+        retry_events.push(event);
+    }
+    (events, retry_events)
+}
+
+#[tokio::test]
+async fn retrying_provider_retries_empty_stop_after_reasoning_and_recovers() {
+    let progress = ModelEvent::OutputProgress {
+        progress: Some(crate::ModelOutputProgress::new(6, Duration::ZERO)),
+    };
+    let inner = AttemptScriptProvider::new(vec![
+        vec![
+            Ok(ModelEvent::Started),
+            Ok(ModelEvent::ReasoningTextDelta {
+                delta: "thinking before empty stop".to_owned(),
+            }),
+            Ok(progress.clone()),
+            Ok(ModelEvent::Completed {
+                response: ModelResponse::new(Vec::new(), FinishReason::Stop, None)
+                    .with_reasoning(Some("thinking before empty stop".to_owned())),
+            }),
+        ],
+        vec![
+            Ok(ModelEvent::Started),
+            Ok(ModelEvent::OutputTextDelta {
+                delta: "recovered".to_owned(),
+            }),
+            Ok(completed("recovered")),
+        ],
+    ]);
+
+    let (events, retry_events) =
+        collect_retrying_with_events(inner.clone(), fast_retry_policy(3)).await;
+    let events = events
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .expect("empty stop retry should recover");
+
+    assert_eq!(inner.attempts_remaining(), 0);
+    assert_eq!(
+        events,
+        vec![
+            ModelEvent::Started,
+            ModelEvent::ReasoningTextDelta {
+                delta: "thinking before empty stop".to_owned(),
+            },
+            progress,
+            ModelEvent::OutputProgress { progress: None },
+            ModelEvent::OutputTextDelta {
+                delta: "recovered".to_owned(),
+            },
+            completed("recovered"),
+        ]
+    );
+    assert!(retry_events.iter().any(|event| matches!(
+        event,
+        super::ModelRetryEvent::RetryScheduled {
+            attempt: 1,
+            next_attempt: 2,
+            error_kind: ProviderErrorKind::Unavailable,
+            ..
+        }
+    )));
+}
+
+#[tokio::test]
+async fn retrying_provider_retries_blank_text_stop_and_recovers() {
+    let inner = AttemptScriptProvider::new(vec![
+        vec![
+            Ok(ModelEvent::Started),
+            Ok(ModelEvent::OutputTextDelta {
+                delta: " \n\t".to_owned(),
+            }),
+            Ok(completed(" \n\t")),
+        ],
+        vec![
+            Ok(ModelEvent::Started),
+            Ok(ModelEvent::OutputTextDelta {
+                delta: "answer".to_owned(),
+            }),
+            Ok(completed("answer")),
+        ],
+    ]);
+
+    let (events, retry_events) =
+        collect_retrying_with_events(inner.clone(), fast_retry_policy(2)).await;
+    let events = events
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .expect("blank stop retry should recover");
+
+    assert_eq!(inner.attempts_remaining(), 0);
+    assert_eq!(events.last(), Some(&completed("answer")));
+    assert!(retry_events.iter().any(|event| matches!(
+        event,
+        super::ModelRetryEvent::RetryScheduled {
+            attempt: 1,
+            next_attempt: 2,
+            error_kind: ProviderErrorKind::Unavailable,
+            ..
+        }
+    )));
+}
+
+#[tokio::test]
+async fn retrying_provider_forwards_empty_stop_when_retries_exhausted() {
+    let empty_with_usage = ModelResponse::new(
+        Vec::new(),
+        FinishReason::Stop,
+        Some(crate::Usage::new(10, 4)),
+    )
+    .with_reasoning(Some("only thinking".to_owned()));
+    let inner = AttemptScriptProvider::new(vec![
+        vec![
+            Ok(ModelEvent::Started),
+            Ok(ModelEvent::Completed {
+                response: empty_with_usage.clone(),
+            }),
+        ],
+        vec![
+            Ok(ModelEvent::Started),
+            Ok(ModelEvent::Completed {
+                response: empty_with_usage.clone(),
+            }),
+        ],
+    ]);
+
+    let (events, retry_events) =
+        collect_retrying_with_events(inner.clone(), fast_retry_policy(2)).await;
+    let events = events
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .expect("exhausted empty stop should forward final completion");
+
+    assert_eq!(inner.attempts_remaining(), 0);
+    assert_eq!(
+        events,
+        vec![
+            ModelEvent::Started,
+            ModelEvent::Completed {
+                response: empty_with_usage,
+            },
+        ]
+    );
+    assert!(retry_events.iter().any(|event| matches!(
+        event,
+        super::ModelRetryEvent::RetryExhausted {
+            attempts_run: 2,
+            max_attempts: 2,
+            error_kind: ProviderErrorKind::Unavailable,
+        }
+    )));
+}
+
+#[tokio::test]
+async fn retrying_provider_does_not_retry_empty_stop_after_streamed_tool_call() {
+    let call = crate::ModelToolCall::new(
+        crate::ModelToolCallId::new("call_mixed").expect("valid call id"),
+        merry_core::ToolName::new("lookup").expect("valid tool name"),
+        crate::ToolArguments::try_from(serde_json::json!({})).expect("valid arguments"),
+    );
+    let inner = AttemptScriptProvider::new(vec![
+        vec![
+            Ok(ModelEvent::Started),
+            Ok(ModelEvent::ToolCallRequested { call: call.clone() }),
+            Ok(ModelEvent::Completed {
+                response: ModelResponse::new(Vec::new(), FinishReason::Stop, None),
+            }),
+        ],
+        vec![Ok(completed("must not run"))],
+    ]);
+
+    let (events, retry_events) =
+        collect_retrying_with_events(inner.clone(), fast_retry_policy(2)).await;
+    let events = events
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .expect("mixed stop should forward directly for runtime rejection");
+
+    assert_eq!(inner.attempts_remaining(), 1);
+    assert_eq!(
+        events.last(),
+        Some(&ModelEvent::Completed {
+            response: ModelResponse::new(Vec::new(), FinishReason::Stop, None),
+        })
+    );
+    assert!(!retry_events.iter().any(|event| matches!(
+        event,
+        super::ModelRetryEvent::RetryScheduled { .. }
+            | super::ModelRetryEvent::RetryExhausted { .. }
+    )));
+}
+
+#[tokio::test]
+async fn retrying_provider_does_not_retry_empty_stop_after_visible_text_delta() {
+    let empty_stop = ModelEvent::Completed {
+        response: ModelResponse::new(Vec::new(), FinishReason::Stop, None),
+    };
+    let inner = AttemptScriptProvider::new(vec![
+        vec![
+            Ok(ModelEvent::Started),
+            Ok(ModelEvent::OutputTextDelta {
+                delta: "already visible".to_owned(),
+            }),
+            Ok(empty_stop.clone()),
+        ],
+        vec![Ok(completed("must not replay"))],
+    ]);
+
+    let (events, retry_events) =
+        collect_retrying_with_events(inner.clone(), fast_retry_policy(2)).await;
+    let events = events
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .expect("empty stop after visible text should forward directly");
+
+    assert_eq!(inner.attempts_remaining(), 1);
+    assert_eq!(events.last(), Some(&empty_stop));
+    assert!(!retry_events.iter().any(|event| matches!(
+        event,
+        super::ModelRetryEvent::RetryScheduled { .. }
+            | super::ModelRetryEvent::RetryExhausted { .. }
+    )));
+}

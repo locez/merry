@@ -55,6 +55,7 @@ pub(super) async fn consume_model_stream(
     let mut commentary_text = String::new();
     let mut output_rate = OutputRateTracker::default();
     let mut streamed_tool_calls: Vec<PendingToolCall> = Vec::new();
+    let mut saw_reasoning = false;
 
     loop {
         let item = wait_for_model_stream_item(
@@ -72,6 +73,7 @@ pub(super) async fn consume_model_stream(
                 commentary_text.clear();
                 streamed_tool_calls.clear();
                 output_rate = OutputRateTracker::default();
+                saw_reasoning = false;
                 continue;
             }
             ModelStreamPoll::Cancelled => {
@@ -97,11 +99,14 @@ pub(super) async fn consume_model_stream(
                 tracing::debug!(category = "started", "runtime model stream event received");
             }
             Some(Ok(ModelEvent::ReasoningTextDelta { delta })) => {
-                if !delta.is_empty()
-                    && !send_reasoning_output_delta_event(inner, sender, token, delta).await
-                {
-                    cancel_model_turn(inner, sender, turn_id).await;
-                    return;
+                if !delta.is_empty() {
+                    if !delta.trim().is_empty() {
+                        saw_reasoning = true;
+                    }
+                    if !send_reasoning_output_delta_event(inner, sender, token, delta).await {
+                        cancel_model_turn(inner, sender, turn_id).await;
+                        return;
+                    }
                 }
             }
             Some(Ok(ModelEvent::OutputTextDelta { delta })) => {
@@ -175,22 +180,25 @@ pub(super) async fn consume_model_stream(
                             return;
                         }
 
-                        let [ModelOutput::Text { text }] = response.outputs() else {
-                            let diagnostic = diagnostic_from_text(
-                                "model_output_unsupported",
-                                "model stop output must contain exactly one text item",
-                            );
-                            fail_model_turn(inner, sender, token, turn_id, diagnostic).await;
-                            return;
+                        let text = match response.outputs() {
+                            [ModelOutput::Text { text }] if !text.trim().is_empty() => text,
+                            outputs => {
+                                let message = match outputs {
+                                    [ModelOutput::Text { .. }] => {
+                                        "model stop output text must not be blank"
+                                    }
+                                    [] if reasoning.is_some() || saw_reasoning => {
+                                        "model stopped after reasoning without returning any text output"
+                                    }
+                                    [] => "model stopped without returning any text output",
+                                    _ => "model stop output must contain exactly one text item",
+                                };
+                                let diagnostic =
+                                    diagnostic_from_text("model_output_unsupported", message);
+                                fail_model_turn(inner, sender, token, turn_id, diagnostic).await;
+                                return;
+                            }
                         };
-                        if text.trim().is_empty() {
-                            let diagnostic = diagnostic_from_text(
-                                "model_output_unsupported",
-                                "model stop output text must not be blank",
-                            );
-                            fail_model_turn(inner, sender, token, turn_id, diagnostic).await;
-                            return;
-                        }
 
                         if !send_assistant_text_output_completed_events(
                             inner,

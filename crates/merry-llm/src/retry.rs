@@ -1,8 +1,9 @@
 //! Provider-neutral retry policy and wrapper.
 
 use crate::{
-    ModelCapabilities, ModelError, ModelEvent, ModelEventStream, ModelProvider,
-    ModelProviderFuture, ModelRequest, ModelStreamContext, ProviderErrorKind,
+    FinishReason, ModelCapabilities, ModelError, ModelEvent, ModelEventStream, ModelOutput,
+    ModelProvider, ModelProviderFuture, ModelRequest, ModelResponse, ModelStreamContext,
+    ProviderErrorKind,
 };
 use futures_util::{StreamExt, stream};
 use merry_core::ProviderName;
@@ -140,8 +141,8 @@ impl ModelRetryPolicy {
         )
     }
 
-    fn retry_delay(self, error: &ModelError, retry_index: usize) -> Duration {
-        if let Some(retry_after) = error.retry_after() {
+    fn retry_delay(self, retry_after: Option<Duration>, retry_index: usize) -> Duration {
+        if let Some(retry_after) = retry_after {
             return retry_after.min(self.max_delay);
         }
 
@@ -360,7 +361,10 @@ async fn run_retry_stream(
 
         let mut observed_progress = false;
         let mut committed = false;
-        let error = match setup {
+        let mut sent_attempt_events = false;
+        let mut saw_tool_call = false;
+        let mut saw_non_blank_text = false;
+        let retry_outcome = match setup {
             Ok(mut stream) => loop {
                 let item = tokio::select! {
                     biased;
@@ -374,9 +378,24 @@ async fn run_retry_stream(
 
                 match item {
                     Some(Ok(ModelEvent::Started)) => {}
+                    Some(Ok(ModelEvent::Completed { response }))
+                        if !saw_tool_call
+                            && !saw_non_blank_text
+                            && policy.can_retry()
+                            && is_empty_stop_response(&response) =>
+                    {
+                        break RetryAttemptFailure::EmptyStop { response };
+                    }
                     Some(Ok(event)) => {
                         observed_progress |= matches!(event, ModelEvent::OutputProgress { .. });
                         committed |= commits_output(&event);
+                        saw_tool_call |= matches!(event, ModelEvent::ToolCallRequested { .. });
+                        if let ModelEvent::OutputTextDelta { delta } = &event
+                            && !delta.trim().is_empty()
+                        {
+                            saw_non_blank_text = true;
+                        }
+                        sent_attempt_events = true;
                         let completed = matches!(event, ModelEvent::Completed { .. });
                         if !send_stream_item(&sender, &token, Ok(event)).await {
                             send_cancelled_if_open(&sender);
@@ -390,7 +409,7 @@ async fn run_retry_stream(
                         let _ = send_stream_item(&sender, &token, Err(error)).await;
                         return;
                     }
-                    Some(Err(error)) => break error,
+                    Some(Err(error)) => break RetryAttemptFailure::Error(error),
                     None if committed => {
                         let _ = send_stream_item(
                             &sender,
@@ -400,17 +419,20 @@ async fn run_retry_stream(
                         .await;
                         return;
                     }
-                    None => break model_stream_ended_before_completion(),
+                    None => {
+                        break RetryAttemptFailure::Error(model_stream_ended_before_completion());
+                    }
                 }
             },
-            Err(error) => error,
+            Err(error) => RetryAttemptFailure::Error(error),
         };
 
         // When the failed attempt already streamed items onto `sender`, wait for
         // the consumer to drain them before emitting `RetryScheduled` or
         // `RetryExhausted` on the side-band retry channel. That keeps partial
-        // deltas from the failed attempt strictly ordered before the reset.
-        if committed && policy.can_retry() && policy.is_retryable(&error) {
+        // reasoning/text deltas from the failed attempt strictly ordered before
+        // the reset.
+        if sent_attempt_events && retry_outcome.is_retryable(policy) {
             tokio::select! {
                 biased;
                 () = token.cancelled() => {
@@ -426,8 +448,9 @@ async fn run_retry_stream(
             }
         }
 
-        let Some(delay) = retry_delay(policy, &context, started, attempt, &error).await else {
-            let _ = send_stream_item(&sender, &token, Err(error)).await;
+        let Some(delay) = retry_delay(policy, &context, started, attempt, &retry_outcome).await
+        else {
+            let _ = send_stream_item(&sender, &token, retry_outcome.into_stream_item()).await;
             return;
         };
 
@@ -456,33 +479,70 @@ async fn run_retry_stream(
     }
 }
 
+enum RetryAttemptFailure {
+    Error(ModelError),
+    EmptyStop { response: ModelResponse },
+}
+
+impl RetryAttemptFailure {
+    fn error_kind(&self) -> ProviderErrorKind {
+        match self {
+            Self::Error(error) => error.kind(),
+            Self::EmptyStop { .. } => ProviderErrorKind::Unavailable,
+        }
+    }
+
+    fn retry_after(&self) -> Option<Duration> {
+        match self {
+            Self::Error(error) => error.retry_after(),
+            Self::EmptyStop { .. } => None,
+        }
+    }
+
+    fn is_retryable(&self, policy: ModelRetryPolicy) -> bool {
+        match self {
+            Self::Error(error) => policy.is_retryable(error),
+            Self::EmptyStop { .. } => policy.can_retry(),
+        }
+    }
+
+    fn into_stream_item(self) -> Result<ModelEvent, ModelError> {
+        match self {
+            Self::Error(error) => Err(error),
+            Self::EmptyStop { response } => Ok(ModelEvent::Completed { response }),
+        }
+    }
+}
+
 async fn retry_delay(
     policy: ModelRetryPolicy,
     context: &RetryModelStreamContext,
     started: Instant,
     attempt: usize,
-    error: &ModelError,
+    failure: &RetryAttemptFailure,
 ) -> Option<Duration> {
-    if !policy.is_retryable(error) || attempt >= policy.max_attempts {
-        if policy.is_retryable(error) {
+    let retryable = failure.is_retryable(policy);
+    let error_kind = failure.error_kind();
+    if !retryable || attempt >= policy.max_attempts {
+        if retryable {
             context
                 .emit(ModelRetryEvent::RetryExhausted {
                     attempts_run: attempt,
                     max_attempts: policy.max_attempts,
-                    error_kind: error.kind(),
+                    error_kind,
                 })
                 .await;
         }
         return None;
     }
 
-    let delay = policy.retry_delay(error, attempt);
+    let delay = policy.retry_delay(failure.retry_after(), attempt);
     if started.elapsed().saturating_add(delay) > policy.max_elapsed {
         context
             .emit(ModelRetryEvent::RetryExhausted {
                 attempts_run: attempt,
                 max_attempts: policy.max_attempts,
-                error_kind: error.kind(),
+                error_kind,
             })
             .await;
         return None;
@@ -494,10 +554,25 @@ async fn retry_delay(
             next_attempt: attempt + 1,
             max_attempts: policy.max_attempts,
             delay,
-            error_kind: error.kind(),
+            error_kind,
         })
         .await;
     Some(delay)
+}
+
+/// Reasoning-capable models (especially on OpenAI-compatible servers such as
+/// vLLM) occasionally finish with `FinishReason::Stop` after emitting only
+/// reasoning or whitespace. Nothing has been committed or executed yet, so
+/// these empty stop responses are safe to retry under the turn's retry policy.
+fn is_empty_stop_response(response: &ModelResponse) -> bool {
+    if response.finish_reason() != FinishReason::Stop {
+        return false;
+    }
+    match response.outputs() {
+        [] => true,
+        [ModelOutput::Text { text }] => text.trim().is_empty(),
+        _ => false,
+    }
 }
 
 fn commits_output(event: &ModelEvent) -> bool {

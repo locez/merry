@@ -234,3 +234,62 @@ async fn provider_stop_with_blank_text_fails_turn_without_poisoning_next_step() 
     );
     assert_no_failed(&next_events);
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn provider_stop_with_empty_outputs_reports_specific_diagnostics() {
+    let provider = ScriptedModelProvider::new(vec![
+        vec![Ok(completed_outputs_event(Vec::new(), FinishReason::Stop))],
+        vec![
+            Ok(ModelEvent::ReasoningTextDelta {
+                delta: "thinking only".to_owned(),
+            }),
+            Ok(ModelEvent::Completed {
+                response: merry_llm::ModelResponse::new(Vec::new(), FinishReason::Stop, None)
+                    .with_reasoning(Some("thinking only".to_owned())),
+            }),
+        ],
+        vec![
+            Ok(ModelEvent::ReasoningTextDelta {
+                delta: "streamed thinking without response reasoning".to_owned(),
+            }),
+            Ok(completed_outputs_event(Vec::new(), FinishReason::Stop)),
+        ],
+        vec![Ok(completed_text_event("recovered"))],
+    ]);
+    let runtime = runtime_with_scripted_provider("provider-stop-empty-outputs", provider);
+
+    for (prompt, expected_message) in [
+        (
+            "Return empty stop.",
+            "model stopped without returning any text output",
+        ),
+        (
+            "Return reasoning-only stop.",
+            "model stopped after reasoning without returning any text output",
+        ),
+        (
+            "Return streamed-reasoning-only stop.",
+            "model stopped after reasoning without returning any text output",
+        ),
+    ] {
+        let events = collect_step(&runtime, prompt).await;
+        let diagnostic = events
+            .iter()
+            .find_map(|event| match &event.payload {
+                RuntimeJournalPayload::Failed { diagnostic } => Some(diagnostic),
+                _ => None,
+            })
+            .expect("empty stop should fail");
+        assert_eq!(diagnostic.code(), "model_output_unsupported");
+        assert_eq!(diagnostic.message(), expected_message);
+        assert_no_artifact_recorded(&events);
+        assert_no_completion(&events);
+    }
+
+    let recovered_events = collect_step(&runtime, "Try again.").await;
+    assert_eq!(
+        event_kind_names(&recovered_events),
+        ["StepStarted", "AssistantOutputRecorded", "StepCompleted"]
+    );
+    assert_no_failed(&recovered_events);
+}

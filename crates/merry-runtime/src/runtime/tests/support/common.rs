@@ -269,6 +269,7 @@ pub(in crate::runtime::tests) fn event_kind_names(
             RuntimeJournalPayload::Cancelled { .. } => "Cancelled",
             RuntimeJournalPayload::Failed { .. } => "Failed",
             RuntimeJournalPayload::AssistantOutputDelta { .. } => "AssistantOutputDelta",
+            RuntimeJournalPayload::ReasoningOutputDelta { .. } => "ReasoningOutputDelta",
             RuntimeJournalPayload::AssistantOutputRecorded { .. } => "AssistantOutputRecorded",
             RuntimeJournalPayload::ToolCallPending { .. } => "ToolCallPending",
             RuntimeJournalPayload::BridgeToolCallRequested { .. } => "BridgeToolCallRequested",
