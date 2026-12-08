@@ -2461,6 +2461,7 @@ dependencies = [
 name = "merry-provider-openai"
 version = "0.1.5"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.23.1",
  "futures-util",
  "merry-core",

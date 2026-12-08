@@ -23,6 +23,8 @@ pub use merry_llm::{
 pub use merry_provider_anthropic::{
     AnthropicProvider, AnthropicProviderConfig, AnthropicProviderError,
 };
+#[cfg(feature = "chatgpt-siwc-oauth")]
+pub use merry_provider_openai::siwc;
 #[cfg(feature = "openai-compatible")]
 pub use merry_provider_openai::{
     OpenAiAuth, OpenAiProtocol, OpenAiProvider, OpenAiProviderConfig, OpenAiProviderError,

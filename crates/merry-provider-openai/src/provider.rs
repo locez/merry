@@ -99,7 +99,9 @@ pub(crate) async fn resolve_bearer_token(
     }
 }
 
-fn build_http_client(policy: &HttpProxyPolicy) -> Result<reqwest::Client, OpenAiProviderError> {
+pub(crate) fn build_http_client_builder(
+    policy: &HttpProxyPolicy,
+) -> Result<reqwest::ClientBuilder, OpenAiProviderError> {
     let mut builder = reqwest::Client::builder();
     match policy {
         HttpProxyPolicy::SystemEnv => {}
@@ -119,7 +121,11 @@ fn build_http_client(policy: &HttpProxyPolicy) -> Result<reqwest::Client, OpenAi
             builder = builder.no_proxy().proxy(proxy);
         }
     }
-    builder.build().map_err(|error| {
+    Ok(builder)
+}
+
+fn build_http_client(policy: &HttpProxyPolicy) -> Result<reqwest::Client, OpenAiProviderError> {
+    build_http_client_builder(policy)?.build().map_err(|error| {
         OpenAiProviderError::invalid_config(format!(
             "failed to build HTTP client: {}",
             merry_core::redact_url_userinfo_in_text(&error.to_string())

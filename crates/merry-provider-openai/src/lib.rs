@@ -8,6 +8,8 @@ mod models;
 mod parse;
 mod provider;
 mod render;
+#[cfg(feature = "chatgpt-siwc-oauth")]
+pub mod siwc;
 mod siwc_error;
 mod tool_arguments;
 mod wire;

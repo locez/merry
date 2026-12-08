@@ -12,11 +12,13 @@ description = "OpenAI Responses and Chat Completions provider adapter for the Me
 
 [features]
 live-tests = []
+chatgpt-siwc-oauth = ["dep:aws-lc-rs", "tokio/net"]
 
 [lints]
 workspace = true
 
 [dependencies]
+aws-lc-rs = { workspace = true, optional = true }
 base64.workspace = true
 futures-util.workspace = true
 merry-core = { path = "../merry-core", version = "0.1.5" }

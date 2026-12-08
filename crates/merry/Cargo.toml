@@ -20,6 +20,7 @@ default = [
     "bash-ast",
 ]
 openai-compatible = ["dep:merry-provider-openai"]
+chatgpt-siwc-oauth = ["openai-compatible", "merry-provider-openai/chatgpt-siwc-oauth"]
 anthropic = ["dep:merry-provider-anthropic"]
 mcp = ["dep:merry-mcp"]
 # Pure-Rust PDF rendering and text extraction in `read_file` (`hayro`).
