@@ -150,7 +150,7 @@ pub(crate) fn verify_id_token_at(
         })?;
     if header.alg != "RS256" {
         return Err(SiwcError::InvalidIdToken {
-            reason: format!("unsupported JWT alg {:?}", header.alg),
+            reason: "unsupported JWT alg (expected RS256)".to_owned(),
         });
     }
 
@@ -255,7 +255,11 @@ fn decode_rsa_components(jwk: &JwkKey) -> Result<(Vec<u8>, Vec<u8>), SiwcError> 
         });
     }
 
-    let last_e = *e.last().expect("non-empty exponent");
+    let Some(&last_e) = e.last() else {
+        return Err(SiwcError::InvalidIdToken {
+            reason: "RSA public exponent must be non-empty".to_owned(),
+        });
+    };
     if last_e & 1 == 0 || (e.len() == 1 && e[0] < 3) {
         return Err(SiwcError::InvalidIdToken {
             reason: "RSA public exponent must be an odd integer >= 3".to_owned(),
@@ -296,7 +300,14 @@ fn validate_claims(
             reason: "JWT audience does not contain expected client_id".to_owned(),
         });
     }
-    if payload.aud.len() > 1 && payload.azp.as_deref() != Some(expected_client_id) {
+    if let Some(azp) = payload.azp.as_deref()
+        && azp != expected_client_id
+    {
+        return Err(SiwcError::InvalidIdToken {
+            reason: "JWT azp does not match expected client_id".to_owned(),
+        });
+    }
+    if payload.aud.len() > 1 && payload.azp.is_none() {
         return Err(SiwcError::InvalidIdToken {
             reason: "multi-audience JWT requires azp matching client_id".to_owned(),
         });

@@ -81,39 +81,52 @@ impl SiwcLoopbackServer {
     ) -> Result<LoopbackCallbackParams, SiwcError> {
         let listener = self.listener;
         let expected_state = expected_state.to_owned();
-        let deadline = tokio::time::Instant::now() + timeout;
         let mut connections: JoinSet<Option<LoopbackCallbackParams>> = JoinSet::new();
 
-        let result = loop {
-            tokio::select! {
-                biased;
-                () = cancel.cancelled() => {
-                    break Err(SiwcError::Cancelled);
-                }
-                () = tokio::time::sleep_until(deadline) => {
-                    break Err(SiwcError::TimedOut);
-                }
-                Some(joined) = connections.join_next(), if !connections.is_empty() => {
-                    if let Ok(Some(params)) = joined {
-                        break Ok(params);
+        let wait_fut = async {
+            loop {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => {
+                        break Err(SiwcError::Cancelled);
                     }
-                }
-                accepted = listener.accept(), if connections.len() < MAX_CONCURRENT_CONNECTIONS => {
-                    match accepted {
-                        Ok((stream, _peer)) => {
-                            let state = expected_state.clone();
-                            connections.spawn(async move {
-                                handle_connection(stream, &state).await
-                            });
+                    Some(joined) = connections.join_next(), if !connections.is_empty() => {
+                        if let Ok(Some(params)) = joined {
+                            break Ok(params);
                         }
-                        Err(error) => {
-                            break Err(SiwcError::LoopbackBind {
-                                reason: error.to_string(),
-                            });
+                    }
+                    accepted = listener.accept(), if connections.len() < MAX_CONCURRENT_CONNECTIONS => {
+                        match accepted {
+                            Ok((stream, _peer)) => {
+                                let state = expected_state.clone();
+                                connections.spawn(async move {
+                                    handle_connection(stream, &state).await
+                                });
+                            }
+                            Err(error)
+                                if matches!(
+                                    error.kind(),
+                                    io::ErrorKind::Interrupted
+                                        | io::ErrorKind::ConnectionAborted
+                                        | io::ErrorKind::ConnectionReset
+                                ) =>
+                            {
+                                continue;
+                            }
+                            Err(error) => {
+                                break Err(SiwcError::LoopbackBind {
+                                    reason: error.to_string(),
+                                });
+                            }
                         }
                     }
                 }
             }
+        };
+
+        let result = match tokio::time::timeout(timeout, wait_fut).await {
+            Ok(outcome) => outcome,
+            Err(_) => Err(SiwcError::TimedOut),
         };
 
         drop(listener);
@@ -212,7 +225,7 @@ async fn handle_connection(
         return None;
     }
 
-    let body = if let Some(error_code) = params.error.as_deref() {
+    let (status, body) = if let Some(error_code) = params.error.as_deref() {
         let detail = params
             .error_description
             .as_deref()
@@ -223,15 +236,29 @@ async fn handle_connection(
             html_escape(error_code),
             html_escape(detail)
         );
-        render_html_page("ChatGPT Sign-in Cancelled", &safe_message)
+        (
+            "200 OK",
+            render_html_page("ChatGPT Sign-in Cancelled", &safe_message),
+        )
+    } else if params.code.as_deref().is_none_or(|c| c.trim().is_empty()) {
+        (
+            "400 Bad Request",
+            render_html_page(
+                "Invalid Sign-in Callback",
+                "The sign-in callback is missing an authorization code. Return to Merry and try again.",
+            ),
+        )
     } else {
-        render_html_page(
-            "Signed in to Merry",
-            "Authentication callback received. You can close this tab and return to Merry.",
+        (
+            "200 OK",
+            render_html_page(
+                "Signed in to Merry",
+                "Authentication callback received. You can close this tab and return to Merry.",
+            ),
         )
     };
 
-    let _ = write_response(&mut stream, "200 OK", "text/html; charset=utf-8", &body).await;
+    let _ = write_response(&mut stream, status, "text/html; charset=utf-8", &body).await;
     Some(params)
 }
 
@@ -288,10 +315,15 @@ async fn write_response(
          {body}",
         body.len()
     );
-    stream.write_all(response.as_bytes()).await?;
-    stream.flush().await?;
-    let _ = stream.shutdown().await;
-    Ok(())
+    let write_fut = async {
+        stream.write_all(response.as_bytes()).await?;
+        stream.flush().await?;
+        let _ = stream.shutdown().await;
+        Ok(())
+    };
+    tokio::time::timeout(Duration::from_secs(5), write_fut)
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "loopback response write timed out"))?
 }
 
 fn render_html_page(title: &str, body_html_safe: &str) -> String {

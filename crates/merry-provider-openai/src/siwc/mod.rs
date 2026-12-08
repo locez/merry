@@ -161,6 +161,20 @@ pub enum SiwcError {
     Cancelled,
 }
 
+pub(crate) fn validate_registered_client_id(client_id: &str) -> Result<(), SiwcError> {
+    if client_id.trim().is_empty()
+        || client_id == DYNAMIC_AGENT_CLIENT_ID
+        || client_id
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err(SiwcError::InvalidConfig {
+            reason: "client_id must be a non-empty, non-dynamic identifier without whitespace or control characters".to_owned(),
+        });
+    }
+    Ok(())
+}
+
 fn validate_client_mode(mode: &SiwcClientMode) -> Result<(), SiwcError> {
     match mode {
         SiwcClientMode::Dynamic { agent_name_hint } => {
@@ -174,16 +188,7 @@ fn validate_client_mode(mode: &SiwcClientMode) -> Result<(), SiwcError> {
             }
         }
         SiwcClientMode::Static { client_id } => {
-            if client_id.trim().is_empty()
-                || client_id == DYNAMIC_AGENT_CLIENT_ID
-                || client_id
-                    .chars()
-                    .any(|ch| ch.is_control() || ch.is_whitespace())
-            {
-                return Err(SiwcError::InvalidConfig {
-                    reason: "static client_id must be a non-empty, non-dynamic identifier without whitespace or control characters".to_owned(),
-                });
-            }
+            validate_registered_client_id(client_id)?;
         }
     }
     Ok(())

@@ -348,6 +348,8 @@ fn id_token_rs256_verification_accepts_valid_and_rejects_invalid_cases() {
         // Multi-aud missing or wrong azp
         json!({ "iss": "https://auth.openai.com", "sub": "u", "aud": ["oaiapp_abc", "other"], "exp": now + 60, "nonce": "nonce-xyz" }),
         json!({ "iss": "https://auth.openai.com", "sub": "u", "aud": ["oaiapp_abc", "other"], "azp": "other", "exp": now + 60, "nonce": "nonce-xyz" }),
+        // Single-aud with mismatched azp (OIDC Core §3.1.3.7 Rule 5)
+        json!({ "iss": "https://auth.openai.com", "sub": "u", "aud": "oaiapp_abc", "azp": "other_client", "exp": now + 60, "nonce": "nonce-xyz" }),
     ];
     for payload in bad_payloads {
         let jwt = signer.sign_jwt(&header, &payload);
@@ -562,6 +564,47 @@ async fn oauth_full_flow_scope_checks_redaction_redirects_and_retries() {
                             &json!({ "error": "temporarily_unavailable" }),
                         );
                     }
+                    if req.body.contains("refresh_token=rt-wrong-sub") {
+                        let wrong_id = signer_for_server.sign_jwt(
+                            &json!({ "alg": "RS256", "kid": "k1" }),
+                            &json!({
+                                "iss": issuer,
+                                "sub": "user_2_imposter",
+                                "aud": "oaiapp_dyn",
+                                "exp": now + 3600
+                            }),
+                        );
+                        return MockHttpResponse::json(
+                            "200 OK",
+                            &json!({
+                                "access_token": "at-refreshed",
+                                "id_token": wrong_id,
+                                "expires_in": 3600
+                            }),
+                        );
+                    }
+                    if req.body.contains("refresh_token=rt-missing-scope") {
+                        return MockHttpResponse::json(
+                            "200 OK",
+                            &json!({
+                                "access_token": "at-refreshed",
+                                "scope": "openid email",
+                                "expires_in": 3600
+                            }),
+                        );
+                    }
+                    if req.body.contains("refresh_token=rt-expires-zero") {
+                        return MockHttpResponse::json(
+                            "200 OK",
+                            &json!({ "access_token": "at-refreshed", "expires_in": 0 }),
+                        );
+                    }
+                    if req.body.contains("refresh_token=rt-expires-overflow") {
+                        return MockHttpResponse::json(
+                            "200 OK",
+                            &json!({ "access_token": "at-refreshed", "expires_in": u64::MAX }),
+                        );
+                    }
                     MockHttpResponse::json(
                         "200 OK",
                         &json!({
@@ -755,25 +798,67 @@ async fn oauth_full_flow_scope_checks_redaction_redirects_and_retries() {
     ));
     assert_eq!(server.recorded.lock().await.len() - before, 1);
 
-    // Refresh success, terminal InvalidGrant, and Transient 503
+    // Invalid reauth client_id (dynamic sentinel / whitespace) rejected before browser launch
+    for bad_client_id in [DYNAMIC_AGENT_CLIENT_ID, "   ", "bad client"] {
+        assert!(matches!(
+            client.begin_authorization(
+                &discovery,
+                "http://127.0.0.1:1455/auth/callback",
+                "urn:uuid:11111111-1111-4111-8111-111111111111",
+                Some(ReauthHint {
+                    client_id: Some(bad_client_id.to_owned()),
+                    ..Default::default()
+                }),
+            ),
+            Err(SiwcError::InvalidConfig { .. })
+        ));
+    }
+
+    // Refresh success, terminal InvalidGrant, Transient 503, and OIDC/expires_in rejections
     let refreshed = client
-        .refresh_tokens(&discovery, "oaiapp_dyn", "rt-ok", &cancel)
+        .refresh_tokens(&discovery, "oaiapp_dyn", "rt-ok", "user_1", &cancel)
         .await
         .expect("refresh ok");
     assert_eq!(refreshed.access_token, "at-refreshed");
     assert!(!format!("{refreshed:?}").contains("at-refreshed"));
     assert!(matches!(
         client
-            .refresh_tokens(&discovery, "oaiapp_dyn", "rt-revoked", &cancel)
+            .refresh_tokens(&discovery, "oaiapp_dyn", "rt-revoked", "user_1", &cancel)
             .await,
         Err(SiwcError::InvalidGrant { ref code }) if code == "refresh_token_reused"
     ));
     assert!(matches!(
         client
-            .refresh_tokens(&discovery, "oaiapp_dyn", "rt-503", &cancel)
+            .refresh_tokens(&discovery, "oaiapp_dyn", "rt-503", "user_1", &cancel)
             .await,
         Err(SiwcError::Transient { .. })
     ));
+    assert!(matches!(
+        client
+            .refresh_tokens(&discovery, "oaiapp_dyn", "rt-wrong-sub", "user_1", &cancel)
+            .await,
+        Err(SiwcError::InvalidIdToken { .. })
+    ));
+    assert!(matches!(
+        client
+            .refresh_tokens(
+                &discovery,
+                "oaiapp_dyn",
+                "rt-missing-scope",
+                "user_1",
+                &cancel
+            )
+            .await,
+        Err(SiwcError::MissingPlanUsageScope)
+    ));
+    for bad_rt in ["rt-expires-zero", "rt-expires-overflow"] {
+        assert!(matches!(
+            client
+                .refresh_tokens(&discovery, "oaiapp_dyn", bad_rt, "user_1", &cancel)
+                .await,
+            Err(SiwcError::MalformedTokenResponse)
+        ));
+    }
 
     // Revocation retries on 502 then succeeds on 200
     client
@@ -849,12 +934,30 @@ async fn loopback_server_handles_fallback_preconnect_404_state_mismatch_xss_and_
     assert_eq!(params.state.as_deref(), Some(expected_state));
     assert_eq!(params.error.as_deref(), Some("access_denied"));
 
-    // 5. Cancellation closes port promptly
+    // 5. Matching state missing both `code` and `error` responds 400 Bad Request
+    let server_missing = SiwcLoopbackServer::bind()
+        .await
+        .expect("bind server_missing");
+    let missing_port = server_missing.port();
+    let wait_missing = tokio::spawn(server_missing.wait_for_callback(
+        "s-missing",
+        Duration::from_secs(10),
+        CancellationToken::new(),
+    ));
+    let resp_missing = send_raw_http(
+        missing_port,
+        "GET /auth/callback?state=s-missing HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+    )
+    .await;
+    assert!(resp_missing.starts_with("HTTP/1.1 400 Bad Request"));
+    assert!(resp_missing.contains("Invalid Sign-in Callback"));
+    let _ = wait_missing.await.expect("join missing");
+
+    // 6. Cancellation closes port promptly (also tolerates huge Duration without panic)
     let server2 = SiwcLoopbackServer::bind().await.expect("bind server2");
     let cancel2 = CancellationToken::new();
     let cancel2_clone = cancel2.clone();
-    let wait2 =
-        tokio::spawn(server2.wait_for_callback("s2", Duration::from_secs(30), cancel2_clone));
+    let wait2 = tokio::spawn(server2.wait_for_callback("s2", Duration::MAX, cancel2_clone));
     cancel2.cancel();
     assert!(matches!(
         wait2.await.expect("join cancel"),

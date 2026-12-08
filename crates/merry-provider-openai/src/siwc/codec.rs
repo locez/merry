@@ -1,7 +1,7 @@
 //! Pure RFC 3986 form encoding, callback query parsing, token validation, and
 //! bounded HTTP response body helpers for [`super::oauth`].
 
-use super::{PLAN_USAGE_SCOPE, PLAN_USAGE_SCOPES, SiwcError, oauth::LoopbackCallbackParams};
+use super::{PLAN_USAGE_SCOPE, SiwcError, oauth::LoopbackCallbackParams};
 use aws_lc_rs::rand;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -215,20 +215,10 @@ pub(super) fn validate_opaque_secret_token(token: &str) -> Result<(), SiwcError>
     Ok(())
 }
 
-pub(super) fn resolve_granted_scopes(
-    scope: Option<&str>,
-    default_on_omit: bool,
-) -> Result<Vec<String>, SiwcError> {
-    let Some(scope) = scope else {
-        return if default_on_omit {
-            Ok(PLAN_USAGE_SCOPES
-                .iter()
-                .map(|value| (*value).to_owned())
-                .collect())
-        } else {
-            Err(SiwcError::MissingPlanUsageScope)
-        };
-    };
+pub(super) fn resolve_granted_scopes(scope: &str) -> Result<Vec<String>, SiwcError> {
+    if scope.chars().any(char::is_control) {
+        return Err(SiwcError::MalformedTokenResponse);
+    }
     let scopes = scope
         .split(' ')
         .filter(|part| !part.is_empty())

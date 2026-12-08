@@ -679,6 +679,7 @@ impl ChatGptSiwcStore {
         };
         let issuer = reg.issuer.clone();
         let client_id = reg.client_id.clone();
+        let expected_subject = reg.subject.clone();
 
         // Step D: Execute rotating refresh request via cached discovery.
         let discovery = self
@@ -691,6 +692,7 @@ impl ChatGptSiwcStore {
                 &discovery,
                 &client_id,
                 &current_session.refresh_token,
+                &expected_subject,
                 cancel,
             )
             .await;

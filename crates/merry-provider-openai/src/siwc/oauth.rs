@@ -11,7 +11,7 @@ use super::{
         validate_opaque_secret_token,
     },
     id_token::{JwksDocument, VerifiedIdTokenClaims, current_unix_secs, verify_id_token},
-    validate_discovery_endpoint_url,
+    validate_discovery_endpoint_url, validate_registered_client_id,
 };
 use aws_lc_rs::digest;
 use base64::Engine as _;
@@ -27,15 +27,51 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const REVOCATION_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Validated OIDC discovery metadata for SIWC endpoints.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OidcDiscovery {
-    pub issuer: String,
-    pub authorization_endpoint: String,
-    pub token_endpoint: String,
-    pub jwks_uri: String,
+#[derive(Deserialize)]
+struct OidcDiscoveryWire {
+    issuer: String,
+    authorization_endpoint: String,
+    token_endpoint: String,
+    jwks_uri: String,
     #[serde(default)]
-    pub revocation_endpoint: Option<String>,
+    revocation_endpoint: Option<String>,
+}
+
+/// Validated OIDC discovery metadata for SIWC endpoints.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OidcDiscovery {
+    issuer: String,
+    authorization_endpoint: String,
+    token_endpoint: String,
+    jwks_uri: String,
+    revocation_endpoint: Option<String>,
+}
+
+impl OidcDiscovery {
+    #[must_use]
+    pub fn issuer(&self) -> &str {
+        &self.issuer
+    }
+
+    #[must_use]
+    pub fn authorization_endpoint(&self) -> &str {
+        &self.authorization_endpoint
+    }
+
+    #[must_use]
+    pub fn token_endpoint(&self) -> &str {
+        &self.token_endpoint
+    }
+
+    #[must_use]
+    pub fn jwks_uri(&self) -> &str {
+        &self.jwks_uri
+    }
+
+    #[must_use]
+    pub fn revocation_endpoint(&self) -> Option<&str> {
+        self.revocation_endpoint.as_deref()
+    }
 }
 
 /// Optional re-authorization hints passed to [`SiwcOAuthClient::begin_authorization`].
@@ -262,12 +298,11 @@ impl SiwcOAuthClient {
             SiwcError::DiscoveryFailed { reason: msg }
         })
         .await?;
-        let raw: OidcDiscovery =
+        let raw: OidcDiscoveryWire =
             serde_json::from_slice(&body).map_err(|_| SiwcError::DiscoveryFailed {
                 reason: "discovery document is not valid JSON".to_owned(),
             })?;
-        let discovered_issuer = raw.issuer.trim_end_matches('/');
-        if discovered_issuer != self.config.issuer() {
+        if raw.issuer != self.config.issuer() {
             return Err(SiwcError::DiscoveryFailed {
                 reason: "discovery issuer does not match configured issuer".to_owned(),
             });
@@ -290,12 +325,21 @@ impl SiwcOAuthClient {
             .transpose()?;
 
         Ok(OidcDiscovery {
-            issuer: discovered_issuer.to_owned(),
+            issuer: raw.issuer,
             authorization_endpoint,
             token_endpoint,
             jwks_uri,
             revocation_endpoint,
         })
+    }
+
+    fn ensure_discovery_matches_issuer(&self, discovery: &OidcDiscovery) -> Result<(), SiwcError> {
+        if discovery.issuer != self.config.issuer() {
+            return Err(SiwcError::DiscoveryFailed {
+                reason: "discovery metadata issuer does not match client issuer".to_owned(),
+            });
+        }
+        Ok(())
     }
 
     /// Generates PKCE S256 verifier/challenge, `state`, `nonce`, and the full
@@ -307,6 +351,7 @@ impl SiwcOAuthClient {
         host_id: &str,
         reauth: Option<ReauthHint>,
     ) -> Result<PendingAuthorization, SiwcError> {
+        self.ensure_discovery_matches_issuer(discovery)?;
         validate_loopback_redirect_uri(redirect_uri)?;
         if host_id.trim().is_empty() || host_id.chars().any(char::is_control) {
             return Err(SiwcError::InvalidConfig {
@@ -328,10 +373,11 @@ impl SiwcOAuthClient {
                 (client_id.as_str(), None, Some(client_id.clone()))
             }
             SiwcClientMode::Dynamic { agent_name_hint } => match reauth.client_id.as_deref() {
-                Some(existing) if !existing.trim().is_empty() => {
+                Some(existing) => {
+                    validate_registered_client_id(existing)?;
                     (existing, None, Some(existing.to_owned()))
                 }
-                _ => (
+                None => (
                     DYNAMIC_AGENT_CLIENT_ID,
                     Some(agent_name_hint.as_str()),
                     None,
@@ -479,6 +525,7 @@ impl SiwcOAuthClient {
         callback: &ValidatedCallback,
         cancel: &CancellationToken,
     ) -> Result<TokenExchangeOutput, SiwcError> {
+        self.ensure_discovery_matches_issuer(discovery)?;
         let form = encode_form_pairs(&[
             ("grant_type", "authorization_code"),
             ("client_id", &callback.client_id),
@@ -519,7 +566,13 @@ impl SiwcOAuthClient {
             return Err(SiwcError::MalformedTokenResponse);
         }
 
-        let granted_scopes = resolve_granted_scopes(parsed.scope.as_deref(), true)?;
+        let granted_scopes = match parsed.scope.as_deref() {
+            Some(scope_str) => resolve_granted_scopes(scope_str)?,
+            None => PLAN_USAGE_SCOPES
+                .iter()
+                .map(|value| (*value).to_owned())
+                .collect(),
+        };
         let jwks = self.fetch_jwks(&discovery.jwks_uri, cancel).await?;
         let claims = verify_id_token(
             &parsed.id_token,
@@ -529,7 +582,9 @@ impl SiwcOAuthClient {
             Some(&pending.nonce),
         )?;
 
-        let expires_at_unix_secs = current_unix_secs()?.saturating_add(parsed.expires_in);
+        let expires_at_unix_secs = current_unix_secs()?
+            .checked_add(parsed.expires_in)
+            .ok_or(SiwcError::MalformedTokenResponse)?;
         Ok(TokenExchangeOutput {
             client_id: callback.client_id.clone(),
             access_token: parsed.access_token,
@@ -542,13 +597,19 @@ impl SiwcOAuthClient {
     }
 
     /// Refreshes tokens using a rotating `refresh_token` (strictly omitting `scope`).
+    ///
+    /// When the IdP returns a refreshed `id_token`, verifies RS256 JWKS claims
+    /// and enforces OIDC Core §12.2 subject (`sub`) invariance against
+    /// `expected_subject`.
     pub async fn refresh_tokens(
         &self,
         discovery: &OidcDiscovery,
         client_id: &str,
         refresh_token: &str,
+        expected_subject: &str,
         cancel: &CancellationToken,
     ) -> Result<TokenRefreshOutput, SiwcError> {
+        self.ensure_discovery_matches_issuer(discovery)?;
         let form = encode_form_pairs(&[
             ("grant_type", "refresh_token"),
             ("client_id", client_id),
@@ -580,25 +641,29 @@ impl SiwcOAuthClient {
             validate_opaque_secret_token(next_refresh)?;
         }
 
-        let granted_scopes = match parsed.scope.as_deref() {
-            Some(scope_str) => Some(resolve_granted_scopes(Some(scope_str), false)?),
-            None => None,
-        };
+        let granted_scopes = parsed
+            .scope
+            .as_deref()
+            .map(resolve_granted_scopes)
+            .transpose()?;
 
         let claims = if let Some(ref id_token) = parsed.id_token {
             let jwks = self.fetch_jwks(&discovery.jwks_uri, cancel).await?;
-            Some(verify_id_token(
-                id_token,
-                &jwks,
-                &discovery.issuer,
-                client_id,
-                None,
-            )?)
+            let verified = verify_id_token(id_token, &jwks, &discovery.issuer, client_id, None)?;
+            if verified.subject != expected_subject {
+                return Err(SiwcError::InvalidIdToken {
+                    reason: "refreshed JWT subject (`sub`) does not match existing registration"
+                        .to_owned(),
+                });
+            }
+            Some(verified)
         } else {
             None
         };
 
-        let expires_at_unix_secs = current_unix_secs()?.saturating_add(parsed.expires_in);
+        let expires_at_unix_secs = current_unix_secs()?
+            .checked_add(parsed.expires_in)
+            .ok_or(SiwcError::MalformedTokenResponse)?;
         Ok(TokenRefreshOutput {
             access_token: parsed.access_token,
             refresh_token: parsed.refresh_token,
@@ -618,6 +683,7 @@ impl SiwcOAuthClient {
         refresh_token: &str,
         cancel: &CancellationToken,
     ) -> Result<(), SiwcError> {
+        self.ensure_discovery_matches_issuer(discovery)?;
         let Some(endpoint) = discovery.revocation_endpoint.as_deref() else {
             return Ok(());
         };
