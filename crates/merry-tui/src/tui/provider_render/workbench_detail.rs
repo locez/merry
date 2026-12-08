@@ -6,7 +6,7 @@ use crate::{
     tui::{
         modal_frame::{modal_selection_style, modal_surface_style, pad_spans_to_width},
         overlay_render::semantic_style,
-        provider_overlay::{ProviderFormField, ProviderFormOverlay},
+        provider_overlay::{ProviderFormField, ProviderFormOverlay, ProviderListSelection},
         state::TuiState,
         theme::SemanticColor,
     },
@@ -17,7 +17,7 @@ use ratatui::{
     layout::{Position, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::Paragraph,
+    widgets::{Paragraph, Wrap},
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -395,27 +395,81 @@ fn form_action_chips_line(
     Line::from(spans)
 }
 
-pub(super) fn render_empty_detail_pane(frame: &mut Frame<'_>, state: &TuiState, area: Rect) {
+pub(super) fn render_action_detail_pane(
+    frame: &mut Frame<'_>,
+    state: &TuiState,
+    selection: ProviderListSelection,
+    has_providers: bool,
+    area: Rect,
+) {
+    if area.is_empty() {
+        return;
+    }
     let surface = modal_surface_style(state);
-    let mut lines = vec![
-        Line::from(Span::styled(
-            "No providers configured yet",
-            semantic_style(state, SemanticColor::Heading)
-                .add_modifier(Modifier::BOLD)
-                .patch(surface),
-        )),
-        Line::styled("", surface),
-    ];
-    #[cfg(feature = "chatgpt-siwc")]
-    lines.push(Line::from(Span::styled(
-        "Press C or click + Sign in with ChatGPT to use your ChatGPT plan.",
-        semantic_style(state, SemanticColor::Assistant).patch(surface),
-    )));
-    lines.push(Line::from(Span::styled(
-        "Press N or click + Add provider to configure an API-key model provider.",
-        semantic_style(state, SemanticColor::TextSecondary).patch(surface),
-    )));
-    frame.render_widget(Paragraph::new(lines).style(surface), area);
+    let mut lines = Vec::new();
+    match selection {
+        #[cfg(feature = "chatgpt-siwc")]
+        ProviderListSelection::SignInChatGpt => {
+            lines.push(Line::from(Span::styled(
+                "Sign in with ChatGPT",
+                semantic_style(state, SemanticColor::Heading)
+                    .add_modifier(Modifier::BOLD)
+                    .patch(surface),
+            )));
+            lines.push(Line::styled("", surface));
+            lines.push(Line::from(Span::styled(
+                "Connect your ChatGPT Plus/Pro plan via OpenAI's official OAuth flow — no API key required.",
+                semantic_style(state, SemanticColor::Assistant).patch(surface),
+            )));
+            lines.push(Line::styled("", surface));
+            lines.push(Line::from(Span::styled(
+                "Press Enter or C to sign in in your browser.",
+                semantic_style(state, SemanticColor::TextSecondary).patch(surface),
+            )));
+        }
+        ProviderListSelection::AddProvider if has_providers => {
+            lines.push(Line::from(Span::styled(
+                "Add provider",
+                semantic_style(state, SemanticColor::Heading)
+                    .add_modifier(Modifier::BOLD)
+                    .patch(surface),
+            )));
+            lines.push(Line::styled("", surface));
+            lines.push(Line::from(Span::styled(
+                "Configure an OpenAI-compatible or Anthropic provider using an API key.",
+                semantic_style(state, SemanticColor::Assistant).patch(surface),
+            )));
+            lines.push(Line::styled("", surface));
+            lines.push(Line::from(Span::styled(
+                "Press Enter or N to open the provider form.",
+                semantic_style(state, SemanticColor::TextSecondary).patch(surface),
+            )));
+        }
+        _ => {
+            lines.push(Line::from(Span::styled(
+                "No providers configured yet",
+                semantic_style(state, SemanticColor::Heading)
+                    .add_modifier(Modifier::BOLD)
+                    .patch(surface),
+            )));
+            lines.push(Line::styled("", surface));
+            #[cfg(feature = "chatgpt-siwc")]
+            lines.push(Line::from(Span::styled(
+                "Press C or click + Sign in with ChatGPT to use your ChatGPT plan.",
+                semantic_style(state, SemanticColor::Assistant).patch(surface),
+            )));
+            lines.push(Line::from(Span::styled(
+                "Press N or click + Add provider to configure an API-key model provider.",
+                semantic_style(state, SemanticColor::TextSecondary).patch(surface),
+            )));
+        }
+    }
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .style(surface),
+        area,
+    );
 }
 
 fn radio_pills(state: &TuiState, options: &[(&str, bool)], base: Style) -> Vec<Span<'static>> {

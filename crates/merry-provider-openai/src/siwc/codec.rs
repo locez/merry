@@ -298,6 +298,7 @@ pub(super) async fn send_token_form(
             reqwest::header::CONTENT_TYPE,
             "application/x-www-form-urlencoded",
         )
+        .header(reqwest::header::ACCEPT, "application/json")
         .body(form_body.to_owned())
         .send();
     tokio::select! {
@@ -328,6 +329,13 @@ pub(super) async fn map_token_http_error(
         };
     }
 
+    let request_id = response
+        .headers()
+        .get("x-request-id")
+        .and_then(|value| value.to_str().ok())
+        .map(|value| sanitize_diagnostic_text(value, 64))
+        .filter(|value| !value.is_empty());
+
     // Read at most 8 KiB + 1 byte; drop the entire body if > 8 KiB (never truncate).
     let maybe_body = read_error_body_or_drop(response, cancel).await;
     if let Err(SiwcError::Cancelled) = maybe_body {
@@ -344,7 +352,8 @@ pub(super) async fn map_token_http_error(
         let clean_description = parsed
             .error_description
             .as_deref()
-            .and_then(sanitize_oauth_error_description);
+            .and_then(sanitize_oauth_error_description)
+            .or_else(|| request_id.as_ref().map(|id| format!("request_id {id}")));
         if classify_terminal_refresh && TERMINAL_REFRESH_ERROR_CODES.contains(&clean_code.as_str())
         {
             return SiwcError::InvalidGrant {
@@ -369,8 +378,14 @@ pub(super) async fn map_token_http_error(
         }
     }
 
+    let suffix = request_id
+        .map(|id| format!(" (request_id {id})"))
+        .unwrap_or_default();
     SiwcError::Transient {
-        message: format!("OAuth token endpoint returned HTTP {}", status.as_u16()),
+        message: format!(
+            "OAuth token endpoint returned HTTP {}{suffix}",
+            status.as_u16()
+        ),
     }
 }
 

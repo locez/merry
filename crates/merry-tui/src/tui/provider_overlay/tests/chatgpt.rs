@@ -624,13 +624,18 @@ fn list_navigation_steps_past_last_provider_into_add_and_chatgpt_signin() {
         assert_eq!(manager.list_selection(), expected);
     }
 
-    // Highlight renders on `+ Sign in with ChatGPT` and Enter starts ChatGPT sign-in.
+    // Highlight renders on `+ Sign in with ChatGPT` with matching right-pane guidance (never "No providers configured yet").
     let rendered = render_to_text(&state, 100, 26);
     assert!(
         rendered
             .lines()
             .any(|line| line.contains("▌") && line.contains("+ Sign in with ChatGPT")),
         "expected highlight on + Sign in with ChatGPT:\n{rendered}"
+    );
+    assert!(rendered.contains("Sign in with ChatGPT"), "{rendered}");
+    assert!(
+        !rendered.contains("No providers configured yet"),
+        "{rendered}"
     );
     assert_eq!(
         handle_key_event(
@@ -643,10 +648,16 @@ fn list_navigation_steps_past_last_provider_into_add_and_chatgpt_signin() {
         }
     );
 
-    // Step Up back to `+ Add provider` and Enter opens inline add form.
+    // Step Up back to `+ Add provider`: right pane shows Add provider copy, never "No providers configured yet".
     assert_eq!(
         handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &mut state),
         ControllerEffect::None
+    );
+    let add_rendered = render_to_text(&state, 100, 26);
+    assert!(add_rendered.contains("Add provider"), "{add_rendered}");
+    assert!(
+        !add_rendered.contains("No providers configured yet"),
+        "{add_rendered}"
     );
     assert_eq!(
         handle_key_event(

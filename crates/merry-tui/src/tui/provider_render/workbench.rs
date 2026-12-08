@@ -6,7 +6,7 @@ use super::{
     action_hint_line,
     chatgpt_detail::{ChatGptDetailPaneState, render_chatgpt_detail_pane},
     protocol_display_label,
-    workbench_detail::{render_empty_detail_pane, render_form_detail_pane},
+    workbench_detail::{render_action_detail_pane, render_form_detail_pane},
     workbench_layout,
 };
 use crate::tui::{
@@ -129,7 +129,13 @@ fn render_right_detail_pane(
             area,
         );
     } else {
-        render_empty_detail_pane(frame, state, area);
+        render_action_detail_pane(
+            frame,
+            state,
+            manager.list_selection(),
+            !manager.items().is_empty(),
+            area,
+        );
     }
 }
 
