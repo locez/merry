@@ -600,13 +600,14 @@ impl SiwcOAuthClient {
                 ..
             } = err
             {
-                let scope_note = match callback.callback_scopes.as_deref() {
-                    Some(scopes) => format!("callback_scopes={}", scopes.join(",")),
-                    None => "callback_scopes=omitted".to_owned(),
+                let hint = if include_resource {
+                    "ChatGPT plan usage requires an eligible Plus/Pro/Team subscription, or the sign-in code expired — retry sign-in if eligible"
+                } else {
+                    "the sign-in code expired or was already used — please retry sign-in"
                 };
                 *description = Some(match description.take() {
-                    Some(existing) => format!("{existing}; {scope_note}"),
-                    None => scope_note,
+                    Some(existing) => format!("{existing}; {hint}"),
+                    None => hint.to_owned(),
                 });
             }
             return Err(err);
