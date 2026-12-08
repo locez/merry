@@ -181,6 +181,7 @@ fn base_tui_config(
             base_url: Some(base_url),
             protocol: Some(OpenAiProtocolKind::ChatCompletions),
             context_window_tokens: Some(32_000),
+            proxy_policy: None,
         },
         provider_alias: Some("mock".to_owned()),
         generation: None,
@@ -362,4 +363,61 @@ async fn tui_session_delegates_shell_tool_to_host_process_runner_without_os_spaw
 
     session.shutdown();
     session.wait().await.expect("clean shutdown");
+}
+
+#[test]
+fn tui_session_rejects_invalid_provider_proxy_policy_before_spawning() {
+    let ws = TempDir::new().expect("ws");
+    let state = TempDir::new().expect("state");
+    let mut config = base_tui_config(
+        &ws,
+        &state,
+        "http://127.0.0.1:9/v1".to_owned(),
+        TuiProcessMode::Disabled,
+    );
+    config.provider = ProviderConfig::OpenAiCompatible {
+        api_key: "test-key".to_owned(),
+        model: "mock-tui-model".to_owned(),
+        base_url: Some("http://127.0.0.1:9/v1".to_owned()),
+        protocol: Some(OpenAiProtocolKind::ChatCompletions),
+        context_window_tokens: None,
+        proxy_policy: Some(crate::ProxyPolicy::Explicit {
+            url: "ftp://127.0.0.1:21".to_owned(),
+        }),
+    };
+
+    let capture = Arc::new(OutputCapture::default());
+    let err = MerryTuiSession::spawn(config, terminal_options(80, 24), capture, None)
+        .err()
+        .expect("invalid proxy policy should fail spawn");
+    assert!(matches!(
+        err,
+        crate::MerryFfiError::Diagnostic {
+            domain: crate::MerryErrorDomainKind::Config,
+            ..
+        }
+    ));
+
+    let mut invalid_alias_config = base_tui_config(
+        &ws,
+        &state,
+        "http://127.0.0.1:9/v1".to_owned(),
+        TuiProcessMode::Disabled,
+    );
+    invalid_alias_config.provider_alias = Some("Invalid Alias!".to_owned());
+    let alias_err = MerryTuiSession::spawn(
+        invalid_alias_config,
+        terminal_options(80, 24),
+        Arc::new(OutputCapture::default()),
+        None,
+    )
+    .err()
+    .expect("invalid provider_alias should fail spawn");
+    assert!(matches!(
+        alias_err,
+        crate::MerryFfiError::Diagnostic {
+            domain: crate::MerryErrorDomainKind::Config,
+            ..
+        }
+    ));
 }

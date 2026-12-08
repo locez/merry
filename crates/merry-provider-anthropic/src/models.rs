@@ -233,7 +233,8 @@ mod tests {
                 .expect("valid base url")
                 .with_api_version("2025-01-01")
                 .expect("valid API version"),
-        );
+        )
+        .expect("valid provider");
 
         let catalog = provider
             .list_models(CancellationToken::new())
@@ -376,6 +377,58 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn anthropic_proxy_policy_supports_disabled_and_redacts_explicit_proxy_credentials() {
+        let (base_url, _requests) = serve_pages(vec![(
+            "200 OK",
+            Arc::new(br#"{"data":[{"id":"claude-proxy-test"}],"has_more":false}"#.to_vec()),
+        )])
+        .await;
+        let direct = AnthropicProvider::new(
+            AnthropicProviderConfig::new("sk-ant-test")
+                .expect("valid config")
+                .with_base_url(&base_url)
+                .expect("valid base URL")
+                .with_proxy_policy(merry_core::HttpProxyPolicy::Disabled),
+        )
+        .expect("valid provider");
+        let catalog = direct
+            .list_models(CancellationToken::new())
+            .await
+            .expect("Disabled proxy policy should reach local server");
+        assert_eq!(catalog.models()[0].id().as_str(), "claude-proxy-test");
+
+        let closed = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("ephemeral bind");
+        let closed_port = closed.local_addr().expect("ephemeral addr").port();
+        drop(closed);
+
+        let proxied = AnthropicProvider::new(
+            AnthropicProviderConfig::new("sk-ant-test")
+                .expect("valid config")
+                .with_base_url(&base_url)
+                .expect("valid base URL")
+                .with_proxy_policy(
+                    merry_core::HttpProxyPolicy::explicit(format!(
+                        "socks5h://bob:topsecret@127.0.0.1:{closed_port}"
+                    ))
+                    .expect("valid explicit proxy"),
+                ),
+        )
+        .expect("valid provider");
+        let err = proxied
+            .list_models(CancellationToken::new())
+            .await
+            .expect_err("unreachable explicit SOCKS5 proxy should fail");
+        assert_eq!(err.kind(), ModelCatalogErrorKind::Transport);
+        assert!(
+            !err.diagnostic().contains("bob") && !err.diagnostic().contains("topsecret"),
+            "proxy userinfo leaked in Anthropic diagnostic: {}",
+            err.diagnostic()
+        );
+    }
+
     fn provider_for(base_url: &str) -> AnthropicProvider {
         AnthropicProvider::new(
             AnthropicProviderConfig::new("sk-ant-test")
@@ -383,6 +436,7 @@ mod tests {
                 .with_base_url(base_url)
                 .expect("valid base URL"),
         )
+        .expect("valid provider")
     }
 
     async fn serve_pages(

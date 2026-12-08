@@ -463,6 +463,7 @@ async fn discover_or_create_page_ws_url(
     let host = parsed.host_str().unwrap_or("127.0.0.1");
 
     let client = reqwest::Client::builder()
+        .no_proxy()
         .timeout(timeout)
         .build()
         .map_err(|e| format!("failed to build loopback HTTP client: {e}"))?;

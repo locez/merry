@@ -226,7 +226,10 @@ fn provider_handles(
                     .with_base_url(base_url)
                     .map_err(|error| map_usage_error(error.to_string()))?;
             }
-            let provider = Arc::new(OpenAiProvider::new(provider));
+            let provider = Arc::new(
+                OpenAiProvider::new(provider)
+                    .map_err(|error| map_usage_error(error.to_string()))?,
+            );
             let inference: Arc<dyn ModelProvider> = provider.clone();
             let model_catalog: Arc<dyn ModelCatalogProvider> = provider;
             Ok(ProviderHandles {
@@ -261,7 +264,10 @@ fn provider_handles(
                 })?;
                 provider = provider.with_default_max_output_tokens(limit);
             }
-            let provider = Arc::new(AnthropicProvider::new(provider));
+            let provider = Arc::new(
+                AnthropicProvider::new(provider)
+                    .map_err(|error| map_usage_error(error.to_string()))?,
+            );
             let inference: Arc<dyn ModelProvider> = provider.clone();
             let model_catalog: Arc<dyn ModelCatalogProvider> = provider;
             Ok(ProviderHandles {

@@ -130,12 +130,13 @@ pub fn bounded_endpoint_host(host: &str, port: Option<u16>) -> Option<String> {
 /// contain credential or secret material.
 #[must_use]
 pub fn bounded_provider_error_message(value: &str) -> Option<String> {
-    let lower = value.to_ascii_lowercase();
+    let scrubbed = merry_core::redact_url_userinfo_in_text(value);
+    let lower = scrubbed.to_ascii_lowercase();
     if contains_secret_marker(&lower) {
         return None;
     }
 
-    let sanitized: String = value
+    let sanitized: String = scrubbed
         .chars()
         .map(|character| {
             if character.is_control() {
@@ -944,5 +945,27 @@ mod tests {
         assert!(!formatted.contains("sk-ant-secret-token"));
         assert!(!formatted.contains("rk-live-token"));
         assert!(formatted.contains("invalid peer certificate: UnknownIssuer"));
+    }
+
+    #[test]
+    fn format_transport_error_message_redacts_proxy_url_userinfo_preserving_host() {
+        let chained = ChainedError {
+            message: "error sending request for url (https://api.openai.com/v1/responses)",
+            source: Some(Box::new(ChainedError {
+                message: "proxy connect failed via (socks5h://alice:p)s,s;x'y@127.0.0.1:1080): refused",
+                source: None,
+            })),
+        };
+
+        let formatted =
+            format_transport_error_message("OpenAI Responses", Some("api.openai.com"), &chained);
+        assert!(
+            !formatted.contains("alice") && !formatted.contains("p)s,s;x'y"),
+            "proxy userinfo leaked in: {formatted}"
+        );
+        assert!(
+            formatted.contains("socks5h://<redacted>@127.0.0.1:1080"),
+            "expected redacted proxy URL in: {formatted}"
+        );
     }
 }

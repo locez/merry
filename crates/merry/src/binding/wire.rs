@@ -13,8 +13,8 @@ use crate::{
     providers::ConfiguredModelProvider,
 };
 use merry_core::{
-    ErrorInfo, SessionUsage, ToolCallArguments, ToolCallBatchId, ToolCallId, ToolInputSchema,
-    ToolName,
+    ErrorInfo, HttpProxyPolicy, SessionUsage, ToolCallArguments, ToolCallBatchId, ToolCallId,
+    ToolInputSchema, ToolName,
 };
 use schemars::Schema;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -465,6 +465,25 @@ struct NativeCompactionConfig {
 }
 
 #[derive(Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+enum NativeProxyPolicy {
+    SystemEnv {},
+    Disabled {},
+    Explicit { url: String },
+}
+
+impl NativeProxyPolicy {
+    fn into_merry(self) -> Result<HttpProxyPolicy, BindingProviderBuildError> {
+        match self {
+            Self::SystemEnv {} => Ok(HttpProxyPolicy::SystemEnv),
+            Self::Disabled {} => Ok(HttpProxyPolicy::Disabled),
+            Self::Explicit { url } => HttpProxyPolicy::explicit(url)
+                .map_err(|error| BindingProviderBuildError::Config(error.to_string())),
+        }
+    }
+}
+
+#[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum NativeProviderConfig {
     OpenaiCompatible {
@@ -473,12 +492,14 @@ enum NativeProviderConfig {
         base_url: Option<String>,
         protocol: Option<String>,
         context_window_tokens: Option<u64>,
+        proxy_policy: Option<NativeProxyPolicy>,
     },
     Anthropic {
         api_key: String,
         model: String,
         base_url: Option<String>,
         context_window_tokens: Option<u64>,
+        proxy_policy: Option<NativeProxyPolicy>,
     },
 }
 
@@ -569,6 +590,7 @@ pub fn build_openai_compatible_provider(
     base_url: Option<&str>,
     protocol: Option<&str>,
     context_window_tokens: Option<u64>,
+    proxy_policy: Option<&HttpProxyPolicy>,
 ) -> Result<ConfiguredModelProvider, BindingProviderBuildError> {
     use crate::providers::{OpenAiProtocol, OpenAiProviderConfig};
 
@@ -599,6 +621,9 @@ pub fn build_openai_compatible_provider(
         })?;
         provider_config = provider_config.with_context_window_tokens(tokens);
     }
+    if let Some(proxy_policy) = proxy_policy {
+        provider_config = provider_config.with_proxy_policy(proxy_policy.clone());
+    }
     crate::providers::openai_compatible()
         .provider_config(provider_config)
         .model_name(model)
@@ -615,6 +640,7 @@ pub fn build_openai_compatible_provider(
     _base_url: Option<&str>,
     _protocol: Option<&str>,
     _context_window_tokens: Option<u64>,
+    _proxy_policy: Option<&HttpProxyPolicy>,
 ) -> Result<ConfiguredModelProvider, BindingProviderBuildError> {
     Err(BindingProviderBuildError::FeatureDisabled {
         feature: "openai-compatible",
@@ -630,6 +656,7 @@ pub fn build_anthropic_provider(
     model: &str,
     base_url: Option<&str>,
     context_window_tokens: Option<u64>,
+    proxy_policy: Option<&HttpProxyPolicy>,
 ) -> Result<ConfiguredModelProvider, BindingProviderBuildError> {
     use crate::providers::AnthropicProviderConfig;
 
@@ -648,6 +675,9 @@ pub fn build_anthropic_provider(
         })?;
         provider_config = provider_config.with_context_window_tokens(tokens);
     }
+    if let Some(proxy_policy) = proxy_policy {
+        provider_config = provider_config.with_proxy_policy(proxy_policy.clone());
+    }
     crate::providers::anthropic()
         .provider_config(provider_config)
         .model_name(model)
@@ -663,6 +693,7 @@ pub fn build_anthropic_provider(
     _model: &str,
     _base_url: Option<&str>,
     _context_window_tokens: Option<u64>,
+    _proxy_policy: Option<&HttpProxyPolicy>,
 ) -> Result<ConfiguredModelProvider, BindingProviderBuildError> {
     Err(BindingProviderBuildError::FeatureDisabled {
         feature: "anthropic",
@@ -680,19 +711,38 @@ fn build_provider_from_wire(
             base_url,
             protocol,
             context_window_tokens,
-        } => build_openai_compatible_provider(
-            &api_key,
-            &model,
-            base_url.as_deref(),
-            protocol.as_deref(),
-            context_window_tokens,
-        ),
+            proxy_policy,
+        } => {
+            let proxy_policy = proxy_policy
+                .map(NativeProxyPolicy::into_merry)
+                .transpose()?;
+            build_openai_compatible_provider(
+                &api_key,
+                &model,
+                base_url.as_deref(),
+                protocol.as_deref(),
+                context_window_tokens,
+                proxy_policy.as_ref(),
+            )
+        }
         NativeProviderConfig::Anthropic {
             api_key,
             model,
             base_url,
             context_window_tokens,
-        } => build_anthropic_provider(&api_key, &model, base_url.as_deref(), context_window_tokens),
+            proxy_policy,
+        } => {
+            let proxy_policy = proxy_policy
+                .map(NativeProxyPolicy::into_merry)
+                .transpose()?;
+            build_anthropic_provider(
+                &api_key,
+                &model,
+                base_url.as_deref(),
+                context_window_tokens,
+                proxy_policy.as_ref(),
+            )
+        }
     }
 }
 
@@ -759,4 +809,37 @@ fn unsupported_protocol_variant(kind: &str) -> serde_json::Error {
         std::io::ErrorKind::InvalidData,
         format!("unsupported provider-neutral {kind} variant"),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(feature = "openai-compatible")]
+    #[test]
+    fn interactive_settings_wire_deserializes_valid_proxy_policies_and_rejects_invalid_ones() {
+        for proxy_json in [
+            r#"{"mode":"system_env"}"#,
+            r#"{"mode":"disabled"}"#,
+            r#"{"mode":"explicit","url":"socks5h://127.0.0.1:1080"}"#,
+        ] {
+            let payload = format!(
+                r#"{{"compaction_provider":{{"kind":"openai_compatible","api_key":"sk-test","model":"gpt-4.1-mini","proxy_policy":{proxy_json}}}}}"#
+            );
+            parse_interactive_settings_update(&payload)
+                .expect("valid proxy_policy wire payload should parse");
+        }
+
+        let invalid_url = r#"{"compaction_provider":{"kind":"openai_compatible","api_key":"sk-test","model":"gpt-4.1-mini","proxy_policy":{"mode":"explicit","url":"ftp://127.0.0.1:21"}}}"#;
+        assert!(matches!(
+            parse_interactive_settings_update(invalid_url),
+            Err(BindingProviderBuildError::Config(_))
+        ));
+
+        let extra_field = r#"{"compaction_provider":{"kind":"openai_compatible","api_key":"sk-test","model":"gpt-4.1-mini","proxy_policy":{"mode":"disabled","url":"http://127.0.0.1:8080"}}}"#;
+        assert!(matches!(
+            parse_interactive_settings_update(extra_field),
+            Err(BindingProviderBuildError::Config(_))
+        ));
+    }
 }

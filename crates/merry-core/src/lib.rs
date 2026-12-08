@@ -8,6 +8,7 @@ pub mod id;
 pub mod journal;
 pub mod output_rate;
 pub mod plan;
+pub mod proxy;
 pub mod runtime_event;
 pub mod schema;
 pub mod subagent_activity;
@@ -32,6 +33,7 @@ pub use plan::{
     PlanDocument, PlanDocumentStatus, PlanDocumentSummary, PlanModeState, PlanReviewDecision,
     PlanSessionSnapshot,
 };
+pub use proxy::{HttpProxyPolicy, ProxyUrl, ProxyUrlError, redact_url_userinfo_in_text};
 pub use runtime_event::{
     ImageSummary, InteractiveRunState, QueuedInputView, QueuedInputsView, RuntimeEvent,
     RuntimeEventSource, SubagentStatus, ToolOutput, ToolOutputKind, ToolOutputPreview,

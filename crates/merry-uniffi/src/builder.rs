@@ -104,6 +104,12 @@ impl MerryAgentBuilder {
         if !servers.is_empty() {
             return Err(error::feature_disabled("mcp", "MCP server integration"));
         }
+        #[cfg(feature = "mcp")]
+        for server in &servers {
+            if let Some(proxy_policy) = &server.proxy_policy {
+                proxy_policy.to_merry()?;
+            }
+        }
         self.with_state_mut(|state| {
             state.mcp_servers = servers;
             Ok(())
@@ -351,7 +357,7 @@ async fn attach_mcp_servers(
     if records.is_empty() {
         return Ok(builder);
     }
-    let servers = crate::config::build_mcp_server_configs(records);
+    let servers = crate::config::build_mcp_server_configs(records)?;
     let toolset = merry::mcp::McpToolset::discover(&servers)
         .await
         .map_err(|err| error::config_error(format!("MCP server discovery failed: {err}")))?;

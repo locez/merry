@@ -1,3 +1,5 @@
+use merry_core::HttpProxyPolicy;
+
 /// Trusted HTTP MCP server configuration.
 #[derive(Clone, PartialEq, Eq)]
 pub struct McpServerConfig {
@@ -5,6 +7,7 @@ pub struct McpServerConfig {
     url: String,
     headers: Vec<(String, String)>,
     tools: Option<Vec<String>>,
+    proxy_policy: HttpProxyPolicy,
 }
 
 impl McpServerConfig {
@@ -55,6 +58,13 @@ impl McpServerConfig {
                 merry_core::ToolBindingName::new(name)?;
             }
         }
+        if let HttpProxyPolicy::Explicit(proxy_url) = &self.proxy_policy {
+            reqwest::Proxy::all(proxy_url.as_str()).map_err(|_| {
+                crate::McpError::InvalidConfiguration {
+                    reason: "invalid MCP proxy URL",
+                }
+            })?;
+        }
         Ok(source)
     }
 
@@ -66,6 +76,7 @@ impl McpServerConfig {
             url: url.into(),
             headers: Vec::new(),
             tools: None,
+            proxy_policy: HttpProxyPolicy::SystemEnv,
         }
     }
 
@@ -92,6 +103,12 @@ impl McpServerConfig {
     pub fn tools(&self) -> Option<&[String]> {
         self.tools.as_deref()
     }
+
+    /// Returns the outbound HTTP/SOCKS proxy routing policy.
+    #[must_use]
+    pub fn proxy_policy(&self) -> &HttpProxyPolicy {
+        &self.proxy_policy
+    }
 }
 
 /// Builder for [`McpServerConfig`].
@@ -101,6 +118,7 @@ pub struct McpServerConfigBuilder {
     url: String,
     headers: Vec<(String, String)>,
     tools: Option<Vec<String>>,
+    proxy_policy: HttpProxyPolicy,
 }
 
 impl std::fmt::Debug for McpServerConfig {
@@ -136,6 +154,13 @@ impl McpServerConfigBuilder {
         self
     }
 
+    /// Configures the outbound HTTP/SOCKS proxy routing policy for this server.
+    #[must_use]
+    pub fn proxy_policy(mut self, proxy_policy: HttpProxyPolicy) -> Self {
+        self.proxy_policy = proxy_policy;
+        self
+    }
+
     /// Builds the server config.
     #[must_use]
     pub fn build(self) -> McpServerConfig {
@@ -144,6 +169,7 @@ impl McpServerConfigBuilder {
             url: self.url,
             headers: self.headers,
             tools: self.tools,
+            proxy_policy: self.proxy_policy,
         }
     }
 }

@@ -1,5 +1,5 @@
 use super::ConfiguredModelProvider;
-use merry_llm::{ModelError, ModelName, ModelRetryPolicy};
+use merry_llm::{HttpProxyPolicy, ModelError, ModelName, ModelRetryPolicy};
 use merry_provider_anthropic::{
     AnthropicProvider, AnthropicProviderConfig, AnthropicProviderError,
 };
@@ -19,6 +19,7 @@ pub struct AnthropicProviderBuilder {
     model: Option<ModelName>,
     retry_policy: Option<ModelRetryPolicy>,
     context_window_tokens: Option<NonZeroU64>,
+    proxy_policy: Option<HttpProxyPolicy>,
 }
 
 impl AnthropicProviderBuilder {
@@ -70,6 +71,13 @@ impl AnthropicProviderBuilder {
         self
     }
 
+    /// Sets the outbound HTTP/SOCKS proxy routing policy for this provider.
+    #[must_use]
+    pub fn proxy_policy(mut self, proxy_policy: HttpProxyPolicy) -> Self {
+        self.proxy_policy = Some(proxy_policy);
+        self
+    }
+
     pub fn build(self) -> Result<ConfiguredModelProvider, AnthropicProviderBuildError> {
         let mut config = self
             .config
@@ -77,11 +85,14 @@ impl AnthropicProviderBuilder {
         if let Some(tokens) = self.context_window_tokens {
             config = config.with_context_window_tokens(tokens);
         }
+        if let Some(proxy_policy) = self.proxy_policy {
+            config = config.with_proxy_policy(proxy_policy);
+        }
         let model = self
             .model
             .ok_or(AnthropicProviderBuildError::MissingModel)?;
         let provider =
-            ConfiguredModelProvider::primary(Arc::new(AnthropicProvider::new(config)), model);
+            ConfiguredModelProvider::primary(Arc::new(AnthropicProvider::new(config)?), model);
         Ok(if let Some(retry_policy) = self.retry_policy {
             provider.with_retry_policy(retry_policy)
         } else {

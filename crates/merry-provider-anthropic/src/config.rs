@@ -1,5 +1,5 @@
 use crate::AnthropicProviderError;
-use merry_core::ProviderName;
+use merry_core::{HttpProxyPolicy, ProviderName};
 use merry_llm::{
     ModelCapabilities,
     provider_support::{redact_secret, validate_required_config_text},
@@ -20,6 +20,7 @@ pub struct AnthropicProviderConfig {
     default_max_output_tokens: NonZeroU64,
     provider_name: ProviderName,
     capabilities: ModelCapabilities,
+    proxy_policy: HttpProxyPolicy,
 }
 
 impl AnthropicProviderConfig {
@@ -44,6 +45,7 @@ impl AnthropicProviderConfig {
                     ))
                 },
             )?,
+            proxy_policy: HttpProxyPolicy::SystemEnv,
         })
     }
 
@@ -79,6 +81,12 @@ impl AnthropicProviderConfig {
     #[must_use]
     pub fn capabilities(&self) -> &ModelCapabilities {
         &self.capabilities
+    }
+
+    /// Returns the outbound HTTP/SOCKS proxy routing policy.
+    #[must_use]
+    pub fn proxy_policy(&self) -> &HttpProxyPolicy {
+        &self.proxy_policy
     }
 
     pub fn with_base_url(mut self, base_url: &str) -> Result<Self, AnthropicProviderError> {
@@ -118,6 +126,13 @@ impl AnthropicProviderConfig {
         self.capabilities = self.capabilities.with_max_input_tokens(tokens);
         self
     }
+
+    /// Returns a config with an explicit outbound HTTP/SOCKS proxy policy.
+    #[must_use]
+    pub fn with_proxy_policy(mut self, proxy_policy: HttpProxyPolicy) -> Self {
+        self.proxy_policy = proxy_policy;
+        self
+    }
 }
 
 impl fmt::Debug for AnthropicProviderConfig {
@@ -130,6 +145,7 @@ impl fmt::Debug for AnthropicProviderConfig {
             .field("default_max_output_tokens", &self.default_max_output_tokens)
             .field("provider_name", &self.provider_name)
             .field("capabilities", &self.capabilities)
+            .field("proxy_policy", &self.proxy_policy)
             .finish()
     }
 }

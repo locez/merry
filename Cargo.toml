@@ -68,7 +68,7 @@ pyo3-async-runtimes = { version = "0.29.0", features = ["tokio-runtime"] }
 pulldown-cmark = "0.13"
 quick-xml = "0.42"
 ratatui = "0.30"
-reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "stream"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "socks", "stream"] }
 rmcp = { version = "3.11", default-features = false, features = ["client", "transport-streamable-http-client-reqwest", "reqwest"] }
 rusqlite = "0.43"
 rustix = { version = "1", features = ["fs", "process", "stdio"] }

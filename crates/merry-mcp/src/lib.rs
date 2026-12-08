@@ -21,6 +21,7 @@ pub use config::{McpServerConfig, McpServerConfigBuilder};
 pub use diagnostics::{McpDiscoveryStage, McpFailureKind, McpServerDiagnostic, McpServerIssue};
 pub use discovery::{McpDiscovery, discover_mcp_tools};
 pub use error::{McpError, McpResult};
+pub use merry_core::{HttpProxyPolicy, ProxyUrl, ProxyUrlError};
 
 #[cfg(test)]
 mod tests;

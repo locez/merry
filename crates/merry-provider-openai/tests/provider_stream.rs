@@ -39,7 +39,7 @@ fn provider(base_url: &str) -> OpenAiProvider {
         .expect("valid organization")
         .with_project("proj-test")
         .expect("valid project");
-    OpenAiProvider::new(config)
+    OpenAiProvider::new(config).expect("valid provider")
 }
 
 fn expect_setup_error(result: Result<merry_llm::ModelEventStream, ModelError>) -> ModelError {
@@ -260,7 +260,7 @@ async fn live_openai_responses_stream_smoke_test() {
     if let Ok(base_url) = std::env::var("MERRY_OPENAI_BASE_URL") {
         config = config.with_base_url(&base_url).expect("valid base url");
     }
-    let provider = OpenAiProvider::new(config);
+    let provider = OpenAiProvider::new(config).expect("valid provider");
     let request = ModelRequest::new(
         ModelName::new(&model).expect("valid model name"),
         vec![

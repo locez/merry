@@ -4064,14 +4064,16 @@ public struct McpServerConfigRecord: Equatable, Hashable {
     public var url: String
     public var headers: [McpHeaderRecord]
     public var tools: [String]?
+    public var proxyPolicy: ProxyPolicy?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(id: String, url: String, headers: [McpHeaderRecord], tools: [String]?) {
+    public init(id: String, url: String, headers: [McpHeaderRecord], tools: [String]?, proxyPolicy: ProxyPolicy?) {
         self.id = id
         self.url = url
         self.headers = headers
         self.tools = tools
+        self.proxyPolicy = proxyPolicy
     }
 
     
@@ -4093,7 +4095,8 @@ public struct FfiConverterTypeMcpServerConfigRecord: FfiConverterRustBuffer {
                 id: FfiConverterString.read(from: &buf), 
                 url: FfiConverterString.read(from: &buf), 
                 headers: FfiConverterSequenceTypeMcpHeaderRecord.read(from: &buf), 
-                tools: FfiConverterOptionSequenceString.read(from: &buf)
+                tools: FfiConverterOptionSequenceString.read(from: &buf), 
+                proxyPolicy: FfiConverterOptionTypeProxyPolicy.read(from: &buf)
         )
     }
 
@@ -4102,6 +4105,7 @@ public struct FfiConverterTypeMcpServerConfigRecord: FfiConverterRustBuffer {
         FfiConverterString.write(value.url, into: &buf)
         FfiConverterSequenceTypeMcpHeaderRecord.write(value.headers, into: &buf)
         FfiConverterOptionSequenceString.write(value.tools, into: &buf)
+        FfiConverterOptionTypeProxyPolicy.write(value.proxyPolicy, into: &buf)
     }
 }
 
@@ -5668,12 +5672,12 @@ public enum ProviderConfig: Equatable, Hashable {
     /**
      * OpenAI or OpenAI-compatible HTTP endpoint.
      */
-    case openAiCompatible(apiKey: String, model: String, baseUrl: String?, `protocol`: OpenAiProtocolKind?, contextWindowTokens: UInt64?
+    case openAiCompatible(apiKey: String, model: String, baseUrl: String?, `protocol`: OpenAiProtocolKind?, contextWindowTokens: UInt64?, proxyPolicy: ProxyPolicy?
     )
     /**
      * Anthropic Messages API endpoint.
      */
-    case anthropic(apiKey: String, model: String, baseUrl: String?, contextWindowTokens: UInt64?
+    case anthropic(apiKey: String, model: String, baseUrl: String?, contextWindowTokens: UInt64?, proxyPolicy: ProxyPolicy?
     )
 
 
@@ -5696,10 +5700,10 @@ public struct FfiConverterTypeProviderConfig: FfiConverterRustBuffer {
         let variant: Int32 = try readInt(&buf)
         switch variant {
         
-        case 1: return .openAiCompatible(apiKey: try FfiConverterString.read(from: &buf), model: try FfiConverterString.read(from: &buf), baseUrl: try FfiConverterOptionString.read(from: &buf), protocol: try FfiConverterOptionTypeOpenAiProtocolKind.read(from: &buf), contextWindowTokens: try FfiConverterOptionUInt64.read(from: &buf)
+        case 1: return .openAiCompatible(apiKey: try FfiConverterString.read(from: &buf), model: try FfiConverterString.read(from: &buf), baseUrl: try FfiConverterOptionString.read(from: &buf), protocol: try FfiConverterOptionTypeOpenAiProtocolKind.read(from: &buf), contextWindowTokens: try FfiConverterOptionUInt64.read(from: &buf), proxyPolicy: try FfiConverterOptionTypeProxyPolicy.read(from: &buf)
         )
         
-        case 2: return .anthropic(apiKey: try FfiConverterString.read(from: &buf), model: try FfiConverterString.read(from: &buf), baseUrl: try FfiConverterOptionString.read(from: &buf), contextWindowTokens: try FfiConverterOptionUInt64.read(from: &buf)
+        case 2: return .anthropic(apiKey: try FfiConverterString.read(from: &buf), model: try FfiConverterString.read(from: &buf), baseUrl: try FfiConverterOptionString.read(from: &buf), contextWindowTokens: try FfiConverterOptionUInt64.read(from: &buf), proxyPolicy: try FfiConverterOptionTypeProxyPolicy.read(from: &buf)
         )
         
         default: throw UniffiInternalError.unexpectedEnumCase
@@ -5710,21 +5714,23 @@ public struct FfiConverterTypeProviderConfig: FfiConverterRustBuffer {
         switch value {
         
         
-        case let .openAiCompatible(apiKey,model,baseUrl,`protocol`,contextWindowTokens):
+        case let .openAiCompatible(apiKey,model,baseUrl,`protocol`,contextWindowTokens,proxyPolicy):
             writeInt(&buf, Int32(1))
             FfiConverterString.write(apiKey, into: &buf)
             FfiConverterString.write(model, into: &buf)
             FfiConverterOptionString.write(baseUrl, into: &buf)
             FfiConverterOptionTypeOpenAiProtocolKind.write(`protocol`, into: &buf)
             FfiConverterOptionUInt64.write(contextWindowTokens, into: &buf)
+            FfiConverterOptionTypeProxyPolicy.write(proxyPolicy, into: &buf)
             
         
-        case let .anthropic(apiKey,model,baseUrl,contextWindowTokens):
+        case let .anthropic(apiKey,model,baseUrl,contextWindowTokens,proxyPolicy):
             writeInt(&buf, Int32(2))
             FfiConverterString.write(apiKey, into: &buf)
             FfiConverterString.write(model, into: &buf)
             FfiConverterOptionString.write(baseUrl, into: &buf)
             FfiConverterOptionUInt64.write(contextWindowTokens, into: &buf)
+            FfiConverterOptionTypeProxyPolicy.write(proxyPolicy, into: &buf)
             
         }
     }
@@ -5743,6 +5749,96 @@ public func FfiConverterTypeProviderConfig_lift(_ buf: RustBuffer) throws -> Pro
 #endif
 @Sendable public func FfiConverterTypeProviderConfig_lower(_ value: ProviderConfig) -> RustBuffer {
     return FfiConverterTypeProviderConfig.lower(value)
+}
+
+
+
+/**
+ * Outbound HTTP/SOCKS proxy routing policy for model providers and HTTP MCP servers.
+ */
+
+public enum ProxyPolicy: Equatable, Hashable {
+    
+    /**
+     * Respect process proxy environment variables (`HTTP_PROXY`, `HTTPS_PROXY`,
+     * `ALL_PROXY`, `NO_PROXY`).
+     */
+    case systemEnv
+    /**
+     * Ignore process proxy environment variables and connect directly.
+     */
+    case disabled
+    /**
+     * Route traffic through one explicit validated proxy URL (`http`, `https`,
+     * `socks5`, or `socks5h`) while ignoring process proxy environment variables.
+     */
+    case explicit(url: String
+    )
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension ProxyPolicy: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeProxyPolicy: FfiConverterRustBuffer {
+    typealias SwiftType = ProxyPolicy
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ProxyPolicy {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .systemEnv
+        
+        case 2: return .disabled
+        
+        case 3: return .explicit(url: try FfiConverterString.read(from: &buf)
+        )
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: ProxyPolicy, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .systemEnv:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .disabled:
+            writeInt(&buf, Int32(2))
+        
+        
+        case let .explicit(url):
+            writeInt(&buf, Int32(3))
+            FfiConverterString.write(url, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeProxyPolicy_lift(_ buf: RustBuffer) throws -> ProxyPolicy {
+    return try FfiConverterTypeProxyPolicy.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeProxyPolicy_lower(_ value: ProxyPolicy) -> RustBuffer {
+    return FfiConverterTypeProxyPolicy.lower(value)
 }
 
 
@@ -6879,6 +6975,30 @@ fileprivate struct FfiConverterOptionTypeProviderConfig: FfiConverterRustBuffer 
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeProviderConfig.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeProxyPolicy: FfiConverterRustBuffer {
+    typealias SwiftType = ProxyPolicy?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeProxyPolicy.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeProxyPolicy.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }

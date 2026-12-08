@@ -119,7 +119,7 @@ where
 
 fn capture_stream_model_span_fields(config: OpenAiProviderConfig, request: ModelRequest) -> String {
     capture_trace_fields(|| {
-        let provider = crate::provider::OpenAiProvider::new(config);
+        let provider = crate::provider::OpenAiProvider::new(config).expect("valid provider");
         let stream = provider.stream_model(request, ModelStreamContext::default());
         drop(stream);
     })

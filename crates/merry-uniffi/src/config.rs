@@ -3,7 +3,7 @@
 use crate::error::{self, MerryFfiError};
 use merry::{
     CompactionConfig, GenerationConfig, HistoryRetention, HookPoint, HookSubscriptions,
-    PromptProfile, ToolHookFilter,
+    HttpProxyPolicy, PromptProfile, ToolHookFilter,
     binding::{
         config::{
             self as binding_config, BindingWorkspaceProfileError, CompactionConfigInput,
@@ -33,6 +33,31 @@ impl OpenAiProtocolKind {
     }
 }
 
+/// Outbound HTTP/SOCKS proxy routing policy for model providers and HTTP MCP servers.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum ProxyPolicy {
+    /// Respect process proxy environment variables (`HTTP_PROXY`, `HTTPS_PROXY`,
+    /// `ALL_PROXY`, `NO_PROXY`).
+    SystemEnv,
+    /// Ignore process proxy environment variables and connect directly.
+    Disabled,
+    /// Route traffic through one explicit validated proxy URL (`http`, `https`,
+    /// `socks5`, or `socks5h`) while ignoring process proxy environment variables.
+    Explicit { url: String },
+}
+
+impl ProxyPolicy {
+    pub(crate) fn to_merry(&self) -> Result<HttpProxyPolicy, MerryFfiError> {
+        match self {
+            Self::SystemEnv => Ok(HttpProxyPolicy::SystemEnv),
+            Self::Disabled => Ok(HttpProxyPolicy::Disabled),
+            Self::Explicit { url } => {
+                HttpProxyPolicy::explicit(url).map_err(|err| error::config_error(err.to_string()))
+            }
+        }
+    }
+}
+
 /// In-memory model provider credentials and model selection.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum ProviderConfig {
@@ -43,6 +68,7 @@ pub enum ProviderConfig {
         base_url: Option<String>,
         protocol: Option<OpenAiProtocolKind>,
         context_window_tokens: Option<u64>,
+        proxy_policy: Option<ProxyPolicy>,
     },
     /// Anthropic Messages API endpoint.
     Anthropic {
@@ -50,6 +76,7 @@ pub enum ProviderConfig {
         model: String,
         base_url: Option<String>,
         context_window_tokens: Option<u64>,
+        proxy_policy: Option<ProxyPolicy>,
     },
 }
 
@@ -64,26 +91,42 @@ impl ProviderConfig {
                 base_url,
                 protocol,
                 context_window_tokens,
-            } => wire::build_openai_compatible_provider(
-                api_key,
-                model,
-                base_url.as_deref(),
-                protocol.map(OpenAiProtocolKind::as_wire_str),
-                *context_window_tokens,
-            )
-            .map_err(error::from_provider_build_error),
+                proxy_policy,
+            } => {
+                let proxy_policy = proxy_policy
+                    .as_ref()
+                    .map(ProxyPolicy::to_merry)
+                    .transpose()?;
+                wire::build_openai_compatible_provider(
+                    api_key,
+                    model,
+                    base_url.as_deref(),
+                    protocol.map(OpenAiProtocolKind::as_wire_str),
+                    *context_window_tokens,
+                    proxy_policy.as_ref(),
+                )
+                .map_err(error::from_provider_build_error)
+            }
             Self::Anthropic {
                 api_key,
                 model,
                 base_url,
                 context_window_tokens,
-            } => wire::build_anthropic_provider(
-                api_key,
-                model,
-                base_url.as_deref(),
-                *context_window_tokens,
-            )
-            .map_err(error::from_provider_build_error),
+                proxy_policy,
+            } => {
+                let proxy_policy = proxy_policy
+                    .as_ref()
+                    .map(ProxyPolicy::to_merry)
+                    .transpose()?;
+                wire::build_anthropic_provider(
+                    api_key,
+                    model,
+                    base_url.as_deref(),
+                    *context_window_tokens,
+                    proxy_policy.as_ref(),
+                )
+                .map_err(error::from_provider_build_error)
+            }
         }
     }
 }
@@ -313,12 +356,13 @@ pub struct McpServerConfigRecord {
     pub url: String,
     pub headers: Vec<McpHeaderRecord>,
     pub tools: Option<Vec<String>>,
+    pub proxy_policy: Option<ProxyPolicy>,
 }
 
 #[cfg(feature = "mcp")]
 pub(crate) fn build_mcp_server_configs(
     records: &[McpServerConfigRecord],
-) -> Vec<merry::mcp::McpServerConfig> {
+) -> Result<Vec<merry::mcp::McpServerConfig>, MerryFfiError> {
     records
         .iter()
         .map(|record| {
@@ -329,7 +373,10 @@ pub(crate) fn build_mcp_server_configs(
             if let Some(tools) = &record.tools {
                 builder = builder.tools(tools.iter().cloned());
             }
-            builder.build()
+            if let Some(proxy_policy) = &record.proxy_policy {
+                builder = builder.proxy_policy(proxy_policy.to_merry()?);
+            }
+            Ok(builder.build())
         })
         .collect()
 }

@@ -72,7 +72,7 @@ pub(super) async fn dispatch_host_managed_provider_effect(
                 show_host_managed_provider_notice(state);
                 return Ok(false);
             };
-            if let Some(catalog) = provider_cfg.model_catalog_provider() {
+            if let Some(catalog) = session.configured_catalog_provider() {
                 let is_anthropic =
                     provider_cfg.provider_kind() == Some(ConfiguredProviderKind::Anthropic);
                 state.mark_model_picker_loading(&alias);
@@ -266,7 +266,7 @@ fn open_host_managed_model_picker(
     let seed = host_managed_seed_models(&provider_cfg, state);
     let display_name = provider_cfg.display_name().to_owned();
     state.open_targeted_model_picker(alias.to_owned(), display_name, seed.clone(), target);
-    if let Some(catalog) = provider_cfg.model_catalog_provider() {
+    if let Some(catalog) = session.configured_catalog_provider() {
         let is_anthropic = provider_cfg.provider_kind() == Some(ConfiguredProviderKind::Anthropic);
         start_catalog_model_discovery(
             alias.to_owned(),

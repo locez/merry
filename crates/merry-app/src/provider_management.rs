@@ -521,7 +521,7 @@ impl ProviderManagementService {
                     .map_err(provider_adapter_error)?
                     .with_base_url(&draft.base_url)
                     .map_err(provider_adapter_error)?;
-                Arc::new(OpenAiProvider::new(config))
+                Arc::new(OpenAiProvider::new(config).map_err(provider_adapter_error)?)
             }
             ConfiguredProviderKind::Anthropic => {
                 let config = AnthropicProviderConfig::new(&api_key)
@@ -530,7 +530,7 @@ impl ProviderManagementService {
                     .map_err(provider_adapter_error)?
                     .with_base_url(&draft.base_url)
                     .map_err(provider_adapter_error)?;
-                Arc::new(AnthropicProvider::new(config))
+                Arc::new(AnthropicProvider::new(config).map_err(provider_adapter_error)?)
             }
         };
         provider

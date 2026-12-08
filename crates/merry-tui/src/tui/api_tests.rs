@@ -375,10 +375,18 @@ async fn tui_api_validates_provider_aliases_ui_config_and_disables_durable_memor
         "gpt-5",
     )
     .expect("valid openai provider")
+    .with_proxy_policy(merry::HttpProxyPolicy::Disabled)
     .with_alias("my-openai")
     .expect("valid alias");
     assert_eq!(openai.alias(), "my-openai");
-    assert_eq!(openai.primary_provider().name().as_str(), "my-openai");
+    assert_eq!(
+        openai
+            .primary_provider()
+            .expect("openai provider")
+            .name()
+            .as_str(),
+        "my-openai"
+    );
     assert!(
         TuiProviderConfig::openai_compatible("", None, OpenAiProtocol::ChatCompletions, "gpt-5")
             .is_err()
@@ -392,10 +400,20 @@ async fn tui_api_validates_provider_aliases_ui_config_and_disables_durable_memor
         "claude-sonnet-4-5",
     )
     .expect("valid anthropic provider")
+    .with_proxy_policy(
+        merry::HttpProxyPolicy::explicit("socks5h://127.0.0.1:1080").expect("valid socks5h proxy"),
+    )
     .with_alias("my-claude")
     .expect("valid alias");
     assert_eq!(anthropic.alias(), "my-claude");
-    assert_eq!(anthropic.primary_provider().name().as_str(), "my-claude");
+    assert_eq!(
+        anthropic
+            .primary_provider()
+            .expect("anthropic provider")
+            .name()
+            .as_str(),
+        "my-claude"
+    );
     assert!(TuiProviderConfig::anthropic("", None, "claude-sonnet-4-5").is_err());
 
     let temp = tempfile::tempdir().expect("tempdir");

@@ -317,6 +317,7 @@ async fn pre_cancelled_stream_setup_fails_before_network_request() {
         .with_base_url("https://api.example.test/v1")
         .expect("valid base URL");
     let error = crate::provider::OpenAiProvider::new(config)
+        .expect("valid provider")
         .stream_model(model_request(), ModelStreamContext::new(token))
         .await;
     let error = match error {

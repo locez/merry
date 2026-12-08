@@ -5,7 +5,7 @@ use crate::{
     chat_completions::parse::ChatStreamParser, parse::ResponsesStreamParser,
 };
 use futures_util::stream;
-use merry_core::ProviderName;
+use merry_core::{HttpProxyPolicy, ProviderName};
 use merry_llm::{
     ModelCapabilities, ModelError, ModelEvent, ModelEventStream, ModelOutputProgress,
     ModelProvider, ModelProviderFuture, ModelRequest, ModelStreamContext, ProviderErrorKind,
@@ -30,13 +30,11 @@ pub struct OpenAiProvider {
 }
 
 impl OpenAiProvider {
-    /// Creates a provider from validated config.
-    #[must_use]
-    pub fn new(config: OpenAiProviderConfig) -> Self {
-        Self {
-            config,
-            client: reqwest::Client::new(),
-        }
+    /// Creates a provider from validated config, constructing its HTTP client
+    /// according to [`OpenAiProviderConfig::proxy_policy`].
+    pub fn new(config: OpenAiProviderConfig) -> Result<Self, OpenAiProviderError> {
+        let client = build_http_client(config.proxy_policy())?;
+        Ok(Self { config, client })
     }
 
     /// Returns the provider configuration.
@@ -44,6 +42,34 @@ impl OpenAiProvider {
     pub fn config(&self) -> &OpenAiProviderConfig {
         &self.config
     }
+}
+
+fn build_http_client(policy: &HttpProxyPolicy) -> Result<reqwest::Client, OpenAiProviderError> {
+    let mut builder = reqwest::Client::builder();
+    match policy {
+        HttpProxyPolicy::SystemEnv => {}
+        HttpProxyPolicy::Disabled => {
+            builder = builder.no_proxy();
+        }
+        HttpProxyPolicy::Explicit(proxy_url) => {
+            let proxy = reqwest::Proxy::all(proxy_url.as_str()).map_err(|error| {
+                OpenAiProviderError::invalid_config(format!(
+                    "failed to configure proxy {}: {}",
+                    proxy_url.redacted(),
+                    merry_core::redact_url_userinfo_in_text(&error.to_string())
+                ))
+            })?;
+            // Disable env proxy lookup before adding the explicit proxy so
+            // process-global proxy env vars cannot override or break it.
+            builder = builder.no_proxy().proxy(proxy);
+        }
+    }
+    builder.build().map_err(|error| {
+        OpenAiProviderError::invalid_config(format!(
+            "failed to build HTTP client: {}",
+            merry_core::redact_url_userinfo_in_text(&error.to_string())
+        ))
+    })
 }
 
 impl ModelProvider for OpenAiProvider {

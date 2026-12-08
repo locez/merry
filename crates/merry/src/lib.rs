@@ -105,7 +105,8 @@ pub use interactive::{
     InteractiveInputSnapshot, InteractiveRun,
 };
 pub use merry_core::{
-    ContextWindowSource, RuntimeEvent, SessionId, ToolCallArguments, ToolName, ToolOutput,
+    ContextWindowSource, HttpProxyPolicy, ProxyUrl, ProxyUrlError, RuntimeEvent, SessionId,
+    ToolCallArguments, ToolName, ToolOutput,
 };
 pub use merry_llm::{
     GenerationConfig, ModelName, ModelProvider, ModelRetryPolicy, ParallelToolCalls,

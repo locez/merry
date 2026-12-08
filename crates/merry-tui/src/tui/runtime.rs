@@ -72,7 +72,11 @@ impl ActiveSandboxSnapshot {
 
 enum TuiProviderSource {
     CliConfig(Box<MerryConfig>),
-    Configured(Arc<TuiProviderConfig>),
+    Configured {
+        config: Arc<TuiProviderConfig>,
+        primary: Arc<dyn merry::providers::ModelProvider>,
+        catalog: Option<Arc<dyn merry::providers::ModelCatalogProvider>>,
+    },
 }
 
 enum LocalProcessController {

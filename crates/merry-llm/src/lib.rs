@@ -21,6 +21,7 @@ pub use capability::ModelCapabilities;
 pub use content::{ModelContent, ModelContentPart, ModelImage};
 pub use error::{ModelError, ProviderErrorKind};
 pub use event::ModelEvent;
+pub use merry_core::{HttpProxyPolicy, ProxyUrl, ProxyUrlError};
 pub use model_catalog::{
     ModelCatalog, ModelCatalogEntry, ModelCatalogError, ModelCatalogErrorKind, ModelCatalogFuture,
     ModelCatalogProvider, bundled_model_context_window,

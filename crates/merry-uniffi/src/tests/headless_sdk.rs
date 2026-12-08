@@ -123,6 +123,7 @@ fn mock_provider(base_url: String) -> ProviderConfig {
         base_url: Some(base_url),
         protocol: Some(OpenAiProtocolKind::ChatCompletions),
         context_window_tokens: Some(64_000),
+        proxy_policy: None,
     }
 }
 
@@ -435,4 +436,73 @@ fn missing_primary_provider_returns_structured_config_diagnostic() {
             ..
         }
     ));
+}
+
+#[test]
+fn provider_and_mcp_proxy_policy_accepts_valid_policies_and_rejects_invalid_urls() {
+    let builder = MerryAgentBuilder::new("proxy-policy-valid".to_owned()).expect("builder");
+    builder
+        .set_provider(ProviderConfig::OpenAiCompatible {
+            api_key: "sk-test".to_owned(),
+            model: "gpt-4.1-mini".to_owned(),
+            base_url: None,
+            protocol: None,
+            context_window_tokens: None,
+            proxy_policy: Some(crate::ProxyPolicy::Disabled),
+        })
+        .expect("Disabled proxy policy should build");
+    builder
+        .set_compaction_provider(ProviderConfig::OpenAiCompatible {
+            api_key: "sk-test".to_owned(),
+            model: "gpt-4.1-mini".to_owned(),
+            base_url: None,
+            protocol: None,
+            context_window_tokens: None,
+            proxy_policy: Some(crate::ProxyPolicy::Explicit {
+                url: "socks5h://127.0.0.1:1080".to_owned(),
+            }),
+        })
+        .expect("Explicit socks5h proxy policy should build");
+
+    let invalid_provider_err = builder
+        .set_provider(ProviderConfig::OpenAiCompatible {
+            api_key: "sk-test".to_owned(),
+            model: "gpt-4.1-mini".to_owned(),
+            base_url: None,
+            protocol: None,
+            context_window_tokens: None,
+            proxy_policy: Some(crate::ProxyPolicy::Explicit {
+                url: "ftp://127.0.0.1:21".to_owned(),
+            }),
+        })
+        .expect_err("unsupported proxy scheme must fail");
+    assert!(matches!(
+        invalid_provider_err,
+        MerryFfiError::Diagnostic {
+            domain: MerryErrorDomainKind::Config,
+            ..
+        }
+    ));
+
+    #[cfg(feature = "mcp")]
+    {
+        let invalid_mcp_err = builder
+            .set_mcp_servers(vec![crate::McpServerConfigRecord {
+                id: "docs".to_owned(),
+                url: "https://example.com/mcp".to_owned(),
+                headers: Vec::new(),
+                tools: None,
+                proxy_policy: Some(crate::ProxyPolicy::Explicit {
+                    url: "socks4://127.0.0.1:1080".to_owned(),
+                }),
+            }])
+            .expect_err("invalid MCP proxy URL must fail fast in set_mcp_servers");
+        assert!(matches!(
+            invalid_mcp_err,
+            MerryFfiError::Diagnostic {
+                domain: MerryErrorDomainKind::Config,
+                ..
+            }
+        ));
+    }
 }

@@ -16,6 +16,53 @@ public enum OpenAIProtocol: String, Sendable, Equatable, Hashable, Codable {
     }
 }
 
+/// Outbound HTTP/SOCKS proxy routing policy for model providers and HTTP MCP servers.
+public enum ProxyPolicy: Sendable, Equatable, Hashable {
+    /// Respect standard process environment proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`,
+    /// `ALL_PROXY`, `NO_PROXY`).
+    case systemEnv
+    /// Ignore process environment proxy variables and connect directly.
+    case disabled
+    /// Route traffic through one explicit validated proxy URL (`http`, `https`,
+    /// `socks5`, or `socks5h`) while ignoring process environment proxy variables.
+    case explicit(url: String)
+
+    internal func toFFI() -> MerryFFI.ProxyPolicy {
+        switch self {
+        case .systemEnv: return .systemEnv
+        case .disabled: return .disabled
+        case let .explicit(url): return .explicit(url: url)
+        }
+    }
+
+    internal func toWire() -> ProxyPolicyWire {
+        switch self {
+        case .systemEnv:
+            return ProxyPolicyWire(mode: "system_env", url: nil)
+        case .disabled:
+            return ProxyPolicyWire(mode: "disabled", url: nil)
+        case let .explicit(url):
+            return ProxyPolicyWire(mode: "explicit", url: url)
+        }
+    }
+}
+
+internal struct ProxyPolicyWire: Encodable {
+    let mode: String
+    let url: String?
+
+    func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(mode, forKey: .mode)
+        try container.encodeIfPresent(url, forKey: .url)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case mode
+        case url
+    }
+}
+
 /// In-memory model provider credentials and model selection.
 public enum Provider: Sendable, Equatable, Hashable {
     /// OpenAI or OpenAI-compatible HTTP endpoint.
@@ -24,7 +71,8 @@ public enum Provider: Sendable, Equatable, Hashable {
         model: String,
         baseURL: String? = nil,
         protocol: OpenAIProtocol? = nil,
-        contextWindowTokens: UInt64? = nil
+        contextWindowTokens: UInt64? = nil,
+        proxyPolicy: ProxyPolicy? = nil
     )
 
     /// Anthropic Messages API endpoint.
@@ -32,7 +80,8 @@ public enum Provider: Sendable, Equatable, Hashable {
         apiKey: String,
         model: String,
         baseURL: String? = nil,
-        contextWindowTokens: UInt64? = nil
+        contextWindowTokens: UInt64? = nil,
+        proxyPolicy: ProxyPolicy? = nil
     )
 
     /// Shorthand for OpenAI's hosted API endpoint.
@@ -40,56 +89,62 @@ public enum Provider: Sendable, Equatable, Hashable {
         apiKey: String,
         model: String,
         protocol: OpenAIProtocol? = nil,
-        contextWindowTokens: UInt64? = nil
+        contextWindowTokens: UInt64? = nil,
+        proxyPolicy: ProxyPolicy? = nil
     ) -> Provider {
         .openAICompatible(
             apiKey: apiKey,
             model: model,
             baseURL: nil,
             protocol: `protocol`,
-            contextWindowTokens: contextWindowTokens
+            contextWindowTokens: contextWindowTokens,
+            proxyPolicy: proxyPolicy
         )
     }
 
     internal func toFFI() -> MerryFFI.ProviderConfig {
         switch self {
-        case let .openAICompatible(apiKey, model, baseURL, proto, contextWindowTokens):
+        case let .openAICompatible(apiKey, model, baseURL, proto, contextWindowTokens, proxyPolicy):
             return .openAiCompatible(
                 apiKey: apiKey,
                 model: model,
                 baseUrl: baseURL,
                 protocol: proto?.toFFI(),
-                contextWindowTokens: contextWindowTokens
+                contextWindowTokens: contextWindowTokens,
+                proxyPolicy: proxyPolicy?.toFFI()
             )
-        case let .anthropic(apiKey, model, baseURL, contextWindowTokens):
+        case let .anthropic(apiKey, model, baseURL, contextWindowTokens, proxyPolicy):
             return .anthropic(
                 apiKey: apiKey,
                 model: model,
                 baseUrl: baseURL,
-                contextWindowTokens: contextWindowTokens
+                contextWindowTokens: contextWindowTokens,
+                proxyPolicy: proxyPolicy?.toFFI()
             )
         }
     }
 
     internal func toWire() -> ProviderWire {
         switch self {
-        case let .openAICompatible(apiKey, model, baseURL, proto, contextWindowTokens):
+        case let .openAICompatible(apiKey, model, baseURL, proto, contextWindowTokens, proxyPolicy):
             return ProviderWire(
                 kind: "openai_compatible",
                 apiKey: apiKey,
                 model: model,
                 baseURL: baseURL,
                 protocol: proto?.rawValue,
-                contextWindowTokens: contextWindowTokens
+                contextWindowTokens: contextWindowTokens,
+                proxyPolicy: proxyPolicy?.toWire()
             )
-        case let .anthropic(apiKey, model, baseURL, contextWindowTokens):
+        case let .anthropic(apiKey, model, baseURL, contextWindowTokens, proxyPolicy):
             return ProviderWire(
                 kind: "anthropic",
                 apiKey: apiKey,
                 model: model,
                 baseURL: baseURL,
                 protocol: nil,
-                contextWindowTokens: contextWindowTokens
+                contextWindowTokens: contextWindowTokens,
+                proxyPolicy: proxyPolicy?.toWire()
             )
         }
     }
@@ -102,6 +157,7 @@ internal struct ProviderWire: Encodable {
     let baseURL: String?
     let `protocol`: String?
     let contextWindowTokens: UInt64?
+    let proxyPolicy: ProxyPolicyWire?
 
     private enum CodingKeys: String, CodingKey {
         case kind
@@ -110,6 +166,7 @@ internal struct ProviderWire: Encodable {
         case baseURL = "base_url"
         case `protocol`
         case contextWindowTokens = "context_window_tokens"
+        case proxyPolicy = "proxy_policy"
     }
 
     func encode(to encoder: any Encoder) throws {
@@ -120,6 +177,7 @@ internal struct ProviderWire: Encodable {
         try container.encodeIfPresent(baseURL, forKey: .baseURL)
         try container.encodeIfPresent(`protocol`, forKey: .`protocol`)
         try container.encodeIfPresent(contextWindowTokens, forKey: .contextWindowTokens)
+        try container.encodeIfPresent(proxyPolicy, forKey: .proxyPolicy)
     }
 }
 
@@ -458,23 +516,27 @@ public struct MCPServerConfig: Sendable, Equatable, Hashable {
     public var url: String
     public var headers: [(name: String, value: String)]
     public var tools: [String]?
+    public var proxyPolicy: ProxyPolicy?
 
     public init(
         id: String,
         url: String,
         headers: [(name: String, value: String)] = [],
-        tools: [String]? = nil
+        tools: [String]? = nil,
+        proxyPolicy: ProxyPolicy? = nil
     ) {
         self.id = id
         self.url = url
         self.headers = headers
         self.tools = tools
+        self.proxyPolicy = proxyPolicy
     }
 
     public static func == (lhs: MCPServerConfig, rhs: MCPServerConfig) -> Bool {
         lhs.id == rhs.id
             && lhs.url == rhs.url
             && lhs.tools == rhs.tools
+            && lhs.proxyPolicy == rhs.proxyPolicy
             && lhs.headers.count == rhs.headers.count
             && zip(lhs.headers, rhs.headers).allSatisfy { $0.name == $1.name && $0.value == $1.value }
     }
@@ -483,6 +545,7 @@ public struct MCPServerConfig: Sendable, Equatable, Hashable {
         hasher.combine(id)
         hasher.combine(url)
         hasher.combine(tools)
+        hasher.combine(proxyPolicy)
         for header in headers {
             hasher.combine(header.name)
             hasher.combine(header.value)
@@ -494,7 +557,8 @@ public struct MCPServerConfig: Sendable, Equatable, Hashable {
             id: id,
             url: url,
             headers: headers.map { MerryFFI.McpHeaderRecord(name: $0.name, value: $0.value) },
-            tools: tools
+            tools: tools,
+            proxyPolicy: proxyPolicy?.toFFI()
         )
     }
 }

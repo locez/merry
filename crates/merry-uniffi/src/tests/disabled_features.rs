@@ -16,6 +16,7 @@ mod without_anthropic {
                 model: "claude-sonnet-4-5".to_owned(),
                 base_url: None,
                 context_window_tokens: None,
+                proxy_policy: None,
             })
             .expect_err("anthropic should fail closed when disabled");
         assert!(matches!(
@@ -46,6 +47,7 @@ mod without_mcp {
                 url: "https://example.com/mcp".to_owned(),
                 headers: Vec::new(),
                 tools: None,
+                proxy_policy: None,
             }])
             .expect_err("mcp should fail closed when disabled");
         assert!(matches!(
@@ -77,6 +79,7 @@ mod with_mcp {
                 base_url: None,
                 protocol: None,
                 context_window_tokens: None,
+                proxy_policy: None,
             })
             .expect("provider");
         builder
@@ -85,6 +88,7 @@ mod with_mcp {
                 url: "https://example.com/mcp".to_owned(),
                 headers: Vec::new(),
                 tools: None,
+                proxy_policy: None,
             }])
             .expect("mcp servers accepted for async build");
         let err = builder
@@ -132,6 +136,7 @@ mod without_sandbox {
                 base_url: None,
                 protocol: None,
                 context_window_tokens: None,
+                proxy_policy: None,
             },
             provider_alias: None,
             generation: None,

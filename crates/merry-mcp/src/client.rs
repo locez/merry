@@ -106,14 +106,27 @@ pub(crate) struct McpHttpClient {
 impl McpHttpClient {
     pub(crate) async fn connect(server: McpServerConfig) -> Result<Self, McpError> {
         server.validated_source()?;
-        let http = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(DEFAULT_TOOL_TIMEOUT)
-            .build()
-            .map_err(|source| McpError::Http {
-                server_id: server.id().to_owned(),
-                source,
-            })?;
+            .timeout(DEFAULT_TOOL_TIMEOUT);
+        match server.proxy_policy() {
+            merry_core::HttpProxyPolicy::SystemEnv => {}
+            merry_core::HttpProxyPolicy::Disabled => {
+                builder = builder.no_proxy();
+            }
+            merry_core::HttpProxyPolicy::Explicit(proxy_url) => {
+                let proxy = reqwest::Proxy::all(proxy_url.as_str()).map_err(|_| {
+                    McpError::InvalidConfiguration {
+                        reason: "invalid MCP proxy URL",
+                    }
+                })?;
+                builder = builder.no_proxy().proxy(proxy);
+            }
+        }
+        let http = builder.build().map_err(|source| McpError::Http {
+            server_id: server.id().to_owned(),
+            source,
+        })?;
         let custom_headers = build_custom_headers(&server)?;
 
         // Phase 1: `Auto` probes `server/discover` for `2026-07-28` and falls back

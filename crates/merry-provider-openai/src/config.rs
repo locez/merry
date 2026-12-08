@@ -1,7 +1,7 @@
 //! Public configuration for the OpenAI-compatible provider.
 
 use crate::OpenAiProviderError;
-use merry_core::ProviderName;
+use merry_core::{HttpProxyPolicy, ProviderName};
 use merry_llm::{
     ModelCapabilities, ServiceTier,
     provider_support::{redact_secret, validate_required_config_text},
@@ -53,6 +53,7 @@ pub struct OpenAiProviderConfig {
     capabilities: ModelCapabilities,
     custom_capabilities: bool,
     protocol: OpenAiProtocol,
+    proxy_policy: HttpProxyPolicy,
 }
 
 impl OpenAiProviderConfig {
@@ -73,6 +74,7 @@ impl OpenAiProviderConfig {
             capabilities: default_capabilities()?,
             custom_capabilities: false,
             protocol: OpenAiProtocol::Responses,
+            proxy_policy: HttpProxyPolicy::SystemEnv,
         })
     }
 
@@ -120,6 +122,12 @@ impl OpenAiProviderConfig {
     #[must_use]
     pub fn protocol(&self) -> OpenAiProtocol {
         self.protocol
+    }
+
+    /// Returns the outbound HTTP/SOCKS proxy routing policy.
+    #[must_use]
+    pub fn proxy_policy(&self) -> &HttpProxyPolicy {
+        &self.proxy_policy
     }
 
     /// Returns a config with a validated replacement base URL.
@@ -175,6 +183,13 @@ impl OpenAiProviderConfig {
         self
     }
 
+    /// Returns a config with an explicit outbound HTTP/SOCKS proxy policy.
+    #[must_use]
+    pub fn with_proxy_policy(mut self, proxy_policy: HttpProxyPolicy) -> Self {
+        self.proxy_policy = proxy_policy;
+        self
+    }
+
     fn sync_default_reasoning_replay(&mut self) {
         if !self.custom_capabilities {
             self.capabilities = std::mem::take(&mut self.capabilities).with_reasoning_input_replay(
@@ -206,6 +221,7 @@ impl fmt::Debug for OpenAiProviderConfig {
             .field("provider_name", &self.provider_name)
             .field("capabilities", &self.capabilities)
             .field("protocol", &self.protocol)
+            .field("proxy_policy", &self.proxy_policy)
             .finish()
     }
 }

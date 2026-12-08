@@ -44,7 +44,7 @@ use merry::{
         LiveProcessBackend, PreparedLiveReplace, ProcessBackend, ProcessBackendOptions,
         SessionGrantClearPolicy,
     },
-    providers::GenerationConfig,
+    providers::{GenerationConfig, ModelCatalogProvider, ModelProvider},
 };
 use std::{collections::VecDeque, num::NonZeroUsize, path::Path, sync::Arc};
 
@@ -59,7 +59,7 @@ pub(crate) async fn start_tui_runtime_session_with_config(
     let workspace_root = config.workspace_root().to_path_buf();
     let workspace_writable = config.workspace_writable();
     let provider_cfg = Arc::new(config.provider().clone());
-    let provider = provider_cfg.primary_provider();
+    let (provider, catalog) = provider_cfg.build_providers()?;
     let model = configured_primary_model(&provider_cfg, preferences).unwrap_or_else(|error| {
         tracing::warn!(
             alias = provider_cfg.alias(),
@@ -272,7 +272,11 @@ pub(crate) async fn start_tui_runtime_session_with_config(
         configured_sandbox_mode,
         configured_permission_mode: config.permission_mode(),
         configured_auto_fallback: config.auto_fallback(),
-        provider_source: TuiProviderSource::Configured(provider_cfg),
+        provider_source: TuiProviderSource::Configured {
+            config: provider_cfg,
+            primary: provider,
+            catalog,
+        },
         local_process,
         host_path_policy: direct_host_path_policy,
         workspace_permissions_store,
@@ -287,7 +291,14 @@ pub(crate) async fn start_tui_runtime_session_with_config(
 impl TuiRuntimeSession {
     pub(crate) fn configured_provider(&self) -> Option<Arc<TuiProviderConfig>> {
         match &self.provider_source {
-            TuiProviderSource::Configured(provider) => Some(Arc::clone(provider)),
+            TuiProviderSource::Configured { config, .. } => Some(Arc::clone(config)),
+            TuiProviderSource::CliConfig(_) => None,
+        }
+    }
+
+    pub(crate) fn configured_catalog_provider(&self) -> Option<Arc<dyn ModelCatalogProvider>> {
+        match &self.provider_source {
+            TuiProviderSource::Configured { catalog, .. } => catalog.as_ref().map(Arc::clone),
             TuiProviderSource::CliConfig(_) => None,
         }
     }
@@ -296,8 +307,12 @@ impl TuiRuntimeSession {
         &mut self,
         preferences: &TuiPreferences,
     ) -> Result<ApplyPreferencesOutcome, CliError> {
-        if let Some(provider_cfg) = self.configured_provider() {
-            return apply_configured_preferences(self, &provider_cfg, preferences).await;
+        if let TuiProviderSource::Configured {
+            config, primary, ..
+        } = &self.provider_source
+        {
+            let (cfg, primary) = (Arc::clone(config), Arc::clone(primary));
+            return apply_configured_preferences(self, &cfg, primary, preferences).await;
         }
         let TuiProviderSource::CliConfig(merry_config) = &self.provider_source else {
             unreachable!("configured provider returned above");
@@ -580,9 +595,9 @@ impl TuiRuntimeSession {
 async fn apply_configured_preferences(
     session: &mut TuiRuntimeSession,
     provider_cfg: &TuiProviderConfig,
+    provider: Arc<dyn ModelProvider>,
     preferences: &TuiPreferences,
 ) -> Result<ApplyPreferencesOutcome, CliError> {
-    let provider = provider_cfg.primary_provider();
     let model = configured_primary_model(provider_cfg, preferences)?;
     let retry_policy = provider_cfg.retry_policy().unwrap_or_default();
     let generation = configured_generation_config(provider_cfg, preferences);

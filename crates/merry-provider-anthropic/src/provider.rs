@@ -3,7 +3,7 @@ use crate::{
     render::render_anthropic_request,
 };
 use futures_util::stream;
-use merry_core::ProviderName;
+use merry_core::{HttpProxyPolicy, ProviderName};
 use merry_llm::{
     ModelCapabilities, ModelError, ModelEvent, ModelEventStream, ModelOutputProgress,
     ModelProvider, ModelProviderFuture, ModelRequest, ModelStreamContext, ProviderErrorKind,
@@ -30,18 +30,45 @@ pub struct AnthropicProvider {
 }
 
 impl AnthropicProvider {
-    #[must_use]
-    pub fn new(config: AnthropicProviderConfig) -> Self {
-        Self {
-            config,
-            client: reqwest::Client::new(),
-        }
+    /// Creates a provider from validated config, constructing its HTTP client
+    /// according to [`AnthropicProviderConfig::proxy_policy`].
+    pub fn new(config: AnthropicProviderConfig) -> Result<Self, AnthropicProviderError> {
+        let client = build_http_client(config.proxy_policy())?;
+        Ok(Self { config, client })
     }
 
     #[must_use]
     pub fn config(&self) -> &AnthropicProviderConfig {
         &self.config
     }
+}
+
+fn build_http_client(policy: &HttpProxyPolicy) -> Result<reqwest::Client, AnthropicProviderError> {
+    let mut builder = reqwest::Client::builder();
+    match policy {
+        HttpProxyPolicy::SystemEnv => {}
+        HttpProxyPolicy::Disabled => {
+            builder = builder.no_proxy();
+        }
+        HttpProxyPolicy::Explicit(proxy_url) => {
+            let proxy = reqwest::Proxy::all(proxy_url.as_str()).map_err(|error| {
+                AnthropicProviderError::invalid_config(format!(
+                    "failed to configure proxy {}: {}",
+                    proxy_url.redacted(),
+                    merry_core::redact_url_userinfo_in_text(&error.to_string())
+                ))
+            })?;
+            // Disable env proxy lookup before adding the explicit proxy so
+            // process-global proxy env vars cannot override or break it.
+            builder = builder.no_proxy().proxy(proxy);
+        }
+    }
+    builder.build().map_err(|error| {
+        AnthropicProviderError::invalid_config(format!(
+            "failed to build HTTP client: {}",
+            merry_core::redact_url_userinfo_in_text(&error.to_string())
+        ))
+    })
 }
 
 impl ModelProvider for AnthropicProvider {
@@ -537,7 +564,8 @@ mod tests {
                     .expect("valid config")
                     .with_base_url(&format!("http://{address}"))
                     .expect("valid base url"),
-            );
+            )
+            .expect("valid provider");
             let request = ModelRequest::new(
                 ModelName::new("claude-test").expect("valid model"),
                 vec![

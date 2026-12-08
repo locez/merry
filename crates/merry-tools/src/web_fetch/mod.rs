@@ -344,7 +344,10 @@ async fn follow_same_host_redirects(
             .map_err(|error| {
                 Box::new(web_fetch_failed(
                     "web_fetch_request_failed",
-                    format!("HTTP request failed: {error}"),
+                    format!(
+                        "HTTP request failed: {}",
+                        merry_core::redact_url_userinfo_in_text(&error.to_string())
+                    ),
                     Some(current_url.as_str()),
                 ))
             })?;
@@ -410,9 +413,12 @@ fn build_pinned_client(
         builder = builder.resolve_to_addrs(strip_brackets(host), addrs);
     }
 
-    builder
-        .build()
-        .map_err(|error| format!("failed to build HTTP client: {error}"))
+    builder.build().map_err(|error| {
+        format!(
+            "failed to build HTTP client: {}",
+            merry_core::redact_url_userinfo_in_text(&error.to_string())
+        )
+    })
 }
 
 fn same_host(a: &Url, b: &Url) -> bool {
@@ -828,5 +834,70 @@ mod tests {
             "web_fetch_ssrf_blocked"
         );
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn web_fetch_redacts_proxy_userinfo_in_request_error_diagnostics() {
+        const ENV_CHILD: &str = "MERRY_WEB_FETCH_PROXY_REDACT_CHILD";
+        const ENV_TARGET_URL: &str = "MERRY_WEB_FETCH_PROXY_REDACT_URL";
+
+        if std::env::var_os(ENV_CHILD).is_some() {
+            let target_url = std::env::var(ENV_TARGET_URL).expect("target url");
+            let tool = WebFetchTool::new(WebFetchConfig {
+                allow_local: true,
+                ..WebFetchConfig::default()
+            });
+            let outcome = tool
+                .execute(
+                    test_call(json!({"url": target_url})),
+                    ToolExecutionContext::new(CancellationToken::new()),
+                )
+                .await
+                .expect("tool returns failure outcome");
+            assert_eq!(outcome.status(), ToolCallResultStatus::Failed);
+            let diagnostic = outcome.diagnostic().expect("diagnostic");
+            assert_eq!(diagnostic.code(), "web_fetch_request_failed");
+            let combined = format!("{} {}", outcome.content().as_str(), diagnostic.message());
+            assert!(
+                !combined.contains("alice") && !combined.contains("p)s,s;x'y"),
+                "proxy credentials must be redacted from web_fetch output/diagnostic: {combined}"
+            );
+            return;
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("ephemeral bind");
+        let closed_port = listener.local_addr().expect("ephemeral addr").port();
+        drop(listener);
+
+        let exe = std::env::current_exe().expect("current test binary");
+        let output = tokio::process::Command::new(exe)
+            .arg("--exact")
+            .arg("web_fetch::tests::web_fetch_redacts_proxy_userinfo_in_request_error_diagnostics")
+            .arg("--nocapture")
+            .env_remove("HTTP_PROXY")
+            .env_remove("http_proxy")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("https_proxy")
+            .env_remove("ALL_PROXY")
+            .env_remove("all_proxy")
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .env(ENV_CHILD, "1")
+            .env(ENV_TARGET_URL, "http://127.0.0.1:9/ping")
+            .env(
+                "ALL_PROXY",
+                format!("socks5h://alice:p)s,s;x'y@127.0.0.1:{closed_port}"),
+            )
+            .output()
+            .await
+            .expect("spawn isolated web_fetch proxy child");
+        assert!(
+            output.status.success(),
+            "web_fetch proxy redaction child failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

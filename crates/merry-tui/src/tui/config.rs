@@ -21,14 +21,14 @@ use merry::{
         StaticPermissionedProcessRunnerFactory,
     },
     providers::{
-        AnthropicProvider, AnthropicProviderConfig, GenerationConfig, ModelCatalogProvider,
-        ModelName, ModelProvider, ModelRetryPolicy, OpenAiProtocol, OpenAiProvider,
-        OpenAiProviderConfig,
+        AnthropicProvider, AnthropicProviderConfig, GenerationConfig, HttpProxyPolicy,
+        ModelCatalogProvider, ModelName, ModelProvider, ModelRetryPolicy, OpenAiProtocol,
+        OpenAiProvider, OpenAiProviderConfig,
     },
 };
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock},
+    sync::Arc,
 };
 
 const DEFAULT_PROVIDER_ALIAS: &str = "primary";
@@ -241,17 +241,16 @@ impl TuiProcessConfig {
     }
 }
 
+pub(crate) type BuiltTuiProviders = (
+    Arc<dyn ModelProvider>,
+    Option<Arc<dyn ModelCatalogProvider>>,
+);
+
 #[derive(Clone)]
 enum TuiPrimaryProviderSpec {
     Custom(Arc<dyn ModelProvider>),
-    OpenAi {
-        config: OpenAiProviderConfig,
-        cached: Arc<OnceLock<Arc<OpenAiProvider>>>,
-    },
-    Anthropic {
-        config: AnthropicProviderConfig,
-        cached: Arc<OnceLock<Arc<AnthropicProvider>>>,
-    },
+    OpenAi(OpenAiProviderConfig),
+    Anthropic(AnthropicProviderConfig),
 }
 
 /// In-memory model provider bundle injected directly into [`TuiConfig`].
@@ -312,10 +311,7 @@ impl TuiProviderConfig {
         Ok(Self {
             alias: ProviderAlias::new(DEFAULT_OPENAI_PROVIDER_ALIAS)
                 .expect("static default openai provider alias is valid"),
-            primary_spec: TuiPrimaryProviderSpec::OpenAi {
-                config,
-                cached: Arc::new(OnceLock::new()),
-            },
+            primary_spec: TuiPrimaryProviderSpec::OpenAi(config),
             primary_model: model,
             generation: GenerationConfig::default(),
             retry_policy: None,
@@ -344,10 +340,7 @@ impl TuiProviderConfig {
         Ok(Self {
             alias: ProviderAlias::new(DEFAULT_ANTHROPIC_PROVIDER_ALIAS)
                 .expect("static default anthropic provider alias is valid"),
-            primary_spec: TuiPrimaryProviderSpec::Anthropic {
-                config,
-                cached: Arc::new(OnceLock::new()),
-            },
+            primary_spec: TuiPrimaryProviderSpec::Anthropic(config),
             primary_model: model,
             generation: GenerationConfig::default(),
             retry_policy: None,
@@ -367,38 +360,50 @@ impl TuiProviderConfig {
         let alias = ProviderAlias::new(alias).map_err(|error| usage_error(error.to_string()))?;
         match &mut self.primary_spec {
             TuiPrimaryProviderSpec::Custom(_) => {}
-            TuiPrimaryProviderSpec::OpenAi { config, cached } => {
+            TuiPrimaryProviderSpec::OpenAi(config) => {
                 *config = config
                     .clone()
                     .with_provider_name(alias.as_str())
                     .map_err(|error| usage_error(error.to_string()))?;
-                *cached = Arc::new(OnceLock::new());
             }
-            TuiPrimaryProviderSpec::Anthropic { config, cached } => {
+            TuiPrimaryProviderSpec::Anthropic(config) => {
                 *config = config
                     .clone()
                     .with_provider_name(alias.as_str())
                     .map_err(|error| usage_error(error.to_string()))?;
-                *cached = Arc::new(OnceLock::new());
             }
         }
         self.alias = alias;
         Ok(self)
     }
 
+    /// Sets an explicit outbound HTTP/SOCKS proxy policy for built-in
+    /// OpenAI/Anthropic primary providers.
+    #[must_use]
+    pub fn with_proxy_policy(mut self, proxy_policy: HttpProxyPolicy) -> Self {
+        match &mut self.primary_spec {
+            TuiPrimaryProviderSpec::Custom(_) => {}
+            TuiPrimaryProviderSpec::OpenAi(config) => {
+                *config = config.clone().with_proxy_policy(proxy_policy);
+            }
+            TuiPrimaryProviderSpec::Anthropic(config) => {
+                *config = config.clone().with_proxy_policy(proxy_policy);
+            }
+        }
+        self
+    }
+
     /// Sets an explicit context-window size in tokens for built-in OpenAI/Anthropic
-    /// primary providers, resetting any lazily cached provider client.
+    /// primary providers.
     #[must_use]
     pub fn with_context_window_tokens(mut self, tokens: std::num::NonZeroU64) -> Self {
         match &mut self.primary_spec {
             TuiPrimaryProviderSpec::Custom(_) => {}
-            TuiPrimaryProviderSpec::OpenAi { config, cached } => {
+            TuiPrimaryProviderSpec::OpenAi(config) => {
                 *config = config.clone().with_context_window_tokens(tokens);
-                *cached = Arc::new(OnceLock::new());
             }
-            TuiPrimaryProviderSpec::Anthropic { config, cached } => {
+            TuiPrimaryProviderSpec::Anthropic(config) => {
                 *config = config.clone().with_context_window_tokens(tokens);
-                *cached = Arc::new(OnceLock::new());
             }
         }
         self
@@ -441,56 +446,59 @@ impl TuiProviderConfig {
     pub fn provider_kind(&self) -> Option<ConfiguredProviderKind> {
         match &self.primary_spec {
             TuiPrimaryProviderSpec::Custom(_) => None,
-            TuiPrimaryProviderSpec::OpenAi { .. } => Some(ConfiguredProviderKind::OpenAiCompatible),
-            TuiPrimaryProviderSpec::Anthropic { .. } => Some(ConfiguredProviderKind::Anthropic),
+            TuiPrimaryProviderSpec::OpenAi(_) => Some(ConfiguredProviderKind::OpenAiCompatible),
+            TuiPrimaryProviderSpec::Anthropic(_) => Some(ConfiguredProviderKind::Anthropic),
         }
     }
 
     #[must_use]
     pub fn openai_protocol(&self) -> Option<OpenAiProtocol> {
         match &self.primary_spec {
-            TuiPrimaryProviderSpec::OpenAi { config, .. } => Some(config.protocol()),
-            TuiPrimaryProviderSpec::Custom(_) | TuiPrimaryProviderSpec::Anthropic { .. } => None,
+            TuiPrimaryProviderSpec::OpenAi(config) => Some(config.protocol()),
+            TuiPrimaryProviderSpec::Custom(_) | TuiPrimaryProviderSpec::Anthropic(_) => None,
         }
     }
 
-    #[must_use]
-    pub fn primary_provider(&self) -> Arc<dyn ModelProvider> {
-        match &self.primary_spec {
-            TuiPrimaryProviderSpec::Custom(provider) => Arc::clone(provider),
-            TuiPrimaryProviderSpec::OpenAi { config, cached } => {
-                Arc::clone(cached.get_or_init(|| Arc::new(OpenAiProvider::new(config.clone()))))
-                    as Arc<dyn ModelProvider>
-            }
-            TuiPrimaryProviderSpec::Anthropic { config, cached } => {
-                Arc::clone(cached.get_or_init(|| Arc::new(AnthropicProvider::new(config.clone()))))
-                    as Arc<dyn ModelProvider>
-            }
-        }
+    /// Builds the primary [`ModelProvider`] instance from this configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError::Usage`] if HTTP client construction fails.
+    pub fn primary_provider(&self) -> Result<Arc<dyn ModelProvider>, CliError> {
+        self.build_providers().map(|(primary, _)| primary)
     }
 
-    #[must_use]
-    pub(crate) fn model_catalog_provider(&self) -> Option<Arc<dyn ModelCatalogProvider>> {
+    /// Builds the primary [`ModelProvider`] and optional [`ModelCatalogProvider`]
+    /// backed by a single shared HTTP client pool.
+    pub(crate) fn build_providers(&self) -> Result<BuiltTuiProviders, CliError> {
         match &self.primary_spec {
-            TuiPrimaryProviderSpec::Custom(_) => None,
-            TuiPrimaryProviderSpec::OpenAi { config, cached } => Some(Arc::clone(
-                cached.get_or_init(|| Arc::new(OpenAiProvider::new(config.clone()))),
-            )
-                as Arc<dyn ModelCatalogProvider>),
-            TuiPrimaryProviderSpec::Anthropic { config, cached } => Some(Arc::clone(
-                cached.get_or_init(|| Arc::new(AnthropicProvider::new(config.clone()))),
-            )
-                as Arc<dyn ModelCatalogProvider>),
+            TuiPrimaryProviderSpec::Custom(provider) => Ok((Arc::clone(provider), None)),
+            TuiPrimaryProviderSpec::OpenAi(config) => {
+                let provider = Arc::new(
+                    OpenAiProvider::new(config.clone())
+                        .map_err(|error| usage_error(error.to_string()))?,
+                );
+                let primary: Arc<dyn ModelProvider> = Arc::clone(&provider) as _;
+                let catalog: Arc<dyn ModelCatalogProvider> = provider;
+                Ok((primary, Some(catalog)))
+            }
+            TuiPrimaryProviderSpec::Anthropic(config) => {
+                let provider = Arc::new(
+                    AnthropicProvider::new(config.clone())
+                        .map_err(|error| usage_error(error.to_string()))?,
+                );
+                let primary: Arc<dyn ModelProvider> = Arc::clone(&provider) as _;
+                let catalog: Arc<dyn ModelCatalogProvider> = provider;
+                Ok((primary, Some(catalog)))
+            }
         }
     }
 
     #[must_use]
     pub(crate) fn display_name(&self) -> &str {
         match (&self.primary_spec, self.alias.as_str()) {
-            (TuiPrimaryProviderSpec::Anthropic { .. }, DEFAULT_ANTHROPIC_PROVIDER_ALIAS) => {
-                "Anthropic"
-            }
-            (TuiPrimaryProviderSpec::OpenAi { .. }, DEFAULT_OPENAI_PROVIDER_ALIAS) => "OpenAI",
+            (TuiPrimaryProviderSpec::Anthropic(_), DEFAULT_ANTHROPIC_PROVIDER_ALIAS) => "Anthropic",
+            (TuiPrimaryProviderSpec::OpenAi(_), DEFAULT_OPENAI_PROVIDER_ALIAS) => "OpenAI",
             _ => self.alias.as_str(),
         }
     }
@@ -705,7 +713,7 @@ mod tests {
     use std::num::NonZeroU64;
 
     #[test]
-    fn tui_provider_config_with_context_window_tokens_propagates_and_resets_cached_client() {
+    fn tui_provider_config_with_context_window_tokens_propagates_to_built_provider() {
         let initial = TuiProviderConfig::openai_compatible(
             "sk-test",
             Some("https://example.invalid/v1"),
@@ -713,13 +721,12 @@ mod tests {
             "gpt-4.1-mini",
         )
         .expect("valid provider config");
-        // Prime the lazily cached provider before overriding context window tokens.
-        let before = initial.primary_provider();
+        let before = initial.primary_provider().expect("initial provider");
         assert_eq!(before.capabilities().max_input_tokens(), None);
 
         let override_tokens = NonZeroU64::new(64_000).expect("non-zero");
         let updated = initial.with_context_window_tokens(override_tokens);
-        let after = updated.primary_provider();
+        let after = updated.primary_provider().expect("updated provider");
         assert_eq!(
             after.capabilities().max_input_tokens(),
             Some(override_tokens.get())

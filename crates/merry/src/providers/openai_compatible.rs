@@ -1,5 +1,5 @@
 use super::ConfiguredModelProvider;
-use merry_llm::{ModelError, ModelName, ModelRetryPolicy};
+use merry_llm::{HttpProxyPolicy, ModelError, ModelName, ModelRetryPolicy};
 use merry_provider_openai::{OpenAiProvider, OpenAiProviderConfig, OpenAiProviderError};
 use std::{num::NonZeroU64, sync::Arc};
 use thiserror::Error;
@@ -17,6 +17,7 @@ pub struct OpenAiCompatibleProviderBuilder {
     model: Option<ModelName>,
     retry_policy: Option<ModelRetryPolicy>,
     context_window_tokens: Option<NonZeroU64>,
+    proxy_policy: Option<HttpProxyPolicy>,
 }
 
 impl OpenAiCompatibleProviderBuilder {
@@ -78,6 +79,13 @@ impl OpenAiCompatibleProviderBuilder {
         self
     }
 
+    /// Sets the outbound HTTP/SOCKS proxy routing policy for this provider.
+    #[must_use]
+    pub fn proxy_policy(mut self, proxy_policy: HttpProxyPolicy) -> Self {
+        self.proxy_policy = Some(proxy_policy);
+        self
+    }
+
     /// Builds a provider-neutral configured provider component.
     pub fn build(self) -> Result<ConfiguredModelProvider, OpenAiCompatibleProviderBuildError> {
         let mut config = self
@@ -86,11 +94,14 @@ impl OpenAiCompatibleProviderBuilder {
         if let Some(tokens) = self.context_window_tokens {
             config = config.with_context_window_tokens(tokens);
         }
+        if let Some(proxy_policy) = self.proxy_policy {
+            config = config.with_proxy_policy(proxy_policy);
+        }
         let model = self
             .model
             .ok_or(OpenAiCompatibleProviderBuildError::MissingModel)?;
         let provider =
-            ConfiguredModelProvider::primary(Arc::new(OpenAiProvider::new(config)), model);
+            ConfiguredModelProvider::primary(Arc::new(OpenAiProvider::new(config)?), model);
         Ok(if let Some(retry_policy) = self.retry_policy {
             provider.with_retry_policy(retry_policy)
         } else {

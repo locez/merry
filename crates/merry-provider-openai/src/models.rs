@@ -176,7 +176,8 @@ mod tests {
                 .expect("valid organization")
                 .with_project("proj-test")
                 .expect("valid project"),
-        );
+        )
+        .expect("valid provider");
 
         let catalog = provider
             .list_models(CancellationToken::new())
@@ -213,7 +214,8 @@ mod tests {
                     .expect("valid config")
                     .with_base_url(&format!("{base_url}/v1"))
                     .expect("valid base url"),
-            );
+            )
+            .expect("valid provider");
 
             let error = provider
                 .list_models(CancellationToken::new())
@@ -297,6 +299,7 @@ mod tests {
                 .with_base_url(&format!("{base_url}/v1"))
                 .expect("valid base url"),
         )
+        .expect("valid provider")
     }
 
     async fn serve_response(

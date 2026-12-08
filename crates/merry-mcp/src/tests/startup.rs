@@ -311,3 +311,38 @@ async fn sse_progress_notifications_and_multiline_tool_descriptions_are_handled_
     );
     server.stop().await;
 }
+
+#[tokio::test]
+async fn mcp_server_proxy_policy_honors_disabled_and_explicit_socks5_proxy() {
+    let server = Server::start(Mode::Online, vec![tool("ping")]).await;
+
+    let direct_cfg = McpServerConfig::builder("direct", server.url())
+        .proxy_policy(merry_core::HttpProxyPolicy::Disabled)
+        .build();
+    let direct_report = discover_mcp_tools(&[direct_cfg]).await.unwrap();
+    assert!(direct_report.diagnostics().is_empty());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("ephemeral bind");
+    let closed_port = listener.local_addr().expect("ephemeral addr").port();
+    drop(listener);
+
+    let dead_proxy_cfg = McpServerConfig::builder("proxied", server.url())
+        .proxy_policy(
+            merry_core::HttpProxyPolicy::explicit(format!("socks5://127.0.0.1:{closed_port}"))
+                .expect("valid explicit proxy"),
+        )
+        .build();
+    let dead_report = discover_mcp_tools(&[dead_proxy_cfg]).await.unwrap();
+    assert_eq!(dead_report.diagnostics().len(), 1);
+    assert!(matches!(
+        dead_report.diagnostics()[0].issue(),
+        McpServerIssue::Unavailable {
+            failure: McpFailureKind::Connection | McpFailureKind::Transport,
+            ..
+        }
+    ));
+
+    server.stop().await;
+}

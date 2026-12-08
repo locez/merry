@@ -264,7 +264,7 @@ impl TuiSessionConfig {
         let mut config = TuiConfig::new(&self.workspace_root, &self.state_dir, provider)
             .with_workspace_writable(self.workspace_writable)
             .with_process(process)
-            .with_mcp_servers(build_mcp_server_configs(&self.mcp_servers))
+            .with_mcp_servers(build_mcp_server_configs(&self.mcp_servers)?)
             .with_ui(ui)
             .with_launch_mode(self.launch_mode.to_merry()?)
             .with_permission_mode(PermissionMode::from(self.permission_mode))
@@ -285,13 +285,14 @@ fn build_tui_provider(
     config: &ProviderConfig,
     alias: Option<&str>,
 ) -> Result<TuiProviderConfig, MerryFfiError> {
-    let (mut provider, context_window_tokens) = match config {
+    let (mut provider, context_window_tokens, proxy_policy) = match config {
         ProviderConfig::OpenAiCompatible {
             api_key,
             model,
             base_url,
             protocol,
             context_window_tokens,
+            proxy_policy,
         } => {
             let protocol = match protocol.unwrap_or(OpenAiProtocolKind::Responses) {
                 OpenAiProtocolKind::Responses => OpenAiProtocol::Responses,
@@ -300,19 +301,23 @@ fn build_tui_provider(
             let built =
                 TuiProviderConfig::openai_compatible(api_key, base_url.as_deref(), protocol, model)
                     .map_err(|err| error::provider_error(err.to_string()))?;
-            (built, *context_window_tokens)
+            (built, *context_window_tokens, proxy_policy.as_ref())
         }
         ProviderConfig::Anthropic {
             api_key,
             model,
             base_url,
             context_window_tokens,
+            proxy_policy,
         } => {
             let built = TuiProviderConfig::anthropic(api_key, base_url.as_deref(), model)
                 .map_err(|err| error::provider_error(err.to_string()))?;
-            (built, *context_window_tokens)
+            (built, *context_window_tokens, proxy_policy.as_ref())
         }
     };
+    if let Some(proxy_policy) = proxy_policy {
+        provider = provider.with_proxy_policy(proxy_policy.to_merry()?);
+    }
     if let Some(tokens) = context_window_tokens {
         let non_zero = NonZeroU64::new(tokens).ok_or_else(|| {
             error::config_error("context_window_tokens must be greater than zero")
@@ -332,10 +337,9 @@ fn build_role_provider(
     config: &ProviderConfig,
 ) -> Result<RuntimeRoleProviderConfig, MerryFfiError> {
     let tui_provider = build_tui_provider(config, None)?;
-    RuntimeRoleProviderConfig::new(
-        role,
-        tui_provider.primary_provider(),
-        tui_provider.primary_model().clone(),
-    )
-    .map_err(|err| error::config_error(err.to_string()))
+    let primary = tui_provider
+        .primary_provider()
+        .map_err(|err| error::provider_error(err.to_string()))?;
+    RuntimeRoleProviderConfig::new(role, primary, tui_provider.primary_model().clone())
+        .map_err(|err| error::config_error(err.to_string()))
 }

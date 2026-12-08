@@ -11,12 +11,12 @@ use std::sync::Arc;
 #[cfg(feature = "anthropic")]
 pub use anthropic::{AnthropicProviderBuildError, AnthropicProviderBuilder, anthropic};
 pub use merry_llm::{
-    FinishReason, GenerationConfig, ModelCapabilities, ModelCatalog, ModelCatalogEntry,
-    ModelCatalogError, ModelCatalogErrorKind, ModelCatalogFuture, ModelCatalogProvider, ModelError,
-    ModelEvent, ModelEventStream, ModelMessageRole, ModelName, ModelOutput, ModelProvider,
-    ModelProviderFuture, ModelRequest, ModelResponse, ModelRetryPolicy, ModelRetryPolicyError,
-    ModelStreamContext, ModelToolCall, ModelToolCallId, ReasoningEffort, ServiceTier,
-    ToolArguments,
+    FinishReason, GenerationConfig, HttpProxyPolicy, ModelCapabilities, ModelCatalog,
+    ModelCatalogEntry, ModelCatalogError, ModelCatalogErrorKind, ModelCatalogFuture,
+    ModelCatalogProvider, ModelError, ModelEvent, ModelEventStream, ModelMessageRole, ModelName,
+    ModelOutput, ModelProvider, ModelProviderFuture, ModelRequest, ModelResponse, ModelRetryPolicy,
+    ModelRetryPolicyError, ModelStreamContext, ModelToolCall, ModelToolCallId, ProxyUrl,
+    ProxyUrlError, ReasoningEffort, ServiceTier, ToolArguments,
 };
 #[cfg(feature = "anthropic")]
 pub use merry_provider_anthropic::{

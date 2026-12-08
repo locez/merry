@@ -66,4 +66,56 @@ struct HookSerializationTests {
         #expect(obj["compaction_provider"] == nil)
         #expect(obj["max_parallel_tool_calls"] == .int(4))
     }
+
+    @Test func providerAndMcpProxyPolicySerialization() throws {
+        let disabledUpdate = InteractiveSettingsUpdate(
+            compactionProvider: .set(
+                .openAI(
+                    apiKey: "sk-test",
+                    model: "gpt-4.1-mini",
+                    proxyPolicy: .disabled
+                )
+            )
+        )
+        let disabledObj = try decodeJSONObject(try disabledUpdate.toWireJSON())
+        let disabledProvider = try #require(disabledObj["compaction_provider"]?.objectValue)
+        let disabledProxy = try #require(disabledProvider["proxy_policy"]?.objectValue)
+        #expect(disabledProxy["mode"] == .string("disabled"))
+        #expect(disabledProxy["url"] == nil)
+
+        let explicitUpdate = InteractiveSettingsUpdate(
+            compactionProvider: .set(
+                .anthropic(
+                    apiKey: "sk-ant-test",
+                    model: "claude-sonnet-4-5",
+                    proxyPolicy: .explicit(url: "socks5h://127.0.0.1:1080")
+                )
+            )
+        )
+        let explicitObj = try decodeJSONObject(try explicitUpdate.toWireJSON())
+        let explicitProvider = try #require(explicitObj["compaction_provider"]?.objectValue)
+        let explicitProxy = try #require(explicitProvider["proxy_policy"]?.objectValue)
+        #expect(explicitProxy["mode"] == .string("explicit"))
+        #expect(explicitProxy["url"] == .string("socks5h://127.0.0.1:1080"))
+
+        let mcpDisabled = MCPServerConfig(
+            id: "docs",
+            url: "https://example.test/mcp",
+            proxyPolicy: .disabled
+        )
+        let mcpSystemEnv = MCPServerConfig(
+            id: "docs",
+            url: "https://example.test/mcp",
+            proxyPolicy: .systemEnv
+        )
+        let mcpDefault = MCPServerConfig(
+            id: "docs",
+            url: "https://example.test/mcp"
+        )
+        #expect(mcpDisabled.toFFI().proxyPolicy == .disabled)
+        #expect(mcpSystemEnv.toFFI().proxyPolicy == .systemEnv)
+        #expect(mcpDefault.toFFI().proxyPolicy == nil)
+        #expect(mcpDisabled != mcpSystemEnv)
+        #expect(mcpDisabled != mcpDefault)
+    }
 }
