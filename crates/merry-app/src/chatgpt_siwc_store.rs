@@ -777,7 +777,7 @@ impl ChatGptSiwcStore {
                 }
                 Ok(refreshed.access_token)
             }
-            Err(SiwcError::InvalidGrant { code }) => {
+            Err(SiwcError::InvalidGrant { code, .. }) => {
                 // Step F: Reload disk once to check whether another process already
                 // rotated or re-logged in before declaring terminal ReauthRequired.
                 let reloaded = self

@@ -97,8 +97,9 @@ pub(super) fn parse_callback_query(query: &str) -> Result<LoopbackCallbackParams
             continue;
         }
         let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
-        let key = percent_decode_query_component(raw_key)?;
-        let value = percent_decode_query_component(raw_value)?;
+        let key = percent_decode_query_component(raw_key, true)?;
+        let plus_as_space = !matches!(key.as_str(), "code" | "state" | "client_id");
+        let value = percent_decode_query_component(raw_value, plus_as_space)?;
         match key.as_str() {
             "code" => assign_once(&mut params.code, value, "code")?,
             "state" => assign_once(&mut params.state, value, "state")?,
@@ -123,13 +124,13 @@ fn assign_once(slot: &mut Option<String>, value: String, key: &str) -> Result<()
     Ok(())
 }
 
-fn percent_decode_query_component(input: &str) -> Result<String, SiwcError> {
+fn percent_decode_query_component(input: &str, plus_as_space: bool) -> Result<String, SiwcError> {
     let bytes = input.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
-            b'+' => {
+            b'+' if plus_as_space => {
                 decoded.push(b' ');
                 i += 1;
             }
@@ -243,6 +244,25 @@ pub(super) fn sanitize_diagnostic_text(raw: &str, max_chars: usize) -> String {
 struct RawOAuthErrorBody {
     #[serde(default)]
     error: Option<String>,
+    #[serde(default)]
+    error_description: Option<String>,
+}
+
+fn sanitize_oauth_error_description(raw: &str) -> Option<String> {
+    let cleaned = sanitize_diagnostic_text(&merry_core::redact_url_userinfo_in_text(raw), 160);
+    if cleaned.is_empty() {
+        return None;
+    }
+    let lower = cleaned.to_ascii_lowercase();
+    let looks_sensitive = cleaned.contains("eyJ")
+        || lower.contains("bearer ")
+        || lower.contains("refresh_token=")
+        || lower.contains("access_token=")
+        || lower.contains("code_verifier=");
+    if looks_sensitive {
+        return None;
+    }
+    Some(cleaned)
 }
 
 pub(super) enum SendFormError {
@@ -321,19 +341,30 @@ pub(super) async fn map_token_http_error(
         && let Some(code) = parsed.error.as_deref()
     {
         let clean_code = sanitize_diagnostic_text(code, 64);
+        let clean_description = parsed
+            .error_description
+            .as_deref()
+            .and_then(sanitize_oauth_error_description);
         if classify_terminal_refresh && TERMINAL_REFRESH_ERROR_CODES.contains(&clean_code.as_str())
         {
-            return SiwcError::InvalidGrant { code: clean_code };
+            return SiwcError::InvalidGrant {
+                code: clean_code,
+                description: clean_description,
+            };
         }
         if !classify_terminal_refresh && clean_code == "invalid_grant" {
-            return SiwcError::InvalidGrant { code: clean_code };
+            return SiwcError::InvalidGrant {
+                code: clean_code,
+                description: clean_description,
+            };
         }
         if !clean_code.is_empty() {
+            let detail = match clean_description {
+                Some(desc) => format!("{clean_code}: {desc}, HTTP {}", status.as_u16()),
+                None => format!("{clean_code}, HTTP {}", status.as_u16()),
+            };
             return SiwcError::Transient {
-                message: format!(
-                    "OAuth token endpoint rejected request ({clean_code}, HTTP {})",
-                    status.as_u16()
-                ),
+                message: format!("OAuth token endpoint rejected request ({detail})"),
             };
         }
     }

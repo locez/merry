@@ -825,8 +825,17 @@ async fn oauth_full_flow_scope_checks_redaction_redirects_and_retries() {
         client
             .refresh_tokens(&discovery, "oaiapp_dyn", "rt-revoked", "user_1", &cancel)
             .await,
-        Err(SiwcError::InvalidGrant { ref code }) if code == "refresh_token_reused"
+        Err(SiwcError::InvalidGrant { ref code, .. }) if code == "refresh_token_reused"
     ));
+    let literal_plus = parse_manual_callback_url(
+        "http://127.0.0.1:1455/auth/callback?code=ac+plus&state=st+1&client_id=oaiapp+1&error_description=bad+grant",
+        "http://127.0.0.1:1455/auth/callback",
+    )
+    .expect("parses callback with literal plus");
+    assert_eq!(literal_plus.code.as_deref(), Some("ac+plus"));
+    assert_eq!(literal_plus.state.as_deref(), Some("st+1"));
+    assert_eq!(literal_plus.client_id.as_deref(), Some("oaiapp+1"));
+    assert_eq!(literal_plus.error_description.as_deref(), Some("bad grant"));
     assert!(matches!(
         client
             .refresh_tokens(&discovery, "oaiapp_dyn", "rt-503", "user_1", &cancel)

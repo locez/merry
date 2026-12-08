@@ -20,6 +20,15 @@ pub(crate) enum ProviderWorkbenchFocus {
     Detail,
 }
 
+/// Active cursor target in the left column of the Providers workbench.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProviderListSelection {
+    Provider(usize),
+    AddProvider,
+    #[cfg(feature = "chatgpt-siwc")]
+    SignInChatGpt,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProviderListItem {
     alias: String,
@@ -234,8 +243,27 @@ impl ProviderManagerOverlay {
         &self.items
     }
 
+    #[cfg(test)]
     pub(crate) fn selected(&self) -> usize {
         self.selected
+    }
+
+    pub(crate) fn list_row_count(&self) -> usize {
+        self.items.len() + 1 + usize::from(self.show_chatgpt_signin_entry())
+    }
+
+    pub(crate) fn list_selection(&self) -> ProviderListSelection {
+        if self.selected < self.items.len() {
+            ProviderListSelection::Provider(self.selected)
+        } else if self.selected == self.items.len() {
+            ProviderListSelection::AddProvider
+        } else {
+            #[cfg(feature = "chatgpt-siwc")]
+            if self.show_chatgpt_signin_entry() {
+                return ProviderListSelection::SignInChatGpt;
+            }
+            ProviderListSelection::AddProvider
+        }
     }
 
     pub(crate) fn select_alias(&mut self, alias: &str) -> bool {
@@ -259,11 +287,12 @@ impl ProviderManagerOverlay {
 
     pub(crate) fn scroll_offset(&self, viewport_height: usize) -> usize {
         let height = viewport_height.max(1);
+        let item_selected = self.selected.min(self.items.len().saturating_sub(1));
         let mut offset = self.scroll_offset;
-        if self.selected < offset {
-            offset = self.selected;
-        } else if self.selected >= offset.saturating_add(height) {
-            offset = self.selected.saturating_add(1).saturating_sub(height);
+        if item_selected < offset {
+            offset = item_selected;
+        } else if item_selected >= offset.saturating_add(height) {
+            offset = item_selected.saturating_add(1).saturating_sub(height);
         }
         let max_offset = self.items.len().saturating_sub(height);
         offset.min(max_offset)
@@ -716,17 +745,32 @@ impl ProviderManagerOverlay {
                 ProviderOverlayAction::Consumed
             }
             KeyCode::Tab | KeyCode::Right | KeyCode::Char('e' | 'E') => {
-                let _ = self.focus_detail();
-                ProviderOverlayAction::Consumed
+                match self.list_selection() {
+                    ProviderListSelection::Provider(_) => {
+                        let _ = self.focus_detail();
+                        ProviderOverlayAction::Consumed
+                    }
+                    ProviderListSelection::AddProvider => {
+                        self.start_inline_add();
+                        ProviderOverlayAction::Consumed
+                    }
+                    #[cfg(feature = "chatgpt-siwc")]
+                    ProviderListSelection::SignInChatGpt => self.trigger_chatgpt_sign_in(),
+                }
             }
-            KeyCode::Enter => match self.items.get(self.selected) {
-                None => {
+            KeyCode::Enter => match self.list_selection() {
+                ProviderListSelection::AddProvider => {
                     self.start_inline_add();
                     ProviderOverlayAction::Consumed
                 }
-                Some(item) => match item.model() {
-                    Some(_) => ProviderOverlayAction::SelectProvider(item.alias().to_owned()),
-                    None => ProviderOverlayAction::OpenModelPicker(item.alias().to_owned()),
+                #[cfg(feature = "chatgpt-siwc")]
+                ProviderListSelection::SignInChatGpt => self.trigger_chatgpt_sign_in(),
+                ProviderListSelection::Provider(idx) => match self.items.get(idx) {
+                    Some(item) => match item.model() {
+                        Some(_) => ProviderOverlayAction::SelectProvider(item.alias().to_owned()),
+                        None => ProviderOverlayAction::OpenModelPicker(item.alias().to_owned()),
+                    },
+                    None => ProviderOverlayAction::Consumed,
                 },
             },
             KeyCode::Char('m' | 'M') => self
@@ -820,15 +864,11 @@ impl ProviderManagerOverlay {
     }
 
     fn step_selection(&mut self, delta: isize) {
-        if self.items.is_empty() {
-            return;
-        }
+        let max_index = self.list_row_count().saturating_sub(1);
         self.selected = if delta < 0 {
             self.selected.saturating_sub(delta.unsigned_abs())
         } else {
-            self.selected
-                .saturating_add(delta as usize)
-                .min(self.items.len().saturating_sub(1))
+            self.selected.saturating_add(delta as usize).min(max_index)
         };
         self.scroll_offset = self.scroll_offset(12);
         self.adding_new = false;

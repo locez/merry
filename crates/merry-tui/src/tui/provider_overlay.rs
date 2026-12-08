@@ -10,7 +10,9 @@ pub(crate) use chatgpt::{ChatGptAccountSummary, ChatGptAuthBadge, ChatGptDetailF
 pub(crate) use form::{
     ProviderDraftMode, ProviderFormField, ProviderFormOverlay, ProviderFormSeed, ProviderFormValues,
 };
-pub(crate) use manager::{ProviderListItem, ProviderManagerOverlay, ProviderWorkbenchFocus};
+pub(crate) use manager::{
+    ProviderListItem, ProviderListSelection, ProviderManagerOverlay, ProviderWorkbenchFocus,
+};
 use merry::providers::ReasoningEffort;
 pub(crate) use model_picker::{ModelDiscoveryFailure, ModelListItem, ModelPickerOverlay};
 

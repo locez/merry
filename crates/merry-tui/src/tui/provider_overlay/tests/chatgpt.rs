@@ -583,3 +583,80 @@ async fn siwc_flow_cancel_and_wait_reclaims_task_and_allows_immediate_retry() {
     flow.shutdown().await;
     management.shutdown().await;
 }
+
+#[cfg(feature = "chatgpt-siwc")]
+#[test]
+fn list_navigation_steps_past_last_provider_into_add_and_chatgpt_signin() {
+    use crate::tui::provider_overlay::ProviderListSelection;
+
+    let mut state = test_state();
+    state.open_provider_manager(vec![
+        ProviderListItem::new(
+            "alpha",
+            "Alpha",
+            ConfiguredProviderKind::OpenAiCompatible,
+            None,
+            Some("gpt-4.1"),
+        ),
+        ProviderListItem::new(
+            "beta",
+            "Beta",
+            ConfiguredProviderKind::OpenAiCompatible,
+            None,
+            Some("gpt-4.1"),
+        ),
+    ]);
+
+    // Step Down: alpha (0) -> beta (1) -> + Add provider (2) -> + Sign in with ChatGPT (3)
+    for expected in [
+        ProviderListSelection::Provider(1),
+        ProviderListSelection::AddProvider,
+        ProviderListSelection::SignInChatGpt,
+        ProviderListSelection::SignInChatGpt,
+    ] {
+        assert_eq!(
+            handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &mut state),
+            ControllerEffect::None
+        );
+        let Some(Overlay::ProviderManager(manager)) = state.overlay() else {
+            panic!("provider manager should stay open");
+        };
+        assert_eq!(manager.list_selection(), expected);
+    }
+
+    // Highlight renders on `+ Sign in with ChatGPT` and Enter starts ChatGPT sign-in.
+    let rendered = render_to_text(&state, 100, 26);
+    assert!(
+        rendered
+            .lines()
+            .any(|line| line.contains("▌") && line.contains("+ Sign in with ChatGPT")),
+        "expected highlight on + Sign in with ChatGPT:\n{rendered}"
+    );
+    assert_eq!(
+        handle_key_event(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut state
+        ),
+        ControllerEffect::StartChatGptLogin {
+            alias: "chatgpt".to_owned(),
+            reauth: false,
+        }
+    );
+
+    // Step Up back to `+ Add provider` and Enter opens inline add form.
+    assert_eq!(
+        handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &mut state),
+        ControllerEffect::None
+    );
+    assert_eq!(
+        handle_key_event(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut state
+        ),
+        ControllerEffect::None
+    );
+    let Some(Overlay::ProviderManager(manager)) = state.overlay() else {
+        panic!("provider manager should stay open");
+    };
+    assert!(manager.is_adding());
+}

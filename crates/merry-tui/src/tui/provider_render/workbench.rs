@@ -17,8 +17,8 @@ use crate::tui::{
     },
     overlay_render::semantic_style,
     provider_overlay::{
-        ProviderFormField, ProviderFormOverlay, ProviderListItem, ProviderManagerOverlay,
-        ProviderWorkbenchFocus,
+        ProviderFormField, ProviderFormOverlay, ProviderListItem, ProviderListSelection,
+        ProviderManagerOverlay, ProviderWorkbenchFocus,
     },
     state::TuiState,
     theme::SemanticColor,
@@ -296,6 +296,28 @@ fn workbench_footer_actions(
             ]
         };
     }
+    match manager.list_selection() {
+        ProviderListSelection::AddProvider => {
+            return if manager.show_chatgpt_signin_entry() {
+                &[
+                    ("Enter", "Add provider"),
+                    ("C", "ChatGPT"),
+                    ("Esc", "Close"),
+                ]
+            } else {
+                &[("Enter", "Add provider"), ("Esc", "Close")]
+            };
+        }
+        #[cfg(feature = "chatgpt-siwc")]
+        ProviderListSelection::SignInChatGpt => {
+            return &[
+                ("Enter", "Sign in with ChatGPT"),
+                ("N", "Add"),
+                ("Esc", "Close"),
+            ];
+        }
+        ProviderListSelection::Provider(_) => {}
+    }
     if manager.show_chatgpt_signin_entry() {
         &[
             ("C", "Sign in with ChatGPT"),
@@ -334,8 +356,14 @@ fn render_provider_list_column(
     }
     let items = manager.items();
     let current_alias = manager.current_alias();
-    let selected_index = (!manager.is_adding()).then_some(manager.selected());
-    let adding_selected = manager.is_adding();
+    let selection = manager.list_selection();
+    let selected_index = (!manager.is_adding())
+        .then_some(selection)
+        .and_then(|sel| match sel {
+            ProviderListSelection::Provider(idx) => Some(idx),
+            _ => None,
+        });
+    let adding_selected = manager.is_adding() || selection == ProviderListSelection::AddProvider;
     let focused = manager.focus() == ProviderWorkbenchFocus::List;
 
     let surface = modal_surface_style(state);
@@ -444,7 +472,8 @@ fn render_provider_list_column(
     ));
     if chatgpt_row.is_some() {
         #[cfg(feature = "chatgpt-siwc")]
-        let chatgpt_selected = manager.is_chatgpt_login_active();
+        let chatgpt_selected = manager.is_chatgpt_login_active()
+            || (!manager.is_adding() && selection == ProviderListSelection::SignInChatGpt);
         #[cfg(not(feature = "chatgpt-siwc"))]
         let chatgpt_selected = false;
         let chatgpt_base = modal_selection_style(state, chatgpt_selected);
@@ -519,10 +548,15 @@ fn render_compact_manager_list(
             semantic_style(state, SemanticColor::Muted).patch(surface),
         ),
     ])];
-    let visible_height = usize::from(area.height.saturating_sub(1)).max(1);
+    let show_chatgpt_signin = manager.show_chatgpt_signin_entry();
+    let action_footer_rows = 2 + usize::from(show_chatgpt_signin);
+    let visible_height = usize::from(area.height)
+        .saturating_sub(1 + action_footer_rows)
+        .max(1);
     let offset = manager.scroll_offset(visible_height);
     let has_scrollbar = manager.items().len() > visible_height;
     let content_width = area.width.saturating_sub(u16::from(has_scrollbar));
+    let selection = manager.list_selection();
 
     for (index, item) in manager
         .items()
@@ -531,7 +565,7 @@ fn render_compact_manager_list(
         .skip(offset)
         .take(visible_height)
     {
-        let selected = index == manager.selected();
+        let selected = selection == ProviderListSelection::Provider(index);
         let base = modal_selection_style(state, selected);
         let active = manager.current_alias() == Some(item.alias());
         let kind = protocol_display_label(item.kind(), item.protocol());
@@ -567,6 +601,57 @@ fn render_compact_manager_list(
             "  No providers",
             semantic_style(state, SemanticColor::Muted).patch(surface),
         )));
+    }
+    if usize::from(area.height) >= 4 {
+        lines.push(Line::styled(
+            "─".repeat(usize::from(content_width)),
+            semantic_style(state, SemanticColor::Border).patch(surface),
+        ));
+        let add_selected = selection == ProviderListSelection::AddProvider;
+        let add_base = modal_selection_style(state, add_selected);
+        lines.push(pad_spans_to_width(
+            vec![
+                Span::styled(
+                    if add_selected { "▌ " } else { "  " },
+                    semantic_style(state, SemanticColor::Focus)
+                        .add_modifier(Modifier::BOLD)
+                        .patch(add_base),
+                ),
+                Span::styled(
+                    "+ Add provider",
+                    semantic_style(state, SemanticColor::ToolKeyword)
+                        .add_modifier(Modifier::BOLD)
+                        .patch(add_base),
+                ),
+            ],
+            content_width,
+            add_base,
+        ));
+        if show_chatgpt_signin {
+            #[cfg(feature = "chatgpt-siwc")]
+            let chatgpt_selected = selection == ProviderListSelection::SignInChatGpt;
+            #[cfg(not(feature = "chatgpt-siwc"))]
+            let chatgpt_selected = false;
+            let chatgpt_base = modal_selection_style(state, chatgpt_selected);
+            lines.push(pad_spans_to_width(
+                vec![
+                    Span::styled(
+                        if chatgpt_selected { "▌ " } else { "  " },
+                        semantic_style(state, SemanticColor::Focus)
+                            .add_modifier(Modifier::BOLD)
+                            .patch(chatgpt_base),
+                    ),
+                    Span::styled(
+                        "+ Sign in with ChatGPT",
+                        semantic_style(state, SemanticColor::Status)
+                            .add_modifier(Modifier::BOLD)
+                            .patch(chatgpt_base),
+                    ),
+                ],
+                content_width,
+                chatgpt_base,
+            ));
+        }
     }
     frame.render_widget(
         Paragraph::new(lines).style(surface),

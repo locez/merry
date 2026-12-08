@@ -143,8 +143,14 @@ pub enum SiwcError {
     StateMismatch,
     #[error("authorization denied ({code}): {description}")]
     AuthorizationDenied { code: String, description: String },
-    #[error("ChatGPT session grant is no longer valid ({code})")]
-    InvalidGrant { code: String },
+    #[error(
+        "ChatGPT OAuth grant rejected ({code}{})",
+        format_optional_description(description.as_deref())
+    )]
+    InvalidGrant {
+        code: String,
+        description: Option<String>,
+    },
     #[error("ChatGPT authorization did not grant plan usage scope (`chatgpt.tokens.use.direct`)")]
     MissingPlanUsageScope,
     #[error("ID token verification failed: {reason}")]
@@ -159,6 +165,13 @@ pub enum SiwcError {
     TimedOut,
     #[error("ChatGPT sign-in was cancelled")]
     Cancelled,
+}
+
+fn format_optional_description(description: Option<&str>) -> String {
+    match description {
+        Some(text) if !text.is_empty() => format!(": {text}"),
+        _ => String::new(),
+    }
 }
 
 pub(crate) fn validate_registered_client_id(client_id: &str) -> Result<(), SiwcError> {
