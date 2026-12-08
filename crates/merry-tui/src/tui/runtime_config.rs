@@ -3,8 +3,14 @@
 
 use super::{
     ActiveSandboxSnapshot, ApplyPreferencesOutcome, LocalProcessController, TuiProviderSource,
-    TuiRuntimeSession, TuiSessionStartError, generation_config_with_preferences,
-    permission_review_mode_for, preference_model_override, runtime_role_overrides, session_start,
+    TuiRuntimeSession, TuiSessionStartError,
+    helpers::{
+        apply_local_process_options, attach_live_role_models, attach_role_models_with_preferences,
+        build_process_backend, clear_policy_for_preferences, configured_generation_config,
+        configured_primary_model, configured_role_provider, generation_config_with_preferences,
+        permission_review_mode_for, preference_model_override, prepare_live_process_execution,
+        resolve_workspace_writability_for_sandbox_switch, runtime_role_overrides, session_start,
+    },
 };
 use crate::{
     cli_error::{CliError, unexpected, usage_error},
@@ -13,40 +19,34 @@ use crate::{
         HeadlessCodingRuntimeInput, SandboxMode, build_coding_session_builder_with_memory_root,
     },
     config::MerryConfig,
-    provider_config::{RuntimeProviderBundle, runtime_provider_bundle_from_config_with_overrides},
-    runtime_config::{
-        apply_permission_layers_to_backend_options,
-        prepared_action_process_backend_options_with_overrides,
-    },
+    provider_config::runtime_provider_bundle_from_config_with_overrides,
+    runtime_config::prepared_action_process_backend_options_with_overrides,
     runtime_selection::{
         automatic_compaction_with_preferences, context_window_tokens_with_preferences,
         max_parallel_tool_calls_with_preferences, subagents_with_preferences,
     },
     tui::{
-        config::{TuiConfig, TuiFlagOverrides, TuiProcessConfig, TuiProviderConfig},
+        config::{TuiConfig, TuiFlagOverrides, TuiProviderConfig},
         preferences::TuiPreferences,
         session_list::TuiSessionStore,
         session_picker::SessionPickerSelection,
     },
     workspace_permissions::{WorkspacePermissions, WorkspacePermissionsStore},
-    workspace_trust::{TrustWorkspace, lookup_stored_trust_async, remember_trust_async},
+    workspace_trust::{TrustWorkspace, remember_trust_async},
 };
 use merry::{
-    InteractivePrimaryModel, InteractiveProcessExecutionUpdate, InteractiveSettingsUpdate,
+    InteractivePrimaryModel, InteractiveSettingsUpdate,
     coding::{
         CodingSessionOpenError, CodingSessionOpenMode, InteractiveCodingRun,
         InteractiveSubagentSettings, RuntimeModelRole,
     },
     mcp::McpToolset,
     paths::HostPathPolicy,
-    permissions::{CapabilityPolicy, PermissionReviewChannel, PermissionReviewRules},
-    process::{
-        LiveProcessBackend, PreparedLiveReplace, ProcessBackend, ProcessBackendOptions,
-        SessionGrantClearPolicy,
-    },
+    permissions::{PermissionReviewChannel, PermissionReviewRules},
+    process::SessionGrantClearPolicy,
     providers::{GenerationConfig, ModelCatalogProvider, ModelProvider},
 };
-use std::{collections::VecDeque, num::NonZeroUsize, path::Path, sync::Arc};
+use std::{collections::VecDeque, num::NonZeroUsize, sync::Arc};
 
 /// Starts a [`TuiRuntimeSession`] from an explicit [`TuiConfig`] without
 /// reading `config.toml`, `providers.toml`, or `XDG_*` paths.
@@ -724,275 +724,4 @@ async fn apply_configured_preferences(
     }
     session.record_applied_preferences(preferences, &model, &generation);
     Ok(ApplyPreferencesOutcome { notice })
-}
-
-async fn resolve_workspace_writability_for_sandbox_switch(
-    previous_sandbox: SandboxMode,
-    next_sandbox: SandboxMode,
-    current_writable: bool,
-    skip_workspace_trust: bool,
-    workspace_root: &Path,
-    state_dir: &Path,
-) -> Result<(bool, Option<String>), CliError> {
-    if previous_sandbox == SandboxMode::Off
-        && next_sandbox == SandboxMode::Workspace
-        && !skip_workspace_trust
-    {
-        let (_, stored) =
-            lookup_stored_trust_async(workspace_root.to_path_buf(), state_dir.to_path_buf())
-                .await?;
-        return match stored {
-            Some(TrustWorkspace::Yes) => Ok((true, None)),
-            Some(TrustWorkspace::No) => Ok((
-                false,
-                Some("Workspace sandbox enabled in read-only mode (saved trust choice).".to_owned()),
-            )),
-            None => Ok((
-                false,
-                Some(
-                    "Workspace is untrusted — sandbox entered read-only mode. Select 'Trust workspace (rw)' below to enable writes."
-                        .to_owned(),
-                ),
-            )),
-        };
-    }
-    Ok((current_writable, None))
-}
-
-fn clear_policy_for_preferences(
-    previous_sandbox: SandboxMode,
-    next_sandbox: SandboxMode,
-    options: &ProcessBackendOptions,
-) -> SessionGrantClearPolicy {
-    if previous_sandbox != next_sandbox {
-        SessionGrantClearPolicy::ClearAll
-    } else {
-        SessionGrantClearPolicy::RevokeDenied {
-            network_denied: options.network_policy() == CapabilityPolicy::Deny,
-            denied_host_integrations: options.denied_host_integrations().to_vec(),
-        }
-    }
-}
-
-fn prepare_live_process_execution<'a>(
-    live_process_backend: &'a LiveProcessBackend,
-    workspace_root: &Path,
-    effective_sandbox: SandboxMode,
-    options: ProcessBackendOptions,
-    clear_policy: SessionGrantClearPolicy,
-) -> Result<(PreparedLiveReplace<'a>, InteractiveProcessExecutionUpdate), CliError> {
-    if effective_sandbox == SandboxMode::Workspace
-        && let Err(error) = merry::process::probe_workspace_sandbox()
-    {
-        return Err(usage_error(error));
-    }
-    let prepared = live_process_backend
-        .prepare_replace(
-            workspace_root,
-            effective_sandbox.backend_mode(),
-            options,
-            clear_policy,
-        )
-        .map_err(CodingRuntimeError::from)?;
-    let exec_update = InteractiveProcessExecutionUpdate::new(
-        prepared.session().admission(),
-        prepared.session().runner(),
-        prepared.session().permissioned_factory(),
-    );
-    Ok((prepared, exec_update))
-}
-
-pub(super) fn attach_live_role_models(
-    update: InteractiveSettingsUpdate,
-    bundle: &RuntimeProviderBundle,
-    preferences: &TuiPreferences,
-) -> InteractiveSettingsUpdate {
-    attach_role_models_with_preferences(
-        update,
-        &bundle.primary.provider,
-        &bundle.primary.model,
-        bundle.retry_policy.unwrap_or_default(),
-        bundle.context_compaction.as_ref(),
-        bundle.approval_review.as_ref(),
-        preferences,
-    )
-}
-
-fn attach_role_models_with_preferences(
-    mut update: InteractiveSettingsUpdate,
-    primary_provider: &Arc<dyn merry::providers::ModelProvider>,
-    primary_model: &merry::providers::ModelName,
-    retry_policy: merry::providers::ModelRetryPolicy,
-    context_compaction: Option<&merry::profiles::CodingModelRoleConfig>,
-    approval_review: Option<&merry::profiles::CodingModelRoleConfig>,
-    preferences: &TuiPreferences,
-) -> InteractiveSettingsUpdate {
-    let build_role = |role_cfg: Option<&merry::profiles::CodingModelRoleConfig>,
-                      effort: Option<merry::providers::ReasoningEffort>|
-     -> Option<InteractivePrimaryModel> {
-        if let Some(cfg) = role_cfg {
-            Some(
-                InteractivePrimaryModel::new(cfg.provider(), cfg.model().clone(), retry_policy)
-                    .with_reasoning_effort(effort),
-            )
-        } else if effort.is_some() {
-            Some(
-                InteractivePrimaryModel::new(
-                    Arc::clone(primary_provider),
-                    primary_model.clone(),
-                    retry_policy,
-                )
-                .with_reasoning_effort(effort),
-            )
-        } else {
-            None
-        }
-    };
-    let compaction_effort = preferences
-        .context_compaction_model
-        .as_ref()
-        .and_then(|binding| binding.reasoning_effort.clone());
-    let approval_effort = preferences
-        .approval_review_model
-        .as_ref()
-        .and_then(|binding| binding.reasoning_effort.clone());
-    update = update.with_role_model(
-        RuntimeModelRole::ContextCompaction,
-        build_role(context_compaction, compaction_effort),
-    );
-    update = update.with_role_model(
-        RuntimeModelRole::ApprovalReview,
-        build_role(approval_review, approval_effort),
-    );
-    update
-}
-
-fn build_process_backend(
-    process: &TuiProcessConfig,
-    workspace_root: &Path,
-    workspace_writable: bool,
-    preferences: &TuiPreferences,
-    workspace_permissions: &WorkspacePermissions,
-) -> Result<(Arc<dyn ProcessBackend>, Option<LocalProcessController>), CliError> {
-    match process {
-        TuiProcessConfig::Disabled => Ok((TuiProcessConfig::disabled_backend(), None)),
-        TuiProcessConfig::Custom(backend) => Ok((Arc::clone(backend), None)),
-        TuiProcessConfig::Local { sandbox, options } => {
-            let effective_sandbox = crate::tui::resolve_effective_sandbox(
-                TuiFlagOverrides::default(),
-                preferences,
-                *sandbox,
-            );
-            if effective_sandbox == SandboxMode::Workspace
-                && let Err(error) = merry::process::probe_workspace_sandbox()
-            {
-                return Err(usage_error(error));
-            }
-            let effective_options = apply_local_process_options(
-                options.as_ref().clone(),
-                workspace_writable,
-                &preferences.permissions,
-                workspace_permissions,
-            );
-            let live_process_backend = Arc::new(
-                LiveProcessBackend::new(
-                    workspace_root,
-                    effective_sandbox.backend_mode(),
-                    effective_options,
-                )
-                .map_err(CodingRuntimeError::from)?,
-            );
-            let backend = Arc::clone(&live_process_backend) as Arc<dyn ProcessBackend>;
-            let controller = LocalProcessController::Direct {
-                live_process_backend,
-                base_options: options.clone(),
-                active_sandbox: ActiveSandboxSnapshot::from_effective(
-                    effective_sandbox,
-                    &preferences.permissions,
-                ),
-            };
-            Ok((backend, Some(controller)))
-        }
-    }
-}
-
-fn apply_local_process_options(
-    options: ProcessBackendOptions,
-    workspace_writable: bool,
-    overrides: &crate::tui::preferences::TuiPermissionPreferences,
-    workspace_permissions: &WorkspacePermissions,
-) -> ProcessBackendOptions {
-    let mut options =
-        apply_permission_layers_to_backend_options(options, Some(workspace_permissions), overrides);
-    if !workspace_writable {
-        options = options.read_only_workspace();
-    }
-    options
-}
-
-fn configured_primary_model(
-    provider: &TuiProviderConfig,
-    preferences: &TuiPreferences,
-) -> Result<merry::providers::ModelName, CliError> {
-    match preferences.model_for_provider(provider.alias()) {
-        Some(model) => {
-            merry::providers::ModelName::new(model).map_err(|error| usage_error(error.to_string()))
-        }
-        None => Ok(provider.primary_model().clone()),
-    }
-}
-
-fn configured_role_provider(
-    role: RuntimeModelRole,
-    provider_cfg: &TuiProviderConfig,
-    primary_provider: &Arc<dyn merry::providers::ModelProvider>,
-    configured_role: Option<&merry::profiles::CodingModelRoleConfig>,
-    override_binding: Option<&crate::tui::preferences::RoleModelOverride>,
-) -> Result<Option<merry::profiles::CodingModelRoleConfig>, CliError> {
-    if let Some(binding) = override_binding
-        && let Some(model) = binding.model.as_deref()
-        && binding
-            .provider
-            .as_deref()
-            .is_none_or(|alias| alias == provider_cfg.alias())
-    {
-        let model = merry::providers::ModelName::new(model)
-            .map_err(|error| usage_error(error.to_string()))?;
-        return merry::profiles::CodingModelRoleConfig::new(
-            role,
-            Arc::clone(primary_provider),
-            model,
-        )
-        .map(Some)
-        .map_err(|error| usage_error(error.to_string()));
-    }
-    Ok(configured_role.cloned())
-}
-
-pub(crate) fn configured_generation_config(
-    provider: &TuiProviderConfig,
-    preferences: &TuiPreferences,
-) -> GenerationConfig {
-    let reasoning_effort = preferences
-        .reasoning_effort_for_provider(provider.alias())
-        .cloned()
-        .or_else(|| provider.generation().reasoning_effort().cloned());
-    let service_tier = preferences
-        .service_tier_for_provider(provider.alias())
-        .filter(|tier| {
-            use crate::config::ConfiguredProviderKind as Kind;
-            match (provider.provider_kind(), provider.openai_protocol()) {
-                (Some(Kind::OpenAiCompatible), Some(protocol)) => {
-                    protocol.supports_service_tier(*tier)
-                }
-                (Some(Kind::Anthropic | Kind::ChatGptPlan), _) => false,
-                _ => true,
-            }
-        })
-        .or_else(|| provider.generation().service_tier());
-    provider
-        .generation()
-        .clone()
-        .with_reasoning_effort(reasoning_effort)
-        .with_service_tier(service_tier)
 }

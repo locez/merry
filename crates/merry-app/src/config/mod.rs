@@ -22,6 +22,7 @@ use paths::{
 };
 mod provider;
 mod runtime;
+pub(crate) mod secret_file;
 mod subagents;
 mod ui;
 
@@ -534,7 +535,7 @@ fn move_managed_dir_cross_device(legacy_dir: &Path, target_dir: &Path) -> io::Re
     let temp_dir = parent.join(format!(".providers.relocate-{}", std::process::id()));
     let _ = fs::remove_dir_all(&temp_dir);
     let copy_result = (|| -> io::Result<()> {
-        create_private_dir_sync(&temp_dir)?;
+        secret_file::ensure_private_dir_sync(&temp_dir)?;
         copy_private_file_sync(
             &legacy_dir.join("providers.toml"),
             &temp_dir.join("providers.toml"),
@@ -543,7 +544,7 @@ fn move_managed_dir_cross_device(legacy_dir: &Path, target_dir: &Path) -> io::Re
         if fs::symlink_metadata(&legacy_secrets).is_ok_and(|metadata| metadata.file_type().is_dir())
         {
             let temp_secrets = temp_dir.join("secrets");
-            create_private_dir_sync(&temp_secrets)?;
+            secret_file::ensure_private_dir_sync(&temp_secrets)?;
             for entry in fs::read_dir(&legacy_secrets)? {
                 let entry = entry?;
                 if entry.file_type()?.is_file() {
@@ -561,28 +562,9 @@ fn move_managed_dir_cross_device(legacy_dir: &Path, target_dir: &Path) -> io::Re
     Ok(())
 }
 
-fn create_private_dir_sync(path: &Path) -> io::Result<()> {
-    fs::create_dir_all(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-    }
-    Ok(())
-}
-
 fn copy_private_file_sync(from: &Path, to: &Path) -> io::Result<()> {
     let content = fs::read(from)?;
-    let mut options = fs::OpenOptions::new();
-    options.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(to)?;
-    io::Write::write_all(&mut file, &content)?;
-    file.sync_all()
+    secret_file::write_new_private_file_sync(to, &content)
 }
 
 fn read_optional_config_text(path: &Path) -> Result<Option<String>, ConfigError> {

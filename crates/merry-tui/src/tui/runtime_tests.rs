@@ -1,5 +1,6 @@
 use super::*;
 use crate::config::XdgPaths;
+use merry::providers::GenerationConfig;
 
 #[test]
 fn default_tui_session_id_is_filesystem_safe() {

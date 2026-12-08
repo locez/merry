@@ -1,9 +1,15 @@
 #[path = "runtime_config.rs"]
 mod configured;
+#[path = "runtime_helpers.rs"]
+mod helpers;
 
-#[cfg(test)]
-pub(crate) use configured::configured_generation_config;
 pub(crate) use configured::start_tui_runtime_session_with_config;
+#[cfg(test)]
+pub(crate) use helpers::configured_generation_config;
+use helpers::{
+    attach_live_role_models, generation_config_with_preferences, permission_review_view,
+    preference_model_override, runtime_role_overrides, session_start, write_session_metadata,
+};
 
 use crate::cli_error::{CliError, unexpected, usage_error};
 use crate::coding::{
@@ -13,12 +19,11 @@ use crate::coding::{
 use crate::config::{EnvProviderConfig, MerryConfig};
 use crate::mcp_tools::discover_configured_mcp_tools;
 use crate::provider_config::{
-    RuntimePrimaryProviderConfig, RuntimeProviderBundle, RuntimeRoleOverrides,
-    build_coding_subagents_config, runtime_provider_bundle_from_config_with_overrides,
+    RuntimePrimaryProviderConfig, RuntimeProviderBundle, build_coding_subagents_config,
+    runtime_provider_bundle_from_config_with_overrides,
 };
 use crate::runtime_config::{
-    host_path_policy_with_extra_denied, main_reasoning_effort,
-    prepared_action_process_backend_options_with_overrides,
+    host_path_policy_with_extra_denied, prepared_action_process_backend_options_with_overrides,
 };
 use crate::runtime_selection::{
     automatic_compaction_with_preferences, context_window_tokens_with_preferences,
@@ -42,7 +47,6 @@ use merry::permissions::{
     ChannelPermissionAdmissionSource, PermissionReviewChannel, PermissionReviewRequest,
 };
 use merry::process::LiveProcessBackend;
-use merry::providers::GenerationConfig;
 use std::{collections::VecDeque, path::PathBuf, sync::Arc};
 use tokio::sync::mpsc;
 
@@ -377,11 +381,8 @@ pub(crate) async fn start_tui_runtime_session(
             role_overrides,
             usage_error,
         )?;
-        let startup_update = configured::attach_live_role_models(
-            InteractiveSettingsUpdate::default(),
-            &bundle,
-            preferences,
-        );
+        let startup_update =
+            attach_live_role_models(InteractiveSettingsUpdate::default(), &bundle, preferences);
         control
             .update_settings(startup_update)
             .await
@@ -900,157 +901,8 @@ impl TuiRuntimeSession {
     }
 }
 
-async fn write_session_metadata(
-    store: &TuiSessionStore,
-    metadata: &TuiSessionMetadata,
-) -> Result<(), CliError> {
-    let stored = store.clone();
-    let recorded = metadata.clone();
-    tokio::task::spawn_blocking(move || stored.write_metadata(&recorded))
-        .await
-        .map_err(unexpected)?
-        .map_err(unexpected)?;
-    store
-        .session_state_store()
-        .update_session_search_labels(&metadata.session_id, metadata.topic.as_deref())
-        .await;
-    Ok(())
-}
-
-fn permission_review_view(
-    request: &PermissionReviewRequest,
-    queue_total: usize,
-    presentation: crate::permission_prompt::PermissionReviewPresentation,
-) -> crate::permission_prompt::PermissionReviewView {
-    crate::permission_prompt::PermissionReviewView::from_request_with_presentation(
-        request,
-        queue_total,
-        presentation,
-    )
-}
-
-pub(super) fn preference_model_override<'a>(
-    config: &MerryConfig,
-    preferences: &'a TuiPreferences,
-) -> Result<Option<&'a str>, CliError> {
-    let provider = match preferences.provider.as_deref() {
-        Some(provider) => provider.to_owned(),
-        None => config.default_provider().map_err(unexpected)?.alias,
-    };
-    Ok(preferences.model_for_provider(&provider))
-}
-
-fn session_start(
-    selection: SessionPickerSelection,
-    workspace_root: &std::path::Path,
-) -> (SessionId, TuiSessionMetadata, bool) {
-    let now = now_unix_ms();
-    match selection {
-        SessionPickerSelection::Resume(mut metadata) => {
-            metadata.mark_active(now);
-            (metadata.session_id.clone(), metadata, true)
-        }
-        SessionPickerSelection::New | SessionPickerSelection::Quit => {
-            let session_id = default_tui_session_id();
-            let metadata =
-                TuiSessionMetadata::new(session_id.clone(), workspace_root.to_path_buf(), now);
-            (session_id, metadata, false)
-        }
-    }
-}
-
 pub(crate) fn default_tui_session_id() -> merry::events::SessionId {
     crate::session_id::new_ephemeral_session_id()
-}
-
-pub(super) fn generation_config_with_preferences(
-    merry_config: Option<&MerryConfig>,
-    preferences: &TuiPreferences,
-) -> Result<GenerationConfig, crate::config::ConfigError> {
-    let selected_provider = match preferences.provider.as_deref() {
-        Some(provider) => Some(provider.to_owned()),
-        None => merry_config
-            .map(MerryConfig::configured_default_provider)
-            .transpose()?
-            .flatten()
-            .map(|provider| provider.alias),
-    };
-    let preference_reasoning_effort = selected_provider
-        .as_deref()
-        .and_then(|provider| preferences.reasoning_effort_for_provider(provider))
-        .cloned();
-    let provider_reasoning_effort = merry_config
-        .zip(selected_provider.as_deref())
-        .map(|(config, provider)| config.effective_provider_reasoning_effort(provider))
-        .transpose()?
-        .flatten();
-    let reasoning_effort = preference_reasoning_effort
-        .or(provider_reasoning_effort)
-        .or(main_reasoning_effort(merry_config)?);
-    // The service tier is provider-specific, so the selected provider owns it.
-    // It is never inherited from [providers.default] when that default names a
-    // different provider, which may not accept the tier at all.
-    let preference_service_tier = selected_provider
-        .as_deref()
-        .and_then(|provider| preferences.service_tier_for_provider(provider))
-        .filter(|tier| {
-            let Some((config, provider)) = merry_config.zip(selected_provider.as_deref()) else {
-                return true;
-            };
-            config
-                .provider_profile(provider)
-                .ok()
-                .is_some_and(|profile| {
-                    profile.kind() == crate::config::ConfiguredProviderKind::OpenAiCompatible
-                        && profile
-                            .protocol()
-                            .unwrap_or_default()
-                            .supports_service_tier(*tier)
-                })
-        });
-    let provider_service_tier = merry_config
-        .zip(selected_provider.as_deref())
-        .map(|(config, provider)| config.effective_provider_service_tier(provider))
-        .transpose()?
-        .flatten();
-    let service_tier = preference_service_tier.or(provider_service_tier);
-    Ok(GenerationConfig::default()
-        .with_reasoning_effort(reasoning_effort)
-        .with_service_tier(service_tier))
-}
-
-pub(super) fn permission_review_mode_for(
-    mode: PermissionMode,
-    fallback: AutoFallback,
-) -> merry::permissions::PermissionReviewMode {
-    match mode {
-        PermissionMode::AlwaysApprove => merry::permissions::PermissionReviewMode::FullyTrusted,
-        PermissionMode::Deny => merry::permissions::PermissionReviewMode::DenyAll,
-        PermissionMode::Ask => merry::permissions::PermissionReviewMode::HostDecisionOnly,
-        PermissionMode::Auto => match fallback {
-            AutoFallback::Ask => merry::permissions::PermissionReviewMode::ModelThenHostFallback,
-            AutoFallback::Deny => merry::permissions::PermissionReviewMode::Required,
-        },
-    }
-}
-
-pub(super) fn runtime_role_overrides<'a>(
-    merry_config: Option<&MerryConfig>,
-    preferences: &'a TuiPreferences,
-) -> RuntimeRoleOverrides<'a> {
-    let valid_role = |binding: Option<&'a crate::tui::preferences::RoleModelOverride>| {
-        let binding = binding?;
-        let provider = binding.provider.as_deref()?;
-        let model = binding.model.as_deref()?;
-        if merry_config.is_some_and(|config| config.provider_profile(provider).is_err()) {
-            return None;
-        }
-        Some((provider, model))
-    };
-    RuntimeRoleOverrides {
-        context_compaction: valid_role(preferences.context_compaction_model.as_ref()),
-        approval_review: valid_role(preferences.approval_review_model.as_ref()),
-    }
 }
 
 #[cfg(test)]
