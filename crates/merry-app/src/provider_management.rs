@@ -5,7 +5,7 @@ use crate::{
         ManagedProviderDefinition, ManagedProviderStore, ManagedProviderStoreError, MerryConfig,
         ProviderAlias, SecretString, XdgPaths,
     },
-    provider_config::materialized_provider_from_config,
+    provider_config::{SiwcStorePool, materialized_provider_from_config},
 };
 use merry::providers::{
     AnthropicProvider, AnthropicProviderConfig, ModelCatalog, ModelCatalogEntry, ModelCatalogError,
@@ -272,7 +272,7 @@ pub struct EditableProviderProfile {
     pub base_url: String,
     pub reasoning_effort: Option<ReasoningEffort>,
     pub service_tier: Option<ServiceTier>,
-    pub default_model: ModelName,
+    pub default_model: Option<ModelName>,
 }
 
 #[derive(Clone)]
@@ -280,6 +280,7 @@ pub struct ProviderManagementService {
     paths: XdgPaths,
     managed_store: ManagedProviderStore,
     config: Option<MerryConfig>,
+    siwc_pool: SiwcStorePool,
 }
 
 /// Cached model catalog together with the timestamp when it was fetched.
@@ -304,7 +305,29 @@ impl ProviderManagementService {
             paths,
             managed_store,
             config,
+            siwc_pool: SiwcStorePool::new(),
         })
+    }
+
+    /// Returns the XDG paths associated with this provider management service.
+    pub fn paths(&self) -> &XdgPaths {
+        &self.paths
+    }
+
+    /// Reloads `config.toml` and `providers.toml` from disk.
+    pub fn reload(&mut self) -> Result<(), ProviderManagementError> {
+        self.config = MerryConfig::load_optional(&self.paths)?;
+        Ok(())
+    }
+
+    /// Returns the shared process-scoped SIWC store pool.
+    pub fn siwc_pool(&self) -> &SiwcStorePool {
+        &self.siwc_pool
+    }
+
+    /// Reclaims any background SIWC refresh tasks held by this service's pool.
+    pub async fn shutdown(&self) {
+        self.siwc_pool.shutdown().await;
     }
 
     pub fn config(&self) -> Option<&MerryConfig> {
@@ -330,28 +353,40 @@ impl ProviderManagementService {
             ProviderManagementError::Invalid("no providers are configured".to_owned())
         })?;
         let profile = config.provider_profile(alias.as_str())?;
-        let default_model = profile.default_model().cloned().ok_or_else(|| {
-            ProviderManagementError::Invalid(format!(
+        let (kind, protocol, base_url, allow_missing_model) =
+            match config.provider_by_alias(alias.as_str())? {
+                EffectiveProviderConfig::OpenAiCompatible(provider) => (
+                    ConfiguredProviderKind::OpenAiCompatible,
+                    Some(provider.protocol),
+                    provider
+                        .base_url
+                        .unwrap_or_else(|| "https://api.openai.com/v1".to_owned()),
+                    false,
+                ),
+                EffectiveProviderConfig::Anthropic(provider) => (
+                    ConfiguredProviderKind::Anthropic,
+                    None,
+                    provider
+                        .base_url
+                        .unwrap_or_else(|| "https://api.anthropic.com".to_owned()),
+                    false,
+                ),
+                EffectiveProviderConfig::ChatGptPlan(provider) => (
+                    ConfiguredProviderKind::ChatGptPlan,
+                    None,
+                    provider
+                        .base_url
+                        .unwrap_or_else(|| "https://api.openai.com/v1".to_owned()),
+                    true,
+                ),
+            };
+        let default_model = profile.default_model().cloned();
+        if !allow_missing_model && default_model.is_none() {
+            return Err(ProviderManagementError::Invalid(format!(
                 "managed provider {:?} has no default model",
                 alias.as_str()
-            ))
-        })?;
-        let (kind, protocol, base_url) = match config.provider_by_alias(alias.as_str())? {
-            EffectiveProviderConfig::OpenAiCompatible(provider) => (
-                ConfiguredProviderKind::OpenAiCompatible,
-                Some(provider.protocol),
-                provider
-                    .base_url
-                    .unwrap_or_else(|| "https://api.openai.com/v1".to_owned()),
-            ),
-            EffectiveProviderConfig::Anthropic(provider) => (
-                ConfiguredProviderKind::Anthropic,
-                None,
-                provider
-                    .base_url
-                    .unwrap_or_else(|| "https://api.anthropic.com".to_owned()),
-            ),
-        };
+            )));
+        }
         Ok(EditableProviderProfile {
             alias: alias.clone(),
             display_name: profile.display_name().to_owned(),
@@ -456,17 +491,47 @@ impl ProviderManagementService {
         Ok(())
     }
 
+    pub async fn update_chatgpt_plan_settings(
+        &mut self,
+        alias: &ProviderAlias,
+        default_model: Option<&ModelName>,
+        reasoning_effort: Option<&ReasoningEffort>,
+    ) -> Result<(), ProviderManagementError> {
+        self.managed_store
+            .update_chatgpt_plan_settings(alias, default_model, reasoning_effort)
+            .await?;
+        self.config = MerryConfig::load_optional(&self.paths)?;
+        Ok(())
+    }
+
     pub async fn delete_provider(
         &mut self,
         alias: &ProviderAlias,
     ) -> Result<(), ProviderManagementError> {
-        let _profile = self
-            .config
-            .as_ref()
-            .ok_or_else(|| {
-                ProviderManagementError::Invalid("no providers are configured".to_owned())
-            })?
-            .provider_profile(alias.as_str())?;
+        let config = self.config.as_ref().ok_or_else(|| {
+            ProviderManagementError::Invalid("no providers are configured".to_owned())
+        })?;
+        let _profile = config.provider_profile(alias.as_str())?;
+        #[cfg(feature = "chatgpt-siwc")]
+        let siwc_cleanup_target = match config.provider_by_alias(alias.as_str()) {
+            Ok(EffectiveProviderConfig::ChatGptPlan(target)) => {
+                let shared_with_other = config.provider_aliases().into_iter().any(|other| {
+                    other != alias.as_str()
+                        && matches!(
+                            config.provider_by_alias(&other),
+                            Ok(EffectiveProviderConfig::ChatGptPlan(ref other_cfg))
+                                if other_cfg.providers_dir == target.providers_dir
+                                    && other_cfg.registration_id == target.registration_id
+                        )
+                });
+                if shared_with_other {
+                    None
+                } else {
+                    Some((target.providers_dir, target.registration_id))
+                }
+            }
+            _ => None,
+        };
         self.managed_store.delete(alias).await?;
         self.config = MerryConfig::load_optional(&self.paths)?;
         let cache_path = self.model_cache_path(alias);
@@ -474,6 +539,15 @@ impl ProviderManagementService {
             Ok(()) => {}
             Err(source) if source.kind() == io::ErrorKind::NotFound => {}
             Err(_) => {}
+        }
+        #[cfg(feature = "chatgpt-siwc")]
+        if let Some((providers_dir, registration_id)) = siwc_cleanup_target
+            && let Ok(store) = self
+                .siwc_pool
+                .get_or_create(&providers_dir, registration_id.as_deref())
+        {
+            // Clear local session without blocking on remote 10s revocation (D2).
+            let _ = store.logout(false, false, &CancellationToken::new()).await;
         }
         Ok(())
     }
@@ -486,8 +560,9 @@ impl ProviderManagementService {
         let config = self.config.as_ref().ok_or_else(|| {
             ProviderManagementError::Invalid("no providers are configured".to_owned())
         })?;
-        let provider = materialized_provider_from_config(config, alias.as_str(), usage_error)
-            .map_err(|error| ProviderManagementError::Invalid(cli_error_message(error)))?;
+        let provider =
+            materialized_provider_from_config(config, alias.as_str(), &self.siwc_pool, usage_error)
+                .map_err(|error| ProviderManagementError::Invalid(cli_error_message(error)))?;
         if provider.profile.alias() != alias || provider.inference.name().as_str() != alias.as_str()
         {
             return Err(ProviderManagementError::Invalid(
@@ -573,6 +648,9 @@ impl ProviderManagementService {
             EffectiveProviderConfig::Anthropic(provider) => {
                 provider.resolve_api_key().map_err(Into::into)
             }
+            EffectiveProviderConfig::ChatGptPlan(_) => Err(ProviderManagementError::Invalid(
+                "ChatGPT plan providers do not store an API key".to_owned(),
+            )),
         }
     }
 
@@ -627,12 +705,12 @@ impl ProviderManagementService {
             models.push(ModelCatalogEntry::new(id, model.owner.as_deref())?);
         }
         Ok(Some(CachedModelCatalog {
-            catalog: ModelCatalog::new(models),
+            catalog: ModelCatalog::from_ordered(models),
             fetched_at_unix_ms: document.fetched_at_unix_ms,
         }))
     }
 
-    async fn save_model_cache(
+    pub async fn save_model_cache(
         &self,
         alias: &ProviderAlias,
         catalog: &ModelCatalog,

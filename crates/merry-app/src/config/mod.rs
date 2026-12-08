@@ -31,12 +31,12 @@ use cli::CliToml;
 pub use env_provider::EnvProviderConfig;
 pub use managed_provider::{
     ManagedProviderDefinition, ManagedProviderStore, ManagedProviderStoreError, ProviderAlias,
-    derive_provider_alias,
+    UpsertChatGptPlanOutcome, derive_provider_alias,
 };
 use mcp::McpToml;
 pub use provider::{
-    ConfiguredProviderKind, ConfiguredProviderProfile, EffectiveProviderConfig, SecretString,
-    validate_service_tier_support,
+    ConfiguredProviderKind, ConfiguredProviderProfile, EffectiveChatGptPlanProviderConfig,
+    EffectiveProviderConfig, SecretString, validate_service_tier_support,
 };
 use provider::{NamedProviderToml, ProvidersToml};
 use runtime::RuntimeToml;

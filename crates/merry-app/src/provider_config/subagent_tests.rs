@@ -1,4 +1,4 @@
-use super::build_coding_subagents_config;
+use super::{SiwcStorePool, build_coding_subagents_config};
 use crate::cli_error::usage_error;
 use crate::coding::CodingSubagentsConfig;
 use crate::config::{MerryConfig, SubagentsConfig, XdgPaths};
@@ -31,12 +31,14 @@ fn build(
     root: &Path,
     workspace_writable: bool,
 ) -> Result<CodingSubagentsConfig, crate::cli_error::CliError> {
+    let siwc_pool = SiwcStorePool::new();
     build_coding_subagents_config(
         Some(config),
         subagents,
         root,
         workspace_writable,
         false,
+        &siwc_pool,
         usage_error,
     )
 }

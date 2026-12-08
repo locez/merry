@@ -19,8 +19,8 @@ use crate::coding::{
 use crate::config::{EnvProviderConfig, MerryConfig};
 use crate::mcp_tools::discover_configured_mcp_tools;
 use crate::provider_config::{
-    RuntimePrimaryProviderConfig, RuntimeProviderBundle, build_coding_subagents_config,
-    runtime_provider_bundle_from_config_with_overrides,
+    RuntimePrimaryProviderConfig, RuntimeProviderBundle, SiwcStorePool,
+    build_coding_subagents_config, runtime_provider_bundle_from_config_with_overrides,
 };
 use crate::runtime_config::{
     host_path_policy_with_extra_denied, prepared_action_process_backend_options_with_overrides,
@@ -128,6 +128,7 @@ pub(crate) struct TuiRuntimeSession {
     permission_source: Arc<ChannelPermissionAdmissionSource>,
     pub(crate) permission_requests: mpsc::Receiver<PermissionReviewRequest>,
     pending_permission_reviews: VecDeque<PermissionReviewRequest>,
+    siwc_pool: SiwcStorePool,
 }
 
 /// Outcome of applying updated TUI preferences to the live runtime.
@@ -206,6 +207,7 @@ pub(crate) async fn start_tui_runtime_session(
         usage_error("Merry XDG provider config is required for runtime".to_owned())
     })?;
 
+    let siwc_pool = SiwcStorePool::new();
     let role_overrides = runtime_role_overrides(merry_config, preferences);
     let RuntimeProviderBundle {
         primary,
@@ -217,6 +219,7 @@ pub(crate) async fn start_tui_runtime_session(
         preferences.provider.as_deref(),
         preference_model_override(&owned_config, preferences)?,
         role_overrides,
+        &siwc_pool,
         usage_error,
     )?;
     let RuntimePrimaryProviderConfig { provider, model } = primary;
@@ -274,6 +277,7 @@ pub(crate) async fn start_tui_runtime_session(
         &workspace_root,
         workspace_writable,
         true,
+        &siwc_pool,
         usage_error,
     )?;
     let history_retention =
@@ -379,6 +383,7 @@ pub(crate) async fn start_tui_runtime_session(
             preferences.provider.as_deref(),
             preference_model_override(&owned_config, preferences)?,
             role_overrides,
+            &siwc_pool,
             usage_error,
         )?;
         let startup_update =
@@ -428,6 +433,7 @@ pub(crate) async fn start_tui_runtime_session(
         permission_source,
         permission_requests,
         pending_permission_reviews: VecDeque::new(),
+        siwc_pool,
     })
 }
 
@@ -855,6 +861,10 @@ impl TuiRuntimeSession {
         self.stream.request_cancel();
         let _ = self.stream.wait_until_closed().await;
         self.session.discard_if_empty().await;
+    }
+
+    pub(crate) async fn shutdown_siwc_pool(&self) {
+        self.siwc_pool.shutdown().await;
     }
 
     pub(crate) async fn save_now(&mut self) -> Result<(), CliError> {

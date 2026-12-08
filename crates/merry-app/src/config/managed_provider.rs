@@ -238,8 +238,19 @@ impl ManagedProviderDefinition {
             api_version: preserved_api_version,
             default_max_output_tokens: preserved_default_max_output_tokens,
             api_key_file: Some(api_key_file),
+            registration_id: None,
         }
     }
+}
+
+/// Result of upserting a `type = "chatgpt-plan"` entry in `providers.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpsertChatGptPlanOutcome {
+    /// Entry was created or updated on disk.
+    Written,
+    /// `providers.toml` is read-only (for example declaratively managed by Nix)
+    /// and already declares a compatible `chatgpt-plan` entry for the alias.
+    ReadOnlyExisting,
 }
 
 #[derive(Debug, Clone)]
@@ -380,6 +391,148 @@ impl ManagedProviderStore {
         Ok(())
     }
 
+    /// Upserts a `type = "chatgpt-plan"` entry without touching any API-key
+    /// providers or secrets.
+    ///
+    /// - Refuses to overwrite an existing alias whose `type` is not `"chatgpt-plan"`.
+    /// - Preserves an existing `default_model`, `base_url`, and `reasoning_effort`
+    ///   when already configured (setting `default_model` only on creation or when
+    ///   previously unset).
+    /// - When `providers.toml` is read-only (e.g. Nix Home Manager) and already
+    ///   declares a compatible `chatgpt-plan` entry, returns
+    ///   [`UpsertChatGptPlanOutcome::ReadOnlyExisting`].
+    pub async fn upsert_chatgpt_plan(
+        &self,
+        alias: &ProviderAlias,
+        display_name: &str,
+        default_model: Option<&ModelName>,
+        reasoning_effort: Option<&ReasoningEffort>,
+        registration_id: Option<&str>,
+    ) -> Result<UpsertChatGptPlanOutcome, ManagedProviderStoreError> {
+        validate_provider_display_name(display_name)?;
+        if let Some(reg_id) = registration_id
+            && (reg_id.trim().is_empty()
+                || reg_id
+                    .chars()
+                    .any(|ch| ch.is_control() || ch.is_whitespace()))
+        {
+            return Err(ConfigError::Invalid(format!(
+                "providers.{}.registration_id must be non-empty without whitespace or control characters",
+                alias.as_str()
+            ))
+            .into());
+        }
+
+        let mut registry = self.load().await?;
+        let existing = registry.providers.get(alias.as_str()).cloned();
+        if let Some(ref existing_entry) = existing
+            && existing_entry.kind.as_deref() != Some("chatgpt-plan")
+        {
+            return Err(ConfigError::Invalid(format!(
+                "provider alias {:?} already exists with type {:?}; refusing to overwrite with chatgpt-plan",
+                alias.as_str(),
+                existing_entry.kind.as_deref().unwrap_or(alias.as_str())
+            ))
+            .into());
+        }
+
+        let merged = match existing.as_ref() {
+            Some(prev) => NamedProviderToml {
+                display_name: prev
+                    .display_name
+                    .clone()
+                    .or_else(|| Some(display_name.to_owned())),
+                default_model: prev
+                    .default_model
+                    .clone()
+                    .or_else(|| default_model.map(|model| model.as_str().to_owned())),
+                reasoning_effort: reasoning_effort
+                    .map(|effort| effort.as_str().to_owned())
+                    .or_else(|| prev.reasoning_effort.clone()),
+                service_tier: None,
+                kind: Some("chatgpt-plan".to_owned()),
+                protocol: None,
+                base_url: prev.base_url.clone(),
+                api_version: None,
+                default_max_output_tokens: None,
+                api_key_file: None,
+                registration_id: registration_id
+                    .map(str::to_owned)
+                    .or_else(|| prev.registration_id.clone()),
+            },
+            None => NamedProviderToml {
+                display_name: Some(display_name.to_owned()),
+                default_model: default_model.map(|model| model.as_str().to_owned()),
+                reasoning_effort: reasoning_effort.map(|effort| effort.as_str().to_owned()),
+                service_tier: None,
+                kind: Some("chatgpt-plan".to_owned()),
+                protocol: None,
+                base_url: None,
+                api_version: None,
+                default_max_output_tokens: None,
+                api_key_file: None,
+                registration_id: registration_id.map(str::to_owned),
+            },
+        };
+
+        registry.providers.insert(alias.as_str().to_owned(), merged);
+        let registry_dir = self.providers_file.parent().ok_or_else(|| {
+            ConfigError::Invalid(format!(
+                "managed provider path {} has no parent",
+                self.providers_file.display()
+            ))
+        })?;
+        let registry_text = toml::to_string_pretty(&registry)?;
+        if let Err(error) = ensure_private_dir(registry_dir).await {
+            if existing.is_some() && is_read_only_store_error(&error) {
+                return Ok(UpsertChatGptPlanOutcome::ReadOnlyExisting);
+            }
+            return Err(error);
+        }
+        match replace_private_file(&self.providers_file, registry_text.as_bytes()).await {
+            Ok(()) => Ok(UpsertChatGptPlanOutcome::Written),
+            Err(error) if existing.is_some() && is_read_only_store_error(&error) => {
+                Ok(UpsertChatGptPlanOutcome::ReadOnlyExisting)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Updates mutable user preferences (`default_model` and `reasoning_effort`)
+    /// for an existing `type = "chatgpt-plan"` entry in `providers.toml`.
+    pub async fn update_chatgpt_plan_settings(
+        &self,
+        alias: &ProviderAlias,
+        default_model: Option<&ModelName>,
+        reasoning_effort: Option<&ReasoningEffort>,
+    ) -> Result<(), ManagedProviderStoreError> {
+        let mut registry = self.load().await?;
+        let entry = registry.providers.get_mut(alias.as_str()).ok_or_else(|| {
+            ConfigError::Invalid(format!(
+                "managed provider {:?} does not exist",
+                alias.as_str()
+            ))
+        })?;
+        if entry.kind.as_deref() != Some("chatgpt-plan") {
+            return Err(ConfigError::Invalid(format!(
+                "provider {:?} is not a chatgpt-plan provider",
+                alias.as_str()
+            ))
+            .into());
+        }
+        entry.default_model = default_model.map(|model| model.as_str().to_owned());
+        entry.reasoning_effort = reasoning_effort.map(|effort| effort.as_str().to_owned());
+        let registry_dir = self.providers_file.parent().ok_or_else(|| {
+            ConfigError::Invalid(format!(
+                "managed provider path {} has no parent",
+                self.providers_file.display()
+            ))
+        })?;
+        ensure_private_dir(registry_dir).await?;
+        let registry_text = toml::to_string_pretty(&registry)?;
+        replace_private_file(&self.providers_file, registry_text.as_bytes()).await
+    }
+
     pub async fn delete(&self, alias: &ProviderAlias) -> Result<(), ManagedProviderStoreError> {
         let mut registry = self.load().await?;
         if registry.providers.remove(alias.as_str()).is_none() {
@@ -513,6 +666,17 @@ fn store_io(operation: &'static str, path: &Path, source: io::Error) -> ManagedP
     }
 }
 
+fn is_read_only_store_error(error: &ManagedProviderStoreError) -> bool {
+    matches!(
+        error,
+        ManagedProviderStoreError::Io { source, .. }
+            if matches!(
+                source.kind(),
+                io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+            )
+    )
+}
+
 pub(super) fn parse_managed_providers(
     text: &str,
     path: &Path,
@@ -578,251 +742,4 @@ fn invalid_alias(value: &str, reason: &str) -> ConfigError {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::config::{MerryConfig, XdgPaths};
-    use merry::providers::ModelName;
-
-    #[tokio::test]
-    async fn managed_store_keeps_duplicate_endpoints_under_different_aliases() {
-        let temp = tempfile::tempdir().expect("temp dir");
-        let paths = XdgPaths::from_parts(
-            temp.path().join("home"),
-            Some(temp.path().join("config")),
-            Some(temp.path().join("state")),
-        );
-        let store = ManagedProviderStore::new(&paths);
-        let first = ManagedProviderDefinition::new(
-            ProviderAlias::new("opencode-work").expect("valid alias"),
-            "OpenCode Work",
-            ModelName::new("deepseek-v4-pro").expect("valid model"),
-            ConfiguredProviderKind::OpenAiCompatible,
-            Some(OpenAiProtocol::ChatCompletions),
-            "https://opencode.example.test/v1",
-        )
-        .expect("valid provider");
-        let second = ManagedProviderDefinition::new(
-            ProviderAlias::new("opencode-personal").expect("valid alias"),
-            "OpenCode Personal",
-            ModelName::new("claude-sonnet-test").expect("valid model"),
-            ConfiguredProviderKind::OpenAiCompatible,
-            Some(OpenAiProtocol::Responses),
-            "https://opencode.example.test/v1",
-        )
-        .expect("valid provider");
-
-        store.upsert(first, "sk-work").await.expect("first save");
-        store
-            .upsert(second, "sk-personal")
-            .await
-            .expect("second save");
-
-        let registry = tokio::fs::read_to_string(paths.managed_providers_file())
-            .await
-            .expect("registry should exist");
-        assert!(registry.contains("[providers.opencode-work]"));
-        assert!(registry.contains("[providers.opencode-personal]"));
-        assert!(!registry.contains("sk-work"));
-        assert!(!registry.contains("sk-personal"));
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-
-            assert_eq!(
-                std::fs::metadata(paths.managed_config_dir())
-                    .expect("managed directory metadata")
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o700
-            );
-            assert_eq!(
-                std::fs::metadata(paths.managed_secrets_dir())
-                    .expect("secrets directory metadata")
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o700
-            );
-            assert_eq!(
-                std::fs::metadata(paths.managed_providers_file())
-                    .expect("registry metadata")
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o600
-            );
-            let mut secrets =
-                std::fs::read_dir(paths.managed_secrets_dir()).expect("secret entries");
-            while let Some(entry) = secrets.next().transpose().expect("secret entry") {
-                assert_eq!(
-                    entry
-                        .metadata()
-                        .expect("secret metadata")
-                        .permissions()
-                        .mode()
-                        & 0o777,
-                    0o600
-                );
-            }
-        }
-
-        let config = crate::config::MerryConfig::load_optional(&paths)
-            .expect("merged config should load")
-            .expect("providers should exist");
-        assert_eq!(
-            config
-                .provider_profile("opencode-work")
-                .expect("work profile")
-                .display_name(),
-            "OpenCode Work"
-        );
-        assert_eq!(
-            config
-                .provider_profile("opencode-personal")
-                .expect("personal profile")
-                .display_name(),
-            "OpenCode Personal"
-        );
-        assert_eq!(
-            config
-                .provider_profile("opencode-work")
-                .expect("work profile")
-                .protocol(),
-            Some(OpenAiProtocol::ChatCompletions)
-        );
-        assert_eq!(
-            config
-                .provider_profile("opencode-personal")
-                .expect("personal profile")
-                .protocol(),
-            Some(OpenAiProtocol::Responses)
-        );
-    }
-
-    #[tokio::test]
-    async fn failed_registry_replace_preserves_previous_registry_and_secret() {
-        let temp = tempfile::tempdir().expect("temp dir");
-        let paths = XdgPaths::from_parts(
-            temp.path().join("home"),
-            Some(temp.path().join("config")),
-            Some(temp.path().join("state")),
-        );
-        let store = ManagedProviderStore::new(&paths);
-        let definition = || {
-            ManagedProviderDefinition::new(
-                ProviderAlias::new("opencode").expect("valid alias"),
-                "OpenCode",
-                ModelName::new("deepseek-v4-pro").expect("valid model"),
-                ConfiguredProviderKind::OpenAiCompatible,
-                Some(OpenAiProtocol::ChatCompletions),
-                "https://opencode.example.test/v1",
-            )
-            .expect("valid provider")
-        };
-        store
-            .upsert(definition(), "sk-original")
-            .await
-            .expect("initial save");
-        let original_registry = tokio::fs::read(paths.managed_providers_file())
-            .await
-            .expect("original registry");
-        let original_secrets = secret_file_names(&paths).await;
-
-        let error = store
-            .with_registry_replace_failure_for_test()
-            .upsert(definition(), "sk-replacement")
-            .await
-            .expect_err("injected replacement should fail");
-
-        assert!(
-            error
-                .to_string()
-                .contains("injected registry replacement failure")
-        );
-        assert_eq!(
-            tokio::fs::read(paths.managed_providers_file())
-                .await
-                .expect("registry remains"),
-            original_registry
-        );
-        assert_eq!(secret_file_names(&paths).await, original_secrets);
-    }
-
-    #[tokio::test]
-    async fn managed_store_updates_provider_without_rewriting_retained_secret() {
-        let temp = tempfile::tempdir().expect("temp dir");
-        let paths = XdgPaths::from_parts(
-            temp.path().join("home"),
-            Some(temp.path().join("config")),
-            Some(temp.path().join("state")),
-        );
-        let store = ManagedProviderStore::new(&paths);
-        let alias = ProviderAlias::new("opencode").expect("valid alias");
-        store
-            .upsert(
-                ManagedProviderDefinition::new(
-                    alias.clone(),
-                    "OpenCode",
-                    ModelName::new("model-a").expect("valid model"),
-                    ConfiguredProviderKind::OpenAiCompatible,
-                    Some(OpenAiProtocol::ChatCompletions),
-                    "https://old.example.test/v1",
-                )
-                .expect("valid provider"),
-                "sk-retained",
-            )
-            .await
-            .expect("initial save");
-        let original_secrets = secret_file_names(&paths).await;
-
-        store
-            .update(
-                &alias,
-                ManagedProviderDefinition::new(
-                    alias.clone(),
-                    "OpenCode Edited",
-                    ModelName::new("model-b").expect("valid model"),
-                    ConfiguredProviderKind::OpenAiCompatible,
-                    Some(OpenAiProtocol::Responses),
-                    "https://new.example.test/v1",
-                )
-                .expect("valid provider"),
-                None,
-            )
-            .await
-            .expect("provider update");
-
-        assert_eq!(secret_file_names(&paths).await, original_secrets);
-        let secret = tokio::fs::read_to_string(
-            paths
-                .managed_secrets_dir()
-                .join(original_secrets.first().expect("secret file")),
-        )
-        .await
-        .expect("secret contents");
-        assert_eq!(secret.trim(), "sk-retained");
-        let config = MerryConfig::load_optional(&paths)
-            .expect("config load")
-            .expect("config exists");
-        let profile = config.provider_profile("opencode").expect("profile");
-        assert_eq!(profile.display_name(), "OpenCode Edited");
-        assert_eq!(profile.protocol(), Some(OpenAiProtocol::Responses));
-        assert_eq!(
-            profile.default_model().map(ModelName::as_str),
-            Some("model-b")
-        );
-    }
-
-    async fn secret_file_names(paths: &XdgPaths) -> BTreeSet<std::ffi::OsString> {
-        let mut names = BTreeSet::new();
-        let mut entries = tokio::fs::read_dir(paths.managed_secrets_dir())
-            .await
-            .expect("secrets dir");
-        while let Some(entry) = entries.next_entry().await.expect("secret entry") {
-            names.insert(entry.file_name());
-        }
-        names
-    }
-}
+mod tests;

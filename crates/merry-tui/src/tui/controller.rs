@@ -789,6 +789,7 @@ pub(crate) async fn run_controller(
     session_picker_rx.close();
     let session_result = session.stream.wait_until_closed().await.map_err(unexpected);
     session.discard_if_empty().await;
+    session.shutdown_siwc_pool().await;
     let tasks_result = drain_background_tasks(&mut background_tasks).await;
     #[cfg(feature = "web")]
     let web_result = web_service.shutdown().await.map_err(unexpected);

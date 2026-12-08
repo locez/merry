@@ -27,12 +27,21 @@ impl MerryConfig {
         let kind = match provider.kind.as_deref().unwrap_or(alias.as_str()) {
             "openai-compatible" => ConfiguredProviderKind::OpenAiCompatible,
             "anthropic" => ConfiguredProviderKind::Anthropic,
+            "chatgpt-plan" => ConfiguredProviderKind::ChatGptPlan,
             other => {
                 return Err(ConfigError::Invalid(format!(
                     "unsupported provider type {other:?} for [providers.{alias}]"
                 )));
             }
         };
+        if kind != ConfiguredProviderKind::ChatGptPlan && provider.registration_id.is_some() {
+            return Err(ConfigError::Invalid(format!(
+                "providers.{alias}.registration_id is only supported for chatgpt-plan providers"
+            )));
+        }
+        if kind == ConfiguredProviderKind::ChatGptPlan {
+            validate_chatgpt_plan_fields(alias.as_str(), provider)?;
+        }
         let display_name = provider
             .display_name
             .clone()
@@ -206,8 +215,6 @@ impl MerryConfig {
             .get(alias)
             .ok_or_else(|| self.missing_provider_error(alias))?;
         let kind = provider.kind.as_deref().unwrap_or(alias);
-        let api_key_file =
-            resolve_api_key_file_path(alias, provider, &self.providers_dir, &self.home)?;
         let reasoning_effort = parse_reasoning_effort(
             &format!("providers.{alias}.reasoning_effort"),
             provider.reasoning_effort.as_deref(),
@@ -216,6 +223,13 @@ impl MerryConfig {
         let protocol = provider.protocol.unwrap_or_default();
         match kind {
             "openai-compatible" => {
+                if provider.registration_id.is_some() {
+                    return Err(ConfigError::Invalid(format!(
+                        "providers.{alias}.registration_id is only supported for chatgpt-plan providers"
+                    )));
+                }
+                let api_key_file =
+                    resolve_api_key_file_path(alias, provider, &self.providers_dir, &self.home)?;
                 if let Some(service_tier) = service_tier {
                     validate_service_tier_support(
                         &format!("providers.{alias}.service_tier"),
@@ -237,6 +251,13 @@ impl MerryConfig {
                 ))
             }
             "anthropic" => {
+                if provider.registration_id.is_some() {
+                    return Err(ConfigError::Invalid(format!(
+                        "providers.{alias}.registration_id is only supported for chatgpt-plan providers"
+                    )));
+                }
+                let api_key_file =
+                    resolve_api_key_file_path(alias, provider, &self.providers_dir, &self.home)?;
                 if let Some(service_tier) = service_tier {
                     validate_service_tier_support(
                         &format!("providers.{alias}.service_tier"),
@@ -253,6 +274,18 @@ impl MerryConfig {
                         api_version: provider.api_version.clone(),
                         default_max_output_tokens: provider.default_max_output_tokens,
                         api_key: ApiKeySource::File(api_key_file),
+                    },
+                ))
+            }
+            "chatgpt-plan" => {
+                validate_chatgpt_plan_fields(alias, provider)?;
+                Ok(EffectiveProviderConfig::ChatGptPlan(
+                    EffectiveChatGptPlanProviderConfig {
+                        alias: alias.to_owned(),
+                        reasoning_effort,
+                        base_url: provider.base_url.clone(),
+                        providers_dir: self.providers_dir.clone(),
+                        registration_id: provider.registration_id.clone(),
                     },
                 ))
             }
@@ -464,6 +497,16 @@ impl ApiKeySource {
 pub enum EffectiveProviderConfig {
     OpenAiCompatible(EffectiveOpenAiProviderConfig),
     Anthropic(EffectiveAnthropicProviderConfig),
+    ChatGptPlan(EffectiveChatGptPlanProviderConfig),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectiveChatGptPlanProviderConfig {
+    pub alias: String,
+    pub reasoning_effort: Option<ReasoningEffort>,
+    pub base_url: Option<String>,
+    pub providers_dir: PathBuf,
+    pub registration_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -540,6 +583,58 @@ pub(super) struct NamedProviderToml {
     pub(super) api_version: Option<String>,
     pub(super) default_max_output_tokens: Option<u64>,
     pub(super) api_key_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) registration_id: Option<String>,
+}
+
+fn validate_chatgpt_plan_fields(
+    alias: &str,
+    provider: &NamedProviderToml,
+) -> Result<(), ConfigError> {
+    if provider.api_key_file.is_some() {
+        return Err(ConfigError::Invalid(format!(
+            "providers.{alias}.api_key_file is not supported for chatgpt-plan providers"
+        )));
+    }
+    if provider.protocol.is_some() {
+        return Err(ConfigError::Invalid(format!(
+            "providers.{alias}.protocol is not supported for chatgpt-plan providers"
+        )));
+    }
+    if provider.service_tier.is_some() {
+        return Err(ConfigError::Invalid(format!(
+            "providers.{alias}.service_tier is not supported for chatgpt-plan providers"
+        )));
+    }
+    if provider.api_version.is_some() {
+        return Err(ConfigError::Invalid(format!(
+            "providers.{alias}.api_version is not supported for chatgpt-plan providers"
+        )));
+    }
+    if provider.default_max_output_tokens.is_some() {
+        return Err(ConfigError::Invalid(format!(
+            "providers.{alias}.default_max_output_tokens is not supported for chatgpt-plan providers"
+        )));
+    }
+    if let Some(registration_id) = provider.registration_id.as_deref()
+        && (registration_id.trim().is_empty()
+            || registration_id
+                .chars()
+                .any(|ch| ch.is_control() || ch.is_whitespace()))
+    {
+        return Err(ConfigError::Invalid(format!(
+            "providers.{alias}.registration_id must be non-empty without whitespace or control characters"
+        )));
+    }
+    if let Some(base_url) = provider.base_url.as_deref() {
+        merry::providers::OpenAiProviderConfig::new("chatgpt-plan-validation-key")
+            .map_err(|error| ConfigError::Invalid(error.to_string()))?
+            .with_base_url(base_url)
+            .map_err(|error| {
+                ConfigError::Invalid(format!("providers.{alias}.base_url is invalid: {error}"))
+            })?;
+    }
+    Ok(())
 }
 
 pub(super) fn validate_provider_display_name(value: &str) -> Result<(), ConfigError> {

@@ -51,13 +51,14 @@ impl EnvInlineProvider {
                 ConfiguredProviderKind::OpenAiCompatible
             }
             EffectiveProviderConfig::Anthropic(_) => ConfiguredProviderKind::Anthropic,
+            EffectiveProviderConfig::ChatGptPlan(_) => ConfiguredProviderKind::ChatGptPlan,
         }
     }
 
     pub(crate) fn protocol(&self) -> Option<OpenAiProtocol> {
         match &self.0 {
             EffectiveProviderConfig::OpenAiCompatible(cfg) => Some(cfg.protocol),
-            EffectiveProviderConfig::Anthropic(_) => None,
+            EffectiveProviderConfig::Anthropic(_) | EffectiveProviderConfig::ChatGptPlan(_) => None,
         }
     }
 
@@ -69,6 +70,7 @@ impl EnvInlineProvider {
         let source = match &self.0 {
             EffectiveProviderConfig::OpenAiCompatible(cfg) => &cfg.api_key,
             EffectiveProviderConfig::Anthropic(cfg) => &cfg.api_key,
+            EffectiveProviderConfig::ChatGptPlan(_) => return None,
         };
         match source {
             ApiKeySource::File(path) => Some(path.as_path()),

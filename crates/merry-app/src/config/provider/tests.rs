@@ -412,3 +412,75 @@ fn validate_service_tier_support_rejects_chatgpt_plan() {
     .expect_err("ChatGPT plan must reject service_tier");
     assert!(err.to_string().contains("openai-compatible"));
 }
+
+#[test]
+fn chatgpt_plan_config_parses_and_rejects_disallowed_fields() {
+    let paths = XdgPaths::from_parts(PathBuf::from("/home/alice"), None, None);
+    let config = MerryConfig::load_with_managed_from_text(
+        None,
+        Some(
+            r#"
+version = 1
+
+[providers.chatgpt]
+display_name = "ChatGPT"
+default_model = "gpt-5.4"
+type = "chatgpt-plan"
+reasoning_effort = "medium"
+registration_id = "reg_default"
+"#,
+        ),
+        &paths,
+    )
+    .expect("managed TOML should parse")
+    .expect("config should exist");
+
+    let profile = config.provider_profile("chatgpt").expect("chatgpt profile");
+    assert_eq!(profile.kind(), ConfiguredProviderKind::ChatGptPlan);
+    assert_eq!(profile.display_name(), "ChatGPT");
+    assert_eq!(profile.protocol(), None);
+    let EffectiveProviderConfig::ChatGptPlan(effective) = config
+        .provider_by_alias("chatgpt")
+        .expect("chatgpt effective provider")
+    else {
+        panic!("expected ChatGptPlan effective config");
+    };
+    assert_eq!(effective.registration_id.as_deref(), Some("reg_default"));
+
+    for bad_snippet in [
+        "type = \"chatgpt-plan\"\napi_key_file = \"secrets/k.key\"",
+        "type = \"chatgpt-plan\"\nprotocol = \"responses\"",
+        "type = \"chatgpt-plan\"\nservice_tier = \"fast\"",
+        "type = \"chatgpt-plan\"\napi_version = \"2023-06-01\"",
+        "type = \"chatgpt-plan\"\ndefault_max_output_tokens = 1024",
+    ] {
+        let managed = format!("version = 1\n\n[providers.chatgpt]\n{bad_snippet}\n");
+        let cfg = MerryConfig::load_with_managed_from_text(None, Some(&managed), &paths)
+            .expect("TOML syntax valid")
+            .expect("config");
+        assert!(
+            cfg.provider_by_alias("chatgpt").is_err(),
+            "expected chatgpt-plan to reject: {bad_snippet}"
+        );
+    }
+
+    // Non-chatgpt-plan rejects `registration_id`
+    let non_plan = MerryConfig::load_with_managed_from_text(
+        None,
+        Some(
+            r#"
+version = 1
+
+[providers.openai]
+type = "openai-compatible"
+api_key_file = "secrets/openai.key"
+registration_id = "reg_default"
+"#,
+        ),
+        &paths,
+    )
+    .expect("TOML syntax valid")
+    .expect("config");
+    assert!(non_plan.provider_profile("openai").is_err());
+    assert!(non_plan.provider_by_alias("openai").is_err());
+}

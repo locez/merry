@@ -21,7 +21,9 @@ use crate::{
         CompactionStrategy, RoleModelOverride, TuiPermissionPreferences, TuiPreferences,
         TuiPreferencesStore,
     },
-    provider_config::{RuntimePrimaryProviderConfig, RuntimeProviderBundle, model_provider},
+    provider_config::{
+        RuntimePrimaryProviderConfig, RuntimeProviderBundle, SiwcStorePool, model_provider,
+    },
     runtime_config::{automatic_compaction_config, history_retention_config, subagents_config},
 };
 use merry::coding::RuntimeModelRole;
@@ -54,6 +56,7 @@ pub struct ResolvedRuntimeSelection {
     pub subagents: SubagentsConfig,
     pub permission_preferences: TuiPermissionPreferences,
     pub denied_secret_paths: Vec<PathBuf>,
+    pub siwc_pool: SiwcStorePool,
 }
 
 /// Resolves provider, model, generation settings, role models, compaction,
@@ -107,6 +110,7 @@ pub fn resolve_runtime_selection(
         .map_err(|error| map_usage_error(error.to_string()))?
         .flatten();
     let denied_secret_paths = env_provider.denied_secret_paths();
+    let siwc_pool = SiwcStorePool::new();
 
     let env_alias = match env_provider.target() {
         EnvProviderTarget::Inline(inline) => {
@@ -137,7 +141,11 @@ pub fn resolve_runtime_selection(
                 }
                 None => env_provider.service_tier(),
             };
-            let provider = model_provider(inline.effective_provider().clone(), map_usage_error)?;
+            let provider = model_provider(
+                inline.effective_provider().clone(),
+                &siwc_pool,
+                map_usage_error,
+            )?;
             let generation = GenerationConfig::default()
                 .with_reasoning_effort(reasoning_effort)
                 .with_service_tier(service_tier);
@@ -165,6 +173,7 @@ pub fn resolve_runtime_selection(
                 subagents,
                 permission_preferences,
                 denied_secret_paths,
+                siwc_pool,
             });
         }
         EnvProviderTarget::Named(alias) => Some(alias.as_str()),
@@ -249,7 +258,7 @@ pub fn resolve_runtime_selection(
             .map_err(|error| map_usage_error(error.to_string()))?)
     };
 
-    let primary_provider = model_provider(effective_provider, map_usage_error)?;
+    let primary_provider = model_provider(effective_provider, &siwc_pool, map_usage_error)?;
     let primary = RuntimePrimaryProviderConfig {
         provider: Arc::clone(&primary_provider),
         model: model.clone(),
@@ -267,6 +276,7 @@ pub fn resolve_runtime_selection(
             .context_compaction
             .as_ref()
             .map(|m| (m.provider.as_str(), m.model.as_str())),
+        &siwc_pool,
         map_usage_error,
     )?;
     let approval_review = resolve_role_provider(
@@ -278,6 +288,7 @@ pub fn resolve_runtime_selection(
             .approval_review
             .as_ref()
             .map(|m| (m.provider.as_str(), m.model.as_str())),
+        &siwc_pool,
         map_usage_error,
     )?;
 
@@ -308,6 +319,7 @@ pub fn resolve_runtime_selection(
         subagents,
         permission_preferences,
         denied_secret_paths,
+        siwc_pool,
     })
 }
 
@@ -354,6 +366,7 @@ fn resolve_role_provider(
     primary: &RuntimePrimaryProviderConfig,
     pref_override: Option<&RoleModelOverride>,
     config_role: Option<(&str, &str)>,
+    siwc_pool: &SiwcStorePool,
     map_usage_error: fn(String) -> CliError,
 ) -> Result<Option<RuntimeRoleProviderConfig>, CliError> {
     let pref_binding = pref_override.and_then(|binding| {
@@ -370,7 +383,7 @@ fn resolve_role_provider(
         let effective = config
             .provider_by_alias(provider_alias)
             .map_err(|error| map_usage_error(error.to_string()))?;
-        let provider = model_provider(effective, map_usage_error)?;
+        let provider = model_provider(effective, siwc_pool, map_usage_error)?;
         let model = ModelName::new(model).map_err(|error| map_usage_error(error.to_string()))?;
         let role_cfg = RuntimeRoleProviderConfig::new(role, provider, model)
             .map_err(|error| map_usage_error(error.to_string()))?

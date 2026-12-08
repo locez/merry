@@ -19,7 +19,7 @@ use crate::{
         HeadlessCodingRuntimeInput, SandboxMode, build_coding_session_builder_with_memory_root,
     },
     config::MerryConfig,
-    provider_config::runtime_provider_bundle_from_config_with_overrides,
+    provider_config::{SiwcStorePool, runtime_provider_bundle_from_config_with_overrides},
     runtime_config::prepared_action_process_backend_options_with_overrides,
     runtime_selection::{
         automatic_compaction_with_preferences, context_window_tokens_with_preferences,
@@ -285,6 +285,7 @@ pub(crate) async fn start_tui_runtime_session_with_config(
         permission_source,
         permission_requests,
         pending_permission_reviews: VecDeque::new(),
+        siwc_pool: SiwcStorePool::new(),
     })
 }
 
@@ -323,6 +324,7 @@ impl TuiRuntimeSession {
             preferences.provider.as_deref(),
             preference_model_override(merry_config, preferences)?,
             role_overrides,
+            &self.siwc_pool,
             usage_error,
         )?;
         let provider = Arc::clone(&bundle.primary.provider);

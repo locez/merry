@@ -6,9 +6,10 @@
 #
 # Credentials are NOT allowed in config.toml.
 # Configure model providers and API keys in Merry Settings (Alt+X -> Settings ->
-# Providers) or edit `$XDG_DATA_HOME/merry/providers/providers.toml` directly
-# (default `~/.local/share/merry/providers/`). That directory stays isolated
-# from both the action sandbox and in-process file tools.
+# Providers), run `merry auth login chatgpt` to sign in with ChatGPT
+# (`type = "chatgpt-plan"`), or edit `$XDG_DATA_HOME/merry/providers/providers.toml`
+# directly (default `~/.local/share/merry/providers/`). That directory stays
+# isolated from both the action sandbox and in-process file tools.
 #
 # Meanwhile, configured `[skills] roots` (default `~/.config/merry/skills`)
 # stay readable and writable to sandboxed actions, while `$XDG_CONFIG_HOME/merry`
@@ -430,5 +431,7 @@ jitter = true
 
 # Provider definitions and credentials are not placed in config.toml.
 # Add OpenAI-compatible or Anthropic providers through Merry Settings
-# (Alt+X -> Settings -> Providers) or edit `$XDG_DATA_HOME/merry/providers/providers.toml`
+# (Alt+X -> Settings -> Providers), sign in with ChatGPT via `merry auth login
+# chatgpt` (writes a `type = "chatgpt-plan"` entry without storing raw tokens in
+# providers.toml), or edit `$XDG_DATA_HOME/merry/providers/providers.toml`
 # directly so secrets stay isolated from the sandbox.

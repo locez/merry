@@ -264,7 +264,10 @@ async fn edits_managed_provider_and_retains_api_key_when_blank() {
     assert_eq!(updated.display_name, "OpenCode Edited");
     assert_eq!(updated.protocol, Some(OpenAiProtocol::Responses));
     assert_eq!(updated.base_url, "https://new.example.test/v1");
-    assert_eq!(updated.default_model.as_str(), "model-b");
+    assert_eq!(
+        updated.default_model.as_ref().map(ModelName::as_str),
+        Some("model-b")
+    );
     assert_eq!(
         updated
             .reasoning_effort
@@ -452,6 +455,46 @@ async fn update_provider_preserves_service_tier_optional_fields_and_copies_retai
         .expect("updated providers.toml");
     assert!(saved_toml.contains("api_version = \"2023-06-01\""));
     assert!(saved_toml.contains("default_max_output_tokens = 8192"));
+}
+
+#[tokio::test]
+async fn model_cache_preserves_server_ordering_and_chatgpt_plan_allows_missing_default_model() {
+    let (_temp, paths) = test_paths();
+    let alias = ProviderAlias::new("chatgpt").expect("valid alias");
+    let store = crate::config::ManagedProviderStore::new(&paths);
+    store
+        .upsert_chatgpt_plan(&alias, "ChatGPT", None, None, None)
+        .await
+        .expect("upsert chatgpt-plan without default_model");
+
+    let service = ProviderManagementService::new(paths.clone()).expect("service");
+    let editable = service
+        .editable_provider(&alias)
+        .expect("chatgpt-plan with no default_model is editable");
+    assert_eq!(editable.kind, ConfiguredProviderKind::ChatGptPlan);
+    assert_eq!(editable.default_model, None);
+
+    // Server-recommended non-alphabetical order must survive save + reload.
+    let ordered = ModelCatalog::from_ordered(vec![
+        ModelCatalogEntry::new(ModelName::new("gpt-5.4").unwrap(), None).unwrap(),
+        ModelCatalogEntry::new(ModelName::new("alpha-model").unwrap(), None).unwrap(),
+        ModelCatalogEntry::new(ModelName::new("zeta-model").unwrap(), None).unwrap(),
+    ]);
+    service
+        .save_model_cache(&alias, &ordered)
+        .await
+        .expect("save ordered cache");
+    let loaded = service
+        .load_model_cache(&alias)
+        .await
+        .expect("load ordered cache")
+        .expect("cache exists");
+    let ids = loaded
+        .models()
+        .iter()
+        .map(|m| m.id().as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(ids, vec!["gpt-5.4", "alpha-model", "zeta-model"]);
 }
 
 enum ScriptedCatalog {

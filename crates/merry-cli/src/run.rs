@@ -457,6 +457,7 @@ async fn run_with_status(
         subagents: subagents_cfg,
         permission_preferences,
         denied_secret_paths,
+        siwc_pool,
     } = resolve_runtime_selection(
         merry_config,
         (!args.no_preferences).then_some(&preferences),
@@ -505,6 +506,7 @@ async fn run_with_status(
         &root,
         workspace.writable,
         false,
+        &siwc_pool,
         usage_error,
     )?;
     let runtime_input = HeadlessCodingRuntimeInput {
@@ -607,6 +609,7 @@ async fn run_with_status(
     )
     .await;
     signal_guard.finish().await;
+    siwc_pool.shutdown().await;
     result
 }
 

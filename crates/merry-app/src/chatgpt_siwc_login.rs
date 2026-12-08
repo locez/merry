@@ -3,10 +3,14 @@
 
 use crate::{
     chatgpt_siwc_store::{ChatGptSiwcStore, SiwcCommitOutcome, SiwcLoginLockGuard, SiwcStoreError},
-    config::XdgPaths,
+    config::{
+        ManagedProviderStore, MerryConfig, ProviderAlias, UpsertChatGptPlanOutcome, XdgPaths,
+    },
+    preferences::TuiPreferencesStore,
+    provider_management::ProviderManagementService,
 };
 use merry::providers::{
-    ModelCatalog, ModelCatalogProvider, OpenAiProvider, OpenAiProviderConfig,
+    ModelCatalog, ModelCatalogProvider, ModelName, OpenAiProvider, OpenAiProviderConfig,
     siwc::{
         LoopbackCallbackParams, OidcDiscovery, PendingAuthorization, SiwcError, SiwcLoopbackServer,
         parse_manual_callback_url,
@@ -198,33 +202,119 @@ impl ChatGptSiwcLoginSession {
         // Step 6: Commit session atomically to `chatgpt-siwc.json`.
         let commit = self.store.commit_login(&exchanged).await?;
 
-        // Step 7: Best-effort 10s `GET /v1/models` discovery.
-        let alias = self
+        // Step 7: Best-effort 10s `GET /v1/models`, upsert `[providers.chatgpt]`,
+        // persist ordered model cache, and auto-activate if no provider is active.
+        let alias_str = self
             .options
             .alias
             .clone()
             .unwrap_or_else(|| DEFAULT_CHATGPT_PROVIDER_ALIAS.to_owned());
+        let alias = ProviderAlias::new(&alias_str)
+            .map_err(|error| SiwcLoginError::Provisioning(error.to_string()))?;
         let mut warnings = Vec::new();
-        let discovered_catalog =
-            best_effort_discover_models(&self.store, &alias, self.options.api_base_url.as_deref())
-                .await
-                .unwrap_or_else(|warning| {
-                    warnings.push(warning);
-                    None
-                });
-        let default_model = discovered_catalog
+        let discovered_catalog = best_effort_discover_models(
+            &self.store,
+            alias.as_str(),
+            self.options.api_base_url.as_deref(),
+        )
+        .await
+        .unwrap_or_else(|warning| {
+            warnings.push(warning);
+            None
+        });
+        let first_model: Option<ModelName> = discovered_catalog
             .as_ref()
             .and_then(|catalog| catalog.models().first())
-            .map(|entry| entry.id().as_str().to_owned());
+            .map(|entry| entry.id().clone());
 
-        let _ = &self.paths;
+        let managed_store = ManagedProviderStore::new(&self.paths);
+        let upsert_outcome = managed_store
+            .upsert_chatgpt_plan(
+                &alias,
+                DEFAULT_CHATGPT_PROVIDER_DISPLAY_NAME,
+                first_model.as_ref(),
+                None,
+                None,
+            )
+            .await
+            .map_err(|error| SiwcLoginError::Provisioning(error.to_string()))?;
+        let providers_toml_read_only = upsert_outcome == UpsertChatGptPlanOutcome::ReadOnlyExisting;
+        if providers_toml_read_only {
+            warnings.push(format!(
+                "{} is read-only; kept existing [providers.{}] entry",
+                self.paths.managed_providers_file().display(),
+                alias.as_str()
+            ));
+        }
+
+        if let Some(ref catalog) = discovered_catalog {
+            match ProviderManagementService::new(self.paths.clone()) {
+                Ok(service) => {
+                    if let Err(error) = service.save_model_cache(&alias, catalog).await {
+                        warnings.push(format!("failed to save ChatGPT model cache: {error}"));
+                    }
+                }
+                Err(error) => {
+                    warnings.push(format!("failed to initialize model cache store: {error}"));
+                }
+            }
+        }
+
+        let effective_default_model = MerryConfig::load_optional(&self.paths)
+            .ok()
+            .flatten()
+            .and_then(|cfg| cfg.provider_profile(alias.as_str()).ok())
+            .and_then(|profile| profile.default_model().cloned())
+            .or_else(|| first_model.clone());
+
+        let mut activated_default_provider = false;
+        let has_config_default = MerryConfig::load_optional(&self.paths)
+            .ok()
+            .flatten()
+            .and_then(|cfg| cfg.configured_default_provider().ok())
+            .flatten()
+            .is_some();
+        let prefs_store = TuiPreferencesStore::new(self.paths.tui_preferences_file());
+        if let Ok(mut prefs) = prefs_store.load_with_default_provider(None).await {
+            let mut prefs_dirty = false;
+            if prefs.provider.is_none() && !has_config_default {
+                prefs.provider = Some(alias.as_str().to_owned());
+                activated_default_provider = true;
+                prefs_dirty = true;
+            }
+            if providers_toml_read_only
+                && prefs.model_for_provider(alias.as_str()).is_none()
+                && let Some(ref model) = first_model
+            {
+                let profile_has_model = MerryConfig::load_optional(&self.paths)
+                    .ok()
+                    .flatten()
+                    .and_then(|cfg| cfg.provider_profile(alias.as_str()).ok())
+                    .and_then(|profile| profile.default_model().cloned())
+                    .is_some();
+                if !profile_has_model
+                    && prefs
+                        .set_model_for_provider(alias.as_str(), Some(model.as_str()))
+                        .is_ok()
+                {
+                    prefs_dirty = true;
+                }
+            }
+            if prefs_dirty && let Err(error) = prefs_store.save(&prefs).await {
+                warnings.push(format!(
+                    "could not persist default ChatGPT provider preference: {error}"
+                ));
+                activated_default_provider = false;
+            }
+        }
+
         Ok(SiwcLoginOutcome {
-            alias,
+            alias: alias.as_str().to_owned(),
             commit,
             discovered_catalog,
-            default_model,
-            providers_toml_read_only: false,
-            activated_default_provider: false,
+            default_model: effective_default_model.map(|m| m.as_str().to_owned()),
+            providers_toml_read_only,
+            activated_default_provider,
             warnings,
         })
     }

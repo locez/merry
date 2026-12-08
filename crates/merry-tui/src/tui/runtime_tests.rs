@@ -316,6 +316,7 @@ async fn test_tui_runtime_session(
         permission_source,
         permission_requests,
         pending_permission_reviews: VecDeque::new(),
+        siwc_pool: SiwcStorePool::new(),
     }
 }
 

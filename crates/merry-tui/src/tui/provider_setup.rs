@@ -41,6 +41,10 @@ pub(super) fn has_runtime_selection(
                 .ok()
                 .flatten()
                 .map(|provider| provider.alias)
+        })
+        .or_else(|| match config.provider_aliases().as_slice() {
+            [sole] => Some(sole.clone()),
+            _ => None,
         });
     let Some(provider) = provider else {
         return false;

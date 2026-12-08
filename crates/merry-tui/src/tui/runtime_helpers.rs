@@ -333,7 +333,13 @@ pub(super) fn preference_model_override<'a>(
 ) -> Result<Option<&'a str>, CliError> {
     let provider = match preferences.provider.as_deref() {
         Some(provider) => provider.to_owned(),
-        None => config.default_provider().map_err(unexpected)?.alias,
+        None => match config.configured_default_provider().map_err(unexpected)? {
+            Some(default) => default.alias,
+            None => match config.provider_aliases().as_slice() {
+                [sole] => sole.clone(),
+                _ => config.default_provider().map_err(unexpected)?.alias,
+            },
+        },
     };
     Ok(preferences.model_for_provider(&provider))
 }
@@ -367,7 +373,13 @@ pub(super) fn generation_config_with_preferences(
             .map(MerryConfig::configured_default_provider)
             .transpose()?
             .flatten()
-            .map(|provider| provider.alias),
+            .map(|provider| provider.alias)
+            .or_else(|| {
+                merry_config.and_then(|cfg| match cfg.provider_aliases().as_slice() {
+                    [sole] => Some(sole.clone()),
+                    _ => None,
+                })
+            }),
     };
     let preference_reasoning_effort = selected_provider
         .as_deref()

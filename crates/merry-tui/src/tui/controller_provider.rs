@@ -535,7 +535,8 @@ pub(super) fn provider_list_items(
             let is_managed = editable.is_some();
             let default_model = editable
                 .as_ref()
-                .map(|entry| entry.default_model.as_str().to_owned())
+                .and_then(|entry| entry.default_model.as_ref())
+                .map(|model| model.as_str().to_owned())
                 .or_else(|| profile.default_model().map(|m| m.as_str().to_owned()));
             let base_url = editable
                 .as_ref()
@@ -549,6 +550,9 @@ pub(super) fn provider_list_items(
                                 cfg.base_url
                             }
                             crate::config::EffectiveProviderConfig::Anthropic(cfg) => cfg.base_url,
+                            crate::config::EffectiveProviderConfig::ChatGptPlan(cfg) => {
+                                cfg.base_url
+                            }
                         })
                 });
             let reasoning_effort = editable

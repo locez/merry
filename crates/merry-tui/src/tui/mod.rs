@@ -614,10 +614,14 @@ async fn run_desktop_session(options: DesktopRunOptions<'_>) -> Result<(), CliEr
 
         match exit {
             controller::ControllerExit::Quit => {
+                provider_management.shutdown().await;
                 terminal.clear_program_resume();
                 return Ok(());
             }
-            controller::ControllerExit::TerminalClosed => return Ok(()),
+            controller::ControllerExit::TerminalClosed => {
+                provider_management.shutdown().await;
+                return Ok(());
+            }
             controller::ControllerExit::NewSession => {
                 terminal.clear_program_resume();
                 terminal.report_program_status(ProgramStatusReport::idle());
