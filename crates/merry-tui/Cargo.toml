@@ -29,6 +29,8 @@ sandbox = ["merry/sandbox", "merry-app/sandbox"]
 bundled-sqlite = ["merry/bundled-sqlite", "merry-app/bundled-sqlite"]
 # Tree-sitter Bash AST security classification for local shell wrappers.
 bash-ast = ["merry/bash-ast", "merry-app/bash-ast"]
+# Native Sign in with ChatGPT (SIWC) Provider Workbench sign-in UI.
+chatgpt-siwc = ["merry-app/chatgpt-siwc"]
 web = ["dep:merry-web"]
 
 [dependencies]

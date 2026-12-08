@@ -9,12 +9,10 @@ use crate::{
     preferences::TuiPreferencesStore,
     provider_management::ProviderManagementService,
 };
+pub use merry::providers::siwc::{LoopbackCallbackParams, parse_manual_callback_url};
 use merry::providers::{
     ModelCatalog, ModelCatalogProvider, ModelName, OpenAiProvider, OpenAiProviderConfig,
-    siwc::{
-        LoopbackCallbackParams, OidcDiscovery, PendingAuthorization, SiwcError, SiwcLoopbackServer,
-        parse_manual_callback_url,
-    },
+    siwc::{OidcDiscovery, PendingAuthorization, SiwcError, SiwcLoopbackServer},
 };
 use std::{sync::Arc, time::Duration};
 use thiserror::Error;

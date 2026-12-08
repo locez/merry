@@ -79,6 +79,7 @@ pub(crate) async fn run(
         // stays total if that short-circuit ever moves.
         Some(CliCommand::Completions(args)) => crate::completions::print_completions(args.shell),
         Some(CliCommand::Update(args)) => crate::update::run_cli_async(&args).await,
+        Some(CliCommand::Auth(args)) => crate::auth::run_cli_async(&args).await,
     };
 
     update_check.shutdown().await;

@@ -4,6 +4,7 @@
 
 mod storage;
 
+pub use merry::providers::siwc::{DEFAULT_RESOURCE, SiwcClientConfig, SiwcClientMode};
 pub use storage::{
     SiwcAuthState, SiwcAuthStatus, SiwcCommitOutcome, SiwcLoginLockGuard, SiwcLogoutOutcome,
     SiwcStoreError, SiwcStorePaths,
@@ -13,8 +14,8 @@ use crate::config::secret_file;
 use merry::providers::{
     AuthTokenError, BearerTokenFuture, BearerTokenProvider, BearerTokenRefresh,
     siwc::{
-        OidcDiscovery, PLAN_USAGE_SCOPE, ReauthHint, SiwcClientConfig, SiwcClientMode, SiwcError,
-        SiwcOAuthClient, TokenExchangeOutput,
+        OidcDiscovery, PLAN_USAGE_SCOPE, ReauthHint, SiwcError, SiwcOAuthClient,
+        TokenExchangeOutput,
     },
 };
 use std::{fmt, fs, io, sync::Arc};

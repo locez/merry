@@ -307,6 +307,8 @@ pub(crate) enum CliCommand {
     Completions(crate::completions::Args),
     #[command(about = "Check for and install Merry CLI updates")]
     Update(crate::update::Args),
+    #[command(about = "Manage sign-in sessions for supported OAuth providers")]
+    Auth(crate::auth::Args),
 }
 
 pub(crate) fn root_usage() -> String {

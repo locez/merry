@@ -1,5 +1,6 @@
 //! Merry terminal client and headless agent entrypoint.
 
+mod auth;
 mod cli;
 mod cli_exit;
 mod cli_route;
@@ -44,6 +45,9 @@ fn main() -> CliExit {
     }
     if let Some(cli::CliCommand::Update(args)) = &cli.command {
         return update::run_cli(args);
+    }
+    if let Some(cli::CliCommand::Auth(args)) = &cli.command {
+        return auth::run_cli(args);
     }
 
     let config_paths = match XdgPaths::from_env() {

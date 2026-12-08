@@ -93,6 +93,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn bash_zsh_and_fish_scripts_list_auth_subcommands_and_chatgpt() {
+        for shell in [Shell::Bash, Shell::Zsh, Shell::Fish] {
+            let script = script_for(shell);
+            for token in ["auth", "login", "status", "logout", "chatgpt"] {
+                assert!(
+                    script.contains(token),
+                    "{shell} script should list auth token `{token}`"
+                );
+            }
+        }
+    }
+
     /// The script for `shell` rendered as text.
     fn script_for(shell: Shell) -> String {
         let mut script = Vec::new();
