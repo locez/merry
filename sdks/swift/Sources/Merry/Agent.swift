@@ -89,6 +89,18 @@ public final class AgentBuilder: Sendable {
         return self
     }
 
+    /// Configures or clears the dynamic bearer token provider required by
+    /// [`Provider.chatGPTPlan`]. May be called before or after [`provider(_:)`]
+    /// or [`configuration(_:)`].
+    @discardableResult
+    public func bearerTokenProvider(_ provider: BearerTokenProvider?) throws -> Self {
+        let bridge = provider.map(BearerTokenProviderBridge.init(provider:))
+        try withMappedError {
+            try ffi.setBearerTokenProvider(tokenProvider: bridge)
+        }
+        return self
+    }
+
     /// Configures stable prompt instructions and commentary preferences.
     @discardableResult
     public func promptProfile(_ profile: PromptProfile) throws -> Self {
@@ -354,10 +366,14 @@ public final class Agent: Sendable {
     private static func makeBuilder(
         sessionID: String,
         configuration: AgentConfiguration,
+        bearerTokenProvider: BearerTokenProvider?,
         hooks: Hooks,
         tools: [AnyTool]
     ) throws -> AgentBuilder {
         let builder = try AgentBuilder(sessionID: sessionID).configuration(configuration)
+        if let bearerTokenProvider {
+            try builder.bearerTokenProvider(bearerTokenProvider)
+        }
         if !hooks.isEmpty {
             try builder.hooks(hooks)
         }
@@ -369,7 +385,7 @@ public final class Agent: Sendable {
 
     /// Creates a new [`Agent`] synchronously with declarative `@ToolBuilder` tool registration.
     ///
-    /// For configurations with HTTP MCP servers, use [`Agent.connect(sessionID:configuration:hooks:tools:)`].
+    /// For configurations with HTTP MCP servers, use [`Agent.connect(sessionID:configuration:bearerTokenProvider:hooks:tools:)`].
     public convenience init(
         sessionID: String,
         provider: Provider,
@@ -386,6 +402,7 @@ public final class Agent: Sendable {
         compaction: CompactionConfig? = nil,
         compactionProvider: Provider? = nil,
         eventBufferSize: Int? = nil,
+        bearerTokenProvider: BearerTokenProvider? = nil,
         hooks: Hooks = Hooks(),
         @ToolBuilder tools: () -> [AnyTool] = { [] }
     ) throws {
@@ -405,19 +422,27 @@ public final class Agent: Sendable {
             compactionProvider: compactionProvider,
             eventBufferSize: eventBufferSize
         )
-        try self.init(sessionID: sessionID, configuration: config, hooks: hooks, tools: tools)
+        try self.init(
+            sessionID: sessionID,
+            configuration: config,
+            bearerTokenProvider: bearerTokenProvider,
+            hooks: hooks,
+            tools: tools
+        )
     }
 
     /// Creates a new [`Agent`] synchronously from an [`AgentConfiguration`] bundle.
     public convenience init(
         sessionID: String,
         configuration: AgentConfiguration,
+        bearerTokenProvider: BearerTokenProvider? = nil,
         hooks: Hooks = Hooks(),
         @ToolBuilder tools: () -> [AnyTool] = { [] }
     ) throws {
         let built = try Self.makeBuilder(
             sessionID: sessionID,
             configuration: configuration,
+            bearerTokenProvider: bearerTokenProvider,
             hooks: hooks,
             tools: tools()
         ).buildSync()
@@ -428,12 +453,14 @@ public final class Agent: Sendable {
     public static func connect(
         sessionID: String,
         configuration: AgentConfiguration,
+        bearerTokenProvider: BearerTokenProvider? = nil,
         hooks: Hooks = Hooks(),
         @ToolBuilder tools: () -> [AnyTool] = { [] }
     ) async throws -> Agent {
         try await makeBuilder(
             sessionID: sessionID,
             configuration: configuration,
+            bearerTokenProvider: bearerTokenProvider,
             hooks: hooks,
             tools: tools()
         ).build()
@@ -444,12 +471,14 @@ public final class Agent: Sendable {
         sessionID: String,
         from path: String? = nil,
         configuration: AgentConfiguration,
+        bearerTokenProvider: BearerTokenProvider? = nil,
         hooks: Hooks = Hooks(),
         @ToolBuilder tools: () -> [AnyTool] = { [] }
     ) async throws -> Agent {
         try await makeBuilder(
             sessionID: sessionID,
             configuration: configuration,
+            bearerTokenProvider: bearerTokenProvider,
             hooks: hooks,
             tools: tools()
         ).resume(path: path)
@@ -460,6 +489,7 @@ public final class Agent: Sendable {
         sessionID: String,
         from url: URL,
         configuration: AgentConfiguration,
+        bearerTokenProvider: BearerTokenProvider? = nil,
         hooks: Hooks = Hooks(),
         @ToolBuilder tools: () -> [AnyTool] = { [] }
     ) async throws -> Agent {
@@ -467,6 +497,7 @@ public final class Agent: Sendable {
             sessionID: sessionID,
             from: url.path(percentEncoded: false),
             configuration: configuration,
+            bearerTokenProvider: bearerTokenProvider,
             hooks: hooks,
             tools: tools
         )
@@ -476,6 +507,7 @@ public final class Agent: Sendable {
     public static func withSession<T: Sendable>(
         sessionID: String,
         configuration: AgentConfiguration,
+        bearerTokenProvider: BearerTokenProvider? = nil,
         hooks: Hooks = Hooks(),
         @ToolBuilder tools: () -> [AnyTool] = { [] },
         body: (Agent) async throws -> T
@@ -485,6 +517,7 @@ public final class Agent: Sendable {
             agent = try Agent(
                 sessionID: sessionID,
                 configuration: configuration,
+                bearerTokenProvider: bearerTokenProvider,
                 hooks: hooks,
                 tools: tools
             )
@@ -492,6 +525,7 @@ public final class Agent: Sendable {
             agent = try await Agent.connect(
                 sessionID: sessionID,
                 configuration: configuration,
+                bearerTokenProvider: bearerTokenProvider,
                 hooks: hooks,
                 tools: tools
             )
@@ -509,13 +543,14 @@ public final class Agent: Sendable {
         }
     }
 
-    /// Convenience overload of [`withSession(sessionID:configuration:hooks:tools:body:)`]
+    /// Convenience overload of [`withSession(sessionID:configuration:bearerTokenProvider:hooks:tools:body:)`]
     /// accepting a [`Provider`] directly.
     public static func withSession<T: Sendable>(
         sessionID: String,
         provider: Provider,
         instructions: String? = nil,
         generation: GenerationConfig? = nil,
+        bearerTokenProvider: BearerTokenProvider? = nil,
         hooks: Hooks = Hooks(),
         @ToolBuilder tools: () -> [AnyTool] = { [] },
         body: (Agent) async throws -> T
@@ -527,6 +562,7 @@ public final class Agent: Sendable {
                 instructions: instructions,
                 generation: generation
             ),
+            bearerTokenProvider: bearerTokenProvider,
             hooks: hooks,
             tools: tools,
             body: body

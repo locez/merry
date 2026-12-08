@@ -14,7 +14,9 @@ pub enum ProviderErrorKind {
     Cancelled,
     /// Provider authentication or authorization failed.
     Authentication,
-    /// Provider rejected the request because a quota or rate limit was exceeded.
+    /// Provider rejected the request because a plan or usage quota was exhausted (non-retryable).
+    QuotaExceeded,
+    /// Provider rejected the request because a rate limit was exceeded.
     RateLimited,
     /// Provider reported a temporary or transport-level failure.
     Unavailable,

@@ -8,10 +8,11 @@ mod models;
 mod parse;
 mod provider;
 mod render;
+mod siwc_error;
 mod tool_arguments;
 mod wire;
 
-pub use config::{OpenAiProtocol, OpenAiProviderConfig};
+pub use config::{OpenAiAuth, OpenAiProtocol, OpenAiProviderConfig};
 pub use error::OpenAiProviderError;
 pub use provider::OpenAiProvider;
 
@@ -192,7 +193,7 @@ mod tests {
     fn config_validates_defaults_and_rejects_invalid_values() {
         let config = OpenAiProviderConfig::new("sk-test").expect("valid config");
 
-        assert_eq!(config.api_key_redacted(), "sk-...test");
+        assert_eq!(config.api_key_redacted().as_deref(), Some("sk-...test"));
         assert_eq!(config.base_url(), "https://api.openai.com/v1");
         assert_eq!(config.provider_name().as_str(), "openai-compatible");
         assert!(config.capabilities().supports_streaming());
@@ -210,7 +211,8 @@ mod tests {
 
         let chat = config
             .clone()
-            .with_protocol(OpenAiProtocol::ChatCompletions);
+            .with_protocol(OpenAiProtocol::ChatCompletions)
+            .expect("api key supports chat completions");
         assert_eq!(chat.protocol(), OpenAiProtocol::ChatCompletions);
 
         for invalid_key in ["", "   ", " sk-test", "sk-test ", "sk-\ntest"] {

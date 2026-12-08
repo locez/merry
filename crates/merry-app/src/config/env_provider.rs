@@ -351,6 +351,7 @@ fn parse_inline_provider(
                 OpenAiProviderConfig::new("env-provider-validation-key")
                     .map_err(|error| ConfigError::Invalid(error.to_string()))?
                     .with_protocol(protocol)
+                    .map_err(|error| ConfigError::Invalid(error.to_string()))?
                     .with_base_url(url)
                     .map_err(|error| {
                         ConfigError::Invalid(format!("{ENV_BASE_URL} is invalid: {error}"))
@@ -416,6 +417,9 @@ fn parse_inline_provider(
                 },
             )))
         }
+        ConfiguredProviderKind::ChatGptPlan => Err(ConfigError::Invalid(format!(
+            "{ENV_PROVIDER_TYPE}=\"chatgpt-plan\" is not supported for inline API-key environment providers"
+        ))),
     }
 }
 

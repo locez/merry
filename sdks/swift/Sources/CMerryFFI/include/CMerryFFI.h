@@ -243,6 +243,20 @@ typedef void (*UniffiForeignFutureCompleteVoid)(uint64_t, UniffiForeignFutureRes
     );
 
 #endif
+#ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_HOST_BEARER_TOKEN_PROVIDER_METHOD0
+#define UNIFFI_FFIDEF_CALLBACK_INTERFACE_HOST_BEARER_TOKEN_PROVIDER_METHOD0
+typedef void (*UniffiCallbackInterfaceHostBearerTokenProviderMethod0)(uint64_t, RustBuffer, uint64_t, void* _Nonnull, 
+        RustCallStatus *_Nonnull uniffiCallStatus
+    );
+
+#endif
+#ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_HOST_BEARER_TOKEN_PROVIDER_METHOD1
+#define UNIFFI_FFIDEF_CALLBACK_INTERFACE_HOST_BEARER_TOKEN_PROVIDER_METHOD1
+typedef void (*UniffiCallbackInterfaceHostBearerTokenProviderMethod1)(uint64_t, RustBuffer, void* _Nonnull, 
+        RustCallStatus *_Nonnull uniffiCallStatus
+    );
+
+#endif
 #ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_HOST_LOG_SINK_METHOD0
 #define UNIFFI_FFIDEF_CALLBACK_INTERFACE_HOST_LOG_SINK_METHOD0
 typedef void (*UniffiCallbackInterfaceHostLogSinkMethod0)(uint64_t, RustBuffer, void* _Nonnull, 
@@ -269,6 +283,16 @@ typedef void (*UniffiCallbackInterfaceHostProcessRunnerMethod1)(uint64_t, RustBu
 typedef void (*UniffiCallbackInterfaceTuiOutputSinkMethod0)(uint64_t, RustBuffer, void* _Nonnull, 
         RustCallStatus *_Nonnull uniffiCallStatus
     );
+
+#endif
+#ifndef UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_HOST_BEARER_TOKEN_PROVIDER
+#define UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_HOST_BEARER_TOKEN_PROVIDER
+typedef struct UniffiVTableCallbackInterfaceHostBearerTokenProvider {
+    UniffiCallbackInterfaceFree _Nonnull uniffiFree;
+    UniffiCallbackInterfaceClone _Nonnull uniffiClone;
+    UniffiCallbackInterfaceHostBearerTokenProviderMethod0 _Nonnull start;
+    UniffiCallbackInterfaceHostBearerTokenProviderMethod1 _Nonnull cancel;
+} UniffiVTableCallbackInterfaceHostBearerTokenProvider;
 
 #endif
 #ifndef UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_HOST_LOG_SINK
@@ -344,6 +368,61 @@ uint64_t uniffi_merry_uniffi_fn_method_merryagent_start_interactive(uint64_t ptr
 uint64_t uniffi_merry_uniffi_fn_method_merryagent_stream(uint64_t ptr, RustBuffer task, RustBuffer final_output_schema_json, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_FN_CLONE_BEARERTOKENRESPONDER
+#define UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_FN_CLONE_BEARERTOKENRESPONDER
+uint64_t uniffi_merry_uniffi_fn_clone_bearertokenresponder(uint64_t handle, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_FN_FREE_BEARERTOKENRESPONDER
+#define UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_FN_FREE_BEARERTOKENRESPONDER
+void uniffi_merry_uniffi_fn_free_bearertokenresponder(uint64_t handle, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_FN_METHOD_BEARERTOKENRESPONDER_CANCEL
+#define UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_FN_METHOD_BEARERTOKENRESPONDER_CANCEL
+void uniffi_merry_uniffi_fn_method_bearertokenresponder_cancel(uint64_t ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_FN_METHOD_BEARERTOKENRESPONDER_FAIL_REAUTH
+#define UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_FN_METHOD_BEARERTOKENRESPONDER_FAIL_REAUTH
+void uniffi_merry_uniffi_fn_method_bearertokenresponder_fail_reauth(uint64_t ptr, RustBuffer reason, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_FN_METHOD_BEARERTOKENRESPONDER_FAIL_TRANSIENT
+#define UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_FN_METHOD_BEARERTOKENRESPONDER_FAIL_TRANSIENT
+void uniffi_merry_uniffi_fn_method_bearertokenresponder_fail_transient(uint64_t ptr, RustBuffer reason, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_FN_METHOD_BEARERTOKENRESPONDER_RESOLVE
+#define UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_FN_METHOD_BEARERTOKENRESPONDER_RESOLVE
+void uniffi_merry_uniffi_fn_method_bearertokenresponder_resolve(uint64_t ptr, RustBuffer access_token, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_FN_CLONE_HOSTBEARERTOKENPROVIDER
+#define UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_FN_CLONE_HOSTBEARERTOKENPROVIDER
+uint64_t uniffi_merry_uniffi_fn_clone_hostbearertokenprovider(uint64_t handle, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_FN_FREE_HOSTBEARERTOKENPROVIDER
+#define UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_FN_FREE_HOSTBEARERTOKENPROVIDER
+void uniffi_merry_uniffi_fn_free_hostbearertokenprovider(uint64_t handle, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_FN_INIT_CALLBACK_VTABLE_HOSTBEARERTOKENPROVIDER
+#define UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_FN_INIT_CALLBACK_VTABLE_HOSTBEARERTOKENPROVIDER
+void uniffi_merry_uniffi_fn_init_callback_vtable_hostbearertokenprovider(const UniffiVTableCallbackInterfaceHostBearerTokenProvider* _Nonnull vtable
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_FN_METHOD_HOSTBEARERTOKENPROVIDER_START
+#define UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_FN_METHOD_HOSTBEARERTOKENPROVIDER_START
+void uniffi_merry_uniffi_fn_method_hostbearertokenprovider_start(uint64_t ptr, RustBuffer request, uint64_t responder, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_FN_METHOD_HOSTBEARERTOKENPROVIDER_CANCEL
+#define UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_FN_METHOD_HOSTBEARERTOKENPROVIDER_CANCEL
+void uniffi_merry_uniffi_fn_method_hostbearertokenprovider_cancel(uint64_t ptr, RustBuffer request_id, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_FN_CLONE_MERRYAGENTBUILDER
 #define UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_FN_CLONE_MERRYAGENTBUILDER
 uint64_t uniffi_merry_uniffi_fn_clone_merryagentbuilder(uint64_t handle, RustCallStatus *_Nonnull out_status
@@ -382,6 +461,11 @@ void uniffi_merry_uniffi_fn_method_merryagentbuilder_register_bridge_tool(uint64
 #ifndef UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_FN_METHOD_MERRYAGENTBUILDER_RESUME
 #define UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_FN_METHOD_MERRYAGENTBUILDER_RESUME
 uint64_t uniffi_merry_uniffi_fn_method_merryagentbuilder_resume(uint64_t ptr, RustBuffer path
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_FN_METHOD_MERRYAGENTBUILDER_SET_BEARER_TOKEN_PROVIDER
+#define UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_FN_METHOD_MERRYAGENTBUILDER_SET_BEARER_TOKEN_PROVIDER
+void uniffi_merry_uniffi_fn_method_merryagentbuilder_set_bearer_token_provider(uint64_t ptr, RustBuffer token_provider, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_FN_METHOD_MERRYAGENTBUILDER_SET_COMPACTION
@@ -681,7 +765,7 @@ void uniffi_merry_uniffi_fn_free_merrytuisession(uint64_t handle, RustCallStatus
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_FN_CONSTRUCTOR_MERRYTUISESSION_SPAWN
 #define UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_FN_CONSTRUCTOR_MERRYTUISESSION_SPAWN
-uint64_t uniffi_merry_uniffi_fn_constructor_merrytuisession_spawn(RustBuffer config, RustBuffer terminal, uint64_t output_sink, RustBuffer process_runner, RustCallStatus *_Nonnull out_status
+uint64_t uniffi_merry_uniffi_fn_constructor_merrytuisession_spawn(RustBuffer config, RustBuffer terminal, uint64_t output_sink, RustBuffer process_runner, RustBuffer token_provider, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_FN_METHOD_MERRYTUISESSION_IS_SHUTDOWN
@@ -1054,6 +1138,42 @@ uint16_t uniffi_merry_uniffi_checksum_method_merryagent_stream(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_CHECKSUM_METHOD_BEARERTOKENRESPONDER_CANCEL
+#define UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_CHECKSUM_METHOD_BEARERTOKENRESPONDER_CANCEL
+uint16_t uniffi_merry_uniffi_checksum_method_bearertokenresponder_cancel(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_CHECKSUM_METHOD_BEARERTOKENRESPONDER_FAIL_REAUTH
+#define UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_CHECKSUM_METHOD_BEARERTOKENRESPONDER_FAIL_REAUTH
+uint16_t uniffi_merry_uniffi_checksum_method_bearertokenresponder_fail_reauth(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_CHECKSUM_METHOD_BEARERTOKENRESPONDER_FAIL_TRANSIENT
+#define UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_CHECKSUM_METHOD_BEARERTOKENRESPONDER_FAIL_TRANSIENT
+uint16_t uniffi_merry_uniffi_checksum_method_bearertokenresponder_fail_transient(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_CHECKSUM_METHOD_BEARERTOKENRESPONDER_RESOLVE
+#define UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_CHECKSUM_METHOD_BEARERTOKENRESPONDER_RESOLVE
+uint16_t uniffi_merry_uniffi_checksum_method_bearertokenresponder_resolve(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_CHECKSUM_METHOD_HOSTBEARERTOKENPROVIDER_START
+#define UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_CHECKSUM_METHOD_HOSTBEARERTOKENPROVIDER_START
+uint16_t uniffi_merry_uniffi_checksum_method_hostbearertokenprovider_start(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_CHECKSUM_METHOD_HOSTBEARERTOKENPROVIDER_CANCEL
+#define UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_CHECKSUM_METHOD_HOSTBEARERTOKENPROVIDER_CANCEL
+uint16_t uniffi_merry_uniffi_checksum_method_hostbearertokenprovider_cancel(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_CHECKSUM_METHOD_MERRYAGENTBUILDER_BUILD
 #define UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_CHECKSUM_METHOD_MERRYAGENTBUILDER_BUILD
 uint16_t uniffi_merry_uniffi_checksum_method_merryagentbuilder_build(void
@@ -1081,6 +1201,12 @@ uint16_t uniffi_merry_uniffi_checksum_method_merryagentbuilder_register_bridge_t
 #ifndef UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_CHECKSUM_METHOD_MERRYAGENTBUILDER_RESUME
 #define UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_CHECKSUM_METHOD_MERRYAGENTBUILDER_RESUME
 uint16_t uniffi_merry_uniffi_checksum_method_merryagentbuilder_resume(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_CHECKSUM_METHOD_MERRYAGENTBUILDER_SET_BEARER_TOKEN_PROVIDER
+#define UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_CHECKSUM_METHOD_MERRYAGENTBUILDER_SET_BEARER_TOKEN_PROVIDER
+uint16_t uniffi_merry_uniffi_checksum_method_merryagentbuilder_set_bearer_token_provider(void
     
 );
 #endif

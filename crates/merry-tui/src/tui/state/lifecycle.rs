@@ -136,8 +136,12 @@ impl TuiState {
         self.run_state = state;
     }
 
-    pub(crate) fn record_run_failed(&mut self, message: &str) {
-        self.unseen_turn_outcome = Some(TurnOutcome::Failed(message.to_owned()));
+    pub(crate) fn record_run_failed(&mut self, code: &str, message: &str) {
+        self.unseen_turn_outcome = Some(if code == "model_authentication" {
+            TurnOutcome::AuthBlocked(message.to_owned())
+        } else {
+            TurnOutcome::Failed(message.to_owned())
+        });
     }
 
     pub(crate) fn record_run_cancelled(&mut self) {

@@ -1,0 +1,216 @@
+use crate::{
+    OpenAiProtocol, OpenAiProviderConfig,
+    parse::ResponsesStreamParser,
+    provider::request::build_openai_http_request,
+    siwc_error::{extract_openai_error_details, refine_http_error},
+};
+use merry_llm::{
+    AuthTokenError, BearerTokenFuture, BearerTokenProvider, BearerTokenRefresh, GenerationConfig,
+    ModelContent, ModelMessage, ModelMessageRole, ModelName, ModelRequest, ModelStreamContext,
+    ProviderErrorKind, ServiceTier, provider_support::format_http_error_message,
+};
+use serde_json::json;
+use std::sync::Arc;
+
+struct StaticTokenProvider(&'static str);
+
+impl BearerTokenProvider for StaticTokenProvider {
+    fn bearer_token<'a>(&'a self, _refresh: BearerTokenRefresh) -> BearerTokenFuture<'a> {
+        let token = self.0.to_owned();
+        Box::pin(async move { Ok::<_, AuthTokenError>(token) })
+    }
+}
+
+fn chatgpt_config() -> OpenAiProviderConfig {
+    OpenAiProviderConfig::chatgpt_plan(Arc::new(StaticTokenProvider("tok-secret-never-logged")))
+        .expect("valid ChatGPT plan config")
+}
+
+#[test]
+fn chatgpt_plan_config_defaults_redaction_and_fail_closed_constraints() {
+    let config = chatgpt_config();
+    assert!(config.is_chatgpt_plan());
+    assert_eq!(config.api_key_redacted(), None);
+    assert_eq!(config.base_url(), "https://api.openai.com/v1");
+    assert_eq!(config.protocol(), OpenAiProtocol::Responses);
+    assert_eq!(config.provider_name().as_str(), "chatgpt");
+
+    let debug = format!("{config:?}");
+    assert!(debug.contains("<chatgpt-plan-auth>"));
+    assert!(!debug.contains("tok-secret-never-logged"));
+
+    assert!(
+        config
+            .clone()
+            .with_protocol(OpenAiProtocol::ChatCompletions)
+            .is_err()
+    );
+    assert!(
+        config
+            .clone()
+            .with_protocol(OpenAiProtocol::Responses)
+            .is_ok()
+    );
+    assert!(config.clone().with_organization("org-123").is_err());
+    assert!(config.clone().with_project("proj-123").is_err());
+}
+
+#[test]
+fn chatgpt_plan_wire_rendering_extracts_instructions_maps_developer_and_omits_unsupported_fields() {
+    let config = chatgpt_config();
+    let request = ModelRequest::new(
+        ModelName::new("gpt-5.4").expect("valid model"),
+        vec![
+            ModelMessage::new(
+                ModelMessageRole::System,
+                ModelContent::text("System part one.").expect("valid"),
+            )
+            .expect("valid"),
+            ModelMessage::new(
+                ModelMessageRole::System,
+                ModelContent::text("System part two.").expect("valid"),
+            )
+            .expect("valid"),
+            ModelMessage::new(
+                ModelMessageRole::User,
+                ModelContent::text("Hello").expect("valid"),
+            )
+            .expect("valid"),
+            ModelMessage::new(
+                ModelMessageRole::System,
+                ModelContent::text("Late instruction.").expect("valid"),
+            )
+            .expect("valid"),
+        ],
+        Vec::new(),
+        GenerationConfig::new(Some(2048), true)
+            .expect("valid generation")
+            .with_service_tier(Some(ServiceTier::Fast)),
+    )
+    .expect("valid request");
+
+    let rendered = build_openai_http_request(
+        &config,
+        "tok-live",
+        &request,
+        &ModelStreamContext::default(),
+    )
+    .expect("request renders");
+
+    assert_eq!(rendered.header("Authorization"), Some("Bearer tok-live"));
+    assert_eq!(rendered.header("OpenAI-Organization"), None);
+    assert_eq!(rendered.header("OpenAI-Project"), None);
+    assert_eq!(
+        rendered.body["instructions"],
+        json!("System part one.\n\nSystem part two.")
+    );
+    assert!(rendered.body.get("max_output_tokens").is_none());
+    assert!(rendered.body.get("service_tier").is_none());
+    assert_eq!(
+        rendered.body["input"],
+        json!([
+            {
+                "role": "user",
+                "content": [{ "type": "input_text", "text": "Hello" }]
+            },
+            {
+                "role": "developer",
+                "content": [{ "type": "input_text", "text": "Late instruction." }]
+            }
+        ])
+    );
+}
+
+#[test]
+fn chatgpt_plan_wire_rendering_omits_instructions_when_no_leading_system_messages() {
+    let config = chatgpt_config();
+    let request = ModelRequest::new(
+        ModelName::new("gpt-5.4").expect("valid model"),
+        vec![
+            ModelMessage::new(
+                ModelMessageRole::User,
+                ModelContent::text("Hello").expect("valid"),
+            )
+            .expect("valid"),
+        ],
+        Vec::new(),
+        GenerationConfig::default(),
+    )
+    .expect("valid request");
+
+    let rendered = build_openai_http_request(
+        &config,
+        "tok-live",
+        &request,
+        &ModelStreamContext::default(),
+    )
+    .expect("request renders");
+
+    assert!(rendered.body.get("instructions").is_none());
+}
+
+#[test]
+fn siwc_response_failed_stream_errors_map_kinds_and_preserve_safe_copy() {
+    let cases = [
+        (
+            r#"data: {"type":"response.failed","response":{"status":"failed","error":{"code":"subscription_sharing_usage_limit_exceeded","message":"You reached your plan limit"}}}"#,
+            ProviderErrorKind::QuotaExceeded,
+            "https://chatgpt.com/settings/usage",
+        ),
+        (
+            r#"data: {"type":"response.failed","response":{"status":"failed","error":{"code":"chatpass_v2_scope_not_authorized","message":"Invalid access_token scope"}}}"#,
+            ProviderErrorKind::Authentication,
+            "ChatGPT plan usage scope is not authorized",
+        ),
+        (
+            r#"data: {"type":"response.failed","response":{"status":"failed","error":{"code":"subscription_sharing_usage_unavailable","message":"Upstream bearer check failed"}}}"#,
+            ProviderErrorKind::Unavailable,
+            "temporarily unavailable",
+        ),
+        (
+            r#"data: {"type":"response.failed","response":{"status":"failed","error":{"code":"subscription_sharing_unsupported_capability","message":"Unsupported field"}}}"#,
+            ProviderErrorKind::InvalidRequest,
+            "Unsupported field",
+        ),
+    ];
+
+    for (line, expected_kind, expected_fragment) in cases {
+        let mut parser = ResponsesStreamParser::new();
+        let error: merry_llm::ModelError = parser
+            .parse_sse_line(line)
+            .expect_err("SIWC response.failed must error")
+            .into();
+        assert_eq!(error.kind(), expected_kind, "for line: {line}");
+        assert!(
+            error.message().contains(expected_fragment),
+            "expected {expected_fragment:?} in {:?}",
+            error.message()
+        );
+    }
+}
+
+#[test]
+fn siwc_detail_payload_and_secret_marker_redaction_keep_actionable_fallback() {
+    let body = br#"{"detail":"Invalid access_token presented"}"#;
+    let details = extract_openai_error_details(body);
+    let (kind, refined) = refine_http_error(ProviderErrorKind::Authentication, details, true);
+    assert_eq!(kind, ProviderErrorKind::Authentication);
+    let formatted = format_http_error_message(
+        "OpenAI Responses",
+        &reqwest::StatusCode::UNAUTHORIZED,
+        Some("api.openai.com"),
+        refined.as_ref(),
+        None,
+    );
+    assert!(formatted.contains("ChatGPT authentication failed; sign in again"));
+    assert!(!formatted.contains("access_token"));
+
+    let detail_safe = br#"{"detail":"ChatGPT workspace policy denies access"}"#;
+    let details = extract_openai_error_details(detail_safe);
+    let (kind, refined) = refine_http_error(ProviderErrorKind::Authentication, details, true);
+    assert_eq!(kind, ProviderErrorKind::Authentication);
+    assert_eq!(
+        refined.as_ref().and_then(|d| d.message.as_deref()),
+        Some("ChatGPT workspace policy denies access")
+    );
+}

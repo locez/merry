@@ -2,6 +2,7 @@
 
 use crate::{
     agent::MerryAgent,
+    auth::{HostBearerTokenProvider, HostBearerTokenProviderAdapter},
     config::{
         CompactionConfigRecord, GenerationConfigRecord, HistoryRetentionRecord,
         HookSubscriptionsRecord, McpServerConfigRecord, PromptProfileRecord, ProviderConfig,
@@ -10,7 +11,7 @@ use crate::{
     error::{self, MerryFfiError},
 };
 use merry::{
-    AgentBuilder, AgentLoopConfig, FileSessionStore, PromptProfile, SessionId,
+    AgentBuilder, AgentLoopConfig, BearerTokenProvider, FileSessionStore, PromptProfile, SessionId,
     StructuredOutputRetryPolicy, ToolName,
     binding::{ToolSpec, wire},
 };
@@ -21,6 +22,9 @@ use std::{
 
 struct BuilderState {
     inner: AgentBuilder,
+    provider_config: Option<ProviderConfig>,
+    compaction_provider_config: Option<ProviderConfig>,
+    bearer_token_provider: Option<Arc<dyn HostBearerTokenProvider>>,
     session_store_path: Option<String>,
     prompt_profile: Option<PromptProfile>,
     progress_commentary: Option<bool>,
@@ -44,6 +48,9 @@ impl MerryAgentBuilder {
         Ok(Arc::new(Self {
             state: Mutex::new(Some(BuilderState {
                 inner: AgentBuilder::new(session_id),
+                provider_config: None,
+                compaction_provider_config: None,
+                bearer_token_provider: None,
                 session_store_path: None,
                 prompt_profile: None,
                 progress_commentary: None,
@@ -55,14 +62,33 @@ impl MerryAgentBuilder {
 
     /// Configures the primary model provider from in-memory credentials.
     pub fn set_provider(&self, config: ProviderConfig) -> Result<(), MerryFfiError> {
-        let provider = config.build_configured_provider()?;
-        self.update_builder(|builder| Ok(builder.provider(provider)))
+        config.validate_early()?;
+        self.with_state_mut(|state| {
+            state.provider_config = Some(config);
+            Ok(())
+        })
     }
 
     /// Configures a dedicated model provider for context compaction.
     pub fn set_compaction_provider(&self, config: ProviderConfig) -> Result<(), MerryFfiError> {
-        let provider = config.build_configured_provider()?;
-        self.update_builder(|builder| Ok(builder.compaction_provider(provider)))
+        config.validate_early()?;
+        self.with_state_mut(|state| {
+            state.compaction_provider_config = Some(config);
+            Ok(())
+        })
+    }
+
+    /// Installs or clears the host bearer token provider required by
+    /// [`ProviderConfig::ChatGptPlan`]. May be called before or after
+    /// [`Self::set_provider`] / [`Self::set_compaction_provider`].
+    pub fn set_bearer_token_provider(
+        &self,
+        token_provider: Option<Arc<dyn HostBearerTokenProvider>>,
+    ) -> Result<(), MerryFfiError> {
+        self.with_state_mut(|state| {
+            state.bearer_token_provider = token_provider;
+            Ok(())
+        })
     }
 
     /// Sets stable prompt instructions and commentary preferences.
@@ -142,6 +168,9 @@ impl MerryAgentBuilder {
         let state = guard.take().ok_or_else(error::builder_consumed)?;
         let BuilderState {
             inner,
+            provider_config,
+            compaction_provider_config,
+            bearer_token_provider,
             prompt_profile,
             progress_commentary,
             structured_output_retry_policy,
@@ -151,6 +180,9 @@ impl MerryAgentBuilder {
         let inner = inner.session_store(FileSessionStore::new(&path));
         *guard = Some(BuilderState {
             inner,
+            provider_config,
+            compaction_provider_config,
+            bearer_token_provider,
             session_store_path: Some(path),
             prompt_profile,
             progress_commentary,
@@ -305,6 +337,9 @@ impl MerryAgentBuilder {
         let state = guard.take().ok_or_else(error::builder_consumed)?;
         let BuilderState {
             inner,
+            provider_config,
+            compaction_provider_config,
+            bearer_token_provider,
             session_store_path,
             prompt_profile,
             progress_commentary,
@@ -315,6 +350,9 @@ impl MerryAgentBuilder {
             Ok(updated) => {
                 *guard = Some(BuilderState {
                     inner: updated,
+                    provider_config,
+                    compaction_provider_config,
+                    bearer_token_provider,
                     session_store_path,
                     prompt_profile,
                     progress_commentary,
@@ -336,6 +374,39 @@ impl MerryAgentBuilder {
             .map_err(|_| error::run_state_error("agent builder lock is poisoned"))?;
         let state = guard.take().ok_or_else(error::builder_consumed)?;
         let mut builder = state.inner;
+        let uses_chatgpt_plan = state
+            .provider_config
+            .as_ref()
+            .is_some_and(ProviderConfig::requires_bearer_token_provider)
+            || state
+                .compaction_provider_config
+                .as_ref()
+                .is_some_and(ProviderConfig::requires_bearer_token_provider);
+        let adapted_token_provider: Option<Arc<dyn BearerTokenProvider>> =
+            match (uses_chatgpt_plan, state.bearer_token_provider) {
+                (true, Some(host)) => Some(Arc::new(HostBearerTokenProviderAdapter::new(host))),
+                (true, None) => {
+                    return Err(error::config_error(
+                        "ChatGptPlan provider requires a HostBearerTokenProvider",
+                    ));
+                }
+                (false, Some(_)) => {
+                    return Err(error::config_error(
+                        "bearer_token_provider was provided without a ChatGptPlan provider",
+                    ));
+                }
+                (false, None) => None,
+            };
+        if let Some(provider_config) = state.provider_config {
+            let provider =
+                provider_config.build_configured_provider(adapted_token_provider.as_ref())?;
+            builder = builder.provider(provider);
+        }
+        if let Some(compaction_config) = state.compaction_provider_config {
+            let compaction =
+                compaction_config.build_configured_provider(adapted_token_provider.as_ref())?;
+            builder = builder.compaction_provider(compaction);
+        }
         if let Some(profile) = state.prompt_profile {
             builder = builder.prompt_profile(profile);
         }

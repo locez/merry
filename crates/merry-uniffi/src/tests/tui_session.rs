@@ -227,12 +227,14 @@ async fn two_concurrent_tui_sessions_support_concurrent_wait_input_resize_and_cl
         terminal_options(90, 28),
         cap_a.clone(),
         None,
+        None,
     )
     .expect("spawn session_a");
     let session_b = MerryTuiSession::spawn(
         base_tui_config(&ws_b, &state_b, url_b, TuiProcessMode::Disabled),
         terminal_options(100, 32),
         cap_b.clone(),
+        None,
         None,
     )
     .expect("spawn session_b");
@@ -340,6 +342,7 @@ async fn tui_session_delegates_shell_tool_to_host_process_runner_without_os_spaw
         terminal_options(100, 30),
         capture.clone(),
         Some(runner.clone()),
+        None,
     )
     .expect("spawn tui with host process runner");
 
@@ -387,7 +390,7 @@ fn tui_session_rejects_invalid_provider_proxy_policy_before_spawning() {
     };
 
     let capture = Arc::new(OutputCapture::default());
-    let err = MerryTuiSession::spawn(config, terminal_options(80, 24), capture, None)
+    let err = MerryTuiSession::spawn(config, terminal_options(80, 24), capture, None, None)
         .err()
         .expect("invalid proxy policy should fail spawn");
     assert!(matches!(
@@ -410,11 +413,81 @@ fn tui_session_rejects_invalid_provider_proxy_policy_before_spawning() {
         terminal_options(80, 24),
         Arc::new(OutputCapture::default()),
         None,
+        None,
     )
     .err()
     .expect("invalid provider_alias should fail spawn");
     assert!(matches!(
         alias_err,
+        crate::MerryFfiError::Diagnostic {
+            domain: crate::MerryErrorDomainKind::Config,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn tui_session_validates_chatgpt_plan_token_provider_presence() {
+    struct StaticHostTokenProvider;
+    impl crate::HostBearerTokenProvider for StaticHostTokenProvider {
+        fn start(
+            &self,
+            _request: crate::HostBearerTokenRequest,
+            responder: Arc<crate::BearerTokenResponder>,
+        ) {
+            responder.resolve("tok-valid".to_owned());
+        }
+        fn cancel(&self, _request_id: String) {}
+    }
+
+    let ws = TempDir::new().expect("ws");
+    let state = TempDir::new().expect("state");
+    let mut chatgpt_config = base_tui_config(
+        &ws,
+        &state,
+        "http://127.0.0.1:9/v1".to_owned(),
+        TuiProcessMode::Disabled,
+    );
+    chatgpt_config.provider = ProviderConfig::ChatGptPlan {
+        model: "gpt-5.4".to_owned(),
+        base_url: Some("http://127.0.0.1:9/v1".to_owned()),
+        context_window_tokens: None,
+        proxy_policy: None,
+    };
+
+    let missing_err = MerryTuiSession::spawn(
+        chatgpt_config,
+        terminal_options(80, 24),
+        Arc::new(OutputCapture::default()),
+        None,
+        None,
+    )
+    .err()
+    .expect("ChatGptPlan without token_provider must fail");
+    assert!(matches!(
+        missing_err,
+        crate::MerryFfiError::Diagnostic {
+            domain: crate::MerryErrorDomainKind::Config,
+            ..
+        }
+    ));
+
+    let extra_err = MerryTuiSession::spawn(
+        base_tui_config(
+            &ws,
+            &state,
+            "http://127.0.0.1:9/v1".to_owned(),
+            TuiProcessMode::Disabled,
+        ),
+        terminal_options(80, 24),
+        Arc::new(OutputCapture::default()),
+        None,
+        Some(Arc::new(StaticHostTokenProvider)),
+    )
+    .err()
+    .expect("token_provider without ChatGptPlan must fail");
+    assert!(matches!(
+        extra_err,
         crate::MerryFfiError::Diagnostic {
             domain: crate::MerryErrorDomainKind::Config,
             ..

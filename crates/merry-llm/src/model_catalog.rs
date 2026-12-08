@@ -50,6 +50,20 @@ impl ModelCatalog {
         Self { models }
     }
 
+    /// Creates a catalog preserving server-provided ordering while removing
+    /// duplicate model IDs (keeping the first occurrence of each ID).
+    #[must_use]
+    pub fn from_ordered(models: Vec<ModelCatalogEntry>) -> Self {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut deduped = Vec::with_capacity(models.len());
+        for entry in models {
+            if seen.insert(entry.id.clone()) {
+                deduped.push(entry);
+            }
+        }
+        Self { models: deduped }
+    }
+
     /// Borrows the normalized model entries.
     #[must_use]
     pub fn models(&self) -> &[ModelCatalogEntry] {
@@ -217,5 +231,35 @@ fn sanitize_diagnostic(diagnostic: &str) -> String {
         "model catalog operation failed".to_owned()
     } else {
         sanitized
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(id: &str, owner: Option<&str>) -> ModelCatalogEntry {
+        ModelCatalogEntry::new(ModelName::new(id).expect("valid model"), owner)
+            .expect("valid entry")
+    }
+
+    #[test]
+    fn from_ordered_preserves_server_order_and_deduplicates_first_occurrence() {
+        let catalog = ModelCatalog::from_ordered(vec![
+            entry("gpt-5.4", Some("first")),
+            entry("gpt-5-mini", Some("second")),
+            entry("gpt-5.4", Some("duplicate")),
+            entry("gpt-4.1", None),
+            entry("gpt-5-mini", Some("duplicate-2")),
+        ]);
+
+        let ids: Vec<&str> = catalog
+            .models()
+            .iter()
+            .map(|entry| entry.id().as_str())
+            .collect();
+        assert_eq!(ids, vec!["gpt-5.4", "gpt-5-mini", "gpt-4.1"]);
+        assert_eq!(catalog.models()[0].owner(), Some("first"));
+        assert_eq!(catalog.models()[1].owner(), Some("second"));
     }
 }

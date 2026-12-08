@@ -109,8 +109,8 @@ pub use merry_core::{
     ToolCallArguments, ToolName, ToolOutput,
 };
 pub use merry_llm::{
-    GenerationConfig, ModelName, ModelProvider, ModelRetryPolicy, ParallelToolCalls,
-    ReasoningEffort, ServiceTier,
+    AuthTokenError, BearerTokenFuture, BearerTokenProvider, BearerTokenRefresh, GenerationConfig,
+    ModelName, ModelProvider, ModelRetryPolicy, ParallelToolCalls, ReasoningEffort, ServiceTier,
 };
 pub use merry_runtime::{
     AUTO_COMPACT_THRESHOLD_PERCENT, AfterModelDecision, AfterModelStepContext,

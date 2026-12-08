@@ -51,6 +51,7 @@ mod timeline;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TurnOutcome {
     Completed,
+    AuthBlocked(String),
     Failed(String),
     Cancelled,
 }

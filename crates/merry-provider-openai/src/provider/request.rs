@@ -1,4 +1,4 @@
-use crate::{OpenAiProtocol, OpenAiProviderConfig, OpenAiProviderError};
+use crate::{OpenAiProtocol, OpenAiProviderConfig, OpenAiProviderError, render::ResponsesWireMode};
 use merry_llm::{
     ModelError, ModelRequest, ModelStreamContext, provider_support::PROVIDER_USER_AGENT,
 };
@@ -34,11 +34,14 @@ pub(super) struct OpenAiHttpHeader {
     pub(super) value: String,
 }
 
-fn request_headers(config: &OpenAiProviderConfig) -> Vec<OpenAiHttpHeader> {
+pub(super) fn request_headers(
+    config: &OpenAiProviderConfig,
+    bearer_token: &str,
+) -> Vec<OpenAiHttpHeader> {
     let mut headers = vec![
         OpenAiHttpHeader {
             name: AUTHORIZATION_HEADER,
-            value: format!("Bearer {}", config.api_key()),
+            value: format!("Bearer {bearer_token}"),
         },
         OpenAiHttpHeader {
             name: ACCEPT_HEADER,
@@ -67,17 +70,24 @@ fn request_headers(config: &OpenAiProviderConfig) -> Vec<OpenAiHttpHeader> {
 
 pub(super) fn build_openai_http_request(
     config: &OpenAiProviderConfig,
+    bearer_token: &str,
     request: &ModelRequest,
     context: &ModelStreamContext,
 ) -> Result<OpenAiHttpRequest, ModelError> {
+    let wire_mode = if config.is_chatgpt_plan() {
+        ResponsesWireMode::ChatGptPlan
+    } else {
+        ResponsesWireMode::Standard
+    };
     let (endpoint, body) = match config.protocol() {
         OpenAiProtocol::Responses => (
             responses_endpoint(config.base_url())?,
-            crate::render::render_responses_request_with_prompt_cache_key(
+            crate::render::render_responses_request_with_options(
                 request,
                 context
                     .prompt_cache_key()
                     .map(merry_core::SessionId::as_str),
+                wire_mode,
             )?,
         ),
         OpenAiProtocol::ChatCompletions => (
@@ -92,18 +102,19 @@ pub(super) fn build_openai_http_request(
     };
     Ok(OpenAiHttpRequest {
         endpoint,
-        headers: request_headers(config),
+        headers: request_headers(config, bearer_token),
         body,
     })
 }
 
 pub(super) fn build_and_trace_openai_http_request(
     config: &OpenAiProviderConfig,
+    bearer_token: &str,
     request: &ModelRequest,
     context: &ModelStreamContext,
     span: &tracing::Span,
 ) -> Result<OpenAiHttpRequest, ModelError> {
-    let http_request = build_openai_http_request(config, request, context)?;
+    let http_request = build_openai_http_request(config, bearer_token, request, context)?;
     span.record("endpoint_path", http_request.endpoint.path());
     trace_openai_request_metadata(config, request, http_request.endpoint.path());
     Ok(http_request)

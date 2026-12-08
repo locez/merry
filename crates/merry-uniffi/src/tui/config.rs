@@ -1,6 +1,7 @@
 //! UniFFI configuration types for launching Merry's interactive TUI on a virtual terminal.
 
 use crate::{
+    auth::{HostBearerTokenProvider, HostBearerTokenProviderAdapter},
     config::{
         GenerationConfigRecord, McpServerConfigRecord, OpenAiProtocolKind, ProviderConfig,
         build_mcp_server_configs, opt_u64_to_usize,
@@ -8,7 +9,7 @@ use crate::{
     error::{self, MerryFfiError},
     tui::process::{HostProcessRunner, HostProcessRunnerAdapter},
 };
-use merry::{RuntimeModelRole, SessionId, providers::OpenAiProtocol};
+use merry::{BearerTokenProvider, RuntimeModelRole, SessionId, providers::OpenAiProtocol};
 use merry_tui::{
     AutoFallback, ColorSupport, LaunchMode, PermissionMode, RuntimeRoleProviderConfig, SandboxMode,
     ThemePreset, TuiConfig, TuiProcessConfig, TuiProviderConfig, TuiUiConfig,
@@ -192,6 +193,7 @@ impl TuiSessionConfig {
     pub(crate) fn to_merry(
         &self,
         process_runner: Option<Arc<dyn HostProcessRunner>>,
+        token_provider: Option<Arc<dyn HostBearerTokenProvider>>,
     ) -> Result<TuiConfig, MerryFfiError> {
         if self.workspace_root.is_empty() {
             return Err(error::config_error("workspace_root must not be empty"));
@@ -199,16 +201,60 @@ impl TuiSessionConfig {
         if self.state_dir.is_empty() {
             return Err(error::config_error("state_dir must not be empty"));
         }
-        let mut provider = build_tui_provider(&self.provider, self.provider_alias.as_deref())?;
+        self.provider.validate_feature_enabled()?;
+        if let Some(compaction) = &self.compaction_provider {
+            compaction.validate_feature_enabled()?;
+        }
+        if let Some(review) = &self.approval_review_provider {
+            review.validate_feature_enabled()?;
+        }
+        let uses_chatgpt_plan = self.provider.requires_bearer_token_provider()
+            || self
+                .compaction_provider
+                .as_ref()
+                .is_some_and(ProviderConfig::requires_bearer_token_provider)
+            || self
+                .approval_review_provider
+                .as_ref()
+                .is_some_and(ProviderConfig::requires_bearer_token_provider);
+        let adapted_token_provider: Option<Arc<dyn BearerTokenProvider>> =
+            match (uses_chatgpt_plan, token_provider) {
+                (true, Some(host)) => Some(Arc::new(HostBearerTokenProviderAdapter::new(host))),
+                (true, None) => {
+                    return Err(error::config_error(
+                        "ChatGptPlan provider requires a HostBearerTokenProvider",
+                    ));
+                }
+                (false, Some(_)) => {
+                    return Err(error::config_error(
+                        "token_provider was provided without a ChatGptPlan provider",
+                    ));
+                }
+                (false, None) => None,
+            };
+
+        let mut provider = build_tui_provider(
+            &self.provider,
+            self.provider_alias.as_deref(),
+            adapted_token_provider.as_ref(),
+        )?;
         if let Some(generation) = &self.generation {
             provider = provider.with_generation(generation.to_merry()?);
         }
         if let Some(compaction) = &self.compaction_provider {
-            let role = build_role_provider(RuntimeModelRole::ContextCompaction, compaction)?;
+            let role = build_role_provider(
+                RuntimeModelRole::ContextCompaction,
+                compaction,
+                adapted_token_provider.as_ref(),
+            )?;
             provider = provider.with_context_compaction(role);
         }
         if let Some(review) = &self.approval_review_provider {
-            let role = build_role_provider(RuntimeModelRole::ApprovalReview, review)?;
+            let role = build_role_provider(
+                RuntimeModelRole::ApprovalReview,
+                review,
+                adapted_token_provider.as_ref(),
+            )?;
             provider = provider.with_approval_review(role);
         }
 
@@ -284,6 +330,7 @@ impl TuiSessionConfig {
 fn build_tui_provider(
     config: &ProviderConfig,
     alias: Option<&str>,
+    token_provider: Option<&Arc<dyn BearerTokenProvider>>,
 ) -> Result<TuiProviderConfig, MerryFfiError> {
     let (mut provider, context_window_tokens, proxy_policy) = match config {
         ProviderConfig::OpenAiCompatible {
@@ -314,6 +361,24 @@ fn build_tui_provider(
                 .map_err(|err| error::provider_error(err.to_string()))?;
             (built, *context_window_tokens, proxy_policy.as_ref())
         }
+        ProviderConfig::ChatGptPlan {
+            model,
+            base_url,
+            context_window_tokens,
+            proxy_policy,
+        } => {
+            let token_provider = token_provider.ok_or_else(|| {
+                error::config_error("ChatGptPlan provider requires a HostBearerTokenProvider")
+            })?;
+            let mut built = TuiProviderConfig::chatgpt_plan(Arc::clone(token_provider), model)
+                .map_err(|err| error::provider_error(err.to_string()))?;
+            if let Some(url) = base_url.as_deref() {
+                built = built
+                    .with_base_url(url)
+                    .map_err(|err| error::provider_error(err.to_string()))?;
+            }
+            (built, *context_window_tokens, proxy_policy.as_ref())
+        }
     };
     if let Some(proxy_policy) = proxy_policy {
         provider = provider.with_proxy_policy(proxy_policy.to_merry()?);
@@ -335,8 +400,9 @@ fn build_tui_provider(
 fn build_role_provider(
     role: RuntimeModelRole,
     config: &ProviderConfig,
+    token_provider: Option<&Arc<dyn BearerTokenProvider>>,
 ) -> Result<RuntimeRoleProviderConfig, MerryFfiError> {
-    let tui_provider = build_tui_provider(config, None)?;
+    let tui_provider = build_tui_provider(config, None, token_provider)?;
     let primary = tui_provider
         .primary_provider()
         .map_err(|err| error::provider_error(err.to_string()))?;

@@ -1,11 +1,18 @@
-use crate::{OpenAiProvider, provider::bounded_url_host};
+use crate::{
+    OpenAiProvider,
+    provider::{ReqwestChunkSource, bounded_url_host, resolve_bearer_token},
+    siwc_error::{
+        extract_openai_error_details, is_terminal_siwc_auth_code, map_auth_token_error_to_catalog,
+        siwc_static_message,
+    },
+};
 use merry_llm::{
-    ModelCatalog, ModelCatalogEntry, ModelCatalogError, ModelCatalogErrorKind, ModelCatalogFuture,
-    ModelCatalogProvider, ModelName,
+    BearerTokenRefresh, ModelCatalog, ModelCatalogEntry, ModelCatalogError, ModelCatalogErrorKind,
+    ModelCatalogFuture, ModelCatalogProvider, ModelName,
     provider_support::{
         BoundedReadError, MAX_MODEL_CATALOG_BODY_BYTES, MAX_MODEL_CATALOG_ENTRIES,
-        PROVIDER_USER_AGENT, classify_model_catalog_status_code, format_transport_error_message,
-        read_bounded_exact,
+        MAX_PROVIDER_ERROR_BODY_BYTES, PROVIDER_USER_AGENT, classify_model_catalog_status_code,
+        format_transport_error_message, read_bounded_exact, read_bounded_prefix,
     },
 };
 use serde::Deserialize;
@@ -20,65 +27,184 @@ impl ModelCatalogProvider for OpenAiProvider {
 
             let endpoint = models_endpoint(self.config().base_url())?;
             let request_host = bounded_url_host(&endpoint);
-            let mut request = self
-                .client
-                .get(endpoint)
-                .bearer_auth(self.config().api_key())
-                .header(reqwest::header::ACCEPT, "application/json")
-                .header(reqwest::header::USER_AGENT, PROVIDER_USER_AGENT);
-            if let Some(organization) = self.config().organization() {
-                request = request.header("OpenAI-Organization", organization);
-            }
-            if let Some(project) = self.config().project() {
-                request = request.header("OpenAI-Project", project);
-            }
+            let bearer_token = resolve_bearer_token(
+                self.config().auth(),
+                BearerTokenRefresh::IfNeeded,
+                &cancellation_token,
+            )
+            .await
+            .map_err(map_auth_token_error_to_catalog)?;
 
-            let response = tokio::select! {
-                () = cancellation_token.cancelled() => {
+            let response = send_models_request(
+                self,
+                &endpoint,
+                &bearer_token,
+                request_host.as_deref(),
+                &cancellation_token,
+            )
+            .await?;
+
+            let response = if response.status() == reqwest::StatusCode::UNAUTHORIZED
+                && self.config().is_chatgpt_plan()
+            {
+                let status = response.status();
+                let Some(error_body) = read_bounded_prefix(
+                    MAX_PROVIDER_ERROR_BODY_BYTES,
+                    &cancellation_token,
+                    &mut ReqwestChunkSource(response),
+                )
+                .await
+                else {
                     return Err(ModelCatalogError::cancelled());
+                };
+                let details = extract_openai_error_details(&error_body);
+                let code = details.as_ref().and_then(|details| details.code.as_deref());
+                if is_terminal_siwc_auth_code(code) {
+                    return Err(terminal_siwc_catalog_error(status, code));
                 }
-                response = request.send() => response.map_err(|error| {
-                    transport_error(&error, request_host.as_deref())
-                })?,
+
+                let refreshed_token = resolve_bearer_token(
+                    self.config().auth(),
+                    BearerTokenRefresh::AfterRejection {
+                        rejected_token: bearer_token,
+                    },
+                    &cancellation_token,
+                )
+                .await
+                .map_err(map_auth_token_error_to_catalog)?;
+                send_models_request(
+                    self,
+                    &endpoint,
+                    &refreshed_token,
+                    request_host.as_deref(),
+                    &cancellation_token,
+                )
+                .await?
+            } else {
+                response
             };
+
             let status = response.status();
             if !status.is_success() {
                 return Err(status_error(status));
             }
             let body = read_bounded_body(response, &cancellation_token).await?;
-            let wire = serde_json::from_slice::<ModelsResponse>(&body).map_err(|_| {
+            parse_models_catalog(&body)
+        })
+    }
+}
+
+async fn send_models_request(
+    provider: &OpenAiProvider,
+    endpoint: &reqwest::Url,
+    bearer_token: &str,
+    request_host: Option<&str>,
+    cancellation_token: &CancellationToken,
+) -> Result<reqwest::Response, ModelCatalogError> {
+    let mut request = provider
+        .client
+        .get(endpoint.clone())
+        .bearer_auth(bearer_token)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .header(reqwest::header::USER_AGENT, PROVIDER_USER_AGENT);
+    if let Some(organization) = provider.config().organization() {
+        request = request.header("OpenAI-Organization", organization);
+    }
+    if let Some(project) = provider.config().project() {
+        request = request.header("OpenAI-Project", project);
+    }
+
+    tokio::select! {
+        () = cancellation_token.cancelled() => Err(ModelCatalogError::cancelled()),
+        response = request.send() => response.map_err(|error| {
+            transport_error(&error, request_host)
+        }),
+    }
+}
+
+fn parse_models_catalog(body: &[u8]) -> Result<ModelCatalog, ModelCatalogError> {
+    let wire = serde_json::from_slice::<ModelsResponse>(body).map_err(|_| {
+        ModelCatalogError::new(
+            ModelCatalogErrorKind::Protocol,
+            "OpenAI-compatible model catalog returned malformed JSON",
+        )
+    })?;
+
+    if let Some(data) = wire.data {
+        if data.len() > MAX_MODEL_CATALOG_ENTRIES {
+            return Err(ModelCatalogError::new(
+                ModelCatalogErrorKind::Protocol,
+                "OpenAI-compatible model catalog exceeded 10000 entries",
+            ));
+        }
+
+        let mut models = Vec::with_capacity(data.len());
+        for (index, model) in data.into_iter().enumerate() {
+            let id = ModelName::new(&model.id).map_err(|_| {
                 ModelCatalogError::new(
                     ModelCatalogErrorKind::Protocol,
-                    "OpenAI-compatible model catalog returned malformed JSON",
+                    &format!(
+                        "OpenAI-compatible model catalog entry {index} has an invalid model ID"
+                    ),
                 )
             })?;
-            if wire.data.len() > MAX_MODEL_CATALOG_ENTRIES {
-                return Err(ModelCatalogError::new(
-                    ModelCatalogErrorKind::Protocol,
-                    "OpenAI-compatible model catalog exceeded 10000 entries",
-                ));
-            }
+            models.push(ModelCatalogEntry::new(id, model.owned_by.as_deref())?);
+        }
+        return Ok(ModelCatalog::new(models));
+    }
 
-            let mut models = Vec::with_capacity(wire.data.len());
-            for (index, model) in wire.data.into_iter().enumerate() {
-                let id = ModelName::new(&model.id).map_err(|_| {
-                    ModelCatalogError::new(
-                        ModelCatalogErrorKind::Protocol,
-                        &format!(
-                            "OpenAI-compatible model catalog entry {index} has an invalid model ID"
-                        ),
-                    )
-                })?;
-                models.push(ModelCatalogEntry::new(id, model.owned_by.as_deref())?);
+    if let Some(siwc_models) = wire.models {
+        if siwc_models.len() > MAX_MODEL_CATALOG_ENTRIES {
+            return Err(ModelCatalogError::new(
+                ModelCatalogErrorKind::Protocol,
+                "OpenAI-compatible model catalog exceeded 10000 entries",
+            ));
+        }
+
+        let mut models = Vec::with_capacity(siwc_models.len());
+        for (index, model) in siwc_models.into_iter().enumerate() {
+            if model.visibility.as_deref() != Some("list") {
+                continue;
             }
-            Ok(ModelCatalog::new(models))
-        })
+            let id = ModelName::new(&model.slug).map_err(|_| {
+                ModelCatalogError::new(
+                    ModelCatalogErrorKind::Protocol,
+                    &format!(
+                        "OpenAI-compatible model catalog entry {index} has an invalid model ID"
+                    ),
+                )
+            })?;
+            models.push(ModelCatalogEntry::new(id, None)?);
+        }
+        return Ok(ModelCatalog::from_ordered(models));
+    }
+
+    Err(ModelCatalogError::new(
+        ModelCatalogErrorKind::Protocol,
+        "OpenAI-compatible model catalog returned malformed JSON",
+    ))
+}
+
+fn terminal_siwc_catalog_error(
+    status: reqwest::StatusCode,
+    code: Option<&str>,
+) -> ModelCatalogError {
+    if let Some(static_message) = siwc_static_message(code) {
+        ModelCatalogError::new(
+            ModelCatalogErrorKind::Authentication,
+            &format!("OpenAI-compatible model catalog returned HTTP {status}: {static_message}"),
+        )
+    } else {
+        status_error(status)
     }
 }
 
 #[derive(Debug, Deserialize)]
 struct ModelsResponse {
-    data: Vec<ModelWire>,
+    #[serde(default)]
+    data: Option<Vec<ModelWire>>,
+    #[serde(default)]
+    models: Option<Vec<SiwcModelWire>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -86,6 +212,13 @@ struct ModelWire {
     id: String,
     #[serde(default)]
     owned_by: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SiwcModelWire {
+    slug: String,
+    #[serde(default)]
+    visibility: Option<String>,
 }
 
 fn models_endpoint(base_url: &str) -> Result<reqwest::Url, ModelCatalogError> {

@@ -293,20 +293,22 @@ impl ProviderFormOverlay {
     pub(crate) fn protocol(&self) -> Option<OpenAiProtocol> {
         match self.kind {
             ConfiguredProviderKind::OpenAiCompatible => Some(self.openai_protocol),
-            ConfiguredProviderKind::Anthropic => None,
+            ConfiguredProviderKind::Anthropic | ConfiguredProviderKind::ChatGptPlan => None,
         }
     }
 
     pub(crate) fn service_tier(&self) -> Option<ServiceTier> {
         match self.kind {
             ConfiguredProviderKind::OpenAiCompatible => self.openai_service_tier,
-            ConfiguredProviderKind::Anthropic => None,
+            ConfiguredProviderKind::Anthropic | ConfiguredProviderKind::ChatGptPlan => None,
         }
     }
 
     pub(crate) fn service_tier_label(&self) -> String {
         match self.kind {
-            ConfiguredProviderKind::Anthropic => "N/A (OpenAI-compatible only)".to_owned(),
+            ConfiguredProviderKind::Anthropic | ConfiguredProviderKind::ChatGptPlan => {
+                "N/A (OpenAI-compatible only)".to_owned()
+            }
             ConfiguredProviderKind::OpenAiCompatible => match self.openai_service_tier {
                 None => "Unset".to_owned(),
                 Some(tier) if !self.openai_protocol.supports_service_tier(tier) => {
@@ -501,7 +503,9 @@ impl ProviderFormOverlay {
         let old_default = default_base_url(self.kind);
         self.kind = match self.kind {
             ConfiguredProviderKind::OpenAiCompatible => ConfiguredProviderKind::Anthropic,
-            ConfiguredProviderKind::Anthropic => ConfiguredProviderKind::OpenAiCompatible,
+            ConfiguredProviderKind::Anthropic | ConfiguredProviderKind::ChatGptPlan => {
+                ConfiguredProviderKind::OpenAiCompatible
+            }
         };
         let current_url = self.fields[2].text().trim();
         if current_url.is_empty() || current_url == old_default {
@@ -587,7 +591,9 @@ impl ProviderFormOverlay {
 
 fn default_base_url(kind: ConfiguredProviderKind) -> &'static str {
     match kind {
-        ConfiguredProviderKind::OpenAiCompatible => DEFAULT_OPENAI_BASE_URL,
+        ConfiguredProviderKind::OpenAiCompatible | ConfiguredProviderKind::ChatGptPlan => {
+            DEFAULT_OPENAI_BASE_URL
+        }
         ConfiguredProviderKind::Anthropic => DEFAULT_ANTHROPIC_BASE_URL,
     }
 }

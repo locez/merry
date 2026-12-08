@@ -60,7 +60,7 @@ impl MerryConfig {
             parse_provider_service_tier(alias.as_str(), provider.service_tier.as_deref())?;
         let protocol = match kind {
             ConfiguredProviderKind::OpenAiCompatible => Some(provider.protocol.unwrap_or_default()),
-            ConfiguredProviderKind::Anthropic => None,
+            ConfiguredProviderKind::Anthropic | ConfiguredProviderKind::ChatGptPlan => None,
         };
         if let Some(service_tier) = service_tier {
             validate_service_tier_support(
@@ -366,6 +366,7 @@ pub struct EffectiveDefaultProviderConfig {
 pub enum ConfiguredProviderKind {
     OpenAiCompatible,
     Anthropic,
+    ChatGptPlan,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

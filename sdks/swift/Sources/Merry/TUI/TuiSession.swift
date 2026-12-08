@@ -25,17 +25,20 @@ public final class TuiSession: Sendable {
     ///   - configuration: Explicit workspace, state, provider, theme, permission, and process config.
     ///   - terminal: Initial virtual terminal geometry and VT protocol toggles.
     ///   - processRunner: Host process runner required when `configuration.processMode == .hostCallback`.
+    ///   - bearerTokenProvider: Dynamic bearer token provider required when any provider uses `Provider.chatGPTPlan`.
     ///   - onOutput: Non-blocking sink receiving flushed ANSI/VT byte chunks.
     public convenience init(
         configuration: Configuration,
         terminal: Terminal = Terminal(),
         processRunner: (any ProcessRunner)? = nil,
+        bearerTokenProvider: BearerTokenProvider? = nil,
         onOutput: @escaping @Sendable (Data) -> Void
     ) throws {
         try self.init(
             configuration: configuration,
             terminal: terminal,
             processRunner: processRunner,
+            bearerTokenProvider: bearerTokenProvider,
             onOutput: onOutput,
             finishOutput: nil
         )
@@ -45,18 +48,21 @@ public final class TuiSession: Sendable {
         configuration: Configuration,
         terminal: Terminal,
         processRunner: (any ProcessRunner)?,
+        bearerTokenProvider: BearerTokenProvider?,
         onOutput: @escaping @Sendable (Data) -> Void,
         finishOutput: (@Sendable () -> Void)?
     ) throws {
         let outputSink = TuiOutputSinkBridge(handler: onOutput)
         let runnerBridge = processRunner.map(ProcessRunnerBridge.init(runner:))
+        let tokenBridge = bearerTokenProvider.map(BearerTokenProviderBridge.init(provider:))
         self.finishOutput = finishOutput
         self.ffi = try withMappedError {
             try MerryFFI.MerryTuiSession.spawn(
                 config: configuration.toFFI(),
                 terminal: terminal.toFFI(),
                 outputSink: outputSink,
-                processRunner: runnerBridge
+                processRunner: runnerBridge,
+                tokenProvider: tokenBridge
             )
         }
     }
@@ -76,6 +82,7 @@ public final class TuiSession: Sendable {
         configuration: Configuration,
         terminal: Terminal = Terminal(),
         processRunner: (any ProcessRunner)? = nil,
+        bearerTokenProvider: BearerTokenProvider? = nil,
         bufferingPolicy: AsyncStream<Data>.Continuation.BufferingPolicy = .unbounded
     ) throws -> (session: TuiSession, output: AsyncStream<Data>) {
         let (stream, continuation) = AsyncStream<Data>.makeStream(bufferingPolicy: bufferingPolicy)
@@ -83,6 +90,7 @@ public final class TuiSession: Sendable {
             configuration: configuration,
             terminal: terminal,
             processRunner: processRunner,
+            bearerTokenProvider: bearerTokenProvider,
             onOutput: { chunk in
                 continuation.yield(chunk)
             },

@@ -646,6 +646,455 @@ fileprivate struct FfiConverterData: FfiConverterRustBuffer {
 
 
 /**
+ * One-shot completion handle passed to [`HostBearerTokenProvider::start`].
+ *
+ * Dropping the responder without calling `resolve`, `fail_reauth`,
+ * `fail_transient`, or `cancel` automatically fails the pending token fetch
+ * closed so provider requests never hang.
+ */
+public protocol BearerTokenResponderProtocol: AnyObject, Sendable {
+    
+    /**
+     * Marks the token request as cooperatively cancelled.
+     */
+    func cancel() 
+    
+    /**
+     * Fails the token request indicating the user must sign in again.
+     */
+    func failReauth(reason: String) 
+    
+    /**
+     * Fails the token request with a temporary error while preserving credentials.
+     */
+    func failTransient(reason: String) 
+    
+    /**
+     * Settles the token request with a valid bearer access token.
+     */
+    func resolve(accessToken: String) 
+    
+}
+/**
+ * One-shot completion handle passed to [`HostBearerTokenProvider::start`].
+ *
+ * Dropping the responder without calling `resolve`, `fail_reauth`,
+ * `fail_transient`, or `cancel` automatically fails the pending token fetch
+ * closed so provider requests never hang.
+ */
+open class BearerTokenResponder: BearerTokenResponderProtocol, @unchecked Sendable {
+    fileprivate let handle: UInt64
+
+    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoHandle {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromHandle handle: UInt64) {
+        self.handle = handle
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noHandle: NoHandle) {
+        self.handle = 0
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiCloneHandle() -> UInt64 {
+        return try! rustCall { uniffi_merry_uniffi_fn_clone_bearertokenresponder(self.handle, $0) }
+    }
+    // No primary constructor declared for this class.
+
+    deinit {
+        if handle == 0 {
+            // Mock objects have handle=0 don't try to free them
+            return
+        }
+
+        try! rustCall { uniffi_merry_uniffi_fn_free_bearertokenresponder(handle, $0) }
+    }
+
+    
+
+    
+    /**
+     * Marks the token request as cooperatively cancelled.
+     */
+open func cancel()  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_merry_uniffi_fn_method_bearertokenresponder_cancel(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Fails the token request indicating the user must sign in again.
+     */
+open func failReauth(reason: String)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_merry_uniffi_fn_method_bearertokenresponder_fail_reauth(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(reason),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Fails the token request with a temporary error while preserving credentials.
+     */
+open func failTransient(reason: String)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_merry_uniffi_fn_method_bearertokenresponder_fail_transient(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(reason),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Settles the token request with a valid bearer access token.
+     */
+open func resolve(accessToken: String)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_merry_uniffi_fn_method_bearertokenresponder_resolve(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accessToken),uniffiCallStatus
+    )
+}
+}
+    
+
+    
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeBearerTokenResponder: FfiConverter {
+    typealias FfiType = UInt64
+    typealias SwiftType = BearerTokenResponder
+
+    public static func lift(_ handle: UInt64) throws -> BearerTokenResponder {
+        return BearerTokenResponder(unsafeFromHandle: handle)
+    }
+
+    public static func lower(_ value: BearerTokenResponder) -> UInt64 {
+        return value.uniffiCloneHandle()
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> BearerTokenResponder {
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
+    }
+
+    public static func write(_ value: BearerTokenResponder, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeBearerTokenResponder_lift(_ handle: UInt64) throws -> BearerTokenResponder {
+    return try FfiConverterTypeBearerTokenResponder.lift(handle)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeBearerTokenResponder_lower(_ value: BearerTokenResponder) -> UInt64 {
+    return FfiConverterTypeBearerTokenResponder.lower(value)
+}
+
+
+
+
+
+
+/**
+ * Foreign callback interface for resolving dynamic bearer access tokens on the host.
+ */
+public protocol HostBearerTokenProvider: AnyObject, Sendable {
+    
+    /**
+     * Starts resolving a bearer access token asynchronously and settles via `responder`.
+     *
+     * Must return promptly without blocking the calling Tokio worker thread.
+     */
+    func start(request: HostBearerTokenRequest, responder: BearerTokenResponder) 
+    
+    /**
+     * Requests cooperative cancellation for an in-flight `request_id`.
+     */
+    func cancel(requestId: String) 
+    
+}
+/**
+ * Foreign callback interface for resolving dynamic bearer access tokens on the host.
+ */
+open class HostBearerTokenProviderImpl: HostBearerTokenProvider, @unchecked Sendable {
+    fileprivate let handle: UInt64
+
+    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoHandle {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromHandle handle: UInt64) {
+        self.handle = handle
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noHandle: NoHandle) {
+        self.handle = 0
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiCloneHandle() -> UInt64 {
+        return try! rustCall { uniffi_merry_uniffi_fn_clone_hostbearertokenprovider(self.handle, $0) }
+    }
+    // No primary constructor declared for this class.
+
+    deinit {
+        if handle == 0 {
+            // Mock objects have handle=0 don't try to free them
+            return
+        }
+
+        try! rustCall { uniffi_merry_uniffi_fn_free_hostbearertokenprovider(handle, $0) }
+    }
+
+    
+
+    
+    /**
+     * Starts resolving a bearer access token asynchronously and settles via `responder`.
+     *
+     * Must return promptly without blocking the calling Tokio worker thread.
+     */
+open func start(request: HostBearerTokenRequest, responder: BearerTokenResponder)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_merry_uniffi_fn_method_hostbearertokenprovider_start(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeHostBearerTokenRequest_lower(request),
+        FfiConverterTypeBearerTokenResponder_lower(responder),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Requests cooperative cancellation for an in-flight `request_id`.
+     */
+open func cancel(requestId: String)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_merry_uniffi_fn_method_hostbearertokenprovider_cancel(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(requestId),uniffiCallStatus
+    )
+}
+}
+    
+
+    
+}
+
+
+
+// Put the implementation in a struct so we don't pollute the top-level namespace
+fileprivate struct UniffiCallbackInterfaceHostBearerTokenProvider {
+
+    // Create the VTable using a series of closures.
+    // Swift automatically converts these into C callback functions.
+    //
+    // Store the vtable directly.
+    static let vtable: UniffiVTableCallbackInterfaceHostBearerTokenProvider = UniffiVTableCallbackInterfaceHostBearerTokenProvider(
+        uniffiFree: { (uniffiHandle: UInt64) -> () in
+            do {
+                try FfiConverterTypeHostBearerTokenProvider.handleMap.remove(handle: uniffiHandle)
+            } catch {
+                print("Uniffi callback interface HostBearerTokenProvider: handle missing in uniffiFree")
+            }
+        },
+        uniffiClone: { (uniffiHandle: UInt64) -> UInt64 in
+            do {
+                return try FfiConverterTypeHostBearerTokenProvider.handleMap.clone(handle: uniffiHandle)
+            } catch {
+                fatalError("Uniffi callback interface HostBearerTokenProvider: handle missing in uniffiClone")
+            }
+        },
+        start: { (
+            uniffiHandle: UInt64,
+            request: RustBuffer,
+            responder: UInt64,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            nonisolated(unsafe) let request = request
+
+            let makeCall: @Sendable () throws -> () = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterTypeHostBearerTokenProvider.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.start(
+                     request: try FfiConverterTypeHostBearerTokenRequest_lift(request),
+                     responder: try FfiConverterTypeBearerTokenResponder_lift(responder)
+                )
+            }
+
+            
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        cancel: { (
+            uniffiHandle: UInt64,
+            requestId: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            nonisolated(unsafe) let requestId = requestId
+
+            let makeCall: @Sendable () throws -> () = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterTypeHostBearerTokenProvider.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.cancel(
+                     requestId: try FfiConverterString.lift(requestId)
+                )
+            }
+
+            
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        }
+    )
+
+    // Rust stores this pointer for future callback invocations, so it must live
+    // for the process lifetime (not just for the init function call).
+    //
+    // `nonisolated(unsafe)` is needed under Swift 6 strict concurrency.
+    // This is safe because the pointee is initialized once during static init
+    // and never mutated by either side of the FFI.  Its fields are C function pointers.
+    nonisolated(unsafe) static let vtablePtr: UnsafePointer<UniffiVTableCallbackInterfaceHostBearerTokenProvider> = {
+        let ptr = UnsafeMutablePointer<UniffiVTableCallbackInterfaceHostBearerTokenProvider>.allocate(capacity: 1)
+        ptr.initialize(to: vtable)
+        return UnsafePointer(ptr)
+    }()
+}
+
+private func uniffiCallbackInitHostBearerTokenProvider() {
+    uniffi_merry_uniffi_fn_init_callback_vtable_hostbearertokenprovider(UniffiCallbackInterfaceHostBearerTokenProvider.vtablePtr)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeHostBearerTokenProvider: FfiConverter {
+    fileprivate static let handleMap = UniffiHandleMap<HostBearerTokenProvider>()
+
+    typealias FfiType = UInt64
+    typealias SwiftType = HostBearerTokenProvider
+
+    public static func lift(_ handle: UInt64) throws -> HostBearerTokenProvider {
+        if ((handle & 1) == 0) {
+            // Rust-generated handle, construct a new class that uses the handle to implement the
+            // interface
+            return HostBearerTokenProviderImpl(unsafeFromHandle: handle)
+        } else {
+            // Swift-generated handle, get the object from the handle map
+            return try handleMap.remove(handle: handle)
+        }
+    }
+
+    public static func lower(_ value: HostBearerTokenProvider) -> UInt64 {
+         if let rustImpl = value as? HostBearerTokenProviderImpl {
+             // Rust-implemented object.  Clone the handle and return it
+            return rustImpl.uniffiCloneHandle()
+         } else {
+            // Swift object, generate a new vtable handle and return that.
+            return handleMap.insert(obj: value)
+         }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> HostBearerTokenProvider {
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
+    }
+
+    public static func write(_ value: HostBearerTokenProvider, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeHostBearerTokenProvider_lift(_ handle: UInt64) throws -> HostBearerTokenProvider {
+    return try FfiConverterTypeHostBearerTokenProvider.lift(handle)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeHostBearerTokenProvider_lower(_ value: HostBearerTokenProvider) -> UInt64 {
+    return FfiConverterTypeHostBearerTokenProvider.lower(value)
+}
+
+
+
+
+
+
+/**
  * Foreign callback interface receiving forwarded Merry `tracing` events.
  */
 public protocol HostLogSink: AnyObject, Sendable {
@@ -1411,6 +1860,13 @@ public protocol MerryAgentBuilderProtocol: AnyObject, Sendable {
     func resume(path: String?) async throws  -> MerryAgent
     
     /**
+     * Installs or clears the host bearer token provider required by
+     * [`ProviderConfig::ChatGptPlan`]. May be called before or after
+     * [`Self::set_provider`] / [`Self::set_compaction_provider`].
+     */
+    func setBearerTokenProvider(tokenProvider: HostBearerTokenProvider?) throws 
+    
+    /**
      * Configures automatic checkpoint compaction.
      */
     func setCompaction(config: CompactionConfigRecord) throws 
@@ -1634,6 +2090,20 @@ open func resume(path: String?)async throws  -> MerryAgent  {
             liftFunc: FfiConverterTypeMerryAgent_lift,
             errorHandler: FfiConverterTypeMerryFfiError_lift
         )
+}
+    
+    /**
+     * Installs or clears the host bearer token provider required by
+     * [`ProviderConfig::ChatGptPlan`]. May be called before or after
+     * [`Self::set_provider`] / [`Self::set_compaction_provider`].
+     */
+open func setBearerTokenProvider(tokenProvider: HostBearerTokenProvider?)throws   {try rustCallWithError(FfiConverterTypeMerryFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_merry_uniffi_fn_method_merryagentbuilder_set_bearer_token_provider(
+            self.uniffiCloneHandle(),
+        FfiConverterOptionTypeHostBearerTokenProvider.lower(tokenProvider),uniffiCallStatus
+    )
+}
 }
     
     /**
@@ -2736,14 +3206,15 @@ open class MerryTuiSession: MerryTuiSessionProtocol, @unchecked Sendable {
     /**
      * Validates `config`, enters a virtual terminal, and spawns the interactive TUI task.
      */
-public static func spawn(config: TuiSessionConfig, terminal: VirtualTerminalOptions, outputSink: TuiOutputSink, processRunner: HostProcessRunner?)throws  -> MerryTuiSession  {
+public static func spawn(config: TuiSessionConfig, terminal: VirtualTerminalOptions, outputSink: TuiOutputSink, processRunner: HostProcessRunner?, tokenProvider: HostBearerTokenProvider?)throws  -> MerryTuiSession  {
     return try  FfiConverterTypeMerryTuiSession_lift(try rustCallWithError(FfiConverterTypeMerryFfiError_lift) {
         uniffiCallStatus in
     uniffi_merry_uniffi_fn_constructor_merrytuisession_spawn(
         FfiConverterTypeTuiSessionConfig_lower(config),
         FfiConverterTypeVirtualTerminalOptions_lower(terminal),
         FfiConverterTypeTuiOutputSink_lower(outputSink),
-        FfiConverterOptionTypeHostProcessRunner.lower(processRunner),uniffiCallStatus
+        FfiConverterOptionTypeHostProcessRunner.lower(processRunner),
+        FfiConverterOptionTypeHostBearerTokenProvider.lower(tokenProvider),uniffiCallStatus
     )
 })
 }
@@ -3667,6 +4138,78 @@ public func FfiConverterTypeHookSubscriptionsRecord_lift(_ buf: RustBuffer) thro
 #endif
 @Sendable public func FfiConverterTypeHookSubscriptionsRecord_lower(_ value: HookSubscriptionsRecord) -> RustBuffer {
     return FfiConverterTypeHookSubscriptionsRecord.lower(value)
+}
+
+
+/**
+ * Request forwarded to a host [`HostBearerTokenProvider`] to resolve a bearer access token.
+ *
+ * Intentionally omits `#[derive(Debug)]` so raw `rejected_token` values are
+ * never logged or formatted in diagnostics.
+ */
+public struct HostBearerTokenRequest: Equatable, Hashable {
+    /**
+     * Unique identifier for correlating [`HostBearerTokenProvider::cancel`].
+     */
+    public var requestId: String
+    /**
+     * `None` on initial/proactive fetch; `Some(token)` on HTTP 401 retry.
+     */
+    public var rejectedToken: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Unique identifier for correlating [`HostBearerTokenProvider::cancel`].
+         */requestId: String, 
+        /**
+         * `None` on initial/proactive fetch; `Some(token)` on HTTP 401 retry.
+         */rejectedToken: String?) {
+        self.requestId = requestId
+        self.rejectedToken = rejectedToken
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension HostBearerTokenRequest: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeHostBearerTokenRequest: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> HostBearerTokenRequest {
+        return
+            try HostBearerTokenRequest(
+                requestId: FfiConverterString.read(from: &buf), 
+                rejectedToken: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: HostBearerTokenRequest, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.requestId, into: &buf)
+        FfiConverterOptionString.write(value.rejectedToken, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeHostBearerTokenRequest_lift(_ buf: RustBuffer) throws -> HostBearerTokenRequest {
+    return try FfiConverterTypeHostBearerTokenRequest.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeHostBearerTokenRequest_lower(_ value: HostBearerTokenRequest) -> RustBuffer {
+    return FfiConverterTypeHostBearerTokenRequest.lower(value)
 }
 
 
@@ -5679,6 +6222,11 @@ public enum ProviderConfig: Equatable, Hashable {
      */
     case anthropic(apiKey: String, model: String, baseUrl: String?, contextWindowTokens: UInt64?, proxyPolicy: ProxyPolicy?
     )
+    /**
+     * Sign in with ChatGPT (SIWC) plan-usage endpoint backed by a host bearer token provider.
+     */
+    case chatGptPlan(model: String, baseUrl: String?, contextWindowTokens: UInt64?, proxyPolicy: ProxyPolicy?
+    )
 
 
 
@@ -5706,6 +6254,9 @@ public struct FfiConverterTypeProviderConfig: FfiConverterRustBuffer {
         case 2: return .anthropic(apiKey: try FfiConverterString.read(from: &buf), model: try FfiConverterString.read(from: &buf), baseUrl: try FfiConverterOptionString.read(from: &buf), contextWindowTokens: try FfiConverterOptionUInt64.read(from: &buf), proxyPolicy: try FfiConverterOptionTypeProxyPolicy.read(from: &buf)
         )
         
+        case 3: return .chatGptPlan(model: try FfiConverterString.read(from: &buf), baseUrl: try FfiConverterOptionString.read(from: &buf), contextWindowTokens: try FfiConverterOptionUInt64.read(from: &buf), proxyPolicy: try FfiConverterOptionTypeProxyPolicy.read(from: &buf)
+        )
+        
         default: throw UniffiInternalError.unexpectedEnumCase
         }
     }
@@ -5727,6 +6278,14 @@ public struct FfiConverterTypeProviderConfig: FfiConverterRustBuffer {
         case let .anthropic(apiKey,model,baseUrl,contextWindowTokens,proxyPolicy):
             writeInt(&buf, Int32(2))
             FfiConverterString.write(apiKey, into: &buf)
+            FfiConverterString.write(model, into: &buf)
+            FfiConverterOptionString.write(baseUrl, into: &buf)
+            FfiConverterOptionUInt64.write(contextWindowTokens, into: &buf)
+            FfiConverterOptionTypeProxyPolicy.write(proxyPolicy, into: &buf)
+            
+        
+        case let .chatGptPlan(model,baseUrl,contextWindowTokens,proxyPolicy):
+            writeInt(&buf, Int32(3))
             FfiConverterString.write(model, into: &buf)
             FfiConverterOptionString.write(baseUrl, into: &buf)
             FfiConverterOptionUInt64.write(contextWindowTokens, into: &buf)
@@ -6743,6 +7302,30 @@ fileprivate struct FfiConverterOptionString: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeHostBearerTokenProvider: FfiConverterRustBuffer {
+    typealias SwiftType = HostBearerTokenProvider?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeHostBearerTokenProvider.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeHostBearerTokenProvider.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeHostLogSink: FfiConverterRustBuffer {
     typealias SwiftType = HostLogSink?
 
@@ -7365,6 +7948,24 @@ private let initializationResult: InitializationResult = {
     if (uniffi_merry_uniffi_checksum_method_merryagent_stream() != 30137) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_merry_uniffi_checksum_method_bearertokenresponder_cancel() != 11741) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_merry_uniffi_checksum_method_bearertokenresponder_fail_reauth() != 35369) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_merry_uniffi_checksum_method_bearertokenresponder_fail_transient() != 20201) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_merry_uniffi_checksum_method_bearertokenresponder_resolve() != 53105) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_merry_uniffi_checksum_method_hostbearertokenprovider_start() != 28007) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_merry_uniffi_checksum_method_hostbearertokenprovider_cancel() != 50630) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_merry_uniffi_checksum_method_merryagentbuilder_build() != 59648) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -7378,6 +7979,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_merry_uniffi_checksum_method_merryagentbuilder_resume() != 8966) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_merry_uniffi_checksum_method_merryagentbuilder_set_bearer_token_provider() != 17545) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_merry_uniffi_checksum_method_merryagentbuilder_set_compaction() != 38395) {
@@ -7536,10 +8140,11 @@ private let initializationResult: InitializationResult = {
     if (uniffi_merry_uniffi_checksum_constructor_merryagentbuilder_new() != 9812) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_merry_uniffi_checksum_constructor_merrytuisession_spawn() != 52330) {
+    if (uniffi_merry_uniffi_checksum_constructor_merrytuisession_spawn() != 11402) {
         return InitializationResult.apiChecksumMismatch
     }
 
+    uniffiCallbackInitHostBearerTokenProvider()
     uniffiCallbackInitHostLogSink()
     uniffiCallbackInitHostProcessRunner()
     uniffiCallbackInitTuiOutputSink()

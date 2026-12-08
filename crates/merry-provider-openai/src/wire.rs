@@ -7,6 +7,8 @@ use std::borrow::Cow;
 #[derive(Debug, Serialize)]
 pub(crate) struct ResponsesRequest<'a> {
     pub(crate) model: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) instructions: Option<String>,
     pub(crate) input: Vec<ResponsesInputItem<'a>>,
     pub(crate) stream: bool,
     pub(crate) store: bool,

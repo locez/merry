@@ -400,3 +400,15 @@ fn redacted_provider_debug_does_not_include_api_key_contents() {
     assert!(inline_debug.contains("<redacted>"));
     assert!(!inline_debug.contains("sk-secret-inline"));
 }
+
+#[test]
+fn validate_service_tier_support_rejects_chatgpt_plan() {
+    let err = validate_service_tier_support(
+        "providers.chatgpt.service_tier",
+        ServiceTier::Fast,
+        ConfiguredProviderKind::ChatGptPlan,
+        Some(OpenAiProtocol::Responses),
+    )
+    .expect_err("ChatGPT plan must reject service_tier");
+    assert!(err.to_string().contains("openai-compatible"));
+}

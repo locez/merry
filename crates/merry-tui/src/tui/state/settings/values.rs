@@ -106,19 +106,17 @@ impl TuiState {
             }
             SettingItem::ServiceTier => {
                 let provider = self.current_provider_alias();
-                if self.settings_defaults.provider_kind(provider)
-                    == Some(ConfiguredProviderKind::Anthropic)
-                {
-                    "N/A (Anthropic)".to_owned()
-                } else {
-                    inherited_value(
+                match self.settings_defaults.provider_kind(provider) {
+                    Some(ConfiguredProviderKind::Anthropic) => "N/A (Anthropic)".to_owned(),
+                    Some(ConfiguredProviderKind::ChatGptPlan) => "N/A (ChatGPT plan)".to_owned(),
+                    _ => inherited_value(
                         provider
                             .and_then(|p| self.preferences.service_tier_for_provider(p))
                             .map(ServiceTier::as_str),
                         self.settings_defaults
                             .service_tier_for_provider(provider)
                             .map(ServiceTier::as_str),
-                    )
+                    ),
                 }
             }
             SettingItem::ManageProviders => "Manage ▸".to_owned(),

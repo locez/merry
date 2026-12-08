@@ -177,6 +177,12 @@ impl ManagedProviderDefinition {
                     "Anthropic managed providers use the Messages protocol".to_owned(),
                 ));
             }
+            (ConfiguredProviderKind::ChatGptPlan, _) => {
+                return Err(ConfigError::Invalid(
+                    "ChatGPT plan providers are not configured as API-key managed providers"
+                        .to_owned(),
+                ));
+            }
         };
         Ok(Self {
             alias,
@@ -223,6 +229,7 @@ impl ManagedProviderDefinition {
                 match self.kind {
                     ConfiguredProviderKind::OpenAiCompatible => "openai-compatible",
                     ConfiguredProviderKind::Anthropic => "anthropic",
+                    ConfiguredProviderKind::ChatGptPlan => "chatgpt-plan",
                 }
                 .to_owned(),
             ),

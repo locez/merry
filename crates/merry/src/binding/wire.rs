@@ -611,7 +611,9 @@ pub fn build_openai_compatible_provider(
                 )));
             }
         };
-        provider_config = provider_config.with_protocol(parsed);
+        provider_config = provider_config
+            .with_protocol(parsed)
+            .map_err(|error| BindingProviderBuildError::Provider(error.to_string()))?;
     }
     if let Some(tokens) = context_window_tokens {
         let tokens = NonZeroU64::new(tokens).ok_or_else(|| {
@@ -645,6 +647,59 @@ pub fn build_openai_compatible_provider(
     Err(BindingProviderBuildError::FeatureDisabled {
         feature: "openai-compatible",
         capability: "OpenAI-compatible provider",
+    })
+}
+
+/// Builds a Sign in with ChatGPT (SIWC) plan-usage [`ConfiguredModelProvider`],
+/// failing closed when the `openai-compatible` feature is disabled.
+#[cfg(feature = "openai-compatible")]
+pub fn build_chatgpt_plan_provider(
+    token_provider: std::sync::Arc<dyn crate::BearerTokenProvider>,
+    model: &str,
+    base_url: Option<&str>,
+    context_window_tokens: Option<u64>,
+    proxy_policy: Option<&HttpProxyPolicy>,
+) -> Result<ConfiguredModelProvider, BindingProviderBuildError> {
+    use crate::providers::OpenAiProviderConfig;
+
+    let mut provider_config = OpenAiProviderConfig::chatgpt_plan(token_provider)
+        .map_err(|error| BindingProviderBuildError::Provider(error.to_string()))?;
+    if let Some(base_url) = base_url {
+        provider_config = provider_config
+            .with_base_url(base_url)
+            .map_err(|error| BindingProviderBuildError::Provider(error.to_string()))?;
+    }
+    if let Some(tokens) = context_window_tokens {
+        let tokens = NonZeroU64::new(tokens).ok_or_else(|| {
+            BindingProviderBuildError::Config(
+                "context_window_tokens must be greater than zero".to_owned(),
+            )
+        })?;
+        provider_config = provider_config.with_context_window_tokens(tokens);
+    }
+    if let Some(proxy_policy) = proxy_policy {
+        provider_config = provider_config.with_proxy_policy(proxy_policy.clone());
+    }
+    crate::providers::openai_compatible()
+        .provider_config(provider_config)
+        .model_name(model)
+        .map_err(|error| BindingProviderBuildError::Provider(error.to_string()))?
+        .build()
+        .map_err(|error| BindingProviderBuildError::Provider(error.to_string()))
+}
+
+/// Fail-closed stub when the `openai-compatible` feature is disabled.
+#[cfg(not(feature = "openai-compatible"))]
+pub fn build_chatgpt_plan_provider(
+    _token_provider: std::sync::Arc<dyn crate::BearerTokenProvider>,
+    _model: &str,
+    _base_url: Option<&str>,
+    _context_window_tokens: Option<u64>,
+    _proxy_policy: Option<&HttpProxyPolicy>,
+) -> Result<ConfiguredModelProvider, BindingProviderBuildError> {
+    Err(BindingProviderBuildError::FeatureDisabled {
+        feature: "openai-compatible",
+        capability: "ChatGPT plan provider",
     })
 }
 

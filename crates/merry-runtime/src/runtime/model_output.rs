@@ -121,6 +121,7 @@ pub(super) fn diagnostic_from_model_error(error: ModelError) -> ErrorInfo {
         ProviderErrorKind::InvalidToolCall => "model_invalid_tool_call",
         ProviderErrorKind::Cancelled => "cancelled",
         ProviderErrorKind::Authentication => "model_authentication",
+        ProviderErrorKind::QuotaExceeded => "model_quota_exceeded",
         ProviderErrorKind::RateLimited => "model_rate_limited",
         ProviderErrorKind::Unavailable => "model_unavailable",
         ProviderErrorKind::Protocol => "model_protocol",

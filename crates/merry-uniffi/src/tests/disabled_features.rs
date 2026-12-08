@@ -1,5 +1,35 @@
 //! Fail-closed verification tests when optional Cargo features are compiled out.
 
+#[cfg(not(feature = "openai-compatible"))]
+mod without_openai_compatible {
+    use crate::{
+        MerryAgentBuilder, MerryErrorDomainKind, MerryFfiError, MerryRetryabilityKind,
+        ProviderConfig,
+    };
+
+    #[test]
+    fn chatgpt_plan_provider_fails_closed_when_openai_compatible_disabled() {
+        let builder = MerryAgentBuilder::new("disabled-chatgpt".to_owned()).expect("builder");
+        let err = builder
+            .set_provider(ProviderConfig::ChatGptPlan {
+                model: "gpt-5.4".to_owned(),
+                base_url: None,
+                context_window_tokens: None,
+                proxy_policy: None,
+            })
+            .expect_err("chatgpt plan should fail closed when openai-compatible is disabled");
+        assert!(matches!(
+            err,
+            MerryFfiError::Diagnostic {
+                ref code,
+                domain: MerryErrorDomainKind::Config,
+                retryability: MerryRetryabilityKind::UserActionRequired,
+                ..
+            } if code == "feature.disabled"
+        ));
+    }
+}
+
 #[cfg(not(feature = "anthropic"))]
 mod without_anthropic {
     use crate::{
@@ -159,7 +189,7 @@ mod without_sandbox {
             emit_program_status: None,
             input_channel_capacity: None,
         };
-        let err = MerryTuiSession::spawn(config, terminal, Arc::new(NoopSink), None)
+        let err = MerryTuiSession::spawn(config, terminal, Arc::new(NoopSink), None, None)
             .err()
             .expect("LocalSandboxed must fail closed when sandbox feature is disabled");
         assert!(matches!(

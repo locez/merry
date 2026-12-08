@@ -219,6 +219,7 @@ fn provider_handles(
             let mut provider = OpenAiProviderConfig::new(&api_key)
                 .map_err(|error| map_usage_error(error.to_string()))?
                 .with_protocol(config.protocol)
+                .map_err(|error| map_usage_error(error.to_string()))?
                 .with_provider_name(&config.alias)
                 .map_err(|error| map_usage_error(error.to_string()))?;
             if let Some(base_url) = config.base_url.as_deref() {

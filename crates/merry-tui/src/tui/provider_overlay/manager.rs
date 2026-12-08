@@ -107,7 +107,9 @@ impl ProviderListItem {
     fn to_form_seed(&self) -> ProviderFormSeed {
         let kind = self.kind;
         let default_url = match kind {
-            ConfiguredProviderKind::OpenAiCompatible => "https://api.openai.com/v1",
+            ConfiguredProviderKind::OpenAiCompatible | ConfiguredProviderKind::ChatGptPlan => {
+                "https://api.openai.com/v1"
+            }
             ConfiguredProviderKind::Anthropic => "https://api.anthropic.com",
         };
         let reasoning_effort = self

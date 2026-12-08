@@ -979,15 +979,16 @@ pub(crate) fn configured_generation_config(
         .or_else(|| provider.generation().reasoning_effort().cloned());
     let service_tier = preferences
         .service_tier_for_provider(provider.alias())
-        .filter(
-            |tier| match (provider.provider_kind(), provider.openai_protocol()) {
-                (Some(crate::config::ConfiguredProviderKind::OpenAiCompatible), Some(protocol)) => {
+        .filter(|tier| {
+            use crate::config::ConfiguredProviderKind as Kind;
+            match (provider.provider_kind(), provider.openai_protocol()) {
+                (Some(Kind::OpenAiCompatible), Some(protocol)) => {
                     protocol.supports_service_tier(*tier)
                 }
-                (Some(crate::config::ConfiguredProviderKind::Anthropic), _) => false,
+                (Some(Kind::Anthropic | Kind::ChatGptPlan), _) => false,
                 _ => true,
-            },
-        )
+            }
+        })
         .or_else(|| provider.generation().service_tier());
     provider
         .generation()

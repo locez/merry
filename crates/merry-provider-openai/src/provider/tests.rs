@@ -1,3 +1,4 @@
+mod chatgpt_plan;
 mod errors;
 mod output_progress;
 mod request;

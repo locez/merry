@@ -252,16 +252,21 @@ fn completion_failure(error: &ModelCompletionError) -> AttemptFailure {
 /// This is the runtime's attempt-level policy, not the provider-level
 /// [`merry_llm::ModelRetryPolicy`]: provider retries already ran inside
 /// `stream_model`, so an error that reaches runtime is what the whole attempt
-/// observed. Request-shape, authentication, and cancellation failures cannot be
-/// fixed by another attempt, so only transport and availability classes retry.
+/// observed. Request-shape, authentication, quota exhaustion, and cancellation
+/// failures cannot be fixed by another attempt, so only transport and
+/// availability classes retry.
 fn is_retryable_provider_error(kind: ProviderErrorKind) -> bool {
-    !matches!(
-        kind,
+    match kind {
         ProviderErrorKind::InvalidRequest
-            | ProviderErrorKind::InvalidToolCall
-            | ProviderErrorKind::Cancelled
-            | ProviderErrorKind::Authentication
-    )
+        | ProviderErrorKind::InvalidToolCall
+        | ProviderErrorKind::Cancelled
+        | ProviderErrorKind::Authentication
+        | ProviderErrorKind::QuotaExceeded => false,
+        ProviderErrorKind::RateLimited
+        | ProviderErrorKind::Unavailable
+        | ProviderErrorKind::Protocol
+        | ProviderErrorKind::Other => true,
+    }
 }
 
 fn cancelled_setup_error(stage: &'static str) -> RuntimeError {
@@ -385,5 +390,14 @@ mod tests {
             "unexpected message: {}",
             failure.error
         );
+    }
+
+    #[test]
+    fn quota_exceeded_provider_error_is_not_retryable() {
+        assert!(!is_retryable_provider_error(
+            ProviderErrorKind::QuotaExceeded
+        ));
+        assert!(is_retryable_provider_error(ProviderErrorKind::RateLimited));
+        assert!(is_retryable_provider_error(ProviderErrorKind::Unavailable));
     }
 }

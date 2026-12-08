@@ -84,6 +84,15 @@ public enum Provider: Sendable, Equatable, Hashable {
         proxyPolicy: ProxyPolicy? = nil
     )
 
+    /// Sign in with ChatGPT (SIWC) plan-usage endpoint backed by a host
+    /// [`BearerTokenProvider`] passed at session or agent construction time.
+    case chatGPTPlan(
+        model: String,
+        baseURL: String? = nil,
+        contextWindowTokens: UInt64? = nil,
+        proxyPolicy: ProxyPolicy? = nil
+    )
+
     /// Shorthand for OpenAI's hosted API endpoint.
     public static func openAI(
         apiKey: String,
@@ -121,10 +130,17 @@ public enum Provider: Sendable, Equatable, Hashable {
                 contextWindowTokens: contextWindowTokens,
                 proxyPolicy: proxyPolicy?.toFFI()
             )
+        case let .chatGPTPlan(model, baseURL, contextWindowTokens, proxyPolicy):
+            return .chatGptPlan(
+                model: model,
+                baseUrl: baseURL,
+                contextWindowTokens: contextWindowTokens,
+                proxyPolicy: proxyPolicy?.toFFI()
+            )
         }
     }
 
-    internal func toWire() -> ProviderWire {
+    internal func toWire() throws -> ProviderWire {
         switch self {
         case let .openAICompatible(apiKey, model, baseURL, proto, contextWindowTokens, proxyPolicy):
             return ProviderWire(
@@ -145,6 +161,15 @@ public enum Provider: Sendable, Equatable, Hashable {
                 protocol: nil,
                 contextWindowTokens: contextWindowTokens,
                 proxyPolicy: proxyPolicy?.toWire()
+            )
+        case .chatGPTPlan:
+            throw MerryError.diagnostic(
+                MerryErrorInfo(
+                    code: "config.unsupported_wire_provider",
+                    domain: .config,
+                    retryability: .userActionRequired,
+                    message: "Provider.chatGPTPlan cannot be serialized into InteractiveSettingsUpdate JSON because it requires a live bearerTokenProvider callback."
+                )
             )
         }
     }
@@ -687,7 +712,7 @@ private struct InteractiveSettingsUpdateWire: Encodable {
         case .clear:
             try container.encodeNil(forKey: .compactionProvider)
         case let .set(provider):
-            try container.encode(provider.toWire(), forKey: .compactionProvider)
+            try container.encode(try provider.toWire(), forKey: .compactionProvider)
         }
         try container.encodeIfPresent(update.maxParallelToolCalls, forKey: .maxParallelToolCalls)
     }

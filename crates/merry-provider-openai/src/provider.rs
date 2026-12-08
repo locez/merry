@@ -1,26 +1,33 @@
 //! Provider implementation for the OpenAI Responses adapter.
 
 use crate::{
-    OpenAiProtocol, OpenAiProviderConfig, OpenAiProviderError,
-    chat_completions::parse::ChatStreamParser, parse::ResponsesStreamParser,
+    OpenAiAuth, OpenAiProtocol, OpenAiProviderConfig, OpenAiProviderError,
+    chat_completions::parse::ChatStreamParser,
+    parse::ResponsesStreamParser,
+    siwc_error::{
+        extract_openai_error_details, is_terminal_siwc_auth_code, map_auth_token_error_to_model,
+        refine_http_error,
+    },
 };
 use futures_util::stream;
 use merry_core::{HttpProxyPolicy, ProviderName};
 use merry_llm::{
-    ModelCapabilities, ModelError, ModelEvent, ModelEventStream, ModelOutputProgress,
-    ModelProvider, ModelProviderFuture, ModelRequest, ModelStreamContext, ProviderErrorKind,
+    AuthTokenError, BearerTokenRefresh, ModelCapabilities, ModelError, ModelEvent,
+    ModelEventStream, ModelOutputProgress, ModelProvider, ModelProviderFuture, ModelRequest,
+    ModelStreamContext, ProviderErrorKind,
     provider_support::{
-        self, AsyncByteChunkSource, MAX_PROVIDER_ERROR_BODY_BYTES, SseEventStreamBuffer,
-        SseLineParser, bounded_provider_metadata, classify_http_status_code,
-        extract_json_error_details, format_http_error_message, format_transport_error_message,
-        model_event_category, parse_retry_after_seconds, read_bounded_prefix,
+        self, AsyncByteChunkSource, MAX_PROVIDER_ERROR_BODY_BYTES, ProviderErrorDetails,
+        SseEventStreamBuffer, SseLineParser, bounded_provider_metadata, classify_http_status_code,
+        format_http_error_message, format_transport_error_message, model_event_category,
+        parse_retry_after_seconds, read_bounded_prefix, validate_required_config_text,
     },
 };
-use std::time::Instant;
+use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 mod request;
-use request::build_and_trace_openai_http_request;
+use request::{build_and_trace_openai_http_request, request_headers};
 
 /// Config-backed OpenAI-compatible provider.
 #[derive(Debug, Clone)]
@@ -33,6 +40,23 @@ impl OpenAiProvider {
     /// Creates a provider from validated config, constructing its HTTP client
     /// according to [`OpenAiProviderConfig::proxy_policy`].
     pub fn new(config: OpenAiProviderConfig) -> Result<Self, OpenAiProviderError> {
+        if config.is_chatgpt_plan() {
+            if config.protocol() != OpenAiProtocol::Responses {
+                return Err(OpenAiProviderError::invalid_config(
+                    "ChatGPT plan auth only supports the Responses protocol",
+                ));
+            }
+            if config.organization().is_some() {
+                return Err(OpenAiProviderError::invalid_config(
+                    "organization is not supported for ChatGPT plan auth",
+                ));
+            }
+            if config.project().is_some() {
+                return Err(OpenAiProviderError::invalid_config(
+                    "project is not supported for ChatGPT plan auth",
+                ));
+            }
+        }
         let client = build_http_client(config.proxy_policy())?;
         Ok(Self { config, client })
     }
@@ -41,6 +65,37 @@ impl OpenAiProvider {
     #[must_use]
     pub fn config(&self) -> &OpenAiProviderConfig {
         &self.config
+    }
+}
+
+pub(crate) async fn resolve_bearer_token(
+    auth: &OpenAiAuth,
+    refresh: BearerTokenRefresh,
+    cancellation_token: &CancellationToken,
+) -> Result<String, AuthTokenError> {
+    match auth {
+        OpenAiAuth::ApiKey(api_key) => Ok(api_key.clone()),
+        OpenAiAuth::ChatGptPlan(provider) => {
+            if cancellation_token.is_cancelled() {
+                return Err(AuthTokenError::Cancelled);
+            }
+            let token = tokio::select! {
+                biased;
+                () = cancellation_token.cancelled() => return Err(AuthTokenError::Cancelled),
+                result = provider.bearer_token(refresh) => result?,
+            };
+            validate_required_config_text("bearer_token", &token).map_err(|_| {
+                AuthTokenError::reauth_required("bearer token provider returned an invalid token")
+            })?;
+            if !token.is_ascii()
+                || reqwest::header::HeaderValue::from_str(&format!("Bearer {token}")).is_err()
+            {
+                return Err(AuthTokenError::reauth_required(
+                    "bearer token provider returned a non-ASCII token",
+                ));
+            }
+            Ok(token)
+        }
     }
 }
 
@@ -107,8 +162,15 @@ impl ModelProvider for OpenAiProvider {
                     return Err(ModelError::Cancelled);
                 }
 
+                let token = context.cancellation_token().clone();
+                let bearer_token =
+                    resolve_bearer_token(self.config.auth(), BearerTokenRefresh::IfNeeded, &token)
+                        .await
+                        .map_err(map_auth_token_error_to_model)?;
+
                 let http_request = build_and_trace_openai_http_request(
                     &self.config,
+                    &bearer_token,
                     &request,
                     &context,
                     &event_stream_span,
@@ -117,45 +179,71 @@ impl ModelProvider for OpenAiProvider {
                 let endpoint_host = bounded_url_host(&http_request.endpoint);
                 let protocol = self.config.protocol();
 
-                let mut request_builder = self
-                    .client
-                    .post(http_request.endpoint)
-                    .json(&http_request.body);
+                let response = send_openai_http_request(
+                    &self.client,
+                    &http_request.endpoint,
+                    &http_request.body,
+                    &http_request.headers,
+                    &token,
+                    protocol,
+                    endpoint_host.as_deref(),
+                )
+                .await?;
 
-                for header in http_request.headers {
-                    request_builder = request_builder.header(header.name, header.value);
-                }
-
-                let token = context.cancellation_token().clone();
-                tracing::debug!("openai http send start");
-                let response = tokio::select! {
-                    () = token.cancelled() => {
-                        tracing::debug!("openai stream setup cancelled");
-                        return Err(ModelError::Cancelled);
+                let response = if response.status() == reqwest::StatusCode::UNAUTHORIZED
+                    && self.config.is_chatgpt_plan()
+                {
+                    let parsed = read_status_error_payload(response, &token).await?;
+                    if is_terminal_siwc_auth_code(
+                        parsed
+                            .details
+                            .as_ref()
+                            .and_then(|details| details.code.as_deref()),
+                    ) {
+                        return Err(finalize_status_error(
+                            parsed,
+                            self.config.protocol(),
+                            self.config.provider_name().as_str(),
+                            true,
+                        ));
                     }
-                    response = request_builder.send() => response.map_err(|error| {
-                        map_transport_error(&error, protocol, endpoint_host.as_deref())
-                    })?,
+
+                    let refreshed_token = resolve_bearer_token(
+                        self.config.auth(),
+                        BearerTokenRefresh::AfterRejection {
+                            rejected_token: bearer_token,
+                        },
+                        &token,
+                    )
+                    .await
+                    .map_err(map_auth_token_error_to_model)?;
+                    let retry_headers = request_headers(&self.config, &refreshed_token);
+                    send_openai_http_request(
+                        &self.client,
+                        &http_request.endpoint,
+                        &http_request.body,
+                        &retry_headers,
+                        &token,
+                        protocol,
+                        endpoint_host.as_deref(),
+                    )
+                    .await?
+                } else {
+                    response
                 };
 
                 let status = response.status();
                 if status.is_success() {
                     tracing::debug!("openai http status received and classified");
                 } else {
-                    let error_kind = classify_http_status_code(status.as_u16());
                     tracing::debug!("openai http status received and classified");
-                    let error = map_status_error(
-                        response,
-                        &token,
-                        error_kind,
+                    let parsed = read_status_error_payload(response, &token).await?;
+                    return Err(finalize_status_error(
+                        parsed,
                         self.config.protocol(),
                         self.config.provider_name().as_str(),
-                    )
-                    .await;
-                    if matches!(error, ModelError::Cancelled) {
-                        tracing::debug!("openai stream setup cancelled");
-                    }
-                    return Err(error);
+                        self.config.is_chatgpt_plan(),
+                    ));
                 }
 
                 let event_stream = stream::unfold(
@@ -405,13 +493,43 @@ impl SseLineParser for OpenAiStreamParser {
     }
 }
 
-async fn map_status_error(
-    response: reqwest::Response,
-    cancellation_token: &tokio_util::sync::CancellationToken,
-    kind: ProviderErrorKind,
+async fn send_openai_http_request(
+    client: &reqwest::Client,
+    endpoint: &reqwest::Url,
+    body: &serde_json::Value,
+    headers: &[request::OpenAiHttpHeader],
+    token: &CancellationToken,
     protocol: OpenAiProtocol,
-    provider_name: &str,
-) -> ModelError {
+    endpoint_host: Option<&str>,
+) -> Result<reqwest::Response, ModelError> {
+    let mut request_builder = client.post(endpoint.clone()).json(body);
+    for header in headers {
+        request_builder = request_builder.header(header.name, &header.value);
+    }
+    tracing::debug!("openai http send start");
+    tokio::select! {
+        () = token.cancelled() => {
+            tracing::debug!("openai stream setup cancelled");
+            Err(ModelError::Cancelled)
+        }
+        response = request_builder.send() => response.map_err(|error| {
+            map_transport_error(&error, protocol, endpoint_host)
+        }),
+    }
+}
+
+struct ParsedHttpErrorPayload {
+    status: reqwest::StatusCode,
+    request_host: Option<String>,
+    retry_after: Option<Duration>,
+    request_id: Option<String>,
+    details: Option<ProviderErrorDetails>,
+}
+
+async fn read_status_error_payload(
+    response: reqwest::Response,
+    cancellation_token: &CancellationToken,
+) -> Result<ParsedHttpErrorPayload, ModelError> {
     let status = response.status();
     let request_host = bounded_url_host(response.url());
     let retry_after = response
@@ -431,16 +549,34 @@ async fn map_status_error(
     )
     .await
     else {
-        return ModelError::Cancelled;
+        tracing::debug!("openai stream setup cancelled");
+        return Err(ModelError::Cancelled);
     };
-    let details = extract_json_error_details(&body);
+    let details = extract_openai_error_details(&body);
+    Ok(ParsedHttpErrorPayload {
+        status,
+        request_host,
+        retry_after,
+        request_id,
+        details,
+    })
+}
+
+fn finalize_status_error(
+    payload: ParsedHttpErrorPayload,
+    protocol: OpenAiProtocol,
+    provider_name: &str,
+    is_chatgpt_plan: bool,
+) -> ModelError {
+    let default_kind = classify_http_status_code(payload.status.as_u16());
+    let (kind, details) = refine_http_error(default_kind, payload.details, is_chatgpt_plan);
     let protocol_name = openai_protocol_name(protocol);
     tracing::warn!(
         event = "runtime.provider.http_error",
         provider_name,
         protocol = protocol_name,
-        request_host = request_host.as_deref().unwrap_or(""),
-        http_status = status.as_u16(),
+        request_host = payload.request_host.as_deref().unwrap_or(""),
+        http_status = payload.status.as_u16(),
         error_type = details
             .as_ref()
             .and_then(|details| details.error_type.as_deref())
@@ -457,21 +593,21 @@ async fn map_status_error(
             .as_ref()
             .and_then(|details| details.message.as_deref())
             .unwrap_or(""),
-        request_id = request_id.as_deref().unwrap_or(""),
+        request_id = payload.request_id.as_deref().unwrap_or(""),
         "provider returned an HTTP error"
     );
     let message = format_http_error_message(
         openai_provider_protocol(protocol),
-        &status,
-        request_host.as_deref(),
+        &payload.status,
+        payload.request_host.as_deref(),
         details.as_ref(),
-        request_id.as_deref(),
+        payload.request_id.as_deref(),
     );
 
     ModelError::from(OpenAiProviderError::provider_with_retry_after(
         kind,
         message,
-        retry_after,
+        payload.retry_after,
     ))
 }
 

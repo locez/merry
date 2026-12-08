@@ -191,11 +191,28 @@ fn derives_osc7501_program_status_across_run_lifecycle_and_acknowledgement() {
 
     // Failed runs report `error` with the diagnostic message until acknowledged.
     state.project_local_run_start();
-    state.record_run_failed("upstream model timeout");
+    state.record_run_failed("model_unavailable", "upstream model timeout");
     state.set_run_state(merry::events::InteractiveRunState::WaitingForInput);
     assert_eq!(
         derive_tui_program_status(&state),
         ProgramStatusReport::error("upstream model timeout")
+    );
+    state.acknowledge_turn_outcome();
+    assert_eq!(
+        derive_tui_program_status(&state),
+        ProgramStatusReport::idle()
+    );
+
+    // Authentication failures report OSC 7501 `blocked(auth)` until acknowledged.
+    state.project_local_run_start();
+    state.record_run_failed("model_authentication", "ChatGPT re-authentication required");
+    state.set_run_state(merry::events::InteractiveRunState::WaitingForInput);
+    assert_eq!(
+        derive_tui_program_status(&state),
+        ProgramStatusReport::blocked(
+            ProgramStatusKind::Auth,
+            "ChatGPT re-authentication required",
+        )
     );
     state.acknowledge_turn_outcome();
     assert_eq!(

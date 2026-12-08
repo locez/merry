@@ -2,8 +2,8 @@
 
 use crate::error::{self, MerryFfiError};
 use merry::{
-    CompactionConfig, GenerationConfig, HistoryRetention, HookPoint, HookSubscriptions,
-    HttpProxyPolicy, PromptProfile, ToolHookFilter,
+    BearerTokenProvider, CompactionConfig, GenerationConfig, HistoryRetention, HookPoint,
+    HookSubscriptions, HttpProxyPolicy, PromptProfile, ToolHookFilter,
     binding::{
         config::{
             self as binding_config, BindingWorkspaceProfileError, CompactionConfigInput,
@@ -14,6 +14,7 @@ use merry::{
     profiles::CodingAgentProfile,
     providers::ConfiguredModelProvider,
 };
+use std::sync::Arc;
 
 /// Wire protocol for OpenAI-compatible providers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -78,12 +79,90 @@ pub enum ProviderConfig {
         context_window_tokens: Option<u64>,
         proxy_policy: Option<ProxyPolicy>,
     },
+    /// Sign in with ChatGPT (SIWC) plan-usage endpoint backed by a host bearer token provider.
+    ChatGptPlan {
+        model: String,
+        base_url: Option<String>,
+        context_window_tokens: Option<u64>,
+        proxy_policy: Option<ProxyPolicy>,
+    },
 }
 
 impl ProviderConfig {
+    pub(crate) const fn requires_bearer_token_provider(&self) -> bool {
+        matches!(self, Self::ChatGptPlan { .. })
+    }
+
+    pub(crate) fn validate_feature_enabled(&self) -> Result<(), MerryFfiError> {
+        match self {
+            Self::OpenAiCompatible { .. } => {
+                #[cfg(not(feature = "openai-compatible"))]
+                {
+                    Err(error::feature_disabled(
+                        "openai-compatible",
+                        "OpenAI-compatible provider",
+                    ))
+                }
+                #[cfg(feature = "openai-compatible")]
+                Ok(())
+            }
+            Self::ChatGptPlan { .. } => {
+                #[cfg(not(feature = "openai-compatible"))]
+                {
+                    Err(error::feature_disabled(
+                        "openai-compatible",
+                        "ChatGPT plan provider",
+                    ))
+                }
+                #[cfg(feature = "openai-compatible")]
+                Ok(())
+            }
+            Self::Anthropic { .. } => {
+                #[cfg(not(feature = "anthropic"))]
+                {
+                    Err(error::feature_disabled("anthropic", "Anthropic provider"))
+                }
+                #[cfg(feature = "anthropic")]
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn validate_early(&self) -> Result<(), MerryFfiError> {
+        self.validate_feature_enabled()?;
+        let (context_window_tokens, proxy_policy) = match self {
+            Self::OpenAiCompatible {
+                context_window_tokens,
+                proxy_policy,
+                ..
+            }
+            | Self::Anthropic {
+                context_window_tokens,
+                proxy_policy,
+                ..
+            }
+            | Self::ChatGptPlan {
+                context_window_tokens,
+                proxy_policy,
+                ..
+            } => (*context_window_tokens, proxy_policy.as_ref()),
+        };
+        if context_window_tokens == Some(0) {
+            return Err(error::config_error(
+                "context_window_tokens must be greater than zero",
+            ));
+        }
+        if let Some(proxy_policy) = proxy_policy {
+            let _ = proxy_policy.to_merry()?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn build_configured_provider(
         &self,
+        token_provider: Option<&Arc<dyn BearerTokenProvider>>,
     ) -> Result<ConfiguredModelProvider, MerryFfiError> {
+        self.validate_feature_enabled()?;
         match self {
             Self::OpenAiCompatible {
                 api_key,
@@ -120,6 +199,28 @@ impl ProviderConfig {
                     .transpose()?;
                 wire::build_anthropic_provider(
                     api_key,
+                    model,
+                    base_url.as_deref(),
+                    *context_window_tokens,
+                    proxy_policy.as_ref(),
+                )
+                .map_err(error::from_provider_build_error)
+            }
+            Self::ChatGptPlan {
+                model,
+                base_url,
+                context_window_tokens,
+                proxy_policy,
+            } => {
+                let token_provider = token_provider.ok_or_else(|| {
+                    error::config_error("ChatGptPlan provider requires a HostBearerTokenProvider")
+                })?;
+                let proxy_policy = proxy_policy
+                    .as_ref()
+                    .map(ProxyPolicy::to_merry)
+                    .transpose()?;
+                wire::build_chatgpt_plan_provider(
+                    Arc::clone(token_provider),
                     model,
                     base_url.as_deref(),
                     *context_window_tokens,

@@ -914,3 +914,28 @@ async fn retrying_provider_does_not_retry_empty_stop_after_visible_text_delta() 
             | super::ModelRetryEvent::RetryExhausted { .. }
     )));
 }
+
+#[tokio::test]
+async fn retrying_provider_fails_fast_on_quota_exceeded() {
+    let inner = AttemptScriptProvider::new(vec![
+        vec![Err(ModelError::provider(
+            ProviderErrorKind::QuotaExceeded,
+            "ChatGPT usage limit reached",
+        ))],
+        vec![Ok(completed("must not retry quota exhaustion"))],
+    ]);
+
+    let (events, retry_events) =
+        collect_retrying_with_events(inner.clone(), ModelRetryPolicy::coding_agent_default()).await;
+
+    assert_eq!(inner.attempts_remaining(), 1);
+    assert!(matches!(
+        events.last(),
+        Some(Err(error)) if error.kind() == ProviderErrorKind::QuotaExceeded
+    ));
+    assert!(!retry_events.iter().any(|event| matches!(
+        event,
+        super::ModelRetryEvent::RetryScheduled { .. }
+            | super::ModelRetryEvent::RetryExhausted { .. }
+    )));
+}

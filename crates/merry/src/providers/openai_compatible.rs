@@ -1,5 +1,5 @@
 use super::ConfiguredModelProvider;
-use merry_llm::{HttpProxyPolicy, ModelError, ModelName, ModelRetryPolicy};
+use merry_llm::{BearerTokenProvider, HttpProxyPolicy, ModelError, ModelName, ModelRetryPolicy};
 use merry_provider_openai::{OpenAiProvider, OpenAiProviderConfig, OpenAiProviderError};
 use std::{num::NonZeroU64, sync::Arc};
 use thiserror::Error;
@@ -8,6 +8,14 @@ use thiserror::Error;
 #[must_use]
 pub fn openai_compatible() -> OpenAiCompatibleProviderBuilder {
     OpenAiCompatibleProviderBuilder::new()
+}
+
+/// Creates a Sign in with ChatGPT (SIWC) plan-usage provider component builder.
+pub fn chatgpt_plan(
+    token_provider: Arc<dyn BearerTokenProvider>,
+) -> Result<OpenAiCompatibleProviderBuilder, OpenAiCompatibleProviderBuildError> {
+    Ok(OpenAiCompatibleProviderBuilder::new()
+        .provider_config(OpenAiProviderConfig::chatgpt_plan(token_provider)?))
 }
 
 /// Builder for OpenAI-compatible provider components.
@@ -168,5 +176,27 @@ mod tests {
                 .build(),
             Err(OpenAiCompatibleProviderBuildError::MissingModel)
         ));
+    }
+
+    #[test]
+    fn builds_chatgpt_plan_provider_component_without_network_request() {
+        use merry_llm::{AuthTokenError, BearerTokenFuture, BearerTokenRefresh};
+
+        struct StubTokenProvider;
+        impl BearerTokenProvider for StubTokenProvider {
+            fn bearer_token<'a>(&'a self, _refresh: BearerTokenRefresh) -> BearerTokenFuture<'a> {
+                Box::pin(async { Ok::<_, AuthTokenError>("tok-test".to_owned()) })
+            }
+        }
+
+        let provider = chatgpt_plan(Arc::new(StubTokenProvider))
+            .expect("chatgpt plan config should be valid")
+            .base_url("https://api.example.test/v1")
+            .expect("base url should be valid")
+            .model_name("gpt-5.4")
+            .expect("model should be valid")
+            .build()
+            .expect("chatgpt plan provider should build");
+        assert_eq!(provider.model().as_str(), "gpt-5.4");
     }
 }

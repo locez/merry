@@ -132,8 +132,14 @@ fn trace_rendered_request_fields(config: &OpenAiProviderConfig, request: &ModelR
             "test.provider.request",
             endpoint_path = tracing::field::Empty
         );
-        let http_request = build_and_trace_openai_http_request(config, request, &context, &span)
-            .expect("request should build and trace");
+        let http_request = build_and_trace_openai_http_request(
+            config,
+            "sk-render-secret",
+            request,
+            &context,
+            &span,
+        )
+        .expect("request should build and trace");
         drop(http_request);
     })
 }
@@ -150,7 +156,7 @@ fn builds_responses_http_request_without_network() {
         .expect("valid project");
 
     let context = ModelStreamContext::default();
-    let request = build_openai_http_request(&config, &model_request(), &context)
+    let request = build_openai_http_request(&config, "sk-test", &model_request(), &context)
         .expect("request should build");
 
     assert_eq!(
@@ -177,7 +183,7 @@ fn builds_responses_http_request_with_prompt_cache_key_from_stream_context() {
     let context = ModelStreamContext::default()
         .with_prompt_cache_key(SessionId::new("cache-session").expect("valid session id"));
 
-    let request = build_openai_http_request(&config, &model_request(), &context)
+    let request = build_openai_http_request(&config, "sk-test", &model_request(), &context)
         .expect("request should build");
 
     assert_eq!(request.body["prompt_cache_key"], "cache-session");
@@ -189,10 +195,15 @@ fn builds_chat_completions_http_request_without_responses_state() {
         .expect("valid config")
         .with_base_url("https://api.example.test/v1")
         .expect("valid base url")
-        .with_protocol(OpenAiProtocol::ChatCompletions);
-    let request =
-        build_openai_http_request(&config, &model_request(), &ModelStreamContext::default())
-            .expect("request should build");
+        .with_protocol(OpenAiProtocol::ChatCompletions)
+        .expect("chat completions allowed");
+    let request = build_openai_http_request(
+        &config,
+        "sk-test",
+        &model_request(),
+        &ModelStreamContext::default(),
+    )
+    .expect("request should build");
 
     assert_eq!(
         request.endpoint.as_str(),
@@ -320,6 +331,7 @@ fn chat_completions_reasoning_replay_defaults_by_protocol_and_host() {
     let deepseek_proto_first = OpenAiProviderConfig::new("sk-deepseek")
         .expect("valid config")
         .with_protocol(OpenAiProtocol::ChatCompletions)
+        .expect("valid protocol")
         .with_base_url("https://api.deepseek.com/v1")
         .expect("valid base url");
     assert!(
@@ -332,19 +344,22 @@ fn chat_completions_reasoning_replay_defaults_by_protocol_and_host() {
         .expect("valid config")
         .with_base_url("https://api.deepseek.com/v1")
         .expect("valid base url")
-        .with_protocol(OpenAiProtocol::ChatCompletions);
+        .with_protocol(OpenAiProtocol::ChatCompletions)
+        .expect("valid protocol");
     assert!(deepseek_url_first.capabilities().replays_reasoning_input());
 
     let official_chat = OpenAiProviderConfig::new("sk-openai")
         .expect("valid config")
-        .with_protocol(OpenAiProtocol::ChatCompletions);
+        .with_protocol(OpenAiProtocol::ChatCompletions)
+        .expect("valid protocol");
     assert!(!official_chat.capabilities().replays_reasoning_input());
 
     let responses = OpenAiProviderConfig::new("sk-deepseek")
         .expect("valid config")
         .with_base_url("https://api.deepseek.com/v1")
         .expect("valid base url")
-        .with_protocol(OpenAiProtocol::Responses);
+        .with_protocol(OpenAiProtocol::Responses)
+        .expect("valid protocol");
     assert!(!responses.capabilities().replays_reasoning_input());
 
     let request = ModelRequest::new_with_input_and_stable_prefix(
@@ -369,14 +384,15 @@ fn chat_completions_reasoning_replay_defaults_by_protocol_and_host() {
     let context = ModelStreamContext::default();
 
     let deepseek_http =
-        build_openai_http_request(&deepseek_url_first, &request, &context).expect("renders");
+        build_openai_http_request(&deepseek_url_first, "sk-deepseek", &request, &context)
+            .expect("renders");
     assert_eq!(
         deepseek_http.body["messages"][0]["reasoning_content"],
         "think first"
     );
 
-    let official_http =
-        build_openai_http_request(&official_chat, &request, &context).expect("renders");
+    let official_http = build_openai_http_request(&official_chat, "sk-openai", &request, &context)
+        .expect("renders");
     assert!(
         official_http.body["messages"][0]
             .get("reasoning_content")

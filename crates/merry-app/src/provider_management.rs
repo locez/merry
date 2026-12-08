@@ -64,6 +64,7 @@ impl ProviderDiscoveryDraft {
                 OpenAiProviderConfig::new("provider-discovery-validation-key")
                     .map_err(provider_adapter_error)?
                     .with_protocol(protocol)
+                    .map_err(provider_adapter_error)?
                     .with_base_url(base_url)
                     .map_err(provider_adapter_error)?;
             }
@@ -82,6 +83,11 @@ impl ProviderDiscoveryDraft {
             (ConfiguredProviderKind::Anthropic, Some(_)) => {
                 return Err(ProviderManagementError::Invalid(
                     "Anthropic providers use the Messages protocol".to_owned(),
+                ));
+            }
+            (ConfiguredProviderKind::ChatGptPlan, _) => {
+                return Err(ProviderManagementError::Invalid(
+                    "ChatGPT plan providers do not use API-key model discovery drafts".to_owned(),
                 ));
             }
         }
@@ -517,6 +523,7 @@ impl ProviderManagementService {
                 let config = OpenAiProviderConfig::new(&api_key)
                     .map_err(provider_adapter_error)?
                     .with_protocol(protocol)
+                    .map_err(provider_adapter_error)?
                     .with_provider_name(draft.alias.as_str())
                     .map_err(provider_adapter_error)?
                     .with_base_url(&draft.base_url)
@@ -531,6 +538,11 @@ impl ProviderManagementService {
                     .with_base_url(&draft.base_url)
                     .map_err(provider_adapter_error)?;
                 Arc::new(AnthropicProvider::new(config).map_err(provider_adapter_error)?)
+            }
+            ConfiguredProviderKind::ChatGptPlan => {
+                return Err(ProviderManagementError::Invalid(
+                    "ChatGPT plan providers do not use API-key model discovery drafts".to_owned(),
+                ));
             }
         };
         provider

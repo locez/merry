@@ -157,6 +157,7 @@ fn provider_error_kind_label(kind: ProviderErrorKind) -> &'static str {
         ProviderErrorKind::InvalidToolCall => "invalid_tool_call",
         ProviderErrorKind::Cancelled => "cancelled",
         ProviderErrorKind::Authentication => "authentication",
+        ProviderErrorKind::QuotaExceeded => "quota_exceeded",
         ProviderErrorKind::RateLimited => "rate_limited",
         ProviderErrorKind::Unavailable => "unavailable",
         ProviderErrorKind::Protocol => "protocol",

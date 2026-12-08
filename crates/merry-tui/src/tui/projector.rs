@@ -495,7 +495,7 @@ impl TuiProjector {
                 state.finish_reasoning();
             }
             RuntimeEvent::RunFailed { diagnostic, .. } => {
-                state.record_run_failed(diagnostic.message());
+                state.record_run_failed(diagnostic.code(), diagnostic.message());
                 state.finish_reasoning();
                 self.finish_pending_commands(state, "failed");
                 self.discard_blank_streaming_assistant(state);

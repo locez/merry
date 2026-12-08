@@ -21,9 +21,9 @@ use merry::{
         StaticPermissionedProcessRunnerFactory,
     },
     providers::{
-        AnthropicProvider, AnthropicProviderConfig, GenerationConfig, HttpProxyPolicy,
-        ModelCatalogProvider, ModelName, ModelProvider, ModelRetryPolicy, OpenAiProtocol,
-        OpenAiProvider, OpenAiProviderConfig,
+        AnthropicProvider, AnthropicProviderConfig, BearerTokenProvider, GenerationConfig,
+        HttpProxyPolicy, ModelCatalogProvider, ModelName, ModelProvider, ModelRetryPolicy,
+        OpenAiProtocol, OpenAiProvider, OpenAiProviderConfig,
     },
 };
 use std::{
@@ -33,6 +33,7 @@ use std::{
 
 const DEFAULT_PROVIDER_ALIAS: &str = "primary";
 const DEFAULT_OPENAI_PROVIDER_ALIAS: &str = "openai";
+const DEFAULT_CHATGPT_PROVIDER_ALIAS: &str = "chatgpt";
 const DEFAULT_ANTHROPIC_PROVIDER_ALIAS: &str = "anthropic";
 
 pub use merry_app::coding::TuiFlagOverrides;
@@ -300,6 +301,7 @@ impl TuiProviderConfig {
         let mut config = OpenAiProviderConfig::new(api_key)
             .map_err(|error| usage_error(error.to_string()))?
             .with_protocol(protocol)
+            .map_err(|error| usage_error(error.to_string()))?
             .with_provider_name(DEFAULT_OPENAI_PROVIDER_ALIAS)
             .map_err(|error| usage_error(error.to_string()))?;
         if let Some(url) = base_url {
@@ -311,6 +313,31 @@ impl TuiProviderConfig {
         Ok(Self {
             alias: ProviderAlias::new(DEFAULT_OPENAI_PROVIDER_ALIAS)
                 .expect("static default openai provider alias is valid"),
+            primary_spec: TuiPrimaryProviderSpec::OpenAi(config),
+            primary_model: model,
+            generation: GenerationConfig::default(),
+            retry_policy: None,
+            context_compaction: None,
+            approval_review: None,
+        })
+    }
+
+    /// Builds an in-memory Sign in with ChatGPT (SIWC) plan-usage provider
+    /// configuration backed by a host-supplied [`BearerTokenProvider`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError::Usage`] if `model` is invalid.
+    pub fn chatgpt_plan(
+        token_provider: Arc<dyn BearerTokenProvider>,
+        model: &str,
+    ) -> Result<Self, CliError> {
+        let config = OpenAiProviderConfig::chatgpt_plan(token_provider)
+            .map_err(|error| usage_error(error.to_string()))?;
+        let model = ModelName::new(model).map_err(|error| usage_error(error.to_string()))?;
+        Ok(Self {
+            alias: ProviderAlias::new(DEFAULT_CHATGPT_PROVIDER_ALIAS)
+                .expect("static default chatgpt provider alias is valid"),
             primary_spec: TuiPrimaryProviderSpec::OpenAi(config),
             primary_model: model,
             generation: GenerationConfig::default(),
@@ -374,6 +401,30 @@ impl TuiProviderConfig {
             }
         }
         self.alias = alias;
+        Ok(self)
+    }
+
+    /// Overrides the base URL on built-in OpenAI/ChatGPT/Anthropic primary providers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError::Usage`] if `base_url` is invalid.
+    pub fn with_base_url(mut self, base_url: &str) -> Result<Self, CliError> {
+        match &mut self.primary_spec {
+            TuiPrimaryProviderSpec::Custom(_) => {}
+            TuiPrimaryProviderSpec::OpenAi(config) => {
+                *config = config
+                    .clone()
+                    .with_base_url(base_url)
+                    .map_err(|error| usage_error(error.to_string()))?;
+            }
+            TuiPrimaryProviderSpec::Anthropic(config) => {
+                *config = config
+                    .clone()
+                    .with_base_url(base_url)
+                    .map_err(|error| usage_error(error.to_string()))?;
+            }
+        }
         Ok(self)
     }
 
@@ -446,6 +497,9 @@ impl TuiProviderConfig {
     pub fn provider_kind(&self) -> Option<ConfiguredProviderKind> {
         match &self.primary_spec {
             TuiPrimaryProviderSpec::Custom(_) => None,
+            TuiPrimaryProviderSpec::OpenAi(config) if config.is_chatgpt_plan() => {
+                Some(ConfiguredProviderKind::ChatGptPlan)
+            }
             TuiPrimaryProviderSpec::OpenAi(_) => Some(ConfiguredProviderKind::OpenAiCompatible),
             TuiPrimaryProviderSpec::Anthropic(_) => Some(ConfiguredProviderKind::Anthropic),
         }
@@ -454,8 +508,12 @@ impl TuiProviderConfig {
     #[must_use]
     pub fn openai_protocol(&self) -> Option<OpenAiProtocol> {
         match &self.primary_spec {
-            TuiPrimaryProviderSpec::OpenAi(config) => Some(config.protocol()),
-            TuiPrimaryProviderSpec::Custom(_) | TuiPrimaryProviderSpec::Anthropic(_) => None,
+            TuiPrimaryProviderSpec::OpenAi(config) if !config.is_chatgpt_plan() => {
+                Some(config.protocol())
+            }
+            TuiPrimaryProviderSpec::OpenAi(_)
+            | TuiPrimaryProviderSpec::Custom(_)
+            | TuiPrimaryProviderSpec::Anthropic(_) => None,
         }
     }
 
@@ -498,7 +556,16 @@ impl TuiProviderConfig {
     pub(crate) fn display_name(&self) -> &str {
         match (&self.primary_spec, self.alias.as_str()) {
             (TuiPrimaryProviderSpec::Anthropic(_), DEFAULT_ANTHROPIC_PROVIDER_ALIAS) => "Anthropic",
-            (TuiPrimaryProviderSpec::OpenAi(_), DEFAULT_OPENAI_PROVIDER_ALIAS) => "OpenAI",
+            (TuiPrimaryProviderSpec::OpenAi(config), DEFAULT_CHATGPT_PROVIDER_ALIAS)
+                if config.is_chatgpt_plan() =>
+            {
+                "ChatGPT"
+            }
+            (TuiPrimaryProviderSpec::OpenAi(config), DEFAULT_OPENAI_PROVIDER_ALIAS)
+                if !config.is_chatgpt_plan() =>
+            {
+                "OpenAI"
+            }
             _ => self.alias.as_str(),
         }
     }
@@ -731,5 +798,45 @@ mod tests {
             after.capabilities().max_input_tokens(),
             Some(override_tokens.get())
         );
+    }
+
+    #[test]
+    fn tui_provider_config_chatgpt_plan_reports_distinct_kind_and_display_name() {
+        use crate::config::ConfiguredProviderKind;
+        use merry::{AuthTokenError, BearerTokenFuture, BearerTokenProvider, BearerTokenRefresh};
+        use std::sync::Arc;
+
+        struct StubTokenProvider;
+        impl BearerTokenProvider for StubTokenProvider {
+            fn bearer_token<'a>(&'a self, _refresh: BearerTokenRefresh) -> BearerTokenFuture<'a> {
+                Box::pin(async { Ok::<_, AuthTokenError>("tok-test".to_owned()) })
+            }
+        }
+
+        let chatgpt = TuiProviderConfig::chatgpt_plan(Arc::new(StubTokenProvider), "gpt-5.4")
+            .expect("valid ChatGPT plan config")
+            .with_base_url("https://example.invalid/v1")
+            .expect("valid base url");
+        assert_eq!(
+            chatgpt.provider_kind(),
+            Some(ConfiguredProviderKind::ChatGptPlan)
+        );
+        assert_eq!(chatgpt.display_name(), "ChatGPT");
+        assert_eq!(chatgpt.openai_protocol(), None);
+        assert_eq!(chatgpt.alias(), "chatgpt");
+
+        let openai = TuiProviderConfig::openai_compatible(
+            "sk-test",
+            None,
+            OpenAiProtocol::Responses,
+            "gpt-5.4",
+        )
+        .expect("valid OpenAI config");
+        assert_eq!(
+            openai.provider_kind(),
+            Some(ConfiguredProviderKind::OpenAiCompatible)
+        );
+        assert_eq!(openai.display_name(), "OpenAI");
+        assert_eq!(openai.openai_protocol(), Some(OpenAiProtocol::Responses));
     }
 }

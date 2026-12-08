@@ -353,6 +353,9 @@ pub(crate) fn derive_tui_program_status(state: &TuiState) -> ProgramStatusReport
         );
     }
     match state.unseen_turn_outcome() {
+        Some(TurnOutcome::AuthBlocked(message)) => {
+            ProgramStatusReport::blocked(ProgramStatusKind::Auth, message)
+        }
         Some(TurnOutcome::Failed(message)) => ProgramStatusReport::error(message),
         Some(TurnOutcome::Completed) => ProgramStatusReport::done(),
         Some(TurnOutcome::Cancelled) | None => ProgramStatusReport::idle(),

@@ -3,14 +3,15 @@
 use crate::OpenAiProviderError;
 use merry_core::{HttpProxyPolicy, ProviderName};
 use merry_llm::{
-    ModelCapabilities, ServiceTier,
+    BearerTokenProvider, ModelCapabilities, ServiceTier,
     provider_support::{redact_secret, validate_required_config_text},
 };
 use serde::{Deserialize, Serialize};
-use std::fmt;
+use std::{fmt, sync::Arc};
 
 const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 const DEFAULT_PROVIDER_NAME: &str = "openai-compatible";
+const CHATGPT_PLAN_PROVIDER_NAME: &str = "chatgpt";
 
 /// OpenAI-compatible wire protocol used by the provider.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,10 +43,30 @@ impl OpenAiProtocol {
     }
 }
 
+/// Authentication mechanism used by [`OpenAiProviderConfig`].
+#[derive(Clone)]
+pub enum OpenAiAuth {
+    /// Static API key sent via `Authorization: Bearer <key>`.
+    ApiKey(String),
+    /// Sign in with ChatGPT (SIWC) plan-usage bearer token provider.
+    ChatGptPlan(Arc<dyn BearerTokenProvider>),
+}
+
+impl fmt::Debug for OpenAiAuth {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ApiKey(_) => formatter.write_str("OpenAiAuth::ApiKey(<redacted>)"),
+            Self::ChatGptPlan(_) => {
+                formatter.write_str("OpenAiAuth::ChatGptPlan(<chatgpt-plan-auth>)")
+            }
+        }
+    }
+}
+
 /// OpenAI-compatible provider configuration.
 #[derive(Clone)]
 pub struct OpenAiProviderConfig {
-    api_key: String,
+    auth: OpenAiAuth,
     base_url: String,
     organization: Option<String>,
     project: Option<String>,
@@ -62,7 +83,7 @@ impl OpenAiProviderConfig {
         validate_required_text("api_key", api_key)?;
 
         Ok(Self {
-            api_key: api_key.to_owned(),
+            auth: OpenAiAuth::ApiKey(api_key.to_owned()),
             base_url: DEFAULT_BASE_URL.to_owned(),
             organization: None,
             project: None,
@@ -78,14 +99,50 @@ impl OpenAiProviderConfig {
         })
     }
 
-    /// Returns a redacted API key for diagnostics.
-    #[must_use]
-    pub fn api_key_redacted(&self) -> String {
-        redact_secret(&self.api_key)
+    /// Creates a validated provider config for Sign in with ChatGPT (SIWC) plan usage.
+    ///
+    /// Defaults to `https://api.openai.com/v1`, [`OpenAiProtocol::Responses`],
+    /// and provider name `"chatgpt"`.
+    pub fn chatgpt_plan(
+        token_provider: Arc<dyn BearerTokenProvider>,
+    ) -> Result<Self, OpenAiProviderError> {
+        Ok(Self {
+            auth: OpenAiAuth::ChatGptPlan(token_provider),
+            base_url: DEFAULT_BASE_URL.to_owned(),
+            organization: None,
+            project: None,
+            provider_name: ProviderName::new(CHATGPT_PLAN_PROVIDER_NAME).map_err(|error| {
+                OpenAiProviderError::invalid_config(format!(
+                    "default provider name is invalid: {error}"
+                ))
+            })?,
+            capabilities: default_capabilities()?,
+            custom_capabilities: false,
+            protocol: OpenAiProtocol::Responses,
+            proxy_policy: HttpProxyPolicy::SystemEnv,
+        })
     }
 
-    pub(crate) fn api_key(&self) -> &str {
-        &self.api_key
+    /// Returns the configured authentication mode.
+    #[must_use]
+    pub fn auth(&self) -> &OpenAiAuth {
+        &self.auth
+    }
+
+    /// Returns whether this config uses Sign in with ChatGPT plan-usage authentication.
+    #[must_use]
+    pub fn is_chatgpt_plan(&self) -> bool {
+        matches!(self.auth, OpenAiAuth::ChatGptPlan(_))
+    }
+
+    /// Returns a redacted API key for diagnostics, or `None` when using dynamic
+    /// ChatGPT plan authentication.
+    #[must_use]
+    pub fn api_key_redacted(&self) -> Option<String> {
+        match &self.auth {
+            OpenAiAuth::ApiKey(api_key) => Some(redact_secret(api_key)),
+            OpenAiAuth::ChatGptPlan(_) => None,
+        }
     }
 
     /// Returns the base URL used for Responses requests.
@@ -140,6 +197,11 @@ impl OpenAiProviderConfig {
 
     /// Returns a config with a validated organization value.
     pub fn with_organization(mut self, organization: &str) -> Result<Self, OpenAiProviderError> {
+        if self.is_chatgpt_plan() {
+            return Err(OpenAiProviderError::invalid_config(
+                "organization is not supported for ChatGPT plan auth",
+            ));
+        }
         validate_required_text("organization", organization)?;
         self.organization = Some(organization.to_owned());
         Ok(self)
@@ -147,6 +209,11 @@ impl OpenAiProviderConfig {
 
     /// Returns a config with a validated project value.
     pub fn with_project(mut self, project: &str) -> Result<Self, OpenAiProviderError> {
+        if self.is_chatgpt_plan() {
+            return Err(OpenAiProviderError::invalid_config(
+                "project is not supported for ChatGPT plan auth",
+            ));
+        }
         validate_required_text("project", project)?;
         self.project = Some(project.to_owned());
         Ok(self)
@@ -176,11 +243,15 @@ impl OpenAiProviderConfig {
     }
 
     /// Returns a config using the selected OpenAI-compatible wire protocol.
-    #[must_use]
-    pub fn with_protocol(mut self, protocol: OpenAiProtocol) -> Self {
+    pub fn with_protocol(mut self, protocol: OpenAiProtocol) -> Result<Self, OpenAiProviderError> {
+        if self.is_chatgpt_plan() && protocol != OpenAiProtocol::Responses {
+            return Err(OpenAiProviderError::invalid_config(
+                "ChatGPT plan auth only supports the Responses protocol",
+            ));
+        }
         self.protocol = protocol;
         self.sync_default_reasoning_replay();
-        self
+        Ok(self)
     }
 
     /// Returns a config with an explicit outbound HTTP/SOCKS proxy policy.
@@ -214,7 +285,7 @@ impl fmt::Debug for OpenAiProviderConfig {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("OpenAiProviderConfig")
-            .field("api_key", &"<redacted>")
+            .field("auth", &self.auth)
             .field("base_url", &self.base_url)
             .field("organization", &self.organization)
             .field("project", &self.project)

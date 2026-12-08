@@ -6,6 +6,7 @@
 //! permissions, retries, and policy remain owned by `merry` and `merry-tui`.
 
 mod agent;
+mod auth;
 mod builder;
 mod config;
 mod error;
@@ -20,6 +21,7 @@ mod tests;
 mod tui;
 
 pub use agent::MerryAgent;
+pub use auth::{BearerTokenResponder, HostBearerTokenProvider, HostBearerTokenRequest};
 pub use builder::MerryAgentBuilder;
 pub use config::{
     CompactionConfigRecord, CompactionPromptRecord, GenerationConfigRecord,

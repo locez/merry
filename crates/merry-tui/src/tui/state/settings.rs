@@ -622,9 +622,10 @@ impl TuiState {
         let Some(provider) = self.current_provider_alias().map(str::to_owned) else {
             return false;
         };
-        if self.settings_defaults.provider_kind(Some(&provider))
-            == Some(ConfiguredProviderKind::Anthropic)
-        {
+        if matches!(
+            self.settings_defaults.provider_kind(Some(&provider)),
+            Some(ConfiguredProviderKind::Anthropic | ConfiguredProviderKind::ChatGptPlan)
+        ) {
             self.set_settings_notice(Some(
                 "Service tier is only supported for OpenAI-compatible providers".to_owned(),
             ));

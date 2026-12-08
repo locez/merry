@@ -1,6 +1,7 @@
 //! UniFFI handle for driving Merry's interactive TUI over a virtual byte-stream terminal.
 
 use crate::{
+    auth::HostBearerTokenProvider,
     error::{self, MerryFfiError},
     runtime,
     tui::{
@@ -48,8 +49,9 @@ impl MerryTuiSession {
         terminal: VirtualTerminalOptions,
         output_sink: Arc<dyn TuiOutputSink>,
         process_runner: Option<Arc<dyn HostProcessRunner>>,
+        token_provider: Option<Arc<dyn HostBearerTokenProvider>>,
     ) -> Result<Arc<Self>, MerryFfiError> {
-        let tui_config = config.to_merry(process_runner)?;
+        let tui_config = config.to_merry(process_runner, token_provider)?;
         let terminal_config = terminal.to_merry()?;
         let sink = VirtualOutputSink::from_callback(move |bytes| {
             output_sink.on_output(bytes);

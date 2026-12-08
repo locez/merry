@@ -506,3 +506,132 @@ fn provider_and_mcp_proxy_policy_accepts_valid_policies_and_rejects_invalid_urls
         ));
     }
 }
+
+#[tokio::test]
+async fn chatgpt_plan_builder_is_order_independent_and_refreshes_on_401() {
+    use axum::http::{HeaderMap, StatusCode};
+
+    #[derive(Clone)]
+    struct ScriptedHostTokens {
+        seen_rejected: Arc<Mutex<Vec<Option<String>>>>,
+    }
+    impl crate::HostBearerTokenProvider for ScriptedHostTokens {
+        fn start(
+            &self,
+            request: crate::HostBearerTokenRequest,
+            responder: Arc<crate::BearerTokenResponder>,
+        ) {
+            let token = if request.rejected_token.is_none() {
+                "tok-initial"
+            } else {
+                "tok-refreshed"
+            };
+            self.seen_rejected
+                .lock()
+                .expect("seen_rejected lock")
+                .push(request.rejected_token);
+            responder.resolve(token.to_owned());
+        }
+        fn cancel(&self, _request_id: String) {}
+    }
+
+    let app = Router::new().route(
+        "/responses",
+        post(|headers: HeaderMap| async move {
+            let auth = headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if auth == "Bearer tok-initial" {
+                return Response::builder()
+                    .status(StatusCode::UNAUTHORIZED)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"error":{"code":"invalid_api_key","message":"expired"}}"#,
+                    ))
+                    .expect("401 response");
+            }
+            assert_eq!(auth, "Bearer tok-refreshed");
+            let sse = concat!(
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"siwc-ok\"}\n\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"siwc-ok\"}]}],\"usage\":{\"input_tokens\":4,\"output_tokens\":2,\"total_tokens\":6}}}\n\n",
+            );
+            Response::builder()
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .body(Body::from(sse))
+                .expect("200 SSE response")
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base_url = format!("http://{addr}");
+
+    // Order 1: set_provider BEFORE set_bearer_token_provider.
+    let tokens = Arc::new(ScriptedHostTokens {
+        seen_rejected: Arc::new(Mutex::new(Vec::new())),
+    });
+    let builder = MerryAgentBuilder::new("siwc-order-1".to_owned()).expect("builder");
+    builder
+        .set_provider(ProviderConfig::ChatGptPlan {
+            model: "gpt-5.4".to_owned(),
+            base_url: Some(base_url.clone()),
+            context_window_tokens: None,
+            proxy_policy: Some(crate::ProxyPolicy::Disabled),
+        })
+        .expect("set ChatGptPlan provider first");
+    builder
+        .set_bearer_token_provider(Some(Arc::clone(&tokens) as _))
+        .expect("set bearer token provider second");
+    let agent = builder.build_sync().expect("build order 1");
+    let run = agent.stream("hello".to_owned(), None).expect("start run");
+    while run.next_message().await.expect("next").is_some() {}
+    let result_json = run.result().await.expect("result");
+    let result: Value = serde_json::from_str(&result_json).expect("valid RunResult JSON");
+    assert_eq!(result["final_output"], "siwc-ok");
+    assert_eq!(
+        *tokens.seen_rejected.lock().expect("lock"),
+        vec![None, Some("tok-initial".to_owned())]
+    );
+    agent.close().await.expect("close");
+
+    // Order 2: set_bearer_token_provider BEFORE set_provider.
+    let builder2 = MerryAgentBuilder::new("siwc-order-2".to_owned()).expect("builder2");
+    builder2
+        .set_bearer_token_provider(Some(tokens))
+        .expect("set bearer token provider first");
+    builder2
+        .set_provider(ProviderConfig::ChatGptPlan {
+            model: "gpt-5.4".to_owned(),
+            base_url: Some(base_url),
+            context_window_tokens: None,
+            proxy_policy: Some(crate::ProxyPolicy::Disabled),
+        })
+        .expect("set ChatGptPlan provider second");
+    let agent2 = builder2.build_sync().expect("build order 2");
+    agent2.close().await.expect("close 2");
+
+    // Missing token provider fails at build_sync with Config error.
+    let builder3 = MerryAgentBuilder::new("siwc-missing-token".to_owned()).expect("builder3");
+    builder3
+        .set_provider(ProviderConfig::ChatGptPlan {
+            model: "gpt-5.4".to_owned(),
+            base_url: None,
+            context_window_tokens: None,
+            proxy_policy: None,
+        })
+        .expect("set provider");
+    let err = builder3
+        .build_sync()
+        .err()
+        .expect("missing token provider must fail");
+    assert!(matches!(
+        err,
+        MerryFfiError::Diagnostic {
+            domain: MerryErrorDomainKind::Config,
+            ..
+        }
+    ));
+}

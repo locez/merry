@@ -1,5 +1,6 @@
 //! Provider-facing traits and normalized model events for Merry.
 
+pub mod auth;
 pub mod capability;
 pub mod content;
 pub mod error;
@@ -17,6 +18,7 @@ pub mod testing;
 pub mod tool;
 pub mod usage;
 
+pub use auth::{AuthTokenError, BearerTokenFuture, BearerTokenProvider, BearerTokenRefresh};
 pub use capability::ModelCapabilities;
 pub use content::{ModelContent, ModelContentPart, ModelImage};
 pub use error::{ModelError, ProviderErrorKind};

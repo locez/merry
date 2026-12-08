@@ -14,18 +14,29 @@ use merry_llm::{
 };
 use serde_json::{Map, Value};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResponsesWireMode {
+    Standard,
+    ChatGptPlan,
+}
+
 #[cfg(test)]
 pub(crate) fn render_responses_request(
     request: &ModelRequest,
 ) -> Result<Value, OpenAiProviderError> {
-    render_responses_request_with_prompt_cache_key(request, None)
+    render_responses_request_with_options(request, None, ResponsesWireMode::Standard)
 }
 
-pub(crate) fn render_responses_request_with_prompt_cache_key(
+pub(crate) fn render_responses_request_with_options(
     request: &ModelRequest,
     prompt_cache_key: Option<&str>,
+    wire_mode: ResponsesWireMode,
 ) -> Result<Value, OpenAiProviderError> {
-    let input = render_input_items(request.input())?;
+    let (instructions, remaining_input) = match wire_mode {
+        ResponsesWireMode::Standard => (None, request.input()),
+        ResponsesWireMode::ChatGptPlan => extract_leading_system_instructions(request.input()),
+    };
+    let input = render_input_items(remaining_input, wire_mode)?;
 
     let tools = request
         .tools()
@@ -40,24 +51,33 @@ pub(crate) fn render_responses_request_with_prompt_cache_key(
         })
         .collect::<Result<Vec<_>, OpenAiProviderError>>()?;
 
+    let (max_output_tokens, service_tier) = match wire_mode {
+        ResponsesWireMode::Standard => (
+            request.generation().max_output_tokens(),
+            request
+                .generation()
+                .service_tier()
+                .map(|tier| tier.as_str()),
+        ),
+        ResponsesWireMode::ChatGptPlan => (None, None),
+    };
+
     let wire = ResponsesRequest {
         model: request.model().as_str(),
+        instructions,
         input,
         stream: true,
         store: false,
         parallel_tool_calls: request.generation().allow_parallel_tool_calls(),
         prompt_cache_key,
-        max_output_tokens: request.generation().max_output_tokens(),
+        max_output_tokens,
         reasoning: request
             .generation()
             .reasoning_effort()
             .map(|effort| ResponsesReasoning {
                 effort: effort.as_str(),
             }),
-        service_tier: request
-            .generation()
-            .service_tier()
-            .map(|tier| tier.as_str()),
+        service_tier,
         text: render_response_format(request.response_format())?,
         tool_choice: if tools.is_empty() { None } else { Some("auto") },
         tools,
@@ -70,11 +90,37 @@ pub(crate) fn render_responses_request_with_prompt_cache_key(
     })
 }
 
-fn render_role(role: ModelMessageRole) -> &'static str {
-    match role {
-        ModelMessageRole::System => "system",
-        ModelMessageRole::User => "user",
-        ModelMessageRole::Assistant => "assistant",
+fn extract_leading_system_instructions(
+    input: &[ModelInputItem],
+) -> (Option<String>, &[ModelInputItem]) {
+    let mut leading_texts = Vec::new();
+    let mut leading_count = 0;
+    for item in input {
+        match item {
+            ModelInputItem::Message(message)
+                if message.role() == ModelMessageRole::System
+                    && !message.content().has_images() =>
+            {
+                let text = message.content().as_text();
+                if !text.is_empty() {
+                    leading_texts.push(text);
+                }
+                leading_count += 1;
+            }
+            _ => break,
+        }
+    }
+
+    let instructions = (!leading_texts.is_empty()).then(|| leading_texts.join("\n\n"));
+    (instructions, &input[leading_count..])
+}
+
+fn render_role(role: ModelMessageRole, wire_mode: ResponsesWireMode) -> &'static str {
+    match (role, wire_mode) {
+        (ModelMessageRole::System, ResponsesWireMode::Standard) => "system",
+        (ModelMessageRole::System, ResponsesWireMode::ChatGptPlan) => "developer",
+        (ModelMessageRole::User, _) => "user",
+        (ModelMessageRole::Assistant, _) => "assistant",
     }
 }
 
@@ -132,6 +178,7 @@ struct RenderedToolContinuation<'a> {
 
 fn render_input_items<'a>(
     input: &'a [ModelInputItem],
+    wire_mode: ResponsesWireMode,
 ) -> Result<Vec<ResponsesInputItem<'a>>, OpenAiProviderError> {
     let mut rendered = Vec::with_capacity(input.len());
     let mut index = 0;
@@ -139,7 +186,7 @@ fn render_input_items<'a>(
         match &input[index] {
             ModelInputItem::Message(message) if message.content().has_images() => {
                 rendered.push(ResponsesInputItem::message_content(
-                    render_role(message.role()),
+                    render_role(message.role(), wire_mode),
                     message
                         .content()
                         .parts()
@@ -158,7 +205,7 @@ fn render_input_items<'a>(
             }
             ModelInputItem::Message(message) => {
                 rendered.push(ResponsesInputItem::message(
-                    render_role(message.role()),
+                    render_role(message.role(), wire_mode),
                     message.content().as_text(),
                 ));
                 index += 1;

@@ -2,6 +2,7 @@
 
 use crate::{
     OpenAiProviderError,
+    siwc_error::{format_stream_error_message, siwc_error_kind},
     wire::{
         ResponsesIncompleteDetails, ResponsesOutputContent, ResponsesOutputItem, ResponsesResponse,
         ResponsesStreamEvent, ResponsesStreamOutputItem, ResponsesUsage,
@@ -11,8 +12,7 @@ use merry_core::ToolName;
 use merry_llm::{
     FinishDetail, FinishReason, ModelEvent, ModelOutput, ModelOutputProgress, ModelResponse,
     ModelToolCall, ModelToolCallId, OutputProgressTracker, ProviderErrorKind, StreamOutputKind,
-    ToolArguments, Usage,
-    provider_support::{bounded_provider_error_message, bounded_provider_metadata},
+    ToolArguments, Usage, provider_support::bounded_provider_metadata,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -389,8 +389,11 @@ impl ResponsesStreamParser {
     }
 }
 
-/// Only explicit transient codes opt into the caller's bounded retry policy.
+/// Maps explicit stream error codes (including SIWC codes) to provider-neutral categories.
 fn responses_stream_error_kind(code: Option<&str>) -> ProviderErrorKind {
+    if let Some(kind) = siwc_error_kind(code) {
+        return kind;
+    }
     match code {
         // Responses emits this event when the provider cannot currently serve
         // the request. Normalize it so the runtime's bounded retry policy can
@@ -407,13 +410,11 @@ fn responses_stream_error(
     message: Option<&str>,
     kind: ProviderErrorKind,
 ) -> OpenAiProviderError {
-    let code = code
+    let bounded_code = code
         .and_then(bounded_provider_metadata)
         .unwrap_or_else(|| "unknown".to_owned());
-    let message = message
-        .and_then(bounded_provider_error_message)
-        .unwrap_or_else(|| "provider returned stream error".to_owned());
-    let reason = format!("Responses stream error {code}: {message}");
+    let formatted_message = format_stream_error_message(code, message);
+    let reason = format!("Responses stream error {bounded_code}: {formatted_message}");
     match kind {
         ProviderErrorKind::Protocol => OpenAiProviderError::protocol(reason),
         kind => OpenAiProviderError::provider(kind, reason),

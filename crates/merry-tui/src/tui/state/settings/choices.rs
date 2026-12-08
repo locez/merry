@@ -148,9 +148,10 @@ impl TuiState {
             ),
             SettingItem::ServiceTier => {
                 let provider = self.current_provider_alias()?;
-                if self.settings_defaults.provider_kind(Some(provider))
-                    == Some(ConfiguredProviderKind::Anthropic)
-                {
+                if matches!(
+                    self.settings_defaults.provider_kind(Some(provider)),
+                    Some(ConfiguredProviderKind::Anthropic | ConfiguredProviderKind::ChatGptPlan)
+                ) {
                     return None;
                 }
                 let current = self.preferences.service_tier_for_provider(provider);
