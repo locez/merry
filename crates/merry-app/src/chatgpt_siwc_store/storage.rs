@@ -116,6 +116,7 @@ pub struct SiwcCommitOutcome {
     pub email: Option<String>,
     pub subject_prefix: String,
     pub client_id_prefix: String,
+    pub has_plan_usage_scope: bool,
     pub expires_at_unix_secs: u64,
 }
 

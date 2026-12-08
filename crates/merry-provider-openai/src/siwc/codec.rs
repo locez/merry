@@ -104,6 +104,7 @@ pub(super) fn parse_callback_query(query: &str) -> Result<LoopbackCallbackParams
             "code" => assign_once(&mut params.code, value, "code")?,
             "state" => assign_once(&mut params.state, value, "state")?,
             "client_id" => assign_once(&mut params.client_id, value, "client_id")?,
+            "scope" => assign_once(&mut params.scope, value, "scope")?,
             "error" => assign_once(&mut params.error, value, "error")?,
             "error_description" => {
                 assign_once(&mut params.error_description, value, "error_description")?;
@@ -216,15 +217,19 @@ pub(super) fn validate_opaque_secret_token(token: &str) -> Result<(), SiwcError>
     Ok(())
 }
 
-pub(super) fn resolve_granted_scopes(scope: &str) -> Result<Vec<String>, SiwcError> {
+pub(super) fn parse_scope_list(scope: &str) -> Result<Vec<String>, SiwcError> {
     if scope.chars().any(char::is_control) {
         return Err(SiwcError::MalformedTokenResponse);
     }
-    let scopes = scope
-        .split(' ')
+    Ok(scope
+        .split([' ', '+'])
         .filter(|part| !part.is_empty())
         .map(ToOwned::to_owned)
-        .collect::<Vec<_>>();
+        .collect())
+}
+
+pub(super) fn resolve_granted_scopes(scope: &str) -> Result<Vec<String>, SiwcError> {
+    let scopes = parse_scope_list(scope)?;
     if !scopes.iter().any(|item| item == PLAN_USAGE_SCOPE) {
         return Err(SiwcError::MissingPlanUsageScope);
     }

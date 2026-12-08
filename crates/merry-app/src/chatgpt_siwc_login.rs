@@ -219,8 +219,10 @@ impl ChatGptSiwcLoginSession {
         // Step 6: Commit session atomically to `chatgpt-siwc.json`.
         let commit = self.store.commit_login(&exchanged).await?;
 
-        // Step 7: Best-effort 10s `GET /v1/models`, upsert `[providers.chatgpt]`,
-        // persist ordered model cache, and auto-activate if no provider is active.
+        // Step 7: When plan usage scope was granted, run best-effort 10s `GET /v1/models`,
+        // upsert `[providers.chatgpt]`, persist ordered model cache, and auto-activate if no
+        // provider is active. When only identity scopes were granted (e.g. ChatGPT Free or
+        // declined plan usage), retain the verified sign-in without enabling inference.
         let alias_str = self
             .options
             .alias
@@ -229,6 +231,23 @@ impl ChatGptSiwcLoginSession {
         let alias = ProviderAlias::new(&alias_str)
             .map_err(|error| SiwcLoginError::Provisioning(error.to_string()))?;
         let mut warnings = Vec::new();
+        if !commit.has_plan_usage_scope {
+            warnings.push(
+                "ChatGPT sign-in succeeded, but plan usage scope (`chatgpt.tokens.use.direct`) \
+                 was not granted (requires an eligible ChatGPT Plus/Pro/Team plan); \
+                 inference cannot use this ChatGPT plan."
+                    .to_owned(),
+            );
+            return Ok(SiwcLoginOutcome {
+                alias: alias.as_str().to_owned(),
+                commit,
+                discovered_catalog: None,
+                default_model: None,
+                providers_toml_read_only: false,
+                activated_default_provider: false,
+                warnings,
+            });
+        }
         let discovered_catalog = best_effort_discover_models(
             &self.store,
             alias.as_str(),

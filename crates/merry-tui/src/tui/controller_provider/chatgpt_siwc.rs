@@ -394,6 +394,13 @@ pub(in crate::tui) async fn handle_live_siwc_event(
                         state.finish_chatgpt_login();
                         return Ok(());
                     };
+                    if !outcome.commit.has_plan_usage_scope {
+                        state.finish_chatgpt_login();
+                        let items = provider_list_items(management, state).await?;
+                        state.open_provider_manager(items);
+                        state.set_provider_form_notice(Some(format_login_success_notice(&outcome)));
+                        return Ok(());
+                    }
                     if let Err(error) = management.reload() {
                         state.finish_chatgpt_login();
                         state.set_provider_form_notice(Some(format!(
@@ -524,6 +531,13 @@ pub(in crate::tui) async fn handle_setup_siwc_event(
             siwc_flow.cancel();
             match result {
                 Ok(outcome) => {
+                    if !outcome.commit.has_plan_usage_scope {
+                        state.finish_chatgpt_login();
+                        let items = provider_list_items(management, state).await?;
+                        state.open_provider_manager(items);
+                        state.set_provider_form_notice(Some(format_login_success_notice(&outcome)));
+                        return Ok(None);
+                    }
                     management.reload().map_err(unexpected)?;
                     preferences.provider = Some(outcome.alias.clone());
                     if let Some(model) = outcome.default_model.as_deref() {

@@ -3,9 +3,10 @@
 
 pub use super::codec::{parse_manual_callback_url, rfc3986_encode};
 use super::{
-    DYNAMIC_AGENT_CLIENT_ID, PLAN_USAGE_SCOPES, SiwcClientConfig, SiwcClientMode, SiwcError,
+    DYNAMIC_AGENT_CLIENT_ID, PLAN_USAGE_SCOPE, PLAN_USAGE_SCOPES, SiwcClientConfig, SiwcClientMode,
+    SiwcError,
     codec::{
-        SendFormError, encode_form_pairs, map_token_http_error, random_base64url,
+        SendFormError, encode_form_pairs, map_token_http_error, parse_scope_list, random_base64url,
         read_bounded_bytes, resolve_granted_scopes, sanitize_diagnostic_text, send_cancellable,
         send_token_form, sleep_cancellable, validate_access_token, validate_loopback_redirect_uri,
         validate_opaque_secret_token,
@@ -147,6 +148,7 @@ pub struct LoopbackCallbackParams {
     pub code: Option<String>,
     pub state: Option<String>,
     pub client_id: Option<String>,
+    pub scope: Option<String>,
     pub error: Option<String>,
     pub error_description: Option<String>,
 }
@@ -157,6 +159,7 @@ impl fmt::Debug for LoopbackCallbackParams {
             .field("code", &self.code.as_ref().map(|_| "<redacted>"))
             .field("state", &self.state.as_ref().map(|_| "<redacted>"))
             .field("client_id", &self.client_id)
+            .field("scope", &self.scope)
             .field("error", &self.error)
             .field("error_description", &self.error_description)
             .finish()
@@ -168,6 +171,7 @@ impl fmt::Debug for LoopbackCallbackParams {
 pub struct ValidatedCallback {
     code: String,
     client_id: String,
+    callback_scopes: Option<Vec<String>>,
 }
 
 impl ValidatedCallback {
@@ -176,6 +180,12 @@ impl ValidatedCallback {
     pub fn client_id(&self) -> &str {
         &self.client_id
     }
+
+    /// Returns the scopes echoed by the authorization callback, when present.
+    #[must_use]
+    pub fn callback_scopes(&self) -> Option<&[String]> {
+        self.callback_scopes.as_deref()
+    }
 }
 
 impl fmt::Debug for ValidatedCallback {
@@ -183,6 +193,7 @@ impl fmt::Debug for ValidatedCallback {
         f.debug_struct("ValidatedCallback")
             .field("code", &"<redacted>")
             .field("client_id", &self.client_id)
+            .field("callback_scopes", &self.callback_scopes)
             .finish()
     }
 }
@@ -197,6 +208,16 @@ pub struct TokenExchangeOutput {
     pub expires_at_unix_secs: u64,
     pub granted_scopes: Vec<String>,
     pub claims: VerifiedIdTokenClaims,
+}
+
+impl TokenExchangeOutput {
+    /// Returns `true` when the granted scope set authorizes direct ChatGPT plan usage.
+    #[must_use]
+    pub fn has_plan_usage_scope(&self) -> bool {
+        self.granted_scopes
+            .iter()
+            .any(|scope| scope == PLAN_USAGE_SCOPE)
+    }
 }
 
 impl fmt::Debug for TokenExchangeOutput {
@@ -510,14 +531,29 @@ impl SiwcOAuthClient {
             }
         };
 
+        let callback_scopes = params
+            .scope
+            .as_deref()
+            .map(|raw| {
+                parse_scope_list(raw).map_err(|_| SiwcError::InvalidCallback {
+                    reason: "callback `scope` parameter contains invalid characters".to_owned(),
+                })
+            })
+            .transpose()?;
+
         Ok(ValidatedCallback {
             code: code.to_owned(),
             client_id,
+            callback_scopes,
         })
     }
 
     /// Exchanges a validated authorization code for tokens and immediately
     /// verifies the returned `id_token` via RS256 JWKS before returning.
+    ///
+    /// Identity sign-in succeeds even when ChatGPT plan usage scope
+    /// (`chatgpt.tokens.use.direct`) was not granted; callers inspect
+    /// [`TokenExchangeOutput::has_plan_usage_scope`] before enabling inference.
     pub async fn exchange_code(
         &self,
         discovery: &OidcDiscovery,
@@ -526,14 +562,22 @@ impl SiwcOAuthClient {
         cancel: &CancellationToken,
     ) -> Result<TokenExchangeOutput, SiwcError> {
         self.ensure_discovery_matches_issuer(discovery)?;
-        let form = encode_form_pairs(&[
+        let include_resource = callback.callback_scopes.as_deref().is_none_or(|scopes| {
+            scopes
+                .iter()
+                .any(|scope| scope == PLAN_USAGE_SCOPE || scope == "resource.invoke")
+        });
+        let mut pairs: Vec<(&str, &str)> = vec![
             ("grant_type", "authorization_code"),
             ("client_id", &callback.client_id),
             ("code", &callback.code),
             ("code_verifier", &pending.code_verifier),
             ("redirect_uri", &pending.redirect_uri),
-            ("resource", self.config.resource()),
-        ]);
+        ];
+        if include_resource {
+            pairs.push(("resource", self.config.resource()));
+        }
+        let form = encode_form_pairs(&pairs);
 
         // One-time `code`: retry at most once ONLY on pre-send `is_connect()` error.
         let response =
@@ -550,7 +594,22 @@ impl SiwcOAuthClient {
 
         let status = response.status();
         if !status.is_success() {
-            return Err(map_token_http_error(status, response, cancel, false).await);
+            let mut err = map_token_http_error(status, response, cancel, false).await;
+            if let SiwcError::InvalidGrant {
+                ref mut description,
+                ..
+            } = err
+            {
+                let scope_note = match callback.callback_scopes.as_deref() {
+                    Some(scopes) => format!("callback_scopes={}", scopes.join(",")),
+                    None => "callback_scopes=omitted".to_owned(),
+                };
+                *description = Some(match description.take() {
+                    Some(existing) => format!("{existing}; {scope_note}"),
+                    None => scope_note,
+                });
+            }
+            return Err(err);
         }
 
         let body = read_bounded_bytes(response, MAX_TOKEN_SUCCESS_BODY_BYTES, cancel, |msg| {
@@ -567,11 +626,13 @@ impl SiwcOAuthClient {
         }
 
         let granted_scopes = match parsed.scope.as_deref() {
-            Some(scope_str) => resolve_granted_scopes(scope_str)?,
-            None => PLAN_USAGE_SCOPES
-                .iter()
-                .map(|value| (*value).to_owned())
-                .collect(),
+            Some(scope_str) => parse_scope_list(scope_str)?,
+            None => callback.callback_scopes.clone().unwrap_or_else(|| {
+                PLAN_USAGE_SCOPES
+                    .iter()
+                    .map(|value| (*value).to_owned())
+                    .collect()
+            }),
         };
         let jwks = self.fetch_jwks(&discovery.jwks_uri, cancel).await?;
         let claims = verify_id_token(

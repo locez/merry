@@ -728,16 +728,26 @@ async fn oauth_full_flow_scope_checks_redaction_redirects_and_retries() {
                 code: Some("missing-scope-code".to_owned()),
                 state: Some(pending.state().to_owned()),
                 client_id: Some("oaiapp_dyn".to_owned()),
+                scope: Some("openid profile email".to_owned()),
                 ..Default::default()
             },
         )
         .expect("cb");
-    assert!(matches!(
-        client
-            .exchange_code(&discovery, &pending, &missing_scope_cb, &cancel)
-            .await,
-        Err(SiwcError::MissingPlanUsageScope)
-    ));
+    assert_eq!(
+        missing_scope_cb.callback_scopes(),
+        Some(
+            &[
+                "openid".to_owned(),
+                "profile".to_owned(),
+                "email".to_owned()
+            ][..]
+        )
+    );
+    let identity_only = client
+        .exchange_code(&discovery, &pending, &missing_scope_cb, &cancel)
+        .await
+        .expect("identity-only sign-in succeeds without plan usage scope");
+    assert!(!identity_only.has_plan_usage_scope());
 
     // 302 redirect rejected by Policy::none()
     let redir_cb = client

@@ -311,11 +311,13 @@ impl ChatGptSiwcStore {
             }
             write_document_sync(&store_path, &doc)?;
 
+            let has_plan_usage_scope = output.has_plan_usage_scope();
             Ok::<SiwcCommitOutcome, SiwcStoreError>(SiwcCommitOutcome {
                 registration_id: reg_id,
                 email: output.claims.email,
                 subject_prefix: redact_prefix(&output.claims.subject, 12),
                 client_id_prefix: redact_prefix(&output.client_id, 14),
+                has_plan_usage_scope,
                 expires_at_unix_secs: output.expires_at_unix_secs,
             })
         })

@@ -287,9 +287,26 @@ where
         .email
         .as_deref()
         .unwrap_or(outcome.commit.subject_prefix.as_str());
+    let plan_scope_line = if outcome.commit.has_plan_usage_scope {
+        "Plan scope:    granted (chatgpt.tokens.use.direct)"
+    } else {
+        "Plan scope:    not granted (identity sign-in only; Plus/Pro/Team required for inference)"
+    };
     let model_line = match outcome.default_model.as_deref() {
         Some(model) => format!("Default model: {model}"),
+        None if !outcome.commit.has_plan_usage_scope => {
+            "Default model: (plan usage not enabled)".to_owned()
+        }
         None => "Default model: (not set — pass --model or choose one in /providers)".to_owned(),
+    };
+    let next_steps = if outcome.commit.has_plan_usage_scope {
+        format!(
+            "Next steps:    run `merry` or `merry run --provider {} \"<task>\"`",
+            outcome.alias
+        )
+    } else {
+        "Next steps:    run `merry auth status` to inspect sign-in state, or configure an API-key provider"
+            .to_owned()
     };
     write_line(
         stdout,
@@ -297,10 +314,11 @@ where
             "Signed in to ChatGPT\n\
              Account:       {account}\n\
              Client ID:     {}\n\
+             {plan_scope_line}\n\
              Provider:      {} (type = \"chatgpt-plan\")\n\
              {model_line}\n\
-             Next steps:    run `merry` or `merry run --provider {} \"<task>\"`\n",
-            outcome.commit.client_id_prefix, outcome.alias, outcome.alias
+             {next_steps}\n",
+            outcome.commit.client_id_prefix, outcome.alias
         ),
     )
     .await?;
