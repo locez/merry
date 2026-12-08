@@ -1,0 +1,218 @@
+//! Mouse-wheel scrolling translation for overlays, docks, and timeline.
+
+use crate::tui::{
+    controller::{ControllerEffect, cockpit_rects},
+    overlay::Overlay,
+    state::TuiState,
+};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::layout::{Position, Rect, Size};
+
+pub(crate) fn handle_mouse_scroll_up(
+    position: Position,
+    terminal_size: Size,
+    state: &mut TuiState,
+) -> ControllerEffect {
+    handle_mouse_scroll_up_by(position, terminal_size, state.mouse_scroll_lines(), state)
+}
+
+pub(crate) fn handle_mouse_scroll_down(
+    position: Position,
+    terminal_size: Size,
+    state: &mut TuiState,
+) -> ControllerEffect {
+    handle_mouse_scroll_down_by(position, terminal_size, state.mouse_scroll_lines(), state)
+}
+
+pub(crate) fn handle_mouse_scroll_up_by(
+    position: Position,
+    terminal_size: Size,
+    lines: usize,
+    state: &mut TuiState,
+) -> ControllerEffect {
+    handle_mouse_scroll_by(position, terminal_size, lines, true, state)
+}
+
+pub(crate) fn handle_mouse_scroll_down_by(
+    position: Position,
+    terminal_size: Size,
+    lines: usize,
+    state: &mut TuiState,
+) -> ControllerEffect {
+    handle_mouse_scroll_by(position, terminal_size, lines, false, state)
+}
+
+fn handle_mouse_scroll_by(
+    position: Position,
+    terminal_size: Size,
+    lines: usize,
+    up: bool,
+    state: &mut TuiState,
+) -> ControllerEffect {
+    let effect = handle_mouse_scroll_by_inner(position, terminal_size, lines, up, state);
+    state.note_timeline_review_activity();
+    effect
+}
+
+fn handle_mouse_scroll_by_inner(
+    position: Position,
+    terminal_size: Size,
+    lines: usize,
+    up: bool,
+    state: &mut TuiState,
+) -> ControllerEffect {
+    let lines = lines.max(1);
+    state.clear_text_selection();
+    state.clear_all_hovered_links();
+    if matches!(state.overlay(), Some(Overlay::CommandDetails(_))) {
+        let area = Rect::new(0, 0, terminal_size.width, terminal_size.height);
+        return crate::tui::command_details::handle_mouse_scroll(state, area, position, up);
+    }
+    if matches!(state.overlay(), Some(Overlay::PlanView(_))) {
+        let area = Rect::new(0, 0, terminal_size.width, terminal_size.height);
+        return crate::tui::plan_view::handle_mouse_scroll(state, area, position, up, lines);
+    }
+    if let Some(Overlay::SessionPicker(picker)) = state.overlay_mut() {
+        let area = Rect::new(0, 0, terminal_size.width, terminal_size.height);
+        let (is_compact, max_scroll) = crate::tui::session_picker::session_picker_viewport_metrics(
+            area,
+            picker,
+            crate::tui::session_list::now_unix_ms(),
+        );
+        picker.sync_viewport(is_compact, max_scroll);
+        if crate::tui::session_picker::session_picker_is_detail_pane(area, picker, position) {
+            let delta = (lines.min(usize::from(u16::MAX)) as u16).max(1);
+            if up {
+                picker.scroll_preview_up(delta);
+            } else {
+                picker.scroll_preview_down(delta);
+            }
+            return ControllerEffect::None;
+        }
+        let command = if up {
+            picker.scroll_up()
+        } else {
+            picker.scroll_down()
+        };
+        return super::input::session_picker_command_effect(command, state);
+    }
+    if scroll_active_overlay(state, up, lines) || state.overlay().is_some() {
+        return ControllerEffect::None;
+    }
+    if state.history_search_active() {
+        if up {
+            state.newer_history_search();
+        } else {
+            state.begin_or_older_history_search();
+        }
+        return ControllerEffect::None;
+    }
+    let dock_delta = if up { -1 } else { 1 };
+    if scroll_task_dock_at(position, terminal_size, state, dock_delta)
+        || scroll_todo_dock_at(position, terminal_size, state, dock_delta)
+    {
+        return ControllerEffect::None;
+    }
+    if up {
+        match state.scroll_timeline_up_and_maybe_load_archive(lines) {
+            Some(segment) => ControllerEffect::LoadArchiveSegment(segment),
+            None => ControllerEffect::None,
+        }
+    } else {
+        state.scroll_timeline_down_by(lines);
+        ControllerEffect::None
+    }
+}
+
+fn scroll_active_overlay(state: &mut TuiState, up: bool, lines: usize) -> bool {
+    let extra_permission_items = state.managed_permission_item_count();
+    let Some(overlay) = state.overlay_mut() else {
+        return false;
+    };
+    match overlay {
+        Overlay::PermissionReview(review) => {
+            let step = u16::try_from(lines).unwrap_or(u16::MAX).max(1);
+            if up {
+                review.scroll_up(step);
+            } else {
+                review.scroll_down(step);
+            }
+            true
+        }
+        Overlay::SubagentInspect(takeover) => {
+            let step = lines.max(1);
+            if up {
+                takeover.scroll_up(step);
+            } else {
+                takeover.scroll_down(step);
+            }
+            true
+        }
+        Overlay::BackgroundTaskInspect(inspector) => {
+            let step = lines.max(1);
+            if up {
+                inspector.scroll_up(step);
+            } else {
+                inspector.scroll_down(step, inspector.last_max_scroll());
+            }
+            true
+        }
+        Overlay::CommandPalette(_)
+        | Overlay::Settings(_)
+        | Overlay::Skills(_)
+        | Overlay::ProviderManager(_)
+        | Overlay::ModelPicker(_)
+        | Overlay::ReasoningPicker(_) => {
+            let key = if up { KeyCode::Up } else { KeyCode::Down };
+            let _ = overlay.handle_key_with_permission_count(
+                KeyEvent::new(key, KeyModifiers::NONE),
+                extra_permission_items,
+            );
+            true
+        }
+        _ => false,
+    }
+}
+
+fn scroll_task_dock_at(
+    position: Position,
+    terminal_size: Size,
+    state: &mut TuiState,
+    delta: isize,
+) -> bool {
+    if !state.task_dock().is_expanded() {
+        return false;
+    }
+    let rects = cockpit_rects(terminal_size, state);
+    let dock_rect = crate::tui::render::timeline_task_dock_rect(state, rects.timeline);
+    if !dock_rect.contains(position) {
+        return false;
+    }
+    let visible_rows = usize::from(dock_rect.height.saturating_sub(2))
+        .clamp(1, crate::tui::task_dock::MAX_DOCK_VISIBLE_ROWS);
+    let total_items = state.task_dock().entries(state.subagents()).len();
+    state
+        .task_dock_mut()
+        .scroll_by(delta, total_items, visible_rows);
+    true
+}
+
+fn scroll_todo_dock_at(
+    position: Position,
+    terminal_size: Size,
+    state: &mut TuiState,
+    delta: isize,
+) -> bool {
+    if !state.todo_dock().is_expanded() {
+        return false;
+    }
+    let rects = cockpit_rects(terminal_size, state);
+    let dock_rect = crate::tui::render::timeline_todo_dock_rect(state, rects.timeline);
+    if !dock_rect.contains(position) {
+        return false;
+    }
+    let visible_rows = usize::from(dock_rect.height.saturating_sub(2))
+        .clamp(1, crate::tui::todo_dock::MAX_TODO_VISIBLE_ROWS);
+    state.todo_dock_mut().scroll_by(delta, visible_rows);
+    true
+}

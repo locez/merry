@@ -1,19 +1,22 @@
 //! First-run TUI provider setup wizard when no default provider/model is configured.
 
+use super::controller_provider::chatgpt_siwc::{ChatGptSiwcFlow, handle_setup_siwc_event};
 use super::{
     controller::{self, ModelDiscoveryCompletion, ModelDiscoveryKind},
     controller_provider::{
         format_connection_test_result, load_form_seed_models, map_management_discovery_error,
-        model_list_items, provider_list_items, seed_model_items,
+        model_list_items, provider_list_items, provider_workbench_pointer_action, seed_model_items,
     },
     overlay,
     preferences::{TuiPreferences, TuiPreferencesStore},
     provider_overlay::{
         ModelPickerOverlay, ModelPickerTarget, ProviderDraftMode, ProviderOverlayAction,
     },
+    provider_render::provider_manager_pointer,
     render,
     state::TuiState,
     terminal::{self, TerminalSession},
+    text_interaction::MouseInput,
 };
 use crate::{
     cli_error::{CliError, unexpected},
@@ -109,304 +112,460 @@ pub(super) async fn run_provider_setup(
     preferences_store: &TuiPreferencesStore,
     mut preferences: TuiPreferences,
 ) -> Result<Option<TuiPreferences>, CliError> {
-    open_setup_provider_manager(state, provider_management)?;
+    open_setup_provider_manager(state, provider_management).await?;
     let (discovery_tx, mut discovery_rx) = mpsc::channel(4);
     let mut discovery = SetupDiscoveryState::new(discovery_tx);
+    let mut siwc_flow = ChatGptSiwcFlow::new();
 
-    loop {
-        terminal
-            .draw(|frame| render::render(frame, state))
-            .map_err(unexpected)?;
-        tokio::select! {
-            Some(result) = discovery.tasks.join_next(), if !discovery.tasks.is_empty() => {
-                result.map_err(unexpected)?;
-            }
-            event = terminal.next_event() => {
-                let Some(event) = event.map_err(unexpected)? else {
-                    return Ok(None);
-                };
-                match event {
-                    terminal::TerminalEvent::Key(key) => {
-                        if key.code == KeyCode::Char('q')
-                            && key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL)
-                        {
-                            return Ok(None);
-                        }
-                        let result = state
-                            .overlay_mut()
-                            .expect("provider setup always owns an overlay")
-                            .handle_key(key);
-                        let action = match result {
-                            overlay::OverlayKeyResult::Close => return Ok(None),
-                            overlay::OverlayKeyResult::Back => {
-                                state.back_overlay();
-                                if state.overlay().is_none() {
-                                    return Ok(None);
+    let result: Result<Option<TuiPreferences>, CliError> = async {
+        loop {
+            terminal
+                .draw(|frame| render::render(frame, state))
+                .map_err(unexpected)?;
+            tokio::select! {
+                Some(result) = discovery.tasks.join_next(), if !discovery.tasks.is_empty() => {
+                    result.map_err(unexpected)?;
+                }
+                Some(siwc_event) = siwc_flow.next_event(), if cfg!(feature = "chatgpt-siwc") => {
+                    if let Some(done) = handle_setup_siwc_event(
+                        siwc_event,
+                        &mut siwc_flow,
+                        provider_management,
+                        state,
+                        preferences_store,
+                        &mut preferences,
+                    )
+                    .await?
+                    {
+                        return Ok(Some(done));
+                    }
+                }
+                event = terminal.next_event() => {
+                    let Some(event) = event.map_err(unexpected)? else {
+                        return Ok(None);
+                    };
+                    let pending_action = match event {
+                        terminal::TerminalEvent::Key(key) => {
+                            if key.code == KeyCode::Char('q')
+                                && key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL)
+                            {
+                                return Ok(None);
+                            }
+                            let result = state
+                                .overlay_mut()
+                                .expect("provider setup always owns an overlay")
+                                .handle_key(key);
+                            match result {
+                                overlay::OverlayKeyResult::Close => return Ok(None),
+                                overlay::OverlayKeyResult::Back => {
+                                    state.back_overlay();
+                                    if state.overlay().is_none() {
+                                        return Ok(None);
+                                    }
+                                    None
                                 }
+                                overlay::OverlayKeyResult::Provider(action) => Some(action),
+                                _ => None,
+                            }
+                        }
+                        terminal::TerminalEvent::Mouse(MouseInput::Down(position)) => {
+                            let size = terminal.size().map_err(unexpected)?;
+                            let area = ratatui::layout::Rect::new(0, 0, size.width, size.height);
+                            let pointer = match state.overlay() {
+                                Some(overlay::Overlay::ProviderManager(manager)) => {
+                                    provider_manager_pointer(area, manager, position)
+                                }
+                                _ => None,
+                            };
+                            pointer.map(|pointer| {
+                                let action = provider_workbench_pointer_action(pointer, state);
+                                if action == ProviderOverlayAction::Back {
+                                    state.back_overlay();
+                                }
+                                action
+                            })
+                        }
+                        terminal::TerminalEvent::Paste(text) => {
+                            state.insert_overlay_paste(&text);
+                            None
+                        }
+                        terminal::TerminalEvent::Resize
+                        | terminal::TerminalEvent::Mouse(_)
+                        | terminal::TerminalEvent::MouseScrollUp(_)
+                        | terminal::TerminalEvent::MouseScrollDown(_) => None,
+                    };
+                    if state.overlay().is_none() {
+                        return Ok(None);
+                    }
+                    let Some(action) = pending_action else {
+                        continue;
+                    };
+                    match action {
+                        ProviderOverlayAction::Consumed | ProviderOverlayAction::Back => {}
+                        ProviderOverlayAction::OpenProviderManager => {
+                            discovery.cancel();
+                            open_setup_provider_manager(state, provider_management).await?;
+                        }
+                        ProviderOverlayAction::OpenModelPicker(alias)
+                        | ProviderOverlayAction::RefreshModels(alias) => {
+                            open_setup_model_picker(
+                                state,
+                                provider_management,
+                                &alias,
+                                &mut discovery,
+                            )
+                            .await?;
+                        }
+                        ProviderOverlayAction::CopyApiKey => {
+                            copy_setup_api_key(terminal, state, provider_management).await;
+                        }
+                        ProviderOverlayAction::DiscoverFormModels {
+                            original_alias,
+                            values,
+                        } => {
+                            discovery.cancel();
+                            let draft = match controller::provider_discovery_draft(
+                                original_alias.as_deref(),
+                                &values,
+                            ) {
+                                Ok(draft) => draft,
+                                Err(error) => {
+                                    state.set_provider_overlay_error(error.to_string());
+                                    continue;
+                                }
+                            };
+                            let alias = draft.alias().as_str().to_owned();
+                            let is_anthropic = values.kind == ConfiguredProviderKind::Anthropic;
+                            let initial_models = load_form_seed_models(
+                                provider_management,
+                                original_alias.as_deref(),
+                                &values,
+                            )
+                            .await?;
+                            if !state.open_provider_form_model_picker(
+                                alias.clone(),
+                                values.display_name.clone(),
+                                initial_models,
+                            ) {
+                                state.set_provider_overlay_error(
+                                    "provider form is no longer available for model discovery"
+                                        .to_owned(),
+                                );
                                 continue;
                             }
-                            overlay::OverlayKeyResult::Provider(action) => action,
-                            _ => ProviderOverlayAction::Consumed,
-                        };
-                        match action {
-                            ProviderOverlayAction::Consumed | ProviderOverlayAction::Back => {}
-                            ProviderOverlayAction::OpenProviderManager => {
-                                discovery.cancel();
-                                open_setup_provider_manager(state, provider_management)?;
-                            }
-                            ProviderOverlayAction::OpenModelPicker(alias)
-                            | ProviderOverlayAction::RefreshModels(alias) => {
-                                open_setup_model_picker(
-                                    state,
-                                    provider_management,
-                                    &alias,
-                                    &mut discovery,
-                                )
-                                .await?;
-                            }
-                            ProviderOverlayAction::CopyApiKey => {
-                                copy_setup_api_key(terminal, state, provider_management).await;
-                            }
-                            ProviderOverlayAction::DiscoverFormModels {
-                                original_alias,
-                                values,
-                            } => {
-                                discovery.cancel();
-                                let draft = match controller::provider_discovery_draft(
-                                    original_alias.as_deref(),
-                                    &values,
-                                ) {
-                                    Ok(draft) => draft,
-                                    Err(error) => {
-                                        state.set_provider_overlay_error(error.to_string());
-                                        continue;
-                                    }
-                                };
-                                let alias = draft.alias().as_str().to_owned();
-                                let is_anthropic = values.kind == ConfiguredProviderKind::Anthropic;
-                                let initial_models = load_form_seed_models(
-                                    provider_management,
-                                    original_alias.as_deref(),
-                                    &values,
-                                )
-                                .await?;
-                                if !state.open_provider_form_model_picker(
-                                    alias.clone(),
-                                    values.display_name.clone(),
-                                    initial_models,
-                                ) {
-                                    state.set_provider_overlay_error(
-                                        "provider form is no longer available for model discovery"
-                                            .to_owned(),
-                                    );
-                                    continue;
-                                }
-                                spawn_setup_form_discovery(
-                                    provider_management.clone(),
-                                    alias,
-                                    is_anthropic,
-                                    draft,
-                                    &mut discovery,
-                                );
-                            }
-                            ProviderOverlayAction::TestConnection {
-                                original_alias,
-                                values,
-                            } => {
-                                let draft = match controller::provider_discovery_draft(
-                                    original_alias.as_deref(),
-                                    &values,
-                                ) {
-                                    Ok(draft) => draft,
-                                    Err(error) => {
-                                        state.set_provider_form_notice(Some(format!("✗ {error}")));
-                                        continue;
-                                    }
-                                };
-                                let is_anthropic = values.kind == ConfiguredProviderKind::Anthropic;
-                                let (generation, token, tx) = discovery.begin();
-                                let service = provider_management.clone();
-                                discovery.tasks.spawn(async move {
-                                    let notice = format_connection_test_result(
-                                        service.discover_from_draft(draft, token).await,
-                                        is_anthropic,
-                                    );
-                                    let _ = tx
-                                        .send(ModelDiscoveryCompletion {
-                                            generation,
-                                            kind: ModelDiscoveryKind::ConnectionTest(notice),
-                                        })
-                                        .await;
-                                });
-                            }
-                            ProviderOverlayAction::RefreshFormModels => {
-                                let Some((original_alias, values)) =
-                                    state.provider_form_discovery_request()
-                                else {
-                                    state.set_provider_overlay_error(
-                                        "provider form is no longer available for model discovery"
-                                            .to_owned(),
-                                    );
-                                    continue;
-                                };
-                                let draft = match controller::provider_discovery_draft(
-                                    original_alias.as_deref(),
-                                    &values,
-                                ) {
-                                    Ok(draft) => draft,
-                                    Err(error) => {
-                                        state.set_provider_overlay_error(error.to_string());
-                                        continue;
-                                    }
-                                };
-                                let alias = draft.alias().as_str().to_owned();
-                                let is_anthropic = values.kind == ConfiguredProviderKind::Anthropic;
-                                state.mark_model_picker_loading(&alias);
-                                spawn_setup_form_discovery(
-                                    provider_management.clone(),
-                                    alias,
-                                    is_anthropic,
-                                    draft,
-                                    &mut discovery,
-                                );
-                            }
-                            ProviderOverlayAction::DeleteProvider(alias) => {
-                                let alias = ProviderAlias::new(&alias).map_err(unexpected)?;
-                                if let Err(error) = provider_management.delete_provider(&alias).await
-                                {
-                                    state.set_provider_overlay_error(error.to_string());
-                                    continue;
-                                }
-                                preferences
-                                    .clear_provider_state(alias.as_str())
-                                    .map_err(unexpected)?;
-                                let cleanup_err = preferences_store.save(&preferences).await.err();
-                                state.replace_preferences(preferences.clone());
-                                open_setup_provider_manager(state, provider_management)?;
-                                if let Some(error) = cleanup_err {
-                                    state.set_provider_overlay_error(format!(
-                                        "Provider deleted, but its saved model preference could not be removed: {error}"
-                                    ));
-                                }
-                            }
-                            ProviderOverlayAction::SaveProvider(values) => {
-                                let (alias, model, draft) =
-                                    match values.to_draft(ProviderDraftMode::Create) {
-                                        Ok(values) => values,
-                                        Err(error) => {
-                                            state.set_provider_overlay_error(error.to_string());
-                                            continue;
-                                        }
-                                    };
-                                let reasoning_effort = draft.reasoning_effort().cloned();
-                                if let Err(error) = provider_management.save_provider(draft).await {
-                                    state.set_provider_overlay_error(error.to_string());
-                                    continue;
-                                }
-                                preferences.provider = Some(alias.as_str().to_owned());
-                                preferences
-                                    .set_model_for_provider(alias.as_str(), Some(model.as_str()))
-                                    .map_err(unexpected)?;
-                                preferences
-                                    .set_reasoning_effort_for_provider(
-                                        alias.as_str(),
-                                        reasoning_effort,
-                                    )
-                                    .map_err(unexpected)?;
-                                preferences_store
-                                    .save(&preferences)
-                                    .await
-                                    .map_err(unexpected)?;
-                                return Ok(Some(preferences));
-                            }
-                            ProviderOverlayAction::UpdateProvider {
-                                original_alias,
-                                values,
-                            } => {
-                                let original_alias =
-                                    ProviderAlias::new(&original_alias).map_err(unexpected)?;
-                                let (_, _, draft) =
-                                    match values.to_draft(ProviderDraftMode::Update) {
-                                        Ok(values) => values,
-                                        Err(error) => {
-                                            state.set_provider_overlay_error(error.to_string());
-                                            continue;
-                                        }
-                                    };
-                                if let Err(error) = provider_management
-                                    .update_provider(&original_alias, draft)
-                                    .await
-                                {
-                                    state.set_provider_overlay_error(error.to_string());
-                                    continue;
-                                }
-                                open_setup_provider_manager(state, provider_management)?;
-                            }
-                            ProviderOverlayAction::SelectProvider(alias) => {
-                                let alias = ProviderAlias::new(&alias).map_err(unexpected)?;
-                                preferences.provider = Some(alias.as_str().to_owned());
-                                preferences_store
-                                    .save(&preferences)
-                                    .await
-                                    .map_err(unexpected)?;
-                                discovery.cancel();
-                                return Ok(Some(preferences));
-                            }
-                            ProviderOverlayAction::SelectModel {
+                            spawn_setup_form_discovery(
+                                provider_management.clone(),
                                 alias,
-                                model,
-                                target: ModelPickerTarget::ProviderForm,
-                            } => {
-                                discovery.cancel();
-                                let _ = alias;
-                                if !state.select_provider_form_model(&model) {
-                                    state.set_provider_overlay_error(
-                                        "provider form is no longer available for the selected model"
-                                            .to_owned(),
-                                    );
+                                is_anthropic,
+                                draft,
+                                &mut discovery,
+                            );
+                        }
+                        ProviderOverlayAction::TestConnection {
+                            original_alias,
+                            values,
+                        } => {
+                            let draft = match controller::provider_discovery_draft(
+                                original_alias.as_deref(),
+                                &values,
+                            ) {
+                                Ok(draft) => draft,
+                                Err(error) => {
+                                    state.set_provider_form_notice(Some(format!("✗ {error}")));
+                                    continue;
+                                }
+                            };
+                            let is_anthropic = values.kind == ConfiguredProviderKind::Anthropic;
+                            let (generation, token, tx) = discovery.begin();
+                            let service = provider_management.clone();
+                            discovery.tasks.spawn(async move {
+                                let notice = format_connection_test_result(
+                                    service.discover_from_draft(draft, token).await,
+                                    is_anthropic,
+                                );
+                                let _ = tx
+                                    .send(ModelDiscoveryCompletion {
+                                        generation,
+                                        kind: ModelDiscoveryKind::ConnectionTest(notice),
+                                    })
+                                    .await;
+                            });
+                        }
+                        ProviderOverlayAction::TestSavedProvider(alias) => {
+                            let alias_id = match ProviderAlias::new(&alias) {
+                                Ok(alias) => alias,
+                                Err(error) => {
+                                    state.set_provider_form_notice(Some(format!("✗ {error}")));
+                                    continue;
+                                }
+                            };
+                            let is_anthropic = provider_management
+                                .config()
+                                .and_then(|config| config.provider_profile(alias_id.as_str()).ok())
+                                .is_some_and(|profile| {
+                                    profile.kind() == ConfiguredProviderKind::Anthropic
+                                });
+                            let (generation, token, tx) = discovery.begin();
+                            let service = provider_management.clone();
+                            discovery.tasks.spawn(async move {
+                                let notice = format_connection_test_result(
+                                    service.discover_and_cache(&alias_id, token).await,
+                                    is_anthropic,
+                                );
+                                let _ = tx
+                                    .send(ModelDiscoveryCompletion {
+                                        generation,
+                                        kind: ModelDiscoveryKind::ConnectionTest(notice),
+                                    })
+                                    .await;
+                            });
+                        }
+                        ProviderOverlayAction::UpdateChatGptReasoning {
+                            alias,
+                            reasoning_effort,
+                        } => {
+                            let alias_id = ProviderAlias::new(&alias).map_err(unexpected)?;
+                            let existing_default = provider_management
+                                .editable_provider(&alias_id)
+                                .ok()
+                                .and_then(|profile| profile.default_model);
+                            if let Err(error) = provider_management
+                                .update_chatgpt_plan_settings(
+                                    &alias_id,
+                                    existing_default.as_ref(),
+                                    reasoning_effort.as_ref(),
+                                )
+                                .await
+                            {
+                                state.set_provider_form_notice(Some(format!("✗ {error}")));
+                                continue;
+                            }
+                            preferences
+                                .set_reasoning_effort_for_provider(
+                                    alias_id.as_str(),
+                                    reasoning_effort,
+                                )
+                                .map_err(unexpected)?;
+                            let _ = preferences_store.save(&preferences).await;
+                            state.replace_preferences(preferences.clone());
+                            open_setup_provider_manager(state, provider_management).await?;
+                            state.set_provider_form_notice(Some("✓ Thinking mode updated".to_owned()));
+                        }
+                        #[cfg(feature = "chatgpt-siwc")]
+                        ProviderOverlayAction::StartChatGptLogin { alias, reauth } => {
+                            discovery.cancel();
+                            match siwc_flow.start_login(provider_management, alias.clone(), reauth) {
+                                Ok(ssh_or_headless) => {
+                                    state.begin_chatgpt_login(alias, ssh_or_headless);
+                                }
+                                Err(error) => {
+                                    state.set_provider_form_notice(Some(format!(
+                                        "✗ Could not start ChatGPT sign-in: {error}"
+                                    )));
                                 }
                             }
-                            ProviderOverlayAction::SelectModel { alias, model, .. } => {
-                                let alias = ProviderAlias::new(&alias).map_err(unexpected)?;
-                                preferences.provider = Some(alias.as_str().to_owned());
-                                preferences
-                                    .set_model_for_provider(alias.as_str(), Some(&model))
-                                    .map_err(unexpected)?;
-                                preferences_store
-                                    .save(&preferences)
-                                    .await
-                                    .map_err(unexpected)?;
-                                discovery.cancel();
-                                return Ok(Some(preferences));
+                        }
+                        #[cfg(feature = "chatgpt-siwc")]
+                        ProviderOverlayAction::SubmitChatGptCallbackUrl(raw) => {
+                            match siwc_flow.submit_manual_callback_url(&raw) {
+                                Ok(()) => state.mark_chatgpt_login_completing(),
+                                Err(error) => state.set_chatgpt_login_error(Some(error)),
                             }
-                            ProviderOverlayAction::SelectReasoning { .. } => {}
                         }
-                    }
-                    terminal::TerminalEvent::Paste(text) => {
-                        state.insert_overlay_paste(&text);
-                    }
-                    terminal::TerminalEvent::Resize
-                    | terminal::TerminalEvent::Mouse(_)
-                    | terminal::TerminalEvent::MouseScrollUp(_)
-                    | terminal::TerminalEvent::MouseScrollDown(_) => {}
-                }
-            }
-            completion = discovery_rx.recv() => {
-                if let Some(completion) = completion
-                    && completion.generation == discovery.generation
-                {
-                    match completion.kind {
-                        ModelDiscoveryKind::Catalog { alias, result } => {
-                            state.update_model_picker(&alias, result);
+                        #[cfg(feature = "chatgpt-siwc")]
+                        ProviderOverlayAction::CancelChatGptLogin => {
+                            siwc_flow.cancel();
+                            state.finish_chatgpt_login();
+                            state.set_provider_form_notice(Some(
+                                "ChatGPT sign-in cancelled".to_owned(),
+                            ));
                         }
-                        ModelDiscoveryKind::ConnectionTest(notice) => {
+                        #[cfg(feature = "chatgpt-siwc")]
+                        ProviderOverlayAction::CopyChatGptAuthorizeUrl(url) => {
+                            let system = crate::tui::clipboard::write_system_clipboard(&url).await;
+                            let terminal_result = terminal.copy_text(&url);
+                            let notice = if system.is_ok() || terminal_result.is_ok() {
+                                "✓ Authorization URL copied to clipboard".to_owned()
+                            } else {
+                                "✗ Copy failed: clipboard is unavailable".to_owned()
+                            };
                             state.set_provider_form_notice(Some(notice));
+                        }
+                        #[cfg(feature = "chatgpt-siwc")]
+                        ProviderOverlayAction::SignOutChatGpt(alias) => {
+                            if let Err(error) = siwc_flow.start_sign_out(provider_management, alias)
+                            {
+                                state.set_provider_form_notice(Some(format!(
+                                    "✗ Could not sign out: {error}"
+                                )));
+                            } else {
+                                state.set_provider_form_notice(Some(
+                                    "Signing out of ChatGPT…".to_owned(),
+                                ));
+                            }
+                        }
+                        ProviderOverlayAction::RefreshFormModels => {
+                            let Some((original_alias, values)) =
+                                state.provider_form_discovery_request()
+                            else {
+                                state.set_provider_overlay_error(
+                                    "provider form is no longer available for model discovery"
+                                        .to_owned(),
+                                );
+                                continue;
+                            };
+                            let draft = match controller::provider_discovery_draft(
+                                original_alias.as_deref(),
+                                &values,
+                            ) {
+                                Ok(draft) => draft,
+                                Err(error) => {
+                                    state.set_provider_overlay_error(error.to_string());
+                                    continue;
+                                }
+                            };
+                            let alias = draft.alias().as_str().to_owned();
+                            let is_anthropic = values.kind == ConfiguredProviderKind::Anthropic;
+                            state.mark_model_picker_loading(&alias);
+                            spawn_setup_form_discovery(
+                                provider_management.clone(),
+                                alias,
+                                is_anthropic,
+                                draft,
+                                &mut discovery,
+                            );
+                        }
+                        ProviderOverlayAction::DeleteProvider(alias) => {
+                            let alias = ProviderAlias::new(&alias).map_err(unexpected)?;
+                            if let Err(error) = provider_management.delete_provider(&alias).await {
+                                state.set_provider_overlay_error(error.to_string());
+                                continue;
+                            }
+                            preferences
+                                .clear_provider_state(alias.as_str())
+                                .map_err(unexpected)?;
+                            let cleanup_err = preferences_store.save(&preferences).await.err();
+                            state.replace_preferences(preferences.clone());
+                            open_setup_provider_manager(state, provider_management).await?;
+                            if let Some(error) = cleanup_err {
+                                state.set_provider_overlay_error(format!(
+                                    "Provider deleted, but its saved model preference could not be removed: {error}"
+                                ));
+                            }
+                        }
+                        ProviderOverlayAction::SaveProvider(values) => {
+                            let (alias, model, draft) =
+                                match values.to_draft(ProviderDraftMode::Create) {
+                                    Ok(values) => values,
+                                    Err(error) => {
+                                        state.set_provider_overlay_error(error.to_string());
+                                        continue;
+                                    }
+                                };
+                            let reasoning_effort = draft.reasoning_effort().cloned();
+                            if let Err(error) = provider_management.save_provider(draft).await {
+                                state.set_provider_overlay_error(error.to_string());
+                                continue;
+                            }
+                            preferences.provider = Some(alias.as_str().to_owned());
+                            preferences
+                                .set_model_for_provider(alias.as_str(), Some(model.as_str()))
+                                .map_err(unexpected)?;
+                            preferences
+                                .set_reasoning_effort_for_provider(
+                                    alias.as_str(),
+                                    reasoning_effort,
+                                )
+                                .map_err(unexpected)?;
+                            preferences_store
+                                .save(&preferences)
+                                .await
+                                .map_err(unexpected)?;
+                            return Ok(Some(preferences));
+                        }
+                        ProviderOverlayAction::UpdateProvider {
+                            original_alias,
+                            values,
+                        } => {
+                            let original_alias =
+                                ProviderAlias::new(&original_alias).map_err(unexpected)?;
+                            let (_, _, draft) = match values.to_draft(ProviderDraftMode::Update) {
+                                Ok(values) => values,
+                                Err(error) => {
+                                    state.set_provider_overlay_error(error.to_string());
+                                    continue;
+                                }
+                            };
+                            if let Err(error) = provider_management
+                                .update_provider(&original_alias, draft)
+                                .await
+                            {
+                                state.set_provider_overlay_error(error.to_string());
+                                continue;
+                            }
+                            open_setup_provider_manager(state, provider_management).await?;
+                        }
+                        ProviderOverlayAction::SelectProvider(alias) => {
+                            let alias = ProviderAlias::new(&alias).map_err(unexpected)?;
+                            preferences.provider = Some(alias.as_str().to_owned());
+                            preferences_store
+                                .save(&preferences)
+                                .await
+                                .map_err(unexpected)?;
+                            discovery.cancel();
+                            return Ok(Some(preferences));
+                        }
+                        ProviderOverlayAction::SelectModel {
+                            alias,
+                            model,
+                            target: ModelPickerTarget::ProviderForm,
+                        } => {
+                            discovery.cancel();
+                            let _ = alias;
+                            if !state.select_provider_form_model(&model) {
+                                state.set_provider_overlay_error(
+                                    "provider form is no longer available for the selected model"
+                                        .to_owned(),
+                                );
+                            }
+                        }
+                        ProviderOverlayAction::SelectModel { alias, model, .. } => {
+                            let alias = ProviderAlias::new(&alias).map_err(unexpected)?;
+                            preferences.provider = Some(alias.as_str().to_owned());
+                            preferences
+                                .set_model_for_provider(alias.as_str(), Some(&model))
+                                .map_err(unexpected)?;
+                            preferences_store
+                                .save(&preferences)
+                                .await
+                                .map_err(unexpected)?;
+                            discovery.cancel();
+                            return Ok(Some(preferences));
+                        }
+                        ProviderOverlayAction::SelectReasoning { .. } => {}
+                    }
+                }
+                completion = discovery_rx.recv() => {
+                    if let Some(completion) = completion
+                        && completion.generation == discovery.generation
+                    {
+                        match completion.kind {
+                            ModelDiscoveryKind::Catalog { alias, result } => {
+                                state.update_model_picker(&alias, result);
+                            }
+                            ModelDiscoveryKind::ConnectionTest(notice) => {
+                                state.set_provider_form_notice(Some(notice));
+                            }
                         }
                     }
                 }
             }
         }
     }
+    .await;
+
+    siwc_flow.shutdown().await;
+    result
 }
 
 async fn copy_setup_api_key(
@@ -447,12 +606,12 @@ async fn copy_setup_api_key(
     }
 }
 
-fn open_setup_provider_manager(
+async fn open_setup_provider_manager(
     state: &mut TuiState,
     provider_management: &ProviderManagementService,
 ) -> Result<(), CliError> {
-    let items = provider_list_items(provider_management, state)?;
-    if items.is_empty() {
+    let items = provider_list_items(provider_management, state).await?;
+    if items.is_empty() && !cfg!(feature = "chatgpt-siwc") {
         state.open_provider_manager_adding(items);
     } else {
         state.open_provider_manager(items);

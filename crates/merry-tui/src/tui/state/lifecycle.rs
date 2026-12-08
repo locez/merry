@@ -156,6 +156,14 @@ impl TuiState {
         self.unseen_turn_outcome.as_ref()
     }
 
+    pub(crate) const fn current_provider_is_managed_chatgpt(&self) -> bool {
+        self.current_provider_is_managed_chatgpt
+    }
+
+    pub(crate) fn set_current_provider_is_managed_chatgpt(&mut self, value: bool) {
+        self.current_provider_is_managed_chatgpt = value;
+    }
+
     pub(crate) fn set_usage(&mut self, usage: SessionUsage) {
         self.usage = Some(usage);
     }

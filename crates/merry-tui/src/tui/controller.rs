@@ -29,11 +29,12 @@ pub(crate) use input::{
     apply_clipboard_image_completion, handle_key_action, handle_key_event, handle_paste_event,
 };
 use merry::coding::{InteractiveError, InteractiveRunMessage};
-pub(crate) use pointer::{
-    handle_mouse_input, handle_mouse_scroll_down, handle_mouse_scroll_down_by,
-    handle_mouse_scroll_up, handle_mouse_scroll_up_by,
-};
+pub(crate) use pointer::handle_mouse_input;
 use ratatui::layout::{Rect, Size};
+pub(crate) use scroll::{
+    handle_mouse_scroll_down, handle_mouse_scroll_down_by, handle_mouse_scroll_up,
+    handle_mouse_scroll_up_by,
+};
 use std::time::Duration;
 use tokio::{sync::mpsc, task::JoinSet, time};
 use tokio_util::sync::CancellationToken;
@@ -42,6 +43,7 @@ mod coalesce;
 mod effects;
 mod input;
 mod pointer;
+mod scroll;
 mod session_picker;
 
 use crate::tui::session_picker::{SessionPickerAsyncEvent, spawn_preview_load};
@@ -208,6 +210,8 @@ pub(super) struct ProviderController<'a> {
     pub(super) discovery_tx: &'a mpsc::Sender<ModelDiscoveryCompletion>,
     pub(super) discovery_generation: &'a mut u64,
     pub(super) discovery_token: &'a mut Option<CancellationToken>,
+    #[cfg(feature = "chatgpt-siwc")]
+    pub(super) siwc_flow: &'a mut super::controller_provider::chatgpt_siwc::ChatGptSiwcFlow,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -250,6 +254,24 @@ pub(crate) enum ControllerEffect {
         original_alias: Option<String>,
         values: ProviderFormValues,
     },
+    TestSavedProvider(String),
+    UpdateChatGptReasoning {
+        alias: String,
+        reasoning_effort: Option<merry::providers::ReasoningEffort>,
+    },
+    #[cfg(feature = "chatgpt-siwc")]
+    StartChatGptLogin {
+        alias: String,
+        reauth: bool,
+    },
+    #[cfg(feature = "chatgpt-siwc")]
+    SubmitChatGptCallbackUrl(String),
+    #[cfg(feature = "chatgpt-siwc")]
+    CancelChatGptLogin,
+    #[cfg(feature = "chatgpt-siwc")]
+    CopyChatGptAuthorizeUrl(String),
+    #[cfg(feature = "chatgpt-siwc")]
+    SignOutChatGpt(String),
     CopyProviderApiKey,
     SaveProvider(ProviderFormValues),
     UpdateProvider {
@@ -417,6 +439,7 @@ pub(crate) async fn run_controller(
     let mut input_history_warning_shown = false;
     #[cfg(feature = "web")]
     let mut web_service = RuntimeWebService::new(session.trajectory_handle());
+    let mut siwc_flow = super::controller_provider::chatgpt_siwc::ChatGptSiwcFlow::new();
     let mut bg_poll_ticks: u8 = 0;
     let mut subagent_live_stream: Option<(
         String,
@@ -428,6 +451,7 @@ pub(crate) async fn run_controller(
         state.sync_active_permission_grants(session.active_permission_grants());
         state.sync_saved_workspace_permissions(session.saved_workspace_permissions().clone());
         state.set_workspace_read_only_sandbox(session.is_workspace_read_only_sandbox());
+        state.set_current_provider_is_managed_chatgpt(session.is_active_provider_managed_chatgpt());
         if let Some(rx) = update_notice.as_deref_mut() {
             state.set_available_update(rx.borrow_and_update().clone());
         }
@@ -557,6 +581,8 @@ pub(crate) async fn run_controller(
                                 discovery_tx: &model_discovery_tx,
                                 discovery_generation: &mut model_discovery_generation,
                                 discovery_token: &mut model_discovery_token,
+                                #[cfg(feature = "chatgpt-siwc")]
+                                siwc_flow: &mut siwc_flow,
                             };
                             let input_history = InputHistoryController {
                                 store: input_history_store,
@@ -770,6 +796,19 @@ pub(crate) async fn run_controller(
                     }
                     render_once(terminal, &mut state)?;
                 }
+                Some(siwc_event) = siwc_flow.next_event(), if cfg!(feature = "chatgpt-siwc") => {
+                    super::controller_provider::chatgpt_siwc::handle_live_siwc_event(
+                        siwc_event,
+                        &mut siwc_flow,
+                        provider_management.as_deref_mut(),
+                        &mut session,
+                        &mut state,
+                        preferences_store,
+                    )
+                    .await?;
+                    sync_tui_status(terminal, &session, &state);
+                    render_once(terminal, &mut state)?;
+                }
             }
         }
 
@@ -780,6 +819,7 @@ pub(crate) async fn run_controller(
     if let Some(token) = model_discovery_token.take() {
         token.cancel();
     }
+    siwc_flow.shutdown().await;
     model_discovery_rx.close();
     clipboard_image_rx.close();
     command_output_rx.close();

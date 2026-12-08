@@ -126,6 +126,7 @@ pub(crate) struct TuiState {
     plan: PlanUiState,
     comments: comments::CommentSession,
     available_update: Option<String>,
+    current_provider_is_managed_chatgpt: bool,
 }
 
 /// Explicit timeline jump target owned by detached review mode.
@@ -236,6 +237,7 @@ impl TuiState {
             plan: PlanUiState::default(),
             comments: comments::CommentSession::default(),
             available_update: None,
+            current_provider_is_managed_chatgpt: false,
         }
     }
 

@@ -1,8 +1,12 @@
+mod chatgpt;
 mod form;
 mod manager;
 mod model_picker;
 
 pub(crate) use super::provider_selection::ModelPickerTarget;
+#[cfg(feature = "chatgpt-siwc")]
+pub(crate) use chatgpt::ChatGptLoginView;
+pub(crate) use chatgpt::{ChatGptAccountSummary, ChatGptAuthBadge, ChatGptDetailField};
 pub(crate) use form::{
     ProviderDraftMode, ProviderFormField, ProviderFormOverlay, ProviderFormSeed, ProviderFormValues,
 };
@@ -24,6 +28,24 @@ pub(crate) enum ProviderOverlayAction {
         original_alias: Option<String>,
         values: ProviderFormValues,
     },
+    TestSavedProvider(String),
+    UpdateChatGptReasoning {
+        alias: String,
+        reasoning_effort: Option<ReasoningEffort>,
+    },
+    #[cfg(feature = "chatgpt-siwc")]
+    StartChatGptLogin {
+        alias: String,
+        reauth: bool,
+    },
+    #[cfg(feature = "chatgpt-siwc")]
+    SubmitChatGptCallbackUrl(String),
+    #[cfg(feature = "chatgpt-siwc")]
+    CancelChatGptLogin,
+    #[cfg(feature = "chatgpt-siwc")]
+    CopyChatGptAuthorizeUrl(String),
+    #[cfg(feature = "chatgpt-siwc")]
+    SignOutChatGpt(String),
     CopyApiKey,
     SaveProvider(ProviderFormValues),
     UpdateProvider {

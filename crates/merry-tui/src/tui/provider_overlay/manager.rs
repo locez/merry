@@ -1,5 +1,13 @@
-use super::{ProviderFormField, ProviderFormOverlay, ProviderFormSeed, ProviderOverlayAction};
-use crate::config::{ConfiguredProviderKind, derive_provider_alias};
+#[cfg(feature = "chatgpt-siwc")]
+use super::chatgpt::{ChatGptLoginKeyAction, ChatGptLoginView};
+use super::{
+    ChatGptAccountSummary, ChatGptDetailField, ProviderFormField, ProviderFormOverlay,
+    ProviderFormSeed, ProviderOverlayAction,
+};
+use crate::{
+    config::{ConfiguredProviderKind, derive_provider_alias},
+    tui::preferences::REASONING_EFFORT_PRESETS,
+};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use merry::providers::{OpenAiProtocol, ReasoningEffort, ServiceTier};
 use std::collections::BTreeSet;
@@ -29,6 +37,8 @@ pub(crate) struct ProviderListItem {
     /// True when stored in `providers.toml` (editable/deletable in TUI); false
     /// when defined via `config.toml` or environment variables.
     managed: bool,
+    /// Redacted ChatGPT SIWC account metadata when `kind == ChatGptPlan`.
+    chatgpt_account: Option<ChatGptAccountSummary>,
 }
 
 impl ProviderListItem {
@@ -50,6 +60,7 @@ impl ProviderListItem {
             reasoning_effort: None,
             service_tier: None,
             managed: true,
+            chatgpt_account: None,
         }
     }
 
@@ -80,6 +91,17 @@ impl ProviderListItem {
         self
     }
 
+    #[cfg(any(test, not(feature = "chatgpt-siwc")))]
+    pub(crate) fn with_chatgpt_account(mut self, account: Option<ChatGptAccountSummary>) -> Self {
+        self.chatgpt_account = account;
+        self
+    }
+
+    #[cfg(feature = "chatgpt-siwc")]
+    pub(crate) fn set_chatgpt_account(&mut self, account: Option<ChatGptAccountSummary>) {
+        self.chatgpt_account = account;
+    }
+
     pub(crate) fn alias(&self) -> &str {
         &self.alias
     }
@@ -96,12 +118,24 @@ impl ProviderListItem {
         self.model.as_deref()
     }
 
+    pub(crate) fn default_model(&self) -> Option<&str> {
+        self.default_model.as_deref()
+    }
+
+    pub(crate) fn reasoning_effort(&self) -> Option<&str> {
+        self.reasoning_effort.as_deref()
+    }
+
     pub(crate) fn protocol(&self) -> Option<OpenAiProtocol> {
         self.protocol
     }
 
     pub(crate) fn is_managed(&self) -> bool {
         self.managed
+    }
+
+    pub(crate) fn chatgpt_account(&self) -> Option<&ChatGptAccountSummary> {
+        self.chatgpt_account.as_ref()
     }
 
     fn to_form_seed(&self) -> ProviderFormSeed {
@@ -148,6 +182,9 @@ pub(crate) struct ProviderManagerOverlay {
     focus: ProviderWorkbenchFocus,
     adding_new: bool,
     detail_form: Option<ProviderFormOverlay>,
+    chatgpt_detail_field: ChatGptDetailField,
+    #[cfg(feature = "chatgpt-siwc")]
+    chatgpt_login: Option<ChatGptLoginView>,
 }
 
 impl ProviderManagerOverlay {
@@ -165,6 +202,9 @@ impl ProviderManagerOverlay {
             focus: ProviderWorkbenchFocus::List,
             adding_new: false,
             detail_form: None,
+            chatgpt_detail_field: ChatGptDetailField::Model,
+            #[cfg(feature = "chatgpt-siwc")]
+            chatgpt_login: None,
         };
         manager.sync_detail_form();
         manager
@@ -223,6 +263,78 @@ impl ProviderManagerOverlay {
         self.detail_form.as_mut()
     }
 
+    pub(crate) fn has_chatgpt_plan(&self) -> bool {
+        self.items
+            .iter()
+            .any(|item| item.kind() == ConfiguredProviderKind::ChatGptPlan)
+    }
+
+    pub(crate) fn show_chatgpt_signin_entry(&self) -> bool {
+        cfg!(feature = "chatgpt-siwc") && !self.has_chatgpt_plan()
+    }
+
+    pub(crate) fn selected_is_chatgpt_plan(&self) -> bool {
+        !self.adding_new
+            && self
+                .selected_item()
+                .is_some_and(|item| item.kind() == ConfiguredProviderKind::ChatGptPlan)
+    }
+
+    pub(crate) fn chatgpt_detail_field(&self) -> ChatGptDetailField {
+        self.chatgpt_detail_field
+    }
+
+    #[cfg(feature = "chatgpt-siwc")]
+    pub(crate) fn chatgpt_login(&self) -> Option<&ChatGptLoginView> {
+        self.chatgpt_login.as_ref()
+    }
+
+    #[cfg(feature = "chatgpt-siwc")]
+    pub(crate) fn is_chatgpt_login_active(&self) -> bool {
+        self.chatgpt_login.is_some()
+    }
+
+    #[cfg(feature = "chatgpt-siwc")]
+    pub(crate) fn begin_chatgpt_login(&mut self, alias: String, ssh_or_headless: bool) {
+        self.adding_new = false;
+        self.pending_delete_alias = None;
+        self.notice = None;
+        self.focus = ProviderWorkbenchFocus::Detail;
+        self.chatgpt_login = Some(ChatGptLoginView::starting(alias, ssh_or_headless));
+    }
+
+    #[cfg(feature = "chatgpt-siwc")]
+    pub(crate) fn update_chatgpt_login_started(
+        &mut self,
+        authorize_url: String,
+        redirect_uri: String,
+    ) {
+        if let Some(login) = self.chatgpt_login.as_mut() {
+            login.set_started(authorize_url, redirect_uri);
+        }
+    }
+
+    #[cfg(feature = "chatgpt-siwc")]
+    pub(crate) fn mark_chatgpt_login_completing(&mut self) {
+        if let Some(login) = self.chatgpt_login.as_mut() {
+            login.set_completing();
+        }
+    }
+
+    #[cfg(feature = "chatgpt-siwc")]
+    pub(crate) fn set_chatgpt_login_error(&mut self, error: Option<String>) {
+        if let Some(login) = self.chatgpt_login.as_mut() {
+            login.set_error(error);
+        }
+    }
+
+    #[cfg(feature = "chatgpt-siwc")]
+    pub(crate) fn finish_chatgpt_login(&mut self) {
+        self.chatgpt_login = None;
+        self.focus = ProviderWorkbenchFocus::List;
+        self.sync_detail_form();
+    }
+
     pub(crate) fn select(&mut self, index: usize) {
         if self.items.is_empty() {
             return;
@@ -249,6 +361,11 @@ impl ProviderManagerOverlay {
     }
 
     pub(crate) fn focus_detail(&mut self) -> bool {
+        if self.selected_is_chatgpt_plan() {
+            self.focus = ProviderWorkbenchFocus::Detail;
+            self.notice = None;
+            return true;
+        }
         if !self.selected_is_managed() {
             self.notice = Some(
                 "Defined in config.toml/env (read-only here) — press M for models or T to test"
@@ -313,11 +430,139 @@ impl ProviderManagerOverlay {
     }
 
     pub(crate) fn trigger_test_connection(&mut self) -> ProviderOverlayAction {
+        if self.selected_is_chatgpt_plan()
+            && let Some(alias) = self.selected_item().map(|item| item.alias.clone())
+        {
+            self.notice = Some("Testing provider connection…".to_owned());
+            return ProviderOverlayAction::TestSavedProvider(alias);
+        }
         let Some(form) = self.detail_form.as_ref() else {
             return ProviderOverlayAction::Consumed;
         };
         self.notice = Some("Testing provider connection…".to_owned());
         form.trigger_test_connection()
+    }
+
+    pub(crate) fn trigger_chatgpt_browse_models(&mut self) -> ProviderOverlayAction {
+        let Some(alias) = self
+            .selected_item()
+            .filter(|item| item.kind() == ConfiguredProviderKind::ChatGptPlan)
+            .map(|item| item.alias.clone())
+        else {
+            return ProviderOverlayAction::Consumed;
+        };
+        self.focus = ProviderWorkbenchFocus::Detail;
+        self.chatgpt_detail_field = ChatGptDetailField::Model;
+        ProviderOverlayAction::OpenModelPicker(alias)
+    }
+
+    pub(crate) fn trigger_chatgpt_cycle_reasoning(
+        &mut self,
+        delta: isize,
+    ) -> ProviderOverlayAction {
+        let Some((alias, is_managed, current)) = self
+            .selected_item()
+            .filter(|item| item.kind() == ConfiguredProviderKind::ChatGptPlan)
+            .map(|item| {
+                (
+                    item.alias.clone(),
+                    item.is_managed(),
+                    item.reasoning_effort().map(str::to_owned),
+                )
+            })
+        else {
+            return ProviderOverlayAction::Consumed;
+        };
+        if !is_managed {
+            self.notice = Some("Defined in config.toml (read-only here)".to_owned());
+            return ProviderOverlayAction::Consumed;
+        }
+        self.focus = ProviderWorkbenchFocus::Detail;
+        self.chatgpt_detail_field = ChatGptDetailField::ReasoningEffort;
+        let next_preset = next_reasoning_preset(current.as_deref(), delta);
+        let parsed = next_preset.and_then(|value| ReasoningEffort::new(value).ok());
+        ProviderOverlayAction::UpdateChatGptReasoning {
+            alias,
+            reasoning_effort: parsed,
+        }
+    }
+
+    pub(crate) fn trigger_chatgpt_clear_reasoning(&mut self) -> ProviderOverlayAction {
+        let Some(item) = self
+            .selected_item()
+            .filter(|item| item.kind() == ConfiguredProviderKind::ChatGptPlan)
+        else {
+            return ProviderOverlayAction::Consumed;
+        };
+        if !item.is_managed() {
+            self.notice = Some("Defined in config.toml (read-only here)".to_owned());
+            return ProviderOverlayAction::Consumed;
+        }
+        ProviderOverlayAction::UpdateChatGptReasoning {
+            alias: item.alias.clone(),
+            reasoning_effort: None,
+        }
+    }
+
+    #[cfg(feature = "chatgpt-siwc")]
+    pub(crate) fn trigger_chatgpt_sign_in(&mut self) -> ProviderOverlayAction {
+        if let Some(item) = self
+            .selected_item()
+            .filter(|item| item.kind() == ConfiguredProviderKind::ChatGptPlan)
+        {
+            let reauth = item
+                .chatgpt_account()
+                .is_some_and(|account| account.auth_badge.is_signed_in_or_reauth());
+            return ProviderOverlayAction::StartChatGptLogin {
+                alias: item.alias.clone(),
+                reauth,
+            };
+        }
+        if self.show_chatgpt_signin_entry() {
+            return ProviderOverlayAction::StartChatGptLogin {
+                alias: "chatgpt".to_owned(),
+                reauth: false,
+            };
+        }
+        ProviderOverlayAction::Consumed
+    }
+
+    #[cfg(feature = "chatgpt-siwc")]
+    pub(crate) fn trigger_chatgpt_sign_out(&mut self) -> ProviderOverlayAction {
+        let Some(item) = self
+            .selected_item()
+            .filter(|item| item.kind() == ConfiguredProviderKind::ChatGptPlan)
+        else {
+            return ProviderOverlayAction::Consumed;
+        };
+        ProviderOverlayAction::SignOutChatGpt(item.alias.clone())
+    }
+
+    #[cfg(feature = "chatgpt-siwc")]
+    pub(crate) fn click_chatgpt_callback_input(&mut self) {
+        if let Some(login) = self.chatgpt_login.as_mut() {
+            login.set_callback_focused(true);
+        }
+    }
+
+    #[cfg(feature = "chatgpt-siwc")]
+    pub(crate) fn trigger_chatgpt_copy_url(&self) -> ProviderOverlayAction {
+        self.chatgpt_login
+            .as_ref()
+            .and_then(|login| login.authorize_url().map(str::to_owned))
+            .map_or(
+                ProviderOverlayAction::Consumed,
+                ProviderOverlayAction::CopyChatGptAuthorizeUrl,
+            )
+    }
+
+    #[cfg(feature = "chatgpt-siwc")]
+    pub(crate) fn trigger_chatgpt_cancel_login(&self) -> ProviderOverlayAction {
+        if self.chatgpt_login.is_some() {
+            ProviderOverlayAction::CancelChatGptLogin
+        } else {
+            ProviderOverlayAction::Consumed
+        }
     }
 
     pub(crate) fn set_notice(&mut self, notice: Option<String>) {
@@ -328,6 +573,11 @@ impl ProviderManagerOverlay {
     }
 
     pub(crate) fn insert_paste(&mut self, text: &str) {
+        #[cfg(feature = "chatgpt-siwc")]
+        if let Some(login) = self.chatgpt_login.as_mut() {
+            login.insert_paste(text);
+            return;
+        }
         if self.focus == ProviderWorkbenchFocus::Detail
             && self.selected_is_managed()
             && let Some(form) = self.detail_form.as_mut()
@@ -374,11 +624,29 @@ impl ProviderManagerOverlay {
     }
 
     pub(crate) fn handle_key(&mut self, key: KeyEvent) -> ProviderOverlayAction {
+        #[cfg(feature = "chatgpt-siwc")]
+        if let Some(login) = self.chatgpt_login.as_mut() {
+            return match login.handle_key(key) {
+                ChatGptLoginKeyAction::Consumed => ProviderOverlayAction::Consumed,
+                ChatGptLoginKeyAction::Cancel => ProviderOverlayAction::CancelChatGptLogin,
+                ChatGptLoginKeyAction::CopyAuthorizeUrl(url) => {
+                    ProviderOverlayAction::CopyChatGptAuthorizeUrl(url)
+                }
+                ChatGptLoginKeyAction::SubmitCallbackUrl(url) => {
+                    ProviderOverlayAction::SubmitChatGptCallbackUrl(url)
+                }
+            };
+        }
+
+        if self.focus == ProviderWorkbenchFocus::Detail && self.selected_is_chatgpt_plan() {
+            return self.handle_chatgpt_detail_key(key);
+        }
+
         if self.focus == ProviderWorkbenchFocus::Detail
             && let Some(form) = self.detail_form.as_mut()
         {
             if key.code == KeyCode::Esc {
-                if self.items.is_empty() {
+                if self.items.is_empty() && !self.show_chatgpt_signin_entry() {
                     return ProviderOverlayAction::Back;
                 }
                 self.focus_list();
@@ -435,10 +703,85 @@ impl ProviderManagerOverlay {
                     ProviderOverlayAction::OpenModelPicker(item.alias.clone())
                 }),
             KeyCode::Char('t' | 'T') => self.trigger_test_connection(),
+            #[cfg(feature = "chatgpt-siwc")]
+            KeyCode::Char('c' | 'C') => self.trigger_chatgpt_sign_in(),
+            #[cfg(feature = "chatgpt-siwc")]
+            KeyCode::Char('s' | 'S') if self.selected_is_chatgpt_plan() => {
+                self.trigger_chatgpt_sign_in()
+            }
+            #[cfg(feature = "chatgpt-siwc")]
+            KeyCode::Char('o' | 'O') if self.selected_is_chatgpt_plan() => {
+                self.trigger_chatgpt_sign_out()
+            }
             KeyCode::Char('n' | 'N') => {
                 self.start_inline_add();
                 ProviderOverlayAction::Consumed
             }
+            KeyCode::Char('d' | 'D') => self.trigger_delete_selected(),
+            _ => ProviderOverlayAction::Consumed,
+        }
+    }
+
+    fn handle_chatgpt_detail_key(&mut self, key: KeyEvent) -> ProviderOverlayAction {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => {
+                self.focus_list();
+                ProviderOverlayAction::Consumed
+            }
+            KeyCode::Up | KeyCode::BackTab => {
+                self.chatgpt_detail_field = self.chatgpt_detail_field.step(-1);
+                ProviderOverlayAction::Consumed
+            }
+            KeyCode::Down | KeyCode::Tab => {
+                self.chatgpt_detail_field = self.chatgpt_detail_field.step(1);
+                ProviderOverlayAction::Consumed
+            }
+            KeyCode::Left if self.chatgpt_detail_field == ChatGptDetailField::ReasoningEffort => {
+                self.trigger_chatgpt_cycle_reasoning(-1)
+            }
+            KeyCode::Right if self.chatgpt_detail_field == ChatGptDetailField::ReasoningEffort => {
+                self.trigger_chatgpt_cycle_reasoning(1)
+            }
+            KeyCode::Char(' ')
+                if ctrl && self.chatgpt_detail_field == ChatGptDetailField::ReasoningEffort =>
+            {
+                self.trigger_chatgpt_cycle_reasoning(1)
+            }
+            KeyCode::Backspace | KeyCode::Delete
+                if self.chatgpt_detail_field == ChatGptDetailField::ReasoningEffort =>
+            {
+                self.trigger_chatgpt_clear_reasoning()
+            }
+            KeyCode::Enter => match self.chatgpt_detail_field {
+                ChatGptDetailField::Model => self.trigger_chatgpt_browse_models(),
+                ChatGptDetailField::ReasoningEffort => self.trigger_chatgpt_cycle_reasoning(1),
+                ChatGptDetailField::Actions => {
+                    #[cfg(feature = "chatgpt-siwc")]
+                    if self
+                        .selected_item()
+                        .and_then(ProviderListItem::chatgpt_account)
+                        .is_some_and(|account| !account.auth_badge.is_signed_in_or_reauth())
+                    {
+                        return self.trigger_chatgpt_sign_in();
+                    }
+                    match self.selected_item() {
+                        Some(item) if item.model().is_some() => {
+                            ProviderOverlayAction::SelectProvider(item.alias().to_owned())
+                        }
+                        Some(item) => {
+                            ProviderOverlayAction::OpenModelPicker(item.alias().to_owned())
+                        }
+                        None => ProviderOverlayAction::Consumed,
+                    }
+                }
+            },
+            KeyCode::Char('m' | 'M') => self.trigger_chatgpt_browse_models(),
+            KeyCode::Char('t' | 'T') => self.trigger_test_connection(),
+            #[cfg(feature = "chatgpt-siwc")]
+            KeyCode::Char('s' | 'S' | 'c' | 'C') => self.trigger_chatgpt_sign_in(),
+            #[cfg(feature = "chatgpt-siwc")]
+            KeyCode::Char('o' | 'O') => self.trigger_chatgpt_sign_out(),
             KeyCode::Char('d' | 'D') => self.trigger_delete_selected(),
             _ => ProviderOverlayAction::Consumed,
         }
@@ -470,10 +813,32 @@ impl ProviderManagerOverlay {
     }
 
     fn sync_detail_form(&mut self) {
+        self.chatgpt_detail_field = ChatGptDetailField::Model;
         let used = self.used_aliases();
-        self.detail_form = self
-            .items
-            .get(self.selected)
-            .map(|item| ProviderFormOverlay::edit(item.to_form_seed(), used));
+        self.detail_form = self.items.get(self.selected).and_then(|item| {
+            if item.kind() == ConfiguredProviderKind::ChatGptPlan {
+                None
+            } else {
+                Some(ProviderFormOverlay::edit(item.to_form_seed(), used))
+            }
+        });
     }
+}
+
+fn next_reasoning_preset(current: Option<&str>, delta: isize) -> Option<&'static str> {
+    let mut options: Vec<Option<&'static str>> =
+        Vec::with_capacity(REASONING_EFFORT_PRESETS.len() + 1);
+    options.push(None);
+    options.extend(REASONING_EFFORT_PRESETS.iter().copied().map(Some));
+    let idx = options
+        .iter()
+        .position(|candidate| *candidate == current)
+        .unwrap_or(0);
+    let len = options.len();
+    let next = if delta < 0 {
+        (idx + len - (delta.unsigned_abs() % len)) % len
+    } else {
+        (idx + (delta as usize)) % len
+    };
+    options[next]
 }

@@ -499,13 +499,24 @@ impl TuiProjector {
                 state.finish_reasoning();
                 self.finish_pending_commands(state, "failed");
                 self.discard_blank_streaming_assistant(state);
+                let body = if cfg!(feature = "chatgpt-siwc")
+                    && diagnostic.code() == "model_authentication"
+                    && state.current_provider_is_managed_chatgpt()
+                {
+                    format!(
+                        "{}\nRun /providers (or merry auth login chatgpt) to sign in again.",
+                        diagnostic.message()
+                    )
+                } else {
+                    diagnostic.message().to_owned()
+                };
                 let item = TimelineItem::Diagnostic {
                     title: if self.compaction_timeline_index.is_some() {
                         "compaction failed".to_owned()
                     } else {
                         diagnostic.code().to_owned()
                     },
-                    body: diagnostic.message().to_owned(),
+                    body,
                 };
                 if let Some(index) = self.compaction_timeline_index.take() {
                     state.replace_timeline_item(index, item);

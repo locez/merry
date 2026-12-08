@@ -417,6 +417,36 @@ impl TuiRuntimeSession {
         Ok(ApplyPreferencesOutcome { notice })
     }
 
+    pub(crate) fn is_active_provider_managed_chatgpt(&self) -> bool {
+        if !cfg!(feature = "chatgpt-siwc") {
+            return false;
+        }
+        let TuiProviderSource::CliConfig(config) = &self.provider_source else {
+            return false;
+        };
+        let alias = self
+            .last_applied_preferences
+            .provider
+            .as_deref()
+            .map(str::to_owned)
+            .or_else(|| {
+                config
+                    .configured_default_provider()
+                    .ok()
+                    .flatten()
+                    .map(|provider| provider.alias)
+            })
+            .or_else(|| match config.provider_aliases().as_slice() {
+                [sole] => Some(sole.clone()),
+                _ => None,
+            });
+        alias.is_some_and(|alias| {
+            config.provider_profile(&alias).ok().is_some_and(|profile| {
+                profile.kind() == crate::config::ConfiguredProviderKind::ChatGptPlan
+            })
+        })
+    }
+
     fn build_base_settings_update(
         &self,
         merry_config: Option<&MerryConfig>,

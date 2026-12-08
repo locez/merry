@@ -1,6 +1,11 @@
 //! Pointer hit-testing for the two-column Provider Workbench overlay.
 
-use super::{ProviderWorkbenchPointer, workbench_layout};
+#[cfg(feature = "chatgpt-siwc")]
+use super::chatgpt_detail::chatgpt_login_pointer;
+use super::{
+    ProviderWorkbenchPointer, chatgpt_detail::chatgpt_detail_pointer,
+    workbench::left_column_action_rows, workbench_layout,
+};
 use crate::tui::{
     click_target::chip_hit,
     provider_overlay::{
@@ -22,37 +27,29 @@ pub(crate) fn provider_manager_pointer(
     }
     let is_active = manager.current_alias() == manager.selected_item().map(ProviderListItem::alias);
     let is_managed = manager.selected_is_managed();
+    #[cfg(feature = "chatgpt-siwc")]
+    let chatgpt_login_active = manager.is_chatgpt_login_active();
+    #[cfg(not(feature = "chatgpt-siwc"))]
+    let chatgpt_login_active = false;
 
     if layout.two_column {
         if layout.left_pane.contains(position) {
+            if chatgpt_login_active {
+                return None;
+            }
             return left_column_pointer(layout.left_pane, manager, position);
         }
-        if layout.right_pane.contains(position)
-            && let Some(form) = manager.detail_form()
-        {
-            return form_detail_pointer(
-                layout.right_pane,
-                form,
-                !manager.is_adding(),
-                is_active,
-                is_managed,
-                position,
-            );
+        if layout.right_pane.contains(position) {
+            return right_pane_pointer(layout.right_pane, manager, is_active, is_managed, position);
         }
         return None;
     }
 
-    if manager.focus() == ProviderWorkbenchFocus::Detail
-        && let Some(form) = manager.detail_form()
-    {
-        return form_detail_pointer(
-            layout.right_pane,
-            form,
-            !manager.is_adding(),
-            is_active,
-            is_managed,
-            position,
-        );
+    if chatgpt_login_active || manager.focus() == ProviderWorkbenchFocus::Detail {
+        if layout.right_pane.contains(position) {
+            return right_pane_pointer(layout.right_pane, manager, is_active, is_managed, position);
+        }
+        return None;
     }
     if !layout.left_pane.contains(position) {
         return None;
@@ -71,17 +68,51 @@ pub(crate) fn provider_manager_pointer(
     Some(ProviderWorkbenchPointer::SelectProvider(offset + local - 1))
 }
 
+fn right_pane_pointer(
+    pane: Rect,
+    manager: &ProviderManagerOverlay,
+    is_active: bool,
+    is_managed: bool,
+    position: Position,
+) -> Option<ProviderWorkbenchPointer> {
+    #[cfg(feature = "chatgpt-siwc")]
+    if let Some(login) = manager.chatgpt_login() {
+        return chatgpt_login_pointer(pane, login, position);
+    }
+    if manager.selected_is_chatgpt_plan()
+        && let Some(item) = manager.selected_item()
+    {
+        return chatgpt_detail_pointer(pane, item, is_active, is_managed, position);
+    }
+    manager.detail_form().and_then(|form| {
+        form_detail_pointer(
+            pane,
+            form,
+            !manager.is_adding(),
+            is_active,
+            is_managed,
+            position,
+        )
+    })
+}
+
 fn left_column_pointer(
     pane: Rect,
     manager: &ProviderManagerOverlay,
     position: Position,
 ) -> Option<ProviderWorkbenchPointer> {
     let local_y = usize::from(position.y.saturating_sub(pane.y));
-    let add_row = usize::from(pane.height.saturating_sub(1));
+    let (list_capacity, add_row, chatgpt_row) =
+        left_column_action_rows(pane.height, manager.show_chatgpt_signin_entry());
+    #[cfg(feature = "chatgpt-siwc")]
+    if chatgpt_row == Some(local_y) {
+        return Some(ProviderWorkbenchPointer::SignInChatGpt);
+    }
+    #[cfg(not(feature = "chatgpt-siwc"))]
+    let _ = chatgpt_row;
     if local_y == add_row {
         return Some(ProviderWorkbenchPointer::AddProvider);
     }
-    let list_capacity = usize::from(pane.height.saturating_sub(4)).max(1);
     let offset = manager.scroll_offset(list_capacity);
     let shown = manager
         .items()

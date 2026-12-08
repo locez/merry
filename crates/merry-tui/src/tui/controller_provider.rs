@@ -1,16 +1,72 @@
 //! Provider overlay effects, SWR model discovery, and connection testing for the TUI controller.
 
+#[cfg(feature = "chatgpt-siwc")]
+pub(in crate::tui) mod chatgpt_siwc;
+#[cfg(not(feature = "chatgpt-siwc"))]
+pub(in crate::tui) mod chatgpt_siwc {
+    use crate::{
+        cli_error::CliError,
+        provider_management::ProviderManagementService,
+        tui::{
+            preferences::{TuiPreferences, TuiPreferencesStore},
+            runtime::TuiRuntimeSession,
+            state::TuiState,
+        },
+    };
+
+    pub(in crate::tui) struct ChatGptSiwcFlow;
+
+    pub(in crate::tui) enum ChatGptSiwcFlowEvent {}
+
+    impl ChatGptSiwcFlow {
+        pub(in crate::tui) fn new() -> Self {
+            Self
+        }
+
+        pub(in crate::tui) async fn next_event(&mut self) -> Option<ChatGptSiwcFlowEvent> {
+            std::future::pending().await
+        }
+
+        pub(in crate::tui) async fn shutdown(&mut self) {}
+    }
+
+    pub(in crate::tui) async fn handle_live_siwc_event(
+        event: ChatGptSiwcFlowEvent,
+        _siwc_flow: &mut ChatGptSiwcFlow,
+        _management: Option<&mut ProviderManagementService>,
+        _session: &mut TuiRuntimeSession,
+        _state: &mut TuiState,
+        _preferences_store: &TuiPreferencesStore,
+    ) -> Result<(), CliError> {
+        match event {}
+    }
+
+    pub(in crate::tui) async fn handle_setup_siwc_event(
+        event: ChatGptSiwcFlowEvent,
+        _siwc_flow: &mut ChatGptSiwcFlow,
+        _management: &mut ProviderManagementService,
+        _state: &mut TuiState,
+        _preferences_store: &TuiPreferencesStore,
+        _preferences: &mut TuiPreferences,
+    ) -> Result<Option<TuiPreferences>, CliError> {
+        match event {}
+    }
+}
 mod discovery;
 mod host_managed;
+mod pointer;
 use discovery::{
     cancel_model_discovery, open_model_picker, start_form_model_discovery, start_model_discovery,
-    start_provider_connection_test,
+    start_provider_connection_test, start_saved_provider_connection_test,
 };
 pub(super) use discovery::{
     format_connection_test_result, load_form_seed_models, map_catalog_discovery_error,
     map_management_discovery_error, model_list_items, provider_discovery_draft, seed_model_items,
 };
 use host_managed::dispatch_host_managed_provider_effect;
+pub(in crate::tui) use pointer::{
+    provider_workbench_pointer_action, provider_workbench_pointer_effect,
+};
 
 use super::{
     controller::{ControllerEffect, ModelDiscoveryCompletion, ProviderController},
@@ -48,6 +104,32 @@ pub(super) fn provider_overlay_effect(action: ProviderOverlayAction) -> Controll
             original_alias,
             values,
         },
+        ProviderOverlayAction::TestSavedProvider(alias) => {
+            ControllerEffect::TestSavedProvider(alias)
+        }
+        ProviderOverlayAction::UpdateChatGptReasoning {
+            alias,
+            reasoning_effort,
+        } => ControllerEffect::UpdateChatGptReasoning {
+            alias,
+            reasoning_effort,
+        },
+        #[cfg(feature = "chatgpt-siwc")]
+        ProviderOverlayAction::StartChatGptLogin { alias, reauth } => {
+            ControllerEffect::StartChatGptLogin { alias, reauth }
+        }
+        #[cfg(feature = "chatgpt-siwc")]
+        ProviderOverlayAction::SubmitChatGptCallbackUrl(url) => {
+            ControllerEffect::SubmitChatGptCallbackUrl(url)
+        }
+        #[cfg(feature = "chatgpt-siwc")]
+        ProviderOverlayAction::CancelChatGptLogin => ControllerEffect::CancelChatGptLogin,
+        #[cfg(feature = "chatgpt-siwc")]
+        ProviderOverlayAction::CopyChatGptAuthorizeUrl(url) => {
+            ControllerEffect::CopyChatGptAuthorizeUrl(url)
+        }
+        #[cfg(feature = "chatgpt-siwc")]
+        ProviderOverlayAction::SignOutChatGpt(alias) => ControllerEffect::SignOutChatGpt(alias),
         ProviderOverlayAction::CopyApiKey => ControllerEffect::CopyProviderApiKey,
         ProviderOverlayAction::SaveProvider(values) => ControllerEffect::SaveProvider(values),
         ProviderOverlayAction::UpdateProvider {
@@ -92,23 +174,30 @@ pub(super) fn provider_overlay_effect(action: ProviderOverlayAction) -> Controll
 }
 
 pub(super) fn is_provider_effect(effect: &ControllerEffect) -> bool {
-    matches!(
-        effect,
+    match effect {
         ControllerEffect::OpenProviderManager
-            | ControllerEffect::OpenModelPicker(_)
-            | ControllerEffect::OpenTargetedModelPicker { .. }
-            | ControllerEffect::DiscoverFormModels { .. }
-            | ControllerEffect::TestProviderConnection { .. }
-            | ControllerEffect::RefreshModels(_)
-            | ControllerEffect::RefreshFormModels
-            | ControllerEffect::DeleteProvider(_)
-            | ControllerEffect::SaveProvider(_)
-            | ControllerEffect::UpdateProvider { .. }
-            | ControllerEffect::SelectProvider { .. }
-            | ControllerEffect::ApplyProviderModel { .. }
-            | ControllerEffect::ApplyProviderReasoning { .. }
-            | ControllerEffect::ApplyRoleModel { .. }
-    )
+        | ControllerEffect::OpenModelPicker(_)
+        | ControllerEffect::OpenTargetedModelPicker { .. }
+        | ControllerEffect::DiscoverFormModels { .. }
+        | ControllerEffect::TestProviderConnection { .. }
+        | ControllerEffect::TestSavedProvider(_)
+        | ControllerEffect::UpdateChatGptReasoning { .. }
+        | ControllerEffect::RefreshModels(_)
+        | ControllerEffect::RefreshFormModels
+        | ControllerEffect::DeleteProvider(_)
+        | ControllerEffect::SaveProvider(_)
+        | ControllerEffect::UpdateProvider { .. }
+        | ControllerEffect::SelectProvider { .. }
+        | ControllerEffect::ApplyProviderModel { .. }
+        | ControllerEffect::ApplyProviderReasoning { .. }
+        | ControllerEffect::ApplyRoleModel { .. } => true,
+        #[cfg(feature = "chatgpt-siwc")]
+        ControllerEffect::StartChatGptLogin { .. }
+        | ControllerEffect::SubmitChatGptCallbackUrl(_)
+        | ControllerEffect::CancelChatGptLogin
+        | ControllerEffect::SignOutChatGpt(_) => true,
+        _ => false,
+    }
 }
 
 struct DiscoveryChannels<'a> {
@@ -137,6 +226,8 @@ pub(super) async fn dispatch_provider_effect(
         discovery_tx,
         discovery_generation,
         discovery_token,
+        #[cfg(feature = "chatgpt-siwc")]
+        siwc_flow,
     } = providers;
     let Some(management) = management else {
         let mut discovery = DiscoveryChannels {
@@ -163,8 +254,8 @@ pub(super) async fn dispatch_provider_effect(
     match effect {
         ControllerEffect::OpenProviderManager => {
             cancel_model_discovery(providers.discovery_token);
-            let items = provider_list_items(providers.management, state)?;
-            if items.is_empty() {
+            let items = provider_list_items(providers.management, state).await?;
+            if items.is_empty() && !cfg!(feature = "chatgpt-siwc") {
                 state.open_provider_manager_adding(items);
             } else {
                 state.open_provider_manager(items);
@@ -228,6 +319,95 @@ pub(super) async fn dispatch_provider_effect(
             );
             Ok(false)
         }
+        ControllerEffect::TestSavedProvider(alias) => {
+            start_saved_provider_connection_test(&alias, &mut providers, state, background_tasks);
+            Ok(false)
+        }
+        ControllerEffect::UpdateChatGptReasoning {
+            alias,
+            reasoning_effort,
+        } => {
+            let alias = ProviderAlias::new(&alias).map_err(unexpected)?;
+            let existing_default = providers
+                .management
+                .editable_provider(&alias)
+                .ok()
+                .and_then(|profile| profile.default_model);
+            if let Err(error) = providers
+                .management
+                .update_chatgpt_plan_settings(
+                    &alias,
+                    existing_default.as_ref(),
+                    reasoning_effort.as_ref(),
+                )
+                .await
+            {
+                state.set_provider_form_notice(Some(format!("✗ {error}")));
+                return Ok(false);
+            }
+            let mut preferences = state.preferences().clone();
+            preferences
+                .set_reasoning_effort_for_provider(alias.as_str(), reasoning_effort)
+                .map_err(unexpected)?;
+            if let Some(config) = providers.management.config().cloned() {
+                session.replace_config(config.clone());
+                state.replace_settings_defaults(
+                    TuiSettingsDefaults::from_config(Some(&config)).map_err(unexpected)?,
+                );
+            }
+            let _ = session.apply_preferences(&preferences).await;
+            let _ = preferences_store.save(&preferences).await;
+            state.replace_preferences(preferences);
+            state.set_model_label(session.model_label.clone());
+            state.set_reasoning_effort_label(session.reasoning_effort_label.clone());
+            let items = provider_list_items(providers.management, state).await?;
+            state.open_provider_manager(items);
+            state.set_provider_form_notice(Some("✓ Thinking mode updated".to_owned()));
+            Ok(false)
+        }
+        #[cfg(feature = "chatgpt-siwc")]
+        ControllerEffect::StartChatGptLogin { alias, reauth } => {
+            cancel_model_discovery(providers.discovery_token);
+            match siwc_flow.start_login(providers.management, alias.clone(), reauth) {
+                Ok(ssh_or_headless) => {
+                    state.begin_chatgpt_login(alias, ssh_or_headless);
+                }
+                Err(error) => {
+                    state.set_provider_form_notice(Some(format!(
+                        "✗ Could not start ChatGPT sign-in: {error}"
+                    )));
+                }
+            }
+            Ok(false)
+        }
+        #[cfg(feature = "chatgpt-siwc")]
+        ControllerEffect::SubmitChatGptCallbackUrl(raw) => {
+            match siwc_flow.submit_manual_callback_url(&raw) {
+                Ok(()) => {
+                    state.mark_chatgpt_login_completing();
+                }
+                Err(error) => {
+                    state.set_chatgpt_login_error(Some(error));
+                }
+            }
+            Ok(false)
+        }
+        #[cfg(feature = "chatgpt-siwc")]
+        ControllerEffect::CancelChatGptLogin => {
+            siwc_flow.cancel();
+            state.finish_chatgpt_login();
+            state.set_provider_form_notice(Some("ChatGPT sign-in cancelled".to_owned()));
+            Ok(false)
+        }
+        #[cfg(feature = "chatgpt-siwc")]
+        ControllerEffect::SignOutChatGpt(alias) => {
+            if let Err(error) = siwc_flow.start_sign_out(providers.management, alias) {
+                state.set_provider_form_notice(Some(format!("✗ Could not sign out: {error}")));
+            } else {
+                state.set_provider_form_notice(Some("Signing out of ChatGPT…".to_owned()));
+            }
+            Ok(false)
+        }
         ControllerEffect::RefreshModels(alias) => {
             let alias_id = ProviderAlias::new(&alias).map_err(unexpected)?;
             let is_anthropic = providers
@@ -289,7 +469,7 @@ pub(super) async fn dispatch_provider_effect(
                     TuiSettingsDefaults::from_config(Some(&config)).map_err(unexpected)?,
                 );
             }
-            let items = provider_list_items(providers.management, state)?;
+            let items = provider_list_items(providers.management, state).await?;
             state.open_provider_manager(items);
             if let Some(error) = preference_cleanup_error {
                 state.set_provider_overlay_error(format!(
@@ -341,7 +521,10 @@ pub(super) async fn dispatch_provider_effect(
             state.replace_preferences(preferences);
             state.set_model_label(session.model_label.clone());
             state.set_reasoning_effort_label(session.reasoning_effort_label.clone());
-            let items = provider_list_items(providers.management, state)?;
+            state.set_current_provider_is_managed_chatgpt(
+                session.is_active_provider_managed_chatgpt(),
+            );
+            let items = provider_list_items(providers.management, state).await?;
             state.open_provider_manager(items);
             state.set_provider_form_notice(Some("✓ Provider saved and activated".to_owned()));
             Ok(false)
@@ -384,7 +567,10 @@ pub(super) async fn dispatch_provider_effect(
             }
             state.set_model_label(session.model_label.clone());
             state.set_reasoning_effort_label(session.reasoning_effort_label.clone());
-            let items = provider_list_items(providers.management, state)?;
+            state.set_current_provider_is_managed_chatgpt(
+                session.is_active_provider_managed_chatgpt(),
+            );
+            let items = provider_list_items(providers.management, state).await?;
             state.open_provider_manager(items);
             state.set_provider_form_notice(Some("✓ Provider updated".to_owned()));
             Ok(false)
@@ -394,7 +580,14 @@ pub(super) async fn dispatch_provider_effect(
             let mut preferences = state.preferences().clone();
             preferences.provider = Some(alias.as_str().to_owned());
             if let Err(error) = session.apply_preferences(&preferences).await {
-                state.set_provider_overlay_error(format!("switch failed: {error:?}"));
+                if matches!(
+                    state.overlay(),
+                    Some(crate::tui::overlay::Overlay::ProviderManager(_))
+                ) {
+                    state.set_provider_form_notice(Some(format!("✗ {error}")));
+                } else {
+                    state.set_provider_overlay_error(format!("switch failed: {error}"));
+                }
                 return Ok(false);
             }
             preferences_store
@@ -404,6 +597,9 @@ pub(super) async fn dispatch_provider_effect(
             state.replace_preferences(preferences);
             state.set_model_label(session.model_label.clone());
             state.set_reasoning_effort_label(session.reasoning_effort_label.clone());
+            state.set_current_provider_is_managed_chatgpt(
+                session.is_active_provider_managed_chatgpt(),
+            );
             cancel_model_discovery(providers.discovery_token);
             if !state.restore_settings_after_picker() {
                 state.close_overlay();
@@ -516,11 +712,11 @@ pub(super) async fn dispatch_provider_effect(
     }
 }
 
-pub(super) fn provider_list_items(
+pub(super) async fn provider_list_items(
     provider_management: &ProviderManagementService,
     state: &TuiState,
 ) -> Result<Vec<ProviderListItem>, CliError> {
-    provider_management
+    let items: Vec<ProviderListItem> = provider_management
         .profiles()
         .map_err(unexpected)?
         .into_iter()
@@ -564,7 +760,7 @@ pub(super) fn provider_list_items(
                 .as_ref()
                 .and_then(|entry| entry.service_tier)
                 .or_else(|| profile.service_tier());
-            Ok(ProviderListItem::new(
+            let item = ProviderListItem::new(
                 alias,
                 profile.display_name(),
                 profile.kind(),
@@ -574,9 +770,23 @@ pub(super) fn provider_list_items(
             .with_default_model(default_model)
             .with_details(base_url, reasoning_effort)
             .with_service_tier(service_tier)
-            .with_managed(is_managed))
+            .with_managed(is_managed);
+            #[cfg(not(feature = "chatgpt-siwc"))]
+            let item = if item.kind() == ConfiguredProviderKind::ChatGptPlan {
+                item.with_chatgpt_account(Some(
+                    crate::tui::provider_overlay::ChatGptAccountSummary::feature_disabled(),
+                ))
+            } else {
+                item
+            };
+            item
         })
-        .collect()
+        .collect();
+    #[cfg(feature = "chatgpt-siwc")]
+    let mut items = items;
+    #[cfg(feature = "chatgpt-siwc")]
+    chatgpt_siwc::enrich_chatgpt_provider_items(&mut items, provider_management).await;
+    Ok(items)
 }
 
 async fn apply_settings_reasoning_effect(
@@ -644,13 +854,14 @@ async fn apply_active_provider_model_effect(
     state.replace_preferences(preferences);
     state.set_model_label(session.model_label.clone());
     state.set_reasoning_effort_label(session.reasoning_effort_label.clone());
+    state.set_current_provider_is_managed_chatgpt(session.is_active_provider_managed_chatgpt());
     cancel_model_discovery(discovery_token);
     if quick_switch {
         state.close_overlay();
     } else if from_settings && state.restore_settings_after_picker() {
         state.set_settings_notice(Some("Applied".to_owned()));
     } else if let Some(management) = management {
-        let items = provider_list_items(management, state)?;
+        let items = provider_list_items(management, state).await?;
         state.open_provider_manager(items);
     } else {
         state.close_overlay();

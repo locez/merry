@@ -1,6 +1,7 @@
 //! Two-column Master-Detail Provider Workbench plus unified ModalFrame
 //! renderers and hit-testers for Model Picker and Reasoning Picker.
 
+mod chatgpt_detail;
 mod pickers;
 mod workbench;
 mod workbench_detail;
@@ -45,9 +46,23 @@ pub(crate) enum ProviderWorkbenchPointer {
     Close,
     SelectProvider(usize),
     AddProvider,
+    #[cfg(feature = "chatgpt-siwc")]
+    SignInChatGpt,
     Field(ProviderFormField),
     CopyApiKey,
     BrowseModels,
+    ChatGptBrowseModels,
+    ChatGptCycleReasoning,
+    #[cfg(feature = "chatgpt-siwc")]
+    ChatGptSignIn,
+    #[cfg(feature = "chatgpt-siwc")]
+    ChatGptSignOut,
+    #[cfg(feature = "chatgpt-siwc")]
+    ChatGptCopyUrl,
+    #[cfg(feature = "chatgpt-siwc")]
+    ChatGptCallbackInput,
+    #[cfg(feature = "chatgpt-siwc")]
+    ChatGptCancelLogin,
     SetActive,
     TestConnection,
     DeleteSelected,

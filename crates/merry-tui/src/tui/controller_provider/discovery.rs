@@ -188,6 +188,45 @@ pub(super) fn start_model_discovery(
     });
 }
 
+pub(super) fn start_saved_provider_connection_test(
+    alias_str: &str,
+    providers: &mut ManagedProviders<'_>,
+    state: &mut TuiState,
+    background_tasks: &mut JoinSet<()>,
+) {
+    let alias = match ProviderAlias::new(alias_str) {
+        Ok(alias) => alias,
+        Err(error) => {
+            state.set_provider_form_notice(Some(format!("✗ {error}")));
+            return;
+        }
+    };
+    let is_anthropic = providers
+        .management
+        .config()
+        .and_then(|config| config.provider_profile(alias.as_str()).ok())
+        .is_some_and(|profile| profile.kind() == ConfiguredProviderKind::Anthropic);
+    cancel_model_discovery(providers.discovery_token);
+    *providers.discovery_generation = providers.discovery_generation.wrapping_add(1);
+    let generation = *providers.discovery_generation;
+    let token = CancellationToken::new();
+    *providers.discovery_token = Some(token.clone());
+    let provider_management = providers.management.clone();
+    let tx = providers.discovery_tx.clone();
+    background_tasks.spawn(async move {
+        let notice = format_connection_test_result(
+            provider_management.discover_and_cache(&alias, token).await,
+            is_anthropic,
+        );
+        let _ = tx
+            .send(ModelDiscoveryCompletion {
+                generation,
+                kind: ModelDiscoveryKind::ConnectionTest(notice),
+            })
+            .await;
+    });
+}
+
 pub(super) fn start_provider_connection_test(
     original_alias: Option<&str>,
     values: &ProviderFormValues,

@@ -49,7 +49,7 @@ fn find_cell_color(buffer: &ratatui::buffer::Buffer, text: &str) -> Option<Color
     find_cell_style(buffer, text).and_then(|style| style.fg)
 }
 
-fn rendered_buffer_text(buffer: &ratatui::buffer::Buffer) -> String {
+pub(in crate::tui) fn rendered_buffer_text(buffer: &ratatui::buffer::Buffer) -> String {
     let area = buffer.area;
     let mut text = String::new();
     for y in area.y..area.y + area.height {
@@ -61,7 +61,10 @@ fn rendered_buffer_text(buffer: &ratatui::buffer::Buffer) -> String {
     text
 }
 
-fn find_text_position(buffer: &ratatui::buffer::Buffer, needle: &str) -> Option<(u16, u16)> {
+pub(in crate::tui) fn find_text_position(
+    buffer: &ratatui::buffer::Buffer,
+    needle: &str,
+) -> Option<(u16, u16)> {
     let area = buffer.area;
     for y in area.y..area.y + area.height {
         let mut row = String::new();

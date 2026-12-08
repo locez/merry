@@ -397,7 +397,7 @@ fn form_action_chips_line(
 
 pub(super) fn render_empty_detail_pane(frame: &mut Frame<'_>, state: &TuiState, area: Rect) {
     let surface = modal_surface_style(state);
-    let lines = vec![
+    let mut lines = vec![
         Line::from(Span::styled(
             "No providers configured yet",
             semantic_style(state, SemanticColor::Heading)
@@ -405,11 +405,16 @@ pub(super) fn render_empty_detail_pane(frame: &mut Frame<'_>, state: &TuiState, 
                 .patch(surface),
         )),
         Line::styled("", surface),
-        Line::from(Span::styled(
-            "Press N or click + Add provider to configure your first model provider.",
-            semantic_style(state, SemanticColor::TextSecondary).patch(surface),
-        )),
     ];
+    #[cfg(feature = "chatgpt-siwc")]
+    lines.push(Line::from(Span::styled(
+        "Press C or click + Sign in with ChatGPT to use your ChatGPT plan.",
+        semantic_style(state, SemanticColor::Assistant).patch(surface),
+    )));
+    lines.push(Line::from(Span::styled(
+        "Press N or click + Add provider to configure an API-key model provider.",
+        semantic_style(state, SemanticColor::TextSecondary).patch(surface),
+    )));
     frame.render_widget(Paragraph::new(lines).style(surface), area);
 }
 

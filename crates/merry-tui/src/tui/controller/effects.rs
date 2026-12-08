@@ -127,6 +127,18 @@ pub(super) async fn dispatch_effect(
             show_copy_feedback(state, feedback, failed);
             Ok(None)
         }
+        #[cfg(feature = "chatgpt-siwc")]
+        ControllerEffect::CopyChatGptAuthorizeUrl(url) => {
+            let system = write_system_clipboard(&url).await;
+            let terminal_result = terminal.copy_text(&url);
+            let notice = if system.is_ok() || terminal_result.is_ok() {
+                "✓ Authorization URL copied to clipboard".to_owned()
+            } else {
+                "✗ Copy failed: clipboard is unavailable".to_owned()
+            };
+            state.set_provider_form_notice(Some(notice));
+            Ok(None)
+        }
         ControllerEffect::CopyProviderApiKey => {
             let Some((original_alias, draft_api_key)) = state.provider_form_api_key_for_copy()
             else {
@@ -549,6 +561,9 @@ pub(super) async fn dispatch_effect(
                 .map_err(unexpected)?;
             state.set_model_label(session.model_label.clone());
             state.set_reasoning_effort_label(session.reasoning_effort_label.clone());
+            state.set_current_provider_is_managed_chatgpt(
+                session.is_active_provider_managed_chatgpt(),
+            );
             state.sync_active_permission_grants(session.active_permission_grants());
             state.sync_saved_workspace_permissions(session.saved_workspace_permissions().clone());
             state.set_workspace_read_only_sandbox(session.is_workspace_read_only_sandbox());
