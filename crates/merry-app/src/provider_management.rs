@@ -325,11 +325,6 @@ impl ProviderManagementService {
         &self.siwc_pool
     }
 
-    /// Reclaims any background SIWC refresh tasks held by this service's pool.
-    pub async fn shutdown(&self) {
-        self.siwc_pool.shutdown().await;
-    }
-
     pub fn config(&self) -> Option<&MerryConfig> {
         self.config.as_ref()
     }
@@ -513,58 +508,28 @@ impl ProviderManagementService {
         })?;
         let _profile = config.provider_profile(alias.as_str())?;
         #[cfg(feature = "chatgpt-siwc")]
-        let siwc_cleanup_target = match config.provider_by_alias(alias.as_str()) {
+        let siwc_cleanup_dir = match config.provider_by_alias(alias.as_str()) {
             Ok(EffectiveProviderConfig::ChatGptPlan(target)) => {
-                let default_reg_id = match self.siwc_pool.get_or_create(&target.providers_dir, None)
-                {
-                    Ok(store) => store
-                        .status()
-                        .await
-                        .ok()
-                        .and_then(|status| status.registration_id)
-                        .unwrap_or_else(|| "reg_default".to_owned()),
-                    Err(_) => "reg_default".to_owned(),
-                };
-                let target_effective = target
-                    .registration_id
-                    .as_deref()
-                    .unwrap_or(default_reg_id.as_str());
-                let shared_with_other = config.provider_aliases().into_iter().any(|other| {
+                let shared = config.provider_aliases().into_iter().any(|other| {
                     other != alias.as_str()
                         && matches!(
                             config.provider_by_alias(&other),
                             Ok(EffectiveProviderConfig::ChatGptPlan(ref other_cfg))
                                 if other_cfg.providers_dir == target.providers_dir
-                                    && other_cfg
-                                        .registration_id
-                                        .as_deref()
-                                        .unwrap_or(default_reg_id.as_str())
-                                        == target_effective
                         )
                 });
-                if shared_with_other {
-                    None
-                } else {
-                    Some((target.providers_dir, target.registration_id))
-                }
+                (!shared).then_some(target.providers_dir)
             }
             _ => None,
         };
         self.managed_store.delete(alias).await?;
         self.config = MerryConfig::load_optional(&self.paths)?;
         let cache_path = self.model_cache_path(alias);
-        match tokio::fs::remove_file(&cache_path).await {
-            Ok(()) => {}
-            Err(source) if source.kind() == io::ErrorKind::NotFound => {}
-            Err(_) => {}
-        }
+        let _ = tokio::fs::remove_file(&cache_path).await;
         #[cfg(feature = "chatgpt-siwc")]
-        if let Some((providers_dir, registration_id)) = siwc_cleanup_target
-            && let Ok(store) = self
-                .siwc_pool
-                .get_or_create(&providers_dir, registration_id.as_deref())
+        if let Some(providers_dir) = siwc_cleanup_dir
+            && let Ok(store) = self.siwc_pool.get_or_create(&providers_dir)
         {
-            // Clear local session without blocking on remote 10s revocation (D2).
             let _ = store.logout(false, false, &CancellationToken::new()).await;
         }
         Ok(())

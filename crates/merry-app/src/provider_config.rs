@@ -17,16 +17,9 @@ use merry::providers::{ModelName, ModelProvider, ModelRetryPolicy};
 use std::{collections::BTreeMap, num::NonZeroU64, path::Path, sync::Arc};
 
 #[cfg(feature = "chatgpt-siwc")]
-type SiwcStoreMap = BTreeMap<
-    (std::path::PathBuf, Option<String>),
-    Arc<crate::chatgpt_siwc_store::ChatGptSiwcStore>,
->;
+type SiwcStoreMap = BTreeMap<std::path::PathBuf, Arc<crate::chatgpt_siwc::ChatGptSiwcStore>>;
 
-/// Process-scoped cache of [`crate::chatgpt_siwc_store::ChatGptSiwcStore`]
-/// instances keyed by `(providers_dir, registration_id)`, avoiding global
-/// mutable state while sharing refresh single-flight locks across primary,
-/// compaction, review, and subagent providers and reclaiming background
-/// refresh tasks on [`SiwcStorePool::shutdown`].
+/// Process-scoped cache of [`crate::chatgpt_siwc::ChatGptSiwcStore`] keyed by `providers_dir`.
 #[derive(Clone, Default)]
 pub struct SiwcStorePool {
     #[cfg(feature = "chatgpt-siwc")]
@@ -35,66 +28,33 @@ pub struct SiwcStorePool {
 
 impl std::fmt::Debug for SiwcStorePool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        #[cfg(feature = "chatgpt-siwc")]
-        let count = self.stores.lock().map(|guard| guard.len()).unwrap_or(0);
-        #[cfg(not(feature = "chatgpt-siwc"))]
-        let count = 0usize;
-        f.debug_struct("SiwcStorePool")
-            .field("store_count", &count)
-            .finish()
+        f.debug_struct("SiwcStorePool").finish_non_exhaustive()
     }
 }
 
 impl SiwcStorePool {
-    /// Creates an empty pool.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Returns a cached [`crate::chatgpt_siwc_store::ChatGptSiwcStore`] for
-    /// `(providers_dir, registration_id)` or creates and caches a new one.
     #[cfg(feature = "chatgpt-siwc")]
     pub fn get_or_create(
         &self,
         providers_dir: &Path,
-        registration_id: Option<&str>,
-    ) -> Result<Arc<crate::chatgpt_siwc_store::ChatGptSiwcStore>, merry::providers::siwc::SiwcError>
-    {
-        let key = (
-            providers_dir.to_path_buf(),
-            registration_id.map(str::to_owned),
-        );
+    ) -> Result<Arc<crate::chatgpt_siwc::ChatGptSiwcStore>, merry::providers::siwc::SiwcError> {
         let mut guard = self
             .stores
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(existing) = guard.get(&key) {
+        if let Some(existing) = guard.get(providers_dir) {
             return Ok(Arc::clone(existing));
         }
-        let store = Arc::new(crate::chatgpt_siwc_store::ChatGptSiwcStore::new(
-            crate::chatgpt_siwc_store::SiwcStorePaths::from_providers_dir(providers_dir),
-            registration_id.map(str::to_owned),
+        let store = Arc::new(crate::chatgpt_siwc::ChatGptSiwcStore::new(
+            crate::chatgpt_siwc::SiwcStorePaths::from_providers_dir(providers_dir),
         )?);
-        guard.insert(key, Arc::clone(&store));
+        guard.insert(providers_dir.to_path_buf(), Arc::clone(&store));
         Ok(store)
-    }
-
-    /// Awaits and reclaims all background refresh tasks owned by cached stores.
-    pub async fn shutdown(&self) {
-        #[cfg(feature = "chatgpt-siwc")]
-        {
-            let stores = {
-                let guard = self
-                    .stores
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.values().cloned().collect::<Vec<_>>()
-            };
-            for store in stores {
-                store.shutdown().await;
-            }
-        }
     }
 }
 
@@ -410,7 +370,7 @@ fn provider_handles(
             #[cfg(feature = "chatgpt-siwc")]
             {
                 let store = siwc_pool
-                    .get_or_create(&config.providers_dir, config.registration_id.as_deref())
+                    .get_or_create(&config.providers_dir)
                     .map_err(|error| map_usage_error(error.to_string()))?;
                 let mut provider = OpenAiProviderConfig::chatgpt_plan(store)
                     .map_err(|error| map_usage_error(error.to_string()))?

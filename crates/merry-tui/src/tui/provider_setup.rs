@@ -1,6 +1,8 @@
 //! First-run TUI provider setup wizard when no default provider/model is configured.
 
-use super::controller_provider::chatgpt_siwc::{ChatGptSiwcFlow, handle_setup_siwc_event};
+use super::controller_provider::chatgpt_siwc::{
+    ChatGptSiwcFlow, SiwcEventTarget, handle_siwc_event,
+};
 use super::{
     controller::{self, ModelDiscoveryCompletion, ModelDiscoveryKind},
     controller_provider::{
@@ -127,13 +129,13 @@ pub(super) async fn run_provider_setup(
                     result.map_err(unexpected)?;
                 }
                 Some(siwc_event) = siwc_flow.next_event(), if cfg!(feature = "chatgpt-siwc") => {
-                    if let Some(done) = handle_setup_siwc_event(
+                    if let Some(done) = handle_siwc_event(
                         siwc_event,
                         &mut siwc_flow,
-                        provider_management,
+                        Some(provider_management),
+                        SiwcEventTarget::Setup(&mut preferences),
                         state,
                         preferences_store,
-                        &mut preferences,
                     )
                     .await?
                     {
@@ -349,10 +351,12 @@ pub(super) async fn run_provider_setup(
                             let save_error = preferences_store.save(&preferences).await.err();
                             state.replace_preferences(preferences.clone());
                             open_setup_provider_manager(state, provider_management).await?;
-                            state.select_provider_manager_alias(alias_id.as_str());
-                            state.focus_chatgpt_detail_field(
-                                crate::tui::provider_overlay::ChatGptDetailField::ReasoningEffort,
-                            );
+                            if let Some(m) = state.provider_manager_mut() {
+                                m.select_alias(alias_id.as_str());
+                                m.focus_chatgpt_detail_field(
+                                    crate::tui::provider_overlay::ChatGptDetailField::ReasoningEffort,
+                                );
+                            }
                             let notice = match save_error {
                                 Some(error) => format!(
                                     "✗ Thinking mode updated, but saving preferences failed: {error}"
@@ -364,60 +368,29 @@ pub(super) async fn run_provider_setup(
                         #[cfg(feature = "chatgpt-siwc")]
                         ProviderOverlayAction::StartChatGptLogin { alias, reauth } => {
                             discovery.cancel();
-                            match siwc_flow
-                                .start_login(provider_management, alias.clone(), reauth)
-                                .await
-                            {
-                                Ok(ssh_or_headless) => {
-                                    state.begin_chatgpt_login(alias, ssh_or_headless);
-                                }
-                                Err(error) => {
-                                    state.set_provider_form_notice(Some(format!(
-                                        "✗ Could not start ChatGPT sign-in: {error}"
-                                    )));
-                                }
-                            }
+                            siwc_flow.start_login_into_state(provider_management, state, alias, reauth).await;
                         }
                         #[cfg(feature = "chatgpt-siwc")]
                         ProviderOverlayAction::SubmitChatGptCallbackUrl(raw) => {
-                            match siwc_flow.submit_manual_callback_url(&raw) {
-                                Ok(()) => state.mark_chatgpt_login_completing(),
-                                Err(error) => state.set_chatgpt_login_error(Some(error)),
-                            }
+                            siwc_flow.submit_callback_into_state(state, &raw);
                         }
                         #[cfg(feature = "chatgpt-siwc")]
                         ProviderOverlayAction::CancelChatGptLogin => {
-                            siwc_flow.cancel_and_wait().await;
-                            state.finish_chatgpt_login();
-                            state.set_provider_form_notice(Some(
-                                "ChatGPT sign-in cancelled".to_owned(),
-                            ));
+                            siwc_flow.cancel_into_state(state).await;
                         }
                         #[cfg(feature = "chatgpt-siwc")]
                         ProviderOverlayAction::CopyChatGptAuthorizeUrl(url) => {
                             let system = crate::tui::clipboard::write_system_clipboard(&url).await;
-                            let terminal_result = terminal.copy_text(&url);
-                            let notice = if system.is_ok() || terminal_result.is_ok() {
+                            let ok = system.is_ok() || terminal.copy_text(&url).is_ok();
+                            state.set_provider_form_notice(Some(if ok {
                                 "✓ Authorization URL copied to clipboard".to_owned()
                             } else {
                                 "✗ Copy failed: clipboard is unavailable".to_owned()
-                            };
-                            state.set_provider_form_notice(Some(notice));
+                            }));
                         }
                         #[cfg(feature = "chatgpt-siwc")]
                         ProviderOverlayAction::SignOutChatGpt(alias) => {
-                            if let Err(error) = siwc_flow
-                                .start_sign_out(provider_management, alias)
-                                .await
-                            {
-                                state.set_provider_form_notice(Some(format!(
-                                    "✗ Could not sign out: {error}"
-                                )));
-                            } else {
-                                state.set_provider_form_notice(Some(
-                                    "Signing out of ChatGPT…".to_owned(),
-                                ));
-                            }
+                            siwc_flow.sign_out_into_state(provider_management, state, alias).await;
                         }
                         ProviderOverlayAction::RefreshFormModels => {
                             let Some((original_alias, values)) =

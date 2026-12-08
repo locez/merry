@@ -107,7 +107,6 @@ pub(crate) async fn run(args: &Args, merry_config: Option<&MerryConfig>) -> Resu
         generation,
         automatic_compaction,
         denied_secret_paths,
-        siwc_pool,
         ..
     } = resolve_runtime_selection(
         merry_config,
@@ -136,10 +135,7 @@ pub(crate) async fn run(args: &Args, merry_config: Option<&MerryConfig>) -> Resu
         host_path_policy: host_path_policy_with_extra_denied(merry_config, &denied_secret_paths)
             .map_err(unexpected)?,
     })?;
-    let plan_result =
-        generate_command_plan(&runtime, &args.request, &environment, generation).await;
-    siwc_pool.shutdown().await;
-    let plan = plan_result?;
+    let plan = generate_command_plan(&runtime, &args.request, &environment, generation).await?;
     if args.json {
         write_command_plan_json(&plan, tokio::io::stdout()).await?;
     } else {

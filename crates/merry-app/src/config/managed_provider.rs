@@ -238,7 +238,6 @@ impl ManagedProviderDefinition {
             api_version: preserved_api_version,
             default_max_output_tokens: preserved_default_max_output_tokens,
             api_key_file: Some(api_key_file),
-            registration_id: None,
         }
     }
 }
@@ -393,7 +392,6 @@ impl ManagedProviderStore {
 
     /// Pre-validates that `alias` does not collide with an existing non-`chatgpt-plan`
     /// provider in `providers.toml` before starting an interactive OAuth login.
-    #[cfg(feature = "chatgpt-siwc")]
     pub async fn validate_chatgpt_plan_target(
         &self,
         alias: &ProviderAlias,
@@ -429,77 +427,32 @@ impl ManagedProviderStore {
         display_name: &str,
         default_model: Option<&ModelName>,
         reasoning_effort: Option<&ReasoningEffort>,
-        registration_id: Option<&str>,
     ) -> Result<UpsertChatGptPlanOutcome, ManagedProviderStoreError> {
         validate_provider_display_name(display_name)?;
-        if let Some(reg_id) = registration_id
-            && (reg_id.trim().is_empty()
-                || reg_id
-                    .chars()
-                    .any(|ch| ch.is_control() || ch.is_whitespace()))
-        {
-            return Err(ConfigError::Invalid(format!(
-                "providers.{}.registration_id must be non-empty without whitespace or control characters",
-                alias.as_str()
-            ))
-            .into());
-        }
+        self.validate_chatgpt_plan_target(alias).await?;
 
         let mut registry = self.load().await?;
         let existing = registry.providers.get(alias.as_str()).cloned();
-        if let Some(ref existing_entry) = existing {
-            let effective_kind = existing_entry.kind.as_deref().unwrap_or(alias.as_str());
-            if effective_kind != "chatgpt-plan" {
-                return Err(ConfigError::Invalid(format!(
-                    "provider alias {:?} already exists with type {:?}; refusing to overwrite with chatgpt-plan",
-                    alias.as_str(),
-                    effective_kind
-                ))
-                .into());
-            }
-        }
-        let read_only_compatible = existing.as_ref().is_some_and(|prev| {
-            registration_id.is_none() || prev.registration_id.as_deref() == registration_id
-        });
+        let read_only_compatible = existing.is_some();
 
-        let merged = match existing.as_ref() {
-            Some(prev) => NamedProviderToml {
-                display_name: prev
-                    .display_name
-                    .clone()
-                    .or_else(|| Some(display_name.to_owned())),
-                default_model: prev
-                    .default_model
-                    .clone()
-                    .or_else(|| default_model.map(|model| model.as_str().to_owned())),
-                reasoning_effort: prev
-                    .reasoning_effort
-                    .clone()
-                    .or_else(|| reasoning_effort.map(|effort| effort.as_str().to_owned())),
-                service_tier: None,
-                kind: Some("chatgpt-plan".to_owned()),
-                protocol: None,
-                base_url: prev.base_url.clone(),
-                api_version: None,
-                default_max_output_tokens: None,
-                api_key_file: None,
-                registration_id: registration_id
-                    .map(str::to_owned)
-                    .or_else(|| prev.registration_id.clone()),
-            },
-            None => NamedProviderToml {
-                display_name: Some(display_name.to_owned()),
-                default_model: default_model.map(|model| model.as_str().to_owned()),
-                reasoning_effort: reasoning_effort.map(|effort| effort.as_str().to_owned()),
-                service_tier: None,
-                kind: Some("chatgpt-plan".to_owned()),
-                protocol: None,
-                base_url: None,
-                api_version: None,
-                default_max_output_tokens: None,
-                api_key_file: None,
-                registration_id: registration_id.map(str::to_owned),
-            },
+        let prev = existing.as_ref();
+        let merged = NamedProviderToml {
+            display_name: prev
+                .and_then(|p| p.display_name.clone())
+                .or_else(|| Some(display_name.to_owned())),
+            default_model: prev
+                .and_then(|p| p.default_model.clone())
+                .or_else(|| default_model.map(|m| m.as_str().to_owned())),
+            reasoning_effort: prev
+                .and_then(|p| p.reasoning_effort.clone())
+                .or_else(|| reasoning_effort.map(|e| e.as_str().to_owned())),
+            service_tier: None,
+            kind: Some("chatgpt-plan".to_owned()),
+            protocol: None,
+            base_url: prev.and_then(|p| p.base_url.clone()),
+            api_version: None,
+            default_max_output_tokens: None,
+            api_key_file: None,
         };
 
         registry.providers.insert(alias.as_str().to_owned(), merged);

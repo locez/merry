@@ -797,11 +797,11 @@ pub(crate) async fn run_controller(
                     render_once(terminal, &mut state)?;
                 }
                 Some(siwc_event) = siwc_flow.next_event(), if cfg!(feature = "chatgpt-siwc") => {
-                    super::controller_provider::chatgpt_siwc::handle_live_siwc_event(
+                    super::controller_provider::chatgpt_siwc::handle_siwc_event(
                         siwc_event,
                         &mut siwc_flow,
                         provider_management.as_deref_mut(),
-                        &mut session,
+                        super::controller_provider::chatgpt_siwc::SiwcEventTarget::Live(&mut session),
                         &mut state,
                         preferences_store,
                     )
@@ -829,7 +829,6 @@ pub(crate) async fn run_controller(
     session_picker_rx.close();
     let session_result = session.stream.wait_until_closed().await.map_err(unexpected);
     session.discard_if_empty().await;
-    session.shutdown_siwc_pool().await;
     let tasks_result = drain_background_tasks(&mut background_tasks).await;
     #[cfg(feature = "web")]
     let web_result = web_service.shutdown().await.map_err(unexpected);

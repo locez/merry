@@ -237,18 +237,12 @@ impl TuiState {
         self.open_provider_manager_inner(items, true);
     }
 
-    pub(crate) fn select_provider_manager_alias(&mut self, alias: &str) {
-        if let Some(Overlay::ProviderManager(manager)) = self.overlays.stack.last_mut() {
-            manager.select_alias(alias);
-        }
-    }
-
-    pub(crate) fn focus_chatgpt_detail_field(
+    pub(crate) fn provider_manager_mut(
         &mut self,
-        field: crate::tui::provider_overlay::ChatGptDetailField,
-    ) {
-        if let Some(Overlay::ProviderManager(manager)) = self.overlays.stack.last_mut() {
-            manager.focus_chatgpt_detail_field(field);
+    ) -> Option<&mut crate::tui::provider_overlay::ProviderManagerOverlay> {
+        match self.overlays.stack.last_mut() {
+            Some(Overlay::ProviderManager(manager)) => Some(manager),
+            _ => None,
         }
     }
 
@@ -379,45 +373,6 @@ impl TuiState {
     pub(crate) fn set_provider_form_notice(&mut self, notice: Option<String>) {
         if let Some(Overlay::ProviderManager(manager)) = self.overlays.stack.last_mut() {
             manager.set_notice(notice);
-        }
-    }
-
-    #[cfg(feature = "chatgpt-siwc")]
-    pub(crate) fn begin_chatgpt_login(&mut self, alias: String, ssh_or_headless: bool) {
-        if let Some(Overlay::ProviderManager(manager)) = self.overlays.stack.last_mut() {
-            manager.begin_chatgpt_login(alias, ssh_or_headless);
-        }
-    }
-
-    #[cfg(feature = "chatgpt-siwc")]
-    pub(crate) fn update_chatgpt_login_started(
-        &mut self,
-        authorize_url: String,
-        redirect_uri: String,
-    ) {
-        if let Some(Overlay::ProviderManager(manager)) = self.overlays.stack.last_mut() {
-            manager.update_chatgpt_login_started(authorize_url, redirect_uri);
-        }
-    }
-
-    #[cfg(feature = "chatgpt-siwc")]
-    pub(crate) fn mark_chatgpt_login_completing(&mut self) {
-        if let Some(Overlay::ProviderManager(manager)) = self.overlays.stack.last_mut() {
-            manager.mark_chatgpt_login_completing();
-        }
-    }
-
-    #[cfg(feature = "chatgpt-siwc")]
-    pub(crate) fn set_chatgpt_login_error(&mut self, error: Option<String>) {
-        if let Some(Overlay::ProviderManager(manager)) = self.overlays.stack.last_mut() {
-            manager.set_chatgpt_login_error(error);
-        }
-    }
-
-    #[cfg(feature = "chatgpt-siwc")]
-    pub(crate) fn finish_chatgpt_login(&mut self) {
-        if let Some(Overlay::ProviderManager(manager)) = self.overlays.stack.last_mut() {
-            manager.finish_chatgpt_login();
         }
     }
 

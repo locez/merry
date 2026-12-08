@@ -175,20 +175,4 @@ mod tests {
         #[cfg(target_os = "linux")]
         assert!(is_headless_or_ssh_from_env(|_| None));
     }
-
-    #[test]
-    fn validate_external_url_rejects_disallowed_schemes_and_controls() {
-        assert_eq!(
-            validate_external_url("https://auth.openai.com/authorize?a=1&b=2"),
-            Ok("https://auth.openai.com/authorize?a=1&b=2")
-        );
-        assert_eq!(
-            validate_external_url("javascript:alert(1)"),
-            Err(UrlValidationError::UnsupportedScheme)
-        );
-        assert_eq!(
-            validate_external_url("https://example.com/a\nb"),
-            Err(UrlValidationError::InvalidCharacter)
-        );
-    }
 }

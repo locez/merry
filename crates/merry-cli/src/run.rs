@@ -609,7 +609,6 @@ async fn run_with_status(
     )
     .await;
     signal_guard.finish().await;
-    siwc_pool.shutdown().await;
     result
 }
 

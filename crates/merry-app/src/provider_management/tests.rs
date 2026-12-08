@@ -463,7 +463,7 @@ async fn model_cache_preserves_server_ordering_and_chatgpt_plan_allows_missing_d
     let alias = ProviderAlias::new("chatgpt").expect("valid alias");
     let store = crate::config::ManagedProviderStore::new(&paths);
     store
-        .upsert_chatgpt_plan(&alias, "ChatGPT", None, None, None)
+        .upsert_chatgpt_plan(&alias, "ChatGPT", None, None)
         .await
         .expect("upsert chatgpt-plan without default_model");
 
@@ -499,35 +499,28 @@ async fn model_cache_preserves_server_ordering_and_chatgpt_plan_allows_missing_d
 
 #[cfg(feature = "chatgpt-siwc")]
 #[tokio::test]
-async fn delete_provider_preserves_shared_default_siwc_session_and_clears_last_reference() {
-    use crate::chatgpt_siwc_store::SiwcAuthState;
+async fn delete_provider_preserves_shared_siwc_session_and_clears_last_reference() {
+    use crate::chatgpt_siwc::SiwcAuthState;
     use merry::providers::siwc::{PLAN_USAGE_SCOPES, TokenExchangeOutput, VerifiedIdTokenClaims};
 
     let (_temp, paths) = test_paths();
     let managed = crate::config::ManagedProviderStore::new(&paths);
     let alias_a = ProviderAlias::new("chatgpt").expect("alias a");
-    let alias_b = ProviderAlias::new("chatgpt-explicit").expect("alias b");
+    let alias_b = ProviderAlias::new("chatgpt-alt").expect("alias b");
 
-    // `chatgpt` uses implicit default registration (None), `chatgpt-explicit` names `reg_default`.
     managed
-        .upsert_chatgpt_plan(&alias_a, "ChatGPT", None, None, None)
+        .upsert_chatgpt_plan(&alias_a, "ChatGPT", None, None)
         .await
         .expect("upsert a");
     managed
-        .upsert_chatgpt_plan(
-            &alias_b,
-            "ChatGPT Explicit",
-            None,
-            None,
-            Some("reg_default"),
-        )
+        .upsert_chatgpt_plan(&alias_b, "ChatGPT Alt", None, None)
         .await
         .expect("upsert b");
 
     let mut service = ProviderManagementService::new(paths.clone()).expect("service");
     let store = service
         .siwc_pool()
-        .get_or_create(&paths.managed_config_dir(), None)
+        .get_or_create(&paths.managed_config_dir())
         .expect("siwc store");
     store
         .commit_login(&TokenExchangeOutput {
@@ -547,29 +540,17 @@ async fn delete_provider_preserves_shared_default_siwc_session_and_clears_last_r
         .await
         .expect("commit shared session");
 
-    // Deleting `chatgpt` must keep the shared session because `chatgpt-explicit` still references `reg_default`.
-    service
-        .delete_provider(&alias_a)
-        .await
-        .expect("delete first alias");
+    service.delete_provider(&alias_a).await.expect("delete a");
     assert_eq!(
-        store
-            .status()
-            .await
-            .expect("status after first delete")
-            .state,
+        store.status().await.expect("status").state,
         SiwcAuthState::SignedIn
     );
 
-    // Deleting the last remaining reference clears the local session (retaining registration metadata).
-    service
-        .delete_provider(&alias_b)
-        .await
-        .expect("delete last alias");
-    let final_status = store.status().await.expect("status after last delete");
-    assert_eq!(final_status.state, SiwcAuthState::ReauthRequired);
-    assert!(!final_status.has_plan_usage_scope);
-    service.shutdown().await;
+    service.delete_provider(&alias_b).await.expect("delete b");
+    assert_eq!(
+        store.status().await.expect("status").state,
+        SiwcAuthState::ReauthRequired
+    );
 }
 
 enum ScriptedCatalog {

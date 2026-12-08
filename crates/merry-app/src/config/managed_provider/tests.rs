@@ -250,7 +250,7 @@ async fn upsert_chatgpt_plan_respects_existing_model_conflicts_and_readonly_file
     // 1. First upsert writes `[providers.chatgpt]` with discovered default_model.
     assert_eq!(
         store
-            .upsert_chatgpt_plan(&alias, "ChatGPT", Some(&first_model), None, None)
+            .upsert_chatgpt_plan(&alias, "ChatGPT", Some(&first_model), None)
             .await
             .expect("initial upsert"),
         UpsertChatGptPlanOutcome::Written
@@ -258,7 +258,7 @@ async fn upsert_chatgpt_plan_respects_existing_model_conflicts_and_readonly_file
     // 2. Re-login preserves already-configured default_model.
     assert_eq!(
         store
-            .upsert_chatgpt_plan(&alias, "ChatGPT", Some(&second_model), None, None)
+            .upsert_chatgpt_plan(&alias, "ChatGPT", Some(&second_model), None)
             .await
             .expect("second upsert"),
         UpsertChatGptPlanOutcome::Written
@@ -282,7 +282,7 @@ async fn upsert_chatgpt_plan_respects_existing_model_conflicts_and_readonly_file
     std::fs::set_permissions(&providers_file, perms).expect("set readonly");
     assert_eq!(
         store
-            .upsert_chatgpt_plan(&alias, "ChatGPT", Some(&second_model), None, None)
+            .upsert_chatgpt_plan(&alias, "ChatGPT", Some(&second_model), None)
             .await
             .expect("readonly compatible should succeed"),
         UpsertChatGptPlanOutcome::ReadOnlyExisting
@@ -319,7 +319,7 @@ async fn upsert_chatgpt_plan_respects_existing_model_conflicts_and_readonly_file
         .await
         .expect("save api provider");
     let err = store
-        .upsert_chatgpt_plan(&api_alias, "ChatGPT", Some(&first_model), None, None)
+        .upsert_chatgpt_plan(&api_alias, "ChatGPT", Some(&first_model), None)
         .await
         .expect_err("must refuse overwriting non-chatgpt-plan alias");
     assert!(err.to_string().contains("refusing to overwrite"));

@@ -108,15 +108,6 @@ let
           store.
         '';
       };
-
-      registrationId = mkOption {
-        type = types.nullOr types.nonEmptyStr;
-        default = null;
-        description = ''
-          Optional SIWC registration identifier inside `chatgpt-siwc.json` for
-          `chatgpt-plan` providers. Omit to use the default registration.
-        '';
-      };
     };
   };
 
@@ -136,7 +127,6 @@ let
         api_version = provider.apiVersion;
         default_max_output_tokens = provider.defaultMaxOutputTokens;
         api_key_file = provider.apiKeyFile;
-        registration_id = provider.registrationId;
       }
     ) cfg.providers;
   };
@@ -189,10 +179,6 @@ let
       {
         assertion = provider.type == "chatgpt-plan" || provider.apiKeyFile != null;
         message = "programs.merry.providers.${alias}.apiKeyFile is required for ${provider.type} providers.";
-      }
-      {
-        assertion = provider.registrationId == null || provider.type == "chatgpt-plan";
-        message = "programs.merry.providers.${alias}.registrationId is only valid for chatgpt-plan providers.";
       }
     ]) cfg.providers
   );

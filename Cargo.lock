@@ -2324,9 +2324,7 @@ dependencies = [
 name = "merry-cli"
 version = "0.1.5"
 dependencies = [
- "aws-lc-rs",
  "axum",
- "base64 0.23.1",
  "clap",
  "clap_complete",
  "flate2",

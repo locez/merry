@@ -1,3 +1,5 @@
+#[cfg(feature = "chatgpt-siwc")]
+pub mod siwc_mock;
 mod test_support;
 
 #[cfg(feature = "sandbox")]

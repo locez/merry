@@ -1,5 +1,5 @@
 #[cfg(feature = "chatgpt-siwc")]
-use super::chatgpt::{ChatGptLoginKeyAction, ChatGptLoginView};
+use super::chatgpt::ChatGptLoginView;
 use super::{
     ChatGptAccountSummary, ChatGptDetailField, ProviderFormField, ProviderFormOverlay,
     ProviderFormSeed, ProviderOverlayAction,
@@ -386,7 +386,7 @@ impl ProviderManagerOverlay {
     #[cfg(feature = "chatgpt-siwc")]
     pub(crate) fn set_chatgpt_login_error(&mut self, error: Option<String>) {
         if let Some(login) = self.chatgpt_login.as_mut() {
-            login.set_error(error);
+            login.error = error;
         }
     }
 
@@ -603,7 +603,7 @@ impl ProviderManagerOverlay {
     #[cfg(feature = "chatgpt-siwc")]
     pub(crate) fn click_chatgpt_callback_input(&mut self) {
         if let Some(login) = self.chatgpt_login.as_mut() {
-            login.set_callback_focused(true);
+            login.callback_focused = true;
         }
     }
 
@@ -611,7 +611,7 @@ impl ProviderManagerOverlay {
     pub(crate) fn trigger_chatgpt_copy_url(&self) -> ProviderOverlayAction {
         self.chatgpt_login
             .as_ref()
-            .and_then(|login| login.authorize_url().map(str::to_owned))
+            .and_then(|login| login.authorize_url.clone())
             .map_or(
                 ProviderOverlayAction::Consumed,
                 ProviderOverlayAction::CopyChatGptAuthorizeUrl,
@@ -688,16 +688,7 @@ impl ProviderManagerOverlay {
     pub(crate) fn handle_key(&mut self, key: KeyEvent) -> ProviderOverlayAction {
         #[cfg(feature = "chatgpt-siwc")]
         if let Some(login) = self.chatgpt_login.as_mut() {
-            return match login.handle_key(key) {
-                ChatGptLoginKeyAction::Consumed => ProviderOverlayAction::Consumed,
-                ChatGptLoginKeyAction::Cancel => ProviderOverlayAction::CancelChatGptLogin,
-                ChatGptLoginKeyAction::CopyAuthorizeUrl(url) => {
-                    ProviderOverlayAction::CopyChatGptAuthorizeUrl(url)
-                }
-                ChatGptLoginKeyAction::SubmitCallbackUrl(url) => {
-                    ProviderOverlayAction::SubmitChatGptCallbackUrl(url)
-                }
-            };
+            return login.handle_key(key);
         }
 
         if self.focus == ProviderWorkbenchFocus::Detail && self.selected_is_chatgpt_plan() {

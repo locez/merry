@@ -145,7 +145,7 @@ fn workbench_footer_actions(
 ) -> &'static [(&'static str, &'static str)] {
     #[cfg(feature = "chatgpt-siwc")]
     if let Some(login) = manager.chatgpt_login() {
-        return if login.is_callback_focused() {
+        return if login.callback_focused {
             &[
                 ("Enter", "Submit URL"),
                 ("Ctrl+Y", "Copy URL"),
@@ -172,19 +172,15 @@ fn workbench_footer_actions(
                 ];
             }
             #[cfg(feature = "chatgpt-siwc")]
-            {
-                return &[
-                    ("M", "Models"),
-                    ("S", "Sign in"),
-                    ("O", "Sign out"),
-                    ("T", "Test"),
-                    ("Esc", "List"),
-                ];
-            }
+            return &[
+                ("M", "Models"),
+                ("S", "Sign in"),
+                ("O", "Sign out"),
+                ("T", "Test"),
+                ("Esc", "List"),
+            ];
             #[cfg(not(feature = "chatgpt-siwc"))]
-            {
-                return &[("M", "Models"), ("T", "Test"), ("Esc", "List")];
-            }
+            return &[("M", "Models"), ("T", "Test"), ("Esc", "List")];
         }
         return match manager
             .detail_form()
@@ -227,47 +223,13 @@ fn workbench_footer_actions(
     if manager.selected_item().is_some() {
         if manager.selected_is_chatgpt_plan() {
             #[cfg(feature = "chatgpt-siwc")]
-            {
-                return if is_managed {
-                    &[
-                        ("Enter", "Switch"),
-                        ("M", "Models"),
-                        ("S", "Sign in"),
-                        ("O", "Sign out"),
-                        ("T", "Test"),
-                        ("D", "Delete"),
-                        ("Esc", "Close"),
-                    ]
-                } else {
-                    &[
-                        ("Enter", "Switch"),
-                        ("M", "Models"),
-                        ("S", "Sign in"),
-                        ("O", "Sign out"),
-                        ("T", "Test"),
-                        ("Esc", "Close"),
-                    ]
-                };
-            }
-            #[cfg(not(feature = "chatgpt-siwc"))]
-            {
-                return &[
-                    ("Enter", "Switch"),
-                    ("M", "Models"),
-                    ("T", "Test"),
-                    ("N", "Add"),
-                    ("Esc", "Close"),
-                ];
-            }
-        }
-        if manager.show_chatgpt_signin_entry() {
             return if is_managed {
                 &[
                     ("Enter", "Switch"),
                     ("M", "Models"),
-                    ("E", "Edit"),
-                    ("C", "ChatGPT"),
-                    ("N", "Add"),
+                    ("S", "Sign in"),
+                    ("O", "Sign out"),
+                    ("T", "Test"),
                     ("D", "Delete"),
                     ("Esc", "Close"),
                 ]
@@ -275,15 +237,40 @@ fn workbench_footer_actions(
                 &[
                     ("Enter", "Switch"),
                     ("M", "Models"),
+                    ("S", "Sign in"),
+                    ("O", "Sign out"),
                     ("T", "Test"),
-                    ("C", "ChatGPT"),
-                    ("N", "Add"),
                     ("Esc", "Close"),
                 ]
             };
+            #[cfg(not(feature = "chatgpt-siwc"))]
+            return &[
+                ("Enter", "Switch"),
+                ("M", "Models"),
+                ("T", "Test"),
+                ("N", "Add"),
+                ("Esc", "Close"),
+            ];
         }
-        return if is_managed {
-            &[
+        return match (manager.show_chatgpt_signin_entry(), is_managed) {
+            (true, true) => &[
+                ("Enter", "Switch"),
+                ("M", "Models"),
+                ("E", "Edit"),
+                ("C", "ChatGPT"),
+                ("N", "Add"),
+                ("D", "Delete"),
+                ("Esc", "Close"),
+            ],
+            (true, false) => &[
+                ("Enter", "Switch"),
+                ("M", "Models"),
+                ("T", "Test"),
+                ("C", "ChatGPT"),
+                ("N", "Add"),
+                ("Esc", "Close"),
+            ],
+            (false, true) => &[
                 ("Enter", "Switch"),
                 ("M", "Models"),
                 ("E", "Edit"),
@@ -291,47 +278,35 @@ fn workbench_footer_actions(
                 ("N", "Add"),
                 ("D", "Delete"),
                 ("Esc", "Close"),
-            ]
-        } else {
-            &[
+            ],
+            (false, false) => &[
                 ("Enter", "Switch"),
                 ("M", "Models"),
                 ("T", "Test"),
                 ("N", "Add"),
                 ("Esc", "Close"),
-            ]
+            ],
         };
     }
     match manager.list_selection() {
-        ProviderListSelection::AddProvider => {
-            return if manager.show_chatgpt_signin_entry() {
-                &[
-                    ("Enter", "Add provider"),
-                    ("C", "ChatGPT"),
-                    ("Esc", "Close"),
-                ]
-            } else {
-                &[("Enter", "Add provider"), ("Esc", "Close")]
-            };
-        }
+        ProviderListSelection::AddProvider if manager.show_chatgpt_signin_entry() => &[
+            ("Enter", "Add provider"),
+            ("C", "ChatGPT"),
+            ("Esc", "Close"),
+        ],
+        ProviderListSelection::AddProvider => &[("Enter", "Add provider"), ("Esc", "Close")],
         #[cfg(feature = "chatgpt-siwc")]
-        ProviderListSelection::SignInChatGpt => {
-            return &[
-                ("Enter", "Sign in with ChatGPT"),
-                ("N", "Add"),
-                ("Esc", "Close"),
-            ];
-        }
-        ProviderListSelection::Provider(_) => {}
-    }
-    if manager.show_chatgpt_signin_entry() {
-        &[
+        ProviderListSelection::SignInChatGpt => &[
+            ("Enter", "Sign in with ChatGPT"),
+            ("N", "Add"),
+            ("Esc", "Close"),
+        ],
+        ProviderListSelection::Provider(_) if manager.show_chatgpt_signin_entry() => &[
             ("C", "Sign in with ChatGPT"),
             ("N", "Add"),
             ("Esc", "Close"),
-        ]
-    } else {
-        &[("N", "Add"), ("Esc", "Close")]
+        ],
+        ProviderListSelection::Provider(_) => &[("N", "Add"), ("Esc", "Close")],
     }
 }
 
@@ -456,25 +431,12 @@ fn render_provider_list_column(
             semantic_style(state, SemanticColor::Border).patch(surface),
         ));
     }
-    let add_base = modal_selection_style(state, adding_selected);
-    let add_label = truncate_columns("+ Add provider", usize::from(area.width).saturating_sub(2));
-    lines.push(pad_spans_to_width(
-        vec![
-            Span::styled(
-                if adding_selected { "▌ " } else { "  " },
-                semantic_style(state, SemanticColor::Focus)
-                    .add_modifier(Modifier::BOLD)
-                    .patch(add_base),
-            ),
-            Span::styled(
-                add_label,
-                semantic_style(state, SemanticColor::ToolKeyword)
-                    .add_modifier(Modifier::BOLD)
-                    .patch(add_base),
-            ),
-        ],
+    lines.push(list_action_row(
+        state,
+        "+ Add provider",
+        SemanticColor::ToolKeyword,
+        adding_selected,
         area.width,
-        add_base,
     ));
     if chatgpt_row.is_some() {
         #[cfg(feature = "chatgpt-siwc")]
@@ -482,28 +444,12 @@ fn render_provider_list_column(
             || (!manager.is_adding() && selection == ProviderListSelection::SignInChatGpt);
         #[cfg(not(feature = "chatgpt-siwc"))]
         let chatgpt_selected = false;
-        let chatgpt_base = modal_selection_style(state, chatgpt_selected);
-        let chatgpt_label = truncate_columns(
+        lines.push(list_action_row(
+            state,
             "+ Sign in with ChatGPT",
-            usize::from(area.width).saturating_sub(2),
-        );
-        lines.push(pad_spans_to_width(
-            vec![
-                Span::styled(
-                    if chatgpt_selected { "▌ " } else { "  " },
-                    semantic_style(state, SemanticColor::Focus)
-                        .add_modifier(Modifier::BOLD)
-                        .patch(chatgpt_base),
-                ),
-                Span::styled(
-                    chatgpt_label,
-                    semantic_style(state, SemanticColor::Status)
-                        .add_modifier(Modifier::BOLD)
-                        .patch(chatgpt_base),
-                ),
-            ],
+            SemanticColor::Status,
+            chatgpt_selected,
             area.width,
-            chatgpt_base,
         ));
     }
 
@@ -613,49 +559,24 @@ fn render_compact_manager_list(
             "─".repeat(usize::from(content_width)),
             semantic_style(state, SemanticColor::Border).patch(surface),
         ));
-        let add_selected = selection == ProviderListSelection::AddProvider;
-        let add_base = modal_selection_style(state, add_selected);
-        lines.push(pad_spans_to_width(
-            vec![
-                Span::styled(
-                    if add_selected { "▌ " } else { "  " },
-                    semantic_style(state, SemanticColor::Focus)
-                        .add_modifier(Modifier::BOLD)
-                        .patch(add_base),
-                ),
-                Span::styled(
-                    "+ Add provider",
-                    semantic_style(state, SemanticColor::ToolKeyword)
-                        .add_modifier(Modifier::BOLD)
-                        .patch(add_base),
-                ),
-            ],
+        lines.push(list_action_row(
+            state,
+            "+ Add provider",
+            SemanticColor::ToolKeyword,
+            selection == ProviderListSelection::AddProvider,
             content_width,
-            add_base,
         ));
         if show_chatgpt_signin {
             #[cfg(feature = "chatgpt-siwc")]
             let chatgpt_selected = selection == ProviderListSelection::SignInChatGpt;
             #[cfg(not(feature = "chatgpt-siwc"))]
             let chatgpt_selected = false;
-            let chatgpt_base = modal_selection_style(state, chatgpt_selected);
-            lines.push(pad_spans_to_width(
-                vec![
-                    Span::styled(
-                        if chatgpt_selected { "▌ " } else { "  " },
-                        semantic_style(state, SemanticColor::Focus)
-                            .add_modifier(Modifier::BOLD)
-                            .patch(chatgpt_base),
-                    ),
-                    Span::styled(
-                        "+ Sign in with ChatGPT",
-                        semantic_style(state, SemanticColor::Status)
-                            .add_modifier(Modifier::BOLD)
-                            .patch(chatgpt_base),
-                    ),
-                ],
+            lines.push(list_action_row(
+                state,
+                "+ Sign in with ChatGPT",
+                SemanticColor::Status,
+                chatgpt_selected,
                 content_width,
-                chatgpt_base,
             ));
         }
     }
@@ -709,4 +630,33 @@ fn render_workbench_footer(
     }
     lines.push(action_hint_line(state, actions, surface));
     frame.render_widget(Paragraph::new(lines).style(surface), area);
+}
+
+fn list_action_row(
+    state: &TuiState,
+    label: &str,
+    color: SemanticColor,
+    selected: bool,
+    width: u16,
+) -> Line<'static> {
+    let base = modal_selection_style(state, selected);
+    let text = truncate_columns(label, usize::from(width).saturating_sub(2));
+    pad_spans_to_width(
+        vec![
+            Span::styled(
+                if selected { "▌ " } else { "  " },
+                semantic_style(state, SemanticColor::Focus)
+                    .add_modifier(Modifier::BOLD)
+                    .patch(base),
+            ),
+            Span::styled(
+                text,
+                semantic_style(state, color)
+                    .add_modifier(Modifier::BOLD)
+                    .patch(base),
+            ),
+        ],
+        width,
+        base,
+    )
 }

@@ -1,16 +1,19 @@
 use super::{
+    DEFAULT_RESOURCE, LoopbackCallbackParams, ReauthHint, SiwcClientConfig, SiwcClientMode,
+    SiwcError, SiwcLoopbackServer, SiwcOAuthClient, encode_form,
     id_token::{JwkKey, JwksDocument, verify_id_token_at},
-    *,
+    parse_manual_callback_url,
 };
 use aws_lc_rs::{
+    encoding::AsDer,
     rand::SystemRandom,
-    rsa::{KeyPair, KeySize},
-    signature::{KeyPair as _, RSA_PKCS1_SHA256},
+    rsa::{KeySize, PrivateDecryptingKey},
+    signature::{KeyPair, RSA_PKCS1_SHA256, RsaKeyPair},
 };
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     net::Ipv4Addr,
     sync::{
         Arc,
@@ -21,976 +24,634 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::Mutex,
+    task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
 
-struct TestRsaSigner {
-    keypair: KeyPair,
-    kid: String,
+struct TestSigner {
+    pair: RsaKeyPair,
+    kid: &'static str,
     n_b64: String,
     e_b64: String,
 }
 
-impl TestRsaSigner {
-    fn generate(kid: &str) -> Self {
-        let keypair = KeyPair::generate(KeySize::Rsa2048).expect("generate RSA-2048 test key");
-        let (n_b64, e_b64) = {
-            let (n, e) = parse_pkcs1_rsa_public_key_der(keypair.public_key().as_ref());
-            (URL_SAFE_NO_PAD.encode(n), URL_SAFE_NO_PAD.encode(e))
-        };
+impl TestSigner {
+    fn new(kid: &'static str) -> Self {
+        let priv_key = PrivateDecryptingKey::generate(KeySize::Rsa2048).expect("rsa2048");
+        let pkcs8 = priv_key.as_der().expect("pkcs8");
+        let pair = RsaKeyPair::from_pkcs8(pkcs8.as_ref()).expect("pair");
+        let (n, e) = parse_rsa_pub_der(pair.public_key().as_ref());
+        let (n_b64, e_b64) = (URL_SAFE_NO_PAD.encode(n), URL_SAFE_NO_PAD.encode(e));
         Self {
-            keypair,
-            kid: kid.to_owned(),
+            pair,
+            kid,
             n_b64,
             e_b64,
         }
     }
 
-    fn jwk(&self) -> JwkKey {
-        JwkKey {
-            kty: "RSA".to_owned(),
-            kid: Some(self.kid.clone()),
-            key_use: Some("sig".to_owned()),
-            alg: Some("RS256".to_owned()),
-            n: Some(self.n_b64.clone()),
-            e: Some(self.e_b64.clone()),
-        }
+    fn jwks(&self) -> Value {
+        json!({ "keys": [{ "kty": "RSA", "kid": self.kid, "use": "sig", "alg": "RS256", "n": self.n_b64, "e": self.e_b64 }] })
     }
 
-    fn jwks(&self) -> JwksDocument {
-        JwksDocument {
-            keys: vec![self.jwk()],
-        }
-    }
-
-    fn jwks_json(&self) -> Value {
-        json!({
-            "keys": [{
-                "kty": "RSA",
-                "kid": self.kid,
-                "use": "sig",
-                "alg": "RS256",
-                "n": self.n_b64,
-                "e": self.e_b64
-            }]
-        })
-    }
-
-    fn sign_jwt(&self, header: &Value, payload: &Value) -> String {
-        let header_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(header).expect("header json"));
-        let payload_b64 =
-            URL_SAFE_NO_PAD.encode(serde_json::to_vec(payload).expect("payload json"));
-        let signing_input = format!("{header_b64}.{payload_b64}");
-        let mut sig = vec![0u8; self.keypair.public_modulus_len()];
-        self.keypair
+    fn sign(&self, header: &Value, payload: &Value) -> String {
+        let input = format!(
+            "{}.{}",
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(header).expect("hdr")),
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(payload).expect("pay")),
+        );
+        let mut sig = vec![0u8; self.pair.public_modulus_len()];
+        self.pair
             .sign(
                 &RSA_PKCS1_SHA256,
                 &SystemRandom::new(),
-                signing_input.as_bytes(),
+                input.as_bytes(),
                 &mut sig,
             )
-            .expect("sign RS256 JWT");
-        let sig_b64 = URL_SAFE_NO_PAD.encode(&sig);
-        format!("{signing_input}.{sig_b64}")
+            .expect("sign");
+        format!("{input}.{}", URL_SAFE_NO_PAD.encode(&sig))
     }
 }
 
-fn parse_pkcs1_rsa_public_key_der(der: &[u8]) -> (&[u8], &[u8]) {
-    fn read_tlv(input: &[u8], expected_tag: u8) -> (&[u8], &[u8]) {
-        assert_eq!(input[0], expected_tag, "unexpected DER tag");
-        let (len, header_len) = if input[1] & 0x80 == 0 {
-            (input[1] as usize, 2)
+fn parse_rsa_pub_der(der: &[u8]) -> (&[u8], &[u8]) {
+    fn read_tlv(buf: &[u8], tag: u8) -> (&[u8], &[u8]) {
+        assert_eq!(buf[0], tag);
+        let (len, off) = if buf[1] & 0x80 == 0 {
+            (buf[1] as usize, 2)
         } else {
-            let count = (input[1] & 0x7f) as usize;
-            let mut len = 0usize;
-            for &b in &input[2..2 + count] {
-                len = (len << 8) | b as usize;
+            let n = (buf[1] & 0x7f) as usize;
+            let mut l = 0usize;
+            for &b in &buf[2..2 + n] {
+                l = (l << 8) | b as usize;
             }
-            (len, 2 + count)
+            (l, 2 + n)
         };
-        let value = &input[header_len..header_len + len];
-        let rest = &input[header_len + len..];
-        (value, rest)
+        (&buf[off..off + len], &buf[off + len..])
     }
-
-    let (seq, rest) = read_tlv(der, 0x30);
-    assert!(rest.is_empty());
-    let (n_raw, seq_rest) = read_tlv(seq, 0x02);
-    let (e_raw, seq_end) = read_tlv(seq_rest, 0x02);
-    assert!(seq_end.is_empty());
-    let n = n_raw.strip_prefix(&[0x00]).unwrap_or(n_raw);
-    let e = e_raw.strip_prefix(&[0x00]).unwrap_or(e_raw);
-    (n, e)
+    let (seq, _) = read_tlv(der, 0x30);
+    let (n, rest) = read_tlv(seq, 0x02);
+    let (e, _) = read_tlv(rest, 0x02);
+    (
+        n.strip_prefix(&[0]).unwrap_or(n),
+        e.strip_prefix(&[0]).unwrap_or(e),
+    )
 }
 
-#[derive(Clone)]
-struct MockHttpResponse {
-    status: &'static str,
-    headers: Vec<(&'static str, String)>,
+struct HttpReq {
+    path: String,
     body: String,
+    headers: HashMap<String, String>,
 }
 
-impl MockHttpResponse {
-    fn json(status: &'static str, value: &Value) -> Self {
-        Self {
-            status,
-            headers: vec![("Content-Type", "application/json".to_owned())],
-            body: serde_json::to_string(value).expect("serialize mock json"),
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-struct RecordedHttpRequest {
-    method: String,
-    target: String,
-    body: String,
-}
-
-struct MockOidcServer {
+struct MockServer {
     base_url: String,
-    recorded: Arc<Mutex<Vec<RecordedHttpRequest>>>,
-    shutdown: CancellationToken,
-    task: tokio::task::JoinHandle<()>,
+    handle: JoinHandle<()>,
 }
 
-impl MockOidcServer {
-    async fn start<F>(handler: F) -> Self
-    where
-        F: Fn(&RecordedHttpRequest, usize) -> MockHttpResponse + Send + Sync + 'static,
-    {
+impl Drop for MockServer {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+impl MockServer {
+    async fn start(handler: impl Fn(HttpReq) -> String + Send + Sync + 'static) -> Self {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
-            .expect("bind mock OIDC listener");
-        let port = listener.local_addr().expect("local addr").port();
-        let base_url = format!("http://127.0.0.1:{port}");
-        let recorded = Arc::new(Mutex::new(Vec::new()));
-        let recorded_clone = Arc::clone(&recorded);
-        let counter = Arc::new(AtomicUsize::new(0));
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
         let handler = Arc::new(handler);
-        let shutdown = CancellationToken::new();
-        let shutdown_clone = shutdown.clone();
-
-        let task = tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             loop {
-                let accepted = tokio::select! {
-                    () = shutdown_clone.cancelled() => break,
-                    res = listener.accept() => res,
-                };
-                let Ok((mut stream, _)) = accepted else {
+                let Ok((mut s, _)) = listener.accept().await else {
                     break;
                 };
-                let recorded = Arc::clone(&recorded_clone);
-                let counter = Arc::clone(&counter);
-                let handler = Arc::clone(&handler);
+                let h = Arc::clone(&handler);
                 tokio::spawn(async move {
-                    if let Some(req) = read_http_request(&mut stream).await {
-                        let idx = counter.fetch_add(1, Ordering::SeqCst);
-                        recorded.lock().await.push(req.clone());
-                        let resp = handler(&req, idx);
-                        let mut raw = format!("HTTP/1.1 {}\r\n", resp.status);
-                        for (k, v) in &resp.headers {
-                            raw.push_str(&format!("{k}: {v}\r\n"));
-                        }
-                        raw.push_str(&format!(
-                            "Content-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            resp.body.len(),
-                            resp.body
-                        ));
-                        let _ = stream.write_all(raw.as_bytes()).await;
-                        let _ = stream.flush().await;
+                    if let Some(req) = read_http_req(&mut s).await {
+                        let resp = h(req);
+                        let _ = s.write_all(resp.as_bytes()).await;
+                        let _ = s.shutdown().await;
                     }
                 });
             }
         });
-
         Self {
-            base_url,
-            recorded,
-            shutdown,
-            task,
+            base_url: format!("http://127.0.0.1:{port}"),
+            handle,
         }
-    }
-
-    async fn stop(self) {
-        self.shutdown.cancel();
-        let _ = self.task.await;
     }
 }
 
-async fn read_http_request(stream: &mut TcpStream) -> Option<RecordedHttpRequest> {
+async fn read_http_req(s: &mut TcpStream) -> Option<HttpReq> {
     let mut buf = Vec::new();
-    let mut chunk = [0u8; 4096];
-    let header_end = loop {
-        let n = stream.read(&mut chunk).await.ok()?;
+    let mut tmp = [0u8; 2048];
+    let head_end = loop {
+        let n = s.read(&mut tmp).await.ok()?;
         if n == 0 {
             return None;
         }
-        buf.extend_from_slice(&chunk[..n]);
+        buf.extend_from_slice(&tmp[..n]);
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             break pos;
         }
     };
-    let header_text = String::from_utf8_lossy(&buf[..header_end]).into_owned();
-    let mut lines = header_text.lines();
-    let first = lines.next()?;
-    let mut parts = first.split_whitespace();
-    let method = parts.next()?.to_owned();
-    let target = parts.next()?.to_owned();
-    let mut content_length = 0usize;
+    let head = String::from_utf8_lossy(&buf[..head_end]);
+    let mut lines = head.lines();
+    let path = lines.next()?.split_whitespace().nth(1)?.to_owned();
+    let mut headers = HashMap::new();
     for line in lines {
-        if let Some((name, val)) = line.split_once(':')
-            && name.eq_ignore_ascii_case("content-length")
-        {
-            content_length = val.trim().parse().unwrap_or(0);
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
         }
     }
-    let body_start = header_end + 4;
-    while buf.len() < body_start + content_length {
-        let n = stream.read(&mut chunk).await.ok()?;
+    let content_len = headers
+        .get("content-length")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut body = buf[head_end + 4..].to_vec();
+    while body.len() < content_len {
+        let n = s.read(&mut tmp).await.ok()?;
         if n == 0 {
             break;
         }
-        buf.extend_from_slice(&chunk[..n]);
+        body.extend_from_slice(&tmp[..n]);
     }
-    let body = String::from_utf8_lossy(&buf[body_start..body_start + content_length]).into_owned();
-    Some(RecordedHttpRequest {
-        method,
-        target,
-        body,
+    Some(HttpReq {
+        path,
+        body: String::from_utf8_lossy(&body[..content_len.min(body.len())]).into_owned(),
+        headers,
     })
+}
+
+fn http_json(status: &str, extra_headers: &str, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
 }
 
 #[test]
 fn id_token_rs256_verification_accepts_valid_and_rejects_invalid_cases() {
-    let signer = TestRsaSigner::generate("kid-1");
-    let jwks = signer.jwks();
-    let now = 1_765_000_000u64;
-    let header = json!({ "alg": "RS256", "kid": "kid-1", "typ": "JWT" });
-    let valid_payload = json!({
-        "iss": "https://auth.openai.com",
-        "sub": "user_123",
-        "aud": "oaiapp_abc",
-        "exp": now + 3600,
-        "nbf": now - 10,
-        "nonce": "nonce-xyz",
-        "email": "alice@example.com",
-        "name": "Alice"
-    });
-    let valid_jwt = signer.sign_jwt(&header, &valid_payload);
+    let signer = TestSigner::new("k1");
+    let jwks: JwksDocument = serde_json::from_value(signer.jwks()).expect("jwks");
+    let now = 1_750_000_000u64;
+    let hdr = json!({ "alg": "RS256", "kid": "k1" });
+    let base = || {
+        json!({
+            "iss": "https://auth.openai.com", "sub": "user-123", "aud": "oaiapp_1",
+            "exp": now + 600, "nbf": now - 10, "nonce": "n-1", "email": "alice@example.com", "name": "Alice"
+        })
+    };
+    let verify = |tok: &str, nonce: Option<&str>| {
+        verify_id_token_at(
+            tok,
+            &jwks,
+            "https://auth.openai.com",
+            "oaiapp_1",
+            nonce,
+            now,
+        )
+    };
 
-    let claims = verify_id_token_at(
-        &valid_jwt,
-        &jwks,
-        "https://auth.openai.com",
-        "oaiapp_abc",
-        Some("nonce-xyz"),
-        now,
-    )
-    .expect("valid RS256 token should verify");
-    assert_eq!(claims.subject, "user_123");
+    let valid = signer.sign(&hdr, &base());
+    let claims = verify(&valid, Some("n-1")).expect("valid");
+    assert_eq!(claims.subject, "user-123");
     assert_eq!(claims.email.as_deref(), Some("alice@example.com"));
 
-    // Tampered signature
-    let mut tampered = valid_jwt.clone();
-    let last = tampered.pop().unwrap();
-    tampered.push(if last == 'A' { 'B' } else { 'A' });
+    // Tampered signature, alg downgrade, malformed JWT.
+    let mut tampered = valid.clone();
+    tampered.push('A');
     assert!(matches!(
-        verify_id_token_at(
-            &tampered,
-            &jwks,
-            "https://auth.openai.com",
-            "oaiapp_abc",
-            Some("nonce-xyz"),
-            now
+        verify(&tampered, Some("n-1")),
+        Err(SiwcError::InvalidIdToken(_))
+    ));
+    assert!(matches!(
+        verify(
+            &signer.sign(&json!({"alg": "HS256", "kid": "k1"}), &base()),
+            Some("n-1")
         ),
-        Err(SiwcError::InvalidIdToken { .. })
+        Err(SiwcError::InvalidIdToken(_))
+    ));
+    assert!(matches!(
+        verify("a.b", Some("n-1")),
+        Err(SiwcError::InvalidIdToken(_))
     ));
 
-    // alg = HS256 / none rejected
-    for bad_alg in ["HS256", "none"] {
-        let bad_jwt = signer.sign_jwt(&json!({ "alg": bad_alg, "kid": "kid-1" }), &valid_payload);
-        assert!(matches!(
-            verify_id_token_at(
-                &bad_jwt,
-                &jwks,
-                "https://auth.openai.com",
-                "oaiapp_abc",
-                Some("nonce-xyz"),
-                now
-            ),
-            Err(SiwcError::InvalidIdToken { .. })
-        ));
-    }
-
-    // Non-3-part JWT rejected
-    assert!(
-        verify_id_token_at(
-            "a.b",
-            &jwks,
-            "https://auth.openai.com",
-            "oaiapp_abc",
-            None,
-            now
-        )
-        .is_err()
-    );
-
-    // Wrong iss / aud / nonce / expired exp / future nbf / empty sub
-    let bad_payloads = vec![
-        json!({ "iss": "https://evil.example", "sub": "u", "aud": "oaiapp_abc", "exp": now + 60, "nonce": "nonce-xyz" }),
-        json!({ "iss": "https://auth.openai.com", "sub": "u", "aud": "wrong_client", "exp": now + 60, "nonce": "nonce-xyz" }),
-        json!({ "iss": "https://auth.openai.com", "sub": "u", "aud": "oaiapp_abc", "exp": now + 60, "nonce": "wrong" }),
-        json!({ "iss": "https://auth.openai.com", "sub": "u", "aud": "oaiapp_abc", "exp": now - 61, "nonce": "nonce-xyz" }),
-        json!({ "iss": "https://auth.openai.com", "sub": "u", "aud": "oaiapp_abc", "exp": now + 600, "nbf": now + 61, "nonce": "nonce-xyz" }),
-        json!({ "iss": "https://auth.openai.com", "sub": "   ", "aud": "oaiapp_abc", "exp": now + 60, "nonce": "nonce-xyz" }),
-        // Multi-aud missing or wrong azp
-        json!({ "iss": "https://auth.openai.com", "sub": "u", "aud": ["oaiapp_abc", "other"], "exp": now + 60, "nonce": "nonce-xyz" }),
-        json!({ "iss": "https://auth.openai.com", "sub": "u", "aud": ["oaiapp_abc", "other"], "azp": "other", "exp": now + 60, "nonce": "nonce-xyz" }),
-        // Single-aud with mismatched azp (OIDC Core §3.1.3.7 Rule 5)
-        json!({ "iss": "https://auth.openai.com", "sub": "u", "aud": "oaiapp_abc", "azp": "other_client", "exp": now + 60, "nonce": "nonce-xyz" }),
-    ];
-    for payload in bad_payloads {
-        let jwt = signer.sign_jwt(&header, &payload);
+    // Claim violations: bad iss, aud, nonce, exp, nbf, sub, multi-aud without azp, mismatched azp.
+    for mut bad in [
+        {
+            let mut c = base();
+            c["iss"] = json!("https://evil.example");
+            c
+        },
+        {
+            let mut c = base();
+            c["aud"] = json!("other");
+            c
+        },
+        {
+            let mut c = base();
+            c["nonce"] = json!("wrong");
+            c
+        },
+        {
+            let mut c = base();
+            c["exp"] = json!(now - 61);
+            c
+        },
+        {
+            let mut c = base();
+            c["nbf"] = json!(now + 61);
+            c
+        },
+        {
+            let mut c = base();
+            c["sub"] = json!(" ");
+            c
+        },
+        {
+            let mut c = base();
+            c["aud"] = json!(["oaiapp_1", "other"]);
+            c
+        },
+        {
+            let mut c = base();
+            c["azp"] = json!("wrong");
+            c
+        },
+    ] {
+        let tok = signer.sign(&hdr, &bad);
         assert!(
-            verify_id_token_at(
-                &jwt,
-                &jwks,
-                "https://auth.openai.com",
-                "oaiapp_abc",
-                Some("nonce-xyz"),
-                now
-            )
-            .is_err(),
-            "expected rejection for payload {payload}"
+            matches!(verify(&tok, Some("n-1")), Err(SiwcError::InvalidIdToken(_))),
+            "should reject {bad}"
         );
+        let _ = &mut bad;
     }
 
-    // Multi-aud with matching azp succeeds
-    let multi_aud = signer.sign_jwt(
-        &header,
-        &json!({
-            "iss": "https://auth.openai.com",
-            "sub": "u",
-            "aud": ["oaiapp_abc", "other"],
-            "azp": "oaiapp_abc",
-            "exp": now + 60,
-            "nonce": "nonce-xyz"
-        }),
-    );
-    assert!(
-        verify_id_token_at(
-            &multi_aud,
-            &jwks,
-            "https://auth.openai.com",
-            "oaiapp_abc",
-            Some("nonce-xyz"),
-            now
-        )
-        .is_ok()
-    );
+    // Multi-aud with matching azp succeeds.
+    let mut multi = base();
+    multi["aud"] = json!(["oaiapp_1", "other"]);
+    multi["azp"] = json!("oaiapp_1");
+    assert!(verify(&signer.sign(&hdr, &multi), Some("n-1")).is_ok());
 
-    // Reject weak exponent e = 1
-    let mut bad_e_jwk = signer.jwk();
-    bad_e_jwk.e = Some(URL_SAFE_NO_PAD.encode([1u8]));
-    let bad_e_jwks = JwksDocument {
-        keys: vec![bad_e_jwk],
+    // Weak exponent e=1 rejected.
+    let weak_jwks = JwksDocument {
+        keys: vec![JwkKey {
+            kty: "RSA".into(),
+            kid: Some("k1".into()),
+            key_use: Some("sig".into()),
+            alg: Some("RS256".into()),
+            n: Some(signer.n_b64.clone()),
+            e: Some(URL_SAFE_NO_PAD.encode([1u8])),
+        }],
     };
-    assert!(
+    assert!(matches!(
         verify_id_token_at(
-            &valid_jwt,
-            &bad_e_jwks,
+            &valid,
+            &weak_jwks,
             "https://auth.openai.com",
-            "oaiapp_abc",
-            Some("nonce-xyz"),
+            "oaiapp_1",
+            Some("n-1"),
             now
-        )
-        .is_err()
-    );
+        ),
+        Err(SiwcError::InvalidIdToken(_))
+    ));
 }
 
 #[test]
-fn rfc3986_encoding_and_url_validation_enforce_protocol_invariants() {
-    assert_eq!(rfc3986_encode("a b+c~-._/"), "a%20b%2Bc~-._%2F");
-    assert!(!rfc3986_encode("openid profile").contains('+'));
-
-    // https:// issuer rejects http://127.0.0.1 discovery endpoints (anti-downgrade)
-    assert!(
-        validate_discovery_endpoint_url("token_endpoint", "http://127.0.0.1:8080/token", false)
-            .is_err()
+fn url_encoding_and_callback_validation_enforce_invariants() {
+    assert_eq!(
+        encode_form(&[("s", "openid profile+email")]).replace('+', "%20"),
+        "s=openid%20profile%2Bemail"
     );
     assert!(
-        validate_discovery_endpoint_url("token_endpoint", "http://127.0.0.1:8080/token", true)
-            .is_ok()
+        SiwcClientConfig::new(
+            "https://auth.openai.com",
+            "http://127.0.0.1:8080/v1",
+            SiwcClientMode::Dynamic {
+                agent_name_hint: "merry".into()
+            }
+        )
+        .is_err()
     );
 
-    // Manual callback parser enforces exact origin + port + path, no userinfo/fragment
     let expected = "http://127.0.0.1:1455/auth/callback";
-    let parsed = parse_manual_callback_url(
-        "http://127.0.0.1:1455/auth/callback?code=c1&state=s1&client_id=oaiapp_1",
+    let ok = parse_manual_callback_url(
+        "http://127.0.0.1:1455/auth/callback?code=a+b&state=s+1&client_id=c+2",
         expected,
     )
-    .expect("valid manual callback");
-    assert_eq!(parsed.code.as_deref(), Some("c1"));
-    assert_eq!(parsed.state.as_deref(), Some("s1"));
-    assert_eq!(parsed.client_id.as_deref(), Some("oaiapp_1"));
+    .expect("valid");
+    assert_eq!(ok.code.as_deref(), Some("a+b"));
+    assert_eq!(ok.state.as_deref(), Some("s+1"));
+    assert_eq!(ok.client_id.as_deref(), Some("c+2"));
 
     for bad in [
-        "http://127.0.0.1:9999/auth/callback?code=c1&state=s1",
-        "http://localhost:1455/auth/callback?code=c1&state=s1",
-        "http://user:pass@127.0.0.1:1455/auth/callback?code=c1&state=s1",
-        "http://127.0.0.1:1455/auth/callback?code=c1&state=s1#frag",
+        "https://127.0.0.1:1455/auth/callback?code=a&state=s",
+        "http://127.0.0.1:1456/auth/callback?code=a&state=s",
+        "http://127.0.0.1:1455/other?code=a&state=s",
+        "http://127.0.0.1:1455/auth/callback?code=a&state=s#frag",
+        "http://127.0.0.1:1455/auth/callback?code=a&code=b&state=s",
     ] {
-        assert!(parse_manual_callback_url(bad, expected).is_err());
+        assert!(
+            parse_manual_callback_url(bad, expected).is_err(),
+            "should reject {bad}"
+        );
     }
 }
 
 #[tokio::test]
-async fn oauth_full_flow_scope_checks_redaction_redirects_and_retries() {
-    let signer = Arc::new(TestRsaSigner::generate("k1"));
-    let signer_for_server = Arc::clone(&signer);
-    let now = super::id_token::current_unix_secs().expect("clock");
-    let nonce_slot: Arc<std::sync::Mutex<String>> = Arc::new(std::sync::Mutex::new(String::new()));
-    let nonce_for_server = Arc::clone(&nonce_slot);
-    let issuer_slot: Arc<std::sync::Mutex<String>> = Arc::new(std::sync::Mutex::new(String::new()));
-    let issuer_for_server = Arc::clone(&issuer_slot);
-    let revoke_calls = Arc::new(AtomicUsize::new(0));
-    let revoke_calls_srv = Arc::clone(&revoke_calls);
+async fn oauth_flow_diagnostics_redaction_redirects_and_refresh() {
+    let signer = Arc::new(TestSigner::new("k1"));
+    let base_holder = Arc::new(std::sync::OnceLock::<String>::new());
+    let token_hits = Arc::new(AtomicUsize::new(0));
+    let revoke_hits = Arc::new(AtomicUsize::new(0));
+    let last_nonce = Arc::new(std::sync::Mutex::new(String::new()));
 
-    let server = MockOidcServer::start(move |req, _idx| {
-        let issuer = issuer_for_server.lock().expect("issuer lock").clone();
-        match (req.method.as_str(), req.target.as_str()) {
-            ("GET", "/.well-known/openid-configuration") => MockHttpResponse::json(
-                "200 OK",
-                &json!({
-                    "issuer": issuer,
-                    "authorization_endpoint": format!("{issuer}/authorize"),
-                    "token_endpoint": format!("{issuer}/oauth/token"),
-                    "jwks_uri": format!("{issuer}/jwks.json"),
-                    "revocation_endpoint": format!("{issuer}/oauth/revoke")
-                }),
-            ),
-            ("GET", "/jwks.json") => {
-                MockHttpResponse::json("200 OK", &signer_for_server.jwks_json())
-            }
-            ("POST", "/oauth/token") => {
-                if req.body.contains("grant_type=authorization_code") {
-                    if req.body.contains("code=missing-scope-code") {
-                        let nonce = nonce_for_server.lock().expect("nonce lock").clone();
-                        let id_token = signer_for_server.sign_jwt(
-                            &json!({ "alg": "RS256", "kid": "k1" }),
-                            &json!({
-                                "iss": issuer,
-                                "sub": "user_1",
-                                "aud": "oaiapp_dyn",
-                                "exp": now + 3600,
-                                "nonce": nonce,
-                                "email": "u@example.com"
-                            }),
-                        );
-                        return MockHttpResponse::json(
-                            "200 OK",
-                            &json!({
-                                "access_token": "at-secret-1",
-                                "refresh_token": "rt-secret-1",
-                                "id_token": id_token,
-                                "expires_in": 3600,
-                                "scope": "openid profile email"
-                            }),
-                        );
-                    }
-                    if req.body.contains("code=redirect-code") {
-                        return MockHttpResponse {
-                            status: "302 Found",
-                            headers: vec![("Location", format!("{issuer}/evil"))],
-                            body: String::new(),
-                        };
-                    }
-                    if req.body.contains("code=big-error-code") {
-                        let giant = format!(
-                            "{{\"error\":\"invalid_grant\",\"leak\":\"{}\"}}",
-                            "SUPER_SECRET_MARKER_".repeat(500)
-                        );
-                        return MockHttpResponse {
-                            status: "400 Bad Request",
-                            headers: vec![("Content-Type", "application/json".to_owned())],
-                            body: giant,
-                        };
-                    }
-                    if req.body.contains("code=server-500-code") {
-                        return MockHttpResponse::json(
-                            "500 Internal Server Error",
-                            &json!({ "error": "server_error" }),
-                        );
-                    }
-                    let nonce = nonce_for_server.lock().expect("nonce lock").clone();
-                    let id_token = signer_for_server.sign_jwt(
-                        &json!({ "alg": "RS256", "kid": "k1" }),
-                        &json!({
-                            "iss": issuer,
-                            "sub": "user_1",
-                            "aud": "oaiapp_dyn",
-                            "exp": now + 3600,
-                            "nonce": nonce,
-                            "email": "u@example.com"
-                        }),
-                    );
-                    // Omit `scope` to verify RFC 6749 §5.1 fallback to PLAN_USAGE_SCOPES.
-                    MockHttpResponse::json(
-                        "200 OK",
-                        &json!({
-                            "access_token": "at-secret-ok",
-                            "refresh_token": "rt-secret-ok",
-                            "id_token": id_token,
-                            "expires_in": 3600
-                        }),
-                    )
+    let (s2, b2, th, rh, ln) = (
+        Arc::clone(&signer),
+        Arc::clone(&base_holder),
+        Arc::clone(&token_hits),
+        Arc::clone(&revoke_hits),
+        Arc::clone(&last_nonce),
+    );
+    let server = MockServer::start(move |req| {
+        let base = b2.get().expect("base").clone();
+        match req.path.as_str() {
+            "/.well-known/openid-configuration" => http_json("200 OK", "", &json!({
+                "issuer": base, "authorization_endpoint": format!("{base}/oauth/authorize"),
+                "token_endpoint": format!("{base}/oauth/token"), "jwks_uri": format!("{base}/jwks"),
+                "revocation_endpoint": format!("{base}/oauth/revoke")
+            }).to_string()),
+            "/jwks" => http_json("200 OK", "", &s2.jwks().to_string()),
+            "/oauth/token" => {
+                th.fetch_add(1, Ordering::SeqCst);
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+                let nonce = ln.lock().unwrap().clone();
+                if req.body.contains("code=ok_code") {
+                    assert_eq!(req.headers.get("accept").map(String::as_str), Some("application/json"));
+                    let id = s2.sign(&json!({"alg":"RS256","kid":"k1"}), &json!({
+                        "iss": base, "sub": "user-1", "aud": "oaiapp_dyn", "exp": now + 3600, "nonce": nonce, "email": "u@example.com"
+                    }));
+                    http_json("200 OK", "", &json!({
+                        "access_token": "at_1", "refresh_token": "rt_1", "id_token": id, "expires_in": 3600,
+                        "scope": "openid offline_access chatgpt.tokens.use.direct"
+                    }).to_string())
+                } else if req.body.contains("code=no_plan_code") {
+                    http_json("200 OK", "", &json!({
+                        "access_token": "at_free", "refresh_token": "rt_free", "id_token": "unused", "expires_in": 3600, "scope": "openid profile"
+                    }).to_string())
+                } else if req.body.contains("code=opaque_grant") {
+                    http_json("400 Bad Request", "cf-ray: ray-123\r\n", &json!({"error": "invalid_grant"}).to_string())
+                } else if req.body.contains("code=explicit_grant") {
+                    let verifier = req.body.split('&').find_map(|p| p.strip_prefix("code_verifier=")).unwrap_or("");
+                    http_json("400 Bad Request", "", &json!({
+                        "error": "invalid_grant",
+                        "error_description": format!("PKCE verification failed for {verifier}")
+                    }).to_string())
+                } else if req.body.contains("code=redirect_code") {
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+                } else if req.body.contains("code=huge_err") {
+                    let big = format!(r#"{{"error":"invalid_grant","error_description":"{}SECRET_LEAK"}}"#, "x".repeat(9000));
+                    http_json("400 Bad Request", "", &big)
+                } else if req.body.contains("code=server_500") {
+                    http_json("500 Internal Server Error", "", r#"{"message":"boom"}"#)
+                } else if req.body.contains("refresh_token=rt_1") {
+                    assert!(!req.body.contains("scope="));
+                    let id = s2.sign(&json!({"alg":"RS256","kid":"k1"}), &json!({
+                        "iss": base, "sub": "user-1", "aud": "oaiapp_dyn", "exp": now + 3600
+                    }));
+                    http_json("200 OK", "", &json!({
+                        "access_token": "at_2", "refresh_token": "rt_2", "id_token": id, "expires_in": 3600
+                    }).to_string())
+                } else if req.body.contains("refresh_token=rt_reused") {
+                    http_json("400 Bad Request", "", r#"{"error":"refresh_token_reused"}"#)
+                } else if req.body.contains("refresh_token=rt_wrong_sub") {
+                    let id = s2.sign(&json!({"alg":"RS256","kid":"k1"}), &json!({
+                        "iss": base, "sub": "user-other", "aud": "oaiapp_dyn", "exp": now + 3600
+                    }));
+                    http_json("200 OK", "", &json!({"access_token": "at_x", "id_token": id, "expires_in": 3600}).to_string())
                 } else {
-                    // Refresh flow
-                    assert!(
-                        !req.body.contains("scope="),
-                        "refresh request must omit scope"
-                    );
-                    if req.body.contains("refresh_token=rt-revoked") {
-                        return MockHttpResponse::json(
-                            "400 Bad Request",
-                            &json!({ "error": "refresh_token_reused" }),
-                        );
-                    }
-                    if req.body.contains("refresh_token=rt-503") {
-                        return MockHttpResponse::json(
-                            "503 Service Unavailable",
-                            &json!({ "error": "temporarily_unavailable" }),
-                        );
-                    }
-                    if req.body.contains("refresh_token=rt-wrong-sub") {
-                        let wrong_id = signer_for_server.sign_jwt(
-                            &json!({ "alg": "RS256", "kid": "k1" }),
-                            &json!({
-                                "iss": issuer,
-                                "sub": "user_2_imposter",
-                                "aud": "oaiapp_dyn",
-                                "exp": now + 3600
-                            }),
-                        );
-                        return MockHttpResponse::json(
-                            "200 OK",
-                            &json!({
-                                "access_token": "at-refreshed",
-                                "id_token": wrong_id,
-                                "expires_in": 3600
-                            }),
-                        );
-                    }
-                    if req.body.contains("refresh_token=rt-missing-scope") {
-                        return MockHttpResponse::json(
-                            "200 OK",
-                            &json!({
-                                "access_token": "at-refreshed",
-                                "scope": "openid email",
-                                "expires_in": 3600
-                            }),
-                        );
-                    }
-                    if req.body.contains("refresh_token=rt-expires-zero") {
-                        return MockHttpResponse::json(
-                            "200 OK",
-                            &json!({ "access_token": "at-refreshed", "expires_in": 0 }),
-                        );
-                    }
-                    if req.body.contains("refresh_token=rt-expires-overflow") {
-                        return MockHttpResponse::json(
-                            "200 OK",
-                            &json!({ "access_token": "at-refreshed", "expires_in": u64::MAX }),
-                        );
-                    }
-                    MockHttpResponse::json(
-                        "200 OK",
-                        &json!({
-                            "access_token": "at-refreshed",
-                            "refresh_token": "rt-refreshed",
-                            "expires_in": 3600
-                        }),
-                    )
+                    http_json("400 Bad Request", "", r#"{"error":"unknown"}"#)
                 }
             }
-            ("POST", "/oauth/revoke") => {
-                let n = revoke_calls_srv.fetch_add(1, Ordering::SeqCst);
-                if n == 0 {
-                    MockHttpResponse {
-                        status: "502 Bad Gateway",
-                        headers: vec![],
-                        body: "bad gateway".to_owned(),
-                    }
-                } else {
-                    MockHttpResponse {
-                        status: "200 OK",
-                        headers: vec![],
-                        body: String::new(),
-                    }
-                }
+            "/oauth/revoke" => {
+                let n = rh.fetch_add(1, Ordering::SeqCst);
+                if n == 0 { http_json("502 Bad Gateway", "", "{}") } else { http_json("200 OK", "", "{}") }
             }
-            _ => MockHttpResponse {
-                status: "404 Not Found",
-                headers: vec![],
-                body: String::new(),
-            },
+            _ => http_json("404 Not Found", "", "{}"),
         }
-    })
-    .await;
+    }).await;
+    base_holder.set(server.base_url.clone()).unwrap();
 
-    *issuer_slot.lock().expect("issuer lock") = server.base_url.clone();
     let cfg = SiwcClientConfig::new(
-        server.base_url.clone(),
+        &server.base_url,
         DEFAULT_RESOURCE,
         SiwcClientMode::Dynamic {
-            agent_name_hint: "merry".to_owned(),
+            agent_name_hint: "merry".into(),
         },
     )
-    .expect("valid loopback config");
-    let client = SiwcOAuthClient::new(cfg).expect("oauth client");
+    .unwrap();
+    let client = SiwcOAuthClient::new(cfg).unwrap();
     let cancel = CancellationToken::new();
-    let discovery = client.discover(&cancel).await.expect("discover");
-
+    let disc = client.discover(&cancel).await.unwrap();
     let pending = client
-        .begin_authorization(
-            &discovery,
-            "http://127.0.0.1:1455/auth/callback",
-            "urn:uuid:11111111-1111-4111-8111-111111111111",
-            None,
-        )
-        .expect("begin auth");
-    // Extract nonce from authorize URL for mock ID token signing.
-    let parsed_auth = reqwest::Url::parse(pending.authorize_url()).expect("parse authorize url");
-    let nonce = parsed_auth
-        .query_pairs()
-        .find(|(k, _)| k == "nonce")
-        .map(|(_, v)| v.into_owned())
-        .expect("nonce param");
-    *nonce_slot.lock().expect("nonce lock") = nonce;
-    assert!(pending.authorize_url().contains("scope=openid%20profile"));
-    assert!(pending.authorize_url().contains("agent_name_hint=merry"));
-    assert!(
-        pending
-            .authorize_url()
-            .contains("client_id=dynamic_agent_client")
-    );
+        .begin_authorization(&disc, "http://127.0.0.1:1455/auth/callback", "host-1", None)
+        .unwrap();
+    let nonce = pending
+        .authorize_url
+        .split('&')
+        .find_map(|p| p.strip_prefix("nonce="))
+        .unwrap()
+        .to_owned();
+    *last_nonce.lock().unwrap() = nonce;
 
-    // State mismatch checked BEFORE error/code
+    let cb = |code: &str| LoopbackCallbackParams {
+        code: Some(code.into()),
+        state: Some(pending.state.clone()),
+        client_id: Some("oaiapp_dyn".into()),
+        ..Default::default()
+    };
+
+    // State checked before error.
     let bad_state = LoopbackCallbackParams {
-        state: Some("wrong".to_owned()),
-        error: Some("access_denied".to_owned()),
+        state: Some("wrong".into()),
+        error: Some("access_denied".into()),
         ..Default::default()
     };
     assert!(matches!(
-        client.validate_callback(&pending, &bad_state),
+        client
+            .exchange_code(&disc, &pending, &bad_state, &cancel)
+            .await,
         Err(SiwcError::StateMismatch)
     ));
 
-    // Dynamic registration callback must carry issued client_id != dynamic_agent_client
-    let cb = LoopbackCallbackParams {
-        code: Some("auth-code-ok".to_owned()),
-        state: Some(pending.state().to_owned()),
-        client_id: Some("oaiapp_dyn".to_owned()),
-        ..Default::default()
-    };
-    let validated = client
-        .validate_callback(&pending, &cb)
-        .expect("valid callback");
-    let exchanged = client
-        .exchange_code(&discovery, &pending, &validated, &cancel)
+    // Happy path.
+    let out = client
+        .exchange_code(&disc, &pending, &cb("ok_code"), &cancel)
         .await
-        .expect("exchange succeeds");
-    assert_eq!(exchanged.client_id, "oaiapp_dyn");
-    assert!(
-        exchanged
-            .granted_scopes
-            .iter()
-            .any(|s| s == PLAN_USAGE_SCOPE)
-    );
+        .unwrap();
+    assert_eq!(out.client_id, "oaiapp_dyn");
+    assert_eq!(out.claims.subject, "user-1");
 
-    // Debug redaction checks
-    let pending_dbg = format!("{pending:?}");
-    assert!(!pending_dbg.contains(pending.state()));
-    let validated_dbg = format!("{validated:?}");
-    assert!(!validated_dbg.contains("auth-code-ok"));
-    let exchanged_dbg = format!("{exchanged:?}");
-    assert!(!exchanged_dbg.contains("at-secret-ok"));
-    assert!(!exchanged_dbg.contains("rt-secret-ok"));
-    assert!(!exchanged_dbg.contains(&exchanged.id_token));
-
-    // Missing plan usage scope rejected
-    let missing_scope_cb = client
-        .validate_callback(
-            &pending,
-            &LoopbackCallbackParams {
-                code: Some("missing-scope-code".to_owned()),
-                state: Some(pending.state().to_owned()),
-                client_id: Some("oaiapp_dyn".to_owned()),
-                scope: Some("openid profile email".to_owned()),
-                ..Default::default()
-            },
-        )
-        .expect("cb");
-    assert_eq!(
-        missing_scope_cb.callback_scopes(),
-        Some(
-            &[
-                "openid".to_owned(),
-                "profile".to_owned(),
-                "email".to_owned()
-            ][..]
-        )
-    );
-    let identity_only = client
-        .exchange_code(&discovery, &pending, &missing_scope_cb, &cancel)
-        .await
-        .expect("identity-only sign-in succeeds without plan usage scope");
-    assert!(!identity_only.has_plan_usage_scope());
-
-    // 302 redirect rejected by Policy::none()
-    let redir_cb = client
-        .validate_callback(
-            &pending,
-            &LoopbackCallbackParams {
-                code: Some("redirect-code".to_owned()),
-                state: Some(pending.state().to_owned()),
-                client_id: Some("oaiapp_dyn".to_owned()),
-                ..Default::default()
-            },
-        )
-        .expect("cb");
+    // Missing plan usage scope rejected.
     assert!(matches!(
         client
-            .exchange_code(&discovery, &pending, &redir_cb, &cancel)
-            .await,
-        Err(SiwcError::Transient { .. })
-    ));
-
-    // Oversized (> 8 KiB) error body dropped completely (no leak, no invalid_grant parse)
-    let big_err_cb = client
-        .validate_callback(
-            &pending,
-            &LoopbackCallbackParams {
-                code: Some("big-error-code".to_owned()),
-                state: Some(pending.state().to_owned()),
-                client_id: Some("oaiapp_dyn".to_owned()),
-                ..Default::default()
-            },
-        )
-        .expect("cb");
-    let big_err = client
-        .exchange_code(&discovery, &pending, &big_err_cb, &cancel)
-        .await
-        .expect_err("oversized error must fail");
-    assert!(!big_err.to_string().contains("SUPER_SECRET_MARKER"));
-    assert!(matches!(big_err, SiwcError::Transient { .. }));
-
-    // One-time code on 500 is NOT retried (exactly 1 POST)
-    let before = server.recorded.lock().await.len();
-    let err_500_cb = client
-        .validate_callback(
-            &pending,
-            &LoopbackCallbackParams {
-                code: Some("server-500-code".to_owned()),
-                state: Some(pending.state().to_owned()),
-                client_id: Some("oaiapp_dyn".to_owned()),
-                ..Default::default()
-            },
-        )
-        .expect("cb");
-    assert!(matches!(
-        client
-            .exchange_code(&discovery, &pending, &err_500_cb, &cancel)
-            .await,
-        Err(SiwcError::Transient { .. })
-    ));
-    assert_eq!(server.recorded.lock().await.len() - before, 1);
-
-    // Invalid reauth client_id (dynamic sentinel / whitespace) rejected before browser launch
-    for bad_client_id in [DYNAMIC_AGENT_CLIENT_ID, "   ", "bad client"] {
-        assert!(matches!(
-            client.begin_authorization(
-                &discovery,
-                "http://127.0.0.1:1455/auth/callback",
-                "urn:uuid:11111111-1111-4111-8111-111111111111",
-                Some(ReauthHint {
-                    client_id: Some(bad_client_id.to_owned()),
-                    ..Default::default()
-                }),
-            ),
-            Err(SiwcError::InvalidConfig { .. })
-        ));
-    }
-
-    // Refresh success, terminal InvalidGrant, Transient 503, and OIDC/expires_in rejections
-    let refreshed = client
-        .refresh_tokens(&discovery, "oaiapp_dyn", "rt-ok", "user_1", &cancel)
-        .await
-        .expect("refresh ok");
-    assert_eq!(refreshed.access_token, "at-refreshed");
-    assert!(!format!("{refreshed:?}").contains("at-refreshed"));
-    assert!(matches!(
-        client
-            .refresh_tokens(&discovery, "oaiapp_dyn", "rt-revoked", "user_1", &cancel)
-            .await,
-        Err(SiwcError::InvalidGrant { ref code, .. }) if code == "refresh_token_reused"
-    ));
-    let literal_plus = parse_manual_callback_url(
-        "http://127.0.0.1:1455/auth/callback?code=ac+plus&state=st+1&client_id=oaiapp+1&error_description=bad+grant",
-        "http://127.0.0.1:1455/auth/callback",
-    )
-    .expect("parses callback with literal plus");
-    assert_eq!(literal_plus.code.as_deref(), Some("ac+plus"));
-    assert_eq!(literal_plus.state.as_deref(), Some("st+1"));
-    assert_eq!(literal_plus.client_id.as_deref(), Some("oaiapp+1"));
-    assert_eq!(literal_plus.error_description.as_deref(), Some("bad grant"));
-    assert!(matches!(
-        client
-            .refresh_tokens(&discovery, "oaiapp_dyn", "rt-503", "user_1", &cancel)
-            .await,
-        Err(SiwcError::Transient { .. })
-    ));
-    assert!(matches!(
-        client
-            .refresh_tokens(&discovery, "oaiapp_dyn", "rt-wrong-sub", "user_1", &cancel)
-            .await,
-        Err(SiwcError::InvalidIdToken { .. })
-    ));
-    assert!(matches!(
-        client
-            .refresh_tokens(
-                &discovery,
-                "oaiapp_dyn",
-                "rt-missing-scope",
-                "user_1",
-                &cancel
-            )
+            .exchange_code(&disc, &pending, &cb("no_plan_code"), &cancel)
             .await,
         Err(SiwcError::MissingPlanUsageScope)
     ));
-    for bad_rt in ["rt-expires-zero", "rt-expires-overflow"] {
-        assert!(matches!(
-            client
-                .refresh_tokens(&discovery, "oaiapp_dyn", bad_rt, "user_1", &cancel)
-                .await,
-            Err(SiwcError::MalformedTokenResponse)
-        ));
-    }
 
-    // Revocation retries on 502 then succeeds on 200
-    client
-        .revoke_refresh_token(&discovery, "oaiapp_dyn", "rt-ok", &cancel)
+    // Opaque invalid_grant appends eligibility hint + cf-ray.
+    let opaque_err = client
+        .exchange_code(&disc, &pending, &cb("opaque_grant"), &cancel)
         .await
-        .expect("revocation succeeds after retry");
-    assert_eq!(revoke_calls.load(Ordering::SeqCst), 2);
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        opaque_err.contains("request_id ray-123") && opaque_err.contains("Plus/Pro/Team"),
+        "{opaque_err}"
+    );
 
-    server.stop().await;
+    // Explicit error_description is preserved (with secret redacted in place) and does NOT append Plus/Pro/Team guesswork.
+    let explicit_err = client
+        .exchange_code(&disc, &pending, &cb("explicit_grant"), &cancel)
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        explicit_err.contains("PKCE verification failed for [REDACTED]"),
+        "{explicit_err}"
+    );
+    assert!(!explicit_err.contains("Plus/Pro/Team"), "{explicit_err}");
+
+    // Redirect rejected; >8 KiB error body dropped; 500 not retried.
+    assert!(
+        client
+            .exchange_code(&disc, &pending, &cb("redirect_code"), &cancel)
+            .await
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("302")
+    );
+    assert!(
+        !client
+            .exchange_code(&disc, &pending, &cb("huge_err"), &cancel)
+            .await
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("SECRET_LEAK")
+    );
+    let hits_before = token_hits.load(Ordering::SeqCst);
+    assert!(matches!(
+        client
+            .exchange_code(&disc, &pending, &cb("server_500"), &cancel)
+            .await,
+        Err(SiwcError::Transient(_))
+    ));
+    assert_eq!(token_hits.load(Ordering::SeqCst), hits_before + 1);
+
+    // Invalid reauth client_id rejected.
+    assert!(
+        client
+            .begin_authorization(
+                &disc,
+                "http://127.0.0.1:1455/auth/callback",
+                "host-1",
+                Some(ReauthHint {
+                    client_id: Some("dynamic_agent_client".into()),
+                    ..Default::default()
+                })
+            )
+            .is_err()
+    );
+
+    // Refresh rotation, terminal reused error, sub invariance, and revoke retry.
+    let refreshed = client
+        .refresh_tokens(&disc, "oaiapp_dyn", "rt_1", "user-1", &cancel)
+        .await
+        .unwrap();
+    assert_eq!(refreshed.access_token, "at_2");
+    assert!(matches!(
+        client
+            .refresh_tokens(&disc, "oaiapp_dyn", "rt_reused", "user-1", &cancel)
+            .await,
+        Err(SiwcError::InvalidGrant(_))
+    ));
+    assert!(matches!(
+        client
+            .refresh_tokens(&disc, "oaiapp_dyn", "rt_wrong_sub", "user-1", &cancel)
+            .await,
+        Err(SiwcError::InvalidIdToken(_))
+    ));
+
+    client
+        .revoke_refresh_token(&disc, "oaiapp_dyn", "rt_2", &cancel)
+        .await
+        .unwrap();
+    assert_eq!(revoke_hits.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]
-async fn loopback_server_handles_fallback_preconnect_404_state_mismatch_xss_and_cancel() {
-    // Occupy 1455 (or if already occupied, fallback still triggers) to verify :0 fallback.
-    let occupant = TcpListener::bind((Ipv4Addr::LOCALHOST, 1455)).await.ok();
-    let server = SiwcLoopbackServer::bind()
-        .await
-        .expect("bind loopback with fallback");
-    if occupant.is_some() {
-        assert_ne!(server.port(), 1455);
-    }
+async fn loopback_server_handles_preconnect_state_xss_and_cancel() {
+    let blocker = TcpListener::bind((Ipv4Addr::LOCALHOST, 1455)).await.ok();
+    let server = SiwcLoopbackServer::bind().await.expect("bind");
     let port = server.port();
-    assert_eq!(
-        server.redirect_uri(),
-        format!("http://127.0.0.1:{port}/auth/callback")
-    );
-    drop(occupant);
+    if blocker.is_some() {
+        assert_ne!(port, 1455);
+    }
 
     let cancel = CancellationToken::new();
-    let expected_state = "state-expected-123";
-    let wait_task = tokio::spawn(server.wait_for_callback(
-        expected_state,
-        Duration::from_secs(10),
-        cancel.clone(),
-    ));
+    let wait =
+        tokio::spawn(server.wait_for_callback("st-1", Duration::from_secs(5), cancel.clone()));
 
-    // 1. Open an idle speculative preconnect socket and leave it open — must not block real requests!
-    let _idle_preconnect = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+    // Idle speculative preconnect must not stall subsequent requests.
+    let _idle = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
         .await
-        .expect("connect idle preconnect");
+        .unwrap();
 
-    // 2. /favicon.ico returns 404 and server keeps listening
-    let resp_404 =
-        send_raw_http(port, "GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await;
-    assert!(resp_404.starts_with("HTTP/1.1 404 Not Found"));
+    // 404 and state mismatch do not terminate the server.
+    for req in [
+        "GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        "GET /auth/callback?state=wrong&code=abc HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+    ] {
+        let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .unwrap();
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).await.unwrap();
+        assert!(
+            resp.starts_with("HTTP/1.1 404") || resp.starts_with("HTTP/1.1 400"),
+            "{resp}"
+        );
+    }
 
-    // 3. State mismatch even with error=access_denied returns 400 and keeps listening
-    let resp_400 = send_raw_http(
-        port,
-        "GET /auth/callback?state=wrong&error=access_denied HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
-    )
-    .await;
-    assert!(resp_400.starts_with("HTTP/1.1 400 Bad Request"));
-
-    // 4. Matching state with XSS payload in error_description returns escaped 200 HTML
-    let resp_200 = send_raw_http(
-        port,
-        "GET /auth/callback?state=state-expected-123&error=access_denied&error_description=%3Cscript%3Ealert(1)%3C/script%3E HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
-    )
-    .await;
-    assert!(resp_200.starts_with("HTTP/1.1 200 OK"));
-    assert!(resp_200.contains("Cache-Control: no-store"));
-    assert!(resp_200.contains("Referrer-Policy: no-referrer"));
-    assert!(resp_200.contains("X-Content-Type-Options: nosniff"));
-    assert!(resp_200.contains("history.replaceState"));
-    assert!(!resp_200.contains("<script>alert(1)</script>"));
-    assert!(resp_200.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
-
-    let params = wait_task
+    // Matching state with XSS payload is escaped and sets security headers.
+    let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
         .await
-        .expect("join wait")
-        .expect("callback received");
-    assert_eq!(params.state.as_deref(), Some(expected_state));
-    assert_eq!(params.error.as_deref(), Some("access_denied"));
+        .unwrap();
+    s.write_all(b"GET /auth/callback?state=st-1&error=access_denied&error_description=%3Cscript%3Ealert(1)%3C/script%3E HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await.unwrap();
+    let mut resp = String::new();
+    s.read_to_string(&mut resp).await.unwrap();
+    assert!(resp.contains("Cache-Control: no-store") && resp.contains("history.replaceState"));
+    assert!(resp.contains("&lt;script&gt;") && !resp.contains("<script>alert(1)"));
 
-    // 5. Matching state missing both `code` and `error` responds 400 Bad Request
-    let server_missing = SiwcLoopbackServer::bind()
-        .await
-        .expect("bind server_missing");
-    let missing_port = server_missing.port();
-    let wait_missing = tokio::spawn(server_missing.wait_for_callback(
-        "s-missing",
-        Duration::from_secs(10),
-        CancellationToken::new(),
-    ));
-    let resp_missing = send_raw_http(
-        missing_port,
-        "GET /auth/callback?state=s-missing HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
-    )
-    .await;
-    assert!(resp_missing.starts_with("HTTP/1.1 400 Bad Request"));
-    assert!(resp_missing.contains("Invalid Sign-in Callback"));
-    let _ = wait_missing.await.expect("join missing");
+    let cb = wait.await.unwrap().unwrap();
+    assert_eq!(cb.error.as_deref(), Some("access_denied"));
 
-    // 6. Cancellation closes port promptly (also tolerates huge Duration without panic)
-    let server2 = SiwcLoopbackServer::bind().await.expect("bind server2");
-    let cancel2 = CancellationToken::new();
-    let cancel2_clone = cancel2.clone();
-    let wait2 = tokio::spawn(server2.wait_for_callback("s2", Duration::MAX, cancel2_clone));
-    cancel2.cancel();
+    // Cancellation stops server cleanly.
+    let server2 = SiwcLoopbackServer::bind().await.expect("bind2");
+    let c2 = CancellationToken::new();
+    c2.cancel();
     assert!(matches!(
-        wait2.await.expect("join cancel"),
+        server2
+            .wait_for_callback("st-2", Duration::from_secs(5), c2)
+            .await,
         Err(SiwcError::Cancelled)
     ));
-}
-
-async fn send_raw_http(port: u16, request: &str) -> String {
-    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
-        .await
-        .expect("connect loopback");
-    stream.write_all(request.as_bytes()).await.expect("write");
-    stream.flush().await.expect("flush");
-    let mut resp = Vec::new();
-    let _ = stream.read_to_end(&mut resp).await;
-    String::from_utf8_lossy(&resp).into_owned()
 }

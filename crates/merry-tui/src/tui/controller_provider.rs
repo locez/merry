@@ -13,42 +13,33 @@ pub(in crate::tui) mod chatgpt_siwc {
             state::TuiState,
         },
     };
-
     pub(in crate::tui) struct ChatGptSiwcFlow;
-
     pub(in crate::tui) enum ChatGptSiwcFlowEvent {}
-
+    pub(in crate::tui) enum SiwcEventTarget<'a> {
+        Live(&'a mut TuiRuntimeSession),
+        Setup(&'a mut TuiPreferences),
+    }
     impl ChatGptSiwcFlow {
         pub(in crate::tui) fn new() -> Self {
             Self
         }
-
         pub(in crate::tui) async fn next_event(&mut self) -> Option<ChatGptSiwcFlowEvent> {
             std::future::pending().await
         }
-
         pub(in crate::tui) async fn shutdown(&mut self) {}
     }
-
-    pub(in crate::tui) async fn handle_live_siwc_event(
+    pub(in crate::tui) async fn handle_siwc_event(
         event: ChatGptSiwcFlowEvent,
-        _siwc_flow: &mut ChatGptSiwcFlow,
-        _management: Option<&mut ProviderManagementService>,
-        _session: &mut TuiRuntimeSession,
-        _state: &mut TuiState,
-        _preferences_store: &TuiPreferencesStore,
-    ) -> Result<(), CliError> {
-        match event {}
-    }
-
-    pub(in crate::tui) async fn handle_setup_siwc_event(
-        event: ChatGptSiwcFlowEvent,
-        _siwc_flow: &mut ChatGptSiwcFlow,
-        _management: &mut ProviderManagementService,
-        _state: &mut TuiState,
-        _preferences_store: &TuiPreferencesStore,
-        _preferences: &mut TuiPreferences,
+        _: &mut ChatGptSiwcFlow,
+        _: Option<&mut ProviderManagementService>,
+        target: SiwcEventTarget<'_>,
+        _: &mut TuiState,
+        _: &TuiPreferencesStore,
     ) -> Result<Option<TuiPreferences>, CliError> {
+        let _ = match target {
+            SiwcEventTarget::Live(s) => s as *mut _ as usize,
+            SiwcEventTarget::Setup(p) => p as *mut _ as usize,
+        };
         match event {}
     }
 }
@@ -366,10 +357,12 @@ pub(super) async fn dispatch_provider_effect(
             }
             let items = provider_list_items(providers.management, state).await?;
             state.open_provider_manager(items);
-            state.select_provider_manager_alias(alias.as_str());
-            state.focus_chatgpt_detail_field(
-                crate::tui::provider_overlay::ChatGptDetailField::ReasoningEffort,
-            );
+            if let Some(m) = state.provider_manager_mut() {
+                m.select_alias(alias.as_str());
+                m.focus_chatgpt_detail_field(
+                    crate::tui::provider_overlay::ChatGptDetailField::ReasoningEffort,
+                );
+            }
             let notice = match (apply_error, save_error) {
                 (Some(error), _) => {
                     format!("✗ Thinking mode saved, but runtime update failed: {error:?}")
@@ -385,47 +378,26 @@ pub(super) async fn dispatch_provider_effect(
         #[cfg(feature = "chatgpt-siwc")]
         ControllerEffect::StartChatGptLogin { alias, reauth } => {
             cancel_model_discovery(providers.discovery_token);
-            match siwc_flow
-                .start_login(providers.management, alias.clone(), reauth)
-                .await
-            {
-                Ok(ssh_or_headless) => {
-                    state.begin_chatgpt_login(alias, ssh_or_headless);
-                }
-                Err(error) => {
-                    state.set_provider_form_notice(Some(format!(
-                        "✗ Could not start ChatGPT sign-in: {error}"
-                    )));
-                }
-            }
+            siwc_flow
+                .start_login_into_state(providers.management, state, alias, reauth)
+                .await;
             Ok(false)
         }
         #[cfg(feature = "chatgpt-siwc")]
         ControllerEffect::SubmitChatGptCallbackUrl(raw) => {
-            match siwc_flow.submit_manual_callback_url(&raw) {
-                Ok(()) => {
-                    state.mark_chatgpt_login_completing();
-                }
-                Err(error) => {
-                    state.set_chatgpt_login_error(Some(error));
-                }
-            }
+            siwc_flow.submit_callback_into_state(state, &raw);
             Ok(false)
         }
         #[cfg(feature = "chatgpt-siwc")]
         ControllerEffect::CancelChatGptLogin => {
-            siwc_flow.cancel_and_wait().await;
-            state.finish_chatgpt_login();
-            state.set_provider_form_notice(Some("ChatGPT sign-in cancelled".to_owned()));
+            siwc_flow.cancel_into_state(state).await;
             Ok(false)
         }
         #[cfg(feature = "chatgpt-siwc")]
         ControllerEffect::SignOutChatGpt(alias) => {
-            if let Err(error) = siwc_flow.start_sign_out(providers.management, alias).await {
-                state.set_provider_form_notice(Some(format!("✗ Could not sign out: {error}")));
-            } else {
-                state.set_provider_form_notice(Some("Signing out of ChatGPT…".to_owned()));
-            }
+            siwc_flow
+                .sign_out_into_state(providers.management, state, alias)
+                .await;
             Ok(false)
         }
         ControllerEffect::RefreshModels(alias) => {

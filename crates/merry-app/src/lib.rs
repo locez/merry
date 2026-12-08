@@ -9,9 +9,7 @@
 pub mod apply_patch_argument;
 pub mod browser;
 #[cfg(feature = "chatgpt-siwc")]
-pub mod chatgpt_siwc_login;
-#[cfg(feature = "chatgpt-siwc")]
-pub mod chatgpt_siwc_store;
+pub mod chatgpt_siwc;
 pub mod cli_error;
 pub mod coding;
 pub mod config;

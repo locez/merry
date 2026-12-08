@@ -864,10 +864,6 @@ impl TuiRuntimeSession {
         self.session.discard_if_empty().await;
     }
 
-    pub(crate) async fn shutdown_siwc_pool(&self) {
-        self.siwc_pool.shutdown().await;
-    }
-
     pub(crate) async fn save_now(&mut self) -> Result<(), CliError> {
         self.apply_generated_topic().await;
         self.metadata.mark_active(now_unix_ms());

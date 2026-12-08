@@ -1,6 +1,8 @@
 //! ChatGPT plan detail view model and non-blocking SIWC login UI state.
 
 #[cfg(feature = "chatgpt-siwc")]
+use super::ProviderOverlayAction;
+#[cfg(feature = "chatgpt-siwc")]
 use crate::tui::input::{TextInput, TextInputViewport};
 #[cfg(feature = "chatgpt-siwc")]
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -89,46 +91,31 @@ pub(crate) enum ChatGptDetailField {
 }
 
 impl ChatGptDetailField {
-    pub(crate) const ALL: [Self; 3] = [Self::Model, Self::ReasoningEffort, Self::Actions];
+    const ALL: [Self; 3] = [Self::Model, Self::ReasoningEffort, Self::Actions];
 
     pub(crate) fn step(self, delta: isize) -> Self {
-        let idx = Self::ALL
-            .iter()
-            .position(|candidate| *candidate == self)
-            .unwrap_or(0);
+        let idx = Self::ALL.iter().position(|c| *c == self).unwrap_or(0);
         let len = Self::ALL.len();
-        let next = if delta < 0 {
+        Self::ALL[if delta < 0 {
             (idx + len - (delta.unsigned_abs() % len)) % len
         } else {
-            (idx + (delta as usize)) % len
-        };
-        Self::ALL[next]
+            (idx + delta as usize) % len
+        }]
     }
 }
 
-/// Action emitted by key handling on the non-blocking ChatGPT sign-in waiting view.
-#[cfg(feature = "chatgpt-siwc")]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ChatGptLoginKeyAction {
-    Consumed,
-    Cancel,
-    CopyAuthorizeUrl(String),
-    SubmitCallbackUrl(String),
-}
-
-/// Non-blocking waiting state shown inside the Provider Workbench while
-/// `ChatGptSiwcLoginSession` is awaiting browser/manual OAuth callback.
+/// Non-blocking waiting state shown inside the Provider Workbench during SIWC sign-in.
 #[cfg(feature = "chatgpt-siwc")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ChatGptLoginView {
-    alias: String,
-    authorize_url: Option<String>,
-    redirect_uri: Option<String>,
-    ssh_or_headless: bool,
-    phase_label: String,
+    pub(crate) alias: String,
+    pub(crate) authorize_url: Option<String>,
+    pub(crate) redirect_uri: Option<String>,
+    pub(crate) ssh_or_headless: bool,
+    pub(crate) phase_label: String,
     callback_input: TextInput,
-    callback_focused: bool,
-    error: Option<String>,
+    pub(crate) callback_focused: bool,
+    pub(crate) error: Option<String>,
 }
 
 #[cfg(feature = "chatgpt-siwc")]
@@ -146,36 +133,8 @@ impl ChatGptLoginView {
         }
     }
 
-    pub(crate) fn alias(&self) -> &str {
-        &self.alias
-    }
-
-    pub(crate) fn authorize_url(&self) -> Option<&str> {
-        self.authorize_url.as_deref()
-    }
-
-    pub(crate) const fn ssh_or_headless(&self) -> bool {
-        self.ssh_or_headless
-    }
-
-    pub(crate) fn phase_label(&self) -> &str {
-        &self.phase_label
-    }
-
-    pub(crate) const fn is_callback_focused(&self) -> bool {
-        self.callback_focused
-    }
-
-    pub(crate) fn set_callback_focused(&mut self, focused: bool) {
-        self.callback_focused = focused;
-    }
-
     pub(crate) fn callback_viewport(&self, max_width: usize) -> TextInputViewport {
         self.callback_input.viewport_single_line(max_width.max(1))
-    }
-
-    pub(crate) fn error(&self) -> Option<&str> {
-        self.error.as_deref()
     }
 
     pub(crate) fn set_started(&mut self, authorize_url: String, redirect_uri: String) {
@@ -190,79 +149,80 @@ impl ChatGptLoginView {
         self.error = None;
     }
 
-    pub(crate) fn set_error(&mut self, message: Option<String>) {
-        self.error = message;
-    }
-
     pub(crate) fn ssh_forward_port(&self) -> Option<u16> {
-        let uri = self.redirect_uri.as_deref()?;
-        let rest = uri.strip_prefix("http://127.0.0.1:")?;
-        let port_str = rest.split('/').next()?;
-        port_str.parse::<u16>().ok()
+        self.redirect_uri
+            .as_deref()?
+            .strip_prefix("http://127.0.0.1:")?
+            .split('/')
+            .next()?
+            .parse::<u16>()
+            .ok()
     }
 
     pub(crate) fn insert_paste(&mut self, text: &str) {
-        let single_line = crate::text::single_line_paste_collapsed(text);
-        if single_line.is_empty() {
-            return;
+        let single = crate::text::single_line_paste_collapsed(text);
+        if !single.is_empty() {
+            self.callback_focused = true;
+            self.error = None;
+            self.callback_input.insert_str(&single);
         }
-        self.callback_focused = true;
-        self.error = None;
-        self.callback_input.insert_str(&single_line);
     }
 
-    pub(crate) fn handle_key(&mut self, key: KeyEvent) -> ChatGptLoginKeyAction {
+    pub(crate) fn handle_key(&mut self, key: KeyEvent) -> ProviderOverlayAction {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
-        let super_key = key.modifiers.contains(KeyModifiers::SUPER);
+        let plain = !ctrl
+            && !key.modifiers.contains(KeyModifiers::ALT)
+            && !key.modifiers.contains(KeyModifiers::SUPER);
 
-        if key.code == KeyCode::Esc && !ctrl && !alt && !super_key {
-            return ChatGptLoginKeyAction::Cancel;
+        if key.code == KeyCode::Esc && plain {
+            return ProviderOverlayAction::CancelChatGptLogin;
         }
-        if matches!(key.code, KeyCode::Char('y' | 'Y')) && ctrl && !alt && !super_key {
+        if matches!(key.code, KeyCode::Char('y' | 'Y'))
+            && ctrl
+            && !key.modifiers.contains(KeyModifiers::ALT)
+            && !key.modifiers.contains(KeyModifiers::SUPER)
+        {
             return self.copy_url_action();
         }
-        if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) && !ctrl && !alt && !super_key {
+        if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) && plain {
             self.callback_focused = !self.callback_focused;
-            return ChatGptLoginKeyAction::Consumed;
+            return ProviderOverlayAction::Consumed;
         }
         if self.callback_focused {
-            if key.code == KeyCode::Enter && !ctrl && !alt && !super_key {
+            if key.code == KeyCode::Enter && plain {
                 let raw = self.callback_input.text().trim();
                 if raw.is_empty() {
                     self.error = Some(
                         "Paste the full callback URL from your browser before pressing Enter."
                             .to_owned(),
                     );
-                    return ChatGptLoginKeyAction::Consumed;
+                    return ProviderOverlayAction::Consumed;
                 }
                 self.error = None;
-                return ChatGptLoginKeyAction::SubmitCallbackUrl(raw.to_owned());
+                return ProviderOverlayAction::SubmitChatGptCallbackUrl(raw.to_owned());
             }
             self.error = None;
             self.callback_input.handle_key(key);
-            return ChatGptLoginKeyAction::Consumed;
+            return ProviderOverlayAction::Consumed;
         }
-
-        if matches!(key.code, KeyCode::Char('y' | 'Y')) && !ctrl && !alt && !super_key {
+        if matches!(key.code, KeyCode::Char('y' | 'Y')) && plain {
             return self.copy_url_action();
         }
-        if key.code == KeyCode::Enter && !ctrl && !alt && !super_key {
+        if key.code == KeyCode::Enter && plain {
             let raw = self.callback_input.text().trim();
             if !raw.is_empty() {
                 self.error = None;
-                return ChatGptLoginKeyAction::SubmitCallbackUrl(raw.to_owned());
+                return ProviderOverlayAction::SubmitChatGptCallbackUrl(raw.to_owned());
             }
             self.callback_focused = true;
         }
-        ChatGptLoginKeyAction::Consumed
+        ProviderOverlayAction::Consumed
     }
 
-    fn copy_url_action(&self) -> ChatGptLoginKeyAction {
-        self.authorize_url
-            .clone()
-            .map_or(ChatGptLoginKeyAction::Consumed, |url| {
-                ChatGptLoginKeyAction::CopyAuthorizeUrl(url)
-            })
+    fn copy_url_action(&self) -> ProviderOverlayAction {
+        self.authorize_url.clone().map_or(
+            ProviderOverlayAction::Consumed,
+            ProviderOverlayAction::CopyChatGptAuthorizeUrl,
+        )
     }
 }

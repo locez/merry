@@ -1,6 +1,7 @@
 //! Single-use loopback HTTP/1.1 callback server bound strictly to `127.0.0.1`.
 
-use super::{SiwcError, codec::parse_callback_query, oauth::LoopbackCallbackParams};
+use super::{LoopbackCallbackParams, SiwcError, is_http_loopback};
+use reqwest::Url;
 use std::{io, net::Ipv4Addr, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -9,15 +10,11 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-const PREFERRED_LOOPBACK_PORT: u16 = 1455;
+const PREFERRED_PORT: u16 = 1455;
 const CALLBACK_PATH: &str = "/auth/callback";
-const MAX_CONCURRENT_CONNECTIONS: usize = 8;
-const CONNECTION_READ_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_REQUEST_HEADER_BYTES: usize = 16 * 1024;
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_HEADER_BYTES: usize = 16 * 1024;
 
-const FAVICON_DATA_URI: &str = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23111827'/%3E%3Ctext x='16' y='22' text-anchor='middle' fill='%23f9fafb' font-family='sans-serif' font-size='18'%3EM%3C/text%3E%3C/svg%3E";
-
-/// Single-use local loopback server accepting `/auth/callback`.
 #[derive(Debug)]
 pub struct SiwcLoopbackServer {
     listener: TcpListener,
@@ -25,163 +22,109 @@ pub struct SiwcLoopbackServer {
 }
 
 impl SiwcLoopbackServer {
-    /// Binds `127.0.0.1:1455`, falling back to `127.0.0.1:0` only on
-    /// `AddrInUse` or `PermissionDenied`.
     pub async fn bind() -> Result<Self, SiwcError> {
-        let listener = match TcpListener::bind((Ipv4Addr::LOCALHOST, PREFERRED_LOOPBACK_PORT)).await
-        {
-            Ok(listener) => listener,
-            Err(error)
+        let listener = match TcpListener::bind((Ipv4Addr::LOCALHOST, PREFERRED_PORT)).await {
+            Ok(l) => l,
+            Err(e)
                 if matches!(
-                    error.kind(),
+                    e.kind(),
                     io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
                 ) =>
             {
                 TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
                     .await
-                    .map_err(|fallback_err| SiwcError::LoopbackBind {
-                        reason: fallback_err.to_string(),
-                    })?
+                    .map_err(|e| SiwcError::LoopbackBind(e.to_string()))?
             }
-            Err(error) => {
-                return Err(SiwcError::LoopbackBind {
-                    reason: error.to_string(),
-                });
-            }
+            Err(e) => return Err(SiwcError::LoopbackBind(e.to_string())),
         };
         let port = listener
             .local_addr()
-            .map_err(|error| SiwcError::LoopbackBind {
-                reason: error.to_string(),
-            })?
+            .map_err(|e| SiwcError::LoopbackBind(e.to_string()))?
             .port();
         Ok(Self { listener, port })
     }
 
-    /// Returns the bound IPv4 loopback port.
     #[must_use]
     pub const fn port(&self) -> u16 {
         self.port
     }
 
-    /// Returns the exact loopback `redirect_uri` for this server.
     #[must_use]
     pub fn redirect_uri(&self) -> String {
         format!("http://127.0.0.1:{}{CALLBACK_PATH}", self.port)
     }
 
-    /// Waits for a valid callback matching `expected_state`, rejecting invalid
-    /// requests without stopping the listener until a matching callback arrives,
-    /// `timeout` elapses, or `cancel` fires.
     pub async fn wait_for_callback(
         self,
         expected_state: &str,
         timeout: Duration,
         cancel: CancellationToken,
     ) -> Result<LoopbackCallbackParams, SiwcError> {
-        let listener = self.listener;
-        let expected_state = expected_state.to_owned();
-        let mut connections: JoinSet<Option<LoopbackCallbackParams>> = JoinSet::new();
-
-        let wait_fut = async {
+        let (listener, state) = (self.listener, expected_state.to_owned());
+        let mut conns: JoinSet<Option<LoopbackCallbackParams>> = JoinSet::new();
+        let result = tokio::time::timeout(timeout, async {
             loop {
                 tokio::select! {
                     biased;
-                    () = cancel.cancelled() => {
-                        break Err(SiwcError::Cancelled);
+                    () = cancel.cancelled() => break Err(SiwcError::Cancelled),
+                    Some(joined) = conns.join_next(), if !conns.is_empty() => {
+                        if let Ok(Some(params)) = joined { break Ok(params); }
                     }
-                    Some(joined) = connections.join_next(), if !connections.is_empty() => {
-                        if let Ok(Some(params)) = joined {
-                            break Ok(params);
+                    accepted = listener.accept(), if conns.len() < 8 => match accepted {
+                        Ok((stream, _)) => {
+                            let st = state.clone();
+                            conns.spawn(async move { handle_conn(stream, &st).await });
                         }
-                    }
-                    accepted = listener.accept(), if connections.len() < MAX_CONCURRENT_CONNECTIONS => {
-                        match accepted {
-                            Ok((stream, _peer)) => {
-                                let state = expected_state.clone();
-                                connections.spawn(async move {
-                                    handle_connection(stream, &state).await
-                                });
-                            }
-                            Err(error)
-                                if matches!(
-                                    error.kind(),
-                                    io::ErrorKind::Interrupted
-                                        | io::ErrorKind::ConnectionAborted
-                                        | io::ErrorKind::ConnectionReset
-                                ) =>
-                            {
-                                continue;
-                            }
-                            Err(error) => {
-                                break Err(SiwcError::LoopbackBind {
-                                    reason: error.to_string(),
-                                });
-                            }
-                        }
+                        Err(e) if matches!(e.kind(), io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset) => {}
+                        Err(e) => break Err(SiwcError::LoopbackBind(e.to_string())),
                     }
                 }
             }
-        };
-
-        let result = match tokio::time::timeout(timeout, wait_fut).await {
-            Ok(outcome) => outcome,
-            Err(_) => Err(SiwcError::TimedOut),
-        };
+        })
+        .await
+        .unwrap_or(Err(SiwcError::TimedOut));
 
         drop(listener);
-        connections.abort_all();
-        while connections.join_next().await.is_some() {}
+        conns.abort_all();
+        while conns.join_next().await.is_some() {}
         result
     }
 }
 
-async fn handle_connection(
+async fn handle_conn(
     mut stream: TcpStream,
     expected_state: &str,
 ) -> Option<LoopbackCallbackParams> {
-    let raw_headers = match read_http_headers(&mut stream).await {
-        Ok(Some(headers)) => headers,
-        Ok(None) | Err(_) => return None,
-    };
-
-    let request_line = raw_headers.lines().next().unwrap_or("");
-    let mut parts = request_line.split_whitespace();
-    let (Some(method), Some(target), Some(version)) = (parts.next(), parts.next(), parts.next())
-    else {
-        let _ = write_response(
+    let raw = read_headers(&mut stream).await?;
+    let mut parts = raw.lines().next().unwrap_or("").split_whitespace();
+    let (Some(method), Some(target), Some(ver)) = (parts.next(), parts.next(), parts.next()) else {
+        let _ = write_http(
             &mut stream,
             "400 Bad Request",
             "text/plain; charset=utf-8",
-            "Malformed HTTP request.\n",
+            "Bad request.\n",
         )
         .await;
         return None;
     };
-    if !version.starts_with("HTTP/1.") {
-        let _ = write_response(
+    if !ver.starts_with("HTTP/1.") || method != "GET" {
+        let status = if method != "GET" {
+            "405 Method Not Allowed"
+        } else {
+            "400 Bad Request"
+        };
+        let _ = write_http(
             &mut stream,
-            "400 Bad Request",
+            status,
             "text/plain; charset=utf-8",
-            "Unsupported HTTP version.\n",
+            "Invalid request.\n",
         )
         .await;
         return None;
     }
-    if method != "GET" {
-        let _ = write_response(
-            &mut stream,
-            "405 Method Not Allowed",
-            "text/plain; charset=utf-8",
-            "Method not allowed.\n",
-        )
-        .await;
-        return None;
-    }
-
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     if path != CALLBACK_PATH {
-        let _ = write_response(
+        let _ = write_http(
             &mut stream,
             "404 Not Found",
             "text/plain; charset=utf-8",
@@ -190,174 +133,235 @@ async fn handle_connection(
         .await;
         return None;
     }
-
-    let params = match parse_callback_query(query) {
-        Ok(params) => params,
-        Err(_) => {
-            let body = render_html_page(
-                "Invalid Sign-in Callback",
-                "The sign-in callback query could not be parsed. You may retry sign-in from Merry.",
-            );
-            let _ = write_response(
-                &mut stream,
-                "400 Bad Request",
-                "text/html; charset=utf-8",
-                &body,
-            )
-            .await;
-            return None;
-        }
-    };
-
-    // Always validate `state` before inspecting `error` or `code`.
-    if params.state.as_deref() != Some(expected_state) {
-        let body = render_html_page(
-            "Sign-in State Mismatch",
-            "This callback does not match the active Merry sign-in session. Return to Merry and try again.",
-        );
-        let _ = write_response(
+    let Ok(params) = parse_callback_query(query) else {
+        let _ = write_html(
             &mut stream,
             "400 Bad Request",
-            "text/html; charset=utf-8",
-            &body,
+            "Invalid Callback",
+            "Callback query could not be parsed.",
+        )
+        .await;
+        return None;
+    };
+    if params.state.as_deref() != Some(expected_state) {
+        let _ = write_html(
+            &mut stream,
+            "400 Bad Request",
+            "State Mismatch",
+            "Callback does not match the active Merry sign-in session.",
         )
         .await;
         return None;
     }
-
-    let (status, body) = if let Some(error_code) = params.error.as_deref() {
-        let detail = params
+    let (status, title, msg) = if let Some(code) = params.error.as_deref() {
+        let desc = params
             .error_description
             .as_deref()
-            .filter(|text| !text.trim().is_empty())
-            .unwrap_or("Authorization was declined.");
-        let safe_message = format!(
-            "ChatGPT sign-in did not complete ({}): {}",
-            html_escape(error_code),
-            html_escape(detail)
-        );
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Authorization declined.");
         (
             "200 OK",
-            render_html_page("ChatGPT Sign-in Cancelled", &safe_message),
+            "ChatGPT Sign-in Cancelled",
+            format!(
+                "Sign-in did not complete ({}): {}",
+                html_escape(code),
+                html_escape(desc)
+            ),
         )
     } else if params.code.as_deref().is_none_or(|c| c.trim().is_empty()) {
         (
             "400 Bad Request",
-            render_html_page(
-                "Invalid Sign-in Callback",
-                "The sign-in callback is missing an authorization code. Return to Merry and try again.",
-            ),
+            "Invalid Callback",
+            "Missing authorization code.".to_owned(),
         )
     } else {
         (
             "200 OK",
-            render_html_page(
-                "Signed in to Merry",
-                "Authentication callback received. You can close this tab and return to Merry.",
-            ),
+            "Signed in to Merry",
+            "Authentication callback received. You can close this tab and return to Merry."
+                .to_owned(),
         )
     };
-
-    let _ = write_response(&mut stream, status, "text/html; charset=utf-8", &body).await;
+    let _ = write_html(&mut stream, status, title, &msg).await;
     Some(params)
 }
 
-async fn read_http_headers(stream: &mut TcpStream) -> io::Result<Option<String>> {
-    let mut buf = Vec::with_capacity(1024);
-    let mut chunk = [0u8; 1024];
-    let deadline = tokio::time::Instant::now() + CONNECTION_READ_TIMEOUT;
+async fn read_headers(stream: &mut TcpStream) -> Option<String> {
+    let (mut buf, mut chunk) = (Vec::with_capacity(1024), [0u8; 1024]);
+    let deadline = tokio::time::Instant::now() + IO_TIMEOUT;
     loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return Ok(None);
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            return None;
         }
-        let read = match tokio::time::timeout(remaining, stream.read(&mut chunk)).await {
-            Ok(Ok(n)) => n,
-            Ok(Err(error)) => return Err(error),
-            Err(_) => return Ok(None),
-        };
-        if read == 0 {
-            return Ok(None);
+        let n = tokio::time::timeout(rem, stream.read(&mut chunk))
+            .await
+            .ok()?
+            .ok()?;
+        if n == 0 {
+            return None;
         }
-        if buf.len().saturating_add(read) > MAX_REQUEST_HEADER_BYTES {
-            let _ = write_response(
+        if buf.len().saturating_add(n) > MAX_HEADER_BYTES {
+            let _ = write_http(
                 stream,
                 "431 Request Header Fields Too Large",
                 "text/plain; charset=utf-8",
-                "Request headers too large.\n",
+                "Headers too large.\n",
             )
             .await;
-            return Ok(None);
+            return None;
         }
-        buf.extend_from_slice(&chunk[..read]);
-        if let Some(pos) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
-            let header_text = String::from_utf8_lossy(&buf[..pos]).into_owned();
-            return Ok(Some(header_text));
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            return Some(String::from_utf8_lossy(&buf[..pos]).into_owned());
         }
     }
 }
 
-async fn write_response(
+async fn write_html(
     stream: &mut TcpStream,
     status: &str,
-    content_type: &str,
-    body: &str,
+    title: &str,
+    body_safe: &str,
 ) -> io::Result<()> {
-    let response = format!(
-        "HTTP/1.1 {status}\r\n\
-         Content-Type: {content_type}\r\n\
-         Cache-Control: no-store\r\n\
-         Referrer-Policy: no-referrer\r\n\
-         X-Content-Type-Options: nosniff\r\n\
-         Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:\r\n\
-         Connection: close\r\n\
-         Content-Length: {}\r\n\r\n\
-         {body}",
+    let t = html_escape(title);
+    let html = format!(
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"referrer\" content=\"no-referrer\"><title>{t}</title>\
+         <style>body{{font-family:system-ui,sans-serif;background:#0f172a;color:#f8fafc;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;}}main{{max-width:32rem;padding:2rem;border-radius:12px;background:#1e293b;}}</style></head>\
+         <body><main><h1>{t}</h1><p>{body_safe}</p></main><script>history.replaceState({{}},document.title,'{CALLBACK_PATH}');</script></body></html>"
+    );
+    write_http(stream, status, "text/html; charset=utf-8", &html).await
+}
+
+async fn write_http(stream: &mut TcpStream, status: &str, ct: &str, body: &str) -> io::Result<()> {
+    let resp = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\n\
+         X-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'\r\n\
+         Connection: close\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
-    let write_fut = async {
-        stream.write_all(response.as_bytes()).await?;
+    tokio::time::timeout(IO_TIMEOUT, async {
+        stream.write_all(resp.as_bytes()).await?;
         stream.flush().await?;
         let _ = stream.shutdown().await;
         Ok(())
-    };
-    tokio::time::timeout(Duration::from_secs(5), write_fut)
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "loopback response write timed out"))?
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "loopback write timed out"))?
 }
 
-fn render_html_page(title: &str, body_html_safe: &str) -> String {
-    let escaped_title = html_escape(title);
-    format!(
-        "<!DOCTYPE html>\
-<html lang=\"en\">\
-<head>\
-<meta charset=\"utf-8\">\
-<meta name=\"referrer\" content=\"no-referrer\">\
-<link rel=\"icon\" href=\"{FAVICON_DATA_URI}\">\
-<title>{escaped_title}</title>\
-<style>body{{font-family:system-ui,-apple-system,sans-serif;background:#0f172a;color:#f8fafc;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;}}main{{max-width:32rem;padding:2rem;border-radius:12px;background:#1e293b;box-shadow:0 12px 32px rgba(0,0,0,.35);}}h1{{margin:0 0 .75rem;font-size:1.25rem;}}p{{margin:0;line-height:1.5;color:#cbd5e1;}}</style>\
-</head>\
-<body>\
-<main><h1>{escaped_title}</h1><p>{body_html_safe}</p></main>\
-<script>history.replaceState({{}}, document.title, '{CALLBACK_PATH}');</script>\
-</body>\
-</html>"
-    )
-}
-
-fn html_escape(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
+fn html_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
         match ch {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&#39;"),
-            ch if ch.is_control() => {}
-            other => out.push(other),
+            c if c.is_control() => {}
+            c => out.push(c),
         }
     }
     out
+}
+
+pub fn parse_manual_callback_url(
+    raw: &str,
+    expected_redirect_uri: &str,
+) -> Result<LoopbackCallbackParams, SiwcError> {
+    let expected = validate_loopback_redirect_uri(expected_redirect_uri)?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err(SiwcError::InvalidCallback(
+            "callback URL is empty or invalid".into(),
+        ));
+    }
+    let parsed =
+        Url::parse(trimmed).map_err(|_| SiwcError::InvalidCallback("not a valid URL".into()))?;
+    if parsed.scheme() != expected.scheme()
+        || parsed.host_str() != expected.host_str()
+        || parsed.port() != expected.port()
+        || parsed.path() != expected.path()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(SiwcError::InvalidCallback(format!(
+            "callback URL must match {expected_redirect_uri} without userinfo or fragment"
+        )));
+    }
+    parse_callback_query(
+        parsed
+            .query()
+            .ok_or_else(|| SiwcError::InvalidCallback("missing query".into()))?,
+    )
+}
+
+pub(super) fn validate_loopback_redirect_uri(uri: &str) -> Result<Url, SiwcError> {
+    let u = Url::parse(uri).map_err(|_| SiwcError::InvalidConfig("invalid redirect_uri".into()))?;
+    if is_http_loopback(uri)
+        && u.path() == "/auth/callback"
+        && u.query().is_none()
+        && u.fragment().is_none()
+        && u.username().is_empty()
+        && u.password().is_none()
+    {
+        Ok(u)
+    } else {
+        Err(SiwcError::InvalidConfig(
+            "redirect_uri must be http://127.0.0.1:<port>/auth/callback".into(),
+        ))
+    }
+}
+
+fn parse_callback_query(query: &str) -> Result<LoopbackCallbackParams, SiwcError> {
+    let mut rewritten = String::with_capacity(query.len());
+    for (idx, pair) in query.split('&').filter(|s| !s.is_empty()).enumerate() {
+        let bytes = pair.as_bytes();
+        for i in 0..bytes.len() {
+            if bytes[i] == b'%'
+                && (i + 2 >= bytes.len()
+                    || !bytes[i + 1].is_ascii_hexdigit()
+                    || !bytes[i + 2].is_ascii_hexdigit())
+            {
+                return Err(SiwcError::InvalidCallback(
+                    "malformed percent-encoding".into(),
+                ));
+            }
+        }
+        if idx > 0 {
+            rewritten.push('&');
+        }
+        if let Some((k, v)) = pair.split_once('=')
+            && matches!(k, "code" | "state" | "client_id")
+        {
+            rewritten.push_str(k);
+            rewritten.push('=');
+            rewritten.push_str(&v.replace('+', "%2B"));
+        } else {
+            rewritten.push_str(pair);
+        }
+    }
+    let url = Url::parse(&format!("http://localhost/?{rewritten}"))
+        .map_err(|_| SiwcError::InvalidCallback("invalid callback query".into()))?;
+    let mut p = LoopbackCallbackParams::default();
+    for (k, v) in url.query_pairs() {
+        let slot = match k.as_ref() {
+            "code" => Some(&mut p.code),
+            "state" => Some(&mut p.state),
+            "client_id" => Some(&mut p.client_id),
+            "scope" => Some(&mut p.scope),
+            "error" => Some(&mut p.error),
+            "error_description" => Some(&mut p.error_description),
+            _ => None,
+        };
+        if let Some(slot) = slot {
+            if slot.is_some() {
+                return Err(SiwcError::InvalidCallback(format!("duplicate `{k}`")));
+            }
+            *slot = Some(v.into_owned());
+        }
+    }
+    Ok(p)
 }
