@@ -38,14 +38,16 @@ where
     F: Fn(&str) -> Option<String>,
 {
     let has_non_empty = |key: &str| get_env(key).is_some_and(|value| !value.trim().is_empty());
-    if has_non_empty("SSH_TTY") || has_non_empty("SSH_CONNECTION") || has_non_empty("SSH_CLIENT") {
-        return true;
-    }
+    let is_ssh =
+        has_non_empty("SSH_TTY") || has_non_empty("SSH_CONNECTION") || has_non_empty("SSH_CLIENT");
     #[cfg(target_os = "linux")]
-    if !has_non_empty("DISPLAY") && !has_non_empty("WAYLAND_DISPLAY") {
-        return true;
+    {
+        is_ssh || (!has_non_empty("DISPLAY") && !has_non_empty("WAYLAND_DISPLAY"))
     }
-    false
+    #[cfg(not(target_os = "linux"))]
+    {
+        is_ssh
+    }
 }
 
 /// Validates that `url` is a safe, well-formed `http://` or `https://` URL

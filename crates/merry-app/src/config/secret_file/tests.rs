@@ -39,27 +39,18 @@ fn atomic_replace_rejects_read_only_target() {
     let file_path = temp.path().join("readonly.toml");
     write_new_private_file_sync(&file_path, b"original").expect("write initial");
 
-    let mut perms = fs::metadata(&file_path).expect("meta").permissions();
-    perms.set_readonly(true);
-    fs::set_permissions(&file_path, perms).expect("set readonly");
+    let original_perms = fs::metadata(&file_path).expect("meta").permissions();
+    let mut readonly_perms = original_perms.clone();
+    readonly_perms.set_readonly(true);
+    fs::set_permissions(&file_path, readonly_perms).expect("set readonly");
 
     let error = atomic_replace_private_file_sync(&file_path, "readonly", b"overwritten")
         .expect_err("read-only file must be rejected");
     assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
     assert_eq!(fs::read(&file_path).expect("still original"), b"original");
 
-    // Restore writability so TempDir cleanup succeeds on all platforms.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&file_path, fs::Permissions::from_mode(0o600));
-    }
-    #[cfg(not(unix))]
-    {
-        let mut reset = fs::metadata(&file_path).expect("meta").permissions();
-        reset.set_readonly(false);
-        let _ = fs::set_permissions(&file_path, reset);
-    }
+    // Restore original writability so TempDir cleanup succeeds on all platforms.
+    let _ = fs::set_permissions(&file_path, original_perms);
 }
 
 #[cfg(unix)]

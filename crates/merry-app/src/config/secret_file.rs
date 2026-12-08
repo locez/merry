@@ -214,6 +214,7 @@ pub(crate) fn open_private_lock_file_sync(path: &Path) -> io::Result<fs::File> {
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
             .open(path)?;
@@ -253,6 +254,7 @@ pub(crate) fn open_private_lock_file_sync(path: &Path) -> io::Result<fs::File> {
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .open(path)?;
         if !existed {
             restrict_file_to_current_user(path)?;
@@ -265,6 +267,7 @@ pub(crate) fn open_private_lock_file_sync(path: &Path) -> io::Result<fs::File> {
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .open(path)
     }
 }

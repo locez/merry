@@ -275,11 +275,12 @@ async fn upsert_chatgpt_plan_respects_existing_model_conflicts_and_readonly_file
 
     // 3. Read-only `providers.toml` with compatible `chatgpt-plan` returns ReadOnlyExisting.
     let providers_file = paths.managed_providers_file();
-    let mut perms = std::fs::metadata(&providers_file)
+    let original_perms = std::fs::metadata(&providers_file)
         .expect("meta")
         .permissions();
-    perms.set_readonly(true);
-    std::fs::set_permissions(&providers_file, perms).expect("set readonly");
+    let mut readonly_perms = original_perms.clone();
+    readonly_perms.set_readonly(true);
+    std::fs::set_permissions(&providers_file, readonly_perms).expect("set readonly");
     assert_eq!(
         store
             .upsert_chatgpt_plan(&alias, "ChatGPT", Some(&second_model), None)
@@ -287,19 +288,7 @@ async fn upsert_chatgpt_plan_respects_existing_model_conflicts_and_readonly_file
             .expect("readonly compatible should succeed"),
         UpsertChatGptPlanOutcome::ReadOnlyExisting
     );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&providers_file, std::fs::Permissions::from_mode(0o600));
-    }
-    #[cfg(not(unix))]
-    {
-        let mut reset = std::fs::metadata(&providers_file)
-            .expect("meta")
-            .permissions();
-        reset.set_readonly(false);
-        let _ = std::fs::set_permissions(&providers_file, reset);
-    }
+    let _ = std::fs::set_permissions(&providers_file, original_perms);
 
     // 4. Existing non-chatgpt-plan alias fails closed.
     let api_alias = ProviderAlias::new("openai").expect("valid alias");
