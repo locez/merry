@@ -391,6 +391,28 @@ impl ManagedProviderStore {
         Ok(())
     }
 
+    /// Pre-validates that `alias` does not collide with an existing non-`chatgpt-plan`
+    /// provider in `providers.toml` before starting an interactive OAuth login.
+    #[cfg(feature = "chatgpt-siwc")]
+    pub async fn validate_chatgpt_plan_target(
+        &self,
+        alias: &ProviderAlias,
+    ) -> Result<(), ManagedProviderStoreError> {
+        let registry = self.load().await?;
+        if let Some(existing_entry) = registry.providers.get(alias.as_str()) {
+            let effective_kind = existing_entry.kind.as_deref().unwrap_or(alias.as_str());
+            if effective_kind != "chatgpt-plan" {
+                return Err(ConfigError::Invalid(format!(
+                    "provider alias {:?} already exists with type {:?}; refusing to overwrite with chatgpt-plan",
+                    alias.as_str(),
+                    effective_kind
+                ))
+                .into());
+            }
+        }
+        Ok(())
+    }
+
     /// Upserts a `type = "chatgpt-plan"` entry without touching any API-key
     /// providers or secrets.
     ///
@@ -425,16 +447,20 @@ impl ManagedProviderStore {
 
         let mut registry = self.load().await?;
         let existing = registry.providers.get(alias.as_str()).cloned();
-        if let Some(ref existing_entry) = existing
-            && existing_entry.kind.as_deref() != Some("chatgpt-plan")
-        {
-            return Err(ConfigError::Invalid(format!(
-                "provider alias {:?} already exists with type {:?}; refusing to overwrite with chatgpt-plan",
-                alias.as_str(),
-                existing_entry.kind.as_deref().unwrap_or(alias.as_str())
-            ))
-            .into());
+        if let Some(ref existing_entry) = existing {
+            let effective_kind = existing_entry.kind.as_deref().unwrap_or(alias.as_str());
+            if effective_kind != "chatgpt-plan" {
+                return Err(ConfigError::Invalid(format!(
+                    "provider alias {:?} already exists with type {:?}; refusing to overwrite with chatgpt-plan",
+                    alias.as_str(),
+                    effective_kind
+                ))
+                .into());
+            }
         }
+        let read_only_compatible = existing.as_ref().is_some_and(|prev| {
+            registration_id.is_none() || prev.registration_id.as_deref() == registration_id
+        });
 
         let merged = match existing.as_ref() {
             Some(prev) => NamedProviderToml {
@@ -446,9 +472,10 @@ impl ManagedProviderStore {
                     .default_model
                     .clone()
                     .or_else(|| default_model.map(|model| model.as_str().to_owned())),
-                reasoning_effort: reasoning_effort
-                    .map(|effort| effort.as_str().to_owned())
-                    .or_else(|| prev.reasoning_effort.clone()),
+                reasoning_effort: prev
+                    .reasoning_effort
+                    .clone()
+                    .or_else(|| reasoning_effort.map(|effort| effort.as_str().to_owned())),
                 service_tier: None,
                 kind: Some("chatgpt-plan".to_owned()),
                 protocol: None,
@@ -484,14 +511,14 @@ impl ManagedProviderStore {
         })?;
         let registry_text = toml::to_string_pretty(&registry)?;
         if let Err(error) = ensure_private_dir(registry_dir).await {
-            if existing.is_some() && is_read_only_store_error(&error) {
+            if read_only_compatible && is_read_only_store_error(&error) {
                 return Ok(UpsertChatGptPlanOutcome::ReadOnlyExisting);
             }
             return Err(error);
         }
         match replace_private_file(&self.providers_file, registry_text.as_bytes()).await {
             Ok(()) => Ok(UpsertChatGptPlanOutcome::Written),
-            Err(error) if existing.is_some() && is_read_only_store_error(&error) => {
+            Err(error) if read_only_compatible && is_read_only_store_error(&error) => {
                 Ok(UpsertChatGptPlanOutcome::ReadOnlyExisting)
             }
             Err(error) => Err(error),
@@ -513,7 +540,8 @@ impl ManagedProviderStore {
                 alias.as_str()
             ))
         })?;
-        if entry.kind.as_deref() != Some("chatgpt-plan") {
+        let effective_kind = entry.kind.as_deref().unwrap_or(alias.as_str());
+        if effective_kind != "chatgpt-plan" {
             return Err(ConfigError::Invalid(format!(
                 "provider {:?} is not a chatgpt-plan provider",
                 alias.as_str()

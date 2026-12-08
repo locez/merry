@@ -69,7 +69,7 @@ pub enum SiwcStoreError {
 
 /// Guard holding the non-blocking interactive login lock (`chatgpt-siwc.login.lock`).
 pub struct SiwcLoginLockGuard {
-    pub(super) file: Option<Arc<fs::File>>,
+    pub(super) file: Option<fs::File>,
 }
 
 impl fmt::Debug for SiwcLoginLockGuard {
@@ -268,12 +268,15 @@ pub(super) async fn release_store_lock(file: Arc<fs::File>) {
     .await;
 }
 
-pub(super) fn ensure_host_id_sync(path: &Path) -> Result<String, SiwcStoreError> {
-    if let Ok(existing) = fs::read_to_string(path) {
-        let trimmed = existing.trim();
-        if is_valid_host_id(trimmed) {
-            return Ok(trimmed.to_owned());
-        }
+pub(super) fn read_valid_host_id_sync(path: &Path) -> Option<String> {
+    let existing = fs::read_to_string(path).ok()?;
+    let trimmed = existing.trim();
+    is_valid_host_id(trimmed).then(|| trimmed.to_owned())
+}
+
+pub(super) fn ensure_host_id_under_lock_sync(path: &Path) -> Result<String, SiwcStoreError> {
+    if let Some(existing) = read_valid_host_id_sync(path) {
+        return Ok(existing);
     }
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         secret_file::ensure_private_dir_sync(parent).map_err(|source| SiwcStoreError::Io {
@@ -283,25 +286,12 @@ pub(super) fn ensure_host_id_sync(path: &Path) -> Result<String, SiwcStoreError>
     }
     let generated = format!("urn:uuid:{}", uuid::Uuid::new_v4());
     let content = format!("{generated}\n");
-    match secret_file::write_new_private_file_sync(path, content.as_bytes()) {
-        Ok(()) => Ok(generated),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            let existing = fs::read_to_string(path).map_err(|source| SiwcStoreError::Io {
-                operation: "read raced host_id",
-                source,
-            })?;
-            let trimmed = existing.trim();
-            if is_valid_host_id(trimmed) {
-                Ok(trimmed.to_owned())
-            } else {
-                Err(SiwcStoreError::CorruptStore)
-            }
-        }
-        Err(source) => Err(SiwcStoreError::Io {
+    secret_file::atomic_replace_private_file_sync(path, "chatgpt-siwc-host-id", content.as_bytes())
+        .map_err(|source| SiwcStoreError::Io {
             operation: "write host_id",
             source,
-        }),
-    }
+        })?;
+    Ok(generated)
 }
 
 fn is_valid_host_id(value: &str) -> bool {

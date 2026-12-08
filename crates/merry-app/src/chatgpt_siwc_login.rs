@@ -50,6 +50,14 @@ pub enum SiwcLoginError {
     Provisioning(String),
 }
 
+impl SiwcLoginError {
+    /// Returns `true` when sign-in was cancelled via the cancellation token.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self, Self::OAuth(SiwcError::Cancelled))
+    }
+}
+
 /// Redacted result returned once a [`ChatGptSiwcLoginSession`] succeeds.
 #[derive(Debug, Clone)]
 pub struct SiwcLoginOutcome {
@@ -86,6 +94,17 @@ impl ChatGptSiwcLoginSession {
         options: ChatGptSiwcLoginOptions,
         cancel: &CancellationToken,
     ) -> Result<Self, SiwcLoginError> {
+        let alias_str = options
+            .alias
+            .as_deref()
+            .unwrap_or(DEFAULT_CHATGPT_PROVIDER_ALIAS);
+        let alias = ProviderAlias::new(alias_str)
+            .map_err(|error| SiwcLoginError::Provisioning(error.to_string()))?;
+        ManagedProviderStore::new(&paths)
+            .validate_chatgpt_plan_target(&alias)
+            .await
+            .map_err(|error| SiwcLoginError::Provisioning(error.to_string()))?;
+
         let login_lock = store.acquire_login_lock().await?;
         let host_id = store.ensure_host_id().await?;
         let loopback = SiwcLoopbackServer::bind().await?;
@@ -214,6 +233,7 @@ impl ChatGptSiwcLoginSession {
             &self.store,
             alias.as_str(),
             self.options.api_base_url.as_deref(),
+            &cancel,
         )
         .await
         .unwrap_or_else(|warning| {
@@ -258,17 +278,25 @@ impl ChatGptSiwcLoginSession {
             }
         }
 
-        let effective_default_model = MerryConfig::load_optional(&self.paths)
-            .ok()
-            .flatten()
+        let paths_for_config = self.paths.clone();
+        let loaded_config = tokio::task::spawn_blocking(move || {
+            MerryConfig::load_optional(&paths_for_config).ok().flatten()
+        })
+        .await
+        .ok()
+        .flatten();
+
+        let profile_default_model = loaded_config
+            .as_ref()
             .and_then(|cfg| cfg.provider_profile(alias.as_str()).ok())
-            .and_then(|profile| profile.default_model().cloned())
+            .and_then(|profile| profile.default_model().cloned());
+        let effective_default_model = profile_default_model
+            .clone()
             .or_else(|| first_model.clone());
 
         let mut activated_default_provider = false;
-        let has_config_default = MerryConfig::load_optional(&self.paths)
-            .ok()
-            .flatten()
+        let has_config_default = loaded_config
+            .as_ref()
             .and_then(|cfg| cfg.configured_default_provider().ok())
             .flatten()
             .is_some();
@@ -282,21 +310,13 @@ impl ChatGptSiwcLoginSession {
             }
             if providers_toml_read_only
                 && prefs.model_for_provider(alias.as_str()).is_none()
+                && profile_default_model.is_none()
                 && let Some(ref model) = first_model
+                && prefs
+                    .set_model_for_provider(alias.as_str(), Some(model.as_str()))
+                    .is_ok()
             {
-                let profile_has_model = MerryConfig::load_optional(&self.paths)
-                    .ok()
-                    .flatten()
-                    .and_then(|cfg| cfg.provider_profile(alias.as_str()).ok())
-                    .and_then(|profile| profile.default_model().cloned())
-                    .is_some();
-                if !profile_has_model
-                    && prefs
-                        .set_model_for_provider(alias.as_str(), Some(model.as_str()))
-                        .is_ok()
-                {
-                    prefs_dirty = true;
-                }
+                prefs_dirty = true;
             }
             if prefs_dirty && let Err(error) = prefs_store.save(&prefs).await {
                 warnings.push(format!(
@@ -322,6 +342,7 @@ async fn best_effort_discover_models(
     store: &Arc<ChatGptSiwcStore>,
     alias: &str,
     api_base_url: Option<&str>,
+    parent_cancel: &CancellationToken,
 ) -> Result<Option<ModelCatalog>, String> {
     let mut cfg = OpenAiProviderConfig::chatgpt_plan(Arc::clone(store) as _)
         .map_err(|error| format!("could not initialize ChatGPT model discovery: {error}"))?
@@ -334,7 +355,7 @@ async fn best_effort_discover_models(
     }
     let provider = OpenAiProvider::new(cfg)
         .map_err(|error| format!("could not construct ChatGPT provider for discovery: {error}"))?;
-    let cancel = CancellationToken::new();
+    let cancel = parent_cancel.child_token();
     match tokio::time::timeout(
         POST_LOGIN_MODEL_DISCOVERY_TIMEOUT,
         provider.list_models(cancel.clone()),

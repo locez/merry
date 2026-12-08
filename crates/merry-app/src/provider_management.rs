@@ -515,13 +515,31 @@ impl ProviderManagementService {
         #[cfg(feature = "chatgpt-siwc")]
         let siwc_cleanup_target = match config.provider_by_alias(alias.as_str()) {
             Ok(EffectiveProviderConfig::ChatGptPlan(target)) => {
+                let default_reg_id = match self.siwc_pool.get_or_create(&target.providers_dir, None)
+                {
+                    Ok(store) => store
+                        .status()
+                        .await
+                        .ok()
+                        .and_then(|status| status.registration_id)
+                        .unwrap_or_else(|| "reg_default".to_owned()),
+                    Err(_) => "reg_default".to_owned(),
+                };
+                let target_effective = target
+                    .registration_id
+                    .as_deref()
+                    .unwrap_or(default_reg_id.as_str());
                 let shared_with_other = config.provider_aliases().into_iter().any(|other| {
                     other != alias.as_str()
                         && matches!(
                             config.provider_by_alias(&other),
                             Ok(EffectiveProviderConfig::ChatGptPlan(ref other_cfg))
                                 if other_cfg.providers_dir == target.providers_dir
-                                    && other_cfg.registration_id == target.registration_id
+                                    && other_cfg
+                                        .registration_id
+                                        .as_deref()
+                                        .unwrap_or(default_reg_id.as_str())
+                                        == target_effective
                         )
                 });
                 if shared_with_other {

@@ -36,7 +36,7 @@ pub(crate) async fn ensure_private_dir(path: &Path) -> io::Result<()> {
 /// Resolves symlinks (up to 40 hops) to locate the real replacement target and
 /// validates that any existing target is a writable, non-hard-linked regular
 /// file.
-pub(crate) fn resolve_safe_target_sync(path: &Path) -> io::Result<PathBuf> {
+fn resolve_safe_target_sync(path: &Path) -> io::Result<PathBuf> {
     let mut current = path.to_path_buf();
     for depth in 0..=MAX_SYMLINK_DEPTH {
         match fs::symlink_metadata(&current) {
@@ -182,12 +182,31 @@ pub(crate) fn atomic_replace_private_file_sync(
     if !parent.exists() {
         ensure_private_dir_sync(parent)?;
     }
-    let temp_path = parent.join(format!(
-        ".{temp_prefix}.tmp-{}-{}",
-        std::process::id(),
-        TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    write_new_private_file_sync(&temp_path, content)?;
+    let mut temp_path = None;
+    for _ in 0..8 {
+        let candidate = parent.join(format!(
+            ".{temp_prefix}.tmp-{}-{}",
+            std::process::id(),
+            TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        match write_new_private_file_sync(&candidate, content) {
+            Ok(()) => {
+                temp_path = Some(candidate);
+                break;
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    let temp_path = temp_path.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "could not allocate unique temp file in {}",
+                parent.display()
+            ),
+        )
+    })?;
     if let Err(error) = fs::rename(&temp_path, &resolved) {
         let _ = fs::remove_file(&temp_path);
         return Err(error);
@@ -244,30 +263,43 @@ pub(crate) fn open_private_lock_file_sync(path: &Path) -> io::Result<fs::File> {
     }
     #[cfg(windows)]
     {
-        let existed = match fs::symlink_metadata(path) {
-            Ok(metadata) => {
-                if metadata.file_type().is_symlink() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("refusing to open symlink lock file {}", path.display()),
-                    ));
-                }
-                if !metadata.file_type().is_file() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("lock path {} is not a regular file", path.display()),
-                    ));
-                }
-                true
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-            Err(error) => return Err(error),
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        use windows_sys::Win32::{
+            Foundation::HANDLE,
+            Storage::FileSystem::{
+                BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+                FILE_FLAG_OPEN_REPARSE_POINT, GetFileInformationByHandle,
+            },
         };
+        let existed = path.try_exists().unwrap_or(false);
         let file = fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)?;
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `file` owns a valid open Win32 handle and `info` is a valid
+        // writable `BY_HANDLE_FILE_INFORMATION` struct.
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing to open symlink or reparse-point lock file {}",
+                    path.display()
+                ),
+            ));
+        }
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("lock path {} is not a regular file", path.display()),
+            ));
+        }
         if !existed {
             restrict_file_to_current_user(path)?;
         }
@@ -327,29 +359,43 @@ fn restrict_file_to_current_user(path: &Path) -> io::Result<()> {
         unsafe {
             GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
         }
-        if needed == 0 {
-            return Err(io::Error::last_os_error());
+        if (needed as usize) < std::mem::size_of::<TOKEN_USER>() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "GetTokenInformation returned buffer smaller than TOKEN_USER",
+            ));
         }
 
-        let mut buffer = vec![0u8; needed as usize];
-        // SAFETY: `buffer` has at least `needed` writable bytes for `TOKEN_USER`.
+        let word_len = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+        let mut buffer = vec![0usize; word_len];
+        let byte_len = u32::try_from(word_len * std::mem::size_of::<usize>())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "token buffer overflow"))?;
+        // SAFETY: `buffer` is word-aligned and has at least `needed` writable bytes for `TOKEN_USER`.
         let ok = unsafe {
             GetTokenInformation(
                 token,
                 TokenUser,
                 buffer.as_mut_ptr().cast(),
-                needed,
+                byte_len,
                 &mut needed,
             )
         };
         if ok == 0 {
             return Err(io::Error::last_os_error());
         }
+        if (needed as usize) < std::mem::size_of::<TOKEN_USER>() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "GetTokenInformation wrote fewer bytes than TOKEN_USER",
+            ));
+        }
 
-        // SAFETY: `GetTokenInformation(TokenUser)` initializes `TOKEN_USER` at
-        // the start of `buffer` and `buffer` stays alive until `SetEntriesInAclW`
-        // completes.
-        let user_sid = unsafe { (*(buffer.as_ptr().cast::<TOKEN_USER>())).User.Sid };
+        // SAFETY: `GetTokenInformation(TokenUser)` initialized at least
+        // `size_of::<TOKEN_USER>()` bytes at the start of `buffer`, and `buffer`
+        // stays alive until `SetEntriesInAclW` completes.
+        let user_sid = unsafe { std::ptr::read_unaligned(buffer.as_ptr().cast::<TOKEN_USER>()) }
+            .User
+            .Sid;
         let explicit_access = EXPLICIT_ACCESS_W {
             grfAccessPermissions: GENERIC_ALL,
             grfAccessMode: SET_ACCESS,

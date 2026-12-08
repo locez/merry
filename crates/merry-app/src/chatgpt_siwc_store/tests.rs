@@ -21,6 +21,7 @@ use tokio::{
 struct MockResponse {
     status: &'static str,
     body: String,
+    release: Option<Arc<Notify>>,
 }
 
 impl MockResponse {
@@ -28,7 +29,13 @@ impl MockResponse {
         Self {
             status,
             body: serde_json::to_string(value).expect("serialize mock json"),
+            release: None,
         }
+    }
+
+    fn wait_for(mut self, release: Arc<Notify>) -> Self {
+        self.release = Some(release);
+        self
     }
 }
 
@@ -76,6 +83,9 @@ impl MockIdpServer {
                 tokio::spawn(async move {
                     if let Some((method, target, body)) = read_http_req(&mut stream).await {
                         let resp = handler(method, target, body, refresh_calls, revoke_calls);
+                        if let Some(release) = resp.release {
+                            release.notified().await;
+                        }
                         let raw = format!(
                             "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                             resp.status,
@@ -221,6 +231,10 @@ async fn concurrent_in_process_and_cross_store_refreshes_serialize_to_single_idp
     let issuer_holder: Arc<std::sync::Mutex<String>> =
         Arc::new(std::sync::Mutex::new(String::new()));
     let issuer_srv = Arc::clone(&issuer_holder);
+    let release = Arc::new(Notify::new());
+    let release_srv = Arc::clone(&release);
+    let entered = Arc::new(Notify::new());
+    let entered_srv = Arc::clone(&entered);
     let server = MockIdpServer::start(move |method, target, _body, refresh_calls, _| {
         let issuer = issuer_srv.lock().expect("lock").clone();
         match (method.as_str(), target.as_str()) {
@@ -229,7 +243,7 @@ async fn concurrent_in_process_and_cross_store_refreshes_serialize_to_single_idp
             }
             ("POST", "/oauth/token") => {
                 let n = refresh_calls.fetch_add(1, Ordering::SeqCst) + 1;
-                std::thread::sleep(Duration::from_millis(80));
+                entered_srv.notify_one();
                 MockResponse::json(
                     "200 OK",
                     &json!({
@@ -238,6 +252,7 @@ async fn concurrent_in_process_and_cross_store_refreshes_serialize_to_single_idp
                         "expires_in": 3600
                     }),
                 )
+                .wait_for(Arc::clone(&release_srv))
             }
             _ => MockResponse::json("404 Not Found", &json!({})),
         }
@@ -276,6 +291,8 @@ async fn concurrent_in_process_and_cross_store_refreshes_serialize_to_single_idp
             .await
         }));
     }
+    entered.notified().await;
+    release.notify_waiters();
     for task in tasks {
         let tok = task.await.expect("join").expect("token");
         assert_eq!(tok, "at-rotated-1");
@@ -330,10 +347,7 @@ async fn after_rejection_does_not_pass_through_stale_token_from_coalesced_if_nee
 
     // Simulate an in-flight IfNeeded returning `at-old` by injecting a watch channel directly.
     let (tx, rx) = watch::channel(None);
-    {
-        let mut gate = store.refresh_gate.lock().await;
-        gate.inflight = Some(rx);
-    }
+    *store.inflight.lock().expect("inflight lock") = Some(rx);
 
     let store_clone = Arc::clone(&store);
     let caller = tokio::spawn(async move {
@@ -344,11 +358,10 @@ async fn after_rejection_does_not_pass_through_stale_token_from_coalesced_if_nee
             .await
     });
 
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    {
-        let mut gate = store.refresh_gate.lock().await;
-        gate.inflight = None;
+    while tx.receiver_count() < 2 {
+        tokio::task::yield_now().await;
     }
+    *store.inflight.lock().expect("inflight lock") = None;
     tx.send(Some(Ok("at-old".to_owned()))).expect("send stale");
 
     // Must NOT return `at-old`; must re-enter once and force refresh to `at-brand-new`.
@@ -368,8 +381,13 @@ async fn dropped_caller_still_persists_rotated_session_and_pending_save_recovers
     let issuer_srv = Arc::clone(&issuer_holder);
     let entered = Arc::new(Notify::new());
     let entered_srv = Arc::clone(&entered);
+    let release = Arc::new(Notify::new());
+    let release_srv = Arc::clone(&release);
+    let seen_refresh_tokens: Arc<std::sync::Mutex<Vec<String>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_rt_srv = Arc::clone(&seen_refresh_tokens);
 
-    let server = MockIdpServer::start(move |method, target, _body, refresh_calls, _| {
+    let server = MockIdpServer::start(move |method, target, body, refresh_calls, _| {
         let issuer = issuer_srv.lock().expect("lock").clone();
         match (method.as_str(), target.as_str()) {
             ("GET", "/.well-known/openid-configuration") => {
@@ -377,16 +395,21 @@ async fn dropped_caller_still_persists_rotated_session_and_pending_save_recovers
             }
             ("POST", "/oauth/token") => {
                 let n = refresh_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                seen_rt_srv.lock().expect("rt lock").push(body);
                 entered_srv.notify_one();
-                std::thread::sleep(Duration::from_millis(120));
-                MockResponse::json(
+                let resp = MockResponse::json(
                     "200 OK",
                     &json!({
                         "access_token": format!("at-rot-{n}"),
                         "refresh_token": format!("rt-rot-{n}"),
                         "expires_in": 3600
                     }),
-                )
+                );
+                if n == 1 {
+                    resp.wait_for(Arc::clone(&release_srv))
+                } else {
+                    resp
+                }
             }
             _ => MockResponse::json("404 Not Found", &json!({})),
         }
@@ -404,7 +427,7 @@ async fn dropped_caller_still_persists_rotated_session_and_pending_save_recovers
     )
     .await;
 
-    // 1. Start refresh and drop caller future mid-flight.
+    // 1. Start refresh and drop caller future genuinely mid-flight before server responds.
     {
         let s1 = Arc::clone(&store);
         let fut = s1.bearer_token(BearerTokenRefresh::IfNeeded);
@@ -414,6 +437,7 @@ async fn dropped_caller_still_persists_rotated_session_and_pending_save_recovers
             () = entered.notified() => {}
         }
     }
+    release.notify_one();
     // shutdown() awaits and reclaims the owned detached task!
     store.shutdown().await;
     // Disk now holds `at-rot-1` even though the caller dropped!
@@ -423,24 +447,76 @@ async fn dropped_caller_still_persists_rotated_session_and_pending_save_recovers
         .expect("persisted rotated token");
     assert_eq!(tok, "at-rot-1");
 
-    // 2. Inject disk write failure -> buffers pending_save in memory -> next call flushes it!
-    store.fail_next_save.store(true, Ordering::SeqCst);
+    // 2. Inject double persist failure: first refresh fails to save (retaining pending_save);
+    // second call's Step B flush ALSO fails — must overlay pending_save instead of re-sending
+    // the already-consumed disk refresh_token (`rt-rot-1`) to IdP!
+    store
+        .fail_next_save
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     let tok2 = store
         .bearer_token(BearerTokenRefresh::AfterRejection {
             rejected_token: "at-rot-1".to_owned(),
         })
         .await
-        .expect("still returns token on transient save error");
+        .expect("returns rotated token even on disk save failure");
     assert_eq!(tok2, "at-rot-2");
     assert!(store.refresh_gate.lock().await.pending_save.is_some());
 
-    // Next call flushes pending_save to disk without hitting IdP again.
+    // Inject failure on Step B retry flush too: IfNeeded must adopt in-memory `at-rot-2`
+    // without calling IdP again, keeping `pending_save` buffered.
+    store
+        .fail_next_save
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     let calls_before = server.refresh_calls.load(Ordering::SeqCst);
+    let tok2_cached = store
+        .bearer_token(BearerTokenRefresh::IfNeeded)
+        .await
+        .expect("overlays pending_save when retry flush fails");
+    assert_eq!(tok2_cached, "at-rot-2");
+    assert_eq!(server.refresh_calls.load(Ordering::SeqCst), calls_before);
+    assert!(store.refresh_gate.lock().await.pending_save.is_some());
+
+    // Forced AfterRejection when Step B flush fails again must send `rt-rot-2`, NOT `rt-rot-1`!
+    // Step B consumes `fail_next_save`, so Step E then persists `at-rot-3` and clears `pending_save`.
+    store
+        .fail_next_save
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     let tok3 = store
+        .bearer_token(BearerTokenRefresh::AfterRejection {
+            rejected_token: "at-rot-2".to_owned(),
+        })
+        .await
+        .expect("refreshes using overlaid pending_save refresh_token");
+    assert_eq!(tok3, "at-rot-3");
+    assert!(store.refresh_gate.lock().await.pending_save.is_none());
+    let last_body = seen_refresh_tokens
+        .lock()
+        .expect("rt lock")
+        .last()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        last_body.contains("refresh_token=rt-rot-2"),
+        "must send rotated refresh_token from pending_save, got: {last_body}"
+    );
+
+    // 3. Single persist failure followed by a healthy IfNeeded flushes `pending_save` without hitting IdP.
+    store.fail_next_save.store(true, Ordering::SeqCst);
+    let tok4 = store
+        .bearer_token(BearerTokenRefresh::AfterRejection {
+            rejected_token: "at-rot-3".to_owned(),
+        })
+        .await
+        .expect("returns rotated token while buffering pending_save");
+    assert_eq!(tok4, "at-rot-4");
+    assert!(store.refresh_gate.lock().await.pending_save.is_some());
+
+    let calls_before = server.refresh_calls.load(Ordering::SeqCst);
+    let tok4_flushed = store
         .bearer_token(BearerTokenRefresh::IfNeeded)
         .await
         .expect("flushed pending save");
-    assert_eq!(tok3, "at-rot-2");
+    assert_eq!(tok4_flushed, "at-rot-4");
     assert!(store.refresh_gate.lock().await.pending_save.is_none());
     assert_eq!(server.refresh_calls.load(Ordering::SeqCst), calls_before);
 
@@ -715,7 +791,7 @@ async fn login_session_completes_via_manual_callback_and_survives_dropped_manual
     tx.send(parsed).expect("send manual callback");
 
     let outcome = session
-        .complete(Duration::from_secs(10), Some(rx), cancel)
+        .complete(Duration::from_secs(10), Some(rx), cancel.clone())
         .await
         .expect("login succeeds");
     assert_eq!(outcome.commit.email.as_deref(), Some("bob@example.com"));
@@ -730,6 +806,165 @@ async fn login_session_completes_via_manual_callback_and_survives_dropped_manual
         2
     );
 
+    // Second login: drop manual_tx immediately (simulating stdin EOF) and verify
+    // loopback callback still completes sign-in cleanly.
+    let session2 = ChatGptSiwcLoginSession::start(
+        paths,
+        Arc::clone(&store),
+        ChatGptSiwcLoginOptions {
+            reauth: false,
+            alias: None,
+            api_base_url: Some(format!("{}/v1", server.base_url)),
+        },
+        &cancel,
+    )
+    .await
+    .expect("start second login session");
+    let query2 = session2.authorize_url().split_once('?').expect("query2").1;
+    let mut state2 = String::new();
+    let mut nonce2 = String::new();
+    for pair in query2.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "state" {
+                state2 = v.to_owned();
+            } else if k == "nonce" {
+                nonce2 = v.to_owned();
+            }
+        }
+    }
+    *nonce_holder.lock().expect("lock") = nonce2;
+    let port2 = session2.port();
+    let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+    drop(dropped_tx);
+
+    let complete_task =
+        tokio::spawn(session2.complete(Duration::from_secs(10), Some(dropped_rx), cancel));
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port2))
+        .await
+        .expect("connect loopback");
+    let req = format!(
+        "GET /auth/callback?code=loopback-code-2&state={state2}&client_id=oaiapp_issued_1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).await.expect("write");
+    let mut resp = Vec::new();
+    let _ = stream.read_to_end(&mut resp).await;
+    assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200 OK"));
+    let outcome2 = complete_task
+        .await
+        .expect("join complete2")
+        .expect("loopback succeeds after dropped manual channel");
+    assert_eq!(outcome2.commit.email.as_deref(), Some("bob@example.com"));
+
+    store.shutdown().await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn invalid_grant_cas_preserves_external_rotation_and_recovers_from_dead_inflight_and_corrupt_store()
+ {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let store_path = temp.path().join("chatgpt-siwc.json");
+
+    // 1. CorruptStore never leaks raw token text in Display or Debug.
+    std::fs::write(
+        &store_path,
+        r#"{"version":1,"access_token":"sk-secret-token-leak-test" bad json"#,
+    )
+    .expect("write corrupt store");
+    let corrupt_store = make_store(temp.path(), "http://127.0.0.1:9");
+    let err = corrupt_store
+        .status()
+        .await
+        .expect_err("corrupt store must fail");
+    assert!(!err.to_string().contains("sk-secret-token-leak-test"));
+    assert!(!format!("{err:?}").contains("sk-secret-token-leak-test"));
+    std::fs::remove_file(&store_path).expect("remove corrupt");
+
+    // 2. Dead/panicked inflight watch receiver does NOT deadlock subsequent bearer_token calls.
+    let (dead_tx, dead_rx) = watch::channel(None);
+    drop(dead_tx);
+    let store = Arc::new(make_store(temp.path(), "http://127.0.0.1:9"));
+    seed_session(
+        &store,
+        "http://127.0.0.1:9",
+        "at-alive",
+        "rt-alive",
+        now_unix_secs() + 3600,
+    )
+    .await;
+    *store.inflight.lock().expect("inflight lock") = Some(dead_rx);
+    let recovered = store
+        .bearer_token(BearerTokenRefresh::IfNeeded)
+        .await
+        .expect("dead inflight cleared and fast path succeeds");
+    assert_eq!(recovered, "at-alive");
+
+    // 3. InvalidGrant Step F CAS: if disk rotated to a near-expiry session during refresh,
+    // Step F must NOT clear disk or pass through rejected_token.
+    let cas_temp = tempfile::tempdir().expect("cas temp");
+    let cas_store_path = SiwcStorePaths::from_providers_dir(cas_temp.path()).store_file;
+    let issuer_holder: Arc<std::sync::Mutex<String>> =
+        Arc::new(std::sync::Mutex::new(String::new()));
+    let issuer_srv = Arc::clone(&issuer_holder);
+    let store_path_srv = cas_store_path.clone();
+    let server = MockIdpServer::start(move |method, target, _body, _, _| {
+        let issuer = issuer_srv.lock().expect("lock").clone();
+        match (method.as_str(), target.as_str()) {
+            ("GET", "/.well-known/openid-configuration") => {
+                MockResponse::json("200 OK", &discovery_json(&issuer))
+            }
+            ("POST", "/oauth/token") => {
+                // Simulate another process rotating disk to a near-expiry session right before 400.
+                let mut doc = read_document_sync(&store_path_srv).expect("read doc");
+                if let Some(reg) = doc
+                    .registrations
+                    .values_mut()
+                    .find(|reg| reg.issuer == issuer)
+                    && let Some(sess) = reg.session.as_mut()
+                {
+                    sess.refresh_token = "rt-external-newer".to_owned();
+                    sess.access_token = "at-external-near-expiry".to_owned();
+                    sess.expires_at_unix_secs = now_unix_secs() + 10;
+                }
+                write_document_sync(&store_path_srv, &doc).expect("write rotated doc");
+                MockResponse::json("400 Bad Request", &json!({ "error": "invalid_grant" }))
+            }
+            _ => MockResponse::json("404 Not Found", &json!({})),
+        }
+    })
+    .await;
+    *issuer_holder.lock().expect("lock") = server.base_url.clone();
+
+    let cas_store = Arc::new(make_store(cas_temp.path(), &server.base_url));
+    seed_session(
+        &cas_store,
+        &server.base_url,
+        "at-stale",
+        "rt-stale",
+        now_unix_secs() + 10,
+    )
+    .await;
+    let err = cas_store
+        .bearer_token(BearerTokenRefresh::IfNeeded)
+        .await
+        .expect_err("near-expiry rotated session returns retryable transient");
+    assert!(
+        matches!(err, AuthTokenError::Transient { .. }),
+        "must not mark terminal reauth_required when disk was rotated: {err}"
+    );
+    // Disk still holds the external rotated session untouched!
+    let doc_after = read_document_sync(&cas_store_path).expect("read doc after");
+    let reg_after = doc_after
+        .registrations
+        .values()
+        .find(|reg| reg.issuer == server.base_url)
+        .expect("registration preserved");
+    assert_eq!(
+        reg_after.session.as_ref().map(|s| s.refresh_token.as_str()),
+        Some("rt-external-newer")
+    );
+
+    cas_store.shutdown().await;
     store.shutdown().await;
     server.stop().await;
 }

@@ -21,9 +21,10 @@ use merry::providers::{
 use std::{fmt, fs, io, sync::Arc};
 use storage::{
     DEFAULT_REGISTRATION_ID, SiwcClientModeRecord, SiwcOAuthProvenance, SiwcRegistration,
-    SiwcSession, SiwcStoreDocument, acquire_store_lock, ensure_host_id_sync, map_siwc_to_auth,
-    map_store_to_auth, now_unix_secs, read_document_sync, redact_prefix, release_store_lock,
-    resolve_registration, sha256_bytes, write_document_sync,
+    SiwcSession, SiwcStoreDocument, acquire_store_lock, ensure_host_id_under_lock_sync,
+    map_siwc_to_auth, map_store_to_auth, now_unix_secs, read_document_sync,
+    read_valid_host_id_sync, redact_prefix, release_store_lock, resolve_registration, sha256_bytes,
+    write_document_sync,
 };
 use tokio::{
     sync::{Mutex, watch},
@@ -48,10 +49,23 @@ struct TerminalReauthSnapshot {
     reason: String,
 }
 
+type InflightRx = watch::Receiver<Option<Result<String, AuthTokenError>>>;
+
+struct InflightGuard {
+    slot: Arc<std::sync::Mutex<Option<InflightRx>>>,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.slot.lock() {
+            *guard = None;
+        }
+    }
+}
+
 #[derive(Default)]
 struct SiwcRefreshState {
     pending_save: Option<PendingSessionWrite>,
-    inflight: Option<watch::Receiver<Option<Result<String, AuthTokenError>>>>,
     last_task: Option<JoinHandle<()>>,
     terminal_reauth: Option<TerminalReauthSnapshot>,
 }
@@ -64,6 +78,7 @@ pub struct ChatGptSiwcStore {
     client_config: SiwcClientConfig,
     oauth_client: Arc<SiwcOAuthClient>,
     cached_discovery: Arc<Mutex<Option<(String, OidcDiscovery)>>>,
+    inflight: Arc<std::sync::Mutex<Option<InflightRx>>>,
     refresh_gate: Arc<Mutex<SiwcRefreshState>>,
     #[cfg(test)]
     fail_next_save: Arc<std::sync::atomic::AtomicBool>,
@@ -98,22 +113,11 @@ impl ChatGptSiwcStore {
             client_config,
             oauth_client,
             cached_discovery: Arc::new(Mutex::new(None)),
+            inflight: Arc::new(std::sync::Mutex::new(None)),
             refresh_gate: Arc::new(Mutex::new(SiwcRefreshState::default())),
             #[cfg(test)]
             fail_next_save: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
-    }
-
-    /// Returns the store filesystem paths.
-    #[must_use]
-    pub fn paths(&self) -> &SiwcStorePaths {
-        &self.paths
-    }
-
-    /// Returns the configured [`SiwcClientConfig`].
-    #[must_use]
-    pub fn client_config(&self) -> &SiwcClientConfig {
-        &self.client_config
     }
 
     /// Returns the shared [`SiwcOAuthClient`].
@@ -139,12 +143,21 @@ impl ChatGptSiwcStore {
     /// exists and returns its stable value.
     pub async fn ensure_host_id(&self) -> Result<String, SiwcStoreError> {
         let path = self.paths.host_id_file.clone();
-        tokio::task::spawn_blocking(move || ensure_host_id_sync(&path))
+        if let Ok(Some(existing)) =
+            tokio::task::spawn_blocking(move || read_valid_host_id_sync(&path)).await
+        {
+            return Ok(existing);
+        }
+        let lock = acquire_store_lock(&self.paths.lock_file).await?;
+        let path = self.paths.host_id_file.clone();
+        let result = tokio::task::spawn_blocking(move || ensure_host_id_under_lock_sync(&path))
             .await
             .map_err(|error| SiwcStoreError::Io {
                 operation: "join host_id task",
                 source: io::Error::other(error),
-            })?
+            })?;
+        release_store_lock(lock).await;
+        result
     }
 
     /// Acquires the non-blocking interactive login lock (`chatgpt-siwc.login.lock`).
@@ -158,9 +171,7 @@ impl ChatGptSiwcStore {
                 }
             })?;
             match file.try_lock() {
-                Ok(()) => Ok(SiwcLoginLockGuard {
-                    file: Some(Arc::new(file)),
-                }),
+                Ok(()) => Ok(SiwcLoginLockGuard { file: Some(file) }),
                 Err(fs::TryLockError::WouldBlock) => Err(SiwcStoreError::LoginInProgress),
                 Err(fs::TryLockError::Error(source)) => Err(SiwcStoreError::Io {
                     operation: "acquire login lock",
@@ -314,13 +325,14 @@ impl ChatGptSiwcStore {
             source: io::Error::other(error),
         })?;
 
+        if commit_result.is_ok() {
+            let mut gate = self.refresh_gate.lock().await;
+            gate.terminal_reauth = None;
+            gate.pending_save = None;
+        }
         release_store_lock(lock).await;
 
-        let outcome = commit_result?;
-        let mut gate = self.refresh_gate.lock().await;
-        gate.terminal_reauth = None;
-        gate.pending_save = None;
-        Ok(outcome)
+        commit_result
     }
 
     /// Performs best-effort remote RFC 7009 revocation (when `revoke_remote` is
@@ -408,13 +420,15 @@ impl ChatGptSiwcStore {
             source: io::Error::other(error),
         })?;
 
+        if outcome_res.is_ok() {
+            let mut gate = self.refresh_gate.lock().await;
+            gate.terminal_reauth = None;
+            gate.pending_save = None;
+        }
         release_store_lock(lock).await;
 
         let mut outcome = outcome_res?;
         outcome.revocation_warning = revocation_warning;
-        let mut gate = self.refresh_gate.lock().await;
-        gate.terminal_reauth = None;
-        gate.pending_save = None;
         Ok(outcome)
     }
 
@@ -510,14 +524,29 @@ impl ChatGptSiwcStore {
         Ok(discovered)
     }
 
+    fn live_inflight(&self) -> Option<InflightRx> {
+        let mut slot = self
+            .inflight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(rx) = slot.as_ref() {
+            if rx.has_changed().is_ok() {
+                return Some(rx.clone());
+            }
+            // Sender dropped (e.g., task panicked); discard dead receiver.
+            *slot = None;
+        }
+        None
+    }
+
     async fn resolve_bearer_token(
         &self,
         refresh: BearerTokenRefresh,
     ) -> Result<String, AuthTokenError> {
-        // 1. Lock-free fast path when no pending_save and no inflight refresh exist.
+        // 1. Lock-free fast path when no pending_save and no live inflight refresh exist.
         let fast_path_snapshot = {
             let state = self.refresh_gate.lock().await;
-            if state.pending_save.is_none() && state.inflight.is_none() {
+            if state.pending_save.is_none() && self.live_inflight().is_none() {
                 Some(state.terminal_reauth.clone())
             } else {
                 None
@@ -544,28 +573,35 @@ impl ChatGptSiwcStore {
         for attempt in 0..2 {
             let mut rx = {
                 let mut state = self.refresh_gate.lock().await;
-                if let Some(existing_rx) = state.inflight.as_ref() {
-                    existing_rx.clone()
+                if let Some(existing_rx) = self.live_inflight() {
+                    existing_rx
                 } else {
                     let prev_task = state.last_task.take();
                     let (tx, rx) = watch::channel(None);
+                    {
+                        let mut slot = self
+                            .inflight
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        *slot = Some(rx.clone());
+                    }
                     let store = self.clone();
                     let refresh_for_task = refresh.clone();
+                    let inflight_slot = Arc::clone(&self.inflight);
                     let handle = tokio::spawn(async move {
+                        let _guard = InflightGuard {
+                            slot: inflight_slot,
+                        };
                         if let Some(prev) = prev_task
                             && let Err(error) = prev.await
                         {
                             tracing::warn!(error = %error, "previous SIWC refresh task panicked");
                         }
                         let outcome = store.run_locked_refresh(refresh_for_task).await;
-                        {
-                            let mut gate = store.refresh_gate.lock().await;
-                            gate.inflight = None;
-                        }
+                        drop(_guard);
                         let _ = tx.send(Some(outcome));
                     });
                     state.last_task = Some(handle);
-                    state.inflight = Some(rx.clone());
                     rx
                 }
             };
@@ -605,7 +641,7 @@ impl ChatGptSiwcStore {
 
         let result = self.run_refresh_under_lock(refresh, &cancel).await;
 
-        // Step H: Release file lock before returning (inflight cleared by wrapper).
+        // Step H: Release file lock before returning (inflight cleared by drop guard).
         release_store_lock(lock).await;
         result
     }
@@ -620,37 +656,37 @@ impl ChatGptSiwcStore {
             let state = self.refresh_gate.lock().await;
             state.pending_save.clone()
         };
+        let mut unflushed_pending = None;
         if let Some(pending) = pending {
-            let store_path = self.paths.store_file.clone();
-            let pending_clone = pending.clone();
-            let flushed = tokio::task::spawn_blocking(move || {
-                let mut doc = read_document_sync(&store_path)?;
-                if let Some(reg) = doc.registrations.get_mut(&pending_clone.registration_id)
-                    && reg
-                        .session
-                        .as_ref()
-                        .is_some_and(|s| s.authorization_id == pending_clone.authorization_id)
-                {
-                    reg.session = Some(pending_clone.session);
-                    reg.updated_at_unix_secs = now_unix_secs();
-                    write_document_sync(&store_path, &doc)?;
-                }
-                Ok::<(), SiwcStoreError>(())
-            })
-            .await
-            .ok()
-            .and_then(Result::ok);
-            if flushed.is_some() {
+            let flushed = self
+                .persist_refreshed_session(&pending.registration_id, pending.session.clone(), None)
+                .await
+                .is_ok();
+            if flushed {
                 let mut state = self.refresh_gate.lock().await;
                 state.pending_save = None;
+            } else {
+                // Keep the in-memory rotated session so Step C/D never reuse the
+                // already-consumed refresh token still sitting on disk.
+                unflushed_pending = Some(pending);
             }
         }
 
-        // Step C: Reload disk under lock and adopt if already fresh / rotated.
-        let doc = self
+        // Step C: Reload disk under lock (overlaying any still-unflushed pending
+        // rotation) and adopt if already fresh / rotated.
+        let mut doc = self
             .read_document_async()
             .await
             .map_err(map_store_to_auth)?;
+        if let Some(pending) = unflushed_pending
+            && let Some(reg) = doc.registrations.get_mut(&pending.registration_id)
+            && reg
+                .session
+                .as_ref()
+                .is_some_and(|s| s.authorization_id == pending.authorization_id)
+        {
+            reg.session = Some(pending.session);
+        }
         let terminal_reauth = {
             let state = self.refresh_gate.lock().await;
             state.terminal_reauth.clone()
@@ -754,19 +790,36 @@ impl ChatGptSiwcStore {
                     && (latest_session.authorization_id != current_session.authorization_id
                         || latest_session.refresh_token != current_session.refresh_token)
                 {
+                    // Disk already contains a newer session; NEVER clear it or set
+                    // terminal_reauth. Adopt if fresh & distinct from rejected_token,
+                    // otherwise ask caller to retry against the rotated session.
                     let now = now_unix_secs();
-                    if now.saturating_add(PROACTIVE_REFRESH_SKEW_SECS)
-                        < latest_session.expires_at_unix_secs
-                    {
+                    let fresh = now.saturating_add(PROACTIVE_REFRESH_SKEW_SECS)
+                        < latest_session.expires_at_unix_secs;
+                    let matches_rejection = matches!(
+                        &refresh,
+                        BearerTokenRefresh::AfterRejection { rejected_token }
+                            if latest_session.access_token == *rejected_token
+                    );
+                    if fresh && !matches_rejection {
                         return Ok(latest_session.access_token.clone());
                     }
+                    return Err(AuthTokenError::transient(
+                        "ChatGPT session was concurrently updated; retry token acquisition",
+                    ));
                 }
 
-                // Clear local session (retaining registration metadata) and record
-                // snapshot-scoped terminal_reauth until disk changes.
+                // Clear local session with CAS verification (retaining registration
+                // metadata) and record snapshot-scoped terminal_reauth until disk changes.
                 let reason =
                     format!("ChatGPT session expired or revoked ({code}); please sign in again");
-                let _ = self.clear_session_under_lock(&reg_id).await;
+                let _ = self
+                    .clear_session_under_lock(
+                        &reg_id,
+                        &current_session.authorization_id,
+                        &current_session.refresh_token,
+                    )
+                    .await;
                 let snapshot = TerminalReauthSnapshot {
                     registration_id: reg_id,
                     authorization_id: current_session.authorization_id,
@@ -832,13 +885,25 @@ impl ChatGptSiwcStore {
         })?
     }
 
-    async fn clear_session_under_lock(&self, reg_id: &str) -> Result<(), SiwcStoreError> {
+    async fn clear_session_under_lock(
+        &self,
+        reg_id: &str,
+        expected_authorization_id: &str,
+        expected_refresh_token: &str,
+    ) -> Result<(), SiwcStoreError> {
         let store_path = self.paths.store_file.clone();
         let reg_id = reg_id.to_owned();
+        let expected_auth = expected_authorization_id.to_owned();
+        let expected_rt = expected_refresh_token.to_owned();
         let now = now_unix_secs();
         tokio::task::spawn_blocking(move || {
             let mut doc = read_document_sync(&store_path)?;
-            if let Some(reg) = doc.registrations.get_mut(&reg_id) {
+            if let Some(reg) = doc.registrations.get_mut(&reg_id)
+                && reg.session.as_ref().is_some_and(|session| {
+                    session.authorization_id == expected_auth
+                        && session.refresh_token == expected_rt
+                })
+            {
                 reg.session = None;
                 reg.updated_at_unix_secs = now;
                 write_document_sync(&store_path, &doc)?;

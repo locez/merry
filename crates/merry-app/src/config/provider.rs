@@ -219,7 +219,6 @@ impl MerryConfig {
             &format!("providers.{alias}.reasoning_effort"),
             provider.reasoning_effort.as_deref(),
         )?;
-        let service_tier = parse_provider_service_tier(alias, provider.service_tier.as_deref())?;
         let protocol = provider.protocol.unwrap_or_default();
         match kind {
             "openai-compatible" => {
@@ -228,6 +227,8 @@ impl MerryConfig {
                         "providers.{alias}.registration_id is only supported for chatgpt-plan providers"
                     )));
                 }
+                let service_tier =
+                    parse_provider_service_tier(alias, provider.service_tier.as_deref())?;
                 let api_key_file =
                     resolve_api_key_file_path(alias, provider, &self.providers_dir, &self.home)?;
                 if let Some(service_tier) = service_tier {
@@ -256,6 +257,8 @@ impl MerryConfig {
                         "providers.{alias}.registration_id is only supported for chatgpt-plan providers"
                     )));
                 }
+                let service_tier =
+                    parse_provider_service_tier(alias, provider.service_tier.as_deref())?;
                 let api_key_file =
                     resolve_api_key_file_path(alias, provider, &self.providers_dir, &self.home)?;
                 if let Some(service_tier) = service_tier {
