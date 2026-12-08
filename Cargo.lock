@@ -2301,6 +2301,7 @@ dependencies = [
 name = "merry-app"
 version = "0.1.5"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.23.1",
  "futures-util",
  "libc",
@@ -2315,6 +2316,7 @@ dependencies = [
  "tokio-util",
  "toml",
  "tracing",
+ "uuid",
  "windows-sys 0.61.2",
 ]
 

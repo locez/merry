@@ -148,6 +148,22 @@ impl XdgPaths {
         self.managed_config_dir().join("secrets")
     }
 
+    pub fn chatgpt_siwc_store_file(&self) -> PathBuf {
+        self.managed_config_dir().join("chatgpt-siwc.json")
+    }
+
+    pub fn chatgpt_siwc_host_id_file(&self) -> PathBuf {
+        self.managed_config_dir().join("chatgpt-siwc-host-id")
+    }
+
+    pub fn chatgpt_siwc_lock_file(&self) -> PathBuf {
+        self.managed_config_dir().join("chatgpt-siwc.lock")
+    }
+
+    pub fn chatgpt_siwc_login_lock_file(&self) -> PathBuf {
+        self.managed_config_dir().join("chatgpt-siwc.login.lock")
+    }
+
     pub fn model_catalog_cache_dir(&self) -> PathBuf {
         self.state_dir.join("model-catalogs")
     }
