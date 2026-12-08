@@ -16,7 +16,7 @@ use crate::{
 };
 use merry_app::chatgpt_siwc_login::{
     ChatGptSiwcLoginOptions, ChatGptSiwcLoginSession, DEFAULT_SIWC_LOGIN_TIMEOUT,
-    LoopbackCallbackParams, SiwcLoginError, SiwcLoginOutcome, parse_manual_callback_url,
+    LoopbackCallbackParams, SiwcLoginOutcome, parse_manual_callback_url,
 };
 use merry_app::chatgpt_siwc_store::SiwcAuthState;
 use std::path::PathBuf;
@@ -32,11 +32,13 @@ pub(in crate::tui) enum ChatGptSiwcFlowEvent {
         generation: u64,
         authorize_url: String,
         redirect_uri: String,
-        browser_notice: Option<String>,
+    },
+    BrowserNotice {
+        generation: u64,
+        notice: String,
     },
     Finished {
         generation: u64,
-        alias: String,
         result: Result<SiwcLoginOutcome, String>,
     },
     Cancelled {
@@ -44,6 +46,7 @@ pub(in crate::tui) enum ChatGptSiwcFlowEvent {
     },
     SignedOut {
         generation: u64,
+        alias: String,
         result: Result<Option<String>, String>,
     },
 }
@@ -87,6 +90,24 @@ impl ChatGptSiwcFlow {
         self.generation = self.generation.wrapping_add(1);
     }
 
+    /// Cancels any active login/logout task and waits for every spawned task to
+    /// exit while draining stale events, releasing `chatgpt-siwc.login.lock` and
+    /// the loopback callback port deterministically before retrying.
+    pub(in crate::tui) async fn cancel_and_wait(&mut self) {
+        self.cancel();
+        while !self.tasks.is_empty() {
+            tokio::select! {
+                Some(result) = self.tasks.join_next() => {
+                    if let Err(error) = result {
+                        tracing::warn!(error = %error, "ChatGPT SIWC background task failed");
+                    }
+                }
+                _ = self.event_rx.recv() => {}
+            }
+        }
+        while self.event_rx.try_recv().is_ok() {}
+    }
+
     /// Cancels any active login/logout task and awaits every spawned task so
     /// loopback ports and `chatgpt-siwc.login.lock` are released deterministically.
     pub(in crate::tui) async fn shutdown(&mut self) {
@@ -118,13 +139,13 @@ impl ChatGptSiwcFlow {
     /// Starts a non-blocking ChatGPT SIWC login flow and returns whether an SSH
     /// or headless environment was detected (used to default-focus the callback
     /// paste input).
-    pub(in crate::tui) fn start_login(
+    pub(in crate::tui) async fn start_login(
         &mut self,
         management: &ProviderManagementService,
         alias: String,
         reauth: bool,
     ) -> Result<bool, String> {
-        self.cancel();
+        self.cancel_and_wait().await;
         let generation = self.generation;
         let ssh_or_headless = merry_app::browser::is_headless_or_ssh();
         let (providers_dir, registration_id, api_base_url) =
@@ -143,7 +164,7 @@ impl ChatGptSiwcFlow {
         let tx = self.event_tx.clone();
         let options = ChatGptSiwcLoginOptions {
             reauth,
-            alias: Some(alias.clone()),
+            alias: Some(alias),
             api_base_url,
         };
         self.tasks.spawn(async move {
@@ -157,7 +178,7 @@ impl ChatGptSiwcFlow {
             };
             let session = match start_result {
                 Ok(session) => session,
-                Err(error) if is_cancelled_error(&error) => {
+                Err(error) if error.is_cancelled() => {
                     let _ = tx
                         .send(ChatGptSiwcFlowEvent::Cancelled { generation })
                         .await;
@@ -167,7 +188,6 @@ impl ChatGptSiwcFlow {
                     let _ = tx
                         .send(ChatGptSiwcFlowEvent::Finished {
                             generation,
-                            alias,
                             result: Err(error.to_string()),
                         })
                         .await;
@@ -177,39 +197,59 @@ impl ChatGptSiwcFlow {
 
             let authorize_url = session.authorize_url().to_owned();
             let redirect_uri = session.redirect_uri().to_owned();
-            let browser_notice = if ssh_or_headless {
-                None
-            } else {
-                match merry_app::browser::open_browser_url(&authorize_url).await {
-                    Ok(()) => None,
-                    Err(_) => Some(
-                        "Could not open browser automatically — press Y to copy the URL".to_owned(),
-                    ),
-                }
-            };
+            // Emit `Started` immediately so `Y` copy and manual callback paste work
+            // without waiting up to 2s for the platform browser launcher.
             let _ = tx
                 .send(ChatGptSiwcFlowEvent::Started {
                     generation,
-                    authorize_url,
+                    authorize_url: authorize_url.clone(),
                     redirect_uri,
-                    browser_notice,
                 })
                 .await;
 
-            match session
-                .complete(DEFAULT_SIWC_LOGIN_TIMEOUT, Some(manual_rx), cancel)
-                .await
-            {
+            let browser_task = if ssh_or_headless {
+                None
+            } else {
+                let url = authorize_url;
+                let tx_browser = tx.clone();
+                let cancel_browser = cancel.clone();
+                Some(tokio::spawn(async move {
+                    let open_result = tokio::select! {
+                        biased;
+                        () = cancel_browser.cancelled() => return,
+                        res = merry_app::browser::open_browser_url(&url) => res,
+                    };
+                    if open_result.is_err() {
+                        let _ = tx_browser
+                            .send(ChatGptSiwcFlowEvent::BrowserNotice {
+                                generation,
+                                notice:
+                                    "Could not open browser automatically — press Y to copy the URL"
+                                        .to_owned(),
+                            })
+                            .await;
+                    }
+                }))
+            };
+
+            let complete_result = session
+                .complete(DEFAULT_SIWC_LOGIN_TIMEOUT, Some(manual_rx), cancel.clone())
+                .await;
+            cancel.cancel();
+            if let Some(handle) = browser_task {
+                let _ = handle.await;
+            }
+
+            match complete_result {
                 Ok(outcome) => {
                     let _ = tx
                         .send(ChatGptSiwcFlowEvent::Finished {
                             generation,
-                            alias,
                             result: Ok(outcome),
                         })
                         .await;
                 }
-                Err(error) if is_cancelled_error(&error) => {
+                Err(error) if error.is_cancelled() => {
                     let _ = tx
                         .send(ChatGptSiwcFlowEvent::Cancelled { generation })
                         .await;
@@ -218,7 +258,6 @@ impl ChatGptSiwcFlow {
                     let _ = tx
                         .send(ChatGptSiwcFlowEvent::Finished {
                             generation,
-                            alias,
                             result: Err(error.to_string()),
                         })
                         .await;
@@ -244,12 +283,12 @@ impl ChatGptSiwcFlow {
         Ok(())
     }
 
-    pub(in crate::tui) fn start_sign_out(
+    pub(in crate::tui) async fn start_sign_out(
         &mut self,
         management: &ProviderManagementService,
         alias: String,
     ) -> Result<(), String> {
-        self.cancel();
+        self.cancel_and_wait().await;
         let generation = self.generation;
         let (providers_dir, registration_id, _) = resolve_chatgpt_target(management, &alias);
         let store = management
@@ -266,7 +305,11 @@ impl ChatGptSiwcFlow {
                 .map(|outcome| outcome.revocation_warning)
                 .map_err(|error| error.to_string());
             let _ = tx
-                .send(ChatGptSiwcFlowEvent::SignedOut { generation, result })
+                .send(ChatGptSiwcFlowEvent::SignedOut {
+                    generation,
+                    alias,
+                    result,
+                })
                 .await;
         });
         Ok(())
@@ -304,7 +347,6 @@ pub(super) async fn enrich_chatgpt_provider_items(
                     email: status.email,
                     subject_prefix: status.subject_prefix,
                     client_id_prefix: status.client_id_prefix,
-                    has_plan_usage_scope: status.has_plan_usage_scope,
                 },
                 Err(_) => unknown_account_summary(),
             },
@@ -331,21 +373,20 @@ pub(in crate::tui) async fn handle_live_siwc_event(
         ChatGptSiwcFlowEvent::Started {
             authorize_url,
             redirect_uri,
-            browser_notice,
             ..
         } => {
             siwc_flow.record_started_redirect_uri(redirect_uri.clone());
             state.update_chatgpt_login_started(authorize_url, redirect_uri);
-            if let Some(notice) = browser_notice {
-                state.set_provider_form_notice(Some(notice));
-            }
+        }
+        ChatGptSiwcFlowEvent::BrowserNotice { notice, .. } => {
+            state.set_provider_form_notice(Some(notice));
         }
         ChatGptSiwcFlowEvent::Cancelled { .. } => {
             siwc_flow.cancel();
             state.finish_chatgpt_login();
             state.set_provider_form_notice(Some("ChatGPT sign-in cancelled".to_owned()));
         }
-        ChatGptSiwcFlowEvent::Finished { alias, result, .. } => {
+        ChatGptSiwcFlowEvent::Finished { result, .. } => {
             siwc_flow.cancel();
             match result {
                 Ok(outcome) => {
@@ -369,7 +410,9 @@ pub(in crate::tui) async fn handle_live_siwc_event(
                     };
                     session.replace_config(config.clone());
                     state.replace_settings_defaults(
-                        TuiSettingsDefaults::from_config(Some(&config)).map_err(unexpected)?,
+                        TuiSettingsDefaults::from_config(Some(&config))
+                            .map_err(unexpected)?
+                            .with_explicit_cli_flags(session.flag_overrides()),
                     );
                     let mut preferences = state.preferences().clone();
                     preferences.provider = Some(outcome.alias.clone());
@@ -397,9 +440,11 @@ pub(in crate::tui) async fn handle_live_siwc_event(
                     }
                     let items = provider_list_items(management, state).await?;
                     state.open_provider_manager(items);
+                    state.select_provider_manager_alias(&outcome.alias);
                     let notice = if let Some(error) = apply_error {
                         format!(
-                            "✓ Signed in to ChatGPT ({alias}); choose a model or switch: {error}"
+                            "✓ Signed in to ChatGPT ({}); choose a model or switch: {error}",
+                            outcome.alias
                         )
                     } else {
                         format_login_success_notice(&outcome)
@@ -414,11 +459,16 @@ pub(in crate::tui) async fn handle_live_siwc_event(
                 }
             }
         }
-        ChatGptSiwcFlowEvent::SignedOut { result, .. } => {
+        ChatGptSiwcFlowEvent::SignedOut { alias, result, .. } => {
             siwc_flow.cancel();
-            if let Some(management) = management {
+            let manager_open = matches!(
+                state.overlay(),
+                Some(crate::tui::overlay::Overlay::ProviderManager(_))
+            );
+            if manager_open && let Some(management) = management {
                 let items = provider_list_items(management, state).await?;
                 state.open_provider_manager(items);
+                state.select_provider_manager_alias(&alias);
             }
             match result {
                 Ok(None) => {
@@ -454,14 +504,14 @@ pub(in crate::tui) async fn handle_setup_siwc_event(
         ChatGptSiwcFlowEvent::Started {
             authorize_url,
             redirect_uri,
-            browser_notice,
             ..
         } => {
             siwc_flow.record_started_redirect_uri(redirect_uri.clone());
             state.update_chatgpt_login_started(authorize_url, redirect_uri);
-            if let Some(notice) = browser_notice {
-                state.set_provider_form_notice(Some(notice));
-            }
+            Ok(None)
+        }
+        ChatGptSiwcFlowEvent::BrowserNotice { notice, .. } => {
+            state.set_provider_form_notice(Some(notice));
             Ok(None)
         }
         ChatGptSiwcFlowEvent::Cancelled { .. } => {
@@ -491,6 +541,7 @@ pub(in crate::tui) async fn handle_setup_siwc_event(
                     }
                     let items = provider_list_items(management, state).await?;
                     state.open_provider_manager(items);
+                    state.select_provider_manager_alias(&outcome.alias);
                     state.set_provider_form_notice(Some(
                         "✓ Signed in to ChatGPT — press M to choose a model".to_owned(),
                     ));
@@ -505,10 +556,11 @@ pub(in crate::tui) async fn handle_setup_siwc_event(
                 }
             }
         }
-        ChatGptSiwcFlowEvent::SignedOut { result, .. } => {
+        ChatGptSiwcFlowEvent::SignedOut { alias, result, .. } => {
             siwc_flow.cancel();
             let items = provider_list_items(management, state).await?;
             state.open_provider_manager(items);
+            state.select_provider_manager_alias(&alias);
             match result {
                 Ok(None) => {
                     state.set_provider_form_notice(Some("✓ Signed out of ChatGPT".to_owned()))
@@ -528,17 +580,11 @@ pub(in crate::tui) async fn handle_setup_siwc_event(
 fn event_generation(event: &ChatGptSiwcFlowEvent) -> u64 {
     match event {
         ChatGptSiwcFlowEvent::Started { generation, .. }
+        | ChatGptSiwcFlowEvent::BrowserNotice { generation, .. }
         | ChatGptSiwcFlowEvent::Finished { generation, .. }
         | ChatGptSiwcFlowEvent::Cancelled { generation }
         | ChatGptSiwcFlowEvent::SignedOut { generation, .. } => *generation,
     }
-}
-
-fn is_cancelled_error(error: &SiwcLoginError) -> bool {
-    matches!(
-        error,
-        SiwcLoginError::OAuth(merry::providers::siwc::SiwcError::Cancelled)
-    )
 }
 
 fn resolve_chatgpt_target(
@@ -559,7 +605,6 @@ fn unknown_account_summary() -> ChatGptAccountSummary {
         email: None,
         subject_prefix: None,
         client_id_prefix: None,
-        has_plan_usage_scope: false,
     }
 }
 

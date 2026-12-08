@@ -159,6 +159,7 @@ pub(crate) struct TuiSessionLaunch {
     pub(crate) flag_overrides: TuiFlagOverrides,
     pub(crate) workspace_root: PathBuf,
     pub(crate) workspace_writable: bool,
+    pub(crate) siwc_pool: SiwcStorePool,
 }
 
 pub(crate) type ResumeFailureKind = CodingSessionResumeFailure;
@@ -201,13 +202,13 @@ pub(crate) async fn start_tui_runtime_session(
         flag_overrides,
         workspace_root,
         workspace_writable,
+        siwc_pool,
     } = launch;
     let _admission = coding_agent_process_admission(sandbox_mode);
     let owned_config = merry_config.cloned().ok_or_else(|| {
         usage_error("Merry XDG provider config is required for runtime".to_owned())
     })?;
 
-    let siwc_pool = SiwcStorePool::new();
     let role_overrides = runtime_role_overrides(merry_config, preferences);
     let RuntimeProviderBundle {
         primary,

@@ -294,14 +294,16 @@ pub(super) fn render_chatgpt_detail_pane(
     }
 
     // Action chip rows (auth row + provider row so narrow terminals never clip chips).
+    // Highlight whichever row `Enter` triggers so visual focus always matches keyboard action.
     let actions_selected = focused && selected_field == ChatGptDetailField::Actions;
+    let enter_triggers_auth = item.chatgpt_actions_enter_triggers_sign_in();
     #[cfg(feature = "chatgpt-siwc")]
     {
         let auth_chips = chatgpt_auth_action_chips(item);
         lines.push(render_action_chips_row(
             state,
             &auth_chips,
-            actions_selected,
+            actions_selected && enter_triggers_auth,
             is_active,
             surface,
         ));
@@ -310,7 +312,7 @@ pub(super) fn render_chatgpt_detail_pane(
     lines.push(render_action_chips_row(
         state,
         &provider_chips,
-        actions_selected && !cfg!(feature = "chatgpt-siwc"),
+        actions_selected && !enter_triggers_auth,
         is_active,
         surface,
     ));

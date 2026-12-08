@@ -48,7 +48,6 @@ fn signed_in_chatgpt_item() -> ProviderListItem {
         email: Some("alice@example.com".to_owned()),
         subject_prefix: Some("auth0|abc123…".to_owned()),
         client_id_prefix: Some("app_1234567890…".to_owned()),
-        has_plan_usage_scope: true,
     }))
 }
 
@@ -403,4 +402,184 @@ fn feature_off_hides_chatgpt_login_ui_and_renders_fail_closed_detail() {
         ),
         ControllerEffect::TestSavedProvider("chatgpt".to_owned())
     );
+}
+
+#[cfg(feature = "chatgpt-siwc")]
+#[test]
+fn actions_highlight_matches_enter_and_footer_reflects_reasoning_and_readonly_state() {
+    use crate::tui::provider_overlay::ChatGptDetailField;
+
+    let size = Size::new(104, 26);
+
+    // 1. SignedIn with default model: Actions row highlights `[Set active]` and Enter selects provider.
+    let mut state = test_state();
+    let signed_in = ProviderListItem::new(
+        "chatgpt",
+        "ChatGPT",
+        ConfiguredProviderKind::ChatGptPlan,
+        None,
+        Some("gpt-5.4"),
+    )
+    .with_chatgpt_account(Some(ChatGptAccountSummary {
+        auth_badge: ChatGptAuthBadge::SignedIn,
+        email: Some("alice@example.com".to_owned()),
+        subject_prefix: None,
+        client_id_prefix: None,
+    }));
+    state.open_provider_manager(vec![signed_in]);
+    state.focus_chatgpt_detail_field(ChatGptDetailField::Actions);
+    let text = render_to_text(&state, size.width, size.height);
+    assert!(
+        text.lines()
+            .any(|line| line.contains("▌") && line.contains("[Set active]")),
+        "expected highlight on [Set active] row:\n{text}"
+    );
+    assert!(
+        !text
+            .lines()
+            .any(|line| line.contains("▌") && line.contains("[Re-authenticate]")),
+        "auth row must not be highlighted when signed in:\n{text}"
+    );
+    assert_eq!(
+        handle_key_event(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut state
+        ),
+        ControllerEffect::SelectProvider {
+            alias: "chatgpt".to_owned(),
+        }
+    );
+
+    // 2. SignedOut / ReauthRequired: Actions row highlights auth chip and Enter starts login/reauth.
+    for (badge, expected_chip, expected_reauth) in [
+        (ChatGptAuthBadge::SignedOut, "[Sign in]", false),
+        (ChatGptAuthBadge::ReauthRequired, "[Re-authenticate]", true),
+    ] {
+        let mut state = test_state();
+        let item = ProviderListItem::new(
+            "chatgpt",
+            "ChatGPT",
+            ConfiguredProviderKind::ChatGptPlan,
+            None,
+            Some("gpt-5.4"),
+        )
+        .with_chatgpt_account(Some(ChatGptAccountSummary {
+            auth_badge: badge,
+            email: None,
+            subject_prefix: None,
+            client_id_prefix: None,
+        }));
+        state.open_provider_manager(vec![item]);
+        state.focus_chatgpt_detail_field(ChatGptDetailField::Actions);
+        let text = render_to_text(&state, size.width, size.height);
+        assert!(
+            text.lines()
+                .any(|line| line.contains("▌") && line.contains(expected_chip)),
+            "expected highlight on {expected_chip} row:\n{text}"
+        );
+        assert_eq!(
+            handle_key_event(
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                &mut state
+            ),
+            ControllerEffect::StartChatGptLogin {
+                alias: "chatgpt".to_owned(),
+                reauth: expected_reauth,
+            }
+        );
+    }
+
+    // 3. Focusing ReasoningEffort keeps continuous Right editing and shows Left/Right & Backspace footer hints.
+    let mut state = test_state();
+    state.open_provider_manager(vec![signed_in_chatgpt_item()]);
+    state.select_provider_manager_alias("chatgpt");
+    state.focus_chatgpt_detail_field(ChatGptDetailField::ReasoningEffort);
+    let text = render_to_text(&state, size.width, size.height);
+    assert!(text.contains("Left/Right"), "{text}");
+    assert!(text.contains("Backspace"), "{text}");
+
+    // 4. Read-only ChatGPT provider omits `D Delete` from list footer hints.
+    let mut ro_state = test_state();
+    ro_state.open_provider_manager(vec![signed_in_chatgpt_item().with_managed(false)]);
+    let ro_text = render_to_text(&ro_state, size.width, size.height);
+    assert!(!ro_text.contains("D Delete"), "{ro_text}");
+    assert!(!ro_text.contains("[Delete]"), "{ro_text}");
+}
+
+#[test]
+fn sole_configured_provider_is_marked_active_in_state_and_protected_from_delete() {
+    use crate::config::{MerryConfig, XdgPaths};
+    use crate::tui::preferences::{TuiPreferences, TuiSettingsDefaults};
+    use std::path::PathBuf;
+
+    let paths = XdgPaths::from_parts(PathBuf::from("/home/alice"), None, None);
+    let config = MerryConfig::load_with_managed_from_text(
+        None,
+        Some(
+            r#"
+version = 1
+
+[providers.chatgpt]
+type = "chatgpt-plan"
+default_model = "gpt-5.4"
+"#,
+        ),
+        &paths,
+    )
+    .expect("config should parse")
+    .expect("config should exist");
+    let defaults = TuiSettingsDefaults::from_config(Some(&config)).expect("defaults");
+
+    let mut state = test_state();
+    state.configure_preferences(TuiPreferences::default(), defaults);
+    assert_eq!(state.current_provider_alias(), Some("chatgpt"));
+
+    let item = ProviderListItem::new(
+        "chatgpt",
+        "ChatGPT",
+        ConfiguredProviderKind::ChatGptPlan,
+        None,
+        Some("gpt-5.4"),
+    );
+    state.open_provider_manager(vec![item]);
+    // Pressing D on the sole active provider must NOT initiate delete.
+    assert_eq!(
+        handle_key_event(
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+            &mut state
+        ),
+        ControllerEffect::None
+    );
+}
+
+#[cfg(feature = "chatgpt-siwc")]
+#[tokio::test]
+async fn siwc_flow_cancel_and_wait_reclaims_task_and_allows_immediate_retry() {
+    use crate::config::XdgPaths;
+    use crate::provider_management::ProviderManagementService;
+    use crate::tui::controller_provider::chatgpt_siwc::ChatGptSiwcFlow;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let paths = XdgPaths::from_parts(
+        temp.path().join("home"),
+        Some(temp.path().join("config")),
+        Some(temp.path().join("state")),
+    )
+    .with_data_home(temp.path().join("data"));
+    let management = ProviderManagementService::new(paths).expect("management");
+    let mut flow = ChatGptSiwcFlow::new();
+
+    // Start a login, cancel_and_wait immediately, then start another login cleanly.
+    flow.start_login(&management, "chatgpt".to_owned(), false)
+        .await
+        .expect("first start");
+    let gen1 = flow.generation();
+    flow.cancel_and_wait().await;
+    assert!(flow.generation() > gen1);
+
+    flow.start_login(&management, "chatgpt".to_owned(), false)
+        .await
+        .expect("immediate retry start after cancel_and_wait");
+    flow.shutdown().await;
+    management.shutdown().await;
 }

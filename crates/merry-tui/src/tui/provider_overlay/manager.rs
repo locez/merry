@@ -138,6 +138,20 @@ impl ProviderListItem {
         self.chatgpt_account.as_ref()
     }
 
+    /// Returns whether pressing `Enter` on the ChatGPT Actions row should launch
+    /// sign-in/re-authentication (true) versus activating the provider (false).
+    pub(crate) fn chatgpt_actions_enter_triggers_sign_in(&self) -> bool {
+        #[cfg(feature = "chatgpt-siwc")]
+        {
+            self.chatgpt_account()
+                .is_some_and(|account| account.auth_badge.needs_sign_in())
+        }
+        #[cfg(not(feature = "chatgpt-siwc"))]
+        {
+            false
+        }
+    }
+
     fn to_form_seed(&self) -> ProviderFormSeed {
         let kind = self.kind;
         let default_url = match kind {
@@ -222,6 +236,25 @@ impl ProviderManagerOverlay {
 
     pub(crate) fn selected(&self) -> usize {
         self.selected
+    }
+
+    pub(crate) fn select_alias(&mut self, alias: &str) -> bool {
+        let Some(idx) = self.items.iter().position(|item| item.alias() == alias) else {
+            return false;
+        };
+        self.selected = idx;
+        self.scroll_offset = self.scroll_offset(12);
+        self.adding_new = false;
+        self.pending_delete_alias = None;
+        self.sync_detail_form();
+        true
+    }
+
+    pub(crate) fn focus_chatgpt_detail_field(&mut self, field: ChatGptDetailField) {
+        if self.selected_is_chatgpt_plan() {
+            self.focus = ProviderWorkbenchFocus::Detail;
+            self.chatgpt_detail_field = field;
+        }
     }
 
     pub(crate) fn scroll_offset(&self, viewport_height: usize) -> usize {
@@ -760,8 +793,7 @@ impl ProviderManagerOverlay {
                     #[cfg(feature = "chatgpt-siwc")]
                     if self
                         .selected_item()
-                        .and_then(ProviderListItem::chatgpt_account)
-                        .is_some_and(|account| !account.auth_badge.is_signed_in_or_reauth())
+                        .is_some_and(ProviderListItem::chatgpt_actions_enter_triggers_sign_in)
                     {
                         return self.trigger_chatgpt_sign_in();
                     }

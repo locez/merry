@@ -40,6 +40,11 @@ impl ChatGptAuthBadge {
     pub(crate) const fn is_signed_in_or_reauth(self) -> bool {
         matches!(self, Self::SignedIn | Self::ReauthRequired)
     }
+
+    #[cfg(feature = "chatgpt-siwc")]
+    pub(crate) const fn needs_sign_in(self) -> bool {
+        matches!(self, Self::SignedOut | Self::ReauthRequired | Self::Unknown)
+    }
 }
 
 /// Redacted account summary attached to a `ChatGptPlan` list item.
@@ -49,7 +54,6 @@ pub(crate) struct ChatGptAccountSummary {
     pub(crate) email: Option<String>,
     pub(crate) subject_prefix: Option<String>,
     pub(crate) client_id_prefix: Option<String>,
-    pub(crate) has_plan_usage_scope: bool,
 }
 
 impl ChatGptAccountSummary {
@@ -71,7 +75,6 @@ impl ChatGptAccountSummary {
             email: None,
             subject_prefix: None,
             client_id_prefix: None,
-            has_plan_usage_scope: false,
         }
     }
 }

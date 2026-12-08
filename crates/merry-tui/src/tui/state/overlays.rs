@@ -237,6 +237,21 @@ impl TuiState {
         self.open_provider_manager_inner(items, true);
     }
 
+    pub(crate) fn select_provider_manager_alias(&mut self, alias: &str) {
+        if let Some(Overlay::ProviderManager(manager)) = self.overlays.stack.last_mut() {
+            manager.select_alias(alias);
+        }
+    }
+
+    pub(crate) fn focus_chatgpt_detail_field(
+        &mut self,
+        field: crate::tui::provider_overlay::ChatGptDetailField,
+    ) {
+        if let Some(Overlay::ProviderManager(manager)) = self.overlays.stack.last_mut() {
+            manager.focus_chatgpt_detail_field(field);
+        }
+    }
+
     fn open_provider_manager_inner(&mut self, items: Vec<ProviderListItem>, adding: bool) {
         let current = self.current_provider_alias().map(str::to_owned);
         let manager = if adding {

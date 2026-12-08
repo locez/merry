@@ -156,6 +156,15 @@ fn workbench_footer_actions(
     }
     if manager.focus() == ProviderWorkbenchFocus::Detail {
         if manager.selected_is_chatgpt_plan() {
+            if manager.chatgpt_detail_field()
+                == crate::tui::provider_overlay::ChatGptDetailField::ReasoningEffort
+            {
+                return &[
+                    ("Left/Right", "Change"),
+                    ("Backspace", "Clear"),
+                    ("Esc", "List"),
+                ];
+            }
             #[cfg(feature = "chatgpt-siwc")]
             {
                 return &[
@@ -213,15 +222,26 @@ fn workbench_footer_actions(
         if manager.selected_is_chatgpt_plan() {
             #[cfg(feature = "chatgpt-siwc")]
             {
-                return &[
-                    ("Enter", "Switch"),
-                    ("M", "Models"),
-                    ("S", "Sign in"),
-                    ("O", "Sign out"),
-                    ("T", "Test"),
-                    ("D", "Delete"),
-                    ("Esc", "Close"),
-                ];
+                return if is_managed {
+                    &[
+                        ("Enter", "Switch"),
+                        ("M", "Models"),
+                        ("S", "Sign in"),
+                        ("O", "Sign out"),
+                        ("T", "Test"),
+                        ("D", "Delete"),
+                        ("Esc", "Close"),
+                    ]
+                } else {
+                    &[
+                        ("Enter", "Switch"),
+                        ("M", "Models"),
+                        ("S", "Sign in"),
+                        ("O", "Sign out"),
+                        ("T", "Test"),
+                        ("Esc", "Close"),
+                    ]
+                };
             }
             #[cfg(not(feature = "chatgpt-siwc"))]
             {

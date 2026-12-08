@@ -287,13 +287,20 @@ pub async fn run_with_config(
             preferences: &preferences,
             settings_defaults: &settings_defaults,
         };
-        let state = hydrate_tui_state(
+        let state = match hydrate_tui_state(
             &session,
             &hydration,
             announce_new_session,
             &mut pending_resume_hint,
         )
-        .await?;
+        .await
+        {
+            Ok(state) => state,
+            Err(error) => {
+                session.shutdown_siwc_pool().await;
+                return Err(error);
+            }
+        };
         let exit = controller::run_controller(
             terminal,
             session,
@@ -359,282 +366,300 @@ async fn run_desktop_session(options: DesktopRunOptions<'_>) -> Result<(), CliEr
     let paths = XdgPaths::from_env().map_err(crate::cli_error::unexpected)?;
     let mut provider_management =
         ProviderManagementService::new(paths.clone()).map_err(crate::cli_error::unexpected)?;
-    let preferences_store = TuiPreferencesStore::new(paths.tui_preferences_file());
-    let mut active_config = provider_management
-        .config()
-        .cloned()
-        .or_else(|| merry_config.cloned());
-    let mut settings_defaults = TuiSettingsDefaults::from_config(active_config.as_ref())
-        .map_err(crate::cli_error::unexpected)?
-        .with_explicit_cli_flags(flag_overrides);
-    let mut preferences = preferences_store
-        .load_with_default_provider(settings_defaults.provider.as_deref())
-        .await
-        .map_err(crate::cli_error::unexpected)?;
-    let startup_sandbox = resolve_effective_sandbox(flag_overrides, &preferences, sandbox_mode);
-    if startup_sandbox == SandboxMode::Workspace
-        && let Err(error) = merry::process::probe_workspace_sandbox()
-    {
-        return Err(crate::cli_error::unexpected(format!(
-            "{error}\nSee SANDBOX.md (https://github.com/locez/merry/blob/main/SANDBOX.md)."
-        )));
-    }
-    let startup_theme = resolve_picker_theme(&preferences, &settings_defaults, &configured_theme);
-    let launch =
-        workspace_trust::prepare_product_workspace(startup_sandbox, trust_workspace, &paths)?;
-    let mut terminal = match TerminalSession::enter() {
-        Ok(terminal) => terminal,
-        Err(error) => {
-            return Err(match &launch {
-                WorkspaceLaunch::Ask(pending) => {
-                    workspace_trust::prompt_unavailable(pending.root())
-                }
-                WorkspaceLaunch::Ready(_) => crate::cli_error::unexpected(error),
-            });
-        }
-    };
-    let Some(workspace) = open_workspace(&mut terminal, launch, &startup_theme).await? else {
-        return Ok(());
-    };
-    let mut workspace_root = workspace.root;
-    let mut workspace_writable = workspace.writable;
-    let session_store = TuiSessionStore::new(
-        merry::FileSessionStore::default_sessions_dir().map_err(crate::cli_error::unexpected)?,
-    );
-    if !provider_setup::has_runtime_selection(active_config.as_ref(), &preferences) {
-        let message = "Waiting for provider setup";
-        terminal.report_program_status(ProgramStatusReport::blocked(
-            ProgramStatusKind::Auth,
-            message,
-        ));
-        let mut setup_state = TuiState::new(
-            workspace_root.clone(),
-            "Provider setup".to_owned(),
-            keymap.clone(),
-            configured_theme.clone(),
-        );
-        setup_state.configure_preferences(preferences.clone(), settings_defaults.clone());
-        let Some(configured) = provider_setup::run_provider_setup(
-            &mut terminal,
-            &mut setup_state,
-            &mut provider_management,
-            &preferences_store,
-            preferences,
-        )
-        .await?
-        else {
-            return Ok(());
-        };
-        preferences = configured;
-        active_config = provider_management.config().cloned();
-        settings_defaults = TuiSettingsDefaults::from_config(active_config.as_ref())
-            .map_err(crate::cli_error::unexpected)?
-            .with_explicit_cli_flags(flag_overrides);
-    }
-    let mut input_history_store =
-        InputHistoryStore::for_workspace(paths.state_dir(), &workspace_root);
-    let mut current_picker_theme = startup_theme;
-    let mut current_picker_brand = preferences.brand_mark.unwrap_or(ui_config.brand_mark);
-    let mut selection = match launch_mode {
-        LaunchMode::New => SessionPickerSelection::New,
-        LaunchMode::ResumePicker => {
-            let opts = session_picker::SessionPickerLaunchOptions::new(current_picker_brand, true);
-            pick_session_idle(
-                &mut terminal,
-                &session_store,
-                &workspace_root,
-                &current_picker_theme,
-                opts,
-            )
-            .await?
-        }
-        LaunchMode::ResumeSession(session_id) => {
-            resolve_direct_resume_selection(&session_store, &session_id, &workspace_root).await?
-        }
-    };
-    let mut announce_new_session = false;
-    let mut pending_resume_hint: Option<(runtime::ResumeFailureKind, String, std::path::PathBuf)> =
-        None;
-    loop {
-        if matches!(selection, SessionPickerSelection::Quit) {
-            terminal.clear_program_resume();
-            return Ok(());
-        }
-        let effective_sandbox =
-            resolve_effective_sandbox(flag_overrides, &preferences, sandbox_mode);
-        let effective_permission_mode =
-            resolve_effective_permission_mode(flag_overrides, &preferences, permission_mode);
-        let effective_auto_fallback =
-            resolve_effective_auto_fallback(flag_overrides, &preferences, auto_fallback);
-
-        if let SessionPickerSelection::Resume(ref mut metadata) = selection
-            && metadata.workspace_root != workspace_root
-        {
-            let target_dir = metadata.workspace_root.clone();
-            let switch_paths = paths.clone();
-            let prepared = tokio::task::spawn_blocking(move || {
-                if !target_dir.is_dir() {
-                    return Err(format!("Directory not found: {}", target_dir.display()));
-                }
-                workspace_trust::prepare_product_workspace_at(
-                    Some(&target_dir),
-                    effective_sandbox,
-                    None,
-                    &switch_paths,
-                )
-                .map_err(|error| error.to_string())
-            })
-            .await
-            .map_err(unexpected)?;
-            let feedback = match prepared {
-                Ok(launch) => {
-                    match open_workspace(&mut terminal, launch, &current_picker_theme).await? {
-                        Some(next) => {
-                            metadata.workspace_root = next.root.clone();
-                            workspace_root = next.root;
-                            workspace_writable = next.writable;
-                            input_history_store = InputHistoryStore::for_workspace(
-                                paths.state_dir(),
-                                &workspace_root,
-                            );
-                            None
-                        }
-                        None => Some(("Directory switch cancelled".to_owned(), false)),
-                    }
-                }
-                Err(message) => Some((message, true)),
-            };
-            if let Some(feedback) = feedback {
-                let mut opts =
-                    session_picker::SessionPickerLaunchOptions::new(current_picker_brand, true);
-                opts.feedback = Some(feedback);
-                selection = pick_session_idle(
-                    &mut terminal,
-                    &session_store,
-                    &workspace_root,
-                    &current_picker_theme,
-                    opts,
-                )
-                .await?;
-                continue;
-            }
-        }
-
-        let session = match runtime::start_tui_runtime_session(
-            active_config.as_ref(),
-            session_store.clone(),
-            selection,
-            &preferences,
-            runtime::TuiSessionLaunch {
-                sandbox_mode: effective_sandbox,
-                configured_sandbox_mode: sandbox_mode,
-                permission_mode: effective_permission_mode,
-                auto_fallback: effective_auto_fallback,
-                configured_permission_mode: permission_mode,
-                configured_auto_fallback: auto_fallback,
-                flag_overrides,
-                workspace_root: workspace_root.clone(),
-                workspace_writable,
-            },
-        )
-        .await
-        {
-            Ok(session) => session,
-            Err(runtime::TuiSessionStartError::ResumeUnavailable {
-                kind,
-                session_id,
-                session_dir,
-            }) => {
-                let old_id = session_id.as_str().to_owned();
-                let mut opts =
-                    session_picker::SessionPickerLaunchOptions::new(current_picker_brand, true);
-                opts.notice = Some(session_picker::SessionPickerNotice {
-                    kind,
-                    session_dir: session_dir.clone(),
-                });
-                selection = pick_session_idle(
-                    &mut terminal,
-                    &session_store,
-                    &workspace_root,
-                    &current_picker_theme,
-                    opts,
-                )
-                .await?;
-                if matches!(selection, SessionPickerSelection::New) {
-                    announce_new_session = true;
-                    pending_resume_hint = Some((kind, old_id, session_dir));
-                }
-                continue;
-            }
-            Err(runtime::TuiSessionStartError::Fatal(error)) => return Err(error),
-        };
-        let hydration = TuiHydrationContext {
-            ui_config: &ui_config,
-            keymap: &keymap,
-            configured_theme: &configured_theme,
-            input_history_store: &input_history_store,
-            preferences: &preferences,
-            settings_defaults: &settings_defaults,
-        };
-        let state = hydrate_tui_state(
-            &session,
-            &hydration,
-            announce_new_session,
-            &mut pending_resume_hint,
-        )
-        .await?;
-        let exit = controller::run_controller(
-            &mut terminal,
-            session,
-            state,
-            controller::ControllerHost {
-                preferences_store: &preferences_store,
-                input_history_store: &input_history_store,
-                provider_management: Some(&mut provider_management),
-                allow_cross_workspace_resume: true,
-                update_notice: update_notice.as_mut(),
-            },
-        )
-        .await?;
-
-        active_config = provider_management
+    let result = async {
+        let preferences_store = TuiPreferencesStore::new(paths.tui_preferences_file());
+        let mut active_config = provider_management
             .config()
             .cloned()
             .or_else(|| merry_config.cloned());
-        settings_defaults = TuiSettingsDefaults::from_config(active_config.as_ref())
+        let mut settings_defaults = TuiSettingsDefaults::from_config(active_config.as_ref())
             .map_err(crate::cli_error::unexpected)?
             .with_explicit_cli_flags(flag_overrides);
-        preferences = preferences_store
+        let mut preferences = preferences_store
             .load_with_default_provider(settings_defaults.provider.as_deref())
             .await
             .map_err(crate::cli_error::unexpected)?;
-        current_picker_theme =
+        let startup_sandbox = resolve_effective_sandbox(flag_overrides, &preferences, sandbox_mode);
+        if startup_sandbox == SandboxMode::Workspace
+            && let Err(error) = merry::process::probe_workspace_sandbox()
+        {
+            return Err(crate::cli_error::unexpected(format!(
+                "{error}\nSee SANDBOX.md (https://github.com/locez/merry/blob/main/SANDBOX.md)."
+            )));
+        }
+        let startup_theme =
             resolve_picker_theme(&preferences, &settings_defaults, &configured_theme);
-        current_picker_brand = preferences.brand_mark.unwrap_or(ui_config.brand_mark);
+        let launch =
+            workspace_trust::prepare_product_workspace(startup_sandbox, trust_workspace, &paths)?;
+        let mut terminal = match TerminalSession::enter() {
+            Ok(terminal) => terminal,
+            Err(error) => {
+                return Err(match &launch {
+                    WorkspaceLaunch::Ask(pending) => {
+                        workspace_trust::prompt_unavailable(pending.root())
+                    }
+                    WorkspaceLaunch::Ready(_) => crate::cli_error::unexpected(error),
+                });
+            }
+        };
+        let Some(workspace) = open_workspace(&mut terminal, launch, &startup_theme).await? else {
+            return Ok(());
+        };
+        let mut workspace_root = workspace.root;
+        let mut workspace_writable = workspace.writable;
+        let session_store = TuiSessionStore::new(
+            merry::FileSessionStore::default_sessions_dir()
+                .map_err(crate::cli_error::unexpected)?,
+        );
+        if !provider_setup::has_runtime_selection(active_config.as_ref(), &preferences) {
+            let message = "Waiting for provider setup";
+            terminal.report_program_status(ProgramStatusReport::blocked(
+                ProgramStatusKind::Auth,
+                message,
+            ));
+            let mut setup_state = TuiState::new(
+                workspace_root.clone(),
+                "Provider setup".to_owned(),
+                keymap.clone(),
+                configured_theme.clone(),
+            );
+            setup_state.configure_preferences(preferences.clone(), settings_defaults.clone());
+            let Some(configured) = provider_setup::run_provider_setup(
+                &mut terminal,
+                &mut setup_state,
+                &mut provider_management,
+                &preferences_store,
+                preferences,
+            )
+            .await?
+            else {
+                return Ok(());
+            };
+            preferences = configured;
+            active_config = provider_management.config().cloned();
+            settings_defaults = TuiSettingsDefaults::from_config(active_config.as_ref())
+                .map_err(crate::cli_error::unexpected)?
+                .with_explicit_cli_flags(flag_overrides);
+        }
+        let mut input_history_store =
+            InputHistoryStore::for_workspace(paths.state_dir(), &workspace_root);
+        let mut current_picker_theme = startup_theme;
+        let mut current_picker_brand = preferences.brand_mark.unwrap_or(ui_config.brand_mark);
+        let mut selection = match launch_mode {
+            LaunchMode::New => SessionPickerSelection::New,
+            LaunchMode::ResumePicker => {
+                let opts =
+                    session_picker::SessionPickerLaunchOptions::new(current_picker_brand, true);
+                pick_session_idle(
+                    &mut terminal,
+                    &session_store,
+                    &workspace_root,
+                    &current_picker_theme,
+                    opts,
+                )
+                .await?
+            }
+            LaunchMode::ResumeSession(session_id) => {
+                resolve_direct_resume_selection(&session_store, &session_id, &workspace_root)
+                    .await?
+            }
+        };
+        let mut announce_new_session = false;
+        let mut pending_resume_hint: Option<(
+            runtime::ResumeFailureKind,
+            String,
+            std::path::PathBuf,
+        )> = None;
+        loop {
+            if matches!(selection, SessionPickerSelection::Quit) {
+                terminal.clear_program_resume();
+                return Ok(());
+            }
+            let effective_sandbox =
+                resolve_effective_sandbox(flag_overrides, &preferences, sandbox_mode);
+            let effective_permission_mode =
+                resolve_effective_permission_mode(flag_overrides, &preferences, permission_mode);
+            let effective_auto_fallback =
+                resolve_effective_auto_fallback(flag_overrides, &preferences, auto_fallback);
 
-        match exit {
-            controller::ControllerExit::Quit => {
-                provider_management.shutdown().await;
-                terminal.clear_program_resume();
-                return Ok(());
+            if let SessionPickerSelection::Resume(ref mut metadata) = selection
+                && metadata.workspace_root != workspace_root
+            {
+                let target_dir = metadata.workspace_root.clone();
+                let switch_paths = paths.clone();
+                let prepared = tokio::task::spawn_blocking(move || {
+                    if !target_dir.is_dir() {
+                        return Err(format!("Directory not found: {}", target_dir.display()));
+                    }
+                    workspace_trust::prepare_product_workspace_at(
+                        Some(&target_dir),
+                        effective_sandbox,
+                        None,
+                        &switch_paths,
+                    )
+                    .map_err(|error| error.to_string())
+                })
+                .await
+                .map_err(unexpected)?;
+                let feedback = match prepared {
+                    Ok(launch) => {
+                        match open_workspace(&mut terminal, launch, &current_picker_theme).await? {
+                            Some(next) => {
+                                metadata.workspace_root = next.root.clone();
+                                workspace_root = next.root;
+                                workspace_writable = next.writable;
+                                input_history_store = InputHistoryStore::for_workspace(
+                                    paths.state_dir(),
+                                    &workspace_root,
+                                );
+                                None
+                            }
+                            None => Some(("Directory switch cancelled".to_owned(), false)),
+                        }
+                    }
+                    Err(message) => Some((message, true)),
+                };
+                if let Some(feedback) = feedback {
+                    let mut opts =
+                        session_picker::SessionPickerLaunchOptions::new(current_picker_brand, true);
+                    opts.feedback = Some(feedback);
+                    selection = pick_session_idle(
+                        &mut terminal,
+                        &session_store,
+                        &workspace_root,
+                        &current_picker_theme,
+                        opts,
+                    )
+                    .await?;
+                    continue;
+                }
             }
-            controller::ControllerExit::TerminalClosed => {
-                provider_management.shutdown().await;
-                return Ok(());
-            }
-            controller::ControllerExit::NewSession => {
-                terminal.clear_program_resume();
-                terminal.report_program_status(ProgramStatusReport::idle());
-                announce_new_session = true;
-                selection = SessionPickerSelection::New;
-            }
-            controller::ControllerExit::SwitchSession(metadata) => {
-                terminal.report_program_status(ProgramStatusReport::idle());
-                announce_new_session = false;
-                selection = SessionPickerSelection::Resume(metadata);
+
+            let session = match runtime::start_tui_runtime_session(
+                active_config.as_ref(),
+                session_store.clone(),
+                selection,
+                &preferences,
+                runtime::TuiSessionLaunch {
+                    sandbox_mode: effective_sandbox,
+                    configured_sandbox_mode: sandbox_mode,
+                    permission_mode: effective_permission_mode,
+                    auto_fallback: effective_auto_fallback,
+                    configured_permission_mode: permission_mode,
+                    configured_auto_fallback: auto_fallback,
+                    flag_overrides,
+                    workspace_root: workspace_root.clone(),
+                    workspace_writable,
+                    siwc_pool: provider_management.siwc_pool().clone(),
+                },
+            )
+            .await
+            {
+                Ok(session) => session,
+                Err(runtime::TuiSessionStartError::ResumeUnavailable {
+                    kind,
+                    session_id,
+                    session_dir,
+                }) => {
+                    let old_id = session_id.as_str().to_owned();
+                    let mut opts =
+                        session_picker::SessionPickerLaunchOptions::new(current_picker_brand, true);
+                    opts.notice = Some(session_picker::SessionPickerNotice {
+                        kind,
+                        session_dir: session_dir.clone(),
+                    });
+                    selection = pick_session_idle(
+                        &mut terminal,
+                        &session_store,
+                        &workspace_root,
+                        &current_picker_theme,
+                        opts,
+                    )
+                    .await?;
+                    if matches!(selection, SessionPickerSelection::New) {
+                        announce_new_session = true;
+                        pending_resume_hint = Some((kind, old_id, session_dir));
+                    }
+                    continue;
+                }
+                Err(runtime::TuiSessionStartError::Fatal(error)) => return Err(error),
+            };
+            let hydration = TuiHydrationContext {
+                ui_config: &ui_config,
+                keymap: &keymap,
+                configured_theme: &configured_theme,
+                input_history_store: &input_history_store,
+                preferences: &preferences,
+                settings_defaults: &settings_defaults,
+            };
+            let state = match hydrate_tui_state(
+                &session,
+                &hydration,
+                announce_new_session,
+                &mut pending_resume_hint,
+            )
+            .await
+            {
+                Ok(state) => state,
+                Err(error) => {
+                    session.shutdown_siwc_pool().await;
+                    return Err(error);
+                }
+            };
+            let exit = controller::run_controller(
+                &mut terminal,
+                session,
+                state,
+                controller::ControllerHost {
+                    preferences_store: &preferences_store,
+                    input_history_store: &input_history_store,
+                    provider_management: Some(&mut provider_management),
+                    allow_cross_workspace_resume: true,
+                    update_notice: update_notice.as_mut(),
+                },
+            )
+            .await?;
+
+            active_config = provider_management
+                .config()
+                .cloned()
+                .or_else(|| merry_config.cloned());
+            settings_defaults = TuiSettingsDefaults::from_config(active_config.as_ref())
+                .map_err(crate::cli_error::unexpected)?
+                .with_explicit_cli_flags(flag_overrides);
+            preferences = preferences_store
+                .load_with_default_provider(settings_defaults.provider.as_deref())
+                .await
+                .map_err(crate::cli_error::unexpected)?;
+            current_picker_theme =
+                resolve_picker_theme(&preferences, &settings_defaults, &configured_theme);
+            current_picker_brand = preferences.brand_mark.unwrap_or(ui_config.brand_mark);
+
+            match exit {
+                controller::ControllerExit::Quit => {
+                    terminal.clear_program_resume();
+                    return Ok(());
+                }
+                controller::ControllerExit::TerminalClosed => {
+                    return Ok(());
+                }
+                controller::ControllerExit::NewSession => {
+                    terminal.clear_program_resume();
+                    terminal.report_program_status(ProgramStatusReport::idle());
+                    announce_new_session = true;
+                    selection = SessionPickerSelection::New;
+                }
+                controller::ControllerExit::SwitchSession(metadata) => {
+                    terminal.report_program_status(ProgramStatusReport::idle());
+                    announce_new_session = false;
+                    selection = SessionPickerSelection::Resume(metadata);
+                }
             }
         }
     }
+    .await;
+    provider_management.shutdown().await;
+    result
 }
 
 async fn pick_session_idle(

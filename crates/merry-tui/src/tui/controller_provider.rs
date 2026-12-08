@@ -352,23 +352,43 @@ pub(super) async fn dispatch_provider_effect(
             if let Some(config) = providers.management.config().cloned() {
                 session.replace_config(config.clone());
                 state.replace_settings_defaults(
-                    TuiSettingsDefaults::from_config(Some(&config)).map_err(unexpected)?,
+                    TuiSettingsDefaults::from_config(Some(&config))
+                        .map_err(unexpected)?
+                        .with_explicit_cli_flags(session.flag_overrides()),
                 );
             }
-            let _ = session.apply_preferences(&preferences).await;
-            let _ = preferences_store.save(&preferences).await;
-            state.replace_preferences(preferences);
-            state.set_model_label(session.model_label.clone());
-            state.set_reasoning_effort_label(session.reasoning_effort_label.clone());
+            let apply_error = session.apply_preferences(&preferences).await.err();
+            let save_error = preferences_store.save(&preferences).await.err();
+            if apply_error.is_none() {
+                state.replace_preferences(preferences);
+                state.set_model_label(session.model_label.clone());
+                state.set_reasoning_effort_label(session.reasoning_effort_label.clone());
+            }
             let items = provider_list_items(providers.management, state).await?;
             state.open_provider_manager(items);
-            state.set_provider_form_notice(Some("✓ Thinking mode updated".to_owned()));
+            state.select_provider_manager_alias(alias.as_str());
+            state.focus_chatgpt_detail_field(
+                crate::tui::provider_overlay::ChatGptDetailField::ReasoningEffort,
+            );
+            let notice = match (apply_error, save_error) {
+                (Some(error), _) => {
+                    format!("✗ Thinking mode saved, but runtime update failed: {error:?}")
+                }
+                (None, Some(error)) => {
+                    format!("✗ Thinking mode updated, but saving preferences failed: {error}")
+                }
+                (None, None) => "✓ Thinking mode updated".to_owned(),
+            };
+            state.set_provider_form_notice(Some(notice));
             Ok(false)
         }
         #[cfg(feature = "chatgpt-siwc")]
         ControllerEffect::StartChatGptLogin { alias, reauth } => {
             cancel_model_discovery(providers.discovery_token);
-            match siwc_flow.start_login(providers.management, alias.clone(), reauth) {
+            match siwc_flow
+                .start_login(providers.management, alias.clone(), reauth)
+                .await
+            {
                 Ok(ssh_or_headless) => {
                     state.begin_chatgpt_login(alias, ssh_or_headless);
                 }
@@ -394,14 +414,14 @@ pub(super) async fn dispatch_provider_effect(
         }
         #[cfg(feature = "chatgpt-siwc")]
         ControllerEffect::CancelChatGptLogin => {
-            siwc_flow.cancel();
+            siwc_flow.cancel_and_wait().await;
             state.finish_chatgpt_login();
             state.set_provider_form_notice(Some("ChatGPT sign-in cancelled".to_owned()));
             Ok(false)
         }
         #[cfg(feature = "chatgpt-siwc")]
         ControllerEffect::SignOutChatGpt(alias) => {
-            if let Err(error) = siwc_flow.start_sign_out(providers.management, alias) {
+            if let Err(error) = siwc_flow.start_sign_out(providers.management, alias).await {
                 state.set_provider_form_notice(Some(format!("✗ Could not sign out: {error}")));
             } else {
                 state.set_provider_form_notice(Some("Signing out of ChatGPT…".to_owned()));
@@ -466,7 +486,9 @@ pub(super) async fn dispatch_provider_effect(
             if let Some(config) = providers.management.config().cloned() {
                 session.replace_config(config.clone());
                 state.replace_settings_defaults(
-                    TuiSettingsDefaults::from_config(Some(&config)).map_err(unexpected)?,
+                    TuiSettingsDefaults::from_config(Some(&config))
+                        .map_err(unexpected)?
+                        .with_explicit_cli_flags(session.flag_overrides()),
                 );
             }
             let items = provider_list_items(providers.management, state).await?;
@@ -498,7 +520,9 @@ pub(super) async fn dispatch_provider_effect(
                 .ok_or_else(|| unexpected("saved provider config did not reload"))?;
             session.replace_config(config.clone());
             state.replace_settings_defaults(
-                TuiSettingsDefaults::from_config(Some(&config)).map_err(unexpected)?,
+                TuiSettingsDefaults::from_config(Some(&config))
+                    .map_err(unexpected)?
+                    .with_explicit_cli_flags(session.flag_overrides()),
             );
             let mut preferences = state.preferences().clone();
             preferences.provider = Some(alias.as_str().to_owned());
@@ -556,7 +580,9 @@ pub(super) async fn dispatch_provider_effect(
                 .ok_or_else(|| unexpected("updated provider config did not reload"))?;
             session.replace_config(config.clone());
             state.replace_settings_defaults(
-                TuiSettingsDefaults::from_config(Some(&config)).map_err(unexpected)?,
+                TuiSettingsDefaults::from_config(Some(&config))
+                    .map_err(unexpected)?
+                    .with_explicit_cli_flags(session.flag_overrides()),
             );
             let preferences = state.preferences().clone();
             if let Err(error) = session.apply_preferences(&preferences).await {

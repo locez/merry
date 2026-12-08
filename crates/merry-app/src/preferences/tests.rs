@@ -53,6 +53,31 @@ api_key_file = "managed/secrets/alt.key"
     );
 }
 
+#[test]
+fn settings_defaults_fall_back_to_sole_configured_provider_when_default_table_absent() {
+    let paths = crate::config::XdgPaths::from_parts(PathBuf::from("/home/alice"), None, None);
+    let config = crate::config::MerryConfig::load_with_managed_from_text(
+        None,
+        Some(
+            r#"
+version = 1
+
+[providers.chatgpt]
+type = "chatgpt-plan"
+default_model = "gpt-5.4"
+"#,
+        ),
+        &paths,
+    )
+    .expect("config should parse")
+    .expect("config should exist");
+
+    let defaults =
+        TuiSettingsDefaults::from_config(Some(&config)).expect("settings defaults should load");
+    assert_eq!(defaults.provider.as_deref(), Some("chatgpt"));
+    assert_eq!(defaults.model.as_deref(), Some("gpt-5.4"));
+}
+
 #[tokio::test]
 async fn preferences_store_round_trips_tui_roles_and_permissions() {
     let temp = tempfile::tempdir().expect("tempdir should be created");

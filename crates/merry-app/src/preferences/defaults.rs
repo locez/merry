@@ -205,6 +205,21 @@ impl TuiSettingsDefaults {
         let max_parallel_tool_calls = config
             .max_parallel_tool_calls()?
             .map_or(DEFAULT_MAX_PARALLEL_TOOL_CALLS, std::num::NonZeroUsize::get);
+        let effective_default_provider = default_provider
+            .as_ref()
+            .map(|provider| provider.alias.clone())
+            .or_else(|| match provider_aliases.as_slice() {
+                [sole] => Some(sole.clone()),
+                _ => None,
+            });
+        let effective_default_model = default_provider
+            .as_ref()
+            .map(|provider| provider.model.clone())
+            .or_else(|| {
+                effective_default_provider
+                    .as_deref()
+                    .and_then(|alias| provider_models.get(alias).cloned())
+            });
         Ok(Self {
             theme_preset,
             transparent_background,
@@ -220,12 +235,8 @@ impl TuiSettingsDefaults {
             provider_kinds,
             provider_protocols,
             provider_models,
-            provider: default_provider
-                .as_ref()
-                .map(|provider| provider.alias.clone()),
-            model: default_provider
-                .as_ref()
-                .map(|provider| provider.model.clone()),
+            provider: effective_default_provider,
+            model: effective_default_model,
             reasoning_efforts,
             service_tiers,
             context_compaction_model: runtime_models
