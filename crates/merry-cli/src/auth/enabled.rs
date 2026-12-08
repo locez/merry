@@ -20,7 +20,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader},
-    sync::oneshot,
+    sync::{mpsc, oneshot},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -32,7 +32,13 @@ pub(super) fn run_cli(args: &Args) -> CliExit {
         Ok(runtime) => runtime,
         Err(error) => return CliExit::Unexpected(error.to_string()),
     };
-    runtime.block_on(run_cli_async(args))
+    let exit = runtime.block_on(run_cli_async(args));
+    // `tokio::io::stdin().read_line()` runs a blocking `read(0)` on Tokio's
+    // blocking pool that cannot be interrupted when `stdin_task` is aborted
+    // after loopback completion or Ctrl+C. All async tasks and `store.shutdown()`
+    // have already completed in `run_cli_async`, so avoid hanging process exit.
+    runtime.shutdown_background();
+    exit
 }
 
 pub(super) async fn run_cli_async(args: &Args) -> CliExit {
@@ -150,6 +156,7 @@ where
 
     let manual_mode = args.no_browser || headless_env;
     let mut stdin_task = None;
+    let mut notice_rx = None;
     let manual_rx = if manual_mode {
         write_line(
             stderr,
@@ -162,6 +169,7 @@ where
         )
         .await?;
         let (tx, rx) = oneshot::channel();
+        let (err_tx, err_rx) = mpsc::channel::<String>(8);
         let redirect_for_task = redirect_uri.clone();
         let cancel_for_task = cancel.clone();
         let handle = tokio::spawn(async move {
@@ -190,9 +198,18 @@ where
                                 return;
                             }
                             Err(error) => {
-                                eprintln!(
-                                    "Invalid callback URL ({error}). Paste the full {redirect_for_task}?... URL:"
+                                let notice = format!(
+                                    "Invalid callback URL ({error}). Paste the full {redirect_for_task}?... URL:\n"
                                 );
+                                tokio::select! {
+                                    biased;
+                                    () = cancel_for_task.cancelled() => return,
+                                    send = err_tx.send(notice) => {
+                                        if send.is_err() {
+                                            return;
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -201,30 +218,63 @@ where
             }
         });
         stdin_task = Some(handle);
+        notice_rx = Some(err_rx);
         Some(rx)
     } else {
-        if let Err(error) = open_browser_url(&auth_url).await {
-            write_line(
-                stderr,
-                &format!(
-                    "Could not open browser automatically ({error}); open the URL above manually.\n"
-                ),
-            )
-            .await?;
-        } else {
-            write_line(
-                stderr,
-                "Waiting for ChatGPT sign-in callback in your browser (Ctrl+C to cancel)...\n",
-            )
-            .await?;
+        let open_result = tokio::select! {
+            biased;
+            () = cancel.cancelled() => None,
+            res = open_browser_url(&auth_url) => Some(res),
+        };
+        if let Some(res) = open_result {
+            if let Err(error) = res {
+                write_line(
+                    stderr,
+                    &format!(
+                        "Could not open browser automatically ({error}); open the URL above manually.\n"
+                    ),
+                )
+                .await?;
+            } else {
+                write_line(
+                    stderr,
+                    "Waiting for ChatGPT sign-in callback in your browser (Ctrl+C to cancel)...\n",
+                )
+                .await?;
+            }
         }
         None
     };
 
-    let outcome_result = session.complete(login_timeout, manual_rx, cancel).await;
+    let mut stderr_write_err = None;
+    let complete_fut = session.complete(login_timeout, manual_rx, cancel.clone());
+    tokio::pin!(complete_fut);
+    let outcome_result = loop {
+        tokio::select! {
+            result = &mut complete_fut => break result,
+            Some(notice) = recv_optional_notice(&mut notice_rx) => {
+                if let Err(err) = write_line(stderr, &notice).await {
+                    stderr_write_err = Some(err);
+                    cancel.cancel();
+                }
+            }
+        }
+    };
     if let Some(handle) = stdin_task {
         handle.abort();
         let _ = handle.await;
+    }
+    if let Some(rx) = notice_rx.as_mut() {
+        while let Ok(notice) = rx.try_recv() {
+            if stderr_write_err.is_none()
+                && let Err(err) = write_line(stderr, &notice).await
+            {
+                stderr_write_err = Some(err);
+            }
+        }
+    }
+    if let Some(err) = stderr_write_err {
+        return Err(err);
     }
     let outcome = outcome_result.map_err(|error| error.to_string())?;
 
@@ -345,6 +395,13 @@ fn format_expiry(expires_at_unix_secs: u64, is_expired: bool) -> String {
     let remaining = expires_at_unix_secs.saturating_sub(now);
     let mins = remaining / 60;
     format!("in ~{mins}m (unix {expires_at_unix_secs})")
+}
+
+async fn recv_optional_notice(rx: &mut Option<mpsc::Receiver<String>>) -> Option<String> {
+    match rx.as_mut() {
+        Some(receiver) => receiver.recv().await,
+        None => std::future::pending().await,
+    }
 }
 
 async fn write_line<W: AsyncWrite + Unpin>(writer: &mut W, text: &str) -> Result<(), String> {

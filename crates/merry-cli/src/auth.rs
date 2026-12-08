@@ -109,8 +109,8 @@ fn disabled_feature_message() -> &'static str {
 mod disabled_tests {
     use super::*;
 
-    #[test]
-    fn auth_commands_fail_closed_when_chatgpt_siwc_feature_is_disabled() {
+    #[tokio::test]
+    async fn auth_commands_fail_closed_when_chatgpt_siwc_feature_is_disabled() {
         for command in [
             AuthCommand::Login(LoginArgs {
                 provider: AuthProvider::Chatgpt,
@@ -123,10 +123,12 @@ mod disabled_tests {
                 forget: false,
             }),
         ] {
-            let exit = run_cli(&Args { command });
-            match exit {
-                CliExit::Unexpected(msg) => assert!(msg.contains("chatgpt-siwc"), "{msg}"),
-                _ => panic!("expected CliExit::Unexpected"),
+            let args = Args { command };
+            for exit in [run_cli(&args), run_cli_async(&args).await] {
+                match exit {
+                    CliExit::Unexpected(msg) => assert!(msg.contains("chatgpt-siwc"), "{msg}"),
+                    _ => panic!("expected CliExit::Unexpected"),
+                }
             }
         }
     }

@@ -37,9 +37,9 @@ fn main() -> CliExit {
         Err(error) => return CliExit::Clap(error),
     };
 
-    // Completion scripts and `merry update` do not depend on `config.toml`
-    // loading cleanly so users can still generate completions or upgrade when
-    // no config exists yet or an older config fails validation.
+    // Completion scripts, `merry update`, and `merry auth` do not depend on
+    // `config.toml` loading cleanly so users can still generate completions,
+    // upgrade, or sign in / inspect auth state before a valid config exists.
     if let Some(cli::CliCommand::Completions(args)) = &cli.command {
         return completions::print_completions(args.shell);
     }

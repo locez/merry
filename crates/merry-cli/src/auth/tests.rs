@@ -256,28 +256,67 @@ fn parse_auth_url_from_stderr(stderr_text: &str) -> (String, String, String) {
     (redirect_uri, state, nonce)
 }
 
+struct AuthTestEnv {
+    server: MockAuthServer,
+    _temp: tempfile::TempDir,
+    paths: XdgPaths,
+    store: Arc<ChatGptSiwcStore>,
+}
+
+impl AuthTestEnv {
+    async fn start() -> Self {
+        let server = MockAuthServer::start().await;
+        let temp = tempfile::tempdir().expect("temp dir");
+        let paths = XdgPaths::from_parts(
+            temp.path().join("home"),
+            Some(temp.path().join("config")),
+            Some(temp.path().join("state")),
+        )
+        .with_data_home(temp.path().join("data"));
+        let cfg = SiwcClientConfig::new(
+            server.base_url.clone(),
+            DEFAULT_RESOURCE,
+            SiwcClientMode::Dynamic {
+                agent_name_hint: "merry".to_owned(),
+            },
+        )
+        .expect("siwc config");
+        let store = Arc::new(
+            ChatGptSiwcStore::with_client_config(SiwcStorePaths::from_xdg_paths(&paths), None, cfg)
+                .expect("store"),
+        );
+        Self {
+            server,
+            _temp: temp,
+            paths,
+            store,
+        }
+    }
+
+    async fn stop(self) {
+        self.store.shutdown().await;
+        self.server.stop().await;
+    }
+}
+
+async fn read_stderr_until(reader: &mut tokio::io::DuplexStream, buf: &mut String, needle: &str) {
+    let mut tmp = [0u8; 2048];
+    while !buf.contains(needle) {
+        let n = reader.read(&mut tmp).await.expect("read stderr");
+        assert!(n > 0, "stderr closed before seeing {needle:?}; got: {buf}");
+        buf.push_str(&String::from_utf8_lossy(&tmp[..n]));
+    }
+}
+
 #[tokio::test]
 async fn auth_login_status_and_logout_full_flow_with_eof_stdin_and_redaction() {
-    let server = MockAuthServer::start().await;
-    let temp = tempfile::tempdir().expect("temp dir");
-    let paths = XdgPaths::from_parts(
-        temp.path().join("home"),
-        Some(temp.path().join("config")),
-        Some(temp.path().join("state")),
-    )
-    .with_data_home(temp.path().join("data"));
-    let cfg = SiwcClientConfig::new(
-        server.base_url.clone(),
-        DEFAULT_RESOURCE,
-        SiwcClientMode::Dynamic {
-            agent_name_hint: "merry".to_owned(),
-        },
-    )
-    .expect("siwc config");
-    let store = Arc::new(
-        ChatGptSiwcStore::with_client_config(SiwcStorePaths::from_xdg_paths(&paths), None, cfg)
-            .expect("store"),
-    );
+    let env = AuthTestEnv::start().await;
+    let AuthTestEnv {
+        server,
+        _temp,
+        paths,
+        store,
+    } = env;
 
     // 1. Login with `--no-browser` and immediate stdin EOF -> loopback still succeeds!
     let (stderr_writer, mut stderr_reader) = tokio::io::duplex(8192);
@@ -314,15 +353,7 @@ async fn auth_login_status_and_logout_full_flow_with_eof_stdin_and_redaction() {
 
     // Read stderr until authorize URL + SSH instructions appear
     let mut stderr_captured = String::new();
-    let mut tmp = [0u8; 2048];
-    loop {
-        let n = stderr_reader.read(&mut tmp).await.expect("read stderr");
-        assert!(n > 0, "stderr closed unexpectedly");
-        stderr_captured.push_str(&String::from_utf8_lossy(&tmp[..n]));
-        if stderr_captured.contains("ssh -L ") {
-            break;
-        }
-    }
+    read_stderr_until(&mut stderr_reader, &mut stderr_captured, "ssh -L ").await;
     let (redirect_uri, state, nonce) = parse_auth_url_from_stderr(&stderr_captured);
     *server_nonce.lock().unwrap() = nonce;
 
@@ -435,4 +466,124 @@ async fn auth_login_status_and_logout_full_flow_with_eof_stdin_and_redaction() {
 
     store.shutdown().await;
     server.stop().await;
+}
+
+#[tokio::test]
+async fn manual_paste_routes_invalid_url_warning_to_injected_stderr_and_completes() {
+    let env = AuthTestEnv::start().await;
+    let (mut stdin_writer, stdin_reader) = tokio::io::duplex(4096);
+    let (mut stderr_writer, mut stderr_reader) = tokio::io::duplex(8192);
+    let mut stdout_buf = Vec::new();
+    let login_store = Arc::clone(&env.store);
+    let login_paths = env.paths.clone();
+    let api_base = format!("{}/v1", env.server.base_url);
+    let login_task = tokio::spawn(async move {
+        execute_auth_command(
+            &Args {
+                command: AuthCommand::Login(LoginArgs {
+                    provider: AuthProvider::Chatgpt,
+                    reauth: false,
+                    no_browser: true,
+                }),
+            },
+            AuthCommandContext {
+                paths: login_paths,
+                store: login_store,
+                stdin: BufReader::new(stdin_reader),
+                headless_env: true,
+                api_base_url: Some(api_base),
+                login_timeout: Duration::from_secs(10),
+                cancel: CancellationToken::new(),
+            },
+            &mut stdout_buf,
+            &mut stderr_writer,
+        )
+        .await
+        .map(|()| stdout_buf)
+    });
+
+    let mut stderr_captured = String::new();
+    read_stderr_until(&mut stderr_reader, &mut stderr_captured, "ssh -L ").await;
+    let (redirect_uri, state, nonce) = parse_auth_url_from_stderr(&stderr_captured);
+    *env.server.nonce.lock().unwrap() = nonce;
+
+    // Paste an invalid URL first: warning must go to the injected stderr stream.
+    stdin_writer
+        .write_all(b"https://not-loopback.example/callback?code=bad\n")
+        .await
+        .unwrap();
+    stdin_writer.flush().await.unwrap();
+    read_stderr_until(
+        &mut stderr_reader,
+        &mut stderr_captured,
+        "Invalid callback URL",
+    )
+    .await;
+
+    // Now paste the valid callback URL while keeping stdin open (no EOF).
+    let valid_cb =
+        format!("{redirect_uri}?code=cb-manual-1&state={state}&client_id=oaiapp_cli_test_12345\n");
+    stdin_writer.write_all(valid_cb.as_bytes()).await.unwrap();
+    stdin_writer.flush().await.unwrap();
+
+    let stdout_bytes = login_task
+        .await
+        .expect("join")
+        .expect("manual login succeeded");
+    let stdout_text = String::from_utf8(stdout_bytes).expect("utf8");
+    assert!(
+        stdout_text.contains("Signed in to ChatGPT"),
+        "{stdout_text}"
+    );
+    drop(stdin_writer);
+    env.stop().await;
+}
+
+#[tokio::test]
+async fn manual_mode_cancellation_with_open_stdin_exits_promptly() {
+    let env = AuthTestEnv::start().await;
+    let (_stdin_writer, stdin_reader) = tokio::io::duplex(4096);
+    let (mut stderr_writer, mut stderr_reader) = tokio::io::duplex(8192);
+    let mut stdout_buf = Vec::new();
+    let cancel = CancellationToken::new();
+    let cancel_for_cmd = cancel.clone();
+    let login_store = Arc::clone(&env.store);
+    let login_paths = env.paths.clone();
+    let api_base = format!("{}/v1", env.server.base_url);
+    let login_task = tokio::spawn(async move {
+        execute_auth_command(
+            &Args {
+                command: AuthCommand::Login(LoginArgs {
+                    provider: AuthProvider::Chatgpt,
+                    reauth: false,
+                    no_browser: true,
+                }),
+            },
+            AuthCommandContext {
+                paths: login_paths,
+                store: login_store,
+                stdin: BufReader::new(stdin_reader),
+                headless_env: true,
+                api_base_url: Some(api_base),
+                login_timeout: Duration::from_secs(30),
+                cancel: cancel_for_cmd,
+            },
+            &mut stdout_buf,
+            &mut stderr_writer,
+        )
+        .await
+    });
+
+    let mut stderr_captured = String::new();
+    read_stderr_until(&mut stderr_reader, &mut stderr_captured, "ssh -L ").await;
+
+    // Simulate Ctrl+C while `_stdin_writer` stays open without EOF.
+    cancel.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(5), login_task)
+        .await
+        .expect("login task should exit promptly after cancel")
+        .expect("join");
+    let err = result.expect_err("cancelled login returns error");
+    assert!(err.to_lowercase().contains("cancel"), "{err}");
+    env.stop().await;
 }
