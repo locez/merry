@@ -29,6 +29,9 @@ pub(crate) fn slash_input_effect(state: &mut TuiState) -> Option<ControllerEffec
                 PaletteCommand::SwitchReasoning => {
                     Some(reasoning_command_effect(state, owned_args))
                 }
+                PaletteCommand::SwitchServiceTier => {
+                    Some(service_tier_command_effect(state, owned_args))
+                }
                 PaletteCommand::CodeReview => Some(workflow_submit_effect(
                     state,
                     CodingWorkflowCommand::CodeReview,
@@ -106,6 +109,7 @@ pub(crate) fn run_palette_command(
             }
         }
         PaletteCommand::SwitchReasoning => reasoning_command_effect(state, None),
+        PaletteCommand::SwitchServiceTier => service_tier_command_effect(state, None),
         PaletteCommand::OpenSkills => {
             state.close_overlay();
             if !state.open_skills_picker() {
@@ -316,6 +320,49 @@ fn reasoning_command_effect(state: &mut TuiState, arg: Option<String>) -> Contro
         crate::tui::provider_selection::ModelPickerTarget::QuickReasoning,
     );
     ControllerEffect::None
+}
+
+fn service_tier_command_effect(state: &mut TuiState, arg: Option<String>) -> ControllerEffect {
+    let muted = |state: &mut TuiState, title: &str, detail: &str| {
+        prepare_timeline_feedback(state);
+        state.push_timeline_item(TimelineItem::Muted {
+            title: title.to_owned(),
+            detail: detail.to_owned(),
+        });
+        ControllerEffect::None
+    };
+    let Some(alias) = state.current_provider_alias().map(str::to_owned) else {
+        if state.settings_defaults().provider_aliases.is_empty() {
+            state.close_overlay();
+            return ControllerEffect::OpenProviderManager;
+        }
+        return muted(
+            state,
+            "Service tier unavailable",
+            "Select an active provider first (/providers).",
+        );
+    };
+    let Some(spec) = state.active_tier_spec() else {
+        let msg = "Active provider does not support configurable service tiers.";
+        return muted(state, "Service tier unavailable", msg);
+    };
+    let Some(raw) = arg.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        state.open_settings_item(crate::tui::settings_overlay::SettingItem::ServiceTier);
+        return ControllerEffect::None;
+    };
+    let lower = raw.to_ascii_lowercase();
+    let tier = if matches!(lower.as_str(), "inherit" | "unset" | "off" | "none") {
+        None
+    } else if spec.supports(&lower) {
+        Some(lower)
+    } else {
+        let label = crate::tui::state::tier_display_label(spec).to_ascii_lowercase();
+        let opts = spec.options.join(", ");
+        let msg = format!("Unsupported value \"{raw}\" for {alias}. Valid: {opts} (or off).");
+        return muted(state, &format!("Invalid {label}"), &msg);
+    };
+    prepare_timeline_feedback(state);
+    ControllerEffect::ApplyProviderTier { alias, tier, spec }
 }
 
 fn rename_session_effect(state: &mut TuiState, title: Option<String>) -> ControllerEffect {

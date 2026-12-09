@@ -1,5 +1,5 @@
 use crate::{
-    AnthropicProviderConfig, AnthropicProviderError,
+    AnthropicProviderConfig, AnthropicProviderError, AnthropicSpeed,
     wire::{
         AnthropicCacheControl, AnthropicContentBlock, AnthropicImageSource, AnthropicMessage,
         AnthropicMessageRole, AnthropicOutputConfig, AnthropicOutputFormat, AnthropicRequest,
@@ -111,6 +111,7 @@ pub(crate) fn render_anthropic_request(
             },
         ),
         output_config,
+        speed: config.speed().map(AnthropicSpeed::as_str),
     };
     serde_json::to_value(wire).map_err(|error| {
         AnthropicProviderError::invalid_request(format!(
@@ -789,6 +790,37 @@ mod tests {
             json!({ "type": "ephemeral" }),
             "turn 3 advances the history breakpoint to Second reply"
         );
+    }
+
+    #[test]
+    fn renders_optional_anthropic_speed_from_provider_config() {
+        let model = ModelName::new("claude-opus-4-6").unwrap();
+        let msg = vec![message(ModelMessageRole::User, "Hello")];
+        let req = ModelRequest::new_with_input_and_stable_prefix(
+            model,
+            msg,
+            Vec::new(),
+            GenerationConfig::default(),
+            0,
+        )
+        .unwrap();
+        let base = AnthropicProviderConfig::new("key").unwrap();
+        assert!(
+            render_anthropic_request(&base, &req)
+                .unwrap()
+                .get("speed")
+                .is_none()
+        );
+        for (sp, exp) in [
+            (AnthropicSpeed::Fast, "fast"),
+            (AnthropicSpeed::Standard, "standard"),
+        ] {
+            let cfg = base.clone().with_speed(Some(sp));
+            assert_eq!(
+                render_anthropic_request(&cfg, &req).unwrap()["speed"],
+                json!(exp)
+            );
+        }
     }
 
     fn render_request(request: &ModelRequest) -> Value {

@@ -181,6 +181,7 @@ fn base_tui_config(
             base_url: Some(base_url),
             protocol: Some(OpenAiProtocolKind::ChatCompletions),
             context_window_tokens: Some(32_000),
+            service_tier: None,
             proxy_policy: None,
         },
         provider_alias: Some("mock".to_owned()),
@@ -384,6 +385,7 @@ fn tui_session_rejects_invalid_provider_proxy_policy_before_spawning() {
         base_url: Some("http://127.0.0.1:9/v1".to_owned()),
         protocol: Some(OpenAiProtocolKind::ChatCompletions),
         context_window_tokens: None,
+        service_tier: None,
         proxy_policy: Some(crate::ProxyPolicy::Explicit {
             url: "ftp://127.0.0.1:21".to_owned(),
         }),
@@ -452,6 +454,7 @@ fn tui_session_validates_chatgpt_plan_token_provider_presence() {
         model: "gpt-5.4".to_owned(),
         base_url: Some("http://127.0.0.1:9/v1".to_owned()),
         context_window_tokens: None,
+        service_tier: None,
         proxy_policy: None,
     };
 

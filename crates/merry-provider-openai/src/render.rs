@@ -1,7 +1,7 @@
 //! Request rendering from Merry-owned model types.
 
 use crate::{
-    OpenAiProviderError,
+    OpenAiProviderError, OpenAiServiceTier,
     image::png_data_url,
     wire::{
         ResponsesInputContent, ResponsesInputItem, ResponsesReasoning, ResponsesRequest,
@@ -24,12 +24,13 @@ pub(crate) enum ResponsesWireMode {
 pub(crate) fn render_responses_request(
     request: &ModelRequest,
 ) -> Result<Value, OpenAiProviderError> {
-    render_responses_request_with_options(request, None, ResponsesWireMode::Standard)
+    render_responses_request_with_options(request, None, None, ResponsesWireMode::Standard)
 }
 
 pub(crate) fn render_responses_request_with_options(
     request: &ModelRequest,
     prompt_cache_key: Option<&str>,
+    service_tier: Option<OpenAiServiceTier>,
     wire_mode: ResponsesWireMode,
 ) -> Result<Value, OpenAiProviderError> {
     let (instructions, remaining_input) = match wire_mode {
@@ -51,16 +52,11 @@ pub(crate) fn render_responses_request_with_options(
         })
         .collect::<Result<Vec<_>, OpenAiProviderError>>()?;
 
-    let (max_output_tokens, service_tier) = match wire_mode {
-        ResponsesWireMode::Standard => (
-            request.generation().max_output_tokens(),
-            request
-                .generation()
-                .service_tier()
-                .map(|tier| tier.as_str()),
-        ),
-        ResponsesWireMode::ChatGptPlan => (None, None),
+    let max_output_tokens = match wire_mode {
+        ResponsesWireMode::Standard => request.generation().max_output_tokens(),
+        ResponsesWireMode::ChatGptPlan => None,
     };
+    let service_tier = service_tier.map(OpenAiServiceTier::as_str);
 
     let wire = ResponsesRequest {
         model: request.model().as_str(),

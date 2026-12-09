@@ -78,7 +78,17 @@ pub(in crate::tui) fn provider_workbench_pointer_action(
             _ => ProviderOverlayAction::Consumed,
         },
         ProviderWorkbenchPointer::ChatGptCycleReasoning => match state.overlay_mut() {
-            Some(Overlay::ProviderManager(manager)) => manager.trigger_chatgpt_cycle_reasoning(1),
+            Some(Overlay::ProviderManager(m)) => m.trigger_chatgpt_field(
+                crate::tui::provider_overlay::ChatGptDetailField::ReasoningEffort,
+                Some(1),
+            ),
+            _ => ProviderOverlayAction::Consumed,
+        },
+        ProviderWorkbenchPointer::ChatGptCycleServiceTier => match state.overlay_mut() {
+            Some(Overlay::ProviderManager(m)) => m.trigger_chatgpt_field(
+                crate::tui::provider_overlay::ChatGptDetailField::ServiceTier,
+                Some(1),
+            ),
             _ => ProviderOverlayAction::Consumed,
         },
         ProviderWorkbenchPointer::SetActive => match state.overlay_mut() {

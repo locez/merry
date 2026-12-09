@@ -1,6 +1,6 @@
 use super::ProviderOverlayAction;
 use crate::{
-    config::{ConfiguredProviderKind, ProviderAlias, derive_provider_alias},
+    config::{ConfiguredProviderKind, ProviderAlias, derive_provider_alias, provider_tier_spec},
     provider_management::{ProviderDraft, ProviderManagementError},
     tui::{
         input::{TextInput, TextInputViewport},
@@ -8,8 +8,7 @@ use crate::{
     },
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use merry::providers::OpenAiProtocol;
-use merry::providers::{ReasoningEffort, ServiceTier};
+use merry::providers::{AnthropicSpeed, OpenAiProtocol, OpenAiServiceTier, ReasoningEffort};
 use std::{collections::BTreeSet, fmt};
 
 const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
@@ -54,7 +53,7 @@ pub(crate) struct ProviderFormValues {
     pub(crate) api_key: String,
     pub(crate) model: String,
     pub(crate) reasoning_effort: String,
-    pub(crate) service_tier: Option<ServiceTier>,
+    pub(crate) tier: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,7 +72,7 @@ pub(crate) struct ProviderFormSeed {
     pub(crate) base_url: String,
     pub(crate) model: String,
     pub(crate) reasoning_effort: Option<ReasoningEffort>,
-    pub(crate) service_tier: Option<ServiceTier>,
+    pub(crate) tier: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,7 +93,7 @@ impl fmt::Debug for ProviderFormValues {
             .field("api_key", &"<redacted>")
             .field("model", &self.model)
             .field("reasoning_effort", &self.reasoning_effort)
-            .field("service_tier", &self.service_tier)
+            .field("tier", &self.tier)
             .finish()
     }
 }
@@ -131,7 +130,7 @@ impl ProviderFormValues {
         };
         let draft = draft
             .with_reasoning_effort_text(&self.reasoning_effort)?
-            .with_service_tier(self.service_tier)?;
+            .with_tier(self.tier)?;
         Ok((alias, model, draft))
     }
 }
@@ -143,7 +142,8 @@ pub(crate) struct ProviderFormOverlay {
     mode: ProviderFormMode,
     kind: ConfiguredProviderKind,
     openai_protocol: OpenAiProtocol,
-    openai_service_tier: Option<ServiceTier>,
+    openai_service_tier: Option<OpenAiServiceTier>,
+    anthropic_speed: Option<AnthropicSpeed>,
     selected: usize,
     notice: Option<String>,
     alias_edited: bool,
@@ -161,7 +161,7 @@ impl fmt::Debug for ProviderFormOverlay {
             .field("api_key", &"<redacted>")
             .field("model", &self.field(ProviderFormField::Model))
             .field("reasoning_effort", &self.reasoning_effort_text())
-            .field("service_tier", &self.service_tier())
+            .field("tier", &self.tier())
             .field("selected", &self.selected)
             .field("notice", &self.notice)
             .finish()
@@ -180,6 +180,7 @@ impl ProviderFormOverlay {
             kind: ConfiguredProviderKind::OpenAiCompatible,
             openai_protocol: OpenAiProtocol::Responses,
             openai_service_tier: None,
+            anthropic_speed: None,
             selected: 0,
             notice: None,
             alias_edited: false,
@@ -195,6 +196,12 @@ impl ProviderFormOverlay {
         if let Some(reasoning_effort) = seed.reasoning_effort {
             fields[5].replace_text(reasoning_effort.as_str().to_owned());
         }
+        let (openai_service_tier, anthropic_speed) = match (seed.kind, seed.tier) {
+            (ConfiguredProviderKind::Anthropic, s) => {
+                (None, s.and_then(|v| AnthropicSpeed::new(v).ok()))
+            }
+            (_, t) => (t.and_then(|v| OpenAiServiceTier::new(v).ok()), None),
+        };
         Self {
             fields,
             used_aliases,
@@ -203,7 +210,8 @@ impl ProviderFormOverlay {
             },
             kind: seed.kind,
             openai_protocol: seed.protocol.unwrap_or(OpenAiProtocol::Responses),
-            openai_service_tier: seed.service_tier,
+            openai_service_tier,
+            anthropic_speed,
             selected: 0,
             notice: None,
             alias_edited: true,
@@ -297,26 +305,17 @@ impl ProviderFormOverlay {
         }
     }
 
-    pub(crate) fn service_tier(&self) -> Option<ServiceTier> {
+    pub(crate) fn tier(&self) -> Option<&'static str> {
         match self.kind {
-            ConfiguredProviderKind::OpenAiCompatible => self.openai_service_tier,
-            ConfiguredProviderKind::Anthropic | ConfiguredProviderKind::ChatGptPlan => None,
+            ConfiguredProviderKind::OpenAiCompatible | ConfiguredProviderKind::ChatGptPlan => {
+                self.openai_service_tier.map(OpenAiServiceTier::as_str)
+            }
+            ConfiguredProviderKind::Anthropic => self.anthropic_speed.map(AnthropicSpeed::as_str),
         }
     }
 
-    pub(crate) fn service_tier_label(&self) -> String {
-        match self.kind {
-            ConfiguredProviderKind::Anthropic | ConfiguredProviderKind::ChatGptPlan => {
-                "N/A (OpenAI-compatible only)".to_owned()
-            }
-            ConfiguredProviderKind::OpenAiCompatible => match self.openai_service_tier {
-                None => "Unset".to_owned(),
-                Some(tier) if !self.openai_protocol.supports_service_tier(tier) => {
-                    format!("{} (requires Responses)", tier.as_str())
-                }
-                Some(tier) => tier.as_str().to_owned(),
-            },
-        }
+    pub(crate) fn tier_label(&self) -> &'static str {
+        self.tier().unwrap_or("Unset")
     }
 
     pub(crate) fn reasoning_effort_text(&self) -> &str {
@@ -450,8 +449,10 @@ impl ProviderFormOverlay {
             KeyCode::Backspace | KeyCode::Delete
                 if self.selected_field() == ProviderFormField::ServiceTier =>
             {
-                if self.kind == ConfiguredProviderKind::OpenAiCompatible {
-                    self.openai_service_tier = None;
+                match self.kind {
+                    ConfiguredProviderKind::OpenAiCompatible
+                    | ConfiguredProviderKind::ChatGptPlan => self.openai_service_tier = None,
+                    ConfiguredProviderKind::Anthropic => self.anthropic_speed = None,
                 }
                 ProviderOverlayAction::Consumed
             }
@@ -521,38 +522,26 @@ impl ProviderFormOverlay {
             OpenAiProtocol::Responses => OpenAiProtocol::ChatCompletions,
             OpenAiProtocol::ChatCompletions => OpenAiProtocol::Responses,
         };
-        if let Some(tier) = self.openai_service_tier
-            && !self.openai_protocol.supports_service_tier(tier)
+        if self.openai_protocol == OpenAiProtocol::ChatCompletions
+            && self.openai_service_tier == Some(OpenAiServiceTier::Ultrafast)
         {
-            self.notice = Some(format!(
-                "Service tier \"{tier}\" requires Responses; change tier or switch back before saving"
-            ));
+            self.openai_service_tier = None;
+            self.notice = Some("Cleared service tier (ultrafast is Responses-only)".to_owned());
         }
     }
 
     fn cycle_service_tier(&mut self, delta: isize) {
-        if self.kind != ConfiguredProviderKind::OpenAiCompatible {
-            self.notice =
-                Some("Service tier is only supported for OpenAI-compatible providers".to_owned());
-            return;
-        }
-        let mut choices: Vec<Option<ServiceTier>> = vec![None];
-        for tier in ServiceTier::ALL {
-            if self.openai_protocol.supports_service_tier(tier) {
-                choices.push(Some(tier));
+        let spec = provider_tier_spec(self.kind, self.protocol());
+        let next_value = super::cycle_optional_str(spec.options, self.tier(), delta);
+        match self.kind {
+            ConfiguredProviderKind::OpenAiCompatible | ConfiguredProviderKind::ChatGptPlan => {
+                self.openai_service_tier =
+                    next_value.and_then(|value| OpenAiServiceTier::new(value).ok());
+            }
+            ConfiguredProviderKind::Anthropic => {
+                self.anthropic_speed = next_value.and_then(|value| AnthropicSpeed::new(value).ok());
             }
         }
-        let current = choices
-            .iter()
-            .position(|choice| *choice == self.openai_service_tier)
-            .unwrap_or(0);
-        let len = choices.len();
-        let next = if delta < 0 {
-            (current + len - 1) % len
-        } else {
-            (current + 1) % len
-        };
-        self.openai_service_tier = choices[next];
     }
 
     fn cycle_reasoning(&mut self) {
@@ -584,7 +573,7 @@ impl ProviderFormOverlay {
             api_key: self.field(ProviderFormField::ApiKey).to_owned(),
             model: self.field(ProviderFormField::Model).to_owned(),
             reasoning_effort: self.reasoning_effort_text().trim().to_owned(),
-            service_tier: self.service_tier(),
+            tier: self.tier(),
         }
     }
 }

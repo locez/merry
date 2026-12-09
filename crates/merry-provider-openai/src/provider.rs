@@ -1,7 +1,7 @@
 //! Provider implementation for the OpenAI Responses adapter.
 
 use crate::{
-    OpenAiAuth, OpenAiProtocol, OpenAiProviderConfig, OpenAiProviderError,
+    OpenAiAuth, OpenAiProtocol, OpenAiProviderConfig, OpenAiProviderError, OpenAiServiceTier,
     chat_completions::parse::ChatStreamParser,
     parse::ResponsesStreamParser,
     siwc_error::{
@@ -14,7 +14,7 @@ use merry_core::{HttpProxyPolicy, ProviderName};
 use merry_llm::{
     AuthTokenError, BearerTokenRefresh, ModelCapabilities, ModelError, ModelEvent,
     ModelEventStream, ModelOutputProgress, ModelProvider, ModelProviderFuture, ModelRequest,
-    ModelStreamContext, ProviderErrorKind,
+    ModelStreamContext, ProviderErrorKind, ProviderTierSpec,
     provider_support::{
         self, AsyncByteChunkSource, MAX_PROVIDER_ERROR_BODY_BYTES, ProviderErrorDetails,
         SseEventStreamBuffer, SseLineParser, bounded_provider_metadata, classify_http_status_code,
@@ -22,7 +22,10 @@ use merry_llm::{
         parse_retry_after_seconds, read_bounded_prefix, validate_required_config_text,
     },
 };
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
@@ -140,6 +143,30 @@ impl ModelProvider for OpenAiProvider {
 
     fn capabilities(&self) -> &ModelCapabilities {
         self.config.capabilities()
+    }
+
+    fn tier_spec(&self) -> Option<ProviderTierSpec> {
+        Some(self.config.tier_spec())
+    }
+
+    fn active_tier(&self) -> Option<&'static str> {
+        self.config.service_tier().map(OpenAiServiceTier::as_str)
+    }
+
+    fn with_tier(&self, tier: Option<&str>) -> Result<Arc<dyn ModelProvider>, ModelError> {
+        let parsed = tier
+            .map(OpenAiServiceTier::new)
+            .transpose()
+            .map_err(|error| ModelError::invalid_request(error.to_string()))?;
+        let config = self
+            .config
+            .clone()
+            .with_service_tier(parsed)
+            .map_err(|error| ModelError::invalid_request(error.to_string()))?;
+        Ok(Arc::new(Self {
+            config,
+            client: self.client.clone(),
+        }))
     }
 
     fn stream_model<'a>(

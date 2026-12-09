@@ -3,7 +3,7 @@
 use crate::{ModelCapabilities, ModelError, ModelEvent, ModelRequest};
 use futures_core::Stream;
 use merry_core::{ProviderName, SessionId};
-use std::{future::Future, pin::Pin};
+use std::{future::Future, pin::Pin, sync::Arc};
 use tokio_util::sync::CancellationToken;
 
 /// Boxed provider future used for object-safe async provider boundaries.
@@ -64,6 +64,25 @@ impl Default for ModelStreamContext {
     }
 }
 
+/// Protocol-level declaration of a provider's selectable service-tier or speed parameter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProviderTierSpec {
+    pub param_name: &'static str,
+    pub options: &'static [&'static str],
+}
+
+impl ProviderTierSpec {
+    #[must_use]
+    pub fn supports(&self, value: &str) -> bool {
+        self.options.contains(&value)
+    }
+
+    #[must_use]
+    pub fn normalize(&self, value: &str) -> Option<&'static str> {
+        self.options.iter().copied().find(|opt| *opt == value)
+    }
+}
+
 /// Object-safe Merry model provider boundary.
 pub trait ModelProvider: Send + Sync {
     /// Stable Merry-owned provider name.
@@ -71,6 +90,28 @@ pub trait ModelProvider: Send + Sync {
 
     /// Provider/model capability declaration.
     fn capabilities(&self) -> &ModelCapabilities;
+
+    /// Optional service-tier / speed parameter supported by this provider instance.
+    fn tier_spec(&self) -> Option<ProviderTierSpec> {
+        None
+    }
+
+    /// Currently active tier / speed value configured on this provider instance.
+    fn active_tier(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Returns a lightweight clone sharing the HTTP pool with `tier` applied.
+    fn with_tier(&self, tier: Option<&str>) -> Result<Arc<dyn ModelProvider>, ModelError> {
+        let detail = match tier {
+            None => "configurable service tiers".to_owned(),
+            Some(v) => format!("service tier {v:?}"),
+        };
+        Err(ModelError::invalid_request(format!(
+            "provider {} does not support {detail}",
+            self.name()
+        )))
+    }
 
     /// Starts streaming model events for a compiled provider input snapshot.
     fn stream_model<'a>(

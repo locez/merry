@@ -84,16 +84,22 @@ let
         type = types.nullOr (
           types.enum [
             "ultrafast"
-            "auto"
-            "default"
             "fast"
-            "flex"
             "priority"
+            "flex"
+            "default"
+            "auto"
             "scale"
           ]
         );
         default = null;
-        description = "OpenAI service tier request value.";
+        description = "OpenAI / ChatGPT service tier request value.";
+      };
+
+      speed = mkOption {
+        type = types.nullOr (types.enum [ "fast" "standard" ]);
+        default = null;
+        description = "Anthropic Messages API speed mode (`fast` or `standard`).";
       };
 
       apiKeyFile = mkOption {
@@ -121,6 +127,7 @@ let
         default_model = provider.defaultModel;
         reasoning_effort = provider.reasoningEffort;
         service_tier = provider.serviceTier;
+        speed = provider.speed;
         type = provider.type;
         protocol = provider.protocol;
         base_url = provider.baseUrl;
@@ -157,8 +164,16 @@ let
         message = "programs.merry.providers.${alias}.protocol is only valid for openai-compatible providers.";
       }
       {
-        assertion = provider.serviceTier == null || provider.type == "openai-compatible";
-        message = "programs.merry.providers.${alias}.serviceTier is only valid for openai-compatible providers.";
+        assertion = provider.serviceTier == null || builtins.elem provider.type [ "openai-compatible" "chatgpt-plan" ];
+        message = "programs.merry.providers.${alias}.serviceTier is only valid for openai-compatible and chatgpt-plan providers.";
+      }
+      {
+        assertion = provider.speed == null || provider.type == "anthropic";
+        message = "programs.merry.providers.${alias}.speed is only valid for anthropic providers.";
+      }
+      {
+        assertion = provider.type != "chatgpt-plan" || provider.serviceTier == null || builtins.elem provider.serviceTier [ "ultrafast" "fast" "priority" "default" "auto" ];
+        message = "programs.merry.providers.${alias}.serviceTier for chatgpt-plan must be one of: ultrafast, fast, priority, default, auto.";
       }
       {
         assertion = provider.serviceTier != "ultrafast" || provider.protocol != "chat_completions";

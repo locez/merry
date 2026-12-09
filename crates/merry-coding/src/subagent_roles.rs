@@ -393,7 +393,7 @@ pub struct SubagentResolutionInput<'a> {
     pub fallback_provider: Arc<dyn ModelProvider>,
     /// Fallback model identifier from initial composition.
     pub fallback_model: &'a ModelName,
-    /// Live parent generation config (including `reasoning_effort` & `service_tier`).
+    /// Live parent generation config (including `reasoning_effort`).
     pub parent_generation_config: &'a GenerationConfig,
 }
 

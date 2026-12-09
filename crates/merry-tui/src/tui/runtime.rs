@@ -5,10 +5,12 @@ mod helpers;
 
 pub(crate) use configured::start_tui_runtime_session_with_config;
 #[cfg(test)]
-pub(crate) use helpers::configured_generation_config;
+pub(crate) use helpers::configured_primary_provider_with_preferences;
+pub(crate) use helpers::tier_kind_for_param;
 use helpers::{
     attach_live_role_models, generation_config_with_preferences, permission_review_view,
-    preference_model_override, runtime_role_overrides, session_start, write_session_metadata,
+    preference_model_override, preference_tier_override, runtime_role_overrides, session_start,
+    write_session_metadata,
 };
 
 use crate::cli_error::{CliError, unexpected, usage_error};
@@ -219,6 +221,7 @@ pub(crate) async fn start_tui_runtime_session(
         merry_config,
         preferences.provider.as_deref(),
         preference_model_override(&owned_config, preferences)?,
+        preference_tier_override(&owned_config, preferences)?,
         role_overrides,
         &siwc_pool,
         usage_error,
@@ -383,6 +386,7 @@ pub(crate) async fn start_tui_runtime_session(
             Some(&owned_config),
             preferences.provider.as_deref(),
             preference_model_override(&owned_config, preferences)?,
+            preference_tier_override(&owned_config, preferences)?,
             role_overrides,
             &siwc_pool,
             usage_error,

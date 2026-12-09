@@ -43,6 +43,7 @@ pub(crate) use subagents::SubagentUpdate;
 mod views;
 
 mod settings;
+pub(crate) use settings::tier_display_label;
 
 mod clipboard;
 mod text_interaction;

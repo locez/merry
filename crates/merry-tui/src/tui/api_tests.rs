@@ -3,7 +3,9 @@ use super::{
     config::{TuiConfig, TuiProcessConfig, TuiProviderConfig},
     preferences::{RoleModelOverride, TuiPreferences},
     run_with_config,
-    runtime::{configured_generation_config, start_tui_runtime_session_with_config},
+    runtime::{
+        configured_primary_provider_with_preferences, start_tui_runtime_session_with_config,
+    },
     session_list::TuiSessionStore,
     session_picker::SessionPickerSelection,
     terminal::TerminalSession,
@@ -21,7 +23,7 @@ use merry::{
     },
     providers::{
         FinishReason, GenerationConfig, ModelEvent, ModelOutput, ModelResponse, ModelRetryPolicy,
-        OpenAiProtocol, ReasoningEffort, ServiceTier,
+        OpenAiProtocol, ReasoningEffort,
     },
 };
 use std::sync::{Arc, Mutex};
@@ -545,65 +547,187 @@ async fn tui_api_with_local_workspace_sandbox_honors_platform_probe() {
 }
 
 #[test]
-fn tui_api_generation_config_filters_service_tier_by_provider_kind_and_protocol() {
+fn tui_api_configured_provider_applies_live_tier_overrides_for_openai_chatgpt_and_anthropic() {
+    use crate::config::ConfiguredProviderKind as K;
+    use merry::providers::{
+        BearerTokenFuture, BearerTokenProvider, BearerTokenRefresh, OpenAiProtocol as P,
+    };
+    struct Dummy;
+    impl BearerTokenProvider for Dummy {
+        fn bearer_token<'a>(&'a self, _: BearerTokenRefresh) -> BearerTokenFuture<'a> {
+            Box::pin(async { Ok("tok".into()) })
+        }
+    }
+    let eff = |c: &TuiProviderConfig, p: &TuiPreferences| {
+        let base = c.primary_provider().unwrap();
+        configured_primary_provider_with_preferences(c, &base, p).map(|m| m.active_tier())
+    };
     let mut prefs = TuiPreferences::default();
-    prefs
-        .set_service_tier_for_provider("my-claude", Some(ServiceTier::Fast))
-        .expect("set claude tier");
-    prefs
-        .set_service_tier_for_provider("my-chat", Some(ServiceTier::Ultrafast))
-        .expect("set chat tier");
-    prefs
-        .set_service_tier_for_provider("my-responses", Some(ServiceTier::Ultrafast))
-        .expect("set responses tier");
-
-    let anthropic = TuiProviderConfig::anthropic("sk-ant-test", None, "claude-sonnet-4-5")
-        .expect("anthropic")
-        .with_alias("my-claude")
-        .expect("alias");
+    for (a, k, pr, t) in [
+        ("c", K::Anthropic, None, "fast"),
+        ("chat", K::OpenAiCompatible, Some(P::Responses), "ultrafast"),
+        ("resp", K::OpenAiCompatible, Some(P::Responses), "ultrafast"),
+        ("cg", K::ChatGptPlan, None, "ultrafast"),
+    ] {
+        prefs.set_tier_for_provider(a, k, pr, Some(t)).unwrap();
+    }
+    let ant = TuiProviderConfig::anthropic("sk", None, "claude-sonnet-4-5")
+        .unwrap()
+        .with_alias("c")
+        .unwrap()
+        .with_tier(Some("standard"))
+        .unwrap();
+    assert_eq!(eff(&ant, &prefs).unwrap(), Some("fast"));
     assert_eq!(
-        configured_generation_config(&anthropic, &prefs).service_tier(),
-        None,
-        "Anthropic must ignore OpenAI service_tier preferences"
+        eff(&ant, &TuiPreferences::default()).unwrap(),
+        Some("standard")
     );
 
-    let chat = TuiProviderConfig::openai_compatible(
-        "sk-openai-test",
-        None,
-        OpenAiProtocol::ChatCompletions,
-        "gpt-5",
+    let oai = |p, a| {
+        TuiProviderConfig::openai_compatible("sk", None, p, "gpt-5")
+            .unwrap()
+            .with_alias(a)
+            .unwrap()
+    };
+    let chat = oai(P::ChatCompletions, "chat");
+    assert_eq!(eff(&chat, &prefs).unwrap(), None);
+    prefs
+        .set_tier_for_provider(
+            "chat",
+            K::OpenAiCompatible,
+            Some(P::ChatCompletions),
+            Some("fast"),
+        )
+        .unwrap();
+    assert_eq!(eff(&chat, &prefs).unwrap(), Some("fast"));
+    assert_eq!(
+        eff(&oai(P::Responses, "resp"), &prefs).unwrap(),
+        Some("ultrafast")
+    );
+    let cg = TuiProviderConfig::chatgpt_plan(Arc::new(Dummy), "gpt-5.4")
+        .unwrap()
+        .with_alias("cg")
+        .unwrap();
+    assert_eq!(eff(&cg, &prefs).unwrap(), Some("ultrafast"));
+}
+
+async fn start_disabled_session(
+    cfg: &TuiConfig,
+    state_dir: &std::path::Path,
+) -> super::runtime::TuiRuntimeSession {
+    let store = TuiSessionStore::new(state_dir.join("sessions"));
+    match start_tui_runtime_session_with_config(
+        cfg,
+        store,
+        SessionPickerSelection::New,
+        &TuiPreferences::default(),
     )
-    .expect("chat")
-    .with_alias("my-chat")
-    .expect("alias");
-    assert_eq!(
-        configured_generation_config(&chat, &prefs).service_tier(),
-        None,
-        "ChatCompletions must filter unsupported Ultrafast service_tier"
+    .await
+    {
+        Ok(session) => session,
+        Err(_) => panic!("disabled session starts"),
+    }
+}
+
+#[tokio::test]
+async fn tui_api_apply_provider_tier_rolls_back_on_failure_and_applies_live_on_success() {
+    use crate::config::ConfiguredProviderKind as K;
+    use crate::tui::{
+        config::settings_defaults_from_tui_config, controller::apply_provider_tier_effect as apply,
+        keymap::Keymap, preferences::TuiPreferencesStore, state::*, theme::TuiTheme,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let (ws, sd) = (tmp.path().join("ws"), tmp.path().join("st"));
+    std::fs::create_dir_all(&ws).unwrap();
+
+    // 1. Async session.apply_preferences failure (with_tier -> Err) rolls back memory & disk.
+    struct FailingTier(ScriptedProvider);
+    impl merry::providers::ModelProvider for FailingTier {
+        fn name(&self) -> &merry::events::ProviderName {
+            self.0.name()
+        }
+        fn capabilities(&self) -> &merry::providers::ModelCapabilities {
+            self.0.capabilities()
+        }
+        fn tier_spec(&self) -> Option<merry::providers::ProviderTierSpec> {
+            Some(OpenAiProtocol::Responses.tier_spec())
+        }
+        fn stream_model<'a>(
+            &'a self,
+            r: merry::providers::ModelRequest,
+            c: merry::providers::ModelStreamContext,
+        ) -> merry::providers::ModelProviderFuture<
+            'a,
+            Result<merry::providers::ModelEventStream, merry::providers::ModelError>,
+        > {
+            self.0.stream_model(r, c)
+        }
+    }
+    let sp = TuiProviderConfig::from_provider(
+        Arc::new(FailingTier(ScriptedProvider::new(vec![]))),
+        model_name(),
+    )
+    .with_alias("custom")
+    .unwrap();
+    let scfg = TuiConfig::new(&ws, &sd, sp).with_process(TuiProcessConfig::disabled());
+    let mut ssess = start_disabled_session(&scfg, &sd).await;
+    let prefs_path = sd.join("tui-preferences.toml");
+    let store = TuiPreferencesStore::new(prefs_path.clone());
+    let mut sst = TuiState::new(
+        ws.clone(),
+        ssess.model_label.clone(),
+        Keymap::default(),
+        TuiTheme::default(),
     );
-    prefs
-        .set_service_tier_for_provider("my-chat", Some(ServiceTier::Fast))
-        .expect("set portable tier");
+    sst.configure_preferences(Default::default(), settings_defaults_from_tui_config(&scfg));
+    let resp = OpenAiProtocol::Responses.tier_spec();
+    apply(&mut sst, &mut ssess, &store, "custom", Some("fast"), resp)
+        .await
+        .unwrap();
     assert_eq!(
-        configured_generation_config(&chat, &prefs).service_tier(),
-        Some(ServiceTier::Fast),
-        "ChatCompletions must accept portable Fast service_tier"
+        sst.preferences()
+            .tier_for_provider("custom", K::OpenAiCompatible, None),
+        None
+    );
+    assert!(!prefs_path.exists());
+    assert!(
+        matches!(sst.timeline().last(), Some(TimelineItem::Muted { title, .. }) if title == "Service tier not applied")
     );
 
-    let responses = TuiProviderConfig::openai_compatible(
-        "sk-openai-test",
-        None,
-        OpenAiProtocol::Responses,
-        "gpt-5",
-    )
-    .expect("responses")
-    .with_alias("my-responses")
-    .expect("alias");
-    assert_eq!(
-        configured_generation_config(&responses, &prefs).service_tier(),
-        Some(ServiceTier::Ultrafast),
-        "Responses API must accept Ultrafast service_tier"
+    // 2. Live apply & clear succeed and persist on a tier-capable provider.
+    let url = Some("https://example.invalid/v1");
+    let p =
+        TuiProviderConfig::openai_compatible("sk-t", url, OpenAiProtocol::ChatCompletions, "gpt-5")
+            .unwrap()
+            .with_alias("chat")
+            .unwrap();
+    let cfg = TuiConfig::new(&ws, &sd, p).with_process(TuiProcessConfig::disabled());
+    let mut sess = start_disabled_session(&cfg, &sd).await;
+    let mut st = TuiState::new(
+        ws,
+        sess.model_label.clone(),
+        Keymap::default(),
+        TuiTheme::default(),
     );
+    st.configure_preferences(Default::default(), settings_defaults_from_tui_config(&cfg));
+    let chat = OpenAiProtocol::ChatCompletions.tier_spec();
+    apply(&mut st, &mut sess, &store, "chat", Some("fast"), chat)
+        .await
+        .unwrap();
+    assert_eq!(st.active_tier(), Some("fast"));
+    assert!(
+        std::fs::read_to_string(&prefs_path)
+            .unwrap()
+            .contains("service_tier = \"fast\"")
+    );
+    assert!(
+        matches!(st.timeline().last(), Some(TimelineItem::LocalCommand { title, body }) if title == "Service tier" && body.contains("fast"))
+    );
+
+    apply(&mut st, &mut sess, &store, "chat", None, chat)
+        .await
+        .unwrap();
+    assert_eq!(st.active_tier(), None);
 }
 
 #[tokio::test]
@@ -640,15 +764,7 @@ async fn tui_api_live_preferences_update_roles_and_enforce_process_backend_bound
     let disabled_cfg = TuiConfig::new(&workspace_root, &state_dir, provider_cfg.clone())
         .with_permission_mode(PermissionMode::AlwaysApprove);
     let session_store = TuiSessionStore::new(state_dir.join("sessions"));
-    let mut session = start_tui_runtime_session_with_config(
-        &disabled_cfg,
-        session_store.clone(),
-        SessionPickerSelection::New,
-        &TuiPreferences::default(),
-    )
-    .await
-    .map_err(|_| "start failed")
-    .expect("disabled session starts");
+    let mut session = start_disabled_session(&disabled_cfg, &state_dir).await;
 
     let mut bad_sandbox = TuiPreferences::default();
     bad_sandbox.permissions.sandbox = Some(SandboxMode::Workspace);

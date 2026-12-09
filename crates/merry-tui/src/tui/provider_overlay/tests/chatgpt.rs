@@ -121,6 +121,7 @@ fn chatgpt_detail_pane_hides_api_key_fields_and_routes_actions() {
         "Default model",
         "[Browse ▸]",
         "Thinking mode",
+        "Service tier",
         "[Re-authenticate]",
         "[Sign out]",
         "[Test]",
@@ -133,7 +134,6 @@ fn chatgpt_detail_pane_hides_api_key_fields_and_routes_actions() {
         "API key",
         "Base URL",
         "API protocol",
-        "Service tier",
         "+ Sign in with ChatGPT",
     ] {
         assert!(!text.contains(must_hide), "unexpected {must_hide}:\n{text}");
@@ -171,10 +171,24 @@ fn chatgpt_detail_pane_hides_api_key_fields_and_routes_actions() {
         handle_key_event(key(KeyCode::Down), &mut state),
         ControllerEffect::None
     );
-    assert!(matches!(
-        handle_key_event(key(KeyCode::Right), &mut state),
-        ControllerEffect::UpdateChatGptReasoning { ref alias, .. } if alias == "chatgpt"
-    ));
+    use crate::config::ChatGptPlanSettingPatch as Patch;
+    use merry::providers::OpenAiServiceTier;
+    assert!(
+        matches!(handle_key_event(key(KeyCode::Right), &mut state), ControllerEffect::UpdateChatGptSetting { ref alias, change: Patch::ReasoningEffort(Some(_)) } if alias == "chatgpt")
+    );
+    assert!(
+        matches!(handle_key_event(key(KeyCode::Backspace), &mut state), ControllerEffect::UpdateChatGptSetting { ref alias, change: Patch::ReasoningEffort(None) } if alias == "chatgpt")
+    );
+    assert_eq!(
+        handle_key_event(key(KeyCode::Down), &mut state),
+        ControllerEffect::None
+    );
+    assert!(
+        matches!(handle_key_event(key(KeyCode::Right), &mut state), ControllerEffect::UpdateChatGptSetting { ref alias, change: Patch::ServiceTier(Some(OpenAiServiceTier::Ultrafast)) } if alias == "chatgpt")
+    );
+    assert!(
+        matches!(handle_key_event(key(KeyCode::Backspace), &mut state), ControllerEffect::UpdateChatGptSetting { ref alias, change: Patch::ServiceTier(None) } if alias == "chatgpt")
+    );
 }
 
 #[cfg(feature = "chatgpt-siwc")]

@@ -1,4 +1,7 @@
-use crate::{OpenAiProtocol, OpenAiProviderConfig, OpenAiProviderError, render::ResponsesWireMode};
+use crate::{
+    OpenAiProtocol, OpenAiProviderConfig, OpenAiProviderError, OpenAiServiceTier,
+    render::ResponsesWireMode,
+};
 use merry_llm::{
     ModelError, ModelRequest, ModelStreamContext, provider_support::PROVIDER_USER_AGENT,
 };
@@ -10,6 +13,7 @@ const SSE_ACCEPT_HEADER_VALUE: &str = "text/event-stream";
 const USER_AGENT_HEADER: &str = "User-Agent";
 const OPENAI_ORGANIZATION_HEADER: &str = "OpenAI-Organization";
 const OPENAI_PROJECT_HEADER: &str = "OpenAI-Project";
+const OPENAI_SERVICE_TIER_HEADER: &str = "OpenAI-Service-Tier";
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct OpenAiHttpRequest {
@@ -64,6 +68,17 @@ pub(super) fn request_headers(
             value: project.to_owned(),
         });
     }
+    // OpenAI's Responses API requires `OpenAI-Service-Tier`, when present, to
+    // match the JSON body `service_tier` field (both standard Responses and
+    // ChatGPT Plan). Chat Completions does not use this header.
+    if config.protocol() == OpenAiProtocol::Responses
+        && let Some(service_tier) = config.service_tier().map(OpenAiServiceTier::as_str)
+    {
+        headers.push(OpenAiHttpHeader {
+            name: OPENAI_SERVICE_TIER_HEADER,
+            value: service_tier.to_owned(),
+        });
+    }
 
     headers
 }
@@ -87,6 +102,7 @@ pub(super) fn build_openai_http_request(
                 context
                     .prompt_cache_key()
                     .map(merry_core::SessionId::as_str),
+                config.service_tier(),
                 wire_mode,
             )?,
         ),
@@ -97,6 +113,7 @@ pub(super) fn build_openai_http_request(
                 crate::chat_completions::render::ReasoningReplay::from_capabilities(
                     config.capabilities(),
                 ),
+                config.service_tier(),
             )?,
         ),
     };

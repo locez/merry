@@ -2,7 +2,7 @@ use super::model_request;
 use crate::provider::request::{
     build_and_trace_openai_http_request, build_openai_http_request, trace_openai_request_metadata,
 };
-use crate::{OpenAiProtocol, OpenAiProviderConfig};
+use crate::{OpenAiProtocol, OpenAiProvider, OpenAiProviderConfig, OpenAiServiceTier};
 use merry_core::SessionId;
 use merry_llm::{GenerationConfig, ModelContent, ModelMessage, ModelMessageRole, ModelName};
 use merry_llm::{ModelProvider, ModelRequest, ModelStreamContext};
@@ -171,6 +171,7 @@ fn builds_responses_http_request_without_network() {
     );
     assert_eq!(request.header("OpenAI-Organization"), Some("org-test"));
     assert_eq!(request.header("OpenAI-Project"), Some("proj-test"));
+    assert_eq!(request.header("OpenAI-Service-Tier"), None);
     assert_eq!(request.body["model"], "debug-model");
     assert_eq!(request.body["stream"], true);
     assert_eq!(request.body["store"], false);
@@ -214,6 +215,35 @@ fn builds_chat_completions_http_request_without_responses_state() {
     assert_eq!(request.body["stream_options"]["include_usage"], true);
     assert!(request.body.get("store").is_none());
     assert!(request.body.get("prompt_cache_key").is_none());
+}
+
+#[test]
+fn responses_http_request_sets_tier_header_chat_omits_and_trait_switches_tier() {
+    let (req, ctx) = (model_request(), ModelStreamContext::default());
+    let base = || OpenAiProviderConfig::new("sk-test").unwrap();
+    let r = base()
+        .with_service_tier(Some(OpenAiServiceTier::Ultrafast))
+        .unwrap();
+    let rh = build_openai_http_request(&r, "sk-test", &req, &ctx).unwrap();
+    assert_eq!(rh.body["service_tier"], "ultrafast");
+    assert_eq!(rh.header("OpenAI-Service-Tier"), Some("ultrafast"));
+
+    let c = base()
+        .with_protocol(OpenAiProtocol::ChatCompletions)
+        .unwrap();
+    let c = c.with_service_tier(Some(OpenAiServiceTier::Fast)).unwrap();
+    let ch = build_openai_http_request(&c, "sk-test", &req, &ctx).unwrap();
+    assert_eq!(ch.body["service_tier"], "fast");
+    assert_eq!(ch.header("OpenAI-Service-Tier"), None);
+
+    let p = OpenAiProvider::new(base()).unwrap();
+    assert_eq!(p.tier_spec(), Some(OpenAiProtocol::Responses.tier_spec()));
+    assert_eq!(p.active_tier(), None);
+    let fast = p.with_tier(Some("fast")).unwrap();
+    assert_eq!(fast.active_tier(), Some("fast"));
+    assert_eq!(fast.with_tier(None).unwrap().active_tier(), None);
+    let err = p.with_tier(Some("standard")).err().unwrap();
+    assert_eq!(err.kind(), merry_llm::ProviderErrorKind::InvalidRequest);
 }
 
 #[test]

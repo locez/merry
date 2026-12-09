@@ -26,6 +26,25 @@ def _paths(value: Sequence[PathInput], label: str) -> tuple[Path, ...]:
     return tuple(Path(path) for path in value)
 
 
+class OpenAIServiceTier(StrEnum):
+    """OpenAI / OpenAI-compatible request processing tier."""
+
+    ULTRAFAST = "ultrafast"
+    FAST = "fast"
+    PRIORITY = "priority"
+    FLEX = "flex"
+    DEFAULT = "default"
+    AUTO = "auto"
+    SCALE = "scale"
+
+
+class AnthropicSpeed(StrEnum):
+    """Anthropic Messages API speed mode."""
+
+    FAST = "fast"
+    STANDARD = "standard"
+
+
 @dataclass(frozen=True, slots=True, repr=False)
 class OpenAICompatible:
     """OpenAI Responses or Chat Completions compatible provider settings."""
@@ -35,6 +54,7 @@ class OpenAICompatible:
     base_url: str | None = None
     protocol: Literal["responses", "chat_completions"] = "responses"
     context_window_tokens: int | None = None
+    service_tier: OpenAIServiceTier | None = None
 
     def __post_init__(self) -> None:
         require_text("api_key", self.api_key)
@@ -45,6 +65,15 @@ class OpenAICompatible:
             raise ValueError("protocol must be 'responses' or 'chat_completions'")
         if self.context_window_tokens is not None:
             require_positive_int("context_window_tokens", self.context_window_tokens)
+        if self.service_tier is not None and not isinstance(
+            self.service_tier, OpenAIServiceTier
+        ):
+            raise TypeError("service_tier must be an OpenAIServiceTier value or None")
+        if (
+            self.protocol == "chat_completions"
+            and self.service_tier is OpenAIServiceTier.ULTRAFAST
+        ):
+            raise ValueError("service_tier='ultrafast' requires protocol='responses'")
 
     def __repr__(self) -> str:
         base_url = None if self.base_url is None else "<configured>"
@@ -52,7 +81,8 @@ class OpenAICompatible:
             "OpenAICompatible(api_key='<redacted>', "
             f"model={self.model!r}, base_url={base_url!r}, "
             f"protocol={self.protocol!r}, "
-            f"context_window_tokens={self.context_window_tokens!r})"
+            f"context_window_tokens={self.context_window_tokens!r}, "
+            f"service_tier={self.service_tier!r})"
         )
 
 
@@ -64,6 +94,7 @@ class Anthropic:
     model: str
     base_url: str | None = None
     context_window_tokens: int | None = None
+    speed: AnthropicSpeed | None = None
 
     def __post_init__(self) -> None:
         require_text("api_key", self.api_key)
@@ -72,13 +103,16 @@ class Anthropic:
             require_text("base_url", self.base_url)
         if self.context_window_tokens is not None:
             require_positive_int("context_window_tokens", self.context_window_tokens)
+        if self.speed is not None and not isinstance(self.speed, AnthropicSpeed):
+            raise TypeError("speed must be an AnthropicSpeed value or None")
 
     def __repr__(self) -> str:
         base_url = None if self.base_url is None else "<configured>"
         return (
             "Anthropic(api_key='<redacted>', "
             f"model={self.model!r}, base_url={base_url!r}, "
-            f"context_window_tokens={self.context_window_tokens!r})"
+            f"context_window_tokens={self.context_window_tokens!r}, "
+            f"speed={self.speed!r})"
         )
 
 
@@ -158,18 +192,6 @@ class ParallelToolCalls(StrEnum):
     DISABLED = "disabled"
 
 
-class ServiceTier(StrEnum):
-    """Provider service tier selecting request processing priority and pricing."""
-
-    ULTRAFAST = "ultrafast"
-    AUTO = "auto"
-    DEFAULT = "default"
-    FAST = "fast"
-    FLEX = "flex"
-    PRIORITY = "priority"
-    SCALE = "scale"
-
-
 @dataclass(frozen=True, slots=True)
 class GenerationConfig:
     """Provider-neutral model generation controls."""
@@ -177,7 +199,6 @@ class GenerationConfig:
     max_output_tokens: int | None = None
     parallel_tool_calls: ParallelToolCalls = ParallelToolCalls.AUTO
     reasoning_effort: str | None = None
-    service_tier: ServiceTier | None = None
 
     def __post_init__(self) -> None:
         if self.max_output_tokens is not None:
@@ -186,10 +207,6 @@ class GenerationConfig:
             raise TypeError("parallel_tool_calls must be a ParallelToolCalls value")
         if self.reasoning_effort is not None:
             require_text("reasoning_effort", self.reasoning_effort)
-        if self.service_tier is not None and not isinstance(
-            self.service_tier, ServiceTier
-        ):
-            raise TypeError("service_tier must be a ServiceTier value or None")
 
 
 @dataclass(frozen=True, slots=True)
@@ -425,6 +442,9 @@ def provider_to_wire(provider: Provider) -> JsonObject:
             "base_url": provider.base_url,
             "protocol": provider.protocol,
             "context_window_tokens": provider.context_window_tokens,
+            "service_tier": None
+            if provider.service_tier is None
+            else provider.service_tier.value,
         }
     if isinstance(provider, Anthropic):
         return {
@@ -433,6 +453,7 @@ def provider_to_wire(provider: Provider) -> JsonObject:
             "model": provider.model,
             "base_url": provider.base_url,
             "context_window_tokens": provider.context_window_tokens,
+            "speed": None if provider.speed is None else provider.speed.value,
         }
     raise TypeError("provider must be OpenAICompatible or Anthropic")
 

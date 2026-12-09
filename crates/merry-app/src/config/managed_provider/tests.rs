@@ -255,7 +255,25 @@ async fn upsert_chatgpt_plan_respects_existing_model_conflicts_and_readonly_file
             .expect("initial upsert"),
         UpsertChatGptPlanOutcome::Written
     );
-    // 2. Re-login preserves already-configured default_model.
+    // 2. Patching individual settings preserves sibling fields and re-login upsert preserves them.
+    use ChatGptPlanSettingPatch as Patch;
+    for patch in [
+        Patch::ReasoningEffort(Some(ReasoningEffort::new("high").unwrap())),
+        Patch::ServiceTier(Some(OpenAiServiceTier::Ultrafast)),
+        Patch::ReasoningEffort(Some(ReasoningEffort::new("medium").unwrap())),
+    ] {
+        store
+            .patch_chatgpt_plan_setting(&alias, patch)
+            .await
+            .unwrap();
+    }
+    let flex = Patch::ServiceTier(Some(OpenAiServiceTier::Flex));
+    assert!(
+        store
+            .patch_chatgpt_plan_setting(&alias, flex)
+            .await
+            .is_err()
+    );
     assert_eq!(
         store
             .upsert_chatgpt_plan(&alias, "ChatGPT", Some(&second_model), None)
@@ -272,6 +290,11 @@ async fn upsert_chatgpt_plan_respects_existing_model_conflicts_and_readonly_file
         profile.default_model().map(ModelName::as_str),
         Some("gpt-5.4")
     );
+    assert_eq!(
+        profile.reasoning_effort().map(ReasoningEffort::as_str),
+        Some("medium")
+    );
+    assert_eq!(profile.tier(), Some("ultrafast"));
 
     // 3. Read-only `providers.toml` with compatible `chatgpt-plan` returns ReadOnlyExisting.
     let providers_file = paths.managed_providers_file();

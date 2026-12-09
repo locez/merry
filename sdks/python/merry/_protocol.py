@@ -11,7 +11,6 @@ from ._compaction import CompactionOutcome, CompactionPolicy
 from ._config import (
     GenerationConfig,
     ParallelToolCalls,
-    ServiceTier,
 )
 from ._errors import MerryErrorInfo, MerryInternalError, output_decode_error
 from ._event_parser import parse_event
@@ -487,13 +486,10 @@ def _parse_generation_config(value: object) -> GenerationConfig:
     )
     reasoning_raw = data.get("reasoning_effort")
     reasoning = _optional_string(reasoning_raw, "reasoning_effort")
-    tier_raw = data.get("service_tier")
-    tier = ServiceTier(tier_raw) if isinstance(tier_raw, str) else None
     return GenerationConfig(
         max_output_tokens=max_output,
         parallel_tool_calls=parallel,
         reasoning_effort=reasoning,
-        service_tier=tier,
     )
 
 

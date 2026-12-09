@@ -432,7 +432,6 @@ struct NativeGenerationConfig {
     max_output_tokens: Option<u64>,
     parallel_tool_calls: Option<String>,
     reasoning_effort: Option<String>,
-    service_tier: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -491,6 +490,7 @@ enum NativeProviderConfig {
         model: String,
         base_url: Option<String>,
         protocol: Option<String>,
+        service_tier: Option<String>,
         context_window_tokens: Option<u64>,
         proxy_policy: Option<NativeProxyPolicy>,
     },
@@ -498,6 +498,7 @@ enum NativeProviderConfig {
         api_key: String,
         model: String,
         base_url: Option<String>,
+        speed: Option<String>,
         context_window_tokens: Option<u64>,
         proxy_policy: Option<NativeProxyPolicy>,
     },
@@ -581,6 +582,46 @@ fn build_compaction_config(wire: NativeCompactionConfig) -> Result<CompactionCon
     })
 }
 
+#[cfg(feature = "openai-compatible")]
+fn finish_openai_provider(
+    mut cfg: crate::providers::OpenAiProviderConfig,
+    model: &str,
+    base_url: Option<&str>,
+    service_tier: Option<&str>,
+    context_window_tokens: Option<u64>,
+    proxy_policy: Option<&HttpProxyPolicy>,
+) -> Result<ConfiguredModelProvider, BindingProviderBuildError> {
+    if let Some(url) = base_url {
+        cfg = cfg
+            .with_base_url(url)
+            .map_err(|e| BindingProviderBuildError::Provider(e.to_string()))?;
+    }
+    if let Some(tier) = service_tier {
+        let parsed = crate::providers::OpenAiServiceTier::new(tier)
+            .map_err(|e| BindingProviderBuildError::Config(e.to_string()))?;
+        cfg = cfg
+            .with_service_tier(Some(parsed))
+            .map_err(|e| BindingProviderBuildError::Config(e.to_string()))?;
+    }
+    if let Some(tokens) = context_window_tokens {
+        let nz = NonZeroU64::new(tokens).ok_or_else(|| {
+            BindingProviderBuildError::Config(
+                "context_window_tokens must be greater than zero".to_owned(),
+            )
+        })?;
+        cfg = cfg.with_context_window_tokens(nz);
+    }
+    if let Some(policy) = proxy_policy {
+        cfg = cfg.with_proxy_policy(policy.clone());
+    }
+    crate::providers::openai_compatible()
+        .provider_config(cfg)
+        .model_name(model)
+        .map_err(|e| BindingProviderBuildError::Provider(e.to_string()))?
+        .build()
+        .map_err(|e| BindingProviderBuildError::Provider(e.to_string()))
+}
+
 /// Builds an OpenAI-compatible [`ConfiguredModelProvider`], failing closed when
 /// the `openai-compatible` feature is disabled.
 #[cfg(feature = "openai-compatible")]
@@ -589,18 +630,14 @@ pub fn build_openai_compatible_provider(
     model: &str,
     base_url: Option<&str>,
     protocol: Option<&str>,
+    service_tier: Option<&str>,
     context_window_tokens: Option<u64>,
     proxy_policy: Option<&HttpProxyPolicy>,
 ) -> Result<ConfiguredModelProvider, BindingProviderBuildError> {
     use crate::providers::{OpenAiProtocol, OpenAiProviderConfig};
 
-    let mut provider_config = OpenAiProviderConfig::new(api_key)
-        .map_err(|error| BindingProviderBuildError::Provider(error.to_string()))?;
-    if let Some(base_url) = base_url {
-        provider_config = provider_config
-            .with_base_url(base_url)
-            .map_err(|error| BindingProviderBuildError::Provider(error.to_string()))?;
-    }
+    let mut cfg = OpenAiProviderConfig::new(api_key)
+        .map_err(|e| BindingProviderBuildError::Provider(e.to_string()))?;
     if let Some(protocol) = protocol {
         let parsed = match protocol {
             "responses" => OpenAiProtocol::Responses,
@@ -611,27 +648,18 @@ pub fn build_openai_compatible_provider(
                 )));
             }
         };
-        provider_config = provider_config
+        cfg = cfg
             .with_protocol(parsed)
-            .map_err(|error| BindingProviderBuildError::Provider(error.to_string()))?;
+            .map_err(|e| BindingProviderBuildError::Provider(e.to_string()))?;
     }
-    if let Some(tokens) = context_window_tokens {
-        let tokens = NonZeroU64::new(tokens).ok_or_else(|| {
-            BindingProviderBuildError::Config(
-                "context_window_tokens must be greater than zero".to_owned(),
-            )
-        })?;
-        provider_config = provider_config.with_context_window_tokens(tokens);
-    }
-    if let Some(proxy_policy) = proxy_policy {
-        provider_config = provider_config.with_proxy_policy(proxy_policy.clone());
-    }
-    crate::providers::openai_compatible()
-        .provider_config(provider_config)
-        .model_name(model)
-        .map_err(|error| BindingProviderBuildError::Provider(error.to_string()))?
-        .build()
-        .map_err(|error| BindingProviderBuildError::Provider(error.to_string()))
+    finish_openai_provider(
+        cfg,
+        model,
+        base_url,
+        service_tier,
+        context_window_tokens,
+        proxy_policy,
+    )
 }
 
 /// Fail-closed stub when the `openai-compatible` feature is disabled.
@@ -641,6 +669,7 @@ pub fn build_openai_compatible_provider(
     _model: &str,
     _base_url: Option<&str>,
     _protocol: Option<&str>,
+    _service_tier: Option<&str>,
     _context_window_tokens: Option<u64>,
     _proxy_policy: Option<&HttpProxyPolicy>,
 ) -> Result<ConfiguredModelProvider, BindingProviderBuildError> {
@@ -657,35 +686,20 @@ pub fn build_chatgpt_plan_provider(
     token_provider: std::sync::Arc<dyn crate::BearerTokenProvider>,
     model: &str,
     base_url: Option<&str>,
+    service_tier: Option<&str>,
     context_window_tokens: Option<u64>,
     proxy_policy: Option<&HttpProxyPolicy>,
 ) -> Result<ConfiguredModelProvider, BindingProviderBuildError> {
-    use crate::providers::OpenAiProviderConfig;
-
-    let mut provider_config = OpenAiProviderConfig::chatgpt_plan(token_provider)
-        .map_err(|error| BindingProviderBuildError::Provider(error.to_string()))?;
-    if let Some(base_url) = base_url {
-        provider_config = provider_config
-            .with_base_url(base_url)
-            .map_err(|error| BindingProviderBuildError::Provider(error.to_string()))?;
-    }
-    if let Some(tokens) = context_window_tokens {
-        let tokens = NonZeroU64::new(tokens).ok_or_else(|| {
-            BindingProviderBuildError::Config(
-                "context_window_tokens must be greater than zero".to_owned(),
-            )
-        })?;
-        provider_config = provider_config.with_context_window_tokens(tokens);
-    }
-    if let Some(proxy_policy) = proxy_policy {
-        provider_config = provider_config.with_proxy_policy(proxy_policy.clone());
-    }
-    crate::providers::openai_compatible()
-        .provider_config(provider_config)
-        .model_name(model)
-        .map_err(|error| BindingProviderBuildError::Provider(error.to_string()))?
-        .build()
-        .map_err(|error| BindingProviderBuildError::Provider(error.to_string()))
+    let cfg = crate::providers::OpenAiProviderConfig::chatgpt_plan(token_provider)
+        .map_err(|e| BindingProviderBuildError::Provider(e.to_string()))?;
+    finish_openai_provider(
+        cfg,
+        model,
+        base_url,
+        service_tier,
+        context_window_tokens,
+        proxy_policy,
+    )
 }
 
 /// Fail-closed stub when the `openai-compatible` feature is disabled.
@@ -694,6 +708,7 @@ pub fn build_chatgpt_plan_provider(
     _token_provider: std::sync::Arc<dyn crate::BearerTokenProvider>,
     _model: &str,
     _base_url: Option<&str>,
+    _service_tier: Option<&str>,
     _context_window_tokens: Option<u64>,
     _proxy_policy: Option<&HttpProxyPolicy>,
 ) -> Result<ConfiguredModelProvider, BindingProviderBuildError> {
@@ -710,10 +725,11 @@ pub fn build_anthropic_provider(
     api_key: &str,
     model: &str,
     base_url: Option<&str>,
+    speed: Option<&str>,
     context_window_tokens: Option<u64>,
     proxy_policy: Option<&HttpProxyPolicy>,
 ) -> Result<ConfiguredModelProvider, BindingProviderBuildError> {
-    use crate::providers::AnthropicProviderConfig;
+    use crate::providers::{AnthropicProviderConfig, AnthropicSpeed};
 
     let mut provider_config = AnthropicProviderConfig::new(api_key)
         .map_err(|error| BindingProviderBuildError::Provider(error.to_string()))?;
@@ -721,6 +737,11 @@ pub fn build_anthropic_provider(
         provider_config = provider_config
             .with_base_url(base_url)
             .map_err(|error| BindingProviderBuildError::Provider(error.to_string()))?;
+    }
+    if let Some(speed) = speed {
+        let parsed = AnthropicSpeed::new(speed)
+            .map_err(|error| BindingProviderBuildError::Config(error.to_string()))?;
+        provider_config = provider_config.with_speed(Some(parsed));
     }
     if let Some(tokens) = context_window_tokens {
         let tokens = NonZeroU64::new(tokens).ok_or_else(|| {
@@ -747,6 +768,7 @@ pub fn build_anthropic_provider(
     _api_key: &str,
     _model: &str,
     _base_url: Option<&str>,
+    _speed: Option<&str>,
     _context_window_tokens: Option<u64>,
     _proxy_policy: Option<&HttpProxyPolicy>,
 ) -> Result<ConfiguredModelProvider, BindingProviderBuildError> {
@@ -765,6 +787,7 @@ fn build_provider_from_wire(
             model,
             base_url,
             protocol,
+            service_tier,
             context_window_tokens,
             proxy_policy,
         } => {
@@ -776,6 +799,7 @@ fn build_provider_from_wire(
                 &model,
                 base_url.as_deref(),
                 protocol.as_deref(),
+                service_tier.as_deref(),
                 context_window_tokens,
                 proxy_policy.as_ref(),
             )
@@ -784,6 +808,7 @@ fn build_provider_from_wire(
             api_key,
             model,
             base_url,
+            speed,
             context_window_tokens,
             proxy_policy,
         } => {
@@ -794,6 +819,7 @@ fn build_provider_from_wire(
                 &api_key,
                 &model,
                 base_url.as_deref(),
+                speed.as_deref(),
                 context_window_tokens,
                 proxy_policy.as_ref(),
             )
@@ -829,7 +855,6 @@ pub fn parse_interactive_settings_update(
             generation.max_output_tokens,
             generation.parallel_tool_calls.as_deref(),
             generation.reasoning_effort.as_deref(),
-            generation.service_tier.as_deref(),
         )
         .map_err(BindingProviderBuildError::Config)?;
         update = update.with_generation_config(config);

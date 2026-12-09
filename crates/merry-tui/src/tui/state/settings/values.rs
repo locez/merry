@@ -2,13 +2,12 @@
 
 use super::TuiState;
 use crate::{
-    config::{BrandMarkMode, ConfiguredProviderKind},
+    config::BrandMarkMode,
     tui::{
         overlay::SettingItem,
         preferences::{CompactionStrategy, SubagentLimitBehaviorPref},
     },
 };
-use merry::providers::ServiceTier;
 
 impl TuiState {
     pub(crate) fn setting_value(&self, item: SettingItem) -> String {
@@ -105,19 +104,16 @@ impl TuiState {
                 format!("{value} ▸")
             }
             SettingItem::ServiceTier => {
+                let Some(spec) = self.active_tier_spec() else {
+                    return "N/A".to_owned();
+                };
                 let provider = self.current_provider_alias();
-                match self.settings_defaults.provider_kind(provider) {
-                    Some(ConfiguredProviderKind::Anthropic) => "N/A (Anthropic)".to_owned(),
-                    Some(ConfiguredProviderKind::ChatGptPlan) => "N/A (ChatGPT plan)".to_owned(),
-                    _ => inherited_value(
-                        provider
-                            .and_then(|p| self.preferences.service_tier_for_provider(p))
-                            .map(ServiceTier::as_str),
-                        self.settings_defaults
-                            .service_tier_for_provider(provider)
-                            .map(ServiceTier::as_str),
-                    ),
-                }
+                let pref = provider.and_then(|p| {
+                    let kind = self.tier_kind_for_provider(p, spec)?;
+                    let proto = self.settings_defaults.provider_protocol(Some(p));
+                    self.preferences.tier_for_provider(p, kind, proto)
+                });
+                inherited_value(pref, self.settings_defaults.tier_for_provider(provider))
             }
             SettingItem::ManageProviders => "Manage ▸".to_owned(),
             SettingItem::ContextWindow => self

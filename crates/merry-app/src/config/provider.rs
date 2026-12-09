@@ -2,9 +2,9 @@ use super::{
     ConfigError, MerryConfig, default_true, managed_provider::ProviderAlias,
     resolve_provider_api_key_file_path,
 };
-use merry::providers::OpenAiProtocol;
 use merry::providers::{
-    ModelName, ModelRetryPolicy, ModelRetryPolicyError, ReasoningEffort, ServiceTier,
+    AnthropicProviderConfig, AnthropicSpeed, ModelName, ModelRetryPolicy, ModelRetryPolicyError,
+    OpenAiProtocol, OpenAiProviderConfig, OpenAiServiceTier, ProviderTierSpec, ReasoningEffort,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -60,20 +60,17 @@ impl MerryConfig {
             &format!("providers.{alias}.reasoning_effort"),
             provider.reasoning_effort.as_deref(),
         )?;
-        let service_tier =
-            parse_provider_service_tier(alias.as_str(), provider.service_tier.as_deref())?;
         let protocol = match kind {
             ConfiguredProviderKind::OpenAiCompatible => Some(provider.protocol.unwrap_or_default()),
             ConfiguredProviderKind::Anthropic | ConfiguredProviderKind::ChatGptPlan => None,
         };
-        if let Some(service_tier) = service_tier {
-            validate_service_tier_support(
-                &format!("providers.{alias}.service_tier"),
-                service_tier,
-                kind,
-                protocol,
-            )?;
-        }
+        let tier = parse_tier_pair(
+            &format!("providers.{alias}"),
+            kind,
+            protocol,
+            provider.service_tier.as_deref(),
+            provider.speed.as_deref(),
+        )?;
 
         Ok(ConfiguredProviderProfile {
             alias,
@@ -82,7 +79,7 @@ impl MerryConfig {
             kind,
             protocol,
             reasoning_effort,
-            service_tier,
+            tier,
         })
     }
 
@@ -116,40 +113,28 @@ impl MerryConfig {
         }
     }
 
-    pub fn provider_service_tier(&self, alias: &str) -> Result<Option<ServiceTier>, ConfigError> {
-        Ok(self.provider_profile(alias)?.service_tier())
-    }
-
-    pub fn effective_provider_service_tier(
+    pub fn effective_provider_tier(
         &self,
         alias: &str,
-    ) -> Result<Option<ServiceTier>, ConfigError> {
-        let default_service_tier = self
+    ) -> Result<Option<&'static str>, ConfigError> {
+        let profile = self.provider_profile(alias)?;
+        let default = self
             .raw
             .providers
             .as_ref()
             .and_then(|providers| providers.default.as_ref())
-            .filter(|default| default.provider == alias)
-            .and_then(|default| default.service_tier.as_deref())
-            .map(ServiceTier::new)
-            .transpose()
-            .map_err(|error| {
-                ConfigError::Invalid(format!(
-                    "providers.default.service_tier is invalid: {error}"
-                ))
-            })?;
-
-        let Some(service_tier) = default_service_tier else {
-            return self.provider_service_tier(alias);
+            .filter(|default| default.provider == alias);
+        let Some(default) = default else {
+            return Ok(profile.tier());
         };
-        let profile = self.provider_profile(alias)?;
-        validate_service_tier_support(
-            "providers.default.service_tier",
-            service_tier,
+        Ok(parse_tier_pair(
+            "providers.default",
             profile.kind(),
             profile.protocol(),
-        )?;
-        Ok(Some(service_tier))
+            default.service_tier.as_deref(),
+            default.speed.as_deref(),
+        )?
+        .or_else(|| profile.tier()))
     }
 
     pub fn validate_provider_settings_if_present(&self) -> Result<(), ConfigError> {
@@ -177,14 +162,16 @@ impl MerryConfig {
             .default
             .as_ref()
             .ok_or_else(|| ConfigError::Invalid("[providers.default] is required".to_owned()))?;
-        let provider = self.provider_by_alias(&default.provider)?;
+        let tier = self.effective_provider_tier(&default.provider)?;
+        let provider = self
+            .provider_by_alias(&default.provider)?
+            .with_tier("providers.default", tier)?;
         let reasoning_effort = self.effective_provider_reasoning_effort(&default.provider)?;
-        let service_tier = self.effective_provider_service_tier(&default.provider)?;
         Ok(EffectiveDefaultProviderConfig {
             alias: default.provider.clone(),
             model: default.model.clone(),
             reasoning_effort,
-            service_tier,
+            tier,
             provider,
         })
     }
@@ -215,71 +202,59 @@ impl MerryConfig {
             provider.reasoning_effort.as_deref(),
         )?;
         let protocol = provider.protocol.unwrap_or_default();
-        match kind {
+        let effective = match kind {
             "openai-compatible" => {
-                let service_tier =
-                    parse_provider_service_tier(alias, provider.service_tier.as_deref())?;
                 let api_key_file =
                     resolve_api_key_file_path(alias, provider, &self.providers_dir, &self.home)?;
-                if let Some(service_tier) = service_tier {
-                    validate_service_tier_support(
-                        &format!("providers.{alias}.service_tier"),
-                        service_tier,
-                        ConfiguredProviderKind::OpenAiCompatible,
-                        Some(protocol),
-                    )?;
-                }
-                Ok(EffectiveProviderConfig::OpenAiCompatible(
-                    EffectiveOpenAiProviderConfig {
-                        model: None,
-                        reasoning_effort,
-                        service_tier,
-                        alias: alias.to_owned(),
-                        protocol,
-                        base_url: provider.base_url.clone(),
-                        api_key: ApiKeySource::File(api_key_file),
-                    },
-                ))
+                EffectiveProviderConfig::OpenAiCompatible(EffectiveOpenAiProviderConfig {
+                    model: None,
+                    reasoning_effort,
+                    service_tier: None,
+                    alias: alias.to_owned(),
+                    protocol,
+                    base_url: provider.base_url.clone(),
+                    api_key: ApiKeySource::File(api_key_file),
+                })
             }
             "anthropic" => {
-                let service_tier =
-                    parse_provider_service_tier(alias, provider.service_tier.as_deref())?;
                 let api_key_file =
                     resolve_api_key_file_path(alias, provider, &self.providers_dir, &self.home)?;
-                if let Some(service_tier) = service_tier {
-                    validate_service_tier_support(
-                        &format!("providers.{alias}.service_tier"),
-                        service_tier,
-                        ConfiguredProviderKind::Anthropic,
-                        None,
-                    )?;
-                }
-                Ok(EffectiveProviderConfig::Anthropic(
-                    EffectiveAnthropicProviderConfig {
-                        alias: alias.to_owned(),
-                        reasoning_effort,
-                        base_url: provider.base_url.clone(),
-                        api_version: provider.api_version.clone(),
-                        default_max_output_tokens: provider.default_max_output_tokens,
-                        api_key: ApiKeySource::File(api_key_file),
-                    },
-                ))
+                EffectiveProviderConfig::Anthropic(EffectiveAnthropicProviderConfig {
+                    alias: alias.to_owned(),
+                    reasoning_effort,
+                    speed: None,
+                    base_url: provider.base_url.clone(),
+                    api_version: provider.api_version.clone(),
+                    default_max_output_tokens: provider.default_max_output_tokens,
+                    api_key: ApiKeySource::File(api_key_file),
+                })
             }
             "chatgpt-plan" => {
                 validate_chatgpt_plan_fields(alias, provider)?;
-                Ok(EffectiveProviderConfig::ChatGptPlan(
-                    EffectiveChatGptPlanProviderConfig {
-                        alias: alias.to_owned(),
-                        reasoning_effort,
-                        base_url: provider.base_url.clone(),
-                        providers_dir: self.providers_dir.clone(),
-                    },
-                ))
+                EffectiveProviderConfig::ChatGptPlan(EffectiveChatGptPlanProviderConfig {
+                    alias: alias.to_owned(),
+                    reasoning_effort,
+                    service_tier: None,
+                    base_url: provider.base_url.clone(),
+                    providers_dir: self.providers_dir.clone(),
+                })
             }
-            other => Err(ConfigError::Invalid(format!(
-                "unsupported provider type {other:?} for [providers.{alias}]"
-            ))),
-        }
+            other => {
+                return Err(ConfigError::Invalid(format!(
+                    "unsupported provider type {other:?} for [providers.{alias}]"
+                )));
+            }
+        };
+        let (k, p) = effective.kind_and_protocol();
+        let prefix = format!("providers.{alias}");
+        let tier = parse_tier_pair(
+            &prefix,
+            k,
+            p,
+            provider.service_tier.as_deref(),
+            provider.speed.as_deref(),
+        )?;
+        effective.with_tier(&prefix, tier)
     }
 
     pub(super) fn validate_provider_alias(&self, alias: &str) -> Result<(), ConfigError> {
@@ -335,42 +310,75 @@ pub(super) fn parse_reasoning_effort(
         .map_err(|error| ConfigError::Invalid(format!("{field} is invalid: {error}")))
 }
 
-fn parse_provider_service_tier(
-    alias: &str,
-    value: Option<&str>,
-) -> Result<Option<ServiceTier>, ConfigError> {
-    value.map(ServiceTier::new).transpose().map_err(|error| {
-        ConfigError::Invalid(format!(
-            "providers.{alias}.service_tier is invalid: {error}"
-        ))
-    })
-}
-
-/// Rejects a configured service tier the selected provider cannot carry.
-///
-/// `location` names the setting in the user's config so the message points at
-/// the key that has to change, which differs between `[providers.default]` and
-/// `[providers.<alias>]`.
-pub fn validate_service_tier_support(
-    location: &str,
-    service_tier: ServiceTier,
+/// Returns the protocol-level tier/speed specification for a configured provider kind.
+#[must_use]
+pub fn provider_tier_spec(
     kind: ConfiguredProviderKind,
     protocol: Option<OpenAiProtocol>,
-) -> Result<(), ConfigError> {
-    if kind != ConfiguredProviderKind::OpenAiCompatible {
-        return Err(ConfigError::Invalid(format!(
-            "{location} is only supported for openai-compatible providers"
-        )));
+) -> ProviderTierSpec {
+    match kind {
+        ConfiguredProviderKind::OpenAiCompatible => protocol.unwrap_or_default().tier_spec(),
+        ConfiguredProviderKind::ChatGptPlan => OpenAiProviderConfig::chatgpt_plan_tier_spec(),
+        ConfiguredProviderKind::Anthropic => AnthropicProviderConfig::tier_spec(),
     }
-    if !protocol
-        .unwrap_or_default()
-        .supports_service_tier(service_tier)
+}
+
+/// Validates a tier/speed string against `kind`/`protocol` and returns its canonical option.
+pub(crate) fn parse_provider_tier(
+    location: &str,
+    kind: ConfiguredProviderKind,
+    protocol: Option<OpenAiProtocol>,
+    value: &str,
+) -> Result<&'static str, ConfigError> {
+    let spec = provider_tier_spec(kind, protocol);
+    if let Some(canonical) = spec.normalize(value) {
+        return Ok(canonical);
+    }
+    let msg = if kind == ConfiguredProviderKind::OpenAiCompatible
+        && protocol == Some(OpenAiProtocol::ChatCompletions)
+        && value == OpenAiServiceTier::Ultrafast.as_str()
     {
+        format!("{location} value \"ultrafast\" requires protocol = \"responses\"")
+    } else {
+        format!(
+            "{location} is invalid: {value:?} is not supported; expected one of {}",
+            spec.options.join(", ")
+        )
+    };
+    Err(ConfigError::Invalid(msg))
+}
+
+fn parse_tier_pair(
+    prefix: &str,
+    kind: ConfiguredProviderKind,
+    protocol: Option<OpenAiProtocol>,
+    service_tier: Option<&str>,
+    speed: Option<&str>,
+) -> Result<Option<&'static str>, ConfigError> {
+    if service_tier.is_some() && speed.is_some() {
         return Err(ConfigError::Invalid(format!(
-            "{location} value \"{service_tier}\" requires protocol = \"responses\""
+            "{prefix} cannot set both service_tier and speed"
         )));
     }
-    Ok(())
+    let (raw, bad_key, hint, field) = match kind {
+        ConfiguredProviderKind::Anthropic => (
+            speed,
+            service_tier.is_some(),
+            "service_tier is not supported for anthropic providers; use speed instead",
+            "speed",
+        ),
+        ConfiguredProviderKind::OpenAiCompatible | ConfiguredProviderKind::ChatGptPlan => (
+            service_tier,
+            speed.is_some(),
+            "speed is only supported for anthropic providers; use service_tier instead",
+            "service_tier",
+        ),
+    };
+    if bad_key {
+        return Err(ConfigError::Invalid(format!("{prefix}.{hint}")));
+    }
+    raw.map(|v| parse_provider_tier(&format!("{prefix}.{field}"), kind, protocol, v))
+        .transpose()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -378,7 +386,7 @@ pub struct EffectiveDefaultProviderConfig {
     pub alias: String,
     pub model: String,
     pub reasoning_effort: Option<ReasoningEffort>,
-    pub service_tier: Option<ServiceTier>,
+    pub tier: Option<&'static str>,
     pub provider: EffectiveProviderConfig,
 }
 
@@ -397,7 +405,7 @@ pub struct ConfiguredProviderProfile {
     kind: ConfiguredProviderKind,
     protocol: Option<OpenAiProtocol>,
     reasoning_effort: Option<ReasoningEffort>,
-    service_tier: Option<ServiceTier>,
+    tier: Option<&'static str>,
 }
 
 impl ConfiguredProviderProfile {
@@ -425,8 +433,14 @@ impl ConfiguredProviderProfile {
         self.reasoning_effort.as_ref()
     }
 
-    pub fn service_tier(&self) -> Option<ServiceTier> {
-        self.service_tier
+    #[must_use]
+    pub fn tier_spec(&self) -> ProviderTierSpec {
+        provider_tier_spec(self.kind, self.protocol)
+    }
+
+    #[must_use]
+    pub fn tier(&self) -> Option<&'static str> {
+        self.tier
     }
 }
 
@@ -487,10 +501,61 @@ pub enum EffectiveProviderConfig {
     ChatGptPlan(EffectiveChatGptPlanProviderConfig),
 }
 
+impl EffectiveProviderConfig {
+    fn kind_and_protocol(&self) -> (ConfiguredProviderKind, Option<OpenAiProtocol>) {
+        match self {
+            Self::OpenAiCompatible(c) => {
+                (ConfiguredProviderKind::OpenAiCompatible, Some(c.protocol))
+            }
+            Self::ChatGptPlan(_) => (ConfiguredProviderKind::ChatGptPlan, None),
+            Self::Anthropic(_) => (ConfiguredProviderKind::Anthropic, None),
+        }
+    }
+
+    pub(crate) fn tier(&self) -> Option<&'static str> {
+        match self {
+            Self::OpenAiCompatible(c) => c.service_tier.map(OpenAiServiceTier::as_str),
+            Self::ChatGptPlan(c) => c.service_tier.map(OpenAiServiceTier::as_str),
+            Self::Anthropic(c) => c.speed.map(AnthropicSpeed::as_str),
+        }
+    }
+
+    /// Returns a copy with its provider-owned tier / speed updated to `tier`.
+    pub fn with_tier(mut self, location: &str, tier: Option<&str>) -> Result<Self, ConfigError> {
+        let (kind, protocol) = self.kind_and_protocol();
+        let val = tier
+            .map(|v| parse_provider_tier(location, kind, protocol, v))
+            .transpose()?;
+        let err = |e: &dyn fmt::Display| ConfigError::Invalid(e.to_string());
+        match &mut self {
+            Self::OpenAiCompatible(c) => {
+                c.service_tier = val
+                    .map(OpenAiServiceTier::new)
+                    .transpose()
+                    .map_err(|e| err(&e))?;
+            }
+            Self::ChatGptPlan(c) => {
+                c.service_tier = val
+                    .map(OpenAiServiceTier::new)
+                    .transpose()
+                    .map_err(|e| err(&e))?;
+            }
+            Self::Anthropic(c) => {
+                c.speed = val
+                    .map(AnthropicSpeed::new)
+                    .transpose()
+                    .map_err(|e| err(&e))?;
+            }
+        }
+        Ok(self)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EffectiveChatGptPlanProviderConfig {
     pub alias: String,
     pub reasoning_effort: Option<ReasoningEffort>,
+    pub service_tier: Option<OpenAiServiceTier>,
     pub base_url: Option<String>,
     pub providers_dir: PathBuf,
 }
@@ -499,7 +564,7 @@ pub struct EffectiveChatGptPlanProviderConfig {
 pub struct EffectiveOpenAiProviderConfig {
     pub model: Option<String>,
     pub reasoning_effort: Option<ReasoningEffort>,
-    pub service_tier: Option<ServiceTier>,
+    pub service_tier: Option<OpenAiServiceTier>,
     pub alias: String,
     pub protocol: OpenAiProtocol,
     pub base_url: Option<String>,
@@ -510,6 +575,7 @@ pub struct EffectiveOpenAiProviderConfig {
 pub struct EffectiveAnthropicProviderConfig {
     pub alias: String,
     pub reasoning_effort: Option<ReasoningEffort>,
+    pub speed: Option<AnthropicSpeed>,
     pub base_url: Option<String>,
     pub api_version: Option<String>,
     pub default_max_output_tokens: Option<u64>,
@@ -552,6 +618,7 @@ pub(super) struct DefaultProviderToml {
     model: String,
     reasoning_effort: Option<String>,
     service_tier: Option<String>,
+    speed: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
@@ -562,6 +629,8 @@ pub(super) struct NamedProviderToml {
     pub(super) reasoning_effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) service_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) speed: Option<String>,
     #[serde(rename = "type")]
     pub(super) kind: Option<String>,
     pub(super) protocol: Option<OpenAiProtocol>,
@@ -578,7 +647,6 @@ fn validate_chatgpt_plan_fields(
     for (present, field) in [
         (provider.api_key_file.is_some(), "api_key_file"),
         (provider.protocol.is_some(), "protocol"),
-        (provider.service_tier.is_some(), "service_tier"),
         (provider.api_version.is_some(), "api_version"),
         (
             provider.default_max_output_tokens.is_some(),

@@ -2,7 +2,7 @@ use super::wire::{
     ChatContentPart, ChatImageUrl, ChatJsonSchema, ChatMessage, ChatRequest, ChatResponseFormat,
     ChatStreamOptions, ChatTool, ChatToolCall, ChatToolCallFunction, ChatToolFunction,
 };
-use crate::{OpenAiProtocol, OpenAiProviderError, image::png_data_url};
+use crate::{OpenAiProtocol, OpenAiProviderError, OpenAiServiceTier, image::png_data_url};
 use merry_llm::{
     ModelCapabilities, ModelContentPart, ModelInputItem, ModelMessageRole, ModelRequest,
     ModelResponseFormat, ModelToolResult,
@@ -29,6 +29,7 @@ impl ReasoningReplay {
 pub(crate) fn render_chat_request(
     request: &ModelRequest,
     reasoning_replay: ReasoningReplay,
+    service_tier: Option<OpenAiServiceTier>,
 ) -> Result<Value, OpenAiProviderError> {
     let messages = render_messages(request, reasoning_replay)?;
     let tools = request
@@ -62,16 +63,18 @@ pub(crate) fn render_chat_request(
             },
         },
     });
-    let service_tier = match request.generation().service_tier() {
+    let service_tier = match service_tier {
         Some(service_tier)
-            if !OpenAiProtocol::ChatCompletions.supports_service_tier(service_tier) =>
+            if !OpenAiProtocol::ChatCompletions
+                .tier_spec()
+                .supports(service_tier.as_str()) =>
         {
             return Err(OpenAiProviderError::invalid_request(format!(
                 "service_tier \"{service_tier}\" is not supported by the Chat Completions \
                  protocol; it requires the Responses protocol"
             )));
         }
-        service_tier => service_tier.map(|tier| tier.as_str()),
+        service_tier => service_tier.map(OpenAiServiceTier::as_str),
     };
     let has_tools = !tools.is_empty();
     let wire = ChatRequest {
@@ -327,8 +330,8 @@ mod tests {
         )
         .expect("valid request");
 
-        let rendered =
-            render_chat_request(&request, ReasoningReplay::Enabled).expect("request should render");
+        let rendered = render_chat_request(&request, ReasoningReplay::Enabled, None)
+            .expect("request should render");
         assert_eq!(rendered["stream"], true);
         assert_eq!(rendered["stream_options"]["include_usage"], true);
         assert_eq!(rendered["parallel_tool_calls"], true);
@@ -366,8 +369,8 @@ mod tests {
         )
         .expect("valid request");
 
-        let rendered =
-            render_chat_request(&request, ReasoningReplay::Enabled).expect("request should render");
+        let rendered = render_chat_request(&request, ReasoningReplay::Enabled, None)
+            .expect("request should render");
 
         assert_eq!(rendered["messages"][0]["role"], "assistant");
         assert_eq!(rendered["messages"][0]["content"], "Searching the notes");
@@ -397,8 +400,8 @@ mod tests {
         )
         .expect("valid request");
 
-        let rendered =
-            render_chat_request(&request, ReasoningReplay::Enabled).expect("request should render");
+        let rendered = render_chat_request(&request, ReasoningReplay::Enabled, None)
+            .expect("request should render");
 
         assert_eq!(rendered["messages"][0]["role"], "assistant");
         assert_eq!(rendered["messages"][0]["content"], json!(null));
@@ -432,7 +435,7 @@ mod tests {
         )
         .expect("valid request");
 
-        let rendered = render_chat_request(&request, ReasoningReplay::Disabled)
+        let rendered = render_chat_request(&request, ReasoningReplay::Disabled, None)
             .expect("request should render");
 
         assert_eq!(rendered["messages"][0]["role"], "assistant");
@@ -473,7 +476,7 @@ mod tests {
             0,
         )
         .expect("valid request");
-        assert!(render_chat_request(&consecutive, ReasoningReplay::Enabled).is_err());
+        assert!(render_chat_request(&consecutive, ReasoningReplay::Enabled, None).is_err());
 
         let before_user = ModelRequest::new_with_input_and_stable_prefix(
             ModelName::new("deepseek-reasoner").expect("valid model"),
@@ -483,7 +486,7 @@ mod tests {
             0,
         )
         .expect("valid request");
-        assert!(render_chat_request(&before_user, ReasoningReplay::Enabled).is_err());
+        assert!(render_chat_request(&before_user, ReasoningReplay::Enabled, None).is_err());
 
         let trailing = ModelRequest::new_with_input_and_stable_prefix(
             ModelName::new("deepseek-reasoner").expect("valid model"),
@@ -493,7 +496,7 @@ mod tests {
             0,
         )
         .expect("valid request");
-        assert!(render_chat_request(&trailing, ReasoningReplay::Enabled).is_err());
+        assert!(render_chat_request(&trailing, ReasoningReplay::Enabled, None).is_err());
     }
 
     #[test]
@@ -519,8 +522,8 @@ mod tests {
         )
         .expect("valid request");
 
-        let rendered =
-            render_chat_request(&request, ReasoningReplay::Enabled).expect("request should render");
+        let rendered = render_chat_request(&request, ReasoningReplay::Enabled, None)
+            .expect("request should render");
 
         assert_eq!(
             rendered["messages"][0]["content"],
@@ -560,8 +563,8 @@ mod tests {
         )
         .expect("valid request");
 
-        let rendered =
-            render_chat_request(&request, ReasoningReplay::Enabled).expect("request should render");
+        let rendered = render_chat_request(&request, ReasoningReplay::Enabled, None)
+            .expect("request should render");
         assert_eq!(rendered["messages"][1]["role"], "tool");
         assert_eq!(rendered["messages"][2]["role"], "tool");
         assert_eq!(rendered["messages"][3]["role"], "user");

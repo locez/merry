@@ -665,14 +665,15 @@ impl TuiState {
             for &item in category.items() {
                 let raw_value = self.setting_value(item);
                 let clean_value = raw_value.trim_end_matches(" ▸").to_owned();
+                let label = self.setting_label(item);
                 entries.push(PaletteEntry {
                     group: format!("Settings · {}", category.label()),
-                    label: item.label().to_owned(),
+                    label: label.to_owned(),
                     detail: clean_value.clone(),
                     search_text: format!(
                         "settings {} {} {} {}",
                         category.label(),
-                        item.label(),
+                        label,
                         item.description(),
                         clean_value
                     ),

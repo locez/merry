@@ -1,13 +1,15 @@
 use super::{
     ConfigError, XdgPaths,
     provider::{
-        ConfiguredProviderKind, NamedProviderToml, validate_api_key_text,
-        validate_provider_display_name, validate_service_tier_support,
+        ConfiguredProviderKind, NamedProviderToml, parse_provider_tier, provider_tier_spec,
+        validate_api_key_text, validate_provider_display_name,
     },
     secret_file,
 };
-use merry::providers::{AnthropicProviderConfig, OpenAiProtocol, OpenAiProviderConfig};
-use merry::providers::{ModelName, ReasoningEffort, ServiceTier};
+use merry::providers::{
+    AnthropicProviderConfig, ModelName, OpenAiProtocol, OpenAiProviderConfig, OpenAiServiceTier,
+    ReasoningEffort,
+};
 use serde::{Deserialize, Deserializer, Serialize, de};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -117,7 +119,7 @@ pub struct ManagedProviderDefinition {
     base_url: String,
     protocol: Option<OpenAiProtocol>,
     reasoning_effort: Option<ReasoningEffort>,
-    service_tier: Option<ServiceTier>,
+    tier: Option<&'static str>,
 }
 
 impl ManagedProviderDefinition {
@@ -192,23 +194,22 @@ impl ManagedProviderDefinition {
             base_url: base_url.to_owned(),
             protocol,
             reasoning_effort,
-            service_tier: None,
+            tier: None,
         })
     }
 
-    pub fn with_service_tier(
-        mut self,
-        service_tier: Option<ServiceTier>,
-    ) -> Result<Self, ConfigError> {
-        if let Some(tier) = service_tier {
-            validate_service_tier_support(
-                &format!("providers.{}.service_tier", self.alias.as_str()),
-                tier,
-                self.kind,
-                self.protocol,
-            )?;
-        }
-        self.service_tier = service_tier;
+    pub fn with_tier(mut self, tier: Option<&str>) -> Result<Self, ConfigError> {
+        let param = provider_tier_spec(self.kind, self.protocol).param_name;
+        self.tier = tier
+            .map(|v| {
+                parse_provider_tier(
+                    &format!("providers.{}.{param}", self.alias.as_str()),
+                    self.kind,
+                    self.protocol,
+                    v,
+                )
+            })
+            .transpose()?;
         Ok(self)
     }
 
@@ -218,13 +219,20 @@ impl ManagedProviderDefinition {
         preserved_api_version: Option<String>,
         preserved_default_max_output_tokens: Option<u64>,
     ) -> NamedProviderToml {
+        let (service_tier, speed) = match (self.kind, self.tier) {
+            (ConfiguredProviderKind::Anthropic, s) => (None, s.map(str::to_owned)),
+            (ConfiguredProviderKind::OpenAiCompatible | ConfiguredProviderKind::ChatGptPlan, t) => {
+                (t.map(str::to_owned), None)
+            }
+        };
         NamedProviderToml {
             display_name: Some(self.display_name),
             default_model: Some(self.default_model.as_str().to_owned()),
             reasoning_effort: self
                 .reasoning_effort
                 .map(|effort| effort.as_str().to_owned()),
-            service_tier: self.service_tier.map(|tier| tier.as_str().to_owned()),
+            service_tier,
+            speed,
             kind: Some(
                 match self.kind {
                     ConfiguredProviderKind::OpenAiCompatible => "openai-compatible",
@@ -240,6 +248,14 @@ impl ManagedProviderDefinition {
             api_key_file: Some(api_key_file),
         }
     }
+}
+
+/// Single-field patch for mutable ChatGPT Plan settings in `providers.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatGptPlanSettingPatch {
+    DefaultModel(Option<ModelName>),
+    ReasoningEffort(Option<ReasoningEffort>),
+    ServiceTier(Option<OpenAiServiceTier>),
 }
 
 /// Result of upserting a `type = "chatgpt-plan"` entry in `providers.toml`.
@@ -415,9 +431,9 @@ impl ManagedProviderStore {
     /// providers or secrets.
     ///
     /// - Refuses to overwrite an existing alias whose `type` is not `"chatgpt-plan"`.
-    /// - Preserves an existing `default_model`, `base_url`, and `reasoning_effort`
-    ///   when already configured (setting `default_model` only on creation or when
-    ///   previously unset).
+    /// - Preserves an existing `default_model`, `base_url`, `reasoning_effort`,
+    ///   and `service_tier` when already configured (setting `default_model`
+    ///   only on creation or when previously unset).
     /// - When `providers.toml` is read-only (e.g. Nix Home Manager) and already
     ///   declares a compatible `chatgpt-plan` entry, returns
     ///   [`UpsertChatGptPlanOutcome::ReadOnlyExisting`].
@@ -446,7 +462,8 @@ impl ManagedProviderStore {
             reasoning_effort: prev
                 .and_then(|p| p.reasoning_effort.clone())
                 .or_else(|| reasoning_effort.map(|e| e.as_str().to_owned())),
-            service_tier: None,
+            service_tier: prev.and_then(|p| p.service_tier.clone()),
+            speed: None,
             kind: Some("chatgpt-plan".to_owned()),
             protocol: None,
             base_url: prev.and_then(|p| p.base_url.clone()),
@@ -478,14 +495,21 @@ impl ManagedProviderStore {
         }
     }
 
-    /// Updates mutable user preferences (`default_model` and `reasoning_effort`)
-    /// for an existing `type = "chatgpt-plan"` entry in `providers.toml`.
-    pub async fn update_chatgpt_plan_settings(
+    /// Patches a single mutable user preference for an existing `type = "chatgpt-plan"`
+    /// entry in `providers.toml`, leaving all sibling fields untouched.
+    pub async fn patch_chatgpt_plan_setting(
         &self,
         alias: &ProviderAlias,
-        default_model: Option<&ModelName>,
-        reasoning_effort: Option<&ReasoningEffort>,
+        patch: ChatGptPlanSettingPatch,
     ) -> Result<(), ManagedProviderStoreError> {
+        if let ChatGptPlanSettingPatch::ServiceTier(Some(tier)) = patch {
+            parse_provider_tier(
+                &format!("providers.{}.service_tier", alias.as_str()),
+                ConfiguredProviderKind::ChatGptPlan,
+                None,
+                tier.as_str(),
+            )?;
+        }
         let mut registry = self.load().await?;
         let entry = registry.providers.get_mut(alias.as_str()).ok_or_else(|| {
             ConfigError::Invalid(format!(
@@ -501,8 +525,17 @@ impl ManagedProviderStore {
             ))
             .into());
         }
-        entry.default_model = default_model.map(|model| model.as_str().to_owned());
-        entry.reasoning_effort = reasoning_effort.map(|effort| effort.as_str().to_owned());
+        match patch {
+            ChatGptPlanSettingPatch::DefaultModel(model) => {
+                entry.default_model = model.map(|model| model.as_str().to_owned());
+            }
+            ChatGptPlanSettingPatch::ReasoningEffort(effort) => {
+                entry.reasoning_effort = effort.map(|effort| effort.as_str().to_owned());
+            }
+            ChatGptPlanSettingPatch::ServiceTier(tier) => {
+                entry.service_tier = tier.map(|tier| tier.as_str().to_owned());
+            }
+        }
         let registry_dir = self.providers_file.parent().ok_or_else(|| {
             ConfigError::Invalid(format!(
                 "managed provider path {} has no parent",

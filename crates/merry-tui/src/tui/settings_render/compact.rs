@@ -159,7 +159,7 @@ pub(super) fn render_compact_choice_menu(
         frame,
         state,
         menu.item().category().label(),
-        menu.item().label(),
+        state.setting_label(menu.item()),
         back_bar,
     );
     if body.is_empty() {

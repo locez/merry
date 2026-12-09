@@ -7,8 +7,9 @@ use super::{
     helpers::{
         apply_local_process_options, attach_live_role_models, attach_role_models_with_preferences,
         build_process_backend, clear_policy_for_preferences, configured_generation_config,
-        configured_primary_model, configured_role_provider, generation_config_with_preferences,
-        permission_review_mode_for, preference_model_override, prepare_live_process_execution,
+        configured_primary_model, configured_primary_provider_with_preferences,
+        configured_role_provider, generation_config_with_preferences, permission_review_mode_for,
+        preference_model_override, preference_tier_override, prepare_live_process_execution,
         resolve_workspace_writability_for_sandbox_switch, runtime_role_overrides, session_start,
     },
 };
@@ -59,7 +60,17 @@ pub(crate) async fn start_tui_runtime_session_with_config(
     let workspace_root = config.workspace_root().to_path_buf();
     let workspace_writable = config.workspace_writable();
     let provider_cfg = Arc::new(config.provider().clone());
-    let (provider, catalog) = provider_cfg.build_providers()?;
+    let (base_provider, catalog) = provider_cfg.build_providers()?;
+    let provider =
+        configured_primary_provider_with_preferences(&provider_cfg, &base_provider, preferences)
+            .unwrap_or_else(|error| {
+                tracing::warn!(
+                    alias = provider_cfg.alias(),
+                    error = %error,
+                    "ignoring invalid persisted service tier preference; falling back to configured provider"
+                );
+                Arc::clone(&base_provider)
+            });
     let model = configured_primary_model(&provider_cfg, preferences).unwrap_or_else(|error| {
         tracing::warn!(
             alias = provider_cfg.alias(),
@@ -274,7 +285,7 @@ pub(crate) async fn start_tui_runtime_session_with_config(
         configured_auto_fallback: config.auto_fallback(),
         provider_source: TuiProviderSource::Configured {
             config: provider_cfg,
-            primary: provider,
+            primary: base_provider,
             catalog,
         },
         local_process,
@@ -323,6 +334,7 @@ impl TuiRuntimeSession {
             Some(merry_config),
             preferences.provider.as_deref(),
             preference_model_override(merry_config, preferences)?,
+            preference_tier_override(merry_config, preferences)?,
             role_overrides,
             &self.siwc_pool,
             usage_error,
@@ -335,7 +347,7 @@ impl TuiRuntimeSession {
         let mut update = self.build_base_settings_update(
             Some(merry_config),
             preferences,
-            provider,
+            Arc::clone(&provider),
             model.clone(),
             retry_policy,
             &generation,
@@ -627,9 +639,11 @@ impl TuiRuntimeSession {
 async fn apply_configured_preferences(
     session: &mut TuiRuntimeSession,
     provider_cfg: &TuiProviderConfig,
-    provider: Arc<dyn ModelProvider>,
+    base_provider: Arc<dyn ModelProvider>,
     preferences: &TuiPreferences,
 ) -> Result<ApplyPreferencesOutcome, CliError> {
+    let provider =
+        configured_primary_provider_with_preferences(provider_cfg, &base_provider, preferences)?;
     let model = configured_primary_model(provider_cfg, preferences)?;
     let retry_policy = provider_cfg.retry_policy().unwrap_or_default();
     let generation = configured_generation_config(provider_cfg, preferences);

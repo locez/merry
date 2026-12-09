@@ -5,7 +5,8 @@ use merry_core::ProviderName;
 use merry_llm::{
     ModelCapabilities, ModelCatalog, ModelCatalogEntry, ModelCatalogError, ModelCatalogErrorKind,
     ModelCatalogFuture, ModelCatalogProvider, ModelError, ModelEventStream, ModelName,
-    ModelProvider, ModelProviderFuture, ModelRequest, ModelStreamContext,
+    ModelProvider, ModelProviderFuture, ModelRequest, ModelStreamContext, ProviderErrorKind,
+    ProviderTierSpec,
 };
 use std::{
     sync::{
@@ -58,6 +59,19 @@ fn model_provider_trait_is_object_safe() {
     let provider: Arc<dyn ModelProvider> = Arc::new(EmptyProvider::new());
     assert_eq!(provider.name().as_str(), "empty-provider");
     assert!(provider.capabilities().supports_streaming());
+    assert_eq!((provider.tier_spec(), provider.active_tier()), (None, None));
+    for arg in [None, Some("fast")] {
+        assert_eq!(
+            provider.with_tier(arg).err().expect("fail closed").kind(),
+            ProviderErrorKind::InvalidRequest
+        );
+    }
+    let spec = ProviderTierSpec {
+        param_name: "speed",
+        options: &["fast", "standard"],
+    };
+    assert_eq!(spec.normalize("fast"), Some("fast"));
+    assert!(!spec.supports("ultrafast"));
 
     let stream = block_on(provider.stream_model(test_request(), ModelStreamContext::default()))
         .expect("empty provider should return a stream");

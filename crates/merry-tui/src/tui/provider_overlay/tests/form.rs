@@ -3,8 +3,7 @@ use crate::tui::provider_overlay::{
     ProviderFormField, ProviderFormOverlay, ProviderFormSeed, ProviderOverlayAction,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use merry::providers::OpenAiProtocol;
-use merry::providers::{ReasoningEffort, ServiceTier};
+use merry::providers::{OpenAiProtocol, ReasoningEffort};
 use std::collections::BTreeSet;
 
 #[test]
@@ -120,7 +119,7 @@ fn provider_edit_form_prefills_values_retains_secret_and_emits_update() {
             base_url: "https://api.openai.com/v1".to_owned(),
             model: "model-a".to_owned(),
             reasoning_effort: None,
-            service_tier: None,
+            tier: None,
         },
         BTreeSet::from(["opencode".to_owned()]),
     );
@@ -165,7 +164,7 @@ fn provider_form_model_enter_discovers_before_explicit_save() {
             base_url: "https://opencode.example.test/v1".to_owned(),
             model: "model-a".to_owned(),
             reasoning_effort: None,
-            service_tier: None,
+            tier: None,
         },
         BTreeSet::from(["opencode".to_owned()]),
     );
@@ -204,7 +203,7 @@ fn provider_form_ctrl_s_saves_from_any_field() {
 }
 
 #[test]
-fn provider_form_kind_and_protocol_toggle_preserves_custom_url_key_model_and_tier() {
+fn provider_form_kind_and_protocol_toggle_preserves_independent_slots_and_clears_ultrafast() {
     let mut form = ProviderFormOverlay::edit(
         ProviderFormSeed {
             original_alias: "gateway".to_owned(),
@@ -215,16 +214,17 @@ fn provider_form_kind_and_protocol_toggle_preserves_custom_url_key_model_and_tie
             base_url: "https://gateway.internal.test/v1".to_owned(),
             model: "gpt-custom".to_owned(),
             reasoning_effort: Some(ReasoningEffort::new("high").expect("valid effort")),
-            service_tier: Some(ServiceTier::Ultrafast),
+            tier: Some("ultrafast"),
         },
         BTreeSet::from(["gateway".to_owned()]),
     );
     form.select_field(ProviderFormField::ApiKey);
     form.insert_paste("sk-draft-secret");
+    let right = KeyEvent::new(KeyCode::Right, KeyModifiers::NONE);
 
-    // Toggle API type OpenAI-compatible -> Anthropic -> OpenAI-compatible.
+    // Toggle API type OpenAI-compatible -> Anthropic: independent slot starts Unset and cycles Fast mode.
     form.select_field(ProviderFormField::Kind);
-    let _ = form.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    let _ = form.handle_key(right);
     assert_eq!(form.kind(), ConfiguredProviderKind::Anthropic);
     assert_eq!(
         form.field(ProviderFormField::BaseUrl),
@@ -232,27 +232,47 @@ fn provider_form_kind_and_protocol_toggle_preserves_custom_url_key_model_and_tie
     );
     assert_eq!(form.field(ProviderFormField::ApiKey), "sk-draft-secret");
     assert_eq!(form.field(ProviderFormField::Model), "gpt-custom");
-    assert_eq!(form.service_tier(), None);
+    assert_eq!((form.tier(), form.tier_label()), (None, "Unset"));
 
-    let _ = form.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
-    assert_eq!(form.kind(), ConfiguredProviderKind::OpenAiCompatible);
+    form.select_field(ProviderFormField::ServiceTier);
+    let _ = form.handle_key(right);
+    assert_eq!((form.tier(), form.tier_label()), (Some("fast"), "fast"));
+    let _ = form.handle_key(right);
+    assert_eq!(form.tier(), Some("standard"));
+    let _ = form.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+    assert_eq!(form.tier(), None);
+    let _ = form.handle_key(right);
+    assert_eq!(form.tier(), Some("fast"));
+
+    // Toggle back to OpenAI-compatible: preserves ultrafast slot; ChatCompletions clears ultrafast to None.
+    form.select_field(ProviderFormField::Kind);
+    let _ = form.handle_key(right);
+    assert_eq!(
+        (form.kind(), form.tier()),
+        (ConfiguredProviderKind::OpenAiCompatible, Some("ultrafast"))
+    );
     assert_eq!(
         form.field(ProviderFormField::BaseUrl),
         "https://gateway.internal.test/v1"
     );
     assert_eq!(form.field(ProviderFormField::ApiKey), "sk-draft-secret");
-    assert_eq!(form.service_tier(), Some(ServiceTier::Ultrafast));
 
-    // Toggling protocol to ChatCompletions warns about ultrafast without dropping it.
     form.select_field(ProviderFormField::Protocol);
-    let _ = form.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
-    assert_eq!(form.protocol(), Some(OpenAiProtocol::ChatCompletions));
-    assert!(
-        form.notice()
-            .is_some_and(|notice| notice.contains("requires Responses"))
+    let _ = form.handle_key(right);
+    assert_eq!(
+        (form.protocol(), form.tier()),
+        (Some(OpenAiProtocol::ChatCompletions), None)
     );
-    assert_eq!(form.service_tier(), Some(ServiceTier::Ultrafast));
+    assert_eq!(
+        form.notice(),
+        Some("Cleared service tier (ultrafast is Responses-only)")
+    );
     assert_eq!(form.field(ProviderFormField::ApiKey), "sk-draft-secret");
+
+    // Switching back to Anthropic still remembers Anthropic's Fast mode slot.
+    form.select_field(ProviderFormField::Kind);
+    let _ = form.handle_key(right);
+    assert_eq!(form.tier(), Some("fast"));
 }
 
 #[test]
@@ -307,7 +327,7 @@ fn provider_form_ctrl_y_requests_copy_for_saved_and_draft_api_keys() {
             base_url: "https://api.openai.com/v1".to_owned(),
             model: "gpt-5".to_owned(),
             reasoning_effort: None,
-            service_tier: None,
+            tier: None,
         },
         BTreeSet::from(["saved".to_owned()]),
     );

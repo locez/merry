@@ -10,13 +10,12 @@ use super::{
     paths::{normalize_path_lexically, resolve_user_path},
     provider::{
         ApiKeySource, ConfiguredProviderKind, EffectiveAnthropicProviderConfig,
-        EffectiveOpenAiProviderConfig, EffectiveProviderConfig, SecretString,
-        validate_service_tier_support,
+        EffectiveOpenAiProviderConfig, EffectiveProviderConfig, SecretString, parse_provider_tier,
     },
 };
 use merry::providers::{
-    AnthropicProviderConfig, ModelName, OpenAiProtocol, OpenAiProviderConfig, ReasoningEffort,
-    ServiceTier,
+    AnthropicProviderConfig, AnthropicSpeed, ModelName, OpenAiProtocol, OpenAiProviderConfig,
+    OpenAiServiceTier, ReasoningEffort,
 };
 use std::{
     env,
@@ -45,23 +44,6 @@ const INLINE_ENV_PROVIDER_ALIAS: &str = "env";
 pub(crate) struct EnvInlineProvider(EffectiveProviderConfig);
 
 impl EnvInlineProvider {
-    pub(crate) fn kind(&self) -> ConfiguredProviderKind {
-        match &self.0 {
-            EffectiveProviderConfig::OpenAiCompatible(_) => {
-                ConfiguredProviderKind::OpenAiCompatible
-            }
-            EffectiveProviderConfig::Anthropic(_) => ConfiguredProviderKind::Anthropic,
-            EffectiveProviderConfig::ChatGptPlan(_) => ConfiguredProviderKind::ChatGptPlan,
-        }
-    }
-
-    pub(crate) fn protocol(&self) -> Option<OpenAiProtocol> {
-        match &self.0 {
-            EffectiveProviderConfig::OpenAiCompatible(cfg) => Some(cfg.protocol),
-            EffectiveProviderConfig::Anthropic(_) | EffectiveProviderConfig::ChatGptPlan(_) => None,
-        }
-    }
-
     pub(crate) fn effective_provider(&self) -> &EffectiveProviderConfig {
         &self.0
     }
@@ -107,7 +89,7 @@ pub struct EnvProviderConfig {
     target: EnvProviderTarget,
     model: Option<ModelName>,
     reasoning_effort: Option<ReasoningEffort>,
-    service_tier: Option<ServiceTier>,
+    service_tier: Option<String>,
     context_window_tokens: Option<NonZeroU64>,
 }
 
@@ -183,9 +165,12 @@ impl EnvProviderConfig {
         let service_tier = raw_service_tier
             .as_deref()
             .map(|value| {
-                ServiceTier::new(value).map_err(|error| {
-                    ConfigError::Invalid(format!("{ENV_SERVICE_TIER} is invalid: {error}"))
-                })
+                if value.trim().is_empty() || value.chars().any(char::is_control) {
+                    return Err(ConfigError::Invalid(format!(
+                        "{ENV_SERVICE_TIER} must be non-blank and free of control characters"
+                    )));
+                }
+                Ok(value.to_owned())
             })
             .transpose()?;
         let context_window_tokens = raw_context_window
@@ -205,7 +190,7 @@ impl EnvProviderConfig {
                 cwd,
                 raw_inline,
                 reasoning_effort.clone(),
-                service_tier,
+                service_tier.as_deref(),
             )?),
             (None, false) => EnvProviderTarget::Inherit,
         };
@@ -231,8 +216,8 @@ impl EnvProviderConfig {
         self.reasoning_effort.as_ref()
     }
 
-    pub(crate) fn service_tier(&self) -> Option<ServiceTier> {
-        self.service_tier
+    pub(crate) fn service_tier(&self) -> Option<&str> {
+        self.service_tier.as_deref()
     }
 
     pub(crate) fn context_window_tokens(&self) -> Option<NonZeroU64> {
@@ -292,7 +277,7 @@ fn parse_inline_provider(
     cwd: Option<&Path>,
     raw: RawInlineEnv<'_>,
     reasoning_effort: Option<ReasoningEffort>,
-    service_tier: Option<ServiceTier>,
+    service_tier: Option<&str>,
 ) -> Result<EnvInlineProvider, ConfigError> {
     let api_key = match (raw.api_key, raw.api_key_file) {
         (Some(_), Some(_)) => {
@@ -359,9 +344,12 @@ fn parse_inline_provider(
                         ConfigError::Invalid(format!("{ENV_BASE_URL} is invalid: {error}"))
                     })?;
             }
-            if let Some(tier) = service_tier {
-                validate_service_tier_support(ENV_SERVICE_TIER, tier, kind, Some(protocol))?;
-            }
+            let service_tier = service_tier
+                .map(|raw_tier| {
+                    let v = parse_provider_tier(ENV_SERVICE_TIER, kind, Some(protocol), raw_tier)?;
+                    OpenAiServiceTier::new(v).map_err(|e| ConfigError::Invalid(e.to_string()))
+                })
+                .transpose()?;
             Ok(EnvInlineProvider(
                 EffectiveProviderConfig::OpenAiCompatible(EffectiveOpenAiProviderConfig {
                     model: None,
@@ -380,9 +368,12 @@ fn parse_inline_provider(
                     "{ENV_PROVIDER_PROTOCOL} is only supported when {ENV_PROVIDER_TYPE}=\"openai-compatible\""
                 )));
             }
-            if let Some(tier) = service_tier {
-                validate_service_tier_support(ENV_SERVICE_TIER, tier, kind, None)?;
-            }
+            let speed = service_tier
+                .map(|raw_tier| {
+                    let v = parse_provider_tier(ENV_SERVICE_TIER, kind, None, raw_tier)?;
+                    AnthropicSpeed::new(v).map_err(|e| ConfigError::Invalid(e.to_string()))
+                })
+                .transpose()?;
             let api_version = raw
                 .anthropic_version
                 .map(|value| {
@@ -412,6 +403,7 @@ fn parse_inline_provider(
                 EffectiveAnthropicProviderConfig {
                     alias: INLINE_ENV_PROVIDER_ALIAS.to_owned(),
                     reasoning_effort,
+                    speed,
                     base_url,
                     api_version,
                     default_max_output_tokens,
@@ -491,7 +483,7 @@ mod tests {
             env_cfg.reasoning_effort().map(ReasoningEffort::as_str),
             Some("medium")
         );
-        assert_eq!(env_cfg.service_tier(), Some(ServiceTier::Flex));
+        assert_eq!(env_cfg.service_tier(), Some("flex"));
         assert_eq!(
             env_cfg.context_window_tokens().map(NonZeroU64::get),
             Some(128_000)
@@ -522,6 +514,7 @@ mod tests {
                 (ENV_MODEL, "claude-sonnet-4-5"),
                 (ENV_ANTHROPIC_API_VERSION, "2023-06-01"),
                 (ENV_ANTHROPIC_MAX_OUTPUT_TOKENS, "4096"),
+                (ENV_SERVICE_TIER, "fast"),
             ]),
         )
         .expect("inline anthropic env config should parse");
@@ -538,6 +531,7 @@ mod tests {
         };
         assert_eq!(cfg.api_version.as_deref(), Some("2023-06-01"));
         assert_eq!(cfg.default_max_output_tokens, Some(4096));
+        assert_eq!(cfg.speed, Some(AnthropicSpeed::Fast));
     }
 
     #[test]

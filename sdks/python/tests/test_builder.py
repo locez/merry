@@ -54,13 +54,17 @@ def test_direct_agent_constructor_accepts_pythonic_kwargs(tmp_path: Path) -> Non
 
     agent = merry.Agent(
         session_id="direct-agent",
-        provider=openai_provider(),
+        provider=merry.OpenAICompatible(
+            api_key="test-key",
+            model="gpt-5",
+            base_url="https://example.invalid/v1",
+            service_tier=merry.OpenAIServiceTier.AUTO,
+        ),
         system_prompt="You are a concise assistant.",
         generation=merry.GenerationConfig(
             max_output_tokens=512,
             parallel_tool_calls=merry.ParallelToolCalls.ENABLED,
             reasoning_effort="low",
-            service_tier=merry.ServiceTier.AUTO,
         ),
         workspace=merry.WorkspaceConfig(root=tmp_path),
         tools=[lookup_order],
@@ -105,7 +109,6 @@ def test_prompt_profile_and_generation_config_reach_rust_model_request() -> None
         max_output_tokens=256,
         parallel_tool_calls=merry.ParallelToolCalls.DISABLED,
         reasoning_effort="medium",
-        service_tier=merry.ServiceTier.FLEX,
     )
     agent = echo_request_agent(
         session_id="echo-config",
@@ -126,7 +129,40 @@ def test_prompt_profile_and_generation_config_reach_rust_model_request() -> None
     assert payload["generation"]["max_output_tokens"] == 256
     assert payload["generation"]["parallel_tool_calls"] == "disabled"
     assert payload["generation"]["reasoning_effort"] == "medium"
-    assert payload["generation"]["service_tier"] == "flex"
+
+
+def test_provider_tier_and_speed_configs_validate_and_build() -> None:
+    oai = merry.OpenAICompatible(
+        api_key="test-key",
+        model="gpt-5",
+        base_url="https://example.invalid/v1",
+        protocol="responses",
+        service_tier=merry.OpenAIServiceTier.ULTRAFAST,
+    )
+    assert (
+        merry.Agent(session_id="openai-tier", provider=oai).session_id == "openai-tier"
+    )
+    ant = merry.Anthropic(
+        api_key="test-key",
+        model="claude-sonnet-4-5",
+        base_url="https://example.invalid",
+        speed=merry.AnthropicSpeed.FAST,
+    )
+    assert (
+        merry.Agent(
+            session_id="anthropic-speed",
+            provider=ant,
+            compaction_provider=oai,
+        ).session_id
+        == "anthropic-speed"
+    )
+    with pytest.raises(ValueError, match="ultrafast"):
+        merry.OpenAICompatible(
+            api_key="test-key",
+            model="gpt-5",
+            protocol="chat_completions",
+            service_tier=merry.OpenAIServiceTier.ULTRAFAST,
+        )
 
 
 def test_prompt_profile_and_generation_config_validate_inputs() -> None:

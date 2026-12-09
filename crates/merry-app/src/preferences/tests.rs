@@ -1,7 +1,9 @@
 use super::*;
 use crate::coding::{AutoFallback, PermissionMode, SandboxMode};
-use crate::config::{BrandMarkMode, CopyButtonPosition, HeaderItemKind, TextSizingMode};
-use merry::providers::{ReasoningEffort, ServiceTier};
+use crate::config::{
+    BrandMarkMode, ConfiguredProviderKind, CopyButtonPosition, HeaderItemKind, TextSizingMode,
+};
+use merry::providers::{OpenAiProtocol, ReasoningEffort};
 use std::path::PathBuf;
 
 #[test]
@@ -143,14 +145,50 @@ async fn preferences_store_round_trips_tui_roles_and_permissions() {
     preferences
         .set_reasoning_effort_for_provider("anthropic", Some(ReasoningEffort::new("high").unwrap()))
         .expect("valid reasoning preference");
+    use ConfiguredProviderKind as K;
     preferences
-        .set_service_tier_for_provider("anthropic", Some(ServiceTier::Fast))
-        .expect("valid service tier preference");
-
+        .set_tier_for_provider("anthropic", K::Anthropic, None, Some("fast"))
+        .unwrap();
+    let proto = Some(OpenAiProtocol::Responses);
+    preferences
+        .set_tier_for_provider("compat", K::OpenAiCompatible, proto, Some("ultrafast"))
+        .unwrap();
     store.save(&preferences).await.expect("preferences save");
+    let raw = tokio::fs::read_to_string(store.path()).await.unwrap();
+    assert!(raw.contains("speed = \"fast\"") && raw.contains("service_tier = \"ultrafast\""));
     let loaded = store.load().await.expect("preferences load");
-
     assert_eq!(loaded, preferences);
+    assert_eq!(
+        loaded.tier_for_provider("anthropic", K::Anthropic, None),
+        Some("fast")
+    );
+    assert_eq!(
+        loaded.tier_for_provider("compat", K::OpenAiCompatible, proto),
+        Some("ultrafast")
+    );
+    assert_eq!(
+        loaded.tier_for_provider(
+            "compat",
+            K::OpenAiCompatible,
+            Some(OpenAiProtocol::ChatCompletions)
+        ),
+        None
+    );
+    assert_eq!(loaded.tier_for_provider("compat", K::Anthropic, None), None);
+    assert_eq!(
+        loaded.tier_for_provider("anthropic", K::OpenAiCompatible, None),
+        None
+    );
+    let mut cleaned = loaded.clone();
+    assert!(cleaned.clear_unsupported_tier(
+        "compat",
+        K::OpenAiCompatible,
+        Some(OpenAiProtocol::ChatCompletions)
+    ));
+    assert_eq!(
+        cleaned.tier_for_provider("compat", K::OpenAiCompatible, proto),
+        None
+    );
     assert!(store.path().is_file());
 }
 

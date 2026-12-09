@@ -4,7 +4,7 @@ use crate::{agent::PyAgent, error};
 use merry::events::{ModelUsage, ProviderName, SessionId, ToolInputSchema, ToolName, ToolSpec};
 use merry::{
     AgentBuilder, FileSessionStore, GenerationConfig, ModelName, ParallelToolCalls, PromptBlock,
-    PromptProfile, ReasoningEffort, ServiceTier,
+    PromptProfile, ReasoningEffort,
 };
 use merry_llm::testing::FakeModelProvider;
 use merry_llm::{
@@ -375,7 +375,6 @@ fn test_agent_echoing_request(
     max_output_tokens: Option<u64>,
     parallel_tool_calls: Option<String>,
     reasoning_effort: Option<String>,
-    service_tier: Option<String>,
 ) -> PyResult<PyAgent> {
     let session_id = SessionId::new(&session_id)
         .map_err(|error| error::config_message_to_py(error.to_string()))?;
@@ -416,16 +415,10 @@ fn test_agent_echoing_request(
         .map(ReasoningEffort::new)
         .transpose()
         .map_err(|error| error::config_message_to_py(error.to_string()))?;
-    let tier = service_tier
-        .as_deref()
-        .map(ServiceTier::new)
-        .transpose()
-        .map_err(|error| error::config_message_to_py(error.to_string()))?;
     let generation = GenerationConfig::new(max_output_tokens, false)
         .map_err(|error| error::config_message_to_py(error.to_string()))?
         .with_parallel_tool_calls(parallel)
-        .with_reasoning_effort(reasoning)
-        .with_service_tier(tier);
+        .with_reasoning_effort(reasoning);
 
     let mut builder = AgentBuilder::new(session_id)
         .model_provider(Arc::new(EchoRequestProvider::new()), model_name)

@@ -65,6 +65,9 @@ class AgentBuilder:
                     provider.base_url,
                     provider.protocol,
                     provider.context_window_tokens,
+                    None
+                    if provider.service_tier is None
+                    else provider.service_tier.value,
                 )
             elif isinstance(provider, Anthropic):
                 self._native.with_anthropic(
@@ -72,6 +75,7 @@ class AgentBuilder:
                     provider.model,
                     provider.base_url,
                     provider.context_window_tokens,
+                    None if provider.speed is None else provider.speed.value,
                 )
             else:
                 raise TypeError("provider must be OpenAICompatible or Anthropic")
@@ -92,6 +96,9 @@ class AgentBuilder:
                     provider.base_url,
                     provider.protocol,
                     provider.context_window_tokens,
+                    None
+                    if provider.service_tier is None
+                    else provider.service_tier.value,
                 )
             elif isinstance(provider, Anthropic):
                 self._native.with_compaction_anthropic(
@@ -99,6 +106,7 @@ class AgentBuilder:
                     provider.model,
                     provider.base_url,
                     provider.context_window_tokens,
+                    None if provider.speed is None else provider.speed.value,
                 )
             else:
                 raise TypeError(
@@ -140,7 +148,6 @@ class AgentBuilder:
                 config.max_output_tokens,
                 config.parallel_tool_calls.value,
                 config.reasoning_effort,
-                None if config.service_tier is None else config.service_tier.value,
             )
         except NativeMerryError as error:
             self._handle_native_error(error)

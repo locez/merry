@@ -29,12 +29,14 @@ pub use model_catalog::{
     ModelCatalogProvider, bundled_model_context_window,
 };
 pub use output_progress::{ModelOutputProgress, OutputProgressTracker, StreamOutputKind};
-pub use provider::{ModelEventStream, ModelProvider, ModelProviderFuture, ModelStreamContext};
+pub use provider::{
+    ModelEventStream, ModelProvider, ModelProviderFuture, ModelStreamContext, ProviderTierSpec,
+};
 pub use receive_stream::receive_model_stream;
 pub use request::{
     GenerationConfig, ModelInputItem, ModelMessage, ModelMessageRole, ModelName, ModelReasoning,
     ModelRequest, ModelResponseFormat, ModelStructuredOutputFormat, ParallelToolCalls,
-    ReasoningEffort, RequestContentHash, ServiceTier, ToolProfileHash,
+    ReasoningEffort, RequestContentHash, ToolProfileHash,
 };
 pub use response::{FinishDetail, FinishReason, ModelOutput, ModelResponse};
 pub use retry::{

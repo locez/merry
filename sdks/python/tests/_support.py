@@ -71,7 +71,6 @@ class _EchoRequestFactory(Protocol):
         max_output_tokens: int | None,
         parallel_tool_calls: str | None,
         reasoning_effort: str | None,
-        service_tier: str | None,
         /,
     ) -> _merry.Agent: ...
 
@@ -259,9 +258,6 @@ def echo_request_agent(
         None if generation is None else generation.max_output_tokens,
         None if generation is None else generation.parallel_tool_calls.value,
         None if generation is None else generation.reasoning_effort,
-        None
-        if generation is None or generation.service_tier is None
-        else generation.service_tier.value,
     )
     return merry.Agent._from_native(native)
 

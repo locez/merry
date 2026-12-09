@@ -27,28 +27,43 @@ pub(super) struct ChatGptDetailPaneState {
     pub(super) is_managed: bool,
 }
 
-fn detail_rows(area: Rect) -> (usize, usize, bool, usize, usize, bool, usize, usize) {
-    let label_w = if area.width >= 48 { 16 } else { 14 };
-    let val_w = usize::from(area.width).saturating_sub(label_w + 3).max(1);
-    let header_gap = area.height >= 13;
+struct ChatGptDetailLayout {
+    label_width: usize,
+    value_width: usize,
+    header_gap: bool,
+    model_row: usize,
+    reasoning_row: usize,
+    service_tier_row: usize,
+    action_gap: bool,
+    auth_actions_row: usize,
+    provider_actions_row: usize,
+}
+
+fn detail_rows(area: Rect) -> ChatGptDetailLayout {
+    let label_width = if area.width >= 48 { 16 } else { 14 };
+    let value_width = usize::from(area.width)
+        .saturating_sub(label_width + 3)
+        .max(1);
+    let header_gap = area.height >= 14;
     let first = if header_gap { 2 } else { 1 };
-    let action_gap = area.height >= 15;
-    let first_act = first + 6 + usize::from(action_gap);
-    let prov_act = if cfg!(feature = "chatgpt-siwc") {
-        first_act + 1
+    let action_gap = area.height >= 16;
+    let auth_actions_row = first + 7 + usize::from(action_gap);
+    let provider_actions_row = if cfg!(feature = "chatgpt-siwc") {
+        auth_actions_row + 1
     } else {
-        first_act
+        auth_actions_row
     };
-    (
-        label_w,
-        val_w,
+    ChatGptDetailLayout {
+        label_width,
+        value_width,
         header_gap,
-        first + 4,
-        first + 5,
+        model_row: first + 4,
+        reasoning_row: first + 5,
+        service_tier_row: first + 6,
         action_gap,
-        first_act,
-        prov_act,
-    )
+        auth_actions_row,
+        provider_actions_row,
+    }
 }
 
 #[cfg(feature = "chatgpt-siwc")]
@@ -94,7 +109,13 @@ pub(super) fn render_chatgpt_detail_pane(
         return;
     }
     let surface = modal_surface_style(state);
-    let (label_w, val_w, header_gap, _, _, action_gap, _, _) = detail_rows(area);
+    let ChatGptDetailLayout {
+        label_width: label_w,
+        value_width: val_w,
+        header_gap,
+        action_gap,
+        ..
+    } = detail_rows(area);
     let mut lines = Vec::with_capacity(usize::from(area.height));
 
     let badge = match (pane.is_managed, pane.is_active) {
@@ -195,24 +216,31 @@ pub(super) fn render_chatgpt_detail_pane(
     }
     lines.push(pad_spans_to_width(m_spans, area.width, model_base));
 
-    // Thinking mode
-    let reas_sel = pane.focused && pane.selected_field == ChatGptDetailField::ReasoningEffort;
-    let reas_col = if item.reasoning_effort().is_some() {
-        SemanticColor::ToolKeyword
-    } else {
-        SemanticColor::Muted
-    };
-    lines.push(kv_row(
-        state,
-        "Thinking mode",
-        item.reasoning_effort().unwrap_or("Default"),
-        reas_col,
-        reas_sel,
-        label_w,
-        val_w,
-        area.width,
-        surface,
-    ));
+    for (label, value, field) in [
+        (
+            "Thinking mode",
+            item.reasoning_effort(),
+            ChatGptDetailField::ReasoningEffort,
+        ),
+        ("Service tier", item.tier(), ChatGptDetailField::ServiceTier),
+    ] {
+        let color = if value.is_some() {
+            SemanticColor::ToolKeyword
+        } else {
+            SemanticColor::Muted
+        };
+        lines.push(kv_row(
+            state,
+            label,
+            value.unwrap_or("Default"),
+            color,
+            pane.focused && pane.selected_field == field,
+            label_w,
+            val_w,
+            area.width,
+            surface,
+        ));
+    }
 
     if action_gap {
         lines.push(Line::styled("", surface));
@@ -246,21 +274,24 @@ pub(super) fn chatgpt_detail_pointer(
     is_managed: bool,
     position: Position,
 ) -> Option<ProviderWorkbenchPointer> {
-    let (_, _, _, model_row, reas_row, _, auth_row, prov_row) = detail_rows(pane);
+    let layout = detail_rows(pane);
     let y = usize::from(position.y.saturating_sub(pane.y));
-    if y == model_row {
+    if y == layout.model_row {
         return Some(ProviderWorkbenchPointer::ChatGptBrowseModels);
     }
-    if y == reas_row {
+    if y == layout.reasoning_row {
         return Some(ProviderWorkbenchPointer::ChatGptCycleReasoning);
     }
+    if y == layout.service_tier_row {
+        return Some(ProviderWorkbenchPointer::ChatGptCycleServiceTier);
+    }
     #[cfg(feature = "chatgpt-siwc")]
-    if y == auth_row {
+    if y == layout.auth_actions_row {
         return hit_chips(pane.x.saturating_add(2), position, &auth_chips(item));
     }
     #[cfg(not(feature = "chatgpt-siwc"))]
-    let _ = (item, auth_row);
-    if y == prov_row {
+    let _ = (item, layout.auth_actions_row);
+    if y == layout.provider_actions_row {
         return hit_chips(
             pane.x.saturating_add(2),
             position,

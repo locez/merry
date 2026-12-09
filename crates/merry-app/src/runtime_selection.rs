@@ -9,13 +9,11 @@ use crate::{
     cli_error::{CliError, unexpected},
     coding::RuntimeRoleProviderConfig,
     config::{
-        ConfiguredProviderKind, EnvProviderConfig, MerryConfig, ProviderAlias, SubagentsConfig,
-        XdgPaths,
+        EnvProviderConfig, MerryConfig, ProviderAlias, SubagentsConfig, XdgPaths,
         env_provider::{
             ENV_API_KEY, ENV_API_KEY_FILE, ENV_BASE_URL, ENV_MODEL, ENV_PROVIDER, ENV_SERVICE_TIER,
             EnvProviderTarget,
         },
-        validate_service_tier_support,
     },
     preferences::{
         CompactionStrategy, RoleModelOverride, TuiPermissionPreferences, TuiPreferences,
@@ -27,7 +25,7 @@ use crate::{
     runtime_config::{automatic_compaction_config, history_retention_config, subagents_config},
 };
 use merry::coding::RuntimeModelRole;
-use merry::providers::{GenerationConfig, ModelName, ReasoningEffort, ServiceTier};
+use merry::providers::{GenerationConfig, ModelName, ReasoningEffort};
 use merry::{CompactionConfig, HistoryRetention};
 use std::{
     num::{NonZeroU64, NonZeroUsize},
@@ -91,14 +89,7 @@ pub fn resolve_runtime_selection(
                 .map_err(|error| map_usage_error(format!("--reasoning-effort: {error}")))
         })
         .transpose()?;
-    let cli_service_tier = cli_overrides
-        .service_tier
-        .as_deref()
-        .map(|value| {
-            ServiceTier::new(value)
-                .map_err(|error| map_usage_error(format!("--service-tier: {error}")))
-        })
-        .transpose()?;
+    let cli_service_tier = cli_overrides.service_tier.as_deref();
 
     let permission_preferences = preferences
         .map(|prefs| prefs.permissions.clone())
@@ -128,27 +119,16 @@ pub fn resolve_runtime_selection(
                 })?;
             let reasoning_effort =
                 cli_reasoning_effort.or_else(|| env_provider.reasoning_effort().cloned());
-            let service_tier = match cli_service_tier {
-                Some(tier) => {
-                    validate_service_tier_support(
-                        "--service-tier",
-                        tier,
-                        inline.kind(),
-                        inline.protocol(),
-                    )
-                    .map_err(|error| map_usage_error(error.to_string()))?;
-                    Some(tier)
-                }
-                None => env_provider.service_tier(),
+            let effective_provider = match cli_service_tier {
+                Some(raw) => inline
+                    .effective_provider()
+                    .clone()
+                    .with_tier("--service-tier", Some(raw))
+                    .map_err(|error| map_usage_error(error.to_string()))?,
+                None => inline.effective_provider().clone(),
             };
-            let provider = model_provider(
-                inline.effective_provider().clone(),
-                &siwc_pool,
-                map_usage_error,
-            )?;
-            let generation = GenerationConfig::default()
-                .with_reasoning_effort(reasoning_effort)
-                .with_service_tier(service_tier);
+            let provider = model_provider(effective_provider, &siwc_pool, map_usage_error)?;
+            let generation = GenerationConfig::default().with_reasoning_effort(reasoning_effort);
             let automatic_compaction =
                 automatic_compaction_with_preferences(merry_config, preferences)?;
             let max_parallel_tool_calls =
@@ -235,29 +215,23 @@ pub fn resolve_runtime_selection(
             .effective_provider_reasoning_effort(&selected_alias)
             .map_err(|error| map_usage_error(error.to_string()))?);
 
-    let service_tier = if let Some(tier) = cli_service_tier {
-        validate_service_tier_support("--service-tier", tier, profile.kind(), profile.protocol())
-            .map_err(|error| map_usage_error(error.to_string()))?;
-        Some(tier)
-    } else if let Some(tier) = env_provider.service_tier() {
-        validate_service_tier_support(ENV_SERVICE_TIER, tier, profile.kind(), profile.protocol())
-            .map_err(|error| map_usage_error(error.to_string()))?;
-        Some(tier)
+    let (tier_loc, effective_tier) = if let Some(raw) = cli_service_tier {
+        ("--service-tier", Some(raw))
+    } else if let Some(raw) = env_provider.service_tier() {
+        (ENV_SERVICE_TIER, Some(raw))
     } else {
-        let pref_tier = preferences
-            .and_then(|prefs| prefs.service_tier_for_provider(&selected_alias))
-            .filter(|tier| {
-                profile.kind() == ConfiguredProviderKind::OpenAiCompatible
-                    && profile
-                        .protocol()
-                        .unwrap_or_default()
-                        .supports_service_tier(*tier)
-            });
-        pref_tier.or(config
-            .effective_provider_service_tier(&selected_alias)
-            .map_err(|error| map_usage_error(error.to_string()))?)
+        let pref = preferences.and_then(|prefs| {
+            prefs.tier_for_provider(&selected_alias, profile.kind(), profile.protocol())
+        });
+        let fallback = config
+            .effective_provider_tier(&selected_alias)
+            .map_err(|error| map_usage_error(error.to_string()))?;
+        ("providers.default", pref.or(fallback))
     };
 
+    let effective_provider = effective_provider
+        .with_tier(tier_loc, effective_tier)
+        .map_err(|error| map_usage_error(error.to_string()))?;
     let primary_provider = model_provider(effective_provider, &siwc_pool, map_usage_error)?;
     let primary = RuntimePrimaryProviderConfig {
         provider: Arc::clone(&primary_provider),
@@ -292,9 +266,7 @@ pub fn resolve_runtime_selection(
         map_usage_error,
     )?;
 
-    let generation = GenerationConfig::default()
-        .with_reasoning_effort(reasoning_effort)
-        .with_service_tier(service_tier);
+    let generation = GenerationConfig::default().with_reasoning_effort(reasoning_effort);
     let context_window_tokens = match env_provider.context_window_tokens() {
         Some(tokens) => Some(tokens),
         None => context_window_tokens_with_preferences(preferences)?,
@@ -711,7 +683,7 @@ api_key_file = "secrets/opencode.key"
                 .map(ReasoningEffort::as_str),
             Some("medium")
         );
-        assert_eq!(resolved.generation.service_tier(), Some(ServiceTier::Flex));
+        assert_eq!(resolved.bundle.primary.provider.active_tier(), Some("flex"));
         assert_eq!(
             resolved.context_window_tokens.map(NonZeroU64::get),
             Some(64_000)
@@ -773,8 +745,8 @@ api_key_file = "secrets/second.key"
             Some("high")
         );
         assert_eq!(
-            resolved.generation.service_tier(),
-            Some(ServiceTier::Priority)
+            resolved.bundle.primary.provider.active_tier(),
+            Some("priority")
         );
     }
 
@@ -794,5 +766,52 @@ api_key_file = "secrets/second.key"
         .err()
         .expect("--provider + MERRY_API_KEY must fail closed");
         assert!(matches!(err, CliError::Usage(msg) if msg.contains("--provider")));
+    }
+
+    #[test]
+    fn cli_and_env_service_tier_validate_against_resolved_provider_spec() {
+        let (_temp, config) = managed_config(
+            None,
+            "version = 1\n\
+             [providers.claude]\ndefault_model = \"claude-opus-4-6\"\ntype = \"anthropic\"\napi_key_file = \"secrets/c.key\"\n\
+             [providers.chat]\ndefault_model = \"gpt-5.4\"\ntype = \"openai-compatible\"\nprotocol = \"chat_completions\"\napi_key_file = \"secrets/o.key\"\n",
+            &[("c.key", "sk-ant\n"), ("o.key", "sk-chat\n")],
+        );
+        let run = |env: &[(&str, &str)], provider: Option<&str>, tier: Option<&str>| {
+            resolve_runtime_selection(
+                Some(&config),
+                None,
+                &env_from(env),
+                &ProviderOverrideArgs {
+                    provider: provider.map(str::to_owned),
+                    service_tier: tier.map(str::to_owned),
+                    ..ProviderOverrideArgs::default()
+                },
+                usage_error,
+            )
+            .map(|r| r.bundle.primary.provider.active_tier())
+        };
+        assert_eq!(
+            run(&[], Some("claude"), Some("fast")).unwrap(),
+            Some("fast")
+        );
+        assert!(run(&[], Some("claude"), Some("ultrafast")).is_err());
+        assert_eq!(
+            run(
+                &[(ENV_PROVIDER, "claude"), (ENV_SERVICE_TIER, "standard")],
+                None,
+                None
+            )
+            .unwrap(),
+            Some("standard")
+        );
+        assert!(
+            run(
+                &[(ENV_PROVIDER, "chat"), (ENV_SERVICE_TIER, "ultrafast")],
+                None,
+                None
+            )
+            .is_err()
+        );
     }
 }

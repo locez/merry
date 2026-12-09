@@ -17,6 +17,8 @@ pub(crate) struct AnthropicRequest<'a> {
     pub(crate) tool_choice: Option<AnthropicToolChoice>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) output_config: Option<AnthropicOutputConfig<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) speed: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]

@@ -1,10 +1,8 @@
 //! ChatGPT plan detail view model and non-blocking SIWC login UI state.
 
-#[cfg(feature = "chatgpt-siwc")]
-use super::ProviderOverlayAction;
+use super::{ProviderManagerOverlay, ProviderOverlayAction};
 #[cfg(feature = "chatgpt-siwc")]
 use crate::tui::input::{TextInput, TextInputViewport};
-#[cfg(feature = "chatgpt-siwc")]
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 /// High-level authentication badge shown on the ChatGPT provider detail pane.
@@ -87,20 +85,95 @@ pub(crate) enum ChatGptDetailField {
     #[default]
     Model,
     ReasoningEffort,
+    ServiceTier,
     Actions,
 }
 
 impl ChatGptDetailField {
-    const ALL: [Self; 3] = [Self::Model, Self::ReasoningEffort, Self::Actions];
+    const ALL: [Self; 4] = [
+        Self::Model,
+        Self::ReasoningEffort,
+        Self::ServiceTier,
+        Self::Actions,
+    ];
 
     pub(crate) fn step(self, delta: isize) -> Self {
-        let idx = Self::ALL.iter().position(|c| *c == self).unwrap_or(0);
-        let len = Self::ALL.len();
-        Self::ALL[if delta < 0 {
-            (idx + len - (delta.unsigned_abs() % len)) % len
-        } else {
-            (idx + delta as usize) % len
-        }]
+        let idx = Self::ALL.iter().position(|c| *c == self).unwrap_or(0) as isize;
+        Self::ALL[(idx + delta).rem_euclid(Self::ALL.len() as isize) as usize]
+    }
+}
+
+/// Steps through `[None]` + `options` cyclically by `delta`.
+pub(crate) fn cycle_optional_str(
+    options: &[&'static str],
+    current: Option<&str>,
+    delta: isize,
+) -> Option<&'static str> {
+    let idx = current
+        .and_then(|cur| options.iter().position(|opt| *opt == cur).map(|i| i + 1))
+        .unwrap_or(0) as isize;
+    let next = (idx + delta).rem_euclid((options.len() + 1) as isize) as usize;
+    next.checked_sub(1).and_then(|i| options.get(i).copied())
+}
+
+pub(super) fn handle_chatgpt_detail_key(
+    manager: &mut ProviderManagerOverlay,
+    key: KeyEvent,
+) -> ProviderOverlayAction {
+    use ChatGptDetailField as F;
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let field = manager.chatgpt_detail_field();
+    match (key.code, field) {
+        (KeyCode::Esc, _) => {
+            manager.focus_list();
+            ProviderOverlayAction::Consumed
+        }
+        (KeyCode::Up | KeyCode::BackTab, _) => {
+            manager.set_chatgpt_detail_field(field.step(-1));
+            ProviderOverlayAction::Consumed
+        }
+        (KeyCode::Down | KeyCode::Tab, _) => {
+            manager.set_chatgpt_detail_field(field.step(1));
+            ProviderOverlayAction::Consumed
+        }
+        (KeyCode::Left, F::ReasoningEffort | F::ServiceTier) => {
+            manager.trigger_chatgpt_field(field, Some(-1))
+        }
+        (KeyCode::Right | KeyCode::Enter, F::ReasoningEffort | F::ServiceTier) => {
+            manager.trigger_chatgpt_field(field, Some(1))
+        }
+        (KeyCode::Char(' '), F::ReasoningEffort | F::ServiceTier) if ctrl => {
+            manager.trigger_chatgpt_field(field, Some(1))
+        }
+        (KeyCode::Backspace | KeyCode::Delete, F::ReasoningEffort | F::ServiceTier) => {
+            manager.trigger_chatgpt_field(field, None)
+        }
+        (KeyCode::Enter, F::Model) | (KeyCode::Char('m' | 'M'), _) => {
+            manager.trigger_chatgpt_browse_models()
+        }
+        (KeyCode::Enter, F::Actions) => {
+            #[cfg(feature = "chatgpt-siwc")]
+            if manager
+                .selected_item()
+                .is_some_and(super::ProviderListItem::chatgpt_actions_enter_triggers_sign_in)
+            {
+                return manager.trigger_chatgpt_sign_in();
+            }
+            match manager.selected_item() {
+                Some(item) if item.model().is_some() => {
+                    ProviderOverlayAction::SelectProvider(item.alias().to_owned())
+                }
+                Some(item) => ProviderOverlayAction::OpenModelPicker(item.alias().to_owned()),
+                None => ProviderOverlayAction::Consumed,
+            }
+        }
+        (KeyCode::Char('t' | 'T'), _) => manager.trigger_test_connection(),
+        #[cfg(feature = "chatgpt-siwc")]
+        (KeyCode::Char('s' | 'S' | 'c' | 'C'), _) => manager.trigger_chatgpt_sign_in(),
+        #[cfg(feature = "chatgpt-siwc")]
+        (KeyCode::Char('o' | 'O'), _) => manager.trigger_chatgpt_sign_out(),
+        (KeyCode::Char('d' | 'D'), _) => manager.trigger_delete_selected(),
+        _ => ProviderOverlayAction::Consumed,
     }
 }
 

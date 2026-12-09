@@ -16,18 +16,19 @@ pub use merry_llm::{
     ModelCatalogError, ModelCatalogErrorKind, ModelCatalogFuture, ModelCatalogProvider, ModelError,
     ModelEvent, ModelEventStream, ModelMessageRole, ModelName, ModelOutput, ModelProvider,
     ModelProviderFuture, ModelRequest, ModelResponse, ModelRetryPolicy, ModelRetryPolicyError,
-    ModelStreamContext, ModelToolCall, ModelToolCallId, ProxyUrl, ProxyUrlError, ReasoningEffort,
-    ServiceTier, ToolArguments,
+    ModelStreamContext, ModelToolCall, ModelToolCallId, ProviderTierSpec, ProxyUrl, ProxyUrlError,
+    ReasoningEffort, ToolArguments,
 };
 #[cfg(feature = "anthropic")]
 pub use merry_provider_anthropic::{
-    AnthropicProvider, AnthropicProviderConfig, AnthropicProviderError,
+    AnthropicProvider, AnthropicProviderConfig, AnthropicProviderError, AnthropicSpeed,
 };
 #[cfg(feature = "chatgpt-siwc-oauth")]
 pub use merry_provider_openai::siwc;
 #[cfg(feature = "openai-compatible")]
 pub use merry_provider_openai::{
     OpenAiAuth, OpenAiProtocol, OpenAiProvider, OpenAiProviderConfig, OpenAiProviderError,
+    OpenAiServiceTier,
 };
 #[cfg(feature = "openai-compatible")]
 pub use openai_compatible::{

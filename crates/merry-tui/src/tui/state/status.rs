@@ -1,6 +1,6 @@
 //! Status text, active phase labels, and elapsed-time formatting for [`TuiState`].
 
-use super::TuiState;
+use super::{TuiState, tier_display_label};
 use crate::tui::{state::TimelineItem, status::format_session_usage_full};
 use merry::events::InteractiveRunState;
 use std::time::{Duration, Instant};
@@ -21,7 +21,14 @@ impl TuiState {
             InteractiveRunState::Interrupting => "interrupting",
             InteractiveRunState::Closed => "closed",
         };
-        format!("Run: {run}\nModel: {model}\nUsage: {usage}\nPlan: {plan}\nWorkspace: {workspace}")
+        let tier_line = self
+            .active_tier_spec()
+            .zip(self.active_tier())
+            .map(|(spec, tier)| format!("\n{}: {tier}", tier_display_label(spec)))
+            .unwrap_or_default();
+        format!(
+            "Run: {run}\nModel: {model}{tier_line}\nUsage: {usage}\nPlan: {plan}\nWorkspace: {workspace}"
+        )
     }
 
     pub(crate) fn status_parts(&self) -> [String; 3] {

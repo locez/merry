@@ -14,7 +14,7 @@ mod siwc_error;
 mod tool_arguments;
 mod wire;
 
-pub use config::{OpenAiAuth, OpenAiProtocol, OpenAiProviderConfig};
+pub use config::{OpenAiAuth, OpenAiProtocol, OpenAiProviderConfig, OpenAiServiceTier};
 pub use error::OpenAiProviderError;
 pub use provider::OpenAiProvider;
 
@@ -26,8 +26,7 @@ mod tests {
         FinishReason, GenerationConfig, ModelContent, ModelEvent, ModelMessage, ModelMessageRole,
         ModelName, ModelOutput, ModelRequest, ModelResponseFormat, ModelStructuredOutputFormat,
         ModelToolCall, ModelToolCallId, ModelToolContinuation, ModelToolResult,
-        ModelToolResultContent, ProviderErrorKind, ReasoningEffort, ServiceTier, ToolArguments,
-        Usage,
+        ModelToolResultContent, ProviderErrorKind, ReasoningEffort, ToolArguments, Usage,
     };
     use serde_json::{Value, json};
 
@@ -87,16 +86,6 @@ mod tests {
             GenerationConfig::default().with_reasoning_effort(Some(
                 ReasoningEffort::new("high").expect("valid reasoning effort"),
             )),
-        )
-        .expect("valid model request")
-    }
-
-    fn request_with_service_tier(service_tier: ServiceTier) -> ModelRequest {
-        ModelRequest::new(
-            ModelName::new("gpt-5.1").expect("valid model name"),
-            vec![message(ModelMessageRole::User, "Hello")],
-            Vec::new(),
-            GenerationConfig::default().with_service_tier(Some(service_tier)),
         )
         .expect("valid model request")
     }
@@ -388,24 +377,31 @@ mod tests {
         assert!(!object.contains_key("max_output_tokens"));
     }
 
+    fn render_responses_tier(tier: OpenAiServiceTier) -> Value {
+        let req = request_without_tools();
+        crate::render::render_responses_request_with_options(
+            &req,
+            None,
+            Some(tier),
+            crate::render::ResponsesWireMode::Standard,
+        )
+        .expect("request should render")
+    }
+
     #[test]
     fn rendered_request_with_service_tier_uses_responses_service_tier_field() {
-        let rendered = crate::render::render_responses_request(&request_with_service_tier(
-            ServiceTier::Priority,
-        ))
-        .expect("request should render");
-
-        assert_eq!(rendered["service_tier"], json!("priority"));
+        assert_eq!(
+            render_responses_tier(OpenAiServiceTier::Priority)["service_tier"],
+            json!("priority")
+        );
     }
 
     #[test]
     fn responses_protocol_renders_the_ultrafast_service_tier() {
-        let rendered = crate::render::render_responses_request(&request_with_service_tier(
-            ServiceTier::Ultrafast,
-        ))
-        .expect("request should render");
-
-        assert_eq!(rendered["service_tier"], json!("ultrafast"));
+        assert_eq!(
+            render_responses_tier(OpenAiServiceTier::Ultrafast)["service_tier"],
+            json!("ultrafast")
+        );
     }
 
     #[test]
@@ -419,8 +415,9 @@ mod tests {
     #[test]
     fn rendered_chat_request_with_service_tier_uses_service_tier_field() {
         let rendered = crate::chat_completions::render::render_chat_request(
-            &request_with_service_tier(ServiceTier::Priority),
+            &request_without_tools(),
             crate::chat_completions::render::ReasoningReplay::Enabled,
+            Some(OpenAiServiceTier::Priority),
         )
         .expect("request should render");
 
@@ -430,31 +427,54 @@ mod tests {
     #[test]
     fn chat_completions_protocol_rejects_the_ultrafast_service_tier() {
         let error = crate::chat_completions::render::render_chat_request(
-            &request_with_service_tier(ServiceTier::Ultrafast),
+            &request_without_tools(),
             crate::chat_completions::render::ReasoningReplay::Enabled,
+            Some(OpenAiServiceTier::Ultrafast),
         )
         .expect_err("ultrafast is a Responses-only tier");
 
         assert!(
             matches!(&error, OpenAiProviderError::InvalidRequest { .. }),
-            "unexpected error: {error}"
+            "{error}"
         );
-        assert!(
-            error.to_string().contains("ultrafast"),
-            "unexpected error: {error}"
-        );
+        assert!(error.to_string().contains("ultrafast"), "{error}");
     }
 
     #[test]
     fn only_the_responses_protocol_supports_the_ultrafast_service_tier() {
-        for tier in ServiceTier::ALL {
-            assert!(OpenAiProtocol::Responses.supports_service_tier(tier));
+        use OpenAiProtocol::ChatCompletions as Chat;
+        let cfg = || OpenAiProviderConfig::new("sk-test").unwrap();
+        for raw in OpenAiProtocol::Responses.tier_spec().options {
+            let tier = OpenAiServiceTier::new(raw).expect("tier is valid");
+            assert_eq!(tier.as_str(), *raw);
             assert_eq!(
-                OpenAiProtocol::ChatCompletions.supports_service_tier(tier),
-                tier != ServiceTier::Ultrafast,
-                "unexpected Chat Completions support for {tier}"
+                Chat.tier_spec().supports(raw),
+                tier != OpenAiServiceTier::Ultrafast
+            );
+            assert_eq!(
+                cfg().with_service_tier(Some(tier)).unwrap().service_tier(),
+                Some(tier)
             );
         }
+        assert!(
+            OpenAiServiceTier::new("turbo").is_err() && OpenAiServiceTier::new("Priority").is_err()
+        );
+        let chat = cfg().with_protocol(Chat).unwrap();
+        assert!(
+            chat.with_service_tier(Some(OpenAiServiceTier::Ultrafast))
+                .is_err()
+        );
+        let ultra = cfg()
+            .with_service_tier(Some(OpenAiServiceTier::Ultrafast))
+            .unwrap();
+        assert!(ultra.with_protocol(Chat).is_err());
+        let fast = cfg()
+            .with_service_tier(Some(OpenAiServiceTier::Fast))
+            .unwrap();
+        assert_eq!(
+            fast.with_protocol(Chat).unwrap().service_tier(),
+            Some(OpenAiServiceTier::Fast)
+        );
     }
 
     #[test]

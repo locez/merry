@@ -32,6 +32,14 @@ impl OpenAiProtocolKind {
             Self::ChatCompletions => "chat_completions",
         }
     }
+
+    #[cfg(feature = "openai-compatible")]
+    pub(crate) const fn to_merry(self) -> merry::providers::OpenAiProtocol {
+        match self {
+            Self::Responses => merry::providers::OpenAiProtocol::Responses,
+            Self::ChatCompletions => merry::providers::OpenAiProtocol::ChatCompletions,
+        }
+    }
 }
 
 /// Outbound HTTP/SOCKS proxy routing policy for model providers and HTTP MCP servers.
@@ -69,6 +77,7 @@ pub enum ProviderConfig {
         base_url: Option<String>,
         protocol: Option<OpenAiProtocolKind>,
         context_window_tokens: Option<u64>,
+        service_tier: Option<String>,
         proxy_policy: Option<ProxyPolicy>,
     },
     /// Anthropic Messages API endpoint.
@@ -77,6 +86,7 @@ pub enum ProviderConfig {
         model: String,
         base_url: Option<String>,
         context_window_tokens: Option<u64>,
+        speed: Option<String>,
         proxy_policy: Option<ProxyPolicy>,
     },
     /// Sign in with ChatGPT (SIWC) plan-usage endpoint backed by a host bearer token provider.
@@ -84,6 +94,7 @@ pub enum ProviderConfig {
         model: String,
         base_url: Option<String>,
         context_window_tokens: Option<u64>,
+        service_tier: Option<String>,
         proxy_policy: Option<ProxyPolicy>,
     },
 }
@@ -155,6 +166,46 @@ impl ProviderConfig {
         if let Some(proxy_policy) = proxy_policy {
             let _ = proxy_policy.to_merry()?;
         }
+        #[cfg(any(feature = "openai-compatible", feature = "anthropic"))]
+        {
+            let check = match self {
+                #[cfg(feature = "openai-compatible")]
+                Self::OpenAiCompatible {
+                    protocol,
+                    service_tier: Some(t),
+                    ..
+                } => {
+                    let spec = protocol
+                        .unwrap_or(OpenAiProtocolKind::Responses)
+                        .to_merry()
+                        .tier_spec();
+                    Some((spec, t.as_str()))
+                }
+                #[cfg(feature = "openai-compatible")]
+                Self::ChatGptPlan {
+                    service_tier: Some(t),
+                    ..
+                } => Some((
+                    merry::providers::OpenAiProviderConfig::chatgpt_plan_tier_spec(),
+                    t.as_str(),
+                )),
+                #[cfg(feature = "anthropic")]
+                Self::Anthropic { speed: Some(s), .. } => Some((
+                    merry::providers::AnthropicProviderConfig::tier_spec(),
+                    s.as_str(),
+                )),
+                _ => None,
+            };
+            if let Some((spec, val)) = check
+                && !spec.supports(val)
+            {
+                return Err(error::config_error(format!(
+                    "{} {val:?} is not supported (expected one of: {})",
+                    spec.param_name,
+                    spec.options.join(", ")
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -170,6 +221,7 @@ impl ProviderConfig {
                 base_url,
                 protocol,
                 context_window_tokens,
+                service_tier,
                 proxy_policy,
             } => {
                 let proxy_policy = proxy_policy
@@ -181,6 +233,7 @@ impl ProviderConfig {
                     model,
                     base_url.as_deref(),
                     protocol.map(OpenAiProtocolKind::as_wire_str),
+                    service_tier.as_deref(),
                     *context_window_tokens,
                     proxy_policy.as_ref(),
                 )
@@ -191,6 +244,7 @@ impl ProviderConfig {
                 model,
                 base_url,
                 context_window_tokens,
+                speed,
                 proxy_policy,
             } => {
                 let proxy_policy = proxy_policy
@@ -201,6 +255,7 @@ impl ProviderConfig {
                     api_key,
                     model,
                     base_url.as_deref(),
+                    speed.as_deref(),
                     *context_window_tokens,
                     proxy_policy.as_ref(),
                 )
@@ -210,6 +265,7 @@ impl ProviderConfig {
                 model,
                 base_url,
                 context_window_tokens,
+                service_tier,
                 proxy_policy,
             } => {
                 let token_provider = token_provider.ok_or_else(|| {
@@ -223,6 +279,7 @@ impl ProviderConfig {
                     Arc::clone(token_provider),
                     model,
                     base_url.as_deref(),
+                    service_tier.as_deref(),
                     *context_window_tokens,
                     proxy_policy.as_ref(),
                 )
@@ -256,7 +313,6 @@ pub struct GenerationConfigRecord {
     pub max_output_tokens: Option<u64>,
     pub parallel_tool_calls: Option<ParallelToolCallsMode>,
     pub reasoning_effort: Option<String>,
-    pub service_tier: Option<String>,
 }
 
 impl GenerationConfigRecord {
@@ -266,7 +322,6 @@ impl GenerationConfigRecord {
             self.parallel_tool_calls
                 .map(ParallelToolCallsMode::as_wire_str),
             self.reasoning_effort.as_deref(),
-            self.service_tier.as_deref(),
         )
         .map_err(error::config_error)
     }

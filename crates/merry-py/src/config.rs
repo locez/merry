@@ -31,12 +31,14 @@ pub(crate) fn build_openai_compatible_provider(
     base_url: Option<&str>,
     protocol: Option<&str>,
     context_window_tokens: Option<u64>,
+    service_tier: Option<&str>,
 ) -> Result<merry::providers::ConfiguredModelProvider, ProviderBuildError> {
     wire::build_openai_compatible_provider(
         api_key,
         model,
         base_url,
         protocol,
+        service_tier,
         context_window_tokens,
         None,
     )
@@ -48,8 +50,9 @@ pub(crate) fn build_anthropic_provider(
     model: &str,
     base_url: Option<&str>,
     context_window_tokens: Option<u64>,
+    speed: Option<&str>,
 ) -> Result<merry::providers::ConfiguredModelProvider, ProviderBuildError> {
-    wire::build_anthropic_provider(api_key, model, base_url, context_window_tokens, None)
+    wire::build_anthropic_provider(api_key, model, base_url, speed, context_window_tokens, None)
         .map_err(ProviderBuildError)
 }
 

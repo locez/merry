@@ -3,7 +3,7 @@
 use crate::{
     FinishReason, ModelCapabilities, ModelError, ModelEvent, ModelEventStream, ModelOutput,
     ModelProvider, ModelProviderFuture, ModelRequest, ModelResponse, ModelStreamContext,
-    ProviderErrorKind,
+    ProviderErrorKind, ProviderTierSpec,
 };
 use futures_util::{StreamExt, stream};
 use merry_core::ProviderName;
@@ -622,6 +622,19 @@ impl ModelProvider for RetryingModelProvider {
 
     fn capabilities(&self) -> &ModelCapabilities {
         self.inner.capabilities()
+    }
+
+    fn tier_spec(&self) -> Option<ProviderTierSpec> {
+        self.inner.tier_spec()
+    }
+
+    fn active_tier(&self) -> Option<&'static str> {
+        self.inner.active_tier()
+    }
+
+    fn with_tier(&self, tier: Option<&str>) -> Result<Arc<dyn ModelProvider>, ModelError> {
+        let updated = self.inner.with_tier(tier)?;
+        Ok(Arc::new(Self::new(updated, self.policy)))
     }
 
     fn stream_model<'a>(

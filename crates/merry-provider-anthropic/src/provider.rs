@@ -1,5 +1,5 @@
 use crate::{
-    AnthropicProviderConfig, AnthropicProviderError, parse::AnthropicStreamParser,
+    AnthropicProviderConfig, AnthropicProviderError, AnthropicSpeed, parse::AnthropicStreamParser,
     render::render_anthropic_request,
 };
 use futures_util::stream;
@@ -7,6 +7,7 @@ use merry_core::{HttpProxyPolicy, ProviderName};
 use merry_llm::{
     ModelCapabilities, ModelError, ModelEvent, ModelEventStream, ModelOutputProgress,
     ModelProvider, ModelProviderFuture, ModelRequest, ModelStreamContext, ProviderErrorKind,
+    ProviderTierSpec,
     provider_support::{
         self, AsyncByteChunkSource, MAX_PROVIDER_ERROR_BODY_BYTES, PROVIDER_USER_AGENT,
         SseEventStreamBuffer, SseLineParser, bounded_provider_metadata, classify_http_status_code,
@@ -14,7 +15,7 @@ use merry_llm::{
         parse_retry_after_seconds, read_bounded_prefix,
     },
 };
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 use tracing::Instrument;
 
 const ANTHROPIC_PROVIDER_PROTOCOL: &str = "Anthropic Messages";
@@ -78,6 +79,26 @@ impl ModelProvider for AnthropicProvider {
 
     fn capabilities(&self) -> &ModelCapabilities {
         self.config.capabilities()
+    }
+
+    fn tier_spec(&self) -> Option<ProviderTierSpec> {
+        Some(AnthropicProviderConfig::tier_spec())
+    }
+
+    fn active_tier(&self) -> Option<&'static str> {
+        self.config.speed().map(AnthropicSpeed::as_str)
+    }
+
+    fn with_tier(&self, tier: Option<&str>) -> Result<Arc<dyn ModelProvider>, ModelError> {
+        let parsed = tier
+            .map(AnthropicSpeed::new)
+            .transpose()
+            .map_err(|error| ModelError::invalid_request(error.to_string()))?;
+        let config = self.config.clone().with_speed(parsed);
+        Ok(Arc::new(Self {
+            config,
+            client: self.client.clone(),
+        }))
     }
 
     fn stream_model<'a>(
@@ -518,6 +539,23 @@ mod tests {
 
         assert!(details.is_none());
         assert!(!message.contains("api_key secret"));
+    }
+
+    #[test]
+    fn anthropic_model_provider_exposes_speed_spec_active_tier_and_with_tier() {
+        let cfg = AnthropicProviderConfig::new("sk-ant-test").unwrap();
+        let p = AnthropicProvider::new(cfg).unwrap();
+        assert_eq!(p.tier_spec(), Some(AnthropicProviderConfig::tier_spec()));
+        assert_eq!(p.active_tier(), None);
+        let fast = p.with_tier(Some("fast")).unwrap();
+        let std = fast.with_tier(Some("standard")).unwrap();
+        assert_eq!(
+            (fast.active_tier(), std.active_tier()),
+            (Some("fast"), Some("standard"))
+        );
+        assert_eq!(std.with_tier(None).unwrap().active_tier(), None);
+        let err = p.with_tier(Some("ultrafast")).err().unwrap();
+        assert_eq!(err.kind(), ProviderErrorKind::InvalidRequest);
     }
 
     #[tokio::test]

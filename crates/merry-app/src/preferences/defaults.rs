@@ -7,8 +7,7 @@ use crate::{
     },
 };
 use merry::permissions::{CapabilityPolicy, HostIntegration};
-use merry::providers::OpenAiProtocol;
-use merry::providers::{ReasoningEffort, ServiceTier};
+use merry::providers::{OpenAiProtocol, ProviderTierSpec, ReasoningEffort};
 use std::collections::BTreeMap;
 
 const DEFAULT_MAX_PARALLEL_TOOL_CALLS: usize = 8;
@@ -43,7 +42,8 @@ pub struct TuiSettingsDefaults {
     pub provider: Option<String>,
     pub model: Option<String>,
     pub reasoning_efforts: BTreeMap<String, ReasoningEffort>,
-    pub service_tiers: BTreeMap<String, ServiceTier>,
+    pub provider_tier_specs: BTreeMap<String, ProviderTierSpec>,
+    pub provider_tiers: BTreeMap<String, &'static str>,
     pub context_compaction_model: Option<(String, String)>,
     pub approval_review_model: Option<(String, String)>,
     pub context_window_tokens: u64,
@@ -105,7 +105,8 @@ impl Default for TuiSettingsDefaults {
             provider: None,
             model: None,
             reasoning_efforts: BTreeMap::new(),
-            service_tiers: BTreeMap::new(),
+            provider_tier_specs: BTreeMap::new(),
+            provider_tiers: BTreeMap::new(),
             context_compaction_model: None,
             approval_review_model: None,
             context_window_tokens: merry::coding::DEFAULT_CONTEXT_WINDOW_FALLBACK_TOKENS,
@@ -144,10 +145,12 @@ impl TuiSettingsDefaults {
         let mut provider_protocols = BTreeMap::new();
         let mut provider_models = BTreeMap::new();
         let mut reasoning_efforts = BTreeMap::new();
-        let mut service_tiers = BTreeMap::new();
+        let mut provider_tier_specs = BTreeMap::new();
+        let mut provider_tiers = BTreeMap::new();
         for alias in &provider_aliases {
             if let Ok(profile) = config.provider_profile(alias) {
                 provider_kinds.insert(alias.clone(), profile.kind());
+                provider_tier_specs.insert(alias.clone(), profile.tier_spec());
                 if let Some(protocol) = profile.protocol() {
                     provider_protocols.insert(alias.clone(), protocol);
                 }
@@ -158,8 +161,8 @@ impl TuiSettingsDefaults {
             if let Some(reasoning_effort) = config.effective_provider_reasoning_effort(alias)? {
                 reasoning_efforts.insert(alias.clone(), reasoning_effort);
             }
-            if let Some(service_tier) = config.effective_provider_service_tier(alias)? {
-                service_tiers.insert(alias.clone(), service_tier);
+            if let Some(tier) = config.effective_provider_tier(alias)? {
+                provider_tiers.insert(alias.clone(), tier);
             }
         }
         let runtime_models = config.runtime_models()?;
@@ -238,7 +241,8 @@ impl TuiSettingsDefaults {
             provider: effective_default_provider,
             model: effective_default_model,
             reasoning_efforts,
-            service_tiers,
+            provider_tier_specs,
+            provider_tiers,
             context_compaction_model: runtime_models
                 .context_compaction
                 .map(|model| (model.provider, model.model)),
@@ -280,9 +284,14 @@ impl TuiSettingsDefaults {
         self.reasoning_efforts.get(provider)
     }
 
-    pub fn service_tier_for_provider(&self, provider: Option<&str>) -> Option<ServiceTier> {
+    pub fn tier_spec_for_provider(&self, provider: Option<&str>) -> Option<ProviderTierSpec> {
         let provider = provider.or(self.provider.as_deref())?;
-        self.service_tiers.get(provider).copied()
+        self.provider_tier_specs.get(provider).copied()
+    }
+
+    pub fn tier_for_provider(&self, provider: Option<&str>) -> Option<&'static str> {
+        let provider = provider.or(self.provider.as_deref())?;
+        self.provider_tiers.get(provider).copied()
     }
 
     pub fn provider_kind(&self, provider: Option<&str>) -> Option<ConfiguredProviderKind> {

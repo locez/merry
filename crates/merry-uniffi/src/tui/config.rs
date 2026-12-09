@@ -9,7 +9,7 @@ use crate::{
     error::{self, MerryFfiError},
     tui::process::{HostProcessRunner, HostProcessRunnerAdapter},
 };
-use merry::{BearerTokenProvider, RuntimeModelRole, SessionId, providers::OpenAiProtocol};
+use merry::{BearerTokenProvider, RuntimeModelRole, SessionId};
 use merry_tui::{
     AutoFallback, ColorSupport, LaunchMode, PermissionMode, RuntimeRoleProviderConfig, SandboxMode,
     ThemePreset, TuiConfig, TuiProcessConfig, TuiProviderConfig, TuiUiConfig,
@@ -340,11 +340,9 @@ fn build_tui_provider(
             protocol,
             context_window_tokens,
             proxy_policy,
+            ..
         } => {
-            let protocol = match protocol.unwrap_or(OpenAiProtocolKind::Responses) {
-                OpenAiProtocolKind::Responses => OpenAiProtocol::Responses,
-                OpenAiProtocolKind::ChatCompletions => OpenAiProtocol::ChatCompletions,
-            };
+            let protocol = protocol.unwrap_or(OpenAiProtocolKind::Responses).to_merry();
             let built =
                 TuiProviderConfig::openai_compatible(api_key, base_url.as_deref(), protocol, model)
                     .map_err(|err| error::provider_error(err.to_string()))?;
@@ -356,6 +354,7 @@ fn build_tui_provider(
             base_url,
             context_window_tokens,
             proxy_policy,
+            ..
         } => {
             let built = TuiProviderConfig::anthropic(api_key, base_url.as_deref(), model)
                 .map_err(|err| error::provider_error(err.to_string()))?;
@@ -366,6 +365,7 @@ fn build_tui_provider(
             base_url,
             context_window_tokens,
             proxy_policy,
+            ..
         } => {
             let token_provider = token_provider.ok_or_else(|| {
                 error::config_error("ChatGptPlan provider requires a HostBearerTokenProvider")
@@ -380,6 +380,16 @@ fn build_tui_provider(
             (built, *context_window_tokens, proxy_policy.as_ref())
         }
     };
+    let tier = match config {
+        ProviderConfig::OpenAiCompatible { service_tier, .. }
+        | ProviderConfig::ChatGptPlan { service_tier, .. } => service_tier.as_deref(),
+        ProviderConfig::Anthropic { speed, .. } => speed.as_deref(),
+    };
+    if let Some(tier) = tier {
+        provider = provider
+            .with_tier(Some(tier))
+            .map_err(|e| error::config_error(e.to_string()))?;
+    }
     if let Some(proxy_policy) = proxy_policy {
         provider = provider.with_proxy_policy(proxy_policy.to_merry()?);
     }

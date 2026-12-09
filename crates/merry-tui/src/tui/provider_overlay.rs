@@ -4,9 +4,12 @@ mod manager;
 mod model_picker;
 
 pub(crate) use super::provider_selection::ModelPickerTarget;
+use crate::config::ChatGptPlanSettingPatch;
 #[cfg(feature = "chatgpt-siwc")]
 pub(crate) use chatgpt::ChatGptLoginView;
-pub(crate) use chatgpt::{ChatGptAccountSummary, ChatGptAuthBadge, ChatGptDetailField};
+pub(crate) use chatgpt::{
+    ChatGptAccountSummary, ChatGptAuthBadge, ChatGptDetailField, cycle_optional_str,
+};
 pub(crate) use form::{
     ProviderDraftMode, ProviderFormField, ProviderFormOverlay, ProviderFormSeed, ProviderFormValues,
 };
@@ -31,9 +34,9 @@ pub(crate) enum ProviderOverlayAction {
         values: ProviderFormValues,
     },
     TestSavedProvider(String),
-    UpdateChatGptReasoning {
+    UpdateChatGptSetting {
         alias: String,
-        reasoning_effort: Option<ReasoningEffort>,
+        change: ChatGptPlanSettingPatch,
     },
     #[cfg(feature = "chatgpt-siwc")]
     StartChatGptLogin {

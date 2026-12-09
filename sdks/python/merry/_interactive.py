@@ -364,9 +364,6 @@ class _InteractiveSessionCore:
                 "max_output_tokens": gen.max_output_tokens,
                 "parallel_tool_calls": gen.parallel_tool_calls.value,
                 "reasoning_effort": gen.reasoning_effort,
-                "service_tier": None
-                if gen.service_tier is None
-                else gen.service_tier.value,
             }
         if resolved_update.compaction is not None:
             wire["compaction"] = resolved_update.compaction.to_wire()

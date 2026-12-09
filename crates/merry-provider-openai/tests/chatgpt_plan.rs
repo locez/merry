@@ -3,9 +3,9 @@ use merry_llm::{
     AuthTokenError, BearerTokenFuture, BearerTokenProvider, BearerTokenRefresh, GenerationConfig,
     ModelCatalogErrorKind, ModelCatalogProvider, ModelContent, ModelError, ModelEvent,
     ModelMessage, ModelMessageRole, ModelName, ModelProvider, ModelRequest, ModelStreamContext,
-    ProviderErrorKind, ServiceTier,
+    ProviderErrorKind,
 };
-use merry_provider_openai::{OpenAiProvider, OpenAiProviderConfig};
+use merry_provider_openai::{OpenAiProvider, OpenAiProviderConfig, OpenAiServiceTier};
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex},
@@ -139,9 +139,7 @@ fn sample_request() -> ModelRequest {
             .expect("valid"),
         ],
         Vec::new(),
-        GenerationConfig::new(Some(512), true)
-            .expect("valid gen")
-            .with_service_tier(Some(ServiceTier::Fast)),
+        GenerationConfig::new(Some(512), true).expect("valid gen"),
     )
     .expect("valid request")
 }
@@ -163,7 +161,9 @@ fn chatgpt_provider(
         OpenAiProviderConfig::chatgpt_plan(token_provider)
             .expect("valid config")
             .with_base_url(base_url)
-            .expect("valid base url"),
+            .expect("valid base url")
+            .with_service_tier(Some(OpenAiServiceTier::Fast))
+            .expect("fast allowed on chatgpt plan"),
     )
     .expect("valid provider")
 }
@@ -228,7 +228,14 @@ async fn stream_model_refreshes_once_on_401_and_succeeds() {
     let body: serde_json::Value = serde_json::from_str(&reqs[0].body).expect("json body");
     assert_eq!(body["instructions"], "Be concise.");
     assert!(body.get("max_output_tokens").is_none());
-    assert!(body.get("service_tier").is_none());
+    assert_eq!(body["service_tier"], "fast");
+    for req in &reqs[..2] {
+        assert!(
+            req.raw_headers
+                .to_ascii_lowercase()
+                .contains("openai-service-tier: fast\r\n")
+        );
+    }
 }
 
 #[tokio::test]

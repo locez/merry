@@ -21,9 +21,10 @@ use merry::{
         StaticPermissionedProcessRunnerFactory,
     },
     providers::{
-        AnthropicProvider, AnthropicProviderConfig, BearerTokenProvider, GenerationConfig,
-        HttpProxyPolicy, ModelCatalogProvider, ModelName, ModelProvider, ModelRetryPolicy,
-        OpenAiProtocol, OpenAiProvider, OpenAiProviderConfig,
+        AnthropicProvider, AnthropicProviderConfig, AnthropicSpeed, BearerTokenProvider,
+        GenerationConfig, HttpProxyPolicy, ModelCatalogProvider, ModelName, ModelProvider,
+        ModelRetryPolicy, OpenAiProtocol, OpenAiProvider, OpenAiProviderConfig, OpenAiServiceTier,
+        ProviderTierSpec,
     },
 };
 use std::{
@@ -63,9 +64,13 @@ pub(crate) fn settings_defaults_from_tui_config(
     if let Some(effort) = provider.generation().reasoning_effort() {
         reasoning_efforts.insert(provider_alias.clone(), effort.clone());
     }
-    let mut service_tiers = BTreeMap::new();
-    if let Some(tier) = provider.generation().service_tier() {
-        service_tiers.insert(provider_alias.clone(), tier);
+    let mut provider_tier_specs = BTreeMap::new();
+    if let Some(spec) = provider.tier_spec() {
+        provider_tier_specs.insert(provider_alias.clone(), spec);
+    }
+    let mut provider_tiers = BTreeMap::new();
+    if let Some(tier) = provider.active_tier() {
+        provider_tiers.insert(provider_alias.clone(), tier);
     }
     let (network_policy, ssh_agent, gpg_agent, dbus) = match config.process() {
         TuiProcessConfig::Local { options, .. } => {
@@ -110,7 +115,8 @@ pub(crate) fn settings_defaults_from_tui_config(
         provider: Some(provider_alias),
         model: Some(model),
         reasoning_efforts,
-        service_tiers,
+        provider_tier_specs,
+        provider_tiers,
         sandbox: config.process().default_sandbox_mode(),
         permission_mode: config.permission_mode(),
         auto_fallback: config.auto_fallback(),
@@ -460,11 +466,54 @@ impl TuiProviderConfig {
         self
     }
 
-    /// Sets default generation parameters (such as reasoning effort or service tier).
+    /// Sets default generation parameters (such as reasoning effort).
     #[must_use]
     pub fn with_generation(mut self, generation: GenerationConfig) -> Self {
         self.generation = generation;
         self
+    }
+
+    /// Sets a provider-owned service tier or speed hint on this provider config.
+    pub fn with_tier(mut self, tier: Option<&str>) -> Result<Self, CliError> {
+        let e = |err: &dyn std::fmt::Display| usage_error(err.to_string());
+        match &mut self.primary_spec {
+            TuiPrimaryProviderSpec::Custom(p) => *p = p.with_tier(tier).map_err(|x| e(&x))?,
+            TuiPrimaryProviderSpec::OpenAi(c) => {
+                let t = tier
+                    .map(OpenAiServiceTier::new)
+                    .transpose()
+                    .map_err(|x| e(&x))?;
+                *c = c.clone().with_service_tier(t).map_err(|x| e(&x))?;
+            }
+            TuiPrimaryProviderSpec::Anthropic(c) => {
+                let s = tier
+                    .map(AnthropicSpeed::new)
+                    .transpose()
+                    .map_err(|x| e(&x))?;
+                *c = c.clone().with_speed(s);
+            }
+        }
+        Ok(self)
+    }
+
+    /// Returns the selectable tier/speed specification supported by the primary provider.
+    #[must_use]
+    pub fn tier_spec(&self) -> Option<ProviderTierSpec> {
+        match &self.primary_spec {
+            TuiPrimaryProviderSpec::Custom(p) => p.tier_spec(),
+            TuiPrimaryProviderSpec::OpenAi(c) => Some(c.tier_spec()),
+            TuiPrimaryProviderSpec::Anthropic(_) => Some(AnthropicProviderConfig::tier_spec()),
+        }
+    }
+
+    /// Returns the currently configured tier/speed value on the primary provider, if any.
+    #[must_use]
+    pub fn active_tier(&self) -> Option<&'static str> {
+        match &self.primary_spec {
+            TuiPrimaryProviderSpec::Custom(p) => p.active_tier(),
+            TuiPrimaryProviderSpec::OpenAi(c) => c.service_tier().map(OpenAiServiceTier::as_str),
+            TuiPrimaryProviderSpec::Anthropic(c) => c.speed().map(AnthropicSpeed::as_str),
+        }
     }
 
     /// Sets the retry policy applied to primary and role model calls.

@@ -15,6 +15,7 @@ mod without_openai_compatible {
                 model: "gpt-5.4".to_owned(),
                 base_url: None,
                 context_window_tokens: None,
+                service_tier: None,
                 proxy_policy: None,
             })
             .expect_err("chatgpt plan should fail closed when openai-compatible is disabled");
@@ -46,6 +47,7 @@ mod without_anthropic {
                 model: "claude-sonnet-4-5".to_owned(),
                 base_url: None,
                 context_window_tokens: None,
+                speed: None,
                 proxy_policy: None,
             })
             .expect_err("anthropic should fail closed when disabled");
@@ -109,6 +111,7 @@ mod with_mcp {
                 base_url: None,
                 protocol: None,
                 context_window_tokens: None,
+                service_tier: None,
                 proxy_policy: None,
             })
             .expect("provider");
@@ -166,6 +169,7 @@ mod without_sandbox {
                 base_url: None,
                 protocol: None,
                 context_window_tokens: None,
+                service_tier: None,
                 proxy_policy: None,
             },
             provider_alias: None,

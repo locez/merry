@@ -7,6 +7,7 @@ pub(crate) enum PaletteCommand {
     OpenPermissions,
     SwitchModel,
     SwitchReasoning,
+    SwitchServiceTier,
     OpenProviders,
     ShowShortcuts,
     ShowHelp,
@@ -176,6 +177,18 @@ const COMMANDS: &[CommandSpec] = &[
         "Switch thinking / reasoning effort",
     )
     .with_slash_aliases(&["effort", "thinking"]),
+    CommandSpec::new(
+        PaletteCommand::SwitchServiceTier,
+        "Merry",
+        "Service tier",
+        None,
+    )
+    .with_slash_args(
+        "tier",
+        "[tier]",
+        "Switch active provider service tier / fast mode (options depend on active provider)",
+    )
+    .with_slash_aliases(&["service-tier"]),
     CommandSpec::new(
         PaletteCommand::OpenProviders,
         "Merry",

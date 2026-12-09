@@ -70,9 +70,6 @@ def _generation_to_wire(config: GenerationConfig) -> JsonObject:
         "store": False,
         "parallel_tool_calls": config.parallel_tool_calls.value,
         "reasoning_effort": config.reasoning_effort,
-        "service_tier": None
-        if config.service_tier is None
-        else config.service_tier.value,
     }
 
 

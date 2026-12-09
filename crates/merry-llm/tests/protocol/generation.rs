@@ -1,5 +1,4 @@
-use crate::assert_json_round_trip;
-use merry_llm::{GenerationConfig, ModelCapabilities, ParallelToolCalls, ServiceTier};
+use merry_llm::{GenerationConfig, ModelCapabilities, ParallelToolCalls};
 use serde_json::json;
 
 #[test]
@@ -42,58 +41,14 @@ fn generation_parallel_tool_calls_resolve_against_provider_capabilities() {
 }
 
 #[test]
-fn service_tier_parses_supported_identifiers_and_rejects_unknown_values() {
-    for tier in ServiceTier::ALL {
-        assert_eq!(
-            ServiceTier::new(tier.as_str()).expect("tier is valid"),
-            tier
-        );
-        assert_eq!(tier.to_string(), tier.as_str());
-    }
-    assert_eq!(
-        ServiceTier::ALL.map(ServiceTier::as_str),
-        [
-            "ultrafast",
-            "auto",
-            "default",
-            "fast",
-            "flex",
-            "priority",
-            "scale"
-        ]
-    );
-    let error = ServiceTier::new("turbo").expect_err("unknown tier must be rejected");
-    assert!(
-        error.to_string().contains("turbo"),
-        "unexpected error: {error}"
-    );
-    assert!(ServiceTier::new("Priority").is_err());
-}
-
-#[test]
-fn generation_config_carries_optional_service_tier() {
-    let generation = GenerationConfig::default().with_service_tier(Some(ServiceTier::Flex));
-    assert_eq!(generation.service_tier(), Some(ServiceTier::Flex));
-    assert_eq!(
-        serde_json::to_value(&generation).expect("generation should serialize"),
-        json!({
-            "max_output_tokens": null,
-            "parallel_tool_calls": "auto",
-            "service_tier": "flex"
-        })
-    );
-    assert_json_round_trip(&generation);
-    let parsed: GenerationConfig = serde_json::from_value(json!({
+fn generation_config_rejects_unknown_service_tier_field() {
+    let error = serde_json::from_value::<GenerationConfig>(json!({
         "max_output_tokens": null,
         "service_tier": "priority"
     }))
-    .expect("generation should deserialize");
-    assert_eq!(parsed.service_tier(), Some(ServiceTier::Priority));
+    .expect_err("service_tier must be rejected as an unknown field");
     assert!(
-        serde_json::from_value::<GenerationConfig>(json!({
-            "max_output_tokens": null,
-            "service_tier": "turbo"
-        }))
-        .is_err()
+        error.to_string().contains("service_tier"),
+        "unexpected error: {error}"
     );
 }

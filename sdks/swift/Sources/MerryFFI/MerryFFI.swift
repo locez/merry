@@ -3953,15 +3953,13 @@ public struct GenerationConfigRecord: Equatable, Hashable {
     public var maxOutputTokens: UInt64?
     public var parallelToolCalls: ParallelToolCallsMode?
     public var reasoningEffort: String?
-    public var serviceTier: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(maxOutputTokens: UInt64?, parallelToolCalls: ParallelToolCallsMode?, reasoningEffort: String?, serviceTier: String?) {
+    public init(maxOutputTokens: UInt64?, parallelToolCalls: ParallelToolCallsMode?, reasoningEffort: String?) {
         self.maxOutputTokens = maxOutputTokens
         self.parallelToolCalls = parallelToolCalls
         self.reasoningEffort = reasoningEffort
-        self.serviceTier = serviceTier
     }
 
     
@@ -3982,8 +3980,7 @@ public struct FfiConverterTypeGenerationConfigRecord: FfiConverterRustBuffer {
             try GenerationConfigRecord(
                 maxOutputTokens: FfiConverterOptionUInt64.read(from: &buf), 
                 parallelToolCalls: FfiConverterOptionTypeParallelToolCallsMode.read(from: &buf), 
-                reasoningEffort: FfiConverterOptionString.read(from: &buf), 
-                serviceTier: FfiConverterOptionString.read(from: &buf)
+                reasoningEffort: FfiConverterOptionString.read(from: &buf)
         )
     }
 
@@ -3991,7 +3988,6 @@ public struct FfiConverterTypeGenerationConfigRecord: FfiConverterRustBuffer {
         FfiConverterOptionUInt64.write(value.maxOutputTokens, into: &buf)
         FfiConverterOptionTypeParallelToolCallsMode.write(value.parallelToolCalls, into: &buf)
         FfiConverterOptionString.write(value.reasoningEffort, into: &buf)
-        FfiConverterOptionString.write(value.serviceTier, into: &buf)
     }
 }
 
@@ -6215,17 +6211,17 @@ public enum ProviderConfig: Equatable, Hashable {
     /**
      * OpenAI or OpenAI-compatible HTTP endpoint.
      */
-    case openAiCompatible(apiKey: String, model: String, baseUrl: String?, `protocol`: OpenAiProtocolKind?, contextWindowTokens: UInt64?, proxyPolicy: ProxyPolicy?
+    case openAiCompatible(apiKey: String, model: String, baseUrl: String?, `protocol`: OpenAiProtocolKind?, contextWindowTokens: UInt64?, serviceTier: String?, proxyPolicy: ProxyPolicy?
     )
     /**
      * Anthropic Messages API endpoint.
      */
-    case anthropic(apiKey: String, model: String, baseUrl: String?, contextWindowTokens: UInt64?, proxyPolicy: ProxyPolicy?
+    case anthropic(apiKey: String, model: String, baseUrl: String?, contextWindowTokens: UInt64?, speed: String?, proxyPolicy: ProxyPolicy?
     )
     /**
      * Sign in with ChatGPT (SIWC) plan-usage endpoint backed by a host bearer token provider.
      */
-    case chatGptPlan(model: String, baseUrl: String?, contextWindowTokens: UInt64?, proxyPolicy: ProxyPolicy?
+    case chatGptPlan(model: String, baseUrl: String?, contextWindowTokens: UInt64?, serviceTier: String?, proxyPolicy: ProxyPolicy?
     )
 
 
@@ -6248,13 +6244,13 @@ public struct FfiConverterTypeProviderConfig: FfiConverterRustBuffer {
         let variant: Int32 = try readInt(&buf)
         switch variant {
         
-        case 1: return .openAiCompatible(apiKey: try FfiConverterString.read(from: &buf), model: try FfiConverterString.read(from: &buf), baseUrl: try FfiConverterOptionString.read(from: &buf), protocol: try FfiConverterOptionTypeOpenAiProtocolKind.read(from: &buf), contextWindowTokens: try FfiConverterOptionUInt64.read(from: &buf), proxyPolicy: try FfiConverterOptionTypeProxyPolicy.read(from: &buf)
+        case 1: return .openAiCompatible(apiKey: try FfiConverterString.read(from: &buf), model: try FfiConverterString.read(from: &buf), baseUrl: try FfiConverterOptionString.read(from: &buf), protocol: try FfiConverterOptionTypeOpenAiProtocolKind.read(from: &buf), contextWindowTokens: try FfiConverterOptionUInt64.read(from: &buf), serviceTier: try FfiConverterOptionString.read(from: &buf), proxyPolicy: try FfiConverterOptionTypeProxyPolicy.read(from: &buf)
         )
         
-        case 2: return .anthropic(apiKey: try FfiConverterString.read(from: &buf), model: try FfiConverterString.read(from: &buf), baseUrl: try FfiConverterOptionString.read(from: &buf), contextWindowTokens: try FfiConverterOptionUInt64.read(from: &buf), proxyPolicy: try FfiConverterOptionTypeProxyPolicy.read(from: &buf)
+        case 2: return .anthropic(apiKey: try FfiConverterString.read(from: &buf), model: try FfiConverterString.read(from: &buf), baseUrl: try FfiConverterOptionString.read(from: &buf), contextWindowTokens: try FfiConverterOptionUInt64.read(from: &buf), speed: try FfiConverterOptionString.read(from: &buf), proxyPolicy: try FfiConverterOptionTypeProxyPolicy.read(from: &buf)
         )
         
-        case 3: return .chatGptPlan(model: try FfiConverterString.read(from: &buf), baseUrl: try FfiConverterOptionString.read(from: &buf), contextWindowTokens: try FfiConverterOptionUInt64.read(from: &buf), proxyPolicy: try FfiConverterOptionTypeProxyPolicy.read(from: &buf)
+        case 3: return .chatGptPlan(model: try FfiConverterString.read(from: &buf), baseUrl: try FfiConverterOptionString.read(from: &buf), contextWindowTokens: try FfiConverterOptionUInt64.read(from: &buf), serviceTier: try FfiConverterOptionString.read(from: &buf), proxyPolicy: try FfiConverterOptionTypeProxyPolicy.read(from: &buf)
         )
         
         default: throw UniffiInternalError.unexpectedEnumCase
@@ -6265,30 +6261,33 @@ public struct FfiConverterTypeProviderConfig: FfiConverterRustBuffer {
         switch value {
         
         
-        case let .openAiCompatible(apiKey,model,baseUrl,`protocol`,contextWindowTokens,proxyPolicy):
+        case let .openAiCompatible(apiKey,model,baseUrl,`protocol`,contextWindowTokens,serviceTier,proxyPolicy):
             writeInt(&buf, Int32(1))
             FfiConverterString.write(apiKey, into: &buf)
             FfiConverterString.write(model, into: &buf)
             FfiConverterOptionString.write(baseUrl, into: &buf)
             FfiConverterOptionTypeOpenAiProtocolKind.write(`protocol`, into: &buf)
             FfiConverterOptionUInt64.write(contextWindowTokens, into: &buf)
+            FfiConverterOptionString.write(serviceTier, into: &buf)
             FfiConverterOptionTypeProxyPolicy.write(proxyPolicy, into: &buf)
             
         
-        case let .anthropic(apiKey,model,baseUrl,contextWindowTokens,proxyPolicy):
+        case let .anthropic(apiKey,model,baseUrl,contextWindowTokens,speed,proxyPolicy):
             writeInt(&buf, Int32(2))
             FfiConverterString.write(apiKey, into: &buf)
             FfiConverterString.write(model, into: &buf)
             FfiConverterOptionString.write(baseUrl, into: &buf)
             FfiConverterOptionUInt64.write(contextWindowTokens, into: &buf)
+            FfiConverterOptionString.write(speed, into: &buf)
             FfiConverterOptionTypeProxyPolicy.write(proxyPolicy, into: &buf)
             
         
-        case let .chatGptPlan(model,baseUrl,contextWindowTokens,proxyPolicy):
+        case let .chatGptPlan(model,baseUrl,contextWindowTokens,serviceTier,proxyPolicy):
             writeInt(&buf, Int32(3))
             FfiConverterString.write(model, into: &buf)
             FfiConverterOptionString.write(baseUrl, into: &buf)
             FfiConverterOptionUInt64.write(contextWindowTokens, into: &buf)
+            FfiConverterOptionString.write(serviceTier, into: &buf)
             FfiConverterOptionTypeProxyPolicy.write(proxyPolicy, into: &buf)
             
         }

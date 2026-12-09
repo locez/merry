@@ -37,7 +37,7 @@ impl PyAgentBuilder {
         })
     }
 
-    #[pyo3(signature = (api_key, model, base_url=None, protocol=None, context_window_tokens=None))]
+    #[pyo3(signature = (api_key, model, base_url=None, protocol=None, context_window_tokens=None, service_tier=None))]
     fn with_openai_compatible(
         &mut self,
         api_key: String,
@@ -45,6 +45,7 @@ impl PyAgentBuilder {
         base_url: Option<String>,
         protocol: Option<String>,
         context_window_tokens: Option<u64>,
+        service_tier: Option<String>,
     ) -> PyResult<()> {
         let provider = config::build_openai_compatible_provider(
             &api_key,
@@ -52,6 +53,7 @@ impl PyAgentBuilder {
             base_url.as_deref(),
             protocol.as_deref(),
             context_window_tokens,
+            service_tier.as_deref(),
         )
         .map_err(config::ProviderBuildError::into_py_err)?;
         let builder = self.take_builder()?;
@@ -59,19 +61,21 @@ impl PyAgentBuilder {
         Ok(())
     }
 
-    #[pyo3(signature = (api_key, model, base_url=None, context_window_tokens=None))]
+    #[pyo3(signature = (api_key, model, base_url=None, context_window_tokens=None, speed=None))]
     fn with_anthropic(
         &mut self,
         api_key: String,
         model: String,
         base_url: Option<String>,
         context_window_tokens: Option<u64>,
+        speed: Option<String>,
     ) -> PyResult<()> {
         let provider = config::build_anthropic_provider(
             &api_key,
             &model,
             base_url.as_deref(),
             context_window_tokens,
+            speed.as_deref(),
         )
         .map_err(config::ProviderBuildError::into_py_err)?;
         let builder = self.take_builder()?;
@@ -79,7 +83,7 @@ impl PyAgentBuilder {
         Ok(())
     }
 
-    #[pyo3(signature = (api_key, model, base_url=None, protocol=None, context_window_tokens=None))]
+    #[pyo3(signature = (api_key, model, base_url=None, protocol=None, context_window_tokens=None, service_tier=None))]
     fn with_compaction_openai_compatible(
         &mut self,
         api_key: String,
@@ -87,6 +91,7 @@ impl PyAgentBuilder {
         base_url: Option<String>,
         protocol: Option<String>,
         context_window_tokens: Option<u64>,
+        service_tier: Option<String>,
     ) -> PyResult<()> {
         let provider = config::build_openai_compatible_provider(
             &api_key,
@@ -94,6 +99,7 @@ impl PyAgentBuilder {
             base_url.as_deref(),
             protocol.as_deref(),
             context_window_tokens,
+            service_tier.as_deref(),
         )
         .map_err(config::ProviderBuildError::into_py_err)?;
         let builder = self.take_builder()?;
@@ -101,19 +107,21 @@ impl PyAgentBuilder {
         Ok(())
     }
 
-    #[pyo3(signature = (api_key, model, base_url=None, context_window_tokens=None))]
+    #[pyo3(signature = (api_key, model, base_url=None, context_window_tokens=None, speed=None))]
     fn with_compaction_anthropic(
         &mut self,
         api_key: String,
         model: String,
         base_url: Option<String>,
         context_window_tokens: Option<u64>,
+        speed: Option<String>,
     ) -> PyResult<()> {
         let provider = config::build_anthropic_provider(
             &api_key,
             &model,
             base_url.as_deref(),
             context_window_tokens,
+            speed.as_deref(),
         )
         .map_err(config::ProviderBuildError::into_py_err)?;
         let builder = self.take_builder()?;
@@ -147,13 +155,11 @@ impl PyAgentBuilder {
         max_output_tokens: Option<u64>,
         parallel_tool_calls: Option<String>,
         reasoning_effort: Option<String>,
-        service_tier: Option<String>,
     ) -> PyResult<()> {
         let config = binding_config::build_generation_config(
             max_output_tokens,
             parallel_tool_calls.as_deref(),
             reasoning_effort.as_deref(),
-            service_tier.as_deref(),
         )
         .map_err(error::config_message_to_py)?;
         let builder = self.take_builder()?;

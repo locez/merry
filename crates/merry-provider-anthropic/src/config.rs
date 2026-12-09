@@ -1,15 +1,52 @@
 use crate::AnthropicProviderError;
 use merry_core::{HttpProxyPolicy, ProviderName};
 use merry_llm::{
-    ModelCapabilities,
+    ModelCapabilities, ProviderTierSpec,
     provider_support::{redact_secret, validate_required_config_text},
 };
+use serde::{Deserialize, Serialize};
 use std::{fmt, num::NonZeroU64};
 
 const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 const DEFAULT_API_VERSION: &str = "2023-06-01";
 const DEFAULT_PROVIDER_NAME: &str = "anthropic";
 const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 32_000;
+const ANTHROPIC_SPEED_OPTIONS: &[&str] = &["fast", "standard"];
+
+/// Anthropic Messages API `speed` parameter (`"fast"` / `"standard"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnthropicSpeed {
+    Fast,
+    Standard,
+}
+
+impl AnthropicSpeed {
+    pub fn new(value: &str) -> Result<Self, AnthropicProviderError> {
+        match value {
+            "fast" => Ok(Self::Fast),
+            "standard" => Ok(Self::Standard),
+            _ => Err(AnthropicProviderError::invalid_config(format!(
+                "AnthropicSpeed {value:?} is not supported; expected one of {}",
+                ANTHROPIC_SPEED_OPTIONS.join(", ")
+            ))),
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fast => "fast",
+            Self::Standard => "standard",
+        }
+    }
+}
+
+impl fmt::Display for AnthropicSpeed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 /// Public Anthropic Messages provider configuration.
 #[derive(Clone)]
@@ -20,6 +57,7 @@ pub struct AnthropicProviderConfig {
     default_max_output_tokens: NonZeroU64,
     provider_name: ProviderName,
     capabilities: ModelCapabilities,
+    speed: Option<AnthropicSpeed>,
     proxy_policy: HttpProxyPolicy,
 }
 
@@ -45,8 +83,18 @@ impl AnthropicProviderConfig {
                     ))
                 },
             )?,
+            speed: None,
             proxy_policy: HttpProxyPolicy::SystemEnv,
         })
+    }
+
+    /// Returns the static protocol-level `speed` specification for Anthropic Messages.
+    #[must_use]
+    pub const fn tier_spec() -> ProviderTierSpec {
+        ProviderTierSpec {
+            param_name: "speed",
+            options: ANTHROPIC_SPEED_OPTIONS,
+        }
     }
 
     #[must_use]
@@ -81,6 +129,12 @@ impl AnthropicProviderConfig {
     #[must_use]
     pub fn capabilities(&self) -> &ModelCapabilities {
         &self.capabilities
+    }
+
+    /// Returns the configured Anthropic `speed` mode, if any.
+    #[must_use]
+    pub fn speed(&self) -> Option<AnthropicSpeed> {
+        self.speed
     }
 
     /// Returns the outbound HTTP/SOCKS proxy routing policy.
@@ -127,6 +181,13 @@ impl AnthropicProviderConfig {
         self
     }
 
+    /// Returns a config with an optional Anthropic Messages `speed` override.
+    #[must_use]
+    pub fn with_speed(mut self, speed: Option<AnthropicSpeed>) -> Self {
+        self.speed = speed;
+        self
+    }
+
     /// Returns a config with an explicit outbound HTTP/SOCKS proxy policy.
     #[must_use]
     pub fn with_proxy_policy(mut self, proxy_policy: HttpProxyPolicy) -> Self {
@@ -145,6 +206,7 @@ impl fmt::Debug for AnthropicProviderConfig {
             .field("default_max_output_tokens", &self.default_max_output_tokens)
             .field("provider_name", &self.provider_name)
             .field("capabilities", &self.capabilities)
+            .field("speed", &self.speed)
             .field("proxy_policy", &self.proxy_policy)
             .finish()
     }

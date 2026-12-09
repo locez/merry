@@ -1,13 +1,13 @@
 use crate::{
-    OpenAiProtocol, OpenAiProviderConfig,
+    OpenAiProtocol, OpenAiProvider, OpenAiProviderConfig, OpenAiServiceTier,
     parse::ResponsesStreamParser,
     provider::request::build_openai_http_request,
     siwc_error::{extract_openai_error_details, refine_http_error},
 };
 use merry_llm::{
     AuthTokenError, BearerTokenFuture, BearerTokenProvider, BearerTokenRefresh, GenerationConfig,
-    ModelContent, ModelMessage, ModelMessageRole, ModelName, ModelRequest, ModelStreamContext,
-    ProviderErrorKind, ServiceTier, provider_support::format_http_error_message,
+    ModelContent, ModelMessage, ModelMessageRole, ModelName, ModelProvider, ModelRequest,
+    ModelStreamContext, ProviderErrorKind, provider_support::format_http_error_message,
 };
 use serde_json::json;
 use std::sync::Arc;
@@ -53,11 +53,24 @@ fn chatgpt_plan_config_defaults_redaction_and_fail_closed_constraints() {
     );
     assert!(config.clone().with_organization("org-123").is_err());
     assert!(config.clone().with_project("proj-123").is_err());
+    let spec = OpenAiProviderConfig::chatgpt_plan_tier_spec();
+    for &raw in spec.options {
+        let tier = OpenAiServiceTier::new(raw).unwrap();
+        assert!(config.clone().with_service_tier(Some(tier)).is_ok());
+    }
+    for bad in [OpenAiServiceTier::Flex, OpenAiServiceTier::Scale] {
+        assert!(config.clone().with_service_tier(Some(bad)).is_err());
+    }
+    let provider = OpenAiProvider::new(config).expect("valid provider");
+    assert_eq!(provider.tier_spec(), Some(spec));
+    assert!(provider.with_tier(Some("flex")).is_err());
 }
 
 #[test]
-fn chatgpt_plan_wire_rendering_extracts_instructions_maps_developer_and_omits_unsupported_fields() {
-    let config = chatgpt_config();
+fn chatgpt_plan_wire_rendering_extracts_instructions_maps_developer_and_forwards_service_tier() {
+    let config = chatgpt_config()
+        .with_service_tier(Some(OpenAiServiceTier::Ultrafast))
+        .expect("ultrafast allowed on chatgpt plan");
     let request = ModelRequest::new(
         ModelName::new("gpt-5.4").expect("valid model"),
         vec![
@@ -83,9 +96,7 @@ fn chatgpt_plan_wire_rendering_extracts_instructions_maps_developer_and_omits_un
             .expect("valid"),
         ],
         Vec::new(),
-        GenerationConfig::new(Some(2048), true)
-            .expect("valid generation")
-            .with_service_tier(Some(ServiceTier::Fast)),
+        GenerationConfig::new(Some(2048), true).expect("valid generation"),
     )
     .expect("valid request");
 
@@ -100,12 +111,13 @@ fn chatgpt_plan_wire_rendering_extracts_instructions_maps_developer_and_omits_un
     assert_eq!(rendered.header("Authorization"), Some("Bearer tok-live"));
     assert_eq!(rendered.header("OpenAI-Organization"), None);
     assert_eq!(rendered.header("OpenAI-Project"), None);
+    assert_eq!(rendered.header("OpenAI-Service-Tier"), Some("ultrafast"));
     assert_eq!(
         rendered.body["instructions"],
         json!("System part one.\n\nSystem part two.")
     );
     assert!(rendered.body.get("max_output_tokens").is_none());
-    assert!(rendered.body.get("service_tier").is_none());
+    assert_eq!(rendered.body["service_tier"], json!("ultrafast"));
     assert_eq!(
         rendered.body["input"],
         json!([
@@ -147,6 +159,8 @@ fn chatgpt_plan_wire_rendering_omits_instructions_when_no_leading_system_message
     .expect("request renders");
 
     assert!(rendered.body.get("instructions").is_none());
+    assert!(rendered.body.get("service_tier").is_none());
+    assert_eq!(rendered.header("OpenAI-Service-Tier"), None);
 }
 
 #[test]

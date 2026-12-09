@@ -6,8 +6,7 @@
 
 use crate::{
     ArchiveConfig, CompactionConfig, CompactionPrompt, GenerationConfig, HistoryRetention,
-    ParallelToolCalls, PromptBlock, PromptProfile, ReasoningEffort, ServiceTier, ToolHookFilter,
-    ToolName,
+    ParallelToolCalls, PromptBlock, PromptProfile, ReasoningEffort, ToolHookFilter, ToolName,
     binding::wire::build_compaction_policy,
     profiles::{
         CodingAgentProfile, CodingAgentProfileBuildError, CodingAgentProfileBuilder,
@@ -87,7 +86,6 @@ pub fn build_generation_config(
     max_output_tokens: Option<u64>,
     parallel_tool_calls: Option<&str>,
     reasoning_effort: Option<&str>,
-    service_tier: Option<&str>,
 ) -> Result<GenerationConfig, String> {
     let parallel = match parallel_tool_calls {
         None | Some("auto") => ParallelToolCalls::Auto,
@@ -101,15 +99,10 @@ pub fn build_generation_config(
         .map(ReasoningEffort::new)
         .transpose()
         .map_err(|error| error.to_string())?;
-    let tier = service_tier
-        .map(ServiceTier::new)
-        .transpose()
-        .map_err(|error| error.to_string())?;
     Ok(GenerationConfig::new(max_output_tokens, false)
         .map_err(|error| error.to_string())?
         .with_parallel_tool_calls(parallel)
-        .with_reasoning_effort(reasoning)
-        .with_service_tier(tier))
+        .with_reasoning_effort(reasoning))
 }
 
 /// Builds a validated [`PromptProfile`] from binding prompt overrides.

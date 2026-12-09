@@ -367,7 +367,7 @@ impl SettingItem {
                 "Reasoning effort for the active provider (Left/Right presets, Enter custom)."
             }
             Self::ServiceTier => {
-                "OpenAI-compatible service_tier priority hint for the active provider."
+                "Provider-specific service tier or speed mode for the active provider (e.g. OpenAI service_tier or Anthropic fast mode)."
             }
             Self::CompactionProvider => {
                 "Provider for context compaction (applies live; Reset inherits primary)."

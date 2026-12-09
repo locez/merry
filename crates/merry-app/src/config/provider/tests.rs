@@ -167,169 +167,97 @@ api_key = "sk-inline-secret"
     assert!(!err.to_string().contains("sk-inline-secret"));
 }
 
+fn load_managed(user: Option<&str>, managed: &str) -> MerryConfig {
+    let paths = XdgPaths::from_parts(home(), None, None);
+    MerryConfig::load_with_managed_from_text(user, Some(managed), &paths)
+        .expect("config should parse")
+        .expect("config should exist")
+}
+
 #[test]
 fn default_level_service_tier_is_rejected_for_anthropic_providers() {
-    let paths = XdgPaths::from_parts(home(), None, None);
-    let config = MerryConfig::load_with_managed_from_text(
+    let cfg = load_managed(
         Some(
-            r#"
-[providers.default]
-provider = "claude"
-model = "claude-sonnet-test"
-service_tier = "priority"
-"#,
+            "[providers.default]\nprovider = \"claude\"\nmodel = \"claude-sonnet-test\"\nservice_tier = \"priority\"\n",
         ),
-        Some(
-            r#"
-version = 1
-
-[providers.claude]
-type = "anthropic"
-api_key_file = "managed/secrets/claude.key"
-"#,
-        ),
-        &paths,
-    )
-    .expect("config should parse")
-    .expect("config should exist");
-
-    let error = config
-        .default_provider()
-        .expect_err("an Anthropic default provider must reject a service tier");
-
+        "version = 1\n[providers.claude]\ntype = \"anthropic\"\napi_key_file = \"managed/secrets/claude.key\"\n",
+    );
+    let err = cfg.default_provider().unwrap_err();
     assert!(
-        error.to_string().contains(
-            "providers.default.service_tier is only supported for openai-compatible providers"
-        ),
-        "unexpected error: {error}"
+        err.to_string().contains("providers.default.service_tier is not supported for anthropic providers; use speed instead"),
+        "unexpected error: {err}"
     );
 }
 
 #[test]
 fn ultrafast_service_tier_requires_the_responses_protocol() {
-    let paths = XdgPaths::from_parts(home(), None, None);
-    let config_texts = |protocol: &str, tier_location: &str| {
-        let (default_tier, provider_tier) = match tier_location {
-            "default" => ("service_tier = \"ultrafast\"", ""),
-            _ => ("", "service_tier = \"ultrafast\""),
+    let build = |proto: &str, loc: &str| {
+        let (dt, pt) = if loc == "default" {
+            ("service_tier = \"ultrafast\"", "")
+        } else {
+            ("", "service_tier = \"ultrafast\"")
         };
-        (
-            format!(
-                r#"
-[providers.default]
-provider = "compat"
-model = "gpt-test"
-{default_tier}
-"#
-            ),
-            format!(
-                r#"
-version = 1
-
-[providers.compat]
-type = "openai-compatible"
-protocol = "{protocol}"
-{provider_tier}
-api_key_file = "managed/secrets/compat.key"
-"#
+        load_managed(
+            Some(&format!(
+                "[providers.default]\nprovider = \"compat\"\nmodel = \"gpt-test\"\n{dt}\n"
+            )),
+            &format!(
+                "version = 1\n[providers.compat]\ntype = \"openai-compatible\"\nprotocol = \"{proto}\"\n{pt}\napi_key_file = \"managed/secrets/compat.key\"\n"
             ),
         )
     };
-
-    for tier_location in ["default", "named"] {
-        let (user, managed) = config_texts("chat_completions", tier_location);
-        let config = MerryConfig::load_with_managed_from_text(Some(&user), Some(&managed), &paths)
-            .expect("config should parse")
-            .expect("config should exist");
-
-        let error = config
+    for loc in ["default", "named"] {
+        let err = build("chat_completions", loc)
             .default_provider()
-            .expect_err("ultrafast is a Responses-only tier");
-
+            .unwrap_err();
         assert!(
-            error
-                .to_string()
+            err.to_string()
                 .contains("requires protocol = \"responses\""),
-            "unexpected error for the {tier_location} service_tier: {error}"
+            "{loc}: {err}"
         );
-
-        let (user, managed) = config_texts("responses", tier_location);
-        let default = MerryConfig::load_with_managed_from_text(Some(&user), Some(&managed), &paths)
-            .expect("config should parse")
-            .expect("config should exist")
-            .default_provider()
-            .expect("the Responses protocol accepts ultrafast");
-
-        assert_eq!(default.service_tier, Some(ServiceTier::Ultrafast));
+        assert_eq!(
+            build("responses", loc).default_provider().unwrap().tier,
+            Some("ultrafast")
+        );
     }
 }
 
 #[test]
 fn parses_chat_completions_protocol_and_anthropic_provider() {
-    let paths = XdgPaths::from_parts(home(), None, None);
-    let openai = MerryConfig::load_with_managed_from_text(
-        Some(
-            r#"
-[providers.default]
-provider = "compat"
-model = "gpt-test"
-"#,
-        ),
-        Some(
-            r#"
-version = 1
-
-[providers.compat]
-type = "openai-compatible"
-protocol = "chat_completions"
-api_key_file = "managed/secrets/compat.key"
-"#,
-        ),
-        &paths,
+    let openai = load_managed(
+        Some("[providers.default]\nprovider = \"compat\"\nmodel = \"gpt-test\"\n"),
+        "version = 1\n[providers.compat]\ntype = \"openai-compatible\"\nprotocol = \"chat_completions\"\napi_key_file = \"managed/secrets/compat.key\"\n",
     )
-    .expect("config should parse")
-    .expect("config should exist")
     .default_provider()
     .expect("default provider should validate");
     let EffectiveProviderConfig::OpenAiCompatible(openai) = openai.provider else {
         panic!("OpenAI-compatible provider expected");
     };
-    assert_eq!(openai.alias, "compat");
-    assert_eq!(openai.protocol, OpenAiProtocol::ChatCompletions);
+    assert_eq!(
+        (openai.alias.as_str(), openai.protocol),
+        ("compat", OpenAiProtocol::ChatCompletions)
+    );
 
-    let anthropic = MerryConfig::load_with_managed_from_text(
-        Some(
-            r#"
-[providers.default]
-provider = "claude"
-model = "claude-sonnet-test"
-"#,
-        ),
-        Some(
-            r#"
-version = 1
-
-[providers.claude]
-type = "anthropic"
-base_url = "https://anthropic.example.test"
-api_version = "2023-06-01"
-default_max_output_tokens = 2048
-api_key_file = "managed/secrets/claude.key"
-"#,
-        ),
-        &paths,
+    let anthropic = load_managed(
+        Some("[providers.default]\nprovider = \"claude\"\nmodel = \"claude-sonnet-test\"\n"),
+        "version = 1\n[providers.claude]\ntype = \"anthropic\"\nbase_url = \"https://anthropic.example.test\"\napi_version = \"2023-06-01\"\ndefault_max_output_tokens = 2048\napi_key_file = \"managed/secrets/claude.key\"\n",
     )
-    .expect("config should parse")
-    .expect("config should exist")
     .default_provider()
     .expect("default provider should validate");
-    assert_eq!(anthropic.alias, "claude");
-    assert_eq!(anthropic.model, "claude-sonnet-test");
+    assert_eq!(
+        (anthropic.alias.as_str(), anthropic.model.as_str()),
+        ("claude", "claude-sonnet-test")
+    );
     let EffectiveProviderConfig::Anthropic(anthropic) = anthropic.provider else {
         panic!("Anthropic provider expected");
     };
-    assert_eq!(anthropic.alias, "claude");
-    assert_eq!(anthropic.default_max_output_tokens, Some(2048));
+    assert_eq!(
+        (
+            anthropic.alias.as_str(),
+            anthropic.default_max_output_tokens
+        ),
+        ("claude", Some(2048))
+    );
 }
 
 #[test]
@@ -351,20 +279,10 @@ api_key = "sk-inline-secret"
     .expect_err("managed store must reject inline api_key");
     assert!(matches!(inline, ConfigError::Parse { .. }), "{inline}");
 
-    let missing_file = MerryConfig::load_with_managed_from_text(
+    let missing_file = load_managed(
         None,
-        Some(
-            r#"
-version = 1
-
-[providers.openai-compatible]
-type = "openai-compatible"
-"#,
-        ),
-        &paths,
+        "version = 1\n[providers.openai-compatible]\ntype = \"openai-compatible\"\n",
     )
-    .expect("managed TOML should parse")
-    .expect("config should be present")
     .provider_by_alias("openai-compatible")
     .expect_err("managed provider without api_key_file should fail");
     assert!(
@@ -378,7 +296,7 @@ fn redacted_provider_debug_does_not_include_api_key_contents() {
     let file_provider = EffectiveOpenAiProviderConfig {
         model: Some("gpt-test".to_owned()),
         reasoning_effort: Some(ReasoningEffort::new("high").expect("valid effort")),
-        service_tier: Some(ServiceTier::Priority),
+        service_tier: Some(OpenAiServiceTier::Priority),
         alias: "openai-compatible".to_owned(),
         protocol: OpenAiProtocol::Responses,
         base_url: Some("https://api.example.test/v1".to_owned()),
@@ -402,63 +320,81 @@ fn redacted_provider_debug_does_not_include_api_key_contents() {
 }
 
 #[test]
-fn validate_service_tier_support_rejects_chatgpt_plan() {
-    let err = validate_service_tier_support(
-        "providers.chatgpt.service_tier",
-        ServiceTier::Fast,
-        ConfiguredProviderKind::ChatGptPlan,
-        Some(OpenAiProtocol::Responses),
-    )
-    .expect_err("ChatGPT plan must reject service_tier");
-    assert!(err.to_string().contains("openai-compatible"));
+fn provider_tier_and_speed_enforce_kind_protocol_and_key_boundaries() {
+    for sp in ["fast", "standard"] {
+        let toml = format!(
+            "version = 1\n[providers.c]\ntype = \"anthropic\"\nspeed = \"{sp}\"\napi_key_file = \"s/c.key\"\n"
+        );
+        let cfg = load_managed(None, &toml);
+        assert_eq!(cfg.provider_profile("c").unwrap().tier(), Some(sp));
+        let ok = matches!(cfg.provider_by_alias("c").unwrap(), EffectiveProviderConfig::Anthropic(ref c) if c.speed.map(AnthropicSpeed::as_str) == Some(sp));
+        assert!(ok);
+    }
+    let reject = |kind, kv, needle| {
+        let k = if kind == "chatgpt-plan" {
+            ""
+        } else {
+            "api_key_file = \"s/k.key\"\n"
+        };
+        let toml = format!("version = 1\n[providers.p]\ntype = \"{kind}\"\n{kv}\n{k}");
+        let err = load_managed(None, &toml).provider_profile("p").unwrap_err();
+        assert!(err.to_string().contains(needle), "{err}");
+    };
+    reject("anthropic", "service_tier = \"fast\"", "use speed instead");
+    reject("anthropic", "speed = \"ultrafast\"", "expected one of");
+    reject(
+        "openai-compatible",
+        "speed = \"fast\"",
+        "use service_tier instead",
+    );
+    reject(
+        "chatgpt-plan",
+        "speed = \"fast\"",
+        "use service_tier instead",
+    );
+    reject("chatgpt-plan", "service_tier = \"flex\"", "expected one of");
+    reject(
+        "chatgpt-plan",
+        "service_tier = \"scale\"",
+        "expected one of",
+    );
 }
 
 #[test]
-fn chatgpt_plan_config_parses_and_rejects_disallowed_fields() {
-    let paths = XdgPaths::from_parts(PathBuf::from("/home/alice"), None, None);
-    let config = MerryConfig::load_with_managed_from_text(
+fn chatgpt_plan_config_parses_service_tier_and_rejects_disallowed_fields() {
+    let cfg = load_managed(
         None,
-        Some(
-            r#"
-version = 1
-
-[providers.chatgpt]
-display_name = "ChatGPT"
-default_model = "gpt-5.4"
-type = "chatgpt-plan"
-reasoning_effort = "medium"
-"#,
+        "version = 1\n[providers.chatgpt]\ndisplay_name = \"ChatGPT\"\ndefault_model = \"gpt-5.4\"\ntype = \"chatgpt-plan\"\nreasoning_effort = \"medium\"\nservice_tier = \"ultrafast\"\n",
+    );
+    let profile = cfg.provider_profile("chatgpt").expect("chatgpt profile");
+    assert_eq!(
+        (
+            profile.kind(),
+            profile.display_name(),
+            profile.protocol(),
+            profile.tier()
         ),
-        &paths,
-    )
-    .expect("managed TOML should parse")
-    .expect("config should exist");
-
-    let profile = config.provider_profile("chatgpt").expect("chatgpt profile");
-    assert_eq!(profile.kind(), ConfiguredProviderKind::ChatGptPlan);
-    assert_eq!(profile.display_name(), "ChatGPT");
-    assert_eq!(profile.protocol(), None);
+        (
+            ConfiguredProviderKind::ChatGptPlan,
+            "ChatGPT",
+            None,
+            Some("ultrafast")
+        )
+    );
     assert!(matches!(
-        config
-            .provider_by_alias("chatgpt")
-            .expect("chatgpt effective provider"),
-        EffectiveProviderConfig::ChatGptPlan(_)
+        cfg.provider_by_alias("chatgpt").expect("chatgpt effective provider"),
+        EffectiveProviderConfig::ChatGptPlan(ref c) if c.service_tier == Some(OpenAiServiceTier::Ultrafast)
     ));
-
-    for bad_snippet in [
-        "type = \"chatgpt-plan\"\napi_key_file = \"secrets/k.key\"",
-        "type = \"chatgpt-plan\"\nprotocol = \"responses\"",
-        "type = \"chatgpt-plan\"\nservice_tier = \"fast\"",
-        "type = \"chatgpt-plan\"\napi_version = \"2023-06-01\"",
-        "type = \"chatgpt-plan\"\ndefault_max_output_tokens = 1024",
+    for bad in [
+        "api_key_file = \"secrets/k.key\"",
+        "protocol = \"responses\"",
+        "api_version = \"2023-06-01\"",
+        "default_max_output_tokens = 1024",
     ] {
-        let managed = format!("version = 1\n\n[providers.chatgpt]\n{bad_snippet}\n");
-        let cfg = MerryConfig::load_with_managed_from_text(None, Some(&managed), &paths)
-            .expect("TOML syntax valid")
-            .expect("config");
+        let m = format!("version = 1\n[providers.chatgpt]\ntype = \"chatgpt-plan\"\n{bad}\n");
         assert!(
-            cfg.provider_by_alias("chatgpt").is_err(),
-            "expected chatgpt-plan to reject: {bad_snippet}"
+            load_managed(None, &m).provider_by_alias("chatgpt").is_err(),
+            "{bad}"
         );
     }
 }

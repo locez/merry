@@ -53,6 +53,7 @@ pub(crate) enum ProviderWorkbenchPointer {
     BrowseModels,
     ChatGptBrowseModels,
     ChatGptCycleReasoning,
+    ChatGptCycleServiceTier,
     #[cfg(feature = "chatgpt-siwc")]
     ChatGptSignIn,
     #[cfg(feature = "chatgpt-siwc")]
@@ -165,7 +166,10 @@ pub(super) fn protocol_display_label(
     }
 }
 
-pub(super) fn form_field_label(field: ProviderFormField) -> &'static str {
+pub(super) fn form_field_label(
+    field: ProviderFormField,
+    form: &crate::tui::provider_overlay::ProviderFormOverlay,
+) -> &'static str {
     match field {
         ProviderFormField::DisplayName => "Provider name",
         ProviderFormField::Alias => "Config alias",
@@ -175,7 +179,9 @@ pub(super) fn form_field_label(field: ProviderFormField) -> &'static str {
         ProviderFormField::ApiKey => "API key",
         ProviderFormField::Model => "Initial model",
         ProviderFormField::ReasoningEffort => "Thinking mode",
-        ProviderFormField::ServiceTier => "Service tier",
+        ProviderFormField::ServiceTier => crate::tui::state::tier_display_label(
+            crate::config::provider_tier_spec(form.kind(), form.protocol()),
+        ),
         ProviderFormField::Save => "Save provider",
     }
 }

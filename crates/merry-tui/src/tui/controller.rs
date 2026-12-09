@@ -23,7 +23,7 @@ use crate::{
     },
 };
 #[cfg(test)]
-pub(super) use effects::persist_submitted_input_history;
+pub(super) use effects::{apply_provider_tier_effect, persist_submitted_input_history};
 pub(super) use input::project_local_effect;
 pub(crate) use input::{
     apply_clipboard_image_completion, handle_key_action, handle_key_event, handle_paste_event,
@@ -238,6 +238,11 @@ pub(crate) enum ControllerEffect {
     Interrupt,
     PersistPreferences(TuiPreferences),
     ApplyRuntimePreferences(TuiPreferences),
+    ApplyProviderTier {
+        alias: String,
+        tier: Option<String>,
+        spec: merry::providers::ProviderTierSpec,
+    },
     #[cfg(feature = "web")]
     OpenSessionInBrowser,
     OpenProviderManager,
@@ -255,9 +260,9 @@ pub(crate) enum ControllerEffect {
         values: ProviderFormValues,
     },
     TestSavedProvider(String),
-    UpdateChatGptReasoning {
+    UpdateChatGptSetting {
         alias: String,
-        reasoning_effort: Option<merry::providers::ReasoningEffort>,
+        change: crate::config::ChatGptPlanSettingPatch,
     },
     #[cfg(feature = "chatgpt-siwc")]
     StartChatGptLogin {

@@ -75,7 +75,14 @@ fn command_palette_renders_categories_as_single_group_headers() {
 
     assert_eq!(palette.matches("Navigation").count(), 1);
     assert_eq!(palette.matches("Runtime").count(), 1);
-    assert_eq!(palette.matches("Session").count(), 1);
+
+    // Scroll into the Session section when all features (e.g. `web`) expand
+    // the top groups past the palette's 24-row viewport cap.
+    for _ in 0..16 {
+        handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &mut state);
+    }
+    let scrolled = render_to_text(&state, 100, 30);
+    assert_eq!(scrolled.matches("Session").count(), 1);
 }
 
 #[test]
@@ -547,4 +554,131 @@ fn permission_review_preserves_and_restores_interrupted_overlay() {
         Some(Overlay::Settings(settings))
             if settings.selected_item() == Some(SettingItem::MouseScrollLines)
     ));
+}
+
+#[test]
+fn tier_slash_command_and_settings_support_chatgpt_plan_and_enforce_provider_boundaries() {
+    use crate::config::{ConfiguredProviderKind as K, provider_tier_spec};
+    use crate::tui::preferences::{TuiPreferences, TuiSettingsDefaults};
+    use crate::tui::settings_overlay::SettingItem as Item;
+    use merry::providers::OpenAiProtocol as P;
+
+    let mut s = TuiState::new(
+        "/r".into(),
+        "m".into(),
+        Keymap::default(),
+        TuiTheme::default(),
+    );
+    let cases = [
+        (
+            "chatgpt",
+            K::ChatGptPlan,
+            None,
+            "Service tier",
+            &["flex", "scale"][..],
+        ),
+        (
+            "responses",
+            K::OpenAiCompatible,
+            Some(P::Responses),
+            "Service tier",
+            &["standard"][..],
+        ),
+        (
+            "chat",
+            K::OpenAiCompatible,
+            Some(P::ChatCompletions),
+            "Service tier",
+            &["ultrafast"][..],
+        ),
+        (
+            "claude",
+            K::Anthropic,
+            None,
+            "Fast mode",
+            &["on", "ultrafast", "priority"][..],
+        ),
+    ];
+    let mut defs = TuiSettingsDefaults {
+        provider_aliases: ["chatgpt", "responses", "chat", "claude", "custom"]
+            .map(str::to_owned)
+            .to_vec(),
+        provider: Some("chatgpt".into()),
+        model: Some("gpt-5.4".into()),
+        ..Default::default()
+    };
+    for &(a, k, p, _, _) in &cases {
+        defs.provider_kinds.insert(a.into(), k);
+        defs.provider_tier_specs
+            .insert(a.into(), provider_tier_spec(k, p));
+        if let Some(p) = p {
+            defs.provider_protocols.insert(a.into(), p);
+        }
+    }
+    s.configure_preferences(TuiPreferences::default(), defs);
+    let run = |s: &mut TuiState, cmd: &str| {
+        handle_paste_event(cmd, s);
+        handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), s)
+    };
+    let ok = |s: &mut TuiState, cmd: &str, a: &str, t: Option<&str>, pn: &str| {
+        let e = run(s, cmd);
+        let m = matches!(e, ControllerEffect::ApplyProviderTier { ref alias, ref tier, spec }
+            if alias == a && tier.as_deref() == t && spec.param_name == pn);
+        assert!(m, "{cmd} -> {e:?}");
+    };
+    assert_eq!(run(&mut s, "/tier"), ControllerEffect::None);
+    assert!(
+        matches!(s.overlay(), Some(Overlay::Settings(o)) if o.selected_item() == Some(Item::ServiceTier))
+    );
+    s.close_overlay();
+    let tl = s.timeline().len();
+    ok(
+        &mut s,
+        "/tier ultrafast",
+        "chatgpt",
+        Some("ultrafast"),
+        "service_tier",
+    );
+    assert_eq!(
+        s.preferences()
+            .tier_for_provider("chatgpt", K::ChatGptPlan, None),
+        None
+    );
+    assert_eq!(s.timeline().len(), tl);
+
+    let set_provider = |s: &mut TuiState, a: &str| {
+        let mut p = s.preferences().clone();
+        p.provider = Some(a.into());
+        s.replace_preferences(p);
+    };
+    for (a, kind, proto, label, invalid) in cases {
+        let spec = provider_tier_spec(kind, proto);
+        set_provider(&mut s, a);
+        assert_eq!(s.setting_label(Item::ServiceTier), label);
+        let mut exp = vec!["Inherit"];
+        exp.extend(spec.options);
+        let cs = s.settings_choices_for(Item::ServiceTier).unwrap();
+        assert_eq!(cs.into_iter().map(|c| c.label).collect::<Vec<_>>(), exp);
+        for &v in spec.options {
+            ok(&mut s, &format!("/tier {v}"), a, Some(v), spec.param_name);
+        }
+        for b in invalid {
+            assert_eq!(run(&mut s, &format!("/tier {b}")), ControllerEffect::None);
+        }
+        for kw in ["inherit", "unset", "off", "none"] {
+            ok(&mut s, &format!("/tier {kw}"), a, None, spec.param_name);
+        }
+        let mut p = s.preferences().clone();
+        p.set_tier_for_provider(a, kind, proto, Some(spec.options[0]))
+            .unwrap();
+        s.replace_preferences(p);
+        assert!(
+            s.command_status_body()
+                .contains(&format!("{label}: {}", spec.options[0]))
+        );
+    }
+    set_provider(&mut s, "custom");
+    assert_eq!(s.setting_value(Item::ServiceTier), "N/A");
+    assert!(s.settings_choices_for(Item::ServiceTier).is_none());
+    assert_eq!(run(&mut s, "/tier fast"), ControllerEffect::None);
 }

@@ -123,6 +123,7 @@ fn mock_provider(base_url: String) -> ProviderConfig {
         base_url: Some(base_url),
         protocol: Some(OpenAiProtocolKind::ChatCompletions),
         context_window_tokens: Some(64_000),
+        service_tier: None,
         proxy_policy: None,
     }
 }
@@ -441,47 +442,72 @@ fn missing_primary_provider_returns_structured_config_diagnostic() {
 #[test]
 fn provider_and_mcp_proxy_policy_accepts_valid_policies_and_rejects_invalid_urls() {
     let builder = MerryAgentBuilder::new("proxy-policy-valid".to_owned()).expect("builder");
-    builder
-        .set_provider(ProviderConfig::OpenAiCompatible {
-            api_key: "sk-test".to_owned(),
-            model: "gpt-4.1-mini".to_owned(),
-            base_url: None,
-            protocol: None,
-            context_window_tokens: None,
-            proxy_policy: Some(crate::ProxyPolicy::Disabled),
-        })
-        .expect("Disabled proxy policy should build");
-    builder
-        .set_compaction_provider(ProviderConfig::OpenAiCompatible {
-            api_key: "sk-test".to_owned(),
-            model: "gpt-4.1-mini".to_owned(),
-            base_url: None,
-            protocol: None,
-            context_window_tokens: None,
-            proxy_policy: Some(crate::ProxyPolicy::Explicit {
-                url: "socks5h://127.0.0.1:1080".to_owned(),
-            }),
-        })
-        .expect("Explicit socks5h proxy policy should build");
+    let openai = |protocol, tier: Option<&str>, proxy_policy| ProviderConfig::OpenAiCompatible {
+        api_key: "sk-test".into(),
+        model: "gpt-4.1-mini".into(),
+        base_url: None,
+        protocol,
+        context_window_tokens: None,
+        service_tier: tier.map(str::to_owned),
+        proxy_policy,
+    };
+    let explicit = |url: &str| Some(crate::ProxyPolicy::Explicit { url: url.into() });
+    let is_cfg_err = |e| {
+        matches!(
+            e,
+            MerryFfiError::Diagnostic {
+                domain: MerryErrorDomainKind::Config,
+                ..
+            }
+        )
+    };
 
-    let invalid_provider_err = builder
-        .set_provider(ProviderConfig::OpenAiCompatible {
-            api_key: "sk-test".to_owned(),
-            model: "gpt-4.1-mini".to_owned(),
+    builder
+        .set_provider(openai(
+            None,
+            Some("fast"),
+            Some(crate::ProxyPolicy::Disabled),
+        ))
+        .unwrap();
+    builder
+        .set_compaction_provider(openai(None, None, explicit("socks5h://127.0.0.1:1080")))
+        .unwrap();
+    assert!(is_cfg_err(
+        builder
+            .set_provider(openai(
+                Some(OpenAiProtocolKind::ChatCompletions),
+                Some("ultrafast"),
+                None
+            ))
+            .unwrap_err()
+    ));
+    #[cfg(feature = "anthropic")]
+    {
+        let ant = |sp: &str| ProviderConfig::Anthropic {
+            api_key: "sk-ant-test".into(),
+            model: "claude-sonnet-4-5".into(),
             base_url: None,
-            protocol: None,
             context_window_tokens: None,
-            proxy_policy: Some(crate::ProxyPolicy::Explicit {
-                url: "ftp://127.0.0.1:21".to_owned(),
-            }),
-        })
-        .expect_err("unsupported proxy scheme must fail");
-    assert!(matches!(
-        invalid_provider_err,
-        MerryFfiError::Diagnostic {
-            domain: MerryErrorDomainKind::Config,
-            ..
-        }
+            speed: Some(sp.into()),
+            proxy_policy: Some(crate::ProxyPolicy::Disabled),
+        };
+        builder.set_provider(ant("fast")).unwrap();
+        assert!(is_cfg_err(
+            builder.set_provider(ant("ultrafast")).unwrap_err()
+        ));
+    }
+    let bad_cg = ProviderConfig::ChatGptPlan {
+        model: "gpt-5.4".into(),
+        base_url: None,
+        context_window_tokens: None,
+        service_tier: Some("flex".into()),
+        proxy_policy: None,
+    };
+    assert!(is_cfg_err(builder.set_provider(bad_cg).unwrap_err()));
+    assert!(is_cfg_err(
+        builder
+            .set_provider(openai(None, None, explicit("ftp://127.0.0.1:21")))
+            .unwrap_err()
     ));
 
     #[cfg(feature = "mcp")]
@@ -579,6 +605,7 @@ async fn chatgpt_plan_builder_is_order_independent_and_refreshes_on_401() {
             model: "gpt-5.4".to_owned(),
             base_url: Some(base_url.clone()),
             context_window_tokens: None,
+            service_tier: Some("ultrafast".to_owned()),
             proxy_policy: Some(crate::ProxyPolicy::Disabled),
         })
         .expect("set ChatGptPlan provider first");
@@ -607,6 +634,7 @@ async fn chatgpt_plan_builder_is_order_independent_and_refreshes_on_401() {
             model: "gpt-5.4".to_owned(),
             base_url: Some(base_url),
             context_window_tokens: None,
+            service_tier: None,
             proxy_policy: Some(crate::ProxyPolicy::Disabled),
         })
         .expect("set ChatGptPlan provider second");
@@ -620,6 +648,7 @@ async fn chatgpt_plan_builder_is_order_independent_and_refreshes_on_401() {
             model: "gpt-5.4".to_owned(),
             base_url: None,
             context_window_tokens: None,
+            service_tier: None,
             proxy_policy: None,
         })
         .expect("set provider");

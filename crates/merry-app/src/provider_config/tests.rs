@@ -89,6 +89,7 @@ api_key_file = "secrets/opencode.key"
         Some(&config),
         Some("opencode"),
         None,
+        None,
         &pool,
         crate::cli_error::usage_error,
     )
@@ -96,6 +97,25 @@ api_key_file = "secrets/opencode.key"
 
     assert_eq!(primary.provider.name().as_str(), "opencode");
     assert_eq!(primary.model.as_str(), "deepseek-v4-pro");
+}
+
+fn load_bundle(
+    config: &MerryConfig,
+    provider: Option<&str>,
+    model: Option<&str>,
+) -> super::RuntimeProviderBundle {
+    let pool = SiwcStorePool::new();
+    let roles = super::RuntimeRoleOverrides::default();
+    super::runtime_provider_bundle_from_config_with_overrides(
+        Some(config),
+        provider,
+        model,
+        None,
+        roles,
+        &pool,
+        crate::cli_error::usage_error,
+    )
+    .expect("runtime provider bundle should build")
 }
 
 #[test]
@@ -130,16 +150,7 @@ api_key_file = "secrets/compat.key"
         ],
     );
 
-    let pool = SiwcStorePool::new();
-    let bundle = super::runtime_provider_bundle_from_config_with_overrides(
-        Some(&config),
-        None,
-        None,
-        super::RuntimeRoleOverrides::default(),
-        &pool,
-        crate::cli_error::usage_error,
-    )
-    .expect("runtime provider bundle should build");
+    let bundle = load_bundle(&config, None, None);
     assert_eq!(bundle.primary.provider.name().as_str(), "claude");
     assert_eq!(bundle.primary.model.as_str(), "claude-primary");
     let compaction = bundle
@@ -180,16 +191,7 @@ api_key_file = "secrets/claude.key"
         ],
     );
 
-    let pool = SiwcStorePool::new();
-    let bundle = super::runtime_provider_bundle_from_config_with_overrides(
-        Some(&config),
-        Some("claude"),
-        Some("claude-next"),
-        super::RuntimeRoleOverrides::default(),
-        &pool,
-        crate::cli_error::usage_error,
-    )
-    .expect("runtime provider bundle should build");
+    let bundle = load_bundle(&config, Some("claude"), Some("claude-next"));
 
     assert_eq!(bundle.primary.provider.name().as_str(), "claude");
     assert_eq!(bundle.primary.model.as_str(), "claude-next");
@@ -229,16 +231,7 @@ api_key_file = "secrets/openai.key"
 "#,
         &[("openai.key", "sk-managed-secret\n")],
     );
-    let pool = SiwcStorePool::new();
-    let bundle = super::runtime_provider_bundle_from_config_with_overrides(
-        Some(&config),
-        None,
-        None,
-        super::RuntimeRoleOverrides::default(),
-        &pool,
-        crate::cli_error::CliError::Unexpected,
-    )
-    .expect("runtime provider bundle should build");
+    let bundle = load_bundle(&config, None, None);
 
     assert_eq!(bundle.primary.model.as_str(), "gpt-primary");
     let context_compaction = bundle
@@ -305,4 +298,57 @@ type = "chatgpt-plan"
             .expect("chatgpt-plan must fail closed when feature is disabled");
         assert!(error.to_string().contains("chatgpt-siwc"));
     }
+}
+
+#[test]
+fn primary_and_role_providers_keep_independent_service_tier_and_speed() {
+    let user = "[providers.default]\nprovider = \"openai\"\nmodel = \"gpt-5.4\"\nservice_tier = \"priority\"\n\
+        [models.context_compaction]\nprovider = \"claude\"\nmodel = \"claude-opus-4-6\"\n\
+        [models.approval_review]\nprovider = \"openai-chat\"\nmodel = \"gpt-5-mini\"\n\
+        [subagents.roles.explorer]\nmodel = \"gpt-5.4\"\n\
+        [subagents.roles.worker]\nprovider = \"openai\"\nmodel = \"gpt-5.4\"\n";
+    let managed = "version = 1\n\
+        [providers.openai]\ntype = \"openai-compatible\"\nprotocol = \"responses\"\nservice_tier = \"ultrafast\"\napi_key_file = \"secrets/o.key\"\n\
+        [providers.claude]\ntype = \"anthropic\"\nspeed = \"fast\"\napi_key_file = \"secrets/c.key\"\n\
+        [providers.openai-chat]\ntype = \"openai-compatible\"\nprotocol = \"chat_completions\"\nservice_tier = \"flex\"\napi_key_file = \"secrets/o.key\"\n";
+    let (tmp, cfg) = load_managed_test_config(
+        Some(user),
+        managed,
+        &[("o.key", "sk-o\n"), ("c.key", "sk-c\n")],
+    );
+    let b = load_bundle(&cfg, None, None);
+    let cc = b.context_compaction.unwrap();
+    let ar = b.approval_review.unwrap();
+    assert_eq!(b.primary.provider.active_tier(), Some("priority"));
+    assert_eq!(cc.provider().active_tier(), Some("fast"));
+    assert_eq!(ar.provider().active_tier(), Some("flex"));
+
+    // Subagent provider_cache must not collide between default tier ("priority") and named tier ("ultrafast").
+    let pool = SiwcStorePool::new();
+    let sub = cfg.subagents_config().unwrap();
+    let coding = super::build_coding_subagents_config(
+        Some(&cfg),
+        &sub,
+        tmp.path(),
+        false,
+        false,
+        &pool,
+        crate::cli_error::usage_error,
+    )
+    .unwrap();
+    let role_tier = |name| {
+        coding
+            .role_catalog()
+            .role(name)
+            .unwrap()
+            .model_override
+            .as_ref()
+            .unwrap()
+            .provider
+            .active_tier()
+    };
+    assert_eq!(
+        (role_tier("explorer"), role_tier("worker")),
+        (Some("priority"), Some("ultrafast"))
+    );
 }

@@ -30,13 +30,14 @@ pub use cli::CliDefaults;
 use cli::CliToml;
 pub use env_provider::EnvProviderConfig;
 pub use managed_provider::{
-    ManagedProviderDefinition, ManagedProviderStore, ManagedProviderStoreError, ProviderAlias,
-    UpsertChatGptPlanOutcome, derive_provider_alias,
+    ChatGptPlanSettingPatch, ManagedProviderDefinition, ManagedProviderStore,
+    ManagedProviderStoreError, ProviderAlias, UpsertChatGptPlanOutcome, derive_provider_alias,
 };
 use mcp::McpToml;
+pub(crate) use provider::parse_provider_tier;
 pub use provider::{
     ConfiguredProviderKind, ConfiguredProviderProfile, EffectiveChatGptPlanProviderConfig,
-    EffectiveProviderConfig, SecretString, validate_service_tier_support,
+    EffectiveProviderConfig, SecretString, provider_tier_spec,
 };
 use provider::{NamedProviderToml, ProvidersToml};
 use runtime::RuntimeToml;

@@ -397,7 +397,7 @@ async fn update_provider_preserves_service_tier_optional_fields_and_copies_retai
         ModelName::new("gpt-5").expect("model"),
     )
     .expect("valid draft")
-    .with_service_tier(Some(merry::providers::ServiceTier::Ultrafast))
+    .with_tier(Some("ultrafast"))
     .expect("valid service tier");
     service
         .save_provider(initial)
@@ -431,7 +431,7 @@ async fn update_provider_preserves_service_tier_optional_fields_and_copies_retai
         ModelName::new("gpt-5-mini").expect("model"),
     )
     .expect("valid update draft")
-    .with_service_tier(Some(merry::providers::ServiceTier::Fast))
+    .with_tier(Some("fast"))
     .expect("valid service tier");
     service
         .update_provider(&alias, updated)
@@ -440,10 +440,7 @@ async fn update_provider_preserves_service_tier_optional_fields_and_copies_retai
 
     let editable = service.editable_provider(&alias).expect("editable");
     assert_eq!(editable.display_name, "Gateway Updated");
-    assert_eq!(
-        editable.service_tier,
-        Some(merry::providers::ServiceTier::Fast)
-    );
+    assert_eq!(editable.tier, Some("fast"));
     assert_eq!(
         service
             .copy_retained_api_key(&alias)
@@ -455,6 +452,31 @@ async fn update_provider_preserves_service_tier_optional_fields_and_copies_retai
         .expect("updated providers.toml");
     assert!(saved_toml.contains("api_version = \"2023-06-01\""));
     assert!(saved_toml.contains("default_max_output_tokens = 8192"));
+
+    let claude = ProviderAlias::new("claude").unwrap();
+    let ant = ProviderDraft::new(
+        "Claude",
+        claude.clone(),
+        ConfiguredProviderKind::Anthropic,
+        None,
+        "https://api.anthropic.com",
+        "sk-ant-test",
+        ModelName::new("claude-sonnet-4-5").unwrap(),
+    )
+    .unwrap()
+    .with_tier(Some("fast"))
+    .unwrap();
+    service.save_provider(ant).await.unwrap();
+    assert_eq!(
+        service.editable_provider(&claude).unwrap().tier,
+        Some("fast")
+    );
+    assert!(
+        tokio::fs::read_to_string(&providers_path)
+            .await
+            .unwrap()
+            .contains("speed = \"fast\"")
+    );
 }
 
 #[tokio::test]

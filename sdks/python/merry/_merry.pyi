@@ -12,6 +12,7 @@ class AgentBuilder:
         base_url: str | None = None,
         protocol: str | None = None,
         context_window_tokens: int | None = None,
+        service_tier: str | None = None,
     ) -> None: ...
     def with_anthropic(
         self,
@@ -19,6 +20,7 @@ class AgentBuilder:
         model: str,
         base_url: str | None = None,
         context_window_tokens: int | None = None,
+        speed: str | None = None,
     ) -> None: ...
     def with_compaction_openai_compatible(
         self,
@@ -27,6 +29,7 @@ class AgentBuilder:
         base_url: str | None = None,
         protocol: str | None = None,
         context_window_tokens: int | None = None,
+        service_tier: str | None = None,
     ) -> None: ...
     def with_compaction_anthropic(
         self,
@@ -34,6 +37,7 @@ class AgentBuilder:
         model: str,
         base_url: str | None = None,
         context_window_tokens: int | None = None,
+        speed: str | None = None,
     ) -> None: ...
     def with_prompt_profile(
         self,
@@ -47,7 +51,6 @@ class AgentBuilder:
         max_output_tokens: int | None,
         parallel_tool_calls: str | None,
         reasoning_effort: str | None,
-        service_tier: str | None,
     ) -> None: ...
     def with_workspace(
         self,

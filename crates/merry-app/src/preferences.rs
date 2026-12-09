@@ -7,14 +7,17 @@ pub use defaults::{BUILTIN_SUBAGENT_ROLES, SubagentRoleDefaults, TuiSettingsDefa
 use crate::{
     coding::{AutoFallback, PermissionMode, SandboxMode, TuiFlagOverrides},
     config::{
-        BrandMarkMode, CopyButtonPosition, HeaderItemKind, MAX_MAX_READING_WIDTH,
-        MAX_MOUSE_SCROLL_LINES, MIN_MAX_READING_WIDTH, ProviderAlias, TextSizingMode, ThemePreset,
-        deserialize_opt_integration_policy, deserialize_opt_network_policy,
+        BrandMarkMode, ConfiguredProviderKind, CopyButtonPosition, HeaderItemKind,
+        MAX_MAX_READING_WIDTH, MAX_MOUSE_SCROLL_LINES, MIN_MAX_READING_WIDTH, ProviderAlias,
+        TextSizingMode, ThemePreset, deserialize_opt_integration_policy,
+        deserialize_opt_network_policy, parse_provider_tier, provider_tier_spec,
     },
 };
 use merry::coding::SubagentLimitBehavior;
 use merry::permissions::CapabilityPolicy;
-use merry::providers::{ModelName, ReasoningEffort, ServiceTier};
+use merry::providers::{
+    AnthropicSpeed, ModelName, OpenAiProtocol, OpenAiServiceTier, ReasoningEffort,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -39,7 +42,9 @@ pub struct TuiProviderState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<ReasoningEffort>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    service_tier: Option<ServiceTier>,
+    service_tier: Option<OpenAiServiceTier>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    speed: Option<AnthropicSpeed>,
 }
 
 impl TuiProviderState {
@@ -51,12 +56,11 @@ impl TuiProviderState {
         self.reasoning_effort.as_ref()
     }
 
-    pub fn service_tier(&self) -> Option<ServiceTier> {
-        self.service_tier
-    }
-
     fn is_empty(&self) -> bool {
-        self.model.is_none() && self.reasoning_effort.is_none() && self.service_tier.is_none()
+        self.model.is_none()
+            && self.reasoning_effort.is_none()
+            && self.service_tier.is_none()
+            && self.speed.is_none()
     }
 }
 
@@ -383,10 +387,49 @@ impl TuiPreferences {
             .map(ReasoningEffort::as_str)
     }
 
-    pub fn service_tier_for_provider(&self, provider: &str) -> Option<ServiceTier> {
-        self.provider_states
-            .get(provider)
-            .and_then(TuiProviderState::service_tier)
+    pub fn tier_for_provider(
+        &self,
+        provider: &str,
+        kind: ConfiguredProviderKind,
+        protocol: Option<OpenAiProtocol>,
+    ) -> Option<&'static str> {
+        let state = self.provider_states.get(provider)?;
+        let value = match kind {
+            ConfiguredProviderKind::Anthropic => state.speed.map(AnthropicSpeed::as_str),
+            ConfiguredProviderKind::OpenAiCompatible | ConfiguredProviderKind::ChatGptPlan => {
+                state.service_tier.map(OpenAiServiceTier::as_str)
+            }
+        }?;
+        provider_tier_spec(kind, protocol)
+            .supports(value)
+            .then_some(value)
+    }
+
+    /// Clears a persisted tier/speed override for `provider` if unsupported by `(kind, protocol)`.
+    pub fn clear_unsupported_tier(
+        &mut self,
+        provider: &str,
+        kind: ConfiguredProviderKind,
+        protocol: Option<OpenAiProtocol>,
+    ) -> bool {
+        let Some(state) = self.provider_states.get_mut(provider) else {
+            return false;
+        };
+        let spec = provider_tier_spec(kind, protocol);
+        let cleared = match kind {
+            ConfiguredProviderKind::Anthropic => state
+                .speed
+                .take_if(|s| !spec.supports(s.as_str()))
+                .is_some(),
+            ConfiguredProviderKind::OpenAiCompatible | ConfiguredProviderKind::ChatGptPlan => state
+                .service_tier
+                .take_if(|t| !spec.supports(t.as_str()))
+                .is_some(),
+        };
+        if cleared && state.is_empty() {
+            self.provider_states.remove(provider);
+        }
+        cleared
     }
 
     pub fn model_for_provider(&self, provider: &str) -> Option<&str> {
@@ -395,35 +438,37 @@ impl TuiPreferences {
             .and_then(TuiProviderState::model)
     }
 
+    fn update_provider_state(
+        &mut self,
+        provider: &str,
+        update: impl FnOnce(&mut TuiProviderState),
+    ) -> Result<(), PreferencesError> {
+        ProviderAlias::new(provider)
+            .map_err(|error| PreferencesError::Invalid(error.to_string()))?;
+        let should_remove = {
+            let state = self.provider_states.entry(provider.to_owned()).or_default();
+            update(state);
+            state.is_empty()
+        };
+        if should_remove {
+            self.provider_states.remove(provider);
+        }
+        Ok(())
+    }
+
     pub fn set_model_for_provider(
         &mut self,
         provider: &str,
         model: Option<&str>,
     ) -> Result<(), PreferencesError> {
-        ProviderAlias::new(provider)
-            .map_err(|error| PreferencesError::Invalid(error.to_string()))?;
-        match model {
-            Some(model) => {
-                let model = ModelName::new(model)
-                    .map_err(|error| PreferencesError::Invalid(error.to_string()))?;
-                self.provider_states
-                    .entry(provider.to_owned())
-                    .or_default()
-                    .model = Some(model.as_str().to_owned());
-            }
-            None => {
-                let should_remove = if let Some(state) = self.provider_states.get_mut(provider) {
-                    state.model = None;
-                    state.is_empty()
-                } else {
-                    false
-                };
-                if should_remove {
-                    self.provider_states.remove(provider);
-                }
-            }
-        }
-        Ok(())
+        let model = model
+            .map(|value| {
+                ModelName::new(value)
+                    .map(|name| name.as_str().to_owned())
+                    .map_err(|error| PreferencesError::Invalid(error.to_string()))
+            })
+            .transpose()?;
+        self.update_provider_state(provider, |state| state.model = model)
     }
 
     pub fn set_reasoning_effort_for_provider(
@@ -431,35 +476,37 @@ impl TuiPreferences {
         provider: &str,
         reasoning_effort: Option<ReasoningEffort>,
     ) -> Result<(), PreferencesError> {
-        ProviderAlias::new(provider)
-            .map_err(|error| PreferencesError::Invalid(error.to_string()))?;
-        let should_remove = {
-            let state = self.provider_states.entry(provider.to_owned()).or_default();
-            state.reasoning_effort = reasoning_effort;
-            state.is_empty()
-        };
-        if should_remove {
-            self.provider_states.remove(provider);
-        }
-        Ok(())
+        self.update_provider_state(provider, |state| state.reasoning_effort = reasoning_effort)
     }
 
-    pub fn set_service_tier_for_provider(
+    pub fn set_tier_for_provider(
         &mut self,
         provider: &str,
-        service_tier: Option<ServiceTier>,
+        kind: ConfiguredProviderKind,
+        protocol: Option<OpenAiProtocol>,
+        tier: Option<&str>,
     ) -> Result<(), PreferencesError> {
-        ProviderAlias::new(provider)
-            .map_err(|error| PreferencesError::Invalid(error.to_string()))?;
-        let should_remove = {
-            let state = self.provider_states.entry(provider.to_owned()).or_default();
-            state.service_tier = service_tier;
-            state.is_empty()
-        };
-        if should_remove {
-            self.provider_states.remove(provider);
+        let loc = format!("provider_states.{provider}");
+        let err = |e: &dyn std::fmt::Display| PreferencesError::Invalid(e.to_string());
+        let val = tier
+            .map(|v| parse_provider_tier(&loc, kind, protocol, v).map_err(|e| err(&e)))
+            .transpose()?;
+        match kind {
+            ConfiguredProviderKind::Anthropic => {
+                let speed = val
+                    .map(AnthropicSpeed::new)
+                    .transpose()
+                    .map_err(|e| err(&e))?;
+                self.update_provider_state(provider, |s| s.speed = speed)
+            }
+            ConfiguredProviderKind::OpenAiCompatible | ConfiguredProviderKind::ChatGptPlan => {
+                let tier = val
+                    .map(OpenAiServiceTier::new)
+                    .transpose()
+                    .map_err(|e| err(&e))?;
+                self.update_provider_state(provider, |s| s.service_tier = tier)
+            }
         }
-        Ok(())
     }
 
     pub fn clear_provider_state(&mut self, provider: &str) -> Result<(), PreferencesError> {
@@ -876,8 +923,7 @@ impl LegacyPreferencesMigration {
                     provider,
                     TuiProviderState {
                         model: Some(model),
-                        reasoning_effort: None,
-                        service_tier: None,
+                        ..TuiProviderState::default()
                     },
                 )
             })

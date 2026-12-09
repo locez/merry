@@ -322,48 +322,17 @@ pub(super) async fn run_provider_setup(
                                     .await;
                             });
                         }
-                        ProviderOverlayAction::UpdateChatGptReasoning {
-                            alias,
-                            reasoning_effort,
-                        } => {
-                            let alias_id = ProviderAlias::new(&alias).map_err(unexpected)?;
-                            let existing_default = provider_management
-                                .editable_provider(&alias_id)
-                                .ok()
-                                .and_then(|profile| profile.default_model);
-                            if let Err(error) = provider_management
-                                .update_chatgpt_plan_settings(
-                                    &alias_id,
-                                    existing_default.as_ref(),
-                                    reasoning_effort.as_ref(),
-                                )
-                                .await
-                            {
-                                state.set_provider_form_notice(Some(format!("✗ {error}")));
-                                continue;
-                            }
-                            preferences
-                                .set_reasoning_effort_for_provider(
-                                    alias_id.as_str(),
-                                    reasoning_effort,
-                                )
-                                .map_err(unexpected)?;
-                            let save_error = preferences_store.save(&preferences).await.err();
-                            state.replace_preferences(preferences.clone());
-                            open_setup_provider_manager(state, provider_management).await?;
-                            if let Some(m) = state.provider_manager_mut() {
-                                m.select_alias(alias_id.as_str());
-                                m.focus_chatgpt_detail_field(
-                                    crate::tui::provider_overlay::ChatGptDetailField::ReasoningEffort,
-                                );
-                            }
-                            let notice = match save_error {
-                                Some(error) => format!(
-                                    "✗ Thinking mode updated, but saving preferences failed: {error}"
-                                ),
-                                None => "✓ Thinking mode updated".to_owned(),
-                            };
-                            state.set_provider_form_notice(Some(notice));
+                        ProviderOverlayAction::UpdateChatGptSetting { alias, change } => {
+                            crate::tui::controller_provider::apply_chatgpt_setting_patch(
+                                provider_management,
+                                state,
+                                &mut preferences,
+                                preferences_store,
+                                None,
+                                &alias,
+                                change,
+                            )
+                            .await?;
                         }
                         #[cfg(feature = "chatgpt-siwc")]
                         ProviderOverlayAction::StartChatGptLogin { alias, reauth } => {

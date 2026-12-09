@@ -345,7 +345,7 @@ fn render_items_pane(
             let label_budget = width
                 .saturating_sub(if show_chevron { 5 } else { 3 })
                 .max(1);
-            let label_text = truncate_columns(item.label(), label_budget);
+            let label_text = truncate_columns(state.setting_label(item), label_budget);
             let mut top_spans = vec![
                 Span::styled(marker, marker_style),
                 Span::styled(label_text.clone(), label_style),
@@ -393,7 +393,10 @@ fn render_items_pane(
 
         let label = format!(
             "{:<width$}",
-            truncate_columns(item.label(), label_width.saturating_sub(1).max(1)),
+            truncate_columns(
+                state.setting_label(item),
+                label_width.saturating_sub(1).max(1)
+            ),
             width = label_width
         );
         let (value_text, value_slot) = if let Some(editor) = active_editor {

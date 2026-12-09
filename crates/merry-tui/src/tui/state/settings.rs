@@ -24,7 +24,15 @@ use crate::{
     },
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use merry::providers::ServiceTier;
+use merry::providers::ProviderTierSpec;
+
+pub(crate) fn tier_display_label(spec: ProviderTierSpec) -> &'static str {
+    match spec.param_name {
+        "speed" => "Fast mode",
+        "service_tier" => "Service tier",
+        other => other,
+    }
+}
 
 pub(super) const BRAND_MARKS: [Option<BrandMarkMode>; 3] = [
     None,
@@ -68,6 +76,10 @@ impl TuiState {
 
     pub(crate) fn preferences(&self) -> &TuiPreferences {
         &self.preferences
+    }
+
+    pub(crate) fn settings_defaults(&self) -> &TuiSettingsDefaults {
+        &self.settings_defaults
     }
 
     pub(crate) fn code_theme(&self) -> CodeTheme {
@@ -444,10 +456,15 @@ impl TuiState {
                 true
             }
             SettingItem::ServiceTier => {
-                if let Some(provider) = self.current_provider_alias().map(str::to_owned) {
+                if let (Some(provider), Some(spec)) = (
+                    self.current_provider_alias().map(str::to_owned),
+                    self.active_tier_spec(),
+                ) && let Some(kind) = self.tier_kind_for_provider(&provider, spec)
+                {
+                    let protocol = self.settings_defaults.provider_protocol(Some(&provider));
                     let _ = self
                         .preferences
-                        .set_service_tier_for_provider(&provider, None);
+                        .set_tier_for_provider(&provider, kind, protocol, None);
                 }
                 true
             }
@@ -560,7 +577,14 @@ impl TuiState {
             SettingItem::ReasoningEffort => provider
                 .is_some_and(|p| self.preferences.reasoning_effort_for_provider(p).is_some()),
             SettingItem::ServiceTier => {
-                provider.is_some_and(|p| self.preferences.service_tier_for_provider(p).is_some())
+                provider
+                    .zip(self.active_tier_spec())
+                    .is_some_and(|(p, spec)| {
+                        self.tier_kind_for_provider(p, spec).is_some_and(|kind| {
+                            let proto = self.settings_defaults.provider_protocol(Some(p));
+                            self.preferences.tier_for_provider(p, kind, proto).is_some()
+                        })
+                    })
             }
             SettingItem::ContextWindow => self.preferences.context_window_tokens.is_some(),
             SettingItem::AutoCompaction => self.preferences.auto_compaction_enabled.is_some(),
@@ -604,47 +628,71 @@ impl TuiState {
         true
     }
 
-    pub(super) fn service_tier_choices(&self, provider: &str) -> Vec<Option<ServiceTier>> {
-        let protocol = self
-            .settings_defaults
-            .provider_protocol(Some(provider))
-            .unwrap_or_default();
-        let mut choices = vec![None];
-        for tier in ServiceTier::ALL {
-            if protocol.supports_service_tier(tier) {
-                choices.push(Some(tier));
-            }
+    pub(crate) fn setting_label(&self, item: SettingItem) -> &'static str {
+        match (item, self.active_tier_spec()) {
+            (SettingItem::ServiceTier, Some(spec)) => tier_display_label(spec),
+            _ => item.label(),
         }
-        choices
+    }
+
+    pub(crate) fn active_tier_spec(&self) -> Option<ProviderTierSpec> {
+        self.settings_defaults
+            .tier_spec_for_provider(self.current_provider_alias())
+    }
+
+    pub(crate) fn tier_kind_for_provider(
+        &self,
+        provider: &str,
+        spec: ProviderTierSpec,
+    ) -> Option<ConfiguredProviderKind> {
+        self.settings_defaults
+            .provider_kind(Some(provider))
+            .or_else(|| crate::tui::runtime::tier_kind_for_param(spec.param_name))
+    }
+
+    pub(crate) fn active_tier(&self) -> Option<&str> {
+        let (spec, provider) = (self.active_tier_spec()?, self.current_provider_alias()?);
+        let proto = self.settings_defaults.provider_protocol(Some(provider));
+        self.tier_kind_for_provider(provider, spec)
+            .and_then(|kind| self.preferences.tier_for_provider(provider, kind, proto))
+            .or_else(|| self.settings_defaults.tier_for_provider(Some(provider)))
+    }
+
+    pub(super) fn tier_choices(&self) -> Option<Vec<Option<&'static str>>> {
+        let opts = self.active_tier_spec()?.options;
+        Some(
+            std::iter::once(None)
+                .chain(opts.iter().copied().map(Some))
+                .collect(),
+        )
     }
 
     fn adjust_service_tier(&mut self, direction: SettingDirection) -> bool {
         let Some(provider) = self.current_provider_alias().map(str::to_owned) else {
             return false;
         };
-        if matches!(
-            self.settings_defaults.provider_kind(Some(&provider)),
-            Some(ConfiguredProviderKind::Anthropic | ConfiguredProviderKind::ChatGptPlan)
-        ) {
+        let Some(spec) = self.active_tier_spec() else {
             self.set_settings_notice(Some(
-                "Service tier is only supported for OpenAI-compatible providers".to_owned(),
+                "Active provider does not support configurable service tiers".to_owned(),
             ));
             return false;
-        }
-        let choices = self.service_tier_choices(&provider);
-        let current = choices
-            .iter()
-            .position(|choice| *choice == self.preferences.service_tier_for_provider(&provider))
-            .unwrap_or(0);
-        let len = choices.len();
-        let next = match direction {
-            SettingDirection::Previous => (current + len - 1) % len,
-            SettingDirection::Next => (current + 1) % len,
         };
-        let _ = self
+        let Some(kind) = self.tier_kind_for_provider(&provider, spec) else {
+            return false;
+        };
+        let protocol = self.settings_defaults.provider_protocol(Some(&provider));
+        let delta = if direction == SettingDirection::Previous {
+            -1
+        } else {
+            1
+        };
+        let cur = self
             .preferences
-            .set_service_tier_for_provider(&provider, choices[next]);
-        true
+            .tier_for_provider(&provider, kind, protocol);
+        let next = crate::tui::provider_overlay::cycle_optional_str(spec.options, cur, delta);
+        self.preferences
+            .set_tier_for_provider(&provider, kind, protocol, next)
+            .is_ok()
     }
 
     fn toggle_header_item(&mut self, kind: HeaderItemKind) {

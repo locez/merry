@@ -162,9 +162,11 @@ fn workbench_footer_actions(
     }
     if manager.focus() == ProviderWorkbenchFocus::Detail {
         if manager.selected_is_chatgpt_plan() {
-            if manager.chatgpt_detail_field()
-                == crate::tui::provider_overlay::ChatGptDetailField::ReasoningEffort
-            {
+            if matches!(
+                manager.chatgpt_detail_field(),
+                crate::tui::provider_overlay::ChatGptDetailField::ReasoningEffort
+                    | crate::tui::provider_overlay::ChatGptDetailField::ServiceTier
+            ) {
                 return &[
                     ("Left/Right", "Change"),
                     ("Backspace", "Clear"),

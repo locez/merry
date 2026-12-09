@@ -6,9 +6,9 @@ use merry::coding::MemoryLayout;
 use merry::paths::{HostPathPolicy, user_home_dir};
 use merry::permissions::{CapabilityPolicy, HostIntegration};
 use merry::process::{GpgAgentSockets, ProcessEnvIsolation};
-use merry::providers::ReasoningEffort;
 #[cfg(test)]
-use merry::providers::{GenerationConfig, ServiceTier};
+use merry::providers::GenerationConfig;
+use merry::providers::ReasoningEffort;
 use merry::{CompactionConfig, HistoryRetention};
 use std::{env, ffi::OsString, path::PathBuf};
 
@@ -79,21 +79,7 @@ pub fn generation_config(
     config: Option<&MerryConfig>,
 ) -> Result<GenerationConfig, config::ConfigError> {
     let reasoning_effort = main_reasoning_effort(config)?;
-    let service_tier = main_service_tier(config)?;
-    Ok(GenerationConfig::default()
-        .with_reasoning_effort(reasoning_effort)
-        .with_service_tier(service_tier))
-}
-
-#[cfg(test)]
-pub fn main_service_tier(
-    config: Option<&MerryConfig>,
-) -> Result<Option<ServiceTier>, config::ConfigError> {
-    Ok(config
-        .map(MerryConfig::configured_default_provider)
-        .transpose()?
-        .flatten()
-        .and_then(|provider| provider.service_tier))
+    Ok(GenerationConfig::default().with_reasoning_effort(reasoning_effort))
 }
 
 pub fn main_reasoning_effort(
@@ -315,7 +301,6 @@ mod tests {
     use crate::config::{MerryConfig, XdgPaths};
     use merry::coding::MemoryLayout;
     use merry::permissions::PathAccessRuleSource;
-    use merry::providers::ServiceTier;
     use std::{fs, path::PathBuf};
 
     #[test]
@@ -440,265 +425,101 @@ api_key_file = "secrets/opencode.key"
             .expect("provider catalog should not require a default selection");
     }
 
+    fn load_managed_config(user: &str, managed: &str) -> MerryConfig {
+        let paths = XdgPaths::from_parts(PathBuf::from("/home/alice"), None, None);
+        MerryConfig::load_with_managed_from_text(Some(user), Some(managed), &paths)
+            .expect("config should parse")
+            .expect("config should be present")
+    }
+
     #[test]
     fn generation_config_uses_provider_default_reasoning_effort() {
-        let paths = XdgPaths::from_parts(PathBuf::from("/home/alice"), None, None);
-        let config = MerryConfig::load_with_managed_from_text(
-            Some(
-                r#"
-[providers.default]
-provider = "openai-compatible"
-model = "gpt-test"
-reasoning_effort = "high"
-"#,
-            ),
-            Some(
-                r#"
-version = 1
-
-[providers.openai-compatible]
-reasoning_effort = "low"
-api_key_file = "secrets/openai.key"
-"#,
-            ),
-            &paths,
-        )
-        .expect("config should parse")
-        .expect("config should be present");
-
-        let generation = generation_config(Some(&config)).expect("generation config should load");
-
+        let cfg = load_managed_config(
+            "[providers.default]\nprovider = \"openai-compatible\"\nmodel = \"gpt-test\"\nreasoning_effort = \"high\"\n",
+            "version = 1\n[providers.openai-compatible]\nreasoning_effort = \"low\"\napi_key_file = \"secrets/openai.key\"\n",
+        );
+        let generation = generation_config(Some(&cfg)).expect("generation config should load");
         assert_eq!(
-            generation.reasoning_effort().map(|effort| effort.as_str()),
+            generation.reasoning_effort().map(|e| e.as_str()),
             Some("high")
         );
     }
 
     #[test]
     fn generation_config_preserves_provider_reasoning_default_when_unset() {
-        let paths = XdgPaths::from_parts(PathBuf::from("/home/alice"), None, None);
-        let config = MerryConfig::load_with_managed_from_text(
-            Some(
-                r#"
-[providers.default]
-provider = "openai-compatible"
-model = "gpt-test"
-"#,
-            ),
-            Some(
-                r#"
-version = 1
-
-[providers.openai-compatible]
-api_key_file = "secrets/openai.key"
-"#,
-            ),
-            &paths,
-        )
-        .expect("config should parse")
-        .expect("config should be present");
-
-        let generation = generation_config(Some(&config)).expect("generation config should load");
-
-        assert_eq!(
-            generation.reasoning_effort().map(|effort| effort.as_str()),
-            None
+        let cfg = load_managed_config(
+            "[providers.default]\nprovider = \"openai-compatible\"\nmodel = \"gpt-test\"\n",
+            "version = 1\n[providers.openai-compatible]\napi_key_file = \"secrets/openai.key\"\n",
         );
+        let generation = generation_config(Some(&cfg)).expect("generation config should load");
+        assert_eq!(generation.reasoning_effort(), None);
     }
 
     #[test]
-    fn generation_config_uses_provider_default_service_tier_over_named_provider() {
-        let paths = XdgPaths::from_parts(PathBuf::from("/home/alice"), None, None);
-        let config = MerryConfig::load_with_managed_from_text(
-            Some(
-                r#"
-[providers.default]
-provider = "openai-compatible"
-model = "gpt-test"
-service_tier = "priority"
-"#,
-            ),
-            Some(
-                r#"
-version = 1
-
-[providers.openai-compatible]
-service_tier = "flex"
-api_key_file = "secrets/openai.key"
-"#,
-            ),
-            &paths,
-        )
-        .expect("config should parse")
-        .expect("config should be present");
-
-        let generation = generation_config(Some(&config)).expect("generation config should load");
-
-        assert_eq!(generation.service_tier(), Some(ServiceTier::Priority));
+    fn default_provider_uses_provider_default_service_tier_over_named_provider() {
+        let cfg = load_managed_config(
+            "[providers.default]\nprovider = \"openai-compatible\"\nmodel = \"gpt-test\"\nservice_tier = \"priority\"\n",
+            "version = 1\n[providers.openai-compatible]\nservice_tier = \"flex\"\napi_key_file = \"secrets/openai.key\"\n",
+        );
+        assert_eq!(cfg.default_provider().unwrap().tier, Some("priority"));
     }
 
     #[test]
-    fn generation_config_falls_back_to_named_provider_service_tier() {
-        let paths = XdgPaths::from_parts(PathBuf::from("/home/alice"), None, None);
-        let config = MerryConfig::load_with_managed_from_text(
-            Some(
-                r#"
-[providers.default]
-provider = "openai-compatible"
-model = "gpt-test"
-"#,
-            ),
-            Some(
-                r#"
-version = 1
-
-[providers.openai-compatible]
-service_tier = "flex"
-api_key_file = "secrets/openai.key"
-"#,
-            ),
-            &paths,
-        )
-        .expect("config should parse")
-        .expect("config should be present");
-
-        let generation = generation_config(Some(&config)).expect("generation config should load");
-
-        assert_eq!(generation.service_tier(), Some(ServiceTier::Flex));
+    fn default_provider_falls_back_to_named_provider_service_tier() {
+        let cfg = load_managed_config(
+            "[providers.default]\nprovider = \"openai-compatible\"\nmodel = \"gpt-test\"\n",
+            "version = 1\n[providers.openai-compatible]\nservice_tier = \"flex\"\napi_key_file = \"secrets/openai.key\"\n",
+        );
+        assert_eq!(cfg.default_provider().unwrap().tier, Some("flex"));
     }
 
     #[test]
-    fn generation_config_omits_service_tier_when_unset() {
-        let paths = XdgPaths::from_parts(PathBuf::from("/home/alice"), None, None);
-        let config = MerryConfig::load_with_managed_from_text(
-            Some(
-                r#"
-[providers.default]
-provider = "openai-compatible"
-model = "gpt-test"
-"#,
-            ),
-            Some(
-                r#"
-version = 1
-
-[providers.openai-compatible]
-api_key_file = "secrets/openai.key"
-"#,
-            ),
-            &paths,
-        )
-        .expect("config should parse")
-        .expect("config should be present");
-
-        let generation = generation_config(Some(&config)).expect("generation config should load");
-
-        assert_eq!(generation.service_tier(), None);
+    fn default_provider_omits_tier_when_unset() {
+        let cfg = load_managed_config(
+            "[providers.default]\nprovider = \"openai-compatible\"\nmodel = \"gpt-test\"\n",
+            "version = 1\n[providers.openai-compatible]\napi_key_file = \"secrets/openai.key\"\n",
+        );
+        assert_eq!(cfg.default_provider().unwrap().tier, None);
     }
 
     #[test]
     fn invalid_service_tier_is_rejected() {
-        let paths = XdgPaths::from_parts(PathBuf::from("/home/alice"), None, None);
-        let config = MerryConfig::load_with_managed_from_text(
-            Some(
-                r#"
-[providers.default]
-provider = "openai-compatible"
-model = "gpt-test"
-"#,
-            ),
-            Some(
-                r#"
-version = 1
-
-[providers.openai-compatible]
-service_tier = "turbo"
-api_key_file = "secrets/openai.key"
-"#,
-            ),
-            &paths,
-        )
-        .expect("config should parse")
-        .expect("config should be present");
-
-        let error = generation_config(Some(&config)).expect_err("service tier should be rejected");
-
+        let cfg = load_managed_config(
+            "[providers.default]\nprovider = \"openai-compatible\"\nmodel = \"gpt-test\"\n",
+            "version = 1\n[providers.openai-compatible]\nservice_tier = \"turbo\"\napi_key_file = \"secrets/openai.key\"\n",
+        );
+        let err = cfg.default_provider().unwrap_err();
         assert!(
-            error
-                .to_string()
+            err.to_string()
                 .contains("providers.openai-compatible.service_tier is invalid"),
-            "unexpected error: {error}"
+            "{err}"
         );
     }
 
     #[test]
-    fn service_tier_is_rejected_for_anthropic_providers() {
-        let paths = XdgPaths::from_parts(PathBuf::from("/home/alice"), None, None);
-        let config = MerryConfig::load_with_managed_from_text(
-            Some(
-                r#"
-[providers.default]
-provider = "anthropic"
-model = "claude-test"
-"#,
-            ),
-            Some(
-                r#"
-version = 1
-
-[providers.anthropic]
-service_tier = "priority"
-api_key_file = "secrets/anthropic.key"
-"#,
-            ),
-            &paths,
-        )
-        .expect("config should parse")
-        .expect("config should be present");
-
-        let error = generation_config(Some(&config)).expect_err("service tier should be rejected");
-
-        assert!(
-            error
-                .to_string()
-                .contains("service_tier is only supported for openai-compatible providers"),
-            "unexpected error: {error}"
+    fn service_tier_is_rejected_and_speed_accepted_for_anthropic_providers() {
+        let bad = load_managed_config(
+            "[providers.default]\nprovider = \"anthropic\"\nmodel = \"claude-test\"\n",
+            "version = 1\n[providers.anthropic]\nservice_tier = \"priority\"\napi_key_file = \"secrets/anthropic.key\"\n",
         );
+        let err = bad.default_provider().unwrap_err();
+        assert!(err.to_string().contains("providers.anthropic.service_tier is not supported for anthropic providers; use speed instead"), "{err}");
+
+        let fast = load_managed_config(
+            "[providers.default]\nprovider = \"anthropic\"\nmodel = \"claude-test\"\nspeed = \"fast\"\n",
+            "version = 1\n[providers.anthropic]\nspeed = \"standard\"\napi_key_file = \"secrets/anthropic.key\"\n",
+        );
+        assert_eq!(fast.default_provider().unwrap().tier, Some("fast"));
     }
 
     #[test]
     fn default_level_service_tier_is_rejected_for_anthropic_providers() {
-        let paths = XdgPaths::from_parts(PathBuf::from("/home/alice"), None, None);
-        let config = MerryConfig::load_with_managed_from_text(
-            Some(
-                r#"
-[providers.default]
-provider = "anthropic"
-model = "claude-test"
-service_tier = "priority"
-"#,
-            ),
-            Some(
-                r#"
-version = 1
-
-[providers.anthropic]
-api_key_file = "secrets/anthropic.key"
-"#,
-            ),
-            &paths,
-        )
-        .expect("config should parse")
-        .expect("config should be present");
-
-        let error = generation_config(Some(&config)).expect_err("service tier should be rejected");
-
-        assert!(
-            error.to_string().contains(
-                "providers.default.service_tier is only supported for openai-compatible providers"
-            ),
-            "unexpected error: {error}"
+        let cfg = load_managed_config(
+            "[providers.default]\nprovider = \"anthropic\"\nmodel = \"claude-test\"\nservice_tier = \"priority\"\n",
+            "version = 1\n[providers.anthropic]\napi_key_file = \"secrets/anthropic.key\"\n",
         );
+        let err = cfg.default_provider().unwrap_err();
+        assert!(err.to_string().contains("providers.default.service_tier is not supported for anthropic providers; use speed instead"), "{err}");
     }
 
     #[test]

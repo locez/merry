@@ -98,7 +98,7 @@ async fn load_form_seed_models_uses_cache_only_when_kind_and_base_url_match() {
         api_key: String::new(),
         model: "deepseek-custom".to_owned(),
         reasoning_effort: String::new(),
-        service_tier: None,
+        tier: None,
     };
     let seeded = load_form_seed_models(&service, Some("deepseek"), &same_endpoint)
         .await
@@ -122,4 +122,62 @@ async fn load_form_seed_models_uses_cache_only_when_kind_and_base_url_match() {
         .expect("load switched seed");
     let ids = seeded.iter().map(ModelListItem::id).collect::<Vec<_>>();
     assert_eq!(ids, ["deepseek-v4-pro"]);
+}
+
+#[tokio::test]
+async fn apply_chatgpt_setting_patch_preserves_sibling_preference_and_managed_field() {
+    use super::apply_chatgpt_setting_patch as apply;
+    use crate::config::{ChatGptPlanSettingPatch as P, ManagedProviderStore, ProviderAlias};
+    use crate::tui::{keymap::Keymap, preferences::*, state::TuiState, theme::TuiTheme};
+    use merry::providers::{OpenAiServiceTier, ReasoningEffort};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let xdg = XdgPaths::from_parts(d.join("h"), Some(d.join("c")), Some(d.join("s")));
+    let alias = ProviderAlias::new("chatgpt").unwrap();
+    let model = ModelName::new("gpt-5.4").unwrap();
+    let st_m = ManagedProviderStore::new(&xdg);
+    st_m.upsert_chatgpt_plan(&alias, "ChatGPT", Some(&model), None)
+        .await
+        .unwrap();
+    let mut svc = ProviderManagementService::new(xdg.clone()).unwrap();
+    let store = TuiPreferencesStore::new(xdg.config_dir().join("tui-preferences.toml"));
+    let mut prefs = TuiPreferences::default();
+    let kind = ConfiguredProviderKind::ChatGptPlan;
+    prefs
+        .set_tier_for_provider("chatgpt", kind, None, Some("ultrafast"))
+        .unwrap();
+    let mut st = TuiState::new(
+        d.into(),
+        "gpt-5.4".into(),
+        Keymap::default(),
+        TuiTheme::default(),
+    );
+    st.replace_preferences(prefs.clone());
+
+    let r = P::ReasoningEffort(Some(ReasoningEffort::new("high").unwrap()));
+    apply(&mut svc, &mut st, &mut prefs, &store, None, "chatgpt", r)
+        .await
+        .unwrap();
+    assert_eq!(prefs.reasoning_label_for_provider("chatgpt"), Some("high"));
+    assert_eq!(
+        prefs.tier_for_provider("chatgpt", kind, None),
+        Some("ultrafast")
+    );
+
+    let t = P::ServiceTier(Some(OpenAiServiceTier::Priority));
+    apply(&mut svc, &mut st, &mut prefs, &store, None, "chatgpt", t)
+        .await
+        .unwrap();
+    assert_eq!(prefs.reasoning_label_for_provider("chatgpt"), Some("high"));
+    assert_eq!(
+        prefs.tier_for_provider("chatgpt", kind, None),
+        Some("priority")
+    );
+    let ed = svc.editable_provider(&alias).unwrap();
+    assert_eq!(
+        ed.reasoning_effort.as_ref().map(ReasoningEffort::as_str),
+        Some("high")
+    );
+    assert_eq!(ed.tier, Some("priority"));
 }

@@ -138,7 +138,7 @@ pub(crate) struct CliProviderOverrideArgs {
     #[arg(
         long,
         value_name = "TIER",
-        help = "Override OpenAI service tier (e.g. default, flex, priority)"
+        help = "Override active provider service tier / speed (e.g. ultrafast, fast, priority, flex, default, standard)"
     )]
     pub(crate) service_tier: Option<String>,
 }

@@ -121,7 +121,7 @@ pub(super) fn render_form_detail_pane(
             continue;
         }
 
-        let label = form_field_label(field);
+        let label = form_field_label(field, form);
         let label_text = format!("{:<width$}", label, width = label_col_width);
         let label_style = if selected {
             semantic_style(state, SemanticColor::Assistant)
@@ -215,16 +215,8 @@ pub(super) fn render_form_detail_pane(
                 }
             }
             ProviderFormField::ServiceTier => {
-                let label = form.service_tier_label();
-                let is_muted = form.kind() != ConfiguredProviderKind::OpenAiCompatible
-                    || form.service_tier().is_none();
-                let is_warning = form.service_tier().is_some_and(|tier| {
-                    form.protocol()
-                        .is_some_and(|protocol| !protocol.supports_service_tier(tier))
-                });
-                let slot = if is_warning {
-                    SemanticColor::Warning
-                } else if is_muted {
+                let label = form.tier_label();
+                let slot = if form.tier().is_none() {
                     SemanticColor::Muted
                 } else {
                     SemanticColor::ToolKeyword

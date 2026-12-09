@@ -3,7 +3,7 @@
 use crate::OpenAiProviderError;
 use merry_core::{HttpProxyPolicy, ProviderName};
 use merry_llm::{
-    BearerTokenProvider, ModelCapabilities, ServiceTier,
+    BearerTokenProvider, ModelCapabilities, ProviderTierSpec,
     provider_support::{redact_secret, validate_required_config_text},
 };
 use serde::{Deserialize, Serialize};
@@ -12,6 +12,69 @@ use std::{fmt, sync::Arc};
 const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 const DEFAULT_PROVIDER_NAME: &str = "openai-compatible";
 const CHATGPT_PLAN_PROVIDER_NAME: &str = "chatgpt";
+
+const RESPONSES_TIER_OPTIONS: &[&str] = &[
+    "ultrafast",
+    "fast",
+    "priority",
+    "flex",
+    "default",
+    "auto",
+    "scale",
+];
+const CHAT_COMPLETIONS_TIER_OPTIONS: &[&str] =
+    &["fast", "priority", "flex", "default", "auto", "scale"];
+const CHATGPT_PLAN_TIER_OPTIONS: &[&str] = &["ultrafast", "fast", "priority", "default", "auto"];
+
+/// OpenAI / ChatGPT Plan `service_tier` value selecting request processing priority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenAiServiceTier {
+    Ultrafast,
+    Fast,
+    Priority,
+    Flex,
+    Default,
+    Auto,
+    Scale,
+}
+
+impl OpenAiServiceTier {
+    pub fn new(value: &str) -> Result<Self, OpenAiProviderError> {
+        match value {
+            "ultrafast" => Ok(Self::Ultrafast),
+            "fast" => Ok(Self::Fast),
+            "priority" => Ok(Self::Priority),
+            "flex" => Ok(Self::Flex),
+            "default" => Ok(Self::Default),
+            "auto" => Ok(Self::Auto),
+            "scale" => Ok(Self::Scale),
+            _ => Err(OpenAiProviderError::invalid_config(format!(
+                "OpenAiServiceTier {value:?} is not supported; expected one of {}",
+                RESPONSES_TIER_OPTIONS.join(", ")
+            ))),
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ultrafast => "ultrafast",
+            Self::Fast => "fast",
+            Self::Priority => "priority",
+            Self::Flex => "flex",
+            Self::Default => "default",
+            Self::Auto => "auto",
+            Self::Scale => "scale",
+        }
+    }
+}
+
+impl fmt::Display for OpenAiServiceTier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 /// OpenAI-compatible wire protocol used by the provider.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,20 +88,15 @@ pub enum OpenAiProtocol {
 }
 
 impl OpenAiProtocol {
-    /// Returns whether a request on this protocol may carry `service_tier`.
-    ///
-    /// The `ultrafast` tier is exposed by the OpenAI Responses API only; Chat
-    /// Completions rejects it, so it is not a portable openai-compatible tier.
+    /// Returns the protocol-level `service_tier` specification for this OpenAI wire protocol.
     #[must_use]
-    pub const fn supports_service_tier(self, service_tier: ServiceTier) -> bool {
-        match service_tier {
-            ServiceTier::Ultrafast => matches!(self, Self::Responses),
-            ServiceTier::Auto
-            | ServiceTier::Default
-            | ServiceTier::Fast
-            | ServiceTier::Flex
-            | ServiceTier::Priority
-            | ServiceTier::Scale => true,
+    pub const fn tier_spec(self) -> ProviderTierSpec {
+        ProviderTierSpec {
+            param_name: "service_tier",
+            options: match self {
+                Self::Responses => RESPONSES_TIER_OPTIONS,
+                Self::ChatCompletions => CHAT_COMPLETIONS_TIER_OPTIONS,
+            },
         }
     }
 }
@@ -74,53 +132,64 @@ pub struct OpenAiProviderConfig {
     capabilities: ModelCapabilities,
     custom_capabilities: bool,
     protocol: OpenAiProtocol,
+    service_tier: Option<OpenAiServiceTier>,
     proxy_policy: HttpProxyPolicy,
 }
 
 impl OpenAiProviderConfig {
-    /// Creates a validated provider config with OpenAI-compatible defaults.
-    pub fn new(api_key: &str) -> Result<Self, OpenAiProviderError> {
-        validate_required_text("api_key", api_key)?;
-
+    fn from_auth(auth: OpenAiAuth, name: &str) -> Result<Self, OpenAiProviderError> {
+        let provider_name = ProviderName::new(name)
+            .map_err(|e| OpenAiProviderError::invalid_config(format!("provider name: {e}")))?;
         Ok(Self {
-            auth: OpenAiAuth::ApiKey(api_key.to_owned()),
+            auth,
             base_url: DEFAULT_BASE_URL.to_owned(),
             organization: None,
             project: None,
-            provider_name: ProviderName::new(DEFAULT_PROVIDER_NAME).map_err(|error| {
-                OpenAiProviderError::invalid_config(format!(
-                    "default provider name is invalid: {error}"
-                ))
-            })?,
+            provider_name,
             capabilities: default_capabilities()?,
             custom_capabilities: false,
             protocol: OpenAiProtocol::Responses,
+            service_tier: None,
             proxy_policy: HttpProxyPolicy::SystemEnv,
         })
     }
 
+    /// Creates a validated provider config with OpenAI-compatible defaults.
+    pub fn new(api_key: &str) -> Result<Self, OpenAiProviderError> {
+        validate_required_text("api_key", api_key)?;
+        Self::from_auth(
+            OpenAiAuth::ApiKey(api_key.to_owned()),
+            DEFAULT_PROVIDER_NAME,
+        )
+    }
+
     /// Creates a validated provider config for Sign in with ChatGPT (SIWC) plan usage.
-    ///
-    /// Defaults to `https://api.openai.com/v1`, [`OpenAiProtocol::Responses`],
-    /// and provider name `"chatgpt"`.
     pub fn chatgpt_plan(
         token_provider: Arc<dyn BearerTokenProvider>,
     ) -> Result<Self, OpenAiProviderError> {
-        Ok(Self {
-            auth: OpenAiAuth::ChatGptPlan(token_provider),
-            base_url: DEFAULT_BASE_URL.to_owned(),
-            organization: None,
-            project: None,
-            provider_name: ProviderName::new(CHATGPT_PLAN_PROVIDER_NAME).map_err(|error| {
-                OpenAiProviderError::invalid_config(format!(
-                    "default provider name is invalid: {error}"
-                ))
-            })?,
-            capabilities: default_capabilities()?,
-            custom_capabilities: false,
-            protocol: OpenAiProtocol::Responses,
-            proxy_policy: HttpProxyPolicy::SystemEnv,
-        })
+        Self::from_auth(
+            OpenAiAuth::ChatGptPlan(token_provider),
+            CHATGPT_PLAN_PROVIDER_NAME,
+        )
+    }
+
+    /// Returns the static `service_tier` specification for Sign in with ChatGPT plan usage.
+    #[must_use]
+    pub const fn chatgpt_plan_tier_spec() -> ProviderTierSpec {
+        ProviderTierSpec {
+            param_name: "service_tier",
+            options: CHATGPT_PLAN_TIER_OPTIONS,
+        }
+    }
+
+    /// Returns the `service_tier` specification supported by this provider configuration.
+    #[must_use]
+    pub fn tier_spec(&self) -> ProviderTierSpec {
+        if self.is_chatgpt_plan() {
+            Self::chatgpt_plan_tier_spec()
+        } else {
+            self.protocol.tier_spec()
+        }
     }
 
     /// Returns the configured authentication mode.
@@ -179,6 +248,12 @@ impl OpenAiProviderConfig {
     #[must_use]
     pub fn protocol(&self) -> OpenAiProtocol {
         self.protocol
+    }
+
+    /// Returns the configured OpenAI `service_tier`, if any.
+    #[must_use]
+    pub fn service_tier(&self) -> Option<OpenAiServiceTier> {
+        self.service_tier
     }
 
     /// Returns the outbound HTTP/SOCKS proxy routing policy.
@@ -250,8 +325,42 @@ impl OpenAiProviderConfig {
             ));
         }
         self.protocol = protocol;
+        if let Some(tier) = self.service_tier {
+            self.validate_service_tier(tier)?;
+        }
         self.sync_default_reasoning_replay();
         Ok(self)
+    }
+
+    /// Returns a config with a validated OpenAI `service_tier` override.
+    pub fn with_service_tier(
+        mut self,
+        service_tier: Option<OpenAiServiceTier>,
+    ) -> Result<Self, OpenAiProviderError> {
+        if let Some(tier) = service_tier {
+            self.validate_service_tier(tier)?;
+        }
+        self.service_tier = service_tier;
+        Ok(self)
+    }
+
+    fn validate_service_tier(&self, tier: OpenAiServiceTier) -> Result<(), OpenAiProviderError> {
+        let spec = self.tier_spec();
+        if spec.supports(tier.as_str()) {
+            return Ok(());
+        }
+        let scope = if self.is_chatgpt_plan() {
+            "ChatGPT plan"
+        } else if self.protocol == OpenAiProtocol::ChatCompletions {
+            "OpenAI Chat Completions"
+        } else {
+            "OpenAI Responses"
+        };
+        let opts = spec.options.join(", ");
+        Err(OpenAiProviderError::invalid_config(format!(
+            "service_tier {:?} is not supported for {scope}; expected one of {opts}",
+            tier.as_str()
+        )))
     }
 
     /// Returns a config with an explicit outbound HTTP/SOCKS proxy policy.
@@ -292,6 +401,7 @@ impl fmt::Debug for OpenAiProviderConfig {
             .field("provider_name", &self.provider_name)
             .field("capabilities", &self.capabilities)
             .field("protocol", &self.protocol)
+            .field("service_tier", &self.service_tier)
             .field("proxy_policy", &self.proxy_policy)
             .finish()
     }

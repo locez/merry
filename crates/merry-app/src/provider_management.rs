@@ -1,17 +1,18 @@
 use crate::{
     cli_error::{CliError, usage_error},
     config::{
-        ConfigError, ConfiguredProviderKind, ConfiguredProviderProfile, EffectiveProviderConfig,
-        ManagedProviderDefinition, ManagedProviderStore, ManagedProviderStoreError, MerryConfig,
-        ProviderAlias, SecretString, XdgPaths,
+        ChatGptPlanSettingPatch, ConfigError, ConfiguredProviderKind, ConfiguredProviderProfile,
+        EffectiveProviderConfig, ManagedProviderDefinition, ManagedProviderStore,
+        ManagedProviderStoreError, MerryConfig, ProviderAlias, SecretString, XdgPaths,
+        parse_provider_tier, provider_tier_spec,
     },
     provider_config::{SiwcStorePool, materialized_provider_from_config},
 };
 use merry::providers::{
     AnthropicProvider, AnthropicProviderConfig, ModelCatalog, ModelCatalogEntry, ModelCatalogError,
-    ModelCatalogProvider, OpenAiProtocol, OpenAiProvider, OpenAiProviderConfig,
+    ModelCatalogProvider, ModelName, OpenAiProtocol, OpenAiProvider, OpenAiProviderConfig,
+    ReasoningEffort,
 };
-use merry::providers::{ModelName, ReasoningEffort, ServiceTier};
 use serde::{Deserialize, Serialize};
 use std::{
     fmt, io,
@@ -37,7 +38,7 @@ pub struct ProviderDraft {
     base_url: String,
     api_key: Option<SecretString>,
     reasoning_effort: Option<ReasoningEffort>,
-    service_tier: Option<ServiceTier>,
+    tier: Option<&'static str>,
     default_model: ModelName,
 }
 
@@ -184,7 +185,7 @@ impl ProviderDraft {
                 .map(|value| SecretString::new("provider API key", value))
                 .transpose()?,
             reasoning_effort: None,
-            service_tier: None,
+            tier: None,
             default_model,
         })
     }
@@ -195,21 +196,18 @@ impl ProviderDraft {
         self
     }
 
-    pub fn with_service_tier(
-        mut self,
-        service_tier: Option<ServiceTier>,
-    ) -> Result<Self, ProviderManagementError> {
-        let _ = ManagedProviderDefinition::with_reasoning_effort(
-            self.alias.clone(),
-            &self.display_name,
-            self.default_model.clone(),
-            self.kind,
-            self.protocol,
-            &self.base_url,
-            self.reasoning_effort.clone(),
-        )?
-        .with_service_tier(service_tier)?;
-        self.service_tier = service_tier;
+    pub fn with_tier(mut self, tier: Option<&str>) -> Result<Self, ProviderManagementError> {
+        let param = provider_tier_spec(self.kind, self.protocol).param_name;
+        self.tier = tier
+            .map(|v| {
+                parse_provider_tier(
+                    &format!("providers.{}.{param}", self.alias.as_str()),
+                    self.kind,
+                    self.protocol,
+                    v,
+                )
+            })
+            .transpose()?;
         Ok(self)
     }
 
@@ -258,7 +256,7 @@ impl fmt::Debug for ProviderDraft {
             )
             .field("default_model", &self.default_model)
             .field("reasoning_effort", &self.reasoning_effort)
-            .field("service_tier", &self.service_tier)
+            .field("tier", &self.tier)
             .finish()
     }
 }
@@ -271,7 +269,7 @@ pub struct EditableProviderProfile {
     pub protocol: Option<OpenAiProtocol>,
     pub base_url: String,
     pub reasoning_effort: Option<ReasoningEffort>,
-    pub service_tier: Option<ServiceTier>,
+    pub tier: Option<&'static str>,
     pub default_model: Option<ModelName>,
 }
 
@@ -389,7 +387,7 @@ impl ProviderManagementService {
             protocol,
             base_url,
             reasoning_effort: profile.reasoning_effort().cloned(),
-            service_tier: profile.service_tier(),
+            tier: profile.tier(),
             default_model,
         })
     }
@@ -414,7 +412,7 @@ impl ProviderManagementService {
             base_url,
             api_key,
             reasoning_effort,
-            service_tier,
+            tier,
             default_model,
         } = draft;
         let api_key = api_key.ok_or_else(|| {
@@ -429,7 +427,7 @@ impl ProviderManagementService {
             &base_url,
             reasoning_effort,
         )?
-        .with_service_tier(service_tier)?;
+        .with_tier(tier)?;
         self.managed_store
             .upsert(definition, api_key.expose())
             .await?;
@@ -462,7 +460,7 @@ impl ProviderManagementService {
             base_url,
             api_key,
             reasoning_effort,
-            service_tier,
+            tier,
             default_model,
         } = draft;
         let definition = ManagedProviderDefinition::with_reasoning_effort(
@@ -474,7 +472,7 @@ impl ProviderManagementService {
             &base_url,
             reasoning_effort,
         )?
-        .with_service_tier(service_tier)?;
+        .with_tier(tier)?;
         self.managed_store
             .update(
                 original_alias,
@@ -486,14 +484,13 @@ impl ProviderManagementService {
         Ok(())
     }
 
-    pub async fn update_chatgpt_plan_settings(
+    pub async fn patch_chatgpt_plan_setting(
         &mut self,
         alias: &ProviderAlias,
-        default_model: Option<&ModelName>,
-        reasoning_effort: Option<&ReasoningEffort>,
+        patch: ChatGptPlanSettingPatch,
     ) -> Result<(), ProviderManagementError> {
         self.managed_store
-            .update_chatgpt_plan_settings(alias, default_model, reasoning_effort)
+            .patch_chatgpt_plan_setting(alias, patch)
             .await?;
         self.config = MerryConfig::load_optional(&self.paths)?;
         Ok(())

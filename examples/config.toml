@@ -395,12 +395,19 @@ format = "json"
 # low, medium, high, xhigh, max, and ultra; custom provider-supported values
 # are also accepted.
 # reasoning_effort = "medium"
-# Optional. Sent as the OpenAI `service_tier` request field (Responses and Chat
-# Completions), and accepted for openai-compatible providers only. Supported
-# values: ultrafast, auto, default, fast, flex, priority, scale. The ultrafast
-# tier is Responses-only and requires protocol = "responses". Leave unset to
-# omit the field.
+# Optional (OpenAI-compatible / ChatGPT plan providers only). Sent as the
+# OpenAI `service_tier` request field (and matching `OpenAI-Service-Tier`
+# header on the Responses API).
+# Supported values:
+#   - openai-compatible (responses):        ultrafast, fast, priority, flex, default, auto, scale
+#   - openai-compatible (chat_completions): fast, priority, flex, default, auto, scale
+#   - chatgpt-plan:                         ultrafast, fast, priority, default, auto
+# Leave unset to omit the field.
 # service_tier = "default"
+# Optional (Anthropic providers only). Sent as the Anthropic Messages API
+# `speed` field ("fast" or "standard"). Note: Anthropic fast mode uses a
+# separate prompt cache from standard mode. Leave unset to omit the field.
+# speed = "fast"
 
 [providers.retry]
 # Provider-neutral retry policy for transient model setup or stream failures.

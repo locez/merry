@@ -3,13 +3,14 @@ use super::chatgpt::ChatGptLoginView;
 use super::{
     ChatGptAccountSummary, ChatGptDetailField, ProviderFormField, ProviderFormOverlay,
     ProviderFormSeed, ProviderOverlayAction,
+    chatgpt::{cycle_optional_str, handle_chatgpt_detail_key},
 };
 use crate::{
-    config::{ConfiguredProviderKind, derive_provider_alias},
+    config::{ChatGptPlanSettingPatch, ConfiguredProviderKind, derive_provider_alias},
     tui::preferences::REASONING_EFFORT_PRESETS,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use merry::providers::{OpenAiProtocol, ReasoningEffort, ServiceTier};
+use merry::providers::{OpenAiProtocol, OpenAiProviderConfig, OpenAiServiceTier, ReasoningEffort};
 use std::collections::BTreeSet;
 
 /// Which pane currently owns keyboard input in the two-column Provider Workbench.
@@ -42,7 +43,7 @@ pub(crate) struct ProviderListItem {
     default_model: Option<String>,
     base_url: Option<String>,
     reasoning_effort: Option<String>,
-    service_tier: Option<ServiceTier>,
+    tier: Option<&'static str>,
     /// True when stored in `providers.toml` (editable/deletable in TUI); false
     /// when defined via `config.toml` or environment variables.
     managed: bool,
@@ -67,7 +68,7 @@ impl ProviderListItem {
             default_model: model.map(str::to_owned),
             base_url: None,
             reasoning_effort: None,
-            service_tier: None,
+            tier: None,
             managed: true,
             chatgpt_account: None,
         }
@@ -83,8 +84,8 @@ impl ProviderListItem {
         self
     }
 
-    pub(crate) fn with_service_tier(mut self, service_tier: Option<ServiceTier>) -> Self {
-        self.service_tier = service_tier;
+    pub(crate) fn with_tier(mut self, tier: Option<&'static str>) -> Self {
+        self.tier = tier;
         self
     }
 
@@ -133,6 +134,14 @@ impl ProviderListItem {
 
     pub(crate) fn reasoning_effort(&self) -> Option<&str> {
         self.reasoning_effort.as_deref()
+    }
+
+    pub(crate) fn tier(&self) -> Option<&'static str> {
+        self.tier
+    }
+
+    pub(crate) fn openai_service_tier(&self) -> Option<OpenAiServiceTier> {
+        self.tier.and_then(|v| OpenAiServiceTier::new(v).ok())
     }
 
     pub(crate) fn protocol(&self) -> Option<OpenAiProtocol> {
@@ -189,7 +198,7 @@ impl ProviderListItem {
                 .or_else(|| self.model.clone())
                 .unwrap_or_default(),
             reasoning_effort,
-            service_tier: self.service_tier,
+            tier: self.tier,
         }
     }
 }
@@ -344,6 +353,10 @@ impl ProviderManagerOverlay {
 
     pub(crate) fn chatgpt_detail_field(&self) -> ChatGptDetailField {
         self.chatgpt_detail_field
+    }
+
+    pub(super) fn set_chatgpt_detail_field(&mut self, field: ChatGptDetailField) {
+        self.chatgpt_detail_field = field;
     }
 
     #[cfg(feature = "chatgpt-siwc")]
@@ -518,11 +531,13 @@ impl ProviderManagerOverlay {
         ProviderOverlayAction::OpenModelPicker(alias)
     }
 
-    pub(crate) fn trigger_chatgpt_cycle_reasoning(
+    fn patch_selected_chatgpt_setting(
         &mut self,
-        delta: isize,
+        focus_field: ChatGptDetailField,
+        focus_detail: bool,
+        build_patch: impl FnOnce(Option<&str>, Option<OpenAiServiceTier>) -> ChatGptPlanSettingPatch,
     ) -> ProviderOverlayAction {
-        let Some((alias, is_managed, current)) = self
+        let Some((alias, is_managed, current_reasoning, current_tier)) = self
             .selected_item()
             .filter(|item| item.kind() == ConfiguredProviderKind::ChatGptPlan)
             .map(|item| {
@@ -530,6 +545,7 @@ impl ProviderManagerOverlay {
                     item.alias.clone(),
                     item.is_managed(),
                     item.reasoning_effort().map(str::to_owned),
+                    item.openai_service_tier(),
                 )
             })
         else {
@@ -539,31 +555,35 @@ impl ProviderManagerOverlay {
             self.notice = Some("Defined in config.toml (read-only here)".to_owned());
             return ProviderOverlayAction::Consumed;
         }
-        self.focus = ProviderWorkbenchFocus::Detail;
-        self.chatgpt_detail_field = ChatGptDetailField::ReasoningEffort;
-        let next_preset = next_reasoning_preset(current.as_deref(), delta);
-        let parsed = next_preset.and_then(|value| ReasoningEffort::new(value).ok());
-        ProviderOverlayAction::UpdateChatGptReasoning {
-            alias,
-            reasoning_effort: parsed,
+        if focus_detail {
+            self.focus = ProviderWorkbenchFocus::Detail;
+            self.chatgpt_detail_field = focus_field;
         }
+        let change = build_patch(current_reasoning.as_deref(), current_tier);
+        ProviderOverlayAction::UpdateChatGptSetting { alias, change }
     }
 
-    pub(crate) fn trigger_chatgpt_clear_reasoning(&mut self) -> ProviderOverlayAction {
-        let Some(item) = self
-            .selected_item()
-            .filter(|item| item.kind() == ConfiguredProviderKind::ChatGptPlan)
-        else {
-            return ProviderOverlayAction::Consumed;
-        };
-        if !item.is_managed() {
-            self.notice = Some("Defined in config.toml (read-only here)".to_owned());
-            return ProviderOverlayAction::Consumed;
-        }
-        ProviderOverlayAction::UpdateChatGptReasoning {
-            alias: item.alias.clone(),
-            reasoning_effort: None,
-        }
+    pub(crate) fn trigger_chatgpt_field(
+        &mut self,
+        field: ChatGptDetailField,
+        delta: Option<isize>,
+    ) -> ProviderOverlayAction {
+        let tier_opts = OpenAiProviderConfig::chatgpt_plan_tier_spec().options;
+        self.patch_selected_chatgpt_setting(field, delta.is_some(), |cur_r, cur_t| match field {
+            ChatGptDetailField::ReasoningEffort => ChatGptPlanSettingPatch::ReasoningEffort(
+                delta
+                    .and_then(|d| cycle_optional_str(&REASONING_EFFORT_PRESETS, cur_r, d))
+                    .and_then(|v| ReasoningEffort::new(v).ok()),
+            ),
+            ChatGptDetailField::ServiceTier => ChatGptPlanSettingPatch::ServiceTier(
+                delta
+                    .and_then(|d| {
+                        cycle_optional_str(tier_opts, cur_t.map(OpenAiServiceTier::as_str), d)
+                    })
+                    .and_then(|v| OpenAiServiceTier::new(v).ok()),
+            ),
+            _ => unreachable!("only ReasoningEffort and ServiceTier are patchable"),
+        })
     }
 
     #[cfg(feature = "chatgpt-siwc")]
@@ -692,7 +712,7 @@ impl ProviderManagerOverlay {
         }
 
         if self.focus == ProviderWorkbenchFocus::Detail && self.selected_is_chatgpt_plan() {
-            return self.handle_chatgpt_detail_key(key);
+            return handle_chatgpt_detail_key(self, key);
         }
 
         if self.focus == ProviderWorkbenchFocus::Detail
@@ -790,70 +810,6 @@ impl ProviderManagerOverlay {
         }
     }
 
-    fn handle_chatgpt_detail_key(&mut self, key: KeyEvent) -> ProviderOverlayAction {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        match key.code {
-            KeyCode::Esc => {
-                self.focus_list();
-                ProviderOverlayAction::Consumed
-            }
-            KeyCode::Up | KeyCode::BackTab => {
-                self.chatgpt_detail_field = self.chatgpt_detail_field.step(-1);
-                ProviderOverlayAction::Consumed
-            }
-            KeyCode::Down | KeyCode::Tab => {
-                self.chatgpt_detail_field = self.chatgpt_detail_field.step(1);
-                ProviderOverlayAction::Consumed
-            }
-            KeyCode::Left if self.chatgpt_detail_field == ChatGptDetailField::ReasoningEffort => {
-                self.trigger_chatgpt_cycle_reasoning(-1)
-            }
-            KeyCode::Right if self.chatgpt_detail_field == ChatGptDetailField::ReasoningEffort => {
-                self.trigger_chatgpt_cycle_reasoning(1)
-            }
-            KeyCode::Char(' ')
-                if ctrl && self.chatgpt_detail_field == ChatGptDetailField::ReasoningEffort =>
-            {
-                self.trigger_chatgpt_cycle_reasoning(1)
-            }
-            KeyCode::Backspace | KeyCode::Delete
-                if self.chatgpt_detail_field == ChatGptDetailField::ReasoningEffort =>
-            {
-                self.trigger_chatgpt_clear_reasoning()
-            }
-            KeyCode::Enter => match self.chatgpt_detail_field {
-                ChatGptDetailField::Model => self.trigger_chatgpt_browse_models(),
-                ChatGptDetailField::ReasoningEffort => self.trigger_chatgpt_cycle_reasoning(1),
-                ChatGptDetailField::Actions => {
-                    #[cfg(feature = "chatgpt-siwc")]
-                    if self
-                        .selected_item()
-                        .is_some_and(ProviderListItem::chatgpt_actions_enter_triggers_sign_in)
-                    {
-                        return self.trigger_chatgpt_sign_in();
-                    }
-                    match self.selected_item() {
-                        Some(item) if item.model().is_some() => {
-                            ProviderOverlayAction::SelectProvider(item.alias().to_owned())
-                        }
-                        Some(item) => {
-                            ProviderOverlayAction::OpenModelPicker(item.alias().to_owned())
-                        }
-                        None => ProviderOverlayAction::Consumed,
-                    }
-                }
-            },
-            KeyCode::Char('m' | 'M') => self.trigger_chatgpt_browse_models(),
-            KeyCode::Char('t' | 'T') => self.trigger_test_connection(),
-            #[cfg(feature = "chatgpt-siwc")]
-            KeyCode::Char('s' | 'S' | 'c' | 'C') => self.trigger_chatgpt_sign_in(),
-            #[cfg(feature = "chatgpt-siwc")]
-            KeyCode::Char('o' | 'O') => self.trigger_chatgpt_sign_out(),
-            KeyCode::Char('d' | 'D') => self.trigger_delete_selected(),
-            _ => ProviderOverlayAction::Consumed,
-        }
-    }
-
     fn step_selection(&mut self, delta: isize) {
         let max_index = self.list_row_count().saturating_sub(1);
         self.selected = if delta < 0 {
@@ -886,22 +842,4 @@ impl ProviderManagerOverlay {
             }
         });
     }
-}
-
-fn next_reasoning_preset(current: Option<&str>, delta: isize) -> Option<&'static str> {
-    let mut options: Vec<Option<&'static str>> =
-        Vec::with_capacity(REASONING_EFFORT_PRESETS.len() + 1);
-    options.push(None);
-    options.extend(REASONING_EFFORT_PRESETS.iter().copied().map(Some));
-    let idx = options
-        .iter()
-        .position(|candidate| *candidate == current)
-        .unwrap_or(0);
-    let len = options.len();
-    let next = if delta < 0 {
-        (idx + len - (delta.unsigned_abs() % len)) % len
-    } else {
-        (idx + (delta as usize)) % len
-    };
-    options[next]
 }

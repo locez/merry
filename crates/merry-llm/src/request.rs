@@ -9,7 +9,7 @@ use crate::{
         validate_provider_identifier,
     },
 };
-pub use generation::{GenerationConfig, ParallelToolCalls, ReasoningEffort, ServiceTier};
+pub use generation::{GenerationConfig, ParallelToolCalls, ReasoningEffort};
 pub use hashing::{RequestContentHash, ToolProfileHash};
 use merry_core::ToolSpec;
 pub use message::{ModelInputItem, ModelMessage, ModelMessageRole, ModelReasoning};

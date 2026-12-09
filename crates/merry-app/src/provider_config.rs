@@ -68,6 +68,7 @@ pub fn runtime_provider_bundle_from_config_with_overrides(
     merry_config: Option<&MerryConfig>,
     provider_override: Option<&str>,
     model_override: Option<&str>,
+    tier_override: Option<&str>,
     role_overrides: RuntimeRoleOverrides<'_>,
     siwc_pool: &SiwcStorePool,
     map_usage_error: fn(String) -> CliError,
@@ -76,6 +77,7 @@ pub fn runtime_provider_bundle_from_config_with_overrides(
         merry_config,
         provider_override,
         model_override,
+        tier_override,
         role_overrides,
         siwc_pool,
         map_usage_error,
@@ -86,6 +88,7 @@ fn runtime_provider_bundle_from_config_inner(
     merry_config: Option<&MerryConfig>,
     provider_override: Option<&str>,
     model_override: Option<&str>,
+    tier_override: Option<&str>,
     role_overrides: RuntimeRoleOverrides<'_>,
     siwc_pool: &SiwcStorePool,
     map_usage_error: fn(String) -> CliError,
@@ -97,6 +100,7 @@ fn runtime_provider_bundle_from_config_inner(
         Some(merry_config),
         provider_override,
         model_override,
+        tier_override,
         siwc_pool,
         map_usage_error,
     )?;
@@ -162,13 +166,14 @@ pub fn runtime_primary_provider_from_config_with_override(
     merry_config: Option<&MerryConfig>,
     provider_override: Option<&str>,
     model_override: Option<&str>,
+    tier_override: Option<&str>,
     siwc_pool: &SiwcStorePool,
     map_usage_error: fn(String) -> CliError,
 ) -> Result<RuntimePrimaryProviderConfig, CliError> {
     let merry_config = merry_config.ok_or_else(|| {
         map_usage_error("Merry XDG provider config is required for runtime".to_owned())
     })?;
-    let (provider, model) = match provider_override {
+    let (alias, provider, model) = match provider_override {
         Some(alias) => {
             let provider = merry_config
                 .provider_by_alias(alias)
@@ -190,7 +195,7 @@ pub fn runtime_primary_provider_from_config_with_override(
                         "provider {alias:?} has no selected or default model"
                     ))
                 })?;
-            (provider, model)
+            (alias.to_owned(), provider, model)
         }
         None => {
             if let Some(default) = merry_config
@@ -198,46 +203,56 @@ pub fn runtime_primary_provider_from_config_with_override(
                 .map_err(|error| map_usage_error(error.to_string()))?
             {
                 (
+                    default.alias,
                     default.provider,
                     model_override.map(str::to_owned).unwrap_or(default.model),
                 )
             } else {
                 let aliases = merry_config.provider_aliases();
-                let [sole] = aliases.as_slice() else {
+                if let [sole] = aliases.as_slice() {
+                    let provider = merry_config
+                        .provider_by_alias(sole)
+                        .map_err(|error| map_usage_error(error.to_string()))?;
+                    let model = model_override
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            merry_config
+                                .provider_profile(sole)
+                                .ok()
+                                .and_then(|profile| {
+                                    profile
+                                        .default_model()
+                                        .map(|model| model.as_str().to_owned())
+                                })
+                        })
+                        .ok_or_else(|| {
+                            map_usage_error(format!(
+                                "provider {sole:?} has no selected or default model"
+                            ))
+                        })?;
+                    (sole.clone(), provider, model)
+                } else {
                     let default = merry_config
                         .default_provider()
                         .map_err(|error| map_usage_error(error.to_string()))?;
-                    return runtime_primary_provider(
+                    (
+                        default.alias,
                         default.provider,
                         model_override.map(str::to_owned).unwrap_or(default.model),
-                        siwc_pool,
-                        map_usage_error,
-                    );
-                };
-                let provider = merry_config
-                    .provider_by_alias(sole)
-                    .map_err(|error| map_usage_error(error.to_string()))?;
-                let model = model_override
-                    .map(str::to_owned)
-                    .or_else(|| {
-                        merry_config
-                            .provider_profile(sole)
-                            .ok()
-                            .and_then(|profile| {
-                                profile
-                                    .default_model()
-                                    .map(|model| model.as_str().to_owned())
-                            })
-                    })
-                    .ok_or_else(|| {
-                        map_usage_error(format!(
-                            "provider {sole:?} has no selected or default model"
-                        ))
-                    })?;
-                (provider, model)
+                    )
+                }
             }
         }
     };
+    let tier = match tier_override {
+        Some(raw) => Some(raw),
+        None => merry_config
+            .effective_provider_tier(&alias)
+            .map_err(|e| map_usage_error(e.to_string()))?,
+    };
+    let provider = provider
+        .with_tier(&format!("providers.{alias}"), tier)
+        .map_err(|e| map_usage_error(e.to_string()))?;
     runtime_primary_provider(provider, model, siwc_pool, map_usage_error)
 }
 
@@ -310,6 +325,8 @@ fn provider_handles(
                 .map_err(|error| map_usage_error(error.to_string()))?
                 .with_protocol(config.protocol)
                 .map_err(|error| map_usage_error(error.to_string()))?
+                .with_service_tier(config.service_tier)
+                .map_err(|error| map_usage_error(error.to_string()))?
                 .with_provider_name(&config.alias)
                 .map_err(|error| map_usage_error(error.to_string()))?;
             if let Some(base_url) = config.base_url.as_deref() {
@@ -334,6 +351,7 @@ fn provider_handles(
                 .map_err(|error| map_usage_error(error.to_string()))?;
             let mut provider = AnthropicProviderConfig::new(&api_key)
                 .map_err(|error| map_usage_error(error.to_string()))?
+                .with_speed(config.speed)
                 .with_provider_name(&config.alias)
                 .map_err(|error| map_usage_error(error.to_string()))?;
             if let Some(base_url) = config.base_url.as_deref() {
@@ -373,6 +391,8 @@ fn provider_handles(
                     .get_or_create(&config.providers_dir)
                     .map_err(|error| map_usage_error(error.to_string()))?;
                 let mut provider = OpenAiProviderConfig::chatgpt_plan(store)
+                    .map_err(|error| map_usage_error(error.to_string()))?
+                    .with_service_tier(config.service_tier)
                     .map_err(|error| map_usage_error(error.to_string()))?
                     .with_provider_name(&config.alias)
                     .map_err(|error| map_usage_error(error.to_string()))?;
@@ -419,7 +439,8 @@ pub fn build_coding_subagents_config(
     siwc_pool: &SiwcStorePool,
     map_usage_error: fn(String) -> CliError,
 ) -> Result<CodingSubagentsConfig, CliError> {
-    let mut provider_cache: BTreeMap<String, Arc<dyn ModelProvider>> = BTreeMap::new();
+    let mut provider_cache: BTreeMap<(String, Option<&'static str>), Arc<dyn ModelProvider>> =
+        BTreeMap::new();
     let retry_policy = merry_config
         .map(MerryConfig::provider_retry_policy)
         .transpose()
@@ -511,7 +532,7 @@ struct SubagentOverlayContext<'a> {
     merry_config: Option<&'a MerryConfig>,
     prompt_file_root: Option<&'a Path>,
     retry_policy: Option<ModelRetryPolicy>,
-    provider_cache: &'a mut BTreeMap<String, Arc<dyn ModelProvider>>,
+    provider_cache: &'a mut BTreeMap<(String, Option<&'static str>), Arc<dyn ModelProvider>>,
     siwc_pool: &'a SiwcStorePool,
     map_usage_error: fn(String) -> CliError,
 }
@@ -575,7 +596,7 @@ fn resolve_subagent_model_override(
     provider_alias: Option<&str>,
     model: Option<&str>,
     retry_policy: Option<ModelRetryPolicy>,
-    provider_cache: &mut BTreeMap<String, Arc<dyn ModelProvider>>,
+    provider_cache: &mut BTreeMap<(String, Option<&'static str>), Arc<dyn ModelProvider>>,
     siwc_pool: &SiwcStorePool,
     map_usage_error: fn(String) -> CliError,
 ) -> Result<Option<SubagentModelOverride>, CliError> {
@@ -587,7 +608,7 @@ fn resolve_subagent_model_override(
             "Merry XDG provider config is required for subagent model overrides".to_owned(),
         )
     })?;
-    let (cache_key, effective_provider) = match provider_alias {
+    let (alias, effective_provider) = match provider_alias {
         Some(alias) => {
             let provider = merry_config
                 .provider_by_alias(alias)
@@ -606,6 +627,7 @@ fn resolve_subagent_model_override(
             (alias, default.provider)
         }
     };
+    let cache_key = (alias, effective_provider.tier());
     let provider = if let Some(cached) = provider_cache.get(&cache_key) {
         Arc::clone(cached)
     } else {

@@ -278,24 +278,43 @@ pub(crate) fn configured_generation_config(
         .reasoning_effort_for_provider(provider.alias())
         .cloned()
         .or_else(|| provider.generation().reasoning_effort().cloned());
-    let service_tier = preferences
-        .service_tier_for_provider(provider.alias())
-        .filter(|tier| {
-            use crate::config::ConfiguredProviderKind as Kind;
-            match (provider.provider_kind(), provider.openai_protocol()) {
-                (Some(Kind::OpenAiCompatible), Some(protocol)) => {
-                    protocol.supports_service_tier(*tier)
-                }
-                (Some(Kind::Anthropic | Kind::ChatGptPlan), _) => false,
-                _ => true,
-            }
-        })
-        .or_else(|| provider.generation().service_tier());
     provider
         .generation()
         .clone()
         .with_reasoning_effort(reasoning_effort)
-        .with_service_tier(service_tier)
+}
+
+pub(crate) fn tier_kind_for_param(
+    param_name: &str,
+) -> Option<crate::config::ConfiguredProviderKind> {
+    match param_name {
+        "speed" => Some(crate::config::ConfiguredProviderKind::Anthropic),
+        "service_tier" => Some(crate::config::ConfiguredProviderKind::OpenAiCompatible),
+        _ => None,
+    }
+}
+
+pub(crate) fn configured_primary_provider_with_preferences(
+    provider_cfg: &TuiProviderConfig,
+    base_primary: &Arc<dyn ModelProvider>,
+    preferences: &TuiPreferences,
+) -> Result<Arc<dyn ModelProvider>, CliError> {
+    let kind = provider_cfg.provider_kind().or_else(|| {
+        base_primary
+            .tier_spec()
+            .and_then(|s| tier_kind_for_param(s.param_name))
+    });
+    let Some(kind) = kind else {
+        return Ok(Arc::clone(base_primary));
+    };
+    let protocol = provider_cfg.openai_protocol();
+    let Some(tier_override) = preferences.tier_for_provider(provider_cfg.alias(), kind, protocol)
+    else {
+        return Ok(Arc::clone(base_primary));
+    };
+    base_primary
+        .with_tier(Some(tier_override))
+        .map_err(|error| usage_error(error.to_string()))
 }
 
 pub(super) async fn write_session_metadata(
@@ -327,21 +346,39 @@ pub(super) fn permission_review_view(
     )
 }
 
+fn selected_provider_alias(
+    config: &MerryConfig,
+    preferences: &TuiPreferences,
+) -> Result<String, CliError> {
+    match preferences.provider.as_deref() {
+        Some(provider) => Ok(provider.to_owned()),
+        None => match config.configured_default_provider().map_err(unexpected)? {
+            Some(default) => Ok(default.alias),
+            None => match config.provider_aliases().as_slice() {
+                [sole] => Ok(sole.clone()),
+                _ => Ok(config.default_provider().map_err(unexpected)?.alias),
+            },
+        },
+    }
+}
+
 pub(super) fn preference_model_override<'a>(
     config: &MerryConfig,
     preferences: &'a TuiPreferences,
 ) -> Result<Option<&'a str>, CliError> {
-    let provider = match preferences.provider.as_deref() {
-        Some(provider) => provider.to_owned(),
-        None => match config.configured_default_provider().map_err(unexpected)? {
-            Some(default) => default.alias,
-            None => match config.provider_aliases().as_slice() {
-                [sole] => sole.clone(),
-                _ => config.default_provider().map_err(unexpected)?.alias,
-            },
-        },
-    };
+    let provider = selected_provider_alias(config, preferences)?;
     Ok(preferences.model_for_provider(&provider))
+}
+
+pub(super) fn preference_tier_override<'a>(
+    config: &MerryConfig,
+    preferences: &'a TuiPreferences,
+) -> Result<Option<&'a str>, CliError> {
+    let provider = selected_provider_alias(config, preferences)?;
+    let Ok(profile) = config.provider_profile(&provider) else {
+        return Ok(None);
+    };
+    Ok(preferences.tier_for_provider(&provider, profile.kind(), profile.protocol()))
 }
 
 pub(super) fn session_start(
@@ -393,36 +430,7 @@ pub(super) fn generation_config_with_preferences(
     let reasoning_effort = preference_reasoning_effort
         .or(provider_reasoning_effort)
         .or(main_reasoning_effort(merry_config)?);
-    // The service tier is provider-specific, so the selected provider owns it.
-    // It is never inherited from [providers.default] when that default names a
-    // different provider, which may not accept the tier at all.
-    let preference_service_tier = selected_provider
-        .as_deref()
-        .and_then(|provider| preferences.service_tier_for_provider(provider))
-        .filter(|tier| {
-            let Some((config, provider)) = merry_config.zip(selected_provider.as_deref()) else {
-                return true;
-            };
-            config
-                .provider_profile(provider)
-                .ok()
-                .is_some_and(|profile| {
-                    profile.kind() == crate::config::ConfiguredProviderKind::OpenAiCompatible
-                        && profile
-                            .protocol()
-                            .unwrap_or_default()
-                            .supports_service_tier(*tier)
-                })
-        });
-    let provider_service_tier = merry_config
-        .zip(selected_provider.as_deref())
-        .map(|(config, provider)| config.effective_provider_service_tier(provider))
-        .transpose()?
-        .flatten();
-    let service_tier = preference_service_tier.or(provider_service_tier);
-    Ok(GenerationConfig::default()
-        .with_reasoning_effort(reasoning_effort)
-        .with_service_tier(service_tier))
+    Ok(GenerationConfig::default().with_reasoning_effort(reasoning_effort))
 }
 
 pub(super) fn permission_review_mode_for(

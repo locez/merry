@@ -63,6 +63,16 @@ internal struct ProxyPolicyWire: Encodable {
     }
 }
 
+/// OpenAI / ChatGPT request processing tier.
+public enum OpenAIServiceTier: String, Sendable, Equatable, Hashable, Codable {
+    case ultrafast, fast, priority, flex, `default`, auto, scale
+}
+
+/// Anthropic Messages API speed mode.
+public enum AnthropicSpeed: String, Sendable, Equatable, Hashable, Codable {
+    case fast, standard
+}
+
 /// In-memory model provider credentials and model selection.
 public enum Provider: Sendable, Equatable, Hashable {
     /// OpenAI or OpenAI-compatible HTTP endpoint.
@@ -72,6 +82,7 @@ public enum Provider: Sendable, Equatable, Hashable {
         baseURL: String? = nil,
         protocol: OpenAIProtocol? = nil,
         contextWindowTokens: UInt64? = nil,
+        serviceTier: OpenAIServiceTier? = nil,
         proxyPolicy: ProxyPolicy? = nil
     )
 
@@ -81,6 +92,7 @@ public enum Provider: Sendable, Equatable, Hashable {
         model: String,
         baseURL: String? = nil,
         contextWindowTokens: UInt64? = nil,
+        speed: AnthropicSpeed? = nil,
         proxyPolicy: ProxyPolicy? = nil
     )
 
@@ -90,6 +102,7 @@ public enum Provider: Sendable, Equatable, Hashable {
         model: String,
         baseURL: String? = nil,
         contextWindowTokens: UInt64? = nil,
+        serviceTier: OpenAIServiceTier? = nil,
         proxyPolicy: ProxyPolicy? = nil
     )
 
@@ -99,6 +112,7 @@ public enum Provider: Sendable, Equatable, Hashable {
         model: String,
         protocol: OpenAIProtocol? = nil,
         contextWindowTokens: UInt64? = nil,
+        serviceTier: OpenAIServiceTier? = nil,
         proxyPolicy: ProxyPolicy? = nil
     ) -> Provider {
         .openAICompatible(
@@ -107,34 +121,38 @@ public enum Provider: Sendable, Equatable, Hashable {
             baseURL: nil,
             protocol: `protocol`,
             contextWindowTokens: contextWindowTokens,
+            serviceTier: serviceTier,
             proxyPolicy: proxyPolicy
         )
     }
 
     internal func toFFI() -> MerryFFI.ProviderConfig {
         switch self {
-        case let .openAICompatible(apiKey, model, baseURL, proto, contextWindowTokens, proxyPolicy):
+        case let .openAICompatible(apiKey, model, baseURL, proto, contextWindowTokens, serviceTier, proxyPolicy):
             return .openAiCompatible(
                 apiKey: apiKey,
                 model: model,
                 baseUrl: baseURL,
                 protocol: proto?.toFFI(),
                 contextWindowTokens: contextWindowTokens,
+                serviceTier: serviceTier?.rawValue,
                 proxyPolicy: proxyPolicy?.toFFI()
             )
-        case let .anthropic(apiKey, model, baseURL, contextWindowTokens, proxyPolicy):
+        case let .anthropic(apiKey, model, baseURL, contextWindowTokens, speed, proxyPolicy):
             return .anthropic(
                 apiKey: apiKey,
                 model: model,
                 baseUrl: baseURL,
                 contextWindowTokens: contextWindowTokens,
+                speed: speed?.rawValue,
                 proxyPolicy: proxyPolicy?.toFFI()
             )
-        case let .chatGPTPlan(model, baseURL, contextWindowTokens, proxyPolicy):
+        case let .chatGPTPlan(model, baseURL, contextWindowTokens, serviceTier, proxyPolicy):
             return .chatGptPlan(
                 model: model,
                 baseUrl: baseURL,
                 contextWindowTokens: contextWindowTokens,
+                serviceTier: serviceTier?.rawValue,
                 proxyPolicy: proxyPolicy?.toFFI()
             )
         }
@@ -142,7 +160,7 @@ public enum Provider: Sendable, Equatable, Hashable {
 
     internal func toWire() throws -> ProviderWire {
         switch self {
-        case let .openAICompatible(apiKey, model, baseURL, proto, contextWindowTokens, proxyPolicy):
+        case let .openAICompatible(apiKey, model, baseURL, proto, contextWindowTokens, serviceTier, proxyPolicy):
             return ProviderWire(
                 kind: "openai_compatible",
                 apiKey: apiKey,
@@ -150,9 +168,11 @@ public enum Provider: Sendable, Equatable, Hashable {
                 baseURL: baseURL,
                 protocol: proto?.rawValue,
                 contextWindowTokens: contextWindowTokens,
+                serviceTier: serviceTier?.rawValue,
+                speed: nil,
                 proxyPolicy: proxyPolicy?.toWire()
             )
-        case let .anthropic(apiKey, model, baseURL, contextWindowTokens, proxyPolicy):
+        case let .anthropic(apiKey, model, baseURL, contextWindowTokens, speed, proxyPolicy):
             return ProviderWire(
                 kind: "anthropic",
                 apiKey: apiKey,
@@ -160,6 +180,8 @@ public enum Provider: Sendable, Equatable, Hashable {
                 baseURL: baseURL,
                 protocol: nil,
                 contextWindowTokens: contextWindowTokens,
+                serviceTier: nil,
+                speed: speed?.rawValue,
                 proxyPolicy: proxyPolicy?.toWire()
             )
         case .chatGPTPlan:
@@ -182,6 +204,8 @@ internal struct ProviderWire: Encodable {
     let baseURL: String?
     let `protocol`: String?
     let contextWindowTokens: UInt64?
+    let serviceTier: String?
+    let speed: String?
     let proxyPolicy: ProxyPolicyWire?
 
     private enum CodingKeys: String, CodingKey {
@@ -191,6 +215,8 @@ internal struct ProviderWire: Encodable {
         case baseURL = "base_url"
         case `protocol`
         case contextWindowTokens = "context_window_tokens"
+        case serviceTier = "service_tier"
+        case speed
         case proxyPolicy = "proxy_policy"
     }
 
@@ -202,6 +228,8 @@ internal struct ProviderWire: Encodable {
         try container.encodeIfPresent(baseURL, forKey: .baseURL)
         try container.encodeIfPresent(`protocol`, forKey: .`protocol`)
         try container.encodeIfPresent(contextWindowTokens, forKey: .contextWindowTokens)
+        try container.encodeIfPresent(serviceTier, forKey: .serviceTier)
+        try container.encodeIfPresent(speed, forKey: .speed)
         try container.encodeIfPresent(proxyPolicy, forKey: .proxyPolicy)
     }
 }
@@ -226,25 +254,21 @@ public struct GenerationConfig: Sendable, Equatable, Hashable, Codable {
     public var maxOutputTokens: UInt64?
     public var parallelToolCalls: ParallelToolCalls
     public var reasoningEffort: String?
-    public var serviceTier: String?
 
     public init(
         maxOutputTokens: UInt64? = nil,
         parallelToolCalls: ParallelToolCalls = .auto,
-        reasoningEffort: String? = nil,
-        serviceTier: String? = nil
+        reasoningEffort: String? = nil
     ) {
         self.maxOutputTokens = maxOutputTokens
         self.parallelToolCalls = parallelToolCalls
         self.reasoningEffort = reasoningEffort
-        self.serviceTier = serviceTier
     }
 
     private enum CodingKeys: String, CodingKey {
         case maxOutputTokens = "max_output_tokens"
         case parallelToolCalls = "parallel_tool_calls"
         case reasoningEffort = "reasoning_effort"
-        case serviceTier = "service_tier"
     }
 
     public init(from decoder: any Decoder) throws {
@@ -253,7 +277,6 @@ public struct GenerationConfig: Sendable, Equatable, Hashable, Codable {
         self.parallelToolCalls =
             try container.decodeIfPresent(ParallelToolCalls.self, forKey: .parallelToolCalls) ?? .auto
         self.reasoningEffort = try container.decodeIfPresent(String.self, forKey: .reasoningEffort)
-        self.serviceTier = try container.decodeIfPresent(String.self, forKey: .serviceTier)
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -261,15 +284,13 @@ public struct GenerationConfig: Sendable, Equatable, Hashable, Codable {
         try container.encode(maxOutputTokens, forKey: .maxOutputTokens)
         try container.encode(parallelToolCalls, forKey: .parallelToolCalls)
         try container.encodeIfPresent(reasoningEffort, forKey: .reasoningEffort)
-        try container.encodeIfPresent(serviceTier, forKey: .serviceTier)
     }
 
     internal func toFFI() -> MerryFFI.GenerationConfigRecord {
         MerryFFI.GenerationConfigRecord(
             maxOutputTokens: maxOutputTokens,
             parallelToolCalls: parallelToolCalls.toFFI(),
-            reasoningEffort: reasoningEffort,
-            serviceTier: serviceTier
+            reasoningEffort: reasoningEffort
         )
     }
 }

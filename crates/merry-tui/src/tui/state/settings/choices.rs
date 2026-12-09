@@ -10,7 +10,7 @@ use super::{
     roles::{ROLE_MAX_TURNS, ROLE_TIMEOUTS},
 };
 use crate::{
-    config::{ConfiguredProviderKind, MAX_MOUSE_SCROLL_LINES},
+    config::MAX_MOUSE_SCROLL_LINES,
     tui::{
         overlay::{Overlay, SettingItem},
         preferences::CodeTheme,
@@ -148,27 +148,22 @@ impl TuiState {
             ),
             SettingItem::ServiceTier => {
                 let provider = self.current_provider_alias()?;
-                if matches!(
-                    self.settings_defaults.provider_kind(Some(provider)),
-                    Some(ConfiguredProviderKind::Anthropic | ConfiguredProviderKind::ChatGptPlan)
-                ) {
-                    return None;
-                }
-                let current = self.preferences.service_tier_for_provider(provider);
-                let inherited = self
-                    .settings_defaults
-                    .service_tier_for_provider(Some(provider));
+                let spec = self.active_tier_spec()?;
+                let kind = self.tier_kind_for_provider(provider, spec)?;
+                let proto = self.settings_defaults.provider_protocol(Some(provider));
+                let current = self.preferences.tier_for_provider(provider, kind, proto);
+                let inherited = self.settings_defaults.tier_for_provider(Some(provider));
                 Some(
-                    self.service_tier_choices(provider)
+                    self.tier_choices()?
                         .into_iter()
                         .map(|tier| {
                             let label = tier.map_or_else(
                                 || {
                                     inherited
-                                        .map(|t| format!("Inherit ({})", t.as_str()))
+                                        .map(|t| format!("Inherit ({t})"))
                                         .unwrap_or_else(|| "Inherit".to_owned())
                                 },
-                                |t| t.as_str().to_owned(),
+                                str::to_owned,
                             );
                             choice(label, current == tier)
                         })
@@ -492,12 +487,21 @@ impl TuiState {
                 let Some(provider) = self.current_provider_alias().map(str::to_owned) else {
                     return false;
                 };
-                let choices = self.service_tier_choices(&provider);
+                let Some(spec) = self.active_tier_spec() else {
+                    return false;
+                };
+                let Some(choices) = self.tier_choices() else {
+                    return false;
+                };
                 let Some(&tier) = choices.get(index) else {
                     return false;
                 };
+                let Some(kind) = self.tier_kind_for_provider(&provider, spec) else {
+                    return false;
+                };
+                let protocol = self.settings_defaults.provider_protocol(Some(&provider));
                 self.preferences
-                    .set_service_tier_for_provider(&provider, tier)
+                    .set_tier_for_provider(&provider, kind, protocol, tier)
                     .is_ok()
             }
             SettingItem::CompactionProvider => {

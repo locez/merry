@@ -129,21 +129,16 @@ api_key_file = "managed/secrets/alt.key"
     )
     .expect("config should parse")
     .expect("config should exist");
-    let mut preferences = TuiPreferences::default();
-    preferences.provider = Some("alt".to_owned());
-
-    let generation = generation_config_with_preferences(Some(&config), &preferences)
-        .expect("generation config should build");
-
-    assert_eq!(generation.service_tier(), None);
-
-    preferences.provider = Some("compat".to_owned());
-    let generation = generation_config_with_preferences(Some(&config), &preferences)
-        .expect("generation config should build");
 
     assert_eq!(
-        generation.service_tier(),
-        Some(merry::providers::ServiceTier::Priority)
+        config
+            .effective_provider_tier("alt")
+            .expect("alt tier lookup"),
+        None
+    );
+    assert_eq!(
+        config.effective_provider_tier("compat").unwrap(),
+        Some("priority")
     );
 }
 

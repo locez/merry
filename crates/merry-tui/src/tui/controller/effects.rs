@@ -572,6 +572,11 @@ pub(super) async fn dispatch_effect(
             }
             Ok(None)
         }
+        ControllerEffect::ApplyProviderTier { alias, tier, spec } => {
+            let t = tier.as_deref();
+            apply_provider_tier_effect(state, session, preferences_store, &alias, t, spec).await?;
+            Ok(None)
+        }
         ControllerEffect::SetPlanMode { .. }
         | ControllerEffect::ApprovePlan { .. }
         | ControllerEffect::RequestPlanChanges { .. }
@@ -685,6 +690,52 @@ pub(in crate::tui) async fn persist_submitted_input_history(
             }
         }
     }
+}
+
+pub(crate) async fn apply_provider_tier_effect(
+    state: &mut TuiState,
+    session: &mut TuiRuntimeSession,
+    preferences_store: &TuiPreferencesStore,
+    alias: &str,
+    tier: Option<&str>,
+    spec: merry::providers::ProviderTierSpec,
+) -> Result<(), CliError> {
+    let label = crate::tui::state::tier_display_label(spec);
+    let mut updated = state.preferences().clone();
+    let Some(kind) = state.tier_kind_for_provider(alias, spec) else {
+        state.push_timeline_item(TimelineItem::Muted {
+            title: format!("{label} not applied"),
+            detail: "Active provider does not support configurable service tiers.".to_owned(),
+        });
+        return Ok(());
+    };
+    let protocol = state.settings_defaults().provider_protocol(Some(alias));
+    let res = match updated.set_tier_for_provider(alias, kind, protocol, tier) {
+        Ok(()) => session
+            .apply_preferences(&updated)
+            .await
+            .map(|_| ())
+            .map_err(|e| {
+                tracing::warn!(alias, error = %e, "failed to apply provider tier live");
+                e.to_string()
+            }),
+        Err(e) => Err(e.to_string()),
+    };
+    if let Err(detail) = res {
+        let title = format!("{label} not applied");
+        state.push_timeline_item(TimelineItem::Muted { title, detail });
+        return Ok(());
+    }
+    preferences_store.save(&updated).await.map_err(unexpected)?;
+    state.replace_preferences(updated);
+    let lower = label.to_ascii_lowercase();
+    let body = match tier {
+        Some(v) => format!("Set {alias} {lower} to {v}."),
+        None => format!("Cleared {alias} {lower} override (inheriting default)."),
+    };
+    let title = label.to_owned();
+    state.push_timeline_item(TimelineItem::LocalCommand { title, body });
+    Ok(())
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
