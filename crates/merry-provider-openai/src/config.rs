@@ -24,7 +24,7 @@ const RESPONSES_TIER_OPTIONS: &[&str] = &[
 ];
 const CHAT_COMPLETIONS_TIER_OPTIONS: &[&str] =
     &["fast", "priority", "flex", "default", "auto", "scale"];
-const CHATGPT_PLAN_TIER_OPTIONS: &[&str] = &["ultrafast", "fast", "priority", "default", "auto"];
+const CHATGPT_PLAN_TIER_OPTIONS: &[&str] = &["ultrafast", "priority", "default"];
 
 /// OpenAI / ChatGPT Plan `service_tier` value selecting request processing priority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

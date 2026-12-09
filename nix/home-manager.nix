@@ -172,8 +172,8 @@ let
         message = "programs.merry.providers.${alias}.speed is only valid for anthropic providers.";
       }
       {
-        assertion = provider.type != "chatgpt-plan" || provider.serviceTier == null || builtins.elem provider.serviceTier [ "ultrafast" "fast" "priority" "default" "auto" ];
-        message = "programs.merry.providers.${alias}.serviceTier for chatgpt-plan must be one of: ultrafast, fast, priority, default, auto.";
+        assertion = provider.type != "chatgpt-plan" || provider.serviceTier == null || builtins.elem provider.serviceTier [ "ultrafast" "priority" "default" ];
+        message = "programs.merry.providers.${alias}.serviceTier for chatgpt-plan must be one of: ultrafast, priority, default.";
       }
       {
         assertion = provider.serviceTier != "ultrafast" || provider.protocol != "chat_completions";

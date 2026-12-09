@@ -401,7 +401,7 @@ format = "json"
 # Supported values:
 #   - openai-compatible (responses):        ultrafast, fast, priority, flex, default, auto, scale
 #   - openai-compatible (chat_completions): fast, priority, flex, default, auto, scale
-#   - chatgpt-plan:                         ultrafast, fast, priority, default, auto
+#   - chatgpt-plan:                         ultrafast, priority, default
 # Leave unset to omit the field.
 # service_tier = "default"
 # Optional (Anthropic providers only). Sent as the Anthropic Messages API

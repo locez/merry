@@ -575,7 +575,7 @@ fn tier_slash_command_and_settings_support_chatgpt_plan_and_enforce_provider_bou
             K::ChatGptPlan,
             None,
             "Service tier",
-            &["flex", "scale"][..],
+            &["fast", "auto", "flex", "scale"][..],
         ),
         (
             "responses",

@@ -330,7 +330,7 @@ fn provider_tier_and_speed_enforce_kind_protocol_and_key_boundaries() {
         let ok = matches!(cfg.provider_by_alias("c").unwrap(), EffectiveProviderConfig::Anthropic(ref c) if c.speed.map(AnthropicSpeed::as_str) == Some(sp));
         assert!(ok);
     }
-    let reject = |kind, kv, needle| {
+    let reject = |kind: &str, kv: &str, needle: &str| {
         let k = if kind == "chatgpt-plan" {
             ""
         } else {
@@ -352,12 +352,13 @@ fn provider_tier_and_speed_enforce_kind_protocol_and_key_boundaries() {
         "speed = \"fast\"",
         "use service_tier instead",
     );
-    reject("chatgpt-plan", "service_tier = \"flex\"", "expected one of");
-    reject(
-        "chatgpt-plan",
-        "service_tier = \"scale\"",
-        "expected one of",
-    );
+    for bad in ["fast", "auto", "flex", "scale"] {
+        reject(
+            "chatgpt-plan",
+            &format!("service_tier = \"{bad}\""),
+            "expected one of",
+        );
+    }
 }
 
 #[test]

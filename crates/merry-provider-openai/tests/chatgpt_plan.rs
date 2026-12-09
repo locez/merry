@@ -162,8 +162,8 @@ fn chatgpt_provider(
             .expect("valid config")
             .with_base_url(base_url)
             .expect("valid base url")
-            .with_service_tier(Some(OpenAiServiceTier::Fast))
-            .expect("fast allowed on chatgpt plan"),
+            .with_service_tier(Some(OpenAiServiceTier::Priority))
+            .expect("priority allowed on chatgpt plan"),
     )
     .expect("valid provider")
 }
@@ -228,12 +228,12 @@ async fn stream_model_refreshes_once_on_401_and_succeeds() {
     let body: serde_json::Value = serde_json::from_str(&reqs[0].body).expect("json body");
     assert_eq!(body["instructions"], "Be concise.");
     assert!(body.get("max_output_tokens").is_none());
-    assert_eq!(body["service_tier"], "fast");
+    assert_eq!(body["service_tier"], "priority");
     for req in &reqs[..2] {
         assert!(
             req.raw_headers
                 .to_ascii_lowercase()
-                .contains("openai-service-tier: fast\r\n")
+                .contains("openai-service-tier: priority\r\n")
         );
     }
 }

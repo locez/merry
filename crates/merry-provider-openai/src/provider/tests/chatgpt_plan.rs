@@ -58,12 +58,19 @@ fn chatgpt_plan_config_defaults_redaction_and_fail_closed_constraints() {
         let tier = OpenAiServiceTier::new(raw).unwrap();
         assert!(config.clone().with_service_tier(Some(tier)).is_ok());
     }
-    for bad in [OpenAiServiceTier::Flex, OpenAiServiceTier::Scale] {
+    for bad in [
+        OpenAiServiceTier::Fast,
+        OpenAiServiceTier::Auto,
+        OpenAiServiceTier::Flex,
+        OpenAiServiceTier::Scale,
+    ] {
         assert!(config.clone().with_service_tier(Some(bad)).is_err());
     }
     let provider = OpenAiProvider::new(config).expect("valid provider");
     assert_eq!(provider.tier_spec(), Some(spec));
-    assert!(provider.with_tier(Some("flex")).is_err());
+    for bad in ["fast", "auto", "flex", "scale"] {
+        assert!(provider.with_tier(Some(bad)).is_err());
+    }
 }
 
 #[test]
