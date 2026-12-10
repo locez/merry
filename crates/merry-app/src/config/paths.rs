@@ -136,11 +136,6 @@ impl XdgPaths {
         &self.data_dir
     }
 
-    #[cfg(test)]
-    pub(crate) fn cache_dir(&self) -> &Path {
-        &self.cache_dir
-    }
-
     pub(crate) fn logs_dir(&self) -> PathBuf {
         self.state_dir.join("logs")
     }

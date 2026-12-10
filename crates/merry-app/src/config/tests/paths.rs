@@ -78,7 +78,10 @@ fn xdg_paths_normalize_absolute_environment_values() {
     assert_eq!(paths.config_dir(), Path::new("/tmp/config/merry"));
     assert_eq!(paths.state_dir(), Path::new("/tmp/state/merry"));
     assert_eq!(paths.data_dir(), Path::new("/tmp/data/merry"));
-    assert_eq!(paths.cache_dir(), Path::new("/tmp/cache/merry"));
+    assert_eq!(
+        paths.model_catalog_cache_dir(),
+        Path::new("/tmp/cache/merry/model-catalogs")
+    );
     assert_eq!(
         paths.managed_config_dir(),
         Path::new("/tmp/data/merry/providers")
