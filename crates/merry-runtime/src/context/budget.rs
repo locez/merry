@@ -1,4 +1,5 @@
-use super::ContextError;
+use super::{ContextError, DEFAULT_EFFECTIVE_CONTEXT_WINDOW_PERCENT};
+use crate::DEFAULT_CONTEXT_WINDOW_FALLBACK_TOKENS;
 use merry_core::ContextWindowSource;
 
 /// Share of the dynamic body budget that starts automatic compaction.
@@ -60,12 +61,10 @@ impl ContextBudget {
             });
         }
 
-        let effective_window_tokens = resolved_context_window_tokens
-            .checked_mul(u64::from(effective_context_window_percent))
-            .and_then(|value| value.checked_div(100))
-            .ok_or(ContextError::InvalidBudget {
-                reason: "effective context window calculation overflowed",
-            })?;
+        let effective_window_tokens = apply_effective_window_percent(
+            resolved_context_window_tokens,
+            effective_context_window_percent,
+        )?;
         let reserved_tokens = stable_prefix_tokens
             .checked_add(output_reserve_tokens)
             .ok_or(ContextError::InvalidBudget {
@@ -137,6 +136,18 @@ fn compaction_threshold_tokens(
     Ok(scaled.div_ceil(100).clamp(1, body_budget_tokens))
 }
 
+fn apply_effective_window_percent(
+    resolved_context_window_tokens: u64,
+    effective_context_window_percent: u8,
+) -> Result<u64, ContextError> {
+    resolved_context_window_tokens
+        .checked_mul(u64::from(effective_context_window_percent))
+        .and_then(|value| value.checked_div(100))
+        .ok_or(ContextError::InvalidBudget {
+            reason: "effective context window calculation overflowed",
+        })
+}
+
 /// Resolved model context window and the metadata source that supplied it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResolvedContextWindow {
@@ -182,6 +193,45 @@ pub fn resolve_context_window(
     }
 
     Ok(ResolvedContextWindow { tokens, source })
+}
+
+/// Resolves the context window for a request to `model`: the explicit
+/// `context_window_override`, then the provider-declared `provider_max_input_tokens`,
+/// then the bundled model catalog, then the fallback.
+pub(crate) fn resolve_model_context_window(
+    provider_max_input_tokens: Option<u64>,
+    model: &str,
+    context_window_override: Option<u64>,
+) -> Result<ResolvedContextWindow, ContextError> {
+    resolve_context_window(
+        context_window_override,
+        provider_max_input_tokens,
+        bundled_model_context_window(model),
+        DEFAULT_CONTEXT_WINDOW_FALLBACK_TOKENS,
+    )
+}
+
+/// Resolves the context window a request for `model` would use and returns it
+/// after the default effective-window percentage.
+///
+/// Resolution follows the runtime's order: the explicit
+/// `context_window_override` (config or preference) takes precedence over the
+/// provider-declared `provider_max_input_tokens`, which takes precedence over
+/// the bundled model catalog and then the fallback. The result is the effective
+/// window a request's [`ContextBudget`] starts from, before its stable prefix and
+/// output reserve are subtracted, so surfaces can present it before the first
+/// provider response reports usage.
+///
+/// This does not guarantee a request fits: a budget can still reject a window
+/// smaller than the stable prefix plus the output reserve.
+pub fn resolve_effective_context_window(
+    provider_max_input_tokens: Option<u64>,
+    model: &str,
+    context_window_override: Option<u64>,
+) -> Result<u64, ContextError> {
+    let window =
+        resolve_model_context_window(provider_max_input_tokens, model, context_window_override)?;
+    apply_effective_window_percent(window.tokens(), DEFAULT_EFFECTIVE_CONTEXT_WINDOW_PERCENT)
 }
 
 pub use merry_llm::bundled_model_context_window;

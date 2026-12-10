@@ -32,8 +32,12 @@ impl TuiState {
     }
 
     pub(crate) fn status_parts(&self) -> [String; 3] {
-        let rate = self.output_rate.label();
-        let usage = format_session_usage_full(self.usage.as_ref(), &rate);
+        let rate = self.output_rate.measured_label();
+        let usage = format_session_usage_full(
+            self.usage.as_ref(),
+            self.context_window_tokens,
+            rate.as_deref(),
+        );
         let model = self.model_status_label();
         [self.workspace_root.display().to_string(), model, usage]
     }

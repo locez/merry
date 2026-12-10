@@ -43,6 +43,7 @@ pub use merry_runtime::{
     InteractiveSubagentSettings, MemoryLayout, RuntimeError, RuntimeModelRole, SessionStoreError,
     SessionTranscriptItem, SkillMetadata, SubagentActivityReceiver, SubagentConfig,
     SubagentInspectSession, SubagentLimitBehavior, SubagentStatusView, WaitSubagentsOutput,
+    resolve_effective_context_window,
 };
 use merry_runtime::{LoadedSession, Runtime, SessionReservation, StepContext, StepInput};
 use std::path::{Path, PathBuf};

@@ -28,7 +28,15 @@ pub(crate) struct HeaderSegment {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HeaderLayout {
     pub(crate) left_pad: u16,
+    /// Workspace, topic, and model segments drawn after the brand mark with
+    /// two-space gaps.
     pub(crate) segments: Vec<HeaderSegment>,
+    /// Usage group pinned to the right inner edge; empty when there is nothing
+    /// to show.
+    pub(crate) telemetry: Vec<HeaderSegment>,
+    /// Spaces between the brand mark or last segment and `telemetry` (at least
+    /// two); zero when `telemetry` is empty.
+    pub(crate) telemetry_gap: usize,
     pub(crate) model_range: Option<(u16, u16)>,
     pub(crate) reasoning_range: Option<(u16, u16)>,
 }
@@ -44,7 +52,11 @@ pub(crate) struct HeaderInputs<'a> {
     pub(crate) model: &'a str,
     pub(crate) reasoning_effort: Option<&'a str>,
     pub(crate) usage: Option<&'a SessionUsage>,
-    pub(crate) rate: &'a str,
+    /// Effective context window resolved for the session's model; shown until
+    /// usage reports one.
+    pub(crate) context_window_tokens: Option<u64>,
+    /// Label of the last measurable throughput sample; absent until one exists.
+    pub(crate) rate: Option<&'a str>,
     pub(crate) active_run: bool,
     pub(crate) configured_items: &'a [HeaderItemKind],
 }
@@ -56,7 +68,7 @@ pub(crate) fn build_header_layout_for_state(
     width: u16,
 ) -> HeaderLayout {
     let model = state.model_display_label();
-    let rate = state.output_rate_label();
+    let rate = state.output_rate().measured_label();
     build_header_layout(
         HeaderInputs {
             workspace: state.workspace_root(),
@@ -65,7 +77,8 @@ pub(crate) fn build_header_layout_for_state(
             model: &model,
             reasoning_effort: state.reasoning_effort_label(),
             usage: state.usage(),
-            rate: &rate,
+            context_window_tokens: state.context_window_tokens(),
+            rate: rate.as_deref(),
             active_run: state.is_active_run(),
             configured_items: state.header_items(),
         },
@@ -83,6 +96,7 @@ pub(crate) fn build_header_layout(inputs: HeaderInputs<'_>, width: u16) -> Heade
         model,
         reasoning_effort,
         usage,
+        context_window_tokens,
         rate,
         active_run,
         configured_items,
@@ -140,8 +154,13 @@ pub(crate) fn build_header_layout(inputs: HeaderInputs<'_>, width: u16) -> Heade
 
     // Build candidate telemetry segments in configured order, then drop lower-priority
     // segments on narrow widths so context pressure is always preserved first.
-    let mut telemetry_segments =
-        build_telemetry_segments(usage, rate, active_run, &telemetry_kinds);
+    let mut telemetry_segments = build_telemetry_segments(
+        usage,
+        context_window_tokens,
+        rate,
+        active_run,
+        &telemetry_kinds,
+    );
     let fixed_left = brand_width
         + if want_workspace { 2 + min_ws } else { 0 }
         + if want_topic { 2 + min_topic } else { 0 }
@@ -272,6 +291,7 @@ pub(crate) fn build_header_layout(inputs: HeaderInputs<'_>, width: u16) -> Heade
         cursor_x += 2;
         let start = u16::try_from(cursor_x).unwrap_or(u16::MAX);
         let w = u16::try_from(display_width(&model_str)).unwrap_or(0);
+        cursor_x += usize::from(w);
         if w > 0 {
             if let Some(effort) = reasoning_effort.filter(|e| !e.is_empty())
                 && let Some(model_only) = model_str.strip_suffix(&format!(" {effort}"))
@@ -295,11 +315,23 @@ pub(crate) fn build_header_layout(inputs: HeaderInputs<'_>, width: u16) -> Heade
         });
     }
 
-    segments.extend(telemetry_segments);
+    // Telemetry is right-aligned to the inner header edge; the usual two-space
+    // separator doubles as the minimum gap from the left-hand segments.
+    let telemetry_gap = if telemetry_segments.is_empty() {
+        0
+    } else {
+        total_width
+            .saturating_sub(outer_pad)
+            .saturating_sub(telemetry_display_width(&telemetry_segments))
+            .saturating_sub(cursor_x)
+            .max(2)
+    };
 
     HeaderLayout {
         left_pad: u16::try_from(outer_pad).unwrap_or(0),
         segments,
+        telemetry: telemetry_segments,
+        telemetry_gap,
         model_range,
         reasoning_range,
     }
@@ -332,53 +364,33 @@ fn truncate_end(value: &str, max_width: usize) -> String {
 
 fn build_telemetry_segments(
     usage: Option<&SessionUsage>,
-    rate: &str,
+    context_window_tokens: Option<u64>,
+    rate: Option<&str>,
     active_run: bool,
     kinds: &[HeaderItemKind],
 ) -> Vec<HeaderSegment> {
+    // Empty placeholders ("usage -", "- tok/s", cache percentages) carry no
+    // information, so a segment only appears once it has something to show.
     let mut segments = Vec::new();
-    let Some(usage) = usage else {
-        if kinds.contains(&HeaderItemKind::Context) {
-            segments.push(HeaderSegment {
-                kind: HeaderItemKind::Context,
-                text: "usage -".to_owned(),
-                color: SemanticColor::TextSecondary,
-                bold: false,
-                underlined: false,
-                dim: true,
-            });
-        }
-        if kinds.contains(&HeaderItemKind::Rate) {
-            segments.push(HeaderSegment {
-                kind: HeaderItemKind::Rate,
-                text: rate.to_owned(),
-                color: if active_run {
-                    SemanticColor::ToolKeyword
-                } else {
-                    SemanticColor::TextSecondary
-                },
-                bold: false,
-                underlined: false,
-                dim: !active_run,
-            });
-        }
-        return segments;
-    };
-
     for &kind in kinds {
         match kind {
             HeaderItemKind::Context => {
-                let color = context_pressure_color(usage);
+                let Some((text, color, dim)) = context_segment(usage, context_window_tokens) else {
+                    continue;
+                };
                 segments.push(HeaderSegment {
                     kind,
-                    text: format_context_pressure(usage),
+                    text,
                     color,
                     bold: matches!(color, SemanticColor::Warning | SemanticColor::Error),
                     underlined: false,
-                    dim: false,
+                    dim,
                 });
             }
             HeaderItemKind::Cache => {
+                let Some(usage) = usage else {
+                    continue;
+                };
                 if let Some((text, percent)) = format_cache_ratio_with_percent(
                     usage.last.input_tokens(),
                     usage.last.cached_input_tokens(),
@@ -401,20 +413,27 @@ fn build_telemetry_segments(
                 }
             }
             HeaderItemKind::Rate => {
-                segments.push(HeaderSegment {
-                    kind,
-                    text: rate.to_owned(),
-                    color: if active_run {
-                        SemanticColor::ToolKeyword
-                    } else {
-                        SemanticColor::TextSecondary
-                    },
-                    bold: false,
-                    underlined: false,
-                    dim: false,
-                });
+                // A measured sample shows up as soon as it exists, even before
+                // usage arrives; without usage it is dimmed once the run ends.
+                if let Some(rate) = rate {
+                    segments.push(HeaderSegment {
+                        kind,
+                        text: rate.to_owned(),
+                        color: if active_run {
+                            SemanticColor::ToolKeyword
+                        } else {
+                            SemanticColor::TextSecondary
+                        },
+                        bold: false,
+                        underlined: false,
+                        dim: usage.is_none() && !active_run,
+                    });
+                }
             }
             HeaderItemKind::Tokens => {
+                let Some(usage) = usage else {
+                    continue;
+                };
                 let text = format!(
                     "in {} out {} · tot {}",
                     format_token_count(usage.last.input_tokens()),
@@ -434,6 +453,30 @@ fn build_telemetry_segments(
         }
     }
     segments
+}
+
+/// The context segment: the usage ratio once a request reports a window, and
+/// until then — or when usage carries no window snapshot of its own, as with
+/// subagent-only usage — the window the session resolved for the model, dimmed.
+/// `None` when no window is known at all.
+fn context_segment(
+    usage: Option<&SessionUsage>,
+    context_window_tokens: Option<u64>,
+) -> Option<(String, SemanticColor, bool)> {
+    match usage.filter(|usage| usage.context.is_some()) {
+        Some(usage) => Some((
+            format_context_pressure(usage, context_window_tokens),
+            context_pressure_color(usage),
+            false,
+        )),
+        None => context_window_tokens.map(|window| {
+            (
+                format_context_window(window),
+                SemanticColor::TextSecondary,
+                true,
+            )
+        }),
+    }
 }
 
 fn context_pressure_color(usage: &SessionUsage) -> SemanticColor {
@@ -462,18 +505,45 @@ fn telemetry_display_width(segments: &[HeaderSegment]) -> usize {
     text_sum + segments.len().saturating_sub(1) * 3 // " · "
 }
 
-pub(crate) fn format_session_usage_full(usage: Option<&SessionUsage>, rate: &str) -> String {
-    usage.map_or_else(
-        || format!("usage - · {rate}"),
-        |usage| format_session_usage(usage, rate),
-    )
+/// Formats the usage line of the `/status` body: the same context window and
+/// throughput the header shows before usage exists, then the full breakdown.
+/// `"unknown"` when nothing about the session's usage or window is known yet.
+pub(crate) fn format_session_usage_full(
+    usage: Option<&SessionUsage>,
+    context_window_tokens: Option<u64>,
+    rate: Option<&str>,
+) -> String {
+    // Before the first provider response only the resolved context window and
+    // any measured throughput are known; empty placeholders carry no information.
+    let Some(usage) = usage else {
+        let mut parts = Vec::with_capacity(2);
+        if let Some(window) = context_window_tokens {
+            parts.push(format_context_window(window));
+        }
+        if let Some(rate) = rate {
+            parts.push(rate.to_owned());
+        }
+        return if parts.is_empty() {
+            "unknown".to_owned()
+        } else {
+            parts.join(" · ")
+        };
+    };
+    format_session_usage(usage, context_window_tokens, rate)
 }
 
-fn format_session_usage(usage: &SessionUsage, rate: &str) -> String {
-    let minimal = format_context_pressure(usage);
+fn format_session_usage(
+    usage: &SessionUsage,
+    context_window_tokens: Option<u64>,
+    rate: Option<&str>,
+) -> String {
+    let minimal = format_context_pressure(usage, context_window_tokens);
     let cache = format_cache_ratio(usage.last.input_tokens(), usage.last.cached_input_tokens());
 
-    let mut context_parts = vec![minimal];
+    let mut context_parts = Vec::new();
+    if !minimal.is_empty() {
+        context_parts.push(minimal);
+    }
     if let Some(context) = usage.context {
         context_parts.push(format!(
             "win {} {}",
@@ -484,31 +554,48 @@ fn format_session_usage(usage: &SessionUsage, rate: &str) -> String {
     if let Some(cache) = cache {
         context_parts.push(cache);
     }
-    format!(
-        "{} | last in {} out {} | total {} tok | {rate}",
-        context_parts.join(" · "),
+
+    let mut sections = Vec::with_capacity(3);
+    if !context_parts.is_empty() {
+        sections.push(context_parts.join(" · "));
+    }
+    sections.push(format!(
+        "last in {} out {} | total {} tok",
         format_token_count(usage.last.input_tokens()),
         format_token_count(usage.last.output_tokens()),
         format_token_count(usage.total.total_tokens())
-    )
+    ));
+    if let Some(rate) = rate {
+        sections.push(rate.to_owned());
+    }
+    sections.join(" | ")
 }
 
-fn format_context_pressure(usage: &SessionUsage) -> String {
-    let mut context = usage.context.map_or_else(
-        || "ctx -".to_owned(),
-        |context| {
+fn format_context_pressure(usage: &SessionUsage, context_window_tokens: Option<u64>) -> String {
+    let mut context = match (usage.context, context_window_tokens) {
+        (Some(context), _) => {
             format!(
                 "ctx {}/{}",
                 format_token_count(usage.last.input_tokens()),
                 format_token_count(context.effective_window_tokens)
             )
-        },
-    );
+        }
+        // Usage without its own window snapshot (for example subagent-only
+        // usage) still has the window the session resolved for the model.
+        (None, Some(window)) => format_context_window(window),
+        // Nothing is known: leave the part empty rather than inventing a
+        // placeholder; callers join only non-empty parts.
+        (None, None) => String::new(),
+    };
     if usage
         .compaction
         .is_some_and(|compaction| !compaction.auto_compaction_enabled)
     {
-        context.push_str(" · compact off");
+        if context.is_empty() {
+            context.push_str("compact off");
+        } else {
+            context.push_str(" · compact off");
+        }
     }
     context
 }
@@ -664,6 +751,10 @@ fn take_suffix_to_width(value: &str, max_width: usize) -> String {
 
 fn display_width(value: &str) -> usize {
     UnicodeWidthStr::width(value)
+}
+
+fn format_context_window(window_tokens: u64) -> String {
+    format!("ctx {}", format_token_count(window_tokens))
 }
 
 fn format_token_count(tokens: u64) -> String {

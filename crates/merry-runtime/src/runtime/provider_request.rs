@@ -1,8 +1,8 @@
 use crate::{
-    CheckpointDecision, ContextBudget, ContextCompiler, DEFAULT_CONTEXT_WINDOW_FALLBACK_TOKENS,
-    ProjectRules, PromptProfile, ResolvedContextWindow, RuntimeError, SessionContextSnapshot,
-    SkillCatalog, TaskAnchor, bundled_model_context_window, decide_checkpoint,
-    resolve_context_window,
+    CheckpointDecision, ContextBudget, ContextCompiler, ProjectRules, PromptProfile,
+    ResolvedContextWindow, RuntimeError, SessionContextSnapshot, SkillCatalog, TaskAnchor,
+    context::{DEFAULT_EFFECTIVE_CONTEXT_WINDOW_PERCENT, resolve_model_context_window},
+    decide_checkpoint,
     session::{SessionState, TranscriptItemSnapshot},
     step::{
         DynamicContextSlots, StablePrefixParts, StepInput, StepModelRequestParts,
@@ -16,7 +16,6 @@ use std::sync::Arc;
 
 use super::diagnostic_from_text;
 
-const DEFAULT_EFFECTIVE_CONTEXT_WINDOW_PERCENT: u8 = 95;
 const DEFAULT_OUTPUT_RESERVE_WINDOW_DIVISOR: u64 = 20;
 const DEFAULT_OUTPUT_RESERVE_MIN_TOKENS: u64 = 3_200;
 const DEFAULT_OUTPUT_RESERVE_MAX_TOKENS: u64 = 8_192;
@@ -318,8 +317,11 @@ pub(super) fn request_context_budget_with_threshold(
     token_estimate_scale: TokenEstimateScale,
     compaction_threshold_percent: u8,
 ) -> Result<RequestContextBudget, crate::ContextError> {
-    let window =
-        resolve_request_context_window(capabilities, request.model(), context_window_override)?;
+    let window = resolve_model_context_window(
+        capabilities.max_input_tokens(),
+        request.model().as_str(),
+        context_window_override,
+    )?;
     let output_reserve_tokens = request
         .generation()
         .max_output_tokens()
@@ -352,19 +354,6 @@ pub(super) fn request_context_budget_with_threshold(
         reasoning_tokens,
         decision,
     })
-}
-
-pub(super) fn resolve_request_context_window(
-    capabilities: &merry_llm::ModelCapabilities,
-    model: &ModelName,
-    context_window_override: Option<u64>,
-) -> Result<ResolvedContextWindow, crate::ContextError> {
-    resolve_context_window(
-        context_window_override,
-        capabilities.max_input_tokens(),
-        bundled_model_context_window(model.as_str()),
-        DEFAULT_CONTEXT_WINDOW_FALLBACK_TOKENS,
-    )
 }
 
 fn default_output_reserve_tokens(window_tokens: u64) -> u64 {

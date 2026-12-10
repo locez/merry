@@ -147,15 +147,15 @@ pub(super) async fn dispatch_host_managed_provider_effect(
                     .map_err(unexpected)?;
                 if let Err(error) = session.apply_preferences(&preferences).await {
                     state.set_provider_overlay_error(format!("reasoning switch failed: {error:?}"));
+                    state.set_model(session.model_identity());
                     return Ok(false);
                 }
+                state.set_model(session.model_identity());
                 preferences_store
                     .save(&preferences)
                     .await
                     .map_err(unexpected)?;
                 state.replace_preferences(preferences);
-                state.set_model_label(session.model_label.clone());
-                state.set_reasoning_effort_label(session.reasoning_effort_label.clone());
                 state.close_overlay();
                 Ok(false)
             }

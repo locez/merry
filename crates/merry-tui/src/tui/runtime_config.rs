@@ -10,7 +10,8 @@ use super::{
         configured_primary_model, configured_primary_provider_with_preferences,
         configured_role_provider, generation_config_with_preferences, permission_review_mode_for,
         preference_model_override, preference_tier_override, prepare_live_process_execution,
-        resolve_workspace_writability_for_sandbox_switch, runtime_role_overrides, session_start,
+        resolve_workspace_writability_for_sandbox_switch, runtime_role_overrides,
+        session_context_window_tokens, session_start,
     },
 };
 use crate::{
@@ -159,6 +160,8 @@ pub(crate) async fn start_tui_runtime_session_with_config(
     let max_parallel_tool_calls =
         max_parallel_tool_calls_with_preferences(None, Some(preferences))?;
     let context_window_tokens = context_window_tokens_with_preferences(Some(preferences))?;
+    let session_context_window =
+        session_context_window_tokens(provider.as_ref(), &model, preferences);
 
     let runtime_input = HeadlessCodingRuntimeInput {
         session_id: session_id.as_str(),
@@ -268,6 +271,7 @@ pub(crate) async fn start_tui_runtime_session_with_config(
         skip_workspace_trust: config.skip_workspace_trust(),
         model_label,
         reasoning_effort_label,
+        context_window_tokens: session_context_window,
         metadata,
         metadata_written: should_resume,
         resumed: should_resume,
@@ -315,6 +319,9 @@ impl TuiRuntimeSession {
         }
     }
 
+    /// Applies preferences live. The primary model identity is recorded as soon
+    /// as `update_settings` succeeds; `last_applied_preferences` and local
+    /// process state are recorded only after the process-execution commit.
     pub(crate) async fn apply_preferences(
         &mut self,
         preferences: &TuiPreferences,
@@ -411,6 +418,11 @@ impl TuiRuntimeSession {
             .update_settings(update)
             .await
             .map_err(unexpected)?;
+        // `update_settings` is the runtime apply point for the model and
+        // provider. Record the applied model identity before the
+        // process-execution commit so a commit failure cannot leave the session
+        // on the previous model.
+        self.record_applied_model_identity(provider.as_ref(), preferences, &model, &generation);
         if let Some(prepared) = prepared {
             prepared.commit().map_err(CodingRuntimeError::from)?;
         }
@@ -425,7 +437,7 @@ impl TuiRuntimeSession {
             *active_sandbox = next_sandbox;
             *sandbox_config_dirty = false;
         }
-        self.record_applied_preferences(preferences, &model, &generation);
+        self.last_applied_preferences = preferences.clone();
         Ok(ApplyPreferencesOutcome { notice })
     }
 
@@ -620,17 +632,25 @@ impl TuiRuntimeSession {
         Ok(())
     }
 
-    fn record_applied_preferences(
+    /// Records the model identity the runtime now applies: the label, reasoning
+    /// effort, and effective context window the TUI mirrors into its state.
+    ///
+    /// Call this immediately after `update_settings` succeeds and before the
+    /// process-execution commit, so a late commit failure cannot leave the
+    /// session mirroring the previous model. The caller records
+    /// `last_applied_preferences` only after the commit succeeds.
+    fn record_applied_model_identity(
         &mut self,
+        provider: &dyn ModelProvider,
         preferences: &TuiPreferences,
         model: &merry::providers::ModelName,
         generation: &GenerationConfig,
     ) {
-        self.last_applied_preferences = preferences.clone();
         self.model_label = model.as_str().to_owned();
         self.reasoning_effort_label = generation
             .reasoning_effort()
             .map(|effort| effort.as_str().to_owned());
+        self.context_window_tokens = session_context_window_tokens(provider, model, preferences);
         self.metadata.model = Some(self.model_label.clone());
         self.metadata.reasoning_effort = self.reasoning_effort_label.clone();
     }
@@ -758,6 +778,10 @@ async fn apply_configured_preferences(
         .update_settings(update)
         .await
         .map_err(unexpected)?;
+    // `update_settings` is the runtime apply point for the model and provider.
+    // Record the applied model identity before the process-execution commit so
+    // a commit failure cannot leave the session on the previous model.
+    session.record_applied_model_identity(provider.as_ref(), preferences, &model, &generation);
     if let Some(prepared) = prepared {
         prepared.commit().map_err(CodingRuntimeError::from)?;
     }
@@ -768,6 +792,6 @@ async fn apply_configured_preferences(
     {
         *active_sandbox = next_sandbox;
     }
-    session.record_applied_preferences(preferences, &model, &generation);
+    session.last_applied_preferences = preferences.clone();
     Ok(ApplyPreferencesOutcome { notice })
 }

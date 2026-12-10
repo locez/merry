@@ -688,7 +688,7 @@ async fn hydrate_tui_state(
     .with_header_items(ui_config.header_items.clone())
     .with_session_topic(session.metadata.topic.clone());
     state.set_input_history(ctx.input_history_store.load().await);
-    state.set_reasoning_effort_label(session.reasoning_effort_label.clone());
+    state.set_model(session.model_identity());
     state.set_completion_skills(session.skills.clone());
     state.configure_preferences(ctx.preferences.clone(), ctx.settings_defaults.clone());
     let plan_snapshot = session.plan_session_snapshot().await;
@@ -717,6 +717,7 @@ async fn hydrate_tui_state(
         }
         if let Some(usage) = session.handle().usage().await {
             state.set_usage(usage);
+            state.invalidate_usage_context_if_window_mismatch();
         }
     } else if announce_new_session {
         state.push_timeline_item(state::TimelineItem::Muted {

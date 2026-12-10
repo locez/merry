@@ -424,14 +424,15 @@ pub(in crate::tui) async fn handle_siwc_event(
                     }
                     let apply_err = session.apply_preferences(&prefs).await.err();
                     if apply_err.is_none() {
+                        state.set_model(session.model_identity());
                         preferences_store.save(&prefs).await.map_err(unexpected)?;
                         state.replace_preferences(prefs);
-                        state.set_model_label(session.model_label.clone());
-                        state.set_reasoning_effort_label(session.reasoning_effort_label.clone());
                         state.set_current_provider_is_managed_chatgpt(
                             session.is_active_provider_managed_chatgpt(),
                         );
                         state.acknowledge_turn_outcome();
+                    } else {
+                        state.set_model(session.model_identity());
                     }
                     let items = provider_list_items(management, state).await?;
                     state.open_provider_manager(items);

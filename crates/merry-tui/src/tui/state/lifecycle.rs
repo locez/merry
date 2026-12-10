@@ -1,6 +1,6 @@
 //! Run lifecycle, stop feedback, and quit-guard state transitions for [`TuiState`].
 
-use super::{TimelineItem, TuiState, TurnOutcome};
+use super::{SessionModel, TimelineItem, TuiState, TurnOutcome};
 use merry::events::{InteractiveRunState, RuntimeEvent, SessionUsage};
 use std::time::Instant;
 
@@ -176,16 +176,34 @@ impl TuiState {
         self.reasoning_effort_label.as_deref()
     }
 
-    pub(crate) fn set_reasoning_effort_label(&mut self, label: Option<String>) {
-        self.reasoning_effort_label = label;
-    }
-
     pub(crate) fn model_label(&self) -> &str {
         &self.model_label
     }
 
-    pub(crate) fn set_model_label(&mut self, label: String) {
-        self.model_label = label;
+    /// Mirrors the model identity the runtime session applied. The label,
+    /// reasoning effort, and context window always change together, so they
+    /// share one sync point.
+    pub(crate) fn set_model(&mut self, model: SessionModel) {
+        self.model_label = model.label;
+        self.reasoning_effort_label = model.reasoning_effort_label;
+        self.context_window_tokens = model.context_window_tokens;
+        self.invalidate_usage_context_if_window_mismatch();
+    }
+
+    /// Drops the last request's context-window snapshot when it was taken
+    /// against a different effective window than the session now resolves.
+    /// Token totals and the last in/out counts stay intact, and the next usage
+    /// update restores the ratio.
+    pub(crate) fn invalidate_usage_context_if_window_mismatch(&mut self) {
+        let Some(usage) = self.usage.as_mut() else {
+            return;
+        };
+        let Some(context) = usage.context else {
+            return;
+        };
+        if Some(context.effective_window_tokens) != self.context_window_tokens {
+            usage.context = None;
+        }
     }
 
     pub(crate) fn is_active_run(&self) -> bool {

@@ -551,16 +551,22 @@ pub(super) async fn dispatch_effect(
                 Err(error) => {
                     tracing::warn!(error = %error, "failed to apply TUI runtime preferences live");
                     state.restore_preferences(session.last_applied_preferences().clone());
+                    // The runtime may have applied the new model before a later
+                    // process-execution commit failed; mirror whatever the
+                    // session recorded so the header cannot diverge from it.
+                    state.set_model(session.model_identity());
                     state.set_settings_notice(Some(format!("Not applied: {error}")));
                     return Ok(None);
                 }
             };
+            // The runtime has already applied the new model; mirror it before
+            // the fallible preference save so a save failure cannot leave the
+            // header on the previous model.
+            state.set_model(session.model_identity());
             preferences_store
                 .save(&preferences)
                 .await
                 .map_err(unexpected)?;
-            state.set_model_label(session.model_label.clone());
-            state.set_reasoning_effort_label(session.reasoning_effort_label.clone());
             state.set_current_provider_is_managed_chatgpt(
                 session.is_active_provider_managed_chatgpt(),
             );
@@ -726,6 +732,9 @@ pub(crate) async fn apply_provider_tier_effect(
         state.push_timeline_item(TimelineItem::Muted { title, detail });
         return Ok(());
     }
+    // Tier changes are applied live; keep the model identity sync point in
+    // place for providers whose tier can alter their capabilities.
+    state.set_model(session.model_identity());
     preferences_store.save(&updated).await.map_err(unexpected)?;
     state.replace_preferences(updated);
     let lower = label.to_ascii_lowercase();

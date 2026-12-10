@@ -317,6 +317,28 @@ pub(crate) fn configured_primary_provider_with_preferences(
         .map_err(|error| usage_error(error.to_string()))
 }
 
+/// Effective context window the runtime resolves for `model` on `provider`:
+/// an explicit preference, then provider metadata, then the bundled catalog,
+/// then the fallback, each after the default effective-window percentage.
+/// `None` only when the runtime cannot resolve a window.
+pub(crate) fn session_context_window_tokens(
+    provider: &dyn ModelProvider,
+    model: &ModelName,
+    preferences: &TuiPreferences,
+) -> Option<u64> {
+    match merry::coding::resolve_effective_context_window(
+        provider.capabilities().max_input_tokens(),
+        model.as_str(),
+        preferences.context_window_tokens,
+    ) {
+        Ok(tokens) => Some(tokens),
+        Err(error) => {
+            tracing::debug!(error = %error, "effective context window unavailable");
+            None
+        }
+    }
+}
+
 pub(super) async fn write_session_metadata(
     store: &TuiSessionStore,
     metadata: &TuiSessionMetadata,

@@ -447,15 +447,15 @@ pub(super) async fn dispatch_provider_effect(
                 state.set_provider_overlay_error(format!(
                     "provider saved; switch failed: {error:?}"
                 ));
+                state.set_model(session.model_identity());
                 return Ok(false);
             }
+            state.set_model(session.model_identity());
             preferences_store
                 .save(&preferences)
                 .await
                 .map_err(unexpected)?;
             state.replace_preferences(preferences);
-            state.set_model_label(session.model_label.clone());
-            state.set_reasoning_effort_label(session.reasoning_effort_label.clone());
             state.set_current_provider_is_managed_chatgpt(
                 session.is_active_provider_managed_chatgpt(),
             );
@@ -505,8 +505,10 @@ pub(super) async fn dispatch_provider_effect(
                 state.set_provider_overlay_error(format!(
                     "provider updated; runtime refresh failed: {error:?}"
                 ));
+                state.set_model(session.model_identity());
                 return Ok(false);
             }
+            state.set_model(session.model_identity());
             if tier_cleared {
                 preferences_store
                     .save(&preferences)
@@ -514,8 +516,6 @@ pub(super) async fn dispatch_provider_effect(
                     .map_err(unexpected)?;
                 state.replace_preferences(preferences);
             }
-            state.set_model_label(session.model_label.clone());
-            state.set_reasoning_effort_label(session.reasoning_effort_label.clone());
             state.set_current_provider_is_managed_chatgpt(
                 session.is_active_provider_managed_chatgpt(),
             );
@@ -537,15 +537,15 @@ pub(super) async fn dispatch_provider_effect(
                 } else {
                     state.set_provider_overlay_error(format!("switch failed: {error}"));
                 }
+                state.set_model(session.model_identity());
                 return Ok(false);
             }
+            state.set_model(session.model_identity());
             preferences_store
                 .save(&preferences)
                 .await
                 .map_err(unexpected)?;
             state.replace_preferences(preferences);
-            state.set_model_label(session.model_label.clone());
-            state.set_reasoning_effort_label(session.reasoning_effort_label.clone());
             state.set_current_provider_is_managed_chatgpt(
                 session.is_active_provider_managed_chatgpt(),
             );
@@ -613,15 +613,15 @@ pub(super) async fn dispatch_provider_effect(
                     .map_err(unexpected)?;
                 if let Err(error) = session.apply_preferences(&preferences).await {
                     state.set_provider_overlay_error(format!("reasoning switch failed: {error:?}"));
+                    state.set_model(session.model_identity());
                     return Ok(false);
                 }
+                state.set_model(session.model_identity());
                 preferences_store
                     .save(&preferences)
                     .await
                     .map_err(unexpected)?;
                 state.replace_preferences(preferences);
-                state.set_model_label(session.model_label.clone());
-                state.set_reasoning_effort_label(session.reasoning_effort_label.clone());
                 state.close_overlay();
                 Ok(false)
             }
@@ -761,10 +761,10 @@ async fn apply_settings_reasoning_effect(
         if let Err(error) = session.apply_preferences(&updated).await {
             state.replace_preferences(previous);
             state.set_settings_notice(Some(format!("apply failed: {error:?}")));
+            state.set_model(session.model_identity());
             return Ok(false);
         }
-        state.set_model_label(session.model_label.clone());
-        state.set_reasoning_effort_label(session.reasoning_effort_label.clone());
+        state.set_model(session.model_identity());
     }
     preferences_store
         .save(state.preferences())
@@ -794,15 +794,15 @@ async fn apply_active_provider_model_effect(
         .map_err(unexpected)?;
     if let Err(error) = session.apply_preferences(&preferences).await {
         state.set_provider_overlay_error(format!("switch failed: {error:?}"));
+        state.set_model(session.model_identity());
         return Ok(false);
     }
+    state.set_model(session.model_identity());
     preferences_store
         .save(&preferences)
         .await
         .map_err(unexpected)?;
     state.replace_preferences(preferences);
-    state.set_model_label(session.model_label.clone());
-    state.set_reasoning_effort_label(session.reasoning_effort_label.clone());
     state.set_current_provider_is_managed_chatgpt(session.is_active_provider_managed_chatgpt());
     cancel_model_discovery(discovery_token);
     if quick_switch {
@@ -840,6 +840,7 @@ async fn apply_role_model_effect(
         if let Err(error) = session.apply_preferences(&updated).await {
             state.replace_preferences(previous);
             state.set_settings_notice(Some(format!("apply failed: {error:?}")));
+            state.set_model(session.model_identity());
             return Ok(false);
         }
     }
@@ -897,9 +898,10 @@ pub(super) async fn apply_chatgpt_setting_patch(
         let err = session.apply_preferences(preferences).await.err();
         if err.is_none() {
             state.replace_preferences(preferences.clone());
-            state.set_model_label(session.model_label.clone());
-            state.set_reasoning_effort_label(session.reasoning_effort_label.clone());
         }
+        // Mirror whatever the session recorded: on a post-update failure the
+        // runtime may already be on the new model.
+        state.set_model(session.model_identity());
         err
     } else {
         state.replace_preferences(preferences.clone());

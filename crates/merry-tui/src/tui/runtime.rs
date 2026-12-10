@@ -9,8 +9,8 @@ pub(crate) use helpers::configured_primary_provider_with_preferences;
 pub(crate) use helpers::tier_kind_for_param;
 use helpers::{
     attach_live_role_models, generation_config_with_preferences, permission_review_view,
-    preference_model_override, preference_tier_override, runtime_role_overrides, session_start,
-    write_session_metadata,
+    preference_model_override, preference_tier_override, runtime_role_overrides,
+    session_context_window_tokens, session_start, write_session_metadata,
 };
 
 use crate::cli_error::{CliError, unexpected, usage_error};
@@ -35,6 +35,7 @@ use crate::tui::config::{TuiFlagOverrides, TuiProviderConfig};
 use crate::tui::preferences::{TuiPermissionPreferences, TuiPreferences};
 use crate::tui::session_list::{TuiSessionMetadata, TuiSessionStore, now_unix_ms};
 use crate::tui::session_picker::SessionPickerSelection;
+use crate::tui::state::SessionModel;
 use crate::workspace_permissions::{WorkspacePermissions, WorkspacePermissionsStore};
 use merry::InteractiveSettingsUpdate;
 use merry::coding::{
@@ -106,6 +107,8 @@ pub(crate) struct TuiRuntimeSession {
     skip_workspace_trust: bool,
     pub(crate) model_label: String,
     pub(crate) reasoning_effort_label: Option<String>,
+    /// Effective context window the runtime resolved for the current model.
+    context_window_tokens: Option<u64>,
     pub(crate) metadata: TuiSessionMetadata,
     metadata_written: bool,
     pub(crate) resumed: bool,
@@ -228,6 +231,8 @@ pub(crate) async fn start_tui_runtime_session(
     )?;
     let RuntimePrimaryProviderConfig { provider, model } = primary;
     let model_label = model.as_str().to_owned();
+    let context_window_tokens =
+        session_context_window_tokens(provider.as_ref(), &model, preferences);
     let generation =
         generation_config_with_preferences(merry_config, preferences).map_err(unexpected)?;
     let reasoning_effort_label = generation
@@ -409,6 +414,7 @@ pub(crate) async fn start_tui_runtime_session(
         skip_workspace_trust: false,
         model_label,
         reasoning_effort_label,
+        context_window_tokens,
         metadata,
         metadata_written: should_resume,
         resumed: should_resume,
@@ -445,6 +451,16 @@ pub(crate) async fn start_tui_runtime_session(
 }
 
 impl TuiRuntimeSession {
+    /// Model identity the TUI mirrors into its state: label, reasoning effort,
+    /// and the effective context window the runtime resolved for it.
+    pub(crate) fn model_identity(&self) -> SessionModel {
+        SessionModel {
+            label: self.model_label.clone(),
+            reasoning_effort_label: self.reasoning_effort_label.clone(),
+            context_window_tokens: self.context_window_tokens,
+        }
+    }
+
     pub(crate) fn handle(&self) -> CodingSessionHandle {
         self.session.handle()
     }
@@ -918,6 +934,9 @@ pub(crate) fn default_tui_session_id() -> merry::events::SessionId {
     crate::session_id::new_ephemeral_session_id()
 }
 
+#[cfg(test)]
+#[path = "runtime_context_window_tests.rs"]
+mod context_window_tests;
 #[cfg(test)]
 #[path = "runtime_tests.rs"]
 mod tests;

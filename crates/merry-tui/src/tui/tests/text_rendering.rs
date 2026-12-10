@@ -1,7 +1,9 @@
 use crate::tui::{
     keymap::Keymap,
     render::{render_to_buffer, render_to_text},
-    state::{PatchChangeView, PatchLineView, PatchOperationView, TimelineItem, TuiState},
+    state::{
+        PatchChangeView, PatchLineView, PatchOperationView, SessionModel, TimelineItem, TuiState,
+    },
     tests::{find_cell_color, find_cell_style, find_text_position, rendered_buffer_text},
     theme::{SemanticColor, TuiTheme},
 };
@@ -118,12 +120,18 @@ fn renderer_uses_colored_header_bar_and_branded_input() {
         TuiTheme::default(),
     );
     state.insert_input_str("draft");
+    state.set_model(SessionModel {
+        label: "gpt-test".to_owned(),
+        reasoning_effort_label: None,
+        context_window_tokens: Some(258_400),
+    });
 
     let buffer = render_to_buffer(&state, 80, 16);
     let text = rendered_buffer_text(&buffer);
     let path_style = find_cell_style(&buffer, "/repo").expect("workspace path should render");
     let model_style = find_cell_style(&buffer, "gpt-test").expect("model should render");
-    let usage_style = find_cell_style(&buffer, "usage -").expect("usage should render");
+    let telemetry_style =
+        find_cell_style(&buffer, "ctx 258.4k").expect("context window should render");
     let input_brand_style = find_cell_style(&buffer, crate::tui::glyphs::BRAND_RIBBON)
         .expect("input brand should render");
     let input_style = find_cell_style(&buffer, "draft").expect("input text should render");
@@ -133,8 +141,11 @@ fn renderer_uses_colored_header_bar_and_branded_input() {
     assert_eq!(path_style.fg, theme.color(SemanticColor::Command));
     assert_eq!(model_style.fg, theme.color(SemanticColor::ToolKeyword));
     assert!(model_style.add_modifier.contains(Modifier::BOLD));
-    assert_eq!(usage_style.fg, theme.color(SemanticColor::TextSecondary));
-    assert!(usage_style.add_modifier.contains(Modifier::DIM));
+    assert_eq!(
+        telemetry_style.fg,
+        theme.color(SemanticColor::TextSecondary)
+    );
+    assert!(telemetry_style.add_modifier.contains(Modifier::DIM));
     assert_eq!(
         path_style.bg,
         theme.bg_color(SemanticColor::HeaderBackground)
@@ -601,7 +612,12 @@ fn composer_renders_horizontal_padding_surface_and_prompt() {
 #[test]
 fn header_respects_configured_items_including_cache_and_rate() {
     use crate::config::HeaderItemKind;
-    use merry::events::{ContextWindowSource, ModelUsage, SessionUsage, UsageContextWindow};
+    use crate::tui::{projector::TuiProjector, tests::source};
+    use merry::events::{
+        ContextWindowSource, ModelOutputRate, ModelUsage, OutputTokenSource, RuntimeEvent,
+        SessionUsage, UsageContextWindow,
+    };
+    use std::time::Duration;
 
     let mut state = TuiState::new(
         "/repo".into(),
@@ -627,6 +643,18 @@ fn header_respects_configured_items_including_cache_and_rate() {
         compaction: None,
         subagent_total: None,
     });
+    // The Rate item shows a throughput sample once one is measured.
+    TuiProjector::default().apply(
+        RuntimeEvent::ModelOutputRateUpdated {
+            rate: Some(ModelOutputRate::new(
+                100,
+                Duration::from_secs(2),
+                OutputTokenSource::ProviderUsage,
+            )),
+            source: source(),
+        },
+        &mut state,
+    );
 
     let text = render_to_text(&state, 100, 16);
     let header_line = text.lines().next().expect("header line should exist");
@@ -637,7 +665,7 @@ fn header_respects_configured_items_including_cache_and_rate() {
     assert!(header_line.contains("gpt-test"), "{header_line}");
     assert!(header_line.contains("ctx 10k/100k"), "{header_line}");
     assert!(header_line.contains("cache 75%"), "{header_line}");
-    assert!(header_line.contains("tok/s"), "{header_line}");
+    assert!(header_line.contains("50.0 tok/s"), "{header_line}");
 }
 
 #[test]
