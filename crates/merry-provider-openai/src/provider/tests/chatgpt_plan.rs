@@ -53,6 +53,27 @@ fn chatgpt_plan_config_defaults_redaction_and_fail_closed_constraints() {
     );
     assert!(config.clone().with_organization("org-123").is_err());
     assert!(config.clone().with_project("proj-123").is_err());
+    let custom_headers =
+        merry_llm::ProviderHeaders::new([("X-Test", "val")]).expect("valid headers");
+    assert!(config.clone().with_headers(custom_headers).is_err());
+    assert!(
+        config
+            .clone()
+            .with_headers(merry_llm::ProviderHeaders::default())
+            .is_ok()
+    );
+    let custom_extra = merry_llm::ProviderExtraBody::new(std::collections::BTreeMap::from([(
+        "store".to_owned(),
+        json!(true),
+    )]))
+    .expect("valid extra body");
+    assert!(config.clone().with_extra_body(custom_extra).is_err());
+    assert!(
+        config
+            .clone()
+            .with_extra_body(merry_llm::ProviderExtraBody::default())
+            .is_ok()
+    );
     let spec = OpenAiProviderConfig::chatgpt_plan_tier_spec();
     for &raw in spec.options {
         let tier = OpenAiServiceTier::new(raw).unwrap();

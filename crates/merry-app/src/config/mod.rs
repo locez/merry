@@ -34,10 +34,12 @@ pub use managed_provider::{
     ManagedProviderStoreError, ProviderAlias, UpsertChatGptPlanOutcome, derive_provider_alias,
 };
 use mcp::McpToml;
-pub(crate) use provider::parse_provider_tier;
 pub use provider::{
     ConfiguredProviderKind, ConfiguredProviderProfile, EffectiveChatGptPlanProviderConfig,
     EffectiveProviderConfig, SecretString, provider_tier_spec,
+};
+pub(crate) use provider::{
+    EffectiveAnthropicProviderConfig, EffectiveOpenAiProviderConfig, parse_provider_tier,
 };
 use provider::{NamedProviderToml, ProvidersToml};
 use runtime::RuntimeToml;
@@ -72,7 +74,7 @@ pub enum ConfigError {
     Invalid(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MerryConfig {
     raw: MerryConfigToml,
     paths: XdgPaths,

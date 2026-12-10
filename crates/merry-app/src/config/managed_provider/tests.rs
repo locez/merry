@@ -194,6 +194,17 @@ async fn managed_store_updates_provider_without_rewriting_retained_secret() {
         .await
         .expect("initial save");
     let original_secrets = secret_file_names(&paths).await;
+    // Empty headers/extra_body tables are omitted on initial save; hand-edited
+    // headers + mixed nested extra_body (sub-tables before scalars) survive update().
+    let initial_raw = std::fs::read_to_string(paths.managed_providers_file()).unwrap();
+    assert!(!initial_raw.contains("headers") && !initial_raw.contains("extra_body"));
+    std::fs::write(
+        paths.managed_providers_file(),
+        format!(
+            "{initial_raw}\n[providers.opencode.headers]\nX-Sess = \"${{session_id}}\"\n\n[providers.opencode.extra_body]\ntransforms = [\"middle-out\"]\n\n[providers.opencode.extra_body.provider]\nallow_fallbacks = false\n\n[providers.opencode.extra_body.provider.alpha]\norder = [\"anthropic\"]\n"
+        ),
+    )
+    .unwrap();
 
     store
         .update(
@@ -230,6 +241,19 @@ async fn managed_store_updates_provider_without_rewriting_retained_secret() {
     assert_eq!(
         profile.default_model().map(ModelName::as_str),
         Some("model-b")
+    );
+    let crate::config::EffectiveProviderConfig::OpenAiCompatible(updated) =
+        config.provider_by_alias("opencode").unwrap()
+    else {
+        panic!("expected openai-compatible");
+    };
+    assert!(!updated.headers.is_empty());
+    let mut probe = serde_json::json!({});
+    updated.extra_body.apply_to(&mut probe);
+    assert_eq!(probe["transforms"], serde_json::json!(["middle-out"]));
+    assert_eq!(
+        probe["provider"]["alpha"]["order"],
+        serde_json::json!(["anthropic"])
     );
 }
 

@@ -429,3 +429,89 @@ fn chat_completions_reasoning_replay_defaults_by_protocol_and_host() {
             .is_none()
     );
 }
+
+#[test]
+fn openai_custom_headers_and_extra_body_merge_and_replace() {
+    use merry_llm::{
+        ModelResponseFormat, ModelStructuredOutputFormat, ProviderExtraBody, ProviderHeaders,
+        ReasoningEffort,
+    };
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    let headers = ProviderHeaders::new([
+        ("x-opencode-session", "${session_id}"),
+        ("User-Agent", "custom-agent/2.0"),
+        ("Authorization", "Bearer gateway-override"),
+    ])
+    .unwrap();
+    let extra_body = ProviderExtraBody::new(BTreeMap::from([
+        ("store".into(), json!(true)),
+        ("parallel_tool_calls".into(), json!(false)),
+        ("text".into(), json!({ "verbosity": "low" })),
+        ("reasoning".into(), json!({ "summary": "detailed" })),
+    ]))
+    .unwrap();
+    let config = OpenAiProviderConfig::new("sk-orig")
+        .unwrap()
+        .with_headers(headers)
+        .unwrap()
+        .with_extra_body(extra_body)
+        .unwrap();
+    assert!(!format!("{config:?}").contains("gateway-override"));
+
+    let format = ModelStructuredOutputFormat::new(
+        "review",
+        schemars::Schema::try_from(json!({ "type": "object" })).unwrap(),
+    )
+    .unwrap();
+    let request = ModelRequest::new_with_input_and_stable_prefix_and_response_format(
+        ModelName::new("gpt-5").unwrap(),
+        vec![merry_llm::ModelInputItem::Message(
+            ModelMessage::new(ModelMessageRole::User, ModelContent::text("hi").unwrap()).unwrap(),
+        )],
+        Vec::new(),
+        GenerationConfig::new(Some(512), true)
+            .unwrap()
+            .with_reasoning_effort(Some(ReasoningEffort::new("high").unwrap())),
+        0,
+        Some(ModelResponseFormat::StructuredOutput(format)),
+    )
+    .unwrap();
+
+    let ctx = ModelStreamContext::default().with_session_id(SessionId::new("sess-42").unwrap());
+    let rendered = build_openai_http_request(&config, "sk-orig", &request, &ctx).unwrap();
+    assert_eq!(rendered.header("x-opencode-session"), Some("sess-42"));
+    assert_eq!(rendered.header("User-Agent"), Some("custom-agent/2.0"));
+    assert_eq!(
+        rendered.header("Authorization"),
+        Some("Bearer gateway-override")
+    );
+    assert_eq!(
+        rendered
+            .headers
+            .iter()
+            .filter(|h| h.name.eq_ignore_ascii_case("user-agent"))
+            .count(),
+        1
+    );
+    assert_eq!(rendered.body["store"], json!(true));
+    assert_eq!(rendered.body["parallel_tool_calls"], json!(false));
+    assert_eq!(rendered.body["text"]["verbosity"], json!("low"));
+    assert_eq!(rendered.body["text"]["format"]["name"], json!("review"));
+    assert_eq!(rendered.body["reasoning"]["effort"], json!("high"));
+    assert_eq!(rendered.body["reasoning"]["summary"], json!("detailed"));
+
+    let chat_cfg = config
+        .with_protocol(OpenAiProtocol::ChatCompletions)
+        .unwrap();
+    let chat = build_openai_http_request(
+        &chat_cfg,
+        "sk-orig",
+        &model_request(),
+        &ModelStreamContext::default(),
+    )
+    .unwrap();
+    assert_eq!(chat.header("x-opencode-session"), None);
+    assert_eq!(chat.body["parallel_tool_calls"], json!(false));
+}

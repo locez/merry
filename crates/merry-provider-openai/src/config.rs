@@ -3,7 +3,7 @@
 use crate::OpenAiProviderError;
 use merry_core::{HttpProxyPolicy, ProviderName};
 use merry_llm::{
-    BearerTokenProvider, ModelCapabilities, ProviderTierSpec,
+    BearerTokenProvider, ModelCapabilities, ProviderExtraBody, ProviderHeaders, ProviderTierSpec,
     provider_support::{redact_secret, validate_required_config_text},
 };
 use serde::{Deserialize, Serialize};
@@ -133,6 +133,8 @@ pub struct OpenAiProviderConfig {
     custom_capabilities: bool,
     protocol: OpenAiProtocol,
     service_tier: Option<OpenAiServiceTier>,
+    headers: ProviderHeaders,
+    extra_body: ProviderExtraBody,
     proxy_policy: HttpProxyPolicy,
 }
 
@@ -150,6 +152,8 @@ impl OpenAiProviderConfig {
             custom_capabilities: false,
             protocol: OpenAiProtocol::Responses,
             service_tier: None,
+            headers: ProviderHeaders::default(),
+            extra_body: ProviderExtraBody::default(),
             proxy_policy: HttpProxyPolicy::SystemEnv,
         })
     }
@@ -254,6 +258,18 @@ impl OpenAiProviderConfig {
     #[must_use]
     pub fn service_tier(&self) -> Option<OpenAiServiceTier> {
         self.service_tier
+    }
+
+    /// Returns custom HTTP headers configured for this provider.
+    #[must_use]
+    pub fn headers(&self) -> &ProviderHeaders {
+        &self.headers
+    }
+
+    /// Returns static JSON `extra_body` extensions merged into inference requests.
+    #[must_use]
+    pub fn extra_body(&self) -> &ProviderExtraBody {
+        &self.extra_body
     }
 
     /// Returns the outbound HTTP/SOCKS proxy routing policy.
@@ -363,6 +379,31 @@ impl OpenAiProviderConfig {
         )))
     }
 
+    /// Returns a config with validated custom HTTP headers.
+    pub fn with_headers(mut self, headers: ProviderHeaders) -> Result<Self, OpenAiProviderError> {
+        if self.is_chatgpt_plan() && !headers.is_empty() {
+            return Err(OpenAiProviderError::invalid_config(
+                "custom headers are not supported for ChatGPT plan auth",
+            ));
+        }
+        self.headers = headers;
+        Ok(self)
+    }
+
+    /// Returns a config with validated static JSON `extra_body` extensions.
+    pub fn with_extra_body(
+        mut self,
+        extra_body: ProviderExtraBody,
+    ) -> Result<Self, OpenAiProviderError> {
+        if self.is_chatgpt_plan() && !extra_body.is_empty() {
+            return Err(OpenAiProviderError::invalid_config(
+                "extra_body is not supported for ChatGPT plan auth",
+            ));
+        }
+        self.extra_body = extra_body;
+        Ok(self)
+    }
+
     /// Returns a config with an explicit outbound HTTP/SOCKS proxy policy.
     #[must_use]
     pub fn with_proxy_policy(mut self, proxy_policy: HttpProxyPolicy) -> Self {
@@ -402,6 +443,8 @@ impl fmt::Debug for OpenAiProviderConfig {
             .field("capabilities", &self.capabilities)
             .field("protocol", &self.protocol)
             .field("service_tier", &self.service_tier)
+            .field("headers", &self.headers)
+            .field("extra_body", &self.extra_body)
             .field("proxy_policy", &self.proxy_policy)
             .finish()
     }

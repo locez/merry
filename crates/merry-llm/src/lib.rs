@@ -11,6 +11,7 @@ pub mod provider;
 pub mod provider_support;
 pub mod receive_stream;
 pub mod request;
+pub mod request_extensions;
 pub mod response;
 pub mod retry;
 #[cfg(any(test, feature = "test-utils"))]
@@ -37,6 +38,10 @@ pub use request::{
     GenerationConfig, ModelInputItem, ModelMessage, ModelMessageRole, ModelName, ModelReasoning,
     ModelRequest, ModelResponseFormat, ModelStructuredOutputFormat, ParallelToolCalls,
     ReasoningEffort, RequestContentHash, ToolProfileHash,
+};
+pub use request_extensions::{
+    MAX_EXTRA_BODY_DEPTH, ProviderExtraBody, ProviderExtraBodyError, ProviderHeaders,
+    ProviderHeadersError, ResolvedHttpHeader,
 };
 pub use response::{FinishDetail, FinishReason, ModelOutput, ModelResponse};
 pub use retry::{

@@ -22,6 +22,7 @@ pub type ModelEventStream =
 #[derive(Debug, Clone)]
 pub struct ModelStreamContext {
     cancellation_token: CancellationToken,
+    session_id: Option<SessionId>,
     prompt_cache_key: Option<SessionId>,
 }
 
@@ -31,6 +32,7 @@ impl ModelStreamContext {
     pub fn new(cancellation_token: CancellationToken) -> Self {
         Self {
             cancellation_token,
+            session_id: None,
             prompt_cache_key: None,
         }
     }
@@ -39,6 +41,19 @@ impl ModelStreamContext {
     #[must_use]
     pub fn cancellation_token(&self) -> &CancellationToken {
         &self.cancellation_token
+    }
+
+    /// Sets the owning runtime session ID for request-level correlation.
+    #[must_use]
+    pub fn with_session_id(mut self, session_id: SessionId) -> Self {
+        self.session_id = Some(session_id);
+        self
+    }
+
+    /// Returns the owning runtime session ID, if set.
+    #[must_use]
+    pub fn session_id(&self) -> Option<&SessionId> {
+        self.session_id.as_ref()
     }
 
     /// Sets the provider prompt cache key hint.
@@ -59,6 +74,7 @@ impl Default for ModelStreamContext {
     fn default() -> Self {
         Self {
             cancellation_token: CancellationToken::new(),
+            session_id: None,
             prompt_cache_key: None,
         }
     }

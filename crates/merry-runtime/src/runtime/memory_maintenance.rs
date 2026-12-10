@@ -9,6 +9,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use merry_core::SessionId;
 use merry_llm::{
     GenerationConfig, ModelContent, ModelInputItem, ModelMessage, ModelMessageRole, ModelRequest,
     ModelResponseFormat, ModelStreamContext, ModelStructuredOutputFormat,
@@ -93,7 +94,7 @@ pub(super) async fn shutdown(inner: &RuntimeInner) {
     }
 }
 
-async fn maintain(
+pub(super) async fn maintain(
     inner: &Arc<RuntimeInner>,
     memory: &Arc<DurableMemory>,
     cancel: &CancellationToken,
@@ -168,7 +169,7 @@ async fn maintain(
             memory,
             &config,
             &owner,
-            &session_id,
+            &inner.session_id,
             CaptureSlice {
                 transcript: &transcript,
                 pruned_external_turns,
@@ -180,7 +181,7 @@ async fn maintain(
         .await;
     }
     if !cancel.is_cancelled() && (needs_dream || capture_added_notes(memory).await) {
-        consolidate(memory, &config, &owner, cancel).await;
+        consolidate(memory, &config, &owner, &inner.session_id, cancel).await;
     }
     lease.release().await;
 }
@@ -206,10 +207,11 @@ async fn capture_range(
     memory: &Arc<DurableMemory>,
     config: &ModelProviderConfig,
     owner: &str,
-    session_id: &str,
+    session: &SessionId,
     slice: CaptureSlice<'_>,
     cancel: &CancellationToken,
 ) {
+    let session_id = session.as_str();
     let CaptureSlice {
         transcript,
         pruned_external_turns,
@@ -255,10 +257,10 @@ async fn capture_range(
         );
         let text = match complete_memory(
             config,
+            session,
             "memory_capture",
             capture::extraction_schema(),
-            &system,
-            &user,
+            (&system, &user),
             CAPTURE_TIMEOUT,
             cancel,
         )
@@ -327,6 +329,7 @@ async fn consolidate(
     memory: &Arc<DurableMemory>,
     config: &ModelProviderConfig,
     owner: &str,
+    session: &SessionId,
     cancel: &CancellationToken,
 ) {
     for _pass in 0..DREAM_PASSES {
@@ -365,10 +368,10 @@ async fn consolidate(
         };
         let text = match complete_memory(
             config,
+            session,
             "memory_dream",
             dream::dream_plan_schema(),
-            dream::DREAM_SYSTEM_PROMPT,
-            &input,
+            (dream::DREAM_SYSTEM_PROMPT, &input),
             DREAM_TIMEOUT,
             cancel,
         )
@@ -434,10 +437,10 @@ async fn refresh_lease(memory: &Arc<DurableMemory>, owner: &str) -> bool {
 
 async fn complete_memory(
     config: &ModelProviderConfig,
+    session: &SessionId,
     schema_name: &str,
     schema: serde_json::Value,
-    system: &str,
-    user: &str,
+    (system, user): (&str, &str),
     timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<String, String> {
@@ -473,7 +476,7 @@ async fn complete_memory(
     let completion = complete_single_text(
         provider.as_ref(),
         request,
-        ModelStreamContext::new(token.clone()),
+        ModelStreamContext::new(token.clone()).with_session_id(session.clone()),
         &token,
     );
     match tokio::time::timeout(timeout, completion).await {

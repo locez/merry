@@ -1,11 +1,13 @@
-use crate::{AnthropicProvider, provider::bounded_url_host};
+use crate::{
+    AnthropicProvider,
+    provider::{anthropic_request_headers, attach_resolved_headers, bounded_url_host},
+};
 use merry_llm::{
     ModelCatalog, ModelCatalogEntry, ModelCatalogError, ModelCatalogErrorKind, ModelCatalogFuture,
     ModelCatalogProvider, ModelName,
     provider_support::{
         BoundedReadError, MAX_MODEL_CATALOG_BODY_BYTES, MAX_MODEL_CATALOG_ENTRIES,
-        PROVIDER_USER_AGENT, classify_model_catalog_status_code, format_transport_error_message,
-        read_bounded_exact,
+        classify_model_catalog_status_code, format_transport_error_message, read_bounded_exact,
     },
 };
 use serde::Deserialize;
@@ -38,13 +40,11 @@ impl ModelCatalogProvider for AnthropicProvider {
                         .query_pairs_mut()
                         .append_pair("after_id", cursor);
                 }
-                let request = self
-                    .client
-                    .get(page_endpoint)
-                    .header("x-api-key", self.config().api_key())
-                    .header("anthropic-version", self.config().api_version())
-                    .header(reqwest::header::ACCEPT, "application/json")
-                    .header(reqwest::header::USER_AGENT, PROVIDER_USER_AGENT);
+                let headers = anthropic_request_headers(self.config(), "application/json", None);
+                let request = attach_resolved_headers(self.client.get(page_endpoint), &headers)
+                    .map_err(|error| {
+                        ModelCatalogError::new(ModelCatalogErrorKind::Protocol, &error.to_string())
+                    })?;
                 let response = tokio::select! {
                     () = cancellation_token.cancelled() => {
                         return Err(ModelCatalogError::cancelled());
@@ -256,6 +256,41 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["claude-alpha", "claude-beta", "claude-zeta"]
         );
+    }
+
+    #[tokio::test]
+    async fn lists_models_with_custom_static_headers_and_omits_session_id_headers() {
+        let page = Arc::new(
+            br#"{"data":[{"id":"claude-alpha","type":"model"}],"has_more":false}"#.to_vec(),
+        );
+        let (base_url, requests) = serve_pages(vec![("200 OK", page)]).await;
+        let headers = merry_llm::ProviderHeaders::new([
+            ("anthropic-beta", "models-beta"),
+            ("User-Agent", "custom-ant-models/1.0"),
+            ("x-session", "${session_id}"),
+        ])
+        .expect("valid headers");
+        let provider = AnthropicProvider::new(
+            AnthropicProviderConfig::new("sk-ant-test-secret")
+                .expect("valid config")
+                .with_base_url(&base_url)
+                .expect("valid base url")
+                .with_headers(headers),
+        )
+        .expect("valid provider");
+
+        let catalog = provider
+            .list_models(CancellationToken::new())
+            .await
+            .expect("models should load");
+        let requests = requests.await.expect("requests should be captured");
+        let first = requests[0].to_ascii_lowercase();
+
+        assert_eq!(catalog.models().len(), 1);
+        assert!(first.contains("anthropic-beta: models-beta\r\n"));
+        assert!(first.contains("user-agent: custom-ant-models/1.0\r\n"));
+        assert!(!first.contains("user-agent: merry/"));
+        assert!(!first.contains("x-session"));
     }
 
     #[tokio::test]

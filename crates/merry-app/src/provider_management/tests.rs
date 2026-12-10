@@ -631,3 +631,124 @@ async fn secret_file_count(paths: &XdgPaths) -> usize {
     }
     count
 }
+
+#[tokio::test]
+async fn discover_from_draft_forwards_retained_headers_only_for_matching_url_and_kind() {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    async fn serve_one(body: &'static [u8]) -> (String, tokio::task::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (mut raw, mut buf) = (Vec::new(), [0_u8; 2048]);
+            while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = sock.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+            }
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = sock.write_all(hdr.as_bytes()).await;
+            let _ = sock.write_all(body).await;
+            String::from_utf8_lossy(&raw).into_owned()
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    let (_temp, paths) = test_paths();
+    let alias = ProviderAlias::new("gateway").unwrap();
+    let (origin_a, req_a) =
+        serve_one(br#"{"object":"list","data":[{"id":"m1","owned_by":"gw"}]}"#).await;
+    crate::config::ManagedProviderStore::new(&paths)
+        .upsert(
+            crate::config::ManagedProviderDefinition::new(
+                alias.clone(),
+                "Gateway",
+                ModelName::new("m1").unwrap(),
+                ConfiguredProviderKind::OpenAiCompatible,
+                Some(OpenAiProtocol::Responses),
+                &format!("{origin_a}/v1"),
+            )
+            .unwrap(),
+            "sk-gw",
+        )
+        .await
+        .unwrap();
+    let raw = std::fs::read_to_string(paths.managed_providers_file()).unwrap();
+    std::fs::write(
+        paths.managed_providers_file(),
+        format!(
+            "{raw}\n[providers.gateway.headers]\nX-Gw = \"secret\"\nx-sess = \"${{session_id}}\"\n"
+        ),
+    )
+    .unwrap();
+    let svc = ProviderManagementService::new(paths.clone()).unwrap();
+
+    // Same URL (ignoring trailing slash) forwards static headers and omits ${session_id}.
+    let draft = ProviderDiscoveryDraft::new(
+        alias.clone(),
+        Some(alias.clone()),
+        ConfiguredProviderKind::OpenAiCompatible,
+        Some(OpenAiProtocol::Responses),
+        &format!("{origin_a}/v1/"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        svc.discover_from_draft(draft, CancellationToken::new())
+            .await
+            .unwrap()
+            .models()
+            .len(),
+        1
+    );
+    let cap_a = req_a.await.unwrap().to_ascii_lowercase();
+    assert!(cap_a.contains("x-gw: secret\r\n") && !cap_a.contains("x-sess"));
+
+    // Changed URL withholds hidden headers.
+    let (origin_b, req_b) = serve_one(br#"{"object":"list","data":[{"id":"m2"}]}"#).await;
+    let changed = ProviderDiscoveryDraft::new(
+        alias.clone(),
+        Some(alias.clone()),
+        ConfiguredProviderKind::OpenAiCompatible,
+        Some(OpenAiProtocol::Responses),
+        &format!("{origin_b}/v1"),
+        None,
+    )
+    .unwrap();
+    let _ = svc
+        .discover_from_draft(changed, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(!req_b.await.unwrap().to_ascii_lowercase().contains("x-gw"));
+
+    // Invalid saved headers fail closed even when draft supplies an inline API key.
+    std::fs::write(
+        paths.managed_providers_file(),
+        format!("{raw}\n[providers.gateway.headers]\nX-Sess = \"${{sessionId}}\"\n"),
+    )
+    .unwrap();
+    let bad_svc = ProviderManagementService::new(paths).unwrap();
+    let inline = ProviderDiscoveryDraft::new(
+        alias.clone(),
+        Some(alias),
+        ConfiguredProviderKind::OpenAiCompatible,
+        Some(OpenAiProtocol::Responses),
+        &format!("{origin_a}/v1"),
+        Some("sk-new"),
+    )
+    .unwrap();
+    let err = bad_svc
+        .discover_from_draft(inline, CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("unsupported placeholder"), "{err}");
+}

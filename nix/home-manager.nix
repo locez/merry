@@ -114,6 +114,28 @@ let
           store.
         '';
       };
+
+      headers = mkOption {
+        type = types.attrsOf types.str;
+        default = { };
+        description = ''
+          Optional custom HTTP headers sent with inference and model-catalog
+          requests for `openai-compatible` and `anthropic` providers (not
+          supported for `chatgpt-plan`). Values may reference `''${session_id}`.
+          Do not embed secret tokens directly here because Nix Home Manager
+          writes `providers.toml` into the world-readable Nix store.
+        '';
+      };
+
+      extraBody = mkOption {
+        type = tomlFormat.type;
+        default = { };
+        description = ''
+          Optional static JSON object recursively merged into inference request
+          bodies for `openai-compatible` and `anthropic` providers (not
+          supported for `chatgpt-plan`; top-level `stream` is forbidden).
+        '';
+      };
     };
   };
 
@@ -134,6 +156,8 @@ let
         api_version = provider.apiVersion;
         default_max_output_tokens = provider.defaultMaxOutputTokens;
         api_key_file = provider.apiKeyFile;
+        headers = if provider.headers == { } then null else provider.headers;
+        extra_body = if provider.extraBody == { } then null else provider.extraBody;
       }
     ) cfg.providers;
   };
@@ -194,6 +218,18 @@ let
       {
         assertion = provider.type == "chatgpt-plan" || provider.apiKeyFile != null;
         message = "programs.merry.providers.${alias}.apiKeyFile is required for ${provider.type} providers.";
+      }
+      {
+        assertion = provider.type != "chatgpt-plan" || provider.headers == { };
+        message = "programs.merry.providers.${alias}.headers is not supported for chatgpt-plan providers.";
+      }
+      {
+        assertion = provider.type != "chatgpt-plan" || provider.extraBody == { };
+        message = "programs.merry.providers.${alias}.extraBody is not supported for chatgpt-plan providers.";
+      }
+      {
+        assertion = !(builtins.hasAttr "stream" provider.extraBody);
+        message = "programs.merry.providers.${alias}.extraBody cannot set top-level \"stream\".";
       }
     ]) cfg.providers
   );

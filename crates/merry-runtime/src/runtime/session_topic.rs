@@ -7,6 +7,7 @@
 
 use std::{sync::Arc, time::Duration};
 
+use merry_core::SessionId;
 use merry_llm::{
     GenerationConfig, ModelContent, ModelInputItem, ModelMessage, ModelMessageRole, ModelRequest,
     ModelStreamContext,
@@ -94,10 +95,11 @@ pub(super) async fn schedule(inner: &Arc<RuntimeInner>) {
         return;
     }
     let weak_inner = Arc::downgrade(inner);
+    let session_id = inner.session_id.clone();
     let cancel = CancellationToken::new();
     let task_cancel = cancel.clone();
     let handle = tokio::spawn(async move {
-        generate(weak_inner, config, prompt, task_cancel).await;
+        generate(weak_inner, session_id, config, prompt, task_cancel).await;
     });
     inner
         .session
@@ -125,11 +127,12 @@ pub(super) async fn cancel(inner: &RuntimeInner) {
 
 async fn generate(
     weak_inner: std::sync::Weak<RuntimeInner>,
+    session_id: SessionId,
     config: ModelProviderConfig,
     prompt: String,
     cancel: CancellationToken,
 ) {
-    let topic = match request_topic(&config, &prompt, &cancel).await {
+    let topic = match request_topic(&config, &session_id, &prompt, &cancel).await {
         Ok(topic) => topic,
         Err(TopicError::Cancelled) => return,
         Err(error) => {
@@ -152,6 +155,7 @@ async fn generate(
 
 async fn request_topic(
     config: &ModelProviderConfig,
+    session_id: &SessionId,
     prompt: &str,
     cancel: &CancellationToken,
 ) -> Result<String, TopicError> {
@@ -174,7 +178,7 @@ async fn request_topic(
     let completion = complete_single_text(
         provider.as_ref(),
         request,
-        ModelStreamContext::new(cancel.clone()),
+        ModelStreamContext::new(cancel.clone()).with_session_id(session_id.clone()),
         cancel,
     );
     match tokio::time::timeout(TOPIC_REQUEST_TIMEOUT, completion).await {

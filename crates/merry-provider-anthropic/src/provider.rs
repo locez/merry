@@ -7,7 +7,7 @@ use merry_core::{HttpProxyPolicy, ProviderName};
 use merry_llm::{
     ModelCapabilities, ModelError, ModelEvent, ModelEventStream, ModelOutputProgress,
     ModelProvider, ModelProviderFuture, ModelRequest, ModelStreamContext, ProviderErrorKind,
-    ProviderTierSpec,
+    ProviderTierSpec, ResolvedHttpHeader,
     provider_support::{
         self, AsyncByteChunkSource, MAX_PROVIDER_ERROR_BODY_BYTES, PROVIDER_USER_AGENT,
         SseEventStreamBuffer, SseLineParser, bounded_provider_metadata, classify_http_status_code,
@@ -15,7 +15,7 @@ use merry_llm::{
         parse_retry_after_seconds, read_bounded_prefix,
     },
 };
-use std::{sync::Arc, time::Instant};
+use std::{borrow::Cow, sync::Arc, time::Instant};
 use tracing::Instrument;
 
 const ANTHROPIC_PROVIDER_PROTOCOL: &str = "Anthropic Messages";
@@ -126,7 +126,7 @@ impl ModelProvider for AnthropicProvider {
                 }
                 let endpoint = messages_endpoint(self.config.base_url())?;
                 let endpoint_host = bounded_url_host(&endpoint);
-                let body = render_anthropic_request(&self.config, &request)?;
+                let body = build_anthropic_request_body(&self.config, &request)?;
                 tracing::debug!(
                     event = "runtime.provider.request",
                     provider_name = self.config.provider_name().as_str(),
@@ -137,14 +137,13 @@ impl ModelProvider for AnthropicProvider {
                     endpoint_path = endpoint.path(),
                     "runtime provider request metadata"
                 );
-                let request_builder = self
-                    .client
-                    .post(endpoint)
-                    .header("x-api-key", self.config.api_key())
-                    .header("anthropic-version", self.config.api_version())
-                    .header(reqwest::header::ACCEPT, "text/event-stream")
-                    .header(reqwest::header::USER_AGENT, PROVIDER_USER_AGENT)
-                    .json(&body);
+                let headers = anthropic_request_headers(
+                    &self.config,
+                    "text/event-stream",
+                    context.session_id(),
+                );
+                let request_builder =
+                    attach_resolved_headers(self.client.post(endpoint).json(&body), &headers)?;
                 let token = context.cancellation_token().clone();
                 let response = tokio::select! {
                     () = token.cancelled() => return Err(ModelError::Cancelled),
@@ -335,6 +334,72 @@ impl SseLineParser for AnthropicStreamParser {
     fn invalid_utf8_error(error: std::str::Utf8Error) -> AnthropicProviderError {
         AnthropicProviderError::protocol(format!("stream line is not UTF-8: {error}"))
     }
+}
+
+fn build_anthropic_request_body(
+    config: &AnthropicProviderConfig,
+    request: &ModelRequest,
+) -> Result<serde_json::Value, AnthropicProviderError> {
+    let mut body = render_anthropic_request(config, request)?;
+    config.extra_body().apply_to(&mut body);
+    Ok(body)
+}
+
+pub(crate) fn anthropic_request_headers(
+    config: &AnthropicProviderConfig,
+    accept: &'static str,
+    session_id: Option<&merry_core::SessionId>,
+) -> Vec<ResolvedHttpHeader> {
+    let mut headers = vec![
+        ResolvedHttpHeader {
+            name: Cow::Borrowed("x-api-key"),
+            value: config.api_key().to_owned(),
+            sensitive: true,
+        },
+        ResolvedHttpHeader {
+            name: Cow::Borrowed("anthropic-version"),
+            value: config.api_version().to_owned(),
+            sensitive: false,
+        },
+        ResolvedHttpHeader {
+            name: Cow::Borrowed("Accept"),
+            value: accept.to_owned(),
+            sensitive: false,
+        },
+        ResolvedHttpHeader {
+            name: Cow::Borrowed("User-Agent"),
+            value: PROVIDER_USER_AGENT.to_owned(),
+            sensitive: false,
+        },
+    ];
+    config.headers().apply_to(&mut headers, session_id);
+    headers
+}
+
+pub(crate) fn attach_resolved_headers(
+    mut request_builder: reqwest::RequestBuilder,
+    headers: &[ResolvedHttpHeader],
+) -> Result<reqwest::RequestBuilder, AnthropicProviderError> {
+    for header in headers {
+        let name =
+            reqwest::header::HeaderName::from_bytes(header.name.as_bytes()).map_err(|_| {
+                AnthropicProviderError::invalid_config(format!(
+                    "invalid HTTP header name {:?}",
+                    header.name
+                ))
+            })?;
+        let mut value = reqwest::header::HeaderValue::from_str(&header.value).map_err(|_| {
+            AnthropicProviderError::invalid_config(format!(
+                "invalid HTTP header value for {:?}",
+                header.name
+            ))
+        })?;
+        if header.sensitive {
+            value.set_sensitive(true);
+        }
+        request_builder = request_builder.header(name, value);
+    }
+    Ok(request_builder)
 }
 
 pub(crate) fn anthropic_endpoint_url(base_url: &str, leaf: &str) -> Result<reqwest::Url, String> {
@@ -635,5 +700,70 @@ mod tests {
                 "expected InvalidRequest for {status}, got {error:?}"
             );
         }
+    }
+
+    #[test]
+    fn anthropic_headers_and_extra_body_merge_replace_and_redact() {
+        use merry_core::SessionId;
+        use merry_llm::{ProviderExtraBody, ProviderHeaders, ReasoningEffort};
+        use serde_json::json;
+        use std::collections::BTreeMap;
+
+        let cfg = AnthropicProviderConfig::new("sk-ant-orig")
+            .unwrap()
+            .with_headers(
+                ProviderHeaders::new([
+                    ("anthropic-beta", "context-1m-2025-08-07"),
+                    ("User-Agent", "custom-anthropic/1.0"),
+                    ("x-api-key", "sk-override-key"),
+                    ("x-session", "${session_id}"),
+                ])
+                .unwrap(),
+            )
+            .with_extra_body(
+                ProviderExtraBody::new(BTreeMap::from([
+                    ("output_config".into(), json!({ "custom_flag": true })),
+                    ("metadata".into(), json!({ "tenant": "acme" })),
+                ]))
+                .unwrap(),
+            );
+        let debug = format!("{cfg:?}");
+        assert!(!debug.contains("sk-override-key") && !debug.contains("acme"));
+
+        let sid = SessionId::new("ant-sess-99").unwrap();
+        let headers = anthropic_request_headers(&cfg, "text/event-stream", Some(&sid));
+        let find = |k: &str| {
+            headers
+                .iter()
+                .find(|h| h.name.eq_ignore_ascii_case(k))
+                .map(|h| h.value.as_str())
+        };
+        assert_eq!(find("anthropic-beta"), Some("context-1m-2025-08-07"));
+        assert_eq!(find("User-Agent"), Some("custom-anthropic/1.0"));
+        assert_eq!(find("x-api-key"), Some("sk-override-key"));
+        assert_eq!(find("x-session"), Some("ant-sess-99"));
+        assert_eq!(
+            headers
+                .iter()
+                .filter(|h| h.name.eq_ignore_ascii_case("user-agent"))
+                .count(),
+            1
+        );
+
+        let request = ModelRequest::new(
+            ModelName::new("claude-test").unwrap(),
+            vec![
+                ModelMessage::new(ModelMessageRole::User, ModelContent::text("hi").unwrap())
+                    .unwrap(),
+            ],
+            vec![],
+            GenerationConfig::default()
+                .with_reasoning_effort(Some(ReasoningEffort::new("high").unwrap())),
+        )
+        .unwrap();
+        let body = build_anthropic_request_body(&cfg, &request).unwrap();
+        assert_eq!(body["output_config"]["effort"], json!("high"));
+        assert_eq!(body["output_config"]["custom_flag"], json!(true));
+        assert_eq!(body["metadata"]["tenant"], json!("acme"));
     }
 }

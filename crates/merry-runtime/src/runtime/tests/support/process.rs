@@ -395,6 +395,7 @@ pub(in crate::runtime::tests) struct StaticPermissionAdmissionSource {
     pub(in crate::runtime::tests) decision: crate::PermissionAdmissionDecision,
     pub(in crate::runtime::tests) calls: Arc<AtomicUsize>,
     fallback_reasons: Arc<StdMutex<Vec<Option<crate::HostFallbackReason>>>>,
+    session_ids: Arc<StdMutex<Vec<Option<merry_core::SessionId>>>>,
 }
 
 impl StaticPermissionAdmissionSource {
@@ -413,6 +414,7 @@ impl StaticPermissionAdmissionSource {
             decision,
             calls: Arc::new(AtomicUsize::new(0)),
             fallback_reasons: Arc::new(StdMutex::new(Vec::new())),
+            session_ids: Arc::new(StdMutex::new(Vec::new())),
         }
     }
 
@@ -429,6 +431,14 @@ impl StaticPermissionAdmissionSource {
             .expect("fallback reasons mutex should not be poisoned")
             .clone()
     }
+
+    /// The session ID attached to each review context, in call order.
+    pub(in crate::runtime::tests) fn session_ids(&self) -> Vec<Option<merry_core::SessionId>> {
+        self.session_ids
+            .lock()
+            .expect("session ids mutex should not be poisoned")
+            .clone()
+    }
 }
 
 impl crate::PermissionAdmissionSource for StaticPermissionAdmissionSource {
@@ -443,6 +453,10 @@ impl crate::PermissionAdmissionSource for StaticPermissionAdmissionSource {
                 .lock()
                 .expect("fallback reasons mutex should not be poisoned")
                 .push(context.host_fallback_reason().cloned());
+            self.session_ids
+                .lock()
+                .expect("session ids mutex should not be poisoned")
+                .push(context.session_id().cloned());
             Ok(self.decision.clone())
         })
     }

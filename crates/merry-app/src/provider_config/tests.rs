@@ -352,3 +352,45 @@ fn primary_and_role_providers_keep_independent_service_tier_and_speed() {
         (Some("priority"), Some("ultrafast"))
     );
 }
+
+#[test]
+fn provider_config_builders_forward_headers_and_extra_body() {
+    let managed = r#"
+version = 1
+[providers.gw]
+type = "openai-compatible"
+protocol = "chat_completions"
+api_key_file = "secrets/gw.key"
+[providers.gw.headers]
+x-opencode-session = "${session_id}"
+[providers.gw.extra_body]
+enable_thinking = true
+[providers.cl]
+type = "anthropic"
+api_key_file = "secrets/gw.key"
+[providers.cl.headers]
+anthropic-beta = "context-1m-2025-08-07"
+[providers.cl.extra_body]
+metadata = { tenant = "acme" }
+"#;
+    let (_tmp, cfg) = load_managed_test_config(None, managed, &[("gw.key", "sk-gw\n")]);
+    let crate::config::EffectiveProviderConfig::OpenAiCompatible(gw) =
+        cfg.provider_by_alias("gw").unwrap()
+    else {
+        panic!("expected openai-compatible");
+    };
+    let built_gw = super::build_openai_provider_config(gw, crate::cli_error::usage_error).unwrap();
+    let sid = merry::SessionId::new("s-1").unwrap();
+    assert_eq!(built_gw.headers().resolve(Some(&sid)).len(), 1);
+    assert!(!built_gw.extra_body().is_empty());
+
+    let crate::config::EffectiveProviderConfig::Anthropic(cl) =
+        cfg.provider_by_alias("cl").unwrap()
+    else {
+        panic!("expected anthropic");
+    };
+    let built_cl =
+        super::build_anthropic_provider_config(cl, crate::cli_error::usage_error).unwrap();
+    assert_eq!(built_cl.headers().resolve(None).len(), 1);
+    assert!(!built_cl.extra_body().is_empty());
+}

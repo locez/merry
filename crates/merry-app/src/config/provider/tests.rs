@@ -300,6 +300,8 @@ fn redacted_provider_debug_does_not_include_api_key_contents() {
         alias: "openai-compatible".to_owned(),
         protocol: OpenAiProtocol::Responses,
         base_url: Some("https://api.example.test/v1".to_owned()),
+        headers: merry::providers::ProviderHeaders::default(),
+        extra_body: merry::providers::ProviderExtraBody::default(),
         api_key: ApiKeySource::File(PathBuf::from(
             "/home/alice/.local/share/merry/providers/secrets/openai.key",
         )),
@@ -391,11 +393,55 @@ fn chatgpt_plan_config_parses_service_tier_and_rejects_disallowed_fields() {
         "protocol = \"responses\"",
         "api_version = \"2023-06-01\"",
         "default_max_output_tokens = 1024",
+        "[providers.chatgpt.headers]\nX-Test = \"1\"",
+        "[providers.chatgpt.extra_body]\nstore = true",
     ] {
         let m = format!("version = 1\n[providers.chatgpt]\ntype = \"chatgpt-plan\"\n{bad}\n");
         assert!(
             load_managed(None, &m).provider_by_alias("chatgpt").is_err(),
             "{bad}"
         );
+    }
+}
+
+#[test]
+fn provider_headers_and_extra_body_validate_toml_boundaries_and_redact_debug() {
+    let cfg = load_managed(
+        None,
+        r#"
+version = 1
+[providers.openrouter]
+type = "openai-compatible"
+api_key_file = "secrets/openrouter.key"
+[providers.openrouter.headers]
+X-Gateway-Secret = "super-secret-header-token"
+X-Session-Id = "${session_id}"
+[providers.openrouter.extra_body]
+transforms = ["middle-out"]
+[providers.openrouter.extra_body.provider]
+secret_tag = "super-secret-body-value"
+"#,
+    );
+    let debug = format!("{cfg:?}");
+    assert!(debug.contains("X-Gateway-Secret") && !debug.contains("super-secret-header-token"));
+    assert!(debug.contains("provider") && !debug.contains("super-secret-body-value"));
+    assert!(matches!(
+        cfg.provider_by_alias("openrouter").unwrap(),
+        EffectiveProviderConfig::OpenAiCompatible(c)
+            if !c.headers.is_empty() && !c.extra_body.is_empty()
+    ));
+
+    // TOML-specific rejections: datetime and deep nesting before ProviderExtraBody::new.
+    for (snippet, needle) in [
+        ("created_at = 2026-12-10T12:00:00Z", "datetime"),
+        ("a.b.c.d.e.f.g.h.leaf = 1", "maximum nesting depth"),
+    ] {
+        let toml = format!(
+            "version = 1\n[providers.p]\ntype = \"openai-compatible\"\napi_key_file = \"s/p.key\"\n[providers.p.extra_body]\n{snippet}\n"
+        );
+        let err = load_managed(None, &toml)
+            .provider_by_alias("p")
+            .unwrap_err();
+        assert!(err.to_string().contains(needle), "{err}");
     }
 }

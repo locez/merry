@@ -1,7 +1,7 @@
 use crate::AnthropicProviderError;
 use merry_core::{HttpProxyPolicy, ProviderName};
 use merry_llm::{
-    ModelCapabilities, ProviderTierSpec,
+    ModelCapabilities, ProviderExtraBody, ProviderHeaders, ProviderTierSpec,
     provider_support::{redact_secret, validate_required_config_text},
 };
 use serde::{Deserialize, Serialize};
@@ -58,6 +58,8 @@ pub struct AnthropicProviderConfig {
     provider_name: ProviderName,
     capabilities: ModelCapabilities,
     speed: Option<AnthropicSpeed>,
+    headers: ProviderHeaders,
+    extra_body: ProviderExtraBody,
     proxy_policy: HttpProxyPolicy,
 }
 
@@ -84,6 +86,8 @@ impl AnthropicProviderConfig {
                 },
             )?,
             speed: None,
+            headers: ProviderHeaders::default(),
+            extra_body: ProviderExtraBody::default(),
             proxy_policy: HttpProxyPolicy::SystemEnv,
         })
     }
@@ -137,6 +141,18 @@ impl AnthropicProviderConfig {
         self.speed
     }
 
+    /// Returns custom HTTP headers configured for this provider.
+    #[must_use]
+    pub fn headers(&self) -> &ProviderHeaders {
+        &self.headers
+    }
+
+    /// Returns static JSON `extra_body` extensions merged into inference requests.
+    #[must_use]
+    pub fn extra_body(&self) -> &ProviderExtraBody {
+        &self.extra_body
+    }
+
     /// Returns the outbound HTTP/SOCKS proxy routing policy.
     #[must_use]
     pub fn proxy_policy(&self) -> &HttpProxyPolicy {
@@ -188,6 +204,20 @@ impl AnthropicProviderConfig {
         self
     }
 
+    /// Returns a config with validated custom HTTP headers.
+    #[must_use]
+    pub fn with_headers(mut self, headers: ProviderHeaders) -> Self {
+        self.headers = headers;
+        self
+    }
+
+    /// Returns a config with validated static JSON `extra_body` extensions.
+    #[must_use]
+    pub fn with_extra_body(mut self, extra_body: ProviderExtraBody) -> Self {
+        self.extra_body = extra_body;
+        self
+    }
+
     /// Returns a config with an explicit outbound HTTP/SOCKS proxy policy.
     #[must_use]
     pub fn with_proxy_policy(mut self, proxy_policy: HttpProxyPolicy) -> Self {
@@ -207,6 +237,8 @@ impl fmt::Debug for AnthropicProviderConfig {
             .field("provider_name", &self.provider_name)
             .field("capabilities", &self.capabilities)
             .field("speed", &self.speed)
+            .field("headers", &self.headers)
+            .field("extra_body", &self.extra_body)
             .field("proxy_policy", &self.proxy_policy)
             .finish()
     }

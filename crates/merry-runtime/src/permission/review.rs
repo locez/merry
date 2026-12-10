@@ -135,7 +135,10 @@ impl PermissionAdmissionSource for ModelBackedPermissionAdmissionSource {
                 &self.review_rules,
                 &harness,
             )?;
-            let stream_context = ModelStreamContext::new(token.clone());
+            let mut stream_context = ModelStreamContext::new(token.clone());
+            if let Some(session_id) = context.session_id() {
+                stream_context = stream_context.with_session_id(session_id.clone());
+            }
             let text = complete_single_text(
                 self.provider.as_ref(),
                 model_request,

@@ -311,6 +311,69 @@ pub fn materialized_provider_from_config(
     })
 }
 
+fn build_openai_provider_config(
+    config: crate::config::EffectiveOpenAiProviderConfig,
+    map_usage_error: fn(String) -> CliError,
+) -> Result<OpenAiProviderConfig, CliError> {
+    let api_key = config
+        .resolve_api_key()
+        .map_err(|error| map_usage_error(error.to_string()))?;
+    let mut provider = OpenAiProviderConfig::new(&api_key)
+        .map_err(|error| map_usage_error(error.to_string()))?
+        .with_protocol(config.protocol)
+        .map_err(|error| map_usage_error(error.to_string()))?
+        .with_service_tier(config.service_tier)
+        .map_err(|error| map_usage_error(error.to_string()))?
+        .with_headers(config.headers)
+        .map_err(|error| map_usage_error(error.to_string()))?
+        .with_extra_body(config.extra_body)
+        .map_err(|error| map_usage_error(error.to_string()))?
+        .with_provider_name(&config.alias)
+        .map_err(|error| map_usage_error(error.to_string()))?;
+    if let Some(base_url) = config.base_url.as_deref() {
+        provider = provider
+            .with_base_url(base_url)
+            .map_err(|error| map_usage_error(error.to_string()))?;
+    }
+    Ok(provider)
+}
+
+fn build_anthropic_provider_config(
+    config: crate::config::EffectiveAnthropicProviderConfig,
+    map_usage_error: fn(String) -> CliError,
+) -> Result<AnthropicProviderConfig, CliError> {
+    let api_key = config
+        .resolve_api_key()
+        .map_err(|error| map_usage_error(error.to_string()))?;
+    let mut provider = AnthropicProviderConfig::new(&api_key)
+        .map_err(|error| map_usage_error(error.to_string()))?
+        .with_speed(config.speed)
+        .with_headers(config.headers)
+        .with_extra_body(config.extra_body)
+        .with_provider_name(&config.alias)
+        .map_err(|error| map_usage_error(error.to_string()))?;
+    if let Some(base_url) = config.base_url.as_deref() {
+        provider = provider
+            .with_base_url(base_url)
+            .map_err(|error| map_usage_error(error.to_string()))?;
+    }
+    if let Some(version) = config.api_version.as_deref() {
+        provider = provider
+            .with_api_version(version)
+            .map_err(|error| map_usage_error(error.to_string()))?;
+    }
+    if let Some(limit) = config.default_max_output_tokens {
+        let limit = NonZeroU64::new(limit).ok_or_else(|| {
+            map_usage_error(format!(
+                "providers.{}.default_max_output_tokens must be greater than zero",
+                config.alias
+            ))
+        })?;
+        provider = provider.with_default_max_output_tokens(limit);
+    }
+    Ok(provider)
+}
+
 fn provider_handles(
     provider: EffectiveProviderConfig,
     siwc_pool: &SiwcStorePool,
@@ -318,22 +381,7 @@ fn provider_handles(
 ) -> Result<ProviderHandles, CliError> {
     match provider {
         EffectiveProviderConfig::OpenAiCompatible(config) => {
-            let api_key = config
-                .resolve_api_key()
-                .map_err(|error| map_usage_error(error.to_string()))?;
-            let mut provider = OpenAiProviderConfig::new(&api_key)
-                .map_err(|error| map_usage_error(error.to_string()))?
-                .with_protocol(config.protocol)
-                .map_err(|error| map_usage_error(error.to_string()))?
-                .with_service_tier(config.service_tier)
-                .map_err(|error| map_usage_error(error.to_string()))?
-                .with_provider_name(&config.alias)
-                .map_err(|error| map_usage_error(error.to_string()))?;
-            if let Some(base_url) = config.base_url.as_deref() {
-                provider = provider
-                    .with_base_url(base_url)
-                    .map_err(|error| map_usage_error(error.to_string()))?;
-            }
+            let provider = build_openai_provider_config(config, map_usage_error)?;
             let provider = Arc::new(
                 OpenAiProvider::new(provider)
                     .map_err(|error| map_usage_error(error.to_string()))?,
@@ -346,33 +394,7 @@ fn provider_handles(
             })
         }
         EffectiveProviderConfig::Anthropic(config) => {
-            let api_key = config
-                .resolve_api_key()
-                .map_err(|error| map_usage_error(error.to_string()))?;
-            let mut provider = AnthropicProviderConfig::new(&api_key)
-                .map_err(|error| map_usage_error(error.to_string()))?
-                .with_speed(config.speed)
-                .with_provider_name(&config.alias)
-                .map_err(|error| map_usage_error(error.to_string()))?;
-            if let Some(base_url) = config.base_url.as_deref() {
-                provider = provider
-                    .with_base_url(base_url)
-                    .map_err(|error| map_usage_error(error.to_string()))?;
-            }
-            if let Some(version) = config.api_version.as_deref() {
-                provider = provider
-                    .with_api_version(version)
-                    .map_err(|error| map_usage_error(error.to_string()))?;
-            }
-            if let Some(limit) = config.default_max_output_tokens {
-                let limit = NonZeroU64::new(limit).ok_or_else(|| {
-                    map_usage_error(format!(
-                        "providers.{}.default_max_output_tokens must be greater than zero",
-                        config.alias
-                    ))
-                })?;
-                provider = provider.with_default_max_output_tokens(limit);
-            }
+            let provider = build_anthropic_provider_config(config, map_usage_error)?;
             let provider = Arc::new(
                 AnthropicProvider::new(provider)
                     .map_err(|error| map_usage_error(error.to_string()))?,

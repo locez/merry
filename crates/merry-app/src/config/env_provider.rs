@@ -15,7 +15,7 @@ use super::{
 };
 use merry::providers::{
     AnthropicProviderConfig, AnthropicSpeed, ModelName, OpenAiProtocol, OpenAiProviderConfig,
-    OpenAiServiceTier, ReasoningEffort,
+    OpenAiServiceTier, ProviderExtraBody, ProviderHeaders, ReasoningEffort,
 };
 use std::{
     env,
@@ -358,6 +358,8 @@ fn parse_inline_provider(
                     alias: INLINE_ENV_PROVIDER_ALIAS.to_owned(),
                     protocol,
                     base_url,
+                    headers: ProviderHeaders::default(),
+                    extra_body: ProviderExtraBody::default(),
                     api_key,
                 }),
             ))
@@ -407,6 +409,8 @@ fn parse_inline_provider(
                     base_url,
                     api_version,
                     default_max_output_tokens,
+                    headers: ProviderHeaders::default(),
+                    extra_body: ProviderExtraBody::default(),
                     api_key,
                 },
             )))

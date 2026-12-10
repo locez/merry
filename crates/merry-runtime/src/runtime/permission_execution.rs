@@ -686,8 +686,7 @@ pub(super) async fn review_permission_request(
             let model_result = source
                 .review(
                     request.clone(),
-                    PermissionAdmissionContext::new(context.cancellation_token().clone())
-                        .with_actor(inner.permissions.actor.clone()),
+                    permission_admission_context(inner, context),
                 )
                 .await;
             match model_result {
@@ -741,8 +740,7 @@ pub(super) async fn review_permission_request(
         source
             .review(
                 request.clone(),
-                PermissionAdmissionContext::new(context.cancellation_token().clone())
-                    .with_actor(inner.permissions.actor.clone()),
+                permission_admission_context(inner, context),
             )
             .await
     };
@@ -766,8 +764,16 @@ async fn host_fallback_or_error(
     let Some(source) = inner.permissions.admission_source.read().await.clone() else {
         return Err(crate::PermissionAdmissionError::ReviewModelUnavailable);
     };
-    let review_context = PermissionAdmissionContext::new(context.cancellation_token().clone())
-        .with_host_fallback_reason(reason)
-        .with_actor(inner.permissions.actor.clone());
+    let review_context =
+        permission_admission_context(inner, context).with_host_fallback_reason(reason);
     source.review(request, review_context).await
+}
+
+fn permission_admission_context(
+    inner: &RuntimeInner,
+    context: &ToolExecutionContext,
+) -> PermissionAdmissionContext {
+    PermissionAdmissionContext::new(context.cancellation_token().clone())
+        .with_actor(inner.permissions.actor.clone())
+        .with_session_id(inner.session_id.clone())
 }

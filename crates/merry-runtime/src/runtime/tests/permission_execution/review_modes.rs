@@ -115,6 +115,14 @@ async fn request_permissions_trusted_sdk_host_decision_can_skip_model_review() {
         .expect("trusted host admission should execute exact action");
 
     assert_eq!(admission.call_count(), 1);
+    assert_eq!(
+        admission
+            .session_ids()
+            .iter()
+            .map(|id| id.as_ref().map(merry_core::SessionId::as_str))
+            .collect::<Vec<_>>(),
+        vec![Some("runtime-permission-trusted-host-decision")]
+    );
     assert_eq!(runner.call_count(), 1);
     assert_eq!(
         resolved_tool_result(&events).status(),
@@ -239,7 +247,7 @@ async fn request_permissions_model_denial_escalates_to_host_fallback() {
                 .permission_admission_source(Arc::new(admission.clone()))
                 .model_provider_for_role(
                     RuntimeModelRole::ApprovalReview,
-                    Arc::new(review_provider),
+                    Arc::new(review_provider.clone()),
                     named_model("fake/approval-review"),
                 )
                 .allow_permissioned_process_actions(Arc::new(runner.clone()))
@@ -254,6 +262,23 @@ async fn request_permissions_model_denial_escalates_to_host_fallback() {
         .expect("model denial should hand the decision to the host");
 
     assert_eq!(admission.call_count(), 1);
+    assert_eq!(
+        admission
+            .session_ids()
+            .iter()
+            .map(|id| id.as_ref().map(merry_core::SessionId::as_str))
+            .collect::<Vec<_>>(),
+        vec![Some("runtime-permission-denial-human-fallback")]
+    );
+    let review_contexts = review_provider.recorded_contexts();
+    assert_eq!(review_contexts.len(), 1);
+    assert_eq!(
+        review_contexts[0]
+            .session_id()
+            .map(merry_core::SessionId::as_str),
+        Some("runtime-permission-denial-human-fallback")
+    );
+    assert_eq!(review_contexts[0].prompt_cache_key(), None);
     let reasons = admission.fallback_reasons();
     let Some(Some(HostFallbackReason::ModelDenied(review))) = reasons.first() else {
         panic!("the host should see the model denial, got {reasons:?}");

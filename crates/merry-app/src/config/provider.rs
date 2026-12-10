@@ -3,11 +3,13 @@ use super::{
     resolve_provider_api_key_file_path,
 };
 use merry::providers::{
-    AnthropicProviderConfig, AnthropicSpeed, ModelName, ModelRetryPolicy, ModelRetryPolicyError,
-    OpenAiProtocol, OpenAiProviderConfig, OpenAiServiceTier, ProviderTierSpec, ReasoningEffort,
+    AnthropicProviderConfig, AnthropicSpeed, MAX_EXTRA_BODY_DEPTH, ModelName, ModelRetryPolicy,
+    ModelRetryPolicyError, OpenAiProtocol, OpenAiProviderConfig, OpenAiServiceTier,
+    ProviderExtraBody, ProviderHeaders, ProviderTierSpec, ReasoningEffort,
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     fmt, fs,
     path::{Path, PathBuf},
     str,
@@ -207,6 +209,7 @@ impl MerryConfig {
             "openai-compatible" => {
                 let api_key_file =
                     resolve_api_key_file_path(alias, provider, &providers_dir, self.paths.home())?;
+                let (headers, extra_body) = parse_provider_extensions(alias, provider)?;
                 EffectiveProviderConfig::OpenAiCompatible(EffectiveOpenAiProviderConfig {
                     model: None,
                     reasoning_effort,
@@ -214,12 +217,15 @@ impl MerryConfig {
                     alias: alias.to_owned(),
                     protocol,
                     base_url: provider.base_url.clone(),
+                    headers,
+                    extra_body,
                     api_key: ApiKeySource::File(api_key_file),
                 })
             }
             "anthropic" => {
                 let api_key_file =
                     resolve_api_key_file_path(alias, provider, &providers_dir, self.paths.home())?;
+                let (headers, extra_body) = parse_provider_extensions(alias, provider)?;
                 EffectiveProviderConfig::Anthropic(EffectiveAnthropicProviderConfig {
                     alias: alias.to_owned(),
                     reasoning_effort,
@@ -227,6 +233,8 @@ impl MerryConfig {
                     base_url: provider.base_url.clone(),
                     api_version: provider.api_version.clone(),
                     default_max_output_tokens: provider.default_max_output_tokens,
+                    headers,
+                    extra_body,
                     api_key: ApiKeySource::File(api_key_file),
                 })
             }
@@ -569,6 +577,8 @@ pub struct EffectiveOpenAiProviderConfig {
     pub alias: String,
     pub protocol: OpenAiProtocol,
     pub base_url: Option<String>,
+    pub headers: ProviderHeaders,
+    pub extra_body: ProviderExtraBody,
     pub api_key: ApiKeySource,
 }
 
@@ -580,6 +590,8 @@ pub struct EffectiveAnthropicProviderConfig {
     pub base_url: Option<String>,
     pub api_version: Option<String>,
     pub default_max_output_tokens: Option<u64>,
+    pub headers: ProviderHeaders,
+    pub extra_body: ProviderExtraBody,
     pub api_key: ApiKeySource,
 }
 
@@ -622,7 +634,7 @@ pub(super) struct DefaultProviderToml {
     speed: Option<String>,
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+#[derive(Deserialize, Serialize, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct NamedProviderToml {
     pub(super) display_name: Option<String>,
@@ -639,6 +651,112 @@ pub(super) struct NamedProviderToml {
     pub(super) api_version: Option<String>,
     pub(super) default_max_output_tokens: Option<u64>,
     pub(super) api_key_file: Option<String>,
+    // Table fields must remain after all scalar fields so TOML serialization
+    // never emits a scalar field after a table section.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) headers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) extra_body: BTreeMap<String, toml::Value>,
+}
+
+impl fmt::Debug for NamedProviderToml {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let header_keys: Vec<&str> = self.headers.keys().map(String::as_str).collect();
+        let extra_body_keys: Vec<&str> = self.extra_body.keys().map(String::as_str).collect();
+        formatter
+            .debug_struct("NamedProviderToml")
+            .field("display_name", &self.display_name)
+            .field("default_model", &self.default_model)
+            .field("reasoning_effort", &self.reasoning_effort)
+            .field("service_tier", &self.service_tier)
+            .field("speed", &self.speed)
+            .field("kind", &self.kind)
+            .field("protocol", &self.protocol)
+            .field("base_url", &self.base_url)
+            .field("api_version", &self.api_version)
+            .field("default_max_output_tokens", &self.default_max_output_tokens)
+            .field("api_key_file", &self.api_key_file)
+            .field("headers_keys", &header_keys)
+            .field("extra_body_keys", &extra_body_keys)
+            .finish()
+    }
+}
+
+fn parse_provider_extensions(
+    alias: &str,
+    provider: &NamedProviderToml,
+) -> Result<(ProviderHeaders, ProviderExtraBody), ConfigError> {
+    let headers = ProviderHeaders::new(
+        provider
+            .headers
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str())),
+    )
+    .map_err(|error| {
+        ConfigError::Invalid(format!("providers.{alias}.headers is invalid: {error}"))
+    })?;
+    let prefix = format!("providers.{alias}.extra_body");
+    let mut fields = BTreeMap::new();
+    for (key, value) in &provider.extra_body {
+        fields.insert(
+            key.clone(),
+            toml_value_to_json(&format!("{prefix}.{key}"), value, 2)?,
+        );
+    }
+    let extra_body = ProviderExtraBody::new(fields)
+        .map_err(|error| ConfigError::Invalid(format!("{prefix} is invalid: {error}")))?;
+    Ok((headers, extra_body))
+}
+
+fn toml_value_to_json(
+    path: &str,
+    value: &toml::Value,
+    depth: usize,
+) -> Result<serde_json::Value, ConfigError> {
+    if matches!(value, toml::Value::Array(_) | toml::Value::Table(_))
+        && depth > MAX_EXTRA_BODY_DEPTH
+    {
+        return Err(ConfigError::Invalid(format!(
+            "{path}: extra_body exceeds maximum nesting depth of {MAX_EXTRA_BODY_DEPTH}"
+        )));
+    }
+    match value {
+        toml::Value::String(text) => Ok(serde_json::Value::String(text.clone())),
+        toml::Value::Integer(int) => Ok(serde_json::Value::Number((*int).into())),
+        toml::Value::Float(float) => {
+            let number = serde_json::Number::from_f64(*float).ok_or_else(|| {
+                ConfigError::Invalid(format!(
+                    "{path}: non-finite floating-point values are not supported in extra_body"
+                ))
+            })?;
+            Ok(serde_json::Value::Number(number))
+        }
+        toml::Value::Boolean(flag) => Ok(serde_json::Value::Bool(*flag)),
+        toml::Value::Datetime(_) => Err(ConfigError::Invalid(format!(
+            "{path}: TOML datetime values are not supported in extra_body"
+        ))),
+        toml::Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for (index, item) in items.iter().enumerate() {
+                out.push(toml_value_to_json(
+                    &format!("{path}[{index}]"),
+                    item,
+                    depth + 1,
+                )?);
+            }
+            Ok(serde_json::Value::Array(out))
+        }
+        toml::Value::Table(table) => {
+            let mut map = serde_json::Map::with_capacity(table.len());
+            for (key, child) in table {
+                map.insert(
+                    key.clone(),
+                    toml_value_to_json(&format!("{path}.{key}"), child, depth + 1)?,
+                );
+            }
+            Ok(serde_json::Value::Object(map))
+        }
+    }
 }
 
 fn validate_chatgpt_plan_fields(
@@ -653,6 +771,8 @@ fn validate_chatgpt_plan_fields(
             provider.default_max_output_tokens.is_some(),
             "default_max_output_tokens",
         ),
+        (!provider.headers.is_empty(), "headers"),
+        (!provider.extra_body.is_empty(), "extra_body"),
     ] {
         if present {
             return Err(ConfigError::Invalid(format!(

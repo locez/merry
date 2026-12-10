@@ -1,7 +1,7 @@
 //! Admission decision, review metadata, actor attribution, and error types.
 
 use super::PermissionRequest;
-use merry_core::{ApprovalScope, CoreError};
+use merry_core::{ApprovalScope, CoreError, SessionId};
 use merry_llm::FinishReason;
 use serde::{Deserialize, Serialize};
 use std::{future::Future, pin::Pin};
@@ -360,6 +360,7 @@ pub struct PermissionAdmissionContext {
     cancellation_token: CancellationToken,
     host_fallback_reason: Option<HostFallbackReason>,
     actor: PermissionActor,
+    session_id: Option<SessionId>,
 }
 
 impl PermissionAdmissionContext {
@@ -369,12 +370,26 @@ impl PermissionAdmissionContext {
             cancellation_token,
             host_fallback_reason: None,
             actor: PermissionActor::MainAgent,
+            session_id: None,
         }
     }
 
     #[must_use]
     pub fn cancellation_token(&self) -> &CancellationToken {
         &self.cancellation_token
+    }
+
+    /// Attaches the owning runtime session ID for request-level correlation.
+    #[must_use]
+    pub fn with_session_id(mut self, session_id: SessionId) -> Self {
+        self.session_id = Some(session_id);
+        self
+    }
+
+    /// Returns the owning runtime session ID, if set.
+    #[must_use]
+    pub fn session_id(&self) -> Option<&SessionId> {
+        self.session_id.as_ref()
     }
 
     /// Records why AI review handed this request to the host.

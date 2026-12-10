@@ -237,11 +237,21 @@ async fn primary_and_compaction_streams_use_the_runtime_session_as_prompt_cache_
     assert_eq!(primary_contexts.len(), 2);
     assert!(primary_contexts.iter().all(|context| {
         context
-            .prompt_cache_key()
-            .is_some_and(|key| key.as_str() == "runtime-primary-compaction-cache-key")
+            .session_id()
+            .is_some_and(|id| id.as_str() == "runtime-primary-compaction-cache-key")
+            && context
+                .prompt_cache_key()
+                .is_some_and(|key| key.as_str() == "runtime-primary-compaction-cache-key")
     }));
     let compaction_contexts = compactor.recorded_contexts();
     assert_eq!(compaction_contexts.len(), 1);
+    assert_eq!(
+        compaction_contexts[0]
+            .session_id()
+            .expect("compaction session id should be set")
+            .as_str(),
+        "runtime-primary-compaction-cache-key"
+    );
     assert_eq!(
         compaction_contexts[0]
             .prompt_cache_key()
@@ -619,5 +629,57 @@ async fn transcript_prefix_stays_byte_identical_when_plan_control_and_activated_
     assert!(
         turn_two_context_index > turn_one_transcript_end,
         "volatile compiled_context must appear after prior transcript"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn memory_maintenance_sets_session_id_without_prompt_cache_key() {
+    use crate::{DurableMemory, MemoryLayout, runtime::memory_maintenance};
+    use tokio_util::sync::CancellationToken;
+
+    let sid = session_id("runtime-memory-session-id");
+    let temp = tempfile::tempdir().expect("tempdir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let memory = DurableMemory::open(
+        MemoryLayout::at(&temp.path().join("memory"), &workspace).expect("memory layout"),
+    )
+    .expect("memory opens");
+    let summary = RecordingModelProvider::with_script(vec![
+        ScriptedModelProviderResponse::Stream(vec![Ok(completed_event_with(
+            vec![ModelOutput::text("Memory session topic")],
+            FinishReason::Stop,
+        ))]),
+        ScriptedModelProviderResponse::Stream(vec![Ok(completed_event_with(
+            vec![ModelOutput::text(r#"{"observations":[]}"#)],
+            FinishReason::Stop,
+        ))]),
+    ]);
+    let runtime = Runtime::builder(sid.clone())
+        .model_provider(Arc::new(RecordingModelProvider::new()), model_name())
+        .model_provider_for_role(
+            RuntimeModelRole::SummaryMemory,
+            Arc::new(summary.clone()),
+            named_model("fake/summary"),
+        )
+        .durable_memory(Arc::clone(&memory), true)
+        .build()
+        .expect("runtime builds");
+
+    collect_step(
+        &runtime,
+        "remember our architecture",
+        StepContext::default(),
+    )
+    .await;
+    let _ = runtime.session_topic().await;
+    memory_maintenance::maintain(&runtime.inner, &memory, &CancellationToken::new()).await;
+
+    let contexts = summary.recorded_contexts();
+    assert!(contexts.len() >= 2);
+    assert!(
+        contexts
+            .iter()
+            .all(|c| c.session_id() == Some(&sid) && c.prompt_cache_key().is_none())
     );
 }

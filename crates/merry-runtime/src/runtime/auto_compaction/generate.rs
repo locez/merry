@@ -40,6 +40,7 @@ pub(in crate::runtime) async fn generate_and_install_compaction(
             return Err(compaction_cancelled_before_request());
         }
         let stream_context = ModelStreamContext::new(token.clone())
+            .with_session_id(inner.session_id.clone())
             .with_prompt_cache_key(inner.models.prompt_cache_key.clone());
         match generate_validated_compaction_candidate(
             provider.clone(),

@@ -14,7 +14,7 @@ use merry_core::{HttpProxyPolicy, ProviderName};
 use merry_llm::{
     AuthTokenError, BearerTokenRefresh, ModelCapabilities, ModelError, ModelEvent,
     ModelEventStream, ModelOutputProgress, ModelProvider, ModelProviderFuture, ModelRequest,
-    ModelStreamContext, ProviderErrorKind, ProviderTierSpec,
+    ModelStreamContext, ProviderErrorKind, ProviderTierSpec, ResolvedHttpHeader,
     provider_support::{
         self, AsyncByteChunkSource, MAX_PROVIDER_ERROR_BODY_BYTES, ProviderErrorDetails,
         SseEventStreamBuffer, SseLineParser, bounded_provider_metadata, classify_http_status_code,
@@ -30,6 +30,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 mod request;
+pub(crate) use request::openai_headers;
 use request::{build_and_trace_openai_http_request, request_headers};
 
 /// Config-backed OpenAI-compatible provider.
@@ -57,6 +58,16 @@ impl OpenAiProvider {
             if config.project().is_some() {
                 return Err(OpenAiProviderError::invalid_config(
                     "project is not supported for ChatGPT plan auth",
+                ));
+            }
+            if !config.headers().is_empty() {
+                return Err(OpenAiProviderError::invalid_config(
+                    "custom headers are not supported for ChatGPT plan auth",
+                ));
+            }
+            if !config.extra_body().is_empty() {
+                return Err(OpenAiProviderError::invalid_config(
+                    "extra_body is not supported for ChatGPT plan auth",
                 ));
             }
         }
@@ -250,7 +261,8 @@ impl ModelProvider for OpenAiProvider {
                     )
                     .await
                     .map_err(map_auth_token_error_to_model)?;
-                    let retry_headers = request_headers(&self.config, &refreshed_token);
+                    let retry_headers =
+                        request_headers(&self.config, &refreshed_token, context.session_id());
                     send_openai_http_request(
                         &self.client,
                         &http_request.endpoint,
@@ -526,19 +538,43 @@ impl SseLineParser for OpenAiStreamParser {
     }
 }
 
+pub(crate) fn attach_resolved_headers(
+    mut request_builder: reqwest::RequestBuilder,
+    headers: &[ResolvedHttpHeader],
+) -> Result<reqwest::RequestBuilder, OpenAiProviderError> {
+    for header in headers {
+        let name =
+            reqwest::header::HeaderName::from_bytes(header.name.as_bytes()).map_err(|_| {
+                OpenAiProviderError::invalid_config(format!(
+                    "invalid HTTP header name {:?}",
+                    header.name
+                ))
+            })?;
+        let mut value = reqwest::header::HeaderValue::from_str(&header.value).map_err(|_| {
+            OpenAiProviderError::invalid_config(format!(
+                "invalid HTTP header value for {:?}",
+                header.name
+            ))
+        })?;
+        if header.sensitive {
+            value.set_sensitive(true);
+        }
+        request_builder = request_builder.header(name, value);
+    }
+    Ok(request_builder)
+}
+
 async fn send_openai_http_request(
     client: &reqwest::Client,
     endpoint: &reqwest::Url,
     body: &serde_json::Value,
-    headers: &[request::OpenAiHttpHeader],
+    headers: &[ResolvedHttpHeader],
     token: &CancellationToken,
     protocol: OpenAiProtocol,
     endpoint_host: Option<&str>,
 ) -> Result<reqwest::Response, ModelError> {
-    let mut request_builder = client.post(endpoint.clone()).json(body);
-    for header in headers {
-        request_builder = request_builder.header(header.name, &header.value);
-    }
+    let request_builder =
+        attach_resolved_headers(client.post(endpoint.clone()).json(body), headers)?;
     tracing::debug!("openai http send start");
     tokio::select! {
         () = token.cancelled() => {

@@ -518,6 +518,7 @@ pub(super) async fn run_provider_step(
     }
 
     let stream_context = ModelStreamContext::new(token.clone())
+        .with_session_id(inner.session_id.clone())
         .with_prompt_cache_key(inner.models.prompt_cache_key.clone());
     let (retry_event_sender, mut retry_event_receiver) = mpsc::channel(8);
     trace_provider_request(

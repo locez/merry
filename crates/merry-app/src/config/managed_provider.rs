@@ -216,8 +216,7 @@ impl ManagedProviderDefinition {
     fn into_toml(
         self,
         api_key_file: String,
-        preserved_api_version: Option<String>,
-        preserved_default_max_output_tokens: Option<u64>,
+        preserved: PreservedProviderFields,
     ) -> NamedProviderToml {
         let (service_tier, speed) = match (self.kind, self.tier) {
             (ConfiguredProviderKind::Anthropic, s) => (None, s.map(str::to_owned)),
@@ -243,11 +242,21 @@ impl ManagedProviderDefinition {
             ),
             protocol: self.protocol,
             base_url: Some(self.base_url),
-            api_version: preserved_api_version,
-            default_max_output_tokens: preserved_default_max_output_tokens,
+            api_version: preserved.api_version,
+            default_max_output_tokens: preserved.default_max_output_tokens,
             api_key_file: Some(api_key_file),
+            headers: preserved.headers,
+            extra_body: preserved.extra_body,
         }
     }
+}
+
+#[derive(Default)]
+struct PreservedProviderFields {
+    api_version: Option<String>,
+    default_max_output_tokens: Option<u64>,
+    headers: BTreeMap<String, String>,
+    extra_body: BTreeMap<String, toml::Value>,
 }
 
 /// Single-field patch for mutable ChatGPT Plan settings in `providers.toml`.
@@ -314,7 +323,10 @@ impl ManagedProviderStore {
         write_new_private_file(&secret_path, api_key.as_bytes()).await?;
         registry.providers.insert(
             alias,
-            definition.into_toml(format!("secrets/{secret_name}"), None, None),
+            definition.into_toml(
+                format!("secrets/{secret_name}"),
+                PreservedProviderFields::default(),
+            ),
         );
         #[cfg(test)]
         if self.fail_registry_replace {
@@ -380,8 +392,12 @@ impl ManagedProviderStore {
             original_alias.as_str().to_owned(),
             definition.into_toml(
                 api_key_file,
-                existing.api_version,
-                existing.default_max_output_tokens,
+                PreservedProviderFields {
+                    api_version: existing.api_version,
+                    default_max_output_tokens: existing.default_max_output_tokens,
+                    headers: existing.headers,
+                    extra_body: existing.extra_body,
+                },
             ),
         );
         #[cfg(test)]
@@ -470,6 +486,8 @@ impl ManagedProviderStore {
             api_version: None,
             default_max_output_tokens: None,
             api_key_file: None,
+            headers: BTreeMap::new(),
+            extra_body: BTreeMap::new(),
         };
 
         registry.providers.insert(alias.as_str().to_owned(), merged);

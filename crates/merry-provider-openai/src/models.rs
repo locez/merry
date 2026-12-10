@@ -1,6 +1,9 @@
 use crate::{
     OpenAiProvider,
-    provider::{ReqwestChunkSource, bounded_url_host, resolve_bearer_token},
+    provider::{
+        ReqwestChunkSource, attach_resolved_headers, bounded_url_host, openai_headers,
+        resolve_bearer_token,
+    },
     siwc_error::{
         extract_openai_error_details, is_terminal_siwc_auth_code, map_auth_token_error_to_catalog,
         siwc_static_message,
@@ -11,7 +14,7 @@ use merry_llm::{
     ModelCatalogFuture, ModelCatalogProvider, ModelName,
     provider_support::{
         BoundedReadError, MAX_MODEL_CATALOG_BODY_BYTES, MAX_MODEL_CATALOG_ENTRIES,
-        MAX_PROVIDER_ERROR_BODY_BYTES, PROVIDER_USER_AGENT, classify_model_catalog_status_code,
+        MAX_PROVIDER_ERROR_BODY_BYTES, classify_model_catalog_status_code,
         format_transport_error_message, read_bounded_exact, read_bounded_prefix,
     },
 };
@@ -101,18 +104,17 @@ async fn send_models_request(
     request_host: Option<&str>,
     cancellation_token: &CancellationToken,
 ) -> Result<reqwest::Response, ModelCatalogError> {
-    let mut request = provider
-        .client
-        .get(endpoint.clone())
-        .bearer_auth(bearer_token)
-        .header(reqwest::header::ACCEPT, "application/json")
-        .header(reqwest::header::USER_AGENT, PROVIDER_USER_AGENT);
-    if let Some(organization) = provider.config().organization() {
-        request = request.header("OpenAI-Organization", organization);
-    }
-    if let Some(project) = provider.config().project() {
-        request = request.header("OpenAI-Project", project);
-    }
+    let headers = openai_headers(
+        provider.config(),
+        bearer_token,
+        "application/json",
+        false,
+        None,
+    );
+    let request = attach_resolved_headers(provider.client.get(endpoint.clone()), &headers)
+        .map_err(|error| {
+            ModelCatalogError::new(ModelCatalogErrorKind::Protocol, &error.to_string())
+        })?;
 
     tokio::select! {
         () = cancellation_token.cancelled() => Err(ModelCatalogError::cancelled()),
@@ -328,6 +330,40 @@ mod tests {
         assert_eq!(catalog.models()[0].id().as_str(), "alpha");
         assert_eq!(catalog.models()[0].owner(), Some("openai"));
         assert_eq!(catalog.models()[1].id().as_str(), "zeta");
+    }
+
+    #[tokio::test]
+    async fn lists_models_with_custom_static_headers_and_omits_session_id_headers() {
+        let body = br#"{"object":"list","data":[{"id":"alpha","owned_by":"gateway"}]}"#;
+        let (base_url, request) = serve_response("200 OK", body).await;
+        let headers = merry_llm::ProviderHeaders::new([
+            ("HTTP-Referer", "https://example.test"),
+            ("User-Agent", "custom-catalog/1.0"),
+            ("x-opencode-session", "${session_id}"),
+        ])
+        .expect("valid headers");
+        let provider = OpenAiProvider::new(
+            OpenAiProviderConfig::new("sk-test-secret")
+                .expect("valid config")
+                .with_base_url(&format!("{base_url}/v1"))
+                .expect("valid base url")
+                .with_headers(headers)
+                .expect("headers allowed"),
+        )
+        .expect("valid provider");
+
+        let catalog = provider
+            .list_models(CancellationToken::new())
+            .await
+            .expect("models should load");
+        let request = request.await.expect("request should be captured");
+        let request_lower = request.to_ascii_lowercase();
+
+        assert_eq!(catalog.models().len(), 1);
+        assert!(request_lower.contains("http-referer: https://example.test\r\n"));
+        assert!(request_lower.contains("user-agent: custom-catalog/1.0\r\n"));
+        assert!(!request_lower.contains("user-agent: merry/"));
+        assert!(!request_lower.contains("x-opencode-session"));
     }
 
     #[tokio::test]

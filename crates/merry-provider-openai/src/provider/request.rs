@@ -2,10 +2,13 @@ use crate::{
     OpenAiProtocol, OpenAiProviderConfig, OpenAiProviderError, OpenAiServiceTier,
     render::ResponsesWireMode,
 };
+use merry_core::SessionId;
 use merry_llm::{
-    ModelError, ModelRequest, ModelStreamContext, provider_support::PROVIDER_USER_AGENT,
+    ModelError, ModelRequest, ModelStreamContext, ResolvedHttpHeader,
+    provider_support::PROVIDER_USER_AGENT,
 };
 use serde_json::Value;
+use std::borrow::Cow;
 
 const AUTHORIZATION_HEADER: &str = "Authorization";
 const ACCEPT_HEADER: &str = "Accept";
@@ -18,7 +21,7 @@ const OPENAI_SERVICE_TIER_HEADER: &str = "OpenAI-Service-Tier";
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct OpenAiHttpRequest {
     pub(super) endpoint: reqwest::Url,
-    pub(super) headers: Vec<OpenAiHttpHeader>,
+    pub(super) headers: Vec<ResolvedHttpHeader>,
     pub(super) body: Value,
 }
 
@@ -32,55 +35,74 @@ impl OpenAiHttpRequest {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct OpenAiHttpHeader {
-    pub(super) name: &'static str,
-    pub(super) value: String,
-}
-
-pub(super) fn request_headers(
+pub(crate) fn openai_headers(
     config: &OpenAiProviderConfig,
     bearer_token: &str,
-) -> Vec<OpenAiHttpHeader> {
+    accept: &'static str,
+    include_service_tier: bool,
+    session_id: Option<&SessionId>,
+) -> Vec<ResolvedHttpHeader> {
     let mut headers = vec![
-        OpenAiHttpHeader {
-            name: AUTHORIZATION_HEADER,
+        ResolvedHttpHeader {
+            name: Cow::Borrowed(AUTHORIZATION_HEADER),
             value: format!("Bearer {bearer_token}"),
+            sensitive: true,
         },
-        OpenAiHttpHeader {
-            name: ACCEPT_HEADER,
-            value: SSE_ACCEPT_HEADER_VALUE.to_owned(),
+        ResolvedHttpHeader {
+            name: Cow::Borrowed(ACCEPT_HEADER),
+            value: accept.to_owned(),
+            sensitive: false,
         },
-        OpenAiHttpHeader {
-            name: USER_AGENT_HEADER,
+        ResolvedHttpHeader {
+            name: Cow::Borrowed(USER_AGENT_HEADER),
             value: PROVIDER_USER_AGENT.to_owned(),
+            sensitive: false,
         },
     ];
     if let Some(organization) = config.organization() {
-        headers.push(OpenAiHttpHeader {
-            name: OPENAI_ORGANIZATION_HEADER,
+        headers.push(ResolvedHttpHeader {
+            name: Cow::Borrowed(OPENAI_ORGANIZATION_HEADER),
             value: organization.to_owned(),
+            sensitive: false,
         });
     }
     if let Some(project) = config.project() {
-        headers.push(OpenAiHttpHeader {
-            name: OPENAI_PROJECT_HEADER,
+        headers.push(ResolvedHttpHeader {
+            name: Cow::Borrowed(OPENAI_PROJECT_HEADER),
             value: project.to_owned(),
+            sensitive: false,
         });
     }
     // OpenAI's Responses API requires `OpenAI-Service-Tier`, when present, to
     // match the JSON body `service_tier` field (both standard Responses and
     // ChatGPT Plan). Chat Completions does not use this header.
-    if config.protocol() == OpenAiProtocol::Responses
+    if include_service_tier
+        && config.protocol() == OpenAiProtocol::Responses
         && let Some(service_tier) = config.service_tier().map(OpenAiServiceTier::as_str)
     {
-        headers.push(OpenAiHttpHeader {
-            name: OPENAI_SERVICE_TIER_HEADER,
+        headers.push(ResolvedHttpHeader {
+            name: Cow::Borrowed(OPENAI_SERVICE_TIER_HEADER),
             value: service_tier.to_owned(),
+            sensitive: false,
         });
     }
 
+    config.headers().apply_to(&mut headers, session_id);
     headers
+}
+
+pub(super) fn request_headers(
+    config: &OpenAiProviderConfig,
+    bearer_token: &str,
+    session_id: Option<&SessionId>,
+) -> Vec<ResolvedHttpHeader> {
+    openai_headers(
+        config,
+        bearer_token,
+        SSE_ACCEPT_HEADER_VALUE,
+        true,
+        session_id,
+    )
 }
 
 pub(super) fn build_openai_http_request(
@@ -94,7 +116,7 @@ pub(super) fn build_openai_http_request(
     } else {
         ResponsesWireMode::Standard
     };
-    let (endpoint, body) = match config.protocol() {
+    let (endpoint, mut body) = match config.protocol() {
         OpenAiProtocol::Responses => (
             responses_endpoint(config.base_url())?,
             crate::render::render_responses_request_with_options(
@@ -117,9 +139,10 @@ pub(super) fn build_openai_http_request(
             )?,
         ),
     };
+    config.extra_body().apply_to(&mut body);
     Ok(OpenAiHttpRequest {
         endpoint,
-        headers: request_headers(config, bearer_token),
+        headers: request_headers(config, bearer_token, context.session_id()),
         body,
     })
 }

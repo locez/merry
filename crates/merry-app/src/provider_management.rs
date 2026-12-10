@@ -11,7 +11,7 @@ use crate::{
 use merry::providers::{
     AnthropicProvider, AnthropicProviderConfig, ModelCatalog, ModelCatalogEntry, ModelCatalogError,
     ModelCatalogProvider, ModelName, OpenAiProtocol, OpenAiProvider, OpenAiProviderConfig,
-    ReasoningEffort,
+    ProviderHeaders, ReasoningEffort,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -351,17 +351,17 @@ impl ProviderManagementService {
                 EffectiveProviderConfig::OpenAiCompatible(provider) => (
                     ConfiguredProviderKind::OpenAiCompatible,
                     Some(provider.protocol),
-                    provider
-                        .base_url
-                        .unwrap_or_else(|| "https://api.openai.com/v1".to_owned()),
+                    provider.base_url.unwrap_or_else(|| {
+                        default_base_url(ConfiguredProviderKind::OpenAiCompatible).to_owned()
+                    }),
                     false,
                 ),
                 EffectiveProviderConfig::Anthropic(provider) => (
                     ConfiguredProviderKind::Anthropic,
                     None,
-                    provider
-                        .base_url
-                        .unwrap_or_else(|| "https://api.anthropic.com".to_owned()),
+                    provider.base_url.unwrap_or_else(|| {
+                        default_base_url(ConfiguredProviderKind::Anthropic).to_owned()
+                    }),
                     false,
                 ),
                 EffectiveProviderConfig::ChatGptPlan(provider) => (
@@ -568,6 +568,14 @@ impl ProviderManagementService {
                 })?)?
             }
         };
+        let retained_headers = draft
+            .original_alias
+            .as_ref()
+            .and_then(|alias| {
+                self.resolve_retained_headers(alias, draft.kind, &draft.base_url)
+                    .transpose()
+            })
+            .transpose()?;
         let provider: Arc<dyn ModelCatalogProvider> = match draft.kind {
             ConfiguredProviderKind::OpenAiCompatible => {
                 let protocol = draft.protocol.ok_or_else(|| {
@@ -575,7 +583,7 @@ impl ProviderManagementService {
                         "OpenAI-compatible providers must select a protocol".to_owned(),
                     )
                 })?;
-                let config = OpenAiProviderConfig::new(&api_key)
+                let mut config = OpenAiProviderConfig::new(&api_key)
                     .map_err(provider_adapter_error)?
                     .with_protocol(protocol)
                     .map_err(provider_adapter_error)?
@@ -583,15 +591,23 @@ impl ProviderManagementService {
                     .map_err(provider_adapter_error)?
                     .with_base_url(&draft.base_url)
                     .map_err(provider_adapter_error)?;
+                if let Some(headers) = retained_headers {
+                    config = config
+                        .with_headers(headers)
+                        .map_err(provider_adapter_error)?;
+                }
                 Arc::new(OpenAiProvider::new(config).map_err(provider_adapter_error)?)
             }
             ConfiguredProviderKind::Anthropic => {
-                let config = AnthropicProviderConfig::new(&api_key)
+                let mut config = AnthropicProviderConfig::new(&api_key)
                     .map_err(provider_adapter_error)?
                     .with_provider_name(draft.alias.as_str())
                     .map_err(provider_adapter_error)?
                     .with_base_url(&draft.base_url)
                     .map_err(provider_adapter_error)?;
+                if let Some(headers) = retained_headers {
+                    config = config.with_headers(headers);
+                }
                 Arc::new(AnthropicProvider::new(config).map_err(provider_adapter_error)?)
             }
             ConfiguredProviderKind::ChatGptPlan => {
@@ -631,6 +647,50 @@ impl ProviderManagementService {
             EffectiveProviderConfig::ChatGptPlan(_) => Err(ProviderManagementError::Invalid(
                 "ChatGPT plan providers do not store an API key".to_owned(),
             )),
+        }
+    }
+
+    fn resolve_retained_headers(
+        &self,
+        original_alias: &ProviderAlias,
+        draft_kind: ConfiguredProviderKind,
+        draft_base_url: &str,
+    ) -> Result<Option<ProviderHeaders>, ProviderManagementError> {
+        let Some(config) = self.config.as_ref() else {
+            return Ok(None);
+        };
+        if !config
+            .provider_aliases()
+            .iter()
+            .any(|alias| alias == original_alias.as_str())
+        {
+            return Ok(None);
+        }
+        let saved = config.provider_by_alias(original_alias.as_str())?;
+        let (saved_base_url, headers) = match (draft_kind, saved) {
+            (
+                ConfiguredProviderKind::OpenAiCompatible,
+                EffectiveProviderConfig::OpenAiCompatible(provider),
+            ) => (
+                provider.base_url.unwrap_or_else(|| {
+                    default_base_url(ConfiguredProviderKind::OpenAiCompatible).to_owned()
+                }),
+                provider.headers,
+            ),
+            (ConfiguredProviderKind::Anthropic, EffectiveProviderConfig::Anthropic(provider)) => (
+                provider.base_url.unwrap_or_else(|| {
+                    default_base_url(ConfiguredProviderKind::Anthropic).to_owned()
+                }),
+                provider.headers,
+            ),
+            _ => return Ok(None),
+        };
+        if !headers.is_empty()
+            && saved_base_url.trim_end_matches('/') == draft_base_url.trim_end_matches('/')
+        {
+            Ok(Some(headers))
+        } else {
+            Ok(None)
         }
     }
 
@@ -786,6 +846,15 @@ fn cli_error_message(error: CliError) -> String {
 
 fn provider_adapter_error(error: impl fmt::Display) -> ProviderManagementError {
     ProviderManagementError::Invalid(error.to_string())
+}
+
+fn default_base_url(kind: ConfiguredProviderKind) -> &'static str {
+    match kind {
+        ConfiguredProviderKind::OpenAiCompatible | ConfiguredProviderKind::ChatGptPlan => {
+            "https://api.openai.com/v1"
+        }
+        ConfiguredProviderKind::Anthropic => "https://api.anthropic.com",
+    }
 }
 
 #[derive(Debug, Error)]

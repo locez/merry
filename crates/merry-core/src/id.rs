@@ -202,6 +202,9 @@ define_id!(ToolCallBatchId, "ToolCallBatchId");
 define_id!(ToolCallId, "ToolCallId", MAX_TOOL_CALL_ID_LEN);
 
 impl SessionId {
+    /// Maximum length in characters/bytes of a valid [`SessionId`].
+    pub const MAX_LEN: usize = MAX_IDENTIFIER_LEN;
+
     /// Generates a random filesystem-safe session id.
     #[must_use]
     pub fn random() -> Self {
