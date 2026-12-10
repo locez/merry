@@ -202,7 +202,6 @@ pub(crate) async fn atomic_replace_private_file(
 }
 
 /// Opens or creates a private lock file without following symlinks or reparse points.
-#[cfg(any(test, feature = "chatgpt-siwc"))]
 pub(crate) fn open_private_lock_file_sync(path: &Path) -> io::Result<fs::File> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         ensure_private_dir_sync(parent)?;

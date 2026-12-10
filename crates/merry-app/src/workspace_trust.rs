@@ -10,11 +10,10 @@
 
 use crate::cli_error::{CliError, unexpected};
 use crate::coding::SandboxMode;
-use crate::config::XdgPaths;
+use crate::config::{XdgPaths, secret_file};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs,
-    io::Write,
+    fs, io,
     path::{Path, PathBuf},
 };
 
@@ -255,9 +254,30 @@ fn stored_choice(file: &TrustFile, root: &Path) -> Option<TrustWorkspace> {
     })
 }
 
+fn acquire_store_lock(store_path: &Path) -> Result<fs::File, CliError> {
+    let lock_path = store_path.with_extension("json.lock");
+    let lock_file = secret_file::open_private_lock_file_sync(&lock_path).map_err(|error| {
+        unexpected(format!(
+            "could not open workspace trust lock file {}: {error}",
+            lock_path.display()
+        ))
+    })?;
+    lock_file.lock().map_err(|error| {
+        unexpected(format!(
+            "could not lock workspace trust file {}: {error}",
+            lock_path.display()
+        ))
+    })?;
+    Ok(lock_file)
+}
+
 fn remember(path: &Path, root: &Path, choice: TrustWorkspace) -> Result<(), CliError> {
+    let _lock = acquire_store_lock(path)?;
     let mut file = load_store(path)?;
     if let Some(entry) = file.directories.iter_mut().find(|entry| entry.path == root) {
+        if entry.access == choice.access() {
+            return Ok(());
+        }
         entry.access = choice.access();
     } else {
         file.directories.push(TrustEntry {
@@ -269,17 +289,20 @@ fn remember(path: &Path, root: &Path, choice: TrustWorkspace) -> Result<(), CliE
 }
 
 fn load_store(path: &Path) -> Result<TrustFile, CliError> {
-    if !path.exists() {
-        return Ok(TrustFile {
-            directories: Vec::new(),
-        });
-    }
-    let bytes = fs::read(path).map_err(|error| {
-        unexpected(format!(
-            "could not read the workspace trust file {}: {error}",
-            path.display()
-        ))
-    })?;
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(TrustFile {
+                directories: Vec::new(),
+            });
+        }
+        Err(error) => {
+            return Err(unexpected(format!(
+                "could not read the workspace trust file {}: {error}",
+                path.display()
+            )));
+        }
+    };
     serde_json::from_slice(&bytes).map_err(|error| {
         unexpected(format!(
             "could not read the workspace trust file {}: {error}. Fix that file or remove it.",
@@ -289,37 +312,13 @@ fn load_store(path: &Path) -> Result<TrustFile, CliError> {
 }
 
 fn write_store(path: &Path, file: &TrustFile) -> Result<(), CliError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|error| {
-            unexpected(format!(
-                "could not create the workspace trust directory {}: {error}",
-                parent.display()
-            ))
-        })?;
-    }
-    let temporary = path.with_extension("json.tmp");
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut output = options.open(&temporary).map_err(|error| {
-        unexpected(format!(
-            "could not write the workspace trust file {}: {error}",
-            temporary.display()
-        ))
-    })?;
-    let bytes = serde_json::to_vec_pretty(file).map_err(|error| {
+    let mut bytes = serde_json::to_vec_pretty(file).map_err(|error| {
         unexpected(format!(
             "could not encode the workspace trust file: {error}"
         ))
     })?;
-    output.write_all(&bytes).map_err(unexpected)?;
-    output.write_all(b"\n").map_err(unexpected)?;
-    output.sync_all().map_err(unexpected)?;
-    fs::rename(&temporary, path).map_err(|error| {
+    bytes.push(b'\n');
+    secret_file::atomic_replace_private_file_sync(path, TRUST_FILE_NAME, &bytes).map_err(|error| {
         unexpected(format!(
             "could not save the workspace trust file {}: {error}",
             path.display()
@@ -540,5 +539,59 @@ mod tests {
         };
         assert!(message.contains("workspace-trust.json"), "{message}");
         assert_eq!(fs::read(state.join("workspace-trust.json")).unwrap(), b"{");
+    }
+
+    #[test]
+    fn concurrent_remember_preserves_every_workspace_and_0600_mode() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store_path = temp.path().join("settings/workspace-trust.json");
+        let repos: Vec<PathBuf> = (0..8)
+            .map(|i| {
+                let dir = temp.path().join(format!("repo-{i}"));
+                fs::create_dir_all(&dir).unwrap();
+                dir.canonicalize().unwrap()
+            })
+            .collect();
+
+        let mut handles = Vec::new();
+        for (i, repo) in repos.iter().enumerate() {
+            let store = store_path.clone();
+            let repo = repo.clone();
+            let choice = if i % 2 == 0 {
+                TrustWorkspace::Yes
+            } else {
+                TrustWorkspace::No
+            };
+            handles.push(std::thread::spawn(move || {
+                super::remember(&store, &repo, choice)
+            }));
+        }
+        // Concurrent duplicate writes on the same repo exercise lock + no-op short-circuit.
+        for _ in 0..4 {
+            let store = store_path.clone();
+            let repo = repos[0].clone();
+            handles.push(std::thread::spawn(move || {
+                super::remember(&store, &repo, TrustWorkspace::Yes)
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap().expect("concurrent remember");
+        }
+
+        let stored = super::load_store(&store_path).expect("valid json after concurrent writes");
+        for (i, repo) in repos.iter().enumerate() {
+            let expected = if i % 2 == 0 {
+                TrustWorkspace::Yes
+            } else {
+                TrustWorkspace::No
+            };
+            assert_eq!(super::stored_choice(&stored, repo), Some(expected));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&store_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
     }
 }

@@ -15,7 +15,7 @@
 //!   `config.toml`/`state/`) and `.git` metadata are rejected from persistence.
 
 use crate::cli_error::{CliError, unexpected};
-use crate::config::XdgPaths;
+use crate::config::{XdgPaths, secret_file};
 use crate::workspace_trust::canonical_workspace_root;
 use merry::paths::HostPathPolicy;
 use merry::permissions::{
@@ -27,10 +27,8 @@ use merry::permissions::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    fs,
-    io::{self, Write},
+    fs, io,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
 };
 
 /// File name under `$XDG_STATE_HOME/merry/` for per-workspace permissions.
@@ -40,8 +38,6 @@ const WORKSPACE_PERMISSIONS_SCHEMA_VERSION: u32 = 1;
 const MAX_WORKSPACE_REVIEW_NOTES: usize = 64;
 const MAX_WORKSPACE_ALLOWED_DOMAINS: usize = 256;
 const MAX_WORKSPACE_EXTRA_PATHS: usize = 256;
-
-static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Access level stored for an extra path in `workspace-permissions.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -626,23 +622,8 @@ impl WorkspacePermissionsStore {
 }
 
 fn acquire_store_lock(store_path: &Path) -> Result<fs::File, CliError> {
-    if let Some(parent) = store_path.parent() {
-        fs::create_dir_all(parent).map_err(|error| {
-            unexpected(format!(
-                "could not create the workspace permissions directory {}: {error}",
-                parent.display()
-            ))
-        })?;
-    }
     let lock_path = store_path.with_extension("json.lock");
-    let mut options = fs::OpenOptions::new();
-    options.create(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let lock_file = options.open(&lock_path).map_err(|error| {
+    let lock_file = secret_file::open_private_lock_file_sync(&lock_path).map_err(|error| {
         unexpected(format!(
             "could not open workspace permissions lock file {}: {error}",
             lock_path.display()
@@ -707,71 +688,19 @@ fn load_store(path: &Path) -> Result<WorkspacePermissionsFile, CliError> {
 }
 
 fn write_store(path: &Path, file: &WorkspacePermissionsFile) -> Result<(), CliError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|error| {
-            unexpected(format!(
-                "could not create the workspace permissions directory {}: {error}",
-                parent.display()
-            ))
-        })?;
-    }
-    let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let temp_name = format!(
-        "{}.{}.{}.tmp",
-        WORKSPACE_PERMISSIONS_FILE_NAME,
-        std::process::id(),
-        seq
-    );
-    let temporary = path.parent().map_or_else(
-        || PathBuf::from(&temp_name),
-        |parent| parent.join(&temp_name),
-    );
-
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut output = options.open(&temporary).map_err(|error| {
+    let mut bytes = serde_json::to_vec_pretty(file).map_err(|error| {
         unexpected(format!(
-            "could not create temporary workspace permissions file {}: {error}",
-            temporary.display()
+            "could not encode the workspace permissions file: {error}"
         ))
     })?;
-    let write_result = (|| -> Result<(), CliError> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600)).map_err(
-                |error| {
-                    unexpected(format!(
-                        "could not set 0600 permissions on {}: {error}",
-                        temporary.display()
-                    ))
-                },
-            )?;
-        }
-        let bytes = serde_json::to_vec_pretty(file).map_err(|error| {
-            unexpected(format!(
-                "could not encode the workspace permissions file: {error}"
-            ))
-        })?;
-        output.write_all(&bytes).map_err(unexpected)?;
-        output.write_all(b"\n").map_err(unexpected)?;
-        output.sync_all().map_err(unexpected)?;
-        fs::rename(&temporary, path).map_err(|error| {
+    bytes.push(b'\n');
+    secret_file::atomic_replace_private_file_sync(path, WORKSPACE_PERMISSIONS_FILE_NAME, &bytes)
+        .map_err(|error| {
             unexpected(format!(
                 "could not save the workspace permissions file {}: {error}",
                 path.display()
             ))
         })
-    })();
-    if write_result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    write_result
 }
 
 fn validate_review_note(note: &str) -> Result<String, CliError> {
