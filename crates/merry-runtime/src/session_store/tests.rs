@@ -8,29 +8,35 @@ use crate::{
 use std::path::PathBuf;
 
 #[test]
-fn session_store_default_sessions_dir_uses_xdg_state_home_when_present() {
+fn session_store_default_sessions_dir_uses_xdg_data_home_when_present() {
     let root = sessions_dir_from_env(
-        Some(OsStr::new("/tmp/merry-state")),
+        Some(OsStr::new("/tmp/merry-data")),
         Some(OsStr::new("/home/test")),
     )
-    .expect("xdg state root resolves");
+    .expect("xdg data root resolves");
 
     assert_eq!(
         root,
-        PathBuf::from("/tmp/merry-state")
+        PathBuf::from("/tmp/merry-data")
             .join("merry")
             .join("sessions")
     );
 }
 
 #[test]
-fn session_store_default_sessions_dir_falls_back_to_local_state_home() {
-    let root = sessions_dir_from_env(None, Some(OsStr::new("/home/test")))
-        .expect("home fallback resolves");
-
+fn session_store_default_sessions_dir_falls_back_to_local_share_home() {
+    let expected = PathBuf::from("/home/test").join(".local/share/merry/sessions");
     assert_eq!(
-        root,
-        PathBuf::from("/home/test").join(".local/state/merry/sessions")
+        sessions_dir_from_env(None, Some(OsStr::new("/home/test"))).expect("home fallback"),
+        expected
+    );
+    assert_eq!(
+        sessions_dir_from_env(
+            Some(OsStr::new("relative/data")),
+            Some(OsStr::new("/home/test"))
+        )
+        .expect("relative xdg falls back to home"),
+        expected
     );
 }
 

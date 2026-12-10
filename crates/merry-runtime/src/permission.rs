@@ -566,12 +566,12 @@ impl PermissionRequest {
     }
 
     /// Returns whether this request is eligible for explicit per-workspace
-    /// persistence in `$XDG_STATE_HOME/merry/workspace-permissions.json`.
+    /// persistence in `$XDG_DATA_HOME/merry/settings/workspace-permissions.json`.
     ///
     /// Protected targets (`providers/`, `MERRY_API_KEY_FILE`, sandboxed
-    /// `config.toml`/`state/`), `.git` metadata, local loopback hosts,
-    /// action-review triggers, and host integrations are never eligible for
-    /// per-workspace persistence.
+    /// `config.toml`/product read-only directories), `.git` metadata, local
+    /// loopback hosts, action-review triggers, and host integrations are never
+    /// eligible for per-workspace persistence.
     #[must_use]
     pub fn allows_workspace_persistence(&self) -> bool {
         if !self.allows_session_scope()

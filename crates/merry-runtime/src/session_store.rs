@@ -29,7 +29,7 @@ use tokio::sync::Notify;
 
 #[derive(Debug, Error)]
 pub enum SessionStoreError {
-    #[error("could not resolve XDG state home: neither XDG_STATE_HOME nor HOME is set")]
+    #[error("could not resolve XDG data home: HOME is not set to an absolute path")]
     StateHomeUnavailable,
     #[error("session store path {path} is invalid: {reason}")]
     InvalidPath { path: PathBuf, reason: &'static str },
@@ -279,24 +279,17 @@ impl SessionStoreCommitPause {
 
 impl FileSessionStore {
     pub fn default_sessions_dir() -> Result<PathBuf, SessionStoreError> {
-        let xdg_state_home = env::var_os("XDG_STATE_HOME");
-        if let Some(root) = non_empty_os_str(xdg_state_home.as_deref()) {
-            return Ok(PathBuf::from(root).join("merry").join("sessions"));
-        }
-        let local_appdata = env::var_os("LOCALAPPDATA").map(PathBuf::from);
-        if cfg!(windows)
-            && let Some(local) = local_appdata
-                .as_deref()
-                .filter(|path| !path.as_os_str().is_empty() && path.is_absolute())
-        {
-            return Ok(local.join("merry").join("sessions"));
-        }
         let Some(home) = merry_core::host_paths::user_home_dir() else {
             return Err(SessionStoreError::StateHomeUnavailable);
         };
-        let state_base =
-            merry_core::host_paths::platform_state_base(&home, None, local_appdata.as_deref());
-        Ok(state_base.join("merry").join("sessions"))
+        let xdg_data_home = env::var_os("XDG_DATA_HOME").map(PathBuf::from);
+        let local_appdata = env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        let data_base = merry_core::host_paths::platform_data_base(
+            &home,
+            xdg_data_home.as_deref(),
+            local_appdata.as_deref(),
+        );
+        Ok(data_base.join("merry").join("sessions"))
     }
 
     pub fn default_store() -> Result<Self, SessionStoreError> {
@@ -831,18 +824,15 @@ impl FileSessionStore {
 
 #[cfg(test)]
 pub(crate) fn sessions_dir_from_env(
-    xdg_state_home: Option<&OsStr>,
+    xdg_data_home: Option<&OsStr>,
     home: Option<&OsStr>,
 ) -> Result<PathBuf, SessionStoreError> {
-    if let Some(root) = non_empty_os_str(xdg_state_home) {
-        return Ok(PathBuf::from(root).join("merry").join("sessions"));
-    }
-
-    if let Some(root) = non_empty_os_str(home) {
-        return Ok(PathBuf::from(root).join(".local/state/merry/sessions"));
-    }
-
-    Err(SessionStoreError::StateHomeUnavailable)
+    let Some(home) = home.filter(|value| !value.is_empty()).map(Path::new) else {
+        return Err(SessionStoreError::StateHomeUnavailable);
+    };
+    let data_base =
+        merry_core::host_paths::platform_data_base(home, xdg_data_home.map(Path::new), None);
+    Ok(data_base.join("merry").join("sessions"))
 }
 
 fn probe_session_lock(lock_path: &Path) -> Result<bool, SessionStoreError> {
@@ -858,10 +848,6 @@ fn probe_session_lock(lock_path: &Path) -> Result<bool, SessionStoreError> {
         Err(std::fs::TryLockError::WouldBlock) => Ok(true),
         Err(std::fs::TryLockError::Error(source)) => Err(io_error(lock_path.to_path_buf(), source)),
     }
-}
-
-fn non_empty_os_str(value: Option<&OsStr>) -> Option<&OsStr> {
-    value.filter(|value| !value.is_empty())
 }
 
 /// Appends one commit directly to `journal.jsonl`, prepending the header line

@@ -130,7 +130,7 @@ pub fn prepare_product_workspace_at(
         }
         None => std::env::current_dir().map_err(unexpected)?,
     };
-    prepare_workspace(cwd, sandbox, explicit, paths.state_dir())
+    prepare_workspace(cwd, sandbox, explicit, &paths.settings_dir())
 }
 
 fn prepare_workspace(
@@ -240,7 +240,7 @@ pub enum PromptedChoice {
 
 pub fn prompt_unavailable(root: &Path) -> CliError {
     unexpected(format!(
-        "no saved choice for `{}` and no terminal to ask. Pass --trust-workspace yes or --trust-workspace no. Choices are saved in $XDG_STATE_HOME/merry/{TRUST_FILE_NAME}.",
+        "no saved choice for `{}` and no terminal to ask. Pass --trust-workspace yes or --trust-workspace no. Choices are saved in $XDG_DATA_HOME/merry/settings/{TRUST_FILE_NAME}.",
         root.display()
     ))
 }

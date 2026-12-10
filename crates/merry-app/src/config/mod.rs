@@ -75,21 +75,19 @@ pub enum ConfigError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MerryConfig {
     raw: MerryConfigToml,
-    config_dir: PathBuf,
-    state_dir: PathBuf,
-    providers_dir: PathBuf,
-    home: PathBuf,
+    paths: XdgPaths,
     managed_providers: BTreeMap<String, NamedProviderToml>,
 }
 
 impl MerryConfig {
     /// Returns the absolute host home used to resolve user configuration.
     pub fn home(&self) -> &Path {
-        &self.home
+        self.paths.home()
     }
 
     pub fn load_optional(paths: &XdgPaths) -> Result<Option<Self>, ConfigError> {
         relocate_legacy_managed_dir(paths)?;
+        paths.copy_legacy_settings_if_missing()?;
         let user_text = read_optional_config_text(paths.config_file())?;
         let managed_text = read_optional_managed_config_text(&paths.managed_providers_file())?;
         Self::from_texts(user_text.as_deref(), managed_text.as_deref(), paths)
@@ -115,10 +113,7 @@ impl MerryConfig {
             .unwrap_or_default();
         Ok(Some(Self {
             raw,
-            config_dir: paths.config_dir().to_path_buf(),
-            state_dir: paths.state_dir().to_path_buf(),
-            providers_dir: paths.managed_config_dir(),
-            home: paths.home().to_path_buf(),
+            paths: paths.clone(),
             managed_providers,
         }))
     }
@@ -157,7 +152,7 @@ impl MerryConfig {
         }
         let path = match log.path.as_deref() {
             None => paths.default_log_file().to_path_buf(),
-            Some(path) => resolve_user_path(path, &self.config_dir, &self.home)?,
+            Some(path) => resolve_user_path(path, self.paths.config_dir(), self.paths.home())?,
         };
         Ok(Some(EffectiveLogSettings {
             level: log.level,
@@ -182,12 +177,13 @@ impl MerryConfig {
     /// Resolves Merry's unified host path policy without reading secrets.
     ///
     /// Configured skill roots stay writable, Merry's config directory
-    /// (`$XDG_CONFIG_HOME/merry`, containing `config.toml`) and runtime state
-    /// (`$XDG_STATE_HOME/merry`, including session journals, archives, input
-    /// history, and logs) stay read-only by default, and
+    /// (`$XDG_CONFIG_HOME/merry`, containing `config.toml`), non-secret data
+    /// subtrees (`$XDG_DATA_HOME/merry/{sessions,input-history,settings}`),
+    /// and logs (`$XDG_STATE_HOME/merry/logs`) stay read-only by default, and
     /// `$XDG_DATA_HOME/merry/providers` plus any external `api_key_file`s
     /// remain protected.
     pub(crate) fn host_path_policy(&self) -> Result<merry::paths::HostPathPolicy, ConfigError> {
+        let providers_dir = self.paths.managed_config_dir();
         let mut extra_denied = Vec::new();
         for path in self
             .managed_providers
@@ -195,25 +191,23 @@ impl MerryConfig {
             .filter_map(|provider| provider.api_key_file.as_deref())
         {
             let resolved =
-                resolve_provider_api_key_file_path(path, &self.providers_dir, &self.home)?;
+                resolve_provider_api_key_file_path(path, &providers_dir, self.paths.home())?;
             // Files already inside `providers_dir` are covered by the directory
             // deny below; skipping them keeps the denied path list (and profile
             // hash) stable as providers change in Settings. Any external key
-            // placed inside readable `state_dir` or `config_dir` is kept
+            // placed inside readable config/data/log directories is kept
             // explicit so it remains protected.
-            let covered_by_private_dir = resolved.starts_with(&self.providers_dir);
+            let covered_by_private_dir = resolved.starts_with(&providers_dir);
             if !covered_by_private_dir {
                 extra_denied.push(resolved);
             }
         }
         let writable_skills = self.skill_roots()?;
-        Ok(merry::paths::HostPathPolicy::from_merry_dirs(
-            self.state_dir.clone(),
-            self.providers_dir.clone(),
-        )
-        .extend_denied(extra_denied)
-        .extend_product_readonly([self.config_dir.clone()])
-        .with_product_writable_config(writable_skills))
+        Ok(self
+            .paths
+            .host_path_policy()
+            .extend_denied(extra_denied)
+            .with_product_writable_config(writable_skills))
     }
 
     /// Returns extra path grants from trusted global config.
@@ -245,12 +239,13 @@ impl MerryConfig {
             return Err(ConfigError::Invalid(format!(
                 "[permissions] {} is not applied by the workspace sandbox. Remove it from {}. Extra trees belong in readonly_paths or readwrite_paths.",
                 removed.join("; "),
-                self.config_dir.join("config.toml").display()
+                self.paths.config_file().display()
             )));
         }
         let mut rules = Vec::new();
         for path in &permissions.readonly_paths {
-            let path = resolve_path_access_rule_path(path, &self.config_dir, &self.home)?;
+            let path =
+                resolve_path_access_rule_path(path, self.paths.config_dir(), self.paths.home())?;
             rules.push(PathAccessRule::new(
                 path,
                 PathAccess::ReadOnly,
@@ -258,7 +253,8 @@ impl MerryConfig {
             ));
         }
         for path in &permissions.readwrite_paths {
-            let path = resolve_path_access_rule_path(path, &self.config_dir, &self.home)?;
+            let path =
+                resolve_path_access_rule_path(path, self.paths.config_dir(), self.paths.home())?;
             rules.push(PathAccessRule::new(
                 path,
                 PathAccess::ReadWrite,
@@ -395,7 +391,7 @@ impl MerryConfig {
 
     pub fn skill_roots(&self) -> Result<Vec<PathBuf>, ConfigError> {
         let Some(skills) = self.raw.skills.as_ref() else {
-            return Ok(vec![self.config_dir.join("skills")]);
+            return Ok(vec![self.paths.config_dir().join("skills")]);
         };
         if !skills.enabled {
             return Ok(Vec::new());
@@ -416,8 +412,8 @@ impl MerryConfig {
             }
             roots.push(resolve_config_relative_path(
                 root,
-                &self.config_dir,
-                &self.home,
+                self.paths.config_dir(),
+                self.paths.home(),
             )?);
         }
         Ok(roots)

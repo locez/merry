@@ -202,17 +202,17 @@ fn run_reports_an_unknown_resume_id_without_starting_a_session() {
     );
 }
 
-/// `journal.jsonl` under the store layout `XDG_STATE_HOME` selects.
+/// `journal.jsonl` under the store layout `XDG_DATA_HOME` selects.
 fn session_state_path(temp: &tempfile::TempDir, session_id: &str) -> std::path::PathBuf {
     temp.path()
-        .join("state/merry/sessions")
+        .join("data/merry/sessions")
         .join(session_id)
         .join("journal.jsonl")
 }
 
 fn session_metadata_path(temp: &tempfile::TempDir, session_id: &str) -> std::path::PathBuf {
     temp.path()
-        .join("state/merry/sessions")
+        .join("data/merry/sessions")
         .join(session_id)
         .join("meta.json")
 }
@@ -364,10 +364,10 @@ fn run_uses_managed_provider_and_tui_preferences_without_providers_default() {
         OFFLINE_MANAGED_PROVIDERS,
         &[("openai.key", "sk-offline-not-used\n")],
     );
-    let state_dir = temp.path().join("state/merry");
-    std::fs::create_dir_all(&state_dir).expect("state dir");
+    let settings_dir = temp.path().join("data/merry/settings");
+    std::fs::create_dir_all(&settings_dir).expect("settings dir");
     std::fs::write(
-        state_dir.join("tui-preferences.toml"),
+        settings_dir.join("tui-preferences.toml"),
         r#"
 version = 3
 provider = "openai-compatible"
@@ -562,10 +562,10 @@ api_key_file = "secrets/second.key"
 "#,
         &[("first.key", "sk-1\n"), ("second.key", "sk-2\n")],
     );
-    let state_dir = temp.path().join("state/merry");
-    std::fs::create_dir_all(&state_dir).expect("state dir");
+    let settings_dir = temp.path().join("data/merry/settings");
+    std::fs::create_dir_all(&settings_dir).expect("settings dir");
     std::fs::write(
-        state_dir.join("tui-preferences.toml"),
+        settings_dir.join("tui-preferences.toml"),
         "version = 3\nprovider = \"first\"\n",
     )
     .expect("write preferences");

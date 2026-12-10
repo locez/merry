@@ -16,7 +16,6 @@ pub fn validate_loaded_config(
     config: Option<&MerryConfig>,
     paths: &XdgPaths,
 ) -> Result<(), config::ConfigError> {
-    let _ = paths.state_dir();
     let Some(config) = config else {
         return Ok(());
     };
@@ -124,8 +123,9 @@ fn action_process_backend_options(
         options = options.extend_path_rules(config.trusted_global_path_rules()?);
     }
     // Configured skill roots and durable memory stay writable; Merry's config
-    // directory (`$XDG_CONFIG_HOME/merry`, containing `config.toml`) and
-    // runtime state (`$XDG_STATE_HOME/merry`) stay read-only so sandboxed
+    // directory (`$XDG_CONFIG_HOME/merry`, containing `config.toml`),
+    // non-secret data subtrees (`$XDG_DATA_HOME/merry/{sessions,input-history,settings}`),
+    // and logs (`$XDG_STATE_HOME/merry/logs`) stay read-only so sandboxed
     // actions can inspect config and history without mutating sandbox/policy
     // controls; managed credentials stay denied through the shared
     // HostPathPolicy.

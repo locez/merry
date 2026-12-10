@@ -12,11 +12,12 @@
 # isolated from both the action sandbox and in-process file tools.
 #
 # Meanwhile, configured `[skills] roots` (default `~/.config/merry/skills`)
-# stay readable and writable to sandboxed actions, while `$XDG_CONFIG_HOME/merry`
-# (this file) and Merry's state directory (`$XDG_STATE_HOME/merry`, default
-# `~/.local/state/merry` on Linux/macOS and `%LOCALAPPDATA%\merry` on Windows)
-# stay read-only so Merry can inspect config and review past sessions, archives,
-# input history, and logs without modifying controls or accessing credentials.
+# and durable memory (`$XDG_DATA_HOME/merry/memory`) stay readable and writable
+# to sandboxed actions, while `$XDG_CONFIG_HOME/merry` (this file),
+# `$XDG_DATA_HOME/merry/{sessions,input-history,settings}`, and
+# `$XDG_STATE_HOME/merry/logs` stay read-only so Merry can inspect config and
+# review past sessions, archives, input history, and logs without modifying
+# controls or accessing credentials.
 
 [global]
 profile = "default"
@@ -29,7 +30,7 @@ profile = "default"
 # The first time workspace mode opens a directory, a dialog asks you to trust
 # it, then offers read-write, read-only, whether to save that choice, and exit.
 # Read-write loads AGENTS.md. Read-only does not.
-# A saved choice lives in $XDG_STATE_HOME/merry/workspace-trust.json.
+# A saved choice lives in $XDG_DATA_HOME/merry/settings/workspace-trust.json.
 # --trust-workspace yes or no sets it without a prompt. --sandbox off does not ask.
 # Who reviews permission requests:
 #   "auto"             the [models.approval_review] model decides first
@@ -46,7 +47,7 @@ auto_fallback = "ask"
 
 [updates]
 # Periodically check for newer Merry releases in the interactive TUI (at most
-# once every 24 hours, cached under $XDG_STATE_HOME/merry/update-check.json).
+# once every 24 hours, cached under $XDG_CACHE_HOME/merry/update-check.json).
 # Applies only to builds compiled with `--features self-update` (such as
 # official prebuilt releases). Set `MERRY_NO_UPDATE_CHECK=1` to disable via env.
 check = true

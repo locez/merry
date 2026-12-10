@@ -19,10 +19,10 @@ use std::{
 /// eliminates drift between sandbox rules and in-process tool checks:
 /// - `denied`: invisible to both reads and writes (managed provider
 ///   credentials and external API key files).
-/// - `product_readonly`: Merry-owned read-only subtrees (such as the platform
-///   state directory `$XDG_STATE_HOME/merry` and config directory
-///   `$XDG_CONFIG_HOME/merry`) that stay readable for history and config
-///   inspection while remaining strictly non-writable.
+/// - `product_readonly`: Merry-owned read-only subtrees (such as
+///   `$XDG_CONFIG_HOME/merry`, `$XDG_DATA_HOME/merry/{sessions,input-history,settings}`,
+///   and `$XDG_STATE_HOME/merry/logs`) that stay readable for history and
+///   config inspection while remaining strictly non-writable.
 /// - `product_writable_config`: non-secret Merry-owned writable directories
 ///   (configured skill roots, defaulting to `<config_dir>/skills`).
 /// - `durable_memory_root`: optional durable memory root that stays writable
@@ -42,10 +42,9 @@ impl HostPathPolicy {
         Self::default()
     }
 
-    /// Builds Merry's standard host path policy covering read-only runtime
-    /// state (`<state_dir>`, including session journals, archives, input
-    /// history, and logs) and denied managed provider credentials
-    /// (`<providers_dir>`).
+    /// Builds a host path policy covering a single read-only product root
+    /// (`<state_dir>`, e.g. for isolated embedded hosts or tests) and denied
+    /// managed provider credentials (`<providers_dir>`).
     ///
     /// On platforms where `providers_dir` or `durable_memory_root` lives inside
     /// `state_dir` (such as Windows `%LOCALAPPDATA%\merry`), most-specific-prefix

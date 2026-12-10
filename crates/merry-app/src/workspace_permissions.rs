@@ -1,4 +1,4 @@
-//! Per-workspace persisted permission store (`$XDG_STATE_HOME/merry/workspace-permissions.json`).
+//! Per-workspace persisted permission store (`$XDG_DATA_HOME/merry/settings/workspace-permissions.json`).
 //!
 //! Indexed by canonical Git repository root (or canonical workspace directory
 //! when outside a Git checkout) so subdirectory launches share one consistent
@@ -12,7 +12,7 @@
 //!   overwritten or truncated.
 //! - Atomic write-temp + `sync_all` + `rename` with `0o600` permissions on Unix.
 //! - Built-in protected targets (`providers/`, `MERRY_API_KEY_FILE`,
-//!   `config.toml`/`state/`) and `.git` metadata are rejected from persistence.
+//!   `config.toml`/product read-only directories) and `.git` metadata are rejected from persistence.
 
 use crate::cli_error::{CliError, unexpected};
 use crate::config::{XdgPaths, secret_file};
@@ -31,7 +31,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// File name under `$XDG_STATE_HOME/merry/` for per-workspace permissions.
+/// File name under `$XDG_DATA_HOME/merry/settings/` for per-workspace permissions.
 pub const WORKSPACE_PERMISSIONS_FILE_NAME: &str = "workspace-permissions.json";
 
 const WORKSPACE_PERMISSIONS_SCHEMA_VERSION: u32 = 1;
@@ -320,7 +320,7 @@ impl Default for WorkspacePermissionsFile {
     }
 }
 
-/// Handle to `$XDG_STATE_HOME/merry/workspace-permissions.json`.
+/// Handle to `$XDG_DATA_HOME/merry/settings/workspace-permissions.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspacePermissionsStore {
     path: PathBuf,

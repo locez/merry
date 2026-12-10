@@ -398,9 +398,7 @@ async fn run_desktop_session(options: DesktopRunOptions<'_>) -> Result<(), CliEr
     };
     let mut workspace_root = workspace.root;
     let mut workspace_writable = workspace.writable;
-    let session_store = TuiSessionStore::new(
-        merry::FileSessionStore::default_sessions_dir().map_err(crate::cli_error::unexpected)?,
-    );
+    let session_store = TuiSessionStore::new(paths.sessions_dir());
     if !provider_setup::has_runtime_selection(active_config.as_ref(), &preferences) {
         let message = "Waiting for provider setup";
         terminal.report_program_status(ProgramStatusReport::blocked(
@@ -432,7 +430,7 @@ async fn run_desktop_session(options: DesktopRunOptions<'_>) -> Result<(), CliEr
             .with_explicit_cli_flags(flag_overrides);
     }
     let mut input_history_store =
-        InputHistoryStore::for_workspace(paths.state_dir(), &workspace_root);
+        InputHistoryStore::for_workspace(paths.data_dir(), &workspace_root);
     let mut current_picker_theme = startup_theme;
     let mut current_picker_brand = preferences.brand_mark.unwrap_or(ui_config.brand_mark);
     let mut selection = match launch_mode {
@@ -493,10 +491,8 @@ async fn run_desktop_session(options: DesktopRunOptions<'_>) -> Result<(), CliEr
                             metadata.workspace_root = next.root.clone();
                             workspace_root = next.root;
                             workspace_writable = next.writable;
-                            input_history_store = InputHistoryStore::for_workspace(
-                                paths.state_dir(),
-                                &workspace_root,
-                            );
+                            input_history_store =
+                                InputHistoryStore::for_workspace(paths.data_dir(), &workspace_root);
                             None
                         }
                         None => Some(("Directory switch cancelled".to_owned(), false)),

@@ -238,7 +238,9 @@ pub(crate) async fn start_tui_runtime_session(
     metadata.model = Some(model_label.clone());
     metadata.reasoning_effort = reasoning_effort_label.clone();
     let xdg_paths = crate::config::XdgPaths::from_env().map_err(unexpected)?;
-    let state_dir = xdg_paths.state_dir().to_path_buf();
+    // Desktop `workspace-trust.json` lives under `$XDG_DATA_HOME/merry/settings`,
+    // distinct from `XdgPaths::state_dir()` (logs).
+    let trust_store_dir = xdg_paths.settings_dir();
     let home_dir = merry_config
         .map(MerryConfig::home)
         .unwrap_or_else(|| xdg_paths.home());
@@ -402,7 +404,7 @@ pub(crate) async fn start_tui_runtime_session(
     Ok(TuiRuntimeSession {
         workspace_root,
         workspace_writable,
-        state_dir,
+        state_dir: trust_store_dir,
         denied_secret_paths,
         skip_workspace_trust: false,
         model_label,

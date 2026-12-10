@@ -632,10 +632,13 @@ api_key_file = "managed/secrets/deepseek-1-0.key"
     assert_eq!(
         policy.product_readonly(),
         &[
-            paths.state_dir().to_path_buf(),
             paths.config_dir().to_path_buf(),
+            paths.logs_dir(),
+            paths.sessions_dir(),
+            paths.input_history_dir(),
+            paths.settings_dir(),
         ],
-        "Merry state and config directories should be read-only by default"
+        "Merry config, logs, sessions, input-history, and settings directories should be read-only by default without exposing data_dir/providers"
     );
     assert_eq!(
         policy.product_writable_config(),
@@ -708,7 +711,7 @@ fn parses_updates_check_with_default_true_and_rejects_unknown_keys() {
     let paths = XdgPaths::from_parts(home(), None, None);
     assert_eq!(
         paths.update_check_file(),
-        PathBuf::from("/home/alice/.local/state/merry/update-check.json")
+        PathBuf::from("/home/alice/.cache/merry/update-check.json")
     );
 
     let default_cfg = MerryConfig::load_optional_from_text(Some("[global]\n"), &paths)

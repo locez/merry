@@ -18,7 +18,8 @@ pub fn merry() -> Command {
     command
         .env("XDG_CONFIG_HOME", xdg_root.join("config"))
         .env("XDG_STATE_HOME", xdg_root.join("state"))
-        .env("XDG_DATA_HOME", xdg_root.join("data"));
+        .env("XDG_DATA_HOME", xdg_root.join("data"))
+        .env("XDG_CACHE_HOME", xdg_root.join("cache"));
     command
 }
 
@@ -73,7 +74,8 @@ pub fn merry_without_openai_env_and_xdg(temp: &tempfile::TempDir) -> Command {
     command
         .env("XDG_CONFIG_HOME", temp.path().join("config"))
         .env("XDG_STATE_HOME", temp.path().join("state"))
-        .env("XDG_DATA_HOME", temp.path().join("data"));
+        .env("XDG_DATA_HOME", temp.path().join("data"))
+        .env("XDG_CACHE_HOME", temp.path().join("cache"));
     command
 }
 

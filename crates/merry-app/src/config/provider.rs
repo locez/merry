@@ -202,10 +202,11 @@ impl MerryConfig {
             provider.reasoning_effort.as_deref(),
         )?;
         let protocol = provider.protocol.unwrap_or_default();
+        let providers_dir = self.paths.managed_config_dir();
         let effective = match kind {
             "openai-compatible" => {
                 let api_key_file =
-                    resolve_api_key_file_path(alias, provider, &self.providers_dir, &self.home)?;
+                    resolve_api_key_file_path(alias, provider, &providers_dir, self.paths.home())?;
                 EffectiveProviderConfig::OpenAiCompatible(EffectiveOpenAiProviderConfig {
                     model: None,
                     reasoning_effort,
@@ -218,7 +219,7 @@ impl MerryConfig {
             }
             "anthropic" => {
                 let api_key_file =
-                    resolve_api_key_file_path(alias, provider, &self.providers_dir, &self.home)?;
+                    resolve_api_key_file_path(alias, provider, &providers_dir, self.paths.home())?;
                 EffectiveProviderConfig::Anthropic(EffectiveAnthropicProviderConfig {
                     alias: alias.to_owned(),
                     reasoning_effort,
@@ -236,7 +237,7 @@ impl MerryConfig {
                     reasoning_effort,
                     service_tier: None,
                     base_url: provider.base_url.clone(),
-                    providers_dir: self.providers_dir.clone(),
+                    providers_dir,
                 })
             }
             other => {
@@ -265,7 +266,7 @@ impl MerryConfig {
     fn missing_provider_error(&self, alias: &str) -> ConfigError {
         ConfigError::Invalid(format!(
             "provider {alias:?} is not configured in {} (add it in Merry Settings or edit that file directly)",
-            self.providers_dir.join("providers.toml").display()
+            self.paths.managed_providers_file().display()
         ))
     }
 

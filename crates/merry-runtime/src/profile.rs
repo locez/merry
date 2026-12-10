@@ -62,9 +62,10 @@ pub enum PathAccessRuleSource {
     TrustedGlobalConfig,
     /// Product-owned credentials and state unavailable to actions.
     ProductPrivate,
-    /// Product-owned read-only state (such as `$XDG_STATE_HOME/merry`,
-    /// including session journals, input history, and logs) that remains
-    /// readable for history review while staying strictly non-writable.
+    /// Product-owned read-only directories (such as `$XDG_CONFIG_HOME/merry`,
+    /// `$XDG_DATA_HOME/merry/{sessions,input-history,settings}`, and
+    /// `$XDG_STATE_HOME/merry/logs`) that remain readable for history review
+    /// while staying strictly non-writable.
     ProductReadOnly,
     /// Merry's own non-secret configuration and skill directories.
     ///
@@ -79,7 +80,7 @@ pub enum PathAccessRuleSource {
     /// Rule materialized from the current permission admission result.
     PermissionReview,
     /// Rule loaded from the user's per-workspace saved permission store
-    /// (`$XDG_STATE_HOME/merry/workspace-permissions.json`).
+    /// (`$XDG_DATA_HOME/merry/settings/workspace-permissions.json`).
     ///
     /// Lower trust than global `config.toml` hard ceilings and built-in
     /// product protections, so it can never bypass `TrustedGlobalConfig`

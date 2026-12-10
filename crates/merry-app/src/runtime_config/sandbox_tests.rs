@@ -48,9 +48,10 @@ async fn product_private_paths_are_not_inherited_as_task_grants() {
     let custom_skills = fixture.path().join("custom-skills");
     fs::create_dir_all(paths.config_dir().join("skills")).unwrap();
     fs::create_dir_all(&custom_skills).unwrap();
-    fs::create_dir_all(paths.state_dir().join("sessions/s1")).unwrap();
-    fs::create_dir_all(paths.state_dir().join("input-history")).unwrap();
-    fs::create_dir_all(paths.state_dir().join("logs")).unwrap();
+    fs::create_dir_all(paths.sessions_dir().join("s1")).unwrap();
+    fs::create_dir_all(paths.input_history_dir()).unwrap();
+    fs::create_dir_all(paths.settings_dir()).unwrap();
+    fs::create_dir_all(paths.logs_dir()).unwrap();
     fs::create_dir_all(paths.managed_secrets_dir()).unwrap();
     let workspace = fixture.path().join("workspace");
     fs::create_dir(&workspace).unwrap();
@@ -63,10 +64,10 @@ async fn product_private_paths_are_not_inherited_as_task_grants() {
     fs::write(&default_skill, "default skill fixture").unwrap();
     let custom_skill = custom_skills.join("custom.md");
     fs::write(&custom_skill, "custom skill fixture").unwrap();
-    let state_journal = paths.state_dir().join("sessions/s1/journal.jsonl");
-    let state_input_history = paths.state_dir().join("input-history/workspace.jsonl");
-    let state_log = paths.state_dir().join("logs/merry.jsonl");
-    let state_trust = paths.state_dir().join("workspace-trust.json");
+    let state_journal = paths.sessions_dir().join("s1/journal.jsonl");
+    let state_input_history = paths.input_history_dir().join("workspace.jsonl");
+    let state_log = paths.default_log_file().to_path_buf();
+    let state_trust = paths.workspace_trust_file();
     fs::write(&state_journal, "{\"event\":\"started\"}\n").unwrap();
     fs::write(&state_input_history, "\"previous prompt\"\n").unwrap();
     fs::write(&state_log, "{\"level\":\"INFO\"}\n").unwrap();
@@ -174,10 +175,14 @@ api_key_file = "secrets/test.key"
     );
     assert!(!paths.config_dir().join("agent-note.toml").exists());
 
-    // Merry's state directory is readable (including directory listings and
-    // history files) while staying strictly non-writable.
-    let list_state = ProcessActionIntent::new(
-        vec!["/bin/ls".into(), paths.state_dir().to_str().unwrap().into()],
+    // Merry's non-secret data subtrees (`sessions/`, `input-history/`,
+    // `settings/`) and `logs/` are readable while staying strictly
+    // non-writable.
+    let list_sessions = ProcessActionIntent::new(
+        vec![
+            "/bin/ls".into(),
+            paths.sessions_dir().to_str().unwrap().into(),
+        ],
         None,
         ProcessEnvPolicy::empty(),
         None,
@@ -187,18 +192,11 @@ api_key_file = "secrets/test.key"
     .unwrap();
     let list_output = session
         .runner()
-        .run(list_state, ProcessRunnerContext::new(Default::default()))
+        .run(list_sessions, ProcessRunnerContext::new(Default::default()))
         .await
         .unwrap();
     assert_eq!(list_output.status().exit_code(), Some(0), "{list_output:?}");
-    assert!(
-        list_output.stdout_text().contains("sessions"),
-        "{list_output:?}"
-    );
-    assert!(
-        list_output.stdout_text().contains("logs"),
-        "{list_output:?}"
-    );
+    assert!(list_output.stdout_text().contains("s1"), "{list_output:?}");
 
     for (path, expected) in [
         (state_journal.clone(), "{\"event\":\"started\"}\n"),
@@ -223,7 +221,12 @@ api_key_file = "secrets/test.key"
         assert_eq!(output.stdout_text(), expected, "{output:?}");
     }
 
-    for readonly_target in [state_trust.clone(), paths.state_dir().join("tampered.txt")] {
+    for readonly_target in [
+        state_trust.clone(),
+        paths.settings_dir().join("tampered.txt"),
+        paths.sessions_dir().join("tampered.txt"),
+        paths.logs_dir().join("tampered.txt"),
+    ] {
         let write_state = ProcessActionIntent::new(
             vec![
                 "/bin/sh".into(),
@@ -250,7 +253,38 @@ api_key_file = "secrets/test.key"
         fs::read_to_string(&state_trust).unwrap(),
         "{\"trusted\":true}\n"
     );
-    assert!(!paths.state_dir().join("tampered.txt").exists());
+    assert!(!paths.settings_dir().join("tampered.txt").exists());
+    assert!(!paths.sessions_dir().join("tampered.txt").exists());
+    assert!(!paths.logs_dir().join("tampered.txt").exists());
+
+    // The `$XDG_DATA_HOME/merry` root itself must not be listable so sibling
+    // `providers/` credentials are never exposed under Landlock.
+    let list_data_root = ProcessActionIntent::new(
+        vec!["/bin/ls".into(), paths.data_dir().to_str().unwrap().into()],
+        None,
+        ProcessEnvPolicy::empty(),
+        None,
+        1024,
+        1024,
+    )
+    .unwrap();
+    let list_data_output = session
+        .runner()
+        .run(
+            list_data_root,
+            ProcessRunnerContext::new(Default::default()),
+        )
+        .await
+        .unwrap();
+    assert_ne!(
+        list_data_output.status().exit_code(),
+        Some(0),
+        "{list_data_output:?}"
+    );
+    assert!(
+        !list_data_output.stdout_text().contains("providers"),
+        "{list_data_output:?}"
+    );
 
     // Managed provider credentials remain strictly unreadable and unwritable.
     for path in [paths.managed_providers_file(), credential.clone()] {

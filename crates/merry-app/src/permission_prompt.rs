@@ -78,7 +78,7 @@ pub enum PermissionOptionAction {
     AllowOnce,
     /// Approve and retain eligible capabilities for the remainder of the session.
     AllowSession,
-    /// Approve and persist eligible capabilities to `$XDG_STATE_HOME/merry/workspace-permissions.json`.
+    /// Approve and persist eligible capabilities to `$XDG_DATA_HOME/merry/settings/workspace-permissions.json`.
     AllowWorkspace,
     /// Deny this action and notify the working model.
     Deny,

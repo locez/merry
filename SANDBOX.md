@@ -56,15 +56,17 @@ read-only.
 The rest of the home directory can be traversed so those granted paths can be
 opened. It is not listed or read. Merry's config directory
 (`$XDG_CONFIG_HOME/merry`, defaulting to `~/.config/merry` on Linux/macOS and
-`%APPDATA%\merry` on Windows — containing `config.toml`) and runtime state
-directory (`$XDG_STATE_HOME/merry`, defaulting to `~/.local/state/merry` on
-Linux/macOS and `%LOCALAPPDATA%\merry` on Windows — including `sessions/`,
-`input-history/`, and `logs/`) are readable by default in both the process
+`%APPDATA%\merry` on Windows — containing `config.toml`), its non-secret data
+subtrees under `$XDG_DATA_HOME/merry` (`sessions/`, `input-history/`, and
+`settings/`, containing `tui-preferences.toml`, `workspace-trust.json`, and
+`workspace-permissions.json`), and its log directory
+(`$XDG_STATE_HOME/merry/logs`) are readable by default in both the process
 sandbox and `read_file` so Merry can inspect its configuration and review its
 own history, while remaining non-writable by default so ordinary actions cannot
 tamper with `config.toml`, live session journals, locks, `workspace-trust.json`,
-or `tui-preferences.toml` (configured `[skills] roots` under the config
-directory stay writable via deeper allow rules). A process action may still
+`workspace-permissions.json`, or `tui-preferences.toml` (configured
+`[skills] roots` under the config directory stay writable via deeper allow
+rules). A process action may still
 request direct write access on a specific read-only config/state path for
 permission review: if approved, that write grant applies only to that single
 action (never retained across the session); requesting a broader parent
@@ -76,8 +78,8 @@ credentials under `$XDG_DATA_HOME/merry/providers` (default
 `~/.local/share/merry/providers` on Linux/macOS and
 `%LOCALAPPDATA%\merry\providers` on Windows) stay excluded from the default
 sandbox baseline. Merry's built-in protections (`providers/`,
-`MERRY_API_KEY_FILE`, and sandboxed writes to `config.toml` / `state/`) never
-hard-lock the user out: direct access routes through permission review
+`MERRY_API_KEY_FILE`, and sandboxed writes to `config.toml` / read-only data
+and log directories) never hard-lock the user out: direct access routes through
 (single-action `Once`, defaulting to `Deny` in interactive UIs) so the user
 always has the final choice, while explicit user-configured restrictions in
 `config.toml` (`network = "deny"`, `ssh_agent = "deny"`, `readonly_paths` write
@@ -163,8 +165,9 @@ closes Merry without opening the directory. `/tmp`, toolchains, the Cargo
 registry, and the cache stay available either way. Network is not part of
 this question.
 
-A saved choice lives in `$XDG_STATE_HOME/merry/workspace-trust.json`, which
-defaults to `~/.local/state/merry/workspace-trust.json`. Opening the same
+A saved choice lives in `$XDG_DATA_HOME/merry/settings/workspace-trust.json`,
+which defaults to `~/.local/share/merry/settings/workspace-trust.json`. Opening
+the same
 directory again reuses it. Inside a Git checkout the saved directory
 is the repository root, so a later launch from a subdirectory does not ask
 again and commands run with that root as the workspace. `--trust-workspace yes`
