@@ -9,33 +9,41 @@ use std::path::PathBuf;
 
 #[test]
 fn session_store_default_sessions_dir_uses_xdg_data_home_when_present() {
-    let root = sessions_dir_from_env(
-        Some(OsStr::new("/tmp/merry-data")),
-        Some(OsStr::new("/home/test")),
-    )
-    .expect("xdg data root resolves");
+    let (xdg_data, home) = if cfg!(windows) {
+        (r"D:\merry-data", r"C:\Users\test")
+    } else {
+        ("/tmp/merry-data", "/home/test")
+    };
+    let root = sessions_dir_from_env(Some(OsStr::new(xdg_data)), Some(OsStr::new(home)))
+        .expect("xdg data root resolves");
 
-    assert_eq!(
-        root,
-        PathBuf::from("/tmp/merry-data")
-            .join("merry")
-            .join("sessions")
-    );
+    assert_eq!(root, PathBuf::from(xdg_data).join("merry").join("sessions"));
 }
 
 #[test]
-fn session_store_default_sessions_dir_falls_back_to_local_share_home() {
-    let expected = PathBuf::from("/home/test").join(".local/share/merry/sessions");
+fn session_store_default_sessions_dir_falls_back_to_platform_data_home() {
+    let (home, expected) = if cfg!(windows) {
+        (
+            r"C:\Users\test",
+            PathBuf::from(r"C:\Users\test")
+                .join("AppData")
+                .join("Local")
+                .join("merry")
+                .join("sessions"),
+        )
+    } else {
+        (
+            "/home/test",
+            PathBuf::from("/home/test").join(".local/share/merry/sessions"),
+        )
+    };
     assert_eq!(
-        sessions_dir_from_env(None, Some(OsStr::new("/home/test"))).expect("home fallback"),
+        sessions_dir_from_env(None, Some(OsStr::new(home))).expect("home fallback"),
         expected
     );
     assert_eq!(
-        sessions_dir_from_env(
-            Some(OsStr::new("relative/data")),
-            Some(OsStr::new("/home/test"))
-        )
-        .expect("relative xdg falls back to home"),
+        sessions_dir_from_env(Some(OsStr::new("relative/data")), Some(OsStr::new(home)))
+            .expect("relative xdg falls back to home"),
         expected
     );
 }
