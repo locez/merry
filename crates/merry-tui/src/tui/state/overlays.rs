@@ -26,8 +26,14 @@ impl TuiState {
         self.overlays.stack.last_mut()
     }
 
+    /// Every open overlay, top of the stack first.
+    pub(super) fn overlays_mut(&mut self) -> impl Iterator<Item = &mut Overlay> {
+        self.overlays.stack.iter_mut().rev()
+    }
+
     fn open_root_overlay(&mut self, overlay: Overlay) {
         self.completion_menu = None;
+        self.revert_settings_choice();
         self.overlays.stack.clear();
         self.overlays.stack.push(overlay);
     }
@@ -269,6 +275,7 @@ impl TuiState {
             self.overlays.stack.last(),
             Some(Overlay::Settings(_) | Overlay::CommandPalette(_))
         ) {
+            self.revert_settings_choice();
             self.overlays.stack.clear();
         }
         self.push_overlay(Overlay::ProviderManager(Box::new(manager)));
@@ -558,10 +565,14 @@ impl TuiState {
     }
 
     pub(crate) fn close_overlay(&mut self) {
+        self.revert_settings_choice();
         self.overlays.stack.clear();
     }
 
     pub(crate) fn back_overlay(&mut self) {
+        if matches!(self.overlay(), Some(Overlay::Settings(_))) {
+            self.revert_settings_choice();
+        }
         let _ = self.overlays.stack.pop();
     }
 

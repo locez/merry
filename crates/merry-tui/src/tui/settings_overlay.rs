@@ -5,7 +5,7 @@ mod items;
 pub(crate) use items::{SettingItem, SettingsCategory};
 
 use super::{
-    input::TextInput, keymap::KeyAction, overlay::OverlayKeyResult,
+    input::TextInput, keymap::KeyAction, overlay::OverlayKeyResult, preferences::TuiPreferences,
     provider_overlay::ProviderOverlayAction,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -30,23 +30,47 @@ pub(crate) struct SettingsInlineEditor {
     pub(crate) input: TextInput,
 }
 
-/// One selectable option in the narrow-screen Level-3 choice submenu.
+/// One selectable option in a Settings option list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SettingChoice {
     pub(crate) label: String,
     pub(crate) current: bool,
 }
 
-/// Level-3 option picker opened from a multi-choice setting in compact drill-down mode.
+/// Option list opened with Enter on a multi-choice setting. Moving the selection previews the
+/// option live; Enter keeps it and Esc (or closing Settings) restores the snapshot taken when
+/// the list opened.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SettingsChoiceMenu {
     item: SettingItem,
     choices: Vec<SettingChoice>,
     selected: usize,
+    original_preferences: TuiPreferences,
+    original_role: String,
+}
+
+/// Values to restore when a choice list is cancelled.
+pub(crate) struct ChoiceMenuSnapshot {
+    pub(crate) preferences: TuiPreferences,
+    pub(crate) role: String,
+}
+
+/// A choice list that was just closed: what was highlighted and what to restore.
+pub(crate) struct ClosedChoiceMenu {
+    pub(crate) item: SettingItem,
+    pub(crate) index: usize,
+    /// The highlighted option is the one that was active when the list opened.
+    pub(crate) selects_original: bool,
+    pub(crate) snapshot: ChoiceMenuSnapshot,
 }
 
 impl SettingsChoiceMenu {
-    pub(crate) fn new(item: SettingItem, choices: Vec<SettingChoice>) -> Self {
+    fn new(
+        item: SettingItem,
+        choices: Vec<SettingChoice>,
+        original_preferences: TuiPreferences,
+        original_role: String,
+    ) -> Self {
         let selected = choices
             .iter()
             .position(|choice| choice.current)
@@ -55,6 +79,8 @@ impl SettingsChoiceMenu {
             item,
             choices,
             selected,
+            original_preferences,
+            original_role,
         }
     }
 
@@ -74,6 +100,19 @@ impl SettingsChoiceMenu {
         if !self.choices.is_empty() {
             self.selected = index.min(self.choices.len() - 1);
         }
+    }
+
+    /// Whether `index` is the option that was active when the list opened. Choosing it must
+    /// restore the snapshot rather than re-apply it: re-applying a provider option rewrites its
+    /// paired model and would clobber a custom model override.
+    fn is_original(&self, index: usize) -> bool {
+        self.choices.get(index).is_some_and(|choice| choice.current)
+    }
+
+    /// The values from when the list opened, if `index` is the originally active option.
+    pub(crate) fn original_snapshot(&self, index: usize) -> Option<(&TuiPreferences, &str)> {
+        self.is_original(index)
+            .then_some((&self.original_preferences, self.original_role.as_str()))
     }
 }
 
@@ -117,13 +156,7 @@ impl SettingsOverlay {
     }
 
     pub(crate) fn set_compact(&mut self, compact: bool) {
-        if self.compact == compact {
-            return;
-        }
         self.compact = compact;
-        if !compact {
-            self.choice_menu = None;
-        }
     }
 
     pub(crate) fn category(&self) -> SettingsCategory {
@@ -154,12 +187,36 @@ impl SettingsOverlay {
         self.choice_menu.as_mut()
     }
 
-    pub(crate) fn open_choice_menu(&mut self, item: SettingItem, choices: Vec<SettingChoice>) {
+    pub(crate) fn open_choice_menu(
+        &mut self,
+        item: SettingItem,
+        choices: Vec<SettingChoice>,
+        original_preferences: TuiPreferences,
+    ) {
         if choices.is_empty() {
             return;
         }
-        self.choice_menu = Some(SettingsChoiceMenu::new(item, choices));
+        self.choice_menu = Some(SettingsChoiceMenu::new(
+            item,
+            choices,
+            original_preferences,
+            self.selected_role.clone(),
+        ));
         self.notice = None;
+    }
+
+    /// Closes the choice list, returning its selection and the values to restore on cancel.
+    pub(crate) fn take_choice_menu(&mut self) -> Option<ClosedChoiceMenu> {
+        let menu = self.choice_menu.take()?;
+        Some(ClosedChoiceMenu {
+            item: menu.item,
+            index: menu.selected,
+            selects_original: menu.is_original(menu.selected),
+            snapshot: ChoiceMenuSnapshot {
+                preferences: menu.original_preferences,
+                role: menu.original_role,
+            },
+        })
     }
 
     pub(crate) fn capturing_shortcut(&self) -> Option<KeyAction> {
@@ -252,6 +309,19 @@ impl SettingsOverlay {
         self.inline_editor.is_some()
     }
 
+    fn enter_result(item: SettingItem) -> OverlayKeyResult {
+        match item {
+            item if item.opens_inline_editor() => OverlayKeyResult::BeginSettingEdit(item),
+            item if item.opens_model_picker() => OverlayKeyResult::PickSettingModel(item),
+            item if item.opens_reasoning_picker() => OverlayKeyResult::PickSettingReasoning(item),
+            SettingItem::ActiveProvider | SettingItem::ManageProviders => {
+                OverlayKeyResult::Provider(ProviderOverlayAction::OpenProviderManager)
+            }
+            item if item.is_toggle() => OverlayKeyResult::ToggleSetting(item),
+            item => OverlayKeyResult::OpenSettingChoices(item),
+        }
+    }
+
     pub(crate) fn notice(&self) -> Option<&str> {
         self.notice.as_deref()
     }
@@ -307,28 +377,24 @@ impl SettingsOverlay {
         }
 
         if let Some(menu) = self.choice_menu.as_mut() {
+            let last = menu.choices.len().saturating_sub(1);
+            let previous = menu.selected;
+            menu.selected = match key.code {
+                KeyCode::Down => (menu.selected + 1).min(last),
+                KeyCode::Up => menu.selected.saturating_sub(1),
+                KeyCode::Home | KeyCode::PageUp => 0,
+                KeyCode::End | KeyCode::PageDown => last,
+                _ => menu.selected,
+            };
             return match key.code {
                 KeyCode::Esc | KeyCode::Left | KeyCode::Backspace => {
-                    self.choice_menu = None;
-                    OverlayKeyResult::Consumed
+                    OverlayKeyResult::CancelSettingChoice
                 }
-                KeyCode::Down => {
-                    let count = menu.choices.len();
-                    if count > 0 {
-                        menu.selected = (menu.selected + 1).min(count - 1);
-                    }
-                    OverlayKeyResult::Consumed
-                }
-                KeyCode::Up => {
-                    menu.selected = menu.selected.saturating_sub(1);
-                    OverlayKeyResult::Consumed
-                }
-                KeyCode::Enter => {
-                    let item = menu.item;
-                    let index = menu.selected;
-                    self.choice_menu = None;
-                    OverlayKeyResult::SelectSettingChoice { item, index }
-                }
+                KeyCode::Enter | KeyCode::Char(' ') => OverlayKeyResult::CommitSettingChoice,
+                _ if menu.selected != previous => OverlayKeyResult::PreviewSettingChoice {
+                    item: menu.item,
+                    index: menu.selected,
+                },
                 _ => OverlayKeyResult::Consumed,
             };
         }
@@ -474,19 +540,11 @@ impl SettingsOverlay {
                     self.notice = None;
                     OverlayKeyResult::Consumed
                 }
-                item if item.opens_inline_editor() => OverlayKeyResult::BeginSettingEdit(item),
-                item if item.opens_model_picker() => OverlayKeyResult::PickSettingModel(item),
-                item if item.opens_reasoning_picker() => {
-                    OverlayKeyResult::PickSettingReasoning(item)
-                }
-                SettingItem::ActiveProvider | SettingItem::ManageProviders => {
-                    OverlayKeyResult::Provider(ProviderOverlayAction::OpenProviderManager)
-                }
-                item if self.compact && item.opens_choice_menu() => {
-                    OverlayKeyResult::OpenSettingChoices(item)
-                }
-                item => OverlayKeyResult::AdjustSetting(item, SettingDirection::Next),
+                item => Self::enter_result(item),
             },
+            KeyCode::Char(' ') if selected_item.is_toggle() => {
+                OverlayKeyResult::ToggleSetting(selected_item)
+            }
             _ => OverlayKeyResult::Consumed,
         }
     }

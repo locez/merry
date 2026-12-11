@@ -1,4 +1,4 @@
-//! Compact/mobile 3-level drill-down renderers for the Settings Workbench.
+//! Compact/mobile 3-level drill-down renderers and the shared option list for Settings.
 
 use crate::tui::{
     click_target::truncate_columns,
@@ -145,7 +145,7 @@ pub(super) fn render_compact_categories(
     frame.render_widget(Paragraph::new(lines).style(surface), area);
 }
 
-pub(super) fn render_compact_choice_menu(
+pub(super) fn render_choice_menu(
     frame: &mut Frame<'_>,
     state: &TuiState,
     menu: &SettingsChoiceMenu,

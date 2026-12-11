@@ -502,6 +502,13 @@ fn overlay_key_effect(result: OverlayKeyResult, state: &mut TuiState) -> Control
                 ControllerEffect::None
             }
         }
+        OverlayKeyResult::ToggleSetting(item) => {
+            if state.toggle_setting(item) {
+                preferences_effect(item, state.preferences().clone())
+            } else {
+                ControllerEffect::None
+            }
+        }
         OverlayKeyResult::ResetSetting(item) => {
             if state.reset_setting(item) {
                 preferences_effect(item, state.preferences().clone())
@@ -547,12 +554,17 @@ fn overlay_key_effect(result: OverlayKeyResult, state: &mut TuiState) -> Control
                 ControllerEffect::None
             }
         }
-        OverlayKeyResult::SelectSettingChoice { item, index } => {
-            if state.apply_setting_choice(item, index) {
-                preferences_effect(item, state.preferences().clone())
-            } else {
-                ControllerEffect::None
-            }
+        OverlayKeyResult::PreviewSettingChoice { item, index } => {
+            state.preview_setting_choice(item, index);
+            ControllerEffect::None
+        }
+        OverlayKeyResult::CommitSettingChoice => match state.commit_settings_choice() {
+            Some(item) => preferences_effect(item, state.preferences().clone()),
+            None => ControllerEffect::None,
+        },
+        OverlayKeyResult::CancelSettingChoice => {
+            state.cancel_settings_choice();
+            ControllerEffect::None
         }
         OverlayKeyResult::CaptureShortcut { action, key } => {
             if state.apply_shortcut_capture(action, key) {

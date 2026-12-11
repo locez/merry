@@ -322,6 +322,8 @@ pub(crate) enum OverlayKeyResult {
     SetReasoning(Option<String>),
     OpenSetting(SettingItem),
     AdjustSetting(SettingItem, SettingDirection),
+    /// Enter/Space on an on/off setting: flip it and persist.
+    ToggleSetting(SettingItem),
     ResetSetting(SettingItem),
     BeginSettingEdit(SettingItem),
     CommitSettingEdit {
@@ -331,10 +333,15 @@ pub(crate) enum OverlayKeyResult {
     PickSettingModel(SettingItem),
     PickSettingReasoning(SettingItem),
     OpenSettingChoices(SettingItem),
-    SelectSettingChoice {
+    /// Selection moved inside a choice list: apply the option live without persisting it.
+    PreviewSettingChoice {
         item: SettingItem,
         index: usize,
     },
+    /// Enter inside a choice list: keep the selected option and persist it.
+    CommitSettingChoice,
+    /// Esc inside a choice list: restore the value from before the list opened.
+    CancelSettingChoice,
     CaptureShortcut {
         action: super::keymap::KeyAction,
         key: KeyEvent,

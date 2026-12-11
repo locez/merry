@@ -3,7 +3,7 @@
 mod compact;
 
 use compact::{
-    render_compact_back_bar, render_compact_categories, render_compact_choice_menu,
+    render_choice_menu, render_compact_back_bar, render_compact_categories,
     split_compact_back_header,
 };
 
@@ -140,9 +140,12 @@ pub(super) fn render_settings(frame: &mut Frame<'_>, state: &TuiState, settings:
     if layout.two_column {
         render_categories_rail(frame, state, settings, layout.categories_pane);
         render_vertical_divider(frame, state, layout.divider);
-        render_items_pane(frame, state, settings, layout.items_pane, true);
+        match settings.choice_menu() {
+            Some(choice_menu) => render_choice_menu(frame, state, choice_menu, layout.items_pane),
+            None => render_items_pane(frame, state, settings, layout.items_pane, true),
+        }
     } else if let Some(choice_menu) = settings.choice_menu() {
-        render_compact_choice_menu(frame, state, choice_menu, layout.items_pane);
+        render_choice_menu(frame, state, choice_menu, layout.items_pane);
     } else if settings.focus() == SettingsFocus::Categories {
         render_compact_categories(frame, state, settings, layout.categories_pane);
     } else {
@@ -336,12 +339,7 @@ fn render_items_pane(
 
         if stacked {
             let width = usize::from(area.width);
-            let show_chevron = item.opens_choice_menu()
-                || item.opens_model_picker()
-                || item.opens_reasoning_picker()
-                || item.opens_inline_editor()
-                || item.is_action_only()
-                || item == SettingItem::ActiveProvider;
+            let show_chevron = !item.is_toggle() && !matches!(item, SettingItem::Shortcut(_));
             let label_budget = width
                 .saturating_sub(if show_chevron { 5 } else { 3 })
                 .max(1);
@@ -484,26 +482,63 @@ fn setting_value_color(state: &TuiState, item: SettingItem) -> SemanticColor {
     }
 }
 
-fn footer_hint_prefix(two_column: bool, settings: &SettingsOverlay) -> &'static str {
-    if two_column {
-        if settings.focus() == SettingsFocus::Items {
-            if settings.category() == SettingsCategory::Shortcuts {
-                "↑↓ Move   Enter Rebind   Tab Categories   Esc Back   "
-            } else {
-                "↑↓ Move   ←→ Change   Enter Edit   Tab Categories   Esc Back   "
-            }
-        } else {
-            "↑↓ Move   ←→ Change   Enter Edit   Tab Categories   Esc Close   "
-        }
+/// Footer key hints as `(key, label)` pairs, plus the gap placed between hints and chips.
+fn footer_hints(
+    two_column: bool,
+    settings: &SettingsOverlay,
+) -> (Vec<(&'static str, &'static str)>, &'static str) {
+    let gap = if two_column { "   " } else { "  " };
+    let hints = if settings.is_capturing_shortcut() {
+        vec![("Key combo", "Bind"), ("Esc", "Cancel")]
     } else if settings.choice_menu().is_some() {
-        "↑↓ Move  Enter Select  Esc Back"
+        vec![("↑↓", "Preview"), ("Enter", "Save"), ("Esc", "Cancel")]
     } else if settings.focus() == SettingsFocus::Categories {
-        "↑↓ Move  Enter Open  Esc Close"
-    } else if settings.category() == SettingsCategory::Shortcuts {
-        "Enter Rebind  Esc Back  "
+        vec![("↑↓", "Move"), ("Enter", "Open"), ("Esc", "Close")]
     } else {
-        "Enter Open  Esc Back  "
-    }
+        let mut hints = Vec::with_capacity(5);
+        if two_column {
+            hints.push(("↑↓", "Move"));
+        }
+        let selected = settings.selected_item();
+        if two_column && selected.is_some_and(SettingItem::adjusts_with_arrows) {
+            hints.push(("←→", "Change"));
+        }
+        if let Some(label) = enter_hint(settings, selected) {
+            hints.push(("Enter", label));
+        }
+        if two_column {
+            hints.push(("Tab", "Categories"));
+        }
+        hints.push(("Esc", "Back"));
+        hints
+    };
+    (hints, gap)
+}
+
+/// What Enter does on the selected row, for the footer hint.
+fn enter_hint(settings: &SettingsOverlay, selected: Option<SettingItem>) -> Option<&'static str> {
+    let Some(item) = selected else {
+        // Managed permission rows: Enter runs actions such as trusting the workspace.
+        return settings.selected_permission_entry_index().map(|_| "Select");
+    };
+    Some(match item {
+        SettingItem::Shortcut(_) => "Rebind",
+        item if item.is_toggle() => "Toggle",
+        item if item.opens_inline_editor() => "Edit",
+        item if item.is_action_only() || item == SettingItem::ActiveProvider => "Open",
+        _ => "Choose",
+    })
+}
+
+/// Column where the footer chip starts: every hint plus the trailing gap.
+fn footer_chip_offset(two_column: bool, settings: &SettingsOverlay) -> usize {
+    let (hints, gap) = footer_hints(two_column, settings);
+    hints
+        .into_iter()
+        .map(|(key, label)| {
+            UnicodeWidthStr::width(key) + 1 + UnicodeWidthStr::width(label) + gap.len()
+        })
+        .sum()
 }
 
 fn render_footer(
@@ -590,234 +625,28 @@ fn render_footer(
         lines.push(info);
     }
 
-    let can_reset = !settings.is_capturing_shortcut()
-        && settings.choice_menu().is_none()
+    let idle = !settings.is_capturing_shortcut() && settings.choice_menu().is_none();
+    let can_reset = idle
         && settings.focus() == SettingsFocus::Items
         && selected.is_some_and(|item| state.is_setting_overridden(item));
-    let can_revoke_managed = !settings.is_capturing_shortcut()
-        && settings.choice_menu().is_none()
-        && settings.focus() == SettingsFocus::Items
-        && selected_managed.is_some();
-    let mut hint_spans = if settings.is_capturing_shortcut() {
-        vec![
-            Span::styled(
-                "Key combo",
-                semantic_style(state, SemanticColor::Focus)
-                    .add_modifier(Modifier::BOLD)
-                    .patch(surface),
-            ),
-            Span::styled(
-                " Bind   ",
-                semantic_style(state, SemanticColor::Muted).patch(surface),
-            ),
-            Span::styled(
-                "Esc",
-                semantic_style(state, SemanticColor::Focus)
-                    .add_modifier(Modifier::BOLD)
-                    .patch(surface),
-            ),
-            Span::styled(
-                " Cancel",
-                semantic_style(state, SemanticColor::Muted).patch(surface),
-            ),
-        ]
-    } else if settings.choice_menu().is_some() {
-        vec![
-            Span::styled(
-                "↑↓",
-                semantic_style(state, SemanticColor::Focus)
-                    .add_modifier(Modifier::BOLD)
-                    .patch(surface),
-            ),
-            Span::styled(
-                " Move  ",
-                semantic_style(state, SemanticColor::Muted).patch(surface),
-            ),
-            Span::styled(
-                "Enter",
-                semantic_style(state, SemanticColor::Focus)
-                    .add_modifier(Modifier::BOLD)
-                    .patch(surface),
-            ),
-            Span::styled(
-                " Select  ",
-                semantic_style(state, SemanticColor::Muted).patch(surface),
-            ),
-            Span::styled(
-                "Esc",
-                semantic_style(state, SemanticColor::Focus)
-                    .add_modifier(Modifier::BOLD)
-                    .patch(surface),
-            ),
-            Span::styled(
-                " Back",
-                semantic_style(state, SemanticColor::Muted).patch(surface),
-            ),
-        ]
-    } else if settings.focus() == SettingsFocus::Categories {
-        let gap = if two_column { "   " } else { "  " };
-        vec![
-            Span::styled(
-                "↑↓",
-                semantic_style(state, SemanticColor::Focus)
-                    .add_modifier(Modifier::BOLD)
-                    .patch(surface),
-            ),
-            Span::styled(
-                format!(" Move{gap}"),
-                semantic_style(state, SemanticColor::Muted).patch(surface),
-            ),
-            Span::styled(
-                "Enter",
-                semantic_style(state, SemanticColor::Focus)
-                    .add_modifier(Modifier::BOLD)
-                    .patch(surface),
-            ),
-            Span::styled(
-                format!(" Open{gap}"),
-                semantic_style(state, SemanticColor::Muted).patch(surface),
-            ),
-            Span::styled(
-                "Esc",
-                semantic_style(state, SemanticColor::Focus)
-                    .add_modifier(Modifier::BOLD)
-                    .patch(surface),
-            ),
-            Span::styled(
-                " Close",
-                semantic_style(state, SemanticColor::Muted).patch(surface),
-            ),
-        ]
-    } else if two_column {
-        if settings.category() == SettingsCategory::Shortcuts {
-            vec![
-                Span::styled(
-                    "↑↓",
-                    semantic_style(state, SemanticColor::Focus)
-                        .add_modifier(Modifier::BOLD)
-                        .patch(surface),
-                ),
-                Span::styled(
-                    " Move   ",
-                    semantic_style(state, SemanticColor::Muted).patch(surface),
-                ),
-                Span::styled(
-                    "Enter",
-                    semantic_style(state, SemanticColor::Focus)
-                        .add_modifier(Modifier::BOLD)
-                        .patch(surface),
-                ),
-                Span::styled(
-                    " Rebind   ",
-                    semantic_style(state, SemanticColor::Muted).patch(surface),
-                ),
-                Span::styled(
-                    "Tab",
-                    semantic_style(state, SemanticColor::Focus)
-                        .add_modifier(Modifier::BOLD)
-                        .patch(surface),
-                ),
-                Span::styled(
-                    " Categories   ",
-                    semantic_style(state, SemanticColor::Muted).patch(surface),
-                ),
-                Span::styled(
-                    "Esc",
-                    semantic_style(state, SemanticColor::Focus)
-                        .add_modifier(Modifier::BOLD)
-                        .patch(surface),
-                ),
-                Span::styled(
-                    " Back",
-                    semantic_style(state, SemanticColor::Muted).patch(surface),
-                ),
-            ]
-        } else {
-            vec![
-                Span::styled(
-                    "↑↓",
-                    semantic_style(state, SemanticColor::Focus)
-                        .add_modifier(Modifier::BOLD)
-                        .patch(surface),
-                ),
-                Span::styled(
-                    " Move   ",
-                    semantic_style(state, SemanticColor::Muted).patch(surface),
-                ),
-                Span::styled(
-                    "←→",
-                    semantic_style(state, SemanticColor::Focus)
-                        .add_modifier(Modifier::BOLD)
-                        .patch(surface),
-                ),
-                Span::styled(
-                    " Change   ",
-                    semantic_style(state, SemanticColor::Muted).patch(surface),
-                ),
-                Span::styled(
-                    "Enter",
-                    semantic_style(state, SemanticColor::Focus)
-                        .add_modifier(Modifier::BOLD)
-                        .patch(surface),
-                ),
-                Span::styled(
-                    " Edit   ",
-                    semantic_style(state, SemanticColor::Muted).patch(surface),
-                ),
-                Span::styled(
-                    "Tab",
-                    semantic_style(state, SemanticColor::Focus)
-                        .add_modifier(Modifier::BOLD)
-                        .patch(surface),
-                ),
-                Span::styled(
-                    " Categories   ",
-                    semantic_style(state, SemanticColor::Muted).patch(surface),
-                ),
-                Span::styled(
-                    "Esc",
-                    semantic_style(state, SemanticColor::Focus)
-                        .add_modifier(Modifier::BOLD)
-                        .patch(surface),
-                ),
-                Span::styled(
-                    " Back",
-                    semantic_style(state, SemanticColor::Muted).patch(surface),
-                ),
-            ]
+    let can_revoke_managed =
+        idle && settings.focus() == SettingsFocus::Items && selected_managed.is_some();
+    let (hints, gap) = footer_hints(two_column, settings);
+    let key_style = semantic_style(state, SemanticColor::Focus)
+        .add_modifier(Modifier::BOLD)
+        .patch(surface);
+    let label_style = semantic_style(state, SemanticColor::Muted).patch(surface);
+    let mut hint_spans = Vec::with_capacity(hints.len() * 3 + 2);
+    for (index, (key, label)) in hints.into_iter().enumerate() {
+        if index > 0 {
+            hint_spans.push(Span::styled(gap, surface));
         }
-    } else {
-        let enter_label = if settings.category() == SettingsCategory::Shortcuts {
-            " Rebind  "
-        } else {
-            " Open  "
-        };
-        vec![
-            Span::styled(
-                "Enter",
-                semantic_style(state, SemanticColor::Focus)
-                    .add_modifier(Modifier::BOLD)
-                    .patch(surface),
-            ),
-            Span::styled(
-                enter_label,
-                semantic_style(state, SemanticColor::Muted).patch(surface),
-            ),
-            Span::styled(
-                "Esc",
-                semantic_style(state, SemanticColor::Focus)
-                    .add_modifier(Modifier::BOLD)
-                    .patch(surface),
-            ),
-            Span::styled(
-                " Back",
-                semantic_style(state, SemanticColor::Muted).patch(surface),
-            ),
-        ]
-    };
+        hint_spans.push(Span::styled(key, key_style));
+        hint_spans.push(Span::styled(format!(" {label}"), label_style));
+    }
 
     if can_reset {
-        hint_spans.push(Span::styled(if two_column { "   " } else { "  " }, surface));
+        hint_spans.push(Span::styled(gap, surface));
         let mut chip_style =
             semantic_style(state, SemanticColor::Warning).add_modifier(Modifier::BOLD);
         if let Some(bg) = state.theme().bg_color(SemanticColor::ChipBackground) {
@@ -825,7 +654,7 @@ fn render_footer(
         }
         hint_spans.push(Span::styled("[r Reset]", chip_style));
     } else if can_revoke_managed && let Some(managed) = selected_managed.as_ref() {
-        hint_spans.push(Span::styled(if two_column { "   " } else { "  " }, surface));
+        hint_spans.push(Span::styled(gap, surface));
         let mut chip_style =
             semantic_style(state, SemanticColor::Error).add_modifier(Modifier::BOLD);
         if let Some(bg) = state.theme().bg_color(SemanticColor::ChipBackground) {
@@ -859,21 +688,8 @@ pub(crate) fn settings_pointer(
         return None;
     }
 
-    if layout.two_column {
-        if layout.categories_pane.contains(position) {
-            let local_y = usize::from(position.y.saturating_sub(layout.categories_pane.y));
-            if local_y >= 2 {
-                return SettingsCategory::ALL
-                    .get(local_y - 2)
-                    .copied()
-                    .map(SettingsPointer::Category);
-            }
-            return None;
-        }
-        if layout.items_pane.contains(position) {
-            return items_pane_pointer(state, settings, layout.items_pane, true, position);
-        }
-    } else if let Some(menu) = settings.choice_menu() {
+    if let Some(menu) = settings.choice_menu() {
+        // While an option list is open only the list itself (and Close) responds to clicks.
         let (back_bar, body) = split_compact_back_header(layout.items_pane);
         if back_bar.contains(position) && position.y == back_bar.y {
             return Some(SettingsPointer::Back);
@@ -887,6 +703,23 @@ pub(crate) fn settings_pointer(
                 .min(choices.len().saturating_sub(list_height));
             let index = scroll_offset + usize::from(position.y.saturating_sub(body.y));
             return (index < choices.len()).then_some(SettingsPointer::Choice(index));
+        }
+        return None;
+    }
+
+    if layout.two_column {
+        if layout.categories_pane.contains(position) {
+            let local_y = usize::from(position.y.saturating_sub(layout.categories_pane.y));
+            if local_y >= 2 {
+                return SettingsCategory::ALL
+                    .get(local_y - 2)
+                    .copied()
+                    .map(SettingsPointer::Category);
+            }
+            return None;
+        }
+        if layout.items_pane.contains(position) {
+            return items_pane_pointer(state, settings, layout.items_pane, true, position);
         }
     } else if settings.focus() == SettingsFocus::Categories {
         if layout.categories_pane.contains(position) {
@@ -924,11 +757,11 @@ pub(crate) fn settings_pointer(
             .y
             .saturating_add(if layout.footer.height >= 2 { 1 } else { 0 });
         if position.y == hints_row {
-            let prefix = footer_hint_prefix(layout.two_column, settings);
+            let chip_offset = footer_chip_offset(layout.two_column, settings);
             let chip_start = layout
                 .footer
                 .x
-                .saturating_add(u16::try_from(UnicodeWidthStr::width(prefix)).unwrap_or(0));
+                .saturating_add(u16::try_from(chip_offset).unwrap_or(0));
             if settings
                 .selected_item()
                 .is_some_and(|item| state.is_setting_overridden(item))
