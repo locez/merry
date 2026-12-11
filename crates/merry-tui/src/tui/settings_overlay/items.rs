@@ -472,31 +472,23 @@ impl SettingItem {
         )
     }
 
-    pub(crate) const fn opens_choice_menu(self) -> bool {
+    /// On/off settings: Enter or Space flips them instead of opening an option list.
+    pub(crate) const fn is_toggle(self) -> bool {
         matches!(
             self,
-            Self::CodeTheme
-                | Self::UiTheme
-                | Self::BrandMark
-                | Self::MouseScrollLines
-                | Self::CopyButtonPosition
-                | Self::ServiceTier
-                | Self::CompactionProvider
-                | Self::ApprovalReviewProvider
-                | Self::ContextStrategy
-                | Self::RetainedModelTurns
-                | Self::MaxThreads
-                | Self::SubagentLimitBehavior
-                | Self::MaxParallelToolCalls
-                | Self::SubagentDefaultProvider
-                | Self::SubagentRoleSelector
-                | Self::SubagentRoleProvider
-                | Self::SubagentRoleMaxTurns
-                | Self::SubagentRoleTimeout
-                | Self::PermissionSandbox
-                | Self::PermissionMode
-                | Self::PermissionAutoFallback
+            Self::TransparentBackground
+                | Self::Animations
+                | Self::HeaderItem(_)
+                | Self::ShowSuccessfulCommandOutput
+                | Self::AutoCompaction
+                | Self::Subagents
+                | Self::SubagentRoleEnabled
         )
+    }
+
+    /// Whether Left/Right step this setting's value in place.
+    pub(crate) const fn adjusts_with_arrows(self) -> bool {
+        !self.is_action_only() && !self.opens_model_picker() && !matches!(self, Self::Shortcut(_))
     }
 
     pub(crate) const fn is_action_only(self) -> bool {

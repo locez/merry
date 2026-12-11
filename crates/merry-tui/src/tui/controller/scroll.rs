@@ -2,7 +2,7 @@
 
 use crate::tui::{
     controller::{ControllerEffect, cockpit_rects},
-    overlay::Overlay,
+    overlay::{Overlay, OverlayKeyResult},
     state::TuiState,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -164,10 +164,15 @@ fn scroll_active_overlay(state: &mut TuiState, up: bool, lines: usize) -> bool {
         | Overlay::ModelPicker(_)
         | Overlay::ReasoningPicker(_) => {
             let key = if up { KeyCode::Up } else { KeyCode::Down };
-            let _ = overlay.handle_key_with_permission_count(
+            let result = overlay.handle_key_with_permission_count(
                 KeyEvent::new(key, KeyModifiers::NONE),
                 extra_permission_items,
             );
+            // Wheel moves inside a Settings option list must preview like arrow keys, or the
+            // highlighted option would drift from the live value.
+            if let OverlayKeyResult::PreviewSettingChoice { item, index } = result {
+                state.preview_setting_choice(item, index);
+            }
             true
         }
         _ => false,

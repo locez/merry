@@ -58,17 +58,6 @@ const MAX_PARALLEL_CHOICES: [Option<usize>; 10] = [
 ];
 
 impl TuiState {
-    pub(crate) fn open_settings_choice_menu(&mut self, item: SettingItem) -> bool {
-        let Some(choices) = self.settings_choices_for(item) else {
-            return false;
-        };
-        if let Some(Overlay::Settings(settings)) = self.overlay_mut() {
-            settings.open_choice_menu(item, choices);
-            return true;
-        }
-        false
-    }
-
     pub(crate) fn settings_choices_for(&self, item: SettingItem) -> Option<Vec<SettingChoice>> {
         let choice = |label: String, current: bool| SettingChoice { label, current };
         match item {
@@ -440,7 +429,7 @@ impl TuiState {
     }
 
     pub(crate) fn apply_setting_choice(&mut self, item: SettingItem, index: usize) -> bool {
-        let changed = match item {
+        match item {
             SettingItem::CodeTheme => {
                 let Some(&theme) = CODE_THEMES.get(index) else {
                     return false;
@@ -577,7 +566,7 @@ impl TuiState {
                 if let Some(Overlay::Settings(settings)) = self.overlay_mut() {
                     settings.set_selected_role(role);
                 }
-                return false;
+                false
             }
             SettingItem::SubagentRoleProvider => {
                 let Some(next_provider) = self.resolve_provider_choice(index) else {
@@ -657,16 +646,7 @@ impl TuiState {
                 true
             }
             _ => false,
-        };
-        if changed {
-            let notice = if item.is_next_session() {
-                "Saved (applies on next session)"
-            } else {
-                "Applied"
-            };
-            self.set_settings_notice(Some(notice.to_owned()));
         }
-        changed
     }
 
     fn provider_override_choices(

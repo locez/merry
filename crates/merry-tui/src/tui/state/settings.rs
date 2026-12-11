@@ -185,15 +185,120 @@ impl TuiState {
         true
     }
 
+    /// Steps `item` and reports it as applied; the caller persists the change.
     pub(crate) fn adjust_setting(
         &mut self,
         item: SettingItem,
         direction: SettingDirection,
     ) -> bool {
+        let changed = self.step_setting(item, direction);
+        if changed {
+            self.set_settings_notice(Some(saved_notice(item).to_owned()));
+        }
+        changed
+    }
+
+    /// Flips an on/off setting from its effective value; the caller persists the change.
+    pub(crate) fn toggle_setting(&mut self, item: SettingItem) -> bool {
+        let defaults = &self.settings_defaults;
+        let prefs = &mut self.preferences;
+        let flip = |slot: &mut Option<bool>, inherited: bool| {
+            *slot = Some(!slot.unwrap_or(inherited));
+        };
+        match item {
+            SettingItem::TransparentBackground => flip(
+                &mut prefs.transparent_background,
+                defaults.transparent_background,
+            ),
+            SettingItem::Animations => flip(&mut prefs.animations, defaults.animations),
+            SettingItem::ShowSuccessfulCommandOutput => flip(
+                &mut prefs.show_successful_command_output,
+                defaults.show_successful_command_output,
+            ),
+            SettingItem::AutoCompaction => flip(
+                &mut prefs.auto_compaction_enabled,
+                defaults.auto_compaction_enabled,
+            ),
+            SettingItem::Subagents => {
+                flip(&mut prefs.subagents_enabled, defaults.subagents_enabled);
+            }
+            SettingItem::HeaderItem(kind) => self.toggle_header_item(kind),
+            SettingItem::SubagentRoleEnabled => self.toggle_selected_role_enabled(),
+            _ => return false,
+        }
+        self.sync_active_ui_preferences();
+        self.set_settings_notice(Some(saved_notice(item).to_owned()));
+        true
+    }
+
+    /// Opens the option list for `item`, snapshotting preferences so Esc can restore them.
+    /// Returns false when the setting has no option list.
+    pub(crate) fn open_settings_choice_menu(&mut self, item: SettingItem) -> bool {
+        let Some(choices) = self.settings_choices_for(item) else {
+            return false;
+        };
+        let original = self.preferences.clone();
+        match self.overlay_mut() {
+            Some(Overlay::Settings(settings)) => {
+                settings.open_choice_menu(item, choices, original);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Applies a highlighted option live while the list is open; nothing is persisted.
+    pub(crate) fn preview_setting_choice(&mut self, item: SettingItem, index: usize) {
+        self.apply_setting_choice(item, index);
+    }
+
+    /// Closes the option list keeping the highlighted option. Returns the item when its
+    /// preferences changed and need persisting.
+    pub(crate) fn commit_settings_choice(&mut self) -> Option<SettingItem> {
+        let Some(Overlay::Settings(settings)) = self.overlay_mut() else {
+            return None;
+        };
+        let (item, index, snapshot) = settings.take_choice_menu()?;
+        self.apply_setting_choice(item, index);
+        if self.preferences == snapshot.preferences {
+            self.set_settings_notice(None);
+            return None;
+        }
+        self.set_settings_notice(Some(saved_notice(item).to_owned()));
+        Some(item)
+    }
+
+    /// Closes the option list restoring the value from before it opened.
+    pub(crate) fn cancel_settings_choice(&mut self) {
+        if self.revert_settings_choice() {
+            self.set_settings_notice(None);
+        }
+    }
+
+    /// Restores the snapshot of any open option list in a Settings overlay, so a live preview
+    /// never outlives the list. Returns whether a list was open.
+    pub(super) fn revert_settings_choice(&mut self) -> bool {
+        let original = self.overlays_mut().find_map(|overlay| match overlay {
+            Overlay::Settings(settings) => settings.take_choice_menu().map(|(_, _, snapshot)| {
+                settings.set_selected_role(snapshot.role);
+                snapshot.preferences
+            }),
+            _ => None,
+        });
+        let Some(original) = original else {
+            return false;
+        };
+        if original != self.preferences {
+            self.restore_preferences(original);
+        }
+        true
+    }
+
+    fn step_setting(&mut self, item: SettingItem, direction: SettingDirection) -> bool {
         if item.is_action_only() {
             return false;
         }
-        let changed = match item {
+        match item {
             SettingItem::CodeTheme => {
                 self.preferences.code_theme = match direction {
                     SettingDirection::Previous => self.preferences.code_theme.previous(),
@@ -371,16 +476,7 @@ impl TuiState {
             item if self.adjust_role_setting(item, direction) => true,
             item if self.adjust_permission_setting(item, direction) => true,
             _ => false,
-        };
-        if changed {
-            let notice = if item.is_next_session() {
-                "Saved (applies on next session)"
-            } else {
-                "Applied"
-            };
-            self.set_settings_notice(Some(notice.to_owned()));
         }
-        changed
     }
 
     pub(crate) fn reset_setting(&mut self, item: SettingItem) -> bool {
@@ -695,6 +791,18 @@ impl TuiState {
             .is_ok()
     }
 
+    fn toggle_selected_role_enabled(&mut self) {
+        let role = self.selected_settings_role();
+        let inherited = self
+            .settings_defaults
+            .subagent_roles
+            .get(role)
+            .is_none_or(|defaults| defaults.enabled);
+        self.mutate_selected_subagent_role(|entry| {
+            entry.enabled = Some(!entry.enabled.unwrap_or(inherited));
+        });
+    }
+
     fn toggle_header_item(&mut self, kind: HeaderItemKind) {
         let mut items = self
             .preferences
@@ -719,6 +827,14 @@ impl TuiState {
         if let Some(Overlay::Settings(settings)) = self.overlay_mut() {
             settings.set_notice(notice);
         }
+    }
+}
+
+fn saved_notice(item: SettingItem) -> &'static str {
+    if item.is_next_session() {
+        "Saved (applies on next session)"
+    } else {
+        "Applied"
     }
 }
 

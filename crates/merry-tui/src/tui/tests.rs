@@ -123,6 +123,7 @@ mod read_output;
 mod provider_interactions;
 
 mod settings;
+mod settings_choices;
 mod settings_permissions;
 mod settings_workbench;
 

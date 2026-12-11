@@ -88,6 +88,7 @@ fn overlay_pointer_effect(pointer: OverlayPointer, state: &mut TuiState) -> Cont
                     }
                 }
                 SettingsPointer::Choice(index) => {
+                    // Commit applies the selected option, so no separate preview is needed.
                     if let Some(Overlay::Settings(settings)) = state.overlay_mut()
                         && let Some(menu) = settings.choice_menu_mut()
                     {
