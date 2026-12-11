@@ -21,6 +21,7 @@ use crate::{
             CodeTheme, CompactionStrategy, SubagentLimitBehaviorPref, TuiPreferences,
             TuiSettingsDefaults,
         },
+        settings_overlay::ChoiceMenuSnapshot,
     },
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -248,8 +249,22 @@ impl TuiState {
     }
 
     /// Applies a highlighted option live while the list is open; nothing is persisted.
+    /// Highlighting the originally active option restores the snapshot instead of re-applying it.
     pub(crate) fn preview_setting_choice(&mut self, item: SettingItem, index: usize) {
-        self.apply_setting_choice(item, index);
+        let original = match self.overlay() {
+            Some(Overlay::Settings(settings)) => settings
+                .choice_menu()
+                .and_then(|menu| menu.original_snapshot(index))
+                .map(|(preferences, role)| ChoiceMenuSnapshot {
+                    preferences: preferences.clone(),
+                    role: role.to_owned(),
+                }),
+            _ => None,
+        };
+        match original {
+            Some(snapshot) => self.restore_choice_snapshot(snapshot),
+            None => self.apply_setting_choice(item, index),
+        }
     }
 
     /// Closes the option list keeping the highlighted option. Returns the item when its
@@ -258,14 +273,19 @@ impl TuiState {
         let Some(Overlay::Settings(settings)) = self.overlay_mut() else {
             return None;
         };
-        let (item, index, snapshot) = settings.take_choice_menu()?;
-        self.apply_setting_choice(item, index);
-        if self.preferences == snapshot.preferences {
+        let closed = settings.take_choice_menu()?;
+        if closed.selects_original {
+            self.restore_choice_snapshot(closed.snapshot);
             self.set_settings_notice(None);
             return None;
         }
-        self.set_settings_notice(Some(saved_notice(item).to_owned()));
-        Some(item)
+        self.apply_setting_choice(closed.item, closed.index);
+        if self.preferences == closed.snapshot.preferences {
+            self.set_settings_notice(None);
+            return None;
+        }
+        self.set_settings_notice(Some(saved_notice(closed.item).to_owned()));
+        Some(closed.item)
     }
 
     /// Closes the option list restoring the value from before it opened.
@@ -279,9 +299,9 @@ impl TuiState {
     /// never outlives the list. Returns whether a list was open.
     pub(super) fn revert_settings_choice(&mut self) -> bool {
         let original = self.overlays_mut().find_map(|overlay| match overlay {
-            Overlay::Settings(settings) => settings.take_choice_menu().map(|(_, _, snapshot)| {
-                settings.set_selected_role(snapshot.role);
-                snapshot.preferences
+            Overlay::Settings(settings) => settings.take_choice_menu().map(|closed| {
+                settings.set_selected_role(closed.snapshot.role);
+                closed.snapshot.preferences
             }),
             _ => None,
         });
@@ -292,6 +312,16 @@ impl TuiState {
             self.restore_preferences(original);
         }
         true
+    }
+
+    /// Puts back the role and preferences captured when the top Settings option list opened.
+    fn restore_choice_snapshot(&mut self, snapshot: ChoiceMenuSnapshot) {
+        if let Some(Overlay::Settings(settings)) = self.overlay_mut() {
+            settings.set_selected_role(snapshot.role);
+        }
+        if snapshot.preferences != self.preferences {
+            self.restore_preferences(snapshot.preferences);
+        }
     }
 
     fn step_setting(&mut self, item: SettingItem, direction: SettingDirection) -> bool {

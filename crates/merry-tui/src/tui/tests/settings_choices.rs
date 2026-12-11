@@ -7,6 +7,7 @@ use crate::tui::{
     },
     keymap::Keymap,
     overlay::{Overlay, SettingItem},
+    preferences::{RoleModelOverride, TuiPreferences, TuiSettingsDefaults},
     render::{prepare_viewport, render_to_buffer, render_to_text},
     settings_overlay::SettingsFocus,
     state::TuiState,
@@ -206,4 +207,64 @@ fn mouse_wheel_in_the_list_previews_the_highlighted_option() {
 
     press(&mut state, KeyCode::Esc);
     assert_eq!(state.preferences(), &original);
+}
+
+/// Settings opened on `item` with two providers configured and a custom compaction model
+/// override bound to `provider` (`None` = inherit the session provider).
+fn custom_compaction_state(item: SettingItem, provider: Option<&str>) -> TuiState {
+    let mut state = settings_state(item);
+    let mut preferences = TuiPreferences::default();
+    preferences.context_compaction_model = Some(RoleModelOverride {
+        provider: provider.map(str::to_owned),
+        model: Some("my-custom-model".to_owned()),
+        reasoning_effort: None,
+    });
+    let defaults = TuiSettingsDefaults {
+        provider_aliases: vec!["compat".to_owned(), "alt".to_owned()],
+        ..TuiSettingsDefaults::default()
+    };
+    state.configure_preferences(preferences, defaults);
+    state.open_settings_item(item);
+    state
+}
+
+#[test]
+fn confirming_the_active_provider_option_keeps_a_custom_model_override() {
+    for provider in [None, Some("alt")] {
+        // Enter → Enter on the already-active option.
+        let mut state = custom_compaction_state(SettingItem::CompactionProvider, provider);
+        let original = state.preferences().clone();
+        press(&mut state, KeyCode::Enter);
+        assert_eq!(press(&mut state, KeyCode::Enter), ControllerEffect::None);
+        assert!(!menu_open(&state));
+        assert_eq!(state.preferences(), &original, "provider {provider:?}");
+
+        // Previewing away and back, then saving, must not rewrite the model either. Inherit is
+        // the first option and "alt" the last, so step inward and back out.
+        let (away, back) = match provider {
+            None => (KeyCode::Down, KeyCode::Up),
+            Some(_) => (KeyCode::Up, KeyCode::Down),
+        };
+        press(&mut state, KeyCode::Enter);
+        press(&mut state, away);
+        assert_ne!(state.preferences(), &original, "preview moved {provider:?}");
+        press(&mut state, back);
+        assert_eq!(state.preferences(), &original, "preview {provider:?}");
+        assert_eq!(press(&mut state, KeyCode::Enter), ControllerEffect::None);
+        assert_eq!(state.preferences(), &original, "save {provider:?}");
+    }
+}
+
+#[test]
+fn choosing_a_different_provider_still_saves_it() {
+    let mut state = custom_compaction_state(SettingItem::CompactionProvider, None);
+    press(&mut state, KeyCode::Enter);
+    press(&mut state, KeyCode::Down);
+    let effect = press(&mut state, KeyCode::Enter);
+    assert!(matches!(
+        effect,
+        ControllerEffect::ApplyRuntimePreferences(ref prefs)
+            if prefs.context_compaction_model.as_ref().and_then(|o| o.provider.as_deref())
+                == Some("compat")
+    ));
 }

@@ -1,4 +1,4 @@
-//! Level-3 choice submenu builders and appliers for compact/mobile Settings navigation.
+//! Option-list builders and appliers for multi-value Settings rows.
 
 use super::{
     BRAND_MARKS, COMPACTION_STRATEGIES, COPY_BUTTON_POSITIONS, SUBAGENT_LIMIT_BEHAVIORS, TuiState,
@@ -428,30 +428,28 @@ impl TuiState {
         }
     }
 
-    pub(crate) fn apply_setting_choice(&mut self, item: SettingItem, index: usize) -> bool {
+    /// Applies option `index` of `item`'s list; out-of-range indexes are ignored.
+    pub(super) fn apply_setting_choice(&mut self, item: SettingItem, index: usize) {
         match item {
             SettingItem::CodeTheme => {
                 let Some(&theme) = CODE_THEMES.get(index) else {
-                    return false;
+                    return;
                 };
                 self.preferences.code_theme = theme;
-                true
             }
             SettingItem::UiTheme => {
                 let Some(&preset) = UI_THEMES.get(index) else {
-                    return false;
+                    return;
                 };
                 self.preferences.theme_preset = preset;
                 self.sync_active_ui_preferences();
-                true
             }
             SettingItem::BrandMark => {
                 let Some(&mode) = BRAND_MARKS.get(index) else {
-                    return false;
+                    return;
                 };
                 self.preferences.brand_mark = mode;
                 self.sync_active_ui_preferences();
-                true
             }
             SettingItem::MouseScrollLines => {
                 self.preferences.mouse_scroll_lines = if index == 0 {
@@ -459,64 +457,60 @@ impl TuiState {
                 } else if (1..=MAX_MOUSE_SCROLL_LINES).contains(&index) {
                     Some(index)
                 } else {
-                    return false;
+                    return;
                 };
                 self.sync_active_ui_preferences();
-                true
             }
             SettingItem::CopyButtonPosition => {
                 let Some(&position) = COPY_BUTTON_POSITIONS.get(index) else {
-                    return false;
+                    return;
                 };
                 self.preferences.copy_button_position = position;
                 self.sync_active_ui_preferences();
-                true
             }
             SettingItem::ServiceTier => {
                 let Some(provider) = self.current_provider_alias().map(str::to_owned) else {
-                    return false;
+                    return;
                 };
                 let Some(spec) = self.active_tier_spec() else {
-                    return false;
+                    return;
                 };
                 let Some(choices) = self.tier_choices() else {
-                    return false;
+                    return;
                 };
                 let Some(&tier) = choices.get(index) else {
-                    return false;
+                    return;
                 };
                 let Some(kind) = self.tier_kind_for_provider(&provider, spec) else {
-                    return false;
+                    return;
                 };
                 let protocol = self.settings_defaults.provider_protocol(Some(&provider));
-                self.preferences
-                    .set_tier_for_provider(&provider, kind, protocol, tier)
-                    .is_ok()
+                // A tier the provider rejects leaves preferences unchanged; nothing to preview.
+                let _ = self
+                    .preferences
+                    .set_tier_for_provider(&provider, kind, protocol, tier);
             }
             SettingItem::CompactionProvider => {
                 let Some(next_provider) = self.resolve_provider_choice(index) else {
-                    return false;
+                    return;
                 };
                 let mut slot = self.preferences.context_compaction_model.take();
                 self.set_role_override_provider(&mut slot, next_provider);
                 self.preferences.context_compaction_model = slot;
-                true
             }
             SettingItem::ApprovalReviewProvider => {
                 let Some(next_provider) = self.resolve_provider_choice(index) else {
-                    return false;
+                    return;
                 };
                 let mut slot = self.preferences.approval_review_model.take();
                 self.set_role_override_provider(&mut slot, next_provider);
                 self.preferences.approval_review_model = slot;
-                true
             }
             SettingItem::ContextStrategy => {
                 let Some(&strategy) = COMPACTION_STRATEGIES.get(index) else {
-                    return false;
+                    return;
                 };
                 self.preferences.compaction_strategy = strategy;
-                true
             }
             SettingItem::RetainedModelTurns => {
                 self.preferences.retained_model_turns = if index == 0 {
@@ -524,53 +518,47 @@ impl TuiState {
                 } else if (1..=10).contains(&index) {
                     Some(index)
                 } else {
-                    return false;
+                    return;
                 };
-                true
             }
             SettingItem::MaxThreads => {
                 let Some(&value) = MAX_THREADS_CHOICES.get(index) else {
-                    return false;
+                    return;
                 };
                 self.preferences.subagent_max_threads = value;
-                true
             }
             SettingItem::SubagentLimitBehavior => {
                 let Some(&behavior) = SUBAGENT_LIMIT_BEHAVIORS.get(index) else {
-                    return false;
+                    return;
                 };
                 self.preferences.subagent_limit_behavior = behavior;
-                true
             }
             SettingItem::MaxParallelToolCalls => {
                 let Some(&value) = MAX_PARALLEL_CHOICES.get(index) else {
-                    return false;
+                    return;
                 };
                 self.preferences.max_parallel_tool_calls = value;
-                true
             }
             SettingItem::SubagentDefaultProvider => {
                 let Some(next_provider) = self.resolve_provider_choice(index) else {
-                    return false;
+                    return;
                 };
                 let mut slot = self.preferences.subagent_default_model.take();
                 self.set_role_override_provider(&mut slot, next_provider);
                 self.preferences.subagent_default_model = slot;
-                true
             }
             SettingItem::SubagentRoleSelector => {
                 let roles = self.subagent_role_names();
                 let Some(role) = roles.get(index).cloned() else {
-                    return false;
+                    return;
                 };
                 if let Some(Overlay::Settings(settings)) = self.overlay_mut() {
                     settings.set_selected_role(role);
                 }
-                false
             }
             SettingItem::SubagentRoleProvider => {
                 let Some(next_provider) = self.resolve_provider_choice(index) else {
-                    return false;
+                    return;
                 };
                 let model = next_provider
                     .as_deref()
@@ -580,72 +568,62 @@ impl TuiState {
                     entry.provider = next_provider;
                     entry.model = model;
                 });
-                true
             }
             SettingItem::SubagentRoleMaxTurns => {
                 let Some(&turns) = ROLE_MAX_TURNS.get(index) else {
-                    return false;
+                    return;
                 };
                 self.mutate_selected_subagent_role(|entry| entry.max_model_turns = turns);
-                true
             }
             SettingItem::SubagentRoleTimeout => {
                 let Some(&secs) = ROLE_TIMEOUTS.get(index) else {
-                    return false;
+                    return;
                 };
                 self.mutate_selected_subagent_role(|entry| entry.timeout_secs = secs);
-                true
             }
             SettingItem::PermissionSandbox => {
                 let Some(&mode) = SANDBOX_MODES.get(index) else {
-                    return false;
+                    return;
                 };
                 self.preferences.permissions.sandbox = mode;
-                true
             }
             SettingItem::PermissionMode => {
                 let Some(&mode) = PERMISSION_MODES.get(index) else {
-                    return false;
+                    return;
                 };
                 self.preferences.permissions.permission_mode = mode;
-                true
             }
             SettingItem::PermissionAutoFallback => {
                 let Some(&mode) = AUTO_FALLBACKS.get(index) else {
-                    return false;
+                    return;
                 };
                 self.preferences.permissions.auto_fallback = mode;
-                true
             }
             SettingItem::PermissionNetwork => {
                 let Some(&policy) = CAPABILITY_POLICIES.get(index) else {
-                    return false;
+                    return;
                 };
                 self.preferences.permissions.network = policy;
-                true
             }
             SettingItem::PermissionSshAgent => {
                 let Some(&policy) = CAPABILITY_POLICIES.get(index) else {
-                    return false;
+                    return;
                 };
                 self.preferences.permissions.ssh_agent = policy;
-                true
             }
             SettingItem::PermissionGpgAgent => {
                 let Some(&policy) = CAPABILITY_POLICIES.get(index) else {
-                    return false;
+                    return;
                 };
                 self.preferences.permissions.gpg_agent = policy;
-                true
             }
             SettingItem::PermissionDbus => {
                 let Some(&policy) = CAPABILITY_POLICIES.get(index) else {
-                    return false;
+                    return;
                 };
                 self.preferences.permissions.dbus = policy;
-                true
             }
-            _ => false,
+            _ => {}
         }
     }
 

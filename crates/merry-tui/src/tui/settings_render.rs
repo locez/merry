@@ -646,7 +646,7 @@ fn render_footer(
     }
 
     if can_reset {
-        hint_spans.push(Span::styled(if two_column { "   " } else { "  " }, surface));
+        hint_spans.push(Span::styled(gap, surface));
         let mut chip_style =
             semantic_style(state, SemanticColor::Warning).add_modifier(Modifier::BOLD);
         if let Some(bg) = state.theme().bg_color(SemanticColor::ChipBackground) {
@@ -654,7 +654,7 @@ fn render_footer(
         }
         hint_spans.push(Span::styled("[r Reset]", chip_style));
     } else if can_revoke_managed && let Some(managed) = selected_managed.as_ref() {
-        hint_spans.push(Span::styled(if two_column { "   " } else { "  " }, surface));
+        hint_spans.push(Span::styled(gap, surface));
         let mut chip_style =
             semantic_style(state, SemanticColor::Error).add_modifier(Modifier::BOLD);
         if let Some(bg) = state.theme().bg_color(SemanticColor::ChipBackground) {

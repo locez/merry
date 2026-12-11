@@ -30,7 +30,7 @@ pub(crate) struct SettingsInlineEditor {
     pub(crate) input: TextInput,
 }
 
-/// One selectable option in the narrow-screen Level-3 choice submenu.
+/// One selectable option in a Settings option list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SettingChoice {
     pub(crate) label: String,
@@ -53,6 +53,15 @@ pub(crate) struct SettingsChoiceMenu {
 pub(crate) struct ChoiceMenuSnapshot {
     pub(crate) preferences: TuiPreferences,
     pub(crate) role: String,
+}
+
+/// A choice list that was just closed: what was highlighted and what to restore.
+pub(crate) struct ClosedChoiceMenu {
+    pub(crate) item: SettingItem,
+    pub(crate) index: usize,
+    /// The highlighted option is the one that was active when the list opened.
+    pub(crate) selects_original: bool,
+    pub(crate) snapshot: ChoiceMenuSnapshot,
 }
 
 impl SettingsChoiceMenu {
@@ -91,6 +100,19 @@ impl SettingsChoiceMenu {
         if !self.choices.is_empty() {
             self.selected = index.min(self.choices.len() - 1);
         }
+    }
+
+    /// Whether `index` is the option that was active when the list opened. Choosing it must
+    /// restore the snapshot rather than re-apply it: re-applying a provider option rewrites its
+    /// paired model and would clobber a custom model override.
+    fn is_original(&self, index: usize) -> bool {
+        self.choices.get(index).is_some_and(|choice| choice.current)
+    }
+
+    /// The values from when the list opened, if `index` is the originally active option.
+    pub(crate) fn original_snapshot(&self, index: usize) -> Option<(&TuiPreferences, &str)> {
+        self.is_original(index)
+            .then_some((&self.original_preferences, self.original_role.as_str()))
     }
 }
 
@@ -184,16 +206,17 @@ impl SettingsOverlay {
     }
 
     /// Closes the choice list, returning its selection and the values to restore on cancel.
-    pub(crate) fn take_choice_menu(&mut self) -> Option<(SettingItem, usize, ChoiceMenuSnapshot)> {
+    pub(crate) fn take_choice_menu(&mut self) -> Option<ClosedChoiceMenu> {
         let menu = self.choice_menu.take()?;
-        Some((
-            menu.item,
-            menu.selected,
-            ChoiceMenuSnapshot {
+        Some(ClosedChoiceMenu {
+            item: menu.item,
+            index: menu.selected,
+            selects_original: menu.is_original(menu.selected),
+            snapshot: ChoiceMenuSnapshot {
                 preferences: menu.original_preferences,
                 role: menu.original_role,
             },
-        ))
+        })
     }
 
     pub(crate) fn capturing_shortcut(&self) -> Option<KeyAction> {

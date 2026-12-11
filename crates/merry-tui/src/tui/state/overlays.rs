@@ -275,6 +275,7 @@ impl TuiState {
             self.overlays.stack.last(),
             Some(Overlay::Settings(_) | Overlay::CommandPalette(_))
         ) {
+            self.revert_settings_choice();
             self.overlays.stack.clear();
         }
         self.push_overlay(Overlay::ProviderManager(Box::new(manager)));
