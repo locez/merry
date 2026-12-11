@@ -27,19 +27,19 @@ fn rate_event(tokens: u64, seconds: u64, estimated: bool) -> RuntimeEvent {
 #[test]
 fn output_rate_formats_estimates_actuals_zero_bounds_and_retains_last_valid_sample() {
     let mut rate = OutputRate::default();
-    assert_eq!(rate.label(), "- tok/s");
+    assert_eq!(rate.measured_label(), None);
 
     rate.observe(&rate_event(100, 0, false));
-    assert_eq!(rate.label(), "- tok/s");
+    assert_eq!(rate.measured_label(), None);
 
     rate.observe(&rate_event(0, 2, false));
-    assert_eq!(rate.label(), "0.0 tok/s");
+    assert_eq!(rate.measured_label().as_deref(), Some("0.0 tok/s"));
 
     rate.observe(&rate_event(400, 8, true));
-    assert_eq!(rate.label(), "≈50.0 tok/s");
+    assert_eq!(rate.measured_label().as_deref(), Some("≈50.0 tok/s"));
 
     rate.observe(&rate_event(2_400, 8, false));
-    assert_eq!(rate.label(), "300.0 tok/s");
+    assert_eq!(rate.measured_label().as_deref(), Some("300.0 tok/s"));
 
     // Resetting or receiving an unmeasurable sample retains the last measurable rate.
     rate.observe(&RuntimeEvent::ModelOutputRateUpdated {
@@ -47,7 +47,7 @@ fn output_rate_formats_estimates_actuals_zero_bounds_and_retains_last_valid_samp
         source: source(),
     });
     rate.observe(&rate_event(50, 0, true));
-    assert_eq!(rate.label(), "300.0 tok/s");
+    assert_eq!(rate.measured_label().as_deref(), Some("300.0 tok/s"));
 
     // Timing limitations (partial / consumer-limited) render as estimates.
     for quality in [
@@ -65,7 +65,7 @@ fn output_rate_formats_estimates_actuals_zero_bounds_and_retains_last_valid_samp
             ),
             source: source(),
         });
-        assert_eq!(rate.label(), "≈50.0 tok/s");
+        assert_eq!(rate.measured_label().as_deref(), Some("≈50.0 tok/s"));
     }
 }
 

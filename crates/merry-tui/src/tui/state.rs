@@ -57,12 +57,23 @@ pub(crate) enum TurnOutcome {
     Cancelled,
 }
 
+/// Model identity the runtime session applied, mirrored into [`TuiState`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SessionModel {
+    pub(crate) label: String,
+    pub(crate) reasoning_effort_label: Option<String>,
+    /// Effective context window the runtime resolved for the model; shown until
+    /// usage reports one.
+    pub(crate) context_window_tokens: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TuiState {
     workspace_root: PathBuf,
     home_dir: Option<PathBuf>,
     model_label: String,
     reasoning_effort_label: Option<String>,
+    context_window_tokens: Option<u64>,
     configured_keymap: Keymap,
     keymap: Keymap,
     configured_theme: TuiTheme,
@@ -174,6 +185,7 @@ impl TuiState {
             home_dir: merry::paths::user_home_dir(),
             model_label,
             reasoning_effort_label: None,
+            context_window_tokens: None,
             configured_keymap: keymap.clone(),
             keymap,
             configured_theme: theme.clone(),
@@ -425,8 +437,12 @@ impl TuiState {
         self.usage.as_ref()
     }
 
-    pub(crate) fn output_rate_label(&self) -> String {
-        self.output_rate.label()
+    pub(crate) fn context_window_tokens(&self) -> Option<u64> {
+        self.context_window_tokens
+    }
+
+    pub(crate) fn output_rate(&self) -> &OutputRate {
+        &self.output_rate
     }
 
     pub(crate) fn workspace_root(&self) -> &std::path::Path {

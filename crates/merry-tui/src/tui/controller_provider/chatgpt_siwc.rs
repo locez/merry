@@ -7,6 +7,7 @@ use crate::{
     config::{ConfiguredProviderKind, EffectiveProviderConfig},
     provider_management::ProviderManagementService,
     tui::{
+        controller::apply_preferences_and_sync_model,
         preferences::{TuiPreferences, TuiPreferencesStore, TuiSettingsDefaults},
         provider_overlay::{ChatGptAccountSummary, ChatGptAuthBadge, ProviderListItem},
         provider_setup::has_runtime_selection,
@@ -422,12 +423,12 @@ pub(in crate::tui) async fn handle_siwc_event(
                             .set_model_for_provider(&outcome.provider_alias, Some(model.as_str()))
                             .map_err(unexpected)?;
                     }
-                    let apply_err = session.apply_preferences(&prefs).await.err();
+                    let apply_err = apply_preferences_and_sync_model(session, state, &prefs)
+                        .await
+                        .err();
                     if apply_err.is_none() {
                         preferences_store.save(&prefs).await.map_err(unexpected)?;
                         state.replace_preferences(prefs);
-                        state.set_model_label(session.model_label.clone());
-                        state.set_reasoning_effort_label(session.reasoning_effort_label.clone());
                         state.set_current_provider_is_managed_chatgpt(
                             session.is_active_provider_managed_chatgpt(),
                         );

@@ -1,18 +1,15 @@
 //! Coordinates focused renderers over the single TUI state snapshot.
 
-use crate::{
-    config::HeaderItemKind,
-    tui::{
-        click_target::{status_actions, status_chip_line, status_chips, truncate_columns},
-        layout::{BottomPaneHeights, cockpit_layout},
-        motion::{self, MotionClock},
-        overlay_render,
-        render::composer::{completion_lines, composer_inner_columns, pane_heights, render_input},
-        state::TuiState,
-        status::build_header_layout_for_state,
-        text_wrap::semantic_style,
-        theme::SemanticColor,
-    },
+use crate::tui::{
+    click_target::{status_actions, status_chip_line, status_chips, truncate_columns},
+    layout::{BottomPaneHeights, cockpit_layout},
+    motion::{self, MotionClock},
+    overlay_render,
+    render::composer::{completion_lines, composer_inner_columns, pane_heights, render_input},
+    state::TuiState,
+    status::{HeaderSegment, build_header_layout_for_state},
+    text_wrap::semantic_style,
+    theme::SemanticColor,
 };
 pub(crate) use comment_marks::{comment_mark_at, quote_occurrence};
 pub(crate) use composer::{
@@ -205,36 +202,41 @@ fn render_header(frame: &mut Frame<'_>, state: &TuiState, region: Rect) {
             .add_modifier(Modifier::BOLD)
             .patch(bg_style),
     ));
-    let mut in_telemetry = false;
-    for segment in layout.segments {
-        let is_telemetry = matches!(
-            segment.kind,
-            HeaderItemKind::Context
-                | HeaderItemKind::Cache
-                | HeaderItemKind::Rate
-                | HeaderItemKind::Tokens
-        );
-        if is_telemetry && in_telemetry {
-            spans.push(Span::styled(" · ", sep_style));
+    // Every left segment follows the brand mark or its predecessor with the
+    // usual two-space gap. The telemetry group keeps that gap as its minimum
+    // and is pushed to the right inner edge by the width the layout computed.
+    for segment in &layout.segments {
+        spans.push(Span::styled("  ", bg_style));
+        push_header_segment(&mut spans, segment, state, bg_style);
+    }
+    for (index, segment) in layout.telemetry.iter().enumerate() {
+        if index == 0 {
+            spans.push(Span::styled(" ".repeat(layout.telemetry_gap), bg_style));
         } else {
-            spans.push(Span::styled("  ", bg_style));
+            spans.push(Span::styled(" · ", sep_style));
         }
-        if is_telemetry {
-            in_telemetry = true;
-        }
-        let mut style = semantic_style(state, segment.color).patch(bg_style);
-        if segment.bold {
-            style = style.add_modifier(Modifier::BOLD);
-        }
-        if segment.underlined {
-            style = style.add_modifier(Modifier::UNDERLINED);
-        }
-        if segment.dim {
-            style = style.add_modifier(Modifier::DIM);
-        }
-        spans.push(Span::styled(segment.text, style));
+        push_header_segment(&mut spans, segment, state, bg_style);
     }
     frame.render_widget(Paragraph::new(Line::from(spans)).style(bg_style), region);
+}
+
+fn push_header_segment<'a>(
+    spans: &mut Vec<Span<'a>>,
+    segment: &'a HeaderSegment,
+    state: &TuiState,
+    bg_style: Style,
+) {
+    let mut style = semantic_style(state, segment.color).patch(bg_style);
+    if segment.bold {
+        style = style.add_modifier(Modifier::BOLD);
+    }
+    if segment.underlined {
+        style = style.add_modifier(Modifier::UNDERLINED);
+    }
+    if segment.dim {
+        style = style.add_modifier(Modifier::DIM);
+    }
+    spans.push(Span::styled(segment.text.as_str(), style));
 }
 
 fn header_background_style(state: &TuiState) -> Style {

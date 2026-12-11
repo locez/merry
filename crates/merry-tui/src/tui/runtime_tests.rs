@@ -272,6 +272,7 @@ async fn test_tui_runtime_session(
         skip_workspace_trust: false,
         model_label: "test-model".to_owned(),
         reasoning_effort_label: None,
+        context_window_tokens: None,
         metadata,
         metadata_written: false,
         resumed: false,

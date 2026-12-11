@@ -266,6 +266,13 @@ async fn two_concurrent_tui_sessions_support_concurrent_wait_input_resize_and_cl
 
     cap_a.wait_until_contains("\x1b]7501;state=idle").await;
     cap_b.wait_until_contains("\x1b]7501;state=idle").await;
+    // The provider declares a 32_000-token window for a model outside the
+    // bundled catalog: the header shows that window, not the catalog fallback,
+    // before any usage is reported.
+    assert!(
+        cap_a.snapshot().contains("ctx 30.4k"),
+        "header should show the provider-declared effective window"
+    );
 
     session_a.resize(110, 34);
     session_a

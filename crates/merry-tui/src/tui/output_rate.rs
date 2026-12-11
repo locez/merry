@@ -19,16 +19,11 @@ impl OutputRate {
         }
     }
 
-    pub(crate) fn label(&self) -> String {
-        match self
-            .last_measurable_sample
-            .and_then(|sample| sample.tokens_per_second().map(|rate| (sample, rate)))
-        {
-            Some((sample, rate)) => {
-                let prefix = if sample.is_estimated() { "≈" } else { "" };
-                format!("{prefix}{rate:.1} tok/s")
-            }
-            None => "- tok/s".to_owned(),
-        }
+    /// Label of the last measurable sample; `None` until one has been observed.
+    pub(crate) fn measured_label(&self) -> Option<String> {
+        let sample = self.last_measurable_sample?;
+        let rate = sample.tokens_per_second()?;
+        let prefix = if sample.is_estimated() { "≈" } else { "" };
+        Some(format!("{prefix}{rate:.1} tok/s"))
     }
 }

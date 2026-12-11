@@ -13,9 +13,11 @@ mod input;
 #[path = "context/projection.rs"]
 mod projection;
 
+pub(crate) use budget::resolve_model_context_window;
 pub use budget::{
     AUTO_COMPACT_THRESHOLD_PERCENT, CheckpointDecision, ContextBudget, ResolvedContextWindow,
     bundled_model_context_window, decide_checkpoint, resolve_context_window,
+    resolve_effective_context_window,
 };
 pub use input::{
     CompactedCheckpoint, CompactedCheckpointSummary, ContextEntry, ContextSummary, ProjectRules,
@@ -26,6 +28,12 @@ pub use projection::{CompiledContext, CompiledContextSection, ContextCompiler};
 
 /// Coding-agent fallback used when config, provider metadata, and model catalogs are absent.
 pub const DEFAULT_CONTEXT_WINDOW_FALLBACK_TOKENS: u64 = 272_000;
+
+/// Default share of the resolved model context window available to requests.
+///
+/// The runtime applies this percentage before subtracting the stable prefix and
+/// output reserve.
+pub(crate) const DEFAULT_EFFECTIVE_CONTEXT_WINDOW_PERCENT: u8 = 95;
 
 /// Errors raised while constructing or compiling structured context.
 #[derive(Debug, Error, PartialEq, Eq)]

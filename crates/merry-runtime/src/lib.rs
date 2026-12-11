@@ -93,7 +93,7 @@ pub use context::{
     ContextCompiler, ContextEntry, ContextError, ContextSummary,
     DEFAULT_CONTEXT_WINDOW_FALLBACK_TOKENS, ProjectRules, ResolvedContextWindow,
     SessionContextSnapshot, TaskAnchor, bundled_model_context_window, decide_checkpoint,
-    resolve_context_window,
+    resolve_context_window, resolve_effective_context_window,
 };
 pub use durable_memory::{DurableMemory, DurableMemoryError, MemoryLayout, MemoryWriteKind};
 pub use error::RuntimeError;
