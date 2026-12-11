@@ -681,9 +681,21 @@ async fn tui_api_apply_provider_tier_rolls_back_on_failure_and_applies_live_on_s
     );
     sst.configure_preferences(Default::default(), settings_defaults_from_tui_config(&scfg));
     let resp = OpenAiProtocol::Responses.tier_spec();
+    // A failed apply still mirrors the session's model: the runtime may already
+    // have switched models by the time the failure surfaces.
+    sst.set_model(SessionModel {
+        label: "stale-model".to_owned(),
+        reasoning_effort_label: None,
+        context_window_tokens: None,
+    });
     apply(&mut sst, &mut ssess, &store, "custom", Some("fast"), resp)
         .await
         .unwrap();
+    assert_eq!(sst.model_display_label(), ssess.model_label);
+    assert_eq!(
+        sst.context_window_tokens(),
+        ssess.model_identity().context_window_tokens
+    );
     assert_eq!(
         sst.preferences()
             .tier_for_provider("custom", K::OpenAiCompatible, None),

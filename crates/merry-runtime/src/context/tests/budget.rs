@@ -1,6 +1,6 @@
 use crate::{
-    CheckpointDecision, ContextBudget, bundled_model_context_window, decide_checkpoint,
-    resolve_context_window, resolve_effective_context_window,
+    CheckpointDecision, ContextBudget, ContextError, bundled_model_context_window,
+    decide_checkpoint, resolve_context_window, resolve_effective_context_window,
 };
 use merry_core::ContextWindowSource;
 
@@ -113,24 +113,41 @@ fn context_window_resolver_rejects_zero_values() {
 fn effective_context_window_follows_the_request_resolution_order() {
     // A provider-declared window outranks the bundled catalog ("gpt-5" lists 400_000).
     assert_eq!(
-        resolve_effective_context_window(Some(32_000), "gpt-5", None).expect("provider window"),
+        resolve_effective_context_window(None, Some(32_000), "gpt-5").expect("provider window"),
         30_400
     );
     assert_eq!(
-        resolve_effective_context_window(None, "gpt-5", None).expect("catalog window"),
+        resolve_effective_context_window(None, None, "gpt-5").expect("catalog window"),
         380_000
     );
     assert_eq!(
-        resolve_effective_context_window(None, "custom/model", None).expect("fallback window"),
+        resolve_effective_context_window(None, None, "custom/model").expect("fallback window"),
         258_400
     );
     // An explicit override outranks both.
     assert_eq!(
-        resolve_effective_context_window(Some(32_000), "gpt-5", Some(100_000))
+        resolve_effective_context_window(Some(100_000), Some(32_000), "gpt-5")
             .expect("override window"),
         95_000
     );
-    assert!(resolve_effective_context_window(Some(0), "gpt-5", None).is_err());
+}
+
+#[test]
+fn effective_context_window_rejects_windows_the_budget_cannot_use() {
+    assert!(matches!(
+        resolve_effective_context_window(None, Some(0), "gpt-5"),
+        Err(ContextError::InvalidContextWindow { .. })
+    ));
+    // A one-token window resolves, but 95% of it rounds down to zero.
+    assert!(matches!(
+        resolve_effective_context_window(Some(1), None, "gpt-5"),
+        Err(ContextError::InvalidBudget { .. })
+    ));
+    // The smallest window that survives the percentage.
+    assert_eq!(
+        resolve_effective_context_window(Some(2), None, "gpt-5"),
+        Ok(1)
+    );
 }
 
 #[test]
@@ -145,7 +162,7 @@ fn effective_context_window_matches_the_catalog_budget_effective_window() {
     .expect("budget should calculate");
 
     assert_eq!(
-        resolve_effective_context_window(None, "gpt-5", None).expect("catalog window"),
+        resolve_effective_context_window(None, None, "gpt-5").expect("catalog window"),
         budget.effective_window_tokens()
     );
 }

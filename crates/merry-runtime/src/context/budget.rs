@@ -198,10 +198,12 @@ pub fn resolve_context_window(
 /// Resolves the context window for a request to `model`: the explicit
 /// `context_window_override`, then the provider-declared `provider_max_input_tokens`,
 /// then the bundled model catalog, then the fallback.
+///
+/// The leading arguments keep [`resolve_context_window`]'s precedence order.
 pub(crate) fn resolve_model_context_window(
+    context_window_override: Option<u64>,
     provider_max_input_tokens: Option<u64>,
     model: &str,
-    context_window_override: Option<u64>,
 ) -> Result<ResolvedContextWindow, ContextError> {
     resolve_context_window(
         context_window_override,
@@ -214,24 +216,33 @@ pub(crate) fn resolve_model_context_window(
 /// Resolves the context window a request for `model` would use and returns it
 /// after the default effective-window percentage.
 ///
-/// Resolution follows the runtime's order: the explicit
-/// `context_window_override` (config or preference) takes precedence over the
-/// provider-declared `provider_max_input_tokens`, which takes precedence over
-/// the bundled model catalog and then the fallback. The result is the effective
-/// window a request's [`ContextBudget`] starts from, before its stable prefix and
-/// output reserve are subtracted, so surfaces can present it before the first
-/// provider response reports usage.
+/// The leading arguments follow [`resolve_context_window`]'s precedence order:
+/// the explicit `context_window_override` (config or preference) takes
+/// precedence over the provider-declared `provider_max_input_tokens`; `model`
+/// supplies the bundled catalog value and then the fallback. The result is the
+/// effective window a request's [`ContextBudget`] starts from, before its
+/// stable prefix and output reserve are subtracted, so surfaces can present it
+/// before the first provider response reports usage.
 ///
-/// This does not guarantee a request fits: a budget can still reject a window
+/// Fails when the resolved window is zero or when the percentage rounds it
+/// down to zero, because no [`ContextBudget`] can be built from either. This
+/// does not guarantee a request fits: a budget can still reject a window
 /// smaller than the stable prefix plus the output reserve.
 pub fn resolve_effective_context_window(
+    context_window_override: Option<u64>,
     provider_max_input_tokens: Option<u64>,
     model: &str,
-    context_window_override: Option<u64>,
 ) -> Result<u64, ContextError> {
     let window =
-        resolve_model_context_window(provider_max_input_tokens, model, context_window_override)?;
-    apply_effective_window_percent(window.tokens(), DEFAULT_EFFECTIVE_CONTEXT_WINDOW_PERCENT)
+        resolve_model_context_window(context_window_override, provider_max_input_tokens, model)?;
+    let effective_window_tokens =
+        apply_effective_window_percent(window.tokens(), DEFAULT_EFFECTIVE_CONTEXT_WINDOW_PERCENT)?;
+    if effective_window_tokens == 0 {
+        return Err(ContextError::InvalidBudget {
+            reason: "effective context window must be greater than zero",
+        });
+    }
+    Ok(effective_window_tokens)
 }
 
 pub use merry_llm::bundled_model_context_window;

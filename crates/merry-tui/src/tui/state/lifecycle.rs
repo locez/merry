@@ -193,7 +193,8 @@ impl TuiState {
     /// Drops the last request's context-window snapshot when it was taken
     /// against a different effective window than the session now resolves.
     /// Token totals and the last in/out counts stay intact, and the next usage
-    /// update restores the ratio.
+    /// update restores the ratio. An unresolved session window says nothing
+    /// about a model switch, so the runtime-reported snapshot is kept.
     pub(crate) fn invalidate_usage_context_if_window_mismatch(&mut self) {
         let Some(usage) = self.usage.as_mut() else {
             return;
@@ -201,7 +202,10 @@ impl TuiState {
         let Some(context) = usage.context else {
             return;
         };
-        if Some(context.effective_window_tokens) != self.context_window_tokens {
+        if self
+            .context_window_tokens
+            .is_some_and(|window| context.effective_window_tokens != window)
+        {
             usage.context = None;
         }
     }

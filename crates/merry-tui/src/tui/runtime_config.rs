@@ -322,6 +322,10 @@ impl TuiRuntimeSession {
     /// Applies preferences live. The primary model identity is recorded as soon
     /// as `update_settings` succeeds; `last_applied_preferences` and local
     /// process state are recorded only after the process-execution commit.
+    ///
+    /// A caller that owns a `TuiState` applies preferences through
+    /// `apply_preferences_and_sync_model` instead, which also mirrors the
+    /// recorded model identity into the state on success and failure alike.
     pub(crate) async fn apply_preferences(
         &mut self,
         preferences: &TuiPreferences,

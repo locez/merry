@@ -13,8 +13,8 @@ use crate::{
         },
         input_history_store::InputHistoryStore,
         links::{open_external_url, validate_external_url},
-        preferences::TuiPreferencesStore,
-        runtime::TuiRuntimeSession,
+        preferences::{TuiPreferences, TuiPreferencesStore},
+        runtime::{ApplyPreferencesOutcome, TuiRuntimeSession},
         state::{TimelineItem, TuiState},
     },
 };
@@ -546,23 +546,16 @@ pub(super) async fn dispatch_effect(
             Ok(None)
         }
         ControllerEffect::ApplyRuntimePreferences(preferences) => {
-            let outcome = match session.apply_preferences(&preferences).await {
+            let outcome = match apply_preferences_and_sync_model(session, state, &preferences).await
+            {
                 Ok(outcome) => outcome,
                 Err(error) => {
                     tracing::warn!(error = %error, "failed to apply TUI runtime preferences live");
                     state.restore_preferences(session.last_applied_preferences().clone());
-                    // The runtime may have applied the new model before a later
-                    // process-execution commit failed; mirror whatever the
-                    // session recorded so the header cannot diverge from it.
-                    state.set_model(session.model_identity());
                     state.set_settings_notice(Some(format!("Not applied: {error}")));
                     return Ok(None);
                 }
             };
-            // The runtime has already applied the new model; mirror it before
-            // the fallible preference save so a save failure cannot leave the
-            // header on the previous model.
-            state.set_model(session.model_identity());
             preferences_store
                 .save(&preferences)
                 .await
@@ -698,6 +691,24 @@ pub(in crate::tui) async fn persist_submitted_input_history(
     }
 }
 
+/// Applies `preferences` to the live session, then mirrors the model identity
+/// the runtime recorded into `state` — on failure as well as on success.
+///
+/// The runtime switches models as soon as `update_settings` succeeds, so a
+/// later process-execution commit failure can leave the session serving the
+/// new model. Every controller that owns a [`TuiState`] goes through this
+/// helper rather than [`TuiRuntimeSession::apply_preferences`], so the header
+/// cannot drift from the model actually serving requests.
+pub(in crate::tui) async fn apply_preferences_and_sync_model(
+    session: &mut TuiRuntimeSession,
+    state: &mut TuiState,
+    preferences: &TuiPreferences,
+) -> Result<ApplyPreferencesOutcome, CliError> {
+    let result = session.apply_preferences(preferences).await;
+    state.set_model(session.model_identity());
+    result
+}
+
 pub(crate) async fn apply_provider_tier_effect(
     state: &mut TuiState,
     session: &mut TuiRuntimeSession,
@@ -717,8 +728,7 @@ pub(crate) async fn apply_provider_tier_effect(
     };
     let protocol = state.settings_defaults().provider_protocol(Some(alias));
     let res = match updated.set_tier_for_provider(alias, kind, protocol, tier) {
-        Ok(()) => session
-            .apply_preferences(&updated)
+        Ok(()) => apply_preferences_and_sync_model(session, state, &updated)
             .await
             .map(|_| ())
             .map_err(|e| {
@@ -732,9 +742,6 @@ pub(crate) async fn apply_provider_tier_effect(
         state.push_timeline_item(TimelineItem::Muted { title, detail });
         return Ok(());
     }
-    // Tier changes are applied live; keep the model identity sync point in
-    // place for providers whose tier can alter their capabilities.
-    state.set_model(session.model_identity());
     preferences_store.save(&updated).await.map_err(unexpected)?;
     state.replace_preferences(updated);
     let lower = label.to_ascii_lowercase();

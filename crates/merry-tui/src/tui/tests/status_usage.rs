@@ -520,6 +520,57 @@ fn switching_model_window_discards_stale_usage_context_but_keeps_totals() {
     same_window.set_usage(usage(100_000));
     same_window.set_model(session_model("model-a-alias", None, Some(100_000)));
     assert!(first_line(&same_window, 120).contains("ctx 10k/100k"));
+
+    // An unresolved session window does not mean the model changed, so the
+    // runtime-reported snapshot stays.
+    let mut unresolved = repo_state("model-a");
+    unresolved.set_usage(usage(100_000));
+    unresolved.invalidate_usage_context_if_window_mismatch();
+    assert!(first_line(&unresolved, 120).contains("ctx 10k/100k"));
+}
+
+#[test]
+fn header_keeps_the_compaction_marker_when_usage_has_no_window_snapshot() {
+    let last = ModelUsage::new(10_000, 400);
+    let compaction = Some(CompactionUsageWindow {
+        auto_compaction_enabled: false,
+        dynamic_body_estimated_tokens: 0,
+        body_budget_tokens: 90_000,
+        compact_at_tokens: 76_500,
+    });
+
+    // A live switch to a model with another window drops the last request's
+    // snapshot; the header then leads with the same text as `/status`.
+    let mut switched = repo_state("model-a");
+    switched.set_model(session_model("model-a", None, Some(100_000)));
+    switched.set_usage(SessionUsage {
+        last,
+        total: last,
+        context: Some(UsageContextWindow {
+            resolved_model_window_tokens: 100_000,
+            effective_window_tokens: 100_000,
+            source: ContextWindowSource::BundledCatalog,
+        }),
+        compaction,
+        subagent_total: None,
+    });
+    switched.set_model(session_model("model-b", None, Some(30_400)));
+    let header = first_line(&switched, 120);
+    assert!(header.contains("ctx 30.4k · compact off"), "{header}");
+    assert!(switched.status_text().contains("ctx 30.4k · compact off"));
+
+    // With no window known at all the marker still shows, on its own.
+    let mut no_window = repo_state("model-b");
+    no_window.set_usage(SessionUsage {
+        last,
+        total: last,
+        context: None,
+        compaction,
+        subagent_total: None,
+    });
+    let header = first_line(&no_window, 120);
+    assert!(header.contains("compact off"), "{header}");
+    assert!(!header.contains("ctx"), "{header}");
 }
 
 #[test]

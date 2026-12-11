@@ -53,7 +53,7 @@ pub(crate) struct HeaderInputs<'a> {
     pub(crate) reasoning_effort: Option<&'a str>,
     pub(crate) usage: Option<&'a SessionUsage>,
     /// Effective context window resolved for the session's model; shown until
-    /// usage reports one.
+    /// usage reports one or when usage carries no window snapshot.
     pub(crate) context_window_tokens: Option<u64>,
     /// Label of the last measurable throughput sample; absent until one exists.
     pub(crate) rate: Option<&'a str>,
@@ -458,17 +458,18 @@ fn build_telemetry_segments(
 /// The context segment: the usage ratio once a request reports a window, and
 /// until then — or when usage carries no window snapshot of its own, as with
 /// subagent-only usage — the window the session resolved for the model, dimmed.
-/// `None` when no window is known at all.
+/// With usage it is the same text `/status` leads its usage line with, so the
+/// two agree on the compaction marker. `None` when there is nothing to show.
 fn context_segment(
     usage: Option<&SessionUsage>,
     context_window_tokens: Option<u64>,
 ) -> Option<(String, SemanticColor, bool)> {
-    match usage.filter(|usage| usage.context.is_some()) {
-        Some(usage) => Some((
-            format_context_pressure(usage, context_window_tokens),
-            context_pressure_color(usage),
-            false,
-        )),
+    match usage {
+        Some(usage) => {
+            let text = format_context_pressure(usage, context_window_tokens);
+            (!text.is_empty())
+                .then(|| (text, context_pressure_color(usage), usage.context.is_none()))
+        }
         None => context_window_tokens.map(|window| {
             (
                 format_context_window(window),

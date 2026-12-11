@@ -11,7 +11,10 @@ use crate::{
     config::ConfiguredProviderKind,
     tui::{
         config::TuiProviderConfig,
-        controller::{ControllerEffect, ModelDiscoveryCompletion, ModelDiscoveryKind},
+        controller::{
+            ControllerEffect, ModelDiscoveryCompletion, ModelDiscoveryKind,
+            apply_preferences_and_sync_model,
+        },
         preferences::TuiPreferencesStore,
         provider_overlay::{ModelListItem, ModelPickerTarget},
         provider_selection::ModelBindingTarget,
@@ -145,12 +148,12 @@ pub(super) async fn dispatch_host_managed_provider_effect(
                 preferences
                     .set_reasoning_effort_for_provider(&alias, reasoning_effort)
                     .map_err(unexpected)?;
-                if let Err(error) = session.apply_preferences(&preferences).await {
+                if let Err(error) =
+                    apply_preferences_and_sync_model(session, state, &preferences).await
+                {
                     state.set_provider_overlay_error(format!("reasoning switch failed: {error:?}"));
-                    state.set_model(session.model_identity());
                     return Ok(false);
                 }
-                state.set_model(session.model_identity());
                 preferences_store
                     .save(&preferences)
                     .await

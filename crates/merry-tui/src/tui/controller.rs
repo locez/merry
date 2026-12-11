@@ -22,6 +22,7 @@ use crate::{
         terminal::{TerminalEvent, TerminalSession},
     },
 };
+pub(super) use effects::apply_preferences_and_sync_model;
 #[cfg(test)]
 pub(super) use effects::{apply_provider_tier_effect, persist_submitted_input_history};
 pub(super) use input::project_local_effect;

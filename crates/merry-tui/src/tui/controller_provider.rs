@@ -60,7 +60,10 @@ pub(in crate::tui) use pointer::{
 };
 
 use super::{
-    controller::{ControllerEffect, ModelDiscoveryCompletion, ProviderController},
+    controller::{
+        ControllerEffect, ModelDiscoveryCompletion, ProviderController,
+        apply_preferences_and_sync_model,
+    },
     preferences::{TuiPreferencesStore, TuiSettingsDefaults},
     provider_overlay::{
         ModelPickerTarget, ProviderDraftMode, ProviderListItem, ProviderOverlayAction,
@@ -443,14 +446,13 @@ pub(super) async fn dispatch_provider_effect(
             preferences
                 .set_reasoning_effort_for_provider(alias.as_str(), reasoning_effort)
                 .map_err(unexpected)?;
-            if let Err(error) = session.apply_preferences(&preferences).await {
+            if let Err(error) = apply_preferences_and_sync_model(session, state, &preferences).await
+            {
                 state.set_provider_overlay_error(format!(
                     "provider saved; switch failed: {error:?}"
                 ));
-                state.set_model(session.model_identity());
                 return Ok(false);
             }
-            state.set_model(session.model_identity());
             preferences_store
                 .save(&preferences)
                 .await
@@ -501,14 +503,13 @@ pub(super) async fn dispatch_provider_effect(
                     )
                 });
             sync_config_into_session(session, state, config)?;
-            if let Err(error) = session.apply_preferences(&preferences).await {
+            if let Err(error) = apply_preferences_and_sync_model(session, state, &preferences).await
+            {
                 state.set_provider_overlay_error(format!(
                     "provider updated; runtime refresh failed: {error:?}"
                 ));
-                state.set_model(session.model_identity());
                 return Ok(false);
             }
-            state.set_model(session.model_identity());
             if tier_cleared {
                 preferences_store
                     .save(&preferences)
@@ -528,7 +529,8 @@ pub(super) async fn dispatch_provider_effect(
             let alias = ProviderAlias::new(&alias).map_err(unexpected)?;
             let mut preferences = state.preferences().clone();
             preferences.provider = Some(alias.as_str().to_owned());
-            if let Err(error) = session.apply_preferences(&preferences).await {
+            if let Err(error) = apply_preferences_and_sync_model(session, state, &preferences).await
+            {
                 if matches!(
                     state.overlay(),
                     Some(crate::tui::overlay::Overlay::ProviderManager(_))
@@ -537,10 +539,8 @@ pub(super) async fn dispatch_provider_effect(
                 } else {
                     state.set_provider_overlay_error(format!("switch failed: {error}"));
                 }
-                state.set_model(session.model_identity());
                 return Ok(false);
             }
-            state.set_model(session.model_identity());
             preferences_store
                 .save(&preferences)
                 .await
@@ -611,12 +611,12 @@ pub(super) async fn dispatch_provider_effect(
                 preferences
                     .set_reasoning_effort_for_provider(&alias, reasoning_effort)
                     .map_err(unexpected)?;
-                if let Err(error) = session.apply_preferences(&preferences).await {
+                if let Err(error) =
+                    apply_preferences_and_sync_model(session, state, &preferences).await
+                {
                     state.set_provider_overlay_error(format!("reasoning switch failed: {error:?}"));
-                    state.set_model(session.model_identity());
                     return Ok(false);
                 }
-                state.set_model(session.model_identity());
                 preferences_store
                     .save(&preferences)
                     .await
@@ -758,13 +758,11 @@ async fn apply_settings_reasoning_effect(
     state.apply_reasoning_binding(&reasoning_target, alias, reasoning_effort);
     if applies_live {
         let updated = state.preferences().clone();
-        if let Err(error) = session.apply_preferences(&updated).await {
+        if let Err(error) = apply_preferences_and_sync_model(session, state, &updated).await {
             state.replace_preferences(previous);
             state.set_settings_notice(Some(format!("apply failed: {error:?}")));
-            state.set_model(session.model_identity());
             return Ok(false);
         }
-        state.set_model(session.model_identity());
     }
     preferences_store
         .save(state.preferences())
@@ -792,12 +790,10 @@ async fn apply_active_provider_model_effect(
     preferences
         .set_model_for_provider(alias.as_str(), Some(model))
         .map_err(unexpected)?;
-    if let Err(error) = session.apply_preferences(&preferences).await {
+    if let Err(error) = apply_preferences_and_sync_model(session, state, &preferences).await {
         state.set_provider_overlay_error(format!("switch failed: {error:?}"));
-        state.set_model(session.model_identity());
         return Ok(false);
     }
-    state.set_model(session.model_identity());
     preferences_store
         .save(&preferences)
         .await
@@ -837,10 +833,9 @@ async fn apply_role_model_effect(
         ModelBindingTarget::ContextCompaction | ModelBindingTarget::ApprovalReview
     ) {
         let updated = state.preferences().clone();
-        if let Err(error) = session.apply_preferences(&updated).await {
+        if let Err(error) = apply_preferences_and_sync_model(session, state, &updated).await {
             state.replace_preferences(previous);
             state.set_settings_notice(Some(format!("apply failed: {error:?}")));
-            state.set_model(session.model_identity());
             return Ok(false);
         }
     }
@@ -895,13 +890,14 @@ pub(super) async fn apply_chatgpt_setting_patch(
         if let Some(config) = management.config().cloned() {
             sync_config_into_session(session, state, config)?;
         }
-        let err = session.apply_preferences(preferences).await.err();
+        // Mirror whatever the session recorded: on a post-update failure the
+        // runtime may already be on the new model.
+        let err = apply_preferences_and_sync_model(session, state, preferences)
+            .await
+            .err();
         if err.is_none() {
             state.replace_preferences(preferences.clone());
         }
-        // Mirror whatever the session recorded: on a post-update failure the
-        // runtime may already be on the new model.
-        state.set_model(session.model_identity());
         err
     } else {
         state.replace_preferences(preferences.clone());

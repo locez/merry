@@ -9,14 +9,7 @@ async fn session_context_window_follows_provider_metadata_then_preferences() {
     let workspace = tempfile::tempdir().expect("workspace tempdir");
     let sessions = tempfile::tempdir().expect("sessions tempdir");
     // `gpt-4.1-mini` is in the bundled catalog; a window declared by the
-    // provider itself outranks it. The provider builder takes the validated
-    // non-zero token type the preference resolver returns.
-    let mut declared = TuiPreferences::default();
-    declared.context_window_tokens = Some(32_000);
-    let declared_window =
-        crate::runtime_selection::context_window_tokens_with_preferences(Some(&declared))
-            .expect("declared window is valid")
-            .expect("declared window is set");
+    // provider itself outranks it.
     let provider_cfg = TuiProviderConfig::openai_compatible(
         "sk-test",
         Some("https://example.invalid/v1"),
@@ -24,7 +17,7 @@ async fn session_context_window_follows_provider_metadata_then_preferences() {
         "gpt-4.1-mini",
     )
     .expect("valid provider config")
-    .with_context_window_tokens(declared_window);
+    .with_context_window_tokens(std::num::NonZeroU64::new(32_000).expect("non-zero window"));
     let config = crate::TuiConfig::new(workspace.path(), sessions.path(), provider_cfg)
         .with_process(crate::TuiProcessConfig::local(SandboxMode::Off))
         .with_permission_mode(PermissionMode::AlwaysApprove)

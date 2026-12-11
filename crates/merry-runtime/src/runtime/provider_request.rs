@@ -318,9 +318,9 @@ pub(super) fn request_context_budget_with_threshold(
     compaction_threshold_percent: u8,
 ) -> Result<RequestContextBudget, crate::ContextError> {
     let window = resolve_model_context_window(
+        context_window_override,
         capabilities.max_input_tokens(),
         request.model().as_str(),
-        context_window_override,
     )?;
     let output_reserve_tokens = request
         .generation()
