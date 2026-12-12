@@ -237,13 +237,20 @@ pub(crate) struct ActiveStepPermit {
 }
 
 impl ActiveStepPermit {
-    pub(crate) fn acquire(active: Arc<AtomicBool>) -> Option<Self> {
+    pub(crate) fn acquire(
+        active: Arc<AtomicBool>,
+        #[cfg(test)] released: Arc<tokio::sync::Notify>,
+    ) -> Option<Self> {
         active
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .ok()?;
 
         Some(Self {
-            inner: Arc::new(ActiveStepPermitInner { active }),
+            inner: Arc::new(ActiveStepPermitInner {
+                active,
+                #[cfg(test)]
+                released,
+            }),
         })
     }
 }
@@ -259,11 +266,15 @@ impl Clone for ActiveStepPermit {
 impl Drop for ActiveStepPermitInner {
     fn drop(&mut self) {
         self.active.store(false, Ordering::Release);
+        #[cfg(test)]
+        self.released.notify_waiters();
     }
 }
 
 struct ActiveStepPermitInner {
     active: Arc<AtomicBool>,
+    #[cfg(test)]
+    released: Arc<tokio::sync::Notify>,
 }
 
 #[cfg(test)]

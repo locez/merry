@@ -182,6 +182,8 @@ pub(super) struct RuntimeInner {
     pub(super) session_id: SessionId,
     pub(super) session: Arc<Mutex<SessionState>>,
     pub(super) active_step: Arc<AtomicBool>,
+    #[cfg(test)]
+    pub(super) active_step_released: Arc<tokio::sync::Notify>,
     pub(super) closed: AtomicBool,
     pub(super) event_buffer_size: NonZeroUsize,
     pub(super) capabilities: RuntimeCapabilities,

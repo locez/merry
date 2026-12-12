@@ -982,6 +982,8 @@ impl RuntimeBuilder {
                 session_id: self.session_id.clone(),
                 session,
                 active_step: Arc::new(AtomicBool::new(false)),
+                #[cfg(test)]
+                active_step_released: Arc::new(tokio::sync::Notify::new()),
                 closed: AtomicBool::new(false),
                 event_buffer_size: self.event_buffer_size,
                 capabilities: self.capabilities,

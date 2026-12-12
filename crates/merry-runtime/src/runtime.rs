@@ -192,12 +192,14 @@ impl Runtime {
                 session_id: self.inner.session_id.clone(),
             });
         }
-        let permit =
-            ActiveStepPermit::acquire(Arc::clone(&self.inner.active_step)).ok_or_else(|| {
-                RuntimeError::StepAlreadyActive {
-                    session_id: self.inner.session_id.clone(),
-                }
-            })?;
+        let permit = ActiveStepPermit::acquire(
+            Arc::clone(&self.inner.active_step),
+            #[cfg(test)]
+            Arc::clone(&self.inner.active_step_released),
+        )
+        .ok_or_else(|| RuntimeError::StepAlreadyActive {
+            session_id: self.inner.session_id.clone(),
+        })?;
         // Re-check after acquiring the permit to close any race with `Runtime::close`.
         if self.inner.closed.load(Ordering::Acquire) {
             return Err(RuntimeError::SessionClosed {
@@ -205,6 +207,19 @@ impl Runtime {
             });
         }
         Ok(permit)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_until_idle(&self) {
+        loop {
+            let notified = self.inner.active_step_released.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.inner.active_step.load(Ordering::Acquire) {
+                return;
+            }
+            notified.await;
+        }
     }
 
     pub fn session_id(&self) -> &SessionId {

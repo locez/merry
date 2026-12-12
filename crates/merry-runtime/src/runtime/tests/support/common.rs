@@ -131,6 +131,7 @@ pub(in crate::runtime::tests) fn runtime_inner_with(
         session_id: session_id.clone(),
         session,
         active_step: Arc::new(AtomicBool::new(false)),
+        active_step_released: Arc::new(tokio::sync::Notify::new()),
         closed: AtomicBool::new(false),
         event_buffer_size,
         capabilities: crate::RuntimeCapabilities::default(),

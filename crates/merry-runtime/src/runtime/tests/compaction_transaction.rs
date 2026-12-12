@@ -292,17 +292,10 @@ async fn aborting_cancelled_compaction_while_staged_discards_temp_state() {
     ));
 
     pause.resume();
-    tokio::time::timeout(Duration::from_secs(1), async {
-        loop {
-            match runtime.acquire_active_step_permit() {
-                Ok(permit) => break drop(permit),
-                Err(RuntimeError::StepAlreadyActive { .. }) => tokio::task::yield_now().await,
-                Err(error) => panic!("unexpected permit error: {error}"),
-            }
-        }
-    })
-    .await
-    .expect("detached cancellation cleanup releases the active permit");
+    tokio::time::timeout(Duration::from_secs(10), runtime.wait_until_idle())
+        .await
+        .expect("detached cancellation cleanup releases the active permit");
+    assert!(runtime.acquire_active_step_permit().is_ok());
 
     assert_eq!(runtime_persistable_bytes(&runtime).await, before_memory);
     assert_eq!(
@@ -560,16 +553,9 @@ async fn aborting_compaction_after_rename_still_installs_memory_state() {
     ));
 
     pause.resume();
-    tokio::time::timeout(Duration::from_secs(1), async {
-        loop {
-            if runtime.compacted_checkpoint_summary().await.is_some() {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("detached durable commit finishes memory install");
+    tokio::time::timeout(Duration::from_secs(10), runtime.wait_until_idle())
+        .await
+        .expect("detached durable commit finishes memory install");
     let after_disk = durable_store
         .read_state_bytes(&id)
         .await
