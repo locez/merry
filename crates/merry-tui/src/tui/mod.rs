@@ -50,6 +50,7 @@ mod motion;
 mod output_rate;
 mod overlay;
 mod overlay_render;
+mod paste_burst;
 mod permission_render;
 mod plan_controller;
 mod plan_view;

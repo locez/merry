@@ -18,7 +18,7 @@ const PASTE_END_SEQ: &[u8] = b"\x1b[201~";
 const MAX_CSI_PARAM_BYTES: usize = 128;
 const MAX_CSI_INTERMEDIATE_BYTES: usize = 16;
 const MAX_CONTROL_STRING_BYTES: usize = 4096;
-const MAX_PASTE_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_PASTE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Default)]
 enum ParserState {

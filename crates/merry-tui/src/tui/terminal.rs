@@ -3,6 +3,7 @@ use crate::{
     program_status::{ProgramStatusReport, ProgramStatusTracker},
     tui::{
         copy_controls::MAX_CLIPBOARD_BYTES,
+        paste_burst::PasteBurstBuffer,
         text_interaction::MouseInput,
         theme::quantize_for_256,
         virtual_terminal::{
@@ -267,10 +268,11 @@ pub(crate) enum TerminalEvent {
 struct StdioTerminal {
     terminal: Terminal<TerminalBackend<Stdout>>,
     events: EventStream,
+    paste_burst: PasteBurstBuffer,
 }
 
 enum TerminalTransport {
-    Stdio(StdioTerminal),
+    Stdio(Box<StdioTerminal>),
     Virtual(Box<VirtualTerminalTransport>),
 }
 
@@ -301,10 +303,11 @@ impl TerminalSession {
         };
 
         Ok(Self {
-            transport: TerminalTransport::Stdio(StdioTerminal {
+            transport: TerminalTransport::Stdio(Box::new(StdioTerminal {
                 terminal,
                 events: EventStream::new(),
-            }),
+                paste_burst: PasteBurstBuffer::for_stdio(),
+            })),
             program_status: ProgramStatusTracker::for_tui_from_env(),
             program_resume: ProgramResumeTracker::for_tui_from_env(),
         })
@@ -330,14 +333,11 @@ impl TerminalSession {
 
     pub(crate) async fn next_event(&mut self) -> io::Result<Option<TerminalEvent>> {
         match &mut self.transport {
-            TerminalTransport::Stdio(stdio) => loop {
-                let Some(event) = stdio.events.next().await.transpose()? else {
-                    return Ok(None);
-                };
-                if let Some(mapped) = map_crossterm_event(event) {
-                    return Ok(Some(mapped));
-                }
-            },
+            TerminalTransport::Stdio(stdio) => {
+                let mut mapped_stream =
+                    (&mut stdio.events).map(|item| item.map(map_crossterm_event));
+                stdio.paste_burst.next_event(&mut mapped_stream).await
+            }
             TerminalTransport::Virtual(virtual_terminal) => virtual_terminal.next_event().await,
         }
     }
@@ -357,22 +357,9 @@ impl TerminalSession {
         max_events: usize,
     ) -> io::Result<Vec<TerminalEvent>> {
         match &mut self.transport {
-            TerminalTransport::Stdio(_) => {
-                let mut drained = Vec::new();
-                let max_raw_polls = max_events.saturating_mul(4).max(16);
-                let mut raw_polls = 0usize;
-                while drained.len() < max_events && raw_polls < max_raw_polls {
-                    raw_polls += 1;
-                    if !crossterm::event::poll(Duration::ZERO)? {
-                        break;
-                    }
-                    let event = crossterm::event::read()?;
-                    if let Some(mapped) = map_crossterm_event(event) {
-                        drained.push(mapped);
-                    }
-                }
-                Ok(drained)
-            }
+            TerminalTransport::Stdio(stdio) => stdio
+                .paste_burst
+                .drain_queued(max_events, poll_next_crossterm_event),
             TerminalTransport::Virtual(virtual_terminal) => {
                 virtual_terminal.drain_queued_events(max_events)
             }
@@ -458,14 +445,25 @@ impl TerminalSession {
     }
 }
 
-/// Emits standard alternate-screen, bracketed-paste, cursor, mouse-capture,
-/// and Kitty keyboard protocol enter sequences into `writer`.
+/// Emits standard alternate-screen, bracketed-paste (on Unix where `crossterm`
+/// parses bracketed paste), cursor, mouse-capture, and Kitty keyboard protocol
+/// enter sequences into `writer`.
+///
+/// On Windows stdio, `crossterm` reads Win32 `INPUT_RECORD`s via
+/// `ReadConsoleInputW` and never emits `Event::Paste`; emitting
+/// `EnableBracketedPaste` can fail on legacy conhost and cause modifier
+/// interference on some Windows terminals, so Windows stdio relies on
+/// [`PasteBurstBuffer`] instead (while [`write_virtual_enter_sequences`] still
+/// enables bracketed paste for `VtInputParser`).
 pub(crate) fn write_enter_sequences(
     writer: &mut impl Write,
     mouse_capture: bool,
     kitty_keyboard: bool,
 ) -> io::Result<()> {
+    #[cfg(not(windows))]
     execute!(writer, EnterAlternateScreen, EnableBracketedPaste, Hide)?;
+    #[cfg(windows)]
+    execute!(writer, EnterAlternateScreen, Hide)?;
     if mouse_capture {
         execute!(writer, EnableMouseCapture)?;
     }
@@ -555,6 +553,7 @@ pub(crate) fn write_leave_sequences(
     if mouse_capture {
         let _ = execute!(writer, DisableMouseCapture);
     }
+    #[cfg(not(windows))]
     let _ = execute!(
         writer,
         EndSynchronizedUpdate,
@@ -562,6 +561,8 @@ pub(crate) fn write_leave_sequences(
         DisableBracketedPaste,
         LeaveAlternateScreen
     );
+    #[cfg(windows)]
+    let _ = execute!(writer, EndSynchronizedUpdate, Show, LeaveAlternateScreen);
 }
 
 /// Wraps a ratatui frame in DECSET/DECRST 2026 synchronized update markers so
@@ -575,6 +576,21 @@ pub(crate) fn draw_synchronized<W: Write>(
     let end_result = queue!(terminal.backend_mut(), EndSynchronizedUpdate)
         .and_then(|()| Write::flush(terminal.backend_mut()));
     draw_result.and(end_result)
+}
+
+fn poll_next_crossterm_event() -> io::Result<Option<TerminalEvent>> {
+    // Skip up to a few ignored events (e.g. KeyEventKind::Release on Windows)
+    // in one call so callers see the next meaningful mapped event directly.
+    for _ in 0..8 {
+        if !crossterm::event::poll(Duration::ZERO)? {
+            return Ok(None);
+        }
+        let event = crossterm::event::read()?;
+        if let Some(mapped) = map_crossterm_event(event) {
+            return Ok(Some(mapped));
+        }
+    }
+    Ok(None)
 }
 
 fn map_crossterm_event(event: Event) -> Option<TerminalEvent> {
