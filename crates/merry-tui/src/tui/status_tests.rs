@@ -157,6 +157,8 @@ fn abbreviate_workspace_keeps_relative_traversals_intact() {
 #[cfg(windows)]
 #[test]
 fn abbreviate_workspace_preserves_windows_drive_relative_paths() {
+    use crate::tui::status::format_workspace_path;
+
     assert_eq!(
         abbreviate_workspace(Path::new(r"C:foo\bar"), None),
         "C:f/bar"
@@ -164,6 +166,18 @@ fn abbreviate_workspace_preserves_windows_drive_relative_paths() {
     assert_eq!(
         abbreviate_workspace(Path::new(r"C:\WorkSpace\merry"), None),
         "C:/W/merry"
+    );
+    assert_eq!(
+        format_workspace_path(
+            Path::new(r"C:\Users\alice\WorkSpace\merry"),
+            Some(Path::new(r"C:\Users\alice")),
+            80,
+        ),
+        "~/WorkSpace/merry"
+    );
+    assert_eq!(
+        format_workspace_path(Path::new(r"C:\WorkSpace\merry"), None, 80),
+        "C:/WorkSpace/merry"
     );
 }
 

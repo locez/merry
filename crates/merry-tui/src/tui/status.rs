@@ -137,7 +137,7 @@ pub(crate) fn build_header_layout(inputs: HeaderInputs<'_>, width: u16) -> Heade
         .collect();
 
     let workspace_labels = want_workspace.then(|| {
-        let raw = collapse_home(workspace, home).display().to_string();
+        let raw = format_collapsed_workspace(workspace, home, false);
         // The fish-style abbreviated form is the compact fallback on narrow
         // widths; reserve room for it before the model claims the rest.
         let abbrev = abbreviate_workspace(workspace, home);
@@ -635,7 +635,7 @@ pub(crate) fn format_workspace_path(
     home: Option<&Path>,
     budget: usize,
 ) -> String {
-    let full = collapse_home(workspace, home).display().to_string();
+    let full = format_collapsed_workspace(workspace, home, false);
     if display_width(&full) <= budget {
         return full;
     }
@@ -669,12 +669,24 @@ fn collapse_home(workspace: &Path, home: Option<&Path>) -> std::path::PathBuf {
 /// With home `/home/alice`: `/home/alice/WorkSpace/merry` -> `~/W/merry`,
 /// `/usr/local/share` -> `/u/l/share`.
 pub(crate) fn abbreviate_workspace(workspace: &Path, home: Option<&Path>) -> String {
+    format_collapsed_workspace(workspace, home, true)
+}
+
+fn format_collapsed_workspace(
+    workspace: &Path,
+    home: Option<&Path>,
+    abbreviate_parents: bool,
+) -> String {
     let path = collapse_home(workspace, home);
 
     let components: Vec<_> = path.components().collect();
-    let last_normal = components
-        .iter()
-        .rposition(|component| matches!(component, Component::Normal(_)));
+    let last_normal = abbreviate_parents
+        .then(|| {
+            components
+                .iter()
+                .rposition(|component| matches!(component, Component::Normal(_)))
+        })
+        .flatten();
     let mut out = String::new();
     let mut needs_separator = false;
     for (index, component) in components.iter().enumerate() {
@@ -691,7 +703,7 @@ pub(crate) fn abbreviate_workspace(workspace: &Path, home: Option<&Path>) -> Str
             }
             Component::CurDir => ".".to_owned(),
             Component::ParentDir => "..".to_owned(),
-            Component::Normal(name) if Some(index) == last_normal => {
+            Component::Normal(name) if !abbreviate_parents || Some(index) == last_normal => {
                 name.to_string_lossy().into_owned()
             }
             Component::Normal(name) => abbreviate_component(name),
