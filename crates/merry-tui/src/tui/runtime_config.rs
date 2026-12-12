@@ -82,14 +82,16 @@ pub(crate) async fn start_tui_runtime_session_with_config(
     });
     let model_label = model.as_str().to_owned();
     let model_cards = config.model_cards();
-    let resolved_card = model_cards.resolve(
-        model.as_str(),
-        merry_app::model_cards::ModelCardLookupContext {
-            provider_kind: provider_cfg.provider_kind(),
-            base_url: provider_cfg.base_url(),
-            provider_card: None,
-        },
-    );
+    let resolved_card = model_cards
+        .resolve_async(
+            model.as_str(),
+            merry_app::model_cards::ModelCardLookupContext {
+                provider_kind: provider_cfg.provider_kind(),
+                base_url: provider_cfg.base_url(),
+                provider_card: None,
+            },
+        )
+        .await;
     let catalog_hint = resolved_card
         .as_ref()
         .and_then(|resolved| resolved.catalog_window_hint());
@@ -354,14 +356,18 @@ impl TuiRuntimeSession {
                 )
                 .await
             }
-            TuiProviderSource::Configured { config, .. } => self.model_cards.resolve(
-                model,
-                merry_app::model_cards::ModelCardLookupContext {
-                    provider_kind: config.provider_kind(),
-                    base_url: config.base_url(),
-                    provider_card: None,
-                },
-            ),
+            TuiProviderSource::Configured { config, .. } => {
+                self.model_cards
+                    .resolve_async(
+                        model,
+                        merry_app::model_cards::ModelCardLookupContext {
+                            provider_kind: config.provider_kind(),
+                            base_url: config.base_url(),
+                            provider_card: None,
+                        },
+                    )
+                    .await
+            }
         }
     }
 
@@ -372,13 +378,15 @@ impl TuiRuntimeSession {
             .await
     }
 
-    pub(crate) async fn refresh_active_catalog_context_window(&mut self) -> Result<(), CliError> {
+    pub(crate) async fn refresh_active_catalog_context_window(
+        &mut self,
+    ) -> Result<Option<merry_app::model_cards::ResolvedModelCard>, CliError> {
         let Ok(model) = merry::providers::ModelName::new(&self.model_label) else {
-            return Ok(());
+            return Ok(None);
         };
-        let hint = self
-            .active_model_card()
-            .await
+        let active_card = self.active_model_card().await;
+        let hint = active_card
+            .as_ref()
             .and_then(|resolved| resolved.catalog_window_hint());
         self.control
             .update_settings(
@@ -398,7 +406,7 @@ impl TuiRuntimeSession {
             model.as_str(),
         )
         .ok();
-        Ok(())
+        Ok(active_card)
     }
 
     pub(crate) fn configured_provider(&self) -> Option<Arc<TuiProviderConfig>> {

@@ -7,7 +7,8 @@ use super::super::{
 };
 use crate::config::ConfiguredProviderKind;
 use merry_app::model_cards::{
-    ModelCardLookupContext, ModelCardRegistry, ModelCardsRefreshOutcome, ModelCardsSyncService,
+    ModelCardLookupContext, ModelCardLookupRequest, ModelCardRegistry, ModelCardsRefreshOutcome,
+    ModelCardsSyncService,
 };
 use std::sync::Arc;
 use tokio::{sync::mpsc, task::JoinSet};
@@ -45,23 +46,62 @@ impl ModelCardsRefreshCompletion {
     }
 }
 
-/// Enriches model picker rows with merged `ModelCard` metadata from `registry`
-/// while preserving any provider-native card already attached to each item.
-pub(in crate::tui) fn enrich_model_items(
+/// Enriches model picker rows sharing one provider context with merged
+/// `ModelCard` metadata from `registry` in a single streaming pass.
+pub(in crate::tui) async fn enrich_model_items(
     items: &mut [ModelListItem],
     registry: &ModelCardRegistry,
     kind: Option<ConfiguredProviderKind>,
     base_url: Option<&str>,
 ) {
-    for item in items {
-        let resolved = registry.resolve(
-            item.id(),
-            ModelCardLookupContext {
-                provider_kind: kind,
-                base_url,
-                provider_card: item.card(),
-            },
-        );
+    let resolved_cards = {
+        let requests: Vec<ModelCardLookupRequest<'_>> = items
+            .iter()
+            .map(|item| ModelCardLookupRequest {
+                model: item.id(),
+                ctx: ModelCardLookupContext {
+                    provider_kind: kind,
+                    base_url,
+                    provider_card: item.card(),
+                },
+            })
+            .collect();
+        registry.resolve_batch_async(&requests).await
+    };
+    apply_resolved_cards(items, resolved_cards);
+}
+
+/// Enriches model picker rows spanning multiple providers in a single
+/// streaming pass over the local model-cards cache.
+pub(in crate::tui) async fn enrich_model_items_with_contexts(
+    items: &mut [ModelListItem],
+    contexts: &[(Option<ConfiguredProviderKind>, Option<String>)],
+    registry: &ModelCardRegistry,
+) {
+    debug_assert_eq!(items.len(), contexts.len());
+    let resolved_cards = {
+        let requests: Vec<ModelCardLookupRequest<'_>> = items
+            .iter()
+            .zip(contexts.iter())
+            .map(|(item, (kind, base_url))| ModelCardLookupRequest {
+                model: item.id(),
+                ctx: ModelCardLookupContext {
+                    provider_kind: *kind,
+                    base_url: base_url.as_deref(),
+                    provider_card: item.card(),
+                },
+            })
+            .collect();
+        registry.resolve_batch_async(&requests).await
+    };
+    apply_resolved_cards(items, resolved_cards);
+}
+
+fn apply_resolved_cards(
+    items: &mut [ModelListItem],
+    resolved_cards: Vec<Option<merry_app::model_cards::ResolvedModelCard>>,
+) {
+    for (item, resolved) in items.iter_mut().zip(resolved_cards) {
         if let Some(resolved) = resolved {
             *item = item.clone().with_card(Some(resolved.card));
         }
@@ -76,14 +116,17 @@ pub(in crate::tui) async fn apply_model_cards_epoch_change(
     state: &mut TuiState,
     provider_management: Option<&crate::provider_management::ProviderManagementService>,
 ) {
-    let _ = session.refresh_active_catalog_context_window().await;
+    let active_card = match session.refresh_active_catalog_context_window().await {
+        Ok(card) => card,
+        Err(_) => session.active_model_card().await,
+    };
     state.set_model(session.model_identity());
-    state.set_active_model_card(session.active_model_card().await);
+    state.set_active_model_card(active_card);
     enrich_open_reasoning_picker(session, state, true).await;
-    refresh_open_model_picker_cards(session, state, provider_management);
+    refresh_open_model_picker_cards(session, state, provider_management).await;
 }
 
-fn refresh_open_model_picker_cards(
+async fn refresh_open_model_picker_cards(
     session: &TuiRuntimeSession,
     state: &mut TuiState,
     provider_management: Option<&crate::provider_management::ProviderManagementService>,
@@ -92,30 +135,23 @@ fn refresh_open_model_picker_cards(
         return;
     };
     let (default_alias, items) = picker.models_mut();
-    for item in items {
-        let alias = item.provider_alias().unwrap_or(default_alias);
-        let (kind, base_url) = provider_management
-            .and_then(|mgmt| mgmt.config())
-            .and_then(|cfg| cfg.provider_by_alias(alias).ok())
-            .map(|eff| (Some(eff.kind()), eff.base_url().map(str::to_owned)))
-            .unwrap_or((None, None));
-        let resolved = session.model_cards().resolve(
-            item.id(),
-            ModelCardLookupContext {
-                provider_kind: kind,
-                base_url: base_url.as_deref(),
-                provider_card: item.card(),
-            },
-        );
-        if let Some(resolved) = resolved {
-            *item = item.clone().with_card(Some(resolved.card));
-        }
-    }
+    let contexts: Vec<(Option<ConfiguredProviderKind>, Option<String>)> = items
+        .iter()
+        .map(|item| {
+            let alias = item.provider_alias().unwrap_or(default_alias);
+            provider_management
+                .and_then(|mgmt| mgmt.config())
+                .and_then(|cfg| cfg.provider_by_alias(alias).ok())
+                .map(|eff| (Some(eff.kind()), eff.base_url().map(str::to_owned)))
+                .unwrap_or((None, None))
+        })
+        .collect();
+    enrich_model_items_with_contexts(items, &contexts, session.model_cards()).await;
 }
 
 /// Enriches freshly discovered `/models` items before handing them to the open
 /// `ModelPickerOverlay`.
-pub(in crate::tui) fn enrich_discovered_catalog_items(
+pub(in crate::tui) async fn enrich_discovered_catalog_items(
     items: &mut [ModelListItem],
     alias: &str,
     provider_management: Option<&crate::provider_management::ProviderManagementService>,
@@ -126,7 +162,7 @@ pub(in crate::tui) fn enrich_discovered_catalog_items(
         .and_then(|cfg| cfg.provider_by_alias(alias).ok())
         .map(|eff| (Some(eff.kind()), eff.base_url().map(str::to_owned)))
         .unwrap_or((None, None));
-    enrich_model_items(items, session.model_cards(), kind, base_url.as_deref());
+    enrich_model_items(items, session.model_cards(), kind, base_url.as_deref()).await;
 }
 
 /// Enriches the currently open `ReasoningPickerOverlay` (if any) with the

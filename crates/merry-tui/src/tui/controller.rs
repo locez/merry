@@ -794,7 +794,8 @@ pub(crate) async fn run_controller(
                                         &alias,
                                         provider_management.as_deref(),
                                         &session,
-                                    );
+                                    )
+                                    .await;
                                 }
                                 state.update_model_picker(&alias, result);
                             }

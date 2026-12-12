@@ -65,6 +65,7 @@ pub(super) async fn open_model_picker(
             }
 
             let mut all_models = Vec::new();
+            let mut all_contexts = Vec::new();
             let mut active_cache_fresh = false;
             for p in &ordered_profiles {
                 let p_alias = p.alias().as_str();
@@ -86,7 +87,7 @@ pub(super) async fn open_model_picker(
                 let cached = entry
                     .map(|e| model_list_items(e.catalog))
                     .unwrap_or_default();
-                let mut seeded = seed_model_items(
+                let seeded = seed_model_items(
                     cached,
                     &[
                         state.preferences().model_for_provider(p_alias),
@@ -97,16 +98,18 @@ pub(super) async fn open_model_picker(
                     .provider_by_alias(p_alias)
                     .ok()
                     .and_then(|eff| eff.base_url().map(str::to_owned));
-                super::model_cards::enrich_model_items(
-                    &mut seeded,
-                    model_cards,
-                    Some(p.kind()),
-                    base_url.as_deref(),
-                );
+                let kind = Some(p.kind());
                 for item in seeded {
                     all_models.push(item.with_provider(p_alias, p_display));
+                    all_contexts.push((kind, base_url.clone()));
                 }
             }
+            super::model_cards::enrich_model_items_with_contexts(
+                &mut all_models,
+                &all_contexts,
+                model_cards,
+            )
+            .await;
             let active_model = state
                 .preferences()
                 .model_for_provider(alias_id.as_str())
@@ -156,7 +159,8 @@ pub(super) async fn open_model_picker(
         model_cards,
         Some(profile.kind()),
         base_url.as_deref(),
-    );
+    )
+    .await;
     let active_model = state
         .preferences()
         .model_for_provider(alias_id.as_str())

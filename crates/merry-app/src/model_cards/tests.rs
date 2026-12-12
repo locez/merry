@@ -108,11 +108,32 @@ fn sample_models_dev_json() -> &'static [u8] {
     }"#
 }
 
+fn write_streamed_cache(
+    dir: &std::path::Path,
+    source_url: &str,
+    raw_api_json: &[u8],
+) -> (std::path::PathBuf, ModelCardRegistry, usize) {
+    let cache_path = dir.join("model-cards.json");
+    let mut out = Vec::new();
+    store::write_cache_header(&mut out, source_url, None, 1_000).expect("header");
+    let count =
+        models_dev::stream_models_dev_to_writer(raw_api_json, &mut out, &CancellationToken::new())
+            .expect("stream parse");
+    store::write_cache_footer(&mut out).expect("footer");
+    std::fs::write(&cache_path, out).expect("write cache");
+    let registry = ModelCardRegistry::for_cache_path(&cache_path, source_url);
+    (cache_path, registry, count)
+}
+
 #[test]
 fn parses_models_dev_and_resolves_with_precedence_and_loopback_isolation() {
-    let providers = models_dev::parse_models_dev_api_json(sample_models_dev_json()).expect("parse");
-    let registry = ModelCardRegistry::empty();
-    registry.replace_index(ModelCardsIndex { providers });
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (_cache_path, registry, count) = write_streamed_cache(
+        temp.path(),
+        DEFAULT_MODEL_CARDS_URL,
+        sample_models_dev_json(),
+    );
+    assert_eq!(count, 6);
 
     // GPT-5.4 prefers limit.input (272_000) over limit.context (400_000).
     let gpt = registry
@@ -235,7 +256,7 @@ async fn sync_handles_gzip_etag_ttl_url_change_and_corrupt_cache() {
     tokio::fs::write(&cache_path, b"{not valid json")
         .await
         .expect("corrupt write");
-    let registry = Arc::new(ModelCardRegistry::load_from_cache_path(
+    let registry = Arc::new(ModelCardRegistry::for_cache_path(
         &cache_path,
         "http://127.0.0.1/api.json",
     ));
@@ -325,8 +346,7 @@ async fn sync_handles_gzip_etag_ttl_url_change_and_corrupt_cache() {
         }"#,
     )
     .expect("write cache");
-    let normalized_hit =
-        ModelCardRegistry::load_from_cache_path(&custom_cache, "https://MIRROR.CORP");
+    let normalized_hit = ModelCardRegistry::for_cache_path(&custom_cache, "https://MIRROR.CORP");
     let vendor_hit = normalized_hit
         .resolve("CustomVendor/alpha-1", ModelCardLookupContext::default())
         .expect("normalized URL cache hit + case-insensitive vendor prefix");
@@ -336,8 +356,7 @@ async fn sync_handles_gzip_etag_ttl_url_change_and_corrupt_cache() {
     );
 
     // Changing source_url treats old disk cache as a miss.
-    let switched =
-        ModelCardRegistry::load_from_cache_path(&cache_path, "https://other.test/api.json");
+    let switched = ModelCardRegistry::for_cache_path(&cache_path, "https://other.test/api.json");
     assert!(
         switched
             .resolve("gpt-5.4", ModelCardLookupContext::default())
@@ -416,4 +435,417 @@ async fn sync_rejects_gzip_bomb_unsafe_urls_redirects_and_cancellation() {
         .await
         .expect_err("gzip bomb must be rejected");
     assert!(err.to_string().contains("decompressed payload exceeded"));
+}
+
+#[tokio::test]
+async fn streaming_precedence_tier4_coexistence_and_batch_parity() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let cache_path = temp.path().join("model-cards.json");
+    std::fs::write(
+        &cache_path,
+        r#"{
+            "version": 1,
+            "source_url": "https://models.dev/api.json",
+            "fetched_at_unix_ms": 100,
+            "providers": {
+                "vendor-only": {
+                    "custom/exact-vs-bare": {"context_window": 111000},
+                    "exact-vs-bare": {"context_window": 222000},
+                    "bare-then-exact": {"context_window": 333000},
+                    "custom/bare-then-exact": {"context_window": 444000}
+                },
+                "vendor-x": {
+                    "shared-cross": {"context_window": 32000}
+                },
+                "vendor-y": {
+                    "shared-cross": {"context_window": 64000}
+                },
+                "openai": {
+                    "gpt-5.4": {"context_window": 400000, "max_input_tokens": 272000},
+                    "openai/gpt-5.4": {"context_window": 512000},
+                    "gpt-4o-mini": {"context_window": 128000}
+                },
+                "anthropic": {
+                    "claude-opus-4-6": {"context_window": 1000000}
+                }
+            }
+        }"#,
+    )
+    .expect("write fixture");
+    let registry = ModelCardRegistry::for_cache_path(&cache_path, DEFAULT_MODEL_CARDS_URL);
+
+    // Same provider matching inferred (Tier 1) + vendor prefix (Tier 2): Tier 1 exact wins,
+    // while date-stripped vendor-prefixed ID falls through to Tier 2 bare match.
+    let tier1 = registry
+        .resolve(
+            "openai/gpt-5.4",
+            ModelCardLookupContext {
+                provider_kind: Some(ConfiguredProviderKind::OpenAiCompatible),
+                base_url: Some("https://api.openai.com/v1"),
+                provider_card: None,
+            },
+        )
+        .expect("tier 1 exact");
+    assert_eq!(
+        tier1.card.effective_context_window().map(NonZeroU64::get),
+        Some(512_000)
+    );
+    // Same provider matching inferred (Tier 1) + vendor prefix (Tier 2):
+    // - Tier 1 stripped ("openai/gpt-5.4") beats Tier 2 stripped ("gpt-5.4").
+    // - When Tier 1 misses ("openai/gpt-4o-mini" absent), Tier 2 still matches on the same provider.
+    let tier1_stripped = registry
+        .resolve(
+            "OpenAI/gpt-5.4-2026-03-01",
+            ModelCardLookupContext {
+                provider_kind: Some(ConfiguredProviderKind::OpenAiCompatible),
+                base_url: Some("https://api.openai.com/v1"),
+                provider_card: None,
+            },
+        )
+        .expect("tier 1 stripped beats tier 2");
+    assert_eq!(
+        tier1_stripped
+            .card
+            .effective_context_window()
+            .map(NonZeroU64::get),
+        Some(512_000)
+    );
+    let tier2_same_provider = registry
+        .resolve(
+            "OpenAI/gpt-4o-mini-2026-03-01",
+            ModelCardLookupContext {
+                provider_kind: Some(ConfiguredProviderKind::OpenAiCompatible),
+                base_url: Some("https://api.openai.com/v1"),
+                provider_card: None,
+            },
+        )
+        .expect("tier 2 bare stripped on same provider");
+    assert_eq!(
+        tier2_same_provider
+            .card
+            .effective_context_window()
+            .map(NonZeroU64::get),
+        Some(128_000)
+    );
+
+    // Tier 4: exact `model` beats `bare` inside the same provider regardless of key order
+    // (both exact-before-bare and bare-before-exact upgrade in-place without becoming ambiguous);
+    // cross-provider match is rejected as ambiguous.
+    let tier4_same_provider = registry
+        .resolve("custom/exact-vs-bare", ModelCardLookupContext::default())
+        .expect("single provider exact+bare stays unique");
+    assert_eq!(
+        tier4_same_provider
+            .card
+            .effective_context_window()
+            .map(NonZeroU64::get),
+        Some(111_000)
+    );
+    let tier4_upgraded = registry
+        .resolve("custom/bare-then-exact", ModelCardLookupContext::default())
+        .expect("single provider bare-then-exact upgrades in place");
+    assert_eq!(
+        tier4_upgraded
+            .card
+            .effective_context_window()
+            .map(NonZeroU64::get),
+        Some(444_000)
+    );
+    assert!(
+        registry
+            .resolve("shared-cross", ModelCardLookupContext::default())
+            .is_none()
+    );
+
+    // Batch sync & async (including two targets hitting the exact same card) match single resolve.
+    let provider_card = ModelCard {
+        display_name: Some("Local Override".to_owned()),
+        ..ModelCard::default()
+    };
+    let requests = vec![
+        ModelCardLookupRequest {
+            model: "openai/gpt-5.4-20260301",
+            ctx: ModelCardLookupContext {
+                provider_kind: Some(ConfiguredProviderKind::OpenAiCompatible),
+                base_url: Some("https://proxy.example/v1"),
+                provider_card: None,
+            },
+        },
+        ModelCardLookupRequest {
+            model: "gpt-5.4",
+            ctx: ModelCardLookupContext {
+                provider_kind: Some(ConfiguredProviderKind::ChatGptPlan),
+                base_url: Some("https://chatgpt.com/backend-api/codex"),
+                provider_card: Some(&provider_card),
+            },
+        },
+        ModelCardLookupRequest {
+            model: "claude-opus-4-6@latest",
+            ctx: ModelCardLookupContext {
+                provider_kind: Some(ConfiguredProviderKind::Anthropic),
+                base_url: Some("https://api.anthropic.com"),
+                provider_card: None,
+            },
+        },
+        ModelCardLookupRequest {
+            model: "shared-cross",
+            ctx: ModelCardLookupContext::default(),
+        },
+    ];
+    let expected: Vec<_> = requests
+        .iter()
+        .map(|req| registry.resolve(req.model, req.ctx))
+        .collect();
+    assert_eq!(registry.resolve_batch(&requests), expected);
+    assert_eq!(registry.resolve_batch_async(&requests).await, expected);
+}
+
+#[tokio::test]
+async fn empty_source_and_loopback_preserve_provider_catalog_card() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (_cache_path, registry, _) = write_streamed_cache(
+        temp.path(),
+        DEFAULT_MODEL_CARDS_URL,
+        sample_models_dev_json(),
+    );
+    let provider_card = ModelCard {
+        display_name: Some("Local Llama".to_owned()),
+        context_window: NonZeroU64::new(65_536),
+        ..ModelCard::default()
+    };
+
+    // Empty registry (source = None) still preserves provider_card.
+    let empty_registry = ModelCardRegistry::empty();
+    let empty_ctx = ModelCardLookupContext {
+        provider_kind: Some(ConfiguredProviderKind::OpenAiCompatible),
+        base_url: Some("https://api.openai.com/v1"),
+        provider_card: Some(&provider_card),
+    };
+    let from_empty_sync = empty_registry
+        .resolve("gpt-5.4", empty_ctx)
+        .expect("provider_card preserved on empty registry");
+    assert_eq!(
+        from_empty_sync.window_source,
+        Some(ModelCardWindowSource::ProviderCatalog)
+    );
+    assert_eq!(from_empty_sync.card, provider_card);
+    assert_eq!(
+        empty_registry.resolve_async("gpt-5.4", empty_ctx).await,
+        Some(from_empty_sync)
+    );
+
+    // Loopback skips disk registry but still preserves provider_card.
+    let loopback_ctx = ModelCardLookupContext {
+        provider_kind: Some(ConfiguredProviderKind::OpenAiCompatible),
+        base_url: Some("http://127.0.0.1:11434/v1"),
+        provider_card: Some(&provider_card),
+    };
+    let from_loopback = registry
+        .resolve_async("gpt-5.4", loopback_ctx)
+        .await
+        .expect("provider_card preserved on loopback");
+    assert_eq!(
+        from_loopback.window_source,
+        Some(ModelCardWindowSource::ProviderCatalog)
+    );
+    assert_eq!(
+        from_loopback
+            .card
+            .effective_context_window()
+            .map(NonZeroU64::get),
+        Some(65_536)
+    );
+}
+
+#[test]
+fn cache_handles_out_of_order_fields_mismatch_and_truncation_fail_open() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let cache_path = temp.path().join("model-cards.json");
+
+    // `"providers"` before `"version"`/`"source_url"` still resolves when valid.
+    std::fs::write(
+        &cache_path,
+        r#"{
+            "providers": {"openai": {"gpt-5.4": {"context_window": 400000}}},
+            "fetched_at_unix_ms": 42,
+            "source_url": "https://models.dev/api.json",
+            "version": 1
+        }"#,
+    )
+    .expect("write reordered");
+    let registry = ModelCardRegistry::for_cache_path(&cache_path, DEFAULT_MODEL_CARDS_URL);
+    assert_eq!(
+        registry
+            .resolve("gpt-5.4", ModelCardLookupContext::default())
+            .and_then(|r| r.card.context_window)
+            .map(NonZeroU64::get),
+        Some(400_000)
+    );
+    assert!(store::load_cache_metadata_sync(&cache_path, DEFAULT_MODEL_CARDS_URL).is_some());
+
+    // Mismatched URL / version, unknown top-level field, or truncated file fail open.
+    for invalid_json in [
+        r#"{"providers":{"openai":{"gpt-5.4":{"context_window":400000}}},"fetched_at_unix_ms":42,"source_url":"https://other.test/api.json","version":1}"#,
+        r#"{"providers":{"openai":{"gpt-5.4":{"context_window":400000}}},"fetched_at_unix_ms":42,"source_url":"https://models.dev/api.json","version":99}"#,
+        r#"{"version":1,"source_url":"https://models.dev/api.json","fetched_at_unix_ms":42,"unexpected":true,"providers":{}}"#,
+        r#"{"version":1,"source_url":"https://models.dev/api.json","fetched_at_unix_ms":42,"providers":{"openai":{"gpt-5.4":{"context_window":400000"#,
+    ] {
+        std::fs::write(&cache_path, invalid_json).expect("write invalid");
+        assert!(
+            registry
+                .resolve("gpt-5.4", ModelCardLookupContext::default())
+                .is_none()
+        );
+        assert!(store::load_cache_metadata_sync(&cache_path, DEFAULT_MODEL_CARDS_URL).is_none());
+    }
+}
+
+#[tokio::test]
+async fn not_modified_rewrites_out_of_order_cache_losslessly_and_failed_sync_leaves_cache_clean() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let cache_path = temp.path().join("model-cards.json");
+
+    let (url, _requests_rx) = serve_sequence(vec![
+        FixtureResponse {
+            status: "304 Not Modified",
+            headers: vec![("ETag", "\"v2\"".to_owned())],
+            body: Vec::new(),
+        },
+        FixtureResponse {
+            status: "200 OK",
+            headers: vec![("Content-Encoding", "gzip".to_owned())],
+            body: gzip_bytes(&vec![b' '; 17 * 1024 * 1024]),
+        },
+        FixtureResponse {
+            status: "200 OK",
+            headers: Vec::new(),
+            body: br#"{"openai":{"models":{"gpt-5.4":{"limit":{"context":400000"#.to_vec(),
+        },
+    ])
+    .await;
+
+    // Seed an out-of-order cache (`"providers"` before `"version"`/`"source_url"`).
+    std::fs::write(
+        &cache_path,
+        format!(
+            r#"{{
+                "providers": {{
+                    "openai": {{"gpt-5.4": {{"context_window": 400000, "max_input_tokens": 272000}}}},
+                    "anthropic": {{"claude-opus-4-6": {{"context_window": 1000000}}}}
+                }},
+                "etag": "\"v1\"",
+                "fetched_at_unix_ms": 1,
+                "source_url": "{url}",
+                "version": 1
+            }}"#
+        ),
+    )
+    .expect("seed cache");
+
+    let registry = Arc::new(ModelCardRegistry::for_cache_path(&cache_path, &url));
+    let svc = ModelCardsSyncService::new(
+        Arc::clone(&registry),
+        cache_path.clone(),
+        url.clone(),
+        merry::HttpProxyPolicy::Disabled,
+        false,
+    )
+    .with_ttl(Duration::from_secs(3600));
+
+    // 304 Not Modified refreshes etag + timestamp while preserving all providers.
+    let outcome = svc
+        .refresh_conditional(CancellationToken::new())
+        .await
+        .expect("304 refresh");
+    assert_eq!(outcome, ModelCardsRefreshOutcome::NotModified);
+    let meta = store::load_cache_metadata_sync(&cache_path, &url).expect("touched metadata");
+    assert_eq!(meta.etag.as_deref(), Some("\"v2\""));
+    assert!(meta.fetched_at_unix_ms > 1);
+    assert_eq!(
+        registry
+            .resolve("gpt-5.4", ModelCardLookupContext::default())
+            .and_then(|r| r.card.effective_context_window())
+            .map(NonZeroU64::get),
+        Some(272_000)
+    );
+    assert_eq!(
+        registry
+            .resolve("claude-opus-4-6", ModelCardLookupContext::default())
+            .and_then(|r| r.card.effective_context_window())
+            .map(NonZeroU64::get),
+        Some(1_000_000)
+    );
+
+    let before_failures = std::fs::read(&cache_path).expect("snapshot valid cache");
+
+    // Gzip bomb and malformed JSON mid-stream must leave existing cache intact and no temp files.
+    let bomb_err = svc
+        .refresh_force(CancellationToken::new())
+        .await
+        .expect_err("gzip bomb must fail");
+    assert!(
+        bomb_err
+            .to_string()
+            .contains("decompressed payload exceeded")
+    );
+    let malformed_err = svc
+        .refresh_force(CancellationToken::new())
+        .await
+        .expect_err("truncated JSON must fail");
+    assert!(matches!(malformed_err, ModelCardsError::Payload(_)));
+
+    assert_eq!(
+        std::fs::read(&cache_path).expect("cache after failures"),
+        before_failures
+    );
+    let leftover_temps: Vec<_> = std::fs::read_dir(temp.path())
+        .expect("read dir")
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".model-cards.json.tmp-")
+        })
+        .collect();
+    assert!(
+        leftover_temps.is_empty(),
+        "leftover temps: {leftover_temps:?}"
+    );
+}
+
+#[test]
+fn streaming_models_dev_tolerates_bad_entries_dedups_and_keeps_nonempty_after_empty_provider() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let raw = br#"{
+        "bad-scalar": 123,
+        "bad-array": [1, 2, 3],
+        "bad-models-type": {"models": ["not-an-object"]},
+        "OpenAI": {"models": {"empty-only": {}, "not-object": "skip"}},
+        " openai ": {
+            "models": {
+                " ": {"limit": {"context": 1000}},
+                "gpt-5.4": {"limit": {"context": 400000}},
+                " gpt-5.4 ": {"limit": {"context": 999999}}
+            }
+        },
+        "OPENAI": {"models": {"gpt-4o-mini": {"limit": {"context": 128000}}}}
+    }"#;
+
+    let (_path, registry, count) = write_streamed_cache(temp.path(), DEFAULT_MODEL_CARDS_URL, raw);
+    // First empty "OpenAI" must NOT block second " openai "; third "OPENAI" is deduped.
+    // Trimmed duplicate " gpt-5.4 " is deduped in favor of the first valid entry.
+    assert_eq!(count, 1);
+    assert_eq!(
+        registry
+            .resolve("gpt-5.4", ModelCardLookupContext::default())
+            .and_then(|r| r.card.context_window)
+            .map(NonZeroU64::get),
+        Some(400_000)
+    );
+    assert!(
+        registry
+            .resolve("gpt-4o-mini", ModelCardLookupContext::default())
+            .is_none()
+    );
 }

@@ -96,7 +96,7 @@ pub(crate) async fn run(args: &Args, merry_config: Option<&MerryConfig>) -> Resu
     let env_provider = EnvProviderConfig::from_env(paths.home(), Some(&root))
         .map_err(|error| usage_error(error.to_string()))?;
     let preferences = load_tui_preferences(merry_config, &paths).await?;
-    let model_cards = merry_app::model_cards::ModelCardRegistry::load_from_xdg(
+    let model_cards = merry_app::model_cards::ModelCardRegistry::for_xdg(
         &paths,
         &merry_app::model_cards::effective_sync_url(),
     );

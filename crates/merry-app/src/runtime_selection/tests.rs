@@ -361,7 +361,7 @@ api_key_file = "secrets/o.key"
         }"#,
     )
     .expect("cache write");
-    let registry = ModelCardRegistry::load_from_cache_path(&cache, "https://models.dev/api.json");
+    let registry = ModelCardRegistry::for_cache_path(&cache, "https://models.dev/api.json");
 
     // Inherited provider default "high" is suppressed for non-thinking model.
     let inherited = resolve_runtime_selection(

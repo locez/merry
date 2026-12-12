@@ -1,17 +1,24 @@
-//! Bounded, safe HTTP synchronization for user-side `models.dev` model cards.
+//! Bounded, safe streaming HTTP synchronization for user-side `models.dev` model cards.
 
 use super::{
-    ModelCardRegistry, ModelCardsError, ModelCardsIndex,
-    models_dev::parse_models_dev_api_json,
+    ModelCardRegistry, ModelCardsError,
+    models_dev::{StreamParseError, stream_models_dev_to_writer},
     store::{
-        MODEL_CARDS_CACHE_VERSION, ModelCardsCacheDocument, load_cache_async, now_unix_ms,
-        save_cache_async,
+        TempFileGuard, io_err, load_cache_metadata_async, now_unix_ms, touch_cache_metadata_async,
+        write_cache_footer, write_cache_header,
     },
 };
 use flate2::read::GzDecoder;
 use merry::HttpProxyPolicy;
 use reqwest::{Client, StatusCode, Url, header, redirect};
-use std::{collections::BTreeMap, io::Read, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    cell::Cell,
+    io::{self, BufReader, Read},
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::Arc,
+    time::Duration,
+};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
@@ -25,6 +32,7 @@ pub const ENV_NO_MODEL_CARDS_SYNC: &str = "MERRY_NO_MODEL_CARDS_SYNC";
 pub const DEFAULT_MODEL_CARDS_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
 const MAX_MODEL_CARDS_WIRE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_INITIAL_WIRE_CAPACITY: usize = 512 * 1024;
 const MAX_MODEL_CARDS_DECOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -38,7 +46,7 @@ pub enum ModelCardsRefreshOutcome {
     FreshCache,
     /// Upstream returned `304 Not Modified`; timestamp refreshed.
     NotModified,
-    /// Upstream returned updated catalog; cache and in-memory registry updated.
+    /// Upstream returned updated catalog; cache written and registry notified.
     Updated { model_count: usize },
     /// Sync disabled by environment (`MERRY_NO_MODEL_CARDS_SYNC` / `CI`).
     Suppressed,
@@ -186,10 +194,10 @@ impl ModelCardsSyncService {
         }
 
         let url = validate_source_url(&self.source_url)?;
-        let existing = load_cache_async(&self.cache_path, url.as_str()).await;
+        let existing = load_cache_metadata_async(self.cache_path.clone(), url.to_string()).await;
         if !ignore_ttl
-            && let Some(ref doc) = existing
-            && now_unix_ms().saturating_sub(doc.fetched_at_unix_ms) <= self.ttl.as_millis()
+            && let Some(ref meta) = existing
+            && now_unix_ms().saturating_sub(meta.fetched_at_unix_ms) <= self.ttl.as_millis()
         {
             return Ok(ModelCardsRefreshOutcome::FreshCache);
         }
@@ -197,7 +205,7 @@ impl ModelCardsSyncService {
         let etag = if ignore_etag {
             None
         } else {
-            existing.as_ref().and_then(|doc| doc.etag.clone())
+            existing.as_ref().and_then(|meta| meta.etag.clone())
         };
         let client = build_http_client(&self.proxy_policy)?;
         let mut request = client
@@ -217,12 +225,15 @@ impl ModelCardsSyncService {
 
         let status = response.status();
         if status == StatusCode::NOT_MODIFIED {
-            if let Some(mut doc) = existing {
-                doc.fetched_at_unix_ms = now_unix_ms();
-                if let Some(new_etag) = extract_etag(response.headers()) {
-                    doc.etag = Some(new_etag);
-                }
-                let _ = save_cache_async(&self.cache_path, &doc).await;
+            if let Some(meta) = existing {
+                let effective_etag = extract_etag(response.headers()).or(meta.etag);
+                let _ = touch_cache_metadata_async(
+                    self.cache_path.clone(),
+                    url.to_string(),
+                    effective_etag,
+                    now_unix_ms(),
+                )
+                .await;
             }
             return Ok(ModelCardsRefreshOutcome::NotModified);
         }
@@ -247,24 +258,25 @@ impl ModelCardsSyncService {
             return Err(ModelCardsError::Cancelled);
         }
 
-        // Decompression + JSON pruning runs off Tokio worker threads.
-        let providers =
-            tokio::task::spawn_blocking(move || decompress_and_parse(wire_bytes, is_gzip))
-                .await
-                .map_err(|error| {
-                    ModelCardsError::Payload(format!("parser task failed: {error}"))
-                })??;
+        // Streaming decompression + JSON pruning + atomic disk write runs off Tokio workers.
+        let cache_path = self.cache_path.clone();
+        let source_url = url.to_string();
+        let parse_cancel = cancel.clone();
+        let model_count = tokio::task::spawn_blocking(move || {
+            stream_and_save_response(
+                &cache_path,
+                &source_url,
+                new_etag.as_deref(),
+                &wire_bytes,
+                is_gzip,
+                &parse_cancel,
+            )
+        })
+        .await
+        .map_err(|error| ModelCardsError::Payload(format!("parser task failed: {error}")))??;
 
-        let model_count: usize = providers.values().map(BTreeMap::len).sum();
-        let doc = ModelCardsCacheDocument {
-            version: MODEL_CARDS_CACHE_VERSION,
-            source_url: url.to_string(),
-            etag: new_etag,
-            fetched_at_unix_ms: now_unix_ms(),
-            providers: providers.clone(),
-        };
-        save_cache_async(&self.cache_path, &doc).await?;
-        self.registry.replace_index(ModelCardsIndex { providers });
+        self.registry
+            .notify_cache_updated(self.cache_path.clone(), url.to_string());
 
         Ok(ModelCardsRefreshOutcome::Updated { model_count })
     }
@@ -290,6 +302,124 @@ impl Drop for ModelCardsSyncHandle {
     fn drop(&mut self) {
         self.cancel.cancel();
     }
+}
+
+struct BoundedReader<R> {
+    inner: R,
+    remaining: usize,
+    exceeded: Rc<Cell<bool>>,
+}
+
+impl<R> BoundedReader<R> {
+    fn new(inner: R, limit: usize, exceeded: Rc<Cell<bool>>) -> Self {
+        Self {
+            inner,
+            remaining: limit,
+            exceeded,
+        }
+    }
+}
+
+impl<R: Read> Read for BoundedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.remaining == 0 {
+            let mut probe = [0_u8; 1];
+            match self.inner.read(&mut probe)? {
+                0 => return Ok(0),
+                _ => {
+                    self.exceeded.set(true);
+                    return Err(io::Error::other("decompressed payload exceeded limit"));
+                }
+            }
+        }
+        let max_read = buf.len().min(self.remaining);
+        let n = self.inner.read(&mut buf[..max_read])?;
+        self.remaining -= n;
+        Ok(n)
+    }
+}
+
+enum DecodeReader<'a> {
+    Plain(&'a [u8]),
+    Gzip(Box<GzDecoder<&'a [u8]>>),
+}
+
+impl Read for DecodeReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(slice) => slice.read(buf),
+            Self::Gzip(decoder) => decoder.read(buf),
+        }
+    }
+}
+
+fn stream_and_save_response(
+    cache_path: &Path,
+    source_url: &str,
+    etag: Option<&str>,
+    wire_bytes: &[u8],
+    is_gzip: bool,
+    cancel: &CancellationToken,
+) -> Result<usize, ModelCardsError> {
+    if cancel.is_cancelled() {
+        return Err(ModelCardsError::Cancelled);
+    }
+    let (guard, mut writer) = TempFileGuard::create_for(cache_path)?;
+    let temp_path = guard.path().to_path_buf();
+
+    write_cache_header(&mut writer, source_url, etag, now_unix_ms())
+        .map_err(|err| io_err("write temporary", temp_path.clone(), err))?;
+
+    let exceeded = Rc::new(Cell::new(false));
+    let decoded = if is_gzip {
+        DecodeReader::Gzip(Box::new(GzDecoder::new(wire_bytes)))
+    } else {
+        DecodeReader::Plain(wire_bytes)
+    };
+    let mut reader = BufReader::new(BoundedReader::new(
+        decoded,
+        MAX_MODEL_CARDS_DECOMPRESSED_BYTES,
+        Rc::clone(&exceeded),
+    ));
+
+    let model_count = match stream_models_dev_to_writer(&mut reader, &mut writer, cancel) {
+        Ok(count) => count,
+        Err(StreamParseError::Cancelled) => return Err(ModelCardsError::Cancelled),
+        Err(StreamParseError::Write(err)) => return Err(io_err("write temporary", temp_path, err)),
+        Err(StreamParseError::Payload(message)) => {
+            if exceeded.get() {
+                return Err(ModelCardsError::Payload(format!(
+                    "decompressed payload exceeded {MAX_MODEL_CARDS_DECOMPRESSED_BYTES} byte limit"
+                )));
+            }
+            return Err(ModelCardsError::Payload(message));
+        }
+    };
+
+    // Drain any remaining input to EOF so gzip verifies its CRC trailer and
+    // trailing bytes cannot bypass the decompressed size cap.
+    if let Err(error) = io::copy(&mut reader, &mut io::sink()) {
+        if exceeded.get() {
+            return Err(ModelCardsError::Payload(format!(
+                "decompressed payload exceeded {MAX_MODEL_CARDS_DECOMPRESSED_BYTES} byte limit"
+            )));
+        }
+        return Err(ModelCardsError::Payload(format!(
+            "stream decode failed: {error}"
+        )));
+    }
+
+    write_cache_footer(&mut writer).map_err(|err| io_err("write temporary", temp_path, err))?;
+
+    if cancel.is_cancelled() {
+        return Err(ModelCardsError::Cancelled);
+    }
+
+    guard.commit(writer, cache_path)?;
+    Ok(model_count)
 }
 
 pub(super) fn validate_source_url(raw: &str) -> Result<Url, ModelCardsError> {
@@ -372,14 +502,19 @@ async fn read_bounded_wire_bytes(
     host: &str,
     cancel: &CancellationToken,
 ) -> Result<Vec<u8>, ModelCardsError> {
-    if let Some(len) = response.content_length()
-        && len > MAX_MODEL_CARDS_WIRE_BYTES as u64
-    {
-        return Err(ModelCardsError::Payload(format!(
-            "response from {host} exceeded {MAX_MODEL_CARDS_WIRE_BYTES} byte wire limit"
-        )));
-    }
-    let mut out = Vec::new();
+    let initial_cap = if let Some(len) = response.content_length() {
+        if len > MAX_MODEL_CARDS_WIRE_BYTES as u64 {
+            return Err(ModelCardsError::Payload(format!(
+                "response from {host} exceeded {MAX_MODEL_CARDS_WIRE_BYTES} byte wire limit"
+            )));
+        }
+        usize::try_from(len)
+            .unwrap_or(MAX_INITIAL_WIRE_CAPACITY)
+            .min(MAX_INITIAL_WIRE_CAPACITY)
+    } else {
+        0
+    };
+    let mut out = Vec::with_capacity(initial_cap);
     loop {
         let chunk = tokio::select! {
             () = cancel.cancelled() => return Err(ModelCardsError::Cancelled),
@@ -396,29 +531,6 @@ async fn read_bounded_wire_bytes(
         out.extend_from_slice(&chunk);
     }
     Ok(out)
-}
-
-fn decompress_and_parse(
-    wire_bytes: Vec<u8>,
-    is_gzip: bool,
-) -> Result<BTreeMap<String, BTreeMap<String, merry::providers::ModelCard>>, ModelCardsError> {
-    let json_bytes = if is_gzip {
-        let decoder = GzDecoder::new(wire_bytes.as_slice());
-        let mut limited = decoder.take((MAX_MODEL_CARDS_DECOMPRESSED_BYTES + 1) as u64);
-        let mut decompressed = Vec::new();
-        limited
-            .read_to_end(&mut decompressed)
-            .map_err(|error| ModelCardsError::Payload(format!("gzip decode failed: {error}")))?;
-        if decompressed.len() > MAX_MODEL_CARDS_DECOMPRESSED_BYTES {
-            return Err(ModelCardsError::Payload(format!(
-                "decompressed payload exceeded {MAX_MODEL_CARDS_DECOMPRESSED_BYTES} byte limit"
-            )));
-        }
-        decompressed
-    } else {
-        wire_bytes
-    };
-    parse_models_dev_api_json(&json_bytes)
 }
 
 fn extract_etag(headers: &header::HeaderMap) -> Option<String> {

@@ -441,7 +441,7 @@ async fn run_with_status(
     let session_store = FileSessionStore::default_store().map_err(unexpected)?;
     ensure_new_session_available(&session, &session_store).await?;
 
-    let model_cards = merry_app::model_cards::ModelCardRegistry::load_from_xdg(
+    let model_cards = merry_app::model_cards::ModelCardRegistry::for_xdg(
         &paths,
         &merry_app::model_cards::effective_sync_url(),
     );

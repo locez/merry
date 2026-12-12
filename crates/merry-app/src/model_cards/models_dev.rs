@@ -1,60 +1,261 @@
-//! Tolerant parser converting `https://models.dev/api.json` payloads into
-//! Merry's pruned `ModelCard` index.
+//! Tolerant streaming parser converting `https://models.dev/api.json` payloads
+//! directly into Merry's pruned `model-cards.json` `"providers"` entries.
 
-use super::ModelCardsError;
+use super::store::{StrKeySeed, write_model_entry, write_provider_open};
 use merry::providers::{
     ModelCard, ModelCost, ModelModalities, ModelStatus, ReasoningCapability, ReasoningEffort,
     TokenCostMicros,
 };
+use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
-use std::{collections::BTreeMap, num::NonZeroU64};
+use std::{
+    collections::HashSet,
+    fmt,
+    io::{self, Read, Write},
+    num::NonZeroU64,
+};
+use tokio_util::sync::CancellationToken;
 
 const MAX_PROVIDERS: usize = 512;
 const MAX_TOTAL_MODELS: usize = 30_000;
 
-/// Parses a `models.dev/api.json` payload into `provider_key -> model_id -> ModelCard`.
-pub(super) fn parse_models_dev_api_json(
-    bytes: &[u8],
-) -> Result<BTreeMap<String, BTreeMap<String, ModelCard>>, ModelCardsError> {
-    let root: Value = serde_json::from_slice(bytes)
-        .map_err(|error| ModelCardsError::Payload(format!("malformed JSON: {error}")))?;
-    let Some(providers_obj) = root.as_object() else {
-        return Err(ModelCardsError::Payload(
-            "expected top-level JSON object keyed by provider".to_owned(),
-        ));
+#[cfg_attr(test, derive(Debug))]
+pub(super) enum StreamParseError {
+    Cancelled,
+    Write(io::Error),
+    Payload(String),
+}
+
+macro_rules! ignore_non_map_values {
+    () => {
+        fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_str<E>(self, _: &str) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_unit<E>(self) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_none<E>(self) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(())
+        }
     };
+}
 
-    let mut providers = BTreeMap::new();
-    let mut total_models = 0_usize;
+/// Streams a `models.dev/api.json` payload from `reader` and writes pruned
+/// `"<provider>":{ "<model_id>": <ModelCard>, ... }` entries directly into
+/// `writer`, returning the total number of written models.
+pub(super) fn stream_models_dev_to_writer<R: Read, W: Write>(
+    reader: R,
+    writer: &mut W,
+    cancel: &CancellationToken,
+) -> Result<usize, StreamParseError> {
+    let mut write_error: Option<io::Error> = None;
+    let mut cancelled = false;
+    let mut de = serde_json::Deserializer::from_reader(reader);
+    let parsed = ModelsDevRootSeed {
+        writer,
+        cancel,
+        write_error: &mut write_error,
+        cancelled: &mut cancelled,
+    }
+    .deserialize(&mut de)
+    .and_then(|count| {
+        de.end()?;
+        Ok(count)
+    });
 
-    for (provider_key, provider_val) in providers_obj.iter().take(MAX_PROVIDERS) {
-        let Some(models_obj) = provider_val.get("models").and_then(Value::as_object) else {
-            continue;
-        };
-        let normalized_provider = provider_key.trim().to_ascii_lowercase();
-        if normalized_provider.is_empty() {
-            continue;
-        }
-        let mut parsed_models = BTreeMap::new();
-        for (model_id, model_val) in models_obj {
-            if total_models >= MAX_TOTAL_MODELS {
-                break;
-            }
-            let trimmed_id = model_id.trim();
-            if trimmed_id.is_empty() {
-                continue;
-            }
-            if let Some(card) = parse_model_entry(model_val) {
-                parsed_models.insert(trimmed_id.to_owned(), card);
-                total_models += 1;
-            }
-        }
-        if !parsed_models.is_empty() {
-            providers.insert(normalized_provider, parsed_models);
-        }
+    if cancelled {
+        return Err(StreamParseError::Cancelled);
+    }
+    if let Some(error) = write_error {
+        return Err(StreamParseError::Write(error));
+    }
+    parsed.map_err(|error| StreamParseError::Payload(format!("malformed JSON: {error}")))
+}
+
+struct ModelsDevRootSeed<'a, W> {
+    writer: &'a mut W,
+    cancel: &'a CancellationToken,
+    write_error: &'a mut Option<io::Error>,
+    cancelled: &'a mut bool,
+}
+
+impl<'de, W: Write> DeserializeSeed<'de> for ModelsDevRootSeed<'_, W> {
+    type Value = usize;
+    fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<usize, D::Error> {
+        d.deserialize_map(self)
+    }
+}
+
+impl<'de, W: Write> Visitor<'de> for ModelsDevRootSeed<'_, W> {
+    type Value = usize;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("top-level JSON object keyed by provider")
     }
 
-    Ok(providers)
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<usize, A::Error> {
+        let mut seen_providers: HashSet<String> = HashSet::new();
+        let mut seen_models: HashSet<String> = HashSet::new();
+        let mut total_models = 0_usize;
+        let mut first_provider = true;
+
+        while let Some(provider_key) = map.next_key::<String>()? {
+            if self.cancel.is_cancelled() {
+                *self.cancelled = true;
+                return Err(de::Error::custom("cancelled"));
+            }
+            let normalized_provider = provider_key.trim().to_ascii_lowercase();
+            if normalized_provider.is_empty()
+                || seen_providers.len() >= MAX_PROVIDERS
+                || total_models >= MAX_TOTAL_MODELS
+                || seen_providers.contains(&normalized_provider)
+            {
+                let _ = map.next_value::<IgnoredAny>()?;
+                continue;
+            }
+
+            seen_models.clear();
+            let mut wrote_open = false;
+            map.next_value_seed(ProviderObjectSeed {
+                normalized_provider: &normalized_provider,
+                writer: self.writer,
+                write_error: self.write_error,
+                first_provider: &mut first_provider,
+                wrote_open: &mut wrote_open,
+                seen_models: &mut seen_models,
+                total_models: &mut total_models,
+            })?;
+
+            if wrote_open {
+                if let Err(err) = self.writer.write_all(b"}") {
+                    *self.write_error = Some(err);
+                    return Err(de::Error::custom("write error"));
+                }
+                seen_providers.insert(normalized_provider);
+            }
+        }
+        Ok(total_models)
+    }
+}
+
+struct ProviderObjectSeed<'a, W> {
+    normalized_provider: &'a str,
+    writer: &'a mut W,
+    write_error: &'a mut Option<io::Error>,
+    first_provider: &'a mut bool,
+    wrote_open: &'a mut bool,
+    seen_models: &'a mut HashSet<String>,
+    total_models: &'a mut usize,
+}
+
+impl<'de, W: Write> DeserializeSeed<'de> for ProviderObjectSeed<'_, W> {
+    type Value = ();
+    fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de, W: Write> Visitor<'de> for ProviderObjectSeed<'_, W> {
+    type Value = ();
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("provider entry JSON value")
+    }
+    ignore_non_map_values!();
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while let Some(is_models) = map.next_key_seed(StrKeySeed(|k: &str| k == "models"))? {
+            if is_models {
+                map.next_value_seed(ModelsMapSeed {
+                    normalized_provider: self.normalized_provider,
+                    writer: self.writer,
+                    write_error: self.write_error,
+                    first_provider: self.first_provider,
+                    wrote_open: self.wrote_open,
+                    seen_models: self.seen_models,
+                    total_models: self.total_models,
+                })?;
+            } else {
+                let _ = map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+struct ModelsMapSeed<'a, W> {
+    normalized_provider: &'a str,
+    writer: &'a mut W,
+    write_error: &'a mut Option<io::Error>,
+    first_provider: &'a mut bool,
+    wrote_open: &'a mut bool,
+    seen_models: &'a mut HashSet<String>,
+    total_models: &'a mut usize,
+}
+
+impl<'de, W: Write> DeserializeSeed<'de> for ModelsMapSeed<'_, W> {
+    type Value = ();
+    fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de, W: Write> Visitor<'de> for ModelsMapSeed<'_, W> {
+    type Value = ();
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("models JSON value")
+    }
+    ignore_non_map_values!();
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while let Some(model_id) = map.next_key::<String>()? {
+            let trimmed_id = model_id.trim();
+            if trimmed_id.is_empty()
+                || *self.total_models >= MAX_TOTAL_MODELS
+                || self.seen_models.contains(trimmed_id)
+            {
+                let _ = map.next_value::<IgnoredAny>()?;
+                continue;
+            }
+            let model_val: Value = map.next_value()?;
+            let Some(card) = parse_model_entry(&model_val) else {
+                continue;
+            };
+            let first_model = !*self.wrote_open;
+            if let Err(err) = (|| -> io::Result<()> {
+                if first_model {
+                    write_provider_open(
+                        self.writer,
+                        self.normalized_provider,
+                        *self.first_provider,
+                    )?;
+                    *self.wrote_open = true;
+                    *self.first_provider = false;
+                }
+                write_model_entry(self.writer, trimmed_id, &card, first_model)
+            })() {
+                *self.write_error = Some(err);
+                return Err(de::Error::custom("write error"));
+            }
+            self.seen_models.insert(trimmed_id.to_owned());
+            *self.total_models += 1;
+        }
+        Ok(())
+    }
 }
 
 fn parse_model_entry(val: &Value) -> Option<ModelCard> {

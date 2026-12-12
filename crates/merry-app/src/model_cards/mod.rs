@@ -1,5 +1,5 @@
-//! User-side model-card registry, compact XDG cache, deterministic model
-//! matching, and background `models.dev` synchronization.
+//! User-side model-card registry, compact XDG cache, deterministic streaming
+//! model matching, and background `models.dev` synchronization.
 
 mod models_dev;
 mod resolver;
@@ -17,10 +17,9 @@ pub use sync::{
 use crate::config::{ConfiguredProviderKind, XdgPaths};
 use merry::{coding::CatalogContextWindowHint, providers::ModelCard};
 use std::{
-    collections::BTreeMap,
     io,
     path::{Path, PathBuf},
-    sync::{Arc, RwLock},
+    sync::RwLock,
 };
 use thiserror::Error;
 use tokio::sync::watch;
@@ -67,6 +66,13 @@ pub struct ModelCardLookupContext<'a> {
     pub provider_card: Option<&'a ModelCard>,
 }
 
+/// Single entry in a batched model-card lookup.
+#[derive(Debug, Clone, Copy)]
+pub struct ModelCardLookupRequest<'a> {
+    pub model: &'a str,
+    pub ctx: ModelCardLookupContext<'a>,
+}
+
 /// Errors returned by model-card sync and cache operations.
 #[derive(Debug, Error)]
 pub enum ModelCardsError {
@@ -87,18 +93,19 @@ pub enum ModelCardsError {
     },
 }
 
-/// In-memory pruned index of `provider_key -> model_id -> ModelCard`.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct ModelCardsIndex {
-    pub(crate) providers: BTreeMap<String, BTreeMap<String, ModelCard>>,
+#[derive(Debug, Clone)]
+struct CacheSource {
+    path: PathBuf,
+    expected_source_url: String,
 }
 
-/// Thread-safe, hot-reloadable model-card registry backed by `Arc` snapshots.
+/// Thread-safe, zero-resident model-card registry backed by on-demand
+/// streaming scans over `$XDG_CACHE_HOME/merry/model-cards.json`.
 ///
-/// Reads acquire a short `std::sync::RwLock` only to clone the `Arc` and never
-/// hold a lock across `.await`.
+/// Reads acquire a short `std::sync::RwLock` only to clone the small cache path
+/// descriptor and never hold a lock across `.await`.
 pub struct ModelCardRegistry {
-    index: RwLock<Arc<ModelCardsIndex>>,
+    source: RwLock<Option<CacheSource>>,
     epoch_tx: watch::Sender<u64>,
 }
 
@@ -109,72 +116,151 @@ impl Default for ModelCardRegistry {
 }
 
 impl ModelCardRegistry {
-    /// Creates an empty in-memory registry (used by embedded `TuiConfig` hosts
-    /// that must not touch desktop XDG paths or environment variables).
+    /// Creates an empty registry without a disk cache source (used by embedded
+    /// `TuiConfig` hosts that must not touch desktop XDG paths or env vars).
     #[must_use]
     pub fn empty() -> Self {
         let (epoch_tx, _) = watch::channel(0_u64);
         Self {
-            index: RwLock::new(Arc::new(ModelCardsIndex::default())),
+            source: RwLock::new(None),
             epoch_tx,
         }
     }
 
-    /// Synchronously loads the pruned local cache from `$XDG_CACHE_HOME/merry/model-cards.json`
-    /// for `effective_url`. Corrupt, stale-URL, or missing caches fail open to an
-    /// empty index so startup is never blocked or broken.
+    /// Creates a zero-I/O registry handle targeting
+    /// `$XDG_CACHE_HOME/merry/model-cards.json` for `effective_url`.
     #[must_use]
-    pub fn load_from_xdg(paths: &XdgPaths, effective_url: &str) -> Self {
-        Self::load_from_cache_path(&paths.model_cards_cache_file(), effective_url)
+    pub fn for_xdg(paths: &XdgPaths, effective_url: &str) -> Self {
+        Self::for_cache_path(&paths.model_cards_cache_file(), effective_url)
     }
 
-    /// Synchronously loads the pruned local cache from an explicit file path
-    /// (failing open to an empty index on any error).
+    /// Creates a zero-I/O registry handle targeting an explicit cache file path
+    /// for `effective_url`.
     #[must_use]
-    pub fn load_from_cache_path(path: &Path, effective_url: &str) -> Self {
-        let index = store::load_cache_sync(path, effective_url)
-            .map(|doc| ModelCardsIndex {
-                providers: doc.providers,
-            })
-            .unwrap_or_default();
+    pub fn for_cache_path(path: &Path, effective_url: &str) -> Self {
         let (epoch_tx, _) = watch::channel(0_u64);
         Self {
-            index: RwLock::new(Arc::new(index)),
+            source: RwLock::new(Some(CacheSource {
+                path: path.to_path_buf(),
+                expected_source_url: store::normalize_source_url(effective_url).into_owned(),
+            })),
             epoch_tx,
         }
     }
 
     /// Subscribes to revision-epoch notifications emitted whenever a background
-    /// or manual sync replaces the in-memory index.
+    /// or manual sync writes an updated cache file.
     #[must_use]
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.epoch_tx.subscribe()
     }
 
-    /// Resolves and merges model metadata for `model` using `ctx`.
+    /// Synchronously resolves and merges model metadata for `model` using `ctx`.
     #[must_use]
     pub fn resolve(
         &self,
         model: &str,
         ctx: ModelCardLookupContext<'_>,
     ) -> Option<ResolvedModelCard> {
-        let snapshot = self.snapshot();
-        resolver::resolve_card(&snapshot, model, ctx)
+        self.resolve_batch(&[ModelCardLookupRequest { model, ctx }])
+            .into_iter()
+            .next()
+            .flatten()
     }
 
-    /// Replaces the in-memory index and notifies subscribers.
-    pub(crate) fn replace_index(&self, next: ModelCardsIndex) {
-        if let Ok(mut guard) = self.index.write() {
-            *guard = Arc::new(next);
+    /// Synchronously resolves a batch of model-card requests in a single
+    /// streaming pass over the cache file.
+    #[must_use]
+    pub fn resolve_batch(
+        &self,
+        requests: &[ModelCardLookupRequest<'_>],
+    ) -> Vec<Option<ResolvedModelCard>> {
+        if requests.is_empty() {
+            return Vec::new();
+        }
+        let Some(source) = self.source_snapshot() else {
+            return resolver::merge_provider_only(requests);
+        };
+        if !resolver::has_active_registry_query(requests) {
+            return resolver::merge_provider_only(requests);
+        }
+        let plan = resolver::BatchLookupPlan::new(requests);
+        let registry_cards =
+            resolver::resolve_plan_from_path(&source.path, &source.expected_source_url, &plan);
+        requests
+            .iter()
+            .zip(registry_cards)
+            .map(|(req, reg)| resolver::merge_cards(req.ctx.provider_card, reg))
+            .collect()
+    }
+
+    /// Asynchronously resolves and merges model metadata for `model` using `ctx`,
+    /// running any disk scan inside `tokio::task::spawn_blocking` without cloning
+    /// `ctx.provider_card` into the blocking task.
+    pub async fn resolve_async(
+        &self,
+        model: &str,
+        ctx: ModelCardLookupContext<'_>,
+    ) -> Option<ResolvedModelCard> {
+        self.resolve_batch_async(&[ModelCardLookupRequest { model, ctx }])
+            .await
+            .into_iter()
+            .next()
+            .flatten()
+    }
+
+    /// Asynchronously resolves a batch of model-card requests in a single
+    /// streaming pass inside `tokio::task::spawn_blocking`.
+    pub async fn resolve_batch_async(
+        &self,
+        requests: &[ModelCardLookupRequest<'_>],
+    ) -> Vec<Option<ResolvedModelCard>> {
+        if requests.is_empty() {
+            return Vec::new();
+        }
+        let Some(source) = self.source_snapshot() else {
+            return resolver::merge_provider_only(requests);
+        };
+        if !resolver::has_active_registry_query(requests) {
+            return resolver::merge_provider_only(requests);
+        }
+        let plan = resolver::BatchLookupPlan::new(requests);
+        let expected_len = requests.len();
+        let registry_cards = tokio::task::spawn_blocking(move || {
+            resolver::resolve_plan_from_path(&source.path, &source.expected_source_url, &plan)
+        })
+        .await
+        .unwrap_or_else(|error| {
+            tracing::debug!(error = %error, "model-cards lookup task failed");
+            vec![None; expected_len]
+        });
+
+        requests
+            .iter()
+            .zip(registry_cards)
+            .map(|(req, reg)| resolver::merge_cards(req.ctx.provider_card, reg))
+            .collect()
+    }
+
+    /// Updates the cache source descriptor after a sync writes `path` and
+    /// notifies subscribers via the epoch channel.
+    pub(crate) fn notify_cache_updated(&self, path: PathBuf, source_url: String) {
+        let next = CacheSource {
+            path,
+            expected_source_url: store::normalize_source_url(&source_url).into_owned(),
+        };
+        match self.source.write() {
+            Ok(mut guard) => *guard = Some(next),
+            Err(poisoned) => *poisoned.into_inner() = Some(next),
         }
         let next_epoch = self.epoch_tx.borrow().wrapping_add(1);
         let _ = self.epoch_tx.send(next_epoch);
     }
 
-    fn snapshot(&self) -> Arc<ModelCardsIndex> {
-        self.index
+    fn source_snapshot(&self) -> Option<CacheSource> {
+        self.source
             .read()
-            .map(|guard| Arc::clone(&guard))
-            .unwrap_or_else(|poisoned| Arc::clone(&poisoned.into_inner()))
+            .map(|guard| guard.clone())
+            .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
     }
 }

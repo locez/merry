@@ -152,7 +152,7 @@ fn start_desktop_model_cards() -> (Option<ModelCardsHost>, Option<ModelCardsSync
         return (None, None);
     };
     let url = effective_sync_url();
-    let registry = Arc::new(ModelCardRegistry::load_from_xdg(&paths, &url));
+    let registry = Arc::new(ModelCardRegistry::for_xdg(&paths, &url));
     let sync = ModelCardsSyncService::new(
         Arc::clone(&registry),
         paths.model_cards_cache_file(),

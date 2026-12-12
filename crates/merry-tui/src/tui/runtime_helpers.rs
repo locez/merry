@@ -398,14 +398,16 @@ pub(crate) async fn resolve_card_for_config(
             None,
         ),
     };
-    registry.resolve(
-        model,
-        merry_app::model_cards::ModelCardLookupContext {
-            provider_kind,
-            base_url,
-            provider_card: provider_card.as_ref(),
-        },
-    )
+    registry
+        .resolve_async(
+            model,
+            merry_app::model_cards::ModelCardLookupContext {
+                provider_kind,
+                base_url,
+                provider_card: provider_card.as_ref(),
+            },
+        )
+        .await
 }
 
 pub(super) async fn write_session_metadata(
