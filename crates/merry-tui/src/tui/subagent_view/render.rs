@@ -244,7 +244,7 @@ pub(crate) fn render_subagent_takeover(
                 layout.timeline,
             );
         } else {
-            render_timeline_pane(frame, takeover.child_state(), layout.timeline);
+            render_timeline_pane(frame, takeover.child_state(), layout.timeline, false);
         }
     }
 

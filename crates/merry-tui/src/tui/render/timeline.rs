@@ -36,7 +36,12 @@ use ratatui::{
 pub(crate) use super::timeline_layout::prepare_timeline_viewport;
 use super::timeline_layout::{timeline_layout, timeline_padding, timeline_scroll_start};
 
-pub(crate) fn render_timeline_pane(frame: &mut Frame<'_>, state: &TuiState, region: Rect) {
+pub(crate) fn render_timeline_pane(
+    frame: &mut Frame<'_>,
+    state: &TuiState,
+    region: Rect,
+    show_welcome: bool,
+) {
     let block = Block::default()
         .borders(Borders::NONE)
         .padding(timeline_padding(region));
@@ -63,6 +68,10 @@ pub(crate) fn render_timeline_pane(frame: &mut Frame<'_>, state: &TuiState, regi
     if body.is_empty() {
         let comments = comment_overlay(state, &timeline, content_region.width);
         paint_comment_overlay(frame, state, &comments, &split, header, body);
+        return;
+    }
+    if show_welcome && state.timeline().is_empty() && dock_rect.is_empty() && todo_rect.is_empty() {
+        super::welcome::render_welcome_banner(frame, state, body);
         return;
     }
     if let Some(selection) = state.text_selection()

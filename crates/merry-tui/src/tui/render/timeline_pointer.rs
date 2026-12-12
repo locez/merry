@@ -61,6 +61,9 @@ pub(crate) fn timeline_mouse_down(
     if todo_rect.contains(position) {
         return TimelineMouseDown::None;
     }
+    if timeline.total_rows() == 0 {
+        return TimelineMouseDown::None;
+    }
     let body_scroll = adjust_body_scroll(
         split.body_scroll,
         after_header.height,

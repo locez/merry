@@ -142,3 +142,4 @@ mod reading_position;
 mod timeline_navigation;
 
 mod tool_projection;
+mod welcome_banner;

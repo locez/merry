@@ -628,6 +628,20 @@ fn context_window_source_label(source: ContextWindowSource) -> &'static str {
     }
 }
 
+/// Formats `workspace` to fit `budget`: home-collapsed full path (`~/...`)
+/// when it fits, otherwise fish-style abbreviated, otherwise center-truncated.
+pub(crate) fn format_workspace_path(
+    workspace: &Path,
+    home: Option<&Path>,
+    budget: usize,
+) -> String {
+    let full = collapse_home(workspace, home).display().to_string();
+    if display_width(&full) <= budget {
+        return full;
+    }
+    fit_workspace(&full, &abbreviate_workspace(workspace, home), budget)
+}
+
 /// Chooses the most specific workspace label that fits `budget`: the
 /// home-collapsed full path when it fits, otherwise the fish-style abbreviated
 /// form, otherwise the abbreviated form center-truncated.

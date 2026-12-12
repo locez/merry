@@ -290,7 +290,7 @@ pub(crate) fn render_plan_view(frame: &mut Frame<'_>, state: &TuiState, view: &P
                 layout.timeline,
             );
         } else {
-            render_timeline_pane(frame, view.child_state(), layout.timeline);
+            render_timeline_pane(frame, view.child_state(), layout.timeline, false);
         }
     }
 

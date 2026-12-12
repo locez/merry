@@ -50,6 +50,7 @@ mod timeline;
 pub(crate) mod timeline_cache;
 pub(crate) mod timeline_layout;
 mod timeline_pointer;
+mod welcome;
 
 pub(crate) const STATUS_HEIGHT: u16 = 1;
 
@@ -118,7 +119,7 @@ pub(crate) fn render(frame: &mut Frame<'_>, state: &TuiState) {
 
     render_header(frame, state, rects.header);
     if rects.timeline.width > 0 && rects.timeline.height > 0 {
-        render_timeline_pane(frame, state, rects.timeline);
+        render_timeline_pane(frame, state, rects.timeline, true);
     }
 
     if let Some(queue_region) = rects.queue {
