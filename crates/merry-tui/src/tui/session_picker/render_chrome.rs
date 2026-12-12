@@ -4,7 +4,10 @@ use super::{
     model::{SessionPickerNotice, SessionPickerPointer as P, SessionPickerScope},
     state::{PickerMode, SessionPickerOverlay},
 };
-use crate::tui::theme::{SemanticColor as Sc, TuiTheme};
+use crate::tui::{
+    modal_frame::render_modal_container,
+    theme::{SemanticColor as Sc, TuiTheme},
+};
 use merry::{coding::CodingSessionResumeFailure, events::SessionId};
 use ratatui::{
     Frame,
@@ -21,7 +24,7 @@ pub(super) type Chip<'a> = (&'a str, P, Style);
 
 #[derive(Clone, Copy)]
 pub(super) struct Pal {
-    pub(super) surface: Color,
+    pub(super) surface: Style,
     pub(super) focus: Color,
     pub(super) border: Color,
     pub(super) text: Color,
@@ -40,7 +43,7 @@ impl Pal {
         let focus = t.color(Sc::BorderFocus).or_else(|| t.color(Sc::Focus));
         let head = t.color(Sc::Heading).or_else(|| t.color(Sc::Assistant));
         Self {
-            surface: c(Sc::Surface, Color::Rgb(36, 32, 41)),
+            surface: t.bg_style(Sc::Surface),
             focus: focus.unwrap_or(Color::LightMagenta),
             border: c(Sc::Border, Color::DarkGray),
             text: c(Sc::Assistant, Color::White),
@@ -54,10 +57,10 @@ impl Pal {
         }
     }
     pub(super) fn bg(self) -> Style {
-        Style::default().bg(self.surface)
+        self.surface
     }
     pub(super) fn fg(self, c: Color) -> Style {
-        Style::default().fg(c).bg(self.surface)
+        self.surface.fg(c)
     }
     pub(super) fn bold(self, c: Color) -> Style {
         self.fg(c).add_modifier(Modifier::BOLD)
@@ -94,47 +97,54 @@ pub(super) fn draw_container(
     region: Rect,
     compact_detail: bool,
     picker: &SessionPickerOverlay,
+    theme: &TuiTheme,
     p: Pal,
     badge: &str,
 ) {
-    f.render_widget(Clear, region);
+    let sp = |s: Cow<'static, str>, c: Color| Span::styled(s, Style::default().fg(c));
+    let sb = |s: Cow<'static, str>, c: Color| {
+        Span::styled(s, Style::default().fg(c).add_modifier(Modifier::BOLD))
+    };
+
     let title = if compact_detail {
-        Line::from(vec![p.sb(" ‹ Back ", p.accent), p.gap(1)])
+        Line::from(vec![sb(" ‹ Back ".into(), p.accent), Span::raw(" ")])
     } else {
         let ctx = match picker.scope {
             SessionPickerScope::AllWorkspaces => Some("All dirs".to_owned()),
             SessionPickerScope::CurrentWorkspace => dir_name(&picker.workspace_root),
         };
         let mut s = vec![
-            p.sb(badge.to_owned(), p.status),
-            p.sb("Sessions", p.heading),
+            sb(badge.to_owned().into(), p.status),
+            sb("Sessions".into(), p.heading),
         ];
         if let Some(c) = ctx
             && usize::from(region.width) >= 24
         {
-            s.push(p.sp(
-                format!(" · {}", trunc(&c, usize::from(region.width) - 20)),
+            s.push(sp(
+                format!(" · {}", trunc(&c, usize::from(region.width) - 20)).into(),
                 p.muted,
             ));
         }
-        s.push(p.gap(1));
+        s.push(Span::raw(" "));
         Line::from(s)
     };
     let mut blk = Block::default()
         .title(title)
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(p.focus).add_modifier(Modifier::BOLD))
-        .style(p.bg());
+        .border_style(Style::default().fg(p.focus).add_modifier(Modifier::BOLD));
     if region.width >= 16 && region.height >= 3 {
         let mut right = Vec::new();
         if compact_detail && let Some(e) = picker.selected_entry() {
-            right.push(p.sp(format!("{} ", short_id(&e.metadata.session_id)), p.muted));
+            right.push(sp(
+                format!("{} ", short_id(&e.metadata.session_id)).into(),
+                p.muted,
+            ));
         }
-        right.extend([p.sb(" × ", p.muted), p.gap(1)]);
+        right.extend([sb(" × ".into(), p.muted), Span::raw(" ")]);
         blk = blk.title(Line::from(right).alignment(Alignment::Right));
     }
-    f.render_widget(blk, region);
+    render_modal_container(f, theme, region, blk);
 }
 
 pub(super) fn draw_rule(frame: &mut Option<&mut Frame<'_>>, area: Rect, horizontal: bool, p: Pal) {

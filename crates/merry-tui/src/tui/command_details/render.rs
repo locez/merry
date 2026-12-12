@@ -11,7 +11,7 @@ use super::{
 use crate::tui::{
     click_target::truncate_columns,
     keymap::KeyAction,
-    overlay_render::code_surface_style,
+    modal_frame::render_modal_container,
     state::{CommandFailure, CommandView, TimelineItem, TuiState},
     text_wrap::semantic_style,
     theme::SemanticColor,
@@ -87,8 +87,7 @@ pub(crate) fn render_details(frame: &mut Frame<'_>, state: &TuiState, details: &
     // The dialog is inset by at least one column. Timeline fold markers are
     // painted in that gutter, so they would sit outside the border next to
     // every history row.
-    cover_dialog_margins(frame, layout_regions.region);
-    frame.render_widget(Clear, layout_regions.region);
+    cover_dialog_margins(frame, state, layout_regions.region);
 
     let border_slot = border_color_for_view(&details.view);
     let mut block = Block::default()
@@ -104,13 +103,12 @@ pub(crate) fn render_details(frame: &mut Frame<'_>, state: &TuiState, details: &
         ]))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(semantic_style(state, border_slot).add_modifier(Modifier::BOLD))
-        .style(code_surface_style(state));
+        .border_style(semantic_style(state, border_slot).add_modifier(Modifier::BOLD));
 
     if let Some(right_title) = title_badges_line(state, &details.view, title_scroll, title_max) {
         block = block.title(right_title.alignment(Alignment::Right));
     }
-    frame.render_widget(block, layout_regions.region);
+    render_modal_container(frame, state.theme(), layout_regions.region, block);
 
     if let Some(rail) = layout_regions.history_rail {
         render_history_rail(frame, state, place, rail);
@@ -350,20 +348,27 @@ fn title_badges_line(
     Some(Line::from(spans))
 }
 
-fn cover_dialog_margins(frame: &mut Frame<'_>, dialog: Rect) {
+fn cover_dialog_margins(frame: &mut Frame<'_>, state: &TuiState, dialog: Rect) {
     let area = frame.area();
-    if dialog.x > area.x {
-        frame.render_widget(
-            Clear,
-            Rect::new(area.x, dialog.y, dialog.x - area.x, dialog.height),
-        );
-    }
-    let right = dialog.right();
-    if right < area.right() {
-        frame.render_widget(
-            Clear,
-            Rect::new(right, dialog.y, area.right() - right, dialog.height),
-        );
+    let backdrop = state.theme().bg_style(SemanticColor::Background);
+    for margin in [
+        Rect::new(
+            area.x,
+            dialog.y,
+            dialog.x.saturating_sub(area.x),
+            dialog.height,
+        ),
+        Rect::new(
+            dialog.right(),
+            dialog.y,
+            area.right().saturating_sub(dialog.right()),
+            dialog.height,
+        ),
+    ] {
+        if !margin.is_empty() {
+            frame.render_widget(Clear, margin);
+            frame.render_widget(Block::default().style(backdrop), margin);
+        }
     }
 }
 

@@ -1,6 +1,6 @@
 pub use merry_app::config::ThemePreset;
 use merry_app::config::{UiColorSpec, parse_color_spec};
-use ratatui::style::Color;
+use ratatui::style::{Color, Style};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum SemanticColor {
@@ -63,11 +63,12 @@ impl TuiTheme {
         }
     }
 
-    /// Clears the canvas and status bar backgrounds to inherit terminal transparency.
+    /// Clears the canvas, status bar, and modal surface backgrounds to inherit terminal transparency.
     pub(crate) fn with_transparent_background(mut self, transparent: bool) -> Self {
         if transparent {
             self.set_color(SemanticColor::Background, Color::Reset);
             self.set_color(SemanticColor::StatusBackground, Color::Reset);
+            self.set_color(SemanticColor::Surface, Color::Reset);
         }
         self
     }
@@ -477,6 +478,12 @@ impl TuiTheme {
         self.color(slot).filter(|color| *color != Color::Reset)
     }
 
+    /// Returns a background-only `Style` for `slot`, or `Style::default()` when transparent/unset.
+    pub(crate) fn bg_style(&self, slot: SemanticColor) -> Style {
+        self.bg_color(slot)
+            .map_or_else(Style::default, |color| Style::default().bg(color))
+    }
+
     fn set_color(&mut self, slot: SemanticColor, color: Color) {
         if let Some((_, existing)) = self
             .colors
@@ -788,6 +795,11 @@ mod tests {
 
         assert_eq!(theme.bg_color(SemanticColor::Background), None);
         assert_eq!(theme.bg_color(SemanticColor::StatusBackground), None);
+        assert_eq!(theme.bg_color(SemanticColor::Surface), None);
+        assert_eq!(
+            theme.bg_color(SemanticColor::SurfaceSubtle),
+            TuiTheme::from_preset(ThemePreset::Sakura).bg_color(SemanticColor::SurfaceSubtle)
+        );
         assert_eq!(
             theme.bg_color(SemanticColor::HeaderBackground),
             Some(Color::Rgb(0x11, 0x11, 0x11))

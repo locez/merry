@@ -1,7 +1,12 @@
 //! Floating anti-phishing URL hover tooltip rendering for timeline hyperlinks.
 
 use super::{HoveredLink, strip_http_scheme, validate_external_url};
-use crate::tui::{state::TuiState, text_wrap::semantic_style, theme::SemanticColor};
+use crate::tui::{
+    modal_frame::{modal_surface_style, render_modal_container},
+    state::TuiState,
+    text_wrap::semantic_style,
+    theme::SemanticColor,
+};
 use ratatui::{
     Frame,
     layout::Rect,
@@ -49,7 +54,7 @@ pub(crate) fn render_link_tooltip(
 
     let clean_url = crate::text::without_control_chars(&hovered.url);
     let openable = validate_external_url(&hovered.url).is_ok();
-    let surface = tooltip_surface_style(state);
+    let surface = modal_surface_style(state);
 
     let max_inner_width = bounds
         .width
@@ -81,12 +86,10 @@ pub(crate) fn render_link_tooltip(
         let block = Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .border_style(semantic_style(state, border_slot).patch(surface))
-            .style(surface);
+            .border_style(semantic_style(state, border_slot));
 
-        frame.render_widget(Clear, tooltip_rect);
         let inner = block.inner(tooltip_rect);
-        frame.render_widget(block, tooltip_rect);
+        render_modal_container(frame, state.theme(), tooltip_rect, block);
         if !inner.is_empty() {
             let padded_lines: Vec<Line<'static>> = wrapped_lines
                 .into_iter()
@@ -137,15 +140,6 @@ fn place_tooltip_rect(bounds: Rect, anchor_x: u16, anchor_y: u16, width: u16, he
     };
 
     Rect::new(x, y, width, height)
-}
-
-fn tooltip_surface_style(state: &TuiState) -> Style {
-    state
-        .theme()
-        .bg_color(SemanticColor::Surface)
-        .or_else(|| state.theme().bg_color(SemanticColor::SurfaceSubtle))
-        .or_else(|| state.theme().bg_color(SemanticColor::HeaderBackground))
-        .map_or_else(Style::default, |bg| Style::default().bg(bg))
 }
 
 fn build_tooltip_lines(

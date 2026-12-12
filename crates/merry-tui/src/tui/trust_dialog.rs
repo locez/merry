@@ -18,6 +18,7 @@ use std::path::Path;
 use unicode_width::UnicodeWidthStr;
 
 use super::{
+    modal_frame::render_modal_container,
     terminal::{TerminalEvent, TerminalSession},
     theme::{SemanticColor, TuiTheme},
 };
@@ -83,10 +84,7 @@ impl TrustDialog {
     }
 
     pub(crate) fn render(&self, frame: &mut Frame<'_>) {
-        let surface = self
-            .theme
-            .color(SemanticColor::Surface)
-            .unwrap_or(Color::Rgb(36, 32, 41));
+        let backdrop = self.theme.bg_style(SemanticColor::Background);
         let focus = self
             .theme
             .color(SemanticColor::BorderFocus)
@@ -107,22 +105,18 @@ impl TrustDialog {
 
         let area = frame.area();
         frame.render_widget(Clear, area);
-        frame.render_widget(Block::default().style(Style::default().bg(surface)), area);
+        frame.render_widget(Block::default().style(backdrop), area);
 
         let region = centered(area, 68, 16);
-        frame.render_widget(Clear, region);
-        frame.render_widget(
-            Block::default()
-                .title(format!(
-                    "{}Trust this directory? ",
-                    crate::tui::glyphs::BRAND_RIBBON_BADGE
-                ))
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(focus).add_modifier(Modifier::BOLD))
-                .style(Style::default().bg(surface)),
-            region,
-        );
+        let block = Block::default()
+            .title(format!(
+                "{}Trust this directory? ",
+                crate::tui::glyphs::BRAND_RIBBON_BADGE
+            ))
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(focus).add_modifier(Modifier::BOLD));
+        render_modal_container(frame, &self.theme, region, block);
 
         let inner = inset(region, 2, 1);
         let rows = Layout::default()
@@ -143,7 +137,7 @@ impl TrustDialog {
                 )),
                 Line::from(Span::styled(self.scope.clone(), Style::default().fg(muted))),
             ])
-            .style(Style::default().fg(text).bg(surface))
+            .style(Style::default().fg(text))
             .wrap(Wrap { trim: false }),
             rows[0],
         );
@@ -164,7 +158,6 @@ impl TrustDialog {
                     note,
                     index == self.selected,
                     width,
-                    surface,
                     focus,
                     text,
                     muted,
@@ -175,7 +168,7 @@ impl TrustDialog {
         frame.render_widget(
             Paragraph::new("↑ ↓ move    Enter confirm    Space toggles don't ask again")
                 .alignment(Alignment::Center)
-                .style(Style::default().fg(muted).bg(surface)),
+                .style(Style::default().fg(muted)),
             rows[2],
         );
     }
@@ -267,13 +260,11 @@ pub async fn prompt_owned(root: &Path) -> Result<PromptedChoice, CliError> {
     ask(&mut terminal, root, &theme).await
 }
 
-#[allow(clippy::too_many_arguments)]
 fn option_line(
     label: &str,
     note: &str,
     selected: bool,
     width: usize,
-    surface: Color,
     focus: Color,
     text: Color,
     muted: Color,
@@ -300,10 +291,10 @@ fn option_line(
                 .add_modifier(Modifier::BOLD),
         ));
     }
-    let plain = Style::default().fg(text).bg(surface);
+    let plain = Style::default().fg(text);
     Line::from(vec![
         Span::styled(head, plain),
-        Span::styled(note, Style::default().fg(muted).bg(surface)),
+        Span::styled(note, Style::default().fg(muted)),
         Span::styled(tail, plain),
     ])
 }

@@ -104,7 +104,7 @@ fn command_palette_search_has_no_redundant_brand_and_commands_are_indented() {
     let (group_x, _) = find_text_position(&buffer, "Navigation").expect("group heading");
     let (command_x, _) = find_text_position(&buffer, "Previous user input").expect("group command");
 
-    assert_ne!(buffer[(search_x.saturating_sub(2), search_y)].symbol(), "M");
+    assert_eq!(buffer[(search_x.saturating_sub(2), search_y)].symbol(), "❯");
     assert!(command_x > group_x);
 }
 
@@ -681,4 +681,40 @@ fn tier_slash_command_and_settings_support_chatgpt_plan_and_enforce_provider_bou
     assert_eq!(s.setting_value(Item::ServiceTier), "N/A");
     assert!(s.settings_choices_for(Item::ServiceTier).is_none());
     assert_eq!(run(&mut s, "/tier fast"), ControllerEffect::None);
+}
+
+#[test]
+fn modal_frame_fits_rounded_border_and_respects_transparency() {
+    use crate::tui::theme::SemanticColor;
+    use ratatui::style::Color;
+
+    let mut state = TuiState::new(
+        "/repo".into(),
+        "gpt-test".to_owned(),
+        Keymap::default(),
+        TuiTheme::default(),
+    );
+    state.push_timeline_item(TimelineItem::Assistant {
+        text: "UNDERLYING_CANVAS_SENTINEL".to_owned(),
+    });
+    state.open_command_palette();
+
+    let opaque = render_to_buffer(&state, 100, 30);
+    let corners = ["╭", "╮", "╰", "╯"].map(|g| find_text_position(&opaque, g).expect(g));
+    let canvas_bg = state.theme().bg_color(SemanticColor::Background).unwrap();
+    let surface_bg = state.theme().bg_color(SemanticColor::Surface).unwrap();
+    for pos in corners {
+        assert_eq!(opaque[pos].bg, canvas_bg);
+    }
+    let interior = (corners[0].0 + 1, corners[0].1 + 1);
+    assert_eq!(opaque[interior].bg, surface_bg);
+
+    let mut prefs = state.preferences().clone();
+    prefs.transparent_background = Some(true);
+    state.replace_preferences(prefs);
+    let transparent = render_to_buffer(&state, 100, 30);
+    for pos in corners.into_iter().chain([interior]) {
+        assert_eq!(transparent[pos].bg, Color::Reset);
+    }
+    assert!(!rendered_buffer_text(&transparent).contains("UNDERLYING_CANVAS_SENTINEL"));
 }

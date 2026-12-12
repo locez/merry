@@ -12,7 +12,7 @@ use super::{
     state::{ListDisplayRow, PickerMode, SessionPickerOverlay, VisibleSession},
     time::{detail_timestamp_label, relative_time_label},
 };
-use crate::tui::theme::TuiTheme;
+use crate::tui::theme::{SemanticColor, TuiTheme};
 use merry::{SessionPreviewRole, events::SessionId};
 use ratatui::{
     Frame,
@@ -54,7 +54,7 @@ pub(crate) fn render_session_picker(
     badge: &str,
     now_ms: u128,
 ) {
-    let _ = run_pass(Some(frame), area, picker, Pal::from(theme), badge, now_ms);
+    let _ = run_pass(Some(frame), area, picker, theme, badge, now_ms);
 }
 
 pub(crate) fn session_picker_viewport_metrics(
@@ -62,14 +62,7 @@ pub(crate) fn session_picker_viewport_metrics(
     picker: &SessionPickerOverlay,
     now_ms: u128,
 ) -> (bool, u16) {
-    let out = run_pass(
-        None,
-        area,
-        picker,
-        Pal::from(&TuiTheme::default()),
-        "",
-        now_ms,
-    );
+    let out = run_pass(None, area, picker, &TuiTheme::default(), "", now_ms);
     (out.is_compact, out.preview_max_scroll)
 }
 
@@ -79,7 +72,7 @@ pub(crate) fn session_picker_is_detail_pane(
     pos: Position,
 ) -> bool {
     matches!(picker.mode, PickerMode::Browse) && {
-        let dp = run_pass(None, area, picker, Pal::from(&TuiTheme::default()), "", 0).detail_pane;
+        let dp = run_pass(None, area, picker, &TuiTheme::default(), "", 0).detail_pane;
         !dp.is_empty() && dp.contains(pos)
     }
 }
@@ -90,14 +83,7 @@ pub(crate) fn session_picker_pointer(
     pos: Position,
     now_ms: u128,
 ) -> Option<P> {
-    let out = run_pass(
-        None,
-        area,
-        picker,
-        Pal::from(&TuiTheme::default()),
-        "",
-        now_ms,
-    );
+    let out = run_pass(None, area, picker, &TuiTheme::default(), "", now_ms);
     if !out.dialog_popup.unwrap_or(out.region).contains(pos) {
         return Some(P::DismissBackdrop);
     }
@@ -111,10 +97,11 @@ fn run_pass(
     frame: Option<&mut Frame<'_>>,
     area: Rect,
     picker: &SessionPickerOverlay,
-    p: Pal,
+    theme: &TuiTheme,
     badge: &str,
     now_ms: u128,
 ) -> PassOut {
+    let p = Pal::from(theme);
     let mode = if area.width >= 92 {
         LayoutMode::Wide
     } else if area.width >= 64 && area.height >= 24 {
@@ -172,9 +159,12 @@ fn run_pass(
     if let Some(f) = ctx.frame.as_deref_mut() {
         if picker.standalone {
             f.render_widget(Clear, area);
-            f.render_widget(Block::default().style(p.bg()), area);
+            f.render_widget(
+                Block::default().style(theme.bg_style(SemanticColor::Background)),
+                area,
+            );
         }
-        draw_container(f, region, compact_detail, picker, p, badge);
+        draw_container(f, region, compact_detail, picker, theme, p, badge);
     }
     let mut hits = Vec::new();
     if !has_dialog && region.width >= 16 && region.height >= 3 {
@@ -314,7 +304,7 @@ impl Ctx<'_, '_, '_> {
         let vp_w = usize::from(in_w.saturating_sub(2)).max(1);
         let vp = picker.query_viewport(vp_w);
 
-        let mut spans = vec![p.sb("⌕ ", p.accent)];
+        let mut spans = vec![p.sb("❯ ", p.accent)];
         if picker.query().is_empty() {
             let ph = trunc(pick(two_row, "Search…", "Search sessions…"), vp_w);
             spans.push(Span::styled(ph, p.fg(p.muted).add_modifier(Modifier::DIM)));

@@ -298,7 +298,7 @@ items = ["workspace", "model", "context", "cache", "rate"]
 [tui.theme]
 # Built-in base preset: "sakura" (default), "terminal" (alias "ansi"), "tokyo-night",
 # "catppuccin-mocha", "nord", "paper-light", or "everforest".
-# Set transparent = true to clear the main canvas and status bar backgrounds so
+# Set transparent = true to clear the main canvas, status bar, and modal backgrounds so
 # terminal opacity/blur shows through. Both options can also be switched live
 # from Settings (Alt+X -> Settings -> Appearance).
 preset = "sakura"

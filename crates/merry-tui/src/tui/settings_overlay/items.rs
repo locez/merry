@@ -340,7 +340,7 @@ impl SettingItem {
             Self::CodeTheme => "Syntax highlight theme for fenced code blocks in the timeline.",
             Self::UiTheme => "Color palette preset for the TUI cockpit and modals.",
             Self::TransparentBackground => {
-                "Clear main canvas & status background to inherit your terminal wallpaper."
+                "Clear canvas, status, and modal backgrounds to inherit your terminal wallpaper."
             }
             Self::Animations => "Enable smooth timeline scroll and activity shimmer animations.",
             Self::BrandMark => "Header brand glyph style (emoji or snowflake).",

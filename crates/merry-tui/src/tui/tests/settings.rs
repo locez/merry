@@ -636,7 +636,7 @@ fn ui_theme_and_transparent_bg_update_active_theme_live_and_reset() {
         "Inherit (Sakura)"
     );
 
-    // Toggling Transparent bg clears Background and StatusBackground live on Sakura.
+    // Toggling Transparent bg clears Background, StatusBackground, and modal Surface live on Sakura.
     handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &mut state);
     assert_eq!(
         state.selected_setting(),
@@ -660,12 +660,13 @@ fn ui_theme_and_transparent_bg_update_active_theme_live_and_reset() {
         state.theme().bg_color(SemanticColor::StatusBackground),
         None
     );
+    assert_eq!(state.theme().bg_color(SemanticColor::Surface), None);
     assert_eq!(
         state.theme().bg_color(SemanticColor::HeaderBackground),
         Some(Color::Rgb(0x12, 0x34, 0x56))
     );
 
-    // Toggling right again sets explicit Off, restoring Sakura's opaque background.
+    // Toggling right again sets explicit Off, restoring Sakura's opaque background and modal surface.
     let opaque_effect = handle_key_event(
         KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
         &mut state,
@@ -679,4 +680,5 @@ fn ui_theme_and_transparent_bg_update_active_theme_live_and_reset() {
         state.theme().bg_color(SemanticColor::Background),
         Some(Color::Rgb(35, 38, 39))
     );
+    assert!(state.theme().bg_color(SemanticColor::Surface).is_some());
 }

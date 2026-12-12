@@ -2,7 +2,7 @@
 
 use super::{
     click_target::OverlayPointer,
-    modal_frame::modal_selection_style,
+    modal_frame::{modal_selection_style, render_modal_container},
     overlay::PermissionReviewOverlay,
     overlay_render::{centered_rect, code_surface_style, inset, semantic_style},
     state::TuiState,
@@ -18,7 +18,7 @@ use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Position, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Clear, Paragraph},
+    widgets::{Block, BorderType, Borders, Paragraph},
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -62,8 +62,6 @@ pub(crate) fn render_permission_review(
     let view = review.view();
     let layout = permission_layout(area, state, review);
 
-    frame.render_widget(Clear, layout.region);
-
     let border_slot = border_color_for_view(view);
     let mut block = Block::default()
         .title(Line::from(vec![
@@ -78,13 +76,12 @@ pub(crate) fn render_permission_review(
         ]))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(semantic_style(state, border_slot).add_modifier(Modifier::BOLD))
-        .style(code_surface_style(state));
+        .border_style(semantic_style(state, border_slot).add_modifier(Modifier::BOLD));
 
     if let Some(right_title) = title_badges_line(state, view) {
         block = block.title(right_title.alignment(Alignment::Right));
     }
-    frame.render_widget(block, layout.region);
+    render_modal_container(frame, state.theme(), layout.region, block);
 
     let total_lines = layout.body_render.lines.len();
     let visible_lines = usize::from(layout.body.height).max(1);

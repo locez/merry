@@ -7,7 +7,7 @@ use crate::tui::{
     click_target::truncate_columns,
     modal_frame::{
         ModalRects, modal_selection_style, modal_surface_style, render_divider,
-        render_vertical_divider,
+        render_modal_container, render_vertical_divider,
     },
     overlay_render::semantic_style,
     render::{TimelineMouseDown, render_timeline_pane, timeline_mouse_down},
@@ -20,7 +20,7 @@ use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Position, Rect, Size},
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Clear, Paragraph},
+    widgets::{Block, BorderType, Borders, Paragraph},
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -188,38 +188,29 @@ pub(crate) fn render_plan_view(frame: &mut Frame<'_>, state: &TuiState, view: &P
     });
     let surface = modal_surface_style(state);
 
-    frame.render_widget(Clear, layout.modal.region);
-
-    let mut right_spans = vec![Span::styled(" ", surface)];
+    let mut right_spans = vec![Span::raw(" ")];
     if let Some(doc) = current {
         right_spans.push(Span::styled(
             format!("[{}]", plan_status_label(doc.summary.status)),
-            semantic_style(state, status_color(doc.summary.status))
-                .add_modifier(Modifier::BOLD)
-                .patch(surface),
+            semantic_style(state, status_color(doc.summary.status)).add_modifier(Modifier::BOLD),
         ));
         if plans.len() > 1 {
             right_spans.push(Span::styled(
                 format!("  {}/{}", selected_index + 1, plans.len()),
-                semantic_style(state, SemanticColor::Muted).patch(surface),
+                semantic_style(state, SemanticColor::Muted),
             ));
         }
-        right_spans.push(Span::styled(
-            if layout.modal.region.width >= 56 {
-                "  "
-            } else {
-                " "
-            },
-            surface,
-        ));
+        right_spans.push(Span::raw(if layout.modal.region.width >= 56 {
+            "  "
+        } else {
+            " "
+        }));
     }
     right_spans.push(Span::styled(
         "[×]",
-        semantic_style(state, SemanticColor::Muted)
-            .add_modifier(Modifier::BOLD)
-            .patch(surface),
+        semantic_style(state, SemanticColor::Muted).add_modifier(Modifier::BOLD),
     ));
-    right_spans.push(Span::styled(" ", surface));
+    right_spans.push(Span::raw(" "));
 
     let right_width: usize = right_spans
         .iter()
@@ -250,23 +241,18 @@ pub(crate) fn render_plan_view(frame: &mut Frame<'_>, state: &TuiState, view: &P
         .title(Line::from(vec![
             Span::styled(
                 crate::tui::glyphs::BRAND_PAW_BADGE,
-                semantic_style(state, SemanticColor::Status)
-                    .add_modifier(Modifier::BOLD)
-                    .patch(surface),
+                semantic_style(state, SemanticColor::Status).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 format!("{title_text} "),
-                semantic_style(state, SemanticColor::Heading)
-                    .add_modifier(Modifier::BOLD)
-                    .patch(surface),
+                semantic_style(state, SemanticColor::Heading).add_modifier(Modifier::BOLD),
             ),
         ]))
         .title(Line::from(right_spans).alignment(Alignment::Right))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(semantic_style(state, border_slot).add_modifier(Modifier::BOLD))
-        .style(surface);
-    frame.render_widget(block, layout.modal.region);
+        .border_style(semantic_style(state, border_slot).add_modifier(Modifier::BOLD));
+    render_modal_container(frame, state.theme(), layout.modal.region, block);
 
     if layout.modal.inner.is_empty() {
         return;

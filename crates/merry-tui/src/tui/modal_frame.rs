@@ -1,7 +1,11 @@
 //! Shared modal chrome, responsive sizing tiers, consistent padding, dividers,
 //! and clickable top-right `[×]` close hit-testing across all TUI overlays.
 
-use super::{state::TuiState, text_wrap::semantic_style, theme::SemanticColor};
+use super::{
+    state::TuiState,
+    text_wrap::semantic_style,
+    theme::{SemanticColor, TuiTheme},
+};
 use ratatui::{
     Frame,
     layout::{Alignment, Position, Rect},
@@ -102,8 +106,9 @@ pub(crate) fn modal_rects(area: Rect, max_width: u16, desired_height: u16) -> Mo
     }
 }
 
-/// Renders a unified rounded modal container with `Surface` fill, semantic
-/// border, branded `M` title prefix, and optional clickable `[×]` close badge.
+/// Renders a unified rounded modal container with `Background` border cells,
+/// interior `Surface` fill, semantic border, branded title prefix, and optional
+/// clickable `[×]` close badge.
 pub(crate) fn render_modal_frame(
     frame: &mut Frame<'_>,
     state: &TuiState,
@@ -112,8 +117,6 @@ pub(crate) fn render_modal_frame(
     border_slot: SemanticColor,
     show_close: bool,
 ) {
-    let surface = modal_surface_style(state);
-    frame.render_widget(Clear, rects.region);
     let clean_title = title
         .trim()
         .strip_prefix("M  ")
@@ -123,38 +126,50 @@ pub(crate) fn render_modal_frame(
         .title(Line::from(vec![
             Span::styled(
                 state.primary_brand_badge(),
-                semantic_style(state, SemanticColor::Status)
-                    .add_modifier(Modifier::BOLD)
-                    .patch(surface),
+                semantic_style(state, SemanticColor::Status).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 format!("{clean_title} "),
-                semantic_style(state, SemanticColor::Heading)
-                    .add_modifier(Modifier::BOLD)
-                    .patch(surface),
+                semantic_style(state, SemanticColor::Heading).add_modifier(Modifier::BOLD),
             ),
         ]))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(semantic_style(state, border_slot).add_modifier(Modifier::BOLD))
-        .style(surface);
+        .border_style(semantic_style(state, border_slot).add_modifier(Modifier::BOLD));
 
     if show_close && rects.close_button.is_some() {
         block = block.title(
             Line::from(vec![
                 Span::styled(
                     "[×]",
-                    semantic_style(state, SemanticColor::Muted)
-                        .add_modifier(Modifier::BOLD)
-                        .patch(surface),
+                    semantic_style(state, SemanticColor::Muted).add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(" ", surface),
+                Span::raw(" "),
             ])
             .alignment(Alignment::Right),
         );
     }
 
-    frame.render_widget(block, rects.region);
+    render_modal_container(frame, state.theme(), rects.region, block);
+}
+
+/// Clears `region`, draws a rounded modal `block` whose border perimeter sits on
+/// the canvas `Background` (preventing `Surface` bleed outside rounded corners),
+/// and fills only the strictly interior `block.inner(region)` with `Surface`.
+pub(crate) fn render_modal_container(
+    frame: &mut Frame<'_>,
+    theme: &TuiTheme,
+    region: Rect,
+    block: Block<'_>,
+) {
+    let backdrop = theme.bg_style(SemanticColor::Background);
+    let surface = theme.bg_style(SemanticColor::Surface);
+    frame.render_widget(Clear, region);
+    let inner = block.inner(region);
+    frame.render_widget(block.style(backdrop), region);
+    if !inner.is_empty() && surface != backdrop {
+        frame.render_widget(Block::default().style(surface), inner);
+    }
 }
 
 /// Renders a subtle horizontal hairline divider (`─`) across `area`.
@@ -184,10 +199,7 @@ pub(crate) fn render_vertical_divider(frame: &mut Frame<'_>, state: &TuiState, a
 
 /// Elevated modal background style (`SemanticColor::Surface`).
 pub(crate) fn modal_surface_style(state: &TuiState) -> Style {
-    state
-        .theme()
-        .bg_color(SemanticColor::Surface)
-        .map_or_else(Style::default, |color| Style::default().bg(color))
+    state.theme().bg_style(SemanticColor::Surface)
 }
 
 /// Active/selected row style inside modals (`SemanticColor::SelectionBackground`).
@@ -299,7 +311,7 @@ pub(crate) fn fuzzy_highlight_spans(
     spans
 }
 
-/// Renders the unified modal search bar (`⌕  <query>   [count] [×]`) and places
+/// Renders the unified modal search bar (`❯  <query>   [count] [×]`) and places
 /// the terminal cursor on the input line.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_search_bar(
@@ -316,7 +328,7 @@ pub(crate) fn render_search_bar(
         return;
     }
     let surface = modal_surface_style(state);
-    let prefix = "⌕ ";
+    let prefix = "❯ ";
     let prefix_w = UnicodeWidthStr::width(prefix);
     let right_suffix = match (count_label, !raw_query.is_empty()) {
         (Some(count), true) => format!("  {count}  ×"),
