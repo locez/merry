@@ -290,6 +290,7 @@ pub(super) async fn run_provider_step(
         provider.capabilities(),
         &request,
         context_window_override,
+        provider_config.catalog_context_window(),
         token_estimate_scale,
         compaction_threshold_percent,
     );
@@ -399,6 +400,7 @@ pub(super) async fn run_provider_step(
                 provider.capabilities(),
                 &request,
                 context_window_override,
+                provider_config.catalog_context_window(),
                 token_estimate_scale,
                 compaction_threshold_percent,
             );

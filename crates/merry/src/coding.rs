@@ -36,14 +36,15 @@ use merry_llm::GenerationConfig;
 pub use merry_runtime::{
     AgentLoopConfig, AgentLoopControl, AgentLoopInput, AgentLoopResult, AgentRun, AgentRunMessage,
     BackgroundProcessId, BackgroundProcessLookupError, BackgroundProcessOutput,
-    BackgroundProcessStop, BackgroundProcessSummary, CitationCompactionPolicy,
-    DEFAULT_CONTEXT_WINDOW_FALLBACK_TOKENS, DEFAULT_FOREGROUND_WAIT_BUDGET_SECS, DurableMemory,
-    FileSessionStore, InteractiveError, InteractiveProcessExecutionUpdate,
-    InteractiveRunEventStream, InteractiveRunMessage, InteractiveSettingsUpdate,
-    InteractiveSubagentSettings, MemoryLayout, RuntimeError, RuntimeModelRole, SessionStoreError,
-    SessionTranscriptItem, SkillMetadata, SubagentActivityReceiver, SubagentConfig,
-    SubagentInspectSession, SubagentLimitBehavior, SubagentStatusView, WaitSubagentsOutput,
-    resolve_effective_context_window,
+    BackgroundProcessStop, BackgroundProcessSummary, CatalogContextWindowHint,
+    CitationCompactionPolicy, DEFAULT_CONTEXT_WINDOW_FALLBACK_TOKENS,
+    DEFAULT_FOREGROUND_WAIT_BUDGET_SECS, DurableMemory, FileSessionStore, InteractiveError,
+    InteractiveProcessExecutionUpdate, InteractiveRunEventStream, InteractiveRunMessage,
+    InteractiveSettingsUpdate, InteractiveSubagentSettings, MemoryLayout, RuntimeError,
+    RuntimeModelRole, SessionStoreError, SessionTranscriptItem, SkillMetadata,
+    SubagentActivityReceiver, SubagentConfig, SubagentInspectSession, SubagentLimitBehavior,
+    SubagentStatusView, WaitSubagentsOutput, resolve_effective_context_window,
+    resolve_effective_context_window_with_hint,
 };
 use merry_runtime::{LoadedSession, Runtime, SessionReservation, StepContext, StepInput};
 use std::path::{Path, PathBuf};

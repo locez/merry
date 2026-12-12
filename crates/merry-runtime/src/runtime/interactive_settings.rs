@@ -5,30 +5,13 @@ use crate::{
     CompactionConfig, CompactionOutcome, RuntimeError, events::ActiveStepPermit,
     model_config::ModelProviderConfig,
 };
-use merry_llm::{ModelName, ModelProvider, ModelRetryPolicy};
+use merry_llm::ModelName;
 use std::{num::NonZeroU64, sync::Arc};
 
 impl Runtime {
     /// Returns the automatic compaction policy used by subsequent requests.
     pub async fn automatic_compaction_config(&self) -> CompactionConfig {
         self.inner.models.automatic_compaction.read().await.clone()
-    }
-
-    pub(crate) async fn update_interactive_primary_model(
-        &self,
-        provider: Arc<dyn ModelProvider>,
-        model: ModelName,
-        retry_policy: ModelRetryPolicy,
-    ) {
-        self.update_interactive_role_model(
-            crate::RuntimeModelRole::Primary,
-            Some(crate::InteractivePrimaryModel::new(
-                provider,
-                model,
-                retry_policy,
-            )),
-        )
-        .await;
     }
 
     pub(crate) async fn update_interactive_role_model(
@@ -39,6 +22,7 @@ impl Runtime {
         let entry = model.map(|selected| {
             ModelProviderConfig::new(selected.provider, selected.model, selected.retry_policy)
                 .with_reasoning_effort(selected.reasoning_effort)
+                .with_catalog_context_window(selected.catalog_context_window)
         });
         if role == crate::RuntimeModelRole::Primary
             && let Some(ref cfg) = entry
@@ -56,6 +40,29 @@ impl Runtime {
             .write()
             .await
             .insert(role, entry);
+    }
+
+    pub(crate) async fn update_interactive_primary_catalog_context_window(
+        &self,
+        model: &ModelName,
+        hint: Option<crate::CatalogContextWindowHint>,
+    ) {
+        let mut overrides = self.inner.models.role_overrides.write().await;
+        let current = match overrides.get(&crate::RuntimeModelRole::Primary) {
+            Some(Some(existing)) => Some(existing.clone()),
+            Some(None) => None,
+            None => self
+                .inner
+                .models
+                .configs
+                .get(crate::RuntimeModelRole::Primary),
+        };
+        if let Some(mut cfg) = current
+            && cfg.model() == model
+        {
+            cfg.set_catalog_context_window(hint);
+            overrides.insert(crate::RuntimeModelRole::Primary, Some(cfg));
+        }
     }
 
     pub(crate) fn update_interactive_max_parallel_tool_calls(&self, limit: std::num::NonZeroUsize) {

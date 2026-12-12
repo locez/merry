@@ -8,6 +8,7 @@ pub(crate) enum PaletteCommand {
     SwitchModel,
     SwitchReasoning,
     SwitchServiceTier,
+    RefreshModelCards,
     OpenProviders,
     ShowShortcuts,
     ShowHelp,
@@ -189,6 +190,12 @@ const COMMANDS: &[CommandSpec] = &[
         "Switch active provider service tier / fast mode (options depend on active provider)",
     )
     .with_slash_aliases(&["service-tier"]),
+    CommandSpec::new(
+        PaletteCommand::RefreshModelCards,
+        "Merry",
+        "Refresh model cards",
+        None,
+    ),
     CommandSpec::new(
         PaletteCommand::OpenProviders,
         "Merry",

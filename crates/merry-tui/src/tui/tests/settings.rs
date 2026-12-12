@@ -89,7 +89,7 @@ fn settings_reasoning_change_applies_to_the_current_runtime() {
         effect,
         ControllerEffect::ApplyRuntimePreferences(preferences)
             if preferences
-                .reasoning_effort_for_provider("compat")
+                .reasoning_effort_for_model("compat", "gpt-test")
                 .map(|effort| effort.as_str())
                 == Some("minimal")
     ));
@@ -104,7 +104,7 @@ fn settings_reasoning_change_applies_to_the_current_runtime() {
             effect,
             ControllerEffect::ApplyRuntimePreferences(preferences)
                 if preferences
-                    .reasoning_effort_for_provider("compat")
+                    .reasoning_effort_for_model("compat", "gpt-test")
                     .map(|effort| effort.as_str())
                     == Some(expected)
         ));
@@ -163,6 +163,7 @@ fn settings_reasoning_picker_accepts_custom_provider_value_and_filters_presets()
     state.apply_reasoning_binding(
         &ReasoningBindingTarget::ActiveProvider,
         "compat",
+        "gpt-5",
         Some(
             merry::providers::ReasoningEffort::new("model-specific")
                 .expect("custom effort should validate"),
@@ -171,7 +172,7 @@ fn settings_reasoning_picker_accepts_custom_provider_value_and_filters_presets()
     assert_eq!(
         state
             .preferences()
-            .reasoning_effort_for_provider("compat")
+            .reasoning_effort_for_model("compat", "gpt-5")
             .map(|effort| effort.as_str()),
         Some("model-specific")
     );
@@ -229,6 +230,14 @@ fn settings_context_window_editor_applies_to_the_current_runtime() {
         Keymap::default(),
         TuiTheme::default(),
     );
+    state.configure_preferences(
+        TuiPreferences::default(),
+        TuiSettingsDefaults {
+            provider: Some("compat".to_owned()),
+            model: Some("gpt-test".to_owned()),
+            ..TuiSettingsDefaults::default()
+        },
+    );
     state.open_settings();
     select_setting(&mut state, SettingItem::ContextWindow);
 
@@ -245,7 +254,10 @@ fn settings_context_window_editor_applies_to_the_current_runtime() {
     assert!(matches!(
         effect,
         ControllerEffect::ApplyRuntimePreferences(preferences)
-            if preferences.context_window_tokens == Some(128_000)
+            if preferences
+                .context_window_for_model("compat", "gpt-test")
+                .map(std::num::NonZeroU64::get)
+                == Some(128_000)
     ));
     assert!(render_to_text(&state, 100, 30).contains("128k"));
     assert_eq!(state.settings_notice(), Some("Applied"));
@@ -258,6 +270,14 @@ fn settings_context_window_editor_rejects_zero() {
         "gpt-test".to_owned(),
         Keymap::default(),
         TuiTheme::default(),
+    );
+    state.configure_preferences(
+        TuiPreferences::default(),
+        TuiSettingsDefaults {
+            provider: Some("compat".to_owned()),
+            model: Some("gpt-test".to_owned()),
+            ..TuiSettingsDefaults::default()
+        },
     );
     state.open_settings();
     select_setting(&mut state, SettingItem::ContextWindow);
@@ -273,11 +293,151 @@ fn settings_context_window_editor_rejects_zero() {
     );
 
     assert_eq!(effect, ControllerEffect::None);
-    assert_eq!(state.preferences().context_window_tokens, None);
+    assert_eq!(
+        state
+            .preferences()
+            .context_window_for_model("compat", "gpt-test"),
+        None
+    );
     assert!(
         state
             .settings_notice()
             .is_some_and(|notice| notice.contains("positive token count"))
+    );
+}
+
+#[test]
+fn settings_context_window_displays_active_card_and_isolates_models() {
+    use merry::providers::{ModelCard, ModelCost, ModelModalities, TokenCostMicros};
+    use merry_app::model_cards::{ModelCardWindowSource, ResolvedModelCard};
+    use std::num::NonZeroU64;
+
+    let mut state = TuiState::new(
+        "/repo".into(),
+        "claude-opus-4-6".to_owned(),
+        Keymap::default(),
+        TuiTheme::default(),
+    );
+    let mut prefs = TuiPreferences::default();
+    prefs
+        .set_context_window_for_model("compat", "other-model", NonZeroU64::new(64_000))
+        .expect("set other");
+    state.configure_preferences(
+        prefs,
+        TuiSettingsDefaults {
+            provider: Some("compat".to_owned()),
+            model: Some("claude-opus-4-6".to_owned()),
+            ..TuiSettingsDefaults::default()
+        },
+    );
+    let card = ModelCard {
+        display_name: Some("Claude Opus 4.6".to_owned()),
+        context_window: NonZeroU64::new(1_000_000),
+        max_output_tokens: NonZeroU64::new(128_000),
+        input_modalities: Some(ModelModalities {
+            text: true,
+            image: true,
+            ..ModelModalities::default()
+        }),
+        supports_tool_call: Some(true),
+        cost: Some(ModelCost {
+            input: TokenCostMicros::from_usd_per_million(5.0),
+            output: TokenCostMicros::from_usd_per_million(25.0),
+            ..ModelCost::default()
+        }),
+        ..ModelCard::default()
+    };
+    state.set_active_model_card(Some(ResolvedModelCard {
+        card: card.clone(),
+        window_source: Some(ModelCardWindowSource::Registry),
+    }));
+
+    // Unset on active model inherits the card window instead of bleeding from other-model.
+    assert_eq!(
+        state.setting_value(SettingItem::ContextWindow),
+        "Inherit (1m catalog)"
+    );
+
+    // Model picker renders the selected item's card summary cleanly in the footer.
+    let picker = crate::tui::provider_overlay::ModelPickerOverlay::new(
+        "compat".to_owned(),
+        "Compat".to_owned(),
+        vec![
+            crate::tui::provider_overlay::ModelListItem::new("claude-opus-4-6", Some("anthropic"))
+                .with_card(Some(card)),
+        ],
+        false,
+    );
+    state.open_model_picker_overlay(picker);
+    let rendered = render_to_text(&state, 90, 26);
+    assert!(rendered.contains("1M ctx"));
+    assert!(rendered.contains("vision"));
+    assert!(rendered.contains("tools"));
+
+    // Non-thinking card suppresses inherited provider reasoning default and blocks Left/Right cycling.
+    let mut non_thinking_state = TuiState::new(
+        "/repo".into(),
+        "gpt-4o-mini".to_owned(),
+        Keymap::default(),
+        TuiTheme::default(),
+    );
+    let mut defaults = TuiSettingsDefaults {
+        provider_aliases: vec!["openai".to_owned()],
+        provider: Some("openai".to_owned()),
+        model: Some("gpt-4o-mini".to_owned()),
+        ..TuiSettingsDefaults::default()
+    };
+    defaults.reasoning_efforts.insert(
+        "openai".to_owned(),
+        merry::providers::ReasoningEffort::new("high").unwrap(),
+    );
+    non_thinking_state.configure_preferences(TuiPreferences::default(), defaults);
+    non_thinking_state.set_active_model_card(Some(ResolvedModelCard {
+        card: ModelCard {
+            reasoning: Some(merry::providers::ReasoningCapability {
+                supported: false,
+                supported_efforts: Vec::new(),
+                default_effort: None,
+            }),
+            ..ModelCard::default()
+        },
+        window_source: None,
+    }));
+    assert_eq!(
+        non_thinking_state.setting_value(SettingItem::ReasoningEffort),
+        "Off (unsupported) ▸"
+    );
+    open_settings_via_palette(&mut non_thinking_state);
+    select_setting(&mut non_thinking_state, SettingItem::ReasoningEffort);
+    let effect = handle_key_event(
+        KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+        &mut non_thinking_state,
+    );
+    assert!(matches!(effect, ControllerEffect::None));
+    assert_eq!(
+        non_thinking_state
+            .preferences()
+            .reasoning_label_for_model("openai", "gpt-4o-mini"),
+        None
+    );
+
+    // Role reasoning picker opened with capability = None stays unresolved until enriched once.
+    non_thinking_state.open_reasoning_picker_with_initial(
+        "openai".to_owned(),
+        "o3-mini".to_owned(),
+        Some("high"),
+        None,
+        crate::tui::provider_selection::ModelPickerTarget::ActiveProvider,
+    );
+    assert_eq!(
+        non_thinking_state.open_reasoning_picker_target(false),
+        Some(("openai".to_owned(), "o3-mini".to_owned()))
+    );
+    non_thinking_state.set_open_reasoning_picker_capability(None);
+    assert_eq!(non_thinking_state.open_reasoning_picker_target(false), None);
+    assert_eq!(
+        non_thinking_state.open_reasoning_picker_target(true),
+        Some(("openai".to_owned(), "o3-mini".to_owned()))
     );
 }
 

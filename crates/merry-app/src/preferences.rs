@@ -1,8 +1,12 @@
 mod defaults;
+mod migration;
 #[cfg(test)]
 mod tests;
 
 pub use defaults::{BUILTIN_SUBAGENT_ROLES, SubagentRoleDefaults, TuiSettingsDefaults};
+use migration::{
+    LegacyTuiPreferences, PreferencesVersion, StoredTuiPreferencesV2, StoredTuiPreferencesV3,
+};
 
 use crate::{
     coding::{AutoFallback, PermissionMode, SandboxMode, TuiFlagOverrides},
@@ -22,13 +26,14 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     io,
+    num::NonZeroU64,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
 use thiserror::Error;
 use tokio::io::AsyncWriteExt;
 
-const PREFERENCES_VERSION: u32 = 3;
+const PREFERENCES_VERSION: u32 = 4;
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub const REASONING_EFFORT_PRESETS: [&str; 7] =
@@ -36,15 +41,30 @@ pub const REASONING_EFFORT_PRESETS: [&str; 7] =
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct TuiModelState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window_tokens: Option<NonZeroU64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
+}
+
+impl TuiModelState {
+    pub fn is_empty(&self) -> bool {
+        self.context_window_tokens.is_none() && self.reasoning_effort.is_none()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TuiProviderState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    reasoning_effort: Option<ReasoningEffort>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     service_tier: Option<OpenAiServiceTier>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     speed: Option<AnthropicSpeed>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    models: BTreeMap<String, TuiModelState>,
 }
 
 impl TuiProviderState {
@@ -52,15 +72,11 @@ impl TuiProviderState {
         self.model.as_deref()
     }
 
-    pub fn reasoning_effort(&self) -> Option<&ReasoningEffort> {
-        self.reasoning_effort.as_ref()
-    }
-
     fn is_empty(&self) -> bool {
         self.model.is_none()
-            && self.reasoning_effort.is_none()
             && self.service_tier.is_none()
             && self.speed.is_none()
+            && self.models.is_empty()
     }
 }
 
@@ -319,8 +335,6 @@ pub struct TuiPreferences {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub subagent_roles: BTreeMap<String, SubagentRolePreferenceOverride>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub context_window_tokens: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_compaction_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction_strategy: Option<CompactionStrategy>,
@@ -361,7 +375,6 @@ impl Default for TuiPreferences {
             approval_review_model: None,
             subagent_default_model: None,
             subagent_roles: BTreeMap::new(),
-            context_window_tokens: None,
             auto_compaction_enabled: None,
             compaction_strategy: None,
             retained_model_turns: None,
@@ -376,15 +389,27 @@ impl Default for TuiPreferences {
 }
 
 impl TuiPreferences {
-    pub fn reasoning_effort_for_provider(&self, provider: &str) -> Option<&ReasoningEffort> {
+    pub fn reasoning_effort_for_model(
+        &self,
+        provider: &str,
+        model: &str,
+    ) -> Option<&ReasoningEffort> {
         self.provider_states
             .get(provider)
-            .and_then(TuiProviderState::reasoning_effort)
+            .and_then(|state| state.models.get(model))
+            .and_then(|model_state| model_state.reasoning_effort.as_ref())
     }
 
-    pub fn reasoning_label_for_provider(&self, provider: &str) -> Option<&str> {
-        self.reasoning_effort_for_provider(provider)
+    pub fn reasoning_label_for_model(&self, provider: &str, model: &str) -> Option<&str> {
+        self.reasoning_effort_for_model(provider, model)
             .map(ReasoningEffort::as_str)
+    }
+
+    pub fn context_window_for_model(&self, provider: &str, model: &str) -> Option<NonZeroU64> {
+        self.provider_states
+            .get(provider)
+            .and_then(|state| state.models.get(model))
+            .and_then(|model_state| model_state.context_window_tokens)
     }
 
     pub fn tier_for_provider(
@@ -471,12 +496,46 @@ impl TuiPreferences {
         self.update_provider_state(provider, |state| state.model = model)
     }
 
-    pub fn set_reasoning_effort_for_provider(
+    fn update_model_state(
         &mut self,
         provider: &str,
+        model: &str,
+        update: impl FnOnce(&mut TuiModelState),
+    ) -> Result<(), PreferencesError> {
+        let model =
+            ModelName::new(model).map_err(|error| PreferencesError::Invalid(error.to_string()))?;
+        self.update_provider_state(provider, |state| {
+            let empty = {
+                let entry = state.models.entry(model.as_str().to_owned()).or_default();
+                update(entry);
+                entry.is_empty()
+            };
+            if empty {
+                state.models.remove(model.as_str());
+            }
+        })
+    }
+
+    pub fn set_reasoning_effort_for_model(
+        &mut self,
+        provider: &str,
+        model: &str,
         reasoning_effort: Option<ReasoningEffort>,
     ) -> Result<(), PreferencesError> {
-        self.update_provider_state(provider, |state| state.reasoning_effort = reasoning_effort)
+        self.update_model_state(provider, model, |state| {
+            state.reasoning_effort = reasoning_effort;
+        })
+    }
+
+    pub fn set_context_window_for_model(
+        &mut self,
+        provider: &str,
+        model: &str,
+        context_window_tokens: Option<NonZeroU64>,
+    ) -> Result<(), PreferencesError> {
+        self.update_model_state(provider, model, |state| {
+            state.context_window_tokens = context_window_tokens;
+        })
     }
 
     pub fn set_tier_for_provider(
@@ -560,7 +619,11 @@ impl TuiPreferences {
             .map_err(|error| PreferencesError::Invalid(error.to_string()))?;
         let entry = self.provider_states.entry(provider.to_owned()).or_default();
         entry.model = Some(model.as_str().to_owned());
-        entry.reasoning_effort = Some(reasoning_effort);
+        entry
+            .models
+            .entry(model.as_str().to_owned())
+            .or_default()
+            .reasoning_effort = Some(reasoning_effort);
         Ok(())
     }
 }
@@ -593,6 +656,14 @@ impl TuiPreferencesStore {
         &self,
         default_provider: Option<&str>,
     ) -> Result<TuiPreferences, PreferencesError> {
+        self.load_with_defaults(default_provider, |_| None).await
+    }
+
+    pub async fn load_with_defaults(
+        &self,
+        default_provider: Option<&str>,
+        default_model_lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<TuiPreferences, PreferencesError> {
         let text = match tokio::fs::read_to_string(&self.path).await {
             Ok(text) => text,
             Err(source) if source.kind() == io::ErrorKind::NotFound => {
@@ -612,13 +683,19 @@ impl TuiPreferencesStore {
                     path: self.path.clone(),
                     source: Box::new(source),
                 })?
-                .migrate(default_provider)?,
+                .migrate(default_provider, &default_model_lookup)?,
             2 => toml::from_str::<StoredTuiPreferencesV2>(&text)
                 .map_err(|source| PreferencesError::Parse {
                     path: self.path.clone(),
                     source: Box::new(source),
                 })?
-                .migrate(default_provider)?,
+                .migrate(default_provider, &default_model_lookup)?,
+            3 => toml::from_str::<StoredTuiPreferencesV3>(&text)
+                .map_err(|source| PreferencesError::Parse {
+                    path: self.path.clone(),
+                    source: Box::new(source),
+                })?
+                .migrate(default_provider, &default_model_lookup)?,
             PREFERENCES_VERSION => toml::from_str::<TuiPreferences>(&text).map_err(|source| {
                 PreferencesError::Parse {
                     path: self.path.clone(),
@@ -690,6 +767,10 @@ impl TuiPreferences {
                 ModelName::new(model)
                     .map_err(|error| PreferencesError::Invalid(error.to_string()))?;
             }
+            for model in state.models.keys() {
+                ModelName::new(model)
+                    .map_err(|error| PreferencesError::Invalid(error.to_string()))?;
+            }
         }
         if let Some(binding) = self.context_compaction_model.as_ref() {
             binding.validate("context_compaction_model")?;
@@ -738,11 +819,6 @@ impl TuiPreferences {
                 "subagent_max_threads must be greater than zero".to_owned(),
             ));
         }
-        if self.context_window_tokens == Some(0) {
-            return Err(PreferencesError::Invalid(
-                "context_window_tokens must be greater than zero".to_owned(),
-            ));
-        }
         for (action_key, binding) in &self.keymap {
             if !crate::config::is_known_keymap_action(action_key) {
                 return Err(PreferencesError::Invalid(format!(
@@ -787,174 +863,6 @@ pub fn resolve_effective_auto_fallback(
         .auto_fallback
         .or(preferences.permissions.auto_fallback)
         .unwrap_or(config_or_default)
-}
-
-#[derive(Debug, Deserialize)]
-struct PreferencesVersion {
-    #[serde(default = "legacy_preferences_version")]
-    version: u32,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StoredTuiPreferencesV2 {
-    #[serde(default = "legacy_preferences_version")]
-    version: u32,
-    #[serde(default)]
-    code_theme: CodeTheme,
-    #[serde(default)]
-    provider: Option<String>,
-    #[serde(default)]
-    models: BTreeMap<String, String>,
-    #[serde(default)]
-    reasoning_effort: Option<ReasoningEffort>,
-    #[serde(default)]
-    context_window_tokens: Option<u64>,
-    #[serde(default)]
-    auto_compaction_enabled: Option<bool>,
-    #[serde(default)]
-    compaction_strategy: Option<CompactionStrategy>,
-    #[serde(default)]
-    subagents_enabled: Option<bool>,
-    #[serde(default)]
-    subagent_max_threads: Option<usize>,
-}
-
-impl StoredTuiPreferencesV2 {
-    fn migrate(self, default_provider: Option<&str>) -> Result<TuiPreferences, PreferencesError> {
-        if self.version != 2 {
-            return Err(PreferencesError::UnsupportedVersion {
-                path_version: self.version,
-                supported_version: PREFERENCES_VERSION,
-            });
-        }
-        LegacyPreferencesMigration {
-            provider: self.provider,
-            models: self.models,
-            reasoning_effort: self.reasoning_effort,
-            code_theme: self.code_theme,
-            context_window_tokens: self.context_window_tokens,
-            auto_compaction_enabled: self.auto_compaction_enabled,
-            compaction_strategy: self.compaction_strategy,
-            subagents_enabled: self.subagents_enabled,
-            subagent_max_threads: self.subagent_max_threads,
-        }
-        .into_preferences(default_provider)
-    }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LegacyTuiPreferences {
-    #[serde(default = "legacy_preferences_version")]
-    version: u32,
-    #[serde(default)]
-    code_theme: CodeTheme,
-    #[serde(default)]
-    provider: Option<String>,
-    #[serde(default)]
-    model: Option<String>,
-    #[serde(default)]
-    reasoning_effort: Option<ReasoningEffort>,
-    #[serde(default)]
-    subagents_enabled: Option<bool>,
-    #[serde(default)]
-    subagent_max_threads: Option<usize>,
-}
-
-impl LegacyTuiPreferences {
-    fn migrate(self, default_provider: Option<&str>) -> Result<TuiPreferences, PreferencesError> {
-        if self.version != 1 {
-            return Err(PreferencesError::UnsupportedVersion {
-                path_version: self.version,
-                supported_version: PREFERENCES_VERSION,
-            });
-        }
-        let mut models = BTreeMap::new();
-        if let Some(model) = self.model {
-            let provider = self
-                .provider
-                .as_deref()
-                .or(default_provider)
-                .ok_or_else(|| {
-                    PreferencesError::Invalid(
-                        "version 1 model preference cannot migrate without a provider".to_owned(),
-                    )
-                })?;
-            models.insert(provider.to_owned(), model);
-        }
-        LegacyPreferencesMigration {
-            provider: self.provider,
-            models,
-            reasoning_effort: self.reasoning_effort,
-            code_theme: self.code_theme,
-            context_window_tokens: None,
-            auto_compaction_enabled: None,
-            compaction_strategy: None,
-            subagents_enabled: self.subagents_enabled,
-            subagent_max_threads: self.subagent_max_threads,
-        }
-        .into_preferences(default_provider)
-    }
-}
-
-struct LegacyPreferencesMigration {
-    provider: Option<String>,
-    models: BTreeMap<String, String>,
-    reasoning_effort: Option<ReasoningEffort>,
-    code_theme: CodeTheme,
-    context_window_tokens: Option<u64>,
-    auto_compaction_enabled: Option<bool>,
-    compaction_strategy: Option<CompactionStrategy>,
-    subagents_enabled: Option<bool>,
-    subagent_max_threads: Option<usize>,
-}
-
-impl LegacyPreferencesMigration {
-    fn into_preferences(
-        self,
-        default_provider: Option<&str>,
-    ) -> Result<TuiPreferences, PreferencesError> {
-        let mut provider_states = self
-            .models
-            .into_iter()
-            .map(|(provider, model)| {
-                (
-                    provider,
-                    TuiProviderState {
-                        model: Some(model),
-                        ..TuiProviderState::default()
-                    },
-                )
-            })
-            .collect::<BTreeMap<_, _>>();
-        if let Some(reasoning_effort) = self.reasoning_effort
-            && let Some(provider) = self.provider.as_deref().or(default_provider)
-        {
-            provider_states
-                .entry(provider.to_owned())
-                .or_default()
-                .reasoning_effort = Some(reasoning_effort);
-        }
-        let preferences = TuiPreferences {
-            version: PREFERENCES_VERSION,
-            code_theme: self.code_theme,
-            provider: self.provider,
-            provider_states,
-            context_window_tokens: self.context_window_tokens,
-            auto_compaction_enabled: self.auto_compaction_enabled,
-            compaction_strategy: self.compaction_strategy,
-            subagents_enabled: self.subagents_enabled,
-            subagent_max_threads: self.subagent_max_threads,
-            ..TuiPreferences::default()
-        };
-        preferences.validate()?;
-        Ok(preferences)
-    }
-}
-
-fn legacy_preferences_version() -> u32 {
-    1
 }
 
 fn io_error(operation: &'static str, path: &Path, source: io::Error) -> PreferencesError {

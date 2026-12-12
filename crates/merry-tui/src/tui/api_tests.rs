@@ -794,8 +794,9 @@ async fn tui_api_live_preferences_update_roles_and_enforce_process_backend_bound
 
     let mut updated = TuiPreferences::default();
     updated
-        .set_reasoning_effort_for_provider(
+        .set_reasoning_effort_for_model(
             "custom",
+            model_name().as_str(),
             Some(ReasoningEffort::new("high").expect("high")),
         )
         .expect("set primary effort");

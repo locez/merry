@@ -3,15 +3,16 @@ use crate::{
     provider::{anthropic_request_headers, attach_resolved_headers, bounded_url_host},
 };
 use merry_llm::{
-    ModelCatalog, ModelCatalogEntry, ModelCatalogError, ModelCatalogErrorKind, ModelCatalogFuture,
-    ModelCatalogProvider, ModelName,
+    ModelCard, ModelCatalog, ModelCatalogEntry, ModelCatalogError, ModelCatalogErrorKind,
+    ModelCatalogFuture, ModelCatalogProvider, ModelName,
     provider_support::{
         BoundedReadError, MAX_MODEL_CATALOG_BODY_BYTES, MAX_MODEL_CATALOG_ENTRIES,
-        classify_model_catalog_status_code, format_transport_error_message, read_bounded_exact,
+        classify_model_catalog_status_code, deserialize_lossy_opt, format_transport_error_message,
+        read_bounded_exact,
     },
 };
 use serde::Deserialize;
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, num::NonZeroU64};
 use tokio_util::sync::CancellationToken;
 
 const MAX_CATALOG_PAGES: usize = 100;
@@ -83,8 +84,10 @@ impl ModelCatalogProvider for AnthropicProvider {
                         .owned_by
                         .as_deref()
                         .map(str::trim)
-                        .filter(|owner| !owner.is_empty());
-                    models.push(ModelCatalogEntry::new(id, owner)?);
+                        .filter(|owner| !owner.is_empty())
+                        .map(str::to_owned);
+                    let card = model.into_card();
+                    models.push(ModelCatalogEntry::new(id, owner.as_deref())?.with_card(card));
                 }
                 if !page.has_more {
                     return Ok(ModelCatalog::new(models));
@@ -119,8 +122,28 @@ struct ModelsPage {
 #[derive(Debug, Deserialize)]
 struct ModelWire {
     id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
     owned_by: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    display_name: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    max_input_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    max_tokens: Option<u64>,
+}
+
+impl ModelWire {
+    fn into_card(self) -> Option<ModelCard> {
+        let card = ModelCard {
+            display_name: self
+                .display_name
+                .and_then(|value| ModelCard::sanitize_display_name(&value)),
+            max_input_tokens: self.max_input_tokens.and_then(NonZeroU64::new),
+            max_output_tokens: self.max_tokens.and_then(NonZeroU64::new),
+            ..ModelCard::default()
+        };
+        (!card.is_empty()).then_some(card)
+    }
 }
 
 fn models_endpoint(base_url: &str) -> Result<reqwest::Url, ModelCatalogError> {
@@ -194,7 +217,7 @@ fn transport_error(error: &reqwest::Error, request_host: Option<&str>) -> ModelC
 fn catalog_too_large() -> ModelCatalogError {
     ModelCatalogError::new(
         ModelCatalogErrorKind::Protocol,
-        "Anthropic model catalog page exceeded 2 MiB",
+        "Anthropic model catalog page exceeded 8 MiB",
     )
 }
 
@@ -356,7 +379,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_oversized_anthropic_model_page() {
-        let body = Arc::new(vec![b'x'; 2 * 1024 * 1024 + 1]);
+        let body = Arc::new(vec![b'x'; MAX_MODEL_CATALOG_BODY_BYTES + 1]);
         let (base_url, _requests) = serve_pages(vec![("200 OK", body)]).await;
 
         let error = provider_for(&base_url)
@@ -472,6 +495,32 @@ mod tests {
                 .expect("valid base URL"),
         )
         .expect("valid provider")
+    }
+
+    #[tokio::test]
+    async fn parses_anthropic_model_card_fields_lossily() {
+        let page = Arc::new(
+            br#"{
+                "data": [
+                    {"id": "claude-opus-4-6", "display_name": "Claude Opus 4.6", "max_input_tokens": 1000000, "max_tokens": 128000},
+                    {"id": "claude-quirky", "display_name": 123, "max_input_tokens": "bad", "max_tokens": 0}
+                ],
+                "has_more": false
+            }"#
+            .to_vec(),
+        );
+        let (base_url, _requests) = serve_pages(vec![("200 OK", page)]).await;
+        let catalog = provider_for(&base_url)
+            .list_models(CancellationToken::new())
+            .await
+            .expect("catalog should parse");
+
+        assert_eq!(catalog.models().len(), 2);
+        let opus = catalog.models()[0].card().expect("opus card");
+        assert_eq!(opus.display_name.as_deref(), Some("Claude Opus 4.6"));
+        assert_eq!(opus.max_input_tokens.map(NonZeroU64::get), Some(1_000_000));
+        assert_eq!(opus.max_output_tokens.map(NonZeroU64::get), Some(128_000));
+        assert_eq!(catalog.models()[1].card(), None);
     }
 
     async fn serve_pages(

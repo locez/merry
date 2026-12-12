@@ -147,6 +147,13 @@ async fn apply_chatgpt_setting_patch_preserves_sibling_preference_and_managed_fi
     prefs
         .set_tier_for_provider("chatgpt", kind, None, Some("ultrafast"))
         .unwrap();
+    prefs
+        .set_reasoning_effort_for_model(
+            "chatgpt",
+            "gpt-5.4",
+            Some(ReasoningEffort::new("low").unwrap()),
+        )
+        .unwrap();
     let mut st = TuiState::new(
         d.into(),
         "gpt-5.4".into(),
@@ -159,7 +166,9 @@ async fn apply_chatgpt_setting_patch_preserves_sibling_preference_and_managed_fi
     apply(&mut svc, &mut st, &mut prefs, &store, None, "chatgpt", r)
         .await
         .unwrap();
-    assert_eq!(prefs.reasoning_label_for_provider("chatgpt"), Some("high"));
+    // Patching the provider default clears the stale per-model override instead
+    // of double-writing it into `tui-preferences.toml`.
+    assert_eq!(prefs.reasoning_label_for_model("chatgpt", "gpt-5.4"), None);
     assert_eq!(
         prefs.tier_for_provider("chatgpt", kind, None),
         Some("ultrafast")
@@ -169,7 +178,7 @@ async fn apply_chatgpt_setting_patch_preserves_sibling_preference_and_managed_fi
     apply(&mut svc, &mut st, &mut prefs, &store, None, "chatgpt", t)
         .await
         .unwrap();
-    assert_eq!(prefs.reasoning_label_for_provider("chatgpt"), Some("high"));
+    assert_eq!(prefs.reasoning_label_for_model("chatgpt", "gpt-5.4"), None);
     assert_eq!(
         prefs.tier_for_provider("chatgpt", kind, None),
         Some("priority")

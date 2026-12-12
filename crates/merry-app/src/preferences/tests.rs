@@ -122,7 +122,6 @@ async fn preferences_store_round_trips_tui_roles_and_permissions() {
                 timeout_secs: Some(180),
             },
         )]),
-        context_window_tokens: Some(272_000),
         retained_model_turns: Some(4),
         subagents_enabled: Some(true),
         subagent_max_threads: Some(6),
@@ -143,8 +142,19 @@ async fn preferences_store_round_trips_tui_roles_and_permissions() {
         .set_model_for_provider("anthropic", Some("claude-test"))
         .expect("valid model preference");
     preferences
-        .set_reasoning_effort_for_provider("anthropic", Some(ReasoningEffort::new("high").unwrap()))
+        .set_reasoning_effort_for_model(
+            "anthropic",
+            "claude-test",
+            Some(ReasoningEffort::new("high").unwrap()),
+        )
         .expect("valid reasoning preference");
+    preferences
+        .set_context_window_for_model(
+            "anthropic",
+            "claude-test",
+            std::num::NonZeroU64::new(272_000),
+        )
+        .expect("valid context window preference");
     use ConfiguredProviderKind as K;
     preferences
         .set_tier_for_provider("anthropic", K::Anthropic, None, Some("fast"))
@@ -253,11 +263,112 @@ reasoning_effort = "max ultra"
     assert_eq!(migrated.model_for_provider("anthropic"), Some("model-b"));
     assert_eq!(
         migrated
-            .reasoning_effort_for_provider("opencode")
+            .reasoning_effort_for_model("opencode", "model-a")
             .map(ReasoningEffort::as_str),
         Some("max ultra")
     );
-    assert_eq!(migrated.reasoning_effort_for_provider("anthropic"), None);
+    assert_eq!(
+        migrated.reasoning_effort_for_model("anthropic", "model-b"),
+        None
+    );
+}
+
+#[tokio::test]
+async fn migrates_version_three_global_window_and_provider_reasoning_into_per_model_slots() {
+    let temp = tempfile::tempdir().expect("tempdir should be created");
+    let path = temp.path().join("merry/tui-preferences.toml");
+    tokio::fs::create_dir_all(path.parent().expect("preferences parent"))
+        .await
+        .expect("preferences parent");
+    tokio::fs::write(
+        &path,
+        r#"
+version = 3
+provider = "compat"
+context_window_tokens = 128000
+
+[provider_states.compat]
+reasoning_effort = "high"
+
+[provider_states.anthropic]
+model = "claude-opus-4-6"
+reasoning_effort = "medium"
+"#,
+    )
+    .await
+    .expect("v3 preferences");
+    let store = TuiPreferencesStore::new(path);
+
+    let migrated = store
+        .load_with_defaults(Some("compat"), |alias| {
+            (alias == "compat").then(|| "gpt-5.4".to_owned())
+        })
+        .await
+        .expect("v3 preferences should migrate");
+
+    assert_eq!(
+        migrated
+            .context_window_for_model("compat", "gpt-5.4")
+            .map(std::num::NonZeroU64::get),
+        Some(128_000)
+    );
+    assert_eq!(
+        migrated.context_window_for_model("anthropic", "claude-opus-4-6"),
+        None
+    );
+    assert_eq!(
+        migrated
+            .reasoning_effort_for_model("compat", "gpt-5.4")
+            .map(ReasoningEffort::as_str),
+        Some("high")
+    );
+    assert_eq!(
+        migrated
+            .reasoning_effort_for_model("anthropic", "claude-opus-4-6")
+            .map(ReasoningEffort::as_str),
+        Some("medium")
+    );
+}
+
+#[test]
+fn per_model_overrides_isolate_models_and_prune_on_reset() {
+    let mut preferences = TuiPreferences::default();
+    preferences
+        .set_context_window_for_model("proxy", "model-a", std::num::NonZeroU64::new(64_000))
+        .expect("set a");
+    preferences
+        .set_context_window_for_model("proxy", "model-b", std::num::NonZeroU64::new(1_000_000))
+        .expect("set b");
+    assert_eq!(
+        preferences
+            .context_window_for_model("proxy", "model-a")
+            .map(std::num::NonZeroU64::get),
+        Some(64_000)
+    );
+    assert_eq!(
+        preferences
+            .context_window_for_model("proxy", "model-b")
+            .map(std::num::NonZeroU64::get),
+        Some(1_000_000)
+    );
+    preferences
+        .set_context_window_for_model("proxy", "model-a", None)
+        .expect("reset a");
+    assert_eq!(
+        preferences.context_window_for_model("proxy", "model-a"),
+        None
+    );
+    assert_eq!(
+        preferences
+            .context_window_for_model("proxy", "model-b")
+            .map(std::num::NonZeroU64::get),
+        Some(1_000_000)
+    );
+    assert!(
+        preferences
+            .set_context_window_for_model("proxy", "bad\nmodel", std::num::NonZeroU64::new(64_000))
+            .is_err()
+    );
 }
 
 #[test]
@@ -322,7 +433,13 @@ fn provider_state_keeps_one_model_and_reasoning_pair() {
     assert_eq!(preferences.model_for_provider("opencode"), Some("model-b"));
     assert_eq!(
         preferences
-            .reasoning_effort_for_provider("opencode")
+            .reasoning_effort_for_model("opencode", "model-a")
+            .map(ReasoningEffort::as_str),
+        Some("high")
+    );
+    assert_eq!(
+        preferences
+            .reasoning_effort_for_model("opencode", "model-b")
             .map(ReasoningEffort::as_str),
         Some("max ultra")
     );

@@ -107,16 +107,20 @@ impl InteractiveProducer {
                     }
                     if let Some(primary_model) = update.primary_model {
                         self.runtime
-                            .update_interactive_primary_model(
-                                primary_model.provider,
-                                primary_model.model,
-                                primary_model.retry_policy,
+                            .update_interactive_role_model(
+                                crate::RuntimeModelRole::Primary,
+                                Some(primary_model),
                             )
                             .await;
                     }
                     for (role, model) in update.role_models {
                         self.runtime
                             .update_interactive_role_model(role, model)
+                            .await;
+                    }
+                    if let Some((model, hint)) = update.primary_catalog_context_window {
+                        self.runtime
+                            .update_interactive_primary_catalog_context_window(&model, hint)
                             .await;
                     }
                     if let Some(automatic_compaction) = update.automatic_compaction {

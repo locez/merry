@@ -96,6 +96,10 @@ pub(crate) async fn run(args: &Args, merry_config: Option<&MerryConfig>) -> Resu
     let env_provider = EnvProviderConfig::from_env(paths.home(), Some(&root))
         .map_err(|error| usage_error(error.to_string()))?;
     let preferences = load_tui_preferences(merry_config, &paths).await?;
+    let model_cards = merry_app::model_cards::ModelCardRegistry::load_from_xdg(
+        &paths,
+        &merry_app::model_cards::effective_sync_url(),
+    );
     let ResolvedRuntimeSelection {
         bundle:
             RuntimeProviderBundle {
@@ -105,6 +109,8 @@ pub(crate) async fn run(args: &Args, merry_config: Option<&MerryConfig>) -> Resu
                 ..
             },
         generation,
+        context_window_tokens,
+        catalog_context_window,
         automatic_compaction,
         denied_secret_paths,
         ..
@@ -113,6 +119,8 @@ pub(crate) async fn run(args: &Args, merry_config: Option<&MerryConfig>) -> Resu
         Some(&preferences),
         &env_provider,
         &args.provider_overrides.to_runtime_overrides(),
+        Some(&model_cards),
+        Some(&paths),
         usage_error,
     )?;
     let RuntimePrimaryProviderConfig { provider, model } = primary;
@@ -127,6 +135,8 @@ pub(crate) async fn run(args: &Args, merry_config: Option<&MerryConfig>) -> Resu
         automatic_compaction,
         retry_policy,
         context_compaction,
+        context_window_tokens,
+        catalog_context_window,
         skill_roots: merry_config
             .map(MerryConfig::skill_roots)
             .transpose()
@@ -214,6 +224,8 @@ pub(crate) struct RuntimeInput<'a> {
     pub(crate) automatic_compaction: CompactionConfig,
     pub(crate) retry_policy: Option<ModelRetryPolicy>,
     pub(crate) context_compaction: Option<RuntimeRoleProviderConfig>,
+    pub(crate) context_window_tokens: Option<std::num::NonZeroU64>,
+    pub(crate) catalog_context_window: Option<merry::coding::CatalogContextWindowHint>,
     pub(crate) skill_roots: Vec<PathBuf>,
     pub(crate) host_path_policy: merry::paths::HostPathPolicy,
 }
@@ -298,6 +310,12 @@ pub(crate) fn build_runtime(input: RuntimeInput<'_>) -> Result<Runtime, CliError
     }
     if let Some(policy) = input.retry_policy {
         coding_input = coding_input.with_retry_policy(policy);
+    }
+    if let Some(tokens) = input.context_window_tokens {
+        coding_input = coding_input.with_context_window_tokens(tokens);
+    }
+    if let Some(hint) = input.catalog_context_window {
+        coding_input = coding_input.with_catalog_context_window(hint);
     }
     let coding_input = merry::coding::attach_durable_memory_from_env(coding_input);
     CodingRuntimeBuilder::for_command_generation(coding_input)

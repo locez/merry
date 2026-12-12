@@ -1,6 +1,28 @@
 use super::{ContextError, DEFAULT_EFFECTIVE_CONTEXT_WINDOW_PERCENT};
 use crate::DEFAULT_CONTEXT_WINDOW_FALLBACK_TOKENS;
 use merry_core::ContextWindowSource;
+use std::num::NonZeroU64;
+
+/// Context window limit supplied by a model card or catalog alongside its
+/// provenance so runtime budget reporting preserves source accuracy without
+/// mutating shared provider capabilities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CatalogContextWindowHint {
+    /// Window reported by the provider's own `/models` catalog for the model.
+    ProviderCatalog(NonZeroU64),
+    /// Window resolved from a local/synced model-card registry (e.g. `models.dev`).
+    ModelRegistry(NonZeroU64),
+}
+
+impl CatalogContextWindowHint {
+    /// Returns the non-zero token limit.
+    #[must_use]
+    pub const fn tokens(self) -> NonZeroU64 {
+        match self {
+            Self::ProviderCatalog(tokens) | Self::ModelRegistry(tokens) => tokens,
+        }
+    }
+}
 
 /// Share of the dynamic body budget that starts automatic compaction.
 ///
@@ -195,46 +217,65 @@ pub fn resolve_context_window(
     Ok(ResolvedContextWindow { tokens, source })
 }
 
-/// Resolves the context window for a request to `model`: the explicit
-/// `context_window_override`, then the provider-declared `provider_max_input_tokens`,
-/// then the bundled model catalog, then the fallback.
-///
-/// The leading arguments keep [`resolve_context_window`]'s precedence order.
+/// Resolves the context window for a request to `model`: explicit override,
+/// then provider capability, then provider catalog hint, then registry hint or
+/// bundled catalog, then fallback.
 pub(crate) fn resolve_model_context_window(
     context_window_override: Option<u64>,
     provider_max_input_tokens: Option<u64>,
+    catalog_hint: Option<CatalogContextWindowHint>,
     model: &str,
 ) -> Result<ResolvedContextWindow, ContextError> {
+    let (provider_window, registry_window) = match catalog_hint {
+        Some(CatalogContextWindowHint::ProviderCatalog(tokens)) => (
+            provider_max_input_tokens.or(Some(tokens.get())),
+            bundled_model_context_window(model),
+        ),
+        Some(CatalogContextWindowHint::ModelRegistry(tokens)) => {
+            (provider_max_input_tokens, Some(tokens.get()))
+        }
+        None => (
+            provider_max_input_tokens,
+            bundled_model_context_window(model),
+        ),
+    };
     resolve_context_window(
         context_window_override,
-        provider_max_input_tokens,
-        bundled_model_context_window(model),
+        provider_window,
+        registry_window,
         DEFAULT_CONTEXT_WINDOW_FALLBACK_TOKENS,
     )
 }
 
 /// Resolves the context window a request for `model` would use and returns it
 /// after the default effective-window percentage.
-///
-/// The leading arguments follow [`resolve_context_window`]'s precedence order:
-/// the explicit `context_window_override` (config or preference) takes
-/// precedence over the provider-declared `provider_max_input_tokens`; `model`
-/// supplies the bundled catalog value and then the fallback. The result is the
-/// effective window a request's [`ContextBudget`] starts from, before its
-/// stable prefix and output reserve are subtracted, so surfaces can present it
-/// before the first provider response reports usage.
-///
-/// Fails when the resolved window is zero or when the percentage rounds it
-/// down to zero, because no [`ContextBudget`] can be built from either. This
-/// does not guarantee a request fits: a budget can still reject a window
-/// smaller than the stable prefix plus the output reserve.
 pub fn resolve_effective_context_window(
     context_window_override: Option<u64>,
     provider_max_input_tokens: Option<u64>,
     model: &str,
 ) -> Result<u64, ContextError> {
-    let window =
-        resolve_model_context_window(context_window_override, provider_max_input_tokens, model)?;
+    resolve_effective_context_window_with_hint(
+        context_window_override,
+        provider_max_input_tokens,
+        None,
+        model,
+    )
+}
+
+/// Resolves the effective context window incorporating an optional
+/// [`CatalogContextWindowHint`].
+pub fn resolve_effective_context_window_with_hint(
+    context_window_override: Option<u64>,
+    provider_max_input_tokens: Option<u64>,
+    catalog_hint: Option<CatalogContextWindowHint>,
+    model: &str,
+) -> Result<u64, ContextError> {
+    let window = resolve_model_context_window(
+        context_window_override,
+        provider_max_input_tokens,
+        catalog_hint,
+        model,
+    )?;
     let effective_window_tokens =
         apply_effective_window_percent(window.tokens(), DEFAULT_EFFECTIVE_CONTEXT_WINDOW_PERCENT)?;
     if effective_window_tokens == 0 {

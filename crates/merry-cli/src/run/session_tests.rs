@@ -86,6 +86,7 @@ fn headless_input<'a>(
         context_compaction: None,
         approval_review: None,
         context_window_tokens: None,
+        catalog_context_window: None,
         skill_roots: Vec::new(),
         subagents: CodingSubagentsConfig::default(),
         workspace_tool_limits: None,

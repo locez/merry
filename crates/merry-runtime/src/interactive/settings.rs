@@ -1,7 +1,7 @@
 use crate::{
-    AcceptedLocalWorkspaceProcessAdmission, CompactionConfig, PermissionAdmissionSource,
-    PermissionReviewMode, PermissionedProcessRunnerFactory, ProcessRunner, RuntimeModelRole,
-    SubagentConfig,
+    AcceptedLocalWorkspaceProcessAdmission, CatalogContextWindowHint, CompactionConfig,
+    PermissionAdmissionSource, PermissionReviewMode, PermissionedProcessRunnerFactory,
+    ProcessRunner, RuntimeModelRole, SubagentConfig,
 };
 use merry_llm::{GenerationConfig, ModelName, ModelProvider, ModelRetryPolicy, ReasoningEffort};
 use std::{
@@ -16,6 +16,7 @@ pub struct InteractivePrimaryModel {
     pub(crate) model: ModelName,
     pub(crate) retry_policy: ModelRetryPolicy,
     pub(crate) reasoning_effort: Option<ReasoningEffort>,
+    pub(crate) catalog_context_window: Option<CatalogContextWindowHint>,
 }
 
 /// Subagent admission and concurrency settings for subsequent delegated work.
@@ -44,6 +45,7 @@ impl InteractivePrimaryModel {
             model,
             retry_policy,
             reasoning_effort: None,
+            catalog_context_window: None,
         }
     }
 
@@ -51,6 +53,16 @@ impl InteractivePrimaryModel {
     #[must_use]
     pub fn with_reasoning_effort(mut self, reasoning_effort: Option<ReasoningEffort>) -> Self {
         self.reasoning_effort = reasoning_effort;
+        self
+    }
+
+    /// Attaches an optional catalog/registry context-window hint for this model.
+    #[must_use]
+    pub fn with_catalog_context_window(
+        mut self,
+        catalog_context_window: Option<CatalogContextWindowHint>,
+    ) -> Self {
+        self.catalog_context_window = catalog_context_window;
         self
     }
 }
@@ -93,6 +105,8 @@ pub struct InteractiveSettingsUpdate {
     pub(super) subagents: Option<InteractiveSubagentSettings>,
     pub(super) automatic_compaction: Option<CompactionConfig>,
     pub(super) context_window_tokens: Option<Option<NonZeroU64>>,
+    pub(super) primary_catalog_context_window:
+        Option<(ModelName, Option<CatalogContextWindowHint>)>,
     pub(super) max_parallel_tool_calls: Option<NonZeroUsize>,
     pub(super) permission_review_mode: Option<PermissionReviewMode>,
     pub(super) permission_admission_source: Option<Arc<dyn PermissionAdmissionSource>>,
@@ -144,6 +158,18 @@ impl InteractiveSettingsUpdate {
     #[must_use]
     pub fn with_context_window_tokens(mut self, context_window_tokens: Option<NonZeroU64>) -> Self {
         self.context_window_tokens = Some(context_window_tokens);
+        self
+    }
+
+    /// Updates the primary model's catalog context-window hint in place when
+    /// the currently active primary model still matches `model`.
+    #[must_use]
+    pub fn with_primary_catalog_context_window(
+        mut self,
+        model: ModelName,
+        hint: Option<CatalogContextWindowHint>,
+    ) -> Self {
+        self.primary_catalog_context_window = Some((model, hint));
         self
     }
 

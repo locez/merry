@@ -88,12 +88,13 @@ pub use compaction::{
     CompactionPrompt, ResolvedCitationCompactionBudget, citation_compaction_tail_directive,
 };
 pub use context::{
-    AUTO_COMPACT_THRESHOLD_PERCENT, CheckpointDecision, CompactedCheckpoint,
-    CompactedCheckpointSummary, CompiledContext, CompiledContextSection, ContextBudget,
-    ContextCompiler, ContextEntry, ContextError, ContextSummary,
+    AUTO_COMPACT_THRESHOLD_PERCENT, CatalogContextWindowHint, CheckpointDecision,
+    CompactedCheckpoint, CompactedCheckpointSummary, CompiledContext, CompiledContextSection,
+    ContextBudget, ContextCompiler, ContextEntry, ContextError, ContextSummary,
     DEFAULT_CONTEXT_WINDOW_FALLBACK_TOKENS, ProjectRules, ResolvedContextWindow,
     SessionContextSnapshot, TaskAnchor, bundled_model_context_window, decide_checkpoint,
     resolve_context_window, resolve_effective_context_window,
+    resolve_effective_context_window_with_hint,
 };
 pub use durable_memory::{DurableMemory, DurableMemoryError, MemoryLayout, MemoryWriteKind};
 pub use error::RuntimeError;

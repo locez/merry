@@ -87,7 +87,7 @@ impl TuiState {
                     .to_owned();
                 let initial = self
                     .preferences
-                    .reasoning_label_for_provider(&alias)
+                    .reasoning_label_for_model(&alias, &model)
                     .or_else(|| {
                         self.settings_defaults
                             .reasoning_effort_for_provider(Some(&alias))
@@ -227,10 +227,18 @@ impl TuiState {
             }
             _ => return false,
         };
+        let capability = matches!(target, ReasoningBindingTarget::ActiveProvider)
+            .then(|| {
+                self.active_model_card
+                    .as_ref()
+                    .and_then(|card| card.reasoning.clone())
+            })
+            .flatten();
         self.open_reasoning_picker_with_initial(
             alias,
             model,
             initial.as_deref(),
+            capability.as_ref(),
             ModelPickerTarget::SettingsReasoning(target),
         )
     }
@@ -239,13 +247,14 @@ impl TuiState {
         &mut self,
         target: &ReasoningBindingTarget,
         alias: &str,
+        model: &str,
         reasoning_effort: Option<ReasoningEffort>,
     ) {
         match target {
             ReasoningBindingTarget::ActiveProvider => {
-                let _ = self
-                    .preferences
-                    .set_reasoning_effort_for_provider(alias, reasoning_effort);
+                let _ =
+                    self.preferences
+                        .set_reasoning_effort_for_model(alias, model, reasoning_effort);
                 self.set_settings_notice(Some("Applied".to_owned()));
             }
             ReasoningBindingTarget::Compaction => {
@@ -958,23 +967,7 @@ pub(super) fn cycle_reasoning_preset(
     current: Option<&str>,
     direction: SettingDirection,
 ) -> Option<ReasoningEffort> {
-    let current_idx = current
-        .and_then(|effort| {
-            REASONING_EFFORT_PRESETS
-                .iter()
-                .position(|value| *value == effort)
-        })
-        .map(|index| index + 1)
-        .unwrap_or(0);
-    let count = REASONING_EFFORT_PRESETS.len() + 1;
-    let next = match direction {
-        SettingDirection::Previous => (current_idx + count - 1) % count,
-        SettingDirection::Next => (current_idx + 1) % count,
-    };
-    (next > 0).then(|| {
-        ReasoningEffort::new(REASONING_EFFORT_PRESETS[next - 1])
-            .expect("static reasoning effort should validate")
-    })
+    super::values::cycle_reasoning_from_slice(current, &REASONING_EFFORT_PRESETS, direction)
 }
 
 fn format_pickable_model(override_model: Option<&str>, inherited: Option<&str>) -> String {

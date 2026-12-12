@@ -10,15 +10,17 @@ use crate::{
     },
 };
 use merry_llm::{
-    BearerTokenRefresh, ModelCatalog, ModelCatalogEntry, ModelCatalogError, ModelCatalogErrorKind,
-    ModelCatalogFuture, ModelCatalogProvider, ModelName,
+    BearerTokenRefresh, ModelCard, ModelCatalog, ModelCatalogEntry, ModelCatalogError,
+    ModelCatalogErrorKind, ModelCatalogFuture, ModelCatalogProvider, ModelCost, ModelModalities,
+    ModelName, ReasoningCapability, ReasoningEffort, TokenCostMicros,
     provider_support::{
         BoundedReadError, MAX_MODEL_CATALOG_BODY_BYTES, MAX_MODEL_CATALOG_ENTRIES,
-        MAX_PROVIDER_ERROR_BODY_BYTES, classify_model_catalog_status_code,
+        MAX_PROVIDER_ERROR_BODY_BYTES, classify_model_catalog_status_code, deserialize_lossy_opt,
         format_transport_error_message, read_bounded_exact, read_bounded_prefix,
     },
 };
 use serde::Deserialize;
+use std::num::NonZeroU64;
 use tokio_util::sync::CancellationToken;
 
 impl ModelCatalogProvider for OpenAiProvider {
@@ -150,7 +152,9 @@ fn parse_models_catalog(body: &[u8]) -> Result<ModelCatalog, ModelCatalogError> 
                     ),
                 )
             })?;
-            models.push(ModelCatalogEntry::new(id, model.owned_by.as_deref())?);
+            let owner = model.owned_by.clone();
+            let card = model.into_card();
+            models.push(ModelCatalogEntry::new(id, owner.as_deref())?.with_card(card));
         }
         return Ok(ModelCatalog::new(models));
     }
@@ -176,7 +180,8 @@ fn parse_models_catalog(body: &[u8]) -> Result<ModelCatalog, ModelCatalogError> 
                     ),
                 )
             })?;
-            models.push(ModelCatalogEntry::new(id, None)?);
+            let card = model.into_card();
+            models.push(ModelCatalogEntry::new(id, None)?.with_card(card));
         }
         return Ok(ModelCatalog::from_ordered(models));
     }
@@ -212,15 +217,217 @@ struct ModelsResponse {
 #[derive(Debug, Deserialize)]
 struct ModelWire {
     id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
     owned_by: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    name: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    display_name: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    context_length: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    context_window: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    max_input_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    max_output_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    top_provider: Option<TopProviderWire>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    supported_parameters: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    architecture: Option<ArchitectureWire>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    pricing: Option<OpenRouterPricingWire>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TopProviderWire {
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    context_length: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    max_completion_tokens: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ArchitectureWire {
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    input_modalities: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    output_modalities: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenRouterPricingWire {
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    prompt: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    completion: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    input_cache_read: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    input_cache_write: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    internal_reasoning: Option<String>,
+}
+
+impl ModelWire {
+    fn into_card(self) -> Option<ModelCard> {
+        let display_name = self
+            .display_name
+            .or(self.name)
+            .and_then(|value| ModelCard::sanitize_display_name(&value));
+        let top_ctx = self.top_provider.as_ref().and_then(|tp| tp.context_length);
+        let top_out = self
+            .top_provider
+            .as_ref()
+            .and_then(|tp| tp.max_completion_tokens);
+        let context_window = self
+            .context_window
+            .or(self.context_length)
+            .or(top_ctx)
+            .and_then(NonZeroU64::new);
+        let max_input_tokens = self.max_input_tokens.and_then(NonZeroU64::new);
+        let max_output_tokens = self.max_output_tokens.or(top_out).and_then(NonZeroU64::new);
+
+        let mut supports_tool_call = None;
+        let mut supports_structured_output = None;
+        let mut reasoning = None;
+        if let Some(params) = self.supported_parameters {
+            let has = |needle: &str| params.iter().any(|p| p.eq_ignore_ascii_case(needle));
+            if has("tools") {
+                supports_tool_call = Some(true);
+            }
+            if has("structured_outputs") || has("response_format") {
+                supports_structured_output = Some(true);
+            }
+            if has("reasoning") || has("include_reasoning") || has("reasoning_effort") {
+                reasoning = Some(ReasoningCapability {
+                    supported: true,
+                    supported_efforts: Vec::new(),
+                    default_effort: None,
+                });
+            }
+        }
+
+        let input_modalities = self
+            .architecture
+            .as_ref()
+            .and_then(|arch| arch.input_modalities.as_deref())
+            .and_then(|items| ModelModalities::from_labels(items.iter().map(String::as_str)));
+        let output_modalities = self
+            .architecture
+            .as_ref()
+            .and_then(|arch| arch.output_modalities.as_deref())
+            .and_then(|items| ModelModalities::from_labels(items.iter().map(String::as_str)));
+        let cost = self.pricing.and_then(parse_per_token_pricing);
+
+        let card = ModelCard {
+            display_name,
+            context_window,
+            max_input_tokens,
+            max_output_tokens,
+            reasoning,
+            input_modalities,
+            output_modalities,
+            supports_tool_call,
+            supports_structured_output,
+            supports_attachments: None,
+            cost,
+            status: None,
+        };
+        (!card.is_empty()).then_some(card)
+    }
+}
+
+fn parse_per_token_pricing(wire: OpenRouterPricingWire) -> Option<ModelCost> {
+    let parse = |raw: Option<String>| -> Option<TokenCostMicros> {
+        let per_token: f64 = raw?.trim().parse().ok()?;
+        TokenCostMicros::from_usd_per_million(per_token * 1_000_000.0)
+    };
+    let cost = ModelCost {
+        input: parse(wire.prompt),
+        output: parse(wire.completion),
+        cache_read: parse(wire.input_cache_read),
+        cache_write: parse(wire.input_cache_write),
+        reasoning: parse(wire.internal_reasoning),
+    };
+    (!cost.is_empty()).then_some(cost)
 }
 
 #[derive(Debug, Deserialize)]
 struct SiwcModelWire {
     slug: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
     visibility: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    display_name: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    context_window: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    max_context_window: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    default_reasoning_level: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    supported_reasoning_levels: Option<Vec<serde_json::Value>>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    input_modalities: Option<Vec<String>>,
+}
+
+impl SiwcModelWire {
+    fn into_card(self) -> Option<ModelCard> {
+        let display_name = self
+            .display_name
+            .and_then(|value| ModelCard::sanitize_display_name(&value));
+        let context_window = self
+            .context_window
+            .or(self.max_context_window)
+            .and_then(NonZeroU64::new);
+        let default_effort = self
+            .default_reasoning_level
+            .as_deref()
+            .and_then(|raw| ReasoningEffort::new(raw).ok());
+        let mut supported_efforts = Vec::new();
+        if let Some(levels) = self.supported_reasoning_levels {
+            for level in levels {
+                let raw = level
+                    .as_str()
+                    .or_else(|| level.get("effort").and_then(serde_json::Value::as_str));
+                if let Some(effort) = raw.and_then(|value| ReasoningEffort::new(value).ok())
+                    && !supported_efforts.contains(&effort)
+                {
+                    supported_efforts.push(effort);
+                }
+            }
+        }
+        let reasoning = (!supported_efforts.is_empty() || default_effort.is_some()).then_some(
+            ReasoningCapability {
+                supported: true,
+                supported_efforts,
+                default_effort,
+            },
+        );
+        let input_modalities = self
+            .input_modalities
+            .as_deref()
+            .and_then(|items| ModelModalities::from_labels(items.iter().map(String::as_str)));
+
+        let card = ModelCard {
+            display_name,
+            context_window,
+            max_input_tokens: None,
+            max_output_tokens: None,
+            reasoning,
+            input_modalities,
+            output_modalities: None,
+            supports_tool_call: None,
+            supports_structured_output: None,
+            supports_attachments: None,
+            cost: None,
+            status: None,
+        };
+        (!card.is_empty()).then_some(card)
+    }
 }
 
 fn models_endpoint(base_url: &str) -> Result<reqwest::Url, ModelCatalogError> {
@@ -281,7 +488,7 @@ fn transport_error(error: &reqwest::Error, request_host: Option<&str>) -> ModelC
 fn catalog_too_large() -> ModelCatalogError {
     ModelCatalogError::new(
         ModelCatalogErrorKind::Protocol,
-        "OpenAI-compatible model catalog exceeded 2 MiB",
+        "OpenAI-compatible model catalog exceeded 8 MiB",
     )
 }
 
@@ -406,7 +613,7 @@ mod tests {
             .expect_err("malformed JSON should fail");
         assert_eq!(malformed.kind(), ModelCatalogErrorKind::Protocol);
 
-        let oversized_body = Arc::new(vec![b'x'; 2 * 1024 * 1024 + 1]);
+        let oversized_body = Arc::new(vec![b'x'; MAX_MODEL_CATALOG_BODY_BYTES + 1]);
         let (base_url, _request) = serve_response_arc("200 OK", oversized_body).await;
         let oversized = provider_for(&base_url)
             .list_models(CancellationToken::new())
@@ -469,6 +676,91 @@ mod tests {
                 .expect("valid base url"),
         )
         .expect("valid provider")
+    }
+
+    #[test]
+    fn parses_siwc_and_gateway_model_cards_lossily() {
+        let siwc_body = br#"{
+            "models": [
+                {
+                    "slug": "gpt-6.2-sol",
+                    "visibility": "list",
+                    "display_name": "GPT-6.2-Sol",
+                    "context_window": 500000,
+                    "default_reasoning_level": "medium",
+                    "supported_reasoning_levels": [
+                        {"effort": "low"},
+                        {"effort": "medium"},
+                        {"effort": "bad\neffort"},
+                        {"effort": "high"},
+                        {"effort": "high"}
+                    ],
+                    "input_modalities": ["text", "image"]
+                },
+                {
+                    "slug": "hidden-model",
+                    "visibility": "hide"
+                }
+            ]
+        }"#;
+        let siwc = parse_models_catalog(siwc_body).expect("siwc catalog");
+        assert_eq!(siwc.models().len(), 1);
+        let card = siwc.models()[0].card().expect("siwc card");
+        assert_eq!(card.display_name.as_deref(), Some("GPT-6.2-Sol"));
+        assert_eq!(card.context_window.map(NonZeroU64::get), Some(500_000));
+        assert!(card.input_modalities.expect("modalities").image);
+        let reasoning = card.reasoning.as_ref().expect("reasoning");
+        assert!(reasoning.supported);
+        assert_eq!(
+            reasoning
+                .supported_efforts
+                .iter()
+                .map(ReasoningEffort::as_str)
+                .collect::<Vec<_>>(),
+            ["low", "medium", "high"]
+        );
+        assert_eq!(
+            reasoning
+                .default_effort
+                .as_ref()
+                .map(ReasoningEffort::as_str),
+            Some("medium")
+        );
+
+        let gateway_body = br#"{
+            "data": [
+                {
+                    "id": "anthropic/claude-opus",
+                    "name": "Claude Opus",
+                    "context_length": 1000000,
+                    "top_provider": {"max_completion_tokens": 128000},
+                    "supported_parameters": ["tools", "reasoning", "structured_outputs"],
+                    "architecture": {"input_modalities": ["text", "image", "pdf"]},
+                    "pricing": {"prompt": "0.000005", "completion": "0.000025"}
+                },
+                {
+                    "id": "quirky-gateway-model",
+                    "context_length": "128000",
+                    "top_provider": "invalid",
+                    "supported_parameters": 42,
+                    "pricing": {"prompt": "not-a-number"}
+                }
+            ]
+        }"#;
+        let gateway = parse_models_catalog(gateway_body).expect("gateway catalog");
+        assert_eq!(gateway.models().len(), 2);
+        let opus = gateway.models()[0].card().expect("opus card");
+        assert_eq!(opus.context_window.map(NonZeroU64::get), Some(1_000_000));
+        assert_eq!(opus.max_output_tokens.map(NonZeroU64::get), Some(128_000));
+        assert_eq!(opus.supports_tool_call, Some(true));
+        assert_eq!(opus.supports_structured_output, Some(true));
+        assert!(opus.reasoning.as_ref().is_some_and(|r| r.supported));
+        assert!(opus.input_modalities.expect("modalities").pdf);
+        assert_eq!(
+            opus.cost.and_then(|c| c.input).map(TokenCostMicros::micros),
+            Some(5_000_000)
+        );
+        assert_eq!(gateway.models()[1].card(), None);
     }
 
     async fn serve_response(

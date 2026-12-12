@@ -419,7 +419,6 @@ pub(super) async fn run_provider_setup(
                                         continue;
                                     }
                                 };
-                            let reasoning_effort = draft.reasoning_effort().cloned();
                             if let Err(error) = provider_management.save_provider(draft).await {
                                 state.set_provider_overlay_error(error.to_string());
                                 continue;
@@ -429,10 +428,7 @@ pub(super) async fn run_provider_setup(
                                 .set_model_for_provider(alias.as_str(), Some(model.as_str()))
                                 .map_err(unexpected)?;
                             preferences
-                                .set_reasoning_effort_for_provider(
-                                    alias.as_str(),
-                                    reasoning_effort,
-                                )
+                                .set_reasoning_effort_for_model(alias.as_str(), model.as_str(), None)
                                 .map_err(unexpected)?;
                             preferences_store
                                 .save(&preferences)

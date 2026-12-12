@@ -156,6 +156,8 @@ async fn resolve_direct_resume_selection(
 }
 
 /// Launch parameters for Merry's desktop interactive TUI (`run_desktop`).
+pub use controller_provider::model_cards::ModelCardsHost;
+
 pub struct DesktopRunOptions<'a> {
     pub merry_config: Option<&'a MerryConfig>,
     pub launch_mode: LaunchMode,
@@ -165,6 +167,7 @@ pub struct DesktopRunOptions<'a> {
     pub flag_overrides: TuiFlagOverrides,
     pub trust_workspace: Option<TrustWorkspace>,
     pub update_notice: Option<tokio::sync::watch::Receiver<Option<String>>>,
+    pub model_cards: Option<controller_provider::model_cards::ModelCardsHost>,
 }
 
 pub async fn run(options: DesktopRunOptions<'_>) -> Result<(), CliError> {
@@ -190,7 +193,11 @@ pub async fn run_with_config(
     let input_history_store = InputHistoryStore::for_workspace(&state_dir, &workspace_root);
     let settings_defaults = config::settings_defaults_from_tui_config(&config);
     let mut preferences = preferences_store
-        .load_with_default_provider(settings_defaults.provider.as_deref())
+        .load_with_defaults(settings_defaults.provider.as_deref(), |alias| {
+            settings_defaults
+                .default_model_for_provider(Some(alias))
+                .map(str::to_owned)
+        })
         .await
         .map_err(unexpected)?;
     let mut current_picker_theme =
@@ -304,12 +311,17 @@ pub async fn run_with_config(
                 provider_management: None,
                 allow_cross_workspace_resume: false,
                 update_notice: None,
+                model_cards_sync: None,
             },
         )
         .await?;
 
         preferences = preferences_store
-            .load_with_default_provider(settings_defaults.provider.as_deref())
+            .load_with_defaults(settings_defaults.provider.as_deref(), |alias| {
+                settings_defaults
+                    .default_model_for_provider(Some(alias))
+                    .map(str::to_owned)
+            })
             .await
             .map_err(unexpected)?;
         current_picker_theme =
@@ -347,7 +359,13 @@ async fn run_desktop_session(options: DesktopRunOptions<'_>) -> Result<(), CliEr
         flag_overrides,
         trust_workspace,
         mut update_notice,
+        model_cards,
     } = options;
+    let model_cards_registry = model_cards
+        .as_ref()
+        .map(|host| std::sync::Arc::clone(&host.registry))
+        .unwrap_or_else(|| std::sync::Arc::new(merry_app::model_cards::ModelCardRegistry::empty()));
+    let model_cards_sync = model_cards.and_then(|host| host.sync);
     let ui_config = merry_config
         .map(MerryConfig::tui_config)
         .transpose()
@@ -368,7 +386,11 @@ async fn run_desktop_session(options: DesktopRunOptions<'_>) -> Result<(), CliEr
         .map_err(crate::cli_error::unexpected)?
         .with_explicit_cli_flags(flag_overrides);
     let mut preferences = preferences_store
-        .load_with_default_provider(settings_defaults.provider.as_deref())
+        .load_with_defaults(settings_defaults.provider.as_deref(), |alias| {
+            settings_defaults
+                .default_model_for_provider(Some(alias))
+                .map(str::to_owned)
+        })
         .await
         .map_err(crate::cli_error::unexpected)?;
     let startup_sandbox = resolve_effective_sandbox(flag_overrides, &preferences, sandbox_mode);
@@ -532,6 +554,7 @@ async fn run_desktop_session(options: DesktopRunOptions<'_>) -> Result<(), CliEr
                 workspace_root: workspace_root.clone(),
                 workspace_writable,
                 siwc_pool: provider_management.siwc_pool().clone(),
+                model_cards: std::sync::Arc::clone(&model_cards_registry),
             },
         )
         .await
@@ -590,6 +613,7 @@ async fn run_desktop_session(options: DesktopRunOptions<'_>) -> Result<(), CliEr
                 provider_management: Some(&mut provider_management),
                 allow_cross_workspace_resume: true,
                 update_notice: update_notice.as_mut(),
+                model_cards_sync: model_cards_sync.as_ref(),
             },
         )
         .await?;
@@ -602,7 +626,11 @@ async fn run_desktop_session(options: DesktopRunOptions<'_>) -> Result<(), CliEr
             .map_err(crate::cli_error::unexpected)?
             .with_explicit_cli_flags(flag_overrides);
         preferences = preferences_store
-            .load_with_default_provider(settings_defaults.provider.as_deref())
+            .load_with_defaults(settings_defaults.provider.as_deref(), |alias| {
+                settings_defaults
+                    .default_model_for_provider(Some(alias))
+                    .map(str::to_owned)
+            })
             .await
             .map_err(crate::cli_error::unexpected)?;
         current_picker_theme =

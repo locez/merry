@@ -74,6 +74,8 @@ pub(crate) struct TuiState {
     model_label: String,
     reasoning_effort_label: Option<String>,
     context_window_tokens: Option<u64>,
+    active_model_card: Option<merry::providers::ModelCard>,
+    active_card_window_source: Option<merry_app::model_cards::ModelCardWindowSource>,
     configured_keymap: Keymap,
     keymap: Keymap,
     configured_theme: TuiTheme,
@@ -186,6 +188,8 @@ impl TuiState {
             model_label,
             reasoning_effort_label: None,
             context_window_tokens: None,
+            active_model_card: None,
+            active_card_window_source: None,
             configured_keymap: keymap.clone(),
             keymap,
             configured_theme: theme.clone(),
@@ -256,6 +260,44 @@ impl TuiState {
 
     pub(crate) fn available_update(&self) -> Option<&str> {
         self.available_update.as_deref()
+    }
+
+    pub(crate) fn set_active_model_card(
+        &mut self,
+        resolved: Option<merry_app::model_cards::ResolvedModelCard>,
+    ) {
+        match resolved {
+            Some(resolved) => {
+                self.active_model_card = Some(resolved.card);
+                self.active_card_window_source = resolved.window_source;
+            }
+            None => {
+                self.active_model_card = None;
+                self.active_card_window_source = None;
+            }
+        }
+    }
+
+    pub(crate) fn active_model_card(&self) -> Option<&merry::providers::ModelCard> {
+        self.active_model_card.as_ref()
+    }
+
+    pub(crate) fn current_provider_and_model(&self) -> Option<(String, String)> {
+        let provider = self.current_provider_alias()?.to_owned();
+        let model = self
+            .preferences
+            .model_for_provider(&provider)
+            .or_else(|| {
+                self.settings_defaults
+                    .default_model_for_provider(Some(&provider))
+            })
+            .filter(|m| !m.trim().is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                let label = self.model_label.trim();
+                (!label.is_empty()).then(|| label.to_owned())
+            })?;
+        Some((provider, model))
     }
 
     pub(crate) fn set_available_update(&mut self, version: Option<String>) {

@@ -272,12 +272,21 @@ pub(super) fn configured_role_provider(
 
 pub(crate) fn configured_generation_config(
     provider: &TuiProviderConfig,
+    model: &ModelName,
     preferences: &TuiPreferences,
+    resolved_card: Option<&merry_app::model_cards::ResolvedModelCard>,
 ) -> GenerationConfig {
-    let reasoning_effort = preferences
-        .reasoning_effort_for_provider(provider.alias())
-        .cloned()
-        .or_else(|| provider.generation().reasoning_effort().cloned());
+    let model_disallows_reasoning = resolved_card
+        .and_then(|resolved| resolved.card.reasoning.as_ref())
+        .is_some_and(|reasoning| !reasoning.supported);
+    let explicit = preferences
+        .reasoning_effort_for_model(provider.alias(), model.as_str())
+        .cloned();
+    let reasoning_effort = match explicit {
+        Some(effort) => Some(effort),
+        None if model_disallows_reasoning => None,
+        None => provider.generation().reasoning_effort().cloned(),
+    };
     provider
         .generation()
         .clone()
@@ -318,17 +327,23 @@ pub(crate) fn configured_primary_provider_with_preferences(
 }
 
 /// Effective context window the runtime resolves for `model` on `provider`:
-/// an explicit preference, then provider metadata, then the bundled catalog,
-/// then the fallback, each after the default effective-window percentage.
-/// `None` only when the runtime cannot resolve a usable window.
+/// an explicit per-model preference, then provider metadata / catalog card,
+/// then the bundled catalog, then the fallback, each after the default
+/// effective-window percentage.
 pub(crate) fn session_context_window_tokens(
     provider: &dyn ModelProvider,
     model: &ModelName,
+    provider_alias: &str,
     preferences: &TuiPreferences,
+    catalog_hint: Option<merry::coding::CatalogContextWindowHint>,
 ) -> Option<u64> {
-    match merry::coding::resolve_effective_context_window(
-        preferences.context_window_tokens,
+    let explicit = preferences
+        .context_window_for_model(provider_alias, model.as_str())
+        .map(std::num::NonZeroU64::get);
+    match merry::coding::resolve_effective_context_window_with_hint(
+        explicit,
         provider.capabilities().max_input_tokens(),
+        catalog_hint,
         model.as_str(),
     ) {
         Ok(tokens) => Some(tokens),
@@ -337,6 +352,60 @@ pub(crate) fn session_context_window_tokens(
             None
         }
     }
+}
+
+pub(crate) fn selected_provider_alias_from_config(
+    merry_config: Option<&MerryConfig>,
+    preferences: &TuiPreferences,
+) -> Result<Option<String>, crate::config::ConfigError> {
+    match preferences.provider.as_deref() {
+        Some(provider) => Ok(Some(provider.to_owned())),
+        None => Ok(merry_config
+            .map(MerryConfig::configured_default_provider)
+            .transpose()?
+            .flatten()
+            .map(|provider| provider.alias)
+            .or_else(|| {
+                merry_config.and_then(|cfg| match cfg.provider_aliases().as_slice() {
+                    [sole] => Some(sole.clone()),
+                    _ => None,
+                })
+            })),
+    }
+}
+
+pub(crate) async fn resolve_card_for_config(
+    registry: &merry_app::model_cards::ModelCardRegistry,
+    xdg_paths: Option<&crate::config::XdgPaths>,
+    merry_config: Option<&MerryConfig>,
+    alias: &str,
+    model: &str,
+) -> Option<merry_app::model_cards::ResolvedModelCard> {
+    let provider_card = match xdg_paths {
+        Some(paths) => {
+            crate::provider_management::load_cached_provider_model_card_async(paths, alias, model)
+                .await
+        }
+        None => None,
+    };
+    let effective = merry_config.and_then(|cfg| cfg.provider_by_alias(alias).ok());
+    let (provider_kind, base_url) = match effective.as_ref() {
+        Some(eff) => (Some(eff.kind()), eff.base_url()),
+        None => (
+            merry_config
+                .and_then(|cfg| cfg.provider_profile(alias).ok())
+                .map(|profile| profile.kind()),
+            None,
+        ),
+    };
+    registry.resolve(
+        model,
+        merry_app::model_cards::ModelCardLookupContext {
+            provider_kind,
+            base_url,
+            provider_card: provider_card.as_ref(),
+        },
+    )
 }
 
 pub(super) async fn write_session_metadata(
@@ -424,34 +493,30 @@ pub(super) fn session_start(
 
 pub(super) fn generation_config_with_preferences(
     merry_config: Option<&MerryConfig>,
+    model: &ModelName,
     preferences: &TuiPreferences,
+    resolved_card: Option<&merry_app::model_cards::ResolvedModelCard>,
 ) -> Result<GenerationConfig, crate::config::ConfigError> {
-    let selected_provider = match preferences.provider.as_deref() {
-        Some(provider) => Some(provider.to_owned()),
-        None => merry_config
-            .map(MerryConfig::configured_default_provider)
-            .transpose()?
-            .flatten()
-            .map(|provider| provider.alias)
-            .or_else(|| {
-                merry_config.and_then(|cfg| match cfg.provider_aliases().as_slice() {
-                    [sole] => Some(sole.clone()),
-                    _ => None,
-                })
-            }),
-    };
+    let selected_provider = selected_provider_alias_from_config(merry_config, preferences)?;
     let preference_reasoning_effort = selected_provider
         .as_deref()
-        .and_then(|provider| preferences.reasoning_effort_for_provider(provider))
+        .and_then(|provider| preferences.reasoning_effort_for_model(provider, model.as_str()))
         .cloned();
-    let provider_reasoning_effort = merry_config
-        .zip(selected_provider.as_deref())
-        .map(|(config, provider)| config.effective_provider_reasoning_effort(provider))
-        .transpose()?
-        .flatten();
-    let reasoning_effort = preference_reasoning_effort
-        .or(provider_reasoning_effort)
-        .or(main_reasoning_effort(merry_config)?);
+    let model_disallows_reasoning = resolved_card
+        .and_then(|resolved| resolved.card.reasoning.as_ref())
+        .is_some_and(|reasoning| !reasoning.supported);
+    let reasoning_effort = match preference_reasoning_effort {
+        Some(effort) => Some(effort),
+        None if model_disallows_reasoning => None,
+        None => {
+            let provider_reasoning_effort = merry_config
+                .zip(selected_provider.as_deref())
+                .map(|(config, provider)| config.effective_provider_reasoning_effort(provider))
+                .transpose()?
+                .flatten();
+            provider_reasoning_effort.or(main_reasoning_effort(merry_config)?)
+        }
+    };
     Ok(GenerationConfig::default().with_reasoning_effort(reasoning_effort))
 }
 

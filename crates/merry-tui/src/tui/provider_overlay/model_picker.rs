@@ -4,6 +4,7 @@ use crate::tui::{
     input::{TextInput, TextInputViewport},
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use merry::providers::ModelCard;
 
 const PAGE_STEP: usize = 8;
 
@@ -13,6 +14,7 @@ pub(crate) struct ModelListItem {
     owner: Option<String>,
     provider_alias: Option<String>,
     provider_display: Option<String>,
+    card: Option<ModelCard>,
 }
 
 impl ModelListItem {
@@ -22,12 +24,18 @@ impl ModelListItem {
             owner: owner.map(str::to_owned),
             provider_alias: None,
             provider_display: None,
+            card: None,
         }
     }
 
     pub(crate) fn with_provider(mut self, alias: &str, display_name: &str) -> Self {
         self.provider_alias = Some(alias.to_owned());
         self.provider_display = Some(display_name.to_owned());
+        self
+    }
+
+    pub(crate) fn with_card(mut self, card: Option<ModelCard>) -> Self {
+        self.card = card.filter(|c| !c.is_empty());
         self
     }
 
@@ -45,6 +53,10 @@ impl ModelListItem {
 
     pub(crate) fn provider_display(&self) -> Option<&str> {
         self.provider_display.as_deref()
+    }
+
+    pub(crate) fn card(&self) -> Option<&ModelCard> {
+        self.card.as_ref()
     }
 }
 
@@ -209,6 +221,10 @@ impl ModelPickerOverlay {
 
     pub(crate) fn target(&self) -> &ModelPickerTarget {
         &self.target
+    }
+
+    pub(crate) fn models_mut(&mut self) -> (&str, &mut [ModelListItem]) {
+        (&self.alias, &mut self.models)
     }
 
     pub(crate) fn query(&self) -> &str {

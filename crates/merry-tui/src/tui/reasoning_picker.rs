@@ -5,15 +5,16 @@ use super::{
     provider_selection::ModelPickerTarget,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use merry::providers::ReasoningEffort;
+use merry::providers::{ReasoningCapability, ReasoningEffort};
 
 const PAGE_STEP: usize = 6;
 pub(crate) const DEFAULT_REASONING_LABEL: &str = "Default (auto)";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ReasoningOptionRow {
-    pub(crate) label: &'static str,
-    pub(crate) value: Option<&'static str>,
+    pub(crate) label: String,
+    pub(crate) value: Option<String>,
+    pub(crate) is_model_default: bool,
     pub(crate) positions: Vec<usize>,
     pub(crate) is_active: bool,
 }
@@ -24,6 +25,10 @@ pub(crate) struct ReasoningPickerOverlay {
     model: String,
     target: ModelPickerTarget,
     active_effort: Option<String>,
+    presets: Vec<String>,
+    model_default_effort: Option<String>,
+    reasoning_unsupported: bool,
+    capability_resolved: bool,
     query: TextInput,
     selected: usize,
     scroll_offset: usize,
@@ -37,6 +42,13 @@ impl ReasoningPickerOverlay {
             model,
             target,
             active_effort: None,
+            presets: REASONING_EFFORT_PRESETS
+                .iter()
+                .map(|preset| (*preset).to_owned())
+                .collect(),
+            model_default_effort: None,
+            reasoning_unsupported: false,
+            capability_resolved: false,
             query: TextInput::default(),
             selected: 0,
             scroll_offset: 0,
@@ -44,15 +56,71 @@ impl ReasoningPickerOverlay {
         }
     }
 
+    pub(crate) fn needs_capability_resolution(&self) -> bool {
+        !self.capability_resolved
+    }
+
+    pub(crate) fn apply_capability(&mut self, capability: Option<&ReasoningCapability>) {
+        self.capability_resolved = true;
+        match capability {
+            Some(cap) if !cap.supported => {
+                self.presets.clear();
+                self.model_default_effort = None;
+                self.reasoning_unsupported = true;
+            }
+            Some(cap) => {
+                self.reasoning_unsupported = false;
+                self.presets = if cap.supported_efforts.is_empty() {
+                    REASONING_EFFORT_PRESETS
+                        .iter()
+                        .map(|preset| (*preset).to_owned())
+                        .collect()
+                } else {
+                    cap.supported_efforts
+                        .iter()
+                        .map(|effort| effort.as_str().to_owned())
+                        .collect()
+                };
+                self.model_default_effort = cap
+                    .default_effort
+                    .as_ref()
+                    .map(|effort| effort.as_str().to_owned());
+            }
+            None => {
+                self.reasoning_unsupported = false;
+                self.presets = REASONING_EFFORT_PRESETS
+                    .iter()
+                    .map(|preset| (*preset).to_owned())
+                    .collect();
+                self.model_default_effort = None;
+            }
+        }
+        if self.query.text().trim().is_empty() {
+            self.selected = self
+                .active_effort
+                .as_deref()
+                .and_then(|active| self.presets.iter().position(|preset| preset == active))
+                .map_or(0, |index| index + 1);
+        }
+        let count = self.option_count();
+        self.selected = if count == 0 {
+            0
+        } else {
+            self.selected.min(count - 1)
+        };
+        self.scroll_offset = if self.selected == 0 {
+            0
+        } else {
+            self.scroll_offset(10)
+        };
+    }
+
     pub(crate) fn with_initial_value(mut self, initial: Option<&str>) -> Self {
         let trimmed = initial.map(str::trim).filter(|value| !value.is_empty());
         self.active_effort = trimmed.map(str::to_owned);
         if let Some(initial) = trimmed {
-            if let Some(index) = REASONING_EFFORT_PRESETS
-                .iter()
-                .position(|preset| *preset == initial)
-            {
-                // Row 0 is "Default (inherit)", presets follow at 1..=N.
+            if let Some(index) = self.presets.iter().position(|preset| preset == initial) {
+                // Row 0 is "Default (auto)", presets follow at 1..=N.
                 self.selected = index + 1;
             } else {
                 self.query.replace_text(initial.to_owned());
@@ -62,6 +130,10 @@ impl ReasoningPickerOverlay {
             self.selected = 0;
         }
         self
+    }
+
+    pub(crate) fn is_reasoning_unsupported(&self) -> bool {
+        self.reasoning_unsupported
     }
 
     pub(crate) fn alias(&self) -> &str {
@@ -130,19 +202,21 @@ impl ReasoningPickerOverlay {
         let default_active = self.active_effort.is_none();
 
         if query.is_empty() {
-            let mut rows = Vec::with_capacity(REASONING_EFFORT_PRESETS.len() + 1);
+            let mut rows = Vec::with_capacity(self.presets.len() + 1);
             rows.push(ReasoningOptionRow {
-                label: DEFAULT_REASONING_LABEL,
+                label: DEFAULT_REASONING_LABEL.to_owned(),
                 value: None,
+                is_model_default: false,
                 positions: Vec::new(),
                 is_active: default_active,
             });
-            for preset in REASONING_EFFORT_PRESETS {
+            for preset in &self.presets {
                 rows.push(ReasoningOptionRow {
-                    label: preset,
-                    value: Some(preset),
+                    label: preset.clone(),
+                    value: Some(preset.clone()),
+                    is_model_default: self.model_default_effort.as_deref() == Some(preset.as_str()),
                     positions: Vec::new(),
-                    is_active: self.active_effort.as_deref() == Some(preset),
+                    is_active: self.active_effort.as_deref() == Some(preset.as_str()),
                 });
             }
             return rows;
@@ -154,23 +228,26 @@ impl ReasoningPickerOverlay {
                 m.score,
                 0,
                 ReasoningOptionRow {
-                    label: DEFAULT_REASONING_LABEL,
+                    label: DEFAULT_REASONING_LABEL.to_owned(),
                     value: None,
+                    is_model_default: false,
                     positions: m.positions,
                     is_active: default_active,
                 },
             ));
         }
-        for (idx, preset) in REASONING_EFFORT_PRESETS.iter().enumerate() {
+        for (idx, preset) in self.presets.iter().enumerate() {
             if let Some(m) = fuzzy_match(preset, query) {
                 scored.push((
                     m.score,
                     idx + 1,
                     ReasoningOptionRow {
-                        label: preset,
-                        value: Some(preset),
+                        label: preset.clone(),
+                        value: Some(preset.clone()),
+                        is_model_default: self.model_default_effort.as_deref()
+                            == Some(preset.as_str()),
                         positions: m.positions,
-                        is_active: self.active_effort.as_deref() == Some(*preset),
+                        is_active: self.active_effort.as_deref() == Some(preset.as_str()),
                     },
                 ));
             }
@@ -184,7 +261,7 @@ impl ReasoningPickerOverlay {
         let lower = query.to_ascii_lowercase();
         (!query.is_empty()
             && !matches!(lower.as_str(), "default" | "inherit" | "off" | "none")
-            && !REASONING_EFFORT_PRESETS.contains(&query))
+            && !self.presets.iter().any(|preset| preset == query))
         .then_some(query)
     }
 
@@ -230,9 +307,9 @@ impl ReasoningPickerOverlay {
             KeyCode::Enter => {
                 let options = self.visible_options();
                 if let Some(option) = options.get(self.selected) {
-                    let reasoning_effort = option.value.map(|value| {
+                    let reasoning_effort = option.value.as_deref().map(|value| {
                         ReasoningEffort::new(value)
-                            .expect("built-in reasoning effort should validate")
+                            .expect("preset reasoning effort should validate")
                     });
                     ReasoningPickerAction::SelectReasoning {
                         alias: self.alias.clone(),
@@ -344,7 +421,11 @@ mod tests {
             ModelPickerTarget::ActiveProvider,
         );
         picker.insert_paste("hi");
-        let labels: Vec<&str> = picker.visible_options().iter().map(|r| r.label).collect();
+        let labels: Vec<String> = picker
+            .visible_options()
+            .into_iter()
+            .map(|r| r.label)
+            .collect();
         assert_eq!(labels, vec!["high", "xhigh"]);
         assert_eq!(picker.custom_candidate(), Some("hi"));
         assert_eq!(picker.option_count(), 3);
@@ -357,6 +438,70 @@ mod tests {
                 alias: "opencode".to_owned(),
                 model: "model-a".to_owned(),
                 reasoning_effort: Some(ReasoningEffort::new("hi").expect("custom is valid")),
+                target: ModelPickerTarget::ActiveProvider,
+            }
+        );
+    }
+
+    #[test]
+    fn reasoning_picker_adapts_to_model_card_capability_states() {
+        let cap = ReasoningCapability {
+            supported: true,
+            supported_efforts: vec![
+                ReasoningEffort::new("low").unwrap(),
+                ReasoningEffort::new("high").unwrap(),
+            ],
+            default_effort: Some(ReasoningEffort::new("low").unwrap()),
+        };
+        let mut picker = ReasoningPickerOverlay::new(
+            "openai".to_owned(),
+            "gpt-5.4".to_owned(),
+            ModelPickerTarget::QuickReasoning,
+        );
+        picker.apply_capability(Some(&cap));
+        let rows = picker.visible_options();
+        assert_eq!(
+            rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(),
+            vec![DEFAULT_REASONING_LABEL, "low", "high"]
+        );
+        assert!(rows[1].is_model_default);
+        assert!(!rows[2].is_model_default);
+        assert!(!picker.is_reasoning_unsupported());
+
+        let unsupported = ReasoningCapability {
+            supported: false,
+            supported_efforts: Vec::new(),
+            default_effort: None,
+        };
+        let mut non_thinking = ReasoningPickerOverlay::new(
+            "openai".to_owned(),
+            "gpt-4o-mini".to_owned(),
+            ModelPickerTarget::QuickReasoning,
+        );
+        non_thinking.apply_capability(Some(&unsupported));
+        assert!(non_thinking.is_reasoning_unsupported());
+        assert_eq!(non_thinking.visible_options().len(), 1);
+        non_thinking.insert_paste("high");
+        assert_eq!(non_thinking.custom_candidate(), Some("high"));
+
+        // Shrinking presets after initial selection realigns/clamps selected so Enter still works.
+        let mut role_picker = ReasoningPickerOverlay::new(
+            "openai".to_owned(),
+            "gpt-4o-mini".to_owned(),
+            ModelPickerTarget::ActiveProvider,
+        )
+        .with_initial_value(Some("xhigh"));
+        assert!(role_picker.needs_capability_resolution());
+        assert!(role_picker.selected() > 1);
+        role_picker.apply_capability(Some(&unsupported));
+        assert!(!role_picker.needs_capability_resolution());
+        assert_eq!(role_picker.selected(), 0);
+        assert_eq!(
+            role_picker.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            ReasoningPickerAction::SelectReasoning {
+                alias: "openai".to_owned(),
+                model: "gpt-4o-mini".to_owned(),
+                reasoning_effort: None,
                 target: ModelPickerTarget::ActiveProvider,
             }
         );

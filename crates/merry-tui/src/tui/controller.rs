@@ -1,5 +1,6 @@
 //! TUI event-loop and background-task ownership; input translation and effects are separate.
 
+use super::controller_provider::model_cards;
 pub(super) use super::controller_provider::provider_discovery_draft;
 #[cfg(feature = "web")]
 use crate::web::RuntimeWebService;
@@ -23,6 +24,8 @@ use crate::{
     },
 };
 pub(super) use effects::apply_preferences_and_sync_model;
+#[cfg(test)]
+use effects::drain_background_tasks;
 #[cfg(test)]
 pub(super) use effects::{apply_provider_tier_effect, persist_submitted_input_history};
 pub(super) use input::project_local_effect;
@@ -285,6 +288,7 @@ pub(crate) enum ControllerEffect {
         values: ProviderFormValues,
     },
     RefreshModels(String),
+    RefreshModelCards,
     RefreshFormModels,
     DeleteProvider(String),
     SelectProvider {
@@ -413,6 +417,7 @@ pub(crate) struct ControllerHost<'a> {
     pub(crate) provider_management: Option<&'a mut ProviderManagementService>,
     pub(crate) allow_cross_workspace_resume: bool,
     pub(crate) update_notice: Option<&'a mut tokio::sync::watch::Receiver<Option<String>>>,
+    pub(crate) model_cards_sync: Option<&'a merry_app::model_cards::ModelCardsSyncService>,
 }
 
 pub(crate) async fn run_controller(
@@ -427,6 +432,7 @@ pub(crate) async fn run_controller(
         mut provider_management,
         allow_cross_workspace_resume,
         mut update_notice,
+        model_cards_sync,
     } = host;
     let mut projector = TuiProjector::default();
     let mut background_tasks = JoinSet::new();
@@ -436,7 +442,10 @@ pub(crate) async fn run_controller(
     let (archive_segment_tx, mut archive_segment_rx) = mpsc::channel(4);
     let (compaction_tx, mut compaction_rx) = mpsc::channel(2);
     let (open_url_tx, mut open_url_rx) = mpsc::channel(4);
+    let (model_cards_refresh_tx, mut model_cards_refresh_rx) = mpsc::channel(4);
     let (session_picker_tx, mut session_picker_rx) = mpsc::channel(16);
+    let mut model_cards_epoch = session.model_cards().subscribe();
+    let mut model_cards_epoch_open = true;
     let mut model_discovery_generation = 0_u64;
     let mut model_discovery_token: Option<CancellationToken> = None;
     let mut session_picker_search_generation = 0_u64;
@@ -458,6 +467,7 @@ pub(crate) async fn run_controller(
         state.sync_saved_workspace_permissions(session.saved_workspace_permissions().clone());
         state.set_workspace_read_only_sandbox(session.is_workspace_read_only_sandbox());
         state.set_current_provider_is_managed_chatgpt(session.is_active_provider_managed_chatgpt());
+        state.set_active_model_card(session.active_model_card().await);
         if let Some(rx) = update_notice.as_deref_mut() {
             state.set_available_update(rx.borrow_and_update().clone());
         }
@@ -603,6 +613,8 @@ pub(crate) async fn run_controller(
                                 archive_segment_tx: &archive_segment_tx,
                                 compaction_tx: &compaction_tx,
                                 open_url_tx: &open_url_tx,
+                                model_cards_sync,
+                                model_cards_refresh_tx: &model_cards_refresh_tx,
                                 session_picker_tx: &session_picker_tx,
                                 session_picker_search_generation: &mut session_picker_search_generation,
                                 allow_cross_workspace_resume,
@@ -624,6 +636,7 @@ pub(crate) async fn run_controller(
                         state.note_timeline_review_activity();
                         state.acknowledge_turn_outcome();
                     }
+                    model_cards::enrich_open_reasoning_picker(&session, &mut state, false).await;
                     state.poll_completion_refresh(&mut background_tasks);
                     if state.inspected_subagent_id().is_none() {
                         subagent_live_stream = None;
@@ -712,6 +725,24 @@ pub(crate) async fn run_controller(
                         }
                     }
                 }
+                changed = model_cards_epoch.changed(), if model_cards_epoch_open => {
+                    if changed.is_ok() {
+                        let _ = model_cards_epoch.borrow_and_update();
+                        model_cards::apply_model_cards_epoch_change(
+                            &mut session,
+                            &mut state,
+                            provider_management.as_deref(),
+                        )
+                        .await;
+                        render_once(terminal, &mut state)?;
+                    } else {
+                        model_cards_epoch_open = false;
+                    }
+                }
+                Some(completion) = model_cards_refresh_rx.recv() => {
+                    completion.apply(&mut state);
+                    render_once(terminal, &mut state)?;
+                }
                 update_event = recv_update_notice(update_notice.as_deref_mut()), if update_notice.is_some() => {
                     match update_event {
                         Some(version) => {
@@ -756,7 +787,15 @@ pub(crate) async fn run_controller(
                     };
                     if completion.generation == model_discovery_generation {
                         match completion.kind {
-                            ModelDiscoveryKind::Catalog { alias, result } => {
+                            ModelDiscoveryKind::Catalog { alias, mut result } => {
+                                if let Ok(items) = result.as_mut() {
+                                    super::controller_provider::model_cards::enrich_discovered_catalog_items(
+                                        items,
+                                        &alias,
+                                        provider_management.as_deref(),
+                                        &session,
+                                    );
+                                }
                                 state.update_model_picker(&alias, result);
                             }
                             ModelDiscoveryKind::ConnectionTest(notice) => {
@@ -835,7 +874,7 @@ pub(crate) async fn run_controller(
     session_picker_rx.close();
     let session_result = session.stream.wait_until_closed().await.map_err(unexpected);
     session.discard_if_empty().await;
-    let tasks_result = drain_background_tasks(&mut background_tasks).await;
+    let tasks_result = effects::drain_background_tasks(&mut background_tasks).await;
     #[cfg(feature = "web")]
     let web_result = web_service.shutdown().await.map_err(unexpected);
     #[cfg(not(feature = "web"))]
@@ -852,20 +891,6 @@ pub(crate) async fn run_controller(
     match (run_result, cleanup_result) {
         (Ok(exit), Ok(())) => Ok(exit),
         (Err(error), _) | (Ok(_), Err(error)) => Err(error),
-    }
-}
-
-async fn drain_background_tasks(tasks: &mut JoinSet<()>) -> Result<(), CliError> {
-    let mut first_error = None;
-    while let Some(result) = tasks.join_next().await {
-        if let Err(error) = result {
-            tracing::warn!(error = %error, "TUI background task failed");
-            first_error.get_or_insert_with(|| unexpected(error));
-        }
-    }
-    match first_error {
-        Some(error) => Err(error),
-        None => Ok(()),
     }
 }
 

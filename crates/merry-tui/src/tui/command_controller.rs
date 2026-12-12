@@ -110,6 +110,10 @@ pub(crate) fn run_palette_command(
         }
         PaletteCommand::SwitchReasoning => reasoning_command_effect(state, None),
         PaletteCommand::SwitchServiceTier => service_tier_command_effect(state, None),
+        PaletteCommand::RefreshModelCards => {
+            state.close_overlay();
+            ControllerEffect::RefreshModelCards
+        }
         PaletteCommand::OpenSkills => {
             state.close_overlay();
             if !state.open_skills_picker() {
@@ -309,14 +313,18 @@ fn reasoning_command_effect(state: &mut TuiState, arg: Option<String>) -> Contro
     }
     let current = state
         .preferences()
-        .reasoning_effort_for_provider(&alias)
+        .reasoning_effort_for_model(&alias, &model)
         .map(merry::providers::ReasoningEffort::as_str)
         .or_else(|| state.reasoning_effort_label())
         .map(str::to_owned);
+    let capability = state
+        .active_model_card()
+        .and_then(|card| card.reasoning.clone());
     state.open_reasoning_picker_with_initial(
         alias,
         model,
         current.as_deref(),
+        capability.as_ref(),
         crate::tui::provider_selection::ModelPickerTarget::QuickReasoning,
     );
     ControllerEffect::None

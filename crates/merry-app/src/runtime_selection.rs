@@ -15,6 +15,7 @@ use crate::{
             EnvProviderTarget,
         },
     },
+    model_cards::{ModelCardLookupContext, ModelCardRegistry},
     preferences::{
         CompactionStrategy, RoleModelOverride, TuiPermissionPreferences, TuiPreferences,
         TuiPreferencesStore,
@@ -22,9 +23,10 @@ use crate::{
     provider_config::{
         RuntimePrimaryProviderConfig, RuntimeProviderBundle, SiwcStorePool, model_provider,
     },
+    provider_management::load_cached_provider_model_card,
     runtime_config::{automatic_compaction_config, history_retention_config, subagents_config},
 };
-use merry::coding::RuntimeModelRole;
+use merry::coding::{CatalogContextWindowHint, RuntimeModelRole};
 use merry::providers::{GenerationConfig, ModelName, ReasoningEffort};
 use merry::{CompactionConfig, HistoryRetention};
 use std::{
@@ -48,6 +50,7 @@ pub struct ResolvedRuntimeSelection {
     pub bundle: RuntimeProviderBundle,
     pub generation: GenerationConfig,
     pub context_window_tokens: Option<NonZeroU64>,
+    pub catalog_context_window: Option<CatalogContextWindowHint>,
     pub automatic_compaction: CompactionConfig,
     pub history_retention: HistoryRetention,
     pub max_parallel_tool_calls: Option<NonZeroUsize>,
@@ -64,6 +67,8 @@ pub fn resolve_runtime_selection(
     preferences: Option<&TuiPreferences>,
     env_provider: &EnvProviderConfig,
     cli_overrides: &ProviderOverrideArgs,
+    model_cards: Option<&ModelCardRegistry>,
+    paths: Option<&XdgPaths>,
     map_usage_error: fn(String) -> CliError,
 ) -> Result<ResolvedRuntimeSelection, CliError> {
     let cli_provider = cli_overrides
@@ -127,6 +132,18 @@ pub fn resolve_runtime_selection(
                     .map_err(|error| map_usage_error(error.to_string()))?,
                 None => inline.effective_provider().clone(),
             };
+            let catalog_context_window = model_cards
+                .and_then(|registry| {
+                    registry.resolve(
+                        model.as_str(),
+                        ModelCardLookupContext {
+                            provider_kind: Some(effective_provider.kind()),
+                            base_url: effective_provider.base_url(),
+                            provider_card: None,
+                        },
+                    )
+                })
+                .and_then(|resolved| resolved.catalog_window_hint());
             let provider = model_provider(effective_provider, &siwc_pool, map_usage_error)?;
             let generation = GenerationConfig::default().with_reasoning_effort(reasoning_effort);
             let automatic_compaction =
@@ -134,10 +151,7 @@ pub fn resolve_runtime_selection(
             let max_parallel_tool_calls =
                 max_parallel_tool_calls_with_preferences(merry_config, preferences)?;
             let subagents = subagents_with_preferences(merry_config, preferences, false)?;
-            let context_window_tokens = match env_provider.context_window_tokens() {
-                Some(tokens) => Some(tokens),
-                None => context_window_tokens_with_preferences(preferences)?,
-            };
+            let context_window_tokens = env_provider.context_window_tokens();
             return Ok(ResolvedRuntimeSelection {
                 bundle: RuntimeProviderBundle {
                     primary: RuntimePrimaryProviderConfig { provider, model },
@@ -147,6 +161,7 @@ pub fn resolve_runtime_selection(
                 },
                 generation,
                 context_window_tokens,
+                catalog_context_window,
                 automatic_compaction,
                 history_retention,
                 max_parallel_tool_calls,
@@ -204,16 +219,51 @@ pub fn resolve_runtime_selection(
         )));
     };
 
-    let reasoning_effort = cli_reasoning_effort
+    let provider_card =
+        paths.and_then(|xdg| load_cached_provider_model_card(xdg, &selected_alias, model.as_str()));
+    let resolved_card = model_cards.and_then(|registry| {
+        registry.resolve(
+            model.as_str(),
+            ModelCardLookupContext {
+                provider_kind: Some(effective_provider.kind()),
+                base_url: effective_provider.base_url(),
+                provider_card: provider_card.as_ref(),
+            },
+        )
+    });
+    let catalog_context_window = resolved_card
+        .as_ref()
+        .and_then(|resolved| resolved.catalog_window_hint())
+        .or_else(|| {
+            provider_card
+                .as_ref()
+                .and_then(|card| card.effective_context_window())
+                .map(CatalogContextWindowHint::ProviderCatalog)
+        });
+    let model_disallows_reasoning = resolved_card
+        .as_ref()
+        .and_then(|resolved| resolved.card.reasoning.as_ref())
+        .or_else(|| {
+            provider_card
+                .as_ref()
+                .and_then(|card| card.reasoning.as_ref())
+        })
+        .is_some_and(|reasoning| !reasoning.supported);
+
+    let explicit_reasoning_effort = cli_reasoning_effort
         .or_else(|| env_provider.reasoning_effort().cloned())
         .or_else(|| {
             preferences
-                .and_then(|prefs| prefs.reasoning_effort_for_provider(&selected_alias))
+                .and_then(|prefs| prefs.reasoning_effort_for_model(&selected_alias, model.as_str()))
                 .cloned()
-        })
-        .or(config
+        });
+    let reasoning_effort = match explicit_reasoning_effort {
+        Some(effort) => Some(effort),
+        None if model_disallows_reasoning => None,
+        None => config
             .effective_provider_reasoning_effort(&selected_alias)
-            .map_err(|error| map_usage_error(error.to_string()))?);
+            .map_err(|error| map_usage_error(error.to_string()))?,
+    };
 
     let (tier_loc, effective_tier) = if let Some(raw) = cli_service_tier {
         ("--service-tier", Some(raw))
@@ -267,10 +317,13 @@ pub fn resolve_runtime_selection(
     )?;
 
     let generation = GenerationConfig::default().with_reasoning_effort(reasoning_effort);
-    let context_window_tokens = match env_provider.context_window_tokens() {
-        Some(tokens) => Some(tokens),
-        None => context_window_tokens_with_preferences(preferences)?,
-    };
+    let context_window_tokens = env_provider.context_window_tokens().or_else(|| {
+        context_window_tokens_with_preferences(
+            preferences,
+            Some(&selected_alias),
+            Some(model.as_str()),
+        )
+    });
     let automatic_compaction = automatic_compaction_with_preferences(Some(config), preferences)?;
     let max_parallel_tool_calls =
         max_parallel_tool_calls_with_preferences(Some(config), preferences)?;
@@ -285,6 +338,7 @@ pub fn resolve_runtime_selection(
         },
         generation,
         context_window_tokens,
+        catalog_context_window,
         automatic_compaction,
         history_retention,
         max_parallel_tool_calls,
@@ -378,35 +432,42 @@ fn resolve_role_provider(
 }
 
 /// Loads persisted `tui-preferences.toml` using the configured default provider
-/// alias for legacy preference migration.
+/// and provider default models for V1–V3 preference migration.
 pub async fn load_tui_preferences(
     merry_config: Option<&MerryConfig>,
     paths: &XdgPaths,
 ) -> Result<TuiPreferences, CliError> {
-    let default_provider_alias = merry_config
+    let default_provider = merry_config
         .map(MerryConfig::configured_default_provider)
         .transpose()
         .map_err(unexpected)?
-        .flatten()
-        .map(|provider| provider.alias);
+        .flatten();
+    let default_provider_alias = default_provider
+        .as_ref()
+        .map(|provider| provider.alias.as_str());
     TuiPreferencesStore::new(paths.tui_preferences_file())
-        .load_with_default_provider(default_provider_alias.as_deref())
+        .load_with_defaults(default_provider_alias, |alias| {
+            if let Some(default) = default_provider.as_ref()
+                && default.alias == alias
+            {
+                return Some(default.model.clone());
+            }
+            merry_config
+                .and_then(|cfg| cfg.provider_profile(alias).ok())
+                .and_then(|profile| profile.default_model().map(|m| m.as_str().to_owned()))
+        })
         .await
         .map_err(unexpected)
 }
 
-/// Resolves the context-window override from persisted preferences, rejecting
-/// explicit zero values.
+/// Resolves the per-model context-window override from persisted preferences.
 pub fn context_window_tokens_with_preferences(
     preferences: Option<&TuiPreferences>,
-) -> Result<Option<NonZeroU64>, CliError> {
-    preferences
-        .and_then(|prefs| prefs.context_window_tokens)
-        .map(|tokens| {
-            NonZeroU64::new(tokens)
-                .ok_or_else(|| unexpected("context window preference must be greater than zero"))
-        })
-        .transpose()
+    provider: Option<&str>,
+    model: Option<&str>,
+) -> Option<NonZeroU64> {
+    let (prefs, provider, model) = (preferences?, provider?, model?);
+    prefs.context_window_for_model(provider, model)
 }
 
 /// Merges automatic-compaction settings from `config.toml` and `tui-preferences.toml`.
@@ -500,318 +561,4 @@ pub fn subagents_with_preferences(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{
-        cli_error::usage_error,
-        config::{
-            ConfigError, XdgPaths,
-            env_provider::{
-                ENV_API_KEY, ENV_API_KEY_FILE, ENV_BASE_URL, ENV_CONTEXT_WINDOW_TOKENS, ENV_MODEL,
-                ENV_PROVIDER, ENV_REASONING_EFFORT, ENV_SERVICE_TIER,
-            },
-        },
-    };
-    use std::collections::BTreeMap;
-
-    fn env_from(pairs: &[(&str, &str)]) -> EnvProviderConfig {
-        let map: BTreeMap<String, String> = pairs
-            .iter()
-            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-            .collect();
-        EnvProviderConfig::from_lookup(
-            std::path::Path::new("/home/alice"),
-            Some(std::path::Path::new("/work")),
-            |name| Ok::<_, ConfigError>(map.get(name).cloned()),
-        )
-        .expect("env config should parse")
-    }
-
-    fn managed_config(
-        user_text: Option<&str>,
-        managed_text: &str,
-        secrets: &[(&str, &str)],
-    ) -> (tempfile::TempDir, MerryConfig) {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let paths = XdgPaths::from_parts(
-            PathBuf::from("/home/alice"),
-            Some(temp.path().join("config")),
-            Some(temp.path().join("state")),
-        )
-        .with_data_home(temp.path().join("data"));
-        std::fs::create_dir_all(paths.managed_secrets_dir()).expect("secrets dir");
-        for (name, value) in secrets {
-            std::fs::write(paths.managed_secrets_dir().join(name), value).expect("secret");
-        }
-        let config =
-            MerryConfig::load_with_managed_from_text(user_text, Some(managed_text), &paths)
-                .expect("config parses")
-                .expect("config exists");
-        (temp, config)
-    }
-
-    #[test]
-    fn resolves_from_tui_preferences_without_providers_default() {
-        let (_temp, config) = managed_config(
-            None,
-            r#"
-version = 1
-
-[providers.opencode]
-display_name = "OpenCode"
-default_model = "deepseek-v4-pro"
-type = "openai-compatible"
-protocol = "responses"
-api_key_file = "secrets/opencode.key"
-
-[providers.claude]
-display_name = "Claude"
-default_model = "claude-sonnet-4-5"
-type = "anthropic"
-api_key_file = "secrets/claude.key"
-"#,
-            &[("opencode.key", "sk-openai\n"), ("claude.key", "sk-ant\n")],
-        );
-        let mut prefs = TuiPreferences::default();
-        prefs.provider = Some("claude".to_owned());
-        prefs
-            .set_model_and_reasoning_for_provider(
-                "claude",
-                "claude-opus-4-1",
-                ReasoningEffort::new("high").unwrap(),
-            )
-            .unwrap();
-        prefs.context_window_tokens = Some(200_000);
-        prefs.approval_review_model = Some(RoleModelOverride {
-            provider: Some("opencode".to_owned()),
-            model: Some("gpt-review".to_owned()),
-            reasoning_effort: Some(ReasoningEffort::new("low").unwrap()),
-        });
-
-        let resolved = resolve_runtime_selection(
-            Some(&config),
-            Some(&prefs),
-            &EnvProviderConfig::default(),
-            &ProviderOverrideArgs::default(),
-            usage_error,
-        )
-        .expect("selection should resolve from TUI preferences without [providers.default]");
-
-        assert_eq!(resolved.bundle.primary.provider.name().as_str(), "claude");
-        assert_eq!(resolved.bundle.primary.model.as_str(), "claude-opus-4-1");
-        assert_eq!(
-            resolved
-                .generation
-                .reasoning_effort()
-                .map(ReasoningEffort::as_str),
-            Some("high")
-        );
-        assert_eq!(
-            resolved.context_window_tokens.map(NonZeroU64::get),
-            Some(200_000)
-        );
-        let review = resolved
-            .bundle
-            .approval_review
-            .expect("approval review role should resolve");
-        assert_eq!(review.provider().name().as_str(), "opencode");
-        assert_eq!(review.model().as_str(), "gpt-review");
-        assert_eq!(
-            review.reasoning_effort().map(ReasoningEffort::as_str),
-            Some("low")
-        );
-    }
-
-    #[test]
-    fn falls_back_to_sole_managed_provider_when_no_default_or_preference_exists() {
-        let (_temp, config) = managed_config(
-            None,
-            r#"
-version = 1
-
-[providers.opencode]
-default_model = "deepseek-v4-pro"
-type = "openai-compatible"
-api_key_file = "secrets/opencode.key"
-"#,
-            &[("opencode.key", "sk-openai\n")],
-        );
-
-        let resolved = resolve_runtime_selection(
-            Some(&config),
-            None,
-            &EnvProviderConfig::default(),
-            &ProviderOverrideArgs::default(),
-            usage_error,
-        )
-        .expect("sole managed provider should resolve");
-
-        assert_eq!(resolved.bundle.primary.provider.name().as_str(), "opencode");
-        assert_eq!(resolved.bundle.primary.model.as_str(), "deepseek-v4-pro");
-    }
-
-    #[test]
-    fn inline_env_provider_runs_without_any_disk_config() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let secret_file = temp.path().join("api.key");
-        std::fs::write(&secret_file, "sk-from-file\n").expect("write secret");
-        let secret_path_str = secret_file.to_str().expect("utf8 path");
-        let env_cfg = env_from(&[
-            (ENV_API_KEY_FILE, secret_path_str),
-            (ENV_BASE_URL, "https://api.example.test/v1"),
-            (ENV_MODEL, "gpt-4.1-mini"),
-            (ENV_REASONING_EFFORT, "medium"),
-            (ENV_SERVICE_TIER, "flex"),
-            (ENV_CONTEXT_WINDOW_TOKENS, "64000"),
-        ]);
-
-        let resolved = resolve_runtime_selection(
-            None,
-            None,
-            &env_cfg,
-            &ProviderOverrideArgs::default(),
-            usage_error,
-        )
-        .expect("inline env provider should resolve with zero disk config");
-
-        assert_eq!(resolved.bundle.primary.provider.name().as_str(), "env");
-        assert_eq!(resolved.bundle.primary.model.as_str(), "gpt-4.1-mini");
-        assert_eq!(
-            resolved
-                .generation
-                .reasoning_effort()
-                .map(ReasoningEffort::as_str),
-            Some("medium")
-        );
-        assert_eq!(resolved.bundle.primary.provider.active_tier(), Some("flex"));
-        assert_eq!(
-            resolved.context_window_tokens.map(NonZeroU64::get),
-            Some(64_000)
-        );
-        assert_eq!(resolved.denied_secret_paths, vec![secret_file]);
-    }
-
-    #[test]
-    fn cli_flags_beat_env_which_beats_preferences() {
-        let (_temp, config) = managed_config(
-            None,
-            r#"
-version = 1
-
-[providers.first]
-default_model = "first-model"
-type = "openai-compatible"
-protocol = "responses"
-api_key_file = "secrets/first.key"
-
-[providers.second]
-default_model = "second-model"
-type = "openai-compatible"
-protocol = "responses"
-api_key_file = "secrets/second.key"
-"#,
-            &[("first.key", "sk-1\n"), ("second.key", "sk-2\n")],
-        );
-        let mut prefs = TuiPreferences::default();
-        prefs.provider = Some("first".to_owned());
-        let env_cfg = env_from(&[
-            (ENV_PROVIDER, "second"),
-            (ENV_MODEL, "env-model"),
-            (ENV_REASONING_EFFORT, "low"),
-        ]);
-        let cli_args = ProviderOverrideArgs {
-            provider: None,
-            model: Some("cli-model".to_owned()),
-            reasoning_effort: Some("high".to_owned()),
-            service_tier: Some("priority".to_owned()),
-        };
-
-        let resolved = resolve_runtime_selection(
-            Some(&config),
-            Some(&prefs),
-            &env_cfg,
-            &cli_args,
-            usage_error,
-        )
-        .expect("precedence resolution should succeed");
-
-        assert_eq!(resolved.bundle.primary.provider.name().as_str(), "second");
-        assert_eq!(resolved.bundle.primary.model.as_str(), "cli-model");
-        assert_eq!(
-            resolved
-                .generation
-                .reasoning_effort()
-                .map(ReasoningEffort::as_str),
-            Some("high")
-        );
-        assert_eq!(
-            resolved.bundle.primary.provider.active_tier(),
-            Some("priority")
-        );
-    }
-
-    #[test]
-    fn cli_provider_conflicts_with_inline_env_provider() {
-        let env_cfg = env_from(&[(ENV_API_KEY, "sk-inline"), (ENV_MODEL, "gpt-test")]);
-        let err = resolve_runtime_selection(
-            None,
-            None,
-            &env_cfg,
-            &ProviderOverrideArgs {
-                provider: Some("opencode".to_owned()),
-                ..ProviderOverrideArgs::default()
-            },
-            usage_error,
-        )
-        .err()
-        .expect("--provider + MERRY_API_KEY must fail closed");
-        assert!(matches!(err, CliError::Usage(msg) if msg.contains("--provider")));
-    }
-
-    #[test]
-    fn cli_and_env_service_tier_validate_against_resolved_provider_spec() {
-        let (_temp, config) = managed_config(
-            None,
-            "version = 1\n\
-             [providers.claude]\ndefault_model = \"claude-opus-4-6\"\ntype = \"anthropic\"\napi_key_file = \"secrets/c.key\"\n\
-             [providers.chat]\ndefault_model = \"gpt-5.4\"\ntype = \"openai-compatible\"\nprotocol = \"chat_completions\"\napi_key_file = \"secrets/o.key\"\n",
-            &[("c.key", "sk-ant\n"), ("o.key", "sk-chat\n")],
-        );
-        let run = |env: &[(&str, &str)], provider: Option<&str>, tier: Option<&str>| {
-            resolve_runtime_selection(
-                Some(&config),
-                None,
-                &env_from(env),
-                &ProviderOverrideArgs {
-                    provider: provider.map(str::to_owned),
-                    service_tier: tier.map(str::to_owned),
-                    ..ProviderOverrideArgs::default()
-                },
-                usage_error,
-            )
-            .map(|r| r.bundle.primary.provider.active_tier())
-        };
-        assert_eq!(
-            run(&[], Some("claude"), Some("fast")).unwrap(),
-            Some("fast")
-        );
-        assert!(run(&[], Some("claude"), Some("ultrafast")).is_err());
-        assert_eq!(
-            run(
-                &[(ENV_PROVIDER, "claude"), (ENV_SERVICE_TIER, "standard")],
-                None,
-                None
-            )
-            .unwrap(),
-            Some("standard")
-        );
-        assert!(
-            run(
-                &[(ENV_PROVIDER, "chat"), (ENV_SERVICE_TIER, "ultrafast")],
-                None,
-                None
-            )
-            .is_err()
-        );
-    }
-}
+mod tests;

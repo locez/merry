@@ -511,6 +511,18 @@ pub enum EffectiveProviderConfig {
 }
 
 impl EffectiveProviderConfig {
+    pub fn kind(&self) -> ConfiguredProviderKind {
+        self.kind_and_protocol().0
+    }
+
+    pub fn base_url(&self) -> Option<&str> {
+        match self {
+            Self::OpenAiCompatible(c) => c.base_url.as_deref(),
+            Self::ChatGptPlan(c) => c.base_url.as_deref(),
+            Self::Anthropic(c) => c.base_url.as_deref(),
+        }
+    }
+
     fn kind_and_protocol(&self) -> (ConfiguredProviderKind, Option<OpenAiProtocol>) {
         match self {
             Self::OpenAiCompatible(c) => {

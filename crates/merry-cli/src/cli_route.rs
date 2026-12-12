@@ -2,9 +2,14 @@ use crate::cli::{self, Cli, CliCommand, ExplicitCliFlags};
 use crate::cli_error::CliError;
 use crate::cli_exit::CliExit;
 use crate::cmd;
-use crate::config::MerryConfig;
+use crate::config::{MerryConfig, XdgPaths};
 use crate::run as run_command;
-use merry_tui::LaunchMode;
+use merry_app::model_cards::{
+    ModelCardRegistry, ModelCardsSyncHandle, ModelCardsSyncService, effective_sync_url,
+    is_sync_suppressed_by_env,
+};
+use merry_tui::{LaunchMode, ModelCardsHost};
+use std::sync::Arc;
 
 pub(crate) async fn run(
     cli: Cli,
@@ -25,6 +30,12 @@ pub(crate) async fn run(
     } else {
         crate::update::BackgroundUpdateCheck::disabled()
     };
+    let (model_cards_host, mut model_cards_sync_handle) =
+        if matches!(cli.command, None | Some(CliCommand::Resume(_))) {
+            start_desktop_model_cards()
+        } else {
+            (None, None)
+        };
 
     let exit = match cli.command {
         None => map_result(
@@ -37,6 +48,7 @@ pub(crate) async fn run(
                 flag_overrides: explicit_flags,
                 trust_workspace,
                 update_notice: update_check.take_receiver(),
+                model_cards: model_cards_host,
             })
             .await,
             cli::root_usage,
@@ -53,6 +65,7 @@ pub(crate) async fn run(
                         flag_overrides: explicit_flags,
                         trust_workspace,
                         update_notice: update_check.take_receiver(),
+                        model_cards: model_cards_host,
                     })
                     .await
                 }
@@ -83,6 +96,9 @@ pub(crate) async fn run(
     };
 
     update_check.shutdown().await;
+    if let Some(handle) = model_cards_sync_handle.as_mut() {
+        handle.shutdown().await;
+    }
 
     if let Some(gc_handle) = worktree_gc {
         match tokio::time::timeout(std::time::Duration::from_secs(2), gc_handle).await {
@@ -129,6 +145,29 @@ fn map_result(result: Result<(), CliError>, usage: impl FnOnce() -> String) -> C
         },
         Err(CliError::Unexpected(message)) => CliExit::Unexpected(message),
     }
+}
+
+fn start_desktop_model_cards() -> (Option<ModelCardsHost>, Option<ModelCardsSyncHandle>) {
+    let Ok(paths) = XdgPaths::from_env() else {
+        return (None, None);
+    };
+    let url = effective_sync_url();
+    let registry = Arc::new(ModelCardRegistry::load_from_xdg(&paths, &url));
+    let sync = ModelCardsSyncService::new(
+        Arc::clone(&registry),
+        paths.model_cards_cache_file(),
+        url,
+        merry::HttpProxyPolicy::SystemEnv,
+        is_sync_suppressed_by_env(),
+    );
+    let handle = sync.start_background_sync();
+    (
+        Some(ModelCardsHost {
+            registry,
+            sync: Some(sync),
+        }),
+        Some(handle),
+    )
 }
 
 fn map_run_result(result: Result<run_command::RunExitStatus, CliError>) -> CliExit {

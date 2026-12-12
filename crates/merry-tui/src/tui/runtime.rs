@@ -134,6 +134,10 @@ pub(crate) struct TuiRuntimeSession {
     pub(crate) permission_requests: mpsc::Receiver<PermissionReviewRequest>,
     pending_permission_reviews: VecDeque<PermissionReviewRequest>,
     siwc_pool: SiwcStorePool,
+    model_cards: Arc<merry_app::model_cards::ModelCardRegistry>,
+    xdg_paths: Option<crate::config::XdgPaths>,
+    active_provider_alias: String,
+    active_provider_capabilities: Option<u64>,
 }
 
 /// Outcome of applying updated TUI preferences to the live runtime.
@@ -165,6 +169,7 @@ pub(crate) struct TuiSessionLaunch {
     pub(crate) workspace_root: PathBuf,
     pub(crate) workspace_writable: bool,
     pub(crate) siwc_pool: SiwcStorePool,
+    pub(crate) model_cards: Arc<merry_app::model_cards::ModelCardRegistry>,
 }
 
 pub(crate) type ResumeFailureKind = CodingSessionResumeFailure;
@@ -208,11 +213,13 @@ pub(crate) async fn start_tui_runtime_session(
         workspace_root,
         workspace_writable,
         siwc_pool,
+        model_cards,
     } = launch;
     let _admission = coding_agent_process_admission(sandbox_mode);
     let owned_config = merry_config.cloned().ok_or_else(|| {
         usage_error("Merry XDG provider config is required for runtime".to_owned())
     })?;
+    let xdg_paths = crate::config::XdgPaths::from_env().map_err(unexpected)?;
 
     let role_overrides = runtime_role_overrides(merry_config, preferences);
     let RuntimeProviderBundle {
@@ -231,10 +238,36 @@ pub(crate) async fn start_tui_runtime_session(
     )?;
     let RuntimePrimaryProviderConfig { provider, model } = primary;
     let model_label = model.as_str().to_owned();
-    let context_window_tokens =
-        session_context_window_tokens(provider.as_ref(), &model, preferences);
-    let generation =
-        generation_config_with_preferences(merry_config, preferences).map_err(unexpected)?;
+    let active_provider_alias =
+        helpers::selected_provider_alias_from_config(merry_config, preferences)
+            .map_err(unexpected)?
+            .unwrap_or_else(|| provider.name().as_str().to_owned());
+    let resolved_card = helpers::resolve_card_for_config(
+        &model_cards,
+        Some(&xdg_paths),
+        Some(&owned_config),
+        &active_provider_alias,
+        model.as_str(),
+    )
+    .await;
+    let catalog_hint = resolved_card
+        .as_ref()
+        .and_then(|resolved| resolved.catalog_window_hint());
+    let active_provider_capabilities = provider.capabilities().max_input_tokens();
+    let context_window_tokens = session_context_window_tokens(
+        provider.as_ref(),
+        &model,
+        &active_provider_alias,
+        preferences,
+        catalog_hint,
+    );
+    let generation = generation_config_with_preferences(
+        merry_config,
+        &model,
+        preferences,
+        resolved_card.as_ref(),
+    )
+    .map_err(unexpected)?;
     let reasoning_effort_label = generation
         .reasoning_effort()
         .map(|effort| effort.as_str().to_owned());
@@ -242,7 +275,6 @@ pub(crate) async fn start_tui_runtime_session(
     let state_store = session_store.session_state_store();
     metadata.model = Some(model_label.clone());
     metadata.reasoning_effort = reasoning_effort_label.clone();
-    let xdg_paths = crate::config::XdgPaths::from_env().map_err(unexpected)?;
     // Desktop `workspace-trust.json` lives under `$XDG_DATA_HOME/merry/settings`,
     // distinct from `XdgPaths::state_dir()` (logs).
     let trust_store_dir = xdg_paths.settings_dir();
@@ -308,7 +340,12 @@ pub(crate) async fn start_tui_runtime_session(
         retry_policy,
         context_compaction,
         approval_review,
-        context_window_tokens: context_window_tokens_with_preferences(Some(preferences))?,
+        context_window_tokens: context_window_tokens_with_preferences(
+            Some(preferences),
+            Some(&active_provider_alias),
+            Some(model_label.as_str()),
+        ),
+        catalog_context_window: catalog_hint,
         skill_roots: merry_config
             .map(MerryConfig::skill_roots)
             .transpose()
@@ -447,6 +484,10 @@ pub(crate) async fn start_tui_runtime_session(
         permission_requests,
         pending_permission_reviews: VecDeque::new(),
         siwc_pool,
+        model_cards,
+        xdg_paths: Some(xdg_paths),
+        active_provider_alias,
+        active_provider_capabilities,
     })
 }
 

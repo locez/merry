@@ -1,8 +1,11 @@
 use crate::{
-    CheckpointDecision, ContextBudget, ContextError, bundled_model_context_window,
-    decide_checkpoint, resolve_context_window, resolve_effective_context_window,
+    CatalogContextWindowHint, CheckpointDecision, ContextBudget, ContextError,
+    bundled_model_context_window, context::resolve_model_context_window, decide_checkpoint,
+    resolve_context_window, resolve_effective_context_window,
+    resolve_effective_context_window_with_hint,
 };
 use merry_core::ContextWindowSource;
+use std::num::NonZeroU64;
 
 #[test]
 fn context_budget_uses_one_threshold_on_large_windows() {
@@ -111,23 +114,53 @@ fn context_window_resolver_rejects_zero_values() {
 
 #[test]
 fn effective_context_window_follows_the_request_resolution_order() {
-    // A provider-declared window outranks the bundled catalog ("gpt-5" lists 400_000).
+    // A provider-declared window outranks the bundled catalog ("gpt-5" lists 272_000).
     assert_eq!(
         resolve_effective_context_window(None, Some(32_000), "gpt-5").expect("provider window"),
         30_400
     );
     assert_eq!(
         resolve_effective_context_window(None, None, "gpt-5").expect("catalog window"),
-        380_000
+        258_400
     );
     assert_eq!(
         resolve_effective_context_window(None, None, "custom/model").expect("fallback window"),
         258_400
     );
-    // An explicit override outranks both.
+    // Catalog hints distinguish ProviderCatalog (ProviderCapabilities) vs ModelRegistry (BundledCatalog).
+    let provider_hint =
+        CatalogContextWindowHint::ProviderCatalog(NonZeroU64::new(500_000).unwrap());
+    let registry_hint =
+        CatalogContextWindowHint::ModelRegistry(NonZeroU64::new(1_000_000).unwrap());
+    let resolved_provider =
+        resolve_model_context_window(None, None, Some(provider_hint), "custom/model")
+            .expect("provider hint");
+    assert_eq!(resolved_provider.tokens(), 500_000);
     assert_eq!(
-        resolve_effective_context_window(Some(100_000), Some(32_000), "gpt-5")
-            .expect("override window"),
+        resolved_provider.source(),
+        ContextWindowSource::ProviderCapabilities
+    );
+    let resolved_registry = resolve_model_context_window(None, None, Some(registry_hint), "gpt-5")
+        .expect("registry hint");
+    assert_eq!(resolved_registry.tokens(), 1_000_000);
+    assert_eq!(
+        resolved_registry.source(),
+        ContextWindowSource::BundledCatalog
+    );
+    assert_eq!(
+        resolve_effective_context_window_with_hint(None, None, Some(registry_hint), "custom/model")
+            .expect("effective registry hint"),
+        950_000
+    );
+    // An explicit override outranks everything.
+    assert_eq!(
+        resolve_effective_context_window_with_hint(
+            Some(100_000),
+            Some(32_000),
+            Some(provider_hint),
+            "gpt-5"
+        )
+        .expect("override window"),
         95_000
     );
 }
@@ -200,7 +233,7 @@ fn bundled_model_catalog_resolves_known_families_and_leaves_unknown_for_fallback
         bundled_model_context_window("openai/gpt-4.1"),
         Some(1_047_576)
     );
-    assert_eq!(bundled_model_context_window("gpt-5"), Some(400_000));
+    assert_eq!(bundled_model_context_window("gpt-5"), Some(272_000));
     assert_eq!(bundled_model_context_window("o3-mini"), Some(200_000));
     assert_eq!(
         bundled_model_context_window("gemini-2.5-pro"),

@@ -93,14 +93,27 @@ impl TuiState {
                 format!("{value} ▸")
             }
             SettingItem::ReasoningEffort => {
-                let value = inherited_value(
-                    self.current_provider_alias().and_then(|provider| {
-                        self.preferences.reasoning_label_for_provider(provider)
-                    }),
-                    self.settings_defaults
+                let explicit = self.current_provider_and_model().and_then(|(p, m)| {
+                    self.preferences
+                        .reasoning_label_for_model(&p, &m)
+                        .map(str::to_owned)
+                });
+                let reasoning_unsupported = self
+                    .active_model_card
+                    .as_ref()
+                    .and_then(|card| card.reasoning.as_ref())
+                    .is_some_and(|r| !r.supported);
+                let value = if let Some(explicit) = explicit {
+                    explicit
+                } else if reasoning_unsupported {
+                    "Off (unsupported)".to_owned()
+                } else {
+                    let inherited = self
+                        .settings_defaults
                         .reasoning_effort_for_provider(self.current_provider_alias())
-                        .map(merry::providers::ReasoningEffort::as_str),
-                );
+                        .map(merry::providers::ReasoningEffort::as_str);
+                    inherited_value(None, inherited)
+                };
                 format!("{value} ▸")
             }
             SettingItem::ServiceTier => {
@@ -117,10 +130,38 @@ impl TuiState {
             }
             SettingItem::ManageProviders => "Manage ▸".to_owned(),
             SettingItem::ContextWindow => self
-                .preferences
-                .context_window_tokens
-                .map(format_context_window_tokens)
+                .current_provider_and_model()
+                .and_then(|(p, m)| self.preferences.context_window_for_model(&p, &m))
+                .map(|tokens| format_context_window_tokens(tokens.get()))
                 .unwrap_or_else(|| {
+                    if let Some(tokens) = self
+                        .active_model_card
+                        .as_ref()
+                        .and_then(|card| card.effective_context_window())
+                    {
+                        let source = match self.active_card_window_source {
+                            Some(
+                                merry_app::model_cards::ModelCardWindowSource::ProviderCatalog,
+                            ) => "provider",
+                            _ => "catalog",
+                        };
+                        return format!(
+                            "Inherit ({} {source})",
+                            format_context_window_tokens(tokens.get())
+                        );
+                    }
+                    let model_name = self
+                        .current_provider_and_model()
+                        .map(|(_, m)| m)
+                        .unwrap_or_else(|| self.model_label().to_owned());
+                    if let Some(bundled) =
+                        merry::providers::bundled_model_context_window(&model_name)
+                    {
+                        return format!(
+                            "Inherit ({} catalog)",
+                            format_context_window_tokens(bundled)
+                        );
+                    }
                     format!(
                         "Inherit ({} fallback)",
                         format_context_window_tokens(self.settings_defaults.context_window_tokens)
@@ -249,6 +290,26 @@ fn format_reading_width(width: u16) -> String {
     } else {
         format!("{width} cols")
     }
+}
+
+pub(super) fn cycle_reasoning_from_slice(
+    current: Option<&str>,
+    presets: &[&str],
+    direction: crate::tui::overlay::SettingDirection,
+) -> Option<merry::providers::ReasoningEffort> {
+    let current_idx = current
+        .and_then(|effort| presets.iter().position(|value| *value == effort))
+        .map(|index| index + 1)
+        .unwrap_or(0);
+    let count = presets.len() + 1;
+    let next = match direction {
+        crate::tui::overlay::SettingDirection::Previous => (current_idx + count - 1) % count,
+        crate::tui::overlay::SettingDirection::Next => (current_idx + 1) % count,
+    };
+    (next > 0).then(|| {
+        merry::providers::ReasoningEffort::new(presets[next - 1])
+            .expect("preset reasoning effort should validate")
+    })
 }
 
 pub(super) fn parse_context_window_tokens(value: &str) -> Result<u64, String> {

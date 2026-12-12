@@ -37,7 +37,9 @@ async fn session_context_window_follows_provider_metadata_then_preferences() {
     assert_eq!(session.model_identity().context_window_tokens, Some(30_400));
 
     let mut override_preferences = TuiPreferences::default();
-    override_preferences.context_window_tokens = Some(100_000);
+    override_preferences
+        .set_context_window_for_model("openai", "gpt-4.1-mini", std::num::NonZeroU64::new(100_000))
+        .expect("set per-model window");
     session
         .apply_preferences(&override_preferences)
         .await

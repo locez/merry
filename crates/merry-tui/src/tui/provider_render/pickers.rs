@@ -121,10 +121,16 @@ pub(in crate::tui) fn render_model_picker(
             base
         };
 
+        let is_deprecated = row.item.card().and_then(|c| c.status)
+            == Some(merry::providers::ModelStatus::Deprecated);
         let id_display = truncate_columns(row.item.id(), id_col);
         let id_width = UnicodeWidthStr::width(id_display.as_str());
         let id_pad = id_col.saturating_sub(id_width);
-        let id_base = base.add_modifier(Modifier::BOLD);
+        let id_base = if is_deprecated {
+            semantic_style(state, SemanticColor::Muted).patch(base)
+        } else {
+            base.add_modifier(Modifier::BOLD)
+        };
         let id_hl = semantic_style(state, SemanticColor::Focus)
             .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
             .patch(base);
@@ -204,14 +210,26 @@ pub(in crate::tui) fn render_model_picker(
         render_scrollbar(frame, state, rows[2], total_rows, list_height, offset, true);
     }
 
+    let selected_summary = visible
+        .get(picker.selected())
+        .and_then(|row| row.item.card())
+        .and_then(format_model_card_summary);
     let (status, status_color) = if picker.is_loading() {
-        ("Refreshing models in background…", SemanticColor::Muted)
+        (
+            "Refreshing models in background…".to_owned(),
+            SemanticColor::Muted,
+        )
     } else if let Some(notice) = picker.notice() {
-        (notice, SemanticColor::Warning)
+        (notice.to_owned(), SemanticColor::Warning)
     } else if let Some(error) = picker.error() {
-        (error, SemanticColor::Error)
+        (error.to_owned(), SemanticColor::Error)
+    } else if let Some(summary) = selected_summary {
+        (
+            truncate_columns(&summary, usize::from(rows[3].width)),
+            SemanticColor::TextSecondary,
+        )
     } else {
-        ("", SemanticColor::Muted)
+        (String::new(), SemanticColor::Muted)
     };
     let hints: &[(&str, &str)] = if multi {
         &[
@@ -376,11 +394,17 @@ pub(in crate::tui) fn render_reasoning_picker(
             Span::styled(dot, dot_style),
         ];
         spans.extend(fuzzy_highlight_spans(
-            row.label,
+            &row.label,
             &row.positions,
             label_base,
             label_hl,
         ));
+        if row.is_model_default {
+            spans.push(Span::styled(
+                "  (default)",
+                semantic_style(state, SemanticColor::Muted).patch(base),
+            ));
+        }
         all_lines.push(pad_spans_to_width(spans, content_width, base));
     }
 
@@ -415,18 +439,25 @@ pub(in crate::tui) fn render_reasoning_picker(
         render_scrollbar(frame, state, rows[2], total_rows, list_height, offset, true);
     }
 
-    let status = picker
-        .error()
-        .unwrap_or("Pick a preset, Default (inherit), or type any custom reasoning effort");
+    let status = if let Some(error) = picker.error() {
+        error
+    } else if picker.is_reasoning_unsupported() {
+        "Model does not advertise reasoning effort (custom value still allowed)"
+    } else {
+        "Pick a preset, Default (inherit), or type any custom reasoning effort"
+    };
+    let status_color = if picker.error().is_some() {
+        SemanticColor::Error
+    } else if picker.is_reasoning_unsupported() {
+        SemanticColor::Warning
+    } else {
+        SemanticColor::Muted
+    };
     frame.render_widget(
         Paragraph::new(vec![
             Line::from(Span::styled(
                 status,
-                if picker.error().is_some() {
-                    semantic_style(state, SemanticColor::Error).patch(surface)
-                } else {
-                    semantic_style(state, SemanticColor::Muted).patch(surface)
-                },
+                semantic_style(state, status_color).patch(surface),
             )),
             action_hint_line(state, &[("Enter", "Apply"), ("Esc", "Close")], surface),
         ])
@@ -520,6 +551,64 @@ pub(crate) fn reasoning_pointer(
     }
     let index = offset + local;
     (index < picker.option_count()).then_some(Ok(index))
+}
+
+fn format_model_card_summary(card: &merry::providers::ModelCard) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(name) = card.display_name.as_deref() {
+        parts.push(name.to_owned());
+    }
+    if let Some(ctx) = card.effective_context_window() {
+        parts.push(format!("{} ctx", format_compact_tokens(ctx.get())));
+    }
+    if let Some(out) = card.max_output_tokens {
+        parts.push(format!("{} out", format_compact_tokens(out.get())));
+    }
+    if let Some(reasoning) = card.reasoning.as_ref()
+        && reasoning.supported
+    {
+        if reasoning.supported_efforts.is_empty() {
+            parts.push("think".to_owned());
+        } else {
+            let list = reasoning
+                .supported_efforts
+                .iter()
+                .map(merry::providers::ReasoningEffort::as_str)
+                .collect::<Vec<_>>()
+                .join("/");
+            parts.push(format!("think:{list}"));
+        }
+    }
+    if card.input_modalities.is_some_and(|m| m.image) {
+        parts.push("vision".to_owned());
+    }
+    if card.supports_tool_call == Some(true) {
+        parts.push("tools".to_owned());
+    }
+    if let Some(cost) = card.cost.as_ref()
+        && let (Some(inp), Some(out)) = (cost.input, cost.output)
+    {
+        parts.push(format!("{}/{} per 1M", inp.format_usd(), out.format_usd()));
+    }
+    if card.status == Some(merry::providers::ModelStatus::Deprecated) {
+        parts.push("deprecated".to_owned());
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+fn format_compact_tokens(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        let m = tokens as f64 / 1_000_000.0;
+        if tokens.is_multiple_of(1_000_000) {
+            format!("{}M", tokens / 1_000_000)
+        } else {
+            format!("{m:.1}M")
+        }
+    } else if tokens >= 1_000 {
+        format!("{}k", tokens / 1_000)
+    } else {
+        tokens.to_string()
+    }
 }
 
 fn model_picker_layout(area: Rect) -> (ModalRects, std::rc::Rc<[Rect]>) {

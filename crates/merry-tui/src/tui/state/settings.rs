@@ -122,9 +122,9 @@ impl TuiState {
     pub(crate) fn begin_settings_inline_edit(&mut self, item: SettingItem) {
         let value = match item {
             SettingItem::ContextWindow => self
-                .preferences
-                .context_window_tokens
-                .map(|tokens| tokens.to_string())
+                .current_provider_and_model()
+                .and_then(|(p, m)| self.preferences.context_window_for_model(&p, &m))
+                .map(|tokens| tokens.get().to_string())
                 .unwrap_or_default(),
             SettingItem::MaxReadingWidth => self
                 .preferences
@@ -147,9 +147,20 @@ impl TuiState {
     }
 
     fn commit_settings_context_window(&mut self, value: String) -> bool {
+        let Some((provider, model)) = self.current_provider_and_model() else {
+            self.set_settings_notice(Some("Select an active provider and model first".to_owned()));
+            return false;
+        };
         match parse_context_window_tokens(&value) {
             Ok(tokens) => {
-                self.preferences.context_window_tokens = Some(tokens);
+                if let Err(error) = self.preferences.set_context_window_for_model(
+                    &provider,
+                    &model,
+                    std::num::NonZeroU64::new(tokens),
+                ) {
+                    self.set_settings_notice(Some(error.to_string()));
+                    return false;
+                }
                 self.set_settings_notice(Some("Applied".to_owned()));
                 true
             }
@@ -420,6 +431,9 @@ impl TuiState {
             SettingItem::ReasoningEffort => self.adjust_reasoning(direction),
             SettingItem::ServiceTier => self.adjust_service_tier(direction),
             SettingItem::ContextWindow => {
+                let Some((provider, model)) = self.current_provider_and_model() else {
+                    return false;
+                };
                 const VALUES: [Option<u64>; 7] = [
                     None,
                     Some(64_000),
@@ -429,10 +443,15 @@ impl TuiState {
                     Some(372_000),
                     Some(1_000_000),
                 ];
-                cycle_slice(
-                    &mut self.preferences.context_window_tokens,
-                    &VALUES,
-                    direction,
+                let mut current = self
+                    .preferences
+                    .context_window_for_model(&provider, &model)
+                    .map(std::num::NonZeroU64::get);
+                cycle_slice(&mut current, &VALUES, direction);
+                let _ = self.preferences.set_context_window_for_model(
+                    &provider,
+                    &model,
+                    current.and_then(std::num::NonZeroU64::new),
                 );
                 true
             }
@@ -574,10 +593,10 @@ impl TuiState {
                 true
             }
             SettingItem::ReasoningEffort => {
-                if let Some(provider) = self.current_provider_alias().map(str::to_owned) {
+                if let Some((provider, model)) = self.current_provider_and_model() {
                     let _ = self
                         .preferences
-                        .set_reasoning_effort_for_provider(&provider, None);
+                        .set_reasoning_effort_for_model(&provider, &model, None);
                 }
                 true
             }
@@ -595,7 +614,11 @@ impl TuiState {
                 true
             }
             SettingItem::ContextWindow => {
-                self.preferences.context_window_tokens = None;
+                if let Some((provider, model)) = self.current_provider_and_model() {
+                    let _ = self
+                        .preferences
+                        .set_context_window_for_model(&provider, &model, None);
+                }
                 true
             }
             SettingItem::AutoCompaction => {
@@ -700,8 +723,13 @@ impl TuiState {
             SettingItem::ActiveModel => {
                 provider.is_some_and(|p| self.preferences.model_for_provider(p).is_some())
             }
-            SettingItem::ReasoningEffort => provider
-                .is_some_and(|p| self.preferences.reasoning_effort_for_provider(p).is_some()),
+            SettingItem::ReasoningEffort => {
+                self.current_provider_and_model().is_some_and(|(p, m)| {
+                    self.preferences
+                        .reasoning_effort_for_model(&p, &m)
+                        .is_some()
+                })
+            }
             SettingItem::ServiceTier => {
                 provider
                     .zip(self.active_tier_spec())
@@ -712,7 +740,9 @@ impl TuiState {
                         })
                     })
             }
-            SettingItem::ContextWindow => self.preferences.context_window_tokens.is_some(),
+            SettingItem::ContextWindow => self
+                .current_provider_and_model()
+                .is_some_and(|(p, m)| self.preferences.context_window_for_model(&p, &m).is_some()),
             SettingItem::AutoCompaction => self.preferences.auto_compaction_enabled.is_some(),
             SettingItem::ContextStrategy => self.preferences.compaction_strategy.is_some(),
             SettingItem::RetainedModelTurns => self.preferences.retained_model_turns.is_some(),
@@ -741,16 +771,50 @@ impl TuiState {
     }
 
     fn adjust_reasoning(&mut self, direction: SettingDirection) -> bool {
-        let Some(provider) = self.current_provider_alias().map(str::to_owned) else {
+        let Some((provider, model)) = self.current_provider_and_model() else {
             return false;
         };
-        let reasoning_effort = roles::cycle_reasoning_preset(
-            self.preferences.reasoning_label_for_provider(&provider),
-            direction,
-        );
-        let _ = self
-            .preferences
-            .set_reasoning_effort_for_provider(&provider, reasoning_effort);
+        let capability = self
+            .active_model_card
+            .as_ref()
+            .and_then(|card| card.reasoning.as_ref());
+        if capability.is_some_and(|r| !r.supported) {
+            if self
+                .preferences
+                .reasoning_label_for_model(&provider, &model)
+                .is_some()
+            {
+                let _ = self
+                    .preferences
+                    .set_reasoning_effort_for_model(&provider, &model, None);
+                return true;
+            }
+            return false;
+        }
+        let card_presets: Option<Vec<&str>> = capability
+            .filter(|r| !r.supported_efforts.is_empty())
+            .map(|r| {
+                r.supported_efforts
+                    .iter()
+                    .map(merry::providers::ReasoningEffort::as_str)
+                    .collect()
+            });
+        let reasoning_effort = match card_presets.as_deref() {
+            Some(presets) => values::cycle_reasoning_from_slice(
+                self.preferences
+                    .reasoning_label_for_model(&provider, &model),
+                presets,
+                direction,
+            ),
+            None => roles::cycle_reasoning_preset(
+                self.preferences
+                    .reasoning_label_for_model(&provider, &model),
+                direction,
+            ),
+        };
+        let _ =
+            self.preferences
+                .set_reasoning_effort_for_model(&provider, &model, reasoning_effort);
         true
     }
 

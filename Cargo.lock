@@ -2303,9 +2303,11 @@ version = "0.1.5"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
+ "flate2",
  "futures-util",
  "libc",
  "merry",
+ "reqwest",
  "schemars",
  "serde",
  "serde_json",

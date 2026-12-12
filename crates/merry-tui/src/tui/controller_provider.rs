@@ -45,6 +45,7 @@ pub(in crate::tui) mod chatgpt_siwc {
 }
 mod discovery;
 mod host_managed;
+pub(in crate::tui) mod model_cards;
 mod pointer;
 use discovery::{
     cancel_model_discovery, open_model_picker, start_form_model_discovery, start_model_discovery,
@@ -253,11 +254,27 @@ pub(super) async fn dispatch_provider_effect(
             Ok(false)
         }
         ControllerEffect::OpenModelPicker(alias) => {
-            open_model_picker(&alias, None, providers, state, background_tasks).await?;
+            open_model_picker(
+                &alias,
+                None,
+                providers,
+                session.model_cards(),
+                state,
+                background_tasks,
+            )
+            .await?;
             Ok(false)
         }
         ControllerEffect::OpenTargetedModelPicker { alias, target } => {
-            open_model_picker(&alias, Some(target), providers, state, background_tasks).await?;
+            open_model_picker(
+                &alias,
+                Some(target),
+                providers,
+                session.model_cards(),
+                state,
+                background_tasks,
+            )
+            .await?;
             Ok(false)
         }
         ControllerEffect::DiscoverFormModels {
@@ -427,7 +444,6 @@ pub(super) async fn dispatch_provider_effect(
                     return Ok(false);
                 }
             };
-            let reasoning_effort = draft.reasoning_effort().cloned();
             if let Err(error) = providers.management.save_provider(draft).await {
                 state.set_provider_overlay_error(error.to_string());
                 return Ok(false);
@@ -443,8 +459,10 @@ pub(super) async fn dispatch_provider_effect(
             preferences
                 .set_model_for_provider(alias.as_str(), Some(model.as_str()))
                 .map_err(unexpected)?;
+            // Provider form saves the provider-level default in `providers.toml`;
+            // clear any stale per-model override so this model inherits it.
             preferences
-                .set_reasoning_effort_for_provider(alias.as_str(), reasoning_effort)
+                .set_reasoning_effort_for_model(alias.as_str(), model.as_str(), None)
                 .map_err(unexpected)?;
             if let Err(error) = apply_preferences_and_sync_model(session, state, &preferences).await
             {
@@ -602,14 +620,14 @@ pub(super) async fn dispatch_provider_effect(
         },
         ControllerEffect::ApplyProviderReasoning {
             alias,
+            model,
             reasoning_effort,
             target,
-            ..
         } => match target {
             ModelPickerTarget::QuickReasoning => {
                 let mut preferences = state.preferences().clone();
                 preferences
-                    .set_reasoning_effort_for_provider(&alias, reasoning_effort)
+                    .set_reasoning_effort_for_model(&alias, &model, reasoning_effort)
                     .map_err(unexpected)?;
                 if let Err(error) =
                     apply_preferences_and_sync_model(session, state, &preferences).await
@@ -629,6 +647,7 @@ pub(super) async fn dispatch_provider_effect(
                 apply_settings_reasoning_effect(
                     reasoning_target,
                     &alias,
+                    &model,
                     reasoning_effort,
                     session,
                     state,
@@ -741,6 +760,7 @@ pub(super) async fn provider_list_items(
 async fn apply_settings_reasoning_effect(
     reasoning_target: crate::tui::provider_selection::ReasoningBindingTarget,
     alias: &str,
+    model: &str,
     reasoning_effort: Option<merry::providers::ReasoningEffort>,
     session: &mut TuiRuntimeSession,
     state: &mut TuiState,
@@ -755,7 +775,7 @@ async fn apply_settings_reasoning_effect(
     );
     let _ = state.restore_settings_after_picker();
     let previous = state.preferences().clone();
-    state.apply_reasoning_binding(&reasoning_target, alias, reasoning_effort);
+    state.apply_reasoning_binding(&reasoning_target, alias, model, reasoning_effort);
     if applies_live {
         let updated = state.preferences().clone();
         if let Err(error) = apply_preferences_and_sync_model(session, state, &updated).await {
@@ -875,8 +895,24 @@ pub(super) async fn apply_chatgpt_setting_patch(
         Patch::DefaultModel(m) => {
             preferences.set_model_for_provider(alias_id.as_str(), m.as_ref().map(|m| m.as_str()))
         }
-        Patch::ReasoningEffort(e) => {
-            preferences.set_reasoning_effort_for_provider(alias_id.as_str(), e)
+        Patch::ReasoningEffort(_) => {
+            // Patching the provider default in `providers.toml`: clear any
+            // stale per-model override on the active model so it inherits the
+            // newly saved provider default instead of elevating it.
+            let active_model = preferences
+                .model_for_provider(alias_id.as_str())
+                .map(str::to_owned)
+                .or_else(|| {
+                    management
+                        .config()
+                        .and_then(|cfg| cfg.provider_profile(alias_id.as_str()).ok())
+                        .and_then(|p| p.default_model().map(|m| m.as_str().to_owned()))
+                });
+            if let Some(model) = active_model {
+                preferences.set_reasoning_effort_for_model(alias_id.as_str(), &model, None)
+            } else {
+                Ok(())
+            }
         }
         Patch::ServiceTier(t) => preferences.set_tier_for_provider(
             alias_id.as_str(),

@@ -272,6 +272,7 @@ pub struct CodingRuntimeInput {
     workspace_review_notes: Vec<String>,
     max_parallel_tool_calls: Option<std::num::NonZeroUsize>,
     context_window_tokens: Option<std::num::NonZeroU64>,
+    catalog_context_window: Option<merry_runtime::CatalogContextWindowHint>,
 }
 
 impl CodingRuntimeInput {
@@ -306,6 +307,7 @@ impl CodingRuntimeInput {
             workspace_review_notes: Vec::new(),
             max_parallel_tool_calls: None,
             context_window_tokens: None,
+            catalog_context_window: None,
         }
     }
 
@@ -359,6 +361,7 @@ impl CodingRuntimeInput {
             workspace_review_notes: Vec::new(),
             max_parallel_tool_calls: None,
             context_window_tokens: None,
+            catalog_context_window: None,
         }
     }
 
@@ -495,6 +498,16 @@ impl CodingRuntimeInput {
     #[must_use]
     pub fn with_context_window_tokens(mut self, tokens: std::num::NonZeroU64) -> Self {
         self.context_window_tokens = Some(tokens);
+        self
+    }
+
+    /// Sets a catalog/registry context-window hint for the primary model.
+    #[must_use]
+    pub fn with_catalog_context_window(
+        mut self,
+        hint: merry_runtime::CatalogContextWindowHint,
+    ) -> Self {
+        self.catalog_context_window = Some(hint);
         self
     }
 }
@@ -643,6 +656,7 @@ impl CodingRuntimeBuilder {
             workspace_review_notes,
             max_parallel_tool_calls,
             context_window_tokens,
+            catalog_context_window,
         } = input;
 
         let policy = CodingRuntimePolicy::try_new(model_roles, permission)?
@@ -688,6 +702,9 @@ impl CodingRuntimeBuilder {
         }
         if let Some(tokens) = context_window_tokens {
             runtime_builder = runtime_builder.context_window_tokens(tokens);
+        }
+        if let Some(hint) = catalog_context_window {
+            runtime_builder = runtime_builder.primary_catalog_context_window(hint);
         }
         if matches!(variant, CodingRuntimeVariant::FullCoding) {
             runtime_builder = runtime_builder.coordinator_plan_tools();

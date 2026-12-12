@@ -45,6 +45,7 @@ pub struct HeadlessCodingRuntimeInput<'a> {
     pub context_compaction: Option<RuntimeRoleProviderConfig>,
     pub approval_review: Option<RuntimeRoleProviderConfig>,
     pub context_window_tokens: Option<std::num::NonZeroU64>,
+    pub catalog_context_window: Option<merry::coding::CatalogContextWindowHint>,
     pub skill_roots: Vec<PathBuf>,
     pub host_path_policy: merry::paths::HostPathPolicy,
     pub subagents: super::CodingSubagentsConfig,
@@ -148,6 +149,7 @@ pub fn build_coding_runtime(
         context_compaction: options.context_compaction,
         approval_review: options.approval_review,
         context_window_tokens: None,
+        catalog_context_window: None,
         skill_roots: options.skill_roots,
         host_path_policy: merry::paths::HostPathPolicy::new(),
         subagents: options.subagents,
@@ -187,6 +189,9 @@ fn build_coding_runtime_input(
     }
     if let Some(tokens) = input.context_window_tokens {
         coding_input = coding_input.with_context_window_tokens(tokens);
+    }
+    if let Some(hint) = input.catalog_context_window {
+        coding_input = coding_input.with_catalog_context_window(hint);
     }
     if let Some(limits) = input.workspace_tool_limits {
         coding_input = coding_input.with_workspace_tool_limits(limits);

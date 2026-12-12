@@ -81,7 +81,20 @@ pub(crate) async fn start_tui_runtime_session_with_config(
         provider_cfg.primary_model().clone()
     });
     let model_label = model.as_str().to_owned();
-    let generation = configured_generation_config(&provider_cfg, preferences);
+    let model_cards = config.model_cards();
+    let resolved_card = model_cards.resolve(
+        model.as_str(),
+        merry_app::model_cards::ModelCardLookupContext {
+            provider_kind: provider_cfg.provider_kind(),
+            base_url: provider_cfg.base_url(),
+            provider_card: None,
+        },
+    );
+    let catalog_hint = resolved_card
+        .as_ref()
+        .and_then(|resolved| resolved.catalog_window_hint());
+    let generation =
+        configured_generation_config(&provider_cfg, &model, preferences, resolved_card.as_ref());
     let context_compaction = configured_role_provider(
         RuntimeModelRole::ContextCompaction,
         &provider_cfg,
@@ -159,9 +172,20 @@ pub(crate) async fn start_tui_runtime_session_with_config(
     let automatic_compaction = automatic_compaction_with_preferences(None, Some(preferences))?;
     let max_parallel_tool_calls =
         max_parallel_tool_calls_with_preferences(None, Some(preferences))?;
-    let context_window_tokens = context_window_tokens_with_preferences(Some(preferences))?;
-    let session_context_window =
-        session_context_window_tokens(provider.as_ref(), &model, preferences);
+    let active_provider_alias = provider_cfg.alias().to_owned();
+    let active_provider_capabilities = provider.capabilities().max_input_tokens();
+    let context_window_tokens = context_window_tokens_with_preferences(
+        Some(preferences),
+        Some(&active_provider_alias),
+        Some(model.as_str()),
+    );
+    let session_context_window = session_context_window_tokens(
+        provider.as_ref(),
+        &model,
+        &active_provider_alias,
+        preferences,
+        catalog_hint,
+    );
 
     let runtime_input = HeadlessCodingRuntimeInput {
         session_id: session_id.as_str(),
@@ -176,6 +200,7 @@ pub(crate) async fn start_tui_runtime_session_with_config(
         context_compaction: context_compaction.clone(),
         approval_review: approval_review.clone(),
         context_window_tokens,
+        catalog_context_window: catalog_hint,
         skill_roots: Vec::new(),
         host_path_policy: direct_host_path_policy.clone(),
         subagents: coding_subagents,
@@ -301,10 +326,81 @@ pub(crate) async fn start_tui_runtime_session_with_config(
         permission_requests,
         pending_permission_reviews: VecDeque::new(),
         siwc_pool: SiwcStorePool::new(),
+        model_cards,
+        xdg_paths: None,
+        active_provider_alias,
+        active_provider_capabilities,
     })
 }
 
 impl TuiRuntimeSession {
+    pub(crate) fn model_cards(&self) -> &Arc<merry_app::model_cards::ModelCardRegistry> {
+        &self.model_cards
+    }
+
+    pub(crate) async fn resolve_card_for(
+        &self,
+        alias: &str,
+        model: &str,
+    ) -> Option<merry_app::model_cards::ResolvedModelCard> {
+        match &self.provider_source {
+            TuiProviderSource::CliConfig(cfg) => {
+                super::helpers::resolve_card_for_config(
+                    &self.model_cards,
+                    self.xdg_paths.as_ref(),
+                    Some(cfg),
+                    alias,
+                    model,
+                )
+                .await
+            }
+            TuiProviderSource::Configured { config, .. } => self.model_cards.resolve(
+                model,
+                merry_app::model_cards::ModelCardLookupContext {
+                    provider_kind: config.provider_kind(),
+                    base_url: config.base_url(),
+                    provider_card: None,
+                },
+            ),
+        }
+    }
+
+    pub(crate) async fn active_model_card(
+        &self,
+    ) -> Option<merry_app::model_cards::ResolvedModelCard> {
+        self.resolve_card_for(&self.active_provider_alias, &self.model_label)
+            .await
+    }
+
+    pub(crate) async fn refresh_active_catalog_context_window(&mut self) -> Result<(), CliError> {
+        let Ok(model) = merry::providers::ModelName::new(&self.model_label) else {
+            return Ok(());
+        };
+        let hint = self
+            .active_model_card()
+            .await
+            .and_then(|resolved| resolved.catalog_window_hint());
+        self.control
+            .update_settings(
+                InteractiveSettingsUpdate::default()
+                    .with_primary_catalog_context_window(model.clone(), hint),
+            )
+            .await
+            .map_err(unexpected)?;
+        let explicit = self
+            .last_applied_preferences
+            .context_window_for_model(&self.active_provider_alias, model.as_str())
+            .map(std::num::NonZeroU64::get);
+        self.context_window_tokens = merry::coding::resolve_effective_context_window_with_hint(
+            explicit,
+            self.active_provider_capabilities,
+            hint,
+            model.as_str(),
+        )
+        .ok();
+        Ok(())
+    }
+
     pub(crate) fn configured_provider(&self) -> Option<Arc<TuiProviderConfig>> {
         match &self.provider_source {
             TuiProviderSource::Configured { config, .. } => Some(Arc::clone(config)),
@@ -353,15 +449,39 @@ impl TuiRuntimeSession {
         let provider = Arc::clone(&bundle.primary.provider);
         let model = bundle.primary.model.clone();
         let retry_policy = bundle.retry_policy.unwrap_or_default();
-        let generation = generation_config_with_preferences(Some(merry_config), preferences)
-            .map_err(unexpected)?;
+        let active_alias =
+            super::helpers::selected_provider_alias_from_config(Some(merry_config), preferences)
+                .map_err(unexpected)?
+                .unwrap_or_else(|| provider.name().as_str().to_owned());
+        let resolved_card = super::helpers::resolve_card_for_config(
+            &self.model_cards,
+            self.xdg_paths.as_ref(),
+            Some(merry_config),
+            &active_alias,
+            model.as_str(),
+        )
+        .await;
+        let catalog_hint = resolved_card
+            .as_ref()
+            .and_then(|resolved| resolved.catalog_window_hint());
+        let generation = generation_config_with_preferences(
+            Some(merry_config),
+            &model,
+            preferences,
+            resolved_card.as_ref(),
+        )
+        .map_err(unexpected)?;
         let mut update = self.build_base_settings_update(
             Some(merry_config),
             preferences,
-            Arc::clone(&provider),
-            model.clone(),
-            retry_policy,
-            &generation,
+            PrimarySettingsInput {
+                provider_alias: &active_alias,
+                provider: Arc::clone(&provider),
+                model: model.clone(),
+                retry_policy,
+                generation: &generation,
+                catalog_hint,
+            },
         )?;
         update = attach_live_role_models(update, &bundle, preferences);
         let effective_sandbox = crate::tui::resolve_effective_sandbox(
@@ -426,7 +546,14 @@ impl TuiRuntimeSession {
         // provider. Record the applied model identity before the
         // process-execution commit so a commit failure cannot leave the session
         // on the previous model.
-        self.record_applied_model_identity(provider.as_ref(), preferences, &model, &generation);
+        self.record_applied_model_identity(
+            provider.as_ref(),
+            &active_alias,
+            preferences,
+            &model,
+            &generation,
+            catalog_hint,
+        );
         if let Some(prepared) = prepared {
             prepared.commit().map_err(CodingRuntimeError::from)?;
         }
@@ -479,10 +606,7 @@ impl TuiRuntimeSession {
         &self,
         merry_config: Option<&MerryConfig>,
         preferences: &TuiPreferences,
-        provider: Arc<dyn merry::providers::ModelProvider>,
-        model: merry::providers::ModelName,
-        retry_policy: merry::providers::ModelRetryPolicy,
-        generation: &GenerationConfig,
+        primary: PrimarySettingsInput<'_>,
     ) -> Result<InteractiveSettingsUpdate, CliError> {
         let subagents = subagents_with_preferences(merry_config, Some(preferences), false)?;
         let automatic_compaction =
@@ -503,15 +627,23 @@ impl TuiRuntimeSession {
         let review_mode =
             permission_review_mode_for(effective_permission_mode, effective_auto_fallback);
 
+        let explicit_window = context_window_tokens_with_preferences(
+            Some(preferences),
+            Some(primary.provider_alias),
+            Some(primary.model.as_str()),
+        );
         Ok(InteractiveSettingsUpdate::default()
-            .with_primary_model(InteractivePrimaryModel::new(provider, model, retry_policy))
-            .with_generation_config(generation.clone())
+            .with_primary_model(
+                InteractivePrimaryModel::new(primary.provider, primary.model, primary.retry_policy)
+                    .with_catalog_context_window(primary.catalog_hint),
+            )
+            .with_generation_config(primary.generation.clone())
             .with_subagents(InteractiveSubagentSettings::new(
                 subagents.is_enabled(),
                 subagents.limits(),
             ))
             .with_automatic_compaction(automatic_compaction)
-            .with_context_window_tokens(context_window_tokens_with_preferences(Some(preferences))?)
+            .with_context_window_tokens(explicit_window)
             .with_max_parallel_tool_calls(max_parallel_tool_calls)
             .with_permission_admission_source(Arc::clone(&self.permission_source)
                 as Arc<dyn merry::permissions::PermissionAdmissionSource>)
@@ -646,18 +778,37 @@ impl TuiRuntimeSession {
     fn record_applied_model_identity(
         &mut self,
         provider: &dyn ModelProvider,
+        provider_alias: &str,
         preferences: &TuiPreferences,
         model: &merry::providers::ModelName,
         generation: &GenerationConfig,
+        catalog_hint: Option<merry::coding::CatalogContextWindowHint>,
     ) {
+        self.active_provider_alias = provider_alias.to_owned();
+        self.active_provider_capabilities = provider.capabilities().max_input_tokens();
         self.model_label = model.as_str().to_owned();
         self.reasoning_effort_label = generation
             .reasoning_effort()
             .map(|effort| effort.as_str().to_owned());
-        self.context_window_tokens = session_context_window_tokens(provider, model, preferences);
+        self.context_window_tokens = session_context_window_tokens(
+            provider,
+            model,
+            provider_alias,
+            preferences,
+            catalog_hint,
+        );
         self.metadata.model = Some(self.model_label.clone());
         self.metadata.reasoning_effort = self.reasoning_effort_label.clone();
     }
+}
+
+struct PrimarySettingsInput<'a> {
+    provider_alias: &'a str,
+    provider: Arc<dyn merry::providers::ModelProvider>,
+    model: merry::providers::ModelName,
+    retry_policy: merry::providers::ModelRetryPolicy,
+    generation: &'a GenerationConfig,
+    catalog_hint: Option<merry::coding::CatalogContextWindowHint>,
 }
 
 async fn apply_configured_preferences(
@@ -670,7 +821,14 @@ async fn apply_configured_preferences(
         configured_primary_provider_with_preferences(provider_cfg, &base_provider, preferences)?;
     let model = configured_primary_model(provider_cfg, preferences)?;
     let retry_policy = provider_cfg.retry_policy().unwrap_or_default();
-    let generation = configured_generation_config(provider_cfg, preferences);
+    let resolved_card = session
+        .resolve_card_for(provider_cfg.alias(), model.as_str())
+        .await;
+    let catalog_hint = resolved_card
+        .as_ref()
+        .and_then(|resolved| resolved.catalog_window_hint());
+    let generation =
+        configured_generation_config(provider_cfg, &model, preferences, resolved_card.as_ref());
     let context_compaction = configured_role_provider(
         RuntimeModelRole::ContextCompaction,
         provider_cfg,
@@ -689,10 +847,14 @@ async fn apply_configured_preferences(
     let mut update = session.build_base_settings_update(
         None,
         preferences,
-        Arc::clone(&provider),
-        model.clone(),
-        retry_policy,
-        &generation,
+        PrimarySettingsInput {
+            provider_alias: provider_cfg.alias(),
+            provider: Arc::clone(&provider),
+            model: model.clone(),
+            retry_policy,
+            generation: &generation,
+            catalog_hint,
+        },
     )?;
 
     update = attach_role_models_with_preferences(
@@ -785,7 +947,14 @@ async fn apply_configured_preferences(
     // `update_settings` is the runtime apply point for the model and provider.
     // Record the applied model identity before the process-execution commit so
     // a commit failure cannot leave the session on the previous model.
-    session.record_applied_model_identity(provider.as_ref(), preferences, &model, &generation);
+    session.record_applied_model_identity(
+        provider.as_ref(),
+        provider_cfg.alias(),
+        preferences,
+        &model,
+        &generation,
+        catalog_hint,
+    );
     if let Some(prepared) = prepared {
         prepared.commit().map_err(CodingRuntimeError::from)?;
     }

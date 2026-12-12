@@ -14,6 +14,7 @@ pub mod cli_error;
 pub mod coding;
 pub mod config;
 pub mod mcp_tools;
+pub mod model_cards;
 pub mod permission_prompt;
 pub mod preferences;
 pub mod program_resume;

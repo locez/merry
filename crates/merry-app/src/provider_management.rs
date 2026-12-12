@@ -1,3 +1,8 @@
+mod cache;
+
+use cache::now_unix_ms;
+pub use cache::{load_cached_provider_model_card, load_cached_provider_model_card_async};
+
 use crate::{
     cli_error::{CliError, usage_error},
     config::{
@@ -9,26 +14,13 @@ use crate::{
     provider_config::{SiwcStorePool, materialized_provider_from_config},
 };
 use merry::providers::{
-    AnthropicProvider, AnthropicProviderConfig, ModelCatalog, ModelCatalogEntry, ModelCatalogError,
+    AnthropicProvider, AnthropicProviderConfig, ModelCatalog, ModelCatalogError,
     ModelCatalogProvider, ModelName, OpenAiProtocol, OpenAiProvider, OpenAiProviderConfig,
     ProviderHeaders, ReasoningEffort,
 };
-use serde::{Deserialize, Serialize};
-use std::{
-    fmt, io,
-    path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{fmt, io, path::PathBuf, sync::Arc, time::Duration};
 use thiserror::Error;
-use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
-
-const MODEL_CACHE_VERSION: u32 = 1;
-static CACHE_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub struct ProviderDraft {
     display_name: String,
@@ -703,137 +695,6 @@ impl ProviderManagementService {
         let catalog = provider.list_models(cancellation_token).await?;
         self.save_model_cache(alias, &catalog).await?;
         Ok(catalog)
-    }
-
-    pub async fn load_model_cache(
-        &self,
-        alias: &ProviderAlias,
-    ) -> Result<Option<ModelCatalog>, ProviderManagementError> {
-        Ok(self
-            .load_model_cache_entry(alias)
-            .await?
-            .map(|entry| entry.catalog))
-    }
-
-    /// Loads the cached model catalog and its fetch timestamp for `alias`.
-    pub async fn load_model_cache_entry(
-        &self,
-        alias: &ProviderAlias,
-    ) -> Result<Option<CachedModelCatalog>, ProviderManagementError> {
-        let path = self.model_cache_path(alias);
-        let text = match tokio::fs::read_to_string(&path).await {
-            Ok(text) => text,
-            Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(source) => return Err(cache_io("read", &path, source)),
-        };
-        let document = serde_json::from_str::<ModelCacheDocument>(&text).map_err(|source| {
-            ProviderManagementError::CacheParse {
-                path: path.clone(),
-                source,
-            }
-        })?;
-        if document.version != MODEL_CACHE_VERSION {
-            return Err(ProviderManagementError::Invalid(format!(
-                "model cache version {} is unsupported; expected {MODEL_CACHE_VERSION}",
-                document.version
-            )));
-        }
-        let mut models = Vec::with_capacity(document.models.len());
-        for model in document.models {
-            let id = ModelName::new(&model.id)
-                .map_err(|error| ProviderManagementError::Invalid(error.to_string()))?;
-            models.push(ModelCatalogEntry::new(id, model.owner.as_deref())?);
-        }
-        Ok(Some(CachedModelCatalog {
-            catalog: ModelCatalog::from_ordered(models),
-            fetched_at_unix_ms: document.fetched_at_unix_ms,
-        }))
-    }
-
-    pub async fn save_model_cache(
-        &self,
-        alias: &ProviderAlias,
-        catalog: &ModelCatalog,
-    ) -> Result<(), ProviderManagementError> {
-        let directory = self.paths.model_catalog_cache_dir();
-        tokio::fs::create_dir_all(&directory)
-            .await
-            .map_err(|source| cache_io("create directory for", &directory, source))?;
-        let document = ModelCacheDocument {
-            version: MODEL_CACHE_VERSION,
-            fetched_at_unix_ms: now_unix_ms(),
-            models: catalog
-                .models()
-                .iter()
-                .map(|model| ModelCacheEntry {
-                    id: model.id().as_str().to_owned(),
-                    owner: model.owner().map(str::to_owned),
-                })
-                .collect(),
-        };
-        let bytes = serde_json::to_vec_pretty(&document)?;
-        let path = self.model_cache_path(alias);
-        let temp_path = directory.join(format!(
-            ".{}.json.tmp-{}-{}",
-            alias.as_str(),
-            std::process::id(),
-            CACHE_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        let mut file = tokio::fs::File::create(&temp_path)
-            .await
-            .map_err(|source| cache_io("create temporary", &temp_path, source))?;
-        file.write_all(&bytes)
-            .await
-            .map_err(|source| cache_io("write temporary", &temp_path, source))?;
-        file.write_all(b"\n")
-            .await
-            .map_err(|source| cache_io("write temporary", &temp_path, source))?;
-        file.sync_all()
-            .await
-            .map_err(|source| cache_io("sync temporary", &temp_path, source))?;
-        drop(file);
-        if let Err(source) = tokio::fs::rename(&temp_path, &path).await {
-            let _ = tokio::fs::remove_file(&temp_path).await;
-            return Err(cache_io("replace", &path, source));
-        }
-        Ok(())
-    }
-
-    fn model_cache_path(&self, alias: &ProviderAlias) -> PathBuf {
-        self.paths
-            .model_catalog_cache_dir()
-            .join(format!("{}.json", alias.as_str()))
-    }
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ModelCacheDocument {
-    version: u32,
-    fetched_at_unix_ms: u128,
-    models: Vec<ModelCacheEntry>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ModelCacheEntry {
-    id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    owner: Option<String>,
-}
-
-fn now_unix_ms() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-}
-
-fn cache_io(operation: &'static str, path: &Path, source: io::Error) -> ProviderManagementError {
-    ProviderManagementError::Io {
-        operation,
-        path: path.to_path_buf(),
-        source,
     }
 }
 

@@ -164,6 +164,7 @@ async fn interactive_settings_update_changes_context_window_at_request_boundary(
     let provider = RecordingProvider::new_with_steps(vec![
         vec![Ok(completed_text_event_with_usage("first"))],
         vec![Ok(completed_text_event_with_usage("second"))],
+        vec![Ok(completed_text_event_with_usage("third"))],
     ]);
     let runtime = Runtime::builder(session_id("interactive-update-context-window"))
         .model_provider(Arc::new(provider), model_name())
@@ -208,6 +209,41 @@ async fn interactive_settings_update_changes_context_window_at_request_boundary(
     assert_eq!(
         configured_context.source,
         merry_core::ContextWindowSource::ExplicitConfig
+    );
+
+    control
+        .update_settings(
+            InteractiveSettingsUpdate::default().with_primary_catalog_context_window(
+                ModelName::new("fake/other").expect("valid model"),
+                Some(merry_runtime::CatalogContextWindowHint::ModelRegistry(
+                    NonZeroU64::new(999_000).expect("nz"),
+                )),
+            ),
+        )
+        .await
+        .expect("mismatched model hint ignored");
+    control
+        .update_settings(
+            InteractiveSettingsUpdate::default()
+                .with_context_window_tokens(None)
+                .with_primary_catalog_context_window(
+                    model_name(),
+                    Some(merry_runtime::CatalogContextWindowHint::ModelRegistry(
+                        NonZeroU64::new(512_000).expect("nz"),
+                    )),
+                ),
+        )
+        .await
+        .expect("matching model hint accepted");
+    input.submit("third").await.expect("third queued");
+    wait_for_interactive_waiting(&mut stream).await;
+
+    let catalog = runtime.usage().await.expect("catalog usage");
+    let catalog_context = catalog.context.expect("catalog context");
+    assert_eq!(catalog_context.resolved_model_window_tokens, 512_000);
+    assert_eq!(
+        catalog_context.source,
+        merry_core::ContextWindowSource::BundledCatalog
     );
 }
 

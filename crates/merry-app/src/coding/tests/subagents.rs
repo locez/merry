@@ -655,6 +655,7 @@ async fn subagent_emits_journal_events_rolls_up_usage_persists_and_resumes_with_
         context_compaction: None,
         approval_review: None,
         context_window_tokens: None,
+        catalog_context_window: None,
         skill_roots: Vec::new(),
         subagents: CodingSubagentsConfig::enabled(
             SubagentConfig::new(2, 1)
@@ -937,6 +938,7 @@ async fn child_permission_request_carries_subagent_actor_attribution() {
             context_compaction: None,
             approval_review: None,
             context_window_tokens: None,
+            catalog_context_window: None,
             skill_roots: Vec::new(),
             subagents: CodingSubagentsConfig::enabled(
                 SubagentConfig::new(2, 1)
@@ -1138,6 +1140,7 @@ async fn subagent_inherits_parent_session_review_guidance_for_ai_reviewer() {
                 .expect("valid role config"),
             ),
             context_window_tokens: None,
+            catalog_context_window: None,
             skill_roots: Vec::new(),
             subagents: CodingSubagentsConfig::enabled(
                 SubagentConfig::new(2, 1)

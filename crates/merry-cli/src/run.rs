@@ -441,6 +441,10 @@ async fn run_with_status(
     let session_store = FileSessionStore::default_store().map_err(unexpected)?;
     ensure_new_session_available(&session, &session_store).await?;
 
+    let model_cards = merry_app::model_cards::ModelCardRegistry::load_from_xdg(
+        &paths,
+        &merry_app::model_cards::effective_sync_url(),
+    );
     let ResolvedRuntimeSelection {
         bundle:
             RuntimeProviderBundle {
@@ -451,6 +455,7 @@ async fn run_with_status(
             },
         generation,
         context_window_tokens,
+        catalog_context_window,
         automatic_compaction,
         history_retention,
         max_parallel_tool_calls,
@@ -463,6 +468,8 @@ async fn run_with_status(
         (!args.no_preferences).then_some(&preferences),
         &env_provider,
         &args.provider_overrides.to_runtime_overrides(),
+        Some(&model_cards),
+        Some(&paths),
         usage_error,
     )?;
 
@@ -522,6 +529,7 @@ async fn run_with_status(
         context_compaction,
         approval_review,
         context_window_tokens,
+        catalog_context_window,
         skill_roots: merry_config
             .map(MerryConfig::skill_roots)
             .transpose()

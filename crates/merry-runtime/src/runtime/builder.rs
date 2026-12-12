@@ -297,6 +297,14 @@ impl RuntimeBuilder {
         self
     }
 
+    /// Sets a catalog/registry context-window hint on the primary model config.
+    #[must_use]
+    pub fn primary_catalog_context_window(mut self, hint: crate::CatalogContextWindowHint) -> Self {
+        self.model_configs
+            .set_catalog_context_window(RuntimeModelRole::Primary, Some(hint));
+        self
+    }
+
     /// Sets an explicit context-window override in tokens for budget and compaction calculations.
     #[must_use]
     pub fn context_window_tokens(mut self, tokens: NonZeroU64) -> Self {

@@ -139,14 +139,14 @@ pub(super) async fn dispatch_host_managed_provider_effect(
         },
         ControllerEffect::ApplyProviderReasoning {
             alias,
+            model,
             reasoning_effort,
             target,
-            ..
         } => match target {
             ModelPickerTarget::QuickReasoning => {
                 let mut preferences = state.preferences().clone();
                 preferences
-                    .set_reasoning_effort_for_provider(&alias, reasoning_effort)
+                    .set_reasoning_effort_for_model(&alias, &model, reasoning_effort)
                     .map_err(unexpected)?;
                 if let Err(error) =
                     apply_preferences_and_sync_model(session, state, &preferences).await
@@ -166,6 +166,7 @@ pub(super) async fn dispatch_host_managed_provider_effect(
                 apply_settings_reasoning_effect(
                     reasoning_target,
                     &alias,
+                    &model,
                     reasoning_effort,
                     session,
                     state,

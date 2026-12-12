@@ -36,6 +36,9 @@ pub(super) struct ControllerServices<'a> {
     pub(super) archive_segment_tx: &'a mpsc::Sender<ArchiveSegmentCompletion>,
     pub(super) compaction_tx: &'a mpsc::Sender<CompactionCompletion>,
     pub(super) open_url_tx: &'a mpsc::Sender<OpenUrlCompletion>,
+    pub(super) model_cards_sync: Option<&'a merry_app::model_cards::ModelCardsSyncService>,
+    pub(super) model_cards_refresh_tx:
+        &'a mpsc::Sender<crate::tui::controller_provider::model_cards::ModelCardsRefreshCompletion>,
     pub(super) session_picker_tx: &'a mpsc::Sender<SessionPickerAsyncEvent>,
     pub(super) session_picker_search_generation: &'a mut u64,
     pub(super) allow_cross_workspace_resume: bool,
@@ -64,6 +67,8 @@ pub(super) async fn dispatch_effect(
         archive_segment_tx,
         compaction_tx,
         open_url_tx,
+        model_cards_sync,
+        model_cards_refresh_tx,
         session_picker_tx,
         session_picker_search_generation,
         allow_cross_workspace_resume,
@@ -77,6 +82,12 @@ pub(super) async fn dispatch_effect(
         return Ok(None);
     }
     if crate::tui::controller_provider::is_provider_effect(&effect) {
+        if matches!(effect, ControllerEffect::RefreshModels(_)) {
+            crate::tui::controller_provider::model_cards::start_conditional_model_cards_refresh(
+                model_cards_sync.cloned(),
+                background_tasks,
+            );
+        }
         let should_quit = crate::tui::controller_provider::dispatch_provider_effect(
             effect,
             session,
@@ -90,6 +101,14 @@ pub(super) async fn dispatch_effect(
     }
     match effect {
         ControllerEffect::None => Ok(None),
+        ControllerEffect::RefreshModelCards => {
+            crate::tui::controller_provider::model_cards::start_manual_model_cards_refresh(
+                model_cards_sync.cloned(),
+                model_cards_refresh_tx.clone(),
+                background_tasks,
+            );
+            Ok(None)
+        }
         ControllerEffect::LoadCommandOutput(call_id) => {
             let runtime = session.handle().clone();
             let sender = command_output_tx.clone();
@@ -706,6 +725,7 @@ pub(in crate::tui) async fn apply_preferences_and_sync_model(
 ) -> Result<ApplyPreferencesOutcome, CliError> {
     let result = session.apply_preferences(preferences).await;
     state.set_model(session.model_identity());
+    state.set_active_model_card(session.active_model_card().await);
     result
 }
 
@@ -786,4 +806,18 @@ pub(super) fn start_clipboard_image_read(
             })
             .await;
     });
+}
+
+pub(super) async fn drain_background_tasks(tasks: &mut JoinSet<()>) -> Result<(), CliError> {
+    let mut first_error = None;
+    while let Some(result) = tasks.join_next().await {
+        if let Err(error) = result {
+            tracing::warn!(error = %error, "TUI background task failed");
+            first_error.get_or_insert_with(|| unexpected(error));
+        }
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }

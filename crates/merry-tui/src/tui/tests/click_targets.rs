@@ -302,6 +302,7 @@ fn provider_and_model_and_reasoning_rows_activate_on_click() {
         "alias".to_owned(),
         "picked-model".to_owned(),
         Some("high"),
+        None,
         ModelPickerTarget::QuickReasoning,
     ));
     let buffer = draw(&mut state, size);

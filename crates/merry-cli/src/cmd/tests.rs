@@ -125,6 +125,8 @@ async fn command_generation_runtime_is_read_only_workspace_only() {
         automatic_compaction: merry::CompactionConfig::disabled(),
         retry_policy: None,
         context_compaction: None,
+        context_window_tokens: None,
+        catalog_context_window: None,
         skill_roots: Vec::new(),
         host_path_policy: merry::paths::HostPathPolicy::new(),
     })
@@ -185,6 +187,8 @@ async fn generate_command_plan_reads_structured_final_output() {
         automatic_compaction: merry::CompactionConfig::disabled(),
         retry_policy: None,
         context_compaction: None,
+        context_window_tokens: None,
+        catalog_context_window: None,
         skill_roots: Vec::new(),
         host_path_policy: merry::paths::HostPathPolicy::new(),
     })
@@ -249,6 +253,8 @@ async fn cmd_check_command_tool_reports_path_availability() {
         automatic_compaction: merry::CompactionConfig::disabled(),
         retry_policy: None,
         context_compaction: None,
+        context_window_tokens: None,
+        catalog_context_window: None,
         skill_roots: Vec::new(),
         host_path_policy: merry::paths::HostPathPolicy::new(),
     })

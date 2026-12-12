@@ -41,14 +41,16 @@ api_key_file = "managed/secrets/compat.key"
     .expect("config should parse")
     .expect("config should exist");
     let mut preferences = TuiPreferences::default();
+    let model = merry::providers::ModelName::new("gpt-test").unwrap();
     preferences
-        .set_reasoning_effort_for_provider(
+        .set_reasoning_effort_for_model(
             "compat",
+            "gpt-test",
             Some(merry::providers::ReasoningEffort::new("high").unwrap()),
         )
         .expect("reasoning preference should be valid");
 
-    let generation = generation_config_with_preferences(Some(&config), &preferences)
+    let generation = generation_config_with_preferences(Some(&config), &model, &preferences, None)
         .expect("generation config should build");
 
     assert_eq!(
@@ -89,9 +91,11 @@ api_key_file = "managed/secrets/alt.key"
     .expect("config should exist");
     let mut preferences = TuiPreferences::default();
     preferences.provider = Some("alt".to_owned());
+    let alt_model = merry::providers::ModelName::new("alt-model").unwrap();
 
-    let generation = generation_config_with_preferences(Some(&config), &preferences)
-        .expect("generation config should build");
+    let generation =
+        generation_config_with_preferences(Some(&config), &alt_model, &preferences, None)
+            .expect("generation config should build");
 
     assert_eq!(
         generation.reasoning_effort().map(|effort| effort.as_str()),
@@ -231,6 +235,7 @@ async fn test_tui_runtime_session(
             context_compaction: None,
             approval_review: None,
             context_window_tokens: None,
+            catalog_context_window: None,
             skill_roots: Vec::new(),
             host_path_policy: merry::paths::HostPathPolicy::new(),
             subagents: CodingSubagentsConfig::default(),
@@ -313,6 +318,10 @@ async fn test_tui_runtime_session(
         permission_requests,
         pending_permission_reviews: VecDeque::new(),
         siwc_pool: SiwcStorePool::new(),
+        model_cards: Arc::new(merry_app::model_cards::ModelCardRegistry::empty()),
+        xdg_paths: None,
+        active_provider_alias: "test".to_owned(),
+        active_provider_capabilities: None,
     }
 }
 
@@ -632,6 +641,7 @@ async fn live_sandbox_update_switches_between_workspace_and_host_without_restart
             context_compaction: None,
             approval_review: None,
             context_window_tokens: None,
+            catalog_context_window: None,
             skill_roots: Vec::new(),
             host_path_policy: merry::paths::HostPathPolicy::new(),
             subagents: CodingSubagentsConfig::default(),

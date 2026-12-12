@@ -305,6 +305,7 @@ pub(super) fn request_context_budget(
         capabilities,
         request,
         context_window_override,
+        None,
         token_estimate_scale,
         crate::AUTO_COMPACT_THRESHOLD_PERCENT,
     )
@@ -314,12 +315,14 @@ pub(super) fn request_context_budget_with_threshold(
     capabilities: &merry_llm::ModelCapabilities,
     request: &merry_llm::ModelRequest,
     context_window_override: Option<u64>,
+    catalog_hint: Option<crate::CatalogContextWindowHint>,
     token_estimate_scale: TokenEstimateScale,
     compaction_threshold_percent: u8,
 ) -> Result<RequestContextBudget, crate::ContextError> {
     let window = resolve_model_context_window(
         context_window_override,
         capabilities.max_input_tokens(),
+        catalog_hint,
         request.model().as_str(),
     )?;
     let output_reserve_tokens = request

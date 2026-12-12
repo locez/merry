@@ -216,6 +216,10 @@ impl XdgPaths {
         self.cache_dir.join("model-catalogs")
     }
 
+    pub fn model_cards_cache_file(&self) -> PathBuf {
+        self.cache_dir.join("model-cards.json")
+    }
+
     pub fn update_check_file(&self) -> PathBuf {
         self.cache_dir.join("update-check.json")
     }

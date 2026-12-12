@@ -1,6 +1,6 @@
 //! Provider-neutral model discovery contracts.
 
-use crate::ModelName;
+use crate::{ModelCard, ModelName};
 use std::{future::Future, pin::Pin};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
@@ -13,13 +13,25 @@ const MAX_DIAGNOSTIC_CHARS: usize = 512;
 pub struct ModelCatalogEntry {
     id: ModelName,
     owner: Option<String>,
+    card: Option<ModelCard>,
 }
 
 impl ModelCatalogEntry {
     /// Creates a validated model catalog entry.
     pub fn new(id: ModelName, owner: Option<&str>) -> Result<Self, ModelCatalogError> {
         let owner = owner.map(validate_owner).transpose()?;
-        Ok(Self { id, owner })
+        Ok(Self {
+            id,
+            owner,
+            card: None,
+        })
+    }
+
+    /// Attaches optional provider-supplied model card metadata.
+    #[must_use]
+    pub fn with_card(mut self, card: Option<ModelCard>) -> Self {
+        self.card = card.filter(|value| !value.is_empty());
+        self
     }
 
     /// Returns the provider model identifier.
@@ -32,6 +44,12 @@ impl ModelCatalogEntry {
     #[must_use]
     pub fn owner(&self) -> Option<&str> {
         self.owner.as_deref()
+    }
+
+    /// Returns optional provider-supplied model card metadata.
+    #[must_use]
+    pub fn card(&self) -> Option<&ModelCard> {
+        self.card.as_ref()
     }
 }
 
@@ -169,7 +187,7 @@ pub fn bundled_model_context_window(model: &str) -> Option<u64> {
         return Some(1_047_576);
     }
     if base.starts_with("gpt-5") {
-        return Some(400_000);
+        return Some(272_000);
     }
     if base.starts_with("gpt-4o") || base.starts_with("gpt-4-turbo") {
         return Some(128_000);

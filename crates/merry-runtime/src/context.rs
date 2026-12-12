@@ -15,9 +15,9 @@ mod projection;
 
 pub(crate) use budget::resolve_model_context_window;
 pub use budget::{
-    AUTO_COMPACT_THRESHOLD_PERCENT, CheckpointDecision, ContextBudget, ResolvedContextWindow,
-    bundled_model_context_window, decide_checkpoint, resolve_context_window,
-    resolve_effective_context_window,
+    AUTO_COMPACT_THRESHOLD_PERCENT, CatalogContextWindowHint, CheckpointDecision, ContextBudget,
+    ResolvedContextWindow, bundled_model_context_window, decide_checkpoint, resolve_context_window,
+    resolve_effective_context_window, resolve_effective_context_window_with_hint,
 };
 pub use input::{
     CompactedCheckpoint, CompactedCheckpointSummary, ContextEntry, ContextSummary, ProjectRules,

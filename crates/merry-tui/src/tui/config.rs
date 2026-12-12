@@ -555,6 +555,15 @@ impl TuiProviderConfig {
     }
 
     #[must_use]
+    pub fn base_url(&self) -> Option<&str> {
+        match &self.primary_spec {
+            TuiPrimaryProviderSpec::Custom(_) => None,
+            TuiPrimaryProviderSpec::OpenAi(config) => Some(config.base_url()),
+            TuiPrimaryProviderSpec::Anthropic(config) => Some(config.base_url()),
+        }
+    }
+
+    #[must_use]
     pub fn openai_protocol(&self) -> Option<OpenAiProtocol> {
         match &self.primary_spec {
             TuiPrimaryProviderSpec::OpenAi(config) if !config.is_chatgpt_plan() => {
@@ -660,6 +669,7 @@ pub struct TuiConfig {
     permission_mode: PermissionMode,
     auto_fallback: AutoFallback,
     skip_workspace_trust: bool,
+    model_cards: Arc<merry_app::model_cards::ModelCardRegistry>,
 }
 
 impl TuiConfig {
@@ -687,7 +697,24 @@ impl TuiConfig {
             permission_mode: PermissionMode::default(),
             auto_fallback: AutoFallback::default(),
             skip_workspace_trust: true,
+            model_cards: Arc::new(merry_app::model_cards::ModelCardRegistry::empty()),
         }
+    }
+
+    /// Injects an explicit in-memory model-card registry for embedded hosts
+    /// without touching desktop XDG paths or process environment variables.
+    #[must_use]
+    pub fn with_model_card_registry(
+        mut self,
+        registry: Arc<merry_app::model_cards::ModelCardRegistry>,
+    ) -> Self {
+        self.model_cards = registry;
+        self
+    }
+
+    #[must_use]
+    pub fn model_cards(&self) -> Arc<merry_app::model_cards::ModelCardRegistry> {
+        Arc::clone(&self.model_cards)
     }
 
     /// Overrides the durable memory root independently of `state_dir`.

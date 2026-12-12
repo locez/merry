@@ -650,6 +650,7 @@ fn model_selection_applies_in_one_step_without_forcing_reasoning_modal() {
         "opencode".to_owned(),
         "model-a".to_owned(),
         Some("high"),
+        None,
         crate::tui::provider_overlay::ModelPickerTarget::QuickReasoning,
     ));
 

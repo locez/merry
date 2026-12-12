@@ -5,6 +5,7 @@ pub mod capability;
 pub mod content;
 pub mod error;
 pub mod event;
+pub mod model_card;
 pub mod model_catalog;
 pub mod output_progress;
 pub mod provider;
@@ -25,6 +26,9 @@ pub use content::{ModelContent, ModelContentPart, ModelImage};
 pub use error::{ModelError, ProviderErrorKind};
 pub use event::ModelEvent;
 pub use merry_core::{HttpProxyPolicy, ProxyUrl, ProxyUrlError};
+pub use model_card::{
+    ModelCard, ModelCost, ModelModalities, ModelStatus, ReasoningCapability, TokenCostMicros,
+};
 pub use model_catalog::{
     ModelCatalog, ModelCatalogEntry, ModelCatalogError, ModelCatalogErrorKind, ModelCatalogFuture,
     ModelCatalogProvider, bundled_model_context_window,

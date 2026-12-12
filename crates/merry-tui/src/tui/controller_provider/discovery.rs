@@ -30,6 +30,7 @@ pub(super) async fn open_model_picker(
     alias: &str,
     settings_target: Option<ModelPickerTarget>,
     mut providers: ManagedProviders<'_>,
+    model_cards: &merry_app::model_cards::ModelCardRegistry,
     state: &mut TuiState,
     background_tasks: &mut JoinSet<()>,
 ) -> Result<(), CliError> {
@@ -85,12 +86,22 @@ pub(super) async fn open_model_picker(
                 let cached = entry
                     .map(|e| model_list_items(e.catalog))
                     .unwrap_or_default();
-                let seeded = seed_model_items(
+                let mut seeded = seed_model_items(
                     cached,
                     &[
                         state.preferences().model_for_provider(p_alias),
                         p.default_model().map(|m| m.as_str()),
                     ],
+                );
+                let base_url = config
+                    .provider_by_alias(p_alias)
+                    .ok()
+                    .and_then(|eff| eff.base_url().map(str::to_owned));
+                super::model_cards::enrich_model_items(
+                    &mut seeded,
+                    model_cards,
+                    Some(p.kind()),
+                    base_url.as_deref(),
                 );
                 for item in seeded {
                     all_models.push(item.with_provider(p_alias, p_display));
@@ -129,12 +140,22 @@ pub(super) async fn open_model_picker(
     let cached = entry
         .map(|e| model_list_items(e.catalog))
         .unwrap_or_default();
-    let initial_models = seed_model_items(
+    let mut initial_models = seed_model_items(
         cached,
         &[
             state.preferences().model_for_provider(alias_id.as_str()),
             profile.default_model().map(|model| model.as_str()),
         ],
+    );
+    let base_url = config
+        .provider_by_alias(alias_id.as_str())
+        .ok()
+        .and_then(|eff| eff.base_url().map(str::to_owned));
+    super::model_cards::enrich_model_items(
+        &mut initial_models,
+        model_cards,
+        Some(profile.kind()),
+        base_url.as_deref(),
     );
     let active_model = state
         .preferences()
@@ -436,6 +457,9 @@ pub(in crate::tui) fn model_list_items(
     catalog
         .into_models()
         .into_iter()
-        .map(|model| ModelListItem::new(model.id().as_str(), model.owner()))
+        .map(|model| {
+            let card = model.card().cloned();
+            ModelListItem::new(model.id().as_str(), model.owner()).with_card(card)
+        })
         .collect()
 }

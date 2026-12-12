@@ -4,6 +4,7 @@
 //! provider step uses only the primary role; review roles are stored for later
 //! gates without affecting provider-visible request shapes.
 
+use crate::CatalogContextWindowHint;
 use merry_llm::{ModelName, ModelProvider, ModelRetryPolicy, ReasoningEffort};
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -38,6 +39,7 @@ pub(crate) struct ModelProviderConfig {
     retry_policy: ModelRetryPolicy,
     explicit_retry_policy: bool,
     reasoning_effort: Option<ReasoningEffort>,
+    catalog_context_window: Option<CatalogContextWindowHint>,
 }
 
 impl ModelProviderConfig {
@@ -52,6 +54,7 @@ impl ModelProviderConfig {
             retry_policy,
             explicit_retry_policy: false,
             reasoning_effort: None,
+            catalog_context_window: None,
         }
     }
 
@@ -65,6 +68,14 @@ impl ModelProviderConfig {
         reasoning_effort: Option<ReasoningEffort>,
     ) -> Self {
         self.reasoning_effort = reasoning_effort;
+        self
+    }
+
+    pub(crate) fn with_catalog_context_window(
+        mut self,
+        catalog_context_window: Option<CatalogContextWindowHint>,
+    ) -> Self {
+        self.catalog_context_window = catalog_context_window;
         self
     }
 
@@ -86,6 +97,17 @@ impl ModelProviderConfig {
 
     pub(crate) fn reasoning_effort(&self) -> Option<&ReasoningEffort> {
         self.reasoning_effort.as_ref()
+    }
+
+    pub(crate) fn catalog_context_window(&self) -> Option<CatalogContextWindowHint> {
+        self.catalog_context_window
+    }
+
+    pub(crate) fn set_catalog_context_window(
+        &mut self,
+        catalog_context_window: Option<CatalogContextWindowHint>,
+    ) {
+        self.catalog_context_window = catalog_context_window;
     }
 
     pub(crate) fn set_retry_policy(&mut self, retry_policy: ModelRetryPolicy) {
@@ -158,6 +180,16 @@ impl RuntimeModelConfigs {
             if !config.has_explicit_retry_policy() {
                 config.set_retry_policy(retry_policy);
             }
+        }
+    }
+
+    pub(crate) fn set_catalog_context_window(
+        &mut self,
+        role: RuntimeModelRole,
+        hint: Option<CatalogContextWindowHint>,
+    ) {
+        if let Some(config) = self.configs.get_mut(&role) {
+            config.set_catalog_context_window(hint);
         }
     }
 

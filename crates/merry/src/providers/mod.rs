@@ -12,13 +12,14 @@ use std::sync::Arc;
 pub use anthropic::{AnthropicProviderBuildError, AnthropicProviderBuilder, anthropic};
 pub use merry_llm::{
     AuthTokenError, BearerTokenFuture, BearerTokenProvider, BearerTokenRefresh, FinishReason,
-    GenerationConfig, HttpProxyPolicy, MAX_EXTRA_BODY_DEPTH, ModelCapabilities, ModelCatalog,
-    ModelCatalogEntry, ModelCatalogError, ModelCatalogErrorKind, ModelCatalogFuture,
-    ModelCatalogProvider, ModelError, ModelEvent, ModelEventStream, ModelMessageRole, ModelName,
-    ModelOutput, ModelProvider, ModelProviderFuture, ModelRequest, ModelResponse, ModelRetryPolicy,
-    ModelRetryPolicyError, ModelStreamContext, ModelToolCall, ModelToolCallId, ProviderExtraBody,
-    ProviderExtraBodyError, ProviderHeaders, ProviderHeadersError, ProviderTierSpec, ProxyUrl,
-    ProxyUrlError, ReasoningEffort, ToolArguments,
+    GenerationConfig, HttpProxyPolicy, MAX_EXTRA_BODY_DEPTH, ModelCapabilities, ModelCard,
+    ModelCatalog, ModelCatalogEntry, ModelCatalogError, ModelCatalogErrorKind, ModelCatalogFuture,
+    ModelCatalogProvider, ModelCost, ModelError, ModelEvent, ModelEventStream, ModelMessageRole,
+    ModelModalities, ModelName, ModelOutput, ModelProvider, ModelProviderFuture, ModelRequest,
+    ModelResponse, ModelRetryPolicy, ModelRetryPolicyError, ModelStatus, ModelStreamContext,
+    ModelToolCall, ModelToolCallId, ProviderExtraBody, ProviderExtraBodyError, ProviderHeaders,
+    ProviderHeadersError, ProviderTierSpec, ProxyUrl, ProxyUrlError, ReasoningCapability,
+    ReasoningEffort, TokenCostMicros, ToolArguments, bundled_model_context_window,
 };
 #[cfg(feature = "anthropic")]
 pub use merry_provider_anthropic::{

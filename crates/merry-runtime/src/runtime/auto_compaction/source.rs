@@ -72,6 +72,7 @@ pub(super) async fn manual_compaction_budget(
         config.provider().capabilities(),
         &request,
         context_window_override,
+        config.catalog_context_window(),
         inner
             .session
             .lock()

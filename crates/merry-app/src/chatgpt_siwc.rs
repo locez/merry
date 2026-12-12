@@ -681,7 +681,12 @@ impl ChatGptSiwcLoginSession {
         if !has_config_default {
             let prefs_store = TuiPreferencesStore::new(self.xdg_paths.tui_preferences_file());
             let mut prefs: TuiPreferences = prefs_store
-                .load_with_default_provider(None)
+                .load_with_defaults(None, |provider_alias| {
+                    loaded_cfg
+                        .as_ref()
+                        .and_then(|cfg| cfg.provider_profile(provider_alias).ok())
+                        .and_then(|profile| profile.default_model().map(|m| m.as_str().to_owned()))
+                })
                 .await
                 .unwrap_or_default();
             if prefs.provider.is_none() {

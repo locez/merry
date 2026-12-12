@@ -5,6 +5,7 @@
 use crate::{
     ModelCatalogErrorKind, ModelError, ModelEvent, ModelOutputProgress, ProviderErrorKind,
 };
+use serde::Deserialize;
 use serde_json::Value;
 use std::{
     collections::VecDeque,
@@ -20,7 +21,19 @@ pub const MAX_PROVIDER_ERROR_BODY_BYTES: usize = 8 * 1024;
 
 /// Maximum number of bytes accepted for a single model-catalog HTTP response
 /// body.
-pub const MAX_MODEL_CATALOG_BODY_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_MODEL_CATALOG_BODY_BYTES: usize = 8 * 1024 * 1024;
+
+/// Lossy optional field deserializer: returns `Ok(None)` when the field is
+/// missing, null, or fails to deserialize into `T`, so non-standard optional
+/// metadata never breaks model discovery or registry parsing.
+pub fn deserialize_lossy_opt<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let raw = Option::<Value>::deserialize(deserializer)?;
+    Ok(raw.and_then(|value| serde_json::from_value::<T>(value).ok()))
+}
 
 /// Maximum number of entries accepted from a provider model catalog.
 pub const MAX_MODEL_CATALOG_ENTRIES: usize = 10_000;

@@ -436,6 +436,7 @@ fn settings_role_bindings_reuse_model_picker_and_configure_subagent_roles() {
     state.apply_reasoning_binding(
         &ReasoningBindingTarget::Compaction,
         "compat",
+        "gpt-5",
         Some(
             merry::providers::ReasoningEffort::new("high").expect("preset effort should validate"),
         ),

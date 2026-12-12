@@ -340,16 +340,46 @@ impl TuiState {
         alias: String,
         model: String,
         initial: Option<&str>,
+        capability: Option<&merry::providers::ReasoningCapability>,
         target: ModelPickerTarget,
     ) -> bool {
         let is_quick = matches!(target, ModelPickerTarget::QuickReasoning);
-        let picker = ReasoningPickerOverlay::new(alias, model, target).with_initial_value(initial);
+        let mut picker = ReasoningPickerOverlay::new(alias, model, target);
+        if let Some(cap) = capability {
+            picker.apply_capability(Some(cap));
+        }
+        let picker = picker.with_initial_value(initial);
         if is_quick {
             self.open_root_overlay(Overlay::ReasoningPicker(picker));
         } else {
             self.push_overlay(Overlay::ReasoningPicker(picker));
         }
         true
+    }
+
+    pub(crate) fn open_reasoning_picker_target(&self, force: bool) -> Option<(String, String)> {
+        match self.overlays.stack.last()? {
+            Overlay::ReasoningPicker(picker) if force || picker.needs_capability_resolution() => {
+                Some((picker.alias().to_owned(), picker.model().to_owned()))
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn set_open_reasoning_picker_capability(
+        &mut self,
+        capability: Option<&merry::providers::ReasoningCapability>,
+    ) {
+        if let Some(Overlay::ReasoningPicker(picker)) = self.overlays.stack.last_mut() {
+            picker.apply_capability(capability);
+        }
+    }
+
+    pub(crate) fn open_model_picker_mut(&mut self) -> Option<&mut ModelPickerOverlay> {
+        match self.overlays.stack.last_mut()? {
+            Overlay::ModelPicker(picker) => Some(picker),
+            _ => None,
+        }
     }
 
     pub(crate) fn provider_form_discovery_request(
@@ -635,10 +665,10 @@ impl TuiState {
         }
 
         // Sub-item 2: Thinking / reasoning effort presets (one-Enter live switch).
-        if let Some(active_alias) = self.active_or_first_provider_alias() {
+        if let Some((active_alias, active_model)) = self.current_provider_and_model() {
             let active_effort = self
                 .preferences
-                .reasoning_effort_for_provider(&active_alias)
+                .reasoning_effort_for_model(&active_alias, &active_model)
                 .map(merry::providers::ReasoningEffort::as_str);
             entries.push(PaletteEntry {
                 group: "Thinking".to_owned(),
@@ -653,7 +683,25 @@ impl TuiState {
                 is_active: active_effort.is_none(),
                 show_when_empty: false,
             });
-            for preset in REASONING_EFFORT_PRESETS {
+            let card_efforts: Option<Vec<&str>> = self
+                .active_model_card
+                .as_ref()
+                .and_then(|card| card.reasoning.as_ref())
+                .map(|r| {
+                    if !r.supported {
+                        Vec::new()
+                    } else if !r.supported_efforts.is_empty() {
+                        r.supported_efforts
+                            .iter()
+                            .map(merry::providers::ReasoningEffort::as_str)
+                            .collect()
+                    } else {
+                        REASONING_EFFORT_PRESETS.to_vec()
+                    }
+                });
+            let presets: Vec<&str> =
+                card_efforts.unwrap_or_else(|| REASONING_EFFORT_PRESETS.to_vec());
+            for preset in presets {
                 let is_active = active_effort == Some(preset);
                 entries.push(PaletteEntry {
                     group: "Thinking".to_owned(),
