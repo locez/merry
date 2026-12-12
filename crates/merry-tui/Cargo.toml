@@ -36,9 +36,9 @@ web = ["dep:merry-web"]
 [dependencies]
 crossterm = { workspace = true, features = ["osc52"] }
 futures-util.workspace = true
-merry = { path = "../merry", version = "0.1.5", default-features = false, features = ["openai-compatible", "anthropic", "mcp"] }
-merry-app = { path = "../merry-app", version = "0.1.5", default-features = false }
-merry-web = { path = "../merry-web", version = "0.1.5", optional = true }
+merry = { path = "../merry", version = "0.1.6", default-features = false, features = ["openai-compatible", "anthropic", "mcp"] }
+merry-app = { path = "../merry-app", version = "0.1.6", default-features = false }
+merry-web = { path = "../merry-web", version = "0.1.6", optional = true }
 pulldown-cmark.workspace = true
 # Paragraph::line_count keeps wrapped timeline viewport offsets exact.
 ratatui = { workspace = true, features = ["unstable-rendered-line-info"] }
@@ -58,7 +58,7 @@ arboard.workspace = true
 image.workspace = true
 
 [dev-dependencies]
-merry-app = { path = "../merry-app", version = "0.1.5", default-features = false, features = ["test-utils"] }
+merry-app = { path = "../merry-app", version = "0.1.6", default-features = false, features = ["test-utils"] }
 schemars.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
