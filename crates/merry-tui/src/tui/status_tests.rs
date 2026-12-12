@@ -180,14 +180,18 @@ fn narrow_header_prefers_fish_abbreviated_workspace_over_center_truncation() {
 }
 
 #[test]
-fn wide_header_keeps_the_full_workspace_path() {
+fn wide_header_keeps_the_home_collapsed_workspace_path() {
     assert_eq!(
         workspace_segment_text(
             80,
             Path::new("/home/alice/WorkSpace/merry"),
             "gpt-5.6-sol xhigh"
         ),
-        "/home/alice/WorkSpace/merry"
+        "~/WorkSpace/merry"
+    );
+    assert_eq!(
+        workspace_segment_text(80, Path::new("/opt/work/merry"), "gpt-5.6-sol xhigh"),
+        "/opt/work/merry"
     );
 }
 

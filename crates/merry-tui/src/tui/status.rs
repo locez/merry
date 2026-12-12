@@ -137,7 +137,7 @@ pub(crate) fn build_header_layout(inputs: HeaderInputs<'_>, width: u16) -> Heade
         .collect();
 
     let workspace_labels = want_workspace.then(|| {
-        let raw = workspace.display().to_string();
+        let raw = collapse_home(workspace, home).display().to_string();
         // The fish-style abbreviated form is the compact fallback on narrow
         // widths; reserve room for it before the model claims the rest.
         let abbrev = abbreviate_workspace(workspace, home);
@@ -628,9 +628,9 @@ fn context_window_source_label(source: ContextWindowSource) -> &'static str {
     }
 }
 
-/// Chooses the most specific workspace label that fits `budget`: the full
-/// path when it fits, otherwise the fish-style abbreviated form, otherwise
-/// the abbreviated form center-truncated.
+/// Chooses the most specific workspace label that fits `budget`: the
+/// home-collapsed full path when it fits, otherwise the fish-style abbreviated
+/// form, otherwise the abbreviated form center-truncated.
 fn fit_workspace(raw: &str, abbreviated: &str, budget: usize) -> String {
     if display_width(raw) <= budget {
         return raw.to_owned();
@@ -641,6 +641,13 @@ fn fit_workspace(raw: &str, abbreviated: &str, budget: usize) -> String {
     compact_middle(abbreviated, budget)
 }
 
+/// Collapses a non-root `home` prefix on `workspace` to `~`.
+fn collapse_home(workspace: &Path, home: Option<&Path>) -> std::path::PathBuf {
+    home.filter(|home| home.parent().is_some())
+        .and_then(|home| workspace.strip_prefix(home).ok())
+        .map_or_else(|| workspace.to_path_buf(), |rest| Path::new("~").join(rest))
+}
+
 /// Renders a fish-style compact display form of `workspace`: a non-root home
 /// directory collapses to `~`, every directory component except the last
 /// collapses to its first character (hidden components keep their leading dots
@@ -648,10 +655,7 @@ fn fit_workspace(raw: &str, abbreviated: &str, budget: usize) -> String {
 /// With home `/home/alice`: `/home/alice/WorkSpace/merry` -> `~/W/merry`,
 /// `/usr/local/share` -> `/u/l/share`.
 pub(crate) fn abbreviate_workspace(workspace: &Path, home: Option<&Path>) -> String {
-    let path = home
-        .filter(|home| home.parent().is_some())
-        .and_then(|home| workspace.strip_prefix(home).ok())
-        .map_or_else(|| workspace.to_path_buf(), |rest| Path::new("~").join(rest));
+    let path = collapse_home(workspace, home);
 
     let components: Vec<_> = path.components().collect();
     let last_normal = components
