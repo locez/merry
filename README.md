@@ -96,6 +96,7 @@ What started as a personal terminal agent grew into a **runtime-first Rust archi
 | Agent | Version | Idle RSS | Peak RSS (`VmHWM`) | vs. Merry |
 | --- | --- | ---: | ---: | ---: |
 | **Merry** | `0.1.1` | **23.4 MiB** | **23.4 MiB** | **1.0×** |
+| Pi | `1.10.0` | 113.6 MiB | 116.7 MiB | 4.9× |
 | Grok CLI | `1.0.89` | 114.1 MiB | 114.1 MiB | 4.9× |
 | Codex CLI | `0.171.0` | 125.9 MiB | 125.9 MiB | 5.4× |
 | Claude Code | `2.1.330` | 126.5 MiB | 137.2 MiB | 5.4× |
@@ -104,7 +105,7 @@ What started as a personal terminal agent grew into a **runtime-first Rust archi
 | OpenCode CLI | `2.3.0` | 514.6 MiB | 703.7 MiB | 22.0× |
 | DeepSeek Harness (server + Chrome) | `0.2.2-rc.5` | 789.9 MiB* | — | 33.8× |
 
-<sub>Measured on Linux `x86_64` by cold-starting each agent in a 120×40 PTY inside the same repository directory with zero prompts sent, reading total process-tree `VmRSS` / `VmHWM` from `/proc` after settling (8s). Numbers vary with OS, version, plugins, and active sessions. Claude Code was measured at its initial workspace trust screen. DeepSeek Harness (`dsh web`) excludes the `npx` wrapper; `*` adds headless Chrome's deduplicated `PSS` (334.0 MiB across all browser processes; renderer processes alone: 178.3 MiB `PSS`) to the connected `dsh` server (455.9 MiB `VmRSS`) to avoid double-counting shared browser pages.</sub>
+<sub>Measured on Linux `x86_64` by cold-starting each agent in a 120×40 PTY inside the same repository directory with zero prompts sent, reading total process-tree `VmRSS` / `VmHWM` from `/proc` after settling (8s). Numbers vary with OS, version, plugins, and active sessions. Claude Code was measured at its initial workspace trust screen; Pi was launched with `--approve` to enter the full interactive TUI past its initial folder-trust prompt. DeepSeek Harness (`dsh web`) excludes the `npx` wrapper; `*` adds headless Chrome's deduplicated `PSS` (334.0 MiB across all browser processes; renderer processes alone: 178.3 MiB `PSS`) to the connected `dsh` server (455.9 MiB `VmRSS`) to avoid double-counting shared browser pages.</sub>
 
 </details>
 
