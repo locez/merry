@@ -1,8 +1,9 @@
 //! Asynchronous event producer for the runtime-owned agent loop.
 
 use super::hook_step::{
-    AfterStepHookAction, BeforeStepHookAction, StepHookContext, handle_stream_wave_outcome,
-    publish_stream_events, run_after_model_step_hook, run_before_model_step_hook,
+    AfterStepHookAction, BeforeStepHookAction, StepHookContext, StreamCompactionSink,
+    handle_stream_wave_outcome, publish_stream_events, run_after_model_step_hook,
+    run_before_model_step_hook, run_hook_force_compaction,
 };
 use super::{
     AgentLoopBlockedReason, AgentLoopConfig, AgentLoopError, AgentLoopResult, AgentLoopStatus,
@@ -165,40 +166,61 @@ pub(crate) async fn run_agent_loop_stream_producer(
             resolution_epoch: &hook_resolution_epoch,
             sequence: &mut hook_sequence,
         };
-        let (step_generation_config, compaction_user_context) = match run_before_model_step_hook(
-            &before_ctx,
-            &mut input,
-            generation_config.clone(),
-            Some(&mut hook_bridge),
-        )
-        .await
-        {
-            Ok(BeforeStepHookAction::Proceed {
-                generation_config,
-                compaction_user_context,
-            }) => (generation_config, compaction_user_context),
-            Ok(BeforeStepHookAction::Finish {
-                status,
-                final_output,
-            }) => {
-                return Ok(finish_agent_loop_result(
-                    &runtime,
+        let (step_generation_config, compaction_user_context, force_compact) =
+            match run_before_model_step_hook(
+                &before_ctx,
+                &mut input,
+                generation_config.clone(),
+                Some(&mut hook_bridge),
+            )
+            .await
+            {
+                Ok(BeforeStepHookAction::Proceed {
+                    generation_config,
+                    compaction_user_context,
+                    force_compact,
+                }) => (generation_config, compaction_user_context, force_compact),
+                Ok(BeforeStepHookAction::Finish {
                     status,
-                    events,
-                    model_turns_run,
                     final_output,
-                )
-                .await);
-            }
-            Err(source) => {
-                return Err(agent_loop_stream_error_with_source(
-                    &runtime,
-                    model_turns_run,
-                    &events,
-                    source,
-                ));
-            }
-        };
+                }) => {
+                    return Ok(finish_agent_loop_result(
+                        &runtime,
+                        status,
+                        events,
+                        model_turns_run,
+                        final_output,
+                    )
+                    .await);
+                }
+                Err(source) => {
+                    return Err(agent_loop_stream_error_with_source(
+                        &runtime,
+                        model_turns_run,
+                        &events,
+                        source,
+                    ));
+                }
+            };
+        if force_compact
+            && let Err(source) = run_hook_force_compaction(
+                &before_ctx,
+                compaction_user_context.clone(),
+                &mut events,
+                Some(StreamCompactionSink {
+                    projector: &mut projector,
+                    sender: &sender,
+                }),
+            )
+            .await
+        {
+            return Err(agent_loop_stream_error_with_source(
+                &runtime,
+                model_turns_run,
+                &events,
+                source,
+            ));
+        }
 
         let step_context = build_step_context(
             loop_token.clone(),

@@ -63,11 +63,12 @@ impl InteractiveProducer {
             )
             .await
         };
-        let (step_generation_config, compaction_user_context) = match before_action {
+        let (step_generation_config, compaction_user_context, force_compact) = match before_action {
             Ok(BeforeStepHookAction::Proceed {
                 generation_config,
                 compaction_user_context,
-            }) => (generation_config, compaction_user_context),
+                force_compact,
+            }) => (generation_config, compaction_user_context, force_compact),
             Ok(BeforeStepHookAction::Finish { status, .. }) => {
                 self.phase_token = None;
                 if matches!(status, AgentLoopStatus::Cancelled { .. }) {
@@ -86,6 +87,29 @@ impl InteractiveProducer {
         if !self.send_state(InteractiveRunState::RunningModel).await {
             self.phase_token = None;
             return None;
+        }
+
+        if force_compact {
+            let Some(result) = self
+                .execute_compaction(None, compaction_user_context.clone(), &phase_token)
+                .await
+            else {
+                self.phase_token = None;
+                return None;
+            };
+            if let Err(source) = result {
+                self.phase_token = None;
+                if self.loop_token.is_cancelled() {
+                    return None;
+                }
+                if self.interrupted || phase_token.is_cancelled() {
+                    self.interrupted = true;
+                    self.hook_stopped_turn = true;
+                    return Some(Vec::new());
+                }
+                self.remember_terminal_error(InteractiveError::Runtime { source });
+                return None;
+            }
         }
 
         let step_context = build_step_context(

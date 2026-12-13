@@ -37,10 +37,12 @@ pub(crate) struct StepHookContext<'a> {
 /// Outcome of evaluating `before_model_step` hooks for one model step.
 pub(crate) enum BeforeStepHookAction {
     /// Proceed with the model step using the (possibly updated) generation
-    /// config and optional dynamic compaction focus context.
+    /// config, optional dynamic compaction focus context, and whether a hook
+    /// requested pre-step compaction.
     Proceed {
         generation_config: GenerationConfig,
         compaction_user_context: Option<String>,
+        force_compact: bool,
     },
     /// Terminate the loop cleanly (`StoppedByHook` or `Cancelled`).
     Finish {
@@ -49,8 +51,14 @@ pub(crate) enum BeforeStepHookAction {
     },
 }
 
+/// Live stream sink for publishing compaction journal events during `force_compact`.
+pub(crate) struct StreamCompactionSink<'a> {
+    pub(crate) projector: &'a mut RuntimeEventProjector,
+    pub(crate) sender: &'a mpsc::Sender<AgentRunMessage>,
+}
+
 /// Evaluates `before_model_step` hooks and applies steering notes, ephemeral
-/// blocks, generation overrides, and `force_compact` in place.
+/// blocks, and generation overrides in place.
 pub(crate) async fn run_before_model_step_hook(
     ctx: &StepHookContext<'_>,
     input: &mut StepInput,
@@ -62,6 +70,7 @@ pub(crate) async fn run_before_model_step_hook(
         return Ok(BeforeStepHookAction::Proceed {
             generation_config: step_generation_config,
             compaction_user_context: None,
+            force_compact: false,
         });
     }
 
@@ -103,18 +112,10 @@ pub(crate) async fn run_before_model_step_hook(
             if !ephemeral_blocks.is_empty() {
                 input.append_hook_ephemeral_blocks(ephemeral_blocks);
             }
-            if force_compact {
-                let _ = runtime
-                    .compact_context_for_hook_with_active_permit(
-                        compaction_user_context.clone(),
-                        ctx.loop_token.clone(),
-                        ctx.loop_permit,
-                    )
-                    .await?;
-            }
             Ok(BeforeStepHookAction::Proceed {
                 generation_config: effective_gen,
                 compaction_user_context,
+                force_compact,
             })
         }
         BeforeModelDecision::StopTurn {
@@ -128,6 +129,65 @@ pub(crate) async fn run_before_model_step_hook(
             final_output,
         }),
     }
+}
+
+/// Runs hook-requested `force_compact`, recording and emitting
+/// `CompactionStarted` live once compaction begins and `CompactionCompleted`
+/// only after durable checkpoint installation succeeds.
+pub(crate) async fn run_hook_force_compaction(
+    ctx: &StepHookContext<'_>,
+    user_context: Option<String>,
+    events: &mut Vec<RuntimeJournalEvent>,
+    mut stream: Option<StreamCompactionSink<'_>>,
+) -> Result<(), RuntimeError> {
+    let (started_tx, mut started_rx) = tokio::sync::oneshot::channel();
+    let compact_fut = ctx.runtime.compact_context_with_active_permit(
+        None,
+        user_context,
+        ctx.loop_token.clone(),
+        ctx.loop_permit.clone(),
+        started_tx,
+    );
+    tokio::pin!(compact_fut);
+
+    let mut started_emitted = false;
+    let result = loop {
+        tokio::select! {
+            result = &mut compact_fut => break result,
+            started = &mut started_rx, if !started_emitted => {
+                started_emitted = true;
+                if started.is_ok() {
+                    let event = ctx.runtime.record_compaction_started().await;
+                    emit_compaction_event(ctx.runtime, events, stream.as_mut(), event).await?;
+                }
+            }
+        }
+    };
+
+    if !started_emitted && started_rx.try_recv().is_ok() {
+        let event = ctx.runtime.record_compaction_started().await;
+        emit_compaction_event(ctx.runtime, events, stream.as_mut(), event).await?;
+    }
+
+    if let Some(outcome) = result? {
+        let event = ctx.runtime.record_compaction_completed(&outcome).await;
+        emit_compaction_event(ctx.runtime, events, stream.as_mut(), event).await?;
+    }
+    Ok(())
+}
+
+async fn emit_compaction_event(
+    runtime: &Runtime,
+    events: &mut Vec<RuntimeJournalEvent>,
+    stream: Option<&mut StreamCompactionSink<'_>>,
+    event: RuntimeJournalEvent,
+) -> Result<(), RuntimeError> {
+    if let Some(sink) = stream {
+        publish_journal_event(runtime, sink.projector, sink.sender, events, event).await?;
+    } else {
+        events.push(event);
+    }
+    Ok(())
 }
 
 /// Outcome of evaluating `after_model_step` hooks for one model step.

@@ -139,6 +139,7 @@ impl ModelProvider for ScriptedModelProvider {
 pub(crate) struct BlockingModelProvider {
     name: ProviderName,
     capabilities: ModelCapabilities,
+    response_text: String,
     started_tx: Arc<Mutex<Option<oneshot::Sender<()>>>>,
     release_rx: Arc<AsyncMutex<Option<oneshot::Receiver<()>>>>,
 }
@@ -149,9 +150,20 @@ impl BlockingModelProvider {
             name: ProviderName::new("agent-loop-blocking-provider").expect("valid provider name"),
             capabilities: ModelCapabilities::new(true, true, false, true, None, None)
                 .expect("valid capabilities"),
+            response_text: "released".to_owned(),
             started_tx: Arc::new(Mutex::new(Some(started_tx))),
             release_rx: Arc::new(AsyncMutex::new(Some(release_rx))),
         }
+    }
+
+    pub(crate) fn with_capabilities(mut self, capabilities: ModelCapabilities) -> Self {
+        self.capabilities = capabilities;
+        self
+    }
+
+    pub(crate) fn with_response_text(mut self, response_text: impl Into<String>) -> Self {
+        self.response_text = response_text.into();
+        self
     }
 }
 
@@ -193,8 +205,9 @@ impl ModelProvider for BlockingModelProvider {
                 .await
                 .expect("test should release the blocking provider");
 
-            let event_stream: ModelEventStream =
-                Box::pin(stream::iter([Ok(completed_text_event("released"))]));
+            let event_stream: ModelEventStream = Box::pin(stream::iter([Ok(
+                completed_text_event(&self.response_text),
+            )]));
             Ok(event_stream)
         })
     }

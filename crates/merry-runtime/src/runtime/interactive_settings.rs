@@ -1,10 +1,7 @@
 //! Live interactive settings updates and hook-facing runtime helpers.
 
-use super::{Runtime, auto_compaction, state};
-use crate::{
-    CompactionConfig, CompactionOutcome, RuntimeError, events::ActiveStepPermit,
-    model_config::ModelProviderConfig,
-};
+use super::{Runtime, state};
+use crate::{CompactionConfig, RuntimeError, model_config::ModelProviderConfig};
 use merry_llm::ModelName;
 use std::{num::NonZeroU64, sync::Arc};
 
@@ -154,23 +151,5 @@ impl Runtime {
         call: &merry_core::PendingToolCall,
     ) -> Option<Result<(), crate::tool_input_validation::ToolInputValidationError>> {
         self.inner.tools.registry.validate_tool_input(call)
-    }
-
-    pub(crate) async fn compact_context_for_hook_with_active_permit(
-        &self,
-        user_context: Option<String>,
-        cancellation_token: tokio_util::sync::CancellationToken,
-        active_permit: &ActiveStepPermit,
-    ) -> Result<Option<CompactionOutcome>, RuntimeError> {
-        let policy = self.inner.models.automatic_compaction.read().await.policy();
-        auto_compaction::compact_context_once_inner(
-            &self.inner,
-            policy,
-            user_context,
-            cancellation_token,
-            active_permit.clone(),
-            None,
-        )
-        .await
     }
 }

@@ -3,11 +3,16 @@ use crate::support::{
     runtime::{session_id, wait_for_interactive_waiting},
 };
 use merry_core::{InteractiveRunState, RuntimeEvent};
+use merry_llm::ModelName;
 use merry_runtime::{
-    AgentLoopConfig, FileSessionStore, InteractiveError, Runtime, SessionTranscriptItem,
-    StepContext,
+    AgentLoopConfig, BeforeModelDecision, CitationCompactionPolicy, CompactionConfig,
+    FileSessionStore, HookRegistry, InteractiveError, Runtime, RuntimeModelRole,
+    SessionTranscriptItem, StepContext,
 };
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use tokio::{
     sync::oneshot,
     time::{Duration, timeout},
@@ -431,4 +436,125 @@ async fn interactive_run_request_cancel_closes_while_waiting_for_input() {
     .await
     .expect("idle request_cancel must not deadlock");
     assert!(saw_closed, "expected RuntimeEvent::Closed after cancel");
+}
+
+#[tokio::test]
+async fn interactive_before_model_force_compact_emits_live_compaction_events_in_order() {
+    let force_flag = Arc::new(AtomicBool::new(false));
+    let hook_flag = Arc::clone(&force_flag);
+    let hooks = HookRegistry::new().before_model_step(move |_| {
+        let force = hook_flag.load(Ordering::SeqCst);
+        async move {
+            BeforeModelDecision::Continue {
+                generation_override: None,
+                dynamic_steering_note: None,
+                force_compact: force,
+                ephemeral_blocks: Vec::new(),
+                compaction_user_context: None,
+            }
+        }
+    });
+    let (compactor_started_tx, compactor_started_rx) = oneshot::channel();
+    let (compactor_release_tx, compactor_release_rx) = oneshot::channel();
+    let compactor = BlockingFirstProvider::new(compactor_started_tx, compactor_release_rx);
+    let policy = CitationCompactionPolicy::new(None, None, 1).expect("valid policy");
+    let runtime = Runtime::builder(session_id("interactive-hook-force-compact"))
+        .model_provider(Arc::new(RecordingProvider::new()), model_name())
+        .model_provider_for_role(
+            RuntimeModelRole::ContextCompaction,
+            Arc::new(compactor),
+            ModelName::new("fake/compactor").expect("valid model"),
+        )
+        .automatic_compaction(CompactionConfig::enabled(policy))
+        .hooks(Arc::new(hooks))
+        .build()
+        .expect("runtime builds");
+
+    let run = runtime
+        .start_interactive_agent_run(
+            StepContext::new(CancellationToken::new()),
+            AgentLoopConfig::default(),
+        )
+        .expect("interactive run starts");
+    let (mut stream, input, control) = run.split();
+    let _ = stream
+        .next_event()
+        .await
+        .expect("stream error")
+        .expect("initial waiting state");
+
+    input.submit("turn one").await.expect("turn one queued");
+    wait_for_interactive_waiting(&mut stream).await;
+    input.submit("turn two").await.expect("turn two queued");
+    wait_for_interactive_waiting(&mut stream).await;
+
+    force_flag.store(true, Ordering::SeqCst);
+    input.submit("turn three").await.expect("turn three queued");
+
+    // Wait for compactor to block in flight, then verify RunningModel -> CompactionStarted live.
+    compactor_started_rx
+        .await
+        .expect("compactor request started");
+    let mut turn_events = Vec::new();
+    while let Some(event) = stream.next_event().await.expect("stream error") {
+        let is_started = matches!(event, RuntimeEvent::CompactionStarted { .. });
+        turn_events.push(event);
+        if is_started {
+            break;
+        }
+    }
+
+    compactor_release_tx
+        .send(())
+        .expect("release gated compactor");
+    while let Some(event) = stream.next_event().await.expect("stream error") {
+        let is_waiting = matches!(
+            event,
+            RuntimeEvent::InteractiveRunStateChanged {
+                state: InteractiveRunState::WaitingForInput
+            }
+        );
+        turn_events.push(event);
+        if is_waiting {
+            break;
+        }
+    }
+
+    let running_idx = turn_events
+        .iter()
+        .position(|ev| {
+            matches!(
+                ev,
+                RuntimeEvent::InteractiveRunStateChanged {
+                    state: InteractiveRunState::RunningModel
+                }
+            )
+        })
+        .expect("RunningModel emitted");
+    let started_idx = turn_events
+        .iter()
+        .position(|ev| matches!(ev, RuntimeEvent::CompactionStarted { .. }))
+        .expect("CompactionStarted emitted");
+    let completed_idx = turn_events
+        .iter()
+        .position(|ev| match ev {
+            RuntimeEvent::CompactionCompleted {
+                checkpoint_id,
+                covered_history_item_count,
+                ..
+            } => !checkpoint_id.is_empty() && *covered_history_item_count > 0,
+            _ => false,
+        })
+        .expect("CompactionCompleted emitted with checkpoint and history count");
+    let step_idx = turn_events
+        .iter()
+        .position(|ev| matches!(ev, RuntimeEvent::StepStarted { .. }))
+        .expect("StepStarted emitted");
+    assert!(running_idx < started_idx && started_idx < completed_idx && completed_idx < step_idx);
+
+    control.close().await.expect("interactive run closes");
+    stream
+        .wait_until_closed()
+        .await
+        .expect("interactive stream should close");
 }

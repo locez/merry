@@ -3,7 +3,7 @@
 use super::hook_step::{
     AfterStepHookAction, BeforeStepHookAction, DriverPreHookOutcome, StepHookContext,
     handle_driver_post_tool_outcome, run_after_model_step_hook, run_before_model_step_hook,
-    run_driver_pre_tool_hooks,
+    run_driver_pre_tool_hooks, run_hook_force_compaction,
 };
 use super::producer::{
     AgentLoopStreamProducer, AgentLoopStreamProducerInput, run_agent_loop_stream_producer,
@@ -99,7 +99,7 @@ impl Runtime {
                 loop_token: &loop_token,
                 loop_permit: &loop_permit,
             };
-            let (step_generation_config, compaction_user_context) =
+            let (step_generation_config, compaction_user_context, force_compact) =
                 match run_before_model_step_hook(
                     &before_ctx,
                     &mut input,
@@ -111,7 +111,8 @@ impl Runtime {
                     Ok(BeforeStepHookAction::Proceed {
                         generation_config,
                         compaction_user_context,
-                    }) => (generation_config, compaction_user_context),
+                        force_compact,
+                    }) => (generation_config, compaction_user_context, force_compact),
                     Ok(BeforeStepHookAction::Finish {
                         status,
                         final_output,
@@ -138,6 +139,18 @@ impl Runtime {
                         return Err(AgentLoopError::new(events, source));
                     }
                 };
+            if force_compact
+                && let Err(source) = run_hook_force_compaction(
+                    &before_ctx,
+                    compaction_user_context.clone(),
+                    &mut events,
+                    None,
+                )
+                .await
+            {
+                trace_loop_error(self.session_id().as_str(), model_turns_run, &source);
+                return Err(AgentLoopError::new(events, source));
+            }
             tracing::info!(
                 event = "runtime.step.start",
                 session_id = self.session_id().as_str(),

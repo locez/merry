@@ -919,7 +919,7 @@ impl Runtime {
         .await
     }
 
-    pub(crate) async fn record_manual_compaction_started(&self) -> merry_core::RuntimeJournalEvent {
+    pub(crate) async fn record_compaction_started(&self) -> merry_core::RuntimeJournalEvent {
         let event = {
             let mut session = self.inner.session.lock().await;
             session.record_compaction_started()
@@ -930,7 +930,7 @@ impl Runtime {
         event
     }
 
-    pub(crate) async fn record_manual_compaction_completed(
+    pub(crate) async fn record_compaction_completed(
         &self,
         outcome: &CompactionOutcome,
     ) -> merry_core::RuntimeJournalEvent {

@@ -6,18 +6,24 @@ import asyncio
 
 import pytest
 from _support import compaction_agent
+from test_provider_extensions import capture_provider_request
 
 import merry
 from merry import (
     Anthropic,
+    BeforeModelDecision,
+    BeforeModelStepContext,
     CompactionConfig,
     CompactionPolicy,
     CompactionPrompt,
     Event,
+    EventType,
+    Hooks,
     MerryCompactionError,
     MerryConfigError,
     MerryProviderError,
     OpenAICompatible,
+    RunStatus,
     events,
 )
 from merry._errors import NativeMerryError, _decode_native_error
@@ -394,3 +400,101 @@ def test_compaction_error_maps_to_merry_compaction_error() -> None:
         assert raised.value.code == "compaction_model_window_too_small"
 
     asyncio.run(asyncio.wait_for(scenario(), timeout=5.0))
+
+
+def test_before_model_force_compact_emits_compaction_events_in_stream_and_run() -> None:
+    force_enabled = False
+    hooks = Hooks()
+
+    @hooks.before_model_step
+    def maybe_force_compact(_ctx: BeforeModelStepContext) -> BeforeModelDecision:
+        if force_enabled:
+            return BeforeModelDecision.continue_normally(
+                force_compact=True,
+                compaction_user_context="preserve-force-compact-anchor",
+            )
+        return BeforeModelDecision.continue_normally()
+
+    def assert_compaction_event_sequence(
+        recorded: tuple[Event, ...] | list[Event],
+    ) -> None:
+        started_idx = next(
+            (
+                i
+                for i, ev in enumerate(recorded)
+                if ev.type is EventType.COMPACTION_STARTED
+            ),
+            None,
+        )
+        completed_idx = next(
+            (
+                i
+                for i, ev in enumerate(recorded)
+                if ev.type is EventType.COMPACTION_COMPLETED
+                and isinstance(ev.payload, events.CompactionCompletedPayload)
+                and bool(ev.payload.checkpoint_id)
+                and ev.payload.covered_history_item_count > 0
+            ),
+            None,
+        )
+        step_idx = next(
+            (i for i, ev in enumerate(recorded) if ev.type is EventType.STEP_STARTED),
+            None,
+        )
+        assert started_idx is not None
+        assert completed_idx is not None
+        assert step_idx is not None
+        assert started_idx < completed_idx < step_idx
+
+    with capture_provider_request("chat_completions") as (base_url, captured):
+
+        async def scenario() -> None:
+            nonlocal force_enabled
+            agent = merry.Agent(
+                session_id="py-force-compact-events",
+                provider=OpenAICompatible(
+                    api_key="sk-test",
+                    model="mock-model",
+                    base_url=base_url,
+                    protocol="chat_completions",
+                ),
+                compaction=CompactionConfig(enabled=False, retained_model_turns=1),
+                hooks=hooks,
+            )
+            async with agent:
+                for prompt in ("seed 1", "seed 2"):
+                    res = await agent.run(prompt)
+                    assert res.status is RunStatus.COMPLETED
+                    captured.get_nowait()
+
+                # 1. Agent.stream: live events and RunResult.events both receive compaction events
+                force_enabled = True
+                live_events: list[Event] = []
+                async with agent.stream("turn 3 stream") as run:
+                    async for item in run:
+                        if isinstance(item, Event):
+                            live_events.append(item)
+                    stream_result = await run.result()
+                assert stream_result.status is RunStatus.COMPLETED
+                compaction_req = captured.get_nowait().body
+                captured.get_nowait()
+                assert "preserve-force-compact-anchor" in str(
+                    compaction_req["messages"]
+                )
+                assert_compaction_event_sequence(live_events)
+                assert_compaction_event_sequence(stream_result.events)
+
+                # 2. Agent.run: RunResult.events receives compaction events
+                force_enabled = False
+                seed3 = await agent.run("seed 3")
+                assert seed3.status is RunStatus.COMPLETED
+                captured.get_nowait()
+
+                force_enabled = True
+                run_result = await agent.run("turn 4 run")
+                assert run_result.status is RunStatus.COMPLETED
+                captured.get_nowait()
+                captured.get_nowait()
+                assert_compaction_event_sequence(run_result.events)
+
+        asyncio.run(asyncio.wait_for(scenario(), timeout=10.0))

@@ -232,23 +232,12 @@ impl InteractiveProducer {
         }
     }
 
-    pub(super) async fn run_manual_compaction(
+    pub(super) async fn execute_compaction(
         &mut self,
-        focus: Option<String>,
         policy: Option<crate::CitationCompactionPolicy>,
-        ack_sender: tokio::sync::oneshot::Sender<
-            Result<Option<crate::CompactionOutcome>, InteractiveError>,
-        >,
-    ) -> bool {
-        self.interrupted = false;
-        self.turn_ephemeral.clear();
-        let phase_token = self.loop_token.child_token();
-        self.phase_token = Some(phase_token.clone());
-        if !self.send_state(InteractiveRunState::RunningModel).await {
-            self.phase_token = None;
-            return false;
-        }
-
+        focus: Option<String>,
+        phase_token: &tokio_util::sync::CancellationToken,
+    ) -> Option<Result<Option<crate::CompactionOutcome>, crate::RuntimeError>> {
         let (started_tx, mut started_rx) = tokio::sync::oneshot::channel();
         let runtime = self.runtime.clone();
         let permit = self.loop_permit.clone();
@@ -269,10 +258,9 @@ impl InteractiveProducer {
                 started = &mut started_rx, if !started_emitted => {
                     started_emitted = true;
                     if started.is_ok() {
-                        let event = self.runtime.record_manual_compaction_started().await;
+                        let event = self.runtime.record_compaction_started().await;
                         if !self.send_runtime_events(vec![event]).await {
-                            self.phase_token = None;
-                            return false;
+                            return None;
                         }
                     }
                 }
@@ -281,45 +269,60 @@ impl InteractiveProducer {
                         commands_open = false;
                         continue;
                     };
-                    if self
-                        .handle_command(command, CommandHandlingMode::Running)
-                        .await
-                        .is_none()
-                    {
-                        self.phase_token = None;
-                        return false;
-                    }
+                    self.handle_command(command, CommandHandlingMode::Running)
+                        .await?;
                 }
                 subagent_event = self.subagent_event_receiver.recv() => {
                     if !self.forward_subagent_event(subagent_event).await {
-                        self.phase_token = None;
-                        return false;
+                        return None;
                     }
                 }
             }
         };
 
-        self.phase_token = None;
         if !started_emitted && started_rx.try_recv().is_ok() {
-            let event = self.runtime.record_manual_compaction_started().await;
+            let event = self.runtime.record_compaction_started().await;
             if !self.send_runtime_events(vec![event]).await {
-                return false;
+                return None;
             }
         }
 
-        match result {
-            Ok(Some(outcome)) => {
-                let event = self
-                    .runtime
-                    .record_manual_compaction_completed(&outcome)
-                    .await;
-                if !self.send_runtime_events(vec![event]).await {
-                    return false;
-                }
-                let _ = ack_sender.send(Ok(Some(outcome)));
+        if let Ok(Some(ref outcome)) = result {
+            let event = self.runtime.record_compaction_completed(outcome).await;
+            if !self.send_runtime_events(vec![event]).await {
+                return None;
             }
-            Ok(None) => {
-                let _ = ack_sender.send(Ok(None));
+        }
+
+        Some(result)
+    }
+
+    pub(super) async fn run_manual_compaction(
+        &mut self,
+        focus: Option<String>,
+        policy: Option<crate::CitationCompactionPolicy>,
+        ack_sender: tokio::sync::oneshot::Sender<
+            Result<Option<crate::CompactionOutcome>, InteractiveError>,
+        >,
+    ) -> bool {
+        self.interrupted = false;
+        self.turn_ephemeral.clear();
+        let phase_token = self.loop_token.child_token();
+        self.phase_token = Some(phase_token.clone());
+        if !self.send_state(InteractiveRunState::RunningModel).await {
+            self.phase_token = None;
+            return false;
+        }
+
+        let Some(result) = self.execute_compaction(policy, focus, &phase_token).await else {
+            self.phase_token = None;
+            return false;
+        };
+        self.phase_token = None;
+
+        match result {
+            Ok(outcome) => {
+                let _ = ack_sender.send(Ok(outcome));
             }
             Err(error) => {
                 if self.interrupted
