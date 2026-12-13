@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from os import PathLike
 from pathlib import Path
+from types import MappingProxyType
 from typing import Literal, TypeAlias
 
 from ._compaction import CompactionConfig
 from ._json import (
     JsonObject,
+    require_json_object,
     require_positive_int,
     require_text,
     sanitize_required_text,
@@ -45,6 +47,36 @@ class AnthropicSpeed(StrEnum):
     STANDARD = "standard"
 
 
+def _freeze_headers(headers: Mapping[str, str]) -> Mapping[str, str]:
+    if not isinstance(headers, Mapping):
+        raise TypeError("headers must be a mapping of string header names to strings")
+    copied: dict[str, str] = {}
+    for name, value in headers.items():
+        if not isinstance(name, str) or not isinstance(value, str):
+            raise TypeError("headers keys and values must be strings")
+        copied[name] = value
+    return MappingProxyType(copied)
+
+
+def _normalize_provider_extensions(
+    target: object,
+    headers: Mapping[str, str] | None,
+    extra_body: JsonObject | None,
+) -> None:
+    if headers is not None:
+        object.__setattr__(target, "headers", _freeze_headers(headers))
+    if extra_body is not None:
+        object.__setattr__(
+            target,
+            "extra_body",
+            require_json_object(extra_body, "extra_body"),
+        )
+
+
+def _redacted_mapping_summary(mapping: Mapping[str, object] | None) -> str | None:
+    return None if mapping is None else f"<redacted:{len(mapping)}>"
+
+
 @dataclass(frozen=True, slots=True, repr=False)
 class OpenAICompatible:
     """OpenAI Responses or Chat Completions compatible provider settings."""
@@ -55,6 +87,8 @@ class OpenAICompatible:
     protocol: Literal["responses", "chat_completions"] = "responses"
     context_window_tokens: int | None = None
     service_tier: OpenAIServiceTier | None = None
+    headers: Mapping[str, str] | None = None
+    extra_body: JsonObject | None = None
 
     def __post_init__(self) -> None:
         require_text("api_key", self.api_key)
@@ -74,15 +108,19 @@ class OpenAICompatible:
             and self.service_tier is OpenAIServiceTier.ULTRAFAST
         ):
             raise ValueError("service_tier='ultrafast' requires protocol='responses'")
+        _normalize_provider_extensions(self, self.headers, self.extra_body)
 
     def __repr__(self) -> str:
         base_url = None if self.base_url is None else "<configured>"
+        headers = _redacted_mapping_summary(self.headers)
+        extra_body = _redacted_mapping_summary(self.extra_body)
         return (
             "OpenAICompatible(api_key='<redacted>', "
             f"model={self.model!r}, base_url={base_url!r}, "
             f"protocol={self.protocol!r}, "
             f"context_window_tokens={self.context_window_tokens!r}, "
-            f"service_tier={self.service_tier!r})"
+            f"service_tier={self.service_tier!r}, "
+            f"headers={headers!r}, extra_body={extra_body!r})"
         )
 
 
@@ -95,6 +133,8 @@ class Anthropic:
     base_url: str | None = None
     context_window_tokens: int | None = None
     speed: AnthropicSpeed | None = None
+    headers: Mapping[str, str] | None = None
+    extra_body: JsonObject | None = None
 
     def __post_init__(self) -> None:
         require_text("api_key", self.api_key)
@@ -105,14 +145,18 @@ class Anthropic:
             require_positive_int("context_window_tokens", self.context_window_tokens)
         if self.speed is not None and not isinstance(self.speed, AnthropicSpeed):
             raise TypeError("speed must be an AnthropicSpeed value or None")
+        _normalize_provider_extensions(self, self.headers, self.extra_body)
 
     def __repr__(self) -> str:
         base_url = None if self.base_url is None else "<configured>"
+        headers = _redacted_mapping_summary(self.headers)
+        extra_body = _redacted_mapping_summary(self.extra_body)
         return (
             "Anthropic(api_key='<redacted>', "
             f"model={self.model!r}, base_url={base_url!r}, "
             f"context_window_tokens={self.context_window_tokens!r}, "
-            f"speed={self.speed!r})"
+            f"speed={self.speed!r}, "
+            f"headers={headers!r}, extra_body={extra_body!r})"
         )
 
 
@@ -136,6 +180,13 @@ class PromptBlock:
         )
 
 
+class ReasoningVisibility(StrEnum):
+    """Controls whether model reasoning/thinking is user-facing or private."""
+
+    USER_FACING = "user_facing"
+    PRIVATE = "private"
+
+
 @dataclass(frozen=True, slots=True, init=False)
 class PromptProfile:
     """Stable prompt composition applied to the session's cached prefix."""
@@ -144,6 +195,7 @@ class PromptProfile:
     progress_commentary: bool | None
     progress_commentary_instructions: str | None
     stable_blocks: tuple[PromptBlock, ...]
+    reasoning_visibility: ReasoningVisibility
 
     def __init__(
         self,
@@ -152,6 +204,7 @@ class PromptProfile:
         progress_commentary: bool | None = None,
         progress_commentary_instructions: str | None = None,
         stable_blocks: Sequence[PromptBlock] = (),
+        reasoning_visibility: ReasoningVisibility = ReasoningVisibility.USER_FACING,
     ) -> None:
         if base_instructions is not None:
             base_instructions = sanitize_required_text(
@@ -166,6 +219,8 @@ class PromptProfile:
                 "progress_commentary_instructions",
                 progress_commentary_instructions,
             )
+        if not isinstance(reasoning_visibility, ReasoningVisibility):
+            raise TypeError("reasoning_visibility must be a ReasoningVisibility value")
         blocks = tuple(stable_blocks)
         seen_tags: set[str] = set()
         for block in blocks:
@@ -182,6 +237,7 @@ class PromptProfile:
             progress_commentary_instructions,
         )
         object.__setattr__(self, "stable_blocks", blocks)
+        object.__setattr__(self, "reasoning_visibility", reasoning_visibility)
 
 
 class ParallelToolCalls(StrEnum):
@@ -434,6 +490,11 @@ class InteractiveSettingsUpdate:
 def provider_to_wire(provider: Provider) -> JsonObject:
     """Serialize a typed Provider config into the native JSON wire representation."""
 
+    headers_wire: JsonObject | None = (
+        None
+        if provider.headers is None
+        else {name: value for name, value in provider.headers.items()}
+    )
     if isinstance(provider, OpenAICompatible):
         return {
             "kind": "openai_compatible",
@@ -445,6 +506,8 @@ def provider_to_wire(provider: Provider) -> JsonObject:
             "service_tier": None
             if provider.service_tier is None
             else provider.service_tier.value,
+            "headers": headers_wire,
+            "extra_body": provider.extra_body,
         }
     if isinstance(provider, Anthropic):
         return {
@@ -454,6 +517,8 @@ def provider_to_wire(provider: Provider) -> JsonObject:
             "base_url": provider.base_url,
             "context_window_tokens": provider.context_window_tokens,
             "speed": None if provider.speed is None else provider.speed.value,
+            "headers": headers_wire,
+            "extra_body": provider.extra_body,
         }
     raise TypeError("provider must be OpenAICompatible or Anthropic")
 

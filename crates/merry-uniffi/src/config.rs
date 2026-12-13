@@ -12,9 +12,9 @@ use merry::{
         wire,
     },
     profiles::CodingAgentProfile,
-    providers::ConfiguredModelProvider,
+    providers::{ConfiguredModelProvider, ProviderExtraBody, ProviderHeaders},
 };
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 /// Wire protocol for OpenAI-compatible providers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -79,6 +79,8 @@ pub enum ProviderConfig {
         context_window_tokens: Option<u64>,
         service_tier: Option<String>,
         proxy_policy: Option<ProxyPolicy>,
+        headers: Option<HashMap<String, String>>,
+        extra_body_json: Option<String>,
     },
     /// Anthropic Messages API endpoint.
     Anthropic {
@@ -88,6 +90,8 @@ pub enum ProviderConfig {
         context_window_tokens: Option<u64>,
         speed: Option<String>,
         proxy_policy: Option<ProxyPolicy>,
+        headers: Option<HashMap<String, String>>,
+        extra_body_json: Option<String>,
     },
     /// Sign in with ChatGPT (SIWC) plan-usage endpoint backed by a host bearer token provider.
     ChatGptPlan {
@@ -97,6 +101,23 @@ pub enum ProviderConfig {
         service_tier: Option<String>,
         proxy_policy: Option<ProxyPolicy>,
     },
+}
+
+pub(crate) fn parse_provider_extensions(
+    headers: Option<&HashMap<String, String>>,
+    extra_body_json: Option<&str>,
+) -> Result<(Option<ProviderHeaders>, Option<ProviderExtraBody>), MerryFfiError> {
+    let headers = headers
+        .map(|entries| {
+            ProviderHeaders::new(entries.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+                .map_err(|err| error::config_error(err.to_string()))
+        })
+        .transpose()?;
+    let extra_body = extra_body_json
+        .map(wire::parse_provider_extra_body_json)
+        .transpose()
+        .map_err(error::from_provider_build_error)?;
+    Ok((headers, extra_body))
 }
 
 impl ProviderConfig {
@@ -141,22 +162,31 @@ impl ProviderConfig {
 
     pub(crate) fn validate_early(&self) -> Result<(), MerryFfiError> {
         self.validate_feature_enabled()?;
-        let (context_window_tokens, proxy_policy) = match self {
+        let (context_window_tokens, proxy_policy, headers, extra_body_json) = match self {
             Self::OpenAiCompatible {
                 context_window_tokens,
                 proxy_policy,
+                headers,
+                extra_body_json,
                 ..
             }
             | Self::Anthropic {
                 context_window_tokens,
                 proxy_policy,
+                headers,
+                extra_body_json,
                 ..
-            }
-            | Self::ChatGptPlan {
+            } => (
+                *context_window_tokens,
+                proxy_policy.as_ref(),
+                headers.as_ref(),
+                extra_body_json.as_deref(),
+            ),
+            Self::ChatGptPlan {
                 context_window_tokens,
                 proxy_policy,
                 ..
-            } => (*context_window_tokens, proxy_policy.as_ref()),
+            } => (*context_window_tokens, proxy_policy.as_ref(), None, None),
         };
         if context_window_tokens == Some(0) {
             return Err(error::config_error(
@@ -166,6 +196,7 @@ impl ProviderConfig {
         if let Some(proxy_policy) = proxy_policy {
             let _ = proxy_policy.to_merry()?;
         }
+        let _ = parse_provider_extensions(headers, extra_body_json)?;
         #[cfg(any(feature = "openai-compatible", feature = "anthropic"))]
         {
             let check = match self {
@@ -223,11 +254,15 @@ impl ProviderConfig {
                 context_window_tokens,
                 service_tier,
                 proxy_policy,
+                headers,
+                extra_body_json,
             } => {
                 let proxy_policy = proxy_policy
                     .as_ref()
                     .map(ProxyPolicy::to_merry)
                     .transpose()?;
+                let (headers, extra_body) =
+                    parse_provider_extensions(headers.as_ref(), extra_body_json.as_deref())?;
                 wire::build_openai_compatible_provider(
                     api_key,
                     model,
@@ -236,6 +271,8 @@ impl ProviderConfig {
                     service_tier.as_deref(),
                     *context_window_tokens,
                     proxy_policy.as_ref(),
+                    headers.as_ref(),
+                    extra_body.as_ref(),
                 )
                 .map_err(error::from_provider_build_error)
             }
@@ -246,11 +283,15 @@ impl ProviderConfig {
                 context_window_tokens,
                 speed,
                 proxy_policy,
+                headers,
+                extra_body_json,
             } => {
                 let proxy_policy = proxy_policy
                     .as_ref()
                     .map(ProxyPolicy::to_merry)
                     .transpose()?;
+                let (headers, extra_body) =
+                    parse_provider_extensions(headers.as_ref(), extra_body_json.as_deref())?;
                 wire::build_anthropic_provider(
                     api_key,
                     model,
@@ -258,6 +299,8 @@ impl ProviderConfig {
                     speed.as_deref(),
                     *context_window_tokens,
                     proxy_policy.as_ref(),
+                    headers.as_ref(),
+                    extra_body.as_ref(),
                 )
                 .map_err(error::from_provider_build_error)
             }
@@ -334,6 +377,22 @@ pub struct PromptBlockRecord {
     pub text: String,
 }
 
+/// Controls whether model reasoning/thinking is user-facing or private.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum ReasoningVisibilityKind {
+    UserFacing,
+    Private,
+}
+
+impl ReasoningVisibilityKind {
+    const fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::UserFacing => "user_facing",
+            Self::Private => "private",
+        }
+    }
+}
+
 /// Stable prompt instructions and commentary preferences.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct PromptProfileRecord {
@@ -341,6 +400,7 @@ pub struct PromptProfileRecord {
     pub progress_commentary: Option<bool>,
     pub progress_commentary_instructions: Option<String>,
     pub stable_blocks: Vec<PromptBlockRecord>,
+    pub reasoning_visibility: Option<ReasoningVisibilityKind>,
 }
 
 impl PromptProfileRecord {
@@ -354,6 +414,8 @@ impl PromptProfileRecord {
             self.base_instructions.clone(),
             self.progress_commentary_instructions.clone(),
             blocks,
+            self.reasoning_visibility
+                .map(ReasoningVisibilityKind::as_wire_str),
         )
         .map_err(error::config_error)?;
         Ok((profile, self.progress_commentary))

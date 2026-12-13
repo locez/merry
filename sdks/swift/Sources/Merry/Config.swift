@@ -83,7 +83,9 @@ public enum Provider: Sendable, Equatable, Hashable {
         protocol: OpenAIProtocol? = nil,
         contextWindowTokens: UInt64? = nil,
         serviceTier: OpenAIServiceTier? = nil,
-        proxyPolicy: ProxyPolicy? = nil
+        proxyPolicy: ProxyPolicy? = nil,
+        headers: [String: String]? = nil,
+        extraBody: JSONObject? = nil
     )
 
     /// Anthropic Messages API endpoint.
@@ -93,7 +95,9 @@ public enum Provider: Sendable, Equatable, Hashable {
         baseURL: String? = nil,
         contextWindowTokens: UInt64? = nil,
         speed: AnthropicSpeed? = nil,
-        proxyPolicy: ProxyPolicy? = nil
+        proxyPolicy: ProxyPolicy? = nil,
+        headers: [String: String]? = nil,
+        extraBody: JSONObject? = nil
     )
 
     /// Sign in with ChatGPT (SIWC) plan-usage endpoint backed by a host
@@ -113,7 +117,9 @@ public enum Provider: Sendable, Equatable, Hashable {
         protocol: OpenAIProtocol? = nil,
         contextWindowTokens: UInt64? = nil,
         serviceTier: OpenAIServiceTier? = nil,
-        proxyPolicy: ProxyPolicy? = nil
+        proxyPolicy: ProxyPolicy? = nil,
+        headers: [String: String]? = nil,
+        extraBody: JSONObject? = nil
     ) -> Provider {
         .openAICompatible(
             apiKey: apiKey,
@@ -122,13 +128,25 @@ public enum Provider: Sendable, Equatable, Hashable {
             protocol: `protocol`,
             contextWindowTokens: contextWindowTokens,
             serviceTier: serviceTier,
-            proxyPolicy: proxyPolicy
+            proxyPolicy: proxyPolicy,
+            headers: headers,
+            extraBody: extraBody
         )
     }
 
-    internal func toFFI() -> MerryFFI.ProviderConfig {
+    internal func toFFI() throws -> MerryFFI.ProviderConfig {
         switch self {
-        case let .openAICompatible(apiKey, model, baseURL, proto, contextWindowTokens, serviceTier, proxyPolicy):
+        case let .openAICompatible(
+            apiKey,
+            model,
+            baseURL,
+            proto,
+            contextWindowTokens,
+            serviceTier,
+            proxyPolicy,
+            headers,
+            extraBody
+        ):
             return .openAiCompatible(
                 apiKey: apiKey,
                 model: model,
@@ -136,16 +154,29 @@ public enum Provider: Sendable, Equatable, Hashable {
                 protocol: proto?.toFFI(),
                 contextWindowTokens: contextWindowTokens,
                 serviceTier: serviceTier?.rawValue,
-                proxyPolicy: proxyPolicy?.toFFI()
+                proxyPolicy: proxyPolicy?.toFFI(),
+                headers: headers,
+                extraBodyJson: try extraBody.map(encodeWireJSON)
             )
-        case let .anthropic(apiKey, model, baseURL, contextWindowTokens, speed, proxyPolicy):
+        case let .anthropic(
+            apiKey,
+            model,
+            baseURL,
+            contextWindowTokens,
+            speed,
+            proxyPolicy,
+            headers,
+            extraBody
+        ):
             return .anthropic(
                 apiKey: apiKey,
                 model: model,
                 baseUrl: baseURL,
                 contextWindowTokens: contextWindowTokens,
                 speed: speed?.rawValue,
-                proxyPolicy: proxyPolicy?.toFFI()
+                proxyPolicy: proxyPolicy?.toFFI(),
+                headers: headers,
+                extraBodyJson: try extraBody.map(encodeWireJSON)
             )
         case let .chatGPTPlan(model, baseURL, contextWindowTokens, serviceTier, proxyPolicy):
             return .chatGptPlan(
@@ -160,7 +191,17 @@ public enum Provider: Sendable, Equatable, Hashable {
 
     internal func toWire() throws -> ProviderWire {
         switch self {
-        case let .openAICompatible(apiKey, model, baseURL, proto, contextWindowTokens, serviceTier, proxyPolicy):
+        case let .openAICompatible(
+            apiKey,
+            model,
+            baseURL,
+            proto,
+            contextWindowTokens,
+            serviceTier,
+            proxyPolicy,
+            headers,
+            extraBody
+        ):
             return ProviderWire(
                 kind: "openai_compatible",
                 apiKey: apiKey,
@@ -170,9 +211,20 @@ public enum Provider: Sendable, Equatable, Hashable {
                 contextWindowTokens: contextWindowTokens,
                 serviceTier: serviceTier?.rawValue,
                 speed: nil,
-                proxyPolicy: proxyPolicy?.toWire()
+                proxyPolicy: proxyPolicy?.toWire(),
+                headers: headers,
+                extraBody: extraBody
             )
-        case let .anthropic(apiKey, model, baseURL, contextWindowTokens, speed, proxyPolicy):
+        case let .anthropic(
+            apiKey,
+            model,
+            baseURL,
+            contextWindowTokens,
+            speed,
+            proxyPolicy,
+            headers,
+            extraBody
+        ):
             return ProviderWire(
                 kind: "anthropic",
                 apiKey: apiKey,
@@ -182,7 +234,9 @@ public enum Provider: Sendable, Equatable, Hashable {
                 contextWindowTokens: contextWindowTokens,
                 serviceTier: nil,
                 speed: speed?.rawValue,
-                proxyPolicy: proxyPolicy?.toWire()
+                proxyPolicy: proxyPolicy?.toWire(),
+                headers: headers,
+                extraBody: extraBody
             )
         case .chatGPTPlan:
             throw MerryError.diagnostic(
@@ -207,6 +261,8 @@ internal struct ProviderWire: Encodable {
     let serviceTier: String?
     let speed: String?
     let proxyPolicy: ProxyPolicyWire?
+    let headers: [String: String]?
+    let extraBody: JSONObject?
 
     private enum CodingKeys: String, CodingKey {
         case kind
@@ -218,6 +274,8 @@ internal struct ProviderWire: Encodable {
         case serviceTier = "service_tier"
         case speed
         case proxyPolicy = "proxy_policy"
+        case headers
+        case extraBody = "extra_body"
     }
 
     func encode(to encoder: any Encoder) throws {
@@ -231,6 +289,8 @@ internal struct ProviderWire: Encodable {
         try container.encodeIfPresent(serviceTier, forKey: .serviceTier)
         try container.encodeIfPresent(speed, forKey: .speed)
         try container.encodeIfPresent(proxyPolicy, forKey: .proxyPolicy)
+        try container.encodeIfPresent(headers, forKey: .headers)
+        try container.encodeIfPresent(extraBody, forKey: .extraBody)
     }
 }
 
@@ -310,23 +370,39 @@ public struct PromptBlock: Sendable, Equatable, Hashable {
     }
 }
 
+/// Controls whether model reasoning/thinking is treated as user-facing output or private.
+public enum ReasoningVisibility: String, Sendable, Equatable, Hashable, Codable {
+    case userFacing = "user_facing"
+    case `private` = "private"
+
+    internal func toFFI() -> MerryFFI.ReasoningVisibilityKind {
+        switch self {
+        case .userFacing: return .userFacing
+        case .private: return .private
+        }
+    }
+}
+
 /// Stable prompt instructions and commentary preferences.
 public struct PromptProfile: Sendable, Equatable, Hashable {
     public var baseInstructions: String?
     public var progressCommentary: Bool?
     public var progressCommentaryInstructions: String?
     public var stableBlocks: [PromptBlock]
+    public var reasoningVisibility: ReasoningVisibility
 
     public init(
         baseInstructions: String? = nil,
         progressCommentary: Bool? = nil,
         progressCommentaryInstructions: String? = nil,
-        stableBlocks: [PromptBlock] = []
+        stableBlocks: [PromptBlock] = [],
+        reasoningVisibility: ReasoningVisibility = .userFacing
     ) {
         self.baseInstructions = baseInstructions
         self.progressCommentary = progressCommentary
         self.progressCommentaryInstructions = progressCommentaryInstructions
         self.stableBlocks = stableBlocks
+        self.reasoningVisibility = reasoningVisibility
     }
 
     internal func toFFI() -> MerryFFI.PromptProfileRecord {
@@ -334,7 +410,8 @@ public struct PromptProfile: Sendable, Equatable, Hashable {
             baseInstructions: baseInstructions,
             progressCommentary: progressCommentary,
             progressCommentaryInstructions: progressCommentaryInstructions,
-            stableBlocks: stableBlocks.map { $0.toFFI() }
+            stableBlocks: stableBlocks.map { $0.toFFI() },
+            reasoningVisibility: reasoningVisibility.toFFI()
         )
     }
 }

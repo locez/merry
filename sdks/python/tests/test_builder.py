@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import MutableMapping
 from pathlib import Path
+from types import MappingProxyType
 from typing import Annotated
 
 import pytest
@@ -10,6 +12,7 @@ from _support import echo_request_agent
 from pydantic import BaseModel, ConfigDict, Field
 
 import merry
+from merry._json import JsonObject
 
 
 class LookupInput(BaseModel):
@@ -30,18 +33,63 @@ def openai_provider() -> merry.OpenAICompatible:
     )
 
 
-def test_provider_repr_redacts_credentials() -> None:
-    provider = merry.OpenAICompatible(
+def test_provider_repr_redacts_credentials_and_isolates_mutations() -> None:
+    source_headers = {"X-Secret-Header": "header-secret-value"}
+    source_extra: JsonObject = {
+        "metadata": {"token": "body-secret-value"},
+        "tags": ["orig"],
+    }
+    openai = merry.OpenAICompatible(
         api_key="sk-secret-provider-key",
         model="gpt-test",
         base_url="https://api.example.test/v1",
+        headers=source_headers,
+        extra_body=source_extra,
+    )
+    anthropic = merry.Anthropic(
+        api_key="sk-ant-secret",
+        model="claude-test",
+        base_url="https://api.anthropic.test",
+        headers=source_headers,
+        extra_body=source_extra,
     )
 
-    rendered = repr(provider)
+    for provider, secret_key in (
+        (openai, "sk-secret-provider-key"),
+        (anthropic, "sk-ant-secret"),
+    ):
+        rendered = repr(provider)
+        assert secret_key not in rendered
+        assert "header-secret-value" not in rendered
+        assert "body-secret-value" not in rendered
+        assert "<redacted>" in rendered
+        assert "<configured>" in rendered
+        assert "<redacted:1>" in rendered
+        assert "<redacted:2>" in rendered
 
-    assert "sk-secret-provider-key" not in rendered
-    assert "<redacted>" in rendered
-    assert "<configured>" in rendered
+    source_headers["X-Secret-Header"] = "mutated"
+    source_headers["X-Injected"] = "bad"
+    nested_meta = source_extra["metadata"]
+    assert isinstance(nested_meta, dict)
+    nested_meta["token"] = "mutated"
+    nested_tags = source_extra["tags"]
+    assert isinstance(nested_tags, list)
+    nested_tags.append("mutated")
+
+    assert openai.headers is not None
+    assert isinstance(openai.headers, MappingProxyType)
+    assert not isinstance(openai.headers, MutableMapping)
+    assert openai.headers["X-Secret-Header"] == "header-secret-value"
+    assert "X-Injected" not in openai.headers
+    assert openai.extra_body == {
+        "metadata": {"token": "body-secret-value"},
+        "tags": ["orig"],
+    }
+    assert anthropic.headers == {"X-Secret-Header": "header-secret-value"}
+    assert anthropic.extra_body == {
+        "metadata": {"token": "body-secret-value"},
+        "tags": ["orig"],
+    }
 
 
 def test_direct_agent_constructor_accepts_pythonic_kwargs(tmp_path: Path) -> None:
@@ -129,6 +177,25 @@ def test_prompt_profile_and_generation_config_reach_rust_model_request() -> None
     assert payload["generation"]["max_output_tokens"] == 256
     assert payload["generation"]["parallel_tool_calls"] == "disabled"
     assert payload["generation"]["reasoning_effort"] == "medium"
+    assert any("<merry_reasoning_language>" in entry for entry in stable_prefix)
+
+
+def test_prompt_profile_private_reasoning_visibility_omits_language_block() -> None:
+    agent = echo_request_agent(
+        session_id="echo-private-reasoning",
+        prompt=merry.PromptProfile(
+            progress_commentary=False,
+            reasoning_visibility=merry.ReasoningVisibility.PRIVATE,
+        ),
+    )
+
+    result = asyncio.run(agent.run("Hello"))
+    assert result.status is merry.RunStatus.COMPLETED
+    assert result.final_output is not None
+    payload = json.loads(result.final_output)
+    stable_prefix = payload["stable_prefix"]
+    assert len(stable_prefix) == 1
+    assert all("merry_reasoning_language" not in entry for entry in stable_prefix)
 
 
 def test_provider_tier_and_speed_configs_validate_and_build() -> None:

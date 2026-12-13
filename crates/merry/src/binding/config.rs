@@ -6,7 +6,8 @@
 
 use crate::{
     ArchiveConfig, CompactionConfig, CompactionPrompt, GenerationConfig, HistoryRetention,
-    ParallelToolCalls, PromptBlock, PromptProfile, ReasoningEffort, ToolHookFilter, ToolName,
+    ParallelToolCalls, PromptBlock, PromptProfile, ReasoningEffort, ReasoningVisibility,
+    ToolHookFilter, ToolName,
     binding::wire::build_compaction_policy,
     profiles::{
         CodingAgentProfile, CodingAgentProfileBuildError, CodingAgentProfileBuilder,
@@ -110,8 +111,16 @@ pub fn build_prompt_profile(
     base_instructions: Option<String>,
     progress_commentary_instructions: Option<String>,
     stable_blocks: Vec<(String, String)>,
+    reasoning_visibility: Option<&str>,
 ) -> Result<PromptProfile, String> {
-    let mut profile = PromptProfile::default();
+    let visibility = match reasoning_visibility {
+        None | Some("user_facing") => ReasoningVisibility::UserFacing,
+        Some("private") => ReasoningVisibility::Private,
+        Some(other) => {
+            return Err(format!("unsupported reasoning_visibility mode: {other}"));
+        }
+    };
+    let mut profile = PromptProfile::default().with_reasoning_visibility(visibility);
     if let Some(base) = base_instructions {
         profile = profile
             .with_base_instructions(base)

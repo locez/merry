@@ -166,7 +166,9 @@ pub use profile::{
     AcceptedLocalWorkspaceProcessRunnerProfile, PathAccess, PathAccessRule, PathAccessRuleSource,
     RuntimeCapabilities, RuntimeProfile, RuntimeProfileBuilder, RuntimeProfileError,
 };
-pub use prompt::{PromptBlock, PromptError, PromptProfile, subagent_base_instructions};
+pub use prompt::{
+    PromptBlock, PromptError, PromptProfile, ReasoningVisibility, subagent_base_instructions,
+};
 pub use runtime::{ArchiveConfig, CompactionConfig, HistoryRetention, Runtime, RuntimeBuilder};
 pub use session_projection::SessionTranscriptItem;
 pub use session_store::{

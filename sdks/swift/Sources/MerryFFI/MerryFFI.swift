@@ -4729,14 +4729,16 @@ public struct PromptProfileRecord: Equatable, Hashable {
     public var progressCommentary: Bool?
     public var progressCommentaryInstructions: String?
     public var stableBlocks: [PromptBlockRecord]
+    public var reasoningVisibility: ReasoningVisibilityKind?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(baseInstructions: String?, progressCommentary: Bool?, progressCommentaryInstructions: String?, stableBlocks: [PromptBlockRecord]) {
+    public init(baseInstructions: String?, progressCommentary: Bool?, progressCommentaryInstructions: String?, stableBlocks: [PromptBlockRecord], reasoningVisibility: ReasoningVisibilityKind?) {
         self.baseInstructions = baseInstructions
         self.progressCommentary = progressCommentary
         self.progressCommentaryInstructions = progressCommentaryInstructions
         self.stableBlocks = stableBlocks
+        self.reasoningVisibility = reasoningVisibility
     }
 
     
@@ -4758,7 +4760,8 @@ public struct FfiConverterTypePromptProfileRecord: FfiConverterRustBuffer {
                 baseInstructions: FfiConverterOptionString.read(from: &buf), 
                 progressCommentary: FfiConverterOptionBool.read(from: &buf), 
                 progressCommentaryInstructions: FfiConverterOptionString.read(from: &buf), 
-                stableBlocks: FfiConverterSequenceTypePromptBlockRecord.read(from: &buf)
+                stableBlocks: FfiConverterSequenceTypePromptBlockRecord.read(from: &buf), 
+                reasoningVisibility: FfiConverterOptionTypeReasoningVisibilityKind.read(from: &buf)
         )
     }
 
@@ -4767,6 +4770,7 @@ public struct FfiConverterTypePromptProfileRecord: FfiConverterRustBuffer {
         FfiConverterOptionBool.write(value.progressCommentary, into: &buf)
         FfiConverterOptionString.write(value.progressCommentaryInstructions, into: &buf)
         FfiConverterSequenceTypePromptBlockRecord.write(value.stableBlocks, into: &buf)
+        FfiConverterOptionTypeReasoningVisibilityKind.write(value.reasoningVisibility, into: &buf)
     }
 }
 
@@ -6211,12 +6215,12 @@ public enum ProviderConfig: Equatable, Hashable {
     /**
      * OpenAI or OpenAI-compatible HTTP endpoint.
      */
-    case openAiCompatible(apiKey: String, model: String, baseUrl: String?, `protocol`: OpenAiProtocolKind?, contextWindowTokens: UInt64?, serviceTier: String?, proxyPolicy: ProxyPolicy?
+    case openAiCompatible(apiKey: String, model: String, baseUrl: String?, `protocol`: OpenAiProtocolKind?, contextWindowTokens: UInt64?, serviceTier: String?, proxyPolicy: ProxyPolicy?, headers: [String: String]?, extraBodyJson: String?
     )
     /**
      * Anthropic Messages API endpoint.
      */
-    case anthropic(apiKey: String, model: String, baseUrl: String?, contextWindowTokens: UInt64?, speed: String?, proxyPolicy: ProxyPolicy?
+    case anthropic(apiKey: String, model: String, baseUrl: String?, contextWindowTokens: UInt64?, speed: String?, proxyPolicy: ProxyPolicy?, headers: [String: String]?, extraBodyJson: String?
     )
     /**
      * Sign in with ChatGPT (SIWC) plan-usage endpoint backed by a host bearer token provider.
@@ -6244,10 +6248,10 @@ public struct FfiConverterTypeProviderConfig: FfiConverterRustBuffer {
         let variant: Int32 = try readInt(&buf)
         switch variant {
         
-        case 1: return .openAiCompatible(apiKey: try FfiConverterString.read(from: &buf), model: try FfiConverterString.read(from: &buf), baseUrl: try FfiConverterOptionString.read(from: &buf), protocol: try FfiConverterOptionTypeOpenAiProtocolKind.read(from: &buf), contextWindowTokens: try FfiConverterOptionUInt64.read(from: &buf), serviceTier: try FfiConverterOptionString.read(from: &buf), proxyPolicy: try FfiConverterOptionTypeProxyPolicy.read(from: &buf)
+        case 1: return .openAiCompatible(apiKey: try FfiConverterString.read(from: &buf), model: try FfiConverterString.read(from: &buf), baseUrl: try FfiConverterOptionString.read(from: &buf), protocol: try FfiConverterOptionTypeOpenAiProtocolKind.read(from: &buf), contextWindowTokens: try FfiConverterOptionUInt64.read(from: &buf), serviceTier: try FfiConverterOptionString.read(from: &buf), proxyPolicy: try FfiConverterOptionTypeProxyPolicy.read(from: &buf), headers: try FfiConverterOptionDictionaryStringString.read(from: &buf), extraBodyJson: try FfiConverterOptionString.read(from: &buf)
         )
         
-        case 2: return .anthropic(apiKey: try FfiConverterString.read(from: &buf), model: try FfiConverterString.read(from: &buf), baseUrl: try FfiConverterOptionString.read(from: &buf), contextWindowTokens: try FfiConverterOptionUInt64.read(from: &buf), speed: try FfiConverterOptionString.read(from: &buf), proxyPolicy: try FfiConverterOptionTypeProxyPolicy.read(from: &buf)
+        case 2: return .anthropic(apiKey: try FfiConverterString.read(from: &buf), model: try FfiConverterString.read(from: &buf), baseUrl: try FfiConverterOptionString.read(from: &buf), contextWindowTokens: try FfiConverterOptionUInt64.read(from: &buf), speed: try FfiConverterOptionString.read(from: &buf), proxyPolicy: try FfiConverterOptionTypeProxyPolicy.read(from: &buf), headers: try FfiConverterOptionDictionaryStringString.read(from: &buf), extraBodyJson: try FfiConverterOptionString.read(from: &buf)
         )
         
         case 3: return .chatGptPlan(model: try FfiConverterString.read(from: &buf), baseUrl: try FfiConverterOptionString.read(from: &buf), contextWindowTokens: try FfiConverterOptionUInt64.read(from: &buf), serviceTier: try FfiConverterOptionString.read(from: &buf), proxyPolicy: try FfiConverterOptionTypeProxyPolicy.read(from: &buf)
@@ -6261,7 +6265,7 @@ public struct FfiConverterTypeProviderConfig: FfiConverterRustBuffer {
         switch value {
         
         
-        case let .openAiCompatible(apiKey,model,baseUrl,`protocol`,contextWindowTokens,serviceTier,proxyPolicy):
+        case let .openAiCompatible(apiKey,model,baseUrl,`protocol`,contextWindowTokens,serviceTier,proxyPolicy,headers,extraBodyJson):
             writeInt(&buf, Int32(1))
             FfiConverterString.write(apiKey, into: &buf)
             FfiConverterString.write(model, into: &buf)
@@ -6270,9 +6274,11 @@ public struct FfiConverterTypeProviderConfig: FfiConverterRustBuffer {
             FfiConverterOptionUInt64.write(contextWindowTokens, into: &buf)
             FfiConverterOptionString.write(serviceTier, into: &buf)
             FfiConverterOptionTypeProxyPolicy.write(proxyPolicy, into: &buf)
+            FfiConverterOptionDictionaryStringString.write(headers, into: &buf)
+            FfiConverterOptionString.write(extraBodyJson, into: &buf)
             
         
-        case let .anthropic(apiKey,model,baseUrl,contextWindowTokens,speed,proxyPolicy):
+        case let .anthropic(apiKey,model,baseUrl,contextWindowTokens,speed,proxyPolicy,headers,extraBodyJson):
             writeInt(&buf, Int32(2))
             FfiConverterString.write(apiKey, into: &buf)
             FfiConverterString.write(model, into: &buf)
@@ -6280,6 +6286,8 @@ public struct FfiConverterTypeProviderConfig: FfiConverterRustBuffer {
             FfiConverterOptionUInt64.write(contextWindowTokens, into: &buf)
             FfiConverterOptionString.write(speed, into: &buf)
             FfiConverterOptionTypeProxyPolicy.write(proxyPolicy, into: &buf)
+            FfiConverterOptionDictionaryStringString.write(headers, into: &buf)
+            FfiConverterOptionString.write(extraBodyJson, into: &buf)
             
         
         case let .chatGptPlan(model,baseUrl,contextWindowTokens,serviceTier,proxyPolicy):
@@ -6397,6 +6405,75 @@ public func FfiConverterTypeProxyPolicy_lift(_ buf: RustBuffer) throws -> ProxyP
 #endif
 @Sendable public func FfiConverterTypeProxyPolicy_lower(_ value: ProxyPolicy) -> RustBuffer {
     return FfiConverterTypeProxyPolicy.lower(value)
+}
+
+
+
+/**
+ * Controls whether model reasoning/thinking is user-facing or private.
+ */
+
+public enum ReasoningVisibilityKind: Equatable, Hashable {
+    
+    case userFacing
+    case `private`
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension ReasoningVisibilityKind: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeReasoningVisibilityKind: FfiConverterRustBuffer {
+    typealias SwiftType = ReasoningVisibilityKind
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ReasoningVisibilityKind {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .userFacing
+        
+        case 2: return .`private`
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: ReasoningVisibilityKind, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .userFacing:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .`private`:
+            writeInt(&buf, Int32(2))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeReasoningVisibilityKind_lift(_ buf: RustBuffer) throws -> ReasoningVisibilityKind {
+    return try FfiConverterTypeReasoningVisibilityKind.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeReasoningVisibilityKind_lower(_ value: ReasoningVisibilityKind) -> RustBuffer {
+    return FfiConverterTypeReasoningVisibilityKind.lower(value)
 }
 
 
@@ -7589,6 +7666,30 @@ fileprivate struct FfiConverterOptionTypeProxyPolicy: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeReasoningVisibilityKind: FfiConverterRustBuffer {
+    typealias SwiftType = ReasoningVisibilityKind?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeReasoningVisibilityKind.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeReasoningVisibilityKind.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeTerminalColorSupport: FfiConverterRustBuffer {
     typealias SwiftType = TerminalColorSupport?
 
@@ -7653,6 +7754,30 @@ fileprivate struct FfiConverterOptionSequenceString: FfiConverterRustBuffer {
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterSequenceString.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionDictionaryStringString: FfiConverterRustBuffer {
+    typealias SwiftType = [String: String]?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterDictionaryStringString.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterDictionaryStringString.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -7830,6 +7955,32 @@ fileprivate struct FfiConverterSequenceTypeToolInvocationResultItem: FfiConverte
             seq.append(try FfiConverterTypeToolInvocationResultItem.read(from: &buf))
         }
         return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterDictionaryStringString: FfiConverterRustBuffer {
+    public static func write(_ value: [String: String], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for (key, value) in value {
+            FfiConverterString.write(key, into: &buf)
+            FfiConverterString.write(value, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [String: String] {
+        let len: Int32 = try readInt(&buf)
+        var dict = [String: String]()
+        dict.reserveCapacity(Int(len))
+        for _ in 0..<len {
+            let key = try FfiConverterString.read(from: &buf)
+            let value = try FfiConverterString.read(from: &buf)
+            dict[key] = value
+        }
+        return dict
     }
 }
 private let UNIFFI_RUST_FUTURE_POLL_READY: Int8 = 0

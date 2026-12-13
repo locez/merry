@@ -29,13 +29,28 @@ from ._errors import (
     builder_consumed_error,
 )
 from ._hooks import Hooks
-from ._json import dump_json, require_positive_int
+from ._json import JsonObject, dump_json, require_positive_int
 from ._tools import Tool, ToolOutputValue, ToolRegistration
 
 if TYPE_CHECKING:
     from ._agent import Agent, PendingAgent
 
 _NativeBuilder = _merry.AgentBuilder
+
+
+def _provider_extension_json(provider: Provider) -> tuple[str | None, str | None]:
+    headers_json: str | None = None
+    if provider.headers is not None:
+        headers_wire: JsonObject = {
+            name: value for name, value in provider.headers.items()
+        }
+        headers_json = dump_json(headers_wire, "headers")
+    extra_body_json = (
+        None
+        if provider.extra_body is None
+        else dump_json(provider.extra_body, "extra_body")
+    )
+    return headers_json, extra_body_json
 
 
 class AgentBuilder:
@@ -59,6 +74,7 @@ class AgentBuilder:
         self._ensure_open()
         try:
             if isinstance(provider, OpenAICompatible):
+                headers_json, extra_body_json = _provider_extension_json(provider)
                 self._native.with_openai_compatible(
                     provider.api_key,
                     provider.model,
@@ -68,14 +84,19 @@ class AgentBuilder:
                     None
                     if provider.service_tier is None
                     else provider.service_tier.value,
+                    headers_json,
+                    extra_body_json,
                 )
             elif isinstance(provider, Anthropic):
+                headers_json, extra_body_json = _provider_extension_json(provider)
                 self._native.with_anthropic(
                     provider.api_key,
                     provider.model,
                     provider.base_url,
                     provider.context_window_tokens,
                     None if provider.speed is None else provider.speed.value,
+                    headers_json,
+                    extra_body_json,
                 )
             else:
                 raise TypeError("provider must be OpenAICompatible or Anthropic")
@@ -90,6 +111,7 @@ class AgentBuilder:
         self._ensure_open()
         try:
             if isinstance(provider, OpenAICompatible):
+                headers_json, extra_body_json = _provider_extension_json(provider)
                 self._native.with_compaction_openai_compatible(
                     provider.api_key,
                     provider.model,
@@ -99,14 +121,19 @@ class AgentBuilder:
                     None
                     if provider.service_tier is None
                     else provider.service_tier.value,
+                    headers_json,
+                    extra_body_json,
                 )
             elif isinstance(provider, Anthropic):
+                headers_json, extra_body_json = _provider_extension_json(provider)
                 self._native.with_compaction_anthropic(
                     provider.api_key,
                     provider.model,
                     provider.base_url,
                     provider.context_window_tokens,
                     None if provider.speed is None else provider.speed.value,
+                    headers_json,
+                    extra_body_json,
                 )
             else:
                 raise TypeError(
@@ -132,6 +159,7 @@ class AgentBuilder:
                 profile.progress_commentary,
                 profile.progress_commentary_instructions,
                 [(block.tag, block.text) for block in profile.stable_blocks],
+                profile.reasoning_visibility.value,
             )
         except NativeMerryError as error:
             self._handle_native_error(error)

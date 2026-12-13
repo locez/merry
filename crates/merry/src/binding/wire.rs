@@ -10,7 +10,7 @@ use crate::{
         OwnedAgentRunMessage, OwnedToolInvocationBatch, ToolInvocation, ToolInvocationContent,
         ToolInvocationResult, ToolInvocationSubmission,
     },
-    providers::ConfiguredModelProvider,
+    providers::{ConfiguredModelProvider, ProviderExtraBody, ProviderHeaders},
 };
 use merry_core::{
     ErrorInfo, HttpProxyPolicy, SessionUsage, ToolCallArguments, ToolCallBatchId, ToolCallId,
@@ -18,7 +18,10 @@ use merry_core::{
 };
 use schemars::Schema;
 use serde::{Deserialize, Deserializer, Serialize};
-use std::num::{NonZeroU64, NonZeroUsize};
+use std::{
+    collections::BTreeMap,
+    num::{NonZeroU64, NonZeroUsize},
+};
 
 /// Distinguishes configuration validation failures, disabled optional features,
 /// and provider construction failures when constructing providers across FFI.
@@ -493,6 +496,8 @@ enum NativeProviderConfig {
         service_tier: Option<String>,
         context_window_tokens: Option<u64>,
         proxy_policy: Option<NativeProxyPolicy>,
+        headers: Option<BTreeMap<String, String>>,
+        extra_body: Option<BTreeMap<String, serde_json::Value>>,
     },
     Anthropic {
         api_key: String,
@@ -501,6 +506,8 @@ enum NativeProviderConfig {
         speed: Option<String>,
         context_window_tokens: Option<u64>,
         proxy_policy: Option<NativeProxyPolicy>,
+        headers: Option<BTreeMap<String, String>>,
+        extra_body: Option<BTreeMap<String, serde_json::Value>>,
     },
 }
 
@@ -582,7 +589,34 @@ fn build_compaction_config(wire: NativeCompactionConfig) -> Result<CompactionCon
     })
 }
 
+/// Parses and validates a JSON object of custom HTTP headers into [`ProviderHeaders`].
+pub fn parse_provider_headers_json(
+    payload: &str,
+) -> Result<ProviderHeaders, BindingProviderBuildError> {
+    let entries = serde_json::from_str::<BTreeMap<String, String>>(payload).map_err(|error| {
+        BindingProviderBuildError::Config(format!("provider headers payload is invalid: {error}"))
+    })?;
+    ProviderHeaders::new(entries)
+        .map_err(|error| BindingProviderBuildError::Config(error.to_string()))
+}
+
+/// Parses and validates a JSON object of static request-body extensions into [`ProviderExtraBody`].
+pub fn parse_provider_extra_body_json(
+    payload: &str,
+) -> Result<ProviderExtraBody, BindingProviderBuildError> {
+    let fields =
+        serde_json::from_str::<BTreeMap<String, serde_json::Value>>(payload).map_err(|error| {
+            BindingProviderBuildError::Config(format!(
+                "provider extra_body payload is invalid: {error}"
+            ))
+        })?;
+    ProviderExtraBody::new(fields)
+        .map_err(|error| BindingProviderBuildError::Config(error.to_string()))
+}
+
 #[cfg(feature = "openai-compatible")]
+// Internal helper shared by OpenAI-compatible and ChatGPT plan builders; flat args avoid a wrapper struct.
+#[allow(clippy::too_many_arguments)]
 fn finish_openai_provider(
     mut cfg: crate::providers::OpenAiProviderConfig,
     model: &str,
@@ -590,6 +624,8 @@ fn finish_openai_provider(
     service_tier: Option<&str>,
     context_window_tokens: Option<u64>,
     proxy_policy: Option<&HttpProxyPolicy>,
+    headers: Option<&ProviderHeaders>,
+    extra_body: Option<&ProviderExtraBody>,
 ) -> Result<ConfiguredModelProvider, BindingProviderBuildError> {
     if let Some(url) = base_url {
         cfg = cfg
@@ -614,6 +650,16 @@ fn finish_openai_provider(
     if let Some(policy) = proxy_policy {
         cfg = cfg.with_proxy_policy(policy.clone());
     }
+    if let Some(headers) = headers {
+        cfg = cfg
+            .with_headers(headers.clone())
+            .map_err(|e| BindingProviderBuildError::Config(e.to_string()))?;
+    }
+    if let Some(extra_body) = extra_body {
+        cfg = cfg
+            .with_extra_body(extra_body.clone())
+            .map_err(|e| BindingProviderBuildError::Config(e.to_string()))?;
+    }
     crate::providers::openai_compatible()
         .provider_config(cfg)
         .model_name(model)
@@ -625,6 +671,8 @@ fn finish_openai_provider(
 /// Builds an OpenAI-compatible [`ConfiguredModelProvider`], failing closed when
 /// the `openai-compatible` feature is disabled.
 #[cfg(feature = "openai-compatible")]
+// Keep binding builder ABI flat for PyO3/UniFFI callers without extra wrapper structs.
+#[allow(clippy::too_many_arguments)]
 pub fn build_openai_compatible_provider(
     api_key: &str,
     model: &str,
@@ -633,6 +681,8 @@ pub fn build_openai_compatible_provider(
     service_tier: Option<&str>,
     context_window_tokens: Option<u64>,
     proxy_policy: Option<&HttpProxyPolicy>,
+    headers: Option<&ProviderHeaders>,
+    extra_body: Option<&ProviderExtraBody>,
 ) -> Result<ConfiguredModelProvider, BindingProviderBuildError> {
     use crate::providers::{OpenAiProtocol, OpenAiProviderConfig};
 
@@ -659,11 +709,15 @@ pub fn build_openai_compatible_provider(
         service_tier,
         context_window_tokens,
         proxy_policy,
+        headers,
+        extra_body,
     )
 }
 
 /// Fail-closed stub when the `openai-compatible` feature is disabled.
 #[cfg(not(feature = "openai-compatible"))]
+// Match the enabled-feature signature for binding callers.
+#[allow(clippy::too_many_arguments)]
 pub fn build_openai_compatible_provider(
     _api_key: &str,
     _model: &str,
@@ -672,6 +726,8 @@ pub fn build_openai_compatible_provider(
     _service_tier: Option<&str>,
     _context_window_tokens: Option<u64>,
     _proxy_policy: Option<&HttpProxyPolicy>,
+    _headers: Option<&ProviderHeaders>,
+    _extra_body: Option<&ProviderExtraBody>,
 ) -> Result<ConfiguredModelProvider, BindingProviderBuildError> {
     Err(BindingProviderBuildError::FeatureDisabled {
         feature: "openai-compatible",
@@ -699,6 +755,8 @@ pub fn build_chatgpt_plan_provider(
         service_tier,
         context_window_tokens,
         proxy_policy,
+        None,
+        None,
     )
 }
 
@@ -721,6 +779,8 @@ pub fn build_chatgpt_plan_provider(
 /// Builds an Anthropic [`ConfiguredModelProvider`], failing closed when
 /// the `anthropic` feature is disabled.
 #[cfg(feature = "anthropic")]
+// Keep binding builder ABI flat for PyO3/UniFFI callers without extra wrapper structs.
+#[allow(clippy::too_many_arguments)]
 pub fn build_anthropic_provider(
     api_key: &str,
     model: &str,
@@ -728,6 +788,8 @@ pub fn build_anthropic_provider(
     speed: Option<&str>,
     context_window_tokens: Option<u64>,
     proxy_policy: Option<&HttpProxyPolicy>,
+    headers: Option<&ProviderHeaders>,
+    extra_body: Option<&ProviderExtraBody>,
 ) -> Result<ConfiguredModelProvider, BindingProviderBuildError> {
     use crate::providers::{AnthropicProviderConfig, AnthropicSpeed};
 
@@ -754,6 +816,12 @@ pub fn build_anthropic_provider(
     if let Some(proxy_policy) = proxy_policy {
         provider_config = provider_config.with_proxy_policy(proxy_policy.clone());
     }
+    if let Some(headers) = headers {
+        provider_config = provider_config.with_headers(headers.clone());
+    }
+    if let Some(extra_body) = extra_body {
+        provider_config = provider_config.with_extra_body(extra_body.clone());
+    }
     crate::providers::anthropic()
         .provider_config(provider_config)
         .model_name(model)
@@ -764,6 +832,8 @@ pub fn build_anthropic_provider(
 
 /// Fail-closed stub when the `anthropic` feature is disabled.
 #[cfg(not(feature = "anthropic"))]
+// Match the enabled-feature signature for binding callers.
+#[allow(clippy::too_many_arguments)]
 pub fn build_anthropic_provider(
     _api_key: &str,
     _model: &str,
@@ -771,11 +841,28 @@ pub fn build_anthropic_provider(
     _speed: Option<&str>,
     _context_window_tokens: Option<u64>,
     _proxy_policy: Option<&HttpProxyPolicy>,
+    _headers: Option<&ProviderHeaders>,
+    _extra_body: Option<&ProviderExtraBody>,
 ) -> Result<ConfiguredModelProvider, BindingProviderBuildError> {
     Err(BindingProviderBuildError::FeatureDisabled {
         feature: "anthropic",
         capability: "Anthropic provider",
     })
+}
+
+fn parse_wire_extensions(
+    headers: Option<BTreeMap<String, String>>,
+    extra_body: Option<BTreeMap<String, serde_json::Value>>,
+) -> Result<(Option<ProviderHeaders>, Option<ProviderExtraBody>), BindingProviderBuildError> {
+    let headers = headers
+        .map(ProviderHeaders::new)
+        .transpose()
+        .map_err(|error| BindingProviderBuildError::Config(error.to_string()))?;
+    let extra_body = extra_body
+        .map(ProviderExtraBody::new)
+        .transpose()
+        .map_err(|error| BindingProviderBuildError::Config(error.to_string()))?;
+    Ok((headers, extra_body))
 }
 
 fn build_provider_from_wire(
@@ -790,10 +877,13 @@ fn build_provider_from_wire(
             service_tier,
             context_window_tokens,
             proxy_policy,
+            headers,
+            extra_body,
         } => {
             let proxy_policy = proxy_policy
                 .map(NativeProxyPolicy::into_merry)
                 .transpose()?;
+            let (headers, extra_body) = parse_wire_extensions(headers, extra_body)?;
             build_openai_compatible_provider(
                 &api_key,
                 &model,
@@ -802,6 +892,8 @@ fn build_provider_from_wire(
                 service_tier.as_deref(),
                 context_window_tokens,
                 proxy_policy.as_ref(),
+                headers.as_ref(),
+                extra_body.as_ref(),
             )
         }
         NativeProviderConfig::Anthropic {
@@ -811,10 +903,13 @@ fn build_provider_from_wire(
             speed,
             context_window_tokens,
             proxy_policy,
+            headers,
+            extra_body,
         } => {
             let proxy_policy = proxy_policy
                 .map(NativeProxyPolicy::into_merry)
                 .transpose()?;
+            let (headers, extra_body) = parse_wire_extensions(headers, extra_body)?;
             build_anthropic_provider(
                 &api_key,
                 &model,
@@ -822,6 +917,8 @@ fn build_provider_from_wire(
                 speed.as_deref(),
                 context_window_tokens,
                 proxy_policy.as_ref(),
+                headers.as_ref(),
+                extra_body.as_ref(),
             )
         }
     }
@@ -892,34 +989,4 @@ fn unsupported_protocol_variant(kind: &str) -> serde_json::Error {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[cfg(feature = "openai-compatible")]
-    #[test]
-    fn interactive_settings_wire_deserializes_valid_proxy_policies_and_rejects_invalid_ones() {
-        for proxy_json in [
-            r#"{"mode":"system_env"}"#,
-            r#"{"mode":"disabled"}"#,
-            r#"{"mode":"explicit","url":"socks5h://127.0.0.1:1080"}"#,
-        ] {
-            let payload = format!(
-                r#"{{"compaction_provider":{{"kind":"openai_compatible","api_key":"sk-test","model":"gpt-4.1-mini","proxy_policy":{proxy_json}}}}}"#
-            );
-            parse_interactive_settings_update(&payload)
-                .expect("valid proxy_policy wire payload should parse");
-        }
-
-        let invalid_url = r#"{"compaction_provider":{"kind":"openai_compatible","api_key":"sk-test","model":"gpt-4.1-mini","proxy_policy":{"mode":"explicit","url":"ftp://127.0.0.1:21"}}}"#;
-        assert!(matches!(
-            parse_interactive_settings_update(invalid_url),
-            Err(BindingProviderBuildError::Config(_))
-        ));
-
-        let extra_field = r#"{"compaction_provider":{"kind":"openai_compatible","api_key":"sk-test","model":"gpt-4.1-mini","proxy_policy":{"mode":"disabled","url":"http://127.0.0.1:8080"}}}"#;
-        assert!(matches!(
-            parse_interactive_settings_update(extra_field),
-            Err(BindingProviderBuildError::Config(_))
-        ));
-    }
-}
+mod tests;

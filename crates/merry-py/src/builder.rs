@@ -37,7 +37,9 @@ impl PyAgentBuilder {
         })
     }
 
-    #[pyo3(signature = (api_key, model, base_url=None, protocol=None, context_window_tokens=None, service_tier=None))]
+    // Keep the PyO3 ABI scalar-only; Python groups these fields in OpenAICompatible.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (api_key, model, base_url=None, protocol=None, context_window_tokens=None, service_tier=None, headers_json=None, extra_body_json=None))]
     fn with_openai_compatible(
         &mut self,
         api_key: String,
@@ -46,6 +48,8 @@ impl PyAgentBuilder {
         protocol: Option<String>,
         context_window_tokens: Option<u64>,
         service_tier: Option<String>,
+        headers_json: Option<String>,
+        extra_body_json: Option<String>,
     ) -> PyResult<()> {
         let provider = config::build_openai_compatible_provider(
             &api_key,
@@ -54,6 +58,8 @@ impl PyAgentBuilder {
             protocol.as_deref(),
             context_window_tokens,
             service_tier.as_deref(),
+            headers_json.as_deref(),
+            extra_body_json.as_deref(),
         )
         .map_err(config::ProviderBuildError::into_py_err)?;
         let builder = self.take_builder()?;
@@ -61,7 +67,9 @@ impl PyAgentBuilder {
         Ok(())
     }
 
-    #[pyo3(signature = (api_key, model, base_url=None, context_window_tokens=None, speed=None))]
+    // Keep the PyO3 ABI scalar-only; Python groups these fields in Anthropic.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (api_key, model, base_url=None, context_window_tokens=None, speed=None, headers_json=None, extra_body_json=None))]
     fn with_anthropic(
         &mut self,
         api_key: String,
@@ -69,6 +77,8 @@ impl PyAgentBuilder {
         base_url: Option<String>,
         context_window_tokens: Option<u64>,
         speed: Option<String>,
+        headers_json: Option<String>,
+        extra_body_json: Option<String>,
     ) -> PyResult<()> {
         let provider = config::build_anthropic_provider(
             &api_key,
@@ -76,6 +86,8 @@ impl PyAgentBuilder {
             base_url.as_deref(),
             context_window_tokens,
             speed.as_deref(),
+            headers_json.as_deref(),
+            extra_body_json.as_deref(),
         )
         .map_err(config::ProviderBuildError::into_py_err)?;
         let builder = self.take_builder()?;
@@ -83,7 +95,9 @@ impl PyAgentBuilder {
         Ok(())
     }
 
-    #[pyo3(signature = (api_key, model, base_url=None, protocol=None, context_window_tokens=None, service_tier=None))]
+    // Keep the PyO3 ABI scalar-only; Python groups these fields in OpenAICompatible.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (api_key, model, base_url=None, protocol=None, context_window_tokens=None, service_tier=None, headers_json=None, extra_body_json=None))]
     fn with_compaction_openai_compatible(
         &mut self,
         api_key: String,
@@ -92,6 +106,8 @@ impl PyAgentBuilder {
         protocol: Option<String>,
         context_window_tokens: Option<u64>,
         service_tier: Option<String>,
+        headers_json: Option<String>,
+        extra_body_json: Option<String>,
     ) -> PyResult<()> {
         let provider = config::build_openai_compatible_provider(
             &api_key,
@@ -100,6 +116,8 @@ impl PyAgentBuilder {
             protocol.as_deref(),
             context_window_tokens,
             service_tier.as_deref(),
+            headers_json.as_deref(),
+            extra_body_json.as_deref(),
         )
         .map_err(config::ProviderBuildError::into_py_err)?;
         let builder = self.take_builder()?;
@@ -107,7 +125,9 @@ impl PyAgentBuilder {
         Ok(())
     }
 
-    #[pyo3(signature = (api_key, model, base_url=None, context_window_tokens=None, speed=None))]
+    // Keep the PyO3 ABI scalar-only; Python groups these fields in Anthropic.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (api_key, model, base_url=None, context_window_tokens=None, speed=None, headers_json=None, extra_body_json=None))]
     fn with_compaction_anthropic(
         &mut self,
         api_key: String,
@@ -115,6 +135,8 @@ impl PyAgentBuilder {
         base_url: Option<String>,
         context_window_tokens: Option<u64>,
         speed: Option<String>,
+        headers_json: Option<String>,
+        extra_body_json: Option<String>,
     ) -> PyResult<()> {
         let provider = config::build_anthropic_provider(
             &api_key,
@@ -122,6 +144,8 @@ impl PyAgentBuilder {
             base_url.as_deref(),
             context_window_tokens,
             speed.as_deref(),
+            headers_json.as_deref(),
+            extra_body_json.as_deref(),
         )
         .map_err(config::ProviderBuildError::into_py_err)?;
         let builder = self.take_builder()?;
@@ -129,12 +153,14 @@ impl PyAgentBuilder {
         Ok(())
     }
 
+    #[pyo3(signature = (base_instructions, progress_commentary, progress_commentary_instructions, stable_blocks, reasoning_visibility=None))]
     fn with_prompt_profile(
         &mut self,
         base_instructions: Option<String>,
         progress_commentary: Option<bool>,
         progress_commentary_instructions: Option<String>,
         stable_blocks: Vec<(String, String)>,
+        reasoning_visibility: Option<String>,
     ) -> PyResult<()> {
         if self.inner.is_none() {
             return Err(error::builder_consumed_to_py());
@@ -143,6 +169,7 @@ impl PyAgentBuilder {
             base_instructions,
             progress_commentary_instructions,
             stable_blocks,
+            reasoning_visibility.as_deref(),
         )
         .map_err(error::config_message_to_py)?;
         self.prompt_profile = Some(profile);

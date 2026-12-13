@@ -3,8 +3,7 @@
 use crate::{agent::PyAgent, error};
 use merry::events::{ModelUsage, ProviderName, SessionId, ToolInputSchema, ToolName, ToolSpec};
 use merry::{
-    AgentBuilder, FileSessionStore, GenerationConfig, ModelName, ParallelToolCalls, PromptBlock,
-    PromptProfile, ReasoningEffort,
+    AgentBuilder, FileSessionStore, GenerationConfig, ModelName, ParallelToolCalls, ReasoningEffort,
 };
 use merry_llm::testing::FakeModelProvider;
 use merry_llm::{
@@ -366,6 +365,7 @@ fn test_agent_with_context_and_hooks(
 // Keep the test-only PyO3 factory scalar-only to mirror PyAgentBuilder's ABI.
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
+#[pyo3(signature = (session_id, base_instructions, progress_commentary, progress_commentary_instructions, stable_blocks, max_output_tokens, parallel_tool_calls, reasoning_effort, reasoning_visibility=None))]
 fn test_agent_echoing_request(
     session_id: String,
     base_instructions: Option<String>,
@@ -375,30 +375,20 @@ fn test_agent_echoing_request(
     max_output_tokens: Option<u64>,
     parallel_tool_calls: Option<String>,
     reasoning_effort: Option<String>,
+    reasoning_visibility: Option<String>,
 ) -> PyResult<PyAgent> {
     let session_id = SessionId::new(&session_id)
         .map_err(|error| error::config_message_to_py(error.to_string()))?;
     let model_name = ModelName::new("echo-model")
         .map_err(|error| error::config_message_to_py(error.to_string()))?;
 
-    let mut profile = PromptProfile::default();
-    if let Some(base) = base_instructions {
-        profile = profile
-            .with_base_instructions(base)
-            .map_err(|error| error::config_message_to_py(error.to_string()))?;
-    }
-    if let Some(commentary) = progress_commentary_instructions {
-        profile = profile
-            .with_progress_commentary_instructions(commentary)
-            .map_err(|error| error::config_message_to_py(error.to_string()))?;
-    }
-    for (tag, text) in stable_blocks {
-        let block = PromptBlock::new(tag, text)
-            .map_err(|error| error::config_message_to_py(error.to_string()))?;
-        profile = profile
-            .with_stable_block(block)
-            .map_err(|error| error::config_message_to_py(error.to_string()))?;
-    }
+    let profile = merry::binding::config::build_prompt_profile(
+        base_instructions,
+        progress_commentary_instructions,
+        stable_blocks,
+        reasoning_visibility.as_deref(),
+    )
+    .map_err(error::config_message_to_py)?;
 
     let parallel = match parallel_tool_calls.as_deref() {
         None | Some("auto") => ParallelToolCalls::Auto,

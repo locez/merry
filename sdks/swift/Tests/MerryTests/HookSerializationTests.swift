@@ -118,4 +118,43 @@ struct HookSerializationTests {
         #expect(mcpDisabled != mcpSystemEnv)
         #expect(mcpDisabled != mcpDefault)
     }
+
+    @Test("Provider extensions and PromptProfile reasoningVisibility serialize cleanly")
+    func providerExtensionsAndReasoningVisibilityWireContract() throws {
+        let provider = Provider.openAICompatible(
+            apiKey: "sk-test",
+            model: "gpt-4.1-mini",
+            headers: ["X-Session-Id": "${session_id}"],
+            extraBody: ["metadata": ["tenant": "acme"]]
+        )
+        let update = InteractiveSettingsUpdate(compactionProvider: .set(provider))
+        let wireObj = try decodeJSONObject(try update.toWireJSON())
+        let wireProvider = try #require(wireObj["compaction_provider"]?.objectValue)
+        #expect(wireProvider["headers"] == .object(["X-Session-Id": .string("${session_id}")]))
+        #expect(
+            wireProvider["extra_body"]
+                == .object(["metadata": .object(["tenant": .string("acme")])])
+        )
+
+        let ffiProvider = try provider.toFFI()
+        guard case let .openAiCompatible(
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            ffiHeaders,
+            ffiExtraBodyJSON
+        ) = ffiProvider else {
+            Issue.record("expected openAiCompatible FFI provider")
+            return
+        }
+        #expect(ffiHeaders == ["X-Session-Id": "${session_id}"])
+        #expect(ffiExtraBodyJSON == #"{"metadata":{"tenant":"acme"}}"#)
+
+        let privateProfile = PromptProfile(reasoningVisibility: .private)
+        #expect(privateProfile.toFFI().reasoningVisibility == .private)
+    }
 }

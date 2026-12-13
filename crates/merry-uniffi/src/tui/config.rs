@@ -4,7 +4,7 @@ use crate::{
     auth::{HostBearerTokenProvider, HostBearerTokenProviderAdapter},
     config::{
         GenerationConfigRecord, McpServerConfigRecord, OpenAiProtocolKind, ProviderConfig,
-        build_mcp_server_configs, opt_u64_to_usize,
+        build_mcp_server_configs, opt_u64_to_usize, parse_provider_extensions,
     },
     error::{self, MerryFfiError},
     tui::process::{HostProcessRunner, HostProcessRunnerAdapter},
@@ -332,59 +332,84 @@ fn build_tui_provider(
     alias: Option<&str>,
     token_provider: Option<&Arc<dyn BearerTokenProvider>>,
 ) -> Result<TuiProviderConfig, MerryFfiError> {
-    let (mut provider, context_window_tokens, proxy_policy) = match config {
-        ProviderConfig::OpenAiCompatible {
-            api_key,
-            model,
-            base_url,
-            protocol,
-            context_window_tokens,
-            proxy_policy,
-            ..
-        } => {
-            let protocol = protocol.unwrap_or(OpenAiProtocolKind::Responses).to_merry();
-            let built =
-                TuiProviderConfig::openai_compatible(api_key, base_url.as_deref(), protocol, model)
-                    .map_err(|err| error::provider_error(err.to_string()))?;
-            (built, *context_window_tokens, proxy_policy.as_ref())
-        }
-        ProviderConfig::Anthropic {
-            api_key,
-            model,
-            base_url,
-            context_window_tokens,
-            proxy_policy,
-            ..
-        } => {
-            let built = TuiProviderConfig::anthropic(api_key, base_url.as_deref(), model)
+    let (mut provider, context_window_tokens, tier, proxy_policy, headers, extra_body_json) =
+        match config {
+            ProviderConfig::OpenAiCompatible {
+                api_key,
+                model,
+                base_url,
+                protocol,
+                context_window_tokens,
+                service_tier,
+                proxy_policy,
+                headers,
+                extra_body_json,
+            } => {
+                let protocol = protocol.unwrap_or(OpenAiProtocolKind::Responses).to_merry();
+                let built = TuiProviderConfig::openai_compatible(
+                    api_key,
+                    base_url.as_deref(),
+                    protocol,
+                    model,
+                )
                 .map_err(|err| error::provider_error(err.to_string()))?;
-            (built, *context_window_tokens, proxy_policy.as_ref())
-        }
-        ProviderConfig::ChatGptPlan {
-            model,
-            base_url,
-            context_window_tokens,
-            proxy_policy,
-            ..
-        } => {
-            let token_provider = token_provider.ok_or_else(|| {
-                error::config_error("ChatGptPlan provider requires a HostBearerTokenProvider")
-            })?;
-            let mut built = TuiProviderConfig::chatgpt_plan(Arc::clone(token_provider), model)
-                .map_err(|err| error::provider_error(err.to_string()))?;
-            if let Some(url) = base_url.as_deref() {
-                built = built
-                    .with_base_url(url)
-                    .map_err(|err| error::provider_error(err.to_string()))?;
+                (
+                    built,
+                    *context_window_tokens,
+                    service_tier.as_deref(),
+                    proxy_policy.as_ref(),
+                    headers.as_ref(),
+                    extra_body_json.as_deref(),
+                )
             }
-            (built, *context_window_tokens, proxy_policy.as_ref())
-        }
-    };
-    let tier = match config {
-        ProviderConfig::OpenAiCompatible { service_tier, .. }
-        | ProviderConfig::ChatGptPlan { service_tier, .. } => service_tier.as_deref(),
-        ProviderConfig::Anthropic { speed, .. } => speed.as_deref(),
-    };
+            ProviderConfig::Anthropic {
+                api_key,
+                model,
+                base_url,
+                context_window_tokens,
+                speed,
+                proxy_policy,
+                headers,
+                extra_body_json,
+            } => {
+                let built = TuiProviderConfig::anthropic(api_key, base_url.as_deref(), model)
+                    .map_err(|err| error::provider_error(err.to_string()))?;
+                (
+                    built,
+                    *context_window_tokens,
+                    speed.as_deref(),
+                    proxy_policy.as_ref(),
+                    headers.as_ref(),
+                    extra_body_json.as_deref(),
+                )
+            }
+            ProviderConfig::ChatGptPlan {
+                model,
+                base_url,
+                context_window_tokens,
+                service_tier,
+                proxy_policy,
+            } => {
+                let token_provider = token_provider.ok_or_else(|| {
+                    error::config_error("ChatGptPlan provider requires a HostBearerTokenProvider")
+                })?;
+                let mut built = TuiProviderConfig::chatgpt_plan(Arc::clone(token_provider), model)
+                    .map_err(|err| error::provider_error(err.to_string()))?;
+                if let Some(url) = base_url.as_deref() {
+                    built = built
+                        .with_base_url(url)
+                        .map_err(|err| error::provider_error(err.to_string()))?;
+                }
+                (
+                    built,
+                    *context_window_tokens,
+                    service_tier.as_deref(),
+                    proxy_policy.as_ref(),
+                    None,
+                    None,
+                )
+            }
+        };
     if let Some(tier) = tier {
         provider = provider
             .with_tier(Some(tier))
@@ -392,6 +417,17 @@ fn build_tui_provider(
     }
     if let Some(proxy_policy) = proxy_policy {
         provider = provider.with_proxy_policy(proxy_policy.to_merry()?);
+    }
+    let (headers, extra_body) = parse_provider_extensions(headers, extra_body_json)?;
+    if let Some(headers) = headers {
+        provider = provider
+            .with_headers(headers)
+            .map_err(|err| error::config_error(err.to_string()))?;
+    }
+    if let Some(extra_body) = extra_body {
+        provider = provider
+            .with_extra_body(extra_body)
+            .map_err(|err| error::config_error(err.to_string()))?;
     }
     if let Some(tokens) = context_window_tokens {
         let non_zero = NonZeroU64::new(tokens).ok_or_else(|| {

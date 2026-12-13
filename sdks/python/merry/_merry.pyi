@@ -13,6 +13,8 @@ class AgentBuilder:
         protocol: str | None = None,
         context_window_tokens: int | None = None,
         service_tier: str | None = None,
+        headers_json: str | None = None,
+        extra_body_json: str | None = None,
     ) -> None: ...
     def with_anthropic(
         self,
@@ -21,6 +23,8 @@ class AgentBuilder:
         base_url: str | None = None,
         context_window_tokens: int | None = None,
         speed: str | None = None,
+        headers_json: str | None = None,
+        extra_body_json: str | None = None,
     ) -> None: ...
     def with_compaction_openai_compatible(
         self,
@@ -30,6 +34,8 @@ class AgentBuilder:
         protocol: str | None = None,
         context_window_tokens: int | None = None,
         service_tier: str | None = None,
+        headers_json: str | None = None,
+        extra_body_json: str | None = None,
     ) -> None: ...
     def with_compaction_anthropic(
         self,
@@ -38,6 +44,8 @@ class AgentBuilder:
         base_url: str | None = None,
         context_window_tokens: int | None = None,
         speed: str | None = None,
+        headers_json: str | None = None,
+        extra_body_json: str | None = None,
     ) -> None: ...
     def with_prompt_profile(
         self,
@@ -45,6 +53,7 @@ class AgentBuilder:
         progress_commentary: bool | None,
         progress_commentary_instructions: str | None,
         stable_blocks: list[tuple[str, str]],
+        reasoning_visibility: str | None = None,
     ) -> None: ...
     def with_generation_config(
         self,

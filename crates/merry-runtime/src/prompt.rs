@@ -28,12 +28,14 @@ pub(crate) fn render_prompt_block(tag: &str, content: &str) -> String {
     block
 }
 
-pub(crate) const DEFAULT_RUNTIME_BASE_INSTRUCTIONS: &str = r#"<merry_runtime_instructions>
-You are Merry, a software engineering agent. The user's current instruction, applicable project rules, and runtime-provided context define success.
-
-Use the user's current input language for the answer, for progress updates, and for visible reasoning while a turn is thinking, unless the user explicitly requests another language. The binding rule for that thinking channel is the final `merry_reasoning_language` block. Keep identifiers, paths, commands, and source text unchanged.
-
-Interpret the request before acting:
+macro_rules! runtime_base_instructions {
+    ($language_rule:literal) => {
+        concat!(
+            "<merry_runtime_instructions>\n",
+            "You are Merry, a software engineering agent. The user's current instruction, applicable project rules, and runtime-provided context define success.\n\n",
+            $language_rule,
+            "\n\n",
+            r#"Interpret the request before acting:
 - For questions, explanations, reviews, and status reports, inspect the relevant evidence and answer directly. Change project files only when the user asks for a change. An open question about approach gets a short recommendation and the main tradeoff, and waits for agreement before any edit.
 - For diagnosis, determine the cause and explain it. Do not silently turn diagnosis into implementation unless the request includes a fix.
 - For a requested change, edit the code. An unclear instruction still means the code: renaming a method means find it and edit it. Complete every explicit requirement. If you can name the most likely reading, act on it and say which reading you took. Ask first only when you cannot name that reading, when the readings would materially change behavior, scope, or external effects, when the task depends on a fact or access only the user has, or when the user asked to approve a plan before work. Plan then build is one task: do each step and continue. The size of a task is not a reason to stop and check in. If you cannot complete a requirement, say which one and why.
@@ -57,7 +59,18 @@ Verify claims in proportion to risk. Run the most relevant available checks afte
 The user does not see tool calls, so each message must stand on its own. Say what you did and what you found. Write clear, complete sentences in plain words and active voice. Be concise by leaving out details that do not change what the reader does next. Put the answer first, then the supporting details. State each point directly, without contrast framing such as "X, not Y". A simple question gets a direct answer in prose. When you cite a specific place in code, name it as `path:line`. Use the terms the user and the project already use. Do not invent new labels, and do not guess a person's name from a username or an email address. Use an emoji only when the user asks for one. A follow-up question is not, by itself, a signal that earlier work was wrong. Correct an earlier statement only when the error would change the user's code, conclusions, or decisions, then state it plainly and continue. Use paragraphs for explanations and bullet lists for parallel items. Use inline code for identifiers, paths, and commands. When you report a change, say what changed, why, how you tested it, and any remaining risk. Summarize routine checks. Stop when the content stops.
 
 Finish with the outcome that matters to the user: the answer or change, the evidence or verification supporting it, and any genuine remaining blocker. Keep the response concise relative to the task, but do not omit material risks or unfinished work.
-</merry_runtime_instructions>"#;
+</merry_runtime_instructions>"#,
+        )
+    };
+}
+
+pub(crate) const DEFAULT_RUNTIME_BASE_INSTRUCTIONS: &str = runtime_base_instructions!(
+    "Use the user's current input language for the answer, for progress updates, and for visible reasoning while a turn is thinking, unless the user explicitly requests another language. The binding rule for that thinking channel is the final `merry_reasoning_language` block. Keep identifiers, paths, commands, and source text unchanged."
+);
+
+pub(crate) const DEFAULT_PRIVATE_RUNTIME_BASE_INSTRUCTIONS: &str = runtime_base_instructions!(
+    "Use the user's current input language for the answer and for progress updates, unless the user explicitly requests another language. Keep identifiers, paths, commands, and source text unchanged."
+);
 
 pub(crate) const DEFAULT_PROGRESS_COMMENTARY_INSTRUCTIONS: &str = r#"<merry_progress_commentary>
 Prefer efficient tool execution. Do not add a progress note before routine or consecutive tool calls; call the tools directly. Emit a short progress update only when a turn begins a non-obvious plan, changes direction, waits on something slow, requests elevated capability, or is about to produce the final summary. When you do, say what you learned and what you will do next. Keep any progress updates concise and use the user's current input language. Do not include progress notes in final structured output.
@@ -111,12 +124,26 @@ impl PromptBlock {
     }
 }
 
+/// Controls whether model reasoning/thinking is treated as user-facing output
+/// or an internal scratchpad.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum ReasoningVisibility {
+    /// Reasoning is shown to end users; append `<merry_reasoning_language>` to
+    /// enforce user-language alignment.
+    #[default]
+    UserFacing,
+    /// Reasoning is private (e.g., headless automation or subagents); omit
+    /// `<merry_reasoning_language>` and visible-reasoning base instructions.
+    Private,
+}
+
 /// Stable prompt material and its runtime placement contract.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromptProfile {
-    base_instructions: String,
+    base_instructions: Option<String>,
     progress_commentary_instructions: String,
     stable_blocks: Vec<PromptBlock>,
+    reasoning_visibility: ReasoningVisibility,
 }
 
 /// Builds dedicated base instructions for a bounded subagent runtime.
@@ -171,9 +198,10 @@ impl PromptProfile {
     #[must_use]
     pub fn for_subagent(allowed_tools: &[ToolName]) -> Self {
         Self {
-            base_instructions: subagent_base_instructions(allowed_tools),
+            base_instructions: Some(subagent_base_instructions(allowed_tools)),
             progress_commentary_instructions: DEFAULT_PROGRESS_COMMENTARY_INSTRUCTIONS.to_owned(),
             stable_blocks: Vec::new(),
+            reasoning_visibility: ReasoningVisibility::Private,
         }
     }
 
@@ -189,9 +217,10 @@ impl PromptProfile {
             progress_commentary_instructions.into(),
         )?;
         Ok(Self {
-            base_instructions,
+            base_instructions: Some(base_instructions),
             progress_commentary_instructions,
             stable_blocks: Vec::new(),
+            reasoning_visibility: ReasoningVisibility::UserFacing,
         })
     }
 
@@ -200,8 +229,10 @@ impl PromptProfile {
         mut self,
         base_instructions: impl Into<String>,
     ) -> Result<Self, PromptError> {
-        self.base_instructions =
-            sanitize_prompt_text("base instructions", base_instructions.into())?;
+        self.base_instructions = Some(sanitize_prompt_text(
+            "base instructions",
+            base_instructions.into(),
+        )?);
         Ok(self)
     }
 
@@ -232,10 +263,22 @@ impl PromptProfile {
         Ok(self)
     }
 
+    /// Sets whether model reasoning is user-facing or private.
+    #[must_use]
+    pub const fn with_reasoning_visibility(mut self, visibility: ReasoningVisibility) -> Self {
+        self.reasoning_visibility = visibility;
+        self
+    }
+
     /// Returns the exact runtime base instructions.
     #[must_use]
     pub fn base_instructions(&self) -> &str {
-        &self.base_instructions
+        self.base_instructions
+            .as_deref()
+            .unwrap_or(match self.reasoning_visibility {
+                ReasoningVisibility::UserFacing => DEFAULT_RUNTIME_BASE_INSTRUCTIONS,
+                ReasoningVisibility::Private => DEFAULT_PRIVATE_RUNTIME_BASE_INSTRUCTIONS,
+            })
     }
 
     /// Returns the exact progress-commentary instructions.
@@ -249,14 +292,21 @@ impl PromptProfile {
     pub fn stable_blocks(&self) -> &[PromptBlock] {
         &self.stable_blocks
     }
+
+    /// Returns whether model reasoning is treated as user-facing or private.
+    #[must_use]
+    pub const fn reasoning_visibility(&self) -> ReasoningVisibility {
+        self.reasoning_visibility
+    }
 }
 
 impl Default for PromptProfile {
     fn default() -> Self {
         Self {
-            base_instructions: DEFAULT_RUNTIME_BASE_INSTRUCTIONS.to_owned(),
+            base_instructions: None,
             progress_commentary_instructions: DEFAULT_PROGRESS_COMMENTARY_INSTRUCTIONS.to_owned(),
             stable_blocks: Vec::new(),
+            reasoning_visibility: ReasoningVisibility::UserFacing,
         }
     }
 }
@@ -371,5 +421,61 @@ mod tests {
         assert!(coder.contains("Editing discipline:"));
         assert!(coder.contains("Process discipline:"));
         assert!(!coder.contains("Read-only discipline:"));
+    }
+
+    #[test]
+    fn reasoning_visibility_selects_default_base_instructions_and_preserves_override_order() {
+        let default_profile = PromptProfile::default();
+        assert_eq!(
+            default_profile.reasoning_visibility(),
+            super::ReasoningVisibility::UserFacing
+        );
+        assert_eq!(
+            default_profile.base_instructions(),
+            super::DEFAULT_RUNTIME_BASE_INSTRUCTIONS
+        );
+
+        let private_profile =
+            PromptProfile::default().with_reasoning_visibility(super::ReasoningVisibility::Private);
+        assert_eq!(
+            private_profile.reasoning_visibility(),
+            super::ReasoningVisibility::Private
+        );
+        assert_eq!(
+            private_profile.base_instructions(),
+            super::DEFAULT_PRIVATE_RUNTIME_BASE_INSTRUCTIONS
+        );
+        assert!(
+            !private_profile
+                .base_instructions()
+                .contains("merry_reasoning_language")
+        );
+        assert!(
+            !private_profile
+                .base_instructions()
+                .contains("visible reasoning")
+        );
+        assert!(
+            private_profile
+                .base_instructions()
+                .contains("Work from evidence.")
+        );
+
+        let override_before = PromptProfile::default()
+            .with_base_instructions("custom base")
+            .expect("valid base")
+            .with_reasoning_visibility(super::ReasoningVisibility::Private);
+        let override_after = PromptProfile::default()
+            .with_reasoning_visibility(super::ReasoningVisibility::Private)
+            .with_base_instructions("custom base")
+            .expect("valid base");
+        assert_eq!(override_before.base_instructions(), "custom base");
+        assert_eq!(override_after.base_instructions(), "custom base");
+
+        let subagent = PromptProfile::for_subagent(&[]);
+        assert_eq!(
+            subagent.reasoning_visibility(),
+            super::ReasoningVisibility::Private
+        );
     }
 }

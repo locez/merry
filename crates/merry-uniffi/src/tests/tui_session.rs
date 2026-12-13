@@ -183,6 +183,8 @@ fn base_tui_config(
             context_window_tokens: Some(32_000),
             service_tier: None,
             proxy_policy: None,
+            headers: None,
+            extra_body_json: None,
         },
         provider_alias: Some("mock".to_owned()),
         generation: None,
@@ -396,6 +398,8 @@ fn tui_session_rejects_invalid_provider_proxy_policy_before_spawning() {
         proxy_policy: Some(crate::ProxyPolicy::Explicit {
             url: "ftp://127.0.0.1:21".to_owned(),
         }),
+        headers: None,
+        extra_body_json: None,
     };
 
     let capture = Arc::new(OutputCapture::default());
@@ -503,4 +507,59 @@ fn tui_session_validates_chatgpt_plan_token_provider_presence() {
             ..
         }
     ));
+}
+
+#[test]
+fn tui_session_config_to_merry_forwards_valid_and_rejects_invalid_provider_extensions() {
+    use std::collections::HashMap;
+
+    let ws = TempDir::new().expect("ws");
+    let state = TempDir::new().expect("state");
+    let config_with = |headers, extra_body_json| {
+        let mut config = base_tui_config(
+            &ws,
+            &state,
+            "http://127.0.0.1:9/v1".to_owned(),
+            TuiProcessMode::Disabled,
+        );
+        config.provider = ProviderConfig::OpenAiCompatible {
+            api_key: "test-key".to_owned(),
+            model: "mock-tui-model".to_owned(),
+            base_url: Some("http://127.0.0.1:9/v1".to_owned()),
+            protocol: Some(OpenAiProtocolKind::ChatCompletions),
+            context_window_tokens: None,
+            service_tier: None,
+            proxy_policy: None,
+            headers,
+            extra_body_json,
+        };
+        config
+    };
+
+    config_with(
+        Some(HashMap::from([(
+            "X-Session-Id".to_owned(),
+            "${session_id}".to_owned(),
+        )])),
+        Some(r#"{"metadata":{"tenant":"acme"}}"#.to_owned()),
+    )
+    .to_merry(None, None)
+    .expect("valid TUI provider extensions should convert cleanly");
+
+    for (headers, extra_body_json) in [
+        (Some(HashMap::from([("Host".into(), "evil".into())])), None),
+        (None, Some("not-json".to_owned())),
+    ] {
+        let err = config_with(headers, extra_body_json)
+            .to_merry(None, None)
+            .err()
+            .expect("invalid TUI provider extension must fail");
+        assert!(matches!(
+            err,
+            crate::MerryFfiError::Diagnostic {
+                domain: crate::MerryErrorDomainKind::Config,
+                ..
+            }
+        ));
+    }
 }

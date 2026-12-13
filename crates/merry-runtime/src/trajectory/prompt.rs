@@ -1,7 +1,7 @@
 //! Stable prompt and dynamic-context projection into trajectory records.
 
 use crate::{
-    ProjectRules, PromptProfile, SkillCatalog,
+    ProjectRules, PromptProfile, ReasoningVisibility, SkillCatalog,
     trajectory::{RuntimeObservability, records::record_id},
 };
 use merry_core::{TrajectoryEvent, TrajectoryPromptBlock};
@@ -49,7 +49,9 @@ impl RuntimeObservability {
                 &project_rules.to_stable_prefix_message_text(),
             ));
         }
-        blocks.push(crate::prompt::REASONING_LANGUAGE_INSTRUCTIONS.to_owned());
+        if profile.reasoning_visibility() == ReasoningVisibility::UserFacing {
+            blocks.push(crate::prompt::REASONING_LANGUAGE_INSTRUCTIONS.to_owned());
+        }
         self.seed_stable_prompt(&blocks);
     }
 
@@ -128,4 +130,56 @@ pub(super) fn prompt_block(content: &str, sequence_order: u32) -> Option<Traject
 
 pub(super) fn format_prompt_block(tag: &str, content: &str) -> String {
     format!("<{tag}>{content}</{tag}>")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ReasoningVisibility;
+    use merry_core::SessionId;
+
+    #[test]
+    fn seed_prompt_profile_matches_reasoning_visibility() {
+        let user_facing = RuntimeObservability::new(
+            SessionId::new("traj-user-facing").expect("valid session id"),
+            Vec::new(),
+        );
+        user_facing.seed_prompt_profile(&PromptProfile::default(), false, None, None);
+        let user_blocks: Vec<String> = user_facing
+            .snapshot()
+            .prompt()
+            .stable_blocks()
+            .iter()
+            .map(|block| block.content().to_owned())
+            .collect();
+        assert_eq!(user_blocks.len(), 2);
+        assert_eq!(
+            user_blocks[1],
+            crate::prompt::REASONING_LANGUAGE_INSTRUCTIONS
+        );
+
+        let private = RuntimeObservability::new(
+            SessionId::new("traj-private").expect("valid session id"),
+            Vec::new(),
+        );
+        private.seed_prompt_profile(
+            &PromptProfile::default().with_reasoning_visibility(ReasoningVisibility::Private),
+            false,
+            None,
+            None,
+        );
+        let private_blocks: Vec<String> = private
+            .snapshot()
+            .prompt()
+            .stable_blocks()
+            .iter()
+            .map(|block| block.content().to_owned())
+            .collect();
+        assert_eq!(private_blocks.len(), 1);
+        assert!(
+            private_blocks
+                .iter()
+                .all(|block| !block.contains("merry_reasoning_language"))
+        );
+    }
 }

@@ -49,6 +49,8 @@ mod without_anthropic {
                 context_window_tokens: None,
                 speed: None,
                 proxy_policy: None,
+                headers: None,
+                extra_body_json: None,
             })
             .expect_err("anthropic should fail closed when disabled");
         assert!(matches!(
@@ -113,6 +115,8 @@ mod with_mcp {
                 context_window_tokens: None,
                 service_tier: None,
                 proxy_policy: None,
+                headers: None,
+                extra_body_json: None,
             })
             .expect("provider");
         builder
@@ -171,6 +175,8 @@ mod without_sandbox {
                 context_window_tokens: None,
                 service_tier: None,
                 proxy_policy: None,
+                headers: None,
+                extra_body_json: None,
             },
             provider_alias: None,
             generation: None,

@@ -24,7 +24,7 @@ use merry::{
         AnthropicProvider, AnthropicProviderConfig, AnthropicSpeed, BearerTokenProvider,
         GenerationConfig, HttpProxyPolicy, ModelCatalogProvider, ModelName, ModelProvider,
         ModelRetryPolicy, OpenAiProtocol, OpenAiProvider, OpenAiProviderConfig, OpenAiServiceTier,
-        ProviderTierSpec,
+        ProviderExtraBody, ProviderHeaders, ProviderTierSpec,
     },
 };
 use std::{
@@ -448,6 +448,40 @@ impl TuiProviderConfig {
             }
         }
         self
+    }
+
+    /// Attaches validated custom HTTP headers to built-in OpenAI/Anthropic primary providers.
+    pub fn with_headers(mut self, headers: ProviderHeaders) -> Result<Self, CliError> {
+        match &mut self.primary_spec {
+            TuiPrimaryProviderSpec::Custom(_) => {}
+            TuiPrimaryProviderSpec::OpenAi(config) => {
+                *config = config
+                    .clone()
+                    .with_headers(headers)
+                    .map_err(|error| usage_error(error.to_string()))?;
+            }
+            TuiPrimaryProviderSpec::Anthropic(config) => {
+                *config = config.clone().with_headers(headers);
+            }
+        }
+        Ok(self)
+    }
+
+    /// Attaches validated static JSON request-body extensions to built-in OpenAI/Anthropic primary providers.
+    pub fn with_extra_body(mut self, extra_body: ProviderExtraBody) -> Result<Self, CliError> {
+        match &mut self.primary_spec {
+            TuiPrimaryProviderSpec::Custom(_) => {}
+            TuiPrimaryProviderSpec::OpenAi(config) => {
+                *config = config
+                    .clone()
+                    .with_extra_body(extra_body)
+                    .map_err(|error| usage_error(error.to_string()))?;
+            }
+            TuiPrimaryProviderSpec::Anthropic(config) => {
+                *config = config.clone().with_extra_body(extra_body);
+            }
+        }
+        Ok(self)
     }
 
     /// Sets an explicit context-window size in tokens for built-in OpenAI/Anthropic

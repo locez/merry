@@ -122,9 +122,9 @@ pub use merry_runtime::{
     FileSessionStore, FinalOutput, HistoryRetention, HookDecision, HookError, HookFuture,
     HookInvocation, HookInvocationId, HookPoint, HookRegistry, HookRequest, HookSubscriptions,
     InteractivePrimaryModel, InteractiveProcessExecutionUpdate, InteractiveSettingsUpdate,
-    InterruptReason, PromptBlock, PromptError, PromptProfile, QueuedInputId, RuntimeHookHandler,
-    RuntimeModelRole, SessionPreview, SessionPreviewMessage, SessionPreviewRole,
-    StructuredOutputRetryPolicy, ToolHookFilter,
+    InterruptReason, PromptBlock, PromptError, PromptProfile, QueuedInputId, ReasoningVisibility,
+    RuntimeHookHandler, RuntimeModelRole, SessionPreview, SessionPreviewMessage,
+    SessionPreviewRole, StructuredOutputRetryPolicy, ToolHookFilter,
 };
 pub use profile::{AgentProfile, AgentProfileContext};
 pub use stream::{AgentEventStream, StructuredAgentEventStream, StructuredRunResult};

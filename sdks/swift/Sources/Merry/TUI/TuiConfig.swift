@@ -246,8 +246,8 @@ extension TuiSession {
             )
         }
 
-        internal func toFFI() -> MerryFFI.TuiSessionConfig {
-            MerryFFI.TuiSessionConfig(
+        internal func toFFI() throws -> MerryFFI.TuiSessionConfig {
+            try MerryFFI.TuiSessionConfig(
                 workspaceRoot: workspaceRoot,
                 stateDir: stateDir,
                 memoryDir: memoryDir,

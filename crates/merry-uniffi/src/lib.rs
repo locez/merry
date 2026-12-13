@@ -27,8 +27,8 @@ pub use config::{
     CompactionConfigRecord, CompactionPromptRecord, GenerationConfigRecord,
     HistoryRetentionModeKind, HistoryRetentionRecord, HookPointKind, HookSubscriptionsRecord,
     McpHeaderRecord, McpServerConfigRecord, OpenAiProtocolKind, ParallelToolCallsMode,
-    PromptBlockRecord, PromptProfileRecord, ProviderConfig, ProxyPolicy, ToolHookFilterRecord,
-    WorkspaceConfigRecord, WorkspaceLimitsRecord,
+    PromptBlockRecord, PromptProfileRecord, ProviderConfig, ProxyPolicy, ReasoningVisibilityKind,
+    ToolHookFilterRecord, WorkspaceConfigRecord, WorkspaceLimitsRecord,
 };
 pub use error::{MerryErrorDomainKind, MerryFfiError, MerryRetryabilityKind};
 pub use interactive::MerryInteractiveRun;

@@ -6,8 +6,9 @@
 
 pub use crate::user_input::StepInput;
 use crate::{
-    CompiledContext, FinalOutputContract, ProjectRules, PromptProfile, SkillCatalog, TaskAnchor,
-    UserImageInput, UserMessageInput, prompt::render_prompt_block, session::TranscriptItemSnapshot,
+    CompiledContext, FinalOutputContract, ProjectRules, PromptProfile, ReasoningVisibility,
+    SkillCatalog, TaskAnchor, UserImageInput, UserMessageInput, prompt::render_prompt_block,
+    session::TranscriptItemSnapshot,
 };
 use merry_core::{PendingToolCall, ToolCallResult, ToolCallResultStatus, ToolOutput, ToolSpec};
 use merry_llm::{
@@ -152,8 +153,14 @@ pub(crate) fn compile_stable_prefix_items(
         skill_catalog,
         project_rules,
     } = parts;
+    let include_reasoning_language =
+        prompt_profile.reasoning_visibility() == ReasoningVisibility::UserFacing;
     let mut items = Vec::with_capacity(
-        3 + prompt_profile.stable_blocks().len() + usize::from(project_rules.is_some()),
+        1 + usize::from(progress_commentary)
+            + prompt_profile.stable_blocks().len()
+            + usize::from(skill_catalog.is_some())
+            + usize::from(project_rules.is_some())
+            + usize::from(include_reasoning_language),
     );
 
     items.push(ModelInputItem::Message(ModelMessage::new(
@@ -195,10 +202,12 @@ pub(crate) fn compile_stable_prefix_items(
         )?));
     }
 
-    items.push(ModelInputItem::Message(ModelMessage::new(
-        ModelMessageRole::System,
-        ModelContent::text(crate::prompt::REASONING_LANGUAGE_INSTRUCTIONS)?,
-    )?));
+    if include_reasoning_language {
+        items.push(ModelInputItem::Message(ModelMessage::new(
+            ModelMessageRole::System,
+            ModelContent::text(crate::prompt::REASONING_LANGUAGE_INSTRUCTIONS)?,
+        )?));
+    }
 
     Ok(items)
 }
@@ -566,5 +575,58 @@ mod tests {
 
         assert_eq!(context.generation_config().max_output_tokens(), Some(16));
         assert!(!context.generation_config().allow_parallel_tool_calls());
+    }
+
+    #[test]
+    fn compile_stable_prefix_items_respects_reasoning_visibility() {
+        use super::{StablePrefixParts, compile_stable_prefix_items};
+        use crate::{PromptProfile, ReasoningVisibility};
+        use merry_llm::ModelInputItem;
+
+        let extract_texts = |profile: &PromptProfile| -> Vec<String> {
+            compile_stable_prefix_items(StablePrefixParts {
+                prompt_profile: profile,
+                progress_commentary: false,
+                skill_catalog: None,
+                project_rules: None,
+            })
+            .expect("stable prefix should compile")
+            .into_iter()
+            .map(|item| match item {
+                ModelInputItem::Message(msg) => msg.content().as_text().to_owned(),
+                other => panic!("expected system message, got {other:?}"),
+            })
+            .collect()
+        };
+
+        let user_facing = PromptProfile::default();
+        let first = extract_texts(&user_facing);
+        let second = extract_texts(&user_facing);
+        assert_eq!(
+            first, second,
+            "default stable prefix must remain byte-identical"
+        );
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0], DEFAULT_RUNTIME_BASE_INSTRUCTIONS);
+        assert_eq!(first[1], crate::prompt::REASONING_LANGUAGE_INSTRUCTIONS);
+
+        let private =
+            PromptProfile::default().with_reasoning_visibility(ReasoningVisibility::Private);
+        let private_texts = extract_texts(&private);
+        assert_eq!(private_texts.len(), 1);
+        assert!(
+            private_texts
+                .iter()
+                .all(|text| !text.contains("merry_reasoning_language"))
+        );
+
+        let subagent = PromptProfile::for_subagent(&[]);
+        let subagent_texts = extract_texts(&subagent);
+        assert_eq!(subagent_texts.len(), 1);
+        assert!(
+            subagent_texts
+                .iter()
+                .all(|text| !text.contains("merry_reasoning_language"))
+        );
     }
 }

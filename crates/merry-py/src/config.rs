@@ -4,7 +4,10 @@
 //! into Python exceptions.
 
 use crate::error;
-use merry::binding::wire::{self, BindingProviderBuildError};
+use merry::{
+    binding::wire::{self, BindingProviderBuildError},
+    providers::{ProviderExtraBody, ProviderHeaders},
+};
 use pyo3::PyErr;
 
 pub(crate) use merry::binding::wire::{parse_compaction_config, parse_compaction_policy};
@@ -25,6 +28,23 @@ impl ProviderBuildError {
     }
 }
 
+fn parse_provider_extensions(
+    headers_json: Option<&str>,
+    extra_body_json: Option<&str>,
+) -> Result<(Option<ProviderHeaders>, Option<ProviderExtraBody>), ProviderBuildError> {
+    let headers = headers_json
+        .map(wire::parse_provider_headers_json)
+        .transpose()
+        .map_err(ProviderBuildError)?;
+    let extra_body = extra_body_json
+        .map(wire::parse_provider_extra_body_json)
+        .transpose()
+        .map_err(ProviderBuildError)?;
+    Ok((headers, extra_body))
+}
+
+// Keep internal PyO3 config forwarder flat without wrapper structs.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_openai_compatible_provider(
     api_key: &str,
     model: &str,
@@ -32,7 +52,10 @@ pub(crate) fn build_openai_compatible_provider(
     protocol: Option<&str>,
     context_window_tokens: Option<u64>,
     service_tier: Option<&str>,
+    headers_json: Option<&str>,
+    extra_body_json: Option<&str>,
 ) -> Result<merry::providers::ConfiguredModelProvider, ProviderBuildError> {
+    let (headers, extra_body) = parse_provider_extensions(headers_json, extra_body_json)?;
     wire::build_openai_compatible_provider(
         api_key,
         model,
@@ -41,6 +64,8 @@ pub(crate) fn build_openai_compatible_provider(
         service_tier,
         context_window_tokens,
         None,
+        headers.as_ref(),
+        extra_body.as_ref(),
     )
     .map_err(ProviderBuildError)
 }
@@ -51,9 +76,21 @@ pub(crate) fn build_anthropic_provider(
     base_url: Option<&str>,
     context_window_tokens: Option<u64>,
     speed: Option<&str>,
+    headers_json: Option<&str>,
+    extra_body_json: Option<&str>,
 ) -> Result<merry::providers::ConfiguredModelProvider, ProviderBuildError> {
-    wire::build_anthropic_provider(api_key, model, base_url, speed, context_window_tokens, None)
-        .map_err(ProviderBuildError)
+    let (headers, extra_body) = parse_provider_extensions(headers_json, extra_body_json)?;
+    wire::build_anthropic_provider(
+        api_key,
+        model,
+        base_url,
+        speed,
+        context_window_tokens,
+        None,
+        headers.as_ref(),
+        extra_body.as_ref(),
+    )
+    .map_err(ProviderBuildError)
 }
 
 pub(crate) fn parse_interactive_settings_update(

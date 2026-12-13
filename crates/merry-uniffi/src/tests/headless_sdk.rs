@@ -125,6 +125,8 @@ fn mock_provider(base_url: String) -> ProviderConfig {
         context_window_tokens: Some(64_000),
         service_tier: None,
         proxy_policy: None,
+        headers: None,
+        extra_body_json: None,
     }
 }
 
@@ -450,6 +452,8 @@ fn provider_and_mcp_proxy_policy_accepts_valid_policies_and_rejects_invalid_urls
         context_window_tokens: None,
         service_tier: tier.map(str::to_owned),
         proxy_policy,
+        headers: None,
+        extra_body_json: None,
     };
     let explicit = |url: &str| Some(crate::ProxyPolicy::Explicit { url: url.into() });
     let is_cfg_err = |e| {
@@ -490,6 +494,8 @@ fn provider_and_mcp_proxy_policy_accepts_valid_policies_and_rejects_invalid_urls
             context_window_tokens: None,
             speed: Some(sp.into()),
             proxy_policy: Some(crate::ProxyPolicy::Disabled),
+            headers: None,
+            extra_body_json: None,
         };
         builder.set_provider(ant("fast")).unwrap();
         assert!(is_cfg_err(
@@ -663,4 +669,124 @@ async fn chatgpt_plan_builder_is_order_independent_and_refreshes_on_401() {
             ..
         }
     ));
+}
+
+#[tokio::test]
+async fn provider_extensions_and_private_reasoning_visibility_reach_wire_request() {
+    use axum::http::HeaderMap;
+    use std::collections::HashMap;
+
+    let captured_headers: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_body: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    let headers_sink = Arc::clone(&captured_headers);
+    let body_sink = Arc::clone(&captured_body);
+
+    let app = Router::new().route(
+        "/chat/completions",
+        post(move |headers: HeaderMap, body: String| {
+            let headers_sink = Arc::clone(&headers_sink);
+            let body_sink = Arc::clone(&body_sink);
+            async move {
+                let mut recorded = headers_sink.lock().expect("headers lock");
+                for (name, value) in &headers {
+                    if let Ok(text) = value.to_str() {
+                        recorded.push((name.as_str().to_owned(), text.to_owned()));
+                    }
+                }
+                *body_sink.lock().expect("body lock") =
+                    Some(serde_json::from_str::<Value>(&body).expect("valid JSON body"));
+                Response::builder()
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from(sse_text_turn("ok")))
+                    .expect("SSE response")
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // Fail-fast boundary validation in set_provider.
+    let invalid_builder = MerryAgentBuilder::new("uniffi-ext-bad".to_owned()).expect("builder");
+    for (headers, extra_body_json) in [
+        (Some(HashMap::from([("Host".into(), "evil".into())])), None),
+        (None, Some("not-json".to_owned())),
+    ] {
+        let err = invalid_builder
+            .set_provider(ProviderConfig::OpenAiCompatible {
+                api_key: "sk-test".to_owned(),
+                model: "mock-model".to_owned(),
+                base_url: Some(format!("http://{addr}")),
+                protocol: Some(OpenAiProtocolKind::ChatCompletions),
+                context_window_tokens: None,
+                service_tier: None,
+                proxy_policy: Some(crate::ProxyPolicy::Disabled),
+                headers,
+                extra_body_json,
+            })
+            .expect_err("invalid extension must fail fast");
+        assert!(matches!(
+            err,
+            MerryFfiError::Diagnostic {
+                domain: MerryErrorDomainKind::Config,
+                ..
+            }
+        ));
+    }
+
+    // Valid extensions + Private reasoning visibility end-to-end.
+    let builder = MerryAgentBuilder::new("uniffi-ext-session".to_owned()).expect("builder");
+    builder
+        .set_provider(ProviderConfig::OpenAiCompatible {
+            api_key: "sk-test".to_owned(),
+            model: "mock-model".to_owned(),
+            base_url: Some(format!("http://{addr}")),
+            protocol: Some(OpenAiProtocolKind::ChatCompletions),
+            context_window_tokens: Some(64_000),
+            service_tier: None,
+            proxy_policy: Some(crate::ProxyPolicy::Disabled),
+            headers: Some(HashMap::from([(
+                "X-Session-Id".to_owned(),
+                "${session_id}".to_owned(),
+            )])),
+            extra_body_json: Some(r#"{"metadata":{"tenant":"acme"}}"#.to_owned()),
+        })
+        .expect("valid provider extensions");
+    builder
+        .set_prompt_profile(crate::PromptProfileRecord {
+            base_instructions: None,
+            progress_commentary: Some(false),
+            progress_commentary_instructions: None,
+            stable_blocks: Vec::new(),
+            reasoning_visibility: Some(crate::ReasoningVisibilityKind::Private),
+        })
+        .expect("private prompt profile");
+
+    let agent = builder.build_sync().expect("build agent");
+    let run = agent.stream("hello".to_owned(), None).expect("start run");
+    while run.next_message().await.expect("next").is_some() {}
+    let _ = run.result().await.expect("result");
+    agent.close().await.expect("close");
+    server_task.abort();
+
+    let recorded_headers = captured_headers.lock().expect("headers lock");
+    assert!(
+        recorded_headers
+            .iter()
+            .any(|(k, v)| k == "x-session-id" && v == "uniffi-ext-session"),
+        "expected interpolated x-session-id header, got: {recorded_headers:?}"
+    );
+    let body = captured_body
+        .lock()
+        .expect("body lock")
+        .clone()
+        .expect("captured body");
+    assert_eq!(body["metadata"]["tenant"], "acme");
+    let messages_json = body["messages"].to_string();
+    assert!(
+        !messages_json.contains("merry_reasoning_language"),
+        "Private reasoning visibility must omit merry_reasoning_language"
+    );
 }
