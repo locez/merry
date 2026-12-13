@@ -653,13 +653,27 @@ async fn child_uses_dedicated_subagent_prompt_handoff_and_shared_role_cache_key(
         !first_system_texts.contains("<merry_task_anchor>"),
         "child must not duplicate task in task_anchor"
     );
-    assert!(first_system_texts.contains("<merry_subagent_handoff>"));
+    let first_volatile_texts = requests[0]
+        .turn_volatile_input()
+        .iter()
+        .filter_map(|item| match item {
+            merry_llm::ModelInputItem::Message(msg)
+                if msg.role() == merry_llm::ModelMessageRole::User =>
+            {
+                Some(msg.content().as_text())
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    assert!(first_volatile_texts.contains("<merry_compiled_context>"));
+    assert!(first_volatile_texts.contains("<merry_subagent_handoff>"));
     assert!(
-        first_system_texts
+        first_volatile_texts
             .contains("<expected_output>\nReturn path:line only.\n</expected_output>")
     );
-    assert!(first_system_texts.contains("<context_file path=\"src/lib.rs:2-3\">"));
-    assert!(first_system_texts.contains("2: pub fn beta() {}"));
+    assert!(first_volatile_texts.contains("<context_file path=\"src/lib.rs:2-3\">"));
+    assert!(first_volatile_texts.contains("2: pub fn beta() {}"));
 
     // Stable prefixes of two sibling explore children must be byte-identical.
     let prefix_len = requests[0].stable_prefix_item_count();

@@ -162,7 +162,7 @@ class Anthropic:
 
 @dataclass(frozen=True, slots=True)
 class PromptBlock:
-    """One named stable prompt block placed in the cached session prefix."""
+    """One named prompt block (used in stable session prefixes and ephemeral turn context)."""
 
     tag: str
     text: str
@@ -178,6 +178,63 @@ class PromptBlock:
         object.__setattr__(
             self, "text", sanitize_required_text("prompt block text", self.text)
         )
+
+    def to_wire(self) -> JsonObject:
+        """Serialize this prompt block into its wire JSON object."""
+
+        return {"tag": self.tag, "text": self.text}
+
+
+def _validate_unique_prompt_blocks(
+    blocks: Sequence[PromptBlock],
+    label: str,
+) -> tuple[PromptBlock, ...]:
+    if isinstance(blocks, (str, bytes)):
+        raise TypeError(f"{label} must be a sequence of PromptBlock instances")
+    normalized = tuple(blocks)
+    seen_tags: set[str] = set()
+    for block in normalized:
+        if not isinstance(block, PromptBlock):
+            raise TypeError(f"{label} must contain PromptBlock instances")
+        if block.tag in seen_tags:
+            raise ValueError(f"duplicate prompt block tag: {block.tag!r}")
+        seen_tags.add(block.tag)
+    return normalized
+
+
+class EphemeralContextScope(StrEnum):
+    """Controls how long turn-level ephemeral prompt blocks remain active."""
+
+    FIRST_STEP = "first_step"
+    ALL_STEPS = "all_steps"
+
+
+@dataclass(frozen=True, slots=True, init=False)
+class EphemeralContext:
+    """Turn-level non-persisted prompt blocks appended after the cacheable prefix."""
+
+    blocks: tuple[PromptBlock, ...]
+    scope: EphemeralContextScope
+
+    def __init__(
+        self,
+        blocks: Sequence[PromptBlock] = (),
+        *,
+        scope: EphemeralContextScope = EphemeralContextScope.FIRST_STEP,
+    ) -> None:
+        if not isinstance(scope, EphemeralContextScope):
+            raise TypeError("scope must be an EphemeralContextScope value")
+        normalized = _validate_unique_prompt_blocks(blocks, "blocks")
+        object.__setattr__(self, "blocks", normalized)
+        object.__setattr__(self, "scope", scope)
+
+    def to_wire(self) -> JsonObject:
+        """Serialize this ephemeral turn context into its wire JSON object."""
+
+        return {
+            "blocks": [block.to_wire() for block in self.blocks],
+            "scope": self.scope.value,
+        }
 
 
 class ReasoningVisibility(StrEnum):
@@ -221,14 +278,7 @@ class PromptProfile:
             )
         if not isinstance(reasoning_visibility, ReasoningVisibility):
             raise TypeError("reasoning_visibility must be a ReasoningVisibility value")
-        blocks = tuple(stable_blocks)
-        seen_tags: set[str] = set()
-        for block in blocks:
-            if not isinstance(block, PromptBlock):
-                raise TypeError("stable_blocks must contain PromptBlock instances")
-            if block.tag in seen_tags:
-                raise ValueError(f"duplicate prompt block tag: {block.tag!r}")
-            seen_tags.add(block.tag)
+        blocks = _validate_unique_prompt_blocks(stable_blocks, "stable_blocks")
         object.__setattr__(self, "base_instructions", base_instructions)
         object.__setattr__(self, "progress_commentary", progress_commentary)
         object.__setattr__(

@@ -19,6 +19,8 @@ from ._config import (
     UNSET,
     Anthropic,
     AnthropicSpeed,
+    EphemeralContext,
+    EphemeralContextScope,
     GenerationConfig,
     HistoryRetention,
     HistoryRetentionMode,
@@ -51,6 +53,7 @@ from ._errors import (
     ToolDomainError,
 )
 from ._events import Event, EventType
+from ._hook_registry import Hooks
 from ._hook_strategies import (
     deny_tools_hook,
     max_token_budget_hook,
@@ -67,7 +70,6 @@ from ._hooks import (
     BeforeToolDecision,
     HookInvocation,
     HookPoint,
-    Hooks,
 )
 from ._interactive import (
     InputQueue,
@@ -120,6 +122,8 @@ __all__ = [
     "CompactionPolicy",
     "CompactionPrompt",
     "CompactionUsageWindow",
+    "EphemeralContext",
+    "EphemeralContextScope",
     "Event",
     "EventType",
     "FinalOutputRecord",

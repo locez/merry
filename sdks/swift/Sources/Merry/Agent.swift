@@ -582,11 +582,16 @@ public final class Agent: Sendable {
     /// Starts a single-task run with automatic Swift tool and hook execution.
     public func stream(
         _ task: String,
-        finalOutputSchema: JSONSchema? = nil
+        finalOutputSchema: JSONSchema? = nil,
+        ephemeralContext: EphemeralContext? = nil
     ) throws -> AgentRun {
         let schemaJSON = try finalOutputSchema?.toJSONString()
         let run = try withMappedError {
-            try ffi.stream(task: task, finalOutputSchemaJson: schemaJSON)
+            try ffi.stream(
+                task: task,
+                finalOutputSchemaJson: schemaJSON,
+                ephemeralContext: ephemeralContext?.toFFI()
+            )
         }
         return AgentRun(ffi: run, tools: tools, hooks: hooks)
     }
@@ -595,9 +600,14 @@ public final class Agent: Sendable {
     /// automatically, and returns the durable [`RunResult`].
     public func run(
         _ task: String,
-        finalOutputSchema: JSONSchema? = nil
+        finalOutputSchema: JSONSchema? = nil,
+        ephemeralContext: EphemeralContext? = nil
     ) async throws -> RunResult {
-        let run = try stream(task, finalOutputSchema: finalOutputSchema)
+        let run = try stream(
+            task,
+            finalOutputSchema: finalOutputSchema,
+            ephemeralContext: ephemeralContext
+        )
         for try await _ in run.events {}
         return try await run.result()
     }
@@ -605,9 +615,14 @@ public final class Agent: Sendable {
     /// Executes a single task and decodes its structured final output directly into `Output`.
     public func run<Output: Schemable>(
         _ task: String,
-        returning outputType: Output.Type = Output.self
+        returning outputType: Output.Type = Output.self,
+        ephemeralContext: EphemeralContext? = nil
     ) async throws -> Output {
-        let result = try await run(task, finalOutputSchema: Output.jsonSchema)
+        let result = try await run(
+            task,
+            finalOutputSchema: Output.jsonSchema,
+            ephemeralContext: ephemeralContext
+        )
         guard let record = result.finalOutputJSON else {
             throw MerryError.invalidWirePayload(
                 "Run finished with status '\(result.status)' without a structured final output."
@@ -620,11 +635,16 @@ public final class Agent: Sendable {
     /// submits tool results and hook decisions manually.
     public func streamManual(
         _ task: String,
-        finalOutputSchema: JSONSchema? = nil
+        finalOutputSchema: JSONSchema? = nil,
+        ephemeralContext: EphemeralContext? = nil
     ) throws -> ManualAgentRun {
         let schemaJSON = try finalOutputSchema?.toJSONString()
         let run = try withMappedError {
-            try ffi.stream(task: task, finalOutputSchemaJson: schemaJSON)
+            try ffi.stream(
+                task: task,
+                finalOutputSchemaJson: schemaJSON,
+                ephemeralContext: ephemeralContext?.toFFI()
+            )
         }
         return ManualAgentRun(ffi: run)
     }

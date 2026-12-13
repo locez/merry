@@ -16,6 +16,8 @@ pub struct ModelCapabilities {
     max_output_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     replays_reasoning_input: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    tool_choice_none_invalidates_messages_cache: bool,
 }
 
 impl ModelCapabilities {
@@ -45,6 +47,7 @@ impl ModelCapabilities {
             max_input_tokens,
             max_output_tokens,
             replays_reasoning_input: false,
+            tool_choice_none_invalidates_messages_cache: false,
         })
     }
 
@@ -104,6 +107,25 @@ impl ModelCapabilities {
         self.replays_reasoning_input = replays_reasoning_input;
         self
     }
+
+    /// Whether switching `tool_choice` to `none` invalidates cached message
+    /// prefixes on this provider (true for Anthropic Messages, false for
+    /// OpenAI Responses / Chat Completions).
+    #[must_use]
+    pub const fn tool_choice_none_invalidates_messages_cache(&self) -> bool {
+        self.tool_choice_none_invalidates_messages_cache
+    }
+
+    /// Returns a copy declaring whether `tool_choice: none` invalidates
+    /// cached message prefixes.
+    #[must_use]
+    pub const fn with_tool_choice_none_invalidates_messages_cache(
+        mut self,
+        invalidates: bool,
+    ) -> Self {
+        self.tool_choice_none_invalidates_messages_cache = invalidates;
+        self
+    }
 }
 
 impl Default for ModelCapabilities {
@@ -116,6 +138,7 @@ impl Default for ModelCapabilities {
             max_input_tokens: None,
             max_output_tokens: None,
             replays_reasoning_input: false,
+            tool_choice_none_invalidates_messages_cache: false,
         }
     }
 }
@@ -131,6 +154,8 @@ struct ModelCapabilitiesWire {
     max_output_tokens: Option<u64>,
     #[serde(default)]
     replays_reasoning_input: bool,
+    #[serde(default)]
+    tool_choice_none_invalidates_messages_cache: bool,
 }
 
 impl<'de> Deserialize<'de> for ModelCapabilities {
@@ -147,7 +172,13 @@ impl<'de> Deserialize<'de> for ModelCapabilities {
             wire.max_input_tokens,
             wire.max_output_tokens,
         )
-        .map(|capabilities| capabilities.with_reasoning_input_replay(wire.replays_reasoning_input))
+        .map(|capabilities| {
+            capabilities
+                .with_reasoning_input_replay(wire.replays_reasoning_input)
+                .with_tool_choice_none_invalidates_messages_cache(
+                    wire.tool_choice_none_invalidates_messages_cache,
+                )
+        })
         .map_err(de::Error::custom)
     }
 }

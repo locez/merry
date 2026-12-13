@@ -15,9 +15,10 @@ impl InteractiveProducer {
         match command {
             InteractiveCommand::Submit {
                 message,
+                ephemeral_context,
                 ack_sender,
             } => {
-                let receipt = self.queue.submit_message(message);
+                let receipt = self.queue.submit_message(message, ephemeral_context);
                 let queue_changed = receipt.is_ok();
                 let should_run =
                     mode == CommandHandlingMode::Waiting && self.queue.can_auto_dispatch();
@@ -317,6 +318,7 @@ impl InteractiveProducer {
         _reason: InterruptReason,
     ) -> Option<CommandDecision> {
         self.interrupted = true;
+        self.turn_ephemeral.clear();
         let queue_changed = self.queue.pause_on_interrupt();
         if self.bridge_pending {
             self.bridge_resolution_epoch.fetch_add(1, Ordering::AcqRel);

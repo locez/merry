@@ -3,13 +3,17 @@ use super::{
     queue::AcceptedQueuedInput,
     types::{InputRecords, QueuedInputId},
 };
-use crate::{CitationCompactionPolicy, CompactionOutcome, FileSessionStore, UserMessageInput};
+use crate::{
+    CitationCompactionPolicy, CompactionOutcome, EphemeralTurnContext, FileSessionStore,
+    UserMessageInput,
+};
 use merry_core::PlanId;
 use tokio::sync::oneshot;
 
 pub(super) enum InteractiveCommand {
     Submit {
         message: UserMessageInput,
+        ephemeral_context: Option<EphemeralTurnContext>,
         ack_sender: oneshot::Sender<Result<QueuedInputId, InteractiveError>>,
     },
     Update {

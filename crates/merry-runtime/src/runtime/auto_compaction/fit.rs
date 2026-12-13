@@ -10,13 +10,13 @@ use super::CompactionRequestBudget;
 use crate::{
     CitationCompactionInput, RuntimeError,
     compaction::{
-        CompactionReasoningReserve, CompactionRequestProjection,
+        CompactionReasoningReserve, CompactionRequestMode, CompactionRequestProjection,
         compaction_request_required_tokens, compaction_window_safety_tokens,
         compile_citation_compaction_model_request,
     },
     token_estimate::ReasoningTokenAccounting,
 };
-use merry_llm::ReasoningEffort;
+use merry_llm::{ModelCapabilities, ReasoningEffort};
 pub(super) enum CompactionRequestFit {
     /// The request fits the window under this attempt's reserve.
     Request {
@@ -45,14 +45,16 @@ pub(super) enum ReservePolicy {
 }
 
 /// What the compaction model allows one request to occupy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct CompactionModelLimits {
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CompactionModelLimits<'a> {
     /// Total token window one request may occupy.
     pub(crate) window_tokens: u64,
     /// Output limit the model declares, when it declares one.
     pub(crate) max_output_tokens: Option<u64>,
     /// Whether the compaction provider replays reasoning items on the wire.
     pub(crate) reasoning_tokens: ReasoningTokenAccounting,
+    /// Capabilities of the compaction provider for safe tool-call resolution.
+    pub(crate) capabilities: &'a ModelCapabilities,
 }
 
 /// Compiles one compaction request sized for the window and this attempt's reserve.
@@ -71,7 +73,7 @@ pub(super) fn compile_fitted_compaction_request(
     model: &merry_llm::ModelName,
     projection: CompactionRequestProjection<'_>,
     reasoning_effort: Option<&ReasoningEffort>,
-    limits: CompactionModelLimits,
+    limits: CompactionModelLimits<'_>,
     reserve: CompactionReasoningReserve,
     policy: ReservePolicy,
 ) -> Result<CompactionRequestFit, RuntimeError> {
@@ -85,6 +87,7 @@ pub(super) fn compile_fitted_compaction_request(
                 prompt: projection.prompt,
                 user_context: projection.user_context,
             },
+            limits.capabilities,
             reasoning_effort,
             output_ceiling_tokens,
         )
@@ -175,6 +178,8 @@ pub(super) fn trace_compaction_request(
     request: &merry_llm::ModelRequest,
     budget: &CompactionRequestBudget,
     attempt: usize,
+    mode: CompactionRequestMode,
+    degradation_reason: Option<&'static str>,
 ) {
     let response_format_name = match request.response_format() {
         Some(merry_llm::ModelResponseFormat::StructuredOutput(format)) => format.name(),
@@ -186,6 +191,9 @@ pub(super) fn trace_compaction_request(
         provider_name = provider.name().as_str(),
         model = request.model().as_str(),
         attempt,
+        mode = mode.as_str(),
+        tool_choice = request.generation().tool_choice().as_str(),
+        degradation_reason = degradation_reason.unwrap_or("none"),
         message_count = request.messages().len(),
         stable_prefix_message_count = request.stable_prefix_message_count(),
         reasoning_effort = request

@@ -9,7 +9,7 @@ use crate::{
         validate_provider_identifier,
     },
 };
-pub use generation::{GenerationConfig, ParallelToolCalls, ReasoningEffort};
+pub use generation::{GenerationConfig, ParallelToolCalls, ReasoningEffort, ToolChoice};
 pub use hashing::{RequestContentHash, ToolProfileHash};
 use merry_core::ToolSpec;
 pub use message::{ModelInputItem, ModelMessage, ModelMessageRole, ModelReasoning};
@@ -107,6 +107,8 @@ pub struct ModelRequest {
     response_format: Option<ModelResponseFormat>,
     generation: GenerationConfig,
     stable_prefix_message_count: usize,
+    leading_system_item_count: usize,
+    turn_volatile_start: usize,
     tool_profile_hash: ToolProfileHash,
     stable_prefix_hash: RequestContentHash,
     dynamic_context_hash: RequestContentHash,
@@ -249,28 +251,42 @@ impl ModelRequest {
         stable_prefix_item_count: usize,
         response_format: Option<ModelResponseFormat>,
     ) -> Result<Self, ModelError> {
+        Self::build_from_input(
+            model,
+            input,
+            tools,
+            generation,
+            stable_prefix_item_count,
+            None,
+            response_format,
+        )
+    }
+
+    fn build_from_input(
+        model: ModelName,
+        input: Vec<ModelInputItem>,
+        tools: Vec<ToolSpec>,
+        generation: GenerationConfig,
+        stable_prefix_item_count: usize,
+        explicit_boundaries: Option<(Option<usize>, Option<usize>)>,
+        response_format: Option<ModelResponseFormat>,
+    ) -> Result<Self, ModelError> {
         if input.is_empty() {
             return Err(ModelError::invalid_request(
                 "ModelRequest input must not be empty",
             ));
         }
 
-        if stable_prefix_item_count > input.len() {
-            return Err(ModelError::invalid_request(
-                "ModelRequest stable prefix item count must not exceed input length",
-            ));
-        }
-        if input.iter().take(stable_prefix_item_count).any(|item| {
-            !matches!(
-                item,
-                ModelInputItem::Message(message)
-                    if message.role() == ModelMessageRole::System
-            )
-        }) {
-            return Err(ModelError::invalid_request(
-                "ModelRequest stable prefix messages must use the system role",
-            ));
-        }
+        let (leading_opt, volatile_opt) = explicit_boundaries.unwrap_or((None, None));
+        let leading_system_item_count =
+            leading_opt.unwrap_or_else(|| count_leading_system_items(&input));
+        let turn_volatile_start = volatile_opt.unwrap_or(input.len());
+        validate_segment_boundaries(
+            &input,
+            stable_prefix_item_count,
+            leading_system_item_count,
+            turn_volatile_start,
+        )?;
 
         let messages = messages_from_input(&input);
         let batch_continuations = batch_continuations_from_input(&input)?;
@@ -296,10 +312,40 @@ impl ModelRequest {
             response_format,
             generation,
             stable_prefix_message_count: stable_prefix_item_count,
+            leading_system_item_count,
+            turn_volatile_start,
             tool_profile_hash,
             stable_prefix_hash,
             dynamic_context_hash,
         })
+    }
+
+    /// Sets explicit semantic segment boundaries on this request snapshot.
+    ///
+    /// Enforces `stable_prefix_item_count <= leading_system_item_count <=
+    /// turn_volatile_start <= input.len()` and that every item in
+    /// `input[..leading_system_item_count]` is a system message.
+    pub fn with_segment_boundaries(
+        mut self,
+        leading_system_item_count: usize,
+        turn_volatile_start: usize,
+    ) -> Result<Self, ModelError> {
+        validate_segment_boundaries(
+            &self.input,
+            self.stable_prefix_message_count,
+            leading_system_item_count,
+            turn_volatile_start,
+        )?;
+        self.leading_system_item_count = leading_system_item_count;
+        self.turn_volatile_start = turn_volatile_start;
+        Ok(self)
+    }
+
+    /// Replaces generation controls without altering input or prefix hashes.
+    #[must_use]
+    pub fn with_generation(mut self, generation: GenerationConfig) -> Self {
+        self.generation = generation;
+        self
     }
 
     /// Requested provider model.
@@ -354,6 +400,25 @@ impl ModelRequest {
     #[must_use]
     pub fn stable_prefix_item_count(&self) -> usize {
         self.stable_prefix_message_count
+    }
+
+    /// Number of leading system input items (stable prefix plus session/checkpoint
+    /// leading dynamic slots) eligible for top-level system/instructions hoisting.
+    #[must_use]
+    pub fn leading_system_item_count(&self) -> usize {
+        self.leading_system_item_count
+    }
+
+    /// Index into [`Self::input`] where trailing turn-volatile items begin.
+    #[must_use]
+    pub fn turn_volatile_start(&self) -> usize {
+        self.turn_volatile_start
+    }
+
+    /// Trailing turn-volatile input items after the cacheable history/user prefix.
+    #[must_use]
+    pub fn turn_volatile_input(&self) -> &[ModelInputItem] {
+        &self.input[self.turn_volatile_start..]
     }
 
     /// Leading system/developer messages included in the stable prefix hash.
@@ -430,6 +495,10 @@ struct ModelRequestWire {
     #[serde(default)]
     stable_prefix_item_count: Option<usize>,
     #[serde(default)]
+    leading_system_item_count: Option<usize>,
+    #[serde(default)]
+    turn_volatile_start: Option<usize>,
+    #[serde(default)]
     tool_profile_hash: Option<ToolProfileHash>,
     #[serde(default)]
     stable_prefix_hash: Option<RequestContentHash>,
@@ -446,29 +515,31 @@ impl<'de> Deserialize<'de> for ModelRequest {
         let stable_prefix_item_count = wire
             .stable_prefix_item_count
             .unwrap_or(wire.stable_prefix_message_count);
-        let request = if let Some(input) = wire.input {
-            Self::new_with_input_and_stable_prefix_and_response_format(
-                wire.model,
-                input,
-                wire.tools,
-                wire.generation,
-                stable_prefix_item_count,
-                wire.response_format,
-            )
+        let input = if let Some(input) = wire.input {
+            input
         } else {
             let messages = wire
                 .messages
                 .ok_or_else(|| de::Error::missing_field("messages"))?;
-            Self::new_with_continuations_and_stable_prefix_and_response_format(
-                wire.model,
-                messages,
-                wire.tools,
-                wire.continuations,
-                wire.generation,
-                stable_prefix_item_count,
-                wire.response_format,
-            )
-        }
+            if messages.is_empty() {
+                return Err(de::Error::custom("ModelRequest messages must not be empty"));
+            }
+            if stable_prefix_item_count > messages.len() {
+                return Err(de::Error::custom(
+                    "ModelRequest stable prefix message count must not exceed messages length",
+                ));
+            }
+            input_from_messages_and_continuations(&messages, &wire.continuations)
+        };
+        let request = Self::build_from_input(
+            wire.model,
+            input,
+            wire.tools,
+            wire.generation,
+            stable_prefix_item_count,
+            Some((wire.leading_system_item_count, wire.turn_volatile_start)),
+            wire.response_format,
+        )
         .map_err(de::Error::custom)?;
 
         if let Some(expected_hash) = wire.tool_profile_hash
@@ -495,6 +566,63 @@ impl<'de> Deserialize<'de> for ModelRequest {
 
         Ok(request)
     }
+}
+
+fn count_leading_system_items(input: &[ModelInputItem]) -> usize {
+    input
+        .iter()
+        .take_while(|item| {
+            matches!(
+                item,
+                ModelInputItem::Message(message) if message.role() == ModelMessageRole::System
+            )
+        })
+        .count()
+}
+
+fn validate_segment_boundaries(
+    input: &[ModelInputItem],
+    stable_prefix_item_count: usize,
+    leading_system_item_count: usize,
+    turn_volatile_start: usize,
+) -> Result<(), ModelError> {
+    if stable_prefix_item_count > input.len() {
+        return Err(ModelError::invalid_request(
+            "ModelRequest stable prefix item count must not exceed input length",
+        ));
+    }
+    if input.iter().take(stable_prefix_item_count).any(|item| {
+        !matches!(
+            item,
+            ModelInputItem::Message(message) if message.role() == ModelMessageRole::System
+        )
+    }) {
+        return Err(ModelError::invalid_request(
+            "ModelRequest stable prefix messages must use the system role",
+        ));
+    }
+    if leading_system_item_count < stable_prefix_item_count
+        || leading_system_item_count > turn_volatile_start
+        || turn_volatile_start > input.len()
+    {
+        return Err(ModelError::invalid_request(
+            "ModelRequest boundaries must satisfy stable_prefix_item_count <= leading_system_item_count <= turn_volatile_start <= input.len()",
+        ));
+    }
+    if input[stable_prefix_item_count..leading_system_item_count]
+        .iter()
+        .any(|item| {
+            !matches!(
+                item,
+                ModelInputItem::Message(message) if message.role() == ModelMessageRole::System
+            )
+        })
+    {
+        return Err(ModelError::invalid_request(
+            "ModelRequest leading system items must use the system role",
+        ));
+    }
+    Ok(())
 }
 
 fn input_from_messages_and_continuations(

@@ -8,6 +8,8 @@ mod child_updates;
 mod context_history;
 #[path = "agent_loop/diagnostics.rs"]
 mod diagnostics;
+#[path = "agent_loop/ephemeral_and_compaction.rs"]
+mod ephemeral_and_compaction;
 #[path = "agent_loop/final_output.rs"]
 mod final_output;
 #[path = "agent_loop/host_actions.rs"]

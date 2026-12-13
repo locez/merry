@@ -1,6 +1,7 @@
 //! UniFFI adapter for a long-lived interactive run handle.
 
 use crate::{
+    config::EphemeralTurnContextRecord,
     error::{self, MerryFfiError},
     protocol::{
         AgentRunMessage, CompactionOutcomeInfo, InteractiveInputItemInfo,
@@ -165,12 +166,20 @@ impl MerryInteractiveRun {
     pub async fn submit_input(
         &self,
         text: String,
+        ephemeral_context: Option<EphemeralTurnContextRecord>,
     ) -> Result<InteractiveInputItemInfo, MerryFfiError> {
-        let item = self
-            .input
-            .submit(&text)
-            .await
-            .map_err(|err| error::from_agent_error(AgentError::from(err)))?;
+        let ephemeral_context = ephemeral_context
+            .map(EphemeralTurnContextRecord::into_merry)
+            .transpose()?;
+        let item = match ephemeral_context {
+            Some(context) => {
+                self.input
+                    .submit_with_ephemeral_context(&text, context)
+                    .await
+            }
+            None => self.input.submit(&text).await,
+        }
+        .map_err(|err| error::from_agent_error(AgentError::from(err)))?;
         Ok(InteractiveInputItemInfo::from(&item))
     }
 

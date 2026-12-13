@@ -355,8 +355,8 @@ public struct GenerationConfig: Sendable, Equatable, Hashable, Codable {
     }
 }
 
-/// One stable tagged instruction block appended to the prompt prefix.
-public struct PromptBlock: Sendable, Equatable, Hashable {
+/// One tagged prompt block (used in stable session prefixes and ephemeral turn context).
+public struct PromptBlock: Sendable, Equatable, Hashable, Codable {
     public var tag: String
     public var text: String
 
@@ -367,6 +367,40 @@ public struct PromptBlock: Sendable, Equatable, Hashable {
 
     internal func toFFI() -> MerryFFI.PromptBlockRecord {
         MerryFFI.PromptBlockRecord(tag: tag, text: text)
+    }
+}
+
+/// Controls how long turn-level ephemeral prompt blocks remain active.
+public enum EphemeralContextScope: String, Sendable, Equatable, Hashable, Codable {
+    case firstStep = "first_step"
+    case allSteps = "all_steps"
+
+    internal func toFFI() -> MerryFFI.EphemeralContextScopeRecord {
+        switch self {
+        case .firstStep: return .firstStep
+        case .allSteps: return .allSteps
+        }
+    }
+}
+
+/// Turn-level non-persisted prompt blocks appended after the cacheable prefix.
+public struct EphemeralContext: Sendable, Equatable, Hashable, Codable {
+    public var blocks: [PromptBlock]
+    public var scope: EphemeralContextScope
+
+    public init(
+        blocks: [PromptBlock] = [],
+        scope: EphemeralContextScope = .firstStep
+    ) {
+        self.blocks = blocks
+        self.scope = scope
+    }
+
+    internal func toFFI() -> MerryFFI.EphemeralTurnContextRecord {
+        MerryFFI.EphemeralTurnContextRecord(
+            blocks: blocks.map { $0.toFFI() },
+            scope: scope.toFFI()
+        )
     }
 }
 

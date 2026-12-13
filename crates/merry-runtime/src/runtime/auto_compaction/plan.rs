@@ -82,8 +82,10 @@ pub(super) async fn fit_compaction_plan(
         window_tokens: compactor_window_tokens,
         max_output_tokens: provider.capabilities().max_output_tokens(),
         reasoning_tokens,
+        capabilities: provider.capabilities(),
     };
     let mut mode = CompactionRequestMode::Append;
+    let mut degradation_reason: Option<&'static str> = None;
 
     let mut preparation = preparation;
     // The shape the loop is currently building, which starts at the strategy the
@@ -157,6 +159,7 @@ pub(super) async fn fit_compaction_plan(
                 smallest_rejected_request = Some((estimated_input_tokens, max_output_tokens));
                 let next_shape = if mode == CompactionRequestMode::Append {
                     mode = CompactionRequestMode::Payload;
+                    degradation_reason = Some("append_window_too_small");
                     Some(CompactionShape::OneShot {
                         retained_tool_exchanges: budget
                             .policy
@@ -167,10 +170,16 @@ pub(super) async fn fit_compaction_plan(
                     match shape {
                         CompactionShape::OneShot {
                             retained_tool_exchanges,
-                        } if retained_tool_exchanges > 0 => Some(CompactionShape::OneShot {
-                            retained_tool_exchanges: retained_tool_exchanges - 1,
-                        }),
-                        CompactionShape::OneShot { .. } => Some(CompactionShape::RollingText),
+                        } if retained_tool_exchanges > 0 => {
+                            degradation_reason = Some("one_shot_retained_tool_exchanges_reduced");
+                            Some(CompactionShape::OneShot {
+                                retained_tool_exchanges: retained_tool_exchanges - 1,
+                            })
+                        }
+                        CompactionShape::OneShot { .. } => {
+                            degradation_reason = Some("payload_fallback_to_rolling");
+                            Some(CompactionShape::RollingText)
+                        }
                         _ => None,
                     }
                 };
@@ -230,6 +239,7 @@ pub(super) async fn fit_compaction_plan(
                 );
                 let coverage = CompactionCoverageBudget::limited(tightened);
                 tightened_coverage = true;
+                degradation_reason = Some("covered_window_tightened");
                 previous_input_tokens = Some(estimated_input_tokens);
                 let Some(rebuilt) = rebuild_preparation(inner, budget, shape, coverage).await?
                 else {
@@ -239,7 +249,15 @@ pub(super) async fn fit_compaction_plan(
                 continue;
             }
         };
-        trace_compaction_request(inner, provider.as_ref(), &request, budget, attempt);
+        trace_compaction_request(
+            inner,
+            provider.as_ref(),
+            &request,
+            budget,
+            attempt,
+            mode,
+            degradation_reason,
+        );
         // One gate owns the invariant: the fitter only decides which covered
         // window to try, and this check decides whether the request may be sent.
         validate_compaction_model_window(&request, compactor_window_tokens, reasoning_tokens)?;

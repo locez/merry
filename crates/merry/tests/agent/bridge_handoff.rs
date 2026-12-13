@@ -143,7 +143,7 @@ async fn owned_binding_run_preserves_the_host_batch_contract() {
         .build()
         .expect("bridge agent should build");
     let mut run = agent
-        .stream_with_owned_tool_handoff("use the owned bridge")
+        .stream_with_owned_tool_handoff("use the owned bridge", None, None)
         .expect("owned stream should start");
 
     loop {

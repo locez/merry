@@ -1608,7 +1608,7 @@ public protocol MerryAgentProtocol: AnyObject, Sendable {
     /**
      * Starts a single-task run with host-tool and hook handoff.
      */
-    func stream(task: String, finalOutputSchemaJson: String?) throws  -> MerryAgentRun
+    func stream(task: String, finalOutputSchemaJson: String?, ephemeralContext: EphemeralTurnContextRecord?) throws  -> MerryAgentRun
     
 }
 /**
@@ -1763,13 +1763,14 @@ open func startInteractive()throws  -> MerryInteractiveRun  {
     /**
      * Starts a single-task run with host-tool and hook handoff.
      */
-open func stream(task: String, finalOutputSchemaJson: String?)throws  -> MerryAgentRun  {
+open func stream(task: String, finalOutputSchemaJson: String?, ephemeralContext: EphemeralTurnContextRecord?)throws  -> MerryAgentRun  {
     return try  FfiConverterTypeMerryAgentRun_lift(try rustCallWithError(FfiConverterTypeMerryFfiError_lift) {
         uniffiCallStatus in
     uniffi_merry_uniffi_fn_method_merryagent_stream(
             self.uniffiCloneHandle(),
         FfiConverterString.lower(task),
-        FfiConverterOptionString.lower(finalOutputSchemaJson),uniffiCallStatus
+        FfiConverterOptionString.lower(finalOutputSchemaJson),
+        FfiConverterOptionTypeEphemeralTurnContextRecord.lower(ephemeralContext),uniffiCallStatus
     )
 })
 }
@@ -2683,7 +2684,7 @@ public protocol MerryInteractiveRunProtocol: AnyObject, Sendable {
     /**
      * Enqueues one user message into the interactive input queue.
      */
-    func submitInput(text: String) async throws  -> InteractiveInputItemInfo
+    func submitInput(text: String, ephemeralContext: EphemeralTurnContextRecord?) async throws  -> InteractiveInputItemInfo
     
     /**
      * Submits the complete ordered result set for the active interactive tool batch.
@@ -2980,12 +2981,12 @@ open func submitHookDecision(invocationId: String, decisionJson: String)async th
     /**
      * Enqueues one user message into the interactive input queue.
      */
-open func submitInput(text: String)async throws  -> InteractiveInputItemInfo  {
+open func submitInput(text: String, ephemeralContext: EphemeralTurnContextRecord?)async throws  -> InteractiveInputItemInfo  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_merry_uniffi_fn_method_merryinteractiverun_submit_input(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(text)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(text),FfiConverterOptionTypeEphemeralTurnContextRecord.lower(ephemeralContext)
                 )
             },
             pollFunc: ffi_merry_uniffi_rust_future_poll_rust_buffer,
@@ -3947,6 +3948,63 @@ public func FfiConverterTypeCompactionPromptRecord_lift(_ buf: RustBuffer) throw
 
 
 /**
+ * Turn-level non-persisted prompt blocks appended after the cacheable prefix.
+ */
+public struct EphemeralTurnContextRecord: Equatable, Hashable {
+    public var blocks: [PromptBlockRecord]
+    public var scope: EphemeralContextScopeRecord
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(blocks: [PromptBlockRecord], scope: EphemeralContextScopeRecord) {
+        self.blocks = blocks
+        self.scope = scope
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension EphemeralTurnContextRecord: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeEphemeralTurnContextRecord: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> EphemeralTurnContextRecord {
+        return
+            try EphemeralTurnContextRecord(
+                blocks: FfiConverterSequenceTypePromptBlockRecord.read(from: &buf), 
+                scope: FfiConverterTypeEphemeralContextScopeRecord.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: EphemeralTurnContextRecord, into buf: inout [UInt8]) {
+        FfiConverterSequenceTypePromptBlockRecord.write(value.blocks, into: &buf)
+        FfiConverterTypeEphemeralContextScopeRecord.write(value.scope, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeEphemeralTurnContextRecord_lift(_ buf: RustBuffer) throws -> EphemeralTurnContextRecord {
+    return try FfiConverterTypeEphemeralTurnContextRecord.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeEphemeralTurnContextRecord_lower(_ value: EphemeralTurnContextRecord) -> RustBuffer {
+    return FfiConverterTypeEphemeralTurnContextRecord.lower(value)
+}
+
+
+/**
  * Model generation parameters.
  */
 public struct GenerationConfigRecord: Equatable, Hashable {
@@ -4665,7 +4723,7 @@ public func FfiConverterTypeMcpServerConfigRecord_lift(_ buf: RustBuffer) throws
 
 
 /**
- * One stable tagged instruction block appended to the prompt prefix.
+ * One tagged prompt block (used in stable session prefixes and ephemeral turn context).
  */
 public struct PromptBlockRecord: Equatable, Hashable {
     public var tag: String
@@ -5333,6 +5391,75 @@ public func FfiConverterTypeAgentRunMessage_lift(_ buf: RustBuffer) throws -> Ag
 #endif
 @Sendable public func FfiConverterTypeAgentRunMessage_lower(_ value: AgentRunMessage) -> RustBuffer {
     return FfiConverterTypeAgentRunMessage.lower(value)
+}
+
+
+
+/**
+ * Controls how long turn-level ephemeral prompt blocks remain active.
+ */
+
+public enum EphemeralContextScopeRecord: Equatable, Hashable {
+    
+    case firstStep
+    case allSteps
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension EphemeralContextScopeRecord: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeEphemeralContextScopeRecord: FfiConverterRustBuffer {
+    typealias SwiftType = EphemeralContextScopeRecord
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> EphemeralContextScopeRecord {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .firstStep
+        
+        case 2: return .allSteps
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: EphemeralContextScopeRecord, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .firstStep:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .allSteps:
+            writeInt(&buf, Int32(2))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeEphemeralContextScopeRecord_lift(_ buf: RustBuffer) throws -> EphemeralContextScopeRecord {
+    return try FfiConverterTypeEphemeralContextScopeRecord.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeEphemeralContextScopeRecord_lower(_ value: EphemeralContextScopeRecord) -> RustBuffer {
+    return FfiConverterTypeEphemeralContextScopeRecord.lower(value)
 }
 
 
@@ -7498,6 +7625,30 @@ fileprivate struct FfiConverterOptionTypeCompactionPromptRecord: FfiConverterRus
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeEphemeralTurnContextRecord: FfiConverterRustBuffer {
+    typealias SwiftType = EphemeralTurnContextRecord?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeEphemeralTurnContextRecord.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeEphemeralTurnContextRecord.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeGenerationConfigRecord: FfiConverterRustBuffer {
     typealias SwiftType = GenerationConfigRecord?
 
@@ -8095,7 +8246,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_merry_uniffi_checksum_method_merryagent_start_interactive() != 56330) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_merry_uniffi_checksum_method_merryagent_stream() != 30137) {
+    if (uniffi_merry_uniffi_checksum_method_merryagent_stream() != 2566) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_merry_uniffi_checksum_method_bearertokenresponder_cancel() != 11741) {
@@ -8215,7 +8366,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_merry_uniffi_checksum_method_merryinteractiverun_submit_hook_decision() != 4330) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_merry_uniffi_checksum_method_merryinteractiverun_submit_input() != 44915) {
+    if (uniffi_merry_uniffi_checksum_method_merryinteractiverun_submit_input() != 58819) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_merry_uniffi_checksum_method_merryinteractiverun_submit_tool_results() != 64139) {

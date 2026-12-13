@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 from collections.abc import Awaitable, Callable, Sequence
 
+from ._hook_registry import _normalize_tool_filter
 from ._hooks import (
     AfterModelCallback,
     AfterModelDecision,
@@ -15,7 +16,6 @@ from ._hooks import (
     BeforeToolCallback,
     BeforeToolCallContext,
     BeforeToolDecision,
-    _normalize_tool_filter,
     _require_nonblank,
 )
 

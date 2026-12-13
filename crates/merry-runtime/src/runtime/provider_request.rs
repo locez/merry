@@ -8,7 +8,10 @@ use crate::{
         DynamicContextSlots, StablePrefixParts, StepInput, StepModelRequestParts,
         compile_step_model_request,
     },
-    token_estimate::{ReasoningTokenAccounting, TokenEstimateScale, estimate_model_input_tokens},
+    token_estimate::{
+        ReasoningTokenAccounting, TokenEstimateScale, estimate_model_input_tokens,
+        estimate_text_tokens,
+    },
 };
 use merry_core::{CompactionUsageWindow, ErrorInfo, UsageContextWindow};
 use merry_llm::{GenerationConfig, ModelError, ModelName};
@@ -294,6 +297,14 @@ pub(super) fn step_usage_context_snapshot(
     }
 }
 
+pub(super) fn estimate_first_step_ephemeral_tokens(input: &StepInput) -> u64 {
+    input
+        .first_step_ephemeral_blocks()
+        .iter()
+        .map(|block| estimate_text_tokens(&block.render()))
+        .sum()
+}
+
 #[cfg(test)]
 pub(super) fn request_context_budget(
     capabilities: &merry_llm::ModelCapabilities,
@@ -308,6 +319,7 @@ pub(super) fn request_context_budget(
         None,
         token_estimate_scale,
         crate::AUTO_COMPACT_THRESHOLD_PERCENT,
+        0,
     )
 }
 
@@ -318,6 +330,7 @@ pub(super) fn request_context_budget_with_threshold(
     catalog_hint: Option<crate::CatalogContextWindowHint>,
     token_estimate_scale: TokenEstimateScale,
     compaction_threshold_percent: u8,
+    first_step_ephemeral_tokens: u64,
 ) -> Result<RequestContextBudget, crate::ContextError> {
     let window = resolve_model_context_window(
         context_window_override,
@@ -343,11 +356,15 @@ pub(super) fn request_context_budget_with_threshold(
         output_reserve_tokens,
         compaction_threshold_percent,
     )?;
-    let dynamic_body_estimated_tokens = token_estimate_scale.estimate(estimate_model_input_tokens(
-        request.dynamic_input(),
-        reasoning_tokens,
-    ));
-    let decision = decide_checkpoint(dynamic_body_estimated_tokens, budget);
+    let raw_dynamic_tokens = estimate_model_input_tokens(request.dynamic_input(), reasoning_tokens);
+    let dynamic_body_estimated_tokens = token_estimate_scale.estimate(raw_dynamic_tokens);
+    let persistent_dynamic_tokens = token_estimate_scale
+        .estimate(raw_dynamic_tokens.saturating_sub(first_step_ephemeral_tokens));
+    let decision = if dynamic_body_estimated_tokens >= budget.body_budget_tokens() {
+        CheckpointDecision::Compact
+    } else {
+        decide_checkpoint(persistent_dynamic_tokens, budget)
+    };
 
     Ok(RequestContextBudget {
         window,

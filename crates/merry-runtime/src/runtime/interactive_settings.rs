@@ -153,6 +153,7 @@ impl Runtime {
 
     pub(crate) async fn compact_context_for_hook_with_active_permit(
         &self,
+        user_context: Option<String>,
         cancellation_token: tokio_util::sync::CancellationToken,
         active_permit: &ActiveStepPermit,
     ) -> Result<Option<CompactionOutcome>, RuntimeError> {
@@ -160,7 +161,7 @@ impl Runtime {
         auto_compaction::compact_context_once_inner(
             &self.inner,
             policy,
-            None,
+            user_context,
             cancellation_token,
             active_permit.clone(),
             None,

@@ -4,7 +4,7 @@ use crate::{
 };
 use merry_llm::{
     GenerationConfig, ModelInputItem, ModelName, ModelRequest, ModelResponseFormat,
-    ModelStructuredOutputFormat, ModelToolResult, ModelToolResultContent,
+    ModelStructuredOutputFormat, ModelToolResult, ModelToolResultContent, ToolChoice,
 };
 use schemars::Schema;
 use serde_json::{Value, json};
@@ -294,4 +294,51 @@ fn model_request_json_has_no_provider_conversation_or_openai_tool_wrappers() {
         continuation["result"]["call_id"],
         json!("call.provider/abc-123")
     );
+}
+
+#[test]
+fn model_request_wire_infers_missing_boundaries_and_rejects_invalid_ones() {
+    let request = ModelRequest::new_with_input_and_stable_prefix(
+        ModelName::new("vendor/model-family:2025-04-14").expect("valid model name"),
+        vec![
+            ModelInputItem::Message(system_message("Base instructions.")),
+            ModelInputItem::Message(system_message("Checkpoint summary.")),
+            ModelInputItem::Message(user_message("Inspect the bug.")),
+            ModelInputItem::Message(user_message("<ui_state>\nopen\n</ui_state>")),
+        ],
+        Vec::new(),
+        GenerationConfig::default(),
+        1,
+    )
+    .expect("valid request")
+    .with_segment_boundaries(2, 3)
+    .expect("valid explicit boundaries");
+
+    // Legacy JSON lacking `leading_system_item_count` and `turn_volatile_start`
+    // must deserialize with inferred leading-system count and `turn_volatile_start = input.len()`.
+    let mut legacy = serde_json::to_value(&request).expect("serialize");
+    let obj = legacy.as_object_mut().expect("object");
+    obj.remove("leading_system_item_count");
+    obj.remove("turn_volatile_start");
+    let decoded = serde_json::from_value::<ModelRequest>(legacy).expect("legacy json decodes");
+    assert_eq!(decoded.leading_system_item_count(), 2);
+    assert_eq!(decoded.turn_volatile_start(), 4);
+    assert!(decoded.turn_volatile_input().is_empty());
+
+    // Invalid boundary order or out-of-bounds indices must fail.
+    assert!(request.clone().with_segment_boundaries(3, 3).is_err());
+    assert!(request.clone().with_segment_boundaries(2, 1).is_err());
+    assert!(request.with_segment_boundaries(2, 5).is_err());
+}
+
+#[test]
+fn generation_config_omits_default_auto_tool_choice_and_round_trips_none() {
+    let default_json = serde_json::to_value(GenerationConfig::default()).expect("serialize");
+    assert!(default_json.get("tool_choice").is_none());
+
+    let none_cfg = GenerationConfig::default().with_tool_choice(ToolChoice::None);
+    let none_json = serde_json::to_value(&none_cfg).expect("serialize");
+    assert_eq!(none_json["tool_choice"], json!("none"));
+    let decoded: GenerationConfig = serde_json::from_value(none_json).expect("decode");
+    assert_eq!(decoded.tool_choice(), ToolChoice::None);
 }

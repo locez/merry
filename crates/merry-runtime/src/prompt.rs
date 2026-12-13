@@ -5,6 +5,8 @@
 //! importing provider wire types or reaching into request compilation.
 
 use merry_core::ToolName;
+use serde::{Deserialize, Deserializer, Serialize, de};
+use std::collections::HashSet;
 use thiserror::Error;
 
 /// Wraps provider-visible content in one runtime boundary tag.
@@ -91,15 +93,15 @@ An explicit request for a different language overrides this.
 Keep identifiers, paths, commands, error text, and source code in their original form.
 </merry_reasoning_language>"#;
 
-/// One stable provider-neutral prompt block supplied by a higher-level policy.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One named provider-neutral prompt block (`<tag>\n...\n</tag>`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PromptBlock {
     tag: String,
     text: String,
 }
 
 impl PromptBlock {
-    /// Creates a named stable prompt block.
+    /// Creates a named prompt block.
     pub fn new(tag: impl Into<String>, text: impl Into<String>) -> Result<Self, PromptError> {
         let tag = tag.into();
         validate_tag(&tag)?;
@@ -107,13 +109,13 @@ impl PromptBlock {
         Ok(Self { tag, text })
     }
 
-    /// Returns the stable block tag.
+    /// Returns the block tag.
     #[must_use]
     pub fn tag(&self) -> &str {
         &self.tag
     }
 
-    /// Returns the exact stable block body.
+    /// Returns the exact sanitized block body.
     #[must_use]
     pub fn text(&self) -> &str {
         &self.text
@@ -121,6 +123,119 @@ impl PromptBlock {
 
     pub(crate) fn render(&self) -> String {
         render_prompt_block(&self.tag, &self.text)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PromptBlockWire {
+    tag: String,
+    text: String,
+}
+
+impl<'de> Deserialize<'de> for PromptBlock {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let wire = PromptBlockWire::deserialize(deserializer)?;
+        Self::new(wire.tag, wire.text).map_err(de::Error::custom)
+    }
+}
+
+/// Controls how long turn-level ephemeral prompt blocks remain active.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EphemeralContextScope {
+    /// Inject only into the first model step of this turn (e.g., one-shot
+    /// UI/IDE snapshot or retrieval context).
+    #[default]
+    FirstStep,
+    /// Re-inject into every model step of this turn (including tool
+    /// continuations) until the turn ends or a new user turn begins.
+    AllSteps,
+}
+
+/// Turn-level non-persisted prompt blocks appended after the cacheable history
+/// and user input prefix (`turn_volatile_start..`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EphemeralTurnContext {
+    blocks: Vec<PromptBlock>,
+    scope: EphemeralContextScope,
+}
+
+impl EphemeralTurnContext {
+    /// Creates a validated turn-level ephemeral context with unique block tags.
+    pub fn new(
+        blocks: Vec<PromptBlock>,
+        scope: EphemeralContextScope,
+    ) -> Result<Self, PromptError> {
+        validate_unique_prompt_block_tags(&blocks)?;
+        Ok(Self { blocks, scope })
+    }
+
+    /// Returns the ordered ephemeral prompt blocks.
+    #[must_use]
+    pub fn blocks(&self) -> &[PromptBlock] {
+        &self.blocks
+    }
+
+    /// Returns the step lifetime scope of these ephemeral blocks.
+    #[must_use]
+    pub const fn scope(&self) -> EphemeralContextScope {
+        self.scope
+    }
+
+    /// Returns whether this context carries no blocks.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.blocks.is_empty()
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EphemeralTurnContextWire {
+    blocks: Vec<PromptBlock>,
+    #[serde(default)]
+    scope: EphemeralContextScope,
+}
+
+impl<'de> Deserialize<'de> for EphemeralTurnContext {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let wire = EphemeralTurnContextWire::deserialize(deserializer)?;
+        Self::new(wire.blocks, wire.scope).map_err(de::Error::custom)
+    }
+}
+
+pub(crate) fn validate_unique_prompt_block_tags(blocks: &[PromptBlock]) -> Result<(), PromptError> {
+    let mut seen = HashSet::with_capacity(blocks.len());
+    for block in blocks {
+        if !seen.insert(block.tag()) {
+            return Err(PromptError::DuplicateBlockTag {
+                tag: block.tag().to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Merges prompt blocks across distinct sources (hook chains, queue bursts,
+/// turn-level + hook-level). When an incoming block reuses an existing tag,
+/// the incoming block replaces the earlier one in place.
+pub(crate) fn merge_prompt_blocks(
+    base: &mut Vec<PromptBlock>,
+    incoming: impl IntoIterator<Item = PromptBlock>,
+) {
+    for block in incoming {
+        if let Some(existing) = base.iter_mut().find(|item| item.tag() == block.tag()) {
+            *existing = block;
+        } else {
+            base.push(block);
+        }
     }
 }
 

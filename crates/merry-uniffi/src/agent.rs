@@ -1,6 +1,7 @@
 //! UniFFI adapter for a built Rust-owned [`merry::Agent`].
 
 use crate::{
+    config::EphemeralTurnContextRecord,
     error::{self, MerryFfiError},
     interactive::MerryInteractiveRun,
     protocol::CompactionOutcomeInfo,
@@ -38,20 +39,21 @@ impl MerryAgent {
         &self,
         task: String,
         final_output_schema_json: Option<String>,
+        ephemeral_context: Option<EphemeralTurnContextRecord>,
     ) -> Result<Arc<MerryAgentRun>, MerryFfiError> {
         let schema = final_output_schema_json
             .as_deref()
             .map(wire::parse_input_schema)
             .transpose()
             .map_err(error::protocol_error)?;
+        let ephemeral_context = ephemeral_context
+            .map(EphemeralTurnContextRecord::into_merry)
+            .transpose()?;
         let _guard = runtime::enter();
-        let run = match schema {
-            Some(schema) => self
-                .inner
-                .stream_with_owned_tool_handoff_and_schema(&task, schema),
-            None => self.inner.stream_with_owned_tool_handoff(&task),
-        }
-        .map_err(error::from_agent_error)?;
+        let run = self
+            .inner
+            .stream_with_owned_tool_handoff(&task, schema, ephemeral_context)
+            .map_err(error::from_agent_error)?;
         Ok(Arc::new(MerryAgentRun::new(run)))
     }
 

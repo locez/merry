@@ -28,11 +28,13 @@ impl PyAgent {
         self.inner.session_id().to_string()
     }
 
+    #[pyo3(signature = (task, final_output_schema_json=None, ephemeral_context_json=None))]
     fn stream(
         &self,
         py: Python<'_>,
         task: String,
         final_output_schema_json: Option<String>,
+        ephemeral_context_json: Option<String>,
     ) -> PyResult<PyAgentRun> {
         let agent = Arc::clone(&self.inner);
         let schema = final_output_schema_json
@@ -40,12 +42,14 @@ impl PyAgent {
             .map(protocol::parse_input_schema)
             .transpose()
             .map_err(error::protocol_message_to_py)?;
+        let ephemeral_context = ephemeral_context_json
+            .as_deref()
+            .map(protocol::parse_ephemeral_turn_context)
+            .transpose()
+            .map_err(error::protocol_message_to_py)?;
         let result = py.detach(move || {
             let _guard = pyo3_async_runtimes::tokio::get_runtime().enter();
-            match schema {
-                Some(schema) => agent.stream_with_owned_tool_handoff_and_schema(&task, schema),
-                None => agent.stream_with_owned_tool_handoff(&task),
-            }
+            agent.stream_with_owned_tool_handoff(&task, schema, ephemeral_context)
         });
         result
             .map(PyAgentRun::new)

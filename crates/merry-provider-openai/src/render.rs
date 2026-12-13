@@ -35,7 +35,7 @@ pub(crate) fn render_responses_request_with_options(
 ) -> Result<Value, OpenAiProviderError> {
     let (instructions, remaining_input) = match wire_mode {
         ResponsesWireMode::Standard => (None, request.input()),
-        ResponsesWireMode::ChatGptPlan => extract_leading_system_instructions(request.input()),
+        ResponsesWireMode::ChatGptPlan => extract_leading_system_instructions(request),
     };
     let input = render_input_items(remaining_input, wire_mode)?;
 
@@ -75,7 +75,7 @@ pub(crate) fn render_responses_request_with_options(
             }),
         service_tier,
         text: render_response_format(request.response_format())?,
-        tool_choice: if tools.is_empty() { None } else { Some("auto") },
+        tool_choice: (!tools.is_empty()).then_some(request.generation().tool_choice().as_str()),
         tools,
     };
 
@@ -87,16 +87,15 @@ pub(crate) fn render_responses_request_with_options(
 }
 
 fn extract_leading_system_instructions(
-    input: &[ModelInputItem],
+    request: &ModelRequest,
 ) -> (Option<String>, &[ModelInputItem]) {
+    let input = request.input();
+    let leading_limit = request.leading_system_item_count();
     let mut leading_texts = Vec::new();
     let mut leading_count = 0;
-    for item in input {
+    for item in &input[..leading_limit] {
         match item {
-            ModelInputItem::Message(message)
-                if message.role() == ModelMessageRole::System
-                    && !message.content().has_images() =>
-            {
+            ModelInputItem::Message(message) if !message.content().has_images() => {
                 let text = message.content().as_text();
                 if !text.is_empty() {
                     leading_texts.push(text);
@@ -628,6 +627,88 @@ mod tests {
                 {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgoq"},
                 {"type": "input_text", "text": "</image>"}
             ])
+        );
+    }
+
+    #[test]
+    fn chatgpt_plan_turn1_instructions_excludes_turn_volatile_and_renders_tool_choice_none() {
+        let model = ModelName::new("gpt-5.4").expect("valid model");
+        let sys = ModelInputItem::Message(
+            ModelMessage::new(
+                ModelMessageRole::System,
+                ModelContent::text("Base instructions.").expect("valid"),
+            )
+            .expect("valid"),
+        );
+        let user = ModelInputItem::Message(
+            ModelMessage::new(
+                ModelMessageRole::User,
+                ModelContent::text("Check status.").expect("valid"),
+            )
+            .expect("valid"),
+        );
+        let volatile = ModelInputItem::Message(
+            ModelMessage::new(
+                ModelMessageRole::User,
+                ModelContent::text("<ui_state>\nactive_tab=main.rs\n</ui_state>").expect("valid"),
+            )
+            .expect("valid"),
+        );
+        let tool = merry_core::ToolSpec::new(
+            ToolName::new("read_file").expect("valid"),
+            "Read a file",
+            merry_core::ToolInputSchema::new(
+                schemars::Schema::try_from(json!({"type":"object","properties":{}}))
+                    .expect("schema"),
+            )
+            .expect("valid schema"),
+        )
+        .expect("valid tool");
+
+        let step1 = ModelRequest::new_with_input_and_stable_prefix(
+            model.clone(),
+            vec![sys.clone(), user.clone(), volatile],
+            vec![tool.clone()],
+            GenerationConfig::default(),
+            1,
+        )
+        .expect("valid step1")
+        .with_segment_boundaries(1, 2)
+        .expect("valid boundaries");
+        let step2 = ModelRequest::new_with_input_and_stable_prefix(
+            model,
+            vec![sys, user],
+            vec![tool],
+            GenerationConfig::default().with_tool_choice(merry_llm::ToolChoice::None),
+            1,
+        )
+        .expect("valid step2")
+        .with_segment_boundaries(1, 2)
+        .expect("valid boundaries");
+
+        let rendered1 = super::render_responses_request_with_options(
+            &step1,
+            None,
+            None,
+            super::ResponsesWireMode::ChatGptPlan,
+        )
+        .expect("step1");
+        let rendered2 = super::render_responses_request_with_options(
+            &step2,
+            None,
+            None,
+            super::ResponsesWireMode::ChatGptPlan,
+        )
+        .expect("step2");
+
+        assert_eq!(rendered1["instructions"], json!("Base instructions."));
+        assert_eq!(rendered1["instructions"], rendered2["instructions"]);
+        assert_eq!(rendered1["tool_choice"], json!("auto"));
+        assert_eq!(rendered2["tool_choice"], json!("none"));
+        assert_eq!(rendered1["input"].as_array().expect("input").len(), 2);
+        assert_eq!(
+            rendered1["input"][1]["content"][0]["text"],
+            json!("<ui_state>\nactive_tab=main.rs\n</ui_state>")
         );
     }
 }

@@ -49,9 +49,15 @@ public final class InteractiveSession: Sendable {
 
     /// Enqueues one user message into the interactive input queue.
     @discardableResult
-    public func send(_ text: String) async throws -> InteractiveInputItem {
+    public func send(
+        _ text: String,
+        ephemeralContext: EphemeralContext? = nil
+    ) async throws -> InteractiveInputItem {
         let item = try await withMappedErrorAsync {
-            try await ffi.submitInput(text: text)
+            try await ffi.submitInput(
+                text: text,
+                ephemeralContext: ephemeralContext?.toFFI()
+            )
         }
         return InteractiveInputItem(ffi: item)
     }

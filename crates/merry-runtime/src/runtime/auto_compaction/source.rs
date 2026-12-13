@@ -31,7 +31,11 @@ pub(super) async fn manual_compaction_budget(
     };
     let input = StepInput::no_new_user_input();
     let tools = inner.visible_tool_specs();
-    let generation = GenerationConfig::default();
+    let generation = GenerationConfig::default()
+        .resolve_parallel_tool_calls(config.provider().capabilities())
+        .map_err(|error| RuntimeError::CompactionModelRequest {
+            message: error.to_string(),
+        })?;
     let request = compile_step_request_from_inputs(
         &input,
         config.model(),
@@ -79,6 +83,7 @@ pub(super) async fn manual_compaction_budget(
             .await
             .token_estimate_scale(config.provider().name(), &request),
         compaction_threshold_percent,
+        0,
     )?;
     let source = CompactionRequestSource::new(request, &history_ids, 0).map_err(|error| {
         RuntimeError::CompactionModelRequest {

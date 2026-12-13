@@ -5,7 +5,7 @@ use super::{
     BeforeModelDecision, BeforeModelStepContext, BeforeToolCallContext, BeforeToolDecision,
     HookDecision, HookError, HookInvocation, HookInvocationId, HookPoint, HookRequest,
 };
-use crate::{AgentRunMessage, Runtime, RuntimeError};
+use crate::{AgentRunMessage, PromptBlock, Runtime, RuntimeError, prompt::merge_prompt_blocks};
 use merry_core::ToolName;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::{mpsc, oneshot};
@@ -139,29 +139,38 @@ pub(crate) async fn evaluate_before_model_step(
 ) -> Result<BeforeModelDecision, RuntimeError> {
     let mut merged_generation = None;
     let mut notes: Vec<String> = Vec::new();
+    let mut ephemeral_blocks: Vec<PromptBlock> = Vec::new();
+    let mut compaction_contexts: Vec<String> = Vec::new();
     let mut force_compact = false;
 
     if let Some(handler) = runtime.native_hook_handler()
         && handler.subscriptions().matches_before_model_step()
     {
-        let decision = handler
+        let mut decision = handler
             .before_model_step(context.clone(), token.clone())
             .await
+            .map_err(|err| map_hook_error(runtime, HookPoint::BeforeModelStep, err))?;
+        decision
+            .sanitize_and_validate()
             .map_err(|err| map_hook_error(runtime, HookPoint::BeforeModelStep, err))?;
         match decision {
             BeforeModelDecision::Continue {
                 generation_override,
                 dynamic_steering_note,
                 force_compact: compact,
+                ephemeral_blocks: blocks,
+                compaction_user_context,
             } => {
                 if let Some(generation_cfg) = generation_override {
                     context.generation_config = generation_cfg.clone();
                     merged_generation = Some(generation_cfg);
                 }
-                if let Some(note) = dynamic_steering_note
-                    && !note.trim().is_empty()
-                {
+                if let Some(note) = dynamic_steering_note {
                     notes.push(note);
+                }
+                merge_prompt_blocks(&mut ephemeral_blocks, blocks);
+                if let Some(user_context) = compaction_user_context {
+                    compaction_contexts.push(user_context);
                 }
                 force_compact |= compact;
             }
@@ -189,14 +198,18 @@ pub(crate) async fn evaluate_before_model_step(
                 generation_override,
                 dynamic_steering_note,
                 force_compact: compact,
+                ephemeral_blocks: blocks,
+                compaction_user_context,
             } => {
                 if let Some(generation_cfg) = generation_override {
                     merged_generation = Some(generation_cfg);
                 }
-                if let Some(note) = dynamic_steering_note
-                    && !note.trim().is_empty()
-                {
+                if let Some(note) = dynamic_steering_note {
                     notes.push(note);
+                }
+                merge_prompt_blocks(&mut ephemeral_blocks, blocks);
+                if let Some(user_context) = compaction_user_context {
+                    compaction_contexts.push(user_context);
                 }
                 force_compact |= compact;
             }
@@ -208,6 +221,9 @@ pub(crate) async fn evaluate_before_model_step(
         generation_override: merged_generation,
         dynamic_steering_note: (!notes.is_empty()).then(|| notes.join("\n\n")),
         force_compact,
+        ephemeral_blocks,
+        compaction_user_context: (!compaction_contexts.is_empty())
+            .then(|| compaction_contexts.join("\n\n")),
     })
 }
 

@@ -5,7 +5,7 @@ use crate::{
     trajectory::{RuntimeObservability, records::record_id},
 };
 use merry_core::{TrajectoryEvent, TrajectoryPromptBlock};
-use merry_llm::{ModelInputItem, ModelMessageRole, ModelRequest};
+use merry_llm::{ModelInputItem, ModelRequest};
 
 impl RuntimeObservability {
     /// Seeds stable prompt material for a new or legacy-resumed session.
@@ -64,25 +64,21 @@ impl RuntimeObservability {
     /// trajectory aligned with what the provider actually receives while
     /// leaving provider wire formats outside the projection.
     pub(crate) fn observe_model_request(&self, request: &ModelRequest, sequence: u64) {
-        let mut stable_blocks = Vec::new();
-        let mut dynamic_context_count = 0_u64;
-        for (index, item) in request.input().iter().enumerate() {
+        let stable_prefix_end = request.stable_prefix_item_count();
+        let mut stable_blocks = Vec::with_capacity(stable_prefix_end);
+        for (index, item) in request.input()[..stable_prefix_end].iter().enumerate() {
             let ModelInputItem::Message(message) = item else {
                 continue;
             };
-            if message.role() != ModelMessageRole::System {
-                continue;
-            }
-
-            let content = message.content().as_text();
-            if index < request.stable_prefix_item_count() {
-                if let Some(block) = prompt_block(content, index as u32) {
-                    stable_blocks.push(block);
-                }
-            } else {
-                dynamic_context_count = dynamic_context_count.saturating_add(1);
+            if let Some(block) = prompt_block(message.content().as_text(), index as u32) {
+                stable_blocks.push(block);
             }
         }
+        let leading_dynamic = request
+            .leading_system_item_count()
+            .saturating_sub(stable_prefix_end);
+        let turn_volatile = request.turn_volatile_input().len();
+        let dynamic_context_count = leading_dynamic.saturating_add(turn_volatile) as u64;
 
         if stable_blocks.is_empty() && dynamic_context_count == 0 {
             return;

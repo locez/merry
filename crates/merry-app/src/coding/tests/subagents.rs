@@ -221,16 +221,18 @@ async fn subagent_with_narrow_tools_keeps_stable_profile_and_runtime_admission()
         requests.len() >= 2,
         "parent and child requests should be recorded"
     );
-    let parent_system_text = requests[0]
+    assert!(requests[0].turn_volatile_start() < requests[0].input().len());
+    let parent_volatile_text = requests[0]
         .dynamic_messages()
         .iter()
-        .filter(|message| message.role() == ModelMessageRole::System)
+        .filter(|message| message.role() == ModelMessageRole::User)
         .map(|message| message.content().as_text())
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(parent_system_text.contains("read_scope: [\".\"]"));
-    assert!(parent_system_text.contains("write_scope: [\".\"]"));
-    assert!(parent_system_text.contains("forbidden_paths: []"));
+    assert!(parent_volatile_text.contains("<merry_compiled_context>"));
+    assert!(parent_volatile_text.contains("read_scope: [\".\"]"));
+    assert!(parent_volatile_text.contains("write_scope: [\".\"]"));
+    assert!(parent_volatile_text.contains("forbidden_paths: []"));
     let child_request = requests
         .iter()
         .find(|request| {
@@ -240,26 +242,21 @@ async fn subagent_with_narrow_tools_keeps_stable_profile_and_runtime_admission()
                 .any(|message| message.content().as_text().contains("Inspect the fixture."))
         })
         .expect("child request should be recorded");
-    let child_system_text = child_request
-        .dynamic_messages()
-        .iter()
-        .filter(|message| message.role() == ModelMessageRole::System)
-        .map(|message| message.content().as_text())
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(child_system_text.contains("<merry_subagent_workspace_scope>"));
-    assert!(child_system_text.contains("read_scope: [\".\"]"));
-    assert!(child_system_text.contains("write_scope: []"));
-    assert!(child_system_text.contains("forbidden_paths: []"));
-    let child_user_text = child_request
+    assert!(child_request.turn_volatile_start() < child_request.input().len());
+    let child_user_messages: Vec<&str> = child_request
         .dynamic_messages()
         .iter()
         .filter(|message| message.role() == ModelMessageRole::User)
         .map(|message| message.content().as_text())
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert_eq!(child_user_text, "Inspect the fixture.");
-    assert!(!child_user_text.contains("read_scope"));
+        .collect();
+    assert_eq!(child_user_messages.len(), 2);
+    assert_eq!(child_user_messages[0], "Inspect the fixture.");
+    assert!(!child_user_messages[0].contains("read_scope"));
+    assert!(child_user_messages[1].contains("<merry_compiled_context>"));
+    assert!(child_user_messages[1].contains("<merry_subagent_workspace_scope>"));
+    assert!(child_user_messages[1].contains("read_scope: [\".\"]"));
+    assert!(child_user_messages[1].contains("write_scope: []"));
+    assert!(child_user_messages[1].contains("forbidden_paths: []"));
     let child_tool_names = child_request
         .tools()
         .iter()

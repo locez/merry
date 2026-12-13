@@ -7,13 +7,14 @@ use super::hook_step::{
 use super::{
     AgentLoopConfig, AgentLoopError, AgentLoopResult, AgentLoopStatus, AgentRunMessage,
     FinalOutputStepDecision, PendingLoopToolCall, PendingLoopToolWave, StepOutcome,
-    agent_loop_cancelled_diagnostic, agent_loop_stream_error, agent_loop_stream_error_with_source,
-    build_step_context, can_retry_structured_output, classify_step_events, continuation_step_input,
-    evaluate_and_record_final_output_call, execute_stream_runtime_batch,
-    final_assistant_output_from_step, finish_agent_loop_result, max_model_turns_blocked_result,
-    next_agent_run_batch_id, partition_tool_waves, preempt_next_input_with_subagent_notification,
-    publish_journal_event, receive_and_publish_bridge_tool_results,
-    structured_output_failure_result, take_subagent_notification, take_subagent_notification_input,
+    TurnEphemeralState, agent_loop_cancelled_diagnostic, agent_loop_stream_error,
+    agent_loop_stream_error_with_source, build_step_context, can_retry_structured_output,
+    classify_step_events, continuation_step_input, evaluate_and_record_final_output_call,
+    execute_stream_runtime_batch, final_assistant_output_from_step, finish_agent_loop_result,
+    max_model_turns_blocked_result, next_agent_run_batch_id, partition_tool_waves,
+    preempt_next_input_with_subagent_notification, publish_journal_event,
+    receive_and_publish_bridge_tool_results, structured_output_failure_result,
+    take_subagent_notification, take_subagent_notification_input,
 };
 use crate::{
     Runtime, StepInput,
@@ -102,6 +103,7 @@ pub(crate) async fn run_agent_loop_stream_producer(
     } = producer;
     let mut next_input = Some(input);
     let mut deferred_user_input = None;
+    let mut turn_ephemeral = TurnEphemeralState::default();
     let mut events = Vec::new();
     let mut projector = RuntimeEventProjector::new();
     let mut subagent_event_receiver = runtime.subscribe_subagent_events();
@@ -129,6 +131,7 @@ pub(crate) async fn run_agent_loop_stream_producer(
         let Some(mut input) = next_input.take() else {
             break;
         };
+        turn_ephemeral.prepare_step_input(&mut input);
         if loop_token.is_cancelled() {
             return Ok(finish_agent_loop_result(
                 &runtime,
@@ -155,7 +158,7 @@ pub(crate) async fn run_agent_loop_stream_producer(
             resolution_epoch: &hook_resolution_epoch,
             sequence: &mut hook_sequence,
         };
-        let step_generation_config = match run_before_model_step_hook(
+        let (step_generation_config, compaction_user_context) = match run_before_model_step_hook(
             &before_ctx,
             &mut input,
             generation_config.clone(),
@@ -163,7 +166,10 @@ pub(crate) async fn run_agent_loop_stream_producer(
         )
         .await
         {
-            Ok(BeforeStepHookAction::Proceed(gen_cfg)) => gen_cfg,
+            Ok(BeforeStepHookAction::Proceed {
+                generation_config,
+                compaction_user_context,
+            }) => (generation_config, compaction_user_context),
             Ok(BeforeStepHookAction::Finish {
                 status,
                 final_output,
@@ -191,6 +197,7 @@ pub(crate) async fn run_agent_loop_stream_producer(
             loop_token.clone(),
             step_generation_config,
             config.final_output_contract(),
+            compaction_user_context,
         );
         let stream = runtime
             .step_with_active_permit(input, step_context, loop_permit.clone())

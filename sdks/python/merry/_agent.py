@@ -12,6 +12,7 @@ from pydantic import BaseModel
 from . import _merry
 from ._compaction import CompactionConfig, CompactionOutcome, CompactionPolicy
 from ._config import (
+    EphemeralContext,
     GenerationConfig,
     HistoryRetention,
     PathInput,
@@ -27,7 +28,7 @@ from ._errors import (
     pending_agent_consumed_error,
     session_closed_error,
 )
-from ._hooks import Hooks
+from ._hook_registry import Hooks
 from ._interactive import InteractiveSession, ManualHookInteractiveSession
 from ._json import dump_json, require_json_object
 from ._models import RunResult, ToolCallBatch, ToolSubmission
@@ -226,6 +227,7 @@ class Agent:
         task: str,
         *,
         final_output_model: type[FinalOutputT] | None = None,
+        ephemeral_context: EphemeralContext | None = None,
         auto_hooks: Literal[True] = True,
         auto_tools: bool = False,
     ) -> AgentRun[FinalOutputT]: ...
@@ -236,6 +238,7 @@ class Agent:
         task: str,
         *,
         final_output_model: type[FinalOutputT] | None = None,
+        ephemeral_context: EphemeralContext | None = None,
         auto_hooks: Literal[False],
         auto_tools: bool = False,
     ) -> ManualHookAgentRun[FinalOutputT]: ...
@@ -246,6 +249,7 @@ class Agent:
         task: str,
         *,
         final_output_model: type[FinalOutputT] | None = None,
+        ephemeral_context: EphemeralContext | None = None,
         auto_hooks: bool,
         auto_tools: bool = False,
     ) -> AgentRun[FinalOutputT] | ManualHookAgentRun[FinalOutputT]: ...
@@ -255,6 +259,7 @@ class Agent:
         task: str,
         *,
         final_output_model: type[FinalOutputT] | None = None,
+        ephemeral_context: EphemeralContext | None = None,
         auto_hooks: bool = True,
         auto_tools: bool = False,
     ) -> AgentRun[FinalOutputT] | ManualHookAgentRun[FinalOutputT]:
@@ -275,8 +280,13 @@ class Agent:
                 "final output schema",
             )
             schema_json = dump_json(schema, "final output schema")
+        ephemeral_json: str | None = None
+        if ephemeral_context is not None:
+            if not isinstance(ephemeral_context, EphemeralContext):
+                raise TypeError("ephemeral_context must be an EphemeralContext or None")
+            ephemeral_json = dump_json(ephemeral_context.to_wire(), "ephemeral context")
         try:
-            native_run = self._native_agent.stream(task, schema_json)
+            native_run = self._native_agent.stream(task, schema_json, ephemeral_json)
         except NativeMerryError as error:
             raise _decode_native_error(error) from error
         if auto_hooks:
@@ -300,12 +310,14 @@ class Agent:
         task: str,
         *,
         final_output_model: type[FinalOutputT] | None = None,
+        ephemeral_context: EphemeralContext | None = None,
     ) -> RunResult[FinalOutputT]:
         """Run a task, executing registered host tools and lifecycle hooks in Python."""
 
         async with self.stream(
             task,
             final_output_model=final_output_model,
+            ephemeral_context=ephemeral_context,
             auto_hooks=True,
             auto_tools=True,
         ) as run:

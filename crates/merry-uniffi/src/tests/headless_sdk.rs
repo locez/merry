@@ -175,7 +175,7 @@ async fn headless_stream_bridges_tools_hooks_and_returns_valid_wire_json() {
     ));
 
     let run = agent
-        .stream("What is the weather in Tokyo?".to_owned(), None)
+        .stream("What is the weather in Tokyo?".to_owned(), None, None)
         .expect("start run");
 
     let mut saw_event = false;
@@ -261,7 +261,7 @@ async fn request_cancel_unblocks_pending_stream_and_produces_cancelled_result() 
         .expect("set provider");
     let agent = builder.build_sync().expect("build");
     let run = agent
-        .stream("Hang forever".to_owned(), None)
+        .stream("Hang forever".to_owned(), None, None)
         .expect("stream");
 
     let run_for_reader = Arc::clone(&run);
@@ -309,7 +309,7 @@ async fn interactive_session_manages_queue_persists_and_resumes() {
     let interactive = agent.start_interactive().expect("start interactive");
 
     interactive
-        .submit_input("start turn one".to_owned())
+        .submit_input("start turn one".to_owned(), None)
         .await
         .expect("submit initial turn");
 
@@ -324,11 +324,11 @@ async fn interactive_session_manages_queue_persists_and_resumes() {
                 assert_eq!(invocations[0].call_id, "call_gate");
                 // Queue follow-ups while the first turn is held open at a tool boundary.
                 let first = interactive
-                    .submit_input("draft one".to_owned())
+                    .submit_input("draft one".to_owned(), None)
                     .await
                     .expect("submit draft one");
                 let second = interactive
-                    .submit_input("draft two".to_owned())
+                    .submit_input("draft two".to_owned(), None)
                     .await
                     .expect("submit draft two");
                 interactive.set_paused(true).await.expect("pause");
@@ -619,7 +619,9 @@ async fn chatgpt_plan_builder_is_order_independent_and_refreshes_on_401() {
         .set_bearer_token_provider(Some(Arc::clone(&tokens) as _))
         .expect("set bearer token provider second");
     let agent = builder.build_sync().expect("build order 1");
-    let run = agent.stream("hello".to_owned(), None).expect("start run");
+    let run = agent
+        .stream("hello".to_owned(), None, None)
+        .expect("start run");
     while run.next_message().await.expect("next").is_some() {}
     let result_json = run.result().await.expect("result");
     let result: Value = serde_json::from_str(&result_json).expect("valid RunResult JSON");
@@ -765,7 +767,47 @@ async fn provider_extensions_and_private_reasoning_visibility_reach_wire_request
         .expect("private prompt profile");
 
     let agent = builder.build_sync().expect("build agent");
-    let run = agent.stream("hello".to_owned(), None).expect("start run");
+    let duplicate_err = agent
+        .stream(
+            "hello".to_owned(),
+            None,
+            Some(crate::EphemeralTurnContextRecord {
+                blocks: vec![
+                    crate::PromptBlockRecord {
+                        tag: "dup".to_owned(),
+                        text: "one".to_owned(),
+                    },
+                    crate::PromptBlockRecord {
+                        tag: "dup".to_owned(),
+                        text: "two".to_owned(),
+                    },
+                ],
+                scope: crate::EphemeralContextScopeRecord::FirstStep,
+            }),
+        )
+        .err()
+        .expect("duplicate ephemeral block tag must fail");
+    assert!(matches!(
+        duplicate_err,
+        MerryFfiError::Diagnostic {
+            domain: MerryErrorDomainKind::Config,
+            ..
+        }
+    ));
+
+    let run = agent
+        .stream(
+            "hello".to_owned(),
+            None,
+            Some(crate::EphemeralTurnContextRecord {
+                blocks: vec![crate::PromptBlockRecord {
+                    tag: "ide_view".to_owned(),
+                    text: "cursor=42".to_owned(),
+                }],
+                scope: crate::EphemeralContextScopeRecord::FirstStep,
+            }),
+        )
+        .expect("start run");
     while run.next_message().await.expect("next").is_some() {}
     let _ = run.result().await.expect("result");
     agent.close().await.expect("close");
@@ -789,4 +831,8 @@ async fn provider_extensions_and_private_reasoning_visibility_reach_wire_request
         !messages_json.contains("merry_reasoning_language"),
         "Private reasoning visibility must omit merry_reasoning_language"
     );
+    let messages = body["messages"].as_array().expect("messages array");
+    let last_msg = messages.last().expect("trailing volatile user message");
+    assert_eq!(last_msg["role"], "user");
+    assert_eq!(last_msg["content"], "<ide_view>\ncursor=42\n</ide_view>");
 }

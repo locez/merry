@@ -86,7 +86,9 @@ public enum BeforeModelDecision: Sendable, Equatable, Hashable {
     case `continue`(
         generationOverride: GenerationConfig? = nil,
         dynamicSteeringNote: String? = nil,
-        forceCompact: Bool = false
+        forceCompact: Bool = false,
+        ephemeralBlocks: [PromptBlock] = [],
+        compactionUserContext: String? = nil
     )
     case stopTurn(reason: String, finalOutput: String? = nil)
 }
@@ -234,6 +236,8 @@ public enum HookDecision: Sendable, Equatable, Hashable, Encodable {
         case generationOverride = "generation_override"
         case dynamicSteeringNote = "dynamic_steering_note"
         case forceCompact = "force_compact"
+        case ephemeralBlocks = "ephemeral_blocks"
+        case compactionUserContext = "compaction_user_context"
         case reason
         case finalOutput = "final_output"
         case text
@@ -248,11 +252,19 @@ public enum HookDecision: Sendable, Equatable, Hashable, Encodable {
         case let .beforeModelStep(decision):
             try container.encode(HookPoint.beforeModelStep, forKey: .point)
             switch decision {
-            case let .continue(generationOverride, dynamicSteeringNote, forceCompact):
+            case let .continue(
+                generationOverride,
+                dynamicSteeringNote,
+                forceCompact,
+                ephemeralBlocks,
+                compactionUserContext
+            ):
                 try container.encode("continue", forKey: .action)
                 try container.encode(generationOverride, forKey: .generationOverride)
                 try container.encode(dynamicSteeringNote, forKey: .dynamicSteeringNote)
                 try container.encode(forceCompact, forKey: .forceCompact)
+                try container.encode(ephemeralBlocks, forKey: .ephemeralBlocks)
+                try container.encode(compactionUserContext, forKey: .compactionUserContext)
             case let .stopTurn(reason, finalOutput):
                 try container.encode("stop_turn", forKey: .action)
                 try container.encode(reason, forKey: .reason)

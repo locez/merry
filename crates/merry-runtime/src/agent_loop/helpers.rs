@@ -5,8 +5,8 @@ use super::{
     AgentRunMessage,
 };
 use crate::{
-    FinalOutput, FinalOutputContract, Runtime, RuntimeError, RuntimeJournalEventStream,
-    StepContext, StepInput,
+    EphemeralContextScope, EphemeralTurnContext, FinalOutput, FinalOutputContract, PromptBlock,
+    Runtime, RuntimeError, RuntimeJournalEventStream, StepContext, StepInput,
     events::{ActiveStepPermit, RuntimeEventProjector},
     subagent::completion_notification_text,
 };
@@ -53,12 +53,47 @@ pub(crate) async fn collect_step_events(
         .await
 }
 
+/// Shared turn-level ephemeral context lifecycle across synchronous, streaming,
+/// and interactive runtime loops.
+///
+/// Tracks `AllSteps`-scoped blocks for the active user turn and injects them
+/// into continuation steps, while letting `FirstStep` blocks apply once and
+/// clearing retained blocks when a new user turn starts or the turn ends.
+#[derive(Debug, Default)]
+pub(crate) struct TurnEphemeralState {
+    active_all_steps: Option<Vec<PromptBlock>>,
+}
+
+impl TurnEphemeralState {
+    pub(crate) fn prepare_step_input(&mut self, input: &mut StepInput) {
+        if !input.user_messages_for_history().is_empty() {
+            self.active_all_steps = input.ephemeral_context().and_then(|ctx| {
+                (ctx.scope() == EphemeralContextScope::AllSteps && !ctx.is_empty())
+                    .then(|| ctx.blocks().to_vec())
+            });
+        } else if let Some(blocks) = self.active_all_steps.as_ref()
+            && input.ephemeral_context().is_none()
+            && let Ok(ctx) =
+                EphemeralTurnContext::new(blocks.clone(), EphemeralContextScope::AllSteps)
+        {
+            input.set_ephemeral_context(ctx);
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.active_all_steps = None;
+    }
+}
+
 pub(crate) fn build_step_context(
     token: CancellationToken,
     generation_config: GenerationConfig,
     final_output_contract: Option<&FinalOutputContract>,
+    compaction_user_context: Option<String>,
 ) -> StepContext {
-    let mut step_context = StepContext::new(token).with_generation_config(generation_config);
+    let mut step_context = StepContext::new(token)
+        .with_generation_config(generation_config)
+        .with_compaction_user_context(compaction_user_context);
     if let Some(contract) = final_output_contract.cloned() {
         step_context = step_context.with_final_output_contract(contract);
     }

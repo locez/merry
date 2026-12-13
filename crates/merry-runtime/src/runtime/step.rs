@@ -7,11 +7,9 @@ use crate::{
     },
     step::{StepContext, StepInput},
 };
-use merry_llm::GenerationConfig;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
-use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 struct StepEventSenders {
@@ -26,7 +24,8 @@ impl Runtime {
         context: StepContext,
         active_permit: ActiveStepPermit,
     ) -> Result<RuntimeJournalEventStream, RuntimeError> {
-        let (parent_token, generation_config, final_output_contract) = context.into_parts();
+        let (parent_token, generation_config, final_output_contract, compaction_user_context) =
+            context.into_parts();
         if let Some(manager) = self.inner.subagents.manager.as_ref() {
             manager.update_parent_generation_config(generation_config.clone());
         }
@@ -44,6 +43,15 @@ impl Runtime {
             allow_parallel_tool_calls = generation_config.allow_parallel_tool_calls(),
         );
 
+        let producer_context = {
+            let mut ctx = StepContext::new(producer_token)
+                .with_generation_config(generation_config.clone())
+                .with_compaction_user_context(compaction_user_context);
+            if let Some(contract) = final_output_contract {
+                ctx = ctx.with_final_output_contract(contract);
+            }
+            ctx
+        };
         let producer_handle = tokio::spawn(
             async move {
                 run_step(
@@ -52,10 +60,8 @@ impl Runtime {
                         journal: sender,
                         rate: rate_sender,
                     },
-                    producer_token,
                     input,
-                    generation_config,
-                    final_output_contract,
+                    producer_context,
                     active_permit,
                 )
                 .await;
@@ -75,12 +81,12 @@ impl Runtime {
 async fn run_step(
     inner: Arc<RuntimeInner>,
     event_senders: StepEventSenders,
-    token: CancellationToken,
     input: StepInput,
-    generation_config: GenerationConfig,
-    final_output_contract: Option<crate::FinalOutputContract>,
+    context: StepContext,
     active_permit: ActiveStepPermit,
 ) {
+    let (token, generation_config, final_output_contract, compaction_user_context) =
+        context.into_parts();
     let StepEventSenders {
         journal: sender,
         rate,
@@ -148,6 +154,7 @@ async fn run_step(
             &active_permit,
             &rate,
             step_started.sequence,
+            compaction_user_context,
         ),
         input,
         generation_config,

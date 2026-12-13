@@ -1,6 +1,9 @@
 //! Validated user messages admitted into runtime steps.
 
-use crate::RuntimeError;
+use crate::{
+    EphemeralContextScope, EphemeralTurnContext, PromptBlock, RuntimeError,
+    prompt::merge_prompt_blocks,
+};
 use merry_llm::{ModelContent, ModelImage};
 use std::{borrow::Cow, sync::Arc};
 
@@ -219,7 +222,10 @@ impl UserMessageInput {
 pub struct StepInput {
     user_messages: Vec<UserMessageInput>,
     user_texts: Vec<String>,
-    history_message_count: usize,
+    loop_control_texts: Vec<String>,
+    dynamic_steering_notes: Vec<String>,
+    ephemeral_context: Option<EphemeralTurnContext>,
+    hook_ephemeral_blocks: Vec<PromptBlock>,
 }
 
 impl StepInput {
@@ -256,21 +262,39 @@ impl StepInput {
             .iter()
             .map(|message| message.text().to_owned())
             .collect();
-        let history_message_count = user_messages.len();
 
         Ok(Self {
             user_messages,
             user_texts,
-            history_message_count,
+            loop_control_texts: Vec::new(),
+            dynamic_steering_notes: Vec::new(),
+            ephemeral_context: None,
+            hook_ephemeral_blocks: Vec::new(),
         })
+    }
+
+    /// Attaches turn-level non-persisted ephemeral prompt blocks to this step input.
+    #[must_use]
+    pub fn with_ephemeral_context(mut self, context: EphemeralTurnContext) -> Self {
+        self.ephemeral_context = (!context.is_empty()).then_some(context);
+        self
+    }
+
+    /// Returns any turn-level ephemeral context attached to this input.
+    #[must_use]
+    pub fn ephemeral_context(&self) -> Option<&EphemeralTurnContext> {
+        self.ephemeral_context.as_ref()
     }
 
     pub(crate) fn loop_control_text(text: &str) -> Result<Self, RuntimeError> {
         let message = UserMessageInput::text_only(text)?;
         Ok(Self {
-            user_texts: vec![message.text().to_owned()],
-            user_messages: vec![message],
-            history_message_count: 0,
+            user_messages: Vec::new(),
+            user_texts: Vec::new(),
+            loop_control_texts: vec![message.text().to_owned()],
+            dynamic_steering_notes: Vec::new(),
+            ephemeral_context: None,
+            hook_ephemeral_blocks: Vec::new(),
         })
     }
 
@@ -278,16 +302,27 @@ impl StepInput {
         Self {
             user_messages: Vec::new(),
             user_texts: Vec::new(),
-            history_message_count: 0,
+            loop_control_texts: Vec::new(),
+            dynamic_steering_notes: Vec::new(),
+            ephemeral_context: None,
+            hook_ephemeral_blocks: Vec::new(),
         }
     }
 
-    /// Appends a dynamic control steering note sent to the model without recording it as user history.
-    pub(crate) fn append_control_note(&mut self, text: &str) -> Result<(), RuntimeError> {
+    /// Appends a non-persisted dynamic steering note delivered in the trailing
+    /// turn-volatile segment without polluting user history or memory queries.
+    pub(crate) fn append_steering_note(&mut self, text: &str) -> Result<(), RuntimeError> {
         let message = UserMessageInput::text_only(text)?;
-        self.user_texts.push(message.text().to_owned());
-        self.user_messages.push(message);
+        self.dynamic_steering_notes.push(message.text().to_owned());
         Ok(())
+    }
+
+    pub(crate) fn set_ephemeral_context(&mut self, context: EphemeralTurnContext) {
+        self.ephemeral_context = (!context.is_empty()).then_some(context);
+    }
+
+    pub(crate) fn append_hook_ephemeral_blocks(&mut self, blocks: Vec<PromptBlock>) {
+        merge_prompt_blocks(&mut self.hook_ephemeral_blocks, blocks);
     }
 
     /// Borrows the first user text for this step.
@@ -299,24 +334,63 @@ impl StepInput {
             .expect("StepInput::text is available only for user text inputs")
     }
 
-    /// Borrows the user texts for this step.
+    /// Borrows the persistent user texts for this step.
     #[must_use]
     pub fn texts(&self) -> &[String] {
         &self.user_texts
     }
 
-    /// Borrows the validated user messages for this step.
+    /// Borrows the validated persistent user messages for this step.
     #[must_use]
     pub fn user_messages(&self) -> &[UserMessageInput] {
         &self.user_messages
     }
 
-    pub(crate) fn user_messages_for_request(&self) -> &[UserMessageInput] {
+    pub(crate) fn user_messages_for_history(&self) -> &[UserMessageInput] {
         &self.user_messages
     }
 
-    pub(crate) fn user_messages_for_history(&self) -> &[UserMessageInput] {
-        &self.user_messages[..self.history_message_count]
+    pub(crate) fn loop_control_texts(&self) -> &[String] {
+        &self.loop_control_texts
+    }
+
+    pub(crate) fn dynamic_steering_notes(&self) -> &[String] {
+        &self.dynamic_steering_notes
+    }
+
+    /// Returns the merged ephemeral blocks for this step (turn-level blocks
+    /// first, with hook-level blocks replacing any matching tag in place).
+    pub(crate) fn resolved_ephemeral_blocks(&self) -> Vec<PromptBlock> {
+        let mut blocks = self
+            .ephemeral_context
+            .as_ref()
+            .map(|ctx| ctx.blocks().to_vec())
+            .unwrap_or_default();
+        merge_prompt_blocks(&mut blocks, self.hook_ephemeral_blocks.iter().cloned());
+        blocks
+    }
+
+    /// Returns the rendered `FirstStep`-scoped ephemeral blocks that will not
+    /// persist to later steps of this turn (used to keep the soft compaction
+    /// trigger unaffected by one-shot context while preserving the hard window
+    /// ceiling).
+    pub(crate) fn first_step_ephemeral_blocks(&self) -> Vec<PromptBlock> {
+        let Some(context) = self.ephemeral_context.as_ref() else {
+            return Vec::new();
+        };
+        if context.scope() != EphemeralContextScope::FirstStep {
+            return Vec::new();
+        }
+        let mut blocks = context.blocks().to_vec();
+        for hook_block in &self.hook_ephemeral_blocks {
+            if let Some(existing) = blocks
+                .iter_mut()
+                .find(|item| item.tag() == hook_block.tag())
+            {
+                *existing = hook_block.clone();
+            }
+        }
+        blocks
     }
 
     pub(crate) fn memory_activation_query(&self) -> Option<String> {
@@ -418,5 +492,37 @@ pub(crate) fn validate_user_text(text: &str) -> Result<(), RuntimeError> {
 fn invalid_image(reason: impl Into<String>) -> RuntimeError {
     RuntimeError::InvalidUserImageInput {
         reason: reason.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prompt::{EphemeralContextScope, EphemeralTurnContext, PromptBlock};
+
+    #[test]
+    fn memory_activation_query_excludes_ephemeral_blocks_steering_and_loop_control() {
+        let mut input = StepInput::user_text("real user query")
+            .expect("valid user text")
+            .with_ephemeral_context(
+                EphemeralTurnContext::new(
+                    vec![PromptBlock::new("ui", "volatile-ui").expect("block")],
+                    EphemeralContextScope::FirstStep,
+                )
+                .expect("ephemeral"),
+            );
+        input
+            .append_steering_note("volatile-steering")
+            .expect("steering");
+        input.append_hook_ephemeral_blocks(vec![
+            PromptBlock::new("hook", "volatile-hook").expect("block"),
+        ]);
+        assert_eq!(
+            input.memory_activation_query().as_deref(),
+            Some("real user query")
+        );
+
+        let control = StepInput::loop_control_text("internal-retry").expect("control");
+        assert_eq!(control.memory_activation_query(), None);
     }
 }

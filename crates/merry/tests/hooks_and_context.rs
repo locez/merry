@@ -1,9 +1,10 @@
 use merry::{
     AfterModelDecision, AfterToolDecision, AgentBuilder, AgentLoopBlockedReason, AgentLoopConfig,
     AgentLoopStatus, BeforeModelDecision, BeforeToolDecision, CitationCompactionPolicy,
-    CompactionConfig, FileSessionStore, GenerationConfig, HookDecision, HookPoint, HookRegistry,
-    HookRequest, HookSubscriptions, ModelName, ReasoningEffort, Tool, ToolHookFilter,
-    binding::{OwnedAgentRunMessage, ToolInvocationContent, ToolInvocationResult},
+    CompactionConfig, EphemeralContextScope, EphemeralTurnContext, FileSessionStore,
+    GenerationConfig, HookDecision, HookPoint, HookRegistry, HookRequest, HookSubscriptions,
+    ModelName, PromptBlock, ReasoningEffort, Tool, ToolHookFilter,
+    binding::{OwnedAgentRunMessage, ToolInvocationContent, ToolInvocationResult, wire},
 };
 use merry_core::{
     ContextWindowSource, SessionId, ToolCallArguments, ToolInputSchema, ToolName, ToolOutput,
@@ -159,6 +160,8 @@ async fn model_step_hooks_support_steering_continue_and_stop_turn_without_breaki
                 generation_override: Some(gen_override),
                 dynamic_steering_note: Some(format!("turn-note-{}", ctx.model_turn)),
                 force_compact: false,
+                ephemeral_blocks: Vec::new(),
+                compaction_user_context: None,
             }
         })
         .after_model_step(move |ctx| {
@@ -408,7 +411,7 @@ async fn unsubscribed_bridge_hooks_emit_zero_hook_invocations_and_filtered_only_
         .build()
         .expect("build");
     let mut run = agent_none
-        .stream_with_owned_tool_handoff("go")
+        .stream_with_owned_tool_handoff("go", None, None)
         .expect("stream");
     let mut hook_count = 0usize;
     while let Some(msg) = run.next_message().await.expect("next") {
@@ -467,7 +470,7 @@ async fn unsubscribed_bridge_hooks_emit_zero_hook_invocations_and_filtered_only_
         .expect("build");
 
     let mut run = agent_filtered
-        .stream_with_owned_tool_handoff("go")
+        .stream_with_owned_tool_handoff("go", None, None)
         .expect("stream");
     let mut seen_hook_tools = Vec::new();
     while let Some(msg) = run.next_message().await.expect("next") {
@@ -586,4 +589,45 @@ async fn agent_compaction_customization_routes_to_compaction_provider_and_applie
     assert!(directive.contains("Produce a concise deployment handoff."));
     assert!(directive.contains("Always list affected services.\n\npreserve release checklist"));
     assert!(directive.contains("Aim for at most 768 tokens."));
+}
+
+#[tokio::test]
+async fn facade_run_with_ephemeral_context_and_wire_codec_validation() {
+    assert!(
+        wire::parse_ephemeral_turn_context(
+            r#"{"blocks":[{"tag":"dup","text":"a"},{"tag":"dup","text":"b"}],"scope":"first_step"}"#
+        )
+        .is_err(),
+        "duplicate tags in a single ephemeral context payload must be rejected"
+    );
+    let parsed = wire::parse_ephemeral_turn_context(
+        r#"{"blocks":[{"tag":"ui","text":"tab=lib.rs"}],"scope":"all_steps"}"#,
+    )
+    .expect("valid wire payload");
+    assert_eq!(parsed.scope(), EphemeralContextScope::AllSteps);
+
+    let provider = FakeModelProvider::new(text_turn("done"));
+    let agent = AgentBuilder::new(SessionId::new("facade-ephemeral-1").expect("sid"))
+        .model_provider(
+            Arc::new(provider.clone()),
+            ModelName::new("fake/model").expect("model"),
+        )
+        .build()
+        .expect("agent builds");
+
+    let result = agent
+        .run_with_ephemeral_context(
+            "inspect",
+            EphemeralTurnContext::new(
+                vec![PromptBlock::new("ui", "tab=lib.rs").expect("block")],
+                EphemeralContextScope::FirstStep,
+            )
+            .expect("ephemeral"),
+        )
+        .await
+        .expect("run succeeds");
+    assert_eq!(result.status(), &AgentLoopStatus::Completed);
+    let requests = provider.recorded_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].turn_volatile_input().len(), 1);
 }

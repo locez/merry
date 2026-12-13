@@ -22,9 +22,9 @@ pub use run::{AgentRun, AgentRunMessage};
 pub use types::{AgentLoopBlockedReason, AgentLoopError, AgentLoopResult, AgentLoopStatus};
 
 pub(crate) use helpers::{
-    FinalOutputStepDecision, agent_loop_cancelled_diagnostic, agent_loop_stream_error,
-    agent_loop_stream_error_with_source, blocked_reason_code, build_step_context,
-    can_retry_structured_output, collect_step_events, continuation_step_input,
+    FinalOutputStepDecision, TurnEphemeralState, agent_loop_cancelled_diagnostic,
+    agent_loop_stream_error, agent_loop_stream_error_with_source, blocked_reason_code,
+    build_step_context, can_retry_structured_output, collect_step_events, continuation_step_input,
     evaluate_and_record_final_output_call, final_assistant_output_from_step,
     finish_agent_loop_result, max_model_turns_blocked_result,
     preempt_next_input_with_subagent_notification, publish_journal_event,

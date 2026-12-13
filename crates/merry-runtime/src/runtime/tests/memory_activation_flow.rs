@@ -86,23 +86,25 @@ async fn default_stored_source_projects_session_memory_before_user_message() {
             .contains("You are Merry, a software engineering agent")
     );
     assert_eq!(requests[0].messages()[1].role(), ModelMessageRole::System);
-    assert_eq!(requests[0].messages()[2].role(), ModelMessageRole::System);
+    assert_eq!(requests[0].leading_system_item_count(), 2);
+    assert_eq!(requests[0].turn_volatile_start(), 3);
+    assert_eq!(requests[0].messages()[2].role(), ModelMessageRole::User);
+    assert_eq!(
+        requests[0].messages()[2].content().as_text(),
+        "Topic request."
+    );
     assert_eq!(requests[0].messages()[3].role(), ModelMessageRole::User);
     assert!(
-        requests[0].messages()[2]
+        requests[0].messages()[3]
             .content()
             .as_text()
             .contains("memory:memory-topic")
     );
     assert!(
-        requests[0].messages()[2]
+        requests[0].messages()[3]
             .content()
             .as_text()
             .contains("memory-text:Remember that topic answers should mention runtime timing.")
-    );
-    assert_eq!(
-        requests[0].messages()[3].content().as_text(),
-        "Topic request."
     );
 }
 
@@ -200,8 +202,9 @@ async fn provider_step_replaces_activated_memories_between_requests() {
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0].messages().len(), 4);
     assert_eq!(requests[0].stable_prefix_message_count(), 2);
+    assert_eq!(requests[0].turn_volatile_start(), 3);
     assert!(
-        requests[0].messages()[2]
+        requests[0].messages()[3]
             .content()
             .as_text()
             .contains("memory:memory-stale")

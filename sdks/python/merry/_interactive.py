@@ -12,6 +12,7 @@ from typing import Protocol, Self
 from ._compaction import CompactionConfig, CompactionOutcome, CompactionPolicy
 from ._config import (
     UNSET,
+    EphemeralContext,
     GenerationConfig,
     InteractiveSettingsUpdate,
     PathInput,
@@ -28,7 +29,8 @@ from ._errors import (
 )
 from ._event_types import QueuedInputs
 from ._events import Event
-from ._hooks import HookDecision, HookInvocation, Hooks
+from ._hook_registry import Hooks
+from ._hooks import HookDecision, HookInvocation
 from ._json import JsonValue, dump_json
 from ._models import ToolCallBatch, ToolResult, ToolSubmission
 from ._protocol import (
@@ -59,7 +61,9 @@ class _NativeInteractiveRun(Protocol):
         self, invocation_id: str, message: str
     ) -> Awaitable[None]: ...
 
-    def submit(self, text: str) -> Awaitable[str]: ...
+    def submit(
+        self, text: str, ephemeral_context_json: str | None = None
+    ) -> Awaitable[str]: ...
 
     def update_input(self, input_id: int, text: str) -> Awaitable[None]: ...
 
@@ -276,11 +280,21 @@ class _InteractiveSessionCore:
 
             return message
 
-    async def send(self, text: str) -> InteractiveInputItem:
+    async def send(
+        self,
+        text: str,
+        *,
+        ephemeral_context: EphemeralContext | None = None,
+    ) -> InteractiveInputItem:
         """Send user input into the session (runs immediately when idle, otherwise queues)."""
 
+        ephemeral_json: str | None = None
+        if ephemeral_context is not None:
+            if not isinstance(ephemeral_context, EphemeralContext):
+                raise TypeError("ephemeral_context must be an EphemeralContext or None")
+            ephemeral_json = dump_json(ephemeral_context.to_wire(), "ephemeral context")
         try:
-            payload = await self._native.submit(text)
+            payload = await self._native.submit(text, ephemeral_json)
         except NativeMerryError as error:
             raise _decode_native_error(error) from error
         try:

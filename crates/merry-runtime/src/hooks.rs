@@ -17,6 +17,7 @@ pub(crate) mod wave;
 
 pub use registry::HookRegistry;
 
+use crate::{PromptBlock, prompt::validate_unique_prompt_block_tags};
 use merry_core::{
     ErrorInfo, SessionId, SessionUsage, ToolCallArguments, ToolCallId, ToolCallResultStatus,
     ToolName, ToolOutput,
@@ -257,12 +258,20 @@ pub enum BeforeModelDecision {
         /// Optional replacement generation controls for this single model step.
         #[serde(default)]
         generation_override: Option<GenerationConfig>,
-        /// Optional dynamic steering note appended after the cached prefix.
+        /// Optional dynamic steering note appended in the trailing turn-volatile segment.
         #[serde(default)]
         dynamic_steering_note: Option<String>,
         /// Requests a best-effort compaction pass before sending this step.
         #[serde(default)]
         force_compact: bool,
+        /// Optional single-step non-persisted prompt blocks appended in the
+        /// trailing turn-volatile segment (`turn_volatile_start..`).
+        #[serde(default)]
+        ephemeral_blocks: Vec<PromptBlock>,
+        /// Optional dynamic focus guidance applied to compaction triggered for
+        /// this step (both `force_compact: true` and automatic compaction).
+        #[serde(default)]
+        compaction_user_context: Option<String>,
     },
     /// Stop the current turn cleanly without calling the model provider.
     StopTurn {
@@ -282,6 +291,8 @@ impl BeforeModelDecision {
             generation_override: None,
             dynamic_steering_note: None,
             force_compact: false,
+            ephemeral_blocks: Vec::new(),
+            compaction_user_context: None,
         }
     }
 
@@ -581,8 +592,14 @@ impl HookDecision {
             Self::BeforeToolCall(BeforeToolDecision::Deny { message }) => {
                 validate_nonblank_hook_text("deny message", message)
             }
-            Self::BeforeModelStep(BeforeModelDecision::Continue { .. })
-            | Self::AfterModelStep(AfterModelDecision::Accept)
+            Self::BeforeModelStep(BeforeModelDecision::Continue {
+                ephemeral_blocks, ..
+            }) => validate_unique_prompt_block_tags(ephemeral_blocks).map_err(|error| {
+                HookError::InvalidDecision {
+                    message: error.to_string(),
+                }
+            }),
+            Self::AfterModelStep(AfterModelDecision::Accept)
             | Self::BeforeToolCall(
                 BeforeToolDecision::Allow
                 | BeforeToolDecision::ModifyInput { .. }
@@ -600,15 +617,17 @@ impl BeforeModelDecision {
         match self {
             Self::Continue {
                 dynamic_steering_note,
+                ephemeral_blocks,
+                compaction_user_context,
                 ..
             } => {
-                if let Some(note) = dynamic_steering_note.as_mut() {
-                    sanitize_hook_text_in_place(note);
-                    if note.trim().is_empty() {
-                        *dynamic_steering_note = None;
+                sanitize_optional_hook_text_in_place(dynamic_steering_note);
+                sanitize_optional_hook_text_in_place(compaction_user_context);
+                validate_unique_prompt_block_tags(ephemeral_blocks).map_err(|error| {
+                    HookError::InvalidDecision {
+                        message: error.to_string(),
                     }
-                }
-                Ok(())
+                })
             }
             Self::StopTurn {
                 reason,
@@ -667,6 +686,15 @@ fn sanitize_stop_turn(
         sanitize_hook_text_in_place(output);
     }
     Ok(())
+}
+
+fn sanitize_optional_hook_text_in_place(slot: &mut Option<String>) {
+    if let Some(text) = slot.as_mut() {
+        sanitize_hook_text_in_place(text);
+        if text.trim().is_empty() {
+            *slot = None;
+        }
+    }
 }
 
 fn sanitize_hook_text_in_place(value: &mut String) {

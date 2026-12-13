@@ -4,15 +4,20 @@ use super::{
     AgentLoopBlockedReason, AgentLoopError, AgentLoopResult, AgentLoopStatus, AgentRunMessage,
     PendingLoopToolCall, StepOutcome, agent_loop_cancelled_diagnostic,
     agent_loop_stream_error_with_source, finish_agent_loop_result, publish_journal_event,
-    tool_execution_cancelled_diagnostic, tool_flow::ToolWaveOutcome,
+    tool_execution_cancelled_diagnostic, tool_flow::ToolWaveOutcome, trace_loop_error,
 };
 use crate::{
     AfterModelDecision, AfterModelStepContext, BeforeModelDecision, BeforeModelStepContext,
     HookPoint, Runtime, RuntimeError, StepInput,
     events::{ActiveStepPermit, RuntimeEventProjector},
-    hooks::bridge::{
-        StreamHookBridge, evaluate_after_model_step, evaluate_before_model_step,
-        has_after_model_hook, has_before_model_hook,
+    hooks::{
+        bridge::{
+            StreamHookBridge, evaluate_after_model_step, evaluate_before_model_step,
+            has_after_model_hook, has_before_model_hook,
+        },
+        wave::{
+            HookWaveContext, PostRuntimeToolOutcome, PreToolWaveOutcome, run_pre_tool_wave_hooks,
+        },
     },
 };
 use merry_core::{RuntimeJournalEvent, ToolName};
@@ -31,8 +36,12 @@ pub(crate) struct StepHookContext<'a> {
 
 /// Outcome of evaluating `before_model_step` hooks for one model step.
 pub(crate) enum BeforeStepHookAction {
-    /// Proceed with the model step using the (possibly updated) generation config.
-    Proceed(GenerationConfig),
+    /// Proceed with the model step using the (possibly updated) generation
+    /// config and optional dynamic compaction focus context.
+    Proceed {
+        generation_config: GenerationConfig,
+        compaction_user_context: Option<String>,
+    },
     /// Terminate the loop cleanly (`StoppedByHook` or `Cancelled`).
     Finish {
         status: AgentLoopStatus,
@@ -40,8 +49,8 @@ pub(crate) enum BeforeStepHookAction {
     },
 }
 
-/// Evaluates `before_model_step` hooks and applies steering notes, generation
-/// overrides, and `force_compact` in place.
+/// Evaluates `before_model_step` hooks and applies steering notes, ephemeral
+/// blocks, generation overrides, and `force_compact` in place.
 pub(crate) async fn run_before_model_step_hook(
     ctx: &StepHookContext<'_>,
     input: &mut StepInput,
@@ -50,7 +59,10 @@ pub(crate) async fn run_before_model_step_hook(
 ) -> Result<BeforeStepHookAction, RuntimeError> {
     let runtime = ctx.runtime;
     if !has_before_model_hook(runtime, bridge.is_some()) {
-        return Ok(BeforeStepHookAction::Proceed(step_generation_config));
+        return Ok(BeforeStepHookAction::Proceed {
+            generation_config: step_generation_config,
+            compaction_user_context: None,
+        });
     }
 
     let context = BeforeModelStepContext {
@@ -79,22 +91,31 @@ pub(crate) async fn run_before_model_step_hook(
             generation_override,
             dynamic_steering_note,
             force_compact,
+            ephemeral_blocks,
+            compaction_user_context,
         } => {
             let effective_gen = generation_override.unwrap_or(step_generation_config);
             if let Some(note) = dynamic_steering_note
                 && !note.trim().is_empty()
             {
-                input.append_control_note(&note)?;
+                input.append_steering_note(&note)?;
+            }
+            if !ephemeral_blocks.is_empty() {
+                input.append_hook_ephemeral_blocks(ephemeral_blocks);
             }
             if force_compact {
                 let _ = runtime
                     .compact_context_for_hook_with_active_permit(
+                        compaction_user_context.clone(),
                         ctx.loop_token.clone(),
                         ctx.loop_permit,
                     )
                     .await?;
             }
-            Ok(BeforeStepHookAction::Proceed(effective_gen))
+            Ok(BeforeStepHookAction::Proceed {
+                generation_config: effective_gen,
+                compaction_user_context,
+            })
         }
         BeforeModelDecision::StopTurn {
             reason,
@@ -380,6 +401,149 @@ pub(crate) async fn handle_stream_wave_outcome(
                 events,
                 error,
             )))
+        }
+    }
+}
+
+pub(crate) enum DriverPreHookOutcome {
+    Proceed(Vec<merry_core::PendingToolCall>),
+    Finish(Box<Result<AgentLoopResult, AgentLoopError>>),
+}
+
+pub(crate) async fn run_driver_pre_tool_hooks(
+    wave: &HookWaveContext<'_>,
+    calls: Vec<merry_core::PendingToolCall>,
+    events: &mut Vec<merry_core::RuntimeJournalEvent>,
+) -> DriverPreHookOutcome {
+    match run_pre_tool_wave_hooks(wave, calls, false, None).await {
+        Ok(PreToolWaveOutcome::Proceed {
+            pre_events,
+            allowed_calls,
+        }) => {
+            events.extend(pre_events);
+            DriverPreHookOutcome::Proceed(allowed_calls)
+        }
+        Ok(PreToolWaveOutcome::StoppedByHook {
+            pre_events,
+            reason,
+            final_output,
+        }) => {
+            events.extend(pre_events);
+            let settled = match wave
+                .runtime
+                .settle_pending_tool_calls_stopped_by_hook_with_active_permit(
+                    &reason,
+                    wave.loop_permit,
+                )
+                .await
+            {
+                Ok(settled) => settled,
+                Err(source) => {
+                    return DriverPreHookOutcome::Finish(Box::new(Err(AgentLoopError::new(
+                        std::mem::take(events),
+                        source,
+                    ))));
+                }
+            };
+            events.extend(settled);
+            DriverPreHookOutcome::Finish(Box::new(Ok(finish_agent_loop_result(
+                wave.runtime,
+                AgentLoopStatus::StoppedByHook {
+                    hook_point: HookPoint::BeforeToolCall,
+                    reason,
+                },
+                std::mem::take(events),
+                wave.model_turn,
+                final_output,
+            )
+            .await)))
+        }
+        Err(RuntimeError::HookCancelled { .. }) => {
+            let _ = wave
+                .runtime
+                .settle_pending_tool_calls_stopped_by_hook_with_active_permit(
+                    "cancelled during before_tool_call hook",
+                    wave.loop_permit,
+                )
+                .await;
+            DriverPreHookOutcome::Finish(Box::new(Ok(finish_agent_loop_result(
+                wave.runtime,
+                AgentLoopStatus::Cancelled {
+                    diagnostic: agent_loop_cancelled_diagnostic(),
+                },
+                std::mem::take(events),
+                wave.model_turn,
+                None,
+            )
+            .await)))
+        }
+        Err(source) => {
+            let _ = wave
+                .runtime
+                .settle_pending_tool_calls_stopped_by_hook_with_active_permit(
+                    "failed during before_tool_call hook",
+                    wave.loop_permit,
+                )
+                .await;
+            trace_loop_error(wave.runtime.session_id().as_str(), wave.model_turn, &source);
+            DriverPreHookOutcome::Finish(Box::new(Err(AgentLoopError::new(
+                std::mem::take(events),
+                source,
+            ))))
+        }
+    }
+}
+
+pub(crate) async fn handle_driver_post_tool_outcome(
+    wave: &HookWaveContext<'_>,
+    post_outcome: Result<PostRuntimeToolOutcome, RuntimeError>,
+    events: &mut Vec<merry_core::RuntimeJournalEvent>,
+) -> Option<Result<AgentLoopResult, AgentLoopError>> {
+    match post_outcome {
+        Ok(PostRuntimeToolOutcome::Continue) => None,
+        Ok(PostRuntimeToolOutcome::StoppedByHook {
+            reason,
+            final_output,
+        }) => {
+            let settled = match wave
+                .runtime
+                .settle_pending_tool_calls_stopped_by_hook_with_active_permit(
+                    &reason,
+                    wave.loop_permit,
+                )
+                .await
+            {
+                Ok(settled) => settled,
+                Err(source) => {
+                    return Some(Err(AgentLoopError::new(std::mem::take(events), source)));
+                }
+            };
+            events.extend(settled);
+            Some(Ok(finish_agent_loop_result(
+                wave.runtime,
+                AgentLoopStatus::StoppedByHook {
+                    hook_point: HookPoint::AfterToolCall,
+                    reason,
+                },
+                std::mem::take(events),
+                wave.model_turn,
+                final_output,
+            )
+            .await))
+        }
+        Err(RuntimeError::HookCancelled { .. }) => Some(Ok(finish_agent_loop_result(
+            wave.runtime,
+            AgentLoopStatus::Cancelled {
+                diagnostic: agent_loop_cancelled_diagnostic(),
+            },
+            std::mem::take(events),
+            wave.model_turn,
+            None,
+        )
+        .await)),
+        Err(source) => {
+            trace_loop_error(wave.runtime.session_id().as_str(), wave.model_turn, &source);
+            Some(Err(AgentLoopError::new(std::mem::take(events), source)))
         }
     }
 }

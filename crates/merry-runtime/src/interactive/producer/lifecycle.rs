@@ -109,6 +109,7 @@ impl InteractiveProducer {
         mut accepted: Vec<AcceptedQueuedInput>,
     ) -> bool {
         self.interrupted = false;
+        self.turn_ephemeral.clear();
         loop {
             if let Some(event) = self.runtime.activate_pending_plan_mode_for_prompt().await
                 && !self.send_runtime_events(vec![event]).await
@@ -149,6 +150,7 @@ impl InteractiveProducer {
                         }
                         BoundaryAction::Continuation => continue,
                         BoundaryAction::Wait => {
+                            self.turn_ephemeral.clear();
                             if let Some(event) =
                                 self.runtime.complete_deferred_plan_mode_exit().await
                                 && !self.send_runtime_events(vec![event]).await
@@ -160,6 +162,7 @@ impl InteractiveProducer {
                     }
                 }
                 BoundaryAction::Wait => {
+                    self.turn_ephemeral.clear();
                     if let Some(event) = self.runtime.complete_deferred_plan_mode_exit().await
                         && !self.send_runtime_events(vec![event]).await
                     {
@@ -217,6 +220,7 @@ impl InteractiveProducer {
         match boundary {
             BoundaryAction::UserInput { accepted } => self.run_accepted_steps(accepted).await,
             BoundaryAction::Wait => {
+                self.turn_ephemeral.clear();
                 if let Some(event) = self.runtime.complete_deferred_plan_mode_exit().await
                     && !self.send_runtime_events(vec![event]).await
                 {
@@ -237,6 +241,7 @@ impl InteractiveProducer {
         >,
     ) -> bool {
         self.interrupted = false;
+        self.turn_ephemeral.clear();
         let phase_token = self.loop_token.child_token();
         self.phase_token = Some(phase_token.clone());
         if !self.send_state(InteractiveRunState::RunningModel).await {
@@ -382,6 +387,7 @@ impl InteractiveProducer {
 
         if self.queue.can_auto_dispatch() {
             self.interrupted = false;
+            self.turn_ephemeral.clear();
             return BoundaryAction::UserInput {
                 accepted: self.queue.accept_all_pending(),
             };

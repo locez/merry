@@ -93,7 +93,7 @@ pub(crate) fn render_chat_request(
         service_tier,
         response_format,
         tools,
-        tool_choice: has_tools.then_some("auto"),
+        tool_choice: has_tools.then_some(request.generation().tool_choice().as_str()),
     };
 
     serde_json::to_value(wire).map_err(|error| {
@@ -103,6 +103,15 @@ pub(crate) fn render_chat_request(
     })
 }
 
+/// Renders normalized input items into Chat Completions wire messages.
+///
+/// Trailing `turn_volatile_start..` items are already normalized as
+/// `ModelMessageRole::User` and rendered as separate `"user"` messages rather
+/// than merged into the preceding user turn. This preserves the exact token
+/// boundary (`<|im_end|>`) of `User_N` for KV prefix caching across
+/// OpenAI/Qwen/DeepSeek/Llama-3/Strata and avoids multimodal merge conflicts;
+/// templates that enforce strictly alternating user/assistant roles are an
+/// explicit tradeoff.
 fn render_messages<'a>(
     request: &'a ModelRequest,
     reasoning_replay: ReasoningReplay,
@@ -576,6 +585,70 @@ mod tests {
                 {"type": "text", "text": "</image>"}
             ])
         );
+    }
+
+    #[test]
+    fn renders_turn_volatile_as_user_messages_without_mid_system_and_honors_tool_choice_none() {
+        let tool = merry_core::ToolSpec::new(
+            ToolName::new("read_file").expect("valid"),
+            "Read a file",
+            merry_core::ToolInputSchema::new(
+                schemars::Schema::try_from(json!({"type":"object","properties":{}}))
+                    .expect("schema"),
+            )
+            .expect("valid schema"),
+        )
+        .expect("valid tool");
+        let request = ModelRequest::new_with_input_and_stable_prefix(
+            ModelName::new("gpt-5").expect("valid model"),
+            vec![
+                ModelInputItem::Message(
+                    ModelMessage::new(
+                        ModelMessageRole::System,
+                        ModelContent::text("Base instructions.").expect("valid"),
+                    )
+                    .expect("valid"),
+                ),
+                ModelInputItem::Message(
+                    ModelMessage::new(
+                        ModelMessageRole::User,
+                        ModelContent::text("Inspect main.rs").expect("valid"),
+                    )
+                    .expect("valid"),
+                ),
+                ModelInputItem::Message(
+                    ModelMessage::new(
+                        ModelMessageRole::User,
+                        ModelContent::text("<ui_state>\ntab=main.rs\n</ui_state>").expect("valid"),
+                    )
+                    .expect("valid"),
+                ),
+            ],
+            vec![tool],
+            GenerationConfig::default().with_tool_choice(merry_llm::ToolChoice::None),
+            1,
+        )
+        .expect("valid request")
+        .with_segment_boundaries(1, 2)
+        .expect("valid boundaries");
+
+        let rendered = render_chat_request(&request, ReasoningReplay::Disabled, None)
+            .expect("request should render");
+        let messages = rendered["messages"].as_array().expect("messages");
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[0]["role"], "system");
+        assert_eq!(messages[1]["role"], "user");
+        assert_eq!(messages[1]["content"], "Inspect main.rs");
+        assert_eq!(messages[2]["role"], "user");
+        assert_eq!(
+            messages[2]["content"],
+            "<ui_state>\ntab=main.rs\n</ui_state>"
+        );
+        assert!(
+            messages[1..].iter().all(|msg| msg["role"] != "system"),
+            "no mid-conversation system messages may be emitted"
+        );
+        assert_eq!(rendered["tool_choice"], "none");
     }
 
     fn call(id: &str, query: &str) -> ModelToolCall {

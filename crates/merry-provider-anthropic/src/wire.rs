@@ -125,10 +125,13 @@ pub(crate) struct AnthropicTool<'a> {
 }
 
 #[derive(Debug, Serialize)]
-pub(crate) struct AnthropicToolChoice {
-    #[serde(rename = "type")]
-    pub(crate) kind: &'static str,
-    pub(crate) disable_parallel_tool_use: bool,
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum AnthropicToolChoice {
+    Auto {
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        disable_parallel_tool_use: bool,
+    },
+    None,
 }
 
 #[derive(Debug, Serialize)]

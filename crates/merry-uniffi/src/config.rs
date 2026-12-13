@@ -2,8 +2,9 @@
 
 use crate::error::{self, MerryFfiError};
 use merry::{
-    BearerTokenProvider, CompactionConfig, GenerationConfig, HistoryRetention, HookPoint,
-    HookSubscriptions, HttpProxyPolicy, PromptProfile, ToolHookFilter,
+    BearerTokenProvider, CompactionConfig, EphemeralContextScope, EphemeralTurnContext,
+    GenerationConfig, HistoryRetention, HookPoint, HookSubscriptions, HttpProxyPolicy, PromptBlock,
+    PromptProfile, ToolHookFilter,
     binding::{
         config::{
             self as binding_config, BindingWorkspaceProfileError, CompactionConfigInput,
@@ -370,11 +371,47 @@ impl GenerationConfigRecord {
     }
 }
 
-/// One stable tagged instruction block appended to the prompt prefix.
+/// One tagged prompt block (used in stable session prefixes and ephemeral turn context).
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct PromptBlockRecord {
     pub tag: String,
     pub text: String,
+}
+
+/// Controls how long turn-level ephemeral prompt blocks remain active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum EphemeralContextScopeRecord {
+    FirstStep,
+    AllSteps,
+}
+
+impl EphemeralContextScopeRecord {
+    const fn to_merry(self) -> EphemeralContextScope {
+        match self {
+            Self::FirstStep => EphemeralContextScope::FirstStep,
+            Self::AllSteps => EphemeralContextScope::AllSteps,
+        }
+    }
+}
+
+/// Turn-level non-persisted prompt blocks appended after the cacheable prefix.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct EphemeralTurnContextRecord {
+    pub blocks: Vec<PromptBlockRecord>,
+    pub scope: EphemeralContextScopeRecord,
+}
+
+impl EphemeralTurnContextRecord {
+    pub(crate) fn into_merry(self) -> Result<EphemeralTurnContext, MerryFfiError> {
+        let blocks = self
+            .blocks
+            .into_iter()
+            .map(|block| PromptBlock::new(block.tag, block.text))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| error::config_error(err.to_string()))?;
+        EphemeralTurnContext::new(blocks, self.scope.to_merry())
+            .map_err(|err| error::config_error(err.to_string()))
+    }
 }
 
 /// Controls whether model reasoning/thinking is user-facing or private.

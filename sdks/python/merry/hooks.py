@@ -1,5 +1,6 @@
 """Public lifecycle hook types and built-in strategy helpers for Merry."""
 
+from ._hook_registry import Hooks
 from ._hook_strategies import (
     deny_tools_hook,
     max_token_budget_hook,
@@ -22,7 +23,6 @@ from ._hooks import (
     HookDecision,
     HookInvocation,
     HookPoint,
-    Hooks,
 )
 
 __all__ = [

@@ -28,7 +28,7 @@ from ._errors import (
     _decode_native_error,
     builder_consumed_error,
 )
-from ._hooks import Hooks
+from ._hook_registry import Hooks
 from ._json import JsonObject, dump_json, require_positive_int
 from ._tools import Tool, ToolOutputValue, ToolRegistration
 

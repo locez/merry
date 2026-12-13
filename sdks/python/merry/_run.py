@@ -18,7 +18,8 @@ from ._errors import (
     _decode_native_error,
 )
 from ._events import Event
-from ._hooks import HookDecision, HookInvocation, Hooks
+from ._hook_registry import Hooks
+from ._hooks import HookDecision, HookInvocation
 from ._json import dump_json
 from ._models import RunResult, ToolCallBatch, ToolResult, ToolSubmission
 from ._protocol import parse_message, parse_run_result, parse_submission

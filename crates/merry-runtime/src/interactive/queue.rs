@@ -2,7 +2,10 @@ use super::{
     InteractiveError,
     types::{InputRecord, InputRecords, QueuedInputId},
 };
-use crate::{StepInput, UserMessageInput};
+use crate::{
+    EphemeralContextScope, EphemeralTurnContext, PromptBlock, StepInput, UserMessageInput,
+    prompt::merge_prompt_blocks,
+};
 use merry_core::{QueuedInputView, QueuedInputsView};
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -16,6 +19,7 @@ enum QueuedInputState {
 #[derive(Debug, Clone)]
 struct QueuedInput {
     message: Option<UserMessageInput>,
+    ephemeral_context: Option<EphemeralTurnContext>,
     state: QueuedInputState,
 }
 
@@ -23,6 +27,7 @@ struct QueuedInput {
 pub(super) struct AcceptedQueuedInput {
     view: QueuedInputView,
     message: UserMessageInput,
+    ephemeral_context: Option<EphemeralTurnContext>,
 }
 
 impl AcceptedQueuedInput {
@@ -34,6 +39,11 @@ impl AcceptedQueuedInput {
     #[must_use]
     pub(super) fn message(&self) -> &UserMessageInput {
         &self.message
+    }
+
+    #[must_use]
+    pub(super) fn ephemeral_context(&self) -> Option<&EphemeralTurnContext> {
+        self.ephemeral_context.as_ref()
     }
 }
 
@@ -71,12 +81,13 @@ impl InteractiveInputQueue {
     pub(super) fn submit(&mut self, text: &str) -> Result<QueuedInputId, InteractiveError> {
         let sanitized = crate::user_input::sanitize_freeform_text(text);
         validate_interactive_text(&sanitized)?;
-        self.submit_message(UserMessageInput::text_only(&sanitized)?)
+        self.submit_message(UserMessageInput::text_only(&sanitized)?, None)
     }
 
     pub(super) fn submit_message(
         &mut self,
         message: UserMessageInput,
+        ephemeral_context: Option<EphemeralTurnContext>,
     ) -> Result<QueuedInputId, InteractiveError> {
         self.next_id = self.next_id.saturating_add(1);
         let id = QueuedInputId::from_u64(self.next_id);
@@ -85,6 +96,7 @@ impl InteractiveInputQueue {
             id,
             QueuedInput {
                 message: Some(message),
+                ephemeral_context,
                 state: QueuedInputState::Pending,
             },
         );
@@ -113,6 +125,7 @@ impl InteractiveInputQueue {
         }
         let item = self.pending_item_mut(id)?;
         item.message.take();
+        item.ephemeral_context.take();
         item.state = QueuedInputState::Removed;
         if self.pending.is_empty() {
             self.paused = false;
@@ -263,6 +276,7 @@ impl InteractiveInputQueue {
             .message
             .take()
             .expect("pending queued input owns its message");
+        let ephemeral_context = item.ephemeral_context.take();
         item.state = QueuedInputState::Accepted;
         Some(AcceptedQueuedInput {
             view: QueuedInputView {
@@ -271,12 +285,30 @@ impl InteractiveInputQueue {
                 position,
             },
             message,
+            ephemeral_context,
         })
     }
 }
 
 pub(super) fn step_input_from_accepted(accepted: &[AcceptedQueuedInput]) -> Option<StepInput> {
-    StepInput::from_user_messages(accepted.iter().map(|item| item.message().clone())).ok()
+    let mut input =
+        StepInput::from_user_messages(accepted.iter().map(|item| item.message().clone())).ok()?;
+    let mut merged_blocks: Vec<PromptBlock> = Vec::new();
+    let mut merged_scope = EphemeralContextScope::FirstStep;
+    for item in accepted {
+        if let Some(ctx) = item.ephemeral_context() {
+            merge_prompt_blocks(&mut merged_blocks, ctx.blocks().iter().cloned());
+            if ctx.scope() == EphemeralContextScope::AllSteps {
+                merged_scope = EphemeralContextScope::AllSteps;
+            }
+        }
+    }
+    if !merged_blocks.is_empty()
+        && let Ok(context) = EphemeralTurnContext::new(merged_blocks, merged_scope)
+    {
+        input = input.with_ephemeral_context(context);
+    }
+    Some(input)
 }
 
 fn remove_id(ids: &mut VecDeque<QueuedInputId>, id: QueuedInputId) -> bool {
@@ -393,7 +425,7 @@ mod tests {
         let mut queue = InteractiveInputQueue::default();
         let message = image_message(Arc::<[u8]>::from([137, 80, 78, 71, 13, 10, 26, 10]));
         queue
-            .submit_message(message.clone())
+            .submit_message(message.clone(), None)
             .expect("valid image message should queue");
 
         let snapshot = queue.snapshot();
@@ -413,7 +445,7 @@ mod tests {
         let mut queue = InteractiveInputQueue::default();
         let message = image_message(Arc::<[u8]>::from([137, 80, 78, 71, 13, 10, 26, 10]));
         let id = queue
-            .submit_message(message.clone())
+            .submit_message(message.clone(), None)
             .expect("valid image message should queue");
 
         queue
@@ -424,7 +456,7 @@ mod tests {
         assert_eq!(accepted[0].message().images(), message.images());
 
         let second_id = queue
-            .submit_message(message)
+            .submit_message(message, None)
             .expect("second image message should queue");
         assert!(queue.update(second_id, "label removed").is_err());
         assert_eq!(queue.snapshot().items[0].text, "inspect [Image #1]");
@@ -436,7 +468,7 @@ mod tests {
         let message = image_message(Arc::clone(&bytes));
         let mut queue = InteractiveInputQueue::default();
         let id = queue
-            .submit_message(message)
+            .submit_message(message, None)
             .expect("valid image message should queue");
         assert_eq!(Arc::strong_count(&bytes), 2);
 
@@ -462,5 +494,56 @@ mod tests {
             .submit("\x07\0\x1b")
             .expect_err("control-only input becomes blank and stays rejected");
         assert!(matches!(err, InteractiveError::InvalidInput { .. }));
+    }
+
+    #[test]
+    fn step_input_from_accepted_merges_burst_ephemeral_contexts_in_order_and_promotes_scope() {
+        let mut queue = InteractiveInputQueue::default();
+        queue
+            .submit_message(
+                UserMessageInput::text_only("first").expect("msg 1"),
+                Some(
+                    EphemeralTurnContext::new(
+                        vec![
+                            PromptBlock::new("shared", "v1").expect("block"),
+                            PromptBlock::new("only_first", "a").expect("block"),
+                        ],
+                        EphemeralContextScope::FirstStep,
+                    )
+                    .expect("ctx 1"),
+                ),
+            )
+            .expect("submit 1");
+        queue
+            .submit_message(
+                UserMessageInput::text_only("second").expect("msg 2"),
+                Some(
+                    EphemeralTurnContext::new(
+                        vec![
+                            PromptBlock::new("shared", "v2").expect("block"),
+                            PromptBlock::new("only_second", "b").expect("block"),
+                        ],
+                        EphemeralContextScope::AllSteps,
+                    )
+                    .expect("ctx 2"),
+                ),
+            )
+            .expect("submit 2");
+
+        let accepted = queue.accept_all_pending();
+        let step_input = step_input_from_accepted(&accepted).expect("step input");
+        let merged = step_input
+            .ephemeral_context()
+            .expect("merged ephemeral context");
+        assert_eq!(merged.scope(), EphemeralContextScope::AllSteps);
+        let pairs: Vec<(&str, &str)> = merged
+            .blocks()
+            .iter()
+            .map(|b| (b.tag(), b.text()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![("shared", "v2"), ("only_first", "a"), ("only_second", "b")]
+        );
     }
 }

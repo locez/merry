@@ -13,6 +13,8 @@ pub struct GenerationConfig {
     parallel_tool_calls: ParallelToolCalls,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<ReasoningEffort>,
+    #[serde(default, skip_serializing_if = "ToolChoice::is_auto")]
+    tool_choice: ToolChoice,
 }
 
 impl GenerationConfig {
@@ -35,6 +37,7 @@ impl GenerationConfig {
                 ParallelToolCalls::Disabled
             },
             reasoning_effort: None,
+            tool_choice: ToolChoice::Auto,
         })
     }
 
@@ -48,6 +51,13 @@ impl GenerationConfig {
     /// Returns a copy with an optional model reasoning-effort hint.
     pub fn with_reasoning_effort(mut self, reasoning_effort: Option<ReasoningEffort>) -> Self {
         self.reasoning_effort = reasoning_effort;
+        self
+    }
+
+    /// Returns a copy with an explicit provider-neutral tool-choice policy.
+    #[must_use]
+    pub const fn with_tool_choice(mut self, tool_choice: ToolChoice) -> Self {
+        self.tool_choice = tool_choice;
         self
     }
 
@@ -94,6 +104,12 @@ impl GenerationConfig {
     pub fn reasoning_effort(&self) -> Option<&ReasoningEffort> {
         self.reasoning_effort.as_ref()
     }
+
+    /// Provider-neutral tool-choice policy when tools are declared on the request.
+    #[must_use]
+    pub const fn tool_choice(&self) -> ToolChoice {
+        self.tool_choice
+    }
 }
 
 #[derive(Deserialize)]
@@ -106,6 +122,8 @@ struct GenerationConfigWire {
     allow_parallel_tool_calls: Option<bool>,
     #[serde(default)]
     reasoning_effort: Option<ReasoningEffort>,
+    #[serde(default)]
+    tool_choice: ToolChoice,
 }
 
 impl<'de> Deserialize<'de> for GenerationConfig {
@@ -132,7 +150,8 @@ impl<'de> Deserialize<'de> for GenerationConfig {
         Ok(Self::new(wire.max_output_tokens, false)
             .map_err(de::Error::custom)?
             .with_parallel_tool_calls(parallel_tool_calls)
-            .with_reasoning_effort(wire.reasoning_effort))
+            .with_reasoning_effort(wire.reasoning_effort)
+            .with_tool_choice(wire.tool_choice))
     }
 }
 
@@ -142,7 +161,36 @@ impl Default for GenerationConfig {
             max_output_tokens: None,
             parallel_tool_calls: ParallelToolCalls::Auto,
             reasoning_effort: None,
+            tool_choice: ToolChoice::Auto,
         }
+    }
+}
+
+/// Provider-neutral policy controlling whether the model may invoke tools.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolChoice {
+    /// Let the model decide whether to call tools or produce text.
+    #[default]
+    Auto,
+    /// Disallow tool calls for this request while keeping tool definitions intact.
+    None,
+}
+
+impl ToolChoice {
+    /// Returns the wire-friendly snake_case label (`"auto"` or `"none"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::None => "none",
+        }
+    }
+
+    /// Returns whether this choice is the default [`Self::Auto`].
+    #[must_use]
+    pub const fn is_auto(&self) -> bool {
+        matches!(self, Self::Auto)
     }
 }
 

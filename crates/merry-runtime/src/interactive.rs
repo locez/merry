@@ -9,6 +9,7 @@ mod plan;
 mod producer;
 mod queue;
 mod settings;
+mod stream;
 mod types;
 
 use crate::{AgentLoopConfig, Runtime, RuntimeError, StepContext};
@@ -34,7 +35,7 @@ impl Runtime {
         config: AgentLoopConfig,
     ) -> Result<InteractiveAgentRun, RuntimeError> {
         let loop_permit = self.acquire_active_step_permit()?;
-        let (parent_token, generation_config, context_contract) = context.into_parts();
+        let (parent_token, generation_config, context_contract, _) = context.into_parts();
         let config = config
             .merge_context_final_output_contract(context_contract)
             .map_err(|source| RuntimeError::AgentLoopConfig { source })?;

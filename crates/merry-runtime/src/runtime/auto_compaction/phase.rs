@@ -41,6 +41,8 @@ pub(in crate::runtime) struct CompactionPhase<'a> {
     pub(crate) reasoning_effort: Option<&'a ReasoningEffort>,
     /// Compaction prompt configuration, resolved from the runtime config.
     pub(crate) prompt: &'a crate::CompactionPrompt,
+    /// Optional dynamic compaction focus guidance supplied by `before_model_step` hooks.
+    pub(crate) user_context: Option<&'a str>,
     /// Resolved budget of the request that crossed the compaction threshold.
     pub(crate) request_budget: &'a RequestContextBudget,
     /// Current step input.
@@ -83,6 +85,7 @@ pub(in crate::runtime) async fn reduce_context_over_threshold(
         policy,
         reasoning_effort,
         prompt,
+        user_context,
         request_budget,
         input,
         request_inputs,
@@ -116,7 +119,7 @@ pub(in crate::runtime) async fn reduce_context_over_threshold(
     let source = match crate::compaction::CompactionRequestSource::new(
         request.clone(),
         &history_ids,
-        input.user_messages_for_request().len(),
+        input.user_messages_for_history().len(),
     ) {
         Ok(source) => source,
         Err(error) => {
@@ -137,7 +140,9 @@ pub(in crate::runtime) async fn reduce_context_over_threshold(
         request_budget,
         fixed_dynamic_body_tokens,
     ) {
-        Ok(budget) => budget.with_prompt(prompt.clone()),
+        Ok(budget) => budget
+            .with_prompt(prompt.clone())
+            .with_user_context(user_context.map(str::to_owned)),
         Err(error) => return abort_with_error(inner, sender, token, error.into()).await,
     };
     let preparation = compaction_preparation_for_budget(inner, &compaction_budget).await;

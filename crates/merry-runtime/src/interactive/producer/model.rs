@@ -35,6 +35,7 @@ impl InteractiveProducer {
             }
         }
 
+        self.turn_ephemeral.prepare_step_input(&mut input);
         let phase_token = self.loop_token.child_token();
         self.phase_token = Some(phase_token.clone());
 
@@ -60,8 +61,11 @@ impl InteractiveProducer {
             )
             .await
         };
-        let step_generation_config = match before_action {
-            Ok(BeforeStepHookAction::Proceed(gen_cfg)) => gen_cfg,
+        let (step_generation_config, compaction_user_context) = match before_action {
+            Ok(BeforeStepHookAction::Proceed {
+                generation_config,
+                compaction_user_context,
+            }) => (generation_config, compaction_user_context),
             Ok(BeforeStepHookAction::Finish { status, .. }) => {
                 self.phase_token = None;
                 if matches!(status, AgentLoopStatus::Cancelled { .. }) {
@@ -86,6 +90,7 @@ impl InteractiveProducer {
             phase_token,
             step_generation_config,
             self.config.final_output_contract(),
+            compaction_user_context,
         );
 
         let stream = match self.runtime.step_with_active_permit(

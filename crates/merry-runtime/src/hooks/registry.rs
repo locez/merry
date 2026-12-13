@@ -5,6 +5,7 @@ use super::{
     BeforeModelDecision, BeforeModelStepContext, BeforeToolCallContext, BeforeToolDecision,
     HookError, HookFuture, HookSubscriptions, RuntimeHookHandler, ToolHookFilter,
 };
+use crate::{PromptBlock, prompt::merge_prompt_blocks};
 use merry_core::ToolName;
 use merry_llm::GenerationConfig;
 use std::{collections::BTreeSet, fmt, future::Future, sync::Arc};
@@ -207,6 +208,8 @@ impl RuntimeHookHandler for HookRegistry {
         Box::pin(async move {
             let mut merged_generation: Option<GenerationConfig> = None;
             let mut notes: Vec<String> = Vec::new();
+            let mut ephemeral_blocks: Vec<PromptBlock> = Vec::new();
+            let mut compaction_contexts: Vec<String> = Vec::new();
             let mut force_compact = false;
             let mut current = Some(context);
             let total = self.before_model.len();
@@ -234,6 +237,8 @@ impl RuntimeHookHandler for HookRegistry {
                         generation_override,
                         dynamic_steering_note,
                         force_compact: compact,
+                        ephemeral_blocks: blocks,
+                        compaction_user_context,
                     } => {
                         if let Some(generation_cfg) = generation_override {
                             if let Some(ctx) = current.as_mut() {
@@ -243,6 +248,10 @@ impl RuntimeHookHandler for HookRegistry {
                         }
                         if let Some(note) = dynamic_steering_note {
                             notes.push(note);
+                        }
+                        merge_prompt_blocks(&mut ephemeral_blocks, blocks);
+                        if let Some(user_context) = compaction_user_context {
+                            compaction_contexts.push(user_context);
                         }
                         force_compact |= compact;
                     }
@@ -254,6 +263,9 @@ impl RuntimeHookHandler for HookRegistry {
                 generation_override: merged_generation,
                 dynamic_steering_note: (!notes.is_empty()).then(|| notes.join("\n\n")),
                 force_compact,
+                ephemeral_blocks,
+                compaction_user_context: (!compaction_contexts.is_empty())
+                    .then(|| compaction_contexts.join("\n\n")),
             })
         })
     }

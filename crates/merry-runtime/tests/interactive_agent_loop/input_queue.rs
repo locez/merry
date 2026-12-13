@@ -4,7 +4,10 @@ use crate::support::{
 };
 use merry_core::{InteractiveRunState, RuntimeEvent};
 use merry_llm::ModelMessageRole;
-use merry_runtime::{AgentLoopConfig, InterruptReason, Runtime, StepContext};
+use merry_runtime::{
+    AgentLoopConfig, EphemeralContextScope, EphemeralTurnContext, InterruptReason, PromptBlock,
+    Runtime, StepContext,
+};
 use std::sync::Arc;
 use tokio::{
     sync::oneshot,
@@ -339,4 +342,89 @@ async fn interrupt_pauses_pending_items_until_explicitly_flushed() {
         }
     }
     assert!(saw_all);
+}
+
+#[tokio::test]
+async fn queued_inputs_with_ephemeral_context_do_not_bleed_across_turns() {
+    let (started_tx, started_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    let provider = BlockingFirstProvider::new(started_tx, release_rx);
+    let runtime = Runtime::builder(session_id("interactive-ephemeral-isolation"))
+        .model_provider(Arc::new(provider.clone()), model_name())
+        .build()
+        .expect("runtime builds");
+
+    let run = runtime
+        .start_interactive_agent_run(
+            StepContext::new(CancellationToken::new()),
+            AgentLoopConfig::default(),
+        )
+        .expect("interactive run starts");
+    let (mut stream, input, _control) = run.split();
+    let _ = stream
+        .next_event()
+        .await
+        .expect("stream error")
+        .expect("waiting state");
+
+    let ctx1 = EphemeralTurnContext::new(
+        vec![PromptBlock::new("ctx", "turn-1-only").expect("block")],
+        EphemeralContextScope::FirstStep,
+    )
+    .expect("ctx1");
+    let ctx2 = EphemeralTurnContext::new(
+        vec![PromptBlock::new("ctx", "turn-2-only").expect("block")],
+        EphemeralContextScope::FirstStep,
+    )
+    .expect("ctx2");
+
+    input
+        .submit_with_ephemeral_context("turn-1", ctx1)
+        .await
+        .expect("turn 1 queued");
+    started_rx.await.expect("turn 1 started");
+
+    // Queue turn-2 with distinct ephemeral context while turn-1 is running.
+    input
+        .submit_with_ephemeral_context("turn-2", ctx2)
+        .await
+        .expect("turn 2 queued");
+    release_tx.send(()).expect("release turn 1");
+
+    // Wait for turn-2 to complete and return to idle, then submit a clean turn-3.
+    let mut completed_turns = 0;
+    while let Some(event) = stream.next_event().await.expect("interactive stream error") {
+        if matches!(
+            event,
+            RuntimeEvent::InteractiveRunStateChanged {
+                state: InteractiveRunState::WaitingForInput
+            }
+        ) {
+            completed_turns += 1;
+            if completed_turns == 1 {
+                input.submit("turn-3").await.expect("turn 3 queued");
+            } else if completed_turns == 2 {
+                break;
+            }
+        }
+    }
+
+    let requests = provider.recorded_requests();
+    assert_eq!(requests.len(), 3);
+    let volatile_text = |req: &merry_llm::ModelRequest| -> String {
+        req.turn_volatile_input()
+            .iter()
+            .filter_map(|item| match item {
+                merry_llm::ModelInputItem::Message(msg) => Some(msg.content().as_text()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert!(volatile_text(&requests[0]).contains("turn-1-only"));
+    assert!(!volatile_text(&requests[0]).contains("turn-2-only"));
+    assert!(volatile_text(&requests[1]).contains("turn-2-only"));
+    assert!(!volatile_text(&requests[1]).contains("turn-1-only"));
+    assert!(!volatile_text(&requests[2]).contains("turn-1-only"));
+    assert!(!volatile_text(&requests[2]).contains("turn-2-only"));
 }

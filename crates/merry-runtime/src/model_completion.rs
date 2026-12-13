@@ -118,6 +118,14 @@ pub(crate) async fn complete_single_text(
                 if response.finish_reason() == FinishReason::Cancelled {
                     return Err(ModelCompletionError::Cancelled);
                 }
+                if response.finish_reason() == FinishReason::ToolCalls
+                    || response
+                        .outputs()
+                        .iter()
+                        .any(|output| matches!(output, ModelOutput::ToolCall { .. }))
+                {
+                    return Err(ModelCompletionError::ToolCallRequested);
+                }
                 if response.finish_reason() != FinishReason::Stop {
                     return Err(ModelCompletionError::NonStopFinish {
                         finish_reason: response.finish_reason(),

@@ -39,7 +39,9 @@ struct HookSerializationTests {
                     reasoningEffort: "high"
                 ),
                 dynamicSteeringNote: "Be concise.",
-                forceCompact: false
+                forceCompact: false,
+                ephemeralBlocks: [PromptBlock(tag: "ui_state", text: "tab=main.rs")],
+                compactionUserContext: "Keep failing test names."
             )
         )
         let encoded = try decision.toWireJSON()
@@ -48,10 +50,24 @@ struct HookSerializationTests {
         #expect(obj["action"] == .string("continue"))
         #expect(obj["dynamic_steering_note"] == .string("Be concise."))
         #expect(obj["force_compact"] == .bool(false))
+        #expect(
+            obj["ephemeral_blocks"]
+                == .array([.object(["tag": .string("ui_state"), "text": .string("tab=main.rs")])])
+        )
+        #expect(obj["compaction_user_context"] == .string("Keep failing test names."))
         let genObj = try #require(obj["generation_override"]?.objectValue)
         #expect(genObj["max_output_tokens"] == .int(2048))
         #expect(genObj["parallel_tool_calls"] == .string("disabled"))
         #expect(genObj["store"] == nil)
+
+        let ephemeral = EphemeralContext(
+            blocks: [PromptBlock(tag: "rag", text: "doc snippet")],
+            scope: .allSteps
+        )
+        let ffiEphemeral = ephemeral.toFFI()
+        #expect(ffiEphemeral.scope == .allSteps)
+        #expect(ffiEphemeral.blocks.count == 1)
+        #expect(ffiEphemeral.blocks[0].tag == "rag")
     }
 
     @Test func interactiveSettingsUpdateTriStateEncoding() throws {

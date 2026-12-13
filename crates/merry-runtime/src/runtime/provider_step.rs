@@ -14,9 +14,10 @@ use super::memory_activation::{
 use super::model_output::{diagnostic_from_model_error, is_cancelled_model_error};
 use super::model_turn_lifecycle::{InProgressModelTurnGuard, cancel_model_turn, fail_model_turn};
 use super::provider_request::{
-    compile_step_request_from_inputs, request_context_budget_with_threshold,
-    step_request_compile_diagnostic, step_request_inputs_from_session, step_usage_context_snapshot,
-    trace_provider_request, trace_provider_request_budget_unavailable,
+    compile_step_request_from_inputs, estimate_first_step_ephemeral_tokens,
+    request_context_budget_with_threshold, step_request_compile_diagnostic,
+    step_request_inputs_from_session, step_usage_context_snapshot, trace_provider_request,
+    trace_provider_request_budget_unavailable,
 };
 use super::provider_stream::{stream_model_with_retry_policy, wait_for_retrying_stream_setup};
 
@@ -47,6 +48,7 @@ pub(super) struct ProviderStepControl<'a> {
     active_permit: &'a ActiveStepPermit,
     rate_sender: &'a RuntimeRateUpdateSender,
     step_sequence: u64,
+    compaction_user_context: Option<String>,
 }
 
 impl<'a> ProviderStepControl<'a> {
@@ -55,12 +57,14 @@ impl<'a> ProviderStepControl<'a> {
         active_permit: &'a ActiveStepPermit,
         rate_sender: &'a RuntimeRateUpdateSender,
         step_sequence: u64,
+        compaction_user_context: Option<String>,
     ) -> Self {
         Self {
             token,
             active_permit,
             rate_sender,
             step_sequence,
+            compaction_user_context,
         }
     }
 }
@@ -79,6 +83,7 @@ pub(super) async fn run_provider_step(
         active_permit,
         rate_sender,
         step_sequence,
+        compaction_user_context,
     } = control;
     if has_unresolved_pending_tool_calls(inner).await {
         tracing::debug!(
@@ -281,6 +286,7 @@ pub(super) async fn run_provider_step(
         .read()
         .await
         .map(std::num::NonZeroU64::get);
+    let first_step_ephemeral_tokens = estimate_first_step_ephemeral_tokens(&input);
     let mut token_estimate_scale = inner
         .session
         .lock()
@@ -293,6 +299,7 @@ pub(super) async fn run_provider_step(
         provider_config.catalog_context_window(),
         token_estimate_scale,
         compaction_threshold_percent,
+        first_step_ephemeral_tokens,
     );
     if let Err(error) = &request_budget {
         trace_provider_request_budget_unavailable(
@@ -336,6 +343,7 @@ pub(super) async fn run_provider_step(
                     policy: automatic_policy,
                     reasoning_effort: compaction_reasoning_effort.as_ref(),
                     prompt: &compaction_prompt,
+                    user_context: compaction_user_context.as_deref(),
                     request_budget: &current_budget,
                     input: &input,
                     request_inputs: &request_inputs,
@@ -403,6 +411,7 @@ pub(super) async fn run_provider_step(
                 provider_config.catalog_context_window(),
                 token_estimate_scale,
                 compaction_threshold_percent,
+                first_step_ephemeral_tokens,
             );
             current_budget = match &request_budget {
                 Ok(budget) => *budget,

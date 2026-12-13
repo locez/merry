@@ -16,8 +16,9 @@ use merry_core::{SessionId, ToolInputSchema, ToolName, ToolSpec};
 use merry_llm::{GenerationConfig, ModelName, ModelProvider};
 use merry_runtime::{
     AgentLoopConfig, CitationCompactionPolicy, CompactionConfig, CompactionOutcome,
-    FileSessionStore, FinalOutputContract, HistoryRetention, Runtime, RuntimeBuilder,
-    RuntimeModelRole, RuntimeProfile, StepContext, StepInput, StructuredOutputRetryPolicy,
+    EphemeralTurnContext, FileSessionStore, FinalOutputContract, HistoryRetention, Runtime,
+    RuntimeBuilder, RuntimeModelRole, RuntimeProfile, StepContext, StepInput,
+    StructuredOutputRetryPolicy,
 };
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
@@ -439,7 +440,18 @@ impl Agent {
 
     /// Runs one task to a terminal, blocked, failed, or cancelled result.
     pub async fn run(&self, task: &str) -> Result<RunResult, AgentError> {
-        self.run_with_config(task, self.loop_config.clone()).await
+        self.run_with_config(task, None, self.loop_config.clone())
+            .await
+    }
+
+    /// Runs one task with turn-scoped non-persisted ephemeral context blocks.
+    pub async fn run_with_ephemeral_context(
+        &self,
+        task: &str,
+        ephemeral_context: EphemeralTurnContext,
+    ) -> Result<RunResult, AgentError> {
+        self.run_with_config(task, Some(ephemeral_context), self.loop_config.clone())
+            .await
     }
 
     /// Runs one task and decodes its runtime-recorded final output as `T`.
@@ -452,7 +464,7 @@ impl Agent {
         T: DeserializeOwned + JsonSchema,
     {
         let config = self.structured_loop_config::<T>()?;
-        let result = self.run_with_config(task, config).await?;
+        let result = self.run_with_config(task, None, config).await?;
         StructuredRunResult::from_run(result)
     }
 
@@ -462,7 +474,19 @@ impl Agent {
     /// exposed as invocation messages. A host that deliberately owns tool
     /// callables can use [`Self::stream_with_tool_handoff`] instead.
     pub fn stream(&self, task: &str) -> Result<AgentEventStream, AgentError> {
-        let run = self.stream_with_config(task, self.loop_config.clone())?;
+        let run = self.stream_with_config(task, None, self.loop_config.clone())?;
+        Ok(AgentEventStream::new(run))
+    }
+
+    /// Starts an event-only stream for one task with turn-scoped non-persisted
+    /// ephemeral context blocks.
+    pub fn stream_with_ephemeral_context(
+        &self,
+        task: &str,
+        ephemeral_context: EphemeralTurnContext,
+    ) -> Result<AgentEventStream, AgentError> {
+        let run =
+            self.stream_with_config(task, Some(ephemeral_context), self.loop_config.clone())?;
         Ok(AgentEventStream::new(run))
     }
 
@@ -473,10 +497,11 @@ impl Agent {
     /// batch before requesting the next message.
     #[doc(hidden)]
     pub fn stream_with_tool_handoff(&self, task: &str) -> Result<AgentRun, AgentError> {
-        self.stream_with_config(task, self.loop_config.clone())
+        self.stream_with_config(task, None, self.loop_config.clone())
     }
 
-    /// Starts an owned host-tool handoff stream for a foreign-language binding.
+    /// Starts an owned host-tool handoff stream for a foreign-language binding,
+    /// with optional final structured-output schema and turn-scoped ephemeral context.
     ///
     /// The returned handle keeps the same message-first and batch-resolution
     /// contract as [`Self::stream_with_tool_handoff`] without exposing Rust
@@ -484,25 +509,20 @@ impl Agent {
     pub fn stream_with_owned_tool_handoff(
         &self,
         task: &str,
+        schema: Option<ToolInputSchema>,
+        ephemeral_context: Option<EphemeralTurnContext>,
     ) -> Result<crate::binding::OwnedAgentRun, AgentError> {
-        self.stream_with_tool_handoff(task)
-            .map(crate::binding::OwnedAgentRun::from)
-    }
-
-    /// Starts an owned host-tool handoff stream with a runtime-owned final
-    /// structured-output contract.
-    pub fn stream_with_owned_tool_handoff_and_schema(
-        &self,
-        task: &str,
-        schema: ToolInputSchema,
-    ) -> Result<crate::binding::OwnedAgentRun, AgentError> {
-        let contract = FinalOutputContract::new(schema)
-            .map_err(|source| AgentError::FinalOutputContract { source })?;
-        let config = self
-            .loop_config
-            .clone()
-            .with_final_output_contract(contract);
-        self.stream_with_config(task, config)
+        let config = match schema {
+            Some(schema) => {
+                let contract = FinalOutputContract::new(schema)
+                    .map_err(|source| AgentError::FinalOutputContract { source })?;
+                self.loop_config
+                    .clone()
+                    .with_final_output_contract(contract)
+            }
+            None => self.loop_config.clone(),
+        };
+        self.stream_with_config(task, ephemeral_context, config)
             .map(crate::binding::OwnedAgentRun::from)
     }
 
@@ -520,7 +540,7 @@ impl Agent {
     {
         let config = self.structured_loop_config::<T>()?;
         Ok(StructuredAgentEventStream::new(AgentEventStream::new(
-            self.stream_with_config(task, config)?,
+            self.stream_with_config(task, None, config)?,
         )))
     }
 
@@ -535,7 +555,7 @@ impl Agent {
     {
         let config = self.structured_loop_config::<T>()?;
         Ok(StructuredAgentRun::new(
-            self.stream_with_config(task, config)?,
+            self.stream_with_config(task, None, config)?,
         ))
     }
 
@@ -609,9 +629,13 @@ impl Agent {
     async fn run_with_config(
         &self,
         task: &str,
+        ephemeral_context: Option<EphemeralTurnContext>,
         config: AgentLoopConfig,
     ) -> Result<RunResult, AgentError> {
-        let input = StepInput::user_text(task).map_err(AgentError::from)?;
+        let mut input = StepInput::user_text(task).map_err(AgentError::from)?;
+        if let Some(ephemeral_context) = ephemeral_context {
+            input = input.with_ephemeral_context(ephemeral_context);
+        }
         let result = self
             .runtime
             .run_agent_loop(input, self.step_context(), config)
@@ -623,9 +647,13 @@ impl Agent {
     fn stream_with_config(
         &self,
         task: &str,
+        ephemeral_context: Option<EphemeralTurnContext>,
         config: AgentLoopConfig,
     ) -> Result<AgentRun, AgentError> {
-        let input = StepInput::user_text(task).map_err(AgentError::from)?;
+        let mut input = StepInput::user_text(task).map_err(AgentError::from)?;
+        if let Some(ephemeral_context) = ephemeral_context {
+            input = input.with_ephemeral_context(ephemeral_context);
+        }
         let stream = self
             .runtime
             .run_agent_loop_stream(input, self.step_context(), config)

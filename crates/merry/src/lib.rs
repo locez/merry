@@ -111,20 +111,20 @@ pub use merry_core::{
 pub use merry_llm::{
     AuthTokenError, BearerTokenFuture, BearerTokenProvider, BearerTokenRefresh, GenerationConfig,
     ModelName, ModelProvider, ModelRetryPolicy, ParallelToolCalls, ProviderTierSpec,
-    ReasoningEffort,
+    ReasoningEffort, ToolChoice,
 };
 pub use merry_runtime::{
     AUTO_COMPACT_THRESHOLD_PERCENT, AfterModelDecision, AfterModelStepContext,
     AfterToolCallContext, AfterToolDecision, AgentLoopBlockedReason, AgentLoopConfig,
     AgentLoopConfigError, AgentLoopStatus, ArchiveConfig, BeforeModelDecision,
     BeforeModelStepContext, BeforeToolCallContext, BeforeToolDecision, CitationCompactionPolicy,
-    CompactionConfig, CompactionError, CompactionOutcome, CompactionPrompt, FINAL_OUTPUT_TOOL_NAME,
-    FileSessionStore, FinalOutput, HistoryRetention, HookDecision, HookError, HookFuture,
-    HookInvocation, HookInvocationId, HookPoint, HookRegistry, HookRequest, HookSubscriptions,
-    InteractivePrimaryModel, InteractiveProcessExecutionUpdate, InteractiveSettingsUpdate,
-    InterruptReason, PromptBlock, PromptError, PromptProfile, QueuedInputId, ReasoningVisibility,
-    RuntimeHookHandler, RuntimeModelRole, SessionPreview, SessionPreviewMessage,
-    SessionPreviewRole, StructuredOutputRetryPolicy, ToolHookFilter,
+    CompactionConfig, CompactionError, CompactionOutcome, CompactionPrompt, EphemeralContextScope,
+    EphemeralTurnContext, FINAL_OUTPUT_TOOL_NAME, FileSessionStore, FinalOutput, HistoryRetention,
+    HookDecision, HookError, HookFuture, HookInvocation, HookInvocationId, HookPoint, HookRegistry,
+    HookRequest, HookSubscriptions, InteractivePrimaryModel, InteractiveProcessExecutionUpdate,
+    InteractiveSettingsUpdate, InterruptReason, PromptBlock, PromptError, PromptProfile,
+    QueuedInputId, ReasoningVisibility, RuntimeHookHandler, RuntimeModelRole, SessionPreview,
+    SessionPreviewMessage, SessionPreviewRole, StructuredOutputRetryPolicy, ToolHookFilter,
 };
 pub use profile::{AgentProfile, AgentProfileContext};
 pub use stream::{AgentEventStream, StructuredAgentEventStream, StructuredRunResult};

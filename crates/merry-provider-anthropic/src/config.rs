@@ -78,13 +78,13 @@ impl AnthropicProviderConfig {
                     "default provider name is invalid: {error}"
                 ))
             })?,
-            capabilities: ModelCapabilities::new(true, true, true, true, None, None).map_err(
-                |error| {
+            capabilities: ModelCapabilities::new(true, true, true, true, None, None)
+                .map(|caps| caps.with_tool_choice_none_invalidates_messages_cache(true))
+                .map_err(|error| {
                     AnthropicProviderError::invalid_config(format!(
                         "default capabilities are invalid: {error}"
                     ))
-                },
-            )?,
+                })?,
             speed: None,
             headers: ProviderHeaders::default(),
             extra_body: ProviderExtraBody::default(),

@@ -167,7 +167,8 @@ pub use profile::{
     RuntimeCapabilities, RuntimeProfile, RuntimeProfileBuilder, RuntimeProfileError,
 };
 pub use prompt::{
-    PromptBlock, PromptError, PromptProfile, ReasoningVisibility, subagent_base_instructions,
+    EphemeralContextScope, EphemeralTurnContext, PromptBlock, PromptError, PromptProfile,
+    ReasoningVisibility, subagent_base_instructions,
 };
 pub use runtime::{ArchiveConfig, CompactionConfig, HistoryRetention, Runtime, RuntimeBuilder};
 pub use session_projection::SessionTranscriptItem;

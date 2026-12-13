@@ -7,7 +7,7 @@ use crate::{
 use merry_core::{ProviderName, SessionId};
 use merry_llm::{
     FinishReason, ModelCapabilities, ModelProvider, ModelRequest, ModelStreamContext,
-    ProviderErrorKind,
+    ProviderErrorKind, ToolChoice,
 };
 use std::{sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
@@ -99,7 +99,7 @@ pub(crate) fn validate_compaction_model_window(
 
 pub(crate) async fn generate_validated_compaction_candidate(
     provider: Arc<dyn ModelProvider>,
-    request: ModelRequest,
+    mut request: ModelRequest,
     stream_context: ModelStreamContext,
     input: &CitationCompactionInput,
     compactor_window_tokens: u64,
@@ -122,6 +122,7 @@ pub(crate) async fn generate_validated_compaction_candidate(
             archived_tool_count = input.window_plan().archived_tool_call_ids().len(),
             model = request.model().as_str(),
             message_count = request.messages().len(),
+            tool_choice = request.generation().tool_choice().as_str(),
             estimated_input_tokens = estimate_model_input_tokens(
                 request.input(),
                 ReasoningTokenAccounting::from_capabilities(provider.capabilities()),
@@ -144,6 +145,21 @@ pub(crate) async fn generate_validated_compaction_candidate(
                     || attempt == MAX_COMPACTION_PROVIDER_ATTEMPTS
                 {
                     return Err(failure.error);
+                }
+                if failure.tool_call_requested
+                    && request.generation().tool_choice() != ToolChoice::None
+                {
+                    let escalated = request
+                        .generation()
+                        .clone()
+                        .with_tool_choice(ToolChoice::None);
+                    request = request.with_generation(escalated);
+                    tracing::debug!(
+                        event = "runtime.compaction.tool_choice_escalated",
+                        session_id = session_id.as_str(),
+                        attempt,
+                        "compaction model requested a tool call; escalating tool_choice to none for retry"
+                    );
                 }
                 trace_retry(attempt, &failure.error);
                 wait_before_compaction_retry(token).await?;
@@ -201,6 +217,7 @@ fn completion_failure(error: &ModelCompletionError) -> AttemptFailure {
             },
             cancelled: false,
             retryable: is_retryable_provider_error(*kind),
+            tool_call_requested: false,
         },
         ModelCompletionError::Stream { kind, message } => AttemptFailure {
             error: RuntimeError::CompactionModelStream {
@@ -208,12 +225,16 @@ fn completion_failure(error: &ModelCompletionError) -> AttemptFailure {
             },
             cancelled: false,
             retryable: is_retryable_provider_error(*kind),
+            tool_call_requested: false,
         },
-        ModelCompletionError::ToolCallRequested => {
-            AttemptFailure::retryable(RuntimeError::CompactionModelStream {
+        ModelCompletionError::ToolCallRequested => AttemptFailure {
+            error: RuntimeError::CompactionModelStream {
                 message: "compaction model requested a tool call".to_owned(),
-            })
-        }
+            },
+            cancelled: false,
+            retryable: true,
+            tool_call_requested: true,
+        },
         ModelCompletionError::NonStopFinish {
             finish_reason,
             finish_detail,
@@ -229,6 +250,7 @@ fn completion_failure(error: &ModelCompletionError) -> AttemptFailure {
                     error: RuntimeError::CompactionModelTruncated { message },
                     cancelled: false,
                     retryable: false,
+                    tool_call_requested: false,
                 }
             } else {
                 AttemptFailure::retryable(RuntimeError::CompactionModelStream { message })
@@ -325,6 +347,7 @@ struct AttemptFailure {
     error: RuntimeError,
     cancelled: bool,
     retryable: bool,
+    tool_call_requested: bool,
 }
 
 impl AttemptFailure {
@@ -333,6 +356,7 @@ impl AttemptFailure {
             error,
             cancelled: false,
             retryable: true,
+            tool_call_requested: false,
         }
     }
 
@@ -341,6 +365,7 @@ impl AttemptFailure {
             error,
             cancelled: true,
             retryable: false,
+            tool_call_requested: false,
         }
     }
 }

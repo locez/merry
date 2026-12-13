@@ -27,6 +27,7 @@ pub struct StepContext {
     cancellation_token: CancellationToken,
     generation_config: GenerationConfig,
     final_output_contract: Option<FinalOutputContract>,
+    compaction_user_context: Option<String>,
 }
 
 impl StepContext {
@@ -37,6 +38,7 @@ impl StepContext {
             cancellation_token,
             generation_config: GenerationConfig::default(),
             final_output_contract: None,
+            compaction_user_context: None,
         }
     }
 
@@ -66,6 +68,13 @@ impl StepContext {
         self
     }
 
+    /// Attaches dynamic compaction focus context for automatic compaction during this step.
+    #[must_use]
+    pub(crate) fn with_compaction_user_context(mut self, user_context: Option<String>) -> Self {
+        self.compaction_user_context = user_context;
+        self
+    }
+
     /// Returns provider-neutral generation controls for this step.
     #[must_use]
     pub fn generation_config(&self) -> &GenerationConfig {
@@ -78,11 +87,13 @@ impl StepContext {
         CancellationToken,
         GenerationConfig,
         Option<FinalOutputContract>,
+        Option<String>,
     ) {
         (
             self.cancellation_token,
             self.generation_config,
             self.final_output_contract,
+            self.compaction_user_context,
         )
     }
 }
@@ -93,6 +104,7 @@ impl Default for StepContext {
             cancellation_token: CancellationToken::new(),
             generation_config: GenerationConfig::default(),
             final_output_contract: None,
+            compaction_user_context: None,
         }
     }
 }
@@ -251,18 +263,24 @@ fn append_leading_dynamic_slots(
     Ok(())
 }
 
-fn append_turn_dynamic_slots(
+fn append_turn_volatile_slots(
     messages: &mut Vec<ModelInputItem>,
     slots: &DynamicContextSlots<'_>,
+    input: &StepInput,
 ) -> Result<(), merry_llm::ModelError> {
     let context_body_snapshot = slots.context.body_snapshot();
+    let ephemeral_blocks = input.resolved_ephemeral_blocks();
     messages.reserve(
-        usize::from(slots.plan_control.is_some()) + usize::from(!context_body_snapshot.is_empty()),
+        usize::from(slots.plan_control.is_some())
+            + usize::from(!context_body_snapshot.is_empty())
+            + input.loop_control_texts().len()
+            + input.dynamic_steering_notes().len()
+            + ephemeral_blocks.len(),
     );
 
     if let Some(plan_control) = slots.plan_control {
         messages.push(ModelInputItem::Message(ModelMessage::new(
-            ModelMessageRole::System,
+            ModelMessageRole::User,
             ModelContent::text(plan_control)?,
         )?));
     }
@@ -270,8 +288,32 @@ fn append_turn_dynamic_slots(
     if !context_body_snapshot.is_empty() {
         let context_text = render_prompt_block("merry_compiled_context", &context_body_snapshot);
         messages.push(ModelInputItem::Message(ModelMessage::new(
-            ModelMessageRole::System,
+            ModelMessageRole::User,
             ModelContent::text(&context_text)?,
+        )?));
+    }
+
+    for text in input.loop_control_texts() {
+        let block = render_prompt_block("merry_loop_control", text);
+        messages.push(ModelInputItem::Message(ModelMessage::new(
+            ModelMessageRole::User,
+            ModelContent::text(&block)?,
+        )?));
+    }
+
+    for note in input.dynamic_steering_notes() {
+        let block = render_prompt_block("merry_steering_note", note);
+        messages.push(ModelInputItem::Message(ModelMessage::new(
+            ModelMessageRole::User,
+            ModelContent::text(&block)?,
+        )?));
+    }
+
+    for block in &ephemeral_blocks {
+        let rendered = block.render();
+        messages.push(ModelInputItem::Message(ModelMessage::new(
+            ModelMessageRole::User,
+            ModelContent::text(&rendered)?,
         )?));
     }
 
@@ -291,29 +333,32 @@ pub(crate) fn compile_step_model_request(
         generation_config,
     } = parts;
 
-    // Keep provider prompt projection allowlisted and cache-ordered:
-    // 1. immutable session stable prefix
-    // 2. session/checkpoint-scoped dynamic slots (memory_context, checkpoint, task_anchor)
+    // Keep provider prompt projection allowlisted and strictly 5-segment cache-ordered:
+    // 1. immutable session stable prefix (`0..stable_prefix_message_count`, System)
+    // 2. session/checkpoint-scoped leading dynamic slots (`..leading_system_item_count`, System)
     // 3. prior ordered transcript (preserved byte-identical across turns)
-    // 4. turn-volatile dynamic slots (plan_control, compiled_context)
-    // 5. current user or loop-control input
+    // 4. persistent current user input (`..turn_volatile_start`, User)
+    // 5. trailing turn-volatile slots (`turn_volatile_start..`, XML-tagged User)
     let mut messages = compile_stable_prefix_items(stable_prefix)?;
     let stable_prefix_message_count = messages.len();
     append_leading_dynamic_slots(&mut messages, &dynamic_slots)?;
-    messages.reserve(transcript.len() + input.user_messages_for_request().len());
+    let leading_system_item_count = messages.len();
+    let persistent_user_messages = input.user_messages_for_history();
+    messages.reserve(transcript.len() + persistent_user_messages.len());
 
     for item in transcript {
         messages.push(model_input_from_transcript_snapshot(item)?);
     }
 
-    append_turn_dynamic_slots(&mut messages, &dynamic_slots)?;
-
-    for message in input.user_messages_for_request() {
+    for message in persistent_user_messages {
         messages.push(ModelInputItem::Message(ModelMessage::new(
             ModelMessageRole::User,
             message.model_content()?,
         )?));
     }
+
+    let turn_volatile_start = messages.len();
+    append_turn_volatile_slots(&mut messages, &dynamic_slots, input)?;
 
     ModelRequest::new_with_input_and_stable_prefix(
         model.clone(),
@@ -321,7 +366,8 @@ pub(crate) fn compile_step_model_request(
         tool_specs,
         generation_config,
         stable_prefix_message_count,
-    )
+    )?
+    .with_segment_boundaries(leading_system_item_count, turn_volatile_start)
 }
 
 fn model_input_from_transcript_snapshot(

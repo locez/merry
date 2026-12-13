@@ -6,8 +6,7 @@ from pathlib import Path
 from typing import Protocol, runtime_checkable
 
 import merry
-from merry import _merry
-from merry._hooks import Hooks
+from merry import Hooks, _merry
 from merry._json import JsonObject, JsonValue, dump_json
 from merry._tools import ToolRegistration
 

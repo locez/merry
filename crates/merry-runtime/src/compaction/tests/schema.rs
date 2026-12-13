@@ -75,6 +75,7 @@ fn payload_compaction_request_asks_for_prose_not_a_schema() {
             prompt: &crate::CompactionPrompt::default(),
             user_context: None,
         },
+        &merry_llm::ModelCapabilities::default(),
         Some(&merry_llm::ReasoningEffort::new("high").expect("valid reasoning effort")),
         input.resolved_budget().output_token_limit(),
     )

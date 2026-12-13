@@ -11,8 +11,8 @@ use super::{
     types::InteractiveError,
 };
 use crate::{
-    AgentLoopConfig, Runtime, StepInput, bridge::BridgeToolResultCommand, events::ActiveStepPermit,
-    hooks::bridge::HookDecisionCommand,
+    AgentLoopConfig, Runtime, StepInput, agent_loop::TurnEphemeralState,
+    bridge::BridgeToolResultCommand, events::ActiveStepPermit, hooks::bridge::HookDecisionCommand,
 };
 use merry_llm::GenerationConfig;
 use std::sync::{Arc, atomic::AtomicU64};
@@ -37,6 +37,7 @@ pub(super) struct InteractiveProducer {
     pub(super) hook_sequence: u64,
     pub(super) hook_stopped_turn: bool,
     pub(super) hook_continuation_input: Option<StepInput>,
+    pub(super) turn_ephemeral: TurnEphemeralState,
     pub(super) loop_token: CancellationToken,
     pub(super) generation_config: GenerationConfig,
     pub(super) config: AgentLoopConfig,
@@ -104,6 +105,7 @@ impl InteractiveProducer {
             hook_sequence: 0,
             hook_stopped_turn: false,
             hook_continuation_input: None,
+            turn_ephemeral: TurnEphemeralState::default(),
             loop_token,
             generation_config,
             config,

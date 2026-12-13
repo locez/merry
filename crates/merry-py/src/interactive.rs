@@ -171,13 +171,25 @@ impl PyInteractiveRun {
         })
     }
 
-    fn submit<'py>(&self, py: Python<'py>, text: String) -> PyResult<Bound<'py, PyAny>> {
+    #[pyo3(signature = (text, ephemeral_context_json=None))]
+    fn submit<'py>(
+        &self,
+        py: Python<'py>,
+        text: String,
+        ephemeral_context_json: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let ephemeral_context = ephemeral_context_json
+            .as_deref()
+            .map(protocol::parse_ephemeral_turn_context)
+            .transpose()
+            .map_err(error::protocol_message_to_py)?;
         let input = self.input.clone();
         future_into_py(py, async move {
-            let item = input
-                .submit(&text)
-                .await
-                .map_err(|err| error::agent_error_to_py(AgentError::from(err)))?;
+            let item = match ephemeral_context {
+                Some(context) => input.submit_with_ephemeral_context(&text, context).await,
+                None => input.submit(&text).await,
+            }
+            .map_err(|err| error::agent_error_to_py(AgentError::from(err)))?;
             protocol::interactive_input_item_to_json(&item)
                 .map_err(error::serialization_error_to_py)
         })

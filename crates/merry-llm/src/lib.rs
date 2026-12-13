@@ -41,7 +41,7 @@ pub use receive_stream::receive_model_stream;
 pub use request::{
     GenerationConfig, ModelInputItem, ModelMessage, ModelMessageRole, ModelName, ModelReasoning,
     ModelRequest, ModelResponseFormat, ModelStructuredOutputFormat, ParallelToolCalls,
-    ReasoningEffort, RequestContentHash, ToolProfileHash,
+    ReasoningEffort, RequestContentHash, ToolChoice, ToolProfileHash,
 };
 pub use request_extensions::{
     MAX_EXTRA_BODY_DEPTH, ProviderExtraBody, ProviderExtraBodyError, ProviderHeaders,

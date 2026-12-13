@@ -238,15 +238,17 @@ async fn runtime_step_with_provider_includes_compiled_context_as_system_message(
             .as_text()
             .contains("<merry_reasoning_language>")
     );
-    assert_eq!(request.messages()[2].role(), ModelMessageRole::System);
+    assert_eq!(request.messages()[2].role(), ModelMessageRole::User);
     assert_eq!(
         request.messages()[2].content().as_text(),
-        format!("<merry_compiled_context>\n{expected_snapshot}\n</merry_compiled_context>")
+        "Use the stored context."
     );
+    assert_eq!(request.leading_system_item_count(), 2);
+    assert_eq!(request.turn_volatile_start(), 3);
     assert_eq!(request.messages()[3].role(), ModelMessageRole::User);
     assert_eq!(
         request.messages()[3].content().as_text(),
-        "Use the stored context."
+        format!("<merry_compiled_context>\n{expected_snapshot}\n</merry_compiled_context>")
     );
     assert!(request.tools().is_empty());
     assert!(!request.generation().allow_parallel_tool_calls());
