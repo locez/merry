@@ -73,12 +73,18 @@ pub(crate) fn render_anthropic_request(
             cache_control: (index + 1 == tool_count).then_some(AnthropicCacheControl::ephemeral()),
         })
         .collect::<Vec<_>>();
-    let format = request.response_format().map(|format| match format {
-        ModelResponseFormat::StructuredOutput(format) => AnthropicOutputFormat {
+    let format = match request.response_format() {
+        None => None,
+        Some(ModelResponseFormat::StructuredOutput(format)) => Some(AnthropicOutputFormat {
             kind: "json_schema",
             schema: format.schema(),
-        },
-    });
+        }),
+        Some(ModelResponseFormat::JsonObject) => {
+            return Err(AnthropicProviderError::invalid_request(
+                "Anthropic Messages API does not support json_object response format; use NativeSchema or Tool mode instead",
+            ));
+        }
+    };
     let effort = request
         .generation()
         .reasoning_effort()

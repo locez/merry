@@ -28,13 +28,14 @@ impl PyAgent {
         self.inner.session_id().to_string()
     }
 
-    #[pyo3(signature = (task, final_output_schema_json=None, ephemeral_context_json=None))]
+    #[pyo3(signature = (task, final_output_schema_json=None, ephemeral_context_json=None, final_output_options_json=None))]
     fn stream(
         &self,
         py: Python<'_>,
         task: String,
         final_output_schema_json: Option<String>,
         ephemeral_context_json: Option<String>,
+        final_output_options_json: Option<String>,
     ) -> PyResult<PyAgentRun> {
         let agent = Arc::clone(&self.inner);
         let schema = final_output_schema_json
@@ -42,6 +43,29 @@ impl PyAgent {
             .map(protocol::parse_input_schema)
             .transpose()
             .map_err(error::protocol_message_to_py)?;
+        let options = final_output_options_json
+            .as_deref()
+            .map(protocol::parse_structured_output_config)
+            .transpose()
+            .map_err(error::config_message_to_py)?;
+        let final_output = match (schema, options) {
+            (Some(schema), options) => {
+                let contract = merry::runtime::FinalOutputContract::with_config(
+                    schema,
+                    options.unwrap_or_default(),
+                )
+                .map_err(|source| {
+                    error::agent_error_to_py(merry::AgentError::FinalOutputContract { source })
+                })?;
+                Some(contract)
+            }
+            (None, Some(_)) => {
+                return Err(error::config_message_to_py(
+                    "structured_output_options requires final_output_schema_json",
+                ));
+            }
+            (None, None) => None,
+        };
         let ephemeral_context = ephemeral_context_json
             .as_deref()
             .map(protocol::parse_ephemeral_turn_context)
@@ -49,7 +73,7 @@ impl PyAgent {
             .map_err(error::protocol_message_to_py)?;
         let result = py.detach(move || {
             let _guard = pyo3_async_runtimes::tokio::get_runtime().enter();
-            agent.stream_with_owned_tool_handoff(&task, schema, ephemeral_context)
+            agent.stream_with_owned_tool_handoff(&task, final_output, ephemeral_context)
         });
         result
             .map(PyAgentRun::new)

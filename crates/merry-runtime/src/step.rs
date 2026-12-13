@@ -7,14 +7,15 @@
 pub use crate::user_input::StepInput;
 use crate::{
     CompiledContext, FinalOutputContract, ProjectRules, PromptProfile, ReasoningVisibility,
-    SkillCatalog, TaskAnchor, UserImageInput, UserMessageInput, prompt::render_prompt_block,
+    SkillCatalog, TaskAnchor, UserImageInput, UserMessageInput,
+    final_output::ResolvedFinalOutputContract, prompt::render_prompt_block,
     session::TranscriptItemSnapshot,
 };
 use merry_core::{PendingToolCall, ToolCallResult, ToolCallResultStatus, ToolOutput, ToolSpec};
 use merry_llm::{
     GenerationConfig, ModelContent, ModelImage, ModelInputItem, ModelMessage, ModelMessageRole,
-    ModelName, ModelReasoning, ModelRequest, ModelToolCall, ModelToolCallId, ModelToolResult,
-    ModelToolResultContent, ToolArguments,
+    ModelName, ModelReasoning, ModelRequest, ModelResponseFormat, ModelToolCall, ModelToolCallId,
+    ModelToolResult, ModelToolResultContent, ToolArguments,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -27,6 +28,7 @@ pub struct StepContext {
     cancellation_token: CancellationToken,
     generation_config: GenerationConfig,
     final_output_contract: Option<FinalOutputContract>,
+    resolved_final_output: Option<ResolvedFinalOutputContract>,
     compaction_user_context: Option<String>,
 }
 
@@ -38,6 +40,7 @@ impl StepContext {
             cancellation_token,
             generation_config: GenerationConfig::default(),
             final_output_contract: None,
+            resolved_final_output: None,
             compaction_user_context: None,
         }
     }
@@ -65,6 +68,17 @@ impl StepContext {
     #[must_use]
     pub fn with_final_output_contract(mut self, contract: FinalOutputContract) -> Self {
         self.final_output_contract = Some(contract);
+        self.resolved_final_output = None;
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn with_resolved_final_output(
+        mut self,
+        resolved: ResolvedFinalOutputContract,
+    ) -> Self {
+        self.final_output_contract = None;
+        self.resolved_final_output = Some(resolved);
         self
     }
 
@@ -87,12 +101,14 @@ impl StepContext {
         CancellationToken,
         GenerationConfig,
         Option<FinalOutputContract>,
+        Option<ResolvedFinalOutputContract>,
         Option<String>,
     ) {
         (
             self.cancellation_token,
             self.generation_config,
             self.final_output_contract,
+            self.resolved_final_output,
             self.compaction_user_context,
         )
     }
@@ -104,6 +120,7 @@ impl Default for StepContext {
             cancellation_token: CancellationToken::new(),
             generation_config: GenerationConfig::default(),
             final_output_contract: None,
+            resolved_final_output: None,
             compaction_user_context: None,
         }
     }
@@ -132,6 +149,7 @@ pub(crate) struct StepModelRequestParts<'a> {
     pub(crate) transcript: &'a [TranscriptItemSnapshot],
     pub(crate) tool_specs: Vec<ToolSpec>,
     pub(crate) generation_config: GenerationConfig,
+    pub(crate) response_format: Option<ModelResponseFormat>,
 }
 
 /// Stable prompt material every request for one session starts with.
@@ -331,6 +349,7 @@ pub(crate) fn compile_step_model_request(
         transcript,
         tool_specs,
         generation_config,
+        response_format,
     } = parts;
 
     // Keep provider prompt projection allowlisted and strictly 5-segment cache-ordered:
@@ -360,12 +379,13 @@ pub(crate) fn compile_step_model_request(
     let turn_volatile_start = messages.len();
     append_turn_volatile_slots(&mut messages, &dynamic_slots, input)?;
 
-    ModelRequest::new_with_input_and_stable_prefix(
+    ModelRequest::new_with_input_and_stable_prefix_and_response_format(
         model.clone(),
         messages,
         tool_specs,
         generation_config,
         stable_prefix_message_count,
+        response_format,
     )?
     .with_segment_boundaries(leading_system_item_count, turn_volatile_start)
 }

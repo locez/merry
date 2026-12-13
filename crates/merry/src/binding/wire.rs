@@ -128,7 +128,8 @@ struct NativeRunResult<'a> {
 
 #[derive(Serialize)]
 struct NativeFinalOutput<'a> {
-    call_id: &'a ToolCallId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    call_id: Option<&'a ToolCallId>,
     json: &'a str,
 }
 
@@ -281,6 +282,14 @@ pub fn parse_input_schema(value: &str) -> Result<ToolInputSchema, String> {
 pub fn parse_ephemeral_turn_context(payload: &str) -> Result<EphemeralTurnContext, String> {
     serde_json::from_str::<EphemeralTurnContext>(payload)
         .map_err(|error| format!("ephemeral context payload is invalid: {error}"))
+}
+
+/// Parses and validates a JSON [`crate::StructuredOutputConfig`] payload from FFI input.
+pub fn parse_structured_output_config(
+    payload: &str,
+) -> Result<crate::StructuredOutputConfig, String> {
+    serde_json::from_str::<crate::StructuredOutputConfig>(payload)
+        .map_err(|error| format!("structured output options payload is invalid: {error}"))
 }
 
 #[derive(Serialize)]

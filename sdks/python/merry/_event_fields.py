@@ -25,7 +25,9 @@ EVENT_FIELDS: dict[EventType, tuple[frozenset[str], frozenset[str]]] = {
     EventType.TOOL_CALL_STARTED: _event_fields("call", "source"),
     EventType.TOOL_CALL_BATCH_STARTED: _event_fields("batch", "source"),
     EventType.TOOL_CALL_FINISHED: _event_fields("result", "output", "source"),
-    EventType.FINAL_OUTPUT_RECORDED: _event_fields("call_id", "json", "source"),
+    EventType.FINAL_OUTPUT_RECORDED: _event_fields(
+        "json", "source", optional=("call_id",)
+    ),
     EventType.MODEL_RETRY_ATTEMPT_STARTED: _event_fields(
         "attempt", "max_attempts", "source"
     ),

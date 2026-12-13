@@ -27,8 +27,9 @@ export type ToolSpec = {
   readonly "description": string;
   readonly "input_schema": ToolInputSchema;
   readonly "name": ToolName;
+  readonly "strict"?: boolean;
 };
-export const TOOL_SPEC_FIELDS = ["description","input_schema","name"] as const;
+export const TOOL_SPEC_FIELDS = ["description","input_schema","name","strict"] as const;
 
 export type TrajectoryLane = "input" | "model" | "tools" | "system";
 export const TRAJECTORY_LANE_VALUES = ["input","model","tools","system"] as const;

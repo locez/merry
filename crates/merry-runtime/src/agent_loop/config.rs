@@ -143,4 +143,10 @@ pub enum AgentLoopConfigError {
     /// on which entry point constructed the loop.
     #[error("agent loop final-output contract was configured more than once")]
     FinalOutputContractConfiguredTwice,
+    /// Explicit native response-format structured output cannot be combined with
+    /// regular registered tools.
+    #[error(
+        "structured output mode {mode:?} cannot be combined with registered tools; use Tool or Auto mode"
+    )]
+    NativeStructuredOutputWithTools { mode: crate::StructuredOutputMode },
 }

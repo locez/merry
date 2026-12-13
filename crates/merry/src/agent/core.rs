@@ -18,7 +18,7 @@ use merry_runtime::{
     AgentLoopConfig, CitationCompactionPolicy, CompactionConfig, CompactionOutcome,
     EphemeralTurnContext, FileSessionStore, FinalOutputContract, HistoryRetention, Runtime,
     RuntimeBuilder, RuntimeModelRole, RuntimeProfile, StepContext, StepInput,
-    StructuredOutputRetryPolicy,
+    StructuredOutputConfig, StructuredOutputRetryPolicy,
 };
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
@@ -463,7 +463,21 @@ impl Agent {
     where
         T: DeserializeOwned + JsonSchema,
     {
-        let config = self.structured_loop_config::<T>()?;
+        self.run_structured_with_config(task, StructuredOutputConfig::default())
+            .await
+    }
+
+    /// Runs one task with explicit structured-output transport options and decodes
+    /// its runtime-recorded final output as `T`.
+    pub async fn run_structured_with_config<T>(
+        &self,
+        task: &str,
+        structured_output: StructuredOutputConfig,
+    ) -> Result<StructuredRunResult<T>, AgentError>
+    where
+        T: DeserializeOwned + JsonSchema,
+    {
+        let config = self.structured_loop_config::<T>(structured_output)?;
         let result = self.run_with_config(task, None, config).await?;
         StructuredRunResult::from_run(result)
     }
@@ -509,17 +523,14 @@ impl Agent {
     pub fn stream_with_owned_tool_handoff(
         &self,
         task: &str,
-        schema: Option<ToolInputSchema>,
+        final_output: Option<FinalOutputContract>,
         ephemeral_context: Option<EphemeralTurnContext>,
     ) -> Result<crate::binding::OwnedAgentRun, AgentError> {
-        let config = match schema {
-            Some(schema) => {
-                let contract = FinalOutputContract::new(schema)
-                    .map_err(|source| AgentError::FinalOutputContract { source })?;
-                self.loop_config
-                    .clone()
-                    .with_final_output_contract(contract)
-            }
+        let config = match final_output {
+            Some(contract) => self
+                .loop_config
+                .clone()
+                .with_final_output_contract(contract),
             None => self.loop_config.clone(),
         };
         self.stream_with_config(task, ephemeral_context, config)
@@ -538,7 +549,20 @@ impl Agent {
     where
         T: DeserializeOwned + JsonSchema,
     {
-        let config = self.structured_loop_config::<T>()?;
+        self.stream_structured_with_config(task, StructuredOutputConfig::default())
+    }
+
+    /// Starts a live stream with explicit structured-output transport options
+    /// whose terminal result is decoded as `T`.
+    pub fn stream_structured_with_config<T>(
+        &self,
+        task: &str,
+        structured_output: StructuredOutputConfig,
+    ) -> Result<StructuredAgentEventStream<T>, AgentError>
+    where
+        T: DeserializeOwned + JsonSchema,
+    {
+        let config = self.structured_loop_config::<T>(structured_output)?;
         Ok(StructuredAgentEventStream::new(AgentEventStream::new(
             self.stream_with_config(task, None, config)?,
         )))
@@ -553,7 +577,7 @@ impl Agent {
     where
         T: DeserializeOwned + JsonSchema,
     {
-        let config = self.structured_loop_config::<T>()?;
+        let config = self.structured_loop_config::<T>(StructuredOutputConfig::default())?;
         Ok(StructuredAgentRun::new(
             self.stream_with_config(task, None, config)?,
         ))
@@ -665,7 +689,10 @@ impl Agent {
         StepContext::default().with_generation_config(self.generation_config.clone())
     }
 
-    fn structured_loop_config<T>(&self) -> Result<AgentLoopConfig, AgentError>
+    fn structured_loop_config<T>(
+        &self,
+        structured_output: StructuredOutputConfig,
+    ) -> Result<AgentLoopConfig, AgentError>
     where
         T: DeserializeOwned + JsonSchema,
     {
@@ -674,7 +701,7 @@ impl Agent {
                 source: merry_runtime::FinalOutputContractError::Core(source),
             }
         })?;
-        let contract = FinalOutputContract::new(schema)
+        let contract = FinalOutputContract::with_config(schema, structured_output)
             .map_err(|source| AgentError::FinalOutputContract { source })?
             .with_output_decoder::<T>();
         Ok(self

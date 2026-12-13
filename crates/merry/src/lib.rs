@@ -72,9 +72,9 @@ pub mod runtime {
         InteractiveRunEventStream, InteractiveRunMessage, InteractiveSubagentSettings,
         LoadedSession, MemoryLayout, ProjectRules, RegisteredTool, Runtime, RuntimeBuilder,
         RuntimeError, RuntimeModelRole, RuntimeProfile, RuntimeProfileBuilder, SessionReservation,
-        SessionStoreError, StepContext, StepInput, SubagentConfig, SubagentLimitBehavior,
-        ToolExecutionContext, ToolExecutionError, ToolExecutionOutcome, ToolExecutor,
-        ToolExecutorFuture,
+        SessionStoreError, StepContext, StepInput, StructuredOutputConfig, StructuredOutputMode,
+        SubagentConfig, SubagentLimitBehavior, ToolExecutionContext, ToolExecutionError,
+        ToolExecutionOutcome, ToolExecutor, ToolExecutorFuture,
     };
 }
 /// Rust-only lifetime-bearing adapter types for advanced hosts.
@@ -124,7 +124,8 @@ pub use merry_runtime::{
     HookRequest, HookSubscriptions, InteractivePrimaryModel, InteractiveProcessExecutionUpdate,
     InteractiveSettingsUpdate, InterruptReason, PromptBlock, PromptError, PromptProfile,
     QueuedInputId, ReasoningVisibility, RuntimeHookHandler, RuntimeModelRole, SessionPreview,
-    SessionPreviewMessage, SessionPreviewRole, StructuredOutputRetryPolicy, ToolHookFilter,
+    SessionPreviewMessage, SessionPreviewRole, StructuredOutputConfig, StructuredOutputMode,
+    StructuredOutputRetryPolicy, ToolHookFilter,
 };
 pub use profile::{AgentProfile, AgentProfileContext};
 pub use stream::{AgentEventStream, StructuredAgentEventStream, StructuredRunResult};

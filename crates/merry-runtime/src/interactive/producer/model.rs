@@ -5,9 +5,11 @@ use super::super::{
 };
 use super::InteractiveProducer;
 use crate::agent_loop::{
-    AfterStepHookAction, AgentLoopStatus, BeforeStepHookAction, PendingLoopToolCall,
-    StepHookContext, StepOutcome, build_step_context, classify_step_events,
-    final_assistant_output_from_step, run_after_model_step_hook, run_before_model_step_hook,
+    AfterStepHookAction, AgentLoopBlockedReason, AgentLoopStatus, BeforeStepHookAction,
+    NativeFinalOutputDecision, PendingLoopToolCall, StepHookContext, StepOutcome,
+    build_step_context, classify_step_events, evaluate_native_final_output_step,
+    final_assistant_output_from_step, maybe_retry_final_output_tool_not_called,
+    run_after_model_step_hook, run_before_model_step_hook,
 };
 use crate::{StepInput, events::RuntimeEventProjector, hooks::bridge::StreamHookBridge};
 use futures_util::StreamExt;
@@ -89,7 +91,7 @@ impl InteractiveProducer {
         let step_context = build_step_context(
             phase_token,
             step_generation_config,
-            self.config.final_output_contract(),
+            self.resolved_final_output.as_ref(),
             compaction_user_context,
         );
 
@@ -161,10 +163,10 @@ impl InteractiveProducer {
             return Some(false);
         }
 
-        let outcome = classify_step_events(step_events, self.config.final_output_contract());
+        let outcome = classify_step_events(step_events, self.resolved_final_output.as_ref());
+        let assistant_text = final_assistant_output_from_step(step_events);
 
         if !self.interrupted {
-            let assistant_text = final_assistant_output_from_step(step_events);
             let phase_token = self.loop_token.child_token();
             self.phase_token = Some(phase_token.clone());
             let after_action = {
@@ -238,9 +240,64 @@ impl InteractiveProducer {
             }
             StepOutcome::ToolResultRecorded => Some(!self.interrupted),
             StepOutcome::Completed => {
+                if !self.interrupted {
+                    match evaluate_native_final_output_step(
+                        &self.runtime,
+                        self.resolved_final_output.as_ref(),
+                        assistant_text.as_deref(),
+                        &self.config,
+                        &mut self.structured_output_retries,
+                        self.model_turns_run,
+                    )
+                    .await
+                    {
+                        Ok(NativeFinalOutputDecision::NotApplicable) => {}
+                        Ok(NativeFinalOutputDecision::Recorded { events, .. }) => {
+                            if !self.send_runtime_events(events).await {
+                                return None;
+                            }
+                            self.structured_output_retries = 0;
+                            return Some(false);
+                        }
+                        Ok(NativeFinalOutputDecision::Retry { retry_input }) => {
+                            self.hook_continuation_input = Some(retry_input);
+                            return Some(true);
+                        }
+                        Ok(NativeFinalOutputDecision::Exhausted { error_message }) => {
+                            tracing::debug!(
+                                error = %error_message,
+                                "interactive native structured output retry policy exhausted"
+                            );
+                            return Some(false);
+                        }
+                        Err(source) => {
+                            self.remember_terminal_error(InteractiveError::Runtime { source });
+                            return None;
+                        }
+                    }
+                }
                 self.subagent_continuation_requested =
                     self.runtime.has_subagent_completion_notifications().await;
                 Some(false)
+            }
+            StepOutcome::Blocked(AgentLoopBlockedReason::FinalOutputToolNotCalled)
+                if !self.interrupted =>
+            {
+                match maybe_retry_final_output_tool_not_called(
+                    &self.config,
+                    &mut self.structured_output_retries,
+                    self.model_turns_run,
+                ) {
+                    Ok(Some(retry_input)) => {
+                        self.hook_continuation_input = Some(retry_input);
+                        Some(true)
+                    }
+                    Ok(None) => Some(false),
+                    Err(source) => {
+                        self.remember_terminal_error(InteractiveError::Runtime { source });
+                        None
+                    }
+                }
             }
             StepOutcome::Failed(_) | StepOutcome::Cancelled(_) | StepOutcome::Blocked(_) => {
                 Some(false)

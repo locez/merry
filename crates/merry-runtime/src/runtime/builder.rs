@@ -998,7 +998,7 @@ impl RuntimeBuilder {
                         .prompt_cache_key
                         .unwrap_or_else(|| self.session_id.clone()),
                     configs: self.model_configs,
-                    role_overrides: RwLock::new(BTreeMap::new()),
+                    role_overrides: std::sync::RwLock::new(BTreeMap::new()),
                     automatic_compaction: RwLock::new(self.automatic_compaction),
                     context_window_tokens: RwLock::new(self.context_window_tokens),
                     prompt_profile: self.prompt_profile,

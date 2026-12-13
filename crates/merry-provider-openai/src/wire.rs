@@ -167,6 +167,8 @@ pub(crate) struct ResponsesTool<'a> {
     pub(crate) name: &'a str,
     pub(crate) description: &'a str,
     pub(crate) parameters: &'a Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) strict: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -175,12 +177,14 @@ pub(crate) struct ResponsesText<'a> {
 }
 
 #[derive(Debug, Serialize)]
-pub(crate) struct ResponsesTextFormat<'a> {
-    #[serde(rename = "type")]
-    pub(crate) kind: &'static str,
-    pub(crate) name: &'a str,
-    pub(crate) strict: bool,
-    pub(crate) schema: &'a Value,
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum ResponsesTextFormat<'a> {
+    JsonSchema {
+        name: &'a str,
+        strict: bool,
+        schema: &'a Value,
+    },
+    JsonObject,
 }
 
 #[derive(Debug, Deserialize)]

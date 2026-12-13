@@ -422,3 +422,301 @@ async fn agent_loop_blocks_text_completion_when_final_output_contract_is_active(
     assert!(result.final_output().is_none());
     assert!(result.final_output_json().is_none());
 }
+
+fn configured_summary_contract(
+    config: merry_runtime::StructuredOutputConfig,
+) -> merry_runtime::FinalOutputContract {
+    let schema = merry_core::ToolInputSchema::new(
+        schemars::Schema::try_from(json!({
+            "type": "object",
+            "properties": {
+                "summary": {
+                    "type": "string",
+                    "description": "Short final summary."
+                }
+            },
+            "required": ["summary"],
+            "additionalProperties": false
+        }))
+        .expect("valid schema"),
+    )
+    .expect("valid input schema");
+    merry_runtime::FinalOutputContract::with_config(schema, config).expect("valid contract")
+}
+
+fn native_capable_provider(
+    steps: Vec<Vec<Result<merry_llm::ModelEvent, merry_llm::ModelError>>>,
+) -> ScriptedModelProvider {
+    ScriptedModelProvider::new(steps).with_capabilities(
+        merry_llm::ModelCapabilities::new(true, true, false, true, None, None)
+            .expect("valid capabilities")
+            .with_structured_output(true)
+            .with_json_object(true),
+    )
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn native_schema_mode_validates_retries_and_preserves_prefix_hash_in_sync_and_stream() {
+    let contract = configured_summary_contract(
+        merry_runtime::StructuredOutputConfig::new()
+            .with_mode(merry_runtime::StructuredOutputMode::NativeSchema),
+    );
+    let config = AgentLoopConfig::new(4)
+        .expect("budget")
+        .with_final_output_contract(contract.clone())
+        .with_structured_output_retry_policy(merry_runtime::StructuredOutputRetryPolicy::new(1));
+
+    // Sync loop: step 1 invalid JSON -> turn_volatile corrective retry -> step 2 valid JSON.
+    let sync_provider = native_capable_provider(vec![
+        vec![Ok(completed_text_event("not json"))],
+        vec![Ok(completed_text_event(r#"  {"summary": "sync ok"}  "#))],
+    ]);
+    let sync_runtime = runtime_with_provider("native-sync-retry", sync_provider.clone());
+    let sync_result = sync_runtime
+        .run_agent_loop(
+            StepInput::user_text("Summarize.").expect("input"),
+            StepContext::new(CancellationToken::new()),
+            config.clone(),
+        )
+        .await
+        .expect("sync loop completes");
+    assert_eq!(sync_result.status(), &AgentLoopStatus::Completed);
+    assert_eq!(sync_result.model_turns_run(), 2);
+    assert!(sync_result.final_output().is_none());
+    let sync_recorded = sync_result.final_output_json().expect("recorded output");
+    assert_eq!(sync_recorded.call_id(), None);
+    assert_eq!(sync_recorded.json(), r#"{"summary":"sync ok"}"#);
+    let sync_requests = sync_provider.recorded_requests();
+    assert_eq!(sync_requests.len(), 2);
+    assert!(sync_requests[0].tools().is_empty());
+    assert!(matches!(
+        sync_requests[0].response_format(),
+        Some(merry_llm::ModelResponseFormat::StructuredOutput(_))
+    ));
+    assert_eq!(
+        sync_requests[0].stable_prefix_hash(),
+        sync_requests[1].stable_prefix_hash()
+    );
+    assert!(
+        sync_requests[1]
+            .turn_volatile_input()
+            .iter()
+            .any(|item| matches!(item, ModelInputItem::Message(msg) if msg.content().as_text().contains("merry_loop_control"))),
+        "corrective retry must be injected in turn_volatile"
+    );
+
+    // Stream loop: step 1 emits raw AssistantOutputDelta before retry, then step 2 records output.
+    let stream_provider = native_capable_provider(vec![
+        vec![
+            Ok(merry_llm::ModelEvent::OutputTextDelta {
+                delta: "bad-delta".to_owned(),
+            }),
+            Ok(completed_text_event("bad-delta")),
+        ],
+        vec![Ok(completed_text_event(r#"{"summary":"stream ok"}"#))],
+    ]);
+    let stream_runtime = runtime_with_provider("native-stream-retry", stream_provider);
+    let mut run = stream_runtime
+        .run_agent_loop_stream(
+            StepInput::user_text("Summarize.").expect("input"),
+            StepContext::new(CancellationToken::new()),
+            config,
+        )
+        .expect("stream starts");
+    let mut saw_raw_delta = false;
+    let mut saw_native_recorded_event = false;
+    while let Some(AgentRunMessage::Event(event)) = run.next_message().await.expect("msg") {
+        match event {
+            merry_core::RuntimeEvent::AssistantMessageDelta { delta, .. }
+                if delta == "bad-delta" =>
+            {
+                saw_raw_delta = true;
+            }
+            merry_core::RuntimeEvent::FinalOutputRecorded { call_id: None, .. } => {
+                saw_native_recorded_event = true;
+            }
+            _ => {}
+        }
+    }
+    let stream_result = run.result().await.expect("stream result");
+    assert!(saw_raw_delta);
+    assert!(saw_native_recorded_event);
+    assert_eq!(stream_result.status(), &AgentLoopStatus::Completed);
+    assert!(stream_result.final_output().is_none());
+    assert_eq!(
+        stream_result.final_output_json().expect("recorded").json(),
+        r#"{"summary":"stream ok"}"#
+    );
+
+    // Exhausted retries fail with structured_output_invalid.
+    let fail_provider = native_capable_provider(vec![vec![Ok(completed_text_event("still bad"))]]);
+    let fail_runtime = runtime_with_provider("native-exhausted", fail_provider);
+    let failed = fail_runtime
+        .run_agent_loop(
+            StepInput::user_text("Summarize.").expect("input"),
+            StepContext::new(CancellationToken::new()),
+            AgentLoopConfig::new(2)
+                .expect("budget")
+                .with_final_output_contract(contract),
+        )
+        .await
+        .expect("loop returns terminal failed result");
+    assert!(matches!(
+        failed.status(),
+        AgentLoopStatus::Failed { diagnostic } if diagnostic.code() == "structured_output_invalid"
+    ));
+    assert!(failed.final_output().is_none());
+    assert!(failed.final_output_json().is_none());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn json_object_and_auto_modes_honor_capabilities_and_fail_closed_with_tools() {
+    // JsonObject emits ModelResponseFormat::JsonObject and validates schema in runtime.
+    let json_obj_provider =
+        ScriptedModelProvider::new(vec![vec![Ok(completed_text_event(r#"{"summary":"ok"}"#))]]);
+    let json_obj_runtime = runtime_with_provider("json-object-mode", json_obj_provider.clone());
+    let json_obj_contract = configured_summary_contract(
+        merry_runtime::StructuredOutputConfig::new()
+            .with_mode(merry_runtime::StructuredOutputMode::JsonObject),
+    );
+    let json_obj_result = json_obj_runtime
+        .run_agent_loop(
+            StepInput::user_text("Return JSON.").expect("input"),
+            StepContext::new(CancellationToken::new()),
+            AgentLoopConfig::default().with_final_output_contract(json_obj_contract.clone()),
+        )
+        .await
+        .expect("json_object completes");
+    assert_eq!(json_obj_result.status(), &AgentLoopStatus::Completed);
+    assert!(json_obj_result.final_output().is_none());
+    assert_eq!(
+        json_obj_provider.recorded_requests()[0].response_format(),
+        Some(&merry_llm::ModelResponseFormat::JsonObject)
+    );
+
+    // Auto with conservative capability=false falls back to Tool.
+    let auto_contract = configured_summary_contract(
+        merry_runtime::StructuredOutputConfig::new()
+            .with_mode(merry_runtime::StructuredOutputMode::Auto),
+    );
+    let conservative_provider = ScriptedModelProvider::new(vec![vec![Ok(
+        completed_tool_call_event(model_tool_call_with_arguments(
+            "call-auto-tool",
+            FINAL_OUTPUT_TOOL_NAME,
+            json!({"summary": "tool fallback"}),
+        )),
+    )]]);
+    let conservative_runtime =
+        runtime_with_provider("auto-conservative", conservative_provider.clone());
+    let conservative_res = conservative_runtime
+        .run_agent_loop(
+            StepInput::user_text("Summarize.").expect("input"),
+            StepContext::new(CancellationToken::new()),
+            AgentLoopConfig::default().with_final_output_contract(auto_contract.clone()),
+        )
+        .await
+        .expect("auto fallback completes");
+    assert_eq!(conservative_res.status(), &AgentLoopStatus::Completed);
+    assert!(
+        conservative_provider.recorded_requests()[0]
+            .response_format()
+            .is_none()
+    );
+    assert_eq!(
+        conservative_provider.recorded_requests()[0].tools().len(),
+        1
+    );
+
+    // Auto with capability=true and no regular tools picks NativeSchema.
+    let capable_provider = native_capable_provider(vec![vec![Ok(completed_text_event(
+        r#"{"summary":"native"}"#,
+    ))]]);
+    let capable_runtime = runtime_with_provider("auto-native", capable_provider.clone());
+    let capable_res = capable_runtime
+        .run_agent_loop(
+            StepInput::user_text("Summarize.").expect("input"),
+            StepContext::new(CancellationToken::new()),
+            AgentLoopConfig::default().with_final_output_contract(auto_contract),
+        )
+        .await
+        .expect("auto native completes");
+    assert_eq!(capable_res.status(), &AgentLoopStatus::Completed);
+    assert!(capable_provider.recorded_requests()[0].tools().is_empty());
+    assert!(matches!(
+        capable_provider.recorded_requests()[0].response_format(),
+        Some(merry_llm::ModelResponseFormat::StructuredOutput(_))
+    ));
+
+    // Explicit NativeSchema or JsonObject with registered regular tools fails closed at run start.
+    for (mode, contract) in [
+        (
+            merry_runtime::StructuredOutputMode::NativeSchema,
+            configured_summary_contract(
+                merry_runtime::StructuredOutputConfig::new()
+                    .with_mode(merry_runtime::StructuredOutputMode::NativeSchema),
+            ),
+        ),
+        (
+            merry_runtime::StructuredOutputMode::JsonObject,
+            json_obj_contract,
+        ),
+    ] {
+        let provider = native_capable_provider(Vec::new());
+        let executor = ScriptedToolExecutor::succeeding_text("ok");
+        let runtime = runtime_with_tool("native-with-tools-fail", provider.clone(), executor);
+        let err = runtime
+            .run_agent_loop_stream(
+                StepInput::user_text("Summarize.").expect("input"),
+                StepContext::new(CancellationToken::new()),
+                AgentLoopConfig::default().with_final_output_contract(contract),
+            )
+            .err()
+            .expect("explicit native mode with tools must fail closed");
+        assert!(matches!(
+            err,
+            RuntimeError::AgentLoopConfig {
+                source: AgentLoopConfigError::NativeStructuredOutputWithTools { mode: actual }
+            } if actual == mode
+        ));
+        assert!(provider.recorded_requests().is_empty());
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn tool_mode_retries_when_final_output_tool_is_not_called() {
+    let provider = ScriptedModelProvider::new(vec![
+        vec![Ok(completed_text_event("Plain text instead of tool call."))],
+        vec![Ok(completed_tool_call_event(
+            model_tool_call_with_arguments(
+                "call-final-recovered",
+                FINAL_OUTPUT_TOOL_NAME,
+                json!({"summary": "recovered"}),
+            ),
+        ))],
+    ]);
+    let runtime = runtime_with_provider("tool-not-called-retry", provider.clone());
+    let result = runtime
+        .run_agent_loop(
+            StepInput::user_text("Return structured summary.").expect("input"),
+            StepContext::new(CancellationToken::new()),
+            AgentLoopConfig::new(4)
+                .expect("budget")
+                .with_final_output_contract(final_output_contract())
+                .with_structured_output_retry_policy(
+                    merry_runtime::StructuredOutputRetryPolicy::new(1),
+                ),
+        )
+        .await
+        .expect("loop completes");
+
+    assert_eq!(result.status(), &AgentLoopStatus::Completed);
+    assert_eq!(result.model_turns_run(), 2);
+    assert!(result.final_output().is_none());
+    let recorded = result.final_output_json().expect("final output recorded");
+    assert_eq!(
+        recorded.call_id().map(merry_core::ToolCallId::as_str),
+        Some("call-final-recovered")
+    );
+    assert_eq!(recorded.json(), r#"{"summary":"recovered"}"#);
+    assert_eq!(provider.recorded_requests().len(), 2);
+}

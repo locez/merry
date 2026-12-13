@@ -12,22 +12,37 @@ from pydantic import BaseModel, ConfigDict, create_model
 from pydantic.fields import FieldInfo
 
 
-def validate_model(model: type[BaseModel], label: str) -> None:
-    """Validate a strict schema-emitting input or final-output Pydantic model."""
+def validate_model(
+    model: type[BaseModel],
+    label: str,
+    *,
+    strict: bool = True,
+    require_descriptions: bool = True,
+) -> None:
+    """Validate a schema-emitting input or final-output Pydantic model."""
 
     if not inspect.isclass(model) or not issubclass(model, BaseModel):
         raise TypeError(f"{label} must be a Pydantic BaseModel subclass.")
-    missing = _missing_field_descriptions(model, set())
-    if missing:
-        raise ValueError(
-            f"{label} fields need Field(description=...): {', '.join(missing)}"
-        )
-    non_strict = _models_without_forbid_extra(model, set())
-    if non_strict:
-        raise ValueError(
-            f"{label} models must use ConfigDict(extra='forbid'): "
-            f"{', '.join(non_strict)}"
-        )
+    if require_descriptions:
+        missing = _missing_field_descriptions(model, set())
+        if missing:
+            raise ValueError(
+                f"{label} fields need Field(description=...): {', '.join(missing)}"
+            )
+    if strict:
+        non_strict = _models_without_forbid_extra(model, set())
+        if non_strict:
+            raise ValueError(
+                f"{label} models must use ConfigDict(extra='forbid'): "
+                f"{', '.join(non_strict)}"
+            )
+    else:
+        disallowed = _models_with_allow_extra(model, set())
+        if disallowed:
+            raise ValueError(
+                f"{label} models must not use ConfigDict(extra='allow'): "
+                f"{', '.join(disallowed)}"
+            )
     _validate_model_annotations(model, label, set())
 
 
@@ -130,6 +145,21 @@ def _models_without_forbid_extra(
         for nested_model in _nested_models(field.annotation):
             missing.extend(_models_without_forbid_extra(nested_model, seen))
     return missing
+
+
+def _models_with_allow_extra(
+    model: type[BaseModel], seen: set[type[BaseModel]]
+) -> list[str]:
+    if model in seen:
+        return []
+    seen.add(model)
+    disallowed: list[str] = []
+    if model.model_config.get("extra") == "allow":
+        disallowed.append(model.__name__)
+    for field in model.model_fields.values():
+        for nested_model in _nested_models(field.annotation):
+            disallowed.extend(_models_with_allow_extra(nested_model, seen))
+    return disallowed
 
 
 def _validate_model_annotations(

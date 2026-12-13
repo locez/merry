@@ -102,6 +102,7 @@ class Agent:
         task: str,
         final_output_schema_json: str | None = None,
         ephemeral_context_json: str | None = None,
+        final_output_options_json: str | None = None,
     ) -> AgentRun: ...
     def start_interactive(self) -> InteractiveRun: ...
     def compact(

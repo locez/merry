@@ -1608,7 +1608,7 @@ public protocol MerryAgentProtocol: AnyObject, Sendable {
     /**
      * Starts a single-task run with host-tool and hook handoff.
      */
-    func stream(task: String, finalOutputSchemaJson: String?, ephemeralContext: EphemeralTurnContextRecord?) throws  -> MerryAgentRun
+    func stream(task: String, finalOutputSchemaJson: String?, finalOutputOptions: StructuredOutputOptionsRecord?, ephemeralContext: EphemeralTurnContextRecord?) throws  -> MerryAgentRun
     
 }
 /**
@@ -1763,13 +1763,14 @@ open func startInteractive()throws  -> MerryInteractiveRun  {
     /**
      * Starts a single-task run with host-tool and hook handoff.
      */
-open func stream(task: String, finalOutputSchemaJson: String?, ephemeralContext: EphemeralTurnContextRecord?)throws  -> MerryAgentRun  {
+open func stream(task: String, finalOutputSchemaJson: String?, finalOutputOptions: StructuredOutputOptionsRecord?, ephemeralContext: EphemeralTurnContextRecord?)throws  -> MerryAgentRun  {
     return try  FfiConverterTypeMerryAgentRun_lift(try rustCallWithError(FfiConverterTypeMerryFfiError_lift) {
         uniffiCallStatus in
     uniffi_merry_uniffi_fn_method_merryagent_stream(
             self.uniffiCloneHandle(),
         FfiConverterString.lower(task),
         FfiConverterOptionString.lower(finalOutputSchemaJson),
+        FfiConverterOptionTypeStructuredOutputOptionsRecord.lower(finalOutputOptions),
         FfiConverterOptionTypeEphemeralTurnContextRecord.lower(ephemeralContext),uniffiCallStatus
     )
 })
@@ -4910,6 +4911,67 @@ public func FfiConverterTypeQueuedInputInfo_lift(_ buf: RustBuffer) throws -> Qu
 
 
 /**
+ * Explicit transport, strictness, and fence options for structured final output.
+ */
+public struct StructuredOutputOptionsRecord: Equatable, Hashable {
+    public var mode: StructuredOutputModeKind
+    public var strict: Bool
+    public var lenientFence: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(mode: StructuredOutputModeKind, strict: Bool, lenientFence: Bool) {
+        self.mode = mode
+        self.strict = strict
+        self.lenientFence = lenientFence
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension StructuredOutputOptionsRecord: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeStructuredOutputOptionsRecord: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> StructuredOutputOptionsRecord {
+        return
+            try StructuredOutputOptionsRecord(
+                mode: FfiConverterTypeStructuredOutputModeKind.read(from: &buf), 
+                strict: FfiConverterBool.read(from: &buf), 
+                lenientFence: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: StructuredOutputOptionsRecord, into buf: inout [UInt8]) {
+        FfiConverterTypeStructuredOutputModeKind.write(value.mode, into: &buf)
+        FfiConverterBool.write(value.strict, into: &buf)
+        FfiConverterBool.write(value.lenientFence, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeStructuredOutputOptionsRecord_lift(_ buf: RustBuffer) throws -> StructuredOutputOptionsRecord {
+    return try FfiConverterTypeStructuredOutputOptionsRecord.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeStructuredOutputOptionsRecord_lower(_ value: StructuredOutputOptionsRecord) -> RustBuffer {
+    return FfiConverterTypeStructuredOutputOptionsRecord.lower(value)
+}
+
+
+/**
  * One host-executed tool invocation inside a batch.
  */
 public struct ToolInvocationItem: Equatable, Hashable {
@@ -6606,6 +6668,89 @@ public func FfiConverterTypeReasoningVisibilityKind_lift(_ buf: RustBuffer) thro
 
 
 /**
+ * Transport strategy for structured final output.
+ */
+
+public enum StructuredOutputModeKind: Equatable, Hashable {
+    
+    case auto
+    case tool
+    case nativeSchema
+    case jsonObject
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension StructuredOutputModeKind: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeStructuredOutputModeKind: FfiConverterRustBuffer {
+    typealias SwiftType = StructuredOutputModeKind
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> StructuredOutputModeKind {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .auto
+        
+        case 2: return .tool
+        
+        case 3: return .nativeSchema
+        
+        case 4: return .jsonObject
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: StructuredOutputModeKind, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .auto:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .tool:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .nativeSchema:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .jsonObject:
+            writeInt(&buf, Int32(4))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeStructuredOutputModeKind_lift(_ buf: RustBuffer) throws -> StructuredOutputModeKind {
+    return try FfiConverterTypeStructuredOutputModeKind.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeStructuredOutputModeKind_lower(_ value: StructuredOutputModeKind) -> RustBuffer {
+    return FfiConverterTypeStructuredOutputModeKind.lower(value)
+}
+
+
+
+/**
  * Color depth supported by the host terminal emulator.
  */
 
@@ -7673,6 +7818,30 @@ fileprivate struct FfiConverterOptionTypeGenerationConfigRecord: FfiConverterRus
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeStructuredOutputOptionsRecord: FfiConverterRustBuffer {
+    typealias SwiftType = StructuredOutputOptionsRecord?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeStructuredOutputOptionsRecord.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeStructuredOutputOptionsRecord.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeWorkspaceLimitsRecord: FfiConverterRustBuffer {
     typealias SwiftType = WorkspaceLimitsRecord?
 
@@ -8246,7 +8415,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_merry_uniffi_checksum_method_merryagent_start_interactive() != 56330) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_merry_uniffi_checksum_method_merryagent_stream() != 2566) {
+    if (uniffi_merry_uniffi_checksum_method_merryagent_stream() != 13769) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_merry_uniffi_checksum_method_bearertokenresponder_cancel() != 11741) {

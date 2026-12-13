@@ -379,10 +379,21 @@ metadata = { tenant = "acme" }
     else {
         panic!("expected openai-compatible");
     };
-    let built_gw = super::build_openai_provider_config(gw, crate::cli_error::usage_error).unwrap();
+    let built_gw =
+        super::build_openai_provider_config(gw.clone(), None, crate::cli_error::usage_error)
+            .unwrap();
     let sid = merry::SessionId::new("s-1").unwrap();
     assert_eq!(built_gw.headers().resolve(Some(&sid)).len(), 1);
     assert!(!built_gw.extra_body().is_empty());
+    assert!(built_gw.capabilities().supports_structured_output());
+    let built_gw_override =
+        super::build_openai_provider_config(gw, Some(false), crate::cli_error::usage_error)
+            .unwrap();
+    assert!(
+        !built_gw_override
+            .capabilities()
+            .supports_structured_output()
+    );
 
     let crate::config::EffectiveProviderConfig::Anthropic(cl) =
         cfg.provider_by_alias("cl").unwrap()
@@ -390,7 +401,19 @@ metadata = { tenant = "acme" }
         panic!("expected anthropic");
     };
     let built_cl =
-        super::build_anthropic_provider_config(cl, crate::cli_error::usage_error).unwrap();
+        super::build_anthropic_provider_config(cl.clone(), None, crate::cli_error::usage_error)
+            .unwrap();
     assert_eq!(built_cl.headers().resolve(None).len(), 1);
     assert!(!built_cl.extra_body().is_empty());
+    assert!(!built_cl.capabilities().supports_structured_output());
+    assert!(!built_cl.capabilities().supports_json_object());
+    let built_cl_override =
+        super::build_anthropic_provider_config(cl, Some(true), crate::cli_error::usage_error)
+            .unwrap();
+    assert!(
+        built_cl_override
+            .capabilities()
+            .supports_structured_output()
+    );
+    assert!(!built_cl_override.capabilities().supports_json_object());
 }

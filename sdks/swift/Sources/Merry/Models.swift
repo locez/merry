@@ -424,9 +424,57 @@ public enum ToolSubmission: Sendable, Equatable, Hashable {
     }
 }
 
+/// Transport strategy for structured final output.
+public enum StructuredOutputMode: String, Sendable, Equatable, Hashable, Codable {
+    case auto = "auto"
+    case tool = "tool"
+    case nativeSchema = "native_schema"
+    case jsonObject = "json_object"
+
+    func toFFI() -> MerryFFI.StructuredOutputModeKind {
+        switch self {
+        case .auto: return .auto
+        case .tool: return .tool
+        case .nativeSchema: return .nativeSchema
+        case .jsonObject: return .jsonObject
+        }
+    }
+}
+
+/// Explicit transport, strictness, and fence options for structured final output.
+public struct StructuredOutputOptions: Sendable, Equatable, Hashable, Codable {
+    public let mode: StructuredOutputMode
+    public let strict: Bool
+    public let lenientFence: Bool
+
+    public init(
+        mode: StructuredOutputMode = .tool,
+        strict: Bool = true,
+        lenientFence: Bool = false
+    ) {
+        self.mode = mode
+        self.strict = strict
+        self.lenientFence = lenientFence
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case mode
+        case strict
+        case lenientFence = "lenient_fence"
+    }
+
+    func toFFI() -> MerryFFI.StructuredOutputOptionsRecord {
+        MerryFFI.StructuredOutputOptionsRecord(
+            mode: mode.toFFI(),
+            strict: strict,
+            lenientFence: lenientFence
+        )
+    }
+}
+
 /// Structured terminal output recorded through a final-output contract.
 public struct FinalOutputRecord: Sendable, Equatable, Hashable, Codable {
-    public let callID: String
+    public let callID: String?
     public let json: String
 
     private enum CodingKeys: String, CodingKey {

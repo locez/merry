@@ -101,6 +101,7 @@ pub use error::RuntimeError;
 pub use events::{RuntimeEventStream, RuntimeJournalEventStream};
 pub use final_output::{
     FINAL_OUTPUT_TOOL_NAME, FinalOutput, FinalOutputContract, FinalOutputContractError,
+    StructuredOutputConfig, StructuredOutputMode,
 };
 pub use hooks::{
     AfterModelDecision, AfterModelStepContext, AfterToolCallContext, AfterToolDecision,

@@ -132,19 +132,28 @@ pub fn resolve_runtime_selection(
                     .map_err(|error| map_usage_error(error.to_string()))?,
                 None => inline.effective_provider().clone(),
             };
-            let catalog_context_window = model_cards
-                .and_then(|registry| {
-                    registry.resolve(
-                        model.as_str(),
-                        ModelCardLookupContext {
-                            provider_kind: Some(effective_provider.kind()),
-                            base_url: effective_provider.base_url(),
-                            provider_card: None,
-                        },
-                    )
-                })
+            let resolved_card = model_cards.and_then(|registry| {
+                registry.resolve(
+                    model.as_str(),
+                    ModelCardLookupContext {
+                        provider_kind: Some(effective_provider.kind()),
+                        base_url: effective_provider.base_url(),
+                        provider_card: None,
+                    },
+                )
+            });
+            let catalog_context_window = resolved_card
+                .as_ref()
                 .and_then(|resolved| resolved.catalog_window_hint());
-            let provider = model_provider(effective_provider, &siwc_pool, map_usage_error)?;
+            let structured_output_override = resolved_card
+                .as_ref()
+                .and_then(|resolved| resolved.card.supports_structured_output);
+            let provider = model_provider(
+                effective_provider,
+                structured_output_override,
+                &siwc_pool,
+                map_usage_error,
+            )?;
             let generation = GenerationConfig::default().with_reasoning_effort(reasoning_effort);
             let automatic_compaction =
                 automatic_compaction_with_preferences(merry_config, preferences)?;
@@ -282,7 +291,20 @@ pub fn resolve_runtime_selection(
     let effective_provider = effective_provider
         .with_tier(tier_loc, effective_tier)
         .map_err(|error| map_usage_error(error.to_string()))?;
-    let primary_provider = model_provider(effective_provider, &siwc_pool, map_usage_error)?;
+    let structured_output_override = resolved_card
+        .as_ref()
+        .and_then(|resolved| resolved.card.supports_structured_output)
+        .or_else(|| {
+            provider_card
+                .as_ref()
+                .and_then(|card| card.supports_structured_output)
+        });
+    let primary_provider = model_provider(
+        effective_provider,
+        structured_output_override,
+        &siwc_pool,
+        map_usage_error,
+    )?;
     let primary = RuntimePrimaryProviderConfig {
         provider: Arc::clone(&primary_provider),
         model: model.clone(),
@@ -409,7 +431,7 @@ fn resolve_role_provider(
         let effective = config
             .provider_by_alias(provider_alias)
             .map_err(|error| map_usage_error(error.to_string()))?;
-        let provider = model_provider(effective, siwc_pool, map_usage_error)?;
+        let provider = model_provider(effective, None, siwc_pool, map_usage_error)?;
         let model = ModelName::new(model).map_err(|error| map_usage_error(error.to_string()))?;
         let role_cfg = RuntimeRoleProviderConfig::new(role, provider, model)
             .map_err(|error| map_usage_error(error.to_string()))?

@@ -144,7 +144,7 @@ pub(in crate::runtime::tests) fn runtime_inner_with(
         models: ModelContextState {
             prompt_cache_key: session_id,
             configs: model_configs,
-            role_overrides: RwLock::new(BTreeMap::new()),
+            role_overrides: std::sync::RwLock::new(BTreeMap::new()),
             automatic_compaction: RwLock::new(CompactionConfig::default()),
             context_window_tokens: RwLock::new(None),
             prompt_profile: crate::PromptProfile::default(),

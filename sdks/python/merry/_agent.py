@@ -18,6 +18,8 @@ from ._config import (
     PathInput,
     PromptProfile,
     Provider,
+    StructuredOutputMode,
+    StructuredOutputOptions,
     StructuredOutputRetryPolicy,
     WorkspaceConfig,
 )
@@ -227,6 +229,7 @@ class Agent:
         task: str,
         *,
         final_output_model: type[FinalOutputT] | None = None,
+        structured_output_options: StructuredOutputOptions | None = None,
         ephemeral_context: EphemeralContext | None = None,
         auto_hooks: Literal[True] = True,
         auto_tools: bool = False,
@@ -238,6 +241,7 @@ class Agent:
         task: str,
         *,
         final_output_model: type[FinalOutputT] | None = None,
+        structured_output_options: StructuredOutputOptions | None = None,
         ephemeral_context: EphemeralContext | None = None,
         auto_hooks: Literal[False],
         auto_tools: bool = False,
@@ -249,6 +253,7 @@ class Agent:
         task: str,
         *,
         final_output_model: type[FinalOutputT] | None = None,
+        structured_output_options: StructuredOutputOptions | None = None,
         ephemeral_context: EphemeralContext | None = None,
         auto_hooks: bool,
         auto_tools: bool = False,
@@ -259,6 +264,7 @@ class Agent:
         task: str,
         *,
         final_output_model: type[FinalOutputT] | None = None,
+        structured_output_options: StructuredOutputOptions | None = None,
         ephemeral_context: EphemeralContext | None = None,
         auto_hooks: bool = True,
         auto_tools: bool = False,
@@ -272,21 +278,52 @@ class Agent:
         tools automatically during streaming.
         """
 
+        if structured_output_options is not None and not isinstance(
+            structured_output_options, StructuredOutputOptions
+        ):
+            raise TypeError(
+                "structured_output_options must be a StructuredOutputOptions or None"
+            )
+        if structured_output_options is not None and final_output_model is None:
+            raise ValueError("structured_output_options requires final_output_model")
+
         schema_json: str | None = None
+        options_json: str | None = None
         if final_output_model is not None:
-            validate_model(final_output_model, "final output model")
+            effective_options = (
+                StructuredOutputOptions()
+                if structured_output_options is None
+                else structured_output_options
+            )
+            require_descriptions = (
+                effective_options.strict
+                and effective_options.mode != StructuredOutputMode.JSON_OBJECT
+            )
+            validate_model(
+                final_output_model,
+                "final output model",
+                strict=effective_options.strict,
+                require_descriptions=require_descriptions,
+            )
             schema = require_json_object(
                 final_output_model.model_json_schema(),
                 "final output schema",
             )
             schema_json = dump_json(schema, "final output schema")
+            if structured_output_options is not None:
+                options_json = dump_json(
+                    structured_output_options.to_wire(),
+                    "structured output options",
+                )
         ephemeral_json: str | None = None
         if ephemeral_context is not None:
             if not isinstance(ephemeral_context, EphemeralContext):
                 raise TypeError("ephemeral_context must be an EphemeralContext or None")
             ephemeral_json = dump_json(ephemeral_context.to_wire(), "ephemeral context")
         try:
-            native_run = self._native_agent.stream(task, schema_json, ephemeral_json)
+            native_run = self._native_agent.stream(
+                task, schema_json, ephemeral_json, options_json
+            )
         except NativeMerryError as error:
             raise _decode_native_error(error) from error
         if auto_hooks:
@@ -310,6 +347,7 @@ class Agent:
         task: str,
         *,
         final_output_model: type[FinalOutputT] | None = None,
+        structured_output_options: StructuredOutputOptions | None = None,
         ephemeral_context: EphemeralContext | None = None,
     ) -> RunResult[FinalOutputT]:
         """Run a task, executing registered host tools and lifecycle hooks in Python."""
@@ -317,6 +355,7 @@ class Agent:
         async with self.stream(
             task,
             final_output_model=final_output_model,
+            structured_output_options=structured_output_options,
             ephemeral_context=ephemeral_context,
             auto_hooks=True,
             auto_tools=True,

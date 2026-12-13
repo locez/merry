@@ -5,21 +5,23 @@ use super::hook_step::{
     publish_stream_events, run_after_model_step_hook, run_before_model_step_hook,
 };
 use super::{
-    AgentLoopConfig, AgentLoopError, AgentLoopResult, AgentLoopStatus, AgentRunMessage,
-    FinalOutputStepDecision, PendingLoopToolCall, PendingLoopToolWave, StepOutcome,
-    TurnEphemeralState, agent_loop_cancelled_diagnostic, agent_loop_stream_error,
-    agent_loop_stream_error_with_source, build_step_context, can_retry_structured_output,
-    classify_step_events, continuation_step_input, evaluate_and_record_final_output_call,
+    AgentLoopBlockedReason, AgentLoopConfig, AgentLoopError, AgentLoopResult, AgentLoopStatus,
+    AgentRunMessage, FinalOutputStepDecision, NativeFinalOutputDecision, PendingLoopToolCall,
+    PendingLoopToolWave, StepOutcome, TurnEphemeralState, agent_loop_cancelled_diagnostic,
+    agent_loop_stream_error, agent_loop_stream_error_with_source, build_step_context,
+    can_retry_structured_output, classify_step_events, continuation_step_input,
+    evaluate_and_record_final_output_call, evaluate_native_final_output_step,
     execute_stream_runtime_batch, final_assistant_output_from_step, finish_agent_loop_result,
-    max_model_turns_blocked_result, next_agent_run_batch_id, partition_tool_waves,
-    preempt_next_input_with_subagent_notification, publish_journal_event,
-    receive_and_publish_bridge_tool_results, structured_output_failure_result,
-    take_subagent_notification, take_subagent_notification_input,
+    max_model_turns_blocked_result, maybe_retry_final_output_tool_not_called,
+    next_agent_run_batch_id, partition_tool_waves, preempt_next_input_with_subagent_notification,
+    publish_journal_event, receive_and_publish_bridge_tool_results,
+    structured_output_failure_result, take_subagent_notification, take_subagent_notification_input,
 };
 use crate::{
     Runtime, StepInput,
     bridge::BridgeToolResultCommand,
     events::{ActiveStepPermit, RuntimeEventProjector},
+    final_output::ResolvedFinalOutputContract,
     hooks::bridge::{HookDecisionCommand, StreamHookBridge},
 };
 use futures_util::StreamExt;
@@ -32,6 +34,7 @@ pub(crate) struct AgentLoopStreamProducer {
     loop_token: tokio_util::sync::CancellationToken,
     generation_config: merry_llm::GenerationConfig,
     config: AgentLoopConfig,
+    resolved_final_output: Option<ResolvedFinalOutputContract>,
     loop_permit: ActiveStepPermit,
     sender: mpsc::Sender<AgentRunMessage>,
     bridge_receiver: mpsc::Receiver<BridgeToolResultCommand>,
@@ -46,6 +49,7 @@ pub(crate) struct AgentLoopStreamProducerInput {
     pub(crate) loop_token: tokio_util::sync::CancellationToken,
     pub(crate) generation_config: merry_llm::GenerationConfig,
     pub(crate) config: AgentLoopConfig,
+    pub(crate) resolved_final_output: Option<ResolvedFinalOutputContract>,
     pub(crate) loop_permit: ActiveStepPermit,
     pub(crate) sender: mpsc::Sender<AgentRunMessage>,
     pub(crate) bridge_receiver: mpsc::Receiver<BridgeToolResultCommand>,
@@ -62,6 +66,7 @@ impl AgentLoopStreamProducer {
             loop_token,
             generation_config,
             config,
+            resolved_final_output,
             loop_permit,
             sender,
             bridge_receiver,
@@ -75,6 +80,7 @@ impl AgentLoopStreamProducer {
             loop_token,
             generation_config,
             config,
+            resolved_final_output,
             loop_permit,
             sender,
             bridge_receiver,
@@ -94,6 +100,7 @@ pub(crate) async fn run_agent_loop_stream_producer(
         loop_token,
         generation_config,
         config,
+        resolved_final_output,
         loop_permit,
         sender,
         mut bridge_receiver,
@@ -196,7 +203,7 @@ pub(crate) async fn run_agent_loop_stream_producer(
         let step_context = build_step_context(
             loop_token.clone(),
             step_generation_config,
-            config.final_output_contract(),
+            resolved_final_output.as_ref(),
             compaction_user_context,
         );
         let stream = runtime
@@ -245,7 +252,7 @@ pub(crate) async fn run_agent_loop_stream_producer(
         .await?;
 
         let step_final_output = final_assistant_output_from_step(&step_events);
-        let outcome = classify_step_events(&step_events, config.final_output_contract());
+        let outcome = classify_step_events(&step_events, resolved_final_output.as_ref());
 
         let after_ctx = StepHookContext {
             runtime: &runtime,
@@ -401,6 +408,63 @@ pub(crate) async fn run_agent_loop_stream_producer(
                 if next_input.is_some() {
                     continue;
                 }
+                match evaluate_native_final_output_step(
+                    &runtime,
+                    resolved_final_output.as_ref(),
+                    step_final_output.as_deref(),
+                    &config,
+                    &mut structured_output_retries,
+                    model_turns_run,
+                )
+                .await
+                {
+                    Ok(NativeFinalOutputDecision::NotApplicable) => {}
+                    Ok(NativeFinalOutputDecision::Recorded {
+                        final_output,
+                        events: final_events,
+                    }) => {
+                        publish_stream_events(
+                            &runtime,
+                            &mut projector,
+                            &sender,
+                            &mut events,
+                            final_events,
+                            model_turns_run,
+                        )
+                        .await?;
+                        runtime.schedule_memory_maintenance();
+                        let session_usage = runtime.usage().await;
+                        return Ok(AgentLoopResult::new_with_final_output_json(
+                            AgentLoopStatus::Completed,
+                            events,
+                            model_turns_run,
+                            None,
+                            Some(final_output),
+                            session_usage,
+                        ));
+                    }
+                    Ok(NativeFinalOutputDecision::Retry { retry_input }) => {
+                        next_input = Some(retry_input);
+                        continue;
+                    }
+                    Ok(NativeFinalOutputDecision::Exhausted { error_message }) => {
+                        return Ok(structured_output_failure_result(
+                            &runtime,
+                            events,
+                            model_turns_run,
+                            error_message,
+                        )
+                        .await);
+                    }
+                    Err(source) => {
+                        return Err(agent_loop_stream_error_with_source(
+                            &runtime,
+                            model_turns_run,
+                            &events,
+                            source,
+                        ));
+                    }
+                }
                 runtime.schedule_memory_maintenance();
                 return Ok(finish_agent_loop_result(
                     &runtime,
@@ -432,6 +496,27 @@ pub(crate) async fn run_agent_loop_stream_producer(
                 .await);
             }
             StepOutcome::Blocked(reason) => {
+                if matches!(reason, AgentLoopBlockedReason::FinalOutputToolNotCalled) {
+                    match maybe_retry_final_output_tool_not_called(
+                        &config,
+                        &mut structured_output_retries,
+                        model_turns_run,
+                    ) {
+                        Ok(Some(retry_input)) => {
+                            next_input = Some(retry_input);
+                            continue;
+                        }
+                        Ok(None) => {}
+                        Err(source) => {
+                            return Err(agent_loop_stream_error_with_source(
+                                &runtime,
+                                model_turns_run,
+                                &events,
+                                source,
+                            ));
+                        }
+                    }
+                }
                 return Ok(finish_agent_loop_result(
                     &runtime,
                     AgentLoopStatus::Blocked { reason },

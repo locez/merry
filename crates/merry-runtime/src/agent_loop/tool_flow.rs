@@ -2,11 +2,12 @@
 
 use super::{AgentLoopBlockedReason, AgentRunMessage, publish_journal_event};
 use crate::{
-    FinalOutputContract, HookPoint, Runtime, RuntimeError, ToolExecutionContext,
+    HookPoint, Runtime, RuntimeError, ToolExecutionContext,
     bridge::{
         BridgeToolResultCommand, receive_bridge_tool_result, validate_bridge_tool_result_command,
     },
     events::{ActiveStepPermit, RuntimeEventProjector},
+    final_output::{ResolvedFinalOutputContract, ResolvedStructuredOutputMode},
     hooks::{
         bridge::{StreamHookBridge, has_after_tool_hook},
         wave::{
@@ -73,7 +74,7 @@ pub(crate) fn partition_tool_waves(calls: Vec<PendingLoopToolCall>) -> Vec<Pendi
 
 pub(crate) fn classify_step_events(
     events: &[RuntimeJournalEvent],
-    final_output_contract: Option<&FinalOutputContract>,
+    resolved_final_output: Option<&ResolvedFinalOutputContract>,
 ) -> StepOutcome {
     let bridge_call_ids = events
         .iter()
@@ -130,7 +131,9 @@ pub(crate) fn classify_step_events(
 
     if completed {
         if pending.is_empty() {
-            if final_output_contract.is_some() {
+            if resolved_final_output
+                .is_some_and(|resolved| resolved.mode() == ResolvedStructuredOutputMode::Tool)
+            {
                 return StepOutcome::Blocked(AgentLoopBlockedReason::FinalOutputToolNotCalled);
             }
             return StepOutcome::Completed;
@@ -149,14 +152,14 @@ pub(crate) fn classify_step_events(
             StepOutcome::Pending(classify_pending_tool_call(
                 call,
                 &bridge_call_ids,
-                final_output_contract,
+                resolved_final_output,
             ))
         }
         _ => StepOutcome::PendingBatch(
             pending
                 .into_iter()
                 .map(|call| {
-                    classify_pending_tool_call(call, &bridge_call_ids, final_output_contract)
+                    classify_pending_tool_call(call, &bridge_call_ids, resolved_final_output)
                 })
                 .collect(),
         ),
@@ -166,9 +169,12 @@ pub(crate) fn classify_step_events(
 pub(crate) fn classify_pending_tool_call(
     call: PendingToolCall,
     bridge_call_ids: &BTreeSet<ToolCallId>,
-    final_output_contract: Option<&FinalOutputContract>,
+    resolved_final_output: Option<&ResolvedFinalOutputContract>,
 ) -> PendingLoopToolCall {
-    if final_output_contract.is_some_and(|contract| call.name() == contract.tool_name()) {
+    if resolved_final_output.is_some_and(|resolved| {
+        resolved.mode() == ResolvedStructuredOutputMode::Tool
+            && call.name() == resolved.contract().tool_name()
+    }) {
         PendingLoopToolCall::FinalOutput(call)
     } else if bridge_call_ids.contains(call.id()) {
         PendingLoopToolCall::Bridge(call)

@@ -75,7 +75,7 @@ pub(super) async fn run_provider_step(
     control: ProviderStepControl<'_>,
     input: StepInput,
     generation_config: GenerationConfig,
-    final_output_contract: Option<crate::FinalOutputContract>,
+    resolved_final_output: Option<crate::final_output::ResolvedFinalOutputContract>,
     provider_config: ModelProviderConfig,
 ) {
     let ProviderStepControl {
@@ -223,9 +223,25 @@ pub(super) async fn run_provider_step(
             }
         };
     let mut tool_specs = inner.visible_tool_specs();
-    if let Some(contract) = &final_output_contract {
-        tool_specs.push(contract.tool_spec().clone());
-    }
+    let response_format = match resolved_final_output.as_ref() {
+        Some(resolved)
+            if resolved.mode() == crate::final_output::ResolvedStructuredOutputMode::Tool =>
+        {
+            tool_specs.push(resolved.contract().tool_spec().clone());
+            None
+        }
+        Some(resolved) => match resolved.response_format() {
+            Ok(format) => format,
+            Err(error) => {
+                clear_current_activated_memories(inner).await;
+                let diagnostic = diagnostic_from_text("model_request", error.to_string());
+                trace_provider_step_failed(&diagnostic);
+                let _ = send_failed_event(inner, sender, token, diagnostic).await;
+                return;
+            }
+        },
+        None => None,
+    };
     if !tool_specs.is_empty() && !provider.capabilities().supports_tool_calls() {
         clear_current_activated_memories(inner).await;
         let diagnostic = diagnostic_from_text(
@@ -252,8 +268,8 @@ pub(super) async fn run_provider_step(
         &request_inputs,
         tool_specs.clone(),
         generation_config.clone(),
-        &inner.models.prompt_profile,
-        inner.models.progress_commentary,
+        &inner.models,
+        response_format.clone(),
     ) {
         Ok(request) => {
             tracing::debug!(
@@ -387,8 +403,8 @@ pub(super) async fn run_provider_step(
                 &request_inputs,
                 tool_specs.clone(),
                 generation_config.clone(),
-                &inner.models.prompt_profile,
-                inner.models.progress_commentary,
+                &inner.models,
+                response_format.clone(),
             ) {
                 Ok(request) => request,
                 Err(error) => {
@@ -606,7 +622,7 @@ pub(super) async fn run_provider_step(
             turn_id,
             usage_context_snapshot,
             request_token_observation,
-            final_output_contract,
+            resolved_final_output,
         },
     )
     .await;

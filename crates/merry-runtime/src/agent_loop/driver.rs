@@ -10,12 +10,13 @@ use super::producer::{
 };
 use super::{
     AgentLoopBlockedReason, AgentLoopConfig, AgentLoopError, AgentLoopResult, AgentLoopStatus,
-    AgentRun, FinalOutputStepDecision, PendingLoopToolCall, StepOutcome, TurnEphemeralState,
-    blocked_reason_code, build_step_context, can_retry_structured_output, classify_step_events,
-    collect_step_events, continuation_step_input, evaluate_and_record_final_output_call,
+    AgentRun, FinalOutputStepDecision, NativeFinalOutputDecision, PendingLoopToolCall, StepOutcome,
+    TurnEphemeralState, blocked_reason_code, build_step_context, can_retry_structured_output,
+    classify_step_events, collect_step_events, continuation_step_input,
+    evaluate_and_record_final_output_call, evaluate_native_final_output_step,
     final_assistant_output_from_step, finish_agent_loop_result, max_model_turns_blocked_result,
-    preempt_next_input_with_subagent_notification, structured_output_failure_result,
-    take_subagent_notification, take_subagent_notification_input,
+    maybe_retry_final_output_tool_not_called, preempt_next_input_with_subagent_notification,
+    structured_output_failure_result, take_subagent_notification, take_subagent_notification_input,
     tool_execution_cancelled_diagnostic, tool_resolution_diagnostic_code,
     tool_resolution_is_policy_denied, tool_resolution_status, trace_loop_error, trace_loop_finish,
 };
@@ -52,12 +53,15 @@ impl Runtime {
         context: StepContext,
         config: AgentLoopConfig,
     ) -> Result<AgentLoopResult, AgentLoopError> {
-        let (loop_token, generation_config, context_contract, _) = context.into_parts();
+        let (loop_token, generation_config, context_contract, _, _) = context.into_parts();
         let config = config
             .merge_context_final_output_contract(context_contract)
             .map_err(|source| {
                 AgentLoopError::new(Vec::new(), RuntimeError::AgentLoopConfig { source })
             })?;
+        let resolved_final_output = self
+            .resolve_final_output_contract(config.final_output_contract())
+            .map_err(|source| AgentLoopError::new(Vec::new(), source))?;
         let loop_permit = self
             .acquire_active_step_permit()
             .map_err(|source| AgentLoopError::new(Vec::new(), source))?;
@@ -143,7 +147,7 @@ impl Runtime {
             let step_context = build_step_context(
                 loop_token.clone(),
                 step_generation_config,
-                config.final_output_contract(),
+                resolved_final_output.as_ref(),
                 compaction_user_context,
             );
             let stream =
@@ -158,7 +162,7 @@ impl Runtime {
 
             let mut step_events = collect_step_events(stream).await;
             let step_final_output = final_assistant_output_from_step(&step_events);
-            let outcome = classify_step_events(&step_events, config.final_output_contract());
+            let outcome = classify_step_events(&step_events, resolved_final_output.as_ref());
             events.append(&mut step_events);
             drain_subagent_events(&mut subagent_event_receiver, &mut events);
 
@@ -273,6 +277,63 @@ impl Runtime {
                     if next_input.is_some() {
                         continue;
                     }
+                    match evaluate_native_final_output_step(
+                        self,
+                        resolved_final_output.as_ref(),
+                        step_final_output.as_deref(),
+                        &config,
+                        &mut structured_output_retries,
+                        model_turns_run,
+                    )
+                    .await
+                    {
+                        Ok(NativeFinalOutputDecision::NotApplicable) => {}
+                        Ok(NativeFinalOutputDecision::Recorded {
+                            final_output,
+                            events: mut final_events,
+                        }) => {
+                            events.append(&mut final_events);
+                            trace_loop_finish(
+                                self.session_id().as_str(),
+                                "completed",
+                                model_turns_run,
+                                None,
+                            );
+                            self.schedule_memory_maintenance();
+                            let session_usage = self.usage().await;
+                            return Ok(AgentLoopResult::new_with_final_output_json(
+                                AgentLoopStatus::Completed,
+                                events,
+                                model_turns_run,
+                                None,
+                                Some(final_output),
+                                session_usage,
+                            ));
+                        }
+                        Ok(NativeFinalOutputDecision::Retry { retry_input }) => {
+                            next_input = Some(retry_input);
+                            continue;
+                        }
+                        Ok(NativeFinalOutputDecision::Exhausted { error_message }) => {
+                            trace_loop_finish(
+                                self.session_id().as_str(),
+                                "failed",
+                                model_turns_run,
+                                Some("structured_output_invalid"),
+                            );
+                            return Ok(structured_output_failure_result(
+                                self,
+                                events,
+                                model_turns_run,
+                                error_message,
+                            )
+                            .await);
+                        }
+                        Err(source) => {
+                            trace_loop_error(self.session_id().as_str(), model_turns_run, &source);
+                            return Err(AgentLoopError::new(events, source));
+                        }
+                    }
                     trace_loop_finish(
                         self.session_id().as_str(),
                         "completed",
@@ -322,6 +383,27 @@ impl Runtime {
                     .await);
                 }
                 StepOutcome::Blocked(reason) => {
+                    if matches!(reason, AgentLoopBlockedReason::FinalOutputToolNotCalled) {
+                        match maybe_retry_final_output_tool_not_called(
+                            &config,
+                            &mut structured_output_retries,
+                            model_turns_run,
+                        ) {
+                            Ok(Some(retry_input)) => {
+                                next_input = Some(retry_input);
+                                continue;
+                            }
+                            Ok(None) => {}
+                            Err(source) => {
+                                trace_loop_error(
+                                    self.session_id().as_str(),
+                                    model_turns_run,
+                                    &source,
+                                );
+                                return Err(AgentLoopError::new(events, source));
+                            }
+                        }
+                    }
                     trace_loop_finish(
                         self.session_id().as_str(),
                         "blocked",
@@ -712,10 +794,12 @@ impl Runtime {
         context: StepContext,
         config: AgentLoopConfig,
     ) -> Result<AgentRun, RuntimeError> {
-        let (parent_token, generation_config, context_contract, _) = context.into_parts();
+        let (parent_token, generation_config, context_contract, _, _) = context.into_parts();
         let config = config
             .merge_context_final_output_contract(context_contract)
             .map_err(|source| RuntimeError::AgentLoopConfig { source })?;
+        let resolved_final_output =
+            self.resolve_final_output_contract(config.final_output_contract())?;
         let loop_permit = self.acquire_active_step_permit()?;
         let loop_token = parent_token.child_token();
         let producer_token = loop_token.clone();
@@ -737,6 +821,7 @@ impl Runtime {
                     loop_token: producer_token,
                     generation_config,
                     config,
+                    resolved_final_output,
                     loop_permit,
                     sender,
                     bridge_receiver,

@@ -154,7 +154,7 @@ def _parse_payload(
             )
         case EventType.FINAL_OUTPUT_RECORDED:
             return FinalOutputRecordedPayload(
-                _required_string(data, "call_id"),
+                _optional_string(data.get("call_id")),
                 _event_text(data, "json"),
                 _source(data),
             )

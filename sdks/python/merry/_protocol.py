@@ -500,7 +500,8 @@ def _parse_final_output_json(value: object) -> FinalOutputRecord | None:
     validate_object_keys(
         data,
         "native final output",
-        required={"call_id", "json"},
+        required={"json"},
+        optional={"call_id"},
     )
     json_value: object = data["json"]
     if not isinstance(json_value, str):
@@ -510,7 +511,7 @@ def _parse_final_output_json(value: object) -> FinalOutputRecord | None:
     except json.JSONDecodeError as error:
         raise TypeError("native final output contains invalid JSON") from error
     return FinalOutputRecord(
-        call_id=_required_string(data, "call_id"),
+        call_id=_optional_string(data.get("call_id"), "call_id"),
         value=require_json_value(decoded, "native final output JSON"),
     )
 

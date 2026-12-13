@@ -263,7 +263,7 @@ fn runtime_primary_provider(
     map_usage_error: fn(String) -> CliError,
 ) -> Result<RuntimePrimaryProviderConfig, CliError> {
     Ok(RuntimePrimaryProviderConfig {
-        provider: model_provider(provider, siwc_pool, map_usage_error)?,
+        provider: model_provider(provider, None, siwc_pool, map_usage_error)?,
         model: ModelName::new(&model).map_err(|error| map_usage_error(error.to_string()))?,
     })
 }
@@ -277,7 +277,7 @@ fn runtime_role_provider(
 ) -> Result<RuntimeRoleProviderConfig, CliError> {
     RuntimeRoleProviderConfig::new(
         role,
-        model_provider(provider, siwc_pool, map_usage_error)?,
+        model_provider(provider, None, siwc_pool, map_usage_error)?,
         ModelName::new(&model).map_err(|error| map_usage_error(error.to_string()))?,
     )
     .map_err(|error| map_usage_error(error.to_string()))
@@ -285,10 +285,17 @@ fn runtime_role_provider(
 
 pub fn model_provider(
     provider: EffectiveProviderConfig,
+    structured_output_override: Option<bool>,
     siwc_pool: &SiwcStorePool,
     map_usage_error: fn(String) -> CliError,
 ) -> Result<Arc<dyn ModelProvider>, CliError> {
-    provider_handles(provider, siwc_pool, map_usage_error).map(|handles| handles.inference)
+    provider_handles(
+        provider,
+        structured_output_override,
+        siwc_pool,
+        map_usage_error,
+    )
+    .map(|handles| handles.inference)
 }
 
 pub fn materialized_provider_from_config(
@@ -303,7 +310,7 @@ pub fn materialized_provider_from_config(
     let provider = merry_config
         .provider_by_alias(alias)
         .map_err(|error| map_usage_error(error.to_string()))?;
-    let handles = provider_handles(provider, siwc_pool, map_usage_error)?;
+    let handles = provider_handles(provider, None, siwc_pool, map_usage_error)?;
     Ok(MaterializedProvider {
         profile,
         inference: handles.inference,
@@ -313,6 +320,7 @@ pub fn materialized_provider_from_config(
 
 fn build_openai_provider_config(
     config: crate::config::EffectiveOpenAiProviderConfig,
+    structured_output_override: Option<bool>,
     map_usage_error: fn(String) -> CliError,
 ) -> Result<OpenAiProviderConfig, CliError> {
     let api_key = config
@@ -335,11 +343,19 @@ fn build_openai_provider_config(
             .with_base_url(base_url)
             .map_err(|error| map_usage_error(error.to_string()))?;
     }
+    if let Some(supported) = structured_output_override {
+        let caps = provider
+            .capabilities()
+            .clone()
+            .with_structured_output(supported);
+        provider = provider.with_capabilities(caps);
+    }
     Ok(provider)
 }
 
 fn build_anthropic_provider_config(
     config: crate::config::EffectiveAnthropicProviderConfig,
+    structured_output_override: Option<bool>,
     map_usage_error: fn(String) -> CliError,
 ) -> Result<AnthropicProviderConfig, CliError> {
     let api_key = config
@@ -371,17 +387,26 @@ fn build_anthropic_provider_config(
         })?;
         provider = provider.with_default_max_output_tokens(limit);
     }
+    if let Some(supported) = structured_output_override {
+        let caps = provider
+            .capabilities()
+            .clone()
+            .with_structured_output(supported);
+        provider = provider.with_capabilities(caps);
+    }
     Ok(provider)
 }
 
 fn provider_handles(
     provider: EffectiveProviderConfig,
+    structured_output_override: Option<bool>,
     siwc_pool: &SiwcStorePool,
     map_usage_error: fn(String) -> CliError,
 ) -> Result<ProviderHandles, CliError> {
     match provider {
         EffectiveProviderConfig::OpenAiCompatible(config) => {
-            let provider = build_openai_provider_config(config, map_usage_error)?;
+            let provider =
+                build_openai_provider_config(config, structured_output_override, map_usage_error)?;
             let provider = Arc::new(
                 OpenAiProvider::new(provider)
                     .map_err(|error| map_usage_error(error.to_string()))?,
@@ -394,7 +419,11 @@ fn provider_handles(
             })
         }
         EffectiveProviderConfig::Anthropic(config) => {
-            let provider = build_anthropic_provider_config(config, map_usage_error)?;
+            let provider = build_anthropic_provider_config(
+                config,
+                structured_output_override,
+                map_usage_error,
+            )?;
             let provider = Arc::new(
                 AnthropicProvider::new(provider)
                     .map_err(|error| map_usage_error(error.to_string()))?,
@@ -423,6 +452,13 @@ fn provider_handles(
                         .with_base_url(base_url)
                         .map_err(|error| map_usage_error(error.to_string()))?;
                 }
+                if let Some(supported) = structured_output_override {
+                    let caps = provider
+                        .capabilities()
+                        .clone()
+                        .with_structured_output(supported);
+                    provider = provider.with_capabilities(caps);
+                }
                 let provider = Arc::new(
                     OpenAiProvider::new(provider)
                         .map_err(|error| map_usage_error(error.to_string()))?,
@@ -436,7 +472,7 @@ fn provider_handles(
             }
             #[cfg(not(feature = "chatgpt-siwc"))]
             {
-                let _ = (config, siwc_pool);
+                let _ = (config, structured_output_override, siwc_pool);
                 Err(map_usage_error(
                     "ChatGPT plan provider requires building Merry with the `chatgpt-siwc` feature"
                         .to_owned(),
@@ -653,7 +689,7 @@ fn resolve_subagent_model_override(
     let provider = if let Some(cached) = provider_cache.get(&cache_key) {
         Arc::clone(cached)
     } else {
-        let materialized = model_provider(effective_provider, siwc_pool, map_usage_error)?;
+        let materialized = model_provider(effective_provider, None, siwc_pool, map_usage_error)?;
         provider_cache.insert(cache_key, Arc::clone(&materialized));
         materialized
     };

@@ -55,7 +55,7 @@ pub(crate) fn estimate_request_contract_tokens(request: &ModelRequest) -> u64 {
         Some(ModelResponseFormat::StructuredOutput(format)) => {
             estimate_text_tokens(&format.schema().as_value().to_string())
         }
-        None => 0,
+        Some(ModelResponseFormat::JsonObject) | None => 0,
     };
     tools.saturating_add(format)
 }

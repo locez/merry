@@ -867,7 +867,7 @@ impl Runtime {
     ) -> Result<Option<CompactionOutcome>, RuntimeError> {
         let active_permit = self.acquire_active_step_permit()?;
 
-        let (token, _, _, _) = context.into_parts();
+        let (token, _, _, _, _) = context.into_parts();
         if token.is_cancelled() {
             return Err(RuntimeError::Compaction {
                 source: CompactionError::InvalidModelResponseShape {

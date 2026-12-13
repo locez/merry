@@ -101,6 +101,7 @@ pub(crate) struct ChatToolFunction<'a> {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum ChatResponseFormat<'a> {
     JsonSchema { json_schema: ChatJsonSchema<'a> },
+    JsonObject,
 }
 
 #[derive(Debug, Serialize)]

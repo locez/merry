@@ -34,11 +34,13 @@ impl Runtime {
         context: StepContext,
         config: AgentLoopConfig,
     ) -> Result<InteractiveAgentRun, RuntimeError> {
-        let loop_permit = self.acquire_active_step_permit()?;
-        let (parent_token, generation_config, context_contract, _) = context.into_parts();
+        let (parent_token, generation_config, context_contract, _, _) = context.into_parts();
         let config = config
             .merge_context_final_output_contract(context_contract)
             .map_err(|source| RuntimeError::AgentLoopConfig { source })?;
+        let resolved_final_output =
+            self.resolve_final_output_contract(config.final_output_contract())?;
+        let loop_permit = self.acquire_active_step_permit()?;
         let loop_token = parent_token.child_token();
         let producer_token = loop_token.clone();
         let subagent_completion_notify = self.subagent_completion_notify();
@@ -65,6 +67,7 @@ impl Runtime {
             loop_token: producer_token,
             generation_config,
             config,
+            resolved_final_output,
             loop_permit,
         });
         let producer_handle = tokio::spawn(async move { producer.run().await });

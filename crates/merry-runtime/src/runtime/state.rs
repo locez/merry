@@ -40,7 +40,8 @@ pub(super) struct SessionPersistenceState {
 pub(super) struct ModelContextState {
     pub(super) prompt_cache_key: SessionId,
     pub(super) configs: RuntimeModelConfigs,
-    pub(super) role_overrides: RwLock<BTreeMap<RuntimeModelRole, Option<ModelProviderConfig>>>,
+    pub(super) role_overrides:
+        std::sync::RwLock<BTreeMap<RuntimeModelRole, Option<ModelProviderConfig>>>,
     pub(super) automatic_compaction: RwLock<CompactionConfig>,
     pub(super) context_window_tokens: RwLock<Option<NonZeroU64>>,
     pub(super) prompt_profile: crate::PromptProfile,
@@ -48,11 +49,19 @@ pub(super) struct ModelContextState {
 }
 
 impl ModelContextState {
-    pub(super) async fn config(&self, role: RuntimeModelRole) -> Option<ModelProviderConfig> {
-        if let Some(override_entry) = self.role_overrides.read().await.get(&role) {
+    pub(super) fn config_sync(&self, role: RuntimeModelRole) -> Option<ModelProviderConfig> {
+        let overrides = self
+            .role_overrides
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(override_entry) = overrides.get(&role) {
             return override_entry.clone();
         }
         self.configs.get(role)
+    }
+
+    pub(super) async fn config(&self, role: RuntimeModelRole) -> Option<ModelProviderConfig> {
+        self.config_sync(role)
     }
 
     pub(super) async fn config_with_primary_fallback(
@@ -212,6 +221,52 @@ impl RuntimeInner {
 
     pub(super) fn visible_tool_specs(&self) -> Vec<merry_core::ToolSpec> {
         self.tools.visible_specs()
+    }
+
+    pub(super) fn resolve_final_output_contract(
+        &self,
+        contract: &crate::FinalOutputContract,
+    ) -> Result<crate::final_output::ResolvedFinalOutputContract, crate::RuntimeError> {
+        let has_regular_tools = !self.visible_tool_specs().is_empty();
+        let mode = match contract.mode() {
+            crate::StructuredOutputMode::Tool => {
+                crate::final_output::ResolvedStructuredOutputMode::Tool
+            }
+            crate::StructuredOutputMode::Auto => {
+                let supports_native = self
+                    .models
+                    .config_sync(RuntimeModelRole::Primary)
+                    .is_some_and(|cfg| cfg.provider().capabilities().supports_structured_output());
+                if !has_regular_tools && supports_native {
+                    crate::final_output::ResolvedStructuredOutputMode::NativeSchema
+                } else {
+                    crate::final_output::ResolvedStructuredOutputMode::Tool
+                }
+            }
+            mode @ (crate::StructuredOutputMode::NativeSchema
+            | crate::StructuredOutputMode::JsonObject) => {
+                if has_regular_tools {
+                    return Err(crate::RuntimeError::AgentLoopConfig {
+                        source: crate::AgentLoopConfigError::NativeStructuredOutputWithTools {
+                            mode,
+                        },
+                    });
+                }
+                match mode {
+                    crate::StructuredOutputMode::NativeSchema => {
+                        crate::final_output::ResolvedStructuredOutputMode::NativeSchema
+                    }
+                    crate::StructuredOutputMode::JsonObject => {
+                        crate::final_output::ResolvedStructuredOutputMode::JsonObject
+                    }
+                    _ => unreachable!("matched only NativeSchema or JsonObject"),
+                }
+            }
+        };
+        Ok(crate::final_output::ResolvedFinalOutputContract::new(
+            contract.clone(),
+            mode,
+        ))
     }
 }
 

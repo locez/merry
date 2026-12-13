@@ -149,13 +149,14 @@ class ToolCallFinishedPayload(SourcedEventPayload):
 @dataclass(frozen=True, slots=True)
 class FinalOutputRecordedPayload(SourcedEventPayload):
     event_type: ClassVar[EventType] = EventType.FINAL_OUTPUT_RECORDED
-    call_id: str
+    call_id: str | None
     json: str
     source: EventSource
 
     def __post_init__(self) -> None:
         _validate_event_source(self.source)
-        _validate_identifier("final output call id", self.call_id, 256)
+        if self.call_id is not None:
+            _validate_identifier("final output call id", self.call_id, 256)
         _validate_text(
             "final output JSON",
             self.json,

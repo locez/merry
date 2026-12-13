@@ -61,12 +61,30 @@ impl SessionState {
         }
         events.push(
             self.record_event(RuntimeJournalPayload::FinalOutputRecorded {
-                call_id: call_id.clone(),
+                call_id: Some(call_id.clone()),
                 json: json.clone(),
             }),
         );
 
-        Ok((crate::FinalOutput::new(call_id, json), events))
+        Ok((crate::FinalOutput::new(Some(call_id), json), events))
+    }
+
+    pub(crate) fn record_native_final_output(
+        &mut self,
+        json: String,
+    ) -> Result<(crate::FinalOutput, Vec<RuntimeJournalEvent>), RuntimeError> {
+        let mut events = Vec::with_capacity(if self.session_started { 1 } else { 2 });
+        if let Some(started) = self.record_session_started_if_needed() {
+            events.push(started);
+        }
+        events.push(
+            self.record_event(RuntimeJournalPayload::FinalOutputRecorded {
+                call_id: None,
+                json: json.clone(),
+            }),
+        );
+
+        Ok((crate::FinalOutput::new(None, json), events))
     }
 
     pub(crate) fn submit_tool_result(

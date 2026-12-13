@@ -170,11 +170,42 @@ fn runtime_event_uses_stable_snake_case_tags_and_round_trips() {
         SessionId::new("session-1").expect("valid session id"),
         9,
         RuntimeJournalPayload::FinalOutputRecorded {
-            call_id: ToolCallId::new("call-final").expect("valid call id"),
+            call_id: Some(ToolCallId::new("call-final").expect("valid call id")),
             json: r#"{"ok":true}"#.to_owned(),
         },
     );
     assert_json_round_trip(&final_output);
+
+    let native_final_output = RuntimeJournalEvent::new(
+        SessionId::new("session-1").expect("valid session id"),
+        10,
+        RuntimeJournalPayload::FinalOutputRecorded {
+            call_id: None,
+            json: r#"{"ok":true}"#.to_owned(),
+        },
+    );
+    let native_json =
+        serde_json::to_value(&native_final_output).expect("native final output serializes");
+    assert!(native_json["payload"].get("call_id").is_none());
+    assert_json_round_trip(&native_final_output);
+    let legacy_json = serde_json::json!({
+        "session_id": "session-1",
+        "sequence": 11,
+        "payload": {
+            "type": "final_output_recorded",
+            "call_id": "call-legacy",
+            "json": "{\"legacy\":true}"
+        }
+    });
+    let legacy_decoded: RuntimeJournalEvent =
+        serde_json::from_value(legacy_json).expect("legacy journal event with call_id decodes");
+    assert!(matches!(
+        legacy_decoded.payload,
+        RuntimeJournalPayload::FinalOutputRecorded {
+            call_id: Some(ref id),
+            ref json,
+        } if id.as_str() == "call-legacy" && json == "{\"legacy\":true}"
+    ));
 
     let failed = RuntimeJournalEvent::new(
         SessionId::new("session-1").expect("valid session id"),

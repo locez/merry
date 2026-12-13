@@ -38,7 +38,7 @@ impl Runtime {
             .models
             .role_overrides
             .write()
-            .await
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(role, entry);
     }
 
@@ -47,7 +47,12 @@ impl Runtime {
         model: &ModelName,
         hint: Option<crate::CatalogContextWindowHint>,
     ) {
-        let mut overrides = self.inner.models.role_overrides.write().await;
+        let mut overrides = self
+            .inner
+            .models
+            .role_overrides
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let current = match overrides.get(&crate::RuntimeModelRole::Primary) {
             Some(Some(existing)) => Some(existing.clone()),
             Some(None) => None,

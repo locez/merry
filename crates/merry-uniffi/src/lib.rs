@@ -29,7 +29,8 @@ pub use config::{
     HistoryRetentionRecord, HookPointKind, HookSubscriptionsRecord, McpHeaderRecord,
     McpServerConfigRecord, OpenAiProtocolKind, ParallelToolCallsMode, PromptBlockRecord,
     PromptProfileRecord, ProviderConfig, ProxyPolicy, ReasoningVisibilityKind,
-    ToolHookFilterRecord, WorkspaceConfigRecord, WorkspaceLimitsRecord,
+    StructuredOutputModeKind, StructuredOutputOptionsRecord, ToolHookFilterRecord,
+    WorkspaceConfigRecord, WorkspaceLimitsRecord,
 };
 pub use error::{MerryErrorDomainKind, MerryFfiError, MerryRetryabilityKind};
 pub use interactive::MerryInteractiveRun;

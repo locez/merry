@@ -30,7 +30,20 @@ fn chatgpt_config() -> OpenAiProviderConfig {
 fn chatgpt_plan_config_defaults_redaction_and_fail_closed_constraints() {
     let config = chatgpt_config();
     assert!(config.is_chatgpt_plan());
+    assert!(!config.capabilities().supports_structured_output());
+    assert!(!config.capabilities().supports_json_object());
     assert_eq!(config.api_key_redacted(), None);
+
+    let official_api = OpenAiProviderConfig::new("sk-test").expect("valid api config");
+    assert!(official_api.capabilities().supports_structured_output());
+    assert!(official_api.capabilities().supports_json_object());
+    let custom_url = official_api
+        .with_context_window_tokens(std::num::NonZeroU64::new(128_000).unwrap())
+        .with_base_url("http://127.0.0.1:8000/v1")
+        .expect("valid custom base_url");
+    assert!(!custom_url.capabilities().supports_structured_output());
+    assert!(!custom_url.capabilities().supports_json_object());
+    assert_eq!(custom_url.capabilities().max_input_tokens(), Some(128_000));
     assert_eq!(config.base_url(), "https://api.openai.com/v1");
     assert_eq!(config.protocol(), OpenAiProtocol::Responses);
     assert_eq!(config.provider_name().as_str(), "chatgpt");

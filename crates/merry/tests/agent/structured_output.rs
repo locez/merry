@@ -141,3 +141,33 @@ async fn structured_output_failure_retains_run_when_retries_are_exhausted() {
             if result.status() == merry_core::ToolCallResultStatus::Failed
     )));
 }
+
+#[tokio::test]
+async fn run_structured_with_config_native_schema_lenient_fence_leaves_final_output_none() {
+    let provider = Arc::new(FakeModelProvider::new(vec![Ok(ModelEvent::Completed {
+        response: ModelResponse::new(
+            vec![ModelOutput::text(
+                "```json\n{\"answer\": \"native-ok\"}\n```",
+            )],
+            FinishReason::Stop,
+            None,
+        ),
+    })]));
+    let agent = agent(provider);
+
+    let result: StructuredRunResult<StructuredAnswer> = agent
+        .run_structured_with_config(
+            "return a native structured answer",
+            merry::StructuredOutputConfig::new()
+                .with_mode(merry::StructuredOutputMode::NativeSchema)
+                .with_lenient_fence(true),
+        )
+        .await
+        .expect("native structured run should decode");
+
+    assert_eq!(result.output().answer, "native-ok");
+    assert_eq!(result.run().final_output(), None);
+    let record = result.run().final_output_json().expect("recorded output");
+    assert_eq!(record.call_id(), None);
+    assert_eq!(record.json(), r#"{"answer":"native-ok"}"#);
+}

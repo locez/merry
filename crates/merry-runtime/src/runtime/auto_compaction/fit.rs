@@ -183,6 +183,7 @@ pub(super) fn trace_compaction_request(
 ) {
     let response_format_name = match request.response_format() {
         Some(merry_llm::ModelResponseFormat::StructuredOutput(format)) => format.name(),
+        Some(merry_llm::ModelResponseFormat::JsonObject) => "json_object",
         None => "none",
     };
     tracing::debug!(

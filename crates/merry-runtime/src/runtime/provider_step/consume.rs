@@ -34,7 +34,7 @@ pub(super) struct ModelStreamRun {
     pub(super) turn_id: ModelTurnId,
     pub(super) usage_context_snapshot: StepUsageContextSnapshot,
     pub(super) request_token_observation: RequestTokenObservation,
-    pub(super) final_output_contract: Option<crate::FinalOutputContract>,
+    pub(super) resolved_final_output: Option<crate::final_output::ResolvedFinalOutputContract>,
 }
 
 pub(super) async fn consume_model_stream(
@@ -50,7 +50,7 @@ pub(super) async fn consume_model_stream(
         turn_id,
         usage_context_snapshot,
         request_token_observation,
-        final_output_contract,
+        resolved_final_output,
     } = run;
     let mut commentary_text = String::new();
     let mut output_rate = OutputRateTracker::default();
@@ -221,8 +221,12 @@ pub(super) async fn consume_model_stream(
                         ) {
                             Ok(calls) => {
                                 if calls.len() > 1
-                                    && final_output_contract.as_ref().is_some_and(|contract| {
-                                        calls.iter().any(|call| call.name() == contract.tool_name())
+                                    && resolved_final_output.as_ref().is_some_and(|resolved| {
+                                        resolved.mode()
+                                            == crate::final_output::ResolvedStructuredOutputMode::Tool
+                                            && calls
+                                                .iter()
+                                                .any(|call| call.name() == resolved.contract().tool_name())
                                     })
                                 {
                                     let diagnostic = diagnostic_from_text(

@@ -173,18 +173,20 @@ pub(super) fn compile_step_request_from_inputs(
     inputs: &StepRequestInputs,
     tool_specs: Vec<merry_core::ToolSpec>,
     generation_config: GenerationConfig,
-    prompt_profile: &PromptProfile,
-    progress_commentary: bool,
+    models: &super::state::ModelContextState,
+    response_format: Option<merry_llm::ModelResponseFormat>,
 ) -> Result<merry_llm::ModelRequest, StepRequestCompileError> {
     let compiled_context = ContextCompiler::new().compile(&inputs.snapshot)?;
     compile_step_model_request(StepModelRequestParts {
         input,
         model,
-        stable_prefix: inputs.stable_prefix_parts(prompt_profile, progress_commentary),
+        stable_prefix: inputs
+            .stable_prefix_parts(&models.prompt_profile, models.progress_commentary),
         dynamic_slots: inputs.dynamic_slots(&compiled_context),
         transcript: &inputs.transcript,
         tool_specs,
         generation_config,
+        response_format,
     })
     .map_err(StepRequestCompileError::from)
 }
@@ -214,6 +216,7 @@ pub(super) fn estimate_compaction_fixed_dynamic_tokens(
         transcript: &[],
         tool_specs: tool_specs.clone(),
         generation_config: generation_config.clone(),
+        response_format: None,
     })?;
     let archive_only_context = ContextCompiler::new().compile(&inputs.snapshot)?;
     let archive_only_request = compile_step_model_request(StepModelRequestParts {
@@ -224,6 +227,7 @@ pub(super) fn estimate_compaction_fixed_dynamic_tokens(
         transcript: &[],
         tool_specs,
         generation_config,
+        response_format: None,
     })?;
 
     Ok(CompactionFixedDynamicTokens {

@@ -365,7 +365,7 @@ uint64_t uniffi_merry_uniffi_fn_method_merryagent_start_interactive(uint64_t ptr
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_FN_METHOD_MERRYAGENT_STREAM
 #define UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_FN_METHOD_MERRYAGENT_STREAM
-uint64_t uniffi_merry_uniffi_fn_method_merryagent_stream(uint64_t ptr, RustBuffer task, RustBuffer final_output_schema_json, RustBuffer ephemeral_context, RustCallStatus *_Nonnull out_status
+uint64_t uniffi_merry_uniffi_fn_method_merryagent_stream(uint64_t ptr, RustBuffer task, RustBuffer final_output_schema_json, RustBuffer final_output_options, RustBuffer ephemeral_context, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_FN_CLONE_BEARERTOKENRESPONDER

@@ -1,7 +1,7 @@
 //! UniFFI adapter for a built Rust-owned [`merry::Agent`].
 
 use crate::{
-    config::EphemeralTurnContextRecord,
+    config::{EphemeralTurnContextRecord, StructuredOutputOptionsRecord},
     error::{self, MerryFfiError},
     interactive::MerryInteractiveRun,
     protocol::CompactionOutcomeInfo,
@@ -39,6 +39,7 @@ impl MerryAgent {
         &self,
         task: String,
         final_output_schema_json: Option<String>,
+        final_output_options: Option<StructuredOutputOptionsRecord>,
         ephemeral_context: Option<EphemeralTurnContextRecord>,
     ) -> Result<Arc<MerryAgentRun>, MerryFfiError> {
         let schema = final_output_schema_json
@@ -46,13 +47,33 @@ impl MerryAgent {
             .map(wire::parse_input_schema)
             .transpose()
             .map_err(error::protocol_error)?;
+        let final_output = match (schema, final_output_options) {
+            (Some(schema), options) => {
+                let contract = merry::runtime::FinalOutputContract::with_config(
+                    schema,
+                    options
+                        .map(StructuredOutputOptionsRecord::to_merry)
+                        .unwrap_or_default(),
+                )
+                .map_err(|source| {
+                    error::from_agent_error(merry::AgentError::FinalOutputContract { source })
+                })?;
+                Some(contract)
+            }
+            (None, Some(_)) => {
+                return Err(error::config_error(
+                    "final_output_options requires final_output_schema_json",
+                ));
+            }
+            (None, None) => None,
+        };
         let ephemeral_context = ephemeral_context
             .map(EphemeralTurnContextRecord::into_merry)
             .transpose()?;
         let _guard = runtime::enter();
         let run = self
             .inner
-            .stream_with_owned_tool_handoff(&task, schema, ephemeral_context)
+            .stream_with_owned_tool_handoff(&task, final_output, ephemeral_context)
             .map_err(error::from_agent_error)?;
         Ok(Arc::new(MerryAgentRun::new(run)))
     }

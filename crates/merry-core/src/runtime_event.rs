@@ -87,7 +87,8 @@ pub enum RuntimeEvent {
     },
     /// A final-output contract recorded structured terminal output.
     FinalOutputRecorded {
-        call_id: ToolCallId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call_id: Option<ToolCallId>,
         json: String,
         source: RuntimeEventSource,
     },

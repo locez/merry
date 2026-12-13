@@ -173,6 +173,10 @@
         "name": {
           "description": "Provider-portable tool name.",
           "$ref": "#/$defs/ToolName"
+        },
+        "strict": {
+          "description": "Whether providers that distinguish strict schema enforcement should use strict mode.",
+          "type": "boolean"
         }
       },
       "additionalProperties": false,

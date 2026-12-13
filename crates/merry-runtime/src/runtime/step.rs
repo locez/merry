@@ -24,8 +24,18 @@ impl Runtime {
         context: StepContext,
         active_permit: ActiveStepPermit,
     ) -> Result<RuntimeJournalEventStream, RuntimeError> {
-        let (parent_token, generation_config, final_output_contract, compaction_user_context) =
-            context.into_parts();
+        let (
+            parent_token,
+            generation_config,
+            final_output_contract,
+            resolved_final_output,
+            compaction_user_context,
+        ) = context.into_parts();
+        let resolved_final_output = match (resolved_final_output, final_output_contract) {
+            (Some(resolved), _) => Some(resolved),
+            (None, Some(contract)) => Some(self.inner.resolve_final_output_contract(&contract)?),
+            (None, None) => None,
+        };
         if let Some(manager) = self.inner.subagents.manager.as_ref() {
             manager.update_parent_generation_config(generation_config.clone());
         }
@@ -47,8 +57,8 @@ impl Runtime {
             let mut ctx = StepContext::new(producer_token)
                 .with_generation_config(generation_config.clone())
                 .with_compaction_user_context(compaction_user_context);
-            if let Some(contract) = final_output_contract {
-                ctx = ctx.with_final_output_contract(contract);
+            if let Some(resolved) = resolved_final_output {
+                ctx = ctx.with_resolved_final_output(resolved);
             }
             ctx
         };
@@ -85,7 +95,7 @@ async fn run_step(
     context: StepContext,
     active_permit: ActiveStepPermit,
 ) {
-    let (token, generation_config, final_output_contract, compaction_user_context) =
+    let (token, generation_config, _, resolved_final_output, compaction_user_context) =
         context.into_parts();
     let StepEventSenders {
         journal: sender,
@@ -158,7 +168,7 @@ async fn run_step(
         ),
         input,
         generation_config,
-        final_output_contract,
+        resolved_final_output,
         provider_config,
     )
     .await;

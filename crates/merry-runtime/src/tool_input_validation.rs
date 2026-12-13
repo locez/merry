@@ -35,13 +35,17 @@ impl CompiledToolInputValidator {
         call: &PendingToolCall,
     ) -> Result<(), ToolInputValidationError> {
         let arguments = Value::Object(call.arguments().as_object().clone());
-        if self.validator.is_valid(&arguments) {
+        self.validate_value(&arguments)
+    }
+
+    pub(crate) fn validate_value(&self, value: &Value) -> Result<(), ToolInputValidationError> {
+        if self.validator.is_valid(value) {
             return Ok(());
         }
 
         let violations = self
             .validator
-            .iter_errors(&arguments)
+            .iter_errors(value)
             .map(|error| ToolInputViolation {
                 path: instance_path(&error),
                 schema_path: error.schema_path().to_string(),

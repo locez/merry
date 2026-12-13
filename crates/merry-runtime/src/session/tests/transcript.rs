@@ -481,6 +481,7 @@ fn provider_transcript_projection_skips_blank_assistant_items_and_compiles() {
         transcript: &snapshot,
         tool_specs: Vec::new(),
         generation_config: GenerationConfig::default(),
+        response_format: None,
     })
     .expect("request compilation succeeds after skipping legacy blank assistant items");
 }

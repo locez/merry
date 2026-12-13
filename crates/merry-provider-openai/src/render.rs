@@ -48,6 +48,7 @@ pub(crate) fn render_responses_request_with_options(
                 name: tool.name().as_str(),
                 description: tool.description(),
                 parameters: schema_as_value(tool)?,
+                strict: (!tool.strict()).then_some(false),
             })
         })
         .collect::<Result<Vec<_>, OpenAiProviderError>>()?;
@@ -139,6 +140,9 @@ fn render_response_format<'a>(
         Some(ModelResponseFormat::StructuredOutput(format)) => {
             Ok(Some(render_structured_output_format(format)?))
         }
+        Some(ModelResponseFormat::JsonObject) => Ok(Some(ResponsesText {
+            format: ResponsesTextFormat::JsonObject,
+        })),
     }
 }
 
@@ -153,8 +157,7 @@ fn render_structured_output_format<'a>(
     }
 
     Ok(ResponsesText {
-        format: ResponsesTextFormat {
-            kind: "json_schema",
+        format: ResponsesTextFormat::JsonSchema {
             name: format.name(),
             strict: format.strict(),
             schema: format.schema().as_value(),
@@ -710,5 +713,38 @@ mod tests {
             rendered1["input"][1]["content"][0]["text"],
             json!("<ui_state>\nactive_tab=main.rs\n</ui_state>")
         );
+    }
+
+    #[test]
+    fn renders_json_object_response_format_and_non_strict_tool_flag() {
+        let tool = merry_core::ToolSpec::new(
+            ToolName::new("merry_final_output").expect("valid"),
+            "Submit output",
+            merry_core::ToolInputSchema::new(
+                schemars::Schema::try_from(json!({"type":"object","properties":{}}))
+                    .expect("schema"),
+            )
+            .expect("valid schema"),
+        )
+        .expect("valid tool")
+        .with_strict(false);
+        let request = ModelRequest::new_with_input_and_stable_prefix_and_response_format(
+            ModelName::new("gpt-5").expect("valid model"),
+            vec![ModelInputItem::Message(
+                ModelMessage::new(
+                    ModelMessageRole::User,
+                    ModelContent::text("Return JSON.").expect("valid"),
+                )
+                .expect("valid"),
+            )],
+            vec![tool],
+            GenerationConfig::default(),
+            0,
+            Some(merry_llm::ModelResponseFormat::JsonObject),
+        )
+        .expect("valid request");
+        let rendered = super::render_responses_request(&request).expect("renders");
+        assert_eq!(rendered["text"]["format"], json!({ "type": "json_object" }));
+        assert_eq!(rendered["tools"][0]["strict"], json!(false));
     }
 }

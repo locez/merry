@@ -583,6 +583,7 @@ public final class Agent: Sendable {
     public func stream(
         _ task: String,
         finalOutputSchema: JSONSchema? = nil,
+        structuredOutputOptions: StructuredOutputOptions? = nil,
         ephemeralContext: EphemeralContext? = nil
     ) throws -> AgentRun {
         let schemaJSON = try finalOutputSchema?.toJSONString()
@@ -590,6 +591,7 @@ public final class Agent: Sendable {
             try ffi.stream(
                 task: task,
                 finalOutputSchemaJson: schemaJSON,
+                finalOutputOptions: structuredOutputOptions?.toFFI(),
                 ephemeralContext: ephemeralContext?.toFFI()
             )
         }
@@ -601,11 +603,13 @@ public final class Agent: Sendable {
     public func run(
         _ task: String,
         finalOutputSchema: JSONSchema? = nil,
+        structuredOutputOptions: StructuredOutputOptions? = nil,
         ephemeralContext: EphemeralContext? = nil
     ) async throws -> RunResult {
         let run = try stream(
             task,
             finalOutputSchema: finalOutputSchema,
+            structuredOutputOptions: structuredOutputOptions,
             ephemeralContext: ephemeralContext
         )
         for try await _ in run.events {}
@@ -616,11 +620,13 @@ public final class Agent: Sendable {
     public func run<Output: Schemable>(
         _ task: String,
         returning outputType: Output.Type = Output.self,
+        structuredOutputOptions: StructuredOutputOptions? = nil,
         ephemeralContext: EphemeralContext? = nil
     ) async throws -> Output {
         let result = try await run(
             task,
             finalOutputSchema: Output.jsonSchema,
+            structuredOutputOptions: structuredOutputOptions,
             ephemeralContext: ephemeralContext
         )
         guard let record = result.finalOutputJSON else {
@@ -636,6 +642,7 @@ public final class Agent: Sendable {
     public func streamManual(
         _ task: String,
         finalOutputSchema: JSONSchema? = nil,
+        structuredOutputOptions: StructuredOutputOptions? = nil,
         ephemeralContext: EphemeralContext? = nil
     ) throws -> ManualAgentRun {
         let schemaJSON = try finalOutputSchema?.toJSONString()
@@ -643,6 +650,7 @@ public final class Agent: Sendable {
             try ffi.stream(
                 task: task,
                 finalOutputSchemaJson: schemaJSON,
+                finalOutputOptions: structuredOutputOptions?.toFFI(),
                 ephemeralContext: ephemeralContext?.toFFI()
             )
         }

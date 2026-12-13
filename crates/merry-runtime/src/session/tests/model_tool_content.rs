@@ -356,6 +356,7 @@ async fn tool_result_images_persist_preserve_failures_and_drop_when_collapsed() 
         transcript: &transcript,
         tool_specs: Vec::new(),
         generation_config: GenerationConfig::default(),
+        response_format: None,
     })
     .expect("compile request");
 

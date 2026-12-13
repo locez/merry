@@ -42,8 +42,8 @@ pub(super) async fn manual_compaction_budget(
         &inputs,
         tools.clone(),
         generation.clone(),
-        &inner.models.prompt_profile,
-        inner.models.progress_commentary,
+        &inner.models,
+        None,
     )
     .map_err(|error| RuntimeError::CompactionModelRequest {
         message: error.to_string(),

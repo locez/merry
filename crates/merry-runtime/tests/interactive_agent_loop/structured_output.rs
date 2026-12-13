@@ -168,3 +168,79 @@ async fn interactive_structured_output_retries_after_validation_failure() {
         .await
         .expect("interactive stream closes");
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn interactive_native_schema_retries_forwards_event_and_resets_retries_across_turns() {
+    use crate::support::models::completed_text_event;
+
+    let provider = RecordingProvider::new_with_steps(vec![
+        // Turn 1: step 1 invalid JSON, step 2 valid JSON.
+        vec![Ok(completed_text_event("not-json"))],
+        vec![Ok(completed_text_event(r#"{"answer": 7}"#))],
+        // Turn 2: retries budget must have reset so another 1-retry recovery succeeds.
+        vec![Ok(completed_text_event(r#"{"answer": "wrong-type"}"#))],
+        vec![Ok(completed_text_event(r#"{"answer": 9}"#))],
+    ]);
+    let schema = Schema::try_from(json!({
+        "type": "object",
+        "properties": {
+            "answer": { "type": "integer", "description": "Numeric final answer." }
+        },
+        "required": ["answer"],
+        "additionalProperties": false
+    }))
+    .expect("schema");
+    let contract = FinalOutputContract::with_config(
+        ToolInputSchema::new(schema).expect("object schema"),
+        merry_runtime::StructuredOutputConfig::new()
+            .with_mode(merry_runtime::StructuredOutputMode::NativeSchema),
+    )
+    .expect("contract")
+    .with_output_decoder::<InteractiveStructuredAnswer>();
+
+    let runtime = Runtime::builder(session_id("interactive-native-structured"))
+        .model_provider(Arc::new(provider.clone()), model_name())
+        .build()
+        .expect("runtime builds");
+    let run = runtime
+        .start_interactive_agent_run(
+            StepContext::new(CancellationToken::new()),
+            AgentLoopConfig::default()
+                .with_final_output_contract(contract)
+                .with_structured_output_retry_policy(StructuredOutputRetryPolicy::new(1)),
+        )
+        .expect("interactive run starts");
+    let (mut stream, input, control) = run.split();
+    let _ = stream.next_event().await.expect("ok").expect("open");
+
+    let mut recorded_jsons = Vec::new();
+    for prompt in ["turn 1", "turn 2"] {
+        input.submit(prompt).await.expect("submit");
+        let mut saw_recorded = false;
+        loop {
+            let event = timeout(Duration::from_secs(1), stream.next_event())
+                .await
+                .expect("no deadlock")
+                .expect("healthy")
+                .expect("open");
+            match event {
+                RuntimeEvent::FinalOutputRecorded { call_id, json, .. } => {
+                    assert_eq!(call_id, None);
+                    recorded_jsons.push(json);
+                    saw_recorded = true;
+                }
+                RuntimeEvent::InteractiveRunStateChanged {
+                    state: InteractiveRunState::WaitingForInput,
+                } if saw_recorded => break,
+                _ => {}
+            }
+        }
+    }
+
+    assert_eq!(recorded_jsons, vec![r#"{"answer":7}"#, r#"{"answer":9}"#]);
+    assert_eq!(provider.recorded_requests().len(), 4);
+    assert!(provider.recorded_requests()[0].tools().is_empty());
+
+    control.close().await.expect("close");
+    stream.wait_until_closed().await.expect("closed");
+}

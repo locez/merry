@@ -18,6 +18,10 @@ pub struct ModelCapabilities {
     replays_reasoning_input: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     tool_choice_none_invalidates_messages_cache: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    structured_output: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    json_object: bool,
 }
 
 impl ModelCapabilities {
@@ -48,6 +52,8 @@ impl ModelCapabilities {
             max_output_tokens,
             replays_reasoning_input: false,
             tool_choice_none_invalidates_messages_cache: false,
+            structured_output: false,
+            json_object: false,
         })
     }
 
@@ -126,6 +132,34 @@ impl ModelCapabilities {
         self.tool_choice_none_invalidates_messages_cache = invalidates;
         self
     }
+
+    /// Whether this provider/model is confirmed to support native JSON Schema
+    /// structured output (`json_schema` / `output_config.format`).
+    #[must_use]
+    pub const fn supports_structured_output(&self) -> bool {
+        self.structured_output
+    }
+
+    /// Returns a copy declaring whether native JSON Schema structured output is supported.
+    #[must_use]
+    pub const fn with_structured_output(mut self, structured_output: bool) -> Self {
+        self.structured_output = structured_output;
+        self
+    }
+
+    /// Whether this provider/model is confirmed to support JSON object mode
+    /// (`{"type": "json_object"}`).
+    #[must_use]
+    pub const fn supports_json_object(&self) -> bool {
+        self.json_object
+    }
+
+    /// Returns a copy declaring whether JSON object mode is supported.
+    #[must_use]
+    pub const fn with_json_object(mut self, json_object: bool) -> Self {
+        self.json_object = json_object;
+        self
+    }
 }
 
 impl Default for ModelCapabilities {
@@ -139,6 +173,8 @@ impl Default for ModelCapabilities {
             max_output_tokens: None,
             replays_reasoning_input: false,
             tool_choice_none_invalidates_messages_cache: false,
+            structured_output: false,
+            json_object: false,
         }
     }
 }
@@ -156,6 +192,10 @@ struct ModelCapabilitiesWire {
     replays_reasoning_input: bool,
     #[serde(default)]
     tool_choice_none_invalidates_messages_cache: bool,
+    #[serde(default)]
+    structured_output: bool,
+    #[serde(default)]
+    json_object: bool,
 }
 
 impl<'de> Deserialize<'de> for ModelCapabilities {
@@ -178,6 +218,8 @@ impl<'de> Deserialize<'de> for ModelCapabilities {
                 .with_tool_choice_none_invalidates_messages_cache(
                     wire.tool_choice_none_invalidates_messages_cache,
                 )
+                .with_structured_output(wire.structured_output)
+                .with_json_object(wire.json_object)
         })
         .map_err(de::Error::custom)
     }

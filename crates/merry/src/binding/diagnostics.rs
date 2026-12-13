@@ -88,7 +88,16 @@ pub fn classify_agent_error(error: &AgentError) -> MerryErrorInfo {
             MerryRetryability::UserActionRequired,
             "Follow the run message and terminal-result lifecycle.",
         ),
-        AgentError::FinalOutputContract { .. } => (
+        AgentError::FinalOutputContract { .. }
+        | AgentError::Runtime {
+            source: crate::runtime::RuntimeError::AgentLoopConfig { .. },
+        }
+        | AgentError::Interactive {
+            source:
+                crate::runtime::InteractiveError::Runtime {
+                    source: crate::runtime::RuntimeError::AgentLoopConfig { .. },
+                },
+        } => (
             MerryErrorDomain::Config,
             MerryRetryability::UserActionRequired,
             "Review the structured output model and its JSON schema.",

@@ -175,7 +175,7 @@ async fn headless_stream_bridges_tools_hooks_and_returns_valid_wire_json() {
     ));
 
     let run = agent
-        .stream("What is the weather in Tokyo?".to_owned(), None, None)
+        .stream("What is the weather in Tokyo?".to_owned(), None, None, None)
         .expect("start run");
 
     let mut saw_event = false;
@@ -261,7 +261,7 @@ async fn request_cancel_unblocks_pending_stream_and_produces_cancelled_result() 
         .expect("set provider");
     let agent = builder.build_sync().expect("build");
     let run = agent
-        .stream("Hang forever".to_owned(), None, None)
+        .stream("Hang forever".to_owned(), None, None, None)
         .expect("stream");
 
     let run_for_reader = Arc::clone(&run);
@@ -620,7 +620,7 @@ async fn chatgpt_plan_builder_is_order_independent_and_refreshes_on_401() {
         .expect("set bearer token provider second");
     let agent = builder.build_sync().expect("build order 1");
     let run = agent
-        .stream("hello".to_owned(), None, None)
+        .stream("hello".to_owned(), None, None, None)
         .expect("start run");
     while run.next_message().await.expect("next").is_some() {}
     let result_json = run.result().await.expect("result");
@@ -673,10 +673,15 @@ async fn chatgpt_plan_builder_is_order_independent_and_refreshes_on_401() {
     ));
 }
 
-#[tokio::test]
-async fn provider_extensions_and_private_reasoning_visibility_reach_wire_request() {
+async fn spawn_single_turn_chat_mock(
+    reply_text: &'static str,
+) -> (
+    std::net::SocketAddr,
+    Arc<Mutex<Vec<(String, String)>>>,
+    Arc<Mutex<Option<Value>>>,
+    tokio::task::JoinHandle<()>,
+) {
     use axum::http::HeaderMap;
-    use std::collections::HashMap;
 
     let captured_headers: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
     let captured_body: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
@@ -699,7 +704,7 @@ async fn provider_extensions_and_private_reasoning_visibility_reach_wire_request
                     Some(serde_json::from_str::<Value>(&body).expect("valid JSON body"));
                 Response::builder()
                     .header(header::CONTENT_TYPE, "text/event-stream")
-                    .body(Body::from(sse_text_turn("ok")))
+                    .body(Body::from(sse_text_turn(reply_text)))
                     .expect("SSE response")
             }
         }),
@@ -709,6 +714,15 @@ async fn provider_extensions_and_private_reasoning_visibility_reach_wire_request
     let server_task = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
+    (addr, captured_headers, captured_body, server_task)
+}
+
+#[tokio::test]
+async fn provider_extensions_and_private_reasoning_visibility_reach_wire_request() {
+    use std::collections::HashMap;
+
+    let (addr, captured_headers, captured_body, server_task) =
+        spawn_single_turn_chat_mock("ok").await;
 
     // Fail-fast boundary validation in set_provider.
     let invalid_builder = MerryAgentBuilder::new("uniffi-ext-bad".to_owned()).expect("builder");
@@ -771,6 +785,7 @@ async fn provider_extensions_and_private_reasoning_visibility_reach_wire_request
         .stream(
             "hello".to_owned(),
             None,
+            None,
             Some(crate::EphemeralTurnContextRecord {
                 blocks: vec![
                     crate::PromptBlockRecord {
@@ -798,6 +813,7 @@ async fn provider_extensions_and_private_reasoning_visibility_reach_wire_request
     let run = agent
         .stream(
             "hello".to_owned(),
+            None,
             None,
             Some(crate::EphemeralTurnContextRecord {
                 blocks: vec![crate::PromptBlockRecord {
@@ -835,4 +851,97 @@ async fn provider_extensions_and_private_reasoning_visibility_reach_wire_request
     let last_msg = messages.last().expect("trailing volatile user message");
     assert_eq!(last_msg["role"], "user");
     assert_eq!(last_msg["content"], "<ide_view>\ncursor=42\n</ide_view>");
+}
+
+#[tokio::test]
+async fn structured_output_native_schema_and_tools_conflict_across_uniffi() {
+    let (addr, _headers, captured_body, server_task) =
+        spawn_single_turn_chat_mock("```json\n{\"summary\":\"uniffi-ok\"}\n```").await;
+    let schema = r#"{"type":"object","properties":{"summary":{"type":"string","description":"Summary."}},"required":["summary"],"additionalProperties":false}"#;
+    let native_opts = crate::StructuredOutputOptionsRecord {
+        mode: crate::StructuredOutputModeKind::NativeSchema,
+        strict: true,
+        lenient_fence: true,
+    };
+
+    let builder = MerryAgentBuilder::new("uniffi-native-so".to_owned()).expect("builder");
+    builder
+        .set_provider(ProviderConfig::OpenAiCompatible {
+            api_key: "sk-test".to_owned(),
+            model: "mock-model".to_owned(),
+            base_url: Some(format!("http://{addr}")),
+            protocol: Some(OpenAiProtocolKind::ChatCompletions),
+            context_window_tokens: None,
+            service_tier: None,
+            proxy_policy: Some(crate::ProxyPolicy::Disabled),
+            headers: None,
+            extra_body_json: None,
+        })
+        .expect("provider");
+    let agent = builder.build_sync().expect("agent");
+
+    let run = agent
+        .stream(
+            "Summarize.".to_owned(),
+            Some(schema.to_owned()),
+            Some(native_opts),
+            None,
+        )
+        .expect("start native structured run");
+    while run.next_message().await.expect("next").is_some() {}
+    let result: Value =
+        serde_json::from_str(&run.result().await.expect("result")).expect("json result");
+    agent.close().await.expect("close");
+    server_task.abort();
+
+    assert_eq!(result["status"]["kind"], "completed");
+    assert!(result["final_output"].is_null());
+    assert!(result["final_output_json"].get("call_id").is_none());
+    assert_eq!(
+        result["final_output_json"]["json"],
+        r#"{"summary":"uniffi-ok"}"#
+    );
+    let body = captured_body.lock().expect("body").clone().expect("sent");
+    assert_eq!(body["response_format"]["type"], "json_schema");
+    assert!(body.get("tools").is_none());
+
+    let tool_builder = MerryAgentBuilder::new("uniffi-so-conflict".to_owned()).expect("builder");
+    tool_builder
+        .set_provider(ProviderConfig::OpenAiCompatible {
+            api_key: "sk-test".to_owned(),
+            model: "mock-model".to_owned(),
+            base_url: Some(format!("http://{addr}")),
+            protocol: Some(OpenAiProtocolKind::ChatCompletions),
+            context_window_tokens: None,
+            service_tier: None,
+            proxy_policy: Some(crate::ProxyPolicy::Disabled),
+            headers: None,
+            extra_body_json: None,
+        })
+        .expect("provider");
+    tool_builder
+        .register_bridge_tool(
+            "lookup".to_owned(),
+            "Lookup".to_owned(),
+            r#"{"type":"object","properties":{}}"#.to_owned(),
+        )
+        .expect("tool");
+    let tool_agent = tool_builder.build_sync().expect("agent");
+    let err = tool_agent
+        .stream(
+            "Summarize.".to_owned(),
+            Some(schema.to_owned()),
+            Some(native_opts),
+            None,
+        )
+        .err()
+        .expect("native schema with registered tool must fail closed");
+    assert!(matches!(
+        err,
+        MerryFfiError::Diagnostic {
+            domain: MerryErrorDomainKind::Config,
+            ..
+        }
+    ));
+    tool_agent.close().await.expect("close");
 }

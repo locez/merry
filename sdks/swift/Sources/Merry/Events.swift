@@ -28,7 +28,7 @@ public enum RuntimeEvent: Sendable, Equatable, Codable {
         delta: String,
         source: EventSource
     )
-    case finalOutputRecorded(callID: String, json: String, source: EventSource)
+    case finalOutputRecorded(callID: String?, json: String, source: EventSource)
     case modelRetryAttemptStarted(attempt: Int, maxAttempts: Int, source: EventSource)
     case modelRetryScheduled(
         attempt: Int,
@@ -226,7 +226,7 @@ public enum RuntimeEvent: Sendable, Equatable, Codable {
             )
         case "final_output_recorded":
             self = .finalOutputRecorded(
-                callID: try container.decode(String.self, forKey: .callID),
+                callID: try container.decodeIfPresent(String.self, forKey: .callID),
                 json: try container.decode(String.self, forKey: .json),
                 source: try container.decode(EventSource.self, forKey: .source)
             )
@@ -433,7 +433,7 @@ public enum RuntimeEvent: Sendable, Equatable, Codable {
             try container.encode(source, forKey: .source)
         case let .finalOutputRecorded(callID, json, source):
             try container.encode("final_output_recorded", forKey: .type)
-            try container.encode(callID, forKey: .callID)
+            try container.encodeIfPresent(callID, forKey: .callID)
             try container.encode(json, forKey: .json)
             try container.encode(source, forKey: .source)
         case let .modelRetryAttemptStarted(attempt, maxAttempts, source):

@@ -461,6 +461,41 @@ class HistoryRetention:
         return cls(mode=HistoryRetentionMode.CONTEXT_ONLY, export_markdown=False)
 
 
+class StructuredOutputMode(StrEnum):
+    """Transport strategy for structured final output."""
+
+    AUTO = "auto"
+    TOOL = "tool"
+    NATIVE_SCHEMA = "native_schema"
+    JSON_OBJECT = "json_object"
+
+
+@dataclass(frozen=True, slots=True)
+class StructuredOutputOptions:
+    """Explicit transport, strictness, and fence options for structured final output."""
+
+    mode: StructuredOutputMode = StructuredOutputMode.TOOL
+    strict: bool = True
+    lenient_fence: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.mode, StructuredOutputMode):
+            raise TypeError("mode must be a StructuredOutputMode value")
+        if type(self.strict) is not bool:
+            raise TypeError("strict must be a boolean")
+        if type(self.lenient_fence) is not bool:
+            raise TypeError("lenient_fence must be a boolean")
+
+    def to_wire(self) -> JsonObject:
+        """Serialize options into the native wire representation."""
+
+        return {
+            "mode": self.mode.value,
+            "strict": self.strict,
+            "lenient_fence": self.lenient_fence,
+        }
+
+
 @dataclass(frozen=True, slots=True)
 class StructuredOutputRetryPolicy:
     """Retry policy for structured final-output decoding failures."""

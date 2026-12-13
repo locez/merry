@@ -142,7 +142,7 @@ impl OpenAiProviderConfig {
     fn from_auth(auth: OpenAiAuth, name: &str) -> Result<Self, OpenAiProviderError> {
         let provider_name = ProviderName::new(name)
             .map_err(|e| OpenAiProviderError::invalid_config(format!("provider name: {e}")))?;
-        Ok(Self {
+        let mut config = Self {
             auth,
             base_url: DEFAULT_BASE_URL.to_owned(),
             organization: None,
@@ -155,7 +155,9 @@ impl OpenAiProviderConfig {
             headers: ProviderHeaders::default(),
             extra_body: ProviderExtraBody::default(),
             proxy_policy: HttpProxyPolicy::SystemEnv,
-        })
+        };
+        config.sync_default_capabilities();
+        Ok(config)
     }
 
     /// Creates a validated provider config with OpenAI-compatible defaults.
@@ -282,7 +284,7 @@ impl OpenAiProviderConfig {
     pub fn with_base_url(mut self, base_url: &str) -> Result<Self, OpenAiProviderError> {
         validate_base_url(base_url)?;
         self.base_url = base_url.to_owned();
-        self.sync_default_reasoning_replay();
+        self.sync_default_capabilities();
         Ok(self)
     }
 
@@ -344,7 +346,7 @@ impl OpenAiProviderConfig {
         if let Some(tier) = self.service_tier {
             self.validate_service_tier(tier)?;
         }
-        self.sync_default_reasoning_replay();
+        self.sync_default_capabilities();
         Ok(self)
     }
 
@@ -411,11 +413,17 @@ impl OpenAiProviderConfig {
         self
     }
 
-    fn sync_default_reasoning_replay(&mut self) {
+    fn sync_default_capabilities(&mut self) {
         if !self.custom_capabilities {
-            self.capabilities = std::mem::take(&mut self.capabilities).with_reasoning_input_replay(
-                default_replays_reasoning_input(self.protocol, &self.base_url),
-            );
+            let official_api =
+                !self.is_chatgpt_plan() && is_official_openai_base_url(&self.base_url);
+            self.capabilities = std::mem::take(&mut self.capabilities)
+                .with_reasoning_input_replay(default_replays_reasoning_input(
+                    self.protocol,
+                    &self.base_url,
+                ))
+                .with_structured_output(official_api)
+                .with_json_object(official_api);
         }
     }
 }

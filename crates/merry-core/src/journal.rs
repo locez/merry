@@ -113,10 +113,12 @@ pub enum RuntimeJournalPayload {
     BridgeToolCallRequested { call: PendingToolCall },
     /// A pending tool call was resolved with a recorded result.
     ToolCallResolved { result: ToolCallResult },
-    /// A runtime-owned final-output tool call recorded structured terminal output.
+    /// A runtime-owned final-output contract recorded structured terminal output.
     FinalOutputRecorded {
-        /// Provider-originated call id for the final-output tool call.
-        call_id: ToolCallId,
+        /// Provider-originated call id for tool-mode final output, or `None` for
+        /// provider-native structured output.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call_id: Option<ToolCallId>,
         /// Exact JSON final structured output.
         json: String,
     },

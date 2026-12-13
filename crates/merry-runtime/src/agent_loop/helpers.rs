@@ -8,6 +8,10 @@ use crate::{
     EphemeralContextScope, EphemeralTurnContext, FinalOutput, FinalOutputContract, PromptBlock,
     Runtime, RuntimeError, RuntimeJournalEventStream, StepContext, StepInput,
     events::{ActiveStepPermit, RuntimeEventProjector},
+    final_output::{
+        ResolvedFinalOutputContract, ResolvedStructuredOutputMode,
+        parse_and_validate_native_final_output,
+    },
     subagent::completion_notification_text,
 };
 use futures_util::StreamExt;
@@ -88,14 +92,14 @@ impl TurnEphemeralState {
 pub(crate) fn build_step_context(
     token: CancellationToken,
     generation_config: GenerationConfig,
-    final_output_contract: Option<&FinalOutputContract>,
+    resolved_final_output: Option<&ResolvedFinalOutputContract>,
     compaction_user_context: Option<String>,
 ) -> StepContext {
     let mut step_context = StepContext::new(token)
         .with_generation_config(generation_config)
         .with_compaction_user_context(compaction_user_context);
-    if let Some(contract) = final_output_contract.cloned() {
-        step_context = step_context.with_final_output_contract(contract);
+    if let Some(resolved) = resolved_final_output.cloned() {
+        step_context = step_context.with_resolved_final_output(resolved);
     }
     step_context
 }
@@ -165,6 +169,83 @@ pub(crate) async fn evaluate_and_record_final_output_call(
         final_output,
         events,
     })
+}
+
+/// Outcome of validating and recording a provider-native (`NativeSchema` / `JsonObject`)
+/// structured final output across synchronous, streaming, and interactive loops.
+pub(crate) enum NativeFinalOutputDecision {
+    /// No native structured output contract is active for this run.
+    NotApplicable,
+    /// Native assistant output matched the contract and was durably recorded.
+    Recorded {
+        final_output: FinalOutput,
+        events: Vec<RuntimeJournalEvent>,
+    },
+    /// Validation failed and retry budget remains; loop should run one corrective step.
+    Retry { retry_input: StepInput },
+    /// Validation failed and retry budget is exhausted.
+    Exhausted { error_message: String },
+}
+
+/// Shared validation, durable recording, and self-correction retry pipeline for
+/// `NativeSchema` and `JsonObject` structured output across all three runtime loops.
+pub(crate) async fn evaluate_native_final_output_step(
+    runtime: &Runtime,
+    resolved: Option<&ResolvedFinalOutputContract>,
+    assistant_text: Option<&str>,
+    config: &AgentLoopConfig,
+    retries: &mut usize,
+    model_turns_run: usize,
+) -> Result<NativeFinalOutputDecision, RuntimeError> {
+    let Some(resolved) = resolved else {
+        return Ok(NativeFinalOutputDecision::NotApplicable);
+    };
+    if resolved.mode() == ResolvedStructuredOutputMode::Tool {
+        return Ok(NativeFinalOutputDecision::NotApplicable);
+    }
+
+    match parse_and_validate_native_final_output(resolved.contract(), assistant_text.unwrap_or(""))
+    {
+        Ok(parsed) => {
+            let (final_output, events) = runtime
+                .record_native_final_output(parsed.normalized_json)
+                .await?;
+            Ok(NativeFinalOutputDecision::Recorded {
+                final_output,
+                events,
+            })
+        }
+        Err(error_message) => {
+            *retries = retries.saturating_add(1);
+            if can_retry_structured_output(config, *retries, model_turns_run) {
+                let prompt = format!(
+                    "Your previous response did not match the required structured JSON output schema ({error_message}). Respond again with only a valid JSON object matching the required schema."
+                );
+                let retry_input = StepInput::loop_control_text(&prompt)?;
+                Ok(NativeFinalOutputDecision::Retry { retry_input })
+            } else {
+                Ok(NativeFinalOutputDecision::Exhausted { error_message })
+            }
+        }
+    }
+}
+
+/// Shared corrective retry helper for `Tool`-mode `FinalOutputToolNotCalled` across
+/// synchronous, streaming, and interactive loops.
+pub(crate) fn maybe_retry_final_output_tool_not_called(
+    config: &AgentLoopConfig,
+    retries: &mut usize,
+    model_turns_run: usize,
+) -> Result<Option<StepInput>, RuntimeError> {
+    *retries = retries.saturating_add(1);
+    if !can_retry_structured_output(config, *retries, model_turns_run) {
+        return Ok(None);
+    }
+    let prompt = format!(
+        "You must submit the final structured output by calling the `{}` tool instead of replying with plain text.",
+        crate::FINAL_OUTPUT_TOOL_NAME
+    );
+    StepInput::loop_control_text(&prompt).map(Some)
 }
 
 fn validate_final_output(

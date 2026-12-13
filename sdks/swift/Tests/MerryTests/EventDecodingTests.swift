@@ -144,6 +144,47 @@ struct EventDecodingTests {
         #expect(result.sessionUsage?.context?.source == .explicitConfig)
     }
 
+    @Test func decodeNativeFinalOutputWithoutCallIDAndStructuredOutputOptions() throws {
+        struct Answer: Decodable, Equatable {
+            let summary: String
+        }
+
+        let eventJSON = """
+        {"type": "final_output_recorded", "json": "{\\"summary\\":\\"native\\"}", "source": {"session_id": "s-1", "sequence": 4}}
+        """
+        let event = try JSONDecoder().decode(RuntimeEvent.self, from: Data(eventJSON.utf8))
+        #expect(
+            event
+                == .finalOutputRecorded(
+                    callID: nil,
+                    json: "{\"summary\":\"native\"}",
+                    source: EventSource(sessionID: "s-1", sequence: 4)
+                )
+        )
+        let reencoded = try JSONEncoder().encode(event)
+        #expect(!String(decoding: reencoded, as: UTF8.self).contains("call_id"))
+
+        let resultJSON = """
+        {
+          "status": {"kind": "completed"},
+          "events": [],
+          "model_turns_run": 1,
+          "final_output": null,
+          "final_output_json": {"json": "{\\"summary\\":\\"native\\"}"},
+          "session_usage": null
+        }
+        """
+        let result = try JSONDecoder().decode(RunResult.self, from: Data(resultJSON.utf8))
+        #expect(result.finalOutput == nil)
+        #expect(result.finalOutputJSON?.callID == nil)
+        #expect(try result.finalOutputJSON?.decode(Answer.self) == Answer(summary: "native"))
+
+        let options = StructuredOutputOptions(mode: .nativeSchema, strict: false, lenientFence: true)
+        let optionsData = try JSONEncoder().encode(options)
+        let decodedOptions = try JSONDecoder().decode(StructuredOutputOptions.self, from: optionsData)
+        #expect(decodedOptions == options)
+    }
+
     @Test func decodeRunResultStoppedByHookAndBlocked() throws {
         let stoppedJSON = """
         {

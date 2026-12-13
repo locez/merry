@@ -339,11 +339,12 @@ class SessionUsage:
 class FinalOutputRecord:
     """Recorded structured output metadata and its decoded JSON value."""
 
-    call_id: str
+    call_id: str | None
     value: JsonValue
 
     def __post_init__(self) -> None:
-        _validate_identifier("final output call id", self.call_id, 256)
+        if self.call_id is not None:
+            _validate_identifier("final output call id", self.call_id, 256)
         object.__setattr__(
             self, "value", require_json_value(self.value, "final output JSON")
         )

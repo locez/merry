@@ -695,6 +695,43 @@ impl HookSubscriptionsRecord {
     }
 }
 
+/// Transport strategy for structured final output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum StructuredOutputModeKind {
+    Auto,
+    Tool,
+    NativeSchema,
+    JsonObject,
+}
+
+impl StructuredOutputModeKind {
+    pub(crate) const fn to_merry(self) -> merry::StructuredOutputMode {
+        match self {
+            Self::Auto => merry::StructuredOutputMode::Auto,
+            Self::Tool => merry::StructuredOutputMode::Tool,
+            Self::NativeSchema => merry::StructuredOutputMode::NativeSchema,
+            Self::JsonObject => merry::StructuredOutputMode::JsonObject,
+        }
+    }
+}
+
+/// Explicit transport, strictness, and fence options for structured final output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct StructuredOutputOptionsRecord {
+    pub mode: StructuredOutputModeKind,
+    pub strict: bool,
+    pub lenient_fence: bool,
+}
+
+impl StructuredOutputOptionsRecord {
+    pub(crate) const fn to_merry(self) -> merry::StructuredOutputConfig {
+        merry::StructuredOutputConfig::new()
+            .with_mode(self.mode.to_merry())
+            .with_strict(self.strict)
+            .with_lenient_fence(self.lenient_fence)
+    }
+}
+
 pub(crate) fn u64_to_usize(field: &str, value: u64) -> Result<usize, MerryFfiError> {
     usize::try_from(value)
         .map_err(|_| error::config_error(format!("{field} exceeds platform usize range: {value}")))

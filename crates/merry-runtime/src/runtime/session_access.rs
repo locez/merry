@@ -138,6 +138,27 @@ impl Runtime {
         Ok(output)
     }
 
+    pub(crate) async fn record_native_final_output(
+        &self,
+        json: String,
+    ) -> Result<(crate::FinalOutput, Vec<RuntimeJournalEvent>), RuntimeError> {
+        let output = {
+            let mut session = self.inner.session.lock().await;
+            session.record_native_final_output(json)?
+        };
+        self.inner.commit_journal_events(&output.1).await;
+        Ok(output)
+    }
+
+    pub(crate) fn resolve_final_output_contract(
+        &self,
+        contract: Option<&crate::FinalOutputContract>,
+    ) -> Result<Option<crate::final_output::ResolvedFinalOutputContract>, RuntimeError> {
+        contract
+            .map(|contract| self.inner.resolve_final_output_contract(contract))
+            .transpose()
+    }
+
     pub(crate) async fn submit_tool_input_validation_failure_with_active_permit(
         &self,
         call: &PendingToolCall,

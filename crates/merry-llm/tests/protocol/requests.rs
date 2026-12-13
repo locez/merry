@@ -342,3 +342,44 @@ fn generation_config_omits_default_auto_tool_choice_and_round_trips_none() {
     let decoded: GenerationConfig = serde_json::from_value(none_json).expect("decode");
     assert_eq!(decoded.tool_choice(), ToolChoice::None);
 }
+
+#[test]
+fn response_format_supports_non_strict_schema_and_json_object_round_trip() {
+    let schema = Schema::try_from(json!({
+        "type": "object",
+        "properties": { "answer": { "type": "string" } }
+    }))
+    .expect("valid schema");
+    let non_strict = ModelResponseFormat::StructuredOutput(
+        ModelStructuredOutputFormat::new("answer_payload", schema)
+            .expect("valid format")
+            .with_strict(false),
+    );
+    let encoded = serde_json::to_value(&non_strict).expect("serialize non-strict");
+    assert_eq!(encoded["strict"], json!(false));
+    let decoded: ModelResponseFormat = serde_json::from_value(encoded).expect("decode non-strict");
+    assert_eq!(decoded, non_strict);
+
+    let json_obj = ModelResponseFormat::JsonObject;
+    let encoded_obj = serde_json::to_value(&json_obj).expect("serialize json_object");
+    assert_eq!(encoded_obj, json!({ "type": "json_object" }));
+    let decoded_obj: ModelResponseFormat =
+        serde_json::from_value(encoded_obj).expect("decode json_object");
+    assert_eq!(decoded_obj, ModelResponseFormat::JsonObject);
+
+    let default_caps = merry_llm::ModelCapabilities::default();
+    assert!(!default_caps.supports_structured_output());
+    assert!(!default_caps.supports_json_object());
+    let caps_json = serde_json::to_value(&default_caps).expect("serialize default caps");
+    assert!(caps_json.get("structured_output").is_none());
+    assert!(caps_json.get("json_object").is_none());
+
+    let enabled_caps = default_caps
+        .with_structured_output(true)
+        .with_json_object(true);
+    let enabled_json = serde_json::to_value(&enabled_caps).expect("serialize enabled caps");
+    let decoded_caps: merry_llm::ModelCapabilities =
+        serde_json::from_value(enabled_json).expect("decode enabled caps");
+    assert!(decoded_caps.supports_structured_output());
+    assert!(decoded_caps.supports_json_object());
+}

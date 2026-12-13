@@ -312,6 +312,9 @@ pub struct ToolSpec {
     description: String,
     /// Provider-neutral JSON schema for tool input.
     input_schema: ToolInputSchema,
+    /// Whether providers that distinguish strict schema enforcement should use strict mode.
+    #[serde(default = "default_tool_strict", skip_serializing_if = "is_true")]
+    strict: bool,
 }
 
 impl ToolSpec {
@@ -326,6 +329,7 @@ impl ToolSpec {
             name,
             description: description.to_owned(),
             input_schema,
+            strict: true,
         })
     }
 
@@ -347,10 +351,36 @@ impl ToolSpec {
         &self.input_schema
     }
 
+    /// Whether strict schema enforcement is requested for this tool.
+    #[must_use]
+    pub const fn strict(&self) -> bool {
+        self.strict
+    }
+
+    /// Returns this specification with an updated strict-schema flag.
+    #[must_use]
+    pub const fn with_strict(mut self, strict: bool) -> Self {
+        self.strict = strict;
+        self
+    }
+
     /// Returns this specification with a validated replacement input schema.
     pub fn with_input_schema(self, input_schema: ToolInputSchema) -> Result<Self, CoreError> {
-        Self::new(self.name, &self.description, input_schema)
+        let strict = self.strict;
+        Self::new(self.name, &self.description, input_schema).map(|spec| spec.with_strict(strict))
     }
+}
+
+const fn default_tool_strict() -> bool {
+    true
+}
+
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires &T signature"
+)]
+const fn is_true(value: &bool) -> bool {
+    *value
 }
 
 #[derive(Deserialize)]
@@ -359,6 +389,8 @@ struct ToolSpecWire {
     name: ToolName,
     description: String,
     input_schema: ToolInputSchema,
+    #[serde(default = "default_tool_strict")]
+    strict: bool,
 }
 
 impl<'de> Deserialize<'de> for ToolSpec {
@@ -367,7 +399,9 @@ impl<'de> Deserialize<'de> for ToolSpec {
         D: Deserializer<'de>,
     {
         let wire = ToolSpecWire::deserialize(deserializer)?;
-        Self::new(wire.name, &wire.description, wire.input_schema).map_err(de::Error::custom)
+        Self::new(wire.name, &wire.description, wire.input_schema)
+            .map(|spec| spec.with_strict(wire.strict))
+            .map_err(de::Error::custom)
     }
 }
 

@@ -12,7 +12,8 @@ use super::{
 };
 use crate::{
     AgentLoopConfig, Runtime, StepInput, agent_loop::TurnEphemeralState,
-    bridge::BridgeToolResultCommand, events::ActiveStepPermit, hooks::bridge::HookDecisionCommand,
+    bridge::BridgeToolResultCommand, events::ActiveStepPermit,
+    final_output::ResolvedFinalOutputContract, hooks::bridge::HookDecisionCommand,
 };
 use merry_llm::GenerationConfig;
 use std::sync::{Arc, atomic::AtomicU64};
@@ -41,6 +42,7 @@ pub(super) struct InteractiveProducer {
     pub(super) loop_token: CancellationToken,
     pub(super) generation_config: GenerationConfig,
     pub(super) config: AgentLoopConfig,
+    pub(super) resolved_final_output: Option<ResolvedFinalOutputContract>,
     pub(super) loop_permit: ActiveStepPermit,
     pub(super) phase_token: Option<CancellationToken>,
     pub(super) interrupted: bool,
@@ -66,6 +68,7 @@ pub(super) struct InteractiveProducerInput {
     pub(super) loop_token: CancellationToken,
     pub(super) generation_config: GenerationConfig,
     pub(super) config: AgentLoopConfig,
+    pub(super) resolved_final_output: Option<ResolvedFinalOutputContract>,
     pub(super) loop_permit: ActiveStepPermit,
 }
 
@@ -85,6 +88,7 @@ impl InteractiveProducer {
             loop_token,
             generation_config,
             config,
+            resolved_final_output,
             loop_permit,
         } = input;
         runtime.update_interactive_generation_config(generation_config.clone());
@@ -109,6 +113,7 @@ impl InteractiveProducer {
             loop_token,
             generation_config,
             config,
+            resolved_final_output,
             loop_permit,
             phase_token: None,
             interrupted: false,

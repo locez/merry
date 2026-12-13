@@ -707,3 +707,23 @@ fn result(call: &ModelToolCall, text: &str) -> ModelToolResult {
         ModelToolResultContent::text(text).expect("valid result"),
     )
 }
+
+#[test]
+fn rejects_json_object_response_format_fail_closed_and_defaults_capabilities_conservatively() {
+    let config = AnthropicProviderConfig::new("sk-ant-test").expect("valid config");
+    assert!(!config.capabilities().supports_structured_output());
+    assert!(!config.capabilities().supports_json_object());
+
+    let request = ModelRequest::new_with_input_and_stable_prefix_and_response_format(
+        ModelName::new("claude-sonnet-4-6").expect("valid model"),
+        vec![message(ModelMessageRole::User, "Return JSON.")],
+        Vec::new(),
+        GenerationConfig::default(),
+        0,
+        Some(merry_llm::ModelResponseFormat::JsonObject),
+    )
+    .expect("valid request");
+    let err = render_anthropic_request(&config, &request)
+        .expect_err("Anthropic must reject JsonObject fail-closed");
+    assert!(err.to_string().contains("json_object"));
+}
