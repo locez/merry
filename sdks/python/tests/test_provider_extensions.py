@@ -2,15 +2,16 @@ from __future__ import annotations
 
 import asyncio
 import json
+import socket
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
 from queue import Queue
-from threading import Thread
 from typing import Literal
 
 import pytest
+from _support import loopback_http_server
 
 import merry
 from merry._json import JsonObject
@@ -89,21 +90,21 @@ def capture_provider_request(
         def log_message(self, format: str, *args: str | int) -> None:
             pass
 
-    with HTTPServer(("127.0.0.1", 0), Handler) as server:
-        worker = Thread(
-            target=server.serve_forever,
-            kwargs={"poll_interval": 0.05},
-            name=f"mock-{protocol}-provider",
-        )
-        worker.start()
-        try:
-            suffix = "" if protocol == "anthropic" else "/v1"
-            yield f"http://127.0.0.1:{server.server_port}{suffix}", captured
-        finally:
-            server.shutdown()
-            worker.join(timeout=10)
-            if worker.is_alive():
-                raise RuntimeError("mock provider server did not stop")
+    with loopback_http_server(Handler, name=f"mock-{protocol}-provider") as port:
+        suffix = "" if protocol == "anthropic" else "/v1"
+        yield f"http://127.0.0.1:{port}{suffix}", captured
+
+
+def test_loopback_mock_server_skips_reverse_dns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail_getfqdn(_name: str = "") -> str:
+        raise AssertionError("loopback HTTP server must not invoke socket.getfqdn()")
+
+    monkeypatch.setattr(socket, "getfqdn", fail_getfqdn)
+    with capture_provider_request("chat_completions") as (base_url, _captured):
+        assert base_url.startswith("http://127.0.0.1:")
+        assert base_url.endswith("/v1")
 
 
 @pytest.mark.parametrize("protocol", ["responses", "chat_completions", "anthropic"])

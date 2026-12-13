@@ -4,13 +4,13 @@ import asyncio
 import json
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from queue import Queue
-from threading import Thread
 from typing import Literal
 
 import pytest
+from _support import loopback_http_server
 from pydantic import BaseModel
 
 import merry
@@ -84,20 +84,8 @@ def capture_model_request(
         def log_message(self, format: str, *args: str | int) -> None:
             pass
 
-    with HTTPServer(("127.0.0.1", 0), Handler) as server:
-        worker = Thread(
-            target=server.serve_forever,
-            kwargs={"poll_interval": 0.05},
-            name="workspace-limits-provider",
-        )
-        worker.start()
-        try:
-            yield f"http://127.0.0.1:{server.server_port}/v1", requests
-        finally:
-            server.shutdown()
-            worker.join(timeout=10)
-            if worker.is_alive():
-                raise RuntimeError("workspace limit fixture did not stop")
+    with loopback_http_server(Handler, name="workspace-limits-provider") as port:
+        yield f"http://127.0.0.1:{port}/v1", requests
 
 
 @pytest.mark.parametrize(

@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from socketserver import TCPServer
+from threading import Thread
 from typing import Protocol, runtime_checkable
 
 import merry
@@ -346,3 +350,37 @@ def compaction_agent(
         compaction_json,
     )
     return merry.Agent._from_native(native_agent), CompactionRecorder(native_recorder)
+
+
+class _LoopbackHTTPServer(HTTPServer):
+    """Loopback HTTPServer that skips `socket.getfqdn()` reverse-DNS lookups."""
+
+    def server_bind(self) -> None:
+        TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = int(port)
+
+
+@contextmanager
+def loopback_http_server(
+    handler_cls: type[BaseHTTPRequestHandler],
+    *,
+    name: str,
+) -> Generator[int]:
+    """Run a loopback HTTP server in a background thread and yield its bound port."""
+
+    with _LoopbackHTTPServer(("127.0.0.1", 0), handler_cls) as server:
+        worker = Thread(
+            target=server.serve_forever,
+            kwargs={"poll_interval": 0.05},
+            name=name,
+        )
+        worker.start()
+        try:
+            yield server.server_port
+        finally:
+            server.shutdown()
+            worker.join(timeout=10)
+            if worker.is_alive():
+                raise RuntimeError(f"{name} server did not stop")

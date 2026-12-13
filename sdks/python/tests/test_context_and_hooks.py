@@ -511,22 +511,23 @@ def test_ephemeral_context_and_hook_merging_and_interactive_isolation() -> None:
             compaction_user_context="anchor-two",
         )
 
-    async def scenario() -> None:
-        merged = await hooks._eval_before_model(
-            BeforeModelStepContext(
-                session_id="py-ephemeral-hooks-1",
-                model_turn=1,
-                max_model_turns=4,
-                session_usage=None,
-                generation=merry.GenerationConfig(),
+    with capture_provider_request("chat_completions") as (base_url, captured):
+
+        async def scenario() -> None:
+            merged = await hooks._eval_before_model(
+                BeforeModelStepContext(
+                    session_id="py-ephemeral-hooks-1",
+                    model_turn=1,
+                    max_model_turns=4,
+                    session_usage=None,
+                    generation=merry.GenerationConfig(),
+                )
             )
-        )
-        assert merged.compaction_user_context == "anchor-one\n\nanchor-two"
-        assert merged.ephemeral_blocks == (
-            PromptBlock("shared", "from-hook-2"),
-            PromptBlock("only_1", "one"),
-        )
-        with capture_provider_request("chat_completions") as (base_url, captured):
+            assert merged.compaction_user_context == "anchor-one\n\nanchor-two"
+            assert merged.ephemeral_blocks == (
+                PromptBlock("shared", "from-hook-2"),
+                PromptBlock("only_1", "one"),
+            )
             agent = merry.Agent(
                 session_id="py-ephemeral-hooks-1",
                 provider=OpenAICompatible(
@@ -582,26 +583,26 @@ def test_ephemeral_context_and_hook_merging_and_interactive_isolation() -> None:
                         ):
                             break
 
-        req_run = captured.get_nowait().body
-        req_i1 = captured.get_nowait().body
-        req_i2 = captured.get_nowait().body
-        assert captured.empty()
+        asyncio.run(asyncio.wait_for(scenario(), timeout=10.0))
 
-        run_msgs = req_run["messages"]
-        assert isinstance(run_msgs, list)
-        run_texts: list[str] = []
-        for message in run_msgs:
-            if isinstance(message, dict):
-                content = message.get("content")
-                if isinstance(content, str):
-                    run_texts.append(content)
-        assert any("<turn_only>\nturn-val\n</turn_only>" in t for t in run_texts)
-        assert any("<shared>\nfrom-hook-2\n</shared>" in t for t in run_texts)
-        assert not any("from-turn" in t or "from-hook-1" in t for t in run_texts)
+    req_run = captured.get_nowait().body
+    req_i1 = captured.get_nowait().body
+    req_i2 = captured.get_nowait().body
+    assert captured.empty()
 
-        i1_str = str(req_i1["messages"])
-        i2_str = str(req_i2["messages"])
-        assert "i1-only" in i1_str
-        assert "i1-only" not in i2_str
+    run_msgs = req_run["messages"]
+    assert isinstance(run_msgs, list)
+    run_texts: list[str] = []
+    for message in run_msgs:
+        if isinstance(message, dict):
+            content = message.get("content")
+            if isinstance(content, str):
+                run_texts.append(content)
+    assert any("<turn_only>\nturn-val\n</turn_only>" in t for t in run_texts)
+    assert any("<shared>\nfrom-hook-2\n</shared>" in t for t in run_texts)
+    assert not any("from-turn" in t or "from-hook-1" in t for t in run_texts)
 
-    asyncio.run(asyncio.wait_for(scenario(), timeout=10.0))
+    i1_str = str(req_i1["messages"])
+    i2_str = str(req_i2["messages"])
+    assert "i1-only" in i1_str
+    assert "i1-only" not in i2_str

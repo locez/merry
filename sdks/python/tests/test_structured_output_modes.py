@@ -4,12 +4,12 @@ import asyncio
 import json
 from collections.abc import Generator
 from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
 from queue import Queue
-from threading import Thread
 from typing import Literal
 
 import pytest
+from _support import loopback_http_server
 from pydantic import BaseModel, ConfigDict, Field
 
 import merry
@@ -98,18 +98,8 @@ def mock_structured_server(
         def log_message(self, format: str, *args: str | int) -> None:
             pass
 
-    with HTTPServer(("127.0.0.1", 0), Handler) as server:
-        worker = Thread(
-            target=server.serve_forever,
-            kwargs={"poll_interval": 0.05},
-            name=f"mock-so-{protocol}",
-        )
-        worker.start()
-        try:
-            yield f"http://127.0.0.1:{server.server_port}/v1", captured
-        finally:
-            server.shutdown()
-            worker.join(timeout=10)
+    with loopback_http_server(Handler, name=f"mock-so-{protocol}") as port:
+        yield f"http://127.0.0.1:{port}/v1", captured
 
 
 def test_native_schema_lenient_fence_and_non_strict_model_end_to_end() -> None:
