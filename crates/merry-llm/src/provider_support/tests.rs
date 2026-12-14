@@ -408,6 +408,10 @@ fn format_transport_error_message_redacts_proxy_url_userinfo_preserving_host() {
 
 #[test]
 fn parses_retry_after_formats_reset_headers_and_429_body_hints() {
+    use super::retry_after::{
+        extract_http_retry_after_at, extract_retry_after_from_json_value_at,
+        parse_reset_duration_hint_at, parse_retry_after_ms, parse_retry_after_value_at,
+    };
     use std::time::{Duration, UNIX_EPOCH};
 
     // 2026-12-14T14:00:00Z
@@ -439,7 +443,8 @@ fn parses_retry_after_formats_reset_headers_and_429_body_hints() {
     );
 
     // Exhausted bucket (`remaining == 0`) wins over non-exhausted bucket.
-    let from_headers = extract_retry_after_from_headers_and_body_at(
+    let from_headers = extract_http_retry_after_at(
+        429,
         [
             ("anthropic-ratelimit-requests-remaining", "50"),
             ("anthropic-ratelimit-requests-reset", "2026-12-14T14:01:00Z"),
@@ -452,14 +457,16 @@ fn parses_retry_after_formats_reset_headers_and_429_body_hints() {
     assert_eq!(from_headers, Some(Duration::from_secs(1201)));
 
     // Falls back to 429 JSON body when headers omit reset hints.
-    let from_body_epoch = extract_retry_after_from_headers_and_body_at(
+    let from_body_epoch = extract_http_retry_after_at(
+        429,
         std::iter::empty(),
         br#"{"error":{"code":"usage_limit_reached","resets_at":1797257400}}"#,
         now,
     );
     assert_eq!(from_body_epoch, Some(Duration::from_secs(601)));
 
-    let from_body_rel = extract_retry_after_from_headers_and_body_at(
+    let from_body_rel = extract_http_retry_after_at(
+        429,
         std::iter::empty(),
         br#"{"detail":{"resets_in_seconds":420}}"#,
         now,
@@ -467,7 +474,8 @@ fn parses_retry_after_formats_reset_headers_and_429_body_hints() {
     assert_eq!(from_body_rel, Some(Duration::from_secs(420)));
 
     // Unexhausted bucket (`remaining > 0`) must NOT shadow 429 JSON body `resets_at`.
-    let body_beats_unexhausted = extract_retry_after_from_headers_and_body_at(
+    let body_beats_unexhausted = extract_http_retry_after_at(
+        429,
         [
             ("x-ratelimit-remaining-requests", "100"),
             ("x-ratelimit-reset-requests", "1s"),
@@ -478,7 +486,8 @@ fn parses_retry_after_formats_reset_headers_and_429_body_hints() {
     assert_eq!(body_beats_unexhausted, Some(Duration::from_secs(10_801)));
 
     // Negative remaining (e.g. -1) is treated as exhausted.
-    let negative_remaining = extract_retry_after_from_headers_and_body_at(
+    let negative_remaining = extract_http_retry_after_at(
+        429,
         [
             ("x-ratelimit-remaining-tokens", "-1"),
             ("x-ratelimit-reset-tokens", "90s"),
@@ -488,19 +497,21 @@ fn parses_retry_after_formats_reset_headers_and_429_body_hints() {
     );
     assert_eq!(negative_remaining, Some(Duration::from_secs(90)));
 
-    // Non-429 headers-only helper ignores routine ratelimit reset headers.
+    // Non-429 responses ignore routine ratelimit reset headers but keep Retry-After.
     assert_eq!(
-        extract_retry_after_from_headers_only_at(
+        extract_http_retry_after_at(
+            503,
             [
                 ("anthropic-ratelimit-tokens-remaining", "0"),
                 ("anthropic-ratelimit-tokens-reset", "2026-12-14T14:20:00Z"),
             ],
+            br#"{"error":{"resets_in_seconds":900}}"#,
             now,
         ),
         None
     );
     assert_eq!(
-        extract_retry_after_from_headers_only_at([("Retry-After", "5")], now),
+        extract_http_retry_after_at(503, [("Retry-After", "5")], b"", now),
         Some(Duration::from_secs(5))
     );
 

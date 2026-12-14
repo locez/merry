@@ -475,17 +475,17 @@ wait_on_quota_exhausted = true
     // When config omits `[providers.retry]`, live TUI preferences must fall back
     // to `coding_agent_default()` (enabled = true), never `ModelRetryPolicy::disabled()`.
     let mut prefs = TuiPreferences::default();
-    let default_live = effective_retry_policy_with_preferences(None, &prefs);
+    let default_live = effective_retry_policy_with_preferences(None, Some(&prefs));
     assert!(default_live.can_retry());
     assert!(!default_live.quota_wait_enabled());
 
     prefs.wait_on_quota_exhausted = Some(true);
-    let quota_enabled_live = effective_retry_policy_with_preferences(None, &prefs);
+    let quota_enabled_live = effective_retry_policy_with_preferences(None, Some(&prefs));
     assert!(quota_enabled_live.can_retry());
     assert!(quota_enabled_live.quota_wait_enabled());
 
     // TUI `Some(false)` overrides config `wait_on_quota_exhausted = true`.
     prefs.wait_on_quota_exhausted = Some(false);
-    let overridden = effective_retry_policy_with_preferences(Some(parsed), &prefs);
+    let overridden = effective_retry_policy_with_preferences(Some(parsed), Some(&prefs));
     assert!(!overridden.quota_wait_enabled());
 }

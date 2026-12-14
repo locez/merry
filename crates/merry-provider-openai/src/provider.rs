@@ -18,9 +18,8 @@ use merry_llm::{
     provider_support::{
         self, AsyncByteChunkSource, MAX_PROVIDER_ERROR_BODY_BYTES, ProviderErrorDetails,
         SseEventStreamBuffer, SseLineParser, bounded_provider_metadata, classify_http_status_code,
-        extract_retry_after_from_headers_and_body, extract_retry_after_from_headers_only,
-        format_http_error_message, format_transport_error_message, model_event_category,
-        read_bounded_prefix, validate_required_config_text,
+        extract_http_retry_after, format_http_error_message, format_transport_error_message,
+        model_event_category, read_bounded_prefix, validate_required_config_text,
     },
 };
 use std::{
@@ -643,20 +642,13 @@ async fn read_status_error_payload(
         tracing::debug!("openai stream setup cancelled");
         return Err(ModelError::Cancelled);
     };
-    let retry_after = if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        extract_retry_after_from_headers_and_body(
-            retry_headers
-                .iter()
-                .map(|(name, value)| (name.as_str(), value.as_str())),
-            &body,
-        )
-    } else {
-        extract_retry_after_from_headers_only(
-            retry_headers
-                .iter()
-                .map(|(name, value)| (name.as_str(), value.as_str())),
-        )
-    };
+    let retry_after = extract_http_retry_after(
+        status.as_u16(),
+        retry_headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str())),
+        &body,
+    );
     let details = extract_openai_error_details(&body);
     Ok(ParsedHttpErrorPayload {
         status,

@@ -220,16 +220,7 @@ pub(crate) fn format_retry_countdown(remaining: Duration) -> String {
     } else {
         remaining.as_secs()
     };
-    let hours = total_seconds / 3600;
-    let minutes = (total_seconds % 3600) / 60;
-    let seconds = total_seconds % 60;
-    if hours > 0 {
-        format!("{hours}h {minutes:02}m {seconds:02}s")
-    } else if minutes > 0 {
-        format!("{minutes}m {seconds:02}s")
-    } else {
-        format!("{seconds}s")
-    }
+    format_elapsed(Duration::from_secs(total_seconds))
 }
 
 fn retry_reason_label(error_kind: &str) -> &str {

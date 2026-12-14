@@ -216,24 +216,8 @@ fn append_model_retry_policy(
         &retry_policy.max_elapsed().as_nanos().to_string(),
     );
     append_hash_field(material, "retry-jitter", on_or_off(retry_policy.jitter()));
-    let quota_wait = retry_policy.quota_wait();
-    if quota_wait.enabled() {
+    if retry_policy.quota_wait_enabled() {
         append_hash_field(material, "retry-quota-wait", "on");
-        append_hash_field(
-            material,
-            "retry-quota-wait-initial-delay-nanos",
-            &quota_wait.initial_delay().as_nanos().to_string(),
-        );
-        append_hash_field(
-            material,
-            "retry-quota-wait-max-delay-nanos",
-            &quota_wait.max_delay().as_nanos().to_string(),
-        );
-        append_hash_field(
-            material,
-            "retry-quota-wait-max-elapsed-nanos",
-            &quota_wait.max_elapsed().as_nanos().to_string(),
-        );
     }
 }
 

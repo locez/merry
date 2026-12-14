@@ -105,7 +105,10 @@ pub fn resolve_runtime_selection(
         .transpose()
         .map_err(|error| map_usage_error(error.to_string()))?
         .flatten();
-    let retry_policy = retry_policy_with_preferences(configured_retry_policy, preferences);
+    let retry_policy = Some(effective_retry_policy_with_preferences(
+        configured_retry_policy,
+        preferences,
+    ));
     let denied_secret_paths = env_provider.denied_secret_paths();
     let siwc_pool = SiwcStorePool::new();
 
@@ -372,35 +375,20 @@ pub fn resolve_runtime_selection(
     })
 }
 
-/// Applies optional TUI retry preferences on top of the configured retry policy.
-///
-/// Returns `None` when neither `config.toml` nor preferences override the
-/// runtime's default coding-agent retry policy.
-#[must_use]
-pub fn retry_policy_with_preferences(
-    configured: Option<merry::providers::ModelRetryPolicy>,
-    preferences: Option<&TuiPreferences>,
-) -> Option<merry::providers::ModelRetryPolicy> {
-    match preferences.and_then(|prefs| prefs.wait_on_quota_exhausted) {
-        Some(wait_on_quota) => Some(
-            configured
-                .unwrap_or_else(merry::providers::ModelRetryPolicy::coding_agent_default)
-                .with_quota_wait_enabled(wait_on_quota),
-        ),
-        None => configured,
-    }
-}
-
-/// Resolves the concrete retry policy for live interactive updates, always
-/// falling back to [`merry::providers::ModelRetryPolicy::coding_agent_default`]
-/// rather than a disabled policy when `config.toml` omits `[providers.retry]`.
+/// Resolves the concrete retry policy for a configured profile and optional TUI
+/// preferences, always falling back to
+/// [`merry::providers::ModelRetryPolicy::coding_agent_default`] rather than a
+/// disabled policy when `config.toml` omits `[providers.retry]`.
 #[must_use]
 pub fn effective_retry_policy_with_preferences(
     configured: Option<merry::providers::ModelRetryPolicy>,
-    preferences: &TuiPreferences,
+    preferences: Option<&TuiPreferences>,
 ) -> merry::providers::ModelRetryPolicy {
-    retry_policy_with_preferences(configured, Some(preferences))
-        .unwrap_or_else(merry::providers::ModelRetryPolicy::coding_agent_default)
+    let base = configured.unwrap_or_else(merry::providers::ModelRetryPolicy::coding_agent_default);
+    match preferences.and_then(|prefs| prefs.wait_on_quota_exhausted) {
+        Some(wait_on_quota) => base.with_quota_wait_enabled(wait_on_quota),
+        None => base,
+    }
 }
 
 fn select_provider_alias(

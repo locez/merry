@@ -11,8 +11,7 @@ use merry_llm::{
     provider_support::{
         self, AsyncByteChunkSource, MAX_PROVIDER_ERROR_BODY_BYTES, PROVIDER_USER_AGENT,
         SseEventStreamBuffer, SseLineParser, bounded_provider_metadata, classify_http_status_code,
-        extract_json_error_details, extract_retry_after_from_headers_and_body,
-        extract_retry_after_from_headers_only, format_http_error_message,
+        extract_http_retry_after, extract_json_error_details, format_http_error_message,
         format_transport_error_message, read_bounded_prefix,
     },
 };
@@ -487,20 +486,13 @@ async fn map_status_error(
     else {
         return ModelError::Cancelled;
     };
-    let retry_after = if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        extract_retry_after_from_headers_and_body(
-            retry_headers
-                .iter()
-                .map(|(name, value)| (name.as_str(), value.as_str())),
-            &body,
-        )
-    } else {
-        extract_retry_after_from_headers_only(
-            retry_headers
-                .iter()
-                .map(|(name, value)| (name.as_str(), value.as_str())),
-        )
-    };
+    let retry_after = extract_http_retry_after(
+        status.as_u16(),
+        retry_headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str())),
+        &body,
+    );
     let details = extract_json_error_details(&body);
     let kind = refine_anthropic_http_error_kind(default_kind, details.as_ref());
     tracing::warn!(

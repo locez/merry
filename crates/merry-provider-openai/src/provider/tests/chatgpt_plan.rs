@@ -276,9 +276,7 @@ fn openai_429_insufficient_quota_refines_to_quota_exceeded_and_extracts_reset_hi
     let details = extract_openai_error_details(body);
     let (kind, _) = refine_http_error(ProviderErrorKind::RateLimited, details, false);
     assert_eq!(kind, ProviderErrorKind::QuotaExceeded);
-    let retry_after = merry_llm::provider_support::extract_retry_after_from_headers_and_body(
-        std::iter::empty(),
-        body,
-    );
+    let retry_after =
+        merry_llm::provider_support::extract_http_retry_after(429, std::iter::empty(), body);
     assert_eq!(retry_after, Some(std::time::Duration::from_secs(900)));
 }

@@ -49,7 +49,7 @@ pub fn parse_retry_after_seconds(value: &str) -> Option<Duration> {
 
 /// Deterministic variant of [`parse_retry_after_seconds`] evaluated against `now`.
 #[must_use]
-pub fn parse_retry_after_value_at(value: &str, now: SystemTime) -> Option<Duration> {
+pub(super) fn parse_retry_after_value_at(value: &str, now: SystemTime) -> Option<Duration> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return None;
@@ -65,7 +65,7 @@ pub fn parse_retry_after_value_at(value: &str, now: SystemTime) -> Option<Durati
 
 /// Parses a `retry-after-ms` header value in milliseconds.
 #[must_use]
-pub fn parse_retry_after_ms(value: &str) -> Option<Duration> {
+pub(super) fn parse_retry_after_ms(value: &str) -> Option<Duration> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return None;
@@ -74,11 +74,7 @@ pub fn parse_retry_after_ms(value: &str) -> Option<Duration> {
         return Some(clamp_duration(Duration::from_millis(millis)));
     }
     let float_ms = trimmed.parse::<f64>().ok()?;
-    if !float_ms.is_finite() || float_ms < 0.0 {
-        return None;
-    }
-    let millis = float_ms.ceil().min(u64::MAX as f64) as u64;
-    Some(clamp_duration(Duration::from_millis(millis)))
+    parse_non_negative_f64_millis(float_ms, 1.0).map(clamp_duration)
 }
 
 /// Parses a reset-time hint from rate-limit headers or JSON fields:
@@ -86,7 +82,7 @@ pub fn parse_retry_after_ms(value: &str) -> Option<Duration> {
 /// HTTP-dates, Unix epoch timestamps (seconds or milliseconds), or relative
 /// seconds.
 #[must_use]
-pub fn parse_reset_duration_hint_at(value: &str, now: SystemTime) -> Option<Duration> {
+pub(super) fn parse_reset_duration_hint_at(value: &str, now: SystemTime) -> Option<Duration> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return None;
@@ -106,43 +102,28 @@ pub fn parse_reset_duration_hint_at(value: &str, now: SystemTime) -> Option<Dura
     parse_non_negative_fractional_seconds(trimmed).map(clamp_duration)
 }
 
-/// Extracts a retry delay from standard `Retry-After` / `retry-after-ms` HTTP
-/// headers only. Use this for non-429 error statuses (such as `503` or `408`)
-/// so routine rate-limit window reset headers do not delay transient retries.
+/// Extracts a retry/reset delay from an HTTP error response.
+///
+/// Standard `retry-after-ms` and `Retry-After` headers apply to every status
+/// code. Rate-limit reset headers and JSON body reset hints are inspected only
+/// on HTTP `429`, so routine window headers on `5xx`/`408` responses do not
+/// delay transient retries.
 #[must_use]
-pub fn extract_retry_after_from_headers_only<'a, I>(headers: I) -> Option<Duration>
-where
-    I: IntoIterator<Item = (&'a str, &'a str)>,
-{
-    extract_retry_after_from_headers_only_at(headers, SystemTime::now())
-}
-
-/// Deterministic variant of [`extract_retry_after_from_headers_only`].
-#[must_use]
-pub fn extract_retry_after_from_headers_only_at<'a, I>(
+pub fn extract_http_retry_after<'a, I>(
+    status_code: u16,
     headers: I,
-    now: SystemTime,
+    body: &[u8],
 ) -> Option<Duration>
 where
     I: IntoIterator<Item = (&'a str, &'a str)>,
 {
-    let collected: Vec<(&'a str, &'a str)> = headers.into_iter().collect();
-    extract_standard_retry_after_headers(&collected, now)
+    extract_http_retry_after_at(status_code, headers, body, SystemTime::now())
 }
 
-/// Extracts a retry/reset delay from HTTP 429 response headers and an optional
-/// JSON error body.
+/// Deterministic variant of [`extract_http_retry_after`].
 #[must_use]
-pub fn extract_retry_after_from_headers_and_body<'a, I>(headers: I, body: &[u8]) -> Option<Duration>
-where
-    I: IntoIterator<Item = (&'a str, &'a str)>,
-{
-    extract_retry_after_from_headers_and_body_at(headers, body, SystemTime::now())
-}
-
-/// Deterministic variant of [`extract_retry_after_from_headers_and_body`].
-#[must_use]
-pub fn extract_retry_after_from_headers_and_body_at<'a, I>(
+pub(super) fn extract_http_retry_after_at<'a, I>(
+    status_code: u16,
     headers: I,
     body: &[u8],
     now: SystemTime,
@@ -151,27 +132,32 @@ where
     I: IntoIterator<Item = (&'a str, &'a str)>,
 {
     let collected: Vec<(&'a str, &'a str)> = headers.into_iter().collect();
-    if let Some(delay) = extract_standard_retry_after_headers(&collected, now) {
+    if let Some(ms_value) = find_header(&collected, "retry-after-ms")
+        && let Some(delay) = parse_retry_after_ms(ms_value)
+    {
         return Some(delay);
     }
-
-    let find_header = |target: &str| -> Option<&'a str> {
-        collected
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(target))
-            .map(|(_, value)| *value)
-    };
+    if let Some(retry_after) = find_header(&collected, "retry-after")
+        && let Some(delay) = parse_retry_after_value_at(retry_after, now)
+    {
+        return Some(delay);
+    }
+    if status_code != 429 {
+        return None;
+    }
 
     let mut exhausted_reset: Option<Duration> = None;
     let mut missing_remaining_reset: Option<Duration> = None;
     for (remaining_name, reset_name) in PAIRED_RESET_HEADERS {
-        let Some(reset_raw) = find_header(reset_name) else {
+        let Some(reset_raw) = find_header(&collected, reset_name) else {
             continue;
         };
         let Some(reset_delay) = parse_reset_duration_hint_at(reset_raw, now) else {
             continue;
         };
-        match find_header(remaining_name).and_then(|value| value.trim().parse::<i64>().ok()) {
+        match find_header(&collected, remaining_name)
+            .and_then(|value| value.trim().parse::<i64>().ok())
+        {
             Some(remaining) if remaining <= 0 => {
                 exhausted_reset =
                     Some(exhausted_reset.map_or(reset_delay, |cur| cur.max(reset_delay)));
@@ -191,7 +177,7 @@ where
 
     let mut standalone_reset: Option<Duration> = None;
     for reset_name in STANDALONE_RESET_HEADERS {
-        if let Some(reset_raw) = find_header(reset_name)
+        if let Some(reset_raw) = find_header(&collected, reset_name)
             && let Some(delay) = parse_reset_duration_hint_at(reset_raw, now)
         {
             standalone_reset = Some(standalone_reset.map_or(delay, |cur| cur.max(delay)));
@@ -211,27 +197,11 @@ where
     missing_remaining_reset
 }
 
-fn extract_standard_retry_after_headers(
-    headers: &[(&str, &str)],
-    now: SystemTime,
-) -> Option<Duration> {
-    let find_header = |target: &str| -> Option<&str> {
-        headers
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(target))
-            .map(|(_, value)| *value)
-    };
-    if let Some(ms_value) = find_header("retry-after-ms")
-        && let Some(delay) = parse_retry_after_ms(ms_value)
-    {
-        return Some(delay);
-    }
-    if let Some(retry_after) = find_header("retry-after")
-        && let Some(delay) = parse_retry_after_value_at(retry_after, now)
-    {
-        return Some(delay);
-    }
-    None
+fn find_header<'a>(headers: &[(&'a str, &'a str)], target: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(target))
+        .map(|(_, value)| *value)
 }
 
 /// Extracts a retry/reset delay hint from a parsed JSON error payload (HTTP body
@@ -243,7 +213,10 @@ pub fn extract_retry_after_from_json_value(value: &Value) -> Option<Duration> {
 
 /// Deterministic variant of [`extract_retry_after_from_json_value`].
 #[must_use]
-pub fn extract_retry_after_from_json_value_at(value: &Value, now: SystemTime) -> Option<Duration> {
+pub(super) fn extract_retry_after_from_json_value_at(
+    value: &Value,
+    now: SystemTime,
+) -> Option<Duration> {
     let candidates = [value.get("error"), value.get("detail"), Some(value)];
     for candidate in candidates.into_iter().flatten() {
         let Some(object) = candidate.as_object() else {
@@ -279,12 +252,7 @@ fn parse_relative_json_delay(field: &Value, now: SystemTime) -> Option<Duration>
             if let Some(secs) = number.as_u64() {
                 Some(Duration::from_secs(secs))
             } else {
-                let secs = number.as_f64()?;
-                if !secs.is_finite() || secs < 0.0 {
-                    return None;
-                }
-                let millis = (secs * 1000.0).ceil().min(u64::MAX as f64) as u64;
-                Some(Duration::from_millis(millis))
+                parse_non_negative_f64_millis(number.as_f64()?, 1000.0)
             }
         }
         Value::String(text) => parse_reset_duration_hint_at(text, now),
@@ -346,11 +314,14 @@ fn parse_non_negative_fractional_seconds(text: &str) -> Option<Duration> {
     if !text.contains('.') {
         return None;
     }
-    let secs = text.parse::<f64>().ok()?;
-    if !secs.is_finite() || secs < 0.0 {
+    parse_non_negative_f64_millis(text.parse::<f64>().ok()?, 1000.0)
+}
+
+fn parse_non_negative_f64_millis(value: f64, scale_ms: f64) -> Option<Duration> {
+    if !value.is_finite() || value < 0.0 {
         return None;
     }
-    let millis = (secs * 1000.0).ceil().min(u64::MAX as f64) as u64;
+    let millis = (value * scale_ms).ceil().min(u64::MAX as f64) as u64;
     Some(Duration::from_millis(millis))
 }
 

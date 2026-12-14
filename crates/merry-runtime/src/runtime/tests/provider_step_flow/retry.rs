@@ -457,7 +457,6 @@ async fn permission_review_retries_transient_error_but_fails_fast_on_quota_excee
         },
     };
     use merry_core::{PendingToolCall, ToolCallArguments, ToolCallId, ToolName};
-    use merry_llm::QuotaWaitPolicy;
     use tokio_util::sync::CancellationToken;
 
     let retry_policy = ModelRetryPolicy::new(
@@ -469,15 +468,7 @@ async fn permission_review_retries_transient_error_but_fails_fast_on_quota_excee
         false,
     )
     .expect("valid policy")
-    .with_quota_wait(
-        QuotaWaitPolicy::new(
-            true,
-            std::time::Duration::from_millis(1),
-            std::time::Duration::from_millis(1),
-            std::time::Duration::from_secs(5),
-        )
-        .expect("valid quota wait"),
-    );
+    .with_quota_wait_enabled(true);
 
     let approve_json = r#"{"schema_version":"permission_review.v1","decision":"approve","risk":"low","user_authorization":"medium","rationale":"safe read"}"#;
     let transient_provider = RecordingModelProvider::with_script(vec![
@@ -556,10 +547,9 @@ async fn permission_review_retries_transient_error_but_fails_fast_on_quota_excee
     assert_eq!(quota_provider.recorded_requests().len(), 1);
 }
 
-#[tokio::test(flavor = "current_thread")]
+#[tokio::test(start_paused = true)]
 async fn auto_compaction_forwards_quota_wait_retry_events_and_resumes_turn() {
     use crate::{CitationCompactionPolicy, CompactionConfig, RuntimeModelRole};
-    use merry_llm::QuotaWaitPolicy;
 
     let valid_summary = "## Task State\n- Completed initial setup and confirmed workspace layout [turn 1].\n\n## Verified Facts\n- Confirmed test harness behavior and retained constraints [turn 2].";
     let primary = RecordingModelProvider::with_script(vec![ScriptedModelProviderResponse::Stream(
@@ -572,22 +562,14 @@ async fn auto_compaction_forwards_quota_wait_retry_events_and_resumes_turn() {
         ScriptedModelProviderResponse::SetupError(ModelError::provider_with_retry_after(
             ProviderErrorKind::QuotaExceeded,
             "quota exhausted during compaction",
-            Some(std::time::Duration::from_millis(1)),
+            Some(std::time::Duration::from_secs(5)),
         )),
         ScriptedModelProviderResponse::Stream(vec![Ok(completed_event_with(
             vec![ModelOutput::text(valid_summary)],
             FinishReason::Stop,
         ))]),
     ]);
-    let retry_policy = ModelRetryPolicy::disabled().with_quota_wait(
-        QuotaWaitPolicy::new(
-            true,
-            std::time::Duration::from_millis(1),
-            std::time::Duration::from_millis(1),
-            std::time::Duration::from_secs(5),
-        )
-        .expect("valid quota wait"),
-    );
+    let retry_policy = ModelRetryPolicy::disabled().with_quota_wait_enabled(true);
     let compaction = CompactionConfig::enabled(
         CitationCompactionPolicy::new(None, None, 1).expect("valid retention"),
     );

@@ -18,9 +18,8 @@ pub use merry_llm::{
     ModelModalities, ModelName, ModelOutput, ModelProvider, ModelProviderFuture, ModelRequest,
     ModelResponse, ModelRetryPolicy, ModelRetryPolicyError, ModelStatus, ModelStreamContext,
     ModelToolCall, ModelToolCallId, ProviderExtraBody, ProviderExtraBodyError, ProviderHeaders,
-    ProviderHeadersError, ProviderTierSpec, ProxyUrl, ProxyUrlError, QuotaWaitPolicy,
-    ReasoningCapability, ReasoningEffort, TokenCostMicros, ToolArguments,
-    bundled_model_context_window,
+    ProviderHeadersError, ProviderTierSpec, ProxyUrl, ProxyUrlError, ReasoningCapability,
+    ReasoningEffort, TokenCostMicros, ToolArguments, bundled_model_context_window,
 };
 #[cfg(feature = "anthropic")]
 pub use merry_provider_anthropic::{

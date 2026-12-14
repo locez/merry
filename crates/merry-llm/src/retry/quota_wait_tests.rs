@@ -1,6 +1,5 @@
 use super::{
-    ModelRetryEvent, ModelRetryPolicy, QuotaWaitPolicy, RetryModelStreamContext,
-    RetryingModelProvider,
+    ModelRetryEvent, ModelRetryPolicy, RetryModelStreamContext, RetryingModelProvider,
     tests::{AttemptScriptProvider, completed, request},
 };
 use crate::{
@@ -12,6 +11,22 @@ use merry_core::ToolName;
 use std::{sync::Arc, time::Duration};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+
+fn test_policy(
+    max_attempts: usize,
+    max_delay_secs: u64,
+    max_elapsed_secs: u64,
+) -> ModelRetryPolicy {
+    ModelRetryPolicy::new(
+        true,
+        max_attempts,
+        Duration::from_secs(1),
+        Duration::from_secs(max_delay_secs),
+        Duration::from_secs(max_elapsed_secs),
+        false,
+    )
+    .expect("valid policy")
+}
 
 async fn run_retrying(
     inner: AttemptScriptProvider,
@@ -55,15 +70,7 @@ async fn premature_eof_after_streamed_tool_call_retries_and_recovers() {
         ],
         vec![Ok(ModelEvent::Started), Ok(completed("recovered"))],
     ]);
-    let policy = ModelRetryPolicy::new(
-        true,
-        3,
-        Duration::from_secs(1),
-        Duration::from_secs(10),
-        Duration::from_secs(60),
-        false,
-    )
-    .expect("valid policy");
+    let policy = test_policy(3, 10, 60);
 
     let (events, retry_events) =
         run_retrying(inner.clone(), policy, CancellationToken::new()).await;
@@ -94,16 +101,7 @@ async fn quota_wait_enabled_honors_long_server_retry_after_and_resumes() {
         ))],
         vec![Ok(completed("resumed after 15m wait"))],
     ]);
-    let policy = ModelRetryPolicy::new(
-        true,
-        3,
-        Duration::from_secs(1),
-        Duration::from_secs(120),
-        Duration::from_secs(300),
-        false,
-    )
-    .expect("valid policy")
-    .with_quota_wait_enabled(true);
+    let policy = test_policy(3, 120, 300).with_quota_wait_enabled(true);
 
     let (events, retry_events) =
         run_retrying(inner.clone(), policy, CancellationToken::new()).await;
@@ -147,16 +145,7 @@ async fn quota_wait_without_server_hint_uses_slow_backoff_and_resets_transient_b
         ))],
         vec![Ok(completed("recovered"))],
     ]);
-    let policy = ModelRetryPolicy::new(
-        true,
-        2,
-        Duration::from_secs(1),
-        Duration::from_secs(10),
-        Duration::from_secs(30),
-        false,
-    )
-    .expect("valid policy")
-    .with_quota_wait_enabled(true);
+    let policy = test_policy(2, 10, 30).with_quota_wait_enabled(true);
 
     let (events, retry_events) =
         run_retrying(inner.clone(), policy, CancellationToken::new()).await;
@@ -205,16 +194,7 @@ async fn quota_wait_guards_against_zero_and_repeated_tiny_retry_after_spin() {
         ))],
         vec![Ok(completed("recovered from zero"))],
     ]);
-    let policy = ModelRetryPolicy::new(
-        true,
-        2,
-        Duration::from_secs(1),
-        Duration::from_secs(10),
-        Duration::from_secs(30),
-        false,
-    )
-    .expect("valid policy")
-    .with_quota_wait_enabled(true);
+    let policy = test_policy(2, 10, 30).with_quota_wait_enabled(true);
 
     let (_, zero_events) = run_retrying(zero_inner, policy, CancellationToken::new()).await;
     let zero_delays: Vec<Duration> = zero_events
@@ -273,23 +253,15 @@ async fn quota_wait_works_when_regular_retries_disabled_and_exhausts_at_max_elap
         vec![Err(ModelError::provider_with_retry_after(
             ProviderErrorKind::QuotaExceeded,
             "quota 1",
-            Some(Duration::from_secs(120)),
+            Some(Duration::from_secs(14_400)),
         ))],
         vec![Err(ModelError::provider_with_retry_after(
             ProviderErrorKind::QuotaExceeded,
             "quota 2",
-            Some(Duration::from_secs(120)),
+            Some(Duration::from_secs(14_400)),
         ))],
     ]);
-    let policy = ModelRetryPolicy::disabled().with_quota_wait(
-        QuotaWaitPolicy::new(
-            true,
-            Duration::from_secs(60),
-            Duration::from_secs(120),
-            Duration::from_secs(180),
-        )
-        .expect("valid quota wait"),
-    );
+    let policy = ModelRetryPolicy::disabled().with_quota_wait_enabled(true);
     assert!(policy.needs_retry_wrapper());
     assert!(!policy.can_retry());
 
@@ -364,15 +336,7 @@ async fn full_retry_event_channel_unblocks_immediately_on_cancel_or_stream_drop(
             ))],
             vec![Ok(completed("unreachable"))],
         ]);
-        let policy = ModelRetryPolicy::new(
-            true,
-            3,
-            Duration::from_secs(1),
-            Duration::from_secs(10),
-            Duration::from_secs(60),
-            false,
-        )
-        .expect("valid policy");
+        let policy = test_policy(3, 10, 60);
         let token = CancellationToken::new();
         let retrying = RetryingModelProvider::new(Arc::new(inner), policy);
         // Capacity 1 fills immediately on AttemptStarted, blocking RetryScheduled send.
@@ -433,15 +397,7 @@ async fn long_rate_limit_enters_quota_wait_only_when_enabled() {
             vec![Ok(completed("recovered"))],
         ])
     };
-    let base = ModelRetryPolicy::new(
-        true,
-        2,
-        Duration::from_secs(1),
-        Duration::from_secs(120),
-        Duration::from_secs(300),
-        false,
-    )
-    .expect("valid policy");
+    let base = test_policy(2, 120, 300);
 
     let (_, events_on) = run_retrying(
         make_inner(),
