@@ -779,3 +779,182 @@ fn prepare_launch_never_creates_directories_and_skips_missing_baseline_paths() {
         "prepare_launch must never pre-create missing product directories"
     );
 }
+
+#[test]
+fn read_only_workspace_filters_overlapping_write_grants_and_landlock_parent_suggestions() {
+    let temp = tempfile::tempdir_in(fixture_root()).expect("fixture root");
+    let root = resolve_host_path(temp.path());
+    let home = root.join("home");
+    let workspace = root.join("workspace");
+    let git_dir = workspace.join(".git");
+    let private_dir = workspace.join("providers");
+    let private_rw_file = private_dir.join("secret.key");
+    let private_ro_file = private_dir.join("read-only.key");
+    let outside = root.join("outside");
+    let memory = root.join("memory");
+    for dir in [&home, &workspace, &git_dir, &private_dir, &outside, &memory] {
+        fs::create_dir_all(dir).expect("create test dir");
+    }
+    fs::write(&private_rw_file, "secret\n").expect("seed private rw file");
+    fs::write(&private_ro_file, "secret\n").expect("seed private ro file");
+
+    let environment =
+        WorkspaceProcessEnvironment::new("/usr/bin", &home, "/tmp").expect("environment");
+    let rules = [
+        PathAccessRule::new(
+            workspace.clone(),
+            PathAccess::ReadWrite,
+            PathAccessRuleSource::PermissionReview,
+        ),
+        PathAccessRule::new(
+            git_dir.clone(),
+            PathAccess::ReadWrite,
+            PathAccessRuleSource::PermissionReview,
+        ),
+        PathAccessRule::new(
+            root.clone(),
+            PathAccess::ReadWrite,
+            PathAccessRuleSource::PermissionReview,
+        ),
+        PathAccessRule::new(
+            workspace.clone(),
+            PathAccess::ReadWrite,
+            PathAccessRuleSource::WorkspacePermissions,
+        ),
+        PathAccessRule::new(
+            root.clone(),
+            PathAccess::ReadWrite,
+            PathAccessRuleSource::WorkspacePermissions,
+        ),
+        PathAccessRule::new(
+            root.clone(),
+            PathAccess::ReadWrite,
+            PathAccessRuleSource::TrustedGlobalConfig,
+        ),
+        PathAccessRule::new(
+            workspace.clone(),
+            PathAccess::ReadWrite,
+            PathAccessRuleSource::TrustedGlobalConfig,
+        ),
+        PathAccessRule::new(
+            private_dir,
+            PathAccess::Deny,
+            PathAccessRuleSource::ProductPrivate,
+        ),
+        PathAccessRule::new(
+            private_rw_file.clone(),
+            PathAccess::ReadWrite,
+            PathAccessRuleSource::PermissionReview,
+        ),
+        PathAccessRule::new(
+            private_ro_file.clone(),
+            PathAccess::ReadOnly,
+            PathAccessRuleSource::PermissionReview,
+        ),
+        PathAccessRule::new(
+            outside.clone(),
+            PathAccess::ReadWrite,
+            PathAccessRuleSource::PermissionReview,
+        ),
+        PathAccessRule::new(
+            memory.clone(),
+            PathAccess::ReadWrite,
+            PathAccessRuleSource::DurableMemory,
+        ),
+    ];
+
+    let launch = prepare_launch(
+        &sample_intent(),
+        &workspace,
+        &environment,
+        false,
+        &rules,
+        &[],
+        false,
+    )
+    .expect("read-only launch should filter overlapping write grants");
+
+    assert!(contains_path(
+        launch.read_only(),
+        workspace.to_str().expect("utf-8 workspace")
+    ));
+    for forbidden in [&workspace, &git_dir, &root, &private_rw_file] {
+        assert!(
+            !contains_path(launch.read_write(), forbidden.to_str().expect("utf-8")),
+            "read-only workspace launch must not grant rw to `{}`",
+            forbidden.display()
+        );
+    }
+    for allowed in [&outside, &memory] {
+        assert!(
+            contains_path(launch.read_write(), allowed.to_str().expect("utf-8")),
+            "disjoint external path `{}` must stay writable",
+            allowed.display()
+        );
+    }
+
+    let profile = super::seatbelt::profile(&launch);
+    for forbidden in [&workspace, &root, &private_rw_file] {
+        assert!(
+            !profile.contains(&format!(
+                "(allow file-write* (subpath \"{}\"))",
+                forbidden.display()
+            )),
+            "seatbelt must not emit file-write* for `{}`",
+            forbidden.display()
+        );
+    }
+    assert!(profile.contains(&format!(
+        "(allow file-read* (subpath \"{}\"))",
+        private_ro_file.display()
+    )));
+    assert!(!profile.contains(&format!(
+        "(allow file-write* (subpath \"{}\"))",
+        private_ro_file.display()
+    )));
+    assert!(profile.contains(&format!(
+        "(allow file-write* (subpath \"{}\"))",
+        outside.display()
+    )));
+    assert!(profile.contains(&format!(
+        "(allow file-write* (subpath \"{}\"))",
+        memory.display()
+    )));
+
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(
+            safe_existing_parent_for_landlock(
+                &workspace.join("missing/file.txt"),
+                &workspace,
+                false,
+                &environment,
+                &[],
+                true,
+            ),
+            None
+        );
+        assert_eq!(
+            safe_existing_parent_for_landlock(
+                &root.join("missing-sibling/file.txt"),
+                &workspace,
+                false,
+                &environment,
+                &[],
+                true,
+            ),
+            None
+        );
+        assert_eq!(
+            safe_existing_parent_for_landlock(
+                &outside.join("missing/file.txt"),
+                &workspace,
+                false,
+                &environment,
+                &[],
+                true,
+            ),
+            Some(outside)
+        );
+    }
+}

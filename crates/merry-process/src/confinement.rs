@@ -234,7 +234,7 @@ pub(crate) fn prepare_launch(
     let deny = denied_paths(path_rules);
     let read_only_overrides = product_read_only_paths(path_rules);
     let (approved_private_read_only, approved_private_read_write) =
-        approved_product_private_paths(path_rules);
+        approved_product_private_paths(path_rules, &resolved_root, workspace_writable);
     let required_paths = required_permission_review_paths(required_rules, &read_only, &read_write);
     Ok(SandboxLaunch {
         program: program.clone(),
@@ -435,6 +435,7 @@ pub(crate) fn check_sandbox_rules(
         required_rules,
         &read_only,
         &read_write,
+        workspace_writable,
     )?;
     #[cfg(not(target_os = "linux"))]
     let _ = required_rules;
@@ -449,10 +450,11 @@ fn filesystem_grants(
 ) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut read_write = Vec::new();
     let mut read_only = Vec::new();
+    let resolved_workspace = resolve_host_path(cwd_root);
     if workspace_writable {
-        push_directory(&mut read_write, cwd_root);
+        push_path(&mut read_write, &resolved_workspace);
     } else {
-        push_directory(&mut read_only, cwd_root);
+        push_path(&mut read_only, &resolved_workspace);
     }
     for path in READ_WRITE_DIRECTORIES {
         let path = Path::new(path);
@@ -493,7 +495,12 @@ fn filesystem_grants(
             continue;
         }
         match rule.access() {
-            PathAccess::ReadWrite => push_path(&mut read_write, &path),
+            PathAccess::ReadWrite => {
+                if !workspace_writable && paths_overlap(&path, &resolved_workspace) {
+                    continue;
+                }
+                push_path(&mut read_write, &path);
+            }
             PathAccess::ReadOnly => push_path(&mut read_only, &path),
             PathAccess::Deny => {}
         }
@@ -515,6 +522,10 @@ fn filesystem_grants(
         }
     }
     (read_only, read_write)
+}
+
+fn paths_overlap(left: &Path, right: &Path) -> bool {
+    left == right || left.starts_with(right) || right.starts_with(left)
 }
 
 fn blocked_by_policy(path: &Path, rules: &[PathAccessRule]) -> bool {
@@ -550,7 +561,11 @@ fn product_read_only_paths(rules: &[PathAccessRule]) -> Vec<PathBuf> {
     paths
 }
 
-fn approved_product_private_paths(rules: &[PathAccessRule]) -> (Vec<PathBuf>, Vec<PathBuf>) {
+fn approved_product_private_paths(
+    rules: &[PathAccessRule],
+    resolved_workspace: &Path,
+    workspace_writable: bool,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut ro = Vec::new();
     let mut rw = Vec::new();
     let private_denies = rules
@@ -591,8 +606,12 @@ fn approved_product_private_paths(rules: &[PathAccessRule]) -> (Vec<PathBuf>, Ve
         {
             match rule.access() {
                 PathAccess::ReadOnly => push_path(&mut ro, &path),
-                PathAccess::ReadWrite => push_path(&mut rw, &path),
-                PathAccess::Deny => {}
+                PathAccess::ReadWrite
+                    if workspace_writable || !paths_overlap(&path, resolved_workspace) =>
+                {
+                    push_path(&mut rw, &path);
+                }
+                PathAccess::ReadWrite | PathAccess::Deny => {}
             }
         }
     }

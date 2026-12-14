@@ -414,7 +414,7 @@ impl WorkspaceProcessRunnerFactory {
         }
         let (snapshot, policy) = (self.session_snapshot()?, self.access_policy());
         let needs_review = |resolved: &Path, access: PathAccess| {
-            let eval = policy.evaluate_path(resolved, access, Some(&snapshot), &[]);
+            let eval = policy.evaluate_directory_grant(resolved, access, Some(&snapshot), &[]);
             eval.decision == PathAccessDecision::RequireReview
                 && (eval.protected_target
                     || !crate::confinement::is_os_baseline_path(
@@ -443,6 +443,8 @@ impl WorkspaceProcessRunnerFactory {
                 #[cfg(target_os = "linux")]
                 let Some(t) = crate::confinement::safe_existing_parent_for_landlock(
                     &resolved,
+                    &self.cwd_root,
+                    self.workspace_writable,
                     &self.environment,
                     &rules,
                     true,
@@ -656,9 +658,28 @@ fn effective_requested_path_access(
             // them directly, but the grant is never session-persistent.
             Ok(PathAccess::ReadOnly)
         }
-        Some(PathDenialReason::ReadOnlyWorkspace | PathDenialReason::InvalidAccess) | None => {
-            Ok(requested_access)
+        Some(PathDenialReason::ReadOnlyWorkspace) => {
+            let workspace = resolve_host_path(policy.workspace_root());
+            let message = if workspace != resolved && workspace.starts_with(&resolved) {
+                format!(
+                    "requested writable path `{}` covers read-only workspace `{}`; narrow the request so it excludes the workspace",
+                    resolved.display(),
+                    workspace.display()
+                )
+            } else {
+                format!(
+                    "requested writable path `{}` is blocked because workspace `{}` is currently read-only",
+                    resolved.display(),
+                    workspace.display()
+                )
+            };
+            Err(ProcessRunnerError::infrastructure(message))
         }
+        Some(PathDenialReason::InvalidAccess) => Err(ProcessRunnerError::infrastructure(format!(
+            "requested path `{}` specifies invalid access mode",
+            resolved.display()
+        ))),
+        None => Ok(requested_access),
     }
 }
 

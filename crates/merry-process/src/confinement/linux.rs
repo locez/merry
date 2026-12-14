@@ -19,6 +19,7 @@ pub(super) fn ensure_required_paths_exist(
     required_rules: &[PathAccessRule],
     read_only: &[PathBuf],
     read_write: &[PathBuf],
+    workspace_writable: bool,
 ) -> Result<(), ProcessRunnerError> {
     if required_rules.is_empty() || !cwd_root.exists() {
         return Ok(());
@@ -31,8 +32,14 @@ pub(super) fn ensure_required_paths_exist(
         let requested_write = required_rules.iter().any(|rule| {
             rule.access() == PathAccess::ReadWrite && resolve_host_path(rule.path()) == path
         });
-        let suggested_parent =
-            safe_existing_parent_for_landlock(&path, environment, path_rules, requested_write);
+        let suggested_parent = safe_existing_parent_for_landlock(
+            &path,
+            cwd_root,
+            workspace_writable,
+            environment,
+            path_rules,
+            requested_write,
+        );
         let message = match suggested_parent {
             Some(parent) => format!(
                 "Linux Landlock cannot grant access to non-existent path `{}`; request access to its existing parent directory `{}` instead, or create the target first",
@@ -51,6 +58,8 @@ pub(super) fn ensure_required_paths_exist(
 
 pub(crate) fn safe_existing_parent_for_landlock(
     target: &Path,
+    cwd_root: &Path,
+    workspace_writable: bool,
     environment: &WorkspaceProcessEnvironment,
     path_rules: &[PathAccessRule],
     requested_write: bool,
@@ -62,6 +71,12 @@ pub(crate) fn safe_existing_parent_for_landlock(
     let resolved_parent = resolve_host_path(existing_parent);
     if is_overly_broad_landlock_parent(&resolved_parent, environment.home_path()) {
         return None;
+    }
+    if requested_write && !workspace_writable {
+        let resolved_workspace = resolve_host_path(cwd_root);
+        if super::paths_overlap(&resolved_parent, &resolved_workspace) {
+            return None;
+        }
     }
     let conflicts_with_policy = path_rules.iter().any(|rule| {
         let rule_path = resolve_host_path(rule.path());
@@ -76,9 +91,7 @@ pub(crate) fn safe_existing_parent_for_landlock(
         if !is_protected {
             return false;
         }
-        resolved_parent == rule_path
-            || resolved_parent.starts_with(&rule_path)
-            || rule_path.starts_with(&resolved_parent)
+        super::paths_overlap(&resolved_parent, &rule_path)
     });
     (!conflicts_with_policy).then_some(resolved_parent)
 }

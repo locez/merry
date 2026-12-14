@@ -341,6 +341,120 @@ async fn sandboxed_command_can_read_and_write_only_the_memory_tree() {
 }
 
 #[tokio::test]
+async fn read_only_workspace_blocks_writes_with_stale_session_workspace_grants() {
+    let workspace_parent = tempfile::tempdir_in(fixture_root()).expect("workspace parent");
+    let workspace = workspace_parent.path().join("workspace");
+    let git_dir = workspace.join(".git");
+    let outside = tempfile::tempdir_in(fixture_root()).expect("disjoint external dir");
+    std::fs::create_dir_all(&git_dir).expect("git dir");
+    std::fs::write(workspace.join("note.txt"), "readonly\n").expect("seed note");
+    #[cfg(unix)]
+    let outside_ws_link = {
+        let link = outside.path().join("ws-note-link");
+        std::os::unix::fs::symlink(workspace.join("note.txt"), &link)
+            .expect("symlink from external writable dir into read-only workspace");
+        link
+    };
+
+    let make_grant = |path: &Path| {
+        merry_runtime::ProcessPathGrant::new(
+            PathAccessRule::new(
+                path,
+                PathAccess::ReadWrite,
+                PathAccessRuleSource::PermissionReview,
+            ),
+            merry_runtime::ProcessPathGrantConstraint::Ordinary,
+        )
+    };
+
+    // Test both direct workspace/.git stale grants and ancestor stale grants separately
+    // so session grant normalization does not collapse one into the other.
+    let scenarios: [(&str, Vec<&Path>); 2] = [
+        (
+            "direct workspace/.git grants",
+            vec![workspace.as_path(), git_dir.as_path(), outside.path()],
+        ),
+        (
+            "workspace ancestor grant",
+            vec![workspace_parent.path(), outside.path()],
+        ),
+    ];
+
+    let context = ProcessRunnerContext::new(CancellationToken::new());
+    for (label, grants) in scenarios {
+        let session = merry_runtime::ProcessSessionPermissions::new();
+        session
+            .retain_path_grants(grants.into_iter().map(make_grant).collect())
+            .expect("retain stale session grants");
+
+        let runner = WorkspaceProcessRunner::new_at_workspace_root(&workspace)
+            .read_only_workspace()
+            .with_session_permissions(session);
+
+        let ws_write = run_shell(&runner, "touch escaped.txt", &context).await;
+        assert!(
+            !ws_write.ok(),
+            "{label}: stale session grants must not make a read-only workspace writable: {}",
+            ws_write.stderr_text()
+        );
+        assert!(!workspace.join("escaped.txt").exists());
+
+        let git_write = run_shell(&runner, "touch .git/escaped", &context).await;
+        assert!(
+            !git_write.ok(),
+            "{label}: stale session grants must not make read-only workspace .git writable: {}",
+            git_write.stderr_text()
+        );
+        assert!(!git_dir.join("escaped").exists());
+
+        let outside_file = outside.path().join("ok.txt");
+        let outside_write = run_shell(
+            &runner,
+            &format!("printf 'ok' > '{}'", outside_file.display()),
+            &context,
+        )
+        .await;
+        assert!(
+            outside_write.ok(),
+            "{label}: disjoint authorized external dir must stay writable: {}",
+            outside_write.stderr_text()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&outside_file).expect("outside file"),
+            "ok"
+        );
+
+        #[cfg(unix)]
+        {
+            let link_write = run_shell(
+                &runner,
+                &format!("printf 'escaped' > '{}'", outside_ws_link.display()),
+                &context,
+            )
+            .await;
+            assert!(
+                !link_write.ok(),
+                "{label}: symlink in writable external dir must not write read-only workspace: {}",
+                link_write.stderr_text()
+            );
+            assert_eq!(
+                std::fs::read_to_string(workspace.join("note.txt")).expect("note unchanged"),
+                "readonly\n"
+            );
+        }
+
+        let marker = format!("/tmp/merry-ro-stale-session-marker-{}", std::process::id());
+        let tmp_write = run_shell(&runner, &format!("touch '{marker}'"), &context).await;
+        assert!(
+            tmp_write.ok(),
+            "{label}: /tmp must stay writable: {}",
+            tmp_write.stderr_text()
+        );
+        let _ = std::fs::remove_file(&marker);
+    }
+}
+
+#[tokio::test]
 async fn network_denied_sandbox_allows_granted_unix_sockets_and_blocks_inet_and_ungranted_sockets()
 {
     let root = tempfile::tempdir_in(fixture_root()).expect("fixture root");

@@ -251,7 +251,8 @@ impl WorkspaceAccessPolicy {
     }
 
     /// Pure directory-grant evaluation (used by process sandboxes) that also
-    /// rejects grants covering strictly nested denied or `ProductReadOnly` paths.
+    /// rejects grants covering strictly nested denied, `ProductReadOnly`, or
+    /// read-only workspace paths.
     #[must_use]
     pub fn evaluate_directory_grant(
         &self,
@@ -367,7 +368,7 @@ impl WorkspaceAccessPolicy {
         }
 
         // 2. Directory grants (process sandbox) must not cover strictly nested
-        //    denied or protected read-only paths.
+        //    denied, protected read-only, or read-only workspace paths.
         if check_descendants {
             if covered_denied_descendant_path(&self.static_rules, extra_rules, &resolved).is_some()
             {
@@ -376,22 +377,37 @@ impl WorkspaceAccessPolicy {
                     git_metadata,
                 );
             }
-            if requested == PathAccess::ReadWrite
-                && covered_protected_readonly_descendant_path(
+            if requested == PathAccess::ReadWrite {
+                if covered_protected_readonly_descendant_path(
                     &self.static_rules,
                     extra_rules,
                     &resolved,
                 )
                 .is_some()
-            {
-                return PathEvaluation::deny(
-                    PathDenialReason::CoversProtectedReadOnlyDescendant,
-                    git_metadata,
-                );
+                {
+                    return PathEvaluation::deny(
+                        PathDenialReason::CoversProtectedReadOnlyDescendant,
+                        git_metadata,
+                    );
+                }
+                if !effective_writable
+                    && effective_root != resolved
+                    && effective_root.starts_with(&resolved)
+                {
+                    return PathEvaluation::deny(PathDenialReason::ReadOnlyWorkspace, git_metadata);
+                }
             }
         }
 
-        // 3. Built-in Merry product protections (`ProductPrivate` credentials
+        // 3. A read-only workspace is a hard write ceiling that wins over
+        //    built-in product review, `.git` review, static rules, and
+        //    session/once grants. Reads inside the workspace still fall through
+        //    so `ProductPrivate` secrets remain review-gated.
+        if in_workspace && !effective_writable && requested == PathAccess::ReadWrite {
+            return PathEvaluation::deny(PathDenialReason::ReadOnlyWorkspace, git_metadata);
+        }
+
+        // 4. Built-in Merry product protections (`ProductPrivate` credentials
         //    and `ProductReadOnly` writes) require explicit single-action review.
         if requires_built_in_product_review(&self.static_rules, extra_rules, &resolved, requested) {
             let decision = if dynamic_rules_cover_path(once_grants.iter(), &resolved, requested) {
@@ -402,16 +418,10 @@ impl WorkspaceAccessPolicy {
             return PathEvaluation::protected(decision, git_metadata);
         }
 
-        // 4. Only the resolved canonical target determines workspace membership;
-        //    `.git` writes are excluded from automatic workspace writability.
+        // 5. Only the resolved canonical target determines workspace membership;
+        //    `.git` writes in a writable workspace still require review.
         if in_workspace && !(requested == PathAccess::ReadWrite && git_metadata) {
-            return match requested {
-                PathAccess::ReadOnly => PathEvaluation::allow(git_metadata),
-                PathAccess::ReadWrite if effective_writable => PathEvaluation::allow(git_metadata),
-                PathAccess::ReadWrite | PathAccess::Deny => {
-                    PathEvaluation::deny(PathDenialReason::ReadOnlyWorkspace, git_metadata)
-                }
-            };
+            return PathEvaluation::allow(git_metadata);
         }
 
         let session_rules = session

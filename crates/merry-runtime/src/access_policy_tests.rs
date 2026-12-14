@@ -434,3 +434,190 @@ fn unified_path_precedence_eliminates_all_four_legacy_drifts_and_note_redlines()
     );
     assert!(crate::validate_permission_user_note("bad\u{0000}note").is_err());
 }
+
+#[test]
+fn read_only_workspace_denies_git_writes_and_ancestor_directory_grants() {
+    let root = tempfile::tempdir().expect("root");
+    let workspace = root.path().join("workspace");
+    let git_head = workspace.join(".git/HEAD");
+    let outside = root.path().join("outside");
+    std::fs::create_dir_all(git_head.parent().expect(".git")).expect("git dir");
+    std::fs::create_dir_all(&outside).expect("outside dir");
+    std::fs::write(&git_head, "ref: refs/heads/main\n").expect("seed HEAD");
+
+    let session = ProcessSessionPermissions::new();
+    session
+        .retain_path_grants(vec![
+            ProcessPathGrant::new(
+                PathAccessRule::new(
+                    root.path(),
+                    PathAccess::ReadWrite,
+                    PathAccessRuleSource::PermissionReview,
+                ),
+                ProcessPathGrantConstraint::Ordinary,
+            ),
+            ProcessPathGrant::new(
+                PathAccessRule::new(
+                    &workspace,
+                    PathAccess::ReadWrite,
+                    PathAccessRuleSource::PermissionReview,
+                ),
+                ProcessPathGrantConstraint::Ordinary,
+            ),
+        ])
+        .expect("retain stale grants");
+    let snapshot = session.view().snapshot().expect("snapshot");
+    let once_git = [PathAccessRule::new(
+        &git_head,
+        PathAccess::ReadWrite,
+        PathAccessRuleSource::PermissionReview,
+    )];
+
+    let ro_policy = WorkspaceAccessPolicy::new(&workspace, false);
+    let ro_git_write =
+        ro_policy.evaluate_path(&git_head, PathAccess::ReadWrite, Some(&snapshot), &once_git);
+    assert_eq!(ro_git_write.decision, PathAccessDecision::Deny);
+    assert_eq!(
+        ro_git_write.denial_reason,
+        Some(PathDenialReason::ReadOnlyWorkspace)
+    );
+    assert!(ro_git_write.git_metadata);
+
+    let ro_git_read = ro_policy.evaluate_path(&git_head, PathAccess::ReadOnly, None, &[]);
+    assert_eq!(ro_git_read.decision, PathAccessDecision::Allow);
+    assert!(ro_git_read.git_metadata);
+
+    let ro_ancestor_rw = ro_policy.evaluate_directory_grant(
+        root.path(),
+        PathAccess::ReadWrite,
+        Some(&snapshot),
+        &[],
+    );
+    assert_eq!(ro_ancestor_rw.decision, PathAccessDecision::Deny);
+    assert_eq!(
+        ro_ancestor_rw.denial_reason,
+        Some(PathDenialReason::ReadOnlyWorkspace)
+    );
+    assert_eq!(
+        ro_policy
+            .evaluate_directory_grant(root.path(), PathAccess::ReadOnly, None, &[])
+            .decision,
+        PathAccessDecision::RequireReview
+    );
+    assert_eq!(
+        ro_policy
+            .evaluate_directory_grant(&outside, PathAccess::ReadWrite, None, &[])
+            .decision,
+        PathAccessDecision::RequireReview
+    );
+
+    let rw_policy = WorkspaceAccessPolicy::new(&workspace, true);
+    let rw_git_write = rw_policy.evaluate_path(&git_head, PathAccess::ReadWrite, None, &[]);
+    assert_eq!(rw_git_write.decision, PathAccessDecision::RequireReview);
+    assert!(rw_git_write.git_metadata);
+    assert_eq!(
+        rw_policy
+            .evaluate_path(&git_head, PathAccess::ReadWrite, None, &once_git)
+            .decision,
+        PathAccessDecision::Allow
+    );
+}
+
+#[test]
+fn read_only_workspace_denies_writes_overlapping_product_protected_paths() {
+    let root = tempfile::tempdir().expect("root");
+    let home = root.path().join("home");
+    let product_ro = home.join(".config/merry");
+    let product_private = home.join(".local/share/merry/providers");
+    std::fs::create_dir_all(&product_ro).expect("product ro");
+    std::fs::create_dir_all(&product_private).expect("product private");
+    let ro_file = product_ro.join("config.toml");
+    let secret_file = product_private.join("api.key");
+    std::fs::write(&ro_file, "mode = 'ro'\n").expect("seed config");
+    std::fs::write(&secret_file, "secret\n").expect("seed secret");
+
+    let rules = [
+        PathAccessRule::new(
+            &product_ro,
+            PathAccess::ReadOnly,
+            PathAccessRuleSource::ProductReadOnly,
+        ),
+        PathAccessRule::new(
+            &product_private,
+            PathAccess::Deny,
+            PathAccessRuleSource::ProductPrivate,
+        ),
+    ];
+    let once_rw = [
+        PathAccessRule::new(
+            &ro_file,
+            PathAccess::ReadWrite,
+            PathAccessRuleSource::PermissionReview,
+        ),
+        PathAccessRule::new(
+            &secret_file,
+            PathAccess::ReadWrite,
+            PathAccessRuleSource::PermissionReview,
+        ),
+    ];
+    let once_ro_secret = [PathAccessRule::new(
+        &secret_file,
+        PathAccess::ReadOnly,
+        PathAccessRuleSource::PermissionReview,
+    )];
+
+    let ro_policy = WorkspaceAccessPolicy::new(&home, false).with_static_rules(rules.clone());
+    let rw_parent = WorkspaceAccessPolicy::new(&home, true).with_static_rules(rules);
+    let ro_child = crate::ChildWorkspacePolicyOverride::new(false);
+
+    for (label, policy, child) in [
+        ("read-only workspace", &ro_policy, None),
+        ("read-only child override", &rw_parent, Some(&ro_child)),
+    ] {
+        for target in [&ro_file, &secret_file] {
+            let eval = policy.evaluate_with_child_override(
+                child,
+                target,
+                PathAccess::ReadWrite,
+                None,
+                &once_rw,
+            );
+            assert_eq!(
+                eval.decision,
+                PathAccessDecision::Deny,
+                "{label}: {target:?}"
+            );
+            assert_eq!(
+                eval.denial_reason,
+                Some(PathDenialReason::ReadOnlyWorkspace),
+                "{label}: {target:?}"
+            );
+        }
+        let secret_read = policy.evaluate_with_child_override(
+            child,
+            &secret_file,
+            PathAccess::ReadOnly,
+            None,
+            &[],
+        );
+        assert_eq!(
+            secret_read.decision,
+            PathAccessDecision::RequireReview,
+            "{label}"
+        );
+        assert!(secret_read.protected_target, "{label}");
+        let secret_read_once = policy.evaluate_with_child_override(
+            child,
+            &secret_file,
+            PathAccess::ReadOnly,
+            None,
+            &once_ro_secret,
+        );
+        assert_eq!(
+            secret_read_once.decision,
+            PathAccessDecision::Allow,
+            "{label}"
+        );
+        assert!(secret_read_once.protected_target, "{label}");
+    }
+}

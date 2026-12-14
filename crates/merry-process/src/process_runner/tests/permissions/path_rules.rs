@@ -591,3 +591,139 @@ fn infer_missing_path_capabilities_handles_external_paths_and_filters_false_posi
     let _ = fac.runner_for_decision(&req, ApprovalScope::Session);
     assert!(infer(&[(&cfg, Ro)]).is_empty());
 }
+
+#[test]
+fn read_only_workspace_rejects_workspace_git_and_ancestor_write_requests() {
+    let temp = tempfile::tempdir_in(super::super::sandbox_execution::fixture_root())
+        .expect("fixture tempdir");
+    let root = crate::resolve_host_path(temp.path());
+    let workspace = root.join("workspace");
+    let git_dir = workspace.join(".git");
+    let outside = root.join("outside");
+    std::fs::create_dir_all(workspace.join("src")).expect("workspace src");
+    std::fs::create_dir_all(&git_dir).expect("git dir");
+    std::fs::create_dir_all(&outside).expect("outside dir");
+    std::fs::write(workspace.join("src/lib.rs"), "pub fn ok() {}\n").expect("seed file");
+    std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").expect("seed HEAD");
+
+    let session = ProcessSessionPermissions::new();
+    let factory = WorkspaceProcessRunnerFactory::new_at_workspace_root(&workspace)
+        .read_only_workspace()
+        .with_session_permissions(session.clone());
+
+    let mut blocked_targets = vec![
+        ("src/lib.rs".to_owned(), "workspace relative file"),
+        (
+            workspace.join("src/lib.rs").to_string_lossy().into_owned(),
+            "workspace absolute file",
+        ),
+        (".".to_owned(), "workspace root relative"),
+        (workspace.to_string_lossy().into_owned(), "workspace root"),
+        (".git/HEAD".to_owned(), "workspace git metadata"),
+        (git_dir.to_string_lossy().into_owned(), "workspace .git dir"),
+        (root.to_string_lossy().into_owned(), "workspace ancestor"),
+    ];
+    #[cfg(unix)]
+    {
+        let external_link = outside.join("ws-link");
+        std::os::unix::fs::symlink(workspace.join("src/lib.rs"), &external_link)
+            .expect("external symlink into workspace");
+        blocked_targets.push((
+            external_link.to_string_lossy().into_owned(),
+            "external symlink to workspace file",
+        ));
+    }
+    for (target, label) in blocked_targets {
+        let req = permission_request(json!({
+            "requested": { "paths": [{ "path": target, "access": "rw" }] },
+            "for_action": { "command": "touch x", "cwd": "." }
+        }));
+        let val_err = factory
+            .validate_request(&req)
+            .expect_err(&format!("{label} rw request must fail validate_request"));
+        assert!(
+            val_err.to_string().contains("read-only"),
+            "{label}: {val_err}"
+        );
+        let prep_err = factory
+            .backend()
+            .prepare_approved_request(&req)
+            .err()
+            .unwrap_or_else(|| panic!("{label} rw request must fail prepare_approved_request"));
+        assert!(
+            prep_err.to_string().contains("read-only"),
+            "{label}: {prep_err}"
+        );
+        let _ = factory.runner_for_decision(&req, ApprovalScope::Session);
+        assert!(
+            session
+                .view()
+                .snapshot()
+                .expect("snapshot")
+                .path_rules()
+                .is_empty(),
+            "{label} rejection must not pollute session permissions"
+        );
+    }
+
+    // Read-only workspace reads remain satisfied without review, and external
+    // sibling write requests remain reviewable and retainable.
+    let read_ws = permission_request(json!({
+        "requested": { "paths": [{ "path": "src/lib.rs", "access": "ro" }] },
+        "for_action": { "command": "cat src/lib.rs", "cwd": "." }
+    }));
+    assert!(
+        factory
+            .request_capabilities_are_satisfied(&read_ws)
+            .expect("ro workspace read query")
+    );
+    factory
+        .validate_request(&read_ws)
+        .expect("ro workspace read should validate");
+
+    let write_outside = permission_request(json!({
+        "requested": {
+            "paths": [{ "path": outside.to_str().expect("utf-8 outside"), "access": "rw" }]
+        },
+        "for_action": { "command": "touch out.txt", "cwd": "." }
+    }));
+    factory
+        .validate_request(&write_outside)
+        .expect("external sibling rw request should remain reviewable");
+    let _ = factory.runner_for_decision(&write_outside, ApprovalScope::Session);
+    assert!(
+        factory
+            .request_capabilities_are_satisfied(&write_outside)
+            .expect("retained external sibling rw grant")
+    );
+
+    // Capability inference must not infer rw grants on an existing workspace
+    // ancestor or widen a missing sibling path to the workspace's parent.
+    let ancestor_refs = [merry_runtime::ShellPathReference {
+        path: root.clone(),
+        access: PathAccess::ReadWrite,
+    }];
+    assert!(
+        factory
+            .backend()
+            .missing_external_path_capabilities(&ancestor_refs)
+            .expect("infer existing ancestor rw")
+            .is_empty(),
+        "existing workspace ancestor rw reference must not be inferred for review"
+    );
+    #[cfg(target_os = "linux")]
+    {
+        let missing_sibling_refs = [merry_runtime::ShellPathReference {
+            path: root.join("missing-sibling/file.txt"),
+            access: PathAccess::ReadWrite,
+        }];
+        assert!(
+            factory
+                .backend()
+                .missing_external_path_capabilities(&missing_sibling_refs)
+                .expect("infer missing sibling rw")
+                .is_empty(),
+            "missing sibling path must not widen Landlock parent suggestion to read-only workspace ancestor"
+        );
+    }
+}
