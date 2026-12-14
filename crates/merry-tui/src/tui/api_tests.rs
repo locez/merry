@@ -30,13 +30,13 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 
 #[derive(Clone, Default)]
-struct VirtualScreenCapture {
+pub(super) struct VirtualScreenCapture {
     bytes: Arc<Mutex<Vec<u8>>>,
     flushed: Arc<Notify>,
 }
 
 impl VirtualScreenCapture {
-    fn sink(&self) -> VirtualOutputSink {
+    pub(super) fn sink(&self) -> VirtualOutputSink {
         let bytes = Arc::clone(&self.bytes);
         let flushed = Arc::clone(&self.flushed);
         VirtualOutputSink::from_callback(move |chunk| {
@@ -48,7 +48,7 @@ impl VirtualScreenCapture {
         })
     }
 
-    fn snapshot(&self) -> String {
+    pub(super) fn snapshot(&self) -> String {
         let guard = self.bytes.lock().expect("capture lock");
         String::from_utf8_lossy(&guard).into_owned()
     }
@@ -63,7 +63,7 @@ impl VirtualScreenCapture {
         self.bytes.lock().expect("capture lock").len()
     }
 
-    async fn wait_until_contains(&self, needle: &str) {
+    pub(super) async fn wait_until_contains(&self, needle: &str) {
         self.wait_until_contains_after(0, needle).await;
     }
 
@@ -138,7 +138,7 @@ impl ProcessRunner for CustomShellRunner {
     }
 }
 
-fn final_text_step(text: &str) -> Vec<Result<ModelEvent, merry::providers::ModelError>> {
+pub(super) fn final_text_step(text: &str) -> Vec<Result<ModelEvent, merry::providers::ModelError>> {
     vec![Ok(ModelEvent::Completed {
         response: ModelResponse::new(vec![ModelOutput::text(text)], FinishReason::Stop, None),
     })]

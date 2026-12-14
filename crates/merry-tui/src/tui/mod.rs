@@ -98,6 +98,8 @@ mod slash_tests;
 mod status_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod trust_persistence_tests;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaunchMode {
@@ -208,14 +210,32 @@ pub async fn run_with_config(
     let effective_config = if config.skip_workspace_trust() {
         config
     } else {
-        terminal.report_program_status(ProgramStatusReport::blocked(
-            ProgramStatusKind::Permission,
-            "Waiting for workspace trust confirmation",
-        ));
-        match trust_dialog::ask(terminal, &workspace_root, &current_picker_theme).await? {
-            workspace_trust::PromptedChoice::Exit => return Ok(()),
-            workspace_trust::PromptedChoice::Open { writable, .. } => {
-                config.with_workspace_writable(writable)
+        let (trust_root, stored) =
+            workspace_trust::lookup_stored_trust_async(workspace_root.clone(), state_dir.clone())
+                .await?;
+        match stored {
+            Some(TrustWorkspace::Yes) => config.with_workspace_writable(true),
+            Some(TrustWorkspace::No) => config.with_workspace_writable(false),
+            None => {
+                terminal.report_program_status(ProgramStatusReport::blocked(
+                    ProgramStatusKind::Permission,
+                    "Waiting for workspace trust confirmation",
+                ));
+                match trust_dialog::ask(terminal, &trust_root, &current_picker_theme).await? {
+                    workspace_trust::PromptedChoice::Exit => return Ok(()),
+                    workspace_trust::PromptedChoice::Open { writable, remember } => {
+                        if remember {
+                            let choice = if writable {
+                                TrustWorkspace::Yes
+                            } else {
+                                TrustWorkspace::No
+                            };
+                            workspace_trust::remember_trust_async(trust_root, state_dir, choice)
+                                .await?;
+                        }
+                        config.with_workspace_writable(writable)
+                    }
+                }
             }
         }
     };
