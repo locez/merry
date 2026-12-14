@@ -231,6 +231,13 @@ fn contains_path(paths: &[String], expected: &str) -> bool {
     paths.iter().any(|path| path == expected)
 }
 
+fn seatbelt_rule(verb: &str, op: &str, path: &Path) -> String {
+    format!(
+        "({verb} {op} (subpath \"{}\"))",
+        resolve_host_path(path).display()
+    )
+}
+
 fn fixture_root() -> PathBuf {
     for candidate in [env::var_os("XDG_RUNTIME_DIR"), env::var_os("HOME")] {
         let Some(value) = candidate else {
@@ -352,14 +359,16 @@ fn seatbelt_command_args_invokes_sandbox_exec_directly_with_profile_and_target()
 fn seatbelt_profile_emits_deny_rules_after_allows_for_product_private() {
     let environment =
         WorkspaceProcessEnvironment::new("/usr/bin", "/home/alice", "/tmp").expect("environment");
+    let share_dir = PathBuf::from("/home/alice/.local/share");
+    let providers_dir = PathBuf::from("/home/alice/.local/share/merry/providers");
     let rules = [
         PathAccessRule::new(
-            PathBuf::from("/home/alice/.local/share"),
+            share_dir.clone(),
             PathAccess::ReadWrite,
             PathAccessRuleSource::TrustedGlobalConfig,
         ),
         PathAccessRule::new(
-            PathBuf::from("/home/alice/.local/share/merry/providers"),
+            providers_dir.clone(),
             PathAccess::Deny,
             PathAccessRuleSource::ProductPrivate,
         ),
@@ -376,13 +385,13 @@ fn seatbelt_profile_emits_deny_rules_after_allows_for_product_private() {
     .expect("user grant covering ProductPrivate should still prepare a launch");
     let profile = super::seatbelt::profile(&launch);
     let allow_idx = profile
-        .find("(allow file-write* (subpath \"/home/alice/.local/share\"))")
+        .find(&seatbelt_rule("allow", "file-write*", &share_dir))
         .expect("allow rule for parent grant");
     let deny_read_idx = profile
-        .find("(deny file-read* (subpath \"/home/alice/.local/share/merry/providers\"))")
+        .find(&seatbelt_rule("deny", "file-read*", &providers_dir))
         .expect("deny read rule for ProductPrivate");
     let deny_write_idx = profile
-        .find("(deny file-write* (subpath \"/home/alice/.local/share/merry/providers\"))")
+        .find(&seatbelt_rule("deny", "file-write*", &providers_dir))
         .expect("deny write rule for ProductPrivate");
     assert!(deny_read_idx > allow_idx);
     assert!(deny_write_idx > allow_idx);
@@ -435,30 +444,32 @@ fn seatbelt_and_launch_keep_state_dir_readonly_while_honoring_deeper_memory_and_
     )
     .expect("read-only state_dir with nested memory and denied secrets should prepare cleanly");
 
-    let state_str = state_dir.to_string_lossy().into_owned();
-    let memory_str = nested_memory.to_string_lossy().into_owned();
+    let state_str = resolve_host_path(&state_dir).to_string_lossy().into_owned();
+    let memory_str = resolve_host_path(&nested_memory)
+        .to_string_lossy()
+        .into_owned();
     assert!(launch.read_only().contains(&state_str));
     assert!(!launch.read_write().contains(&state_str));
     assert!(launch.read_write().contains(&memory_str));
 
     let profile = super::seatbelt::profile(&launch);
     let allow_home_write_idx = profile
-        .find("(allow file-write* (subpath \"/home/alice\"))")
+        .find(&seatbelt_rule("allow", "file-write*", &home))
         .expect("broad home write grant");
     let allow_state_read_idx = profile
-        .rfind("(allow file-read* (subpath \"/home/alice/.local/state/merry\"))")
+        .rfind(&seatbelt_rule("allow", "file-read*", &state_dir))
         .expect("state dir read allow override");
     let deny_state_write_idx = profile
-        .rfind("(deny file-write* (subpath \"/home/alice/.local/state/merry\"))")
+        .rfind(&seatbelt_rule("deny", "file-write*", &state_dir))
         .expect("state dir write deny");
     let allow_memory_write_idx = profile
-        .rfind("(allow file-write* (subpath \"/home/alice/.local/state/merry/memory\"))")
+        .rfind(&seatbelt_rule("allow", "file-write*", &nested_memory))
         .expect("nested durable memory write allow");
     let deny_providers_read_idx = profile
-        .rfind("(deny file-read* (subpath \"/home/alice/.local/state/merry/providers\"))")
+        .rfind(&seatbelt_rule("deny", "file-read*", &nested_providers))
         .expect("nested providers under state_dir must be re-denied last");
     let deny_nested_secret_idx = profile
-        .rfind("(deny file-read* (subpath \"/home/alice/.local/state/merry/external.key\"))")
+        .rfind(&seatbelt_rule("deny", "file-read*", &nested_secret))
         .expect("nested secret under state_dir must be re-denied last");
     assert!(deny_state_write_idx > allow_home_write_idx);
     assert!(allow_state_read_idx > allow_home_write_idx);
@@ -640,13 +651,13 @@ fn seatbelt_profile_allows_direct_approved_write_on_product_readonly() {
 
     let profile = super::seatbelt::profile(&launch);
     let deny_config_write = profile
-        .find("(deny file-write* (subpath \"/home/alice/.config/merry\"))")
+        .find(&seatbelt_rule("deny", "file-write*", &config_dir))
         .expect("ProductReadOnly write deny");
     let allow_config_write = profile
-        .rfind("(allow file-write* (subpath \"/home/alice/.config/merry\"))")
+        .rfind(&seatbelt_rule("allow", "file-write*", &config_dir))
         .expect("approved write re-allow");
     let deny_providers = profile
-        .rfind("(deny file-write* (subpath \"/home/alice/.config/merry/providers\"))")
+        .rfind(&seatbelt_rule("deny", "file-write*", &providers_dir))
         .expect("providers re-denied last");
     assert!(allow_config_write > deny_config_write);
     assert!(deny_providers > allow_config_write);
@@ -660,12 +671,12 @@ fn seatbelt_profile_reallows_explicitly_approved_child_inside_product_private() 
     let providers_toml = providers_dir.join("providers.toml");
     let rules = [
         PathAccessRule::new(
-            providers_dir,
+            providers_dir.clone(),
             PathAccess::Deny,
             PathAccessRuleSource::ProductPrivate,
         ),
         PathAccessRule::new(
-            providers_toml,
+            providers_toml.clone(),
             PathAccess::ReadOnly,
             PathAccessRuleSource::PermissionReview,
         ),
@@ -683,14 +694,14 @@ fn seatbelt_profile_reallows_explicitly_approved_child_inside_product_private() 
 
     let profile = super::seatbelt::profile(&launch);
     let deny_providers = profile
-        .rfind("(deny file-read* (subpath \"/home/alice/.local/share/merry/providers\"))")
+        .rfind(&seatbelt_rule("deny", "file-read*", &providers_dir))
         .expect("providers dir stays denied");
     let allow_child = profile
-        .rfind("(allow file-read* (subpath \"/home/alice/.local/share/merry/providers/providers.toml\"))")
+        .rfind(&seatbelt_rule("allow", "file-read*", &providers_toml))
         .expect("approved child re-allowed after providers deny");
     assert!(allow_child > deny_providers);
     assert!(
-        !profile.contains("(allow file-write* (subpath \"/home/alice/.local/share/merry/providers/providers.toml\"))"),
+        !profile.contains(&seatbelt_rule("allow", "file-write*", &providers_toml)),
         "read-only approval must not grant write access"
     );
 }

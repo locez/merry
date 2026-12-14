@@ -396,20 +396,24 @@ fn permissioned_factory_blocks_parent_bypasses_and_keeps_product_readonly_writes
             .request_capabilities_are_satisfied(&write_logs)
             .expect("subsequent write on ProductReadOnly must still require review")
     );
+    let resolved_state = crate::resolve_host_path(&state_dir);
+    let resolved_state_str = resolved_state.to_str().expect("utf-8 state dir");
+    let resolved_logs = crate::resolve_host_path(&state_dir.join("logs"));
+    let resolved_logs_str = resolved_logs.to_str().expect("utf-8 logs dir");
     let follow_up_launch = base_runner
         .plan_for(request_process_intent(&write_logs))
         .expect("subsequent base launch");
     assert!(contains_path(
         follow_up_launch.read_only(),
-        "/home/alice/.local/state/merry"
+        resolved_state_str
     ));
     assert!(!contains_path(
         follow_up_launch.read_write(),
-        "/home/alice/.local/state/merry"
+        resolved_state_str
     ));
     assert!(!contains_path(
         follow_up_launch.read_write(),
-        "/home/alice/.local/state/merry/logs"
+        resolved_logs_str
     ));
 
     // Verify the one-shot runner itself actually receives read_write for the approved target.
@@ -431,7 +435,7 @@ fn permissioned_factory_blocks_parent_bypasses_and_keeps_product_readonly_writes
         .expect("approved direct write launch");
     assert!(contains_path(
         approved_launch.read_write(),
-        "/home/alice/.local/state/merry"
+        resolved_state_str
     ));
 
     // Nested built-in ProductPrivate secret inside ProductReadOnly:

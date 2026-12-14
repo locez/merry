@@ -233,6 +233,107 @@ fn memory_writes_require_a_fresh_topic_snapshot() {
         .expect("delete should match the new snapshot");
 }
 
+#[cfg(unix)]
+#[test]
+fn memory_policy_allows_symlinked_ancestor_root_but_blocks_symlinks_in_or_into_scope() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().expect("tempdir should be created");
+    let real_parent = temp.path().join("real");
+    let link_parent = temp.path().join("link");
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&real_parent).expect("real parent");
+    fs::create_dir_all(&workspace).expect("workspace");
+    symlink(&real_parent, &link_parent).expect("ancestor symlink");
+
+    // Reproduces macOS `/var -> /private/var` or a symlinked `$XDG_DATA_HOME`.
+    let memory = DurableMemory::open(
+        MemoryLayout::at(&link_parent.join("memory"), &workspace).expect("layout"),
+    )
+    .expect("memory store should open under symlinked ancestor");
+    let scope = memory.layout().workspace_dir();
+    let topic = scope.join("topics/note.md");
+    fs::write(&topic, "# Note\n\nFact.\n").expect("topic");
+
+    assert!(
+        denied(
+            memory
+                .authorize_write(MemoryWriteKind::Update, &scope.join(MANIFEST_FILE), 8)
+                .unwrap_err()
+        )
+        .contains("MEMORY.md")
+    );
+    memory
+        .note_read(&topic)
+        .expect("note_read under symlinked ancestor");
+    memory
+        .authorize_write(MemoryWriteKind::Update, &topic, 16)
+        .expect("update topic under symlinked ancestor");
+
+    let inner_link = scope.join("topics/alias.md");
+    symlink(&topic, &inner_link).expect("inner symlink");
+    assert!(
+        denied(
+            memory
+                .authorize_write(MemoryWriteKind::Update, &inner_link, 16)
+                .unwrap_err()
+        )
+        .contains("symlink")
+    );
+
+    let external_link = temp.path().join("external-alias.md");
+    symlink(&topic, &external_link).expect("external symlink into scope");
+    assert!(
+        denied(
+            memory
+                .authorize_write(MemoryWriteKind::Update, &external_link, 16)
+                .unwrap_err()
+        )
+        .contains("symlink")
+    );
+
+    let dir_link = scope.join("topics/dir_link");
+    symlink(temp.path(), &dir_link).expect("symlink dir inside scope");
+    let traversed = dir_link.join("../note.md");
+    assert!(
+        denied(
+            memory
+                .authorize_write(MemoryWriteKind::Update, &traversed, 16)
+                .unwrap_err()
+        )
+        .contains("symlink")
+    );
+
+    // Replacing a scope root itself (e.g. `workspaces/<id>`) with a symlink must also be denied.
+    let swapped_root = temp.path().join("swapped-memory");
+    let swapped_layout = MemoryLayout::at(&swapped_root, &workspace).expect("swapped layout");
+    let real_scope = temp.path().join("real-scope");
+    fs::create_dir_all(real_scope.join("topics")).expect("real scope topics");
+    fs::create_dir_all(swapped_layout.global_dir().join("topics")).expect("global topics");
+    fs::create_dir_all(
+        swapped_layout
+            .workspace_dir()
+            .parent()
+            .expect("workspaces parent"),
+    )
+    .expect("workspaces dir");
+    symlink(&real_scope, swapped_layout.workspace_dir()).expect("symlinked scope_dir");
+    let swapped_memory = DurableMemory::open(swapped_layout).expect("open swapped memory");
+    let swapped_topic = swapped_memory
+        .layout()
+        .workspace_dir()
+        .join("topics/note.md");
+    fs::write(&swapped_topic, "# Swapped\n").expect("seed swapped topic");
+    assert!(
+        denied(
+            swapped_memory
+                .authorize_write(MemoryWriteKind::Update, &swapped_topic, 16)
+                .unwrap_err()
+        )
+        .contains("symlink")
+    );
+}
+
 #[test]
 fn manifest_ranks_read_topics_and_keeps_the_byte_cap() {
     let temp = tempfile::tempdir().expect("tempdir should be created");

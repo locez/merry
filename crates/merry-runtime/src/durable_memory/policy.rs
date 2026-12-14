@@ -55,7 +55,7 @@ fn classify_scope(scope_dir: &Path, path: &Path) -> Option<ClassifiedPath> {
             _ => None,
         })
         .collect::<Option<Vec<_>>>()?;
-    let symlink = path_has_symlink(path) || path_has_symlink(&candidate);
+    let symlink = path_uses_symlink_in_or_into_scope(scope_dir, &scope, path, relative);
     let kind = if symlink {
         MemoryPathKind::Protected {
             reason: "memory path uses a symlink",
@@ -120,21 +120,51 @@ fn lexical_absolute(path: &Path) -> Option<PathBuf> {
     Some(anchor)
 }
 
-fn path_has_symlink(path: &Path) -> bool {
-    let mut cursor = PathBuf::new();
-    for component in path.components() {
+fn path_uses_symlink_in_or_into_scope(
+    scope_dir: &Path,
+    canonical_scope: &Path,
+    path: &Path,
+    relative_to_canonical_scope: &Path,
+) -> bool {
+    if is_symlink(scope_dir) || has_symlink_within(canonical_scope, relative_to_canonical_scope) {
+        return true;
+    }
+    let clean_path = simplify_verbatim_path(path);
+    if clean_path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return true;
+    }
+    let Some(lexical) = lexical_absolute(&clean_path) else {
+        return true;
+    };
+    if let Ok(rel) = lexical.strip_prefix(canonical_scope) {
+        return has_symlink_within(canonical_scope, rel);
+    }
+    if let Some(lexical_scope) = lexical_absolute(scope_dir)
+        && let Ok(rel) = lexical.strip_prefix(&lexical_scope)
+    {
+        return has_symlink_within(&lexical_scope, rel);
+    }
+    true
+}
+
+fn has_symlink_within(base: &Path, relative: &Path) -> bool {
+    let mut cursor = base.to_path_buf();
+    for component in relative.components() {
         cursor.push(component);
-        if matches!(component, Component::Prefix(_) | Component::RootDir) {
-            continue;
-        }
-        if fs::symlink_metadata(&cursor)
-            .map(|metadata| metadata.file_type().is_symlink())
-            .unwrap_or(false)
-        {
+        if is_symlink(&cursor) {
             return true;
         }
     }
     false
+}
+
+fn is_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|metadata| metadata.file_type().is_symlink())
+        .unwrap_or(false)
 }
 
 fn classify_parts(parts: &[String]) -> MemoryPathKind {
