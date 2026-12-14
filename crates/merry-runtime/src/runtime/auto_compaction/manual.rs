@@ -6,8 +6,9 @@ use super::{
     plan_compaction_attempt,
 };
 use crate::{CitationCompactionPolicy, CompactionOutcome, RuntimeError, events::ActiveStepPermit};
+use merry_llm::ModelRetryEvent;
 use std::sync::Arc;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 pub(in crate::runtime) async fn compact_context_once_inner(
@@ -17,6 +18,7 @@ pub(in crate::runtime) async fn compact_context_once_inner(
     token: CancellationToken,
     active_permit: ActiveStepPermit,
     mut started_notify: Option<oneshot::Sender<()>>,
+    retry_events: Option<mpsc::Sender<ModelRetryEvent>>,
 ) -> Result<Option<CompactionOutcome>, RuntimeError> {
     if token.is_cancelled() {
         return Err(compaction_cancelled_before_request());
@@ -80,6 +82,7 @@ pub(in crate::runtime) async fn compact_context_once_inner(
             reasoning_effort.as_ref(),
             token.clone(),
             &active_permit,
+            retry_events.clone(),
         )
         .await?;
         outcome = Some(match outcome {

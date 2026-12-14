@@ -269,3 +269,16 @@ fn siwc_detail_payload_and_secret_marker_redaction_keep_actionable_fallback() {
         Some("ChatGPT workspace policy denies access")
     );
 }
+
+#[test]
+fn openai_429_insufficient_quota_refines_to_quota_exceeded_and_extracts_reset_hint() {
+    let body = br#"{"error":{"type":"insufficient_quota","code":"insufficient_quota","message":"You exceeded your current quota","resets_in_seconds":900}}"#;
+    let details = extract_openai_error_details(body);
+    let (kind, _) = refine_http_error(ProviderErrorKind::RateLimited, details, false);
+    assert_eq!(kind, ProviderErrorKind::QuotaExceeded);
+    let retry_after = merry_llm::provider_support::extract_retry_after_from_headers_and_body(
+        std::iter::empty(),
+        body,
+    );
+    assert_eq!(retry_after, Some(std::time::Duration::from_secs(900)));
+}

@@ -80,7 +80,7 @@ mod window;
 mod runner;
 
 pub(crate) use runner::{
-    compaction_model_window, compaction_request_required_tokens,
+    CompactionCandidateCall, compaction_model_window, compaction_request_required_tokens,
     generate_validated_compaction_candidate, validate_compaction_model_window,
 };
 pub use summary::{CompactionPrompt, citation_compaction_tail_directive};

@@ -50,7 +50,7 @@ pub use request_extensions::{
 pub use response::{FinishDetail, FinishReason, ModelOutput, ModelResponse};
 pub use retry::{
     ModelRetryEvent, ModelRetryEventStream, ModelRetryPolicy, ModelRetryPolicyError,
-    RetryModelStreamContext, RetryingModelProvider,
+    QuotaWaitPolicy, RetryModelStreamContext, RetryingModelProvider,
 };
 pub use tool::{
     ModelToolBatchContinuation, ModelToolCall, ModelToolCallBatch, ModelToolCallId,

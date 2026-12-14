@@ -37,6 +37,7 @@ mod lifecycle;
 mod overlays;
 mod pending_queue;
 mod status;
+pub(crate) use status::format_retry_countdown;
 mod subagents;
 pub(crate) use subagents::SubagentUpdate;
 
@@ -128,6 +129,7 @@ pub(crate) struct TuiState {
     unseen_turn_outcome: Option<TurnOutcome>,
     active_run_started_at: Option<Instant>,
     last_completed_run_elapsed: Option<Duration>,
+    active_model_retry: Option<status::ActiveModelRetryState>,
     pending_empty_input_quit: bool,
     usage: Option<SessionUsage>,
     output_rate: OutputRate,
@@ -241,6 +243,7 @@ impl TuiState {
             unseen_turn_outcome: None,
             active_run_started_at: None,
             last_completed_run_elapsed: None,
+            active_model_retry: None,
             pending_empty_input_quit: false,
             usage: None,
             output_rate: OutputRate::default(),

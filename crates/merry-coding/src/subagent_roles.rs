@@ -473,17 +473,18 @@ pub fn resolve_subagent_runtime(
     //    Level 2: role.model_override
     //    Level 3: catalog.default_override.model_override
     //    Level 4: live parent_primary_model (or initial fallback)
+    let parent_retry = input.parent_primary_model.map(|live| live.retry_policy);
     let (provider, model, retry_policy) = if let Some(override_cfg) = role.model_override.as_ref() {
         (
             Arc::clone(&override_cfg.provider),
             override_cfg.model.clone(),
-            override_cfg.retry_policy,
+            parent_retry.or(override_cfg.retry_policy),
         )
     } else if let Some(default_cfg) = catalog.default_override.model_override.as_ref() {
         (
             Arc::clone(&default_cfg.provider),
             default_cfg.model.clone(),
-            default_cfg.retry_policy,
+            parent_retry.or(default_cfg.retry_policy),
         )
     } else if let Some(live) = input.parent_primary_model {
         (

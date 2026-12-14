@@ -167,6 +167,10 @@ impl TuiState {
                         format_context_window_tokens(self.settings_defaults.context_window_tokens)
                     )
                 }),
+            SettingItem::WaitOnQuotaExhausted => opt_bool_value(
+                self.preferences.wait_on_quota_exhausted,
+                self.settings_defaults.wait_on_quota_exhausted,
+            ),
             SettingItem::AutoCompaction => opt_bool_value(
                 self.preferences.auto_compaction_enabled,
                 self.settings_defaults.auto_compaction_enabled,

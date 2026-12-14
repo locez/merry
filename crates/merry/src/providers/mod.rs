@@ -18,8 +18,9 @@ pub use merry_llm::{
     ModelModalities, ModelName, ModelOutput, ModelProvider, ModelProviderFuture, ModelRequest,
     ModelResponse, ModelRetryPolicy, ModelRetryPolicyError, ModelStatus, ModelStreamContext,
     ModelToolCall, ModelToolCallId, ProviderExtraBody, ProviderExtraBodyError, ProviderHeaders,
-    ProviderHeadersError, ProviderTierSpec, ProxyUrl, ProxyUrlError, ReasoningCapability,
-    ReasoningEffort, TokenCostMicros, ToolArguments, bundled_model_context_window,
+    ProviderHeadersError, ProviderTierSpec, ProxyUrl, ProxyUrlError, QuotaWaitPolicy,
+    ReasoningCapability, ReasoningEffort, TokenCostMicros, ToolArguments,
+    bundled_model_context_window,
 };
 #[cfg(feature = "anthropic")]
 pub use merry_provider_anthropic::{
@@ -93,6 +94,9 @@ impl ConfiguredModelProvider {
 
     /// Converts this configured provider into an interactive model selection
     /// suitable for [`crate::InteractiveSettingsUpdate`].
+    ///
+    /// Defaults to [`ModelRetryPolicy::coding_agent_default`] when no explicit
+    /// retry policy was attached to this component.
     #[must_use]
     pub fn into_interactive_model(self) -> merry_runtime::InteractivePrimaryModel {
         let ProviderComponentParts {
@@ -104,7 +108,7 @@ impl ConfiguredModelProvider {
         merry_runtime::InteractivePrimaryModel::new(
             provider,
             model,
-            retry_policy.unwrap_or_default(),
+            retry_policy.unwrap_or_else(ModelRetryPolicy::coding_agent_default),
         )
     }
 

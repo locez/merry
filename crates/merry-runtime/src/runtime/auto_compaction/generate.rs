@@ -10,12 +10,14 @@ use super::{
 use crate::{
     CompactionOutcome, RuntimeError, RuntimeModelRole,
     compaction::{
-        CompactionCoverageBudget, format_continuation, generate_validated_compaction_candidate,
+        CompactionCandidateCall, CompactionCoverageBudget, format_continuation,
+        generate_validated_compaction_candidate,
     },
     events::ActiveStepPermit,
 };
-use merry_llm::{ModelStreamContext, ReasoningEffort};
+use merry_llm::{ModelRetryEvent, ModelStreamContext, ReasoningEffort};
 use std::sync::Arc;
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 pub(in crate::runtime) async fn generate_and_install_compaction(
     inner: &Arc<RuntimeInner>,
@@ -24,6 +26,7 @@ pub(in crate::runtime) async fn generate_and_install_compaction(
     reasoning_effort: Option<&ReasoningEffort>,
     token: CancellationToken,
     active_permit: &ActiveStepPermit,
+    retry_events: Option<mpsc::Sender<ModelRetryEvent>>,
 ) -> Result<CompactionOutcome, RuntimeError> {
     let provider_config = inner
         .model_config_with_primary_fallback(RuntimeModelRole::ContextCompaction)
@@ -32,6 +35,7 @@ pub(in crate::runtime) async fn generate_and_install_compaction(
             role: RuntimeModelRole::ContextCompaction.as_str(),
         })?;
     let provider = provider_config.provider();
+    let retry_policy = provider_config.retry_policy();
     let mut plan = plan;
     let mut attempt = 0;
     loop {
@@ -42,15 +46,17 @@ pub(in crate::runtime) async fn generate_and_install_compaction(
         let stream_context = ModelStreamContext::new(token.clone())
             .with_session_id(inner.session_id.clone())
             .with_prompt_cache_key(inner.models.prompt_cache_key.clone());
-        match generate_validated_compaction_candidate(
-            provider.clone(),
-            plan.request.as_ref().clone(),
+        match generate_validated_compaction_candidate(CompactionCandidateCall {
+            provider: provider.clone(),
+            retry_policy,
+            request: plan.request.as_ref().clone(),
             stream_context,
-            &plan.input,
-            plan.compactor_window_tokens,
-            &inner.session_id,
-            &token,
-        )
+            input: &plan.input,
+            compactor_window_tokens: plan.compactor_window_tokens,
+            session_id: &inner.session_id,
+            token: &token,
+            retry_events: retry_events.clone(),
+        })
         .await
         {
             Ok(cleaned_summary) => {

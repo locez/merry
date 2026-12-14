@@ -111,7 +111,7 @@ pub use merry_core::{
 pub use merry_llm::{
     AuthTokenError, BearerTokenFuture, BearerTokenProvider, BearerTokenRefresh, GenerationConfig,
     ModelName, ModelProvider, ModelRetryPolicy, ParallelToolCalls, ProviderTierSpec,
-    ReasoningEffort, ToolChoice,
+    QuotaWaitPolicy, ReasoningEffort, ToolChoice,
 };
 pub use merry_runtime::{
     AUTO_COMPACT_THRESHOLD_PERCENT, AfterModelDecision, AfterModelStepContext,

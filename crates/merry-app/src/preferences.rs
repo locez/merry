@@ -348,6 +348,8 @@ pub struct TuiPreferences {
     pub subagent_limit_behavior: Option<SubagentLimitBehaviorPref>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_parallel_tool_calls: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_on_quota_exhausted: Option<bool>,
     #[serde(default, skip_serializing_if = "TuiPermissionPreferences::is_empty")]
     pub permissions: TuiPermissionPreferences,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -382,6 +384,7 @@ impl Default for TuiPreferences {
             subagent_max_threads: None,
             subagent_limit_behavior: None,
             max_parallel_tool_calls: None,
+            wait_on_quota_exhausted: None,
             permissions: TuiPermissionPreferences::default(),
             keymap: BTreeMap::new(),
         }

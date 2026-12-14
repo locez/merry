@@ -327,3 +327,48 @@ async fn pre_cancelled_stream_setup_fails_before_network_request() {
 
     assert!(matches!(error, merry_llm::ModelError::Cancelled));
 }
+
+#[test]
+fn trailing_sse_error_without_newline_preserves_kind_and_retry_after() {
+    use merry_llm::ProviderErrorKind;
+    use std::time::Duration;
+
+    // 1. Valid quota error frame at EOF without trailing `\n` must keep QuotaExceeded + retry_after.
+    let mut quota_events = OpenAiEventStreamEvents::new(OpenAiProtocol::Responses);
+    quota_events
+        .parse_bytes(
+            br#"data: {"type":"response.created"}
+data: {"type":"error","code":"insufficient_quota","message":"Plan quota exhausted","resets_in_seconds":900}"#,
+        )
+        .expect("buffered trailing line");
+    let quota_err: merry_llm::ModelError = quota_events
+        .finish_stream()
+        .expect_err("error frame must fail")
+        .into();
+    assert_eq!(quota_err.kind(), ProviderErrorKind::QuotaExceeded);
+    assert_eq!(quota_err.retry_after(), Some(Duration::from_secs(900)));
+
+    // 2. Complete unknown error frame at EOF without trailing `\n` must stay Protocol (non-retryable).
+    let mut proto_events = OpenAiEventStreamEvents::new(OpenAiProtocol::Responses);
+    proto_events
+        .parse_bytes(
+            br#"data: {"type":"error","code":"invalid_request_error","message":"bad prompt"}"#,
+        )
+        .expect("buffered trailing line");
+    let proto_err: merry_llm::ModelError = proto_events
+        .finish_stream()
+        .expect_err("error frame must fail")
+        .into();
+    assert_eq!(proto_err.kind(), ProviderErrorKind::Protocol);
+
+    // 3. Truncated JSON inside a `data:` frame at EOF without trailing `\n` maps to Unavailable.
+    let mut truncated = OpenAiEventStreamEvents::new(OpenAiProtocol::Responses);
+    truncated
+        .parse_bytes(br#"data: {"type":"response.output_text.delta","delta":"hi"#)
+        .expect("buffered truncated line");
+    let trunc_err: merry_llm::ModelError = truncated
+        .finish_stream()
+        .expect_err("truncated frame must fail")
+        .into();
+    assert_eq!(trunc_err.kind(), ProviderErrorKind::Unavailable);
+}

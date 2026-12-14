@@ -418,6 +418,10 @@ initial_delay_ms = 1000
 max_delay_ms = 120000
 max_elapsed_ms = 300000
 jitter = true
+# Automatically wait and resume on 429 quota exhaustion (up to 6 hours) instead
+# of failing immediately. Disabled by default; can also be toggled live in TUI
+# Settings -> Models.
+wait_on_quota_exhausted = false
 
 # [models.context_compaction]
 # Optional model override. Omit this table to use [providers.default] for

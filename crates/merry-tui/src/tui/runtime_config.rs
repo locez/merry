@@ -198,7 +198,10 @@ pub(crate) async fn start_tui_runtime_session_with_config(
         extra_tools: Vec::new(),
         automatic_compaction,
         history_retention: merry::HistoryRetention::default(),
-        retry_policy: provider_cfg.retry_policy(),
+        retry_policy: merry_app::runtime_selection::retry_policy_with_preferences(
+            provider_cfg.retry_policy(),
+            Some(preferences),
+        ),
         context_compaction: context_compaction.clone(),
         approval_review: approval_review.clone(),
         context_window_tokens,
@@ -279,7 +282,10 @@ pub(crate) async fn start_tui_runtime_session_with_config(
             InteractiveSettingsUpdate::default(),
             &provider,
             &model,
-            provider_cfg.retry_policy().unwrap_or_default(),
+            merry_app::runtime_selection::effective_retry_policy_with_preferences(
+                provider_cfg.retry_policy(),
+                preferences,
+            ),
             context_compaction.as_ref(),
             approval_review.as_ref(),
             preferences,
@@ -456,7 +462,10 @@ impl TuiRuntimeSession {
         )?;
         let provider = Arc::clone(&bundle.primary.provider);
         let model = bundle.primary.model.clone();
-        let retry_policy = bundle.retry_policy.unwrap_or_default();
+        let retry_policy = merry_app::runtime_selection::effective_retry_policy_with_preferences(
+            bundle.retry_policy,
+            preferences,
+        );
         let active_alias =
             super::helpers::selected_provider_alias_from_config(Some(merry_config), preferences)
                 .map_err(unexpected)?
@@ -828,7 +837,10 @@ async fn apply_configured_preferences(
     let provider =
         configured_primary_provider_with_preferences(provider_cfg, &base_provider, preferences)?;
     let model = configured_primary_model(provider_cfg, preferences)?;
-    let retry_policy = provider_cfg.retry_policy().unwrap_or_default();
+    let retry_policy = merry_app::runtime_selection::effective_retry_policy_with_preferences(
+        provider_cfg.retry_policy(),
+        preferences,
+    );
     let resolved_card = session
         .resolve_card_for(provider_cfg.alias(), model.as_str())
         .await;

@@ -2,7 +2,7 @@
 
 use crate::{
     OpenAiProviderError,
-    siwc_error::{format_stream_error_message, siwc_error_kind},
+    siwc_error::{format_stream_error_message, openai_error_kind_from_metadata},
     wire::{
         ResponsesIncompleteDetails, ResponsesOutputContent, ResponsesOutputItem, ResponsesResponse,
         ResponsesStreamEvent, ResponsesStreamOutputItem, ResponsesUsage,
@@ -12,12 +12,13 @@ use merry_core::ToolName;
 use merry_llm::{
     FinishDetail, FinishReason, ModelEvent, ModelOutput, ModelOutputProgress, ModelResponse,
     ModelToolCall, ModelToolCallId, OutputProgressTracker, ProviderErrorKind, StreamOutputKind,
-    ToolArguments, Usage, provider_support::bounded_provider_metadata,
+    ToolArguments, Usage,
+    provider_support::{bounded_provider_metadata, extract_retry_after_from_json_value},
 };
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const OPENAI_COMPATIBLE_HEARTBEAT_EVENT: &str = "ping";
 
@@ -172,7 +173,7 @@ impl ResponsesStreamParser {
             ))
         })?;
 
-        let result = self.parse_event(event, received_at);
+        let result = self.parse_event(event, data, received_at);
         tracing::debug!(
             event_type = metadata.event_type.unwrap_or("<missing-or-invalid>"),
             sequence_number = ?metadata.sequence_number,
@@ -191,7 +192,8 @@ impl ResponsesStreamParser {
             return Ok(());
         }
 
-        Err(OpenAiProviderError::protocol(
+        Err(OpenAiProviderError::provider(
+            ProviderErrorKind::Unavailable,
             "Responses stream ended before response.completed",
         ))
     }
@@ -199,6 +201,7 @@ impl ResponsesStreamParser {
     fn parse_event(
         &mut self,
         event: ResponsesStreamEvent,
+        raw_data: &str,
         received_at: Instant,
     ) -> Result<Vec<ModelEvent>, OpenAiProviderError> {
         match event {
@@ -292,17 +295,25 @@ impl ResponsesStreamParser {
                     let code = error.code.as_deref();
                     let kind = responses_stream_error_kind(code);
                     if kind != ProviderErrorKind::Protocol {
-                        return Err(responses_stream_error(code, error.message.as_deref(), kind));
+                        let retry_after = extract_responses_frame_retry_after(raw_data);
+                        return Err(responses_stream_error(
+                            code,
+                            error.message.as_deref(),
+                            kind,
+                            retry_after,
+                        ));
                     }
                 }
                 self.parse_terminal_response(response, "failed")
             }
             ResponsesStreamEvent::Error { code, message } => {
                 let kind = responses_stream_error_kind(code.as_deref());
+                let retry_after = extract_responses_frame_retry_after(raw_data);
                 Err(responses_stream_error(
                     code.as_deref(),
                     message.as_deref(),
                     kind,
+                    retry_after,
                 ))
             }
         }
@@ -389,19 +400,19 @@ impl ResponsesStreamParser {
     }
 }
 
-/// Maps explicit stream error codes (including SIWC codes) to provider-neutral categories.
+/// Maps explicit stream error codes (including SIWC and quota codes) to
+/// provider-neutral categories.
 fn responses_stream_error_kind(code: Option<&str>) -> ProviderErrorKind {
-    if let Some(kind) = siwc_error_kind(code) {
-        return kind;
-    }
-    match code {
-        // Responses emits this event when the provider cannot currently serve
-        // the request. Normalize it so the runtime's bounded retry policy can
-        // recover from transient capacity failures.
-        Some("server_error") => ProviderErrorKind::Unavailable,
-        Some("rate_limit_exceeded") => ProviderErrorKind::RateLimited,
-        _ => ProviderErrorKind::Protocol,
-    }
+    openai_error_kind_from_metadata(code, None).unwrap_or(ProviderErrorKind::Protocol)
+}
+
+fn extract_responses_frame_retry_after(raw_data: &str) -> Option<Duration> {
+    let value = serde_json::from_str::<Value>(raw_data).ok()?;
+    extract_retry_after_from_json_value(&value).or_else(|| {
+        value
+            .get("response")
+            .and_then(extract_retry_after_from_json_value)
+    })
 }
 
 /// Sanitize provider diagnostics identically for both Responses failure forms.
@@ -409,16 +420,14 @@ fn responses_stream_error(
     code: Option<&str>,
     message: Option<&str>,
     kind: ProviderErrorKind,
+    retry_after: Option<Duration>,
 ) -> OpenAiProviderError {
     let bounded_code = code
         .and_then(bounded_provider_metadata)
         .unwrap_or_else(|| "unknown".to_owned());
     let formatted_message = format_stream_error_message(code, message);
     let reason = format!("Responses stream error {bounded_code}: {formatted_message}");
-    match kind {
-        ProviderErrorKind::Protocol => OpenAiProviderError::protocol(reason),
-        kind => OpenAiProviderError::provider(kind, reason),
-    }
+    OpenAiProviderError::provider_with_retry_after(kind, reason, retry_after)
 }
 
 #[derive(Debug, Default, Deserialize)]

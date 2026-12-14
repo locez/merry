@@ -123,6 +123,7 @@ impl TuiState {
             }
         } else if !is_active {
             self.finish_reasoning();
+            self.active_model_retry = None;
             if was_active && state == InteractiveRunState::WaitingForInput {
                 self.unseen_turn_outcome
                     .get_or_insert(TurnOutcome::Completed);

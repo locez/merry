@@ -131,6 +131,39 @@ pub(crate) fn extract_openai_error_details(body: &[u8]) -> Option<ProviderErrorD
     .then_some(details)
 }
 
+/// Maps documented OpenAI/compatible error codes or types for quota exhaustion
+/// and transient capacity failures into [`ProviderErrorKind`].
+pub(crate) fn openai_error_kind_from_metadata(
+    code: Option<&str>,
+    error_type: Option<&str>,
+) -> Option<ProviderErrorKind> {
+    if let Some(kind) = siwc_error_kind(code) {
+        return Some(kind);
+    }
+    for token in [code, error_type].into_iter().flatten() {
+        match token {
+            "insufficient_quota"
+            | "usage_limit_reached"
+            | "usage_limit_exceeded"
+            | "quota_exceeded" => return Some(ProviderErrorKind::QuotaExceeded),
+            "rate_limit_exceeded" | "rate_limit_error" => {
+                return Some(ProviderErrorKind::RateLimited);
+            }
+            "server_error"
+            | "overloaded"
+            | "overloaded_error"
+            | "service_unavailable"
+            | "internal_error"
+            | "engine_overloaded"
+            | "model_overloaded"
+            | "timeout"
+            | "timeout_error" => return Some(ProviderErrorKind::Unavailable),
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Refines an HTTP error classification and ensures a safe, actionable message
 /// survives redaction of secret markers such as `access_token` or `bearer `.
 pub(crate) fn refine_http_error(
@@ -140,8 +173,18 @@ pub(crate) fn refine_http_error(
 ) -> (ProviderErrorKind, Option<ProviderErrorDetails>) {
     let (kind, static_message, is_usage_limit) = {
         let code = details.as_ref().and_then(|details| details.code.as_deref());
+        let error_type = details
+            .as_ref()
+            .and_then(|details| details.error_type.as_deref());
+        let refined_kind = siwc_error_kind(code)
+            .or_else(|| {
+                (default_kind == ProviderErrorKind::RateLimited)
+                    .then(|| openai_error_kind_from_metadata(code, error_type))
+                    .flatten()
+            })
+            .unwrap_or(default_kind);
         (
-            siwc_error_kind(code).unwrap_or(default_kind),
+            refined_kind,
             siwc_static_message(code),
             code == Some("subscription_sharing_usage_limit_exceeded"),
         )

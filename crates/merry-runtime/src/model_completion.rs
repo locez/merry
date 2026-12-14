@@ -11,16 +11,20 @@
 //! - tool calls, non-stop finishes, multi-output responses, and truncated
 //!   streams are separate failures rather than one opaque "invalid response".
 //!
-//! The helper is policy-free: it does not retry, record events, or decide
-//! whether a failure is acceptable. Callers map [`ModelCompletionError`] into
-//! their own domain error and keep their own retry policy, and they own the
-//! [`ModelStreamContext`] so provider-visible cache keys stay caller-controlled.
+//! The helper applies the caller-supplied [`ModelRetryPolicy`] (wrapping the
+//! provider in [`RetryingModelProvider`] whenever regular retries or quota wait
+//! are enabled) and optionally forwards [`ModelRetryEvent`]s, while keeping
+//! callers in control of domain error mapping, cache keys, and whether quota
+//! waiting is enabled for their role.
 
 use futures_util::StreamExt;
 use merry_llm::{
     FinishDetail, FinishReason, ModelError, ModelEvent, ModelOutput, ModelProvider, ModelRequest,
-    ModelStreamContext, ProviderErrorKind,
+    ModelRetryEvent, ModelRetryPolicy, ModelStreamContext, ProviderErrorKind,
+    RetryModelStreamContext, RetryingModelProvider,
 };
+use std::sync::Arc;
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 /// Returns whether a provider error must be treated as cooperative cancellation.
@@ -65,24 +69,41 @@ pub(crate) enum ModelCompletionError {
     EndedBeforeCompletion,
 }
 
-/// Drives one provider stream and returns its single text answer.
+/// Drives one provider stream (applying `retry_policy` when enabled) and
+/// returns its single text answer.
 ///
 /// The caller supplies the stream context so provider-visible cache keys and
 /// continuation state stay caller-owned. Cancellation is checked before setup
 /// and while reading, so a cancelled token never opens a provider request.
 pub(crate) async fn complete_single_text(
-    provider: &dyn ModelProvider,
+    provider: Arc<dyn ModelProvider>,
+    retry_policy: ModelRetryPolicy,
     request: ModelRequest,
     stream_context: ModelStreamContext,
     token: &CancellationToken,
+    retry_events: Option<mpsc::Sender<ModelRetryEvent>>,
 ) -> Result<String, ModelCompletionError> {
     if token.is_cancelled() {
         return Err(ModelCompletionError::Cancelled);
     }
+    let setup_future = async {
+        if retry_policy.needs_retry_wrapper() {
+            let retrying = RetryingModelProvider::new(provider, retry_policy);
+            let mut context = RetryModelStreamContext::new(stream_context);
+            if let Some(events) = retry_events {
+                context = context.with_retry_events(events);
+            }
+            retrying
+                .stream_model_with_retry_events(request, context)
+                .await
+        } else {
+            provider.stream_model(request, stream_context).await
+        }
+    };
     let stream_result = tokio::select! {
         biased;
         () = token.cancelled() => return Err(ModelCompletionError::Cancelled),
-        result = provider.stream_model(request, stream_context) => result,
+        result = setup_future => result,
     };
     let mut stream = match stream_result {
         Ok(stream) => stream,

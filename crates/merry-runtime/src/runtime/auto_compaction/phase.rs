@@ -15,6 +15,7 @@ use super::super::provider_request::{
     RequestContextBudget, StepRequestInputs, estimate_compaction_fixed_dynamic_tokens,
     step_request_compile_diagnostic,
 };
+use super::super::provider_stream::send_model_retry_event;
 use super::super::{RuntimeInner, diagnostic_from_text, runtime_error_message};
 use super::{
     ArchiveOnlyReason, CompactionAttempt, CompactionRequestBudget,
@@ -205,16 +206,36 @@ pub(in crate::runtime) async fn reduce_context_over_threshold(
                     if !send_compaction_started_event(inner, sender, rate_sender, token).await {
                         return CompactionPhaseOutcome::Aborted;
                     }
-                    match generate_and_install_compaction(
+                    let (retry_tx, mut retry_rx) = mpsc::channel(8);
+                    let compaction_fut = generate_and_install_compaction(
                         inner,
                         plan,
                         &compaction_budget,
                         reasoning_effort,
                         token.clone(),
                         active_permit,
-                    )
-                    .await
+                        Some(retry_tx),
+                    );
+                    tokio::pin!(compaction_fut);
+                    let result = loop {
+                        tokio::select! {
+                            biased;
+                            Some(retry_event) = retry_rx.recv() => {
+                                if !send_model_retry_event(inner, sender, token, retry_event).await {
+                                    return CompactionPhaseOutcome::Aborted;
+                                }
+                            }
+                            result = &mut compaction_fut => break result,
+                        }
+                    };
+                    while !token.is_cancelled()
+                        && let Ok(retry_event) = retry_rx.try_recv()
                     {
+                        if !send_model_retry_event(inner, sender, token, retry_event).await {
+                            return CompactionPhaseOutcome::Aborted;
+                        }
+                    }
+                    match result {
                         Ok(replacement) => CompactionPhaseOutcome::Continue {
                             replacement: Some(replacement),
                             target_dynamic_body_tokens: compaction_budget

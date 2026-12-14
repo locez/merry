@@ -149,10 +149,14 @@ where
             ..
         } => {
             *pending_commentary = None;
-            let line = format!(
-                "model retry: attempt {attempt}/{max_attempts} failed with {error_kind}; retrying attempt {next_attempt}/{max_attempts} in {}",
-                format_delay_ms(*delay_ms)
-            );
+            let delay = format_delay_ms(*delay_ms);
+            let line = if *max_attempts == 0 {
+                format!("model quota wait: {error_kind} (wait #{attempt}); retrying in {delay}")
+            } else {
+                format!(
+                    "model retry: attempt {attempt}/{max_attempts} failed with {error_kind}; retrying attempt {next_attempt}/{max_attempts} in {delay}"
+                )
+            };
             write_human_progress_line(writer, line).await?;
         }
         RuntimeEvent::ModelRetryExhausted {
@@ -161,9 +165,15 @@ where
             error_kind,
             ..
         } => {
-            let line = format!(
-                "model retry exhausted: {attempts_run}/{max_attempts} attempts failed with {error_kind}"
-            );
+            let line = if *max_attempts == 0 {
+                format!(
+                    "model quota wait exhausted after {attempts_run} wait cycles ({error_kind})"
+                )
+            } else {
+                format!(
+                    "model retry exhausted: {attempts_run}/{max_attempts} attempts failed with {error_kind}"
+                )
+            };
             write_human_progress_line(writer, line).await?;
         }
         RuntimeEvent::StepCompleted { .. }
@@ -213,9 +223,89 @@ where
 }
 
 fn format_delay_ms(delay_ms: u64) -> String {
-    if delay_ms >= 1000 && delay_ms.is_multiple_of(1000) {
-        format!("{}s", delay_ms / 1000)
+    if delay_ms < 1000 {
+        return format!("{delay_ms}ms");
+    }
+    if delay_ms < 60_000 {
+        return if delay_ms.is_multiple_of(1000) {
+            format!("{}s", delay_ms / 1000)
+        } else {
+            format!("{delay_ms}ms")
+        };
+    }
+    let total_secs = delay_ms.div_ceil(1000);
+    let hours = total_secs / 3600;
+    let minutes = (total_secs % 3600) / 60;
+    let seconds = total_secs % 60;
+    if hours > 0 {
+        match (minutes, seconds) {
+            (0, 0) => format!("{hours}h"),
+            (_, 0) => format!("{hours}h {minutes}m"),
+            _ => format!("{hours}h {minutes}m {seconds}s"),
+        }
+    } else if seconds == 0 {
+        format!("{minutes}m")
     } else {
-        format!("{delay_ms}ms")
+        format!("{minutes}m {seconds}s")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use merry::events::RuntimeEventSource;
+
+    #[test]
+    fn format_delay_ms_formats_milliseconds_seconds_minutes_and_hours() {
+        assert_eq!(format_delay_ms(250), "250ms");
+        assert_eq!(format_delay_ms(1_500), "1500ms");
+        assert_eq!(format_delay_ms(5_000), "5s");
+        assert_eq!(format_delay_ms(60_000), "1m");
+        assert_eq!(format_delay_ms(95_000), "1m 35s");
+        assert_eq!(format_delay_ms(3_600_000), "1h");
+        assert_eq!(format_delay_ms(3_900_000), "1h 5m");
+        assert_eq!(format_delay_ms(3_905_000), "1h 5m 5s");
+    }
+
+    #[tokio::test]
+    async fn quota_wait_retry_events_avoid_zero_max_attempts_denominator() {
+        let mut out = Vec::new();
+        let mut pending = Some("stale commentary".to_owned());
+        let session_id = merry::SessionId::new("test-cli-retry").expect("valid session id");
+        write_human_progress_event(
+            &RuntimeEvent::ModelRetryScheduled {
+                attempt: 1,
+                next_attempt: 2,
+                max_attempts: 0,
+                delay_ms: 900_000,
+                error_kind: "quota_exceeded".to_owned(),
+                source: RuntimeEventSource::new(session_id.clone(), 1),
+            },
+            &mut pending,
+            &mut out,
+        )
+        .await
+        .expect("write scheduled");
+        assert!(pending.is_none());
+
+        write_human_progress_event(
+            &RuntimeEvent::ModelRetryExhausted {
+                attempts_run: 4,
+                max_attempts: 0,
+                error_kind: "quota_exceeded".to_owned(),
+                source: RuntimeEventSource::new(session_id, 2),
+            },
+            &mut pending,
+            &mut out,
+        )
+        .await
+        .expect("write exhausted");
+
+        let rendered = String::from_utf8(out).expect("utf-8 output");
+        assert!(!rendered.contains("/0"), "unexpected /0 in: {rendered}");
+        assert!(rendered.contains("model quota wait: quota_exceeded (wait #1); retrying in 15m"));
+        assert!(
+            rendered.contains("model quota wait exhausted after 4 wait cycles (quota_exceeded)")
+        );
     }
 }

@@ -54,6 +54,7 @@ pub struct TuiSettingsDefaults {
     pub subagent_role_names: Vec<String>,
     pub subagent_roles: BTreeMap<String, SubagentRoleDefaults>,
     pub max_parallel_tool_calls: usize,
+    pub wait_on_quota_exhausted: bool,
     pub auto_compaction_enabled: bool,
     pub compaction_strategy: String,
     pub retained_model_turns: usize,
@@ -117,6 +118,7 @@ impl Default for TuiSettingsDefaults {
             subagent_role_names,
             subagent_roles,
             max_parallel_tool_calls: DEFAULT_MAX_PARALLEL_TOOL_CALLS,
+            wait_on_quota_exhausted: false,
             auto_compaction_enabled: true,
             compaction_strategy: "Balanced".to_owned(),
             retained_model_turns: compaction.policy().retained_model_turns(),
@@ -208,6 +210,9 @@ impl TuiSettingsDefaults {
         let max_parallel_tool_calls = config
             .max_parallel_tool_calls()?
             .map_or(DEFAULT_MAX_PARALLEL_TOOL_CALLS, std::num::NonZeroUsize::get);
+        let wait_on_quota_exhausted = config
+            .provider_retry_policy()?
+            .is_some_and(merry::providers::ModelRetryPolicy::quota_wait_enabled);
         let effective_default_provider = default_provider
             .as_ref()
             .map(|provider| provider.alias.clone())
@@ -257,6 +262,7 @@ impl TuiSettingsDefaults {
             subagent_role_names,
             subagent_roles,
             max_parallel_tool_calls,
+            wait_on_quota_exhausted,
             auto_compaction_enabled: auto_compaction.is_enabled(),
             compaction_strategy: "Config".to_owned(),
             retained_model_turns: auto_compaction.policy().retained_model_turns(),

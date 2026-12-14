@@ -6,10 +6,11 @@ use crate::{
 };
 use merry_core::{ProviderName, SessionId};
 use merry_llm::{
-    FinishReason, ModelCapabilities, ModelProvider, ModelRequest, ModelStreamContext,
-    ProviderErrorKind, ToolChoice,
+    FinishReason, ModelCapabilities, ModelProvider, ModelRequest, ModelRetryEvent,
+    ModelRetryPolicy, ModelStreamContext, ProviderErrorKind, ToolChoice,
 };
 use std::{sync::Arc, time::Duration};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 const MAX_COMPACTION_PROVIDER_ATTEMPTS: usize = 3;
@@ -97,15 +98,32 @@ pub(crate) fn validate_compaction_model_window(
     Ok(())
 }
 
+pub(crate) struct CompactionCandidateCall<'a> {
+    pub(crate) provider: Arc<dyn ModelProvider>,
+    pub(crate) retry_policy: ModelRetryPolicy,
+    pub(crate) request: ModelRequest,
+    pub(crate) stream_context: ModelStreamContext,
+    pub(crate) input: &'a CitationCompactionInput,
+    pub(crate) compactor_window_tokens: u64,
+    pub(crate) session_id: &'a SessionId,
+    pub(crate) token: &'a CancellationToken,
+    pub(crate) retry_events: Option<mpsc::Sender<ModelRetryEvent>>,
+}
+
 pub(crate) async fn generate_validated_compaction_candidate(
-    provider: Arc<dyn ModelProvider>,
-    mut request: ModelRequest,
-    stream_context: ModelStreamContext,
-    input: &CitationCompactionInput,
-    compactor_window_tokens: u64,
-    session_id: &SessionId,
-    token: &CancellationToken,
+    call: CompactionCandidateCall<'_>,
 ) -> Result<String, RuntimeError> {
+    let CompactionCandidateCall {
+        provider,
+        retry_policy,
+        mut request,
+        stream_context,
+        input,
+        compactor_window_tokens,
+        session_id,
+        token,
+        retry_events,
+    } = call;
     for attempt in 1..=MAX_COMPACTION_PROVIDER_ATTEMPTS {
         if token.is_cancelled() {
             return Err(cancelled_setup_error("before compaction model setup"));
@@ -130,10 +148,12 @@ pub(crate) async fn generate_validated_compaction_candidate(
             "starting compaction model attempt"
         );
         let candidate = match run_compaction_attempt(
-            provider.as_ref(),
+            Arc::clone(&provider),
+            retry_policy,
             request.clone(),
             stream_context.clone(),
             token,
+            retry_events.clone(),
         )
         .await
         {
@@ -196,17 +216,34 @@ pub(crate) async fn generate_validated_compaction_candidate(
 }
 
 async fn run_compaction_attempt(
-    provider: &dyn ModelProvider,
+    provider: Arc<dyn ModelProvider>,
+    retry_policy: ModelRetryPolicy,
     request: ModelRequest,
     stream_context: ModelStreamContext,
     token: &CancellationToken,
+    retry_events: Option<mpsc::Sender<ModelRetryEvent>>,
 ) -> Result<String, AttemptFailure> {
-    complete_single_text(provider, request, stream_context, token)
-        .await
-        .map_err(|error| completion_failure(&error))
+    complete_single_text(
+        provider,
+        retry_policy,
+        request,
+        stream_context,
+        token,
+        retry_events,
+    )
+    .await
+    .map_err(|error| completion_failure(&error, retry_policy))
 }
 
-fn completion_failure(error: &ModelCompletionError) -> AttemptFailure {
+fn completion_failure(
+    error: &ModelCompletionError,
+    retry_policy: ModelRetryPolicy,
+) -> AttemptFailure {
+    let provider_retry_active = retry_policy.can_retry();
+    let provider_handled_kind = |kind: ProviderErrorKind| -> bool {
+        provider_retry_active
+            || (retry_policy.quota_wait_enabled() && kind == ProviderErrorKind::RateLimited)
+    };
     match error {
         ModelCompletionError::Cancelled => {
             AttemptFailure::cancelled(cancelled_stream_error("while running the compaction model"))
@@ -216,7 +253,7 @@ fn completion_failure(error: &ModelCompletionError) -> AttemptFailure {
                 message: message.clone(),
             },
             cancelled: false,
-            retryable: is_retryable_provider_error(*kind),
+            retryable: !provider_handled_kind(*kind) && is_retryable_provider_error(*kind),
             tool_call_requested: false,
         },
         ModelCompletionError::Stream { kind, message } => AttemptFailure {
@@ -224,7 +261,7 @@ fn completion_failure(error: &ModelCompletionError) -> AttemptFailure {
                 message: message.clone(),
             },
             cancelled: false,
-            retryable: is_retryable_provider_error(*kind),
+            retryable: !provider_handled_kind(*kind) && is_retryable_provider_error(*kind),
             tool_call_requested: false,
         },
         ModelCompletionError::ToolCallRequested => AttemptFailure {
@@ -261,11 +298,14 @@ fn completion_failure(error: &ModelCompletionError) -> AttemptFailure {
                 message: "compaction model must return exactly one text output".to_owned(),
             })
         }
-        ModelCompletionError::EndedBeforeCompletion => {
-            AttemptFailure::retryable(RuntimeError::CompactionModelStream {
+        ModelCompletionError::EndedBeforeCompletion => AttemptFailure {
+            error: RuntimeError::CompactionModelStream {
                 message: "compaction model stream ended before completion".to_owned(),
-            })
-        }
+            },
+            cancelled: false,
+            retryable: !provider_retry_active,
+            tool_call_requested: false,
+        },
     }
 }
 
@@ -377,10 +417,13 @@ mod tests {
 
     #[test]
     fn non_stop_finish_message_carries_the_provider_detail() {
-        let failure = completion_failure(&ModelCompletionError::NonStopFinish {
-            finish_reason: FinishReason::Length,
-            finish_detail: Some(FinishDetail::MaxOutputTokens),
-        });
+        let failure = completion_failure(
+            &ModelCompletionError::NonStopFinish {
+                finish_reason: FinishReason::Length,
+                finish_detail: Some(FinishDetail::MaxOutputTokens),
+            },
+            ModelRetryPolicy::disabled(),
+        );
 
         assert!(
             !failure.retryable,
@@ -402,10 +445,13 @@ mod tests {
 
     #[test]
     fn non_stop_finish_without_detail_keeps_the_plain_reason() {
-        let failure = completion_failure(&ModelCompletionError::NonStopFinish {
-            finish_reason: FinishReason::Blocked,
-            finish_detail: None,
-        });
+        let failure = completion_failure(
+            &ModelCompletionError::NonStopFinish {
+                finish_reason: FinishReason::Blocked,
+                finish_detail: None,
+            },
+            ModelRetryPolicy::disabled(),
+        );
 
         assert!(
             failure
@@ -424,5 +470,32 @@ mod tests {
         ));
         assert!(is_retryable_provider_error(ProviderErrorKind::RateLimited));
         assert!(is_retryable_provider_error(ProviderErrorKind::Unavailable));
+    }
+
+    #[test]
+    fn outer_compaction_loop_does_not_multiply_retries_when_provider_retry_or_quota_wait_is_active()
+    {
+        let active = ModelRetryPolicy::coding_agent_default();
+        let disabled = ModelRetryPolicy::disabled();
+        let quota_only = ModelRetryPolicy::disabled().with_quota_wait_enabled(true);
+
+        let stream_err = ModelCompletionError::Stream {
+            kind: ProviderErrorKind::Unavailable,
+            message: "eof".to_owned(),
+        };
+        assert!(!completion_failure(&stream_err, active).retryable);
+        assert!(completion_failure(&stream_err, disabled).retryable);
+        assert!(
+            !completion_failure(&ModelCompletionError::EndedBeforeCompletion, active).retryable
+        );
+        assert!(completion_failure(&ModelCompletionError::ToolCallRequested, active).retryable);
+
+        // With regular retries disabled + quota_wait enabled, a RateLimited failure
+        // that already exhausted inner quota wait must NOT multiply 3x in the outer loop.
+        let rate_err = ModelCompletionError::Stream {
+            kind: ProviderErrorKind::RateLimited,
+            message: "long window exhausted".to_owned(),
+        };
+        assert!(!completion_failure(&rate_err, quota_only).retryable);
     }
 }

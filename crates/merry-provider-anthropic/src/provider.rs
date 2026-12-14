@@ -11,14 +11,22 @@ use merry_llm::{
     provider_support::{
         self, AsyncByteChunkSource, MAX_PROVIDER_ERROR_BODY_BYTES, PROVIDER_USER_AGENT,
         SseEventStreamBuffer, SseLineParser, bounded_provider_metadata, classify_http_status_code,
-        extract_json_error_details, format_http_error_message, format_transport_error_message,
-        parse_retry_after_seconds, read_bounded_prefix,
+        extract_json_error_details, extract_retry_after_from_headers_and_body,
+        extract_retry_after_from_headers_only, format_http_error_message,
+        format_transport_error_message, read_bounded_prefix,
     },
 };
-use std::{borrow::Cow, sync::Arc, time::Instant};
+use std::{
+    borrow::Cow,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tracing::Instrument;
 
 const ANTHROPIC_PROVIDER_PROTOCOL: &str = "Anthropic Messages";
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const HTTP_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
+const HTTP_STREAM_IDLE_READ_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[cfg(test)]
 mod output_progress_tests;
@@ -45,7 +53,10 @@ impl AnthropicProvider {
 }
 
 fn build_http_client(policy: &HttpProxyPolicy) -> Result<reqwest::Client, AnthropicProviderError> {
-    let mut builder = reqwest::Client::builder();
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .tcp_keepalive(HTTP_TCP_KEEPALIVE)
+        .read_timeout(HTTP_STREAM_IDLE_READ_TIMEOUT);
     match policy {
         HttpProxyPolicy::SystemEnv => {}
         HttpProxyPolicy::Disabled => {
@@ -334,6 +345,20 @@ impl SseLineParser for AnthropicStreamParser {
     fn invalid_utf8_error(error: std::str::Utf8Error) -> AnthropicProviderError {
         AnthropicProviderError::protocol(format!("stream line is not UTF-8: {error}"))
     }
+
+    fn truncated_trailing_line_error(
+        &self,
+        error: AnthropicProviderError,
+    ) -> AnthropicProviderError {
+        if matches!(error, AnthropicProviderError::Protocol { .. }) {
+            match self.finish() {
+                Err(finish_error) => finish_error,
+                Ok(()) => error,
+            }
+        } else {
+            error
+        }
+    }
 }
 
 fn build_anthropic_request_body(
@@ -434,16 +459,19 @@ fn messages_endpoint(base_url: &str) -> Result<reqwest::Url, ModelError> {
 async fn map_status_error(
     response: reqwest::Response,
     token: &tokio_util::sync::CancellationToken,
-    kind: ProviderErrorKind,
+    default_kind: ProviderErrorKind,
     provider_name: &str,
 ) -> ModelError {
     let status = response.status();
     let request_host = bounded_url_host(response.url());
-    let retry_after = response
+    let retry_headers: Vec<(String, String)> = response
         .headers()
-        .get(reqwest::header::RETRY_AFTER)
-        .and_then(|value| value.to_str().ok())
-        .and_then(parse_retry_after_seconds);
+        .iter()
+        .filter_map(|(name, value)| {
+            let value = value.to_str().ok()?;
+            Some((name.as_str().to_owned(), value.to_owned()))
+        })
+        .collect();
     let request_id = response
         .headers()
         .get("request-id")
@@ -459,7 +487,22 @@ async fn map_status_error(
     else {
         return ModelError::Cancelled;
     };
+    let retry_after = if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        extract_retry_after_from_headers_and_body(
+            retry_headers
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str())),
+            &body,
+        )
+    } else {
+        extract_retry_after_from_headers_only(
+            retry_headers
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str())),
+        )
+    };
     let details = extract_json_error_details(&body);
+    let kind = refine_anthropic_http_error_kind(default_kind, details.as_ref());
     tracing::warn!(
         event = "runtime.provider.http_error",
         provider_name,
@@ -489,6 +532,33 @@ async fn map_status_error(
         request_id.as_deref(),
     );
     AnthropicProviderError::provider_with_retry_after(kind, message, retry_after).into()
+}
+
+fn refine_anthropic_http_error_kind(
+    default_kind: ProviderErrorKind,
+    details: Option<&merry_llm::provider_support::ProviderErrorDetails>,
+) -> ProviderErrorKind {
+    if default_kind != ProviderErrorKind::RateLimited {
+        return default_kind;
+    }
+    let Some(details) = details else {
+        return default_kind;
+    };
+    for token in [details.error_type.as_deref(), details.code.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        if matches!(
+            token,
+            "quota_exceeded"
+                | "usage_limit_reached"
+                | "usage_limit_exceeded"
+                | "insufficient_quota"
+        ) {
+            return ProviderErrorKind::QuotaExceeded;
+        }
+    }
+    default_kind
 }
 
 fn map_transport_error(error: &reqwest::Error, request_host: Option<&str>) -> ModelError {
@@ -623,6 +693,66 @@ mod tests {
         assert_eq!(err.kind(), ProviderErrorKind::InvalidRequest);
     }
 
+    async fn send_anthropic_http_error_fixture(
+        status: &'static str,
+        extra_headers: &'static str,
+        body: &'static [u8],
+    ) -> ModelError {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("fixture listener");
+        let address = listener.local_addr().expect("fixture address");
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("fixture accept");
+            let mut request = Vec::new();
+            let mut buf = [0_u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = socket.read(&mut buf).await.expect("fixture read");
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buf[..read]);
+            }
+            let headers = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            socket
+                .write_all(headers.as_bytes())
+                .await
+                .expect("fixture headers");
+            socket.write_all(body).await.expect("fixture body");
+        });
+
+        let provider = AnthropicProvider::new(
+            AnthropicProviderConfig::new("sk-ant-test")
+                .expect("valid config")
+                .with_base_url(&format!("http://{address}"))
+                .expect("valid base url"),
+        )
+        .expect("valid provider");
+        let request = ModelRequest::new(
+            ModelName::new("claude-test").expect("valid model"),
+            vec![
+                ModelMessage::new(
+                    ModelMessageRole::User,
+                    ModelContent::text("hello").expect("valid text"),
+                )
+                .expect("valid user message"),
+            ],
+            vec![],
+            GenerationConfig::default(),
+        )
+        .expect("valid request");
+        let error = provider
+            .stream_model(request, ModelStreamContext::default())
+            .await
+            .err()
+            .expect("non-2xx response should fail");
+        server.await.expect("fixture task should finish");
+        error
+    }
+
     #[tokio::test]
     async fn anthropic_404_and_422_classify_as_invalid_request() {
         for (status, body) in [
@@ -636,59 +766,7 @@ mod tests {
                     .as_slice(),
             ),
         ] {
-            let listener = TcpListener::bind("127.0.0.1:0")
-                .await
-                .expect("fixture listener");
-            let address = listener.local_addr().expect("fixture address");
-            let server = tokio::spawn(async move {
-                let (mut socket, _) = listener.accept().await.expect("fixture accept");
-                let mut request = Vec::new();
-                let mut buf = [0_u8; 1024];
-                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
-                    let read = socket.read(&mut buf).await.expect("fixture read");
-                    if read == 0 {
-                        break;
-                    }
-                    request.extend_from_slice(&buf[..read]);
-                }
-                let headers = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                socket
-                    .write_all(headers.as_bytes())
-                    .await
-                    .expect("fixture headers");
-                socket.write_all(body).await.expect("fixture body");
-            });
-
-            let provider = AnthropicProvider::new(
-                AnthropicProviderConfig::new("sk-ant-test")
-                    .expect("valid config")
-                    .with_base_url(&format!("http://{address}"))
-                    .expect("valid base url"),
-            )
-            .expect("valid provider");
-            let request = ModelRequest::new(
-                ModelName::new("claude-test").expect("valid model"),
-                vec![
-                    ModelMessage::new(
-                        ModelMessageRole::User,
-                        ModelContent::text("hello").expect("valid text"),
-                    )
-                    .expect("valid user message"),
-                ],
-                vec![],
-                GenerationConfig::default(),
-            )
-            .expect("valid request");
-            let error = provider
-                .stream_model(request, ModelStreamContext::default())
-                .await
-                .err()
-                .expect("4xx response should fail");
-            server.await.expect("fixture task should finish");
-
+            let error = send_anthropic_http_error_fixture(status, "", body).await;
             assert!(
                 matches!(
                     error,
@@ -700,6 +778,69 @@ mod tests {
                 "expected InvalidRequest for {status}, got {error:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn anthropic_429_extracts_reset_headers_and_refines_quota_exceeded() {
+        for (extra_headers, body, expected_kind, expected_retry_after) in [
+            (
+                "anthropic-ratelimit-tokens-remaining: 0\r\nanthropic-ratelimit-tokens-reset: 180\r\n",
+                br#"{"error":{"type":"rate_limit_error","message":"rate limited"}}"#.as_slice(),
+                ProviderErrorKind::RateLimited,
+                Some(Duration::from_secs(180)),
+            ),
+            (
+                "Retry-After: 600\r\n",
+                br#"{"error":{"type":"quota_exceeded","message":"plan quota exhausted"}}"#
+                    .as_slice(),
+                ProviderErrorKind::QuotaExceeded,
+                Some(Duration::from_secs(600)),
+            ),
+        ] {
+            let error =
+                send_anthropic_http_error_fixture("429 Too Many Requests", extra_headers, body)
+                    .await;
+            assert_eq!(error.kind(), expected_kind);
+            assert_eq!(error.retry_after(), expected_retry_after);
+        }
+
+        // Non-429 (e.g. 503) must ignore routine ratelimit reset headers, while honoring Retry-After.
+        let err_503_ratelimit = send_anthropic_http_error_fixture(
+            "503 Service Unavailable",
+            "anthropic-ratelimit-tokens-remaining: 0\r\nanthropic-ratelimit-tokens-reset: 55\r\n",
+            br#"{"error":{"type":"overloaded_error","message":"overloaded"}}"#,
+        )
+        .await;
+        assert_eq!(err_503_ratelimit.kind(), ProviderErrorKind::Unavailable);
+        assert_eq!(err_503_ratelimit.retry_after(), None);
+
+        let err_503_retry_after = send_anthropic_http_error_fixture(
+            "503 Service Unavailable",
+            "Retry-After: 5\r\n",
+            br#"{"error":{"type":"overloaded_error","message":"overloaded"}}"#,
+        )
+        .await;
+        assert_eq!(err_503_retry_after.kind(), ProviderErrorKind::Unavailable);
+        assert_eq!(
+            err_503_retry_after.retry_after(),
+            Some(Duration::from_secs(5))
+        );
+    }
+
+    #[test]
+    fn anthropic_trailing_sse_error_without_newline_preserves_error_classification() {
+        let mut events = AnthropicEventStreamEvents::new();
+        events
+            .parse_bytes_at(
+                br#"data: {"type":"error","error":{"type":"invalid_request_error","message":"bad field"}}"#,
+                Instant::now(),
+            )
+            .expect("buffered trailing line");
+        let err: ModelError = events
+            .finish_stream_and_pop_pending()
+            .expect_err("error frame must fail")
+            .into();
+        assert_eq!(err.kind(), ProviderErrorKind::InvalidRequest);
     }
 
     #[test]

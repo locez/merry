@@ -26,7 +26,7 @@ fn resolves_four_level_model_and_generation_inheritance() {
                 model_override: Some(SubagentModelOverride {
                     provider: fake_provider(),
                     model: ModelName::new("explore-fast-model").expect("valid"),
-                    retry_policy: None,
+                    retry_policy: Some(ModelRetryPolicy::disabled()),
                 }),
                 reasoning_effort: Some(ReasoningEffort::new("low").expect("valid")),
                 ..Default::default()
@@ -34,10 +34,11 @@ fn resolves_four_level_model_and_generation_inheritance() {
         )
         .expect("explore overlay valid");
 
+    let live_parent_retry = ModelRetryPolicy::coding_agent_default().with_quota_wait_enabled(true);
     let parent_live = ParentPrimaryModel {
         provider: fake_provider(),
         model: ModelName::new("live-switched-parent").expect("valid"),
-        retry_policy: ModelRetryPolicy::disabled(),
+        retry_policy: live_parent_retry,
     };
     let parent_gen = GenerationConfig::default()
         .with_reasoning_effort(Some(ReasoningEffort::new("high").expect("valid")));
@@ -81,6 +82,7 @@ fn resolves_four_level_model_and_generation_inheritance() {
     )
     .expect("explore resolves");
     assert_eq!(resolved_explore.model.as_str(), "explore-fast-model");
+    assert_eq!(resolved_explore.retry_policy, Some(live_parent_retry));
     assert_eq!(
         resolved_explore
             .generation_config

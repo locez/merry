@@ -521,3 +521,119 @@ fn projector_discards_blank_streaming_assistant_delta_when_tool_starts() {
         "blank pre-tool delta must not leave an empty assistant timeline item"
     );
 }
+
+#[test]
+fn projector_renders_retry_and_quota_wait_countdowns_and_clears_on_recovery() {
+    let mut state = TuiState::new(
+        "/repo".into(),
+        "gpt-test".to_owned(),
+        Keymap::default(),
+        TuiTheme::default(),
+    );
+    let mut projector = TuiProjector::default();
+    projector.apply(
+        RuntimeEvent::InteractiveRunStateChanged {
+            state: merry::events::InteractiveRunState::RunningModel,
+        },
+        &mut state,
+    );
+
+    // 1. Standard transient retry countdown -> attempt started -> cleared on delta.
+    projector.apply(
+        RuntimeEvent::ModelRetryScheduled {
+            attempt: 1,
+            next_attempt: 2,
+            max_attempts: 6,
+            delay_ms: 4_000,
+            error_kind: "unavailable".to_owned(),
+            source: source(),
+        },
+        &mut state,
+    );
+    let retry_start = state
+        .active_model_retry()
+        .expect("retry state should be active")
+        .scheduled_at;
+    assert_eq!(
+        state.active_phase_status_label_at(retry_start),
+        "Retrying (2/6 · transient error) in 4s"
+    );
+    assert_eq!(
+        state.active_phase_status_label_at(retry_start + std::time::Duration::from_secs(2)),
+        "Retrying (2/6 · transient error) in 2s"
+    );
+
+    projector.apply(
+        RuntimeEvent::ModelRetryAttemptStarted {
+            attempt: 2,
+            max_attempts: 6,
+            source: source(),
+        },
+        &mut state,
+    );
+    assert_eq!(
+        state.active_phase_status_label_at(retry_start + std::time::Duration::from_secs(4)),
+        "Retrying (2/6)…"
+    );
+
+    projector.apply(
+        RuntimeEvent::AssistantMessageDelta {
+            delta: "Recovered".to_owned(),
+            source: source(),
+        },
+        &mut state,
+    );
+    assert!(state.active_model_retry().is_none());
+
+    // 2. 429 quota wait renders countdown + muted timeline notice + Esc hint.
+    projector.apply(
+        RuntimeEvent::ModelRetryScheduled {
+            attempt: 1,
+            next_attempt: 2,
+            max_attempts: 0,
+            delay_ms: 900_000,
+            error_kind: "quota_exceeded".to_owned(),
+            source: source(),
+        },
+        &mut state,
+    );
+    let wait_start = state
+        .active_model_retry()
+        .expect("quota wait state should be active")
+        .scheduled_at;
+    assert_eq!(
+        state.active_phase_status_label_at(wait_start),
+        "Quota limit · retrying in 15m 00s (Esc to cancel)"
+    );
+    assert_eq!(
+        state.active_phase_status_label_at(wait_start + std::time::Duration::from_secs(65)),
+        "Quota limit · retrying in 13m 55s (Esc to cancel)"
+    );
+    assert!(state.timeline().iter().any(|item| matches!(
+        item,
+        TimelineItem::Muted { title, detail }
+            if title == "Waiting for quota" && detail.contains("15m 00s") && detail.contains("Esc")
+    )));
+    let frame = render_to_text(&state, 100, 20);
+    assert!(frame.contains("Waiting for quota"), "{frame}");
+    assert!(frame.contains("Quota limit"), "{frame}");
+
+    // Transitioning back to WaitingForInput clears any active retry/quota-wait state.
+    projector.apply(
+        RuntimeEvent::InteractiveRunStateChanged {
+            state: merry::events::InteractiveRunState::WaitingForInput,
+        },
+        &mut state,
+    );
+    assert!(state.active_model_retry().is_none());
+
+    // 3. Settings overlay toggles WaitOnQuotaExhausted cleanly and Reset restores None.
+    use crate::tui::settings_overlay::SettingItem;
+    assert_eq!(state.preferences().wait_on_quota_exhausted, None);
+    assert!(state.toggle_setting(SettingItem::WaitOnQuotaExhausted));
+    assert_eq!(state.preferences().wait_on_quota_exhausted, Some(true));
+    assert!(state.toggle_setting(SettingItem::WaitOnQuotaExhausted));
+    assert_eq!(state.preferences().wait_on_quota_exhausted, Some(false));
+    assert!(state.reset_setting(SettingItem::WaitOnQuotaExhausted));
+    assert_eq!(state.preferences().wait_on_quota_exhausted, None);
+}

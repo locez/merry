@@ -128,10 +128,12 @@ impl TuiProjector {
         state.observe_output_rate(&event);
         match event {
             RuntimeEvent::ReasoningDelta { delta, .. } if !delta.is_empty() => {
+                state.clear_model_retry();
                 state.append_reasoning_delta(&delta);
             }
             RuntimeEvent::ReasoningDelta { .. } => {}
             RuntimeEvent::AssistantMessage { text, .. } => {
+                state.clear_model_retry();
                 state.finish_reasoning();
                 if let Some(index) = self.streaming_assistant_index.take() {
                     state.replace_timeline_item(index, TimelineItem::Assistant { text });
@@ -140,16 +142,59 @@ impl TuiProjector {
                 }
             }
             RuntimeEvent::AssistantMessageDelta { delta, .. } if !delta.is_empty() => {
+                state.clear_model_retry();
                 state.finish_reasoning();
                 self.streaming_assistant_index =
                     Some(state.append_assistant_delta(self.streaming_assistant_index, &delta));
             }
             RuntimeEvent::AssistantMessageDelta { .. } => {}
-            RuntimeEvent::ModelRetryScheduled { .. } => {
+            RuntimeEvent::ModelRetryAttemptStarted {
+                attempt,
+                max_attempts,
+                ..
+            } => {
+                state.set_model_retry_attempt_started(attempt, max_attempts);
+            }
+            RuntimeEvent::ModelRetryScheduled {
+                attempt,
+                next_attempt,
+                max_attempts,
+                delay_ms,
+                error_kind,
+                ..
+            } => {
                 state.finish_reasoning();
                 if let Some(index) = self.streaming_assistant_index.take() {
                     state.discard_streaming_assistant(index);
                 }
+                let first_quota_wait = max_attempts == 0
+                    && state
+                        .active_model_retry()
+                        .is_none_or(|retry| !retry.is_quota_wait());
+                state.set_model_retry_scheduled(
+                    attempt,
+                    next_attempt,
+                    max_attempts,
+                    delay_ms,
+                    error_kind.clone(),
+                );
+                if first_quota_wait {
+                    let countdown = crate::tui::state::format_retry_countdown(
+                        std::time::Duration::from_millis(delay_ms),
+                    );
+                    let title = if error_kind == "quota_exceeded" {
+                        "Waiting for quota"
+                    } else {
+                        "Rate limited"
+                    };
+                    state.push_timeline_item(TimelineItem::Muted {
+                        title: title.to_owned(),
+                        detail: format!("retrying in {countdown} (press Esc to cancel)"),
+                    });
+                }
+            }
+            RuntimeEvent::ModelRetryExhausted { .. } => {
+                state.clear_model_retry();
             }
             RuntimeEvent::InteractiveRunStateChanged { state: run_state } => {
                 state.apply_runtime_run_state(run_state);
@@ -177,6 +222,7 @@ impl TuiProjector {
                 covered_history_item_count,
                 ..
             } => {
+                state.clear_model_retry();
                 let item = TimelineItem::Muted {
                     title: "Compacted".to_owned(),
                     detail: format!("{covered_history_item_count} history items · {checkpoint_id}"),
@@ -191,10 +237,12 @@ impl TuiProjector {
                 state.set_usage(usage);
             }
             RuntimeEvent::ToolCallStarted { call, .. } => {
+                state.clear_model_retry();
                 state.finish_reasoning();
                 self.start_tool(call, state);
             }
             RuntimeEvent::ToolCallBatchStarted { batch, .. } => {
+                state.clear_model_retry();
                 state.finish_reasoning();
                 for call in batch.calls() {
                     self.start_tool(call.clone(), state);
@@ -492,9 +540,11 @@ impl TuiProjector {
                 state.todo_dock_mut().set_items(items);
             }
             RuntimeEvent::StepCompleted { .. } => {
+                state.clear_model_retry();
                 state.finish_reasoning();
             }
             RuntimeEvent::RunFailed { diagnostic, .. } => {
+                state.clear_model_retry();
                 state.record_run_failed(diagnostic.code(), diagnostic.message());
                 state.finish_reasoning();
                 self.finish_pending_commands(state, "failed");
@@ -525,6 +575,7 @@ impl TuiProjector {
                 }
             }
             RuntimeEvent::RunCancelled { diagnostic, .. } => {
+                state.clear_model_retry();
                 state.record_run_cancelled();
                 state.finish_reasoning();
                 self.finish_pending_commands(state, "cancelled");
@@ -550,6 +601,7 @@ impl TuiProjector {
                 }
             }
             RuntimeEvent::Closed => {
+                state.clear_model_retry();
                 state.finish_reasoning();
                 self.finish_pending_commands(state, "interrupted");
                 self.discard_blank_streaming_assistant(state);

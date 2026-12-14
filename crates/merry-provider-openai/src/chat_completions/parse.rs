@@ -1,12 +1,17 @@
-use super::wire::{ChatChunk, ChatUsage};
-use crate::OpenAiProviderError;
+use super::wire::{ChatChunk, ChatStreamError, ChatUsage};
+use crate::{OpenAiProviderError, siwc_error::openai_error_kind_from_metadata};
 use merry_core::ToolName;
 use merry_llm::{
     FinishReason, ModelEvent, ModelOutput, ModelOutputProgress, ModelResponse, ModelToolCall,
-    ModelToolCallId, OutputProgressTracker, StreamOutputKind, ToolArguments, Usage,
+    ModelToolCallId, OutputProgressTracker, ProviderErrorKind, StreamOutputKind, ToolArguments,
+    Usage,
+    provider_support::{
+        bounded_provider_error_message, bounded_provider_metadata, classify_http_status_code,
+        extract_retry_after_from_json_value,
+    },
 };
 use std::collections::BTreeMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub(crate) struct ChatStreamParser {
     aggregate_text: String,
@@ -83,6 +88,12 @@ impl ChatStreamParser {
                 "failed to parse Chat Completions stream chunk: {error}"
             ))
         })?;
+        if let Some(error) = chunk.error {
+            let retry_after = serde_json::from_str::<serde_json::Value>(data)
+                .ok()
+                .and_then(|value| extract_retry_after_from_json_value(&value));
+            return Err(chat_stream_error(error, retry_after));
+        }
         self.parse_chunk(chunk, received_at)
     }
 
@@ -90,7 +101,8 @@ impl ChatStreamParser {
         if self.completed {
             Ok(())
         } else {
-            Err(OpenAiProviderError::protocol(
+            Err(OpenAiProviderError::provider(
+                ProviderErrorKind::Unavailable,
                 "Chat Completions stream ended before [DONE]",
             ))
         }
@@ -327,6 +339,38 @@ fn unexpected_sse_line(line: &str) -> OpenAiProviderError {
     ))
 }
 
+fn chat_stream_error(error: ChatStreamError, retry_after: Option<Duration>) -> OpenAiProviderError {
+    let numeric_status = error
+        .code
+        .as_ref()
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|value| u16::try_from(value).ok());
+    let string_code = error
+        .code
+        .as_ref()
+        .and_then(serde_json::Value::as_str)
+        .and_then(bounded_provider_metadata);
+    let error_type = error
+        .error_type
+        .as_deref()
+        .and_then(bounded_provider_metadata);
+    let kind = openai_error_kind_from_metadata(string_code.as_deref(), error_type.as_deref())
+        .or_else(|| numeric_status.map(classify_http_status_code))
+        .unwrap_or(ProviderErrorKind::Protocol);
+
+    let label = string_code
+        .or_else(|| numeric_status.map(|code| code.to_string()))
+        .or(error_type)
+        .unwrap_or_else(|| "unknown".to_owned());
+    let detail = error
+        .message
+        .as_deref()
+        .and_then(bounded_provider_error_message)
+        .unwrap_or_else(|| "provider returned stream error".to_owned());
+    let message = format!("Chat Completions stream error {label}: {detail}");
+    OpenAiProviderError::provider_with_retry_after(kind, message, retry_after)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -491,5 +535,53 @@ mod tests {
                 .iter()
                 .all(|event| !matches!(event, ModelEvent::ToolCallRequested { .. }))
         );
+    }
+
+    #[test]
+    fn premature_eof_and_stream_error_frames_classify_retryability_accurately() {
+        let mut parser = ChatStreamParser::new();
+        parser
+            .parse_sse_line(r#"data: {"choices":[{"index":0,"delta":{"content":"hi"}}]}"#)
+            .expect("partial delta");
+        let eof_error: merry_llm::ModelError = parser
+            .finish()
+            .expect_err("premature EOF must error")
+            .into();
+        assert_eq!(eof_error.kind(), ProviderErrorKind::Unavailable);
+
+        for (line, expected_kind, expected_retry_after) in [
+            (
+                r#"data: {"error":{"code":503,"message":"upstream overloaded"}}"#,
+                ProviderErrorKind::Unavailable,
+                None,
+            ),
+            (
+                r#"data: {"error":{"code":"rate_limit_exceeded","message":"slow down","retry_after":12}}"#,
+                ProviderErrorKind::RateLimited,
+                Some(Duration::from_secs(12)),
+            ),
+            (
+                r#"data: {"error":{"code":"insufficient_quota","message":"quota exhausted","resets_in_seconds":900}}"#,
+                ProviderErrorKind::QuotaExceeded,
+                Some(Duration::from_secs(900)),
+            ),
+            (
+                r#"data: {"error":{"type":"unknown_stream_fault","message":"weird"}}"#,
+                ProviderErrorKind::Protocol,
+                None,
+            ),
+        ] {
+            let mut parser = ChatStreamParser::new();
+            let error: merry_llm::ModelError = parser
+                .parse_sse_line(line)
+                .expect_err("stream error frame must fail")
+                .into();
+            assert_eq!(error.kind(), expected_kind, "for line: {line}");
+            assert_eq!(
+                error.retry_after(),
+                expected_retry_after,
+                "for line: {line}"
+            );
+        }
     }
 }

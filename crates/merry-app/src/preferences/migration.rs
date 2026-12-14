@@ -198,6 +198,7 @@ impl StoredTuiPreferencesV3 {
             subagent_max_threads: self.subagent_max_threads,
             subagent_limit_behavior: self.subagent_limit_behavior,
             max_parallel_tool_calls: self.max_parallel_tool_calls,
+            wait_on_quota_exhausted: None,
             permissions: self.permissions,
             keymap: self.keymap,
         };

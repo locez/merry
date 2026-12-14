@@ -239,6 +239,7 @@ impl InteractiveProducer {
         phase_token: &tokio_util::sync::CancellationToken,
     ) -> Option<Result<Option<crate::CompactionOutcome>, crate::RuntimeError>> {
         let (started_tx, mut started_rx) = tokio::sync::oneshot::channel();
+        let (retry_tx, mut retry_rx) = tokio::sync::mpsc::channel(8);
         let runtime = self.runtime.clone();
         let permit = self.loop_permit.clone();
         let compact_fut = runtime.compact_context_with_active_permit(
@@ -247,6 +248,7 @@ impl InteractiveProducer {
             phase_token.clone(),
             permit,
             started_tx,
+            Some(retry_tx),
         );
         tokio::pin!(compact_fut);
 
@@ -254,16 +256,25 @@ impl InteractiveProducer {
         let mut commands_open = true;
         let result = loop {
             tokio::select! {
-                result = &mut compact_fut => break result,
+                biased;
                 started = &mut started_rx, if !started_emitted => {
                     started_emitted = true;
-                    if started.is_ok() {
+                    if started.is_ok() && !phase_token.is_cancelled() {
                         let event = self.runtime.record_compaction_started().await;
                         if !self.send_runtime_events(vec![event]).await {
                             return None;
                         }
                     }
                 }
+                Some(retry_event) = retry_rx.recv() => {
+                    if !phase_token.is_cancelled() {
+                        let event = self.runtime.record_model_retry_event(retry_event).await;
+                        if !self.send_runtime_events(vec![event]).await {
+                            return None;
+                        }
+                    }
+                }
+                result = &mut compact_fut => break result,
                 command = self.command_receiver.recv(), if commands_open => {
                     let Some(command) = command else {
                         commands_open = false;
@@ -280,8 +291,16 @@ impl InteractiveProducer {
             }
         };
 
-        if !started_emitted && started_rx.try_recv().is_ok() {
+        if !started_emitted && !phase_token.is_cancelled() && started_rx.try_recv().is_ok() {
             let event = self.runtime.record_compaction_started().await;
+            if !self.send_runtime_events(vec![event]).await {
+                return None;
+            }
+        }
+        while !phase_token.is_cancelled()
+            && let Ok(retry_event) = retry_rx.try_recv()
+        {
+            let event = self.runtime.record_model_retry_event(retry_event).await;
             if !self.send_runtime_events(vec![event]).await {
                 return None;
             }

@@ -115,7 +115,10 @@ pub(super) fn attach_live_role_models(
         update,
         &bundle.primary.provider,
         &bundle.primary.model,
-        bundle.retry_policy.unwrap_or_default(),
+        merry_app::runtime_selection::effective_retry_policy_with_preferences(
+            bundle.retry_policy,
+            preferences,
+        ),
         bundle.context_compaction.as_ref(),
         bundle.approval_review.as_ref(),
         preferences,

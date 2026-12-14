@@ -116,6 +116,18 @@ pub(crate) struct ChatChunk {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub(crate) choices: Vec<ChatChoice>,
     pub(crate) usage: Option<ChatUsage>,
+    #[serde(default)]
+    pub(crate) error: Option<ChatStreamError>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct ChatStreamError {
+    #[serde(default, rename = "type")]
+    pub(crate) error_type: Option<String>,
+    #[serde(default)]
+    pub(crate) code: Option<serde_json::Value>,
+    #[serde(default)]
+    pub(crate) message: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

@@ -1,5 +1,6 @@
 use super::*;
 use crate::{OutputProgressTracker, StreamOutputKind};
+use std::time::Duration;
 
 #[test]
 fn classifies_http_status_codes_consistently() {
@@ -18,6 +19,10 @@ fn classifies_http_status_codes_consistently() {
     assert_eq!(
         classify_http_status_code(404),
         ProviderErrorKind::InvalidRequest
+    );
+    assert_eq!(
+        classify_http_status_code(408),
+        ProviderErrorKind::Unavailable
     );
     assert_eq!(
         classify_http_status_code(422),
@@ -399,4 +404,193 @@ fn format_transport_error_message_redacts_proxy_url_userinfo_preserving_host() {
         formatted.contains("socks5h://<redacted>@127.0.0.1:1080"),
         "expected redacted proxy URL in: {formatted}"
     );
+}
+
+#[test]
+fn parses_retry_after_formats_reset_headers_and_429_body_hints() {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    // 2026-12-14T14:00:00Z
+    let now = UNIX_EPOCH + Duration::from_secs(1_797_256_800);
+
+    assert_eq!(
+        parse_retry_after_value_at("1.5", now),
+        Some(Duration::from_millis(1500))
+    );
+    assert_eq!(
+        parse_retry_after_value_at("Mon, 14 Dec 2026 14:15:00 GMT", now),
+        Some(Duration::from_secs(901))
+    );
+    assert_eq!(
+        parse_retry_after_ms("750"),
+        Some(Duration::from_millis(750))
+    );
+    assert_eq!(
+        parse_reset_duration_hint_at("6m30s", now),
+        Some(Duration::from_secs(390))
+    );
+    assert_eq!(
+        parse_reset_duration_hint_at("2026-12-14T14:10:00Z", now),
+        Some(Duration::from_secs(601))
+    );
+    assert_eq!(
+        parse_reset_duration_hint_at("2026-12-14T22:10:00+08:00", now),
+        Some(Duration::from_secs(601))
+    );
+
+    // Exhausted bucket (`remaining == 0`) wins over non-exhausted bucket.
+    let from_headers = extract_retry_after_from_headers_and_body_at(
+        [
+            ("anthropic-ratelimit-requests-remaining", "50"),
+            ("anthropic-ratelimit-requests-reset", "2026-12-14T14:01:00Z"),
+            ("anthropic-ratelimit-tokens-remaining", "0"),
+            ("anthropic-ratelimit-tokens-reset", "2026-12-14T14:20:00Z"),
+        ],
+        b"",
+        now,
+    );
+    assert_eq!(from_headers, Some(Duration::from_secs(1201)));
+
+    // Falls back to 429 JSON body when headers omit reset hints.
+    let from_body_epoch = extract_retry_after_from_headers_and_body_at(
+        std::iter::empty(),
+        br#"{"error":{"code":"usage_limit_reached","resets_at":1797257400}}"#,
+        now,
+    );
+    assert_eq!(from_body_epoch, Some(Duration::from_secs(601)));
+
+    let from_body_rel = extract_retry_after_from_headers_and_body_at(
+        std::iter::empty(),
+        br#"{"detail":{"resets_in_seconds":420}}"#,
+        now,
+    );
+    assert_eq!(from_body_rel, Some(Duration::from_secs(420)));
+
+    // Unexhausted bucket (`remaining > 0`) must NOT shadow 429 JSON body `resets_at`.
+    let body_beats_unexhausted = extract_retry_after_from_headers_and_body_at(
+        [
+            ("x-ratelimit-remaining-requests", "100"),
+            ("x-ratelimit-reset-requests", "1s"),
+        ],
+        br#"{"error":{"code":"usage_limit_reached","resets_at":1797267600}}"#,
+        now,
+    );
+    assert_eq!(body_beats_unexhausted, Some(Duration::from_secs(10_801)));
+
+    // Negative remaining (e.g. -1) is treated as exhausted.
+    let negative_remaining = extract_retry_after_from_headers_and_body_at(
+        [
+            ("x-ratelimit-remaining-tokens", "-1"),
+            ("x-ratelimit-reset-tokens", "90s"),
+        ],
+        b"",
+        now,
+    );
+    assert_eq!(negative_remaining, Some(Duration::from_secs(90)));
+
+    // Non-429 headers-only helper ignores routine ratelimit reset headers.
+    assert_eq!(
+        extract_retry_after_from_headers_only_at(
+            [
+                ("anthropic-ratelimit-tokens-remaining", "0"),
+                ("anthropic-ratelimit-tokens-reset", "2026-12-14T14:20:00Z"),
+            ],
+            now,
+        ),
+        None
+    );
+    assert_eq!(
+        extract_retry_after_from_headers_only_at([("Retry-After", "5")], now),
+        Some(Duration::from_secs(5))
+    );
+
+    // Sub-millisecond Go durations, strict RFC3339 validation, and consistent numeric/string resets_at.
+    assert_eq!(
+        parse_reset_duration_hint_at("500us", now),
+        Some(Duration::from_millis(1))
+    );
+    assert_eq!(
+        parse_reset_duration_hint_at("250µs", now),
+        Some(Duration::from_millis(1))
+    );
+    assert_eq!(
+        parse_reset_duration_hint_at("100ns", now),
+        Some(Duration::from_millis(1))
+    );
+    assert_eq!(
+        parse_reset_duration_hint_at("2026-12-14T14:10:00.abcZ", now),
+        None
+    );
+    assert_eq!(
+        parse_reset_duration_hint_at("2026-12-14T14:10:00++1:00", now),
+        None
+    );
+    assert_eq!(
+        extract_retry_after_from_json_value_at(&serde_json::json!({"resets_at": 120}), now),
+        extract_retry_after_from_json_value_at(&serde_json::json!({"resets_at": "120"}), now)
+    );
+}
+
+#[test]
+fn sse_buffer_maps_truncated_trailing_line_to_finish_error_but_keeps_non_sse_first_line() {
+    #[derive(Default)]
+    struct StrictSseParser;
+    impl SseLineParser for StrictSseParser {
+        type Error = &'static str;
+        fn parse_sse_line_at(
+            &mut self,
+            line: &str,
+            _received_at: Instant,
+        ) -> Result<Vec<ModelEvent>, Self::Error> {
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            if trimmed.starts_with("data: {") && trimmed.ends_with('}') {
+                Ok(Vec::new())
+            } else {
+                Err("protocol")
+            }
+        }
+        fn output_progress(&self) -> Option<ModelOutputProgress> {
+            None
+        }
+        fn finish(&self) -> Result<(), Self::Error> {
+            Err("eof_unavailable")
+        }
+        fn invalid_utf8_error(_error: Utf8Error) -> Self::Error {
+            "protocol_utf8"
+        }
+    }
+
+    // Truncated JSON inside a `data:` line at EOF -> finish error (`eof_unavailable`).
+    let mut truncated_data = SseEventStreamBuffer::new(StrictSseParser);
+    truncated_data
+        .parse_bytes_at(b"data: {\"ok\":1}\ndata: {\"partial", Instant::now())
+        .expect("buffered partial line");
+    assert_eq!(
+        truncated_data.finish_stream().unwrap_err(),
+        "eof_unavailable"
+    );
+
+    // Truncated multi-byte UTF-8 inside an SSE `data:` line at EOF -> `eof_unavailable`.
+    let mut truncated_utf8 = SseEventStreamBuffer::new(StrictSseParser);
+    truncated_utf8
+        .parse_bytes_at(&[b'd', b'a', b't', b'a', b':', 0xE2, 0x82], Instant::now())
+        .expect("buffered partial utf8");
+    assert_eq!(
+        truncated_utf8.finish_stream().unwrap_err(),
+        "eof_unavailable"
+    );
+
+    // Truncated multi-byte UTF-8 inside a non-SSE HTML body -> stays `protocol_utf8`.
+    let mut truncated_html = SseEventStreamBuffer::new(StrictSseParser);
+    truncated_html
+        .parse_bytes_at(&[b'<', b'h', b't', b'm', b'l', b'>', 0xE2], Instant::now())
+        .expect("buffered partial html");
+    assert_eq!(truncated_html.finish_stream().unwrap_err(), "protocol_utf8");
+
+    // Non-SSE JSON body with no prior SSE frames -> preserves protocol error.
+    let mut non_sse = SseEventStreamBuffer::new(StrictSseParser);
+    non_sse
+        .parse_bytes_at(br#"{"error":"not sse"}"#, Instant::now())
+        .expect("buffered without newline");
+    assert_eq!(non_sse.finish_stream().unwrap_err(), "protocol");
 }

@@ -156,28 +156,48 @@ async fn responses_server_errors_respect_disabled_and_exhausted_retry_budgets() 
 }
 
 #[tokio::test]
-async fn responses_server_error_does_not_retry_after_text_or_tool_output() {
+async fn responses_server_error_and_premature_eof_retry_after_text_or_tool_output() {
     for prefix in [
         r#"data: {"type":"response.output_text.delta","delta":"Partial"}"#,
         r#"data: {"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"call_1","name":"read_file","arguments":"{}"}}"#,
     ] {
-        for failure in [SERVER_ERROR, FAILED_SERVER_ERROR] {
-            let (events, attempts) = run_scripts(
-                vec![format!("{prefix}\n{failure}"), SUCCESS.to_owned()],
-                retry_policy(),
-            )
-            .await;
-            assert_eq!(attempts, 1);
-            assert_eq!(events.len(), 3);
+        for failure in [SERVER_ERROR, FAILED_SERVER_ERROR, ""] {
+            let script = if failure.is_empty() {
+                prefix.to_owned()
+            } else {
+                format!("{prefix}\n{failure}")
+            };
+            let (events, attempts) =
+                run_scripts(vec![script, SUCCESS.to_owned()], retry_policy()).await;
+            assert_eq!(attempts, 2);
+            let events = events
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()
+                .expect("mid-stream transient failure or EOF should retry and recover");
             assert!(matches!(
-                &events[1],
-                Ok(ModelEvent::OutputTextDelta { .. } | ModelEvent::ToolCallRequested { .. })
+                events.last(),
+                Some(ModelEvent::Completed { response })
+                    if response.finish_reason() == FinishReason::Stop
             ));
-            assert!(
-                matches!(&events[2], Err(error) if error.kind() == ProviderErrorKind::Unavailable)
-            );
         }
     }
+}
+
+#[tokio::test]
+async fn responses_quota_error_preserves_retry_after_and_fails_fast_by_default() {
+    let quota_frame = r#"data: {"type":"error","code":"insufficient_quota","message":"Plan quota exhausted","resets_in_seconds":600}"#;
+    let (events, attempts) = run_scripts(
+        vec![quota_frame.to_owned(), SUCCESS.to_owned()],
+        retry_policy(),
+    )
+    .await;
+    assert_eq!(attempts, 1);
+    let error = events
+        .into_iter()
+        .find_map(Result::err)
+        .expect("quota error should fail fast by default");
+    assert_eq!(error.kind(), ProviderErrorKind::QuotaExceeded);
+    assert_eq!(error.retry_after(), Some(Duration::from_secs(600)));
 }
 
 #[tokio::test]

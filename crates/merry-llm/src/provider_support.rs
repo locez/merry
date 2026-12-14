@@ -2,17 +2,21 @@
 //! by concrete provider adapters without introducing HTTP client dependencies
 //! into `merry-llm`.
 
+mod retry_after;
+pub use retry_after::{
+    extract_retry_after_from_headers_and_body, extract_retry_after_from_headers_and_body_at,
+    extract_retry_after_from_headers_only, extract_retry_after_from_headers_only_at,
+    extract_retry_after_from_json_value, extract_retry_after_from_json_value_at,
+    parse_reset_duration_hint_at, parse_retry_after_ms, parse_retry_after_seconds,
+    parse_retry_after_value_at,
+};
+
 use crate::{
     ModelCatalogErrorKind, ModelError, ModelEvent, ModelOutputProgress, ProviderErrorKind,
 };
 use serde::Deserialize;
 use serde_json::Value;
-use std::{
-    collections::VecDeque,
-    fmt,
-    str::Utf8Error,
-    time::{Duration, Instant},
-};
+use std::{collections::VecDeque, fmt, str::Utf8Error, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 /// Maximum number of bytes read from an HTTP error response body for safe
@@ -62,6 +66,7 @@ const SUBSTRING_SECRET_MARKERS: [&str; 6] = [
 pub const fn classify_http_status_code(status_code: u16) -> ProviderErrorKind {
     match status_code {
         401 | 403 => ProviderErrorKind::Authentication,
+        408 => ProviderErrorKind::Unavailable,
         429 => ProviderErrorKind::RateLimited,
         400..=499 => ProviderErrorKind::InvalidRequest,
         500..=599 => ProviderErrorKind::Unavailable,
@@ -119,13 +124,6 @@ pub fn validate_required_config_text(field: &'static str, value: &str) -> Result
         return Err(format!("{field} must not contain control characters"));
     }
     Ok(())
-}
-
-/// Parses an integer `Retry-After` header value in whole seconds.
-#[must_use]
-pub fn parse_retry_after_seconds(value: &str) -> Option<Duration> {
-    let seconds = value.trim().parse::<u64>().ok()?;
-    Some(Duration::from_secs(seconds))
 }
 
 /// Formats and bounds an endpoint host and optional port for diagnostics.
@@ -479,6 +477,17 @@ pub trait SseLineParser {
 
     /// Constructs a protocol error when a framed SSE line is not valid UTF-8.
     fn invalid_utf8_error(error: Utf8Error) -> Self::Error;
+
+    /// Converts a trailing-line parse error observed at EOF when the stream
+    /// was truncated mid-frame. Defaults to delegating to [`Self::finish`] so
+    /// incomplete streams surface their premature-EOF error rather than a
+    /// protocol parse error.
+    fn truncated_trailing_line_error(&self, error: Self::Error) -> Self::Error {
+        match self.finish() {
+            Err(finish_error) => finish_error,
+            Ok(()) => error,
+        }
+    }
 }
 
 /// Error context emitted when [`SseEventStreamBuffer::parse_bytes_at`] rejects
@@ -501,6 +510,7 @@ pub struct SseEventStreamBuffer<P> {
     line_buffer: Vec<u8>,
     pending: VecDeque<ModelEvent>,
     last_received_at: Option<Instant>,
+    saw_sse_frame: bool,
 }
 
 impl<P: SseLineParser> SseEventStreamBuffer<P> {
@@ -512,6 +522,7 @@ impl<P: SseLineParser> SseEventStreamBuffer<P> {
             line_buffer: Vec::new(),
             pending: VecDeque::from([ModelEvent::Started]),
             last_received_at: None,
+            saw_sse_frame: false,
         }
     }
 
@@ -546,7 +557,16 @@ impl<P: SseLineParser> SseEventStreamBuffer<P> {
     /// Flushes any trailing partial line at EOF and validates parser finish.
     pub fn finish_stream(&mut self) -> Result<(), P::Error> {
         if !self.line_buffer.is_empty() {
-            self.parse_buffered_line(self.last_received_at.unwrap_or_else(Instant::now))?;
+            let truncated_candidate =
+                self.saw_sse_frame || is_likely_truncated_sse_line(&self.line_buffer);
+            if let Err(error) =
+                self.parse_buffered_line(self.last_received_at.unwrap_or_else(Instant::now))
+            {
+                if truncated_candidate {
+                    return Err(self.parser.truncated_trailing_line_error(error));
+                }
+                return Err(error);
+            }
         }
         self.parser.finish()
     }
@@ -559,8 +579,12 @@ impl<P: SseLineParser> SseEventStreamBuffer<P> {
 
     fn parse_buffered_line(&mut self, received_at: Instant) -> Result<(), P::Error> {
         let line = std::str::from_utf8(&self.line_buffer).map_err(P::invalid_utf8_error)?;
+        let non_empty = !line.trim_end_matches(['\r', '\n']).is_empty();
         let previous = self.parser.output_progress();
         let events = self.parser.parse_sse_line_at(line, received_at)?;
+        if non_empty {
+            self.saw_sse_frame = true;
+        }
         if let Some(progress) = self.parser.output_progress()
             && Some(progress) != previous
         {
@@ -571,6 +595,28 @@ impl<P: SseLineParser> SseEventStreamBuffer<P> {
         self.pending.extend(events);
         self.line_buffer.clear();
         Ok(())
+    }
+}
+
+fn matches_sse_line_prefix(text: &str) -> bool {
+    let trimmed = text.trim_end_matches('\r');
+    !trimmed.is_empty()
+        && (trimmed.starts_with("data:")
+            || trimmed.starts_with(':')
+            || trimmed.starts_with("event:")
+            || trimmed.starts_with("id:")
+            || trimmed.starts_with("retry:")
+            || "data:".starts_with(trimmed))
+}
+
+fn is_likely_truncated_sse_line(raw: &[u8]) -> bool {
+    match std::str::from_utf8(raw) {
+        Err(error) => {
+            error.error_len().is_none()
+                && std::str::from_utf8(&raw[..error.valid_up_to()])
+                    .is_ok_and(matches_sse_line_prefix)
+        }
+        Ok(text) => matches_sse_line_prefix(text),
     }
 }
 

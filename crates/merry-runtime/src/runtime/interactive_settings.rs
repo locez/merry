@@ -152,4 +152,19 @@ impl Runtime {
     ) -> Option<Result<(), crate::tool_input_validation::ToolInputValidationError>> {
         self.inner.tools.registry.validate_tool_input(call)
     }
+
+    pub(crate) async fn record_model_retry_event(
+        &self,
+        retry_event: merry_llm::ModelRetryEvent,
+    ) -> merry_core::RuntimeJournalEvent {
+        let kind = super::provider_stream::runtime_event_kind_from_model_retry_event(retry_event);
+        let event = {
+            let mut session = self.inner.session.lock().await;
+            session.record_model_retry_event(kind)
+        };
+        self.inner
+            .commit_journal_events(std::slice::from_ref(&event))
+            .await;
+        event
+    }
 }

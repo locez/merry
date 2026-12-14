@@ -474,10 +474,12 @@ async fn complete_memory(
     let token = cancel.child_token();
     let provider = config.provider();
     let completion = complete_single_text(
-        provider.as_ref(),
+        provider,
+        config.retry_policy().without_quota_wait(),
         request,
         ModelStreamContext::new(token.clone()).with_session_id(session.clone()),
         &token,
+        None,
     );
     match tokio::time::timeout(timeout, completion).await {
         Ok(Ok(text)) => Ok(text),

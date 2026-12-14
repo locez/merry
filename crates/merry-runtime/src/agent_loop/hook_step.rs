@@ -141,31 +141,46 @@ pub(crate) async fn run_hook_force_compaction(
     mut stream: Option<StreamCompactionSink<'_>>,
 ) -> Result<(), RuntimeError> {
     let (started_tx, mut started_rx) = tokio::sync::oneshot::channel();
+    let (retry_tx, mut retry_rx) = tokio::sync::mpsc::channel(8);
     let compact_fut = ctx.runtime.compact_context_with_active_permit(
         None,
         user_context,
         ctx.loop_token.clone(),
         ctx.loop_permit.clone(),
         started_tx,
+        Some(retry_tx),
     );
     tokio::pin!(compact_fut);
 
     let mut started_emitted = false;
     let result = loop {
         tokio::select! {
-            result = &mut compact_fut => break result,
+            biased;
             started = &mut started_rx, if !started_emitted => {
                 started_emitted = true;
-                if started.is_ok() {
+                if started.is_ok() && !ctx.loop_token.is_cancelled() {
                     let event = ctx.runtime.record_compaction_started().await;
                     emit_compaction_event(ctx.runtime, events, stream.as_mut(), event).await?;
                 }
             }
+            Some(retry_event) = retry_rx.recv() => {
+                if !ctx.loop_token.is_cancelled() {
+                    let event = ctx.runtime.record_model_retry_event(retry_event).await;
+                    emit_compaction_event(ctx.runtime, events, stream.as_mut(), event).await?;
+                }
+            }
+            result = &mut compact_fut => break result,
         }
     };
 
-    if !started_emitted && started_rx.try_recv().is_ok() {
+    if !started_emitted && !ctx.loop_token.is_cancelled() && started_rx.try_recv().is_ok() {
         let event = ctx.runtime.record_compaction_started().await;
+        emit_compaction_event(ctx.runtime, events, stream.as_mut(), event).await?;
+    }
+    while !ctx.loop_token.is_cancelled()
+        && let Ok(retry_event) = retry_rx.try_recv()
+    {
+        let event = ctx.runtime.record_model_retry_event(retry_event).await;
         emit_compaction_event(ctx.runtime, events, stream.as_mut(), event).await?;
     }
 

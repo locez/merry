@@ -61,6 +61,7 @@ const PERMISSION_REVIEW_REASONING_EFFORT: &str = "low";
 pub(crate) struct ModelBackedPermissionAdmissionSource {
     provider: Arc<dyn ModelProvider>,
     model: ModelName,
+    retry_policy: merry_llm::ModelRetryPolicy,
     generation_config: GenerationConfig,
     review_rules: PermissionReviewRules,
     recorded_decisions: Vec<RecordedPermissionDecision>,
@@ -104,6 +105,7 @@ impl ModelBackedPermissionAdmissionSource {
         Ok(Self {
             provider: config.provider(),
             model: config.model().clone(),
+            retry_policy: config.retry_policy().without_quota_wait(),
             generation_config,
             review_rules,
             recorded_decisions,
@@ -140,10 +142,12 @@ impl PermissionAdmissionSource for ModelBackedPermissionAdmissionSource {
                 stream_context = stream_context.with_session_id(session_id.clone());
             }
             let text = complete_single_text(
-                self.provider.as_ref(),
+                Arc::clone(&self.provider),
+                self.retry_policy,
                 model_request,
                 stream_context,
                 &token,
+                None,
             )
             .await
             .map_err(map_permission_review_completion_error)?;

@@ -291,13 +291,15 @@ fn render_status(frame: &mut Frame<'_>, state: &TuiState, region: Rect) {
             spans.push(Span::styled(left_pad, bg_style));
         }
         if state.is_active_run() && state.history_search_status().is_none() {
+            let now = Instant::now();
+            let phase_label = state.active_phase_status_label_at(now);
             spans.extend(motion::brand_status_spans(
-                state.active_phase_label(),
+                &phase_label,
                 state.theme(),
                 clock,
                 state.animations_enabled(),
             ));
-            if let Some(elapsed) = state.active_run_elapsed_label(Instant::now()) {
+            if let Some(elapsed) = state.active_run_elapsed_label(now) {
                 spans.push(Span::styled(
                     format!(" · {elapsed}"),
                     semantic_style(state, SemanticColor::TextSecondary).patch(bg_style),

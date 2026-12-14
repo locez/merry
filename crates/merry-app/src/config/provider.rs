@@ -837,6 +837,8 @@ struct ProviderRetryToml {
     max_delay_ms: Option<u64>,
     max_elapsed_ms: Option<u64>,
     jitter: Option<bool>,
+    #[serde(default)]
+    wait_on_quota_exhausted: Option<bool>,
 }
 
 impl ProviderRetryToml {
@@ -860,7 +862,7 @@ impl ProviderRetryToml {
             self.jitter.unwrap_or_else(|| defaults.jitter()),
         )
         .map_err(provider_retry_policy_error)?;
-        Ok(policy)
+        Ok(policy.with_quota_wait_enabled(self.wait_on_quota_exhausted.unwrap_or(false)))
     }
 }
 

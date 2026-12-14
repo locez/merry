@@ -8,10 +8,11 @@ use crate::{
 use merry_core::ToolName;
 use merry_llm::{
     FinishReason, ModelEvent, ModelOutput, ModelOutputProgress, ModelResponse, ModelToolCall,
-    ModelToolCallId, OutputProgressTracker, StreamOutputKind, ToolArguments, Usage,
+    ModelToolCallId, OutputProgressTracker, ProviderErrorKind, StreamOutputKind, ToolArguments,
+    Usage, provider_support::extract_retry_after_from_json_value,
 };
 use std::collections::BTreeMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub(crate) struct AnthropicStreamParser {
     aggregate_text: String,
@@ -82,7 +83,7 @@ impl AnthropicStreamParser {
                 "failed to parse Anthropic stream event: {error}"
             ))
         })?;
-        self.parse_event(event, received_at)
+        self.parse_event(event, data, received_at)
     }
 
     /// Thinking text can be a summary rather than a complete token-level trace.
@@ -103,8 +104,10 @@ impl AnthropicStreamParser {
         if self.completed {
             Ok(())
         } else {
-            Err(AnthropicProviderError::protocol(
+            Err(AnthropicProviderError::provider_with_retry_after(
+                ProviderErrorKind::Unavailable,
                 "Anthropic stream ended before message_stop",
+                None,
             ))
         }
     }
@@ -112,6 +115,7 @@ impl AnthropicStreamParser {
     fn parse_event(
         &mut self,
         event: AnthropicStreamEvent,
+        raw_data: &str,
         received_at: Instant,
     ) -> Result<Vec<ModelEvent>, AnthropicProviderError> {
         match event {
@@ -270,7 +274,12 @@ impl AnthropicStreamParser {
                 {
                     message.push_str(&format!(" (server error: {server_message})"));
                 }
-                Err(AnthropicProviderError::protocol(message))
+                let retry_after = extract_anthropic_frame_retry_after(raw_data);
+                Err(classify_anthropic_stream_error(
+                    error.kind.as_deref(),
+                    message,
+                    retry_after,
+                ))
             }
             AnthropicStreamEvent::Ping | AnthropicStreamEvent::Other => Ok(Vec::new()),
         }
@@ -378,6 +387,31 @@ fn unexpected_sse_line(line: &str) -> AnthropicProviderError {
     AnthropicProviderError::protocol(format!(
         "unexpected Anthropic stream line {compact:?}; expected an SSE `data:` field"
     ))
+}
+
+fn classify_anthropic_stream_error(
+    error_kind: Option<&str>,
+    message: String,
+    retry_after: Option<Duration>,
+) -> AnthropicProviderError {
+    let kind = match error_kind {
+        Some("overloaded_error" | "api_error" | "timeout_error") => ProviderErrorKind::Unavailable,
+        Some("rate_limit_error") => ProviderErrorKind::RateLimited,
+        Some("quota_exceeded" | "usage_limit_reached" | "usage_limit_exceeded") => {
+            ProviderErrorKind::QuotaExceeded
+        }
+        Some("authentication_error" | "permission_error") => ProviderErrorKind::Authentication,
+        Some("invalid_request_error" | "not_found_error" | "request_too_large") => {
+            ProviderErrorKind::InvalidRequest
+        }
+        _ => ProviderErrorKind::Protocol,
+    };
+    AnthropicProviderError::provider_with_retry_after(kind, message, retry_after)
+}
+
+fn extract_anthropic_frame_retry_after(raw_data: &str) -> Option<Duration> {
+    let value = serde_json::from_str::<serde_json::Value>(raw_data).ok()?;
+    extract_retry_after_from_json_value(&value)
 }
 
 fn bounded_stream_error_message(value: &str) -> Option<String> {
@@ -497,5 +531,50 @@ mod tests {
         let message = ModelError::from(error).message().to_owned();
         assert!(message.contains("invalid_request_error"));
         assert!(message.contains("server error: messages.0.content is invalid"));
+    }
+
+    #[test]
+    fn premature_eof_and_sse_error_events_classify_retryability_accurately() {
+        let mut parser = AnthropicStreamParser::new();
+        parser
+            .parse_sse_line(r#"data: {"type":"message_start","message":{"usage":{"input_tokens":1,"output_tokens":0}}}"#)
+            .expect("message_start");
+        let eof_error = ModelError::from(parser.finish().expect_err("premature EOF must fail"));
+        assert_eq!(eof_error.kind(), ProviderErrorKind::Unavailable);
+
+        for (line, expected_kind) in [
+            (
+                r#"data: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
+                ProviderErrorKind::Unavailable,
+            ),
+            (
+                r#"data: {"type":"error","error":{"type":"api_error","message":"Internal error"}}"#,
+                ProviderErrorKind::Unavailable,
+            ),
+            (
+                r#"data: {"type":"error","error":{"type":"rate_limit_error","message":"Too many requests"}}"#,
+                ProviderErrorKind::RateLimited,
+            ),
+            (
+                r#"data: {"type":"error","error":{"type":"authentication_error","message":"Invalid key"}}"#,
+                ProviderErrorKind::Authentication,
+            ),
+            (
+                r#"data: {"type":"error","error":{"type":"invalid_request_error","message":"Bad field"}}"#,
+                ProviderErrorKind::InvalidRequest,
+            ),
+            (
+                r#"data: {"type":"error","error":{"type":"unexpected_vendor_error","message":"Weird"}}"#,
+                ProviderErrorKind::Protocol,
+            ),
+        ] {
+            let mut parser = AnthropicStreamParser::new();
+            let error = ModelError::from(
+                parser
+                    .parse_sse_line(line)
+                    .expect_err("SSE error event must fail"),
+            );
+            assert_eq!(error.kind(), expected_kind, "for line: {line}");
+        }
     }
 }

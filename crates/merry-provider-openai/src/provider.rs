@@ -18,8 +18,9 @@ use merry_llm::{
     provider_support::{
         self, AsyncByteChunkSource, MAX_PROVIDER_ERROR_BODY_BYTES, ProviderErrorDetails,
         SseEventStreamBuffer, SseLineParser, bounded_provider_metadata, classify_http_status_code,
+        extract_retry_after_from_headers_and_body, extract_retry_after_from_headers_only,
         format_http_error_message, format_transport_error_message, model_event_category,
-        parse_retry_after_seconds, read_bounded_prefix, validate_required_config_text,
+        read_bounded_prefix, validate_required_config_text,
     },
 };
 use std::{
@@ -113,10 +114,17 @@ pub(crate) async fn resolve_bearer_token(
     }
 }
 
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const HTTP_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
+const HTTP_STREAM_IDLE_READ_TIMEOUT: Duration = Duration::from_secs(300);
+
 pub(crate) fn build_http_client_builder(
     policy: &HttpProxyPolicy,
 ) -> Result<reqwest::ClientBuilder, OpenAiProviderError> {
-    let mut builder = reqwest::Client::builder();
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .tcp_keepalive(HTTP_TCP_KEEPALIVE)
+        .read_timeout(HTTP_STREAM_IDLE_READ_TIMEOUT);
     match policy {
         HttpProxyPolicy::SystemEnv => {}
         HttpProxyPolicy::Disabled => {
@@ -536,6 +544,17 @@ impl SseLineParser for OpenAiStreamParser {
     fn invalid_utf8_error(error: std::str::Utf8Error) -> OpenAiProviderError {
         OpenAiProviderError::protocol(format!("stream line is not valid UTF-8: {error}"))
     }
+
+    fn truncated_trailing_line_error(&self, error: OpenAiProviderError) -> OpenAiProviderError {
+        if matches!(error, OpenAiProviderError::Protocol { .. }) {
+            match self.finish() {
+                Err(finish_error) => finish_error,
+                Ok(()) => error,
+            }
+        } else {
+            error
+        }
+    }
 }
 
 pub(crate) fn attach_resolved_headers(
@@ -601,11 +620,14 @@ async fn read_status_error_payload(
 ) -> Result<ParsedHttpErrorPayload, ModelError> {
     let status = response.status();
     let request_host = bounded_url_host(response.url());
-    let retry_after = response
+    let retry_headers: Vec<(String, String)> = response
         .headers()
-        .get(reqwest::header::RETRY_AFTER)
-        .and_then(|value| value.to_str().ok())
-        .and_then(parse_retry_after_seconds);
+        .iter()
+        .filter_map(|(name, value)| {
+            let value = value.to_str().ok()?;
+            Some((name.as_str().to_owned(), value.to_owned()))
+        })
+        .collect();
     let request_id = ["x-request-id", "request-id", "openai-request-id"]
         .into_iter()
         .find_map(|name| response.headers().get(name))
@@ -620,6 +642,20 @@ async fn read_status_error_payload(
     else {
         tracing::debug!("openai stream setup cancelled");
         return Err(ModelError::Cancelled);
+    };
+    let retry_after = if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        extract_retry_after_from_headers_and_body(
+            retry_headers
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str())),
+            &body,
+        )
+    } else {
+        extract_retry_after_from_headers_only(
+            retry_headers
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str())),
+        )
     };
     let details = extract_openai_error_details(&body);
     Ok(ParsedHttpErrorPayload {

@@ -83,6 +83,7 @@ impl SettingsCategory {
                 SettingItem::ApprovalReviewProvider,
                 SettingItem::ApprovalReviewModel,
                 SettingItem::ApprovalReviewReasoning,
+                SettingItem::WaitOnQuotaExhausted,
                 SettingItem::ManageProviders,
             ],
             Self::Context => &[
@@ -176,6 +177,7 @@ pub(crate) enum SettingItem {
     ApprovalReviewProvider,
     ApprovalReviewModel,
     ApprovalReviewReasoning,
+    WaitOnQuotaExhausted,
     ManageProviders,
     ContextWindow,
     AutoCompaction,
@@ -228,6 +230,7 @@ impl SettingItem {
             | Self::ApprovalReviewProvider
             | Self::ApprovalReviewModel
             | Self::ApprovalReviewReasoning
+            | Self::WaitOnQuotaExhausted
             | Self::ManageProviders => SettingsCategory::Models,
             Self::ContextWindow
             | Self::AutoCompaction
@@ -286,6 +289,7 @@ impl SettingItem {
             Self::ApprovalReviewProvider => "Review provider",
             Self::ApprovalReviewModel => "Review model",
             Self::ApprovalReviewReasoning => "Review effort",
+            Self::WaitOnQuotaExhausted => "Wait on quota limit",
             Self::ManageProviders => "Providers",
             Self::ContextWindow => "Context window",
             Self::AutoCompaction => "Auto compaction",
@@ -387,6 +391,9 @@ impl SettingItem {
             Self::ApprovalReviewReasoning => {
                 "Reasoning effort for AI permission review (Left/Right presets, Enter custom)."
             }
+            Self::WaitOnQuotaExhausted => {
+                "Wait and automatically resume on 429 quota exhaustion (up to 6h; Esc cancels; applies live)."
+            }
             Self::ManageProviders => {
                 "Add, edit, copy API keys, test connections, or delete saved providers."
             }
@@ -480,6 +487,7 @@ impl SettingItem {
                 | Self::Animations
                 | Self::HeaderItem(_)
                 | Self::ShowSuccessfulCommandOutput
+                | Self::WaitOnQuotaExhausted
                 | Self::AutoCompaction
                 | Self::Subagents
                 | Self::SubagentRoleEnabled

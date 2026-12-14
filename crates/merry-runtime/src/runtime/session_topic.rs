@@ -176,10 +176,12 @@ async fn request_topic(
     )?;
     let provider = config.provider();
     let completion = complete_single_text(
-        provider.as_ref(),
+        provider,
+        config.retry_policy().without_quota_wait(),
         request,
         ModelStreamContext::new(cancel.clone()).with_session_id(session_id.clone()),
         cancel,
+        None,
     );
     match tokio::time::timeout(TOPIC_REQUEST_TIMEOUT, completion).await {
         Ok(Ok(text)) => Ok(text),

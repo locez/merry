@@ -43,7 +43,7 @@ pub(super) async fn stream_model_with_retry_policy(
     stream_context: ModelStreamContext,
     retry_events: Option<mpsc::Sender<ModelRetryEvent>>,
 ) -> Result<ModelEventStream, ModelError> {
-    if retry_policy.can_retry() {
+    if retry_policy.needs_retry_wrapper() {
         let provider = RetryingModelProvider::new(provider, retry_policy);
         let mut context = RetryModelStreamContext::new(stream_context);
         if let Some(events) = retry_events {
@@ -88,7 +88,7 @@ pub(super) async fn wait_for_model_stream_item(
     }
 }
 
-async fn send_model_retry_event(
+pub(super) async fn send_model_retry_event(
     inner: &RuntimeInner,
     sender: &mpsc::Sender<RuntimeJournalEventBatch>,
     token: &CancellationToken,
@@ -113,7 +113,9 @@ async fn send_model_retry_event(
     true
 }
 
-fn runtime_event_kind_from_model_retry_event(event: ModelRetryEvent) -> RuntimeJournalPayload {
+pub(super) fn runtime_event_kind_from_model_retry_event(
+    event: ModelRetryEvent,
+) -> RuntimeJournalPayload {
     match event {
         ModelRetryEvent::AttemptStarted {
             attempt,

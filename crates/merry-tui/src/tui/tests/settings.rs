@@ -467,6 +467,37 @@ fn settings_compaction_change_applies_to_the_current_runtime() {
 }
 
 #[test]
+fn settings_wait_on_quota_exhausted_toggles_live_and_renders_in_models_category() {
+    let mut state = TuiState::new(
+        "/repo".into(),
+        "gpt-test".to_owned(),
+        Keymap::default(),
+        TuiTheme::default(),
+    );
+    open_settings_via_palette(&mut state);
+    select_setting(&mut state, SettingItem::WaitOnQuotaExhausted);
+
+    let before = render_to_text(&state, 110, 32);
+    assert!(before.contains("Wait on quota limit"), "{before}");
+    assert!(before.contains("Inherit (Off)"), "{before}");
+
+    let effect = handle_key_event(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &mut state,
+    );
+    assert!(matches!(
+        effect,
+        ControllerEffect::ApplyRuntimePreferences(preferences)
+            if preferences.wait_on_quota_exhausted == Some(true)
+    ));
+    assert_eq!(state.settings_notice(), Some("Applied"));
+    let after = render_to_text(&state, 110, 32);
+    assert!(after.contains("Wait on quota limit"), "{after}");
+    assert!(after.contains("On"), "{after}");
+    assert!(!after.contains("next session"), "{after}");
+}
+
+#[test]
 fn settings_active_model_opens_searchable_editable_picker_and_context_window_owns_cursor() {
     use crate::tui::{provider_overlay::ModelListItem, provider_selection::ModelPickerTarget};
 

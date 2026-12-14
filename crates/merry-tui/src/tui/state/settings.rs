@@ -227,6 +227,10 @@ impl TuiState {
                 &mut prefs.show_successful_command_output,
                 defaults.show_successful_command_output,
             ),
+            SettingItem::WaitOnQuotaExhausted => flip(
+                &mut prefs.wait_on_quota_exhausted,
+                defaults.wait_on_quota_exhausted,
+            ),
             SettingItem::AutoCompaction => flip(
                 &mut prefs.auto_compaction_enabled,
                 defaults.auto_compaction_enabled,
@@ -455,6 +459,10 @@ impl TuiState {
                 );
                 true
             }
+            SettingItem::WaitOnQuotaExhausted => {
+                cycle_opt_bool(&mut self.preferences.wait_on_quota_exhausted, direction);
+                true
+            }
             SettingItem::AutoCompaction => {
                 cycle_opt_bool(&mut self.preferences.auto_compaction_enabled, direction);
                 true
@@ -621,6 +629,10 @@ impl TuiState {
                 }
                 true
             }
+            SettingItem::WaitOnQuotaExhausted => {
+                self.preferences.wait_on_quota_exhausted = None;
+                true
+            }
             SettingItem::AutoCompaction => {
                 self.preferences.auto_compaction_enabled = None;
                 true
@@ -743,6 +755,7 @@ impl TuiState {
             SettingItem::ContextWindow => self
                 .current_provider_and_model()
                 .is_some_and(|(p, m)| self.preferences.context_window_for_model(&p, &m).is_some()),
+            SettingItem::WaitOnQuotaExhausted => self.preferences.wait_on_quota_exhausted.is_some(),
             SettingItem::AutoCompaction => self.preferences.auto_compaction_enabled.is_some(),
             SettingItem::ContextStrategy => self.preferences.compaction_strategy.is_some(),
             SettingItem::RetainedModelTurns => self.preferences.retained_model_turns.is_some(),

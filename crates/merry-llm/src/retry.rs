@@ -11,11 +11,102 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use std::{pin::Pin, sync::Arc, time::Duration};
 use tokio::time::Instant;
 
-const DEFAULT_MAX_ATTEMPTS: usize = 1;
 const DEFAULT_INITIAL_DELAY: Duration = Duration::from_secs(1);
 const DEFAULT_MAX_DELAY: Duration = Duration::from_secs(120);
 const DEFAULT_MAX_ELAPSED: Duration = Duration::from_secs(300);
+const DEFAULT_QUOTA_WAIT_INITIAL_DELAY: Duration = Duration::from_secs(60);
+const DEFAULT_QUOTA_WAIT_MAX_DELAY: Duration = Duration::from_secs(600);
+const DEFAULT_QUOTA_WAIT_MAX_ELAPSED: Duration = Duration::from_secs(21_600);
 const RETRY_STREAM_BUFFER: usize = 16;
+
+/// Policy controlling automatic wait-and-resume when a provider rejects a turn
+/// with 429 quota exhaustion (or a long-horizon 429 reset window).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuotaWaitPolicy {
+    enabled: bool,
+    initial_delay: Duration,
+    max_delay: Duration,
+    max_elapsed: Duration,
+}
+
+impl QuotaWaitPolicy {
+    /// Returns a disabled quota-wait policy (strict fail-fast on quota exhaustion).
+    #[must_use]
+    pub const fn disabled() -> Self {
+        Self {
+            enabled: false,
+            initial_delay: DEFAULT_QUOTA_WAIT_INITIAL_DELAY,
+            max_delay: DEFAULT_QUOTA_WAIT_MAX_DELAY,
+            max_elapsed: DEFAULT_QUOTA_WAIT_MAX_ELAPSED,
+        }
+    }
+
+    /// Returns the default enabled quota-wait policy (60s..600s fallback probe
+    /// backoff, 6-hour total wait budget).
+    #[must_use]
+    pub const fn enabled_default() -> Self {
+        Self {
+            enabled: true,
+            initial_delay: DEFAULT_QUOTA_WAIT_INITIAL_DELAY,
+            max_delay: DEFAULT_QUOTA_WAIT_MAX_DELAY,
+            max_elapsed: DEFAULT_QUOTA_WAIT_MAX_ELAPSED,
+        }
+    }
+
+    /// Creates a validated quota-wait policy.
+    pub fn new(
+        enabled: bool,
+        initial_delay: Duration,
+        max_delay: Duration,
+        max_elapsed: Duration,
+    ) -> Result<Self, ModelRetryPolicyError> {
+        if initial_delay.is_zero() {
+            return Err(ModelRetryPolicyError::InitialDelayZero);
+        }
+        if max_delay < initial_delay {
+            return Err(ModelRetryPolicyError::MaxDelayBeforeInitial);
+        }
+        if max_elapsed < initial_delay {
+            return Err(ModelRetryPolicyError::MaxElapsedBeforeInitial);
+        }
+        Ok(Self {
+            enabled,
+            initial_delay,
+            max_delay,
+            max_elapsed,
+        })
+    }
+
+    /// Returns whether automatic waiting on 429 quota exhaustion is enabled.
+    #[must_use]
+    pub const fn enabled(self) -> bool {
+        self.enabled
+    }
+
+    /// Returns the initial fallback delay used when the provider omits a reset hint.
+    #[must_use]
+    pub const fn initial_delay(self) -> Duration {
+        self.initial_delay
+    }
+
+    /// Returns the maximum fallback delay used when the provider omits a reset hint.
+    #[must_use]
+    pub const fn max_delay(self) -> Duration {
+        self.max_delay
+    }
+
+    /// Returns the maximum total wall-clock wait budget for quota recovery in one turn.
+    #[must_use]
+    pub const fn max_elapsed(self) -> Duration {
+        self.max_elapsed
+    }
+}
+
+impl Default for QuotaWaitPolicy {
+    fn default() -> Self {
+        Self::disabled()
+    }
+}
 
 /// Provider-neutral retry policy for one model turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +117,7 @@ pub struct ModelRetryPolicy {
     max_delay: Duration,
     max_elapsed: Duration,
     jitter: bool,
+    quota_wait: QuotaWaitPolicy,
 }
 
 impl ModelRetryPolicy {
@@ -39,6 +131,7 @@ impl ModelRetryPolicy {
             max_delay: DEFAULT_MAX_DELAY,
             max_elapsed: DEFAULT_MAX_ELAPSED,
             jitter: false,
+            quota_wait: QuotaWaitPolicy::disabled(),
         }
     }
 
@@ -52,6 +145,7 @@ impl ModelRetryPolicy {
             max_delay: DEFAULT_MAX_DELAY,
             max_elapsed: DEFAULT_MAX_ELAPSED,
             jitter: true,
+            quota_wait: QuotaWaitPolicy::disabled(),
         }
     }
 
@@ -84,7 +178,32 @@ impl ModelRetryPolicy {
             max_delay,
             max_elapsed,
             jitter,
+            quota_wait: QuotaWaitPolicy::disabled(),
         })
+    }
+
+    /// Attaches an explicit quota-wait policy.
+    #[must_use]
+    pub const fn with_quota_wait(mut self, quota_wait: QuotaWaitPolicy) -> Self {
+        self.quota_wait = quota_wait;
+        self
+    }
+
+    /// Enables or disables automatic 429 quota-exhaustion waiting using default bounds.
+    #[must_use]
+    pub const fn with_quota_wait_enabled(mut self, enabled: bool) -> Self {
+        self.quota_wait = if enabled {
+            QuotaWaitPolicy::enabled_default()
+        } else {
+            QuotaWaitPolicy::disabled()
+        };
+        self
+    }
+
+    /// Disables automatic 429 quota-exhaustion waiting while preserving transient retries.
+    #[must_use]
+    pub const fn without_quota_wait(self) -> Self {
+        self.with_quota_wait(QuotaWaitPolicy::disabled())
     }
 
     /// Returns whether retries are enabled.
@@ -123,22 +242,58 @@ impl ModelRetryPolicy {
         self.jitter
     }
 
-    /// Returns whether this policy can retry at least once.
+    /// Returns the configured quota-wait policy.
+    #[must_use]
+    pub const fn quota_wait(self) -> QuotaWaitPolicy {
+        self.quota_wait
+    }
+
+    /// Returns whether automatic 429 quota-exhaustion waiting is enabled.
+    #[must_use]
+    pub const fn quota_wait_enabled(self) -> bool {
+        self.quota_wait.enabled()
+    }
+
+    /// Returns whether this policy can perform regular transient retries.
     #[must_use]
     pub const fn can_retry(self) -> bool {
         self.enabled && self.max_attempts > 1
     }
 
-    fn is_retryable(self, error: &ModelError) -> bool {
-        if !self.can_retry() {
-            return false;
+    /// Returns whether requests must pass through [`RetryingModelProvider`]
+    /// (either regular transient retries or 429 quota waiting is enabled).
+    #[must_use]
+    pub const fn needs_retry_wrapper(self) -> bool {
+        self.can_retry() || self.quota_wait.enabled()
+    }
+
+    fn classify_retry_mode(self, error: &ModelError) -> Option<RetryMode> {
+        match error.kind() {
+            ProviderErrorKind::QuotaExceeded => {
+                self.quota_wait.enabled().then_some(RetryMode::QuotaWait)
+            }
+            ProviderErrorKind::RateLimited => {
+                if self.quota_wait.enabled()
+                    && error
+                        .retry_after()
+                        .is_some_and(|delay| delay > self.max_delay)
+                {
+                    Some(RetryMode::QuotaWait)
+                } else if self.can_retry() {
+                    Some(RetryMode::Transient)
+                } else {
+                    None
+                }
+            }
+            ProviderErrorKind::InvalidToolCall | ProviderErrorKind::Unavailable => {
+                self.can_retry().then_some(RetryMode::Transient)
+            }
+            ProviderErrorKind::InvalidRequest
+            | ProviderErrorKind::Cancelled
+            | ProviderErrorKind::Authentication
+            | ProviderErrorKind::Protocol
+            | ProviderErrorKind::Other => None,
         }
-        matches!(
-            error.kind(),
-            ProviderErrorKind::InvalidToolCall
-                | ProviderErrorKind::RateLimited
-                | ProviderErrorKind::Unavailable
-        )
     }
 
     fn retry_delay(self, retry_after: Option<Duration>, retry_index: usize) -> Duration {
@@ -151,10 +306,33 @@ impl ModelRetryPolicy {
             .initial_delay
             .saturating_mul(1_u32 << shift)
             .min(self.max_delay);
-        self.apply_jitter(delay)
+        self.apply_jitter(delay, 50)
     }
 
-    fn apply_jitter(self, delay: Duration) -> Duration {
+    fn quota_wait_delay(self, retry_after: Option<Duration>, wait_index: usize) -> Duration {
+        let shift = wait_index.saturating_sub(1).min(31) as u32;
+        let fallback_base = self
+            .quota_wait
+            .initial_delay
+            .saturating_mul(1_u32 << shift)
+            .min(self.quota_wait.max_delay);
+        let fallback = self.apply_jitter(fallback_base, 80);
+
+        match retry_after {
+            Some(delay) if !delay.is_zero() => {
+                if wait_index <= 1 {
+                    let first_probe_floor =
+                        self.quota_wait.initial_delay.min(Duration::from_secs(1));
+                    delay.max(first_probe_floor)
+                } else {
+                    delay.max(fallback)
+                }
+            }
+            _ => fallback,
+        }
+    }
+
+    fn apply_jitter(self, delay: Duration, min_percent: u64) -> Duration {
         if !self.jitter {
             return delay;
         }
@@ -163,7 +341,9 @@ impl ModelRetryPolicy {
             return delay;
         }
 
-        let min = (millis / 2).max(1);
+        let min = ((u128::from(millis) * u128::from(min_percent)) / 100)
+            .max(1)
+            .min(u128::from(millis)) as u64;
         let span = millis - min + 1;
         let seed = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -175,14 +355,7 @@ impl ModelRetryPolicy {
 
 impl Default for ModelRetryPolicy {
     fn default() -> Self {
-        Self {
-            enabled: false,
-            max_attempts: DEFAULT_MAX_ATTEMPTS,
-            initial_delay: DEFAULT_INITIAL_DELAY,
-            max_delay: DEFAULT_MAX_DELAY,
-            max_elapsed: DEFAULT_MAX_ELAPSED,
-            jitter: false,
-        }
+        Self::disabled()
     }
 }
 
@@ -259,9 +432,20 @@ impl RetryModelStreamContext {
         self.stream_context.clone()
     }
 
-    async fn emit(&self, event: ModelRetryEvent) {
-        if let Some(sender) = &self.retry_events {
-            let _ = sender.send(event).await;
+    async fn emit(
+        &self,
+        event: ModelRetryEvent,
+        token: &tokio_util::sync::CancellationToken,
+        stream_sender: &tokio::sync::mpsc::Sender<Result<ModelEvent, ModelError>>,
+    ) -> bool {
+        let Some(sender) = &self.retry_events else {
+            return true;
+        };
+        tokio::select! {
+            biased;
+            () = token.cancelled() => false,
+            () = stream_sender.closed() => false,
+            _ = sender.send(event) => true,
         }
     }
 }
@@ -331,8 +515,11 @@ async fn run_retry_stream(
         return;
     }
 
-    let started = Instant::now();
-    let mut attempt = 1;
+    let mut transient_started = Instant::now();
+    let mut transient_attempt = 1usize;
+    let mut quota_wait_started: Option<Instant> = None;
+    let mut quota_wait_attempt = 0usize;
+    let mut in_quota_wait_resume = false;
 
     loop {
         if token.is_cancelled() {
@@ -340,13 +527,40 @@ async fn run_retry_stream(
             return;
         }
 
-        if policy.can_retry() {
-            context
-                .emit(ModelRetryEvent::AttemptStarted {
-                    attempt,
-                    max_attempts: policy.max_attempts,
-                })
-                .await;
+        if in_quota_wait_resume {
+            if !context
+                .emit(
+                    ModelRetryEvent::AttemptStarted {
+                        attempt: quota_wait_attempt + 1,
+                        max_attempts: 0,
+                    },
+                    &token,
+                    &sender,
+                )
+                .await
+            {
+                if token.is_cancelled() {
+                    send_cancelled_if_open(&sender);
+                }
+                return;
+            }
+            in_quota_wait_resume = false;
+        } else if policy.can_retry()
+            && !context
+                .emit(
+                    ModelRetryEvent::AttemptStarted {
+                        attempt: transient_attempt,
+                        max_attempts: policy.max_attempts,
+                    },
+                    &token,
+                    &sender,
+                )
+                .await
+        {
+            if token.is_cancelled() {
+                send_cancelled_if_open(&sender);
+            }
+            return;
         }
 
         let setup = tokio::select! {
@@ -360,7 +574,6 @@ async fn run_retry_stream(
         };
 
         let mut observed_progress = false;
-        let mut committed = false;
         let mut sent_attempt_events = false;
         let mut saw_tool_call = false;
         let mut saw_non_blank_text = false;
@@ -388,7 +601,6 @@ async fn run_retry_stream(
                     }
                     Some(Ok(event)) => {
                         observed_progress |= matches!(event, ModelEvent::OutputProgress { .. });
-                        committed |= commits_output(&event);
                         saw_tool_call |= matches!(event, ModelEvent::ToolCallRequested { .. });
                         if let ModelEvent::OutputTextDelta { delta } = &event
                             && !delta.trim().is_empty()
@@ -405,20 +617,7 @@ async fn run_retry_stream(
                             return;
                         }
                     }
-                    Some(Err(error)) if committed && !can_retry_after_committed_output(&error) => {
-                        let _ = send_stream_item(&sender, &token, Err(error)).await;
-                        return;
-                    }
                     Some(Err(error)) => break RetryAttemptFailure::Error(error),
-                    None if committed => {
-                        let _ = send_stream_item(
-                            &sender,
-                            &token,
-                            Err(model_stream_ended_before_completion()),
-                        )
-                        .await;
-                        return;
-                    }
                     None => {
                         break RetryAttemptFailure::Error(model_stream_ended_before_completion());
                     }
@@ -430,9 +629,10 @@ async fn run_retry_stream(
         // When the failed attempt already streamed items onto `sender`, wait for
         // the consumer to drain them before emitting `RetryScheduled` or
         // `RetryExhausted` on the side-band retry channel. That keeps partial
-        // reasoning/text deltas from the failed attempt strictly ordered before
-        // the reset.
-        if sent_attempt_events && retry_outcome.is_retryable(policy) {
+        // reasoning/text/tool events from the failed attempt strictly ordered
+        // before the reset.
+        let retry_mode = retry_outcome.retry_mode(policy);
+        if sent_attempt_events && retry_mode.is_some() {
             tokio::select! {
                 biased;
                 () = token.cancelled() => {
@@ -448,8 +648,44 @@ async fn run_retry_stream(
             }
         }
 
-        let Some(delay) = retry_delay(policy, &context, started, attempt, &retry_outcome).await
-        else {
+        let scheduled = match retry_mode {
+            Some(RetryMode::Transient) => retry_transient_delay(
+                policy,
+                &context,
+                &token,
+                &sender,
+                transient_started,
+                transient_attempt,
+                &retry_outcome,
+            )
+            .await
+            .map(|outcome| outcome.map(|delay| (RetryMode::Transient, delay))),
+            Some(RetryMode::QuotaWait) => {
+                quota_wait_attempt += 1;
+                let qw_started = *quota_wait_started.get_or_insert_with(Instant::now);
+                retry_quota_wait_delay(
+                    policy,
+                    &context,
+                    &token,
+                    &sender,
+                    qw_started,
+                    quota_wait_attempt,
+                    &retry_outcome,
+                )
+                .await
+                .map(|outcome| outcome.map(|delay| (RetryMode::QuotaWait, delay)))
+            }
+            None => Some(None),
+        };
+
+        let Some(scheduled) = scheduled else {
+            if token.is_cancelled() {
+                send_cancelled_if_open(&sender);
+            }
+            return;
+        };
+
+        let Some((mode, delay)) = scheduled else {
             let _ = send_stream_item(&sender, &token, retry_outcome.into_stream_item()).await;
             return;
         };
@@ -475,8 +711,26 @@ async fn run_retry_stream(
             () = sender.closed() => return,
             () = tokio::time::sleep(delay) => {}
         }
-        attempt += 1;
+
+        match mode {
+            RetryMode::Transient => {
+                transient_attempt += 1;
+            }
+            RetryMode::QuotaWait => {
+                // Waiting for quota recovery does not consume the short
+                // transient-retry budget for the resumed attempt.
+                transient_attempt = 1;
+                transient_started = Instant::now();
+                in_quota_wait_resume = true;
+            }
+        }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetryMode {
+    Transient,
+    QuotaWait,
 }
 
 enum RetryAttemptFailure {
@@ -499,10 +753,10 @@ impl RetryAttemptFailure {
         }
     }
 
-    fn is_retryable(&self, policy: ModelRetryPolicy) -> bool {
+    fn retry_mode(&self, policy: ModelRetryPolicy) -> Option<RetryMode> {
         match self {
-            Self::Error(error) => policy.is_retryable(error),
-            Self::EmptyStop { .. } => policy.can_retry(),
+            Self::Error(error) => policy.classify_retry_mode(error),
+            Self::EmptyStop { .. } => policy.can_retry().then_some(RetryMode::Transient),
         }
     }
 
@@ -514,50 +768,120 @@ impl RetryAttemptFailure {
     }
 }
 
-async fn retry_delay(
+/// Returns `None` if cancelled or stream closed while emitting, `Some(None)` if
+/// retry budget is exhausted, or `Some(Some(delay))` when scheduled.
+async fn retry_transient_delay(
     policy: ModelRetryPolicy,
     context: &RetryModelStreamContext,
+    token: &tokio_util::sync::CancellationToken,
+    stream_sender: &tokio::sync::mpsc::Sender<Result<ModelEvent, ModelError>>,
     started: Instant,
     attempt: usize,
     failure: &RetryAttemptFailure,
-) -> Option<Duration> {
-    let retryable = failure.is_retryable(policy);
+) -> Option<Option<Duration>> {
     let error_kind = failure.error_kind();
-    if !retryable || attempt >= policy.max_attempts {
-        if retryable {
-            context
-                .emit(ModelRetryEvent::RetryExhausted {
+    if attempt >= policy.max_attempts {
+        if !context
+            .emit(
+                ModelRetryEvent::RetryExhausted {
                     attempts_run: attempt,
                     max_attempts: policy.max_attempts,
                     error_kind,
-                })
-                .await;
+                },
+                token,
+                stream_sender,
+            )
+            .await
+        {
+            return None;
         }
-        return None;
+        return Some(None);
     }
 
     let delay = policy.retry_delay(failure.retry_after(), attempt);
     if started.elapsed().saturating_add(delay) > policy.max_elapsed {
-        context
-            .emit(ModelRetryEvent::RetryExhausted {
-                attempts_run: attempt,
-                max_attempts: policy.max_attempts,
-                error_kind,
-            })
-            .await;
-        return None;
+        if !context
+            .emit(
+                ModelRetryEvent::RetryExhausted {
+                    attempts_run: attempt,
+                    max_attempts: policy.max_attempts,
+                    error_kind,
+                },
+                token,
+                stream_sender,
+            )
+            .await
+        {
+            return None;
+        }
+        return Some(None);
     }
 
-    context
-        .emit(ModelRetryEvent::RetryScheduled {
-            attempt,
-            next_attempt: attempt + 1,
-            max_attempts: policy.max_attempts,
-            delay,
-            error_kind,
-        })
-        .await;
-    Some(delay)
+    if !context
+        .emit(
+            ModelRetryEvent::RetryScheduled {
+                attempt,
+                next_attempt: attempt + 1,
+                max_attempts: policy.max_attempts,
+                delay,
+                error_kind,
+            },
+            token,
+            stream_sender,
+        )
+        .await
+    {
+        return None;
+    }
+    Some(Some(delay))
+}
+
+async fn retry_quota_wait_delay(
+    policy: ModelRetryPolicy,
+    context: &RetryModelStreamContext,
+    token: &tokio_util::sync::CancellationToken,
+    stream_sender: &tokio::sync::mpsc::Sender<Result<ModelEvent, ModelError>>,
+    started: Instant,
+    attempt: usize,
+    failure: &RetryAttemptFailure,
+) -> Option<Option<Duration>> {
+    let error_kind = failure.error_kind();
+    let delay = policy.quota_wait_delay(failure.retry_after(), attempt);
+    if started.elapsed().saturating_add(delay) > policy.quota_wait.max_elapsed {
+        if !context
+            .emit(
+                ModelRetryEvent::RetryExhausted {
+                    attempts_run: attempt,
+                    max_attempts: 0,
+                    error_kind,
+                },
+                token,
+                stream_sender,
+            )
+            .await
+        {
+            return None;
+        }
+        return Some(None);
+    }
+
+    if !context
+        .emit(
+            ModelRetryEvent::RetryScheduled {
+                attempt,
+                next_attempt: attempt + 1,
+                max_attempts: 0,
+                delay,
+                error_kind,
+            },
+            token,
+            stream_sender,
+        )
+        .await
+    {
+        return None;
+    }
+    Some(Some(delay))
 }
 
 /// Reasoning-capable models (especially on OpenAI-compatible servers such as
@@ -573,23 +897,6 @@ fn is_empty_stop_response(response: &ModelResponse) -> bool {
         [ModelOutput::Text { text }] => text.trim().is_empty(),
         _ => false,
     }
-}
-
-fn commits_output(event: &ModelEvent) -> bool {
-    matches!(
-        event,
-        ModelEvent::OutputTextDelta { .. }
-            | ModelEvent::ToolCallRequested { .. }
-            | ModelEvent::Completed { .. }
-    )
-}
-
-/// Invalid tool-call decode failures (for example truncated JSON arguments)
-/// commonly happen after the model streams brief progress commentary or an
-/// earlier parallel tool call, before the turn commits. They remain retryable
-/// because nothing from the failed attempt has been executed or persisted.
-fn can_retry_after_committed_output(error: &ModelError) -> bool {
-    error.kind() == ProviderErrorKind::InvalidToolCall
 }
 
 fn model_stream_ended_before_completion() -> ModelError {
@@ -650,5 +957,7 @@ fn duration_millis_u64(duration: Duration) -> u64 {
     duration.as_millis().min(u128::from(u64::MAX)) as u64
 }
 
+#[cfg(test)]
+mod quota_wait_tests;
 #[cfg(test)]
 mod tests;

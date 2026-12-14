@@ -445,3 +445,47 @@ secret_tag = "super-secret-body-value"
         assert!(err.to_string().contains(needle), "{err}");
     }
 }
+
+#[test]
+fn retry_policy_parses_wait_on_quota_exhausted_and_preserves_coding_defaults_with_preferences() {
+    use crate::{
+        preferences::TuiPreferences, runtime_selection::effective_retry_policy_with_preferences,
+    };
+    let paths = XdgPaths::from_parts(home(), None, None);
+    let enabled_cfg = MerryConfig::load_with_managed_from_text(
+        Some(
+            r#"
+[providers.retry]
+enabled = true
+wait_on_quota_exhausted = true
+"#,
+        ),
+        None,
+        &paths,
+    )
+    .expect("config should parse")
+    .expect("config should exist");
+    let parsed = enabled_cfg
+        .provider_retry_policy()
+        .expect("retry policy should validate")
+        .expect("retry section present");
+    assert!(parsed.enabled());
+    assert!(parsed.quota_wait_enabled());
+
+    // When config omits `[providers.retry]`, live TUI preferences must fall back
+    // to `coding_agent_default()` (enabled = true), never `ModelRetryPolicy::disabled()`.
+    let mut prefs = TuiPreferences::default();
+    let default_live = effective_retry_policy_with_preferences(None, &prefs);
+    assert!(default_live.can_retry());
+    assert!(!default_live.quota_wait_enabled());
+
+    prefs.wait_on_quota_exhausted = Some(true);
+    let quota_enabled_live = effective_retry_policy_with_preferences(None, &prefs);
+    assert!(quota_enabled_live.can_retry());
+    assert!(quota_enabled_live.quota_wait_enabled());
+
+    // TUI `Some(false)` overrides config `wait_on_quota_exhausted = true`.
+    prefs.wait_on_quota_exhausted = Some(false);
+    let overridden = effective_retry_policy_with_preferences(Some(parsed), &prefs);
+    assert!(!overridden.quota_wait_enabled());
+}

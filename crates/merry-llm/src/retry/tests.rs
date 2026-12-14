@@ -19,11 +19,11 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-type AttemptScript = Vec<Result<ModelEvent, ModelError>>;
-type AttemptScripts = Vec<AttemptScript>;
+pub(super) type AttemptScript = Vec<Result<ModelEvent, ModelError>>;
+pub(super) type AttemptScripts = Vec<AttemptScript>;
 type GatedReceiver = mpsc::Receiver<Result<ModelEvent, ModelError>>;
 
-fn request() -> ModelRequest {
+pub(super) fn request() -> ModelRequest {
     ModelRequest::new(
         ModelName::new("debug-model").expect("valid model name"),
         vec![
@@ -39,7 +39,7 @@ fn request() -> ModelRequest {
     .expect("valid request")
 }
 
-fn completed(text: &str) -> ModelEvent {
+pub(super) fn completed(text: &str) -> ModelEvent {
     ModelEvent::Completed {
         response: ModelResponse::new(vec![ModelOutput::text(text)], FinishReason::Stop, None),
     }
@@ -51,14 +51,14 @@ fn expect_ok_event(item: Option<Result<ModelEvent, ModelError>>) -> ModelEvent {
 }
 
 #[derive(Clone)]
-struct AttemptScriptProvider {
+pub(super) struct AttemptScriptProvider {
     name: ProviderName,
     capabilities: ModelCapabilities,
     attempts: Arc<Mutex<AttemptScripts>>,
 }
 
 impl AttemptScriptProvider {
-    fn new(attempts: AttemptScripts) -> Self {
+    pub(super) fn new(attempts: AttemptScripts) -> Self {
         Self {
             name: ProviderName::new("attempt-script").expect("valid provider name"),
             capabilities: ModelCapabilities::new(true, true, false, true, None, None)
@@ -67,7 +67,7 @@ impl AttemptScriptProvider {
         }
     }
 
-    fn attempts_remaining(&self) -> usize {
+    pub(super) fn attempts_remaining(&self) -> usize {
         self.attempts
             .lock()
             .expect("attempts lock should not be poisoned")
@@ -102,7 +102,7 @@ impl ModelProvider for AttemptScriptProvider {
 }
 
 #[tokio::test]
-async fn retrying_provider_does_not_retry_after_visible_output() {
+async fn retrying_provider_retries_after_visible_output_before_completion() {
     let inner = AttemptScriptProvider::new(vec![
         vec![
             Ok(ModelEvent::Started),
@@ -146,28 +146,53 @@ async fn retrying_provider_does_not_retry_after_visible_output() {
         .collect::<Vec<_>>()
         .await;
 
-    assert_eq!(events.len(), 3);
-    assert!(matches!(events[0], Ok(ModelEvent::Started)));
+    let events = events
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .expect("mid-stream unavailable error should retry and recover");
     assert_eq!(
-        events[1].as_ref().expect("delta should succeed"),
-        &ModelEvent::OutputTextDelta {
-            delta: "partial".to_owned(),
-        }
+        events,
+        vec![
+            ModelEvent::Started,
+            ModelEvent::OutputTextDelta {
+                delta: "partial".to_owned(),
+            },
+            ModelEvent::OutputTextDelta {
+                delta: "final".to_owned(),
+            },
+            completed("final"),
+        ]
     );
-    assert!(matches!(
-        &events[2],
-        Err(error) if error.kind() == ProviderErrorKind::Unavailable
-    ));
-    assert_eq!(inner.attempts_remaining(), 1);
+    assert_eq!(inner.attempts_remaining(), 0);
 
     let mut retry_events = Vec::new();
     while let Ok(event) = receiver.try_recv() {
         retry_events.push(event);
     }
-    assert_eq!(retry_events.len(), 1);
+    assert_eq!(retry_events.len(), 3);
     assert!(matches!(
         retry_events[0],
-        super::ModelRetryEvent::AttemptStarted { attempt: 1, .. }
+        super::ModelRetryEvent::AttemptStarted {
+            attempt: 1,
+            max_attempts: 3
+        }
+    ));
+    assert!(matches!(
+        retry_events[1],
+        super::ModelRetryEvent::RetryScheduled {
+            attempt: 1,
+            next_attempt: 2,
+            max_attempts: 3,
+            error_kind: ProviderErrorKind::Unavailable,
+            ..
+        }
+    ));
+    assert!(matches!(
+        retry_events[2],
+        super::ModelRetryEvent::AttemptStarted {
+            attempt: 2,
+            max_attempts: 3
+        }
     ));
 }
 

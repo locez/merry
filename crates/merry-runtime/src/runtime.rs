@@ -876,7 +876,8 @@ impl Runtime {
             });
         }
 
-        compact_context_once_inner(&self.inner, policy, focus, token, active_permit, None).await
+        compact_context_once_inner(&self.inner, policy, focus, token, active_permit, None, None)
+            .await
     }
 
     /// Reduces history toward the destination budget using either an explicit
@@ -903,6 +904,7 @@ impl Runtime {
         token: CancellationToken,
         active_permit: ActiveStepPermit,
         started_notify: tokio::sync::oneshot::Sender<()>,
+        retry_events: Option<tokio::sync::mpsc::Sender<merry_llm::ModelRetryEvent>>,
     ) -> Result<Option<CompactionOutcome>, RuntimeError> {
         let policy = match policy_override {
             Some(policy) => policy,
@@ -915,6 +917,7 @@ impl Runtime {
             token,
             active_permit,
             Some(started_notify),
+            retry_events,
         )
         .await
     }

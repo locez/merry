@@ -140,7 +140,7 @@ async fn provider_setup_retry_reuses_one_model_turn() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn model_stream_failure_after_output_is_not_retried_or_recorded_as_complete() {
+async fn model_stream_failure_after_output_retries_and_discards_partial_draft() {
     let provider = RecordingModelProvider::with_script(vec![
         ScriptedModelProviderResponse::Stream(vec![
             Ok(ModelEvent::Started),
@@ -152,12 +152,18 @@ async fn model_stream_failure_after_output_is_not_retried_or_recorded_as_complet
                 "stream interrupted",
             )),
         ]),
-        ScriptedModelProviderResponse::Stream(vec![Ok(completed_event_with(
-            vec![ModelOutput::text("must not be replayed")],
-            FinishReason::Stop,
-        ))]),
+        ScriptedModelProviderResponse::Stream(vec![
+            Ok(ModelEvent::Started),
+            Ok(ModelEvent::OutputTextDelta {
+                delta: "recovered output".to_owned(),
+            }),
+            Ok(completed_event_with(
+                vec![ModelOutput::text("recovered output")],
+                FinishReason::Stop,
+            )),
+        ]),
     ]);
-    let runtime = Runtime::builder(session_id("runtime-model-no-retry-after-output"))
+    let runtime = Runtime::builder(session_id("runtime-model-retry-after-output"))
         .model_retry_policy(
             ModelRetryPolicy::new(
                 true,
@@ -175,12 +181,12 @@ async fn model_stream_failure_after_output_is_not_retried_or_recorded_as_complet
 
     let events = collect_step(
         &runtime,
-        "Do not replay visible output.",
+        "Recover after mid-stream interruption.",
         crate::StepContext::default(),
     )
     .await;
 
-    assert_eq!(provider.recorded_requests().len(), 1);
+    assert_eq!(provider.recorded_requests().len(), 2);
     assert_eq!(
         event_kind_names(&events),
         [
@@ -188,19 +194,21 @@ async fn model_stream_failure_after_output_is_not_retried_or_recorded_as_complet
             "StepStarted",
             "ModelRetryAttemptStarted",
             "AssistantOutputDelta",
-            "Failed",
+            "ModelRetryScheduled",
+            "ModelRetryAttemptStarted",
+            "AssistantOutputDelta",
+            "AssistantOutputRecorded",
+            "StepCompleted",
         ]
     );
-    assert!(events.iter().any(|event| matches!(
-        &event.payload,
-        RuntimeJournalPayload::AssistantOutputDelta { delta }
-            if delta == "visible partial output"
-    )));
-    assert!(!events.iter().any(|event| matches!(
-        event.payload,
-        RuntimeJournalPayload::AssistantOutputRecorded { .. }
-            | RuntimeJournalPayload::StepCompleted
-    )));
+    let recorded_text = events
+        .iter()
+        .find_map(|event| match &event.payload {
+            RuntimeJournalPayload::AssistantOutputRecorded { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .expect("recovered assistant output should be recorded");
+    assert_eq!(recorded_text, "recovered output");
     assert_eq!(
         runtime
             .inner
@@ -208,7 +216,7 @@ async fn model_stream_failure_after_output_is_not_retried_or_recorded_as_complet
             .lock()
             .await
             .model_turn_status(ModelTurnId::new(1)),
-        Some(ModelTurnStatus::Aborted)
+        Some(ModelTurnStatus::Completed)
     );
 }
 
@@ -437,4 +445,203 @@ async fn model_empty_stop_after_reasoning_exhausts_retry_with_clear_diagnostic()
         diagnostic.message(),
         "model stopped after reasoning without returning any text output"
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn permission_review_retries_transient_error_but_fails_fast_on_quota_exceeded() {
+    use crate::{
+        model_config::ModelProviderConfig,
+        permission::{
+            ModelBackedPermissionAdmissionSource, PermissionAdmissionContext,
+            PermissionAdmissionDecision, PermissionAdmissionSource, parse_permission_request,
+        },
+    };
+    use merry_core::{PendingToolCall, ToolCallArguments, ToolCallId, ToolName};
+    use merry_llm::QuotaWaitPolicy;
+    use tokio_util::sync::CancellationToken;
+
+    let retry_policy = ModelRetryPolicy::new(
+        true,
+        2,
+        std::time::Duration::from_millis(1),
+        std::time::Duration::from_millis(1),
+        std::time::Duration::from_secs(5),
+        false,
+    )
+    .expect("valid policy")
+    .with_quota_wait(
+        QuotaWaitPolicy::new(
+            true,
+            std::time::Duration::from_millis(1),
+            std::time::Duration::from_millis(1),
+            std::time::Duration::from_secs(5),
+        )
+        .expect("valid quota wait"),
+    );
+
+    let approve_json = r#"{"schema_version":"permission_review.v1","decision":"approve","risk":"low","user_authorization":"medium","rationale":"safe read"}"#;
+    let transient_provider = RecordingModelProvider::with_script(vec![
+        ScriptedModelProviderResponse::SetupError(ModelError::provider(
+            ProviderErrorKind::Unavailable,
+            "temporary gateway blip",
+        )),
+        ScriptedModelProviderResponse::Stream(vec![Ok(completed_event_with(
+            vec![ModelOutput::text(approve_json)],
+            FinishReason::Stop,
+        ))]),
+    ]);
+    let source = ModelBackedPermissionAdmissionSource::from_config(ModelProviderConfig::new(
+        Arc::new(transient_provider.clone()),
+        model_name(),
+        retry_policy,
+    ))
+    .expect("source should build");
+    let pending = PendingToolCall::new(
+        ToolCallId::new("call_perm_retry").expect("valid call id"),
+        ToolName::new("request_permissions").expect("valid tool name"),
+        ToolCallArguments::try_from(serde_json::json!({
+            "reason": "run unit tests",
+            "requested": {
+                "network": true
+            },
+            "for_action": {
+                "command": "cargo fetch",
+                "cwd": null
+            }
+        }))
+        .expect("valid arguments"),
+    );
+    let request = parse_permission_request(&pending).expect("valid permission request");
+    let decision = source
+        .review(
+            request.clone(),
+            PermissionAdmissionContext::new(CancellationToken::new()),
+        )
+        .await
+        .expect("transient error should retry and approve");
+    assert!(matches!(
+        decision,
+        PermissionAdmissionDecision::Approved { .. }
+    ));
+    assert_eq!(transient_provider.recorded_requests().len(), 2);
+
+    // Even when parent policy enables quota_wait, permission review must strip it
+    // so approval falls back to host/human review instead of hanging for hours.
+    let quota_provider = RecordingModelProvider::with_script(vec![
+        ScriptedModelProviderResponse::SetupError(ModelError::provider(
+            ProviderErrorKind::QuotaExceeded,
+            "quota exhausted",
+        )),
+        ScriptedModelProviderResponse::Stream(vec![Ok(completed_event_with(
+            vec![ModelOutput::text(approve_json)],
+            FinishReason::Stop,
+        ))]),
+    ]);
+    let quota_source = ModelBackedPermissionAdmissionSource::from_config(ModelProviderConfig::new(
+        Arc::new(quota_provider.clone()),
+        model_name(),
+        retry_policy,
+    ))
+    .expect("source should build");
+    assert!(
+        quota_source
+            .review(
+                request,
+                PermissionAdmissionContext::new(CancellationToken::new()),
+            )
+            .await
+            .is_err(),
+        "permission review must fail fast on QuotaExceeded"
+    );
+    assert_eq!(quota_provider.recorded_requests().len(), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn auto_compaction_forwards_quota_wait_retry_events_and_resumes_turn() {
+    use crate::{CitationCompactionPolicy, CompactionConfig, RuntimeModelRole};
+    use merry_llm::QuotaWaitPolicy;
+
+    let valid_summary = "## Task State\n- Completed initial setup and confirmed workspace layout [turn 1].\n\n## Verified Facts\n- Confirmed test harness behavior and retained constraints [turn 2].";
+    let primary = RecordingModelProvider::with_script(vec![ScriptedModelProviderResponse::Stream(
+        vec![Ok(completed_event_with(
+            vec![ModelOutput::text("third response after compaction")],
+            FinishReason::Stop,
+        ))],
+    )]);
+    let compactor = RecordingModelProvider::with_script(vec![
+        ScriptedModelProviderResponse::SetupError(ModelError::provider_with_retry_after(
+            ProviderErrorKind::QuotaExceeded,
+            "quota exhausted during compaction",
+            Some(std::time::Duration::from_millis(1)),
+        )),
+        ScriptedModelProviderResponse::Stream(vec![Ok(completed_event_with(
+            vec![ModelOutput::text(valid_summary)],
+            FinishReason::Stop,
+        ))]),
+    ]);
+    let retry_policy = ModelRetryPolicy::disabled().with_quota_wait(
+        QuotaWaitPolicy::new(
+            true,
+            std::time::Duration::from_millis(1),
+            std::time::Duration::from_millis(1),
+            std::time::Duration::from_secs(5),
+        )
+        .expect("valid quota wait"),
+    );
+    let compaction = CompactionConfig::enabled(
+        CitationCompactionPolicy::new(None, None, 1).expect("valid retention"),
+    );
+    let runtime = Runtime::builder(session_id("runtime-compaction-quota-wait"))
+        .context_window_tokens(std::num::NonZeroU64::new(64_000).expect("non-zero"))
+        .automatic_compaction(compaction)
+        .model_retry_policy(retry_policy)
+        .model_provider(Arc::new(primary), model_name())
+        .model_provider_for_role(
+            RuntimeModelRole::ContextCompaction,
+            Arc::new(compactor.clone()),
+            model_name(),
+        )
+        .build()
+        .expect("runtime should build");
+
+    {
+        let mut session = runtime.inner.session.lock().await;
+        for text in [
+            format!("covered ballast\n{}", "ballast ".repeat(24_000)),
+            format!("retained tail\n{}", "tail ".repeat(6_400)),
+        ] {
+            let turn_id = session.begin_model_turn().expect("turn begins");
+            session
+                .record_user_message_body(turn_id, &text)
+                .expect("user message records");
+            session
+                .close_model_response(turn_id, false)
+                .expect("turn completes");
+        }
+    }
+    let events = collect_step(&runtime, "turn 3", crate::StepContext::default()).await;
+
+    assert_eq!(compactor.recorded_requests().len(), 2);
+    assert!(
+        events.iter().any(|event| matches!(
+            &event.payload,
+            RuntimeJournalPayload::ModelRetryScheduled {
+                attempt: 1,
+                next_attempt: 2,
+                max_attempts: 0,
+                error_kind,
+                ..
+            } if error_kind == "quota_exceeded"
+        )),
+        "compaction quota wait must emit ModelRetryScheduled: {events:?}"
+    );
+    assert!(events.iter().any(|event| matches!(
+        event.payload,
+        RuntimeJournalPayload::CompactionCompleted { .. }
+    )));
+    assert!(events.iter().any(|event| matches!(
+        &event.payload,
+        RuntimeJournalPayload::AssistantOutputRecorded { text }
+            if text == "third response after compaction"
+    )));
 }
