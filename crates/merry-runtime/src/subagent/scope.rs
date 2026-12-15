@@ -1,8 +1,13 @@
 use super::{SubagentActivityHub, SubagentTaskSpec};
-use crate::{FileSessionStore, LoadedSession, Runtime, RuntimeError, TaskAnchor};
-use merry_core::{SubagentId, ToolName};
-use merry_llm::{GenerationConfig, ModelName, ModelProvider, ModelRetryPolicy};
+use crate::{
+    CatalogContextWindowHint, CompactionConfig, FileSessionStore, HistoryRetention,
+    LivePermissionGovernance, LoadedSession, Runtime, RuntimeError, RuntimeHookHandler, TaskAnchor,
+    model_config::ModelProviderConfig,
+};
+use merry_core::{SessionId, SubagentId, ToolName};
+use merry_llm::{GenerationConfig, ModelName, ModelProvider, ModelRetryPolicy, ReasoningEffort};
 use std::{
+    num::NonZeroU64,
     path::{Path, PathBuf},
     sync::{Arc, Mutex as StdMutex},
 };
@@ -34,27 +39,92 @@ impl ResumableChildSession {
     }
 }
 
-/// Snapshot of the parent runtime's currently active primary provider/model.
+/// Live provider/model snapshot for a non-primary runtime model role
+/// (`ContextCompaction` or `ApprovalReview`) inherited from a parent runtime.
 #[derive(Clone)]
-pub struct ParentPrimaryModel {
-    /// Active primary provider handle (reflects live TUI switches).
+pub struct RoleProviderSnapshot {
+    /// Provider handle for this role.
     pub provider: Arc<dyn ModelProvider>,
-    /// Active primary model identifier.
+    /// Model identifier for this role.
     pub model: ModelName,
-    /// Active provider retry policy.
+    /// Active retry policy for this role.
     pub retry_policy: ModelRetryPolicy,
+    /// Optional reasoning-effort override for this role.
+    pub reasoning_effort: Option<ReasoningEffort>,
+}
+
+impl RoleProviderSnapshot {
+    pub(crate) fn from_model_config(config: ModelProviderConfig) -> Self {
+        Self {
+            provider: config.provider(),
+            model: config.model().clone(),
+            retry_policy: config.retry_policy(),
+            reasoning_effort: config.reasoning_effort().cloned(),
+        }
+    }
+}
+
+/// Live inheritable environment pulled on demand from any owning runtime
+/// (`depth = 0, 1, 2, ...`) via `Weak<RuntimeInner>`.
+///
+/// Replaces manual parent-to-child mirror locks with fractal, pull-based
+/// inheritance. Never includes [`crate::RuntimeModelRole::SummaryMemory`].
+#[derive(Clone)]
+pub struct LiveAgentEnv {
+    /// Session id owned by the immediate parent runtime.
+    pub owner_session_id: SessionId,
+    /// Delegation depth of the immediate parent runtime (`0` for root).
+    pub depth: u8,
+    /// OS sandbox workspace root (always preserved across depths).
+    pub workspace_root: PathBuf,
+    /// Effective workspace-relative working directory of the immediate parent
+    /// (`"."` at root, or narrowed subdirectory at child depths).
+    pub effective_working_dir: PathBuf,
+    /// Active primary model provider handle.
+    pub primary_provider: Arc<dyn ModelProvider>,
+    /// Active primary model identifier.
+    pub primary_model: ModelName,
+    /// Explicit primary context-window override in tokens, if configured.
+    pub primary_context_window: Option<NonZeroU64>,
+    /// Catalog/registry context-window hint for the primary model.
+    pub primary_catalog_context_window: Option<CatalogContextWindowHint>,
+    /// Active retry policy for the primary provider.
+    pub primary_retry_policy: ModelRetryPolicy,
+    /// Active generation configuration of the immediate parent.
+    pub primary_generation_config: GenerationConfig,
+    /// Optional `ContextCompaction` role provider snapshot (never `SummaryMemory`).
+    pub compaction_role: Option<RoleProviderSnapshot>,
+    /// Optional `ApprovalReview` role provider snapshot.
+    pub approval_review_role: Option<RoleProviderSnapshot>,
+    /// Live automatic compaction configuration.
+    pub automatic_compaction: Option<CompactionConfig>,
+    /// History retention policy inherited from the immediate parent.
+    pub history_retention: HistoryRetention,
+    /// Shared live permission governance handle (`review_mode`, `admission_source`,
+    /// `review_rules`, `review_guidance`, `workspace_review_notes`).
+    pub permission_governance: LivePermissionGovernance,
+    /// Effective workspace scope of the immediate parent.
+    pub workspace_scope: ChildWorkspaceScope,
+    /// Delegatable tool names of the immediate parent (excludes Bridge and Plan tools).
+    pub delegatable_tools: Vec<ToolName>,
+    /// Optional native Rust lifecycle hook handler inherited by descendants.
+    pub native_hooks: Option<Arc<dyn RuntimeHookHandler>>,
+    /// Optional nested child session store (`<this_session>/subagents`).
+    pub child_session_store: Option<FileSessionStore>,
+    /// Monotonic settings epoch for detecting parent live-setting changes on wake.
+    pub settings_epoch: u64,
 }
 
 /// Runtime-owned input passed to [`ChildRuntimeFactory`] when starting one child.
 #[derive(Clone)]
 pub struct ChildRuntimeInput {
     /// Session id owned by the parent runtime (used for shared prompt-cache keys).
-    pub parent_session_id: merry_core::SessionId,
+    pub parent_session_id: SessionId,
     /// Stable subagent identifier assigned by the parent manager (used for actor
     /// attribution and child journal storage).
     pub agent_id: Option<SubagentId>,
     /// Session id owned by the child runtime.
-    pub session_id: merry_core::SessionId,
+    pub session_id: SessionId,
     /// Optional child-scoped session store rooted under `<sessions_dir>/<parent_id>/subagents`.
     pub session_store: Option<FileSessionStore>,
     /// Optional loaded child session when waking a persisted subagent after parent resume.
@@ -72,10 +142,9 @@ pub struct ChildRuntimeInput {
     /// Child-scoped model generation controls derived from the live parent
     /// generation config and any explicit task override.
     pub generation_config: GenerationConfig,
-    /// Live snapshot of the parent runtime's primary provider/model at spawn time.
-    pub parent_primary_model: Option<ParentPrimaryModel>,
-    /// Live snapshot of the parent runtime's active generation config at spawn time.
-    pub parent_generation_config: GenerationConfig,
+    /// Live environment snapshot pulled from the immediate parent runtime via
+    /// `Weak<RuntimeInner>` (`None` only in standalone manager unit tests).
+    pub live_env: Option<LiveAgentEnv>,
     /// Optional shared runtime-owned activity hub for this child and descendants.
     pub activity_hub: Option<Arc<SubagentActivityHub>>,
 }
@@ -94,6 +163,12 @@ pub struct BuiltChildRuntime {
     pub max_total_tokens: Option<u64>,
     /// Optional resolved effective role label reported in status views.
     pub resolved_role: Option<String>,
+    /// Whether this child inherited the parent's primary model (as opposed to
+    /// hitting a `[subagents.default]` or role-level model override).
+    pub inherits_parent_primary_model: bool,
+    /// Explicit reasoning effort pinned by task, role, or `[subagents.default]`
+    /// (preserved across hot-wake parent generation-config synchronization).
+    pub pinned_reasoning_effort: Option<ReasoningEffort>,
 }
 
 impl BuiltChildRuntime {
@@ -107,6 +182,8 @@ impl BuiltChildRuntime {
             timeout_secs: None,
             max_total_tokens: None,
             resolved_role: None,
+            inherits_parent_primary_model: true,
+            pinned_reasoning_effort: None,
         }
     }
 }
@@ -121,12 +198,40 @@ pub struct ChildWorkspaceScope {
 }
 
 impl ChildWorkspaceScope {
-    /// Returns the unrestricted workspace scope inherited by a root agent.
+    /// Creates a workspace scope from explicit read, write, forbidden, and
+    /// optional working-dir components.
+    #[must_use]
+    pub fn new(
+        read_scope: Vec<PathBuf>,
+        write_scope: Vec<PathBuf>,
+        forbidden_paths: Vec<PathBuf>,
+        working_dir: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            read_scope,
+            write_scope,
+            forbidden_paths,
+            working_dir,
+        }
+    }
+
+    /// Returns the unrestricted workspace scope inherited by a writable root agent.
     #[must_use]
     pub fn workspace_root() -> Self {
         Self {
             read_scope: vec![PathBuf::from(".")],
             write_scope: vec![PathBuf::from(".")],
+            forbidden_paths: Vec::new(),
+            working_dir: None,
+        }
+    }
+
+    /// Returns a read-only workspace root scope (`write_scope` is empty).
+    #[must_use]
+    pub fn read_only_workspace_root() -> Self {
+        Self {
+            read_scope: vec![PathBuf::from(".")],
+            write_scope: Vec::new(),
             forbidden_paths: Vec::new(),
             working_dir: None,
         }
@@ -167,6 +272,30 @@ impl ChildWorkspaceScope {
         self.working_dir.as_deref()
     }
 
+    /// Composes a child's requested `working_dir` relative to the parent's
+    /// `effective_working_dir`, preserving monotonic narrowing and normalizing
+    /// relative to the workspace root without double-prefixing.
+    #[must_use]
+    pub fn compose_working_dir(
+        parent_effective: &Path,
+        requested: Option<&Path>,
+    ) -> Option<PathBuf> {
+        let parent = (parent_effective != Path::new(".")).then_some(parent_effective);
+        match (parent, requested) {
+            (None, None) => None,
+            (None, Some(req)) if req == Path::new(".") => None,
+            (None, Some(req)) => Some(req.to_path_buf()),
+            (Some(parent_dir), None) => Some(parent_dir.to_path_buf()),
+            (Some(parent_dir), Some(req)) if req == Path::new(".") => {
+                Some(parent_dir.to_path_buf())
+            }
+            (Some(parent_dir), Some(req)) if req == parent_dir || req.starts_with(parent_dir) => {
+                Some(req.to_path_buf())
+            }
+            (Some(parent_dir), Some(req)) => Some(parent_dir.join(req)),
+        }
+    }
+
     /// Renders the effective scope as an authoritative runtime prompt contract.
     pub(crate) fn prompt_declaration(&self) -> String {
         let working_dir = self
@@ -205,12 +334,6 @@ fn prompt_scope_paths(paths: &[PathBuf]) -> String {
             .collect::<Vec<_>>(),
     )
     .expect("workspace scope paths are serializable")
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct ParentCapabilities {
-    pub(super) allowed_tools: Vec<ToolName>,
-    pub(super) workspace_scope: ChildWorkspaceScope,
 }
 
 /// Object-safe factory for constructing bounded child runtimes.

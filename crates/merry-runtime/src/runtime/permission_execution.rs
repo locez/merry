@@ -102,7 +102,7 @@ async fn infer_missing_paths_for_review(
     inner: &RuntimeInner,
     intent: &ProcessActionIntent,
 ) -> Vec<crate::RequestedPathCapability> {
-    let mode = *inner.permissions.review_mode.read().await;
+    let mode = inner.permissions.governance.effective_review_mode();
     if mode.is_fully_trusted() || mode.is_deny_all() {
         return Vec::new();
     }
@@ -246,7 +246,7 @@ async fn execute_permissioned_process_request(
         | PermissionedAction::FileWrite { .. }
         | PermissionedAction::NetworkUrl { .. } => false,
     };
-    let review_mode = *inner.permissions.review_mode.read().await;
+    let review_mode = inner.permissions.governance.effective_review_mode();
     let may_reuse_existing_grant = capabilities_are_satisfied
         && !action_requires_unapproved_review
         && review_mode_may_reuse_session_grant(review_mode);
@@ -644,7 +644,7 @@ pub(super) async fn review_permission_request(
     request: crate::PermissionRequest,
     context: &ToolExecutionContext,
 ) -> PermissionAdmissionResult {
-    let mode = *inner.permissions.review_mode.read().await;
+    let mode = inner.permissions.governance.effective_review_mode();
     if mode.is_fully_trusted() {
         return Ok(crate::PermissionAdmissionDecision::approved(
             "explicit fully trusted mode admitted this configured action",
@@ -677,7 +677,7 @@ pub(super) async fn review_permission_request(
             };
             let source = ModelBackedPermissionAdmissionSource::from_config_with_context(
                 model_config,
-                inner.permissions.review_rules.clone(),
+                inner.permissions.governance.review_rules().clone(),
                 recorded_decisions,
                 review_guidance,
                 workspace_review_notes,
@@ -734,7 +734,7 @@ pub(super) async fn review_permission_request(
             .await
         }
     } else {
-        let Some(source) = inner.permissions.admission_source.read().await.clone() else {
+        let Some(source) = inner.permissions.governance.admission_source() else {
             return Err(crate::PermissionAdmissionError::ReviewModelUnavailable);
         };
         source
@@ -761,7 +761,7 @@ async fn host_fallback_or_error(
     if !matches!(mode, crate::PermissionReviewMode::ModelThenHostFallback) {
         return Err(crate::PermissionAdmissionError::ReviewModelUnavailable);
     }
-    let Some(source) = inner.permissions.admission_source.read().await.clone() else {
+    let Some(source) = inner.permissions.governance.admission_source() else {
         return Err(crate::PermissionAdmissionError::ReviewModelUnavailable);
     };
     let review_context =

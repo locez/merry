@@ -265,6 +265,29 @@ fn task_capability_fields_record_whether_the_parent_authored_them() {
     assert!(explicit.forbidden_paths_are_explicit());
 }
 
+fn attach_test_parent_capabilities(
+    session_name: &str,
+    factory: Arc<dyn ChildRuntimeFactory>,
+    tools: Vec<ToolName>,
+    scope: ChildWorkspaceScope,
+) -> (Runtime, SubagentManager) {
+    let session_id = merry_core::SessionId::new(session_name).expect("valid session");
+    let manager = SubagentManager::runtime_controlled(
+        session_id.clone(),
+        SubagentConfig::default(),
+        factory,
+        true,
+    );
+    let mut builder = Runtime::builder(session_id)
+        .subagent_parent_scope(scope)
+        .subagent_manager(manager.clone());
+    for tool in tools {
+        builder = builder.register_tool(crate::subagent::test_support::noop_read_only_tool(tool));
+    }
+    let runtime = builder.build().expect("parent runtime should build");
+    (runtime, manager)
+}
+
 #[test]
 fn omitted_child_capabilities_inherit_and_explicit_values_cannot_expand() {
     struct CapabilityFactory;
@@ -274,13 +297,9 @@ fn omitted_child_capabilities_inherit_and_explicit_values_cannot_expand() {
         }
     }
 
-    let manager = SubagentManager::runtime_controlled(
-        merry_core::SessionId::new("capability-inheritance").expect("valid session"),
-        SubagentConfig::default(),
+    let (_parent, manager) = attach_test_parent_capabilities(
+        "capability-inheritance",
         Arc::new(CapabilityFactory),
-        true,
-    );
-    manager.attach_parent_capabilities(
         vec![ToolName::new("read_file").expect("valid tool")],
         ChildWorkspaceScope {
             read_scope: vec![PathBuf::from("crates")],
@@ -542,13 +561,9 @@ fn working_dir_defaults_write_scope_and_rejects_traversal_or_absolute_paths() {
         }
     }
 
-    let manager = SubagentManager::runtime_controlled(
-        merry_core::SessionId::new("working-dir-scope").expect("valid session"),
-        SubagentConfig::default(),
+    let (_parent, manager) = attach_test_parent_capabilities(
+        "working-dir-scope",
         Arc::new(NoopFactory),
-        true,
-    );
-    manager.attach_parent_capabilities(
         vec![ToolName::new("apply_patch").expect("valid tool")],
         ChildWorkspaceScope::workspace_root(),
     );
@@ -597,7 +612,9 @@ fn working_dir_defaults_write_scope_and_rejects_traversal_or_absolute_paths() {
         ),
         (vec![PathBuf::from("crates/b")], Vec::<PathBuf>::new()),
     ] {
-        manager.attach_parent_capabilities(
+        let (_narrow_parent, narrow_manager) = attach_test_parent_capabilities(
+            "working-dir-narrow",
+            Arc::new(NoopFactory),
             vec![ToolName::new("apply_patch").expect("valid tool")],
             ChildWorkspaceScope {
                 read_scope: vec![PathBuf::from(".")],
@@ -606,7 +623,7 @@ fn working_dir_defaults_write_scope_and_rejects_traversal_or_absolute_paths() {
                 working_dir: None,
             },
         );
-        let narrowed = manager
+        let narrowed = narrow_manager
             .apply_parent_capabilities(
                 SubagentTaskSpec::new("Work in crate A.", 4)
                     .expect("valid task")
@@ -618,7 +635,9 @@ fn working_dir_defaults_write_scope_and_rejects_traversal_or_absolute_paths() {
     }
 
     // working_dir inside forbidden_paths is rejected.
-    manager.attach_parent_capabilities(
+    let (_forbidden_parent, forbidden_manager) = attach_test_parent_capabilities(
+        "working-dir-forbidden",
+        Arc::new(NoopFactory),
         vec![ToolName::new("apply_patch").expect("valid tool")],
         ChildWorkspaceScope {
             read_scope: vec![PathBuf::from(".")],
@@ -627,7 +646,7 @@ fn working_dir_defaults_write_scope_and_rejects_traversal_or_absolute_paths() {
             working_dir: None,
         },
     );
-    let forbidden_err = manager
+    let forbidden_err = forbidden_manager
         .apply_parent_capabilities(
             SubagentTaskSpec::new("Work inside forbidden dir.", 4)
                 .expect("valid task")

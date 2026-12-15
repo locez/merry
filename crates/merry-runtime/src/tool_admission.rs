@@ -16,6 +16,7 @@ use std::collections::BTreeSet;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolAdmission {
     allowed_tools: BTreeSet<ToolName>,
+    deny_trusted_external: bool,
 }
 
 impl ToolAdmission {
@@ -27,7 +28,24 @@ impl ToolAdmission {
     {
         Self {
             allowed_tools: tools.into_iter().collect(),
+            deny_trusted_external: false,
         }
+    }
+
+    /// Denies all [`crate::ToolActionKind::TrustedExternal`] tool calls (such
+    /// as `mcp_call`) fail-closed at admission time while keeping read-only
+    /// tools (`mcp_search`) admitted and the provider-visible tool list static.
+    #[must_use]
+    pub fn deny_trusted_external(mut self) -> Self {
+        self.deny_trusted_external = true;
+        self
+    }
+
+    /// Returns whether [`crate::ToolActionKind::TrustedExternal`] calls are
+    /// denied fail-closed by this admission policy.
+    #[must_use]
+    pub const fn denies_trusted_external(&self) -> bool {
+        self.deny_trusted_external
     }
 
     /// Returns whether a tool call is admitted for execution.

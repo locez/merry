@@ -282,10 +282,6 @@ async fn subagent_with_narrow_tools_keeps_stable_profile_and_runtime_admission()
             "web_fetch",
             "browser_tab",
             "browser_network",
-            "spawn_subagents",
-            "send_subagent_message",
-            "wait_subagents",
-            "cancel_subagents",
         ]
     );
     assert!(
@@ -359,7 +355,8 @@ async fn custom_browser_role_routes_subagents_to_role_provider_and_model() {
                 model_override: Some(SubagentModelOverride {
                     provider: Arc::new(browser_provider.clone()),
                     model: ModelName::new("browser-vision-test").expect("valid browser model"),
-                    retry_policy: Some(merry::providers::ModelRetryPolicy::disabled()),
+                    context_window_tokens: None,
+                    catalog_context_window: None,
                 }),
                 allowed_tools: Some(vec![
                     ToolName::new("browser_tab").expect("valid tool"),

@@ -21,8 +21,9 @@ use crate::coding::{
 use crate::config::{EnvProviderConfig, MerryConfig};
 use crate::mcp_tools::discover_configured_mcp_tools;
 use crate::provider_config::{
-    RuntimePrimaryProviderConfig, RuntimeProviderBundle, SiwcStorePool,
-    build_coding_subagents_config, runtime_provider_bundle_from_config_with_overrides,
+    CodingSubagentsBuildContext, RuntimePrimaryProviderConfig, RuntimeProviderBundle,
+    SiwcStorePool, build_coding_subagents_config,
+    runtime_provider_bundle_from_config_with_overrides,
 };
 use crate::runtime_config::{
     host_path_policy_with_extra_denied, prepared_action_process_backend_options_with_overrides,
@@ -315,12 +316,17 @@ pub(crate) async fn start_tui_runtime_session(
     let startup_warnings = mcp.warnings().to_vec();
     let subagents = subagents_with_preferences(merry_config, Some(preferences), true)?;
     let coding_subagents = build_coding_subagents_config(
-        merry_config,
-        &subagents,
-        &workspace_root,
-        workspace_writable,
-        true,
-        &siwc_pool,
+        CodingSubagentsBuildContext {
+            merry_config,
+            subagents: &subagents,
+            workspace_root: &workspace_root,
+            workspace_writable,
+            runtime_controlled: true,
+            preferences: Some(preferences),
+            model_cards: Some(model_cards.as_ref()),
+            paths: Some(&xdg_paths),
+            siwc_pool: &siwc_pool,
+        },
         usage_error,
     )?;
     let history_retention =

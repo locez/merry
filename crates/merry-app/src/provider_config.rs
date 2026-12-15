@@ -2,8 +2,11 @@ use crate::cli_error::CliError;
 use crate::coding::{CodingSubagentsConfig, RuntimeRoleProviderConfig};
 use crate::config::{
     ConfiguredProviderProfile, EffectiveProviderConfig, EffectiveSubagentRoleConfig, MerryConfig,
-    SubagentsConfig, load_project_subagent_roles,
+    SubagentsConfig, XdgPaths, load_project_subagent_roles,
 };
+use crate::model_cards::ModelCardRegistry;
+use crate::preferences::TuiPreferences;
+use crate::runtime_selection::resolve_model_window_metadata;
 use merry::coding::RuntimeModelRole;
 use merry::profiles::{
     SubagentDefaultOverride, SubagentModelOverride, SubagentRoleCatalog, SubagentRoleOverlay,
@@ -482,6 +485,21 @@ fn provider_handles(
     }
 }
 
+/// Inputs for [`build_coding_subagents_config`], including optional model-card
+/// and preference context used to independently resolve context windows for
+/// override models without inheriting the primary model's window.
+pub struct CodingSubagentsBuildContext<'a> {
+    pub merry_config: Option<&'a MerryConfig>,
+    pub subagents: &'a SubagentsConfig,
+    pub workspace_root: &'a Path,
+    pub workspace_writable: bool,
+    pub runtime_controlled: bool,
+    pub preferences: Option<&'a TuiPreferences>,
+    pub model_cards: Option<&'a ModelCardRegistry>,
+    pub paths: Option<&'a XdgPaths>,
+    pub siwc_pool: &'a SiwcStorePool,
+}
+
 /// Builds a [`CodingSubagentsConfig`] by combining built-in roles, project
 /// `.merry/roles/*.toml` files, user `[subagents.default]` / `[subagents.roles.*]`
 /// config overrides, and `[subagents.toggle]` flags.
@@ -489,31 +507,39 @@ fn provider_handles(
 /// When `workspace_writable` is `false`, project-local `.merry/roles/*.toml`
 /// discovery and workspace-relative `prompt_file` loading are skipped.
 pub fn build_coding_subagents_config(
-    merry_config: Option<&MerryConfig>,
-    subagents: &SubagentsConfig,
-    workspace_root: &Path,
-    workspace_writable: bool,
-    runtime_controlled: bool,
-    siwc_pool: &SiwcStorePool,
+    ctx: CodingSubagentsBuildContext<'_>,
     map_usage_error: fn(String) -> CliError,
 ) -> Result<CodingSubagentsConfig, CliError> {
+    let CodingSubagentsBuildContext {
+        merry_config,
+        subagents,
+        workspace_root,
+        workspace_writable,
+        runtime_controlled,
+        preferences,
+        model_cards,
+        paths,
+        siwc_pool,
+    } = ctx;
     let mut provider_cache: BTreeMap<(String, Option<&'static str>), Arc<dyn ModelProvider>> =
         BTreeMap::new();
-    let retry_policy = merry_config
-        .map(MerryConfig::provider_retry_policy)
-        .transpose()
-        .map_err(|error| map_usage_error(error.to_string()))?
-        .flatten();
+
+    let mut overlay_ctx = SubagentOverlayContext {
+        merry_config,
+        prompt_file_root: workspace_writable.then_some(workspace_root),
+        preferences,
+        model_cards,
+        paths,
+        provider_cache: &mut provider_cache,
+        siwc_pool,
+        map_usage_error,
+    };
 
     let default_cfg = subagents.default_config();
     let default_model_override = resolve_subagent_model_override(
-        merry_config,
+        &mut overlay_ctx,
         default_cfg.provider.as_deref(),
         default_cfg.model.as_deref(),
-        retry_policy,
-        &mut provider_cache,
-        siwc_pool,
-        map_usage_error,
     )?;
     let default_override = SubagentDefaultOverride {
         model_override: default_model_override,
@@ -526,16 +552,6 @@ pub fn build_coding_subagents_config(
     let mut catalog = SubagentRoleCatalog::builtin().with_default_override(default_override);
     let mut limits = subagents.limits();
     let mut highest_turns = limits.max_model_turns();
-    let prompt_file_root = workspace_writable.then_some(workspace_root);
-
-    let mut overlay_ctx = SubagentOverlayContext {
-        merry_config,
-        prompt_file_root,
-        retry_policy,
-        provider_cache: &mut provider_cache,
-        siwc_pool,
-        map_usage_error,
-    };
 
     // Layer 1: project-local `.merry/roles/*.toml` (trusted workspaces only)
     let project_roles = if workspace_writable {
@@ -589,7 +605,9 @@ pub fn build_coding_subagents_config(
 struct SubagentOverlayContext<'a> {
     merry_config: Option<&'a MerryConfig>,
     prompt_file_root: Option<&'a Path>,
-    retry_policy: Option<ModelRetryPolicy>,
+    preferences: Option<&'a TuiPreferences>,
+    model_cards: Option<&'a ModelCardRegistry>,
+    paths: Option<&'a XdgPaths>,
     provider_cache: &'a mut BTreeMap<(String, Option<&'static str>), Arc<dyn ModelProvider>>,
     siwc_pool: &'a SiwcStorePool,
     map_usage_error: fn(String) -> CliError,
@@ -601,13 +619,9 @@ fn build_role_overlay(
     ctx: &mut SubagentOverlayContext<'_>,
 ) -> Result<SubagentRoleOverlay, CliError> {
     let model_override = resolve_subagent_model_override(
-        ctx.merry_config,
+        ctx,
         role_cfg.provider.as_deref(),
         role_cfg.model.as_deref(),
-        ctx.retry_policy,
-        ctx.provider_cache,
-        ctx.siwc_pool,
-        ctx.map_usage_error,
     )?;
     let prompt_from_file = match (ctx.prompt_file_root, role_cfg.prompt_file.as_deref()) {
         (Some(root), Some(path)) => Some(
@@ -650,18 +664,15 @@ fn build_role_overlay(
 }
 
 fn resolve_subagent_model_override(
-    merry_config: Option<&MerryConfig>,
+    ctx: &mut SubagentOverlayContext<'_>,
     provider_alias: Option<&str>,
     model: Option<&str>,
-    retry_policy: Option<ModelRetryPolicy>,
-    provider_cache: &mut BTreeMap<(String, Option<&'static str>), Arc<dyn ModelProvider>>,
-    siwc_pool: &SiwcStorePool,
-    map_usage_error: fn(String) -> CliError,
 ) -> Result<Option<SubagentModelOverride>, CliError> {
     let Some(model) = model else {
         return Ok(None);
     };
-    let merry_config = merry_config.ok_or_else(|| {
+    let map_usage_error = ctx.map_usage_error;
+    let merry_config = ctx.merry_config.ok_or_else(|| {
         map_usage_error(
             "Merry XDG provider config is required for subagent model overrides".to_owned(),
         )
@@ -685,18 +696,29 @@ fn resolve_subagent_model_override(
             (alias, default.provider)
         }
     };
+    let window_meta = resolve_model_window_metadata(
+        &alias,
+        &effective_provider,
+        model,
+        ctx.preferences,
+        ctx.model_cards,
+        ctx.paths,
+    );
     let cache_key = (alias, effective_provider.tier());
-    let provider = if let Some(cached) = provider_cache.get(&cache_key) {
+    let provider = if let Some(cached) = ctx.provider_cache.get(&cache_key) {
         Arc::clone(cached)
     } else {
-        let materialized = model_provider(effective_provider, None, siwc_pool, map_usage_error)?;
-        provider_cache.insert(cache_key, Arc::clone(&materialized));
+        let materialized =
+            model_provider(effective_provider, None, ctx.siwc_pool, map_usage_error)?;
+        ctx.provider_cache
+            .insert(cache_key, Arc::clone(&materialized));
         materialized
     };
     Ok(Some(SubagentModelOverride {
         provider,
         model: ModelName::new(model).map_err(|error| map_usage_error(error.to_string()))?,
-        retry_policy,
+        context_window_tokens: window_meta.context_window_tokens,
+        catalog_context_window: window_meta.catalog_context_window,
     }))
 }
 

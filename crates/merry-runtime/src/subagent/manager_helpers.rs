@@ -5,8 +5,108 @@ use super::{
     protocol::{SubagentStatusLabel, SubagentStatusView, WaitMode},
     spec::{SubagentError, SubagentTaskSpec},
 };
-use merry_core::{SubagentActivityPhase, SubagentId, SubagentTaskId};
+use crate::{RuntimeError, TaskAnchor};
+use merry_core::{ErrorInfo, SubagentActivityPhase, SubagentId, SubagentTaskId};
 use std::path::{Path, PathBuf};
+use tokio_util::sync::CancellationToken;
+
+#[derive(Debug)]
+pub(super) struct ReservedChildStart {
+    pub(super) agent_id: SubagentId,
+    pub(super) task_id: SubagentTaskId,
+    pub(super) run_epoch: u64,
+    pub(super) task: SubagentTaskSpec,
+    pub(super) task_anchor: TaskAnchor,
+    pub(super) cancellation_token: CancellationToken,
+}
+
+pub(super) enum ReservedChildStartOutcome {
+    Started,
+    Cancelled,
+}
+
+pub(super) enum ReservedChildStartError {
+    Factory(RuntimeError),
+}
+
+impl ReservedChildStartError {
+    pub(super) fn failure_details(&self) -> (&'static str, ErrorInfo) {
+        match self {
+            Self::Factory(error) => (
+                "child runtime start failed",
+                error_info("subagent_start_error", error.to_string()),
+            ),
+        }
+    }
+}
+
+pub(super) fn reserve_queued_starts_locked(
+    state: &mut SubagentManagerState,
+    max_threads: usize,
+) -> Vec<ReservedChildStart> {
+    let mut global_available = max_threads.saturating_sub(running_child_count(state));
+    if global_available == 0 {
+        return Vec::new();
+    }
+
+    let queued_ids = state
+        .agents
+        .values()
+        .filter(|agent| agent.status == SubagentStatusLabel::Queued)
+        .map(|agent| agent.agent_id.clone())
+        .collect::<Vec<_>>();
+    let mut starts = Vec::new();
+
+    for agent_id in queued_ids {
+        if global_available == 0 {
+            break;
+        }
+        let Some(agent) = state.agents.get(&agent_id) else {
+            continue;
+        };
+        let batch_id = agent.batch_id;
+        let batch_max_concurrency = state
+            .batches
+            .get(&batch_id)
+            .map(|batch| batch.max_concurrency)
+            .unwrap_or(0);
+        if batch_running_child_count(state, batch_id) >= batch_max_concurrency {
+            continue;
+        }
+        let Some(agent) = state.agents.get_mut(&agent_id) else {
+            continue;
+        };
+        agent.status = SubagentStatusLabel::Running;
+        agent.summary = initial_summary(SubagentStatusLabel::Running);
+        starts.push(ReservedChildStart {
+            agent_id: agent.agent_id.clone(),
+            task_id: agent.task_id.clone(),
+            run_epoch: agent.run_epoch,
+            task: agent.task.clone(),
+            task_anchor: agent.task_anchor.clone(),
+            cancellation_token: agent.cancellation_token.clone(),
+        });
+        global_available -= 1;
+    }
+
+    starts
+}
+
+pub(super) fn running_child_count(state: &SubagentManagerState) -> usize {
+    state
+        .agents
+        .values()
+        .filter(|agent| agent.status == SubagentStatusLabel::Running)
+        .count()
+}
+
+pub(super) fn batch_running_child_count(state: &SubagentManagerState, batch_id: u64) -> usize {
+    state
+        .agents
+        .values()
+        .filter(|agent| agent.batch_id == batch_id && agent.status == SubagentStatusLabel::Running)
+        .count()
+}
 
 pub(super) fn terminal_activity_for_agent(
     agent: &ManagedSubagent,

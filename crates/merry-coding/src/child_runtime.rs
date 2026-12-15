@@ -1,54 +1,545 @@
+//! Unified fractal two-stage coding runtime assembly (`depth = 0, 1, 2, ...`).
+//!
+//! - Step 1 (`ResolvedAgentSpec` / `ResolvedAgentSpec::derive_child`):
+//!   pure data derivation from root inputs or an immediate parent's live
+//!   [`LiveAgentEnv`], with zero side effects or duplicated runtime state.
+//! - Step 2 (`assemble_coding_runtime`): the single `Runtime::builder(...)`
+//!   assembly path shared by Root, Child, and Grandchild agents.
+
 use crate::{
-    CODING_LOOP_PROCESS_TOOL, CodingAgentProfileBuilder, SubagentResolutionInput,
-    SubagentRoleCatalog, coding_subagent_policy_prompt, resolve_subagent_runtime,
-    runtime::CodingRuntimePolicy,
+    CODING_LOOP_PROCESS_TOOL, CodingAgentProfile, CodingAgentProfileBuilder, CodingModelRoleConfig,
+    CodingPermissionPolicy, CodingRuntimeBuildError, SubagentResolutionInput, SubagentRoleCatalog,
+    coding_agent, coding_subagent_policy_prompt, resolve_subagent_runtime,
 };
-use merry_core::{SessionId, ToolName};
-use merry_llm::{ModelName, ModelProvider};
+use merry_core::{HostPathPolicy, SessionId, ToolName};
+use merry_llm::{GenerationConfig, ModelName, ModelProvider, ModelRetryPolicy, ReasoningEffort};
 use merry_process::{ProcessBackend, ProcessSessionRequest};
 use merry_runtime::{
-    BuiltChildRuntime, ChildRuntimeFactory, ChildRuntimeInput, CompactionConfig,
-    LocalWorkspaceProcessSandboxProfile, ProcessSessionPermissionView, PromptBlock, PromptProfile,
-    Runtime, RuntimeError, SUBAGENT_HANDOFF_CONTEXT_ID, SubagentConfig, SubagentManager,
-    ToolAdmission, preload_context_files, render_subagent_handoff,
+    BuiltChildRuntime, CatalogContextWindowHint, ChildRuntimeFactory, ChildRuntimeInput,
+    ChildWorkspaceScope, CompactionConfig, DurableMemory, FileSessionStore, HistoryRetention,
+    LiveAgentEnv, LivePermissionGovernance, LoadedSession, LocalWorkspaceProcessSandboxProfile,
+    PermissionActor, PermissionReviewRules, ProcessSessionPermissionView, ProjectRules,
+    PromptBlock, PromptProfile, RegisteredTool, Runtime, RuntimeBuilder, RuntimeError,
+    RuntimeHookHandler, RuntimeModelRole, SUBAGENT_HANDOFF_CONTEXT_ID, SkillCatalog,
+    SubagentActivityHub, SubagentConfig, SubagentManager, SubagentPersistencePolicy, ToolAdmission,
+    ToolRunner, WorkspaceReviewNotes, preload_context_files, render_subagent_handoff,
     subagent_registered_tools_with_roles,
 };
-use std::{num::NonZeroUsize, path::Path, sync::Arc};
+use merry_tools::{BrowserProcessLauncher, WorkspaceToolLimits};
+use std::{
+    num::{NonZeroU64, NonZeroUsize},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
-/// Coding-owned child runtime factory.
+/// Static host-level resources shared across a root coding runtime and all of
+/// its fractal descendants (`depth = 0, 1, 2, ...`).
 ///
-/// This factory combines the shared coding profile with runtime-owned child
-/// scope, subagent, and admission state. It deliberately accepts a
-/// host-process backend contract instead of a CLI or sandbox type.
+/// Contains only non-runtime infrastructure not owned by `RuntimeInner`; all
+/// live model, window, compaction, retention, hook, scope, and permission
+/// governance state is pulled dynamically from [`LiveAgentEnv`].
 #[derive(Clone)]
-pub(crate) struct CodingChildRuntimeFactory {
-    composition: CodingRuntimeComposition,
-}
-
-/// Normalized parent/child inputs shared by coding runtime composition.
-///
-/// The parent builder creates this value once after selecting provider, process,
-/// subagent, and compaction policy. Child runtimes reuse the same composition
-/// instead of receiving a second set of independently assembled dependencies.
-#[derive(Clone)]
-pub(crate) struct CodingRuntimeComposition {
-    pub(crate) profile_builder: CodingAgentProfileBuilder,
-    pub(crate) provider: Arc<dyn ModelProvider>,
-    pub(crate) model: ModelName,
-    pub(crate) process_backend: Arc<dyn ProcessBackend>,
+pub(crate) struct CodingAssemblyHost {
+    pub(crate) process_backend: Option<Arc<dyn ProcessBackend>>,
     pub(crate) parent_process_permissions: Option<ProcessSessionPermissionView>,
-    pub(crate) parent_workspace_writable: bool,
+    pub(crate) skill_roots: Vec<PathBuf>,
+    pub(crate) skill_catalog: Option<SkillCatalog>,
+    pub(crate) project_rules: Option<ProjectRules>,
+    pub(crate) host_path_policy: HostPathPolicy,
+    pub(crate) workspace_tool_limits: WorkspaceToolLimits,
+    pub(crate) extra_tools: Vec<RegisteredTool>,
+    pub(crate) durable_memory: Option<Arc<DurableMemory>>,
+    pub(crate) browser_process_launcher: Option<Arc<dyn BrowserProcessLauncher>>,
     pub(crate) subagent_config: SubagentConfig,
     pub(crate) role_catalog: SubagentRoleCatalog,
-    pub(crate) automatic_compaction: CompactionConfig,
     pub(crate) max_parallel_tool_calls: Option<NonZeroUsize>,
-    pub(crate) policy: CodingRuntimePolicy,
 }
 
-impl CodingChildRuntimeFactory {
-    pub(crate) fn from_composition(composition: CodingRuntimeComposition) -> Self {
-        Self { composition }
+/// Permission governance wiring for root vs inherited child runtimes.
+pub(crate) enum ResolvedPermissionSpec {
+    /// Root runtime creates a fresh [`LivePermissionGovernance`] tree.
+    Root {
+        policy: CodingPermissionPolicy,
+        review_rules: PermissionReviewRules,
+        workspace_review_notes: Vec<String>,
+    },
+    /// Child runtime shares its parent's [`LivePermissionGovernance`] handle.
+    Inherited(LivePermissionGovernance),
+}
+
+/// Subagent delegation installation parameters for a node that can delegate.
+#[derive(Clone, Copy)]
+pub(crate) struct ResolvedSubagentInstall {
+    pub(crate) enabled: bool,
+    pub(crate) config: SubagentConfig,
+}
+
+/// Pure, fully resolved specification for assembling any coding runtime at
+/// `depth = 0` (root) or `depth >= 1` (child / grandchild).
+pub(crate) struct ResolvedAgentSpec {
+    pub(crate) session_id: SessionId,
+    pub(crate) prompt_cache_key: Option<SessionId>,
+    pub(crate) depth: u8,
+    pub(crate) workspace_root: PathBuf,
+    pub(crate) default_working_dir: Option<PathBuf>,
+    pub(crate) workspace_writable: bool,
+    pub(crate) workspace_scope: Option<ChildWorkspaceScope>,
+    pub(crate) provider: Arc<dyn ModelProvider>,
+    pub(crate) model: ModelName,
+    pub(crate) retry_policy: Option<ModelRetryPolicy>,
+    pub(crate) context_window_tokens: Option<NonZeroU64>,
+    pub(crate) catalog_context_window: Option<CatalogContextWindowHint>,
+    pub(crate) automatic_compaction: CompactionConfig,
+    pub(crate) history_retention: HistoryRetention,
+    pub(crate) model_roles: Vec<CodingModelRoleConfig>,
+    pub(crate) permission: ResolvedPermissionSpec,
+    pub(crate) permission_actor: PermissionActor,
+    pub(crate) full_coding: bool,
+    pub(crate) coordinator_plan_tools: bool,
+    pub(crate) allowed_tools: Option<Vec<ToolName>>,
+    pub(crate) deny_trusted_external: bool,
+    pub(crate) prompt_profile_override: Option<PromptProfile>,
+    pub(crate) initial_context_summaries: Vec<(String, String)>,
+    pub(crate) native_hooks: Option<Arc<dyn RuntimeHookHandler>>,
+    pub(crate) durable_memory_maintenance: bool,
+    pub(crate) session_store: Option<FileSessionStore>,
+    pub(crate) session_lock: bool,
+    pub(crate) loaded_session: Option<LoadedSession>,
+    pub(crate) activity_hub: Option<Arc<SubagentActivityHub>>,
+    pub(crate) subagent_install: Option<ResolvedSubagentInstall>,
+    pub(crate) host: Arc<CodingAssemblyHost>,
+    // Child execution metadata returned in `BuiltChildRuntime`:
+    pub(crate) generation_config: Option<GenerationConfig>,
+    pub(crate) max_model_turns: Option<u32>,
+    pub(crate) timeout_secs: Option<u64>,
+    pub(crate) max_total_tokens: Option<u64>,
+    pub(crate) resolved_role: Option<String>,
+    pub(crate) inherits_parent_primary_model: bool,
+    pub(crate) pinned_reasoning_effort: Option<ReasoningEffort>,
+}
+
+impl ResolvedAgentSpec {
+    /// Step 1 (Fractal Child): derives a pure `ResolvedAgentSpec` for any child
+    /// depth (`parent_env.depth + 1`) from the immediate parent's live
+    /// [`LiveAgentEnv`], never narrowing OS `workspace_root`, never leaking
+    /// `SummaryMemory` or Plan tools, and strictly isolating override model
+    /// context windows.
+    pub(crate) fn derive_child(
+        parent_env: &LiveAgentEnv,
+        input: &ChildRuntimeInput,
+        host: Arc<CodingAssemblyHost>,
+    ) -> Result<Self, RuntimeError> {
+        let depth = parent_env.depth.saturating_add(1);
+        let workspace_root = parent_env.workspace_root.clone();
+        let effective_working_dir = compose_and_validate_child_working_dir(
+            &workspace_root,
+            &parent_env.effective_working_dir,
+            input.task.working_dir(),
+        )?;
+        let workspace_scope = ChildWorkspaceScope::new(
+            input.workspace_scope.read_scope().to_vec(),
+            input.workspace_scope.write_scope().to_vec(),
+            input.workspace_scope.forbidden_paths().to_vec(),
+            effective_working_dir.clone(),
+        );
+
+        let resolved = resolve_subagent_runtime(
+            &host.role_catalog,
+            &SubagentResolutionInput {
+                parent_env,
+                task: &input.task,
+                workspace_scope: &workspace_scope,
+                max_depth: host.subagent_config.max_depth(),
+                max_model_turns_cap: host.subagent_config.max_model_turns(),
+            },
+        )
+        .map_err(|source| RuntimeError::ChildRuntimeBuild {
+            message: source.to_string(),
+        })?;
+
+        let child_workspace_writable = resolved.workspace_writable;
+        let effective_write_scope = if child_workspace_writable {
+            workspace_scope.write_scope().to_vec()
+        } else {
+            Vec::new()
+        };
+        let effective_scope = ChildWorkspaceScope::new(
+            workspace_scope.read_scope().to_vec(),
+            effective_write_scope.clone(),
+            workspace_scope.forbidden_paths().to_vec(),
+            effective_working_dir.clone(),
+        );
+
+        // Inherit ContextCompaction and ApprovalReview live from parent; NEVER
+        // inherit RuntimeModelRole::SummaryMemory (prevents session_topic burn).
+        let mut model_roles = Vec::new();
+        if let Some(compaction) = parent_env.compaction_role.as_ref()
+            && let Ok(cfg) = CodingModelRoleConfig::new(
+                RuntimeModelRole::ContextCompaction,
+                Arc::clone(&compaction.provider),
+                compaction.model.clone(),
+            )
+        {
+            model_roles.push(
+                cfg.with_retry_policy(Some(compaction.retry_policy))
+                    .with_reasoning_effort(compaction.reasoning_effort.clone()),
+            );
+        }
+        if let Some(approval) = parent_env.approval_review_role.as_ref()
+            && let Ok(cfg) = CodingModelRoleConfig::new(
+                RuntimeModelRole::ApprovalReview,
+                Arc::clone(&approval.provider),
+                approval.model.clone(),
+            )
+        {
+            model_roles.push(
+                cfg.with_retry_policy(Some(approval.retry_policy))
+                    .with_reasoning_effort(approval.reasoning_effort.clone()),
+            );
+        }
+
+        let prompt_profile = build_child_prompt_profile(
+            &resolved.allowed_tools,
+            resolved.role_instructions.as_deref(),
+        )
+        .map_err(|source| RuntimeError::ChildRuntimeBuild {
+            message: source.to_string(),
+        })?;
+
+        let mut initial_context_summaries = Vec::new();
+        let preloaded_files = preload_context_files(
+            &workspace_root,
+            &effective_scope,
+            input.task.context_files(),
+        );
+        if let Some(handoff) =
+            render_subagent_handoff(input.task.expected_output(), &preloaded_files)
+        {
+            initial_context_summaries.push((SUBAGENT_HANDOFF_CONTEXT_ID.to_owned(), handoff));
+        }
+
+        let session_store = match input.task.persistence() {
+            SubagentPersistencePolicy::InheritParent => input
+                .session_store
+                .clone()
+                .or_else(|| parent_env.child_session_store.clone()),
+            SubagentPersistencePolicy::Ephemeral => None,
+        };
+        let loaded_session = input
+            .loaded_session
+            .as_ref()
+            .and_then(merry_runtime::ResumableChildSession::take);
+        let permission_actor = match input.agent_id.clone() {
+            Some(agent_id) => PermissionActor::Subagent {
+                agent_id,
+                display_name: input.task.display_name().map(str::to_owned),
+                role: Some(resolved.role_name.clone()),
+            },
+            None => PermissionActor::MainAgent,
+        };
+        let can_delegate = depth < host.subagent_config.max_depth()
+            && resolved
+                .allowed_tools
+                .iter()
+                .any(|tool| tool.as_str() == "spawn_subagents");
+        // Structurally mount subagent tools whenever `depth < max_depth` so
+        // siblings sharing a role `prompt_cache_key` keep identical tool tables;
+        // `ToolAdmission` and `enabled: can_delegate` enforce delegation rights.
+        let subagent_install =
+            (depth < host.subagent_config.max_depth()).then_some(ResolvedSubagentInstall {
+                enabled: can_delegate,
+                config: host.subagent_config,
+            });
+
+        Ok(Self {
+            session_id: input.session_id.clone(),
+            prompt_cache_key: Some(shared_child_prompt_cache_key(
+                &parent_env.owner_session_id,
+                &resolved.role_name,
+            )),
+            depth,
+            workspace_root,
+            default_working_dir: effective_working_dir,
+            workspace_writable: child_workspace_writable,
+            workspace_scope: Some(effective_scope),
+            provider: resolved.provider,
+            model: resolved.model,
+            retry_policy: resolved.retry_policy,
+            context_window_tokens: resolved.context_window_tokens,
+            catalog_context_window: resolved.catalog_context_window,
+            automatic_compaction: parent_env.automatic_compaction.clone().unwrap_or_default(),
+            history_retention: parent_env.history_retention,
+            model_roles,
+            permission: ResolvedPermissionSpec::Inherited(parent_env.permission_governance.clone()),
+            permission_actor,
+            full_coding: true,
+            coordinator_plan_tools: false,
+            deny_trusted_external: !child_workspace_writable || effective_write_scope.is_empty(),
+            allowed_tools: Some(resolved.allowed_tools),
+            prompt_profile_override: Some(prompt_profile),
+            initial_context_summaries,
+            native_hooks: parent_env.native_hooks.clone(),
+            durable_memory_maintenance: false,
+            session_store,
+            session_lock: false,
+            loaded_session,
+            activity_hub: input.activity_hub.clone(),
+            subagent_install,
+            host,
+            generation_config: Some(resolved.generation_config),
+            max_model_turns: Some(resolved.max_model_turns),
+            timeout_secs: resolved.timeout_secs,
+            max_total_tokens: resolved.max_total_tokens,
+            resolved_role: Some(resolved.role_name),
+            inherits_parent_primary_model: resolved.inherits_parent_primary_model,
+            pinned_reasoning_effort: resolved.pinned_reasoning_effort,
+        })
     }
+}
+
+/// Step 2 (Unique Assembly Path): builds a `RuntimeBuilder` and
+/// `CodingAgentProfile` identically for `depth = 0`, `1`, `2`, ...
+pub(crate) fn assemble_coding_runtime(
+    spec: ResolvedAgentSpec,
+) -> Result<(RuntimeBuilder, CodingAgentProfile), CodingRuntimeBuildError> {
+    let mut builder = Runtime::builder(spec.session_id.clone())
+        .automatic_compaction(spec.automatic_compaction)
+        .history_retention(spec.history_retention)
+        .model_provider(Arc::clone(&spec.provider), spec.model.clone())
+        .session_lock(spec.session_lock)
+        .permission_actor(spec.permission_actor)
+        .subagent_workspace_root(spec.workspace_root.clone());
+
+    if let Some(cache_key) = spec.prompt_cache_key {
+        builder = builder.prompt_cache_key(cache_key);
+    }
+    if let Some(retry_policy) = spec.retry_policy {
+        builder = builder.model_retry_policy(retry_policy);
+    }
+    if let Some(limit) = spec.host.max_parallel_tool_calls {
+        builder = builder.max_parallel_tool_calls(limit);
+    }
+    if let Some(tokens) = spec.context_window_tokens {
+        builder = builder.context_window_tokens(tokens);
+    }
+    if let Some(hint) = spec.catalog_context_window {
+        builder = builder.primary_catalog_context_window(hint);
+    }
+    if spec.coordinator_plan_tools {
+        builder = builder.coordinator_plan_tools();
+    }
+    if let Some(hooks) = spec.native_hooks {
+        builder = builder.hooks(hooks);
+    }
+    if let Some(allowed_tools) = spec.allowed_tools.as_ref() {
+        let mut admission = ToolAdmission::allow_only(allowed_tools.iter().cloned());
+        if spec.deny_trusted_external {
+            admission = admission.deny_trusted_external();
+        }
+        builder = builder.tool_admission(admission);
+    }
+    if let Some(activity_hub) = spec.activity_hub {
+        builder = builder.subagent_activity_hub(activity_hub);
+    }
+    for (id, text) in &spec.initial_context_summaries {
+        builder = builder.initial_context_summary(id, text);
+    }
+    if let Some(scope) = spec.workspace_scope.as_ref() {
+        builder = builder.subagent_parent_scope(scope.clone());
+    }
+    for role in &spec.model_roles {
+        builder = if let Some(retry_policy) = role.retry_policy() {
+            builder.model_provider_for_role_with_retry_and_reasoning(
+                role.role(),
+                role.provider(),
+                role.model().clone(),
+                retry_policy,
+                role.reasoning_effort().cloned(),
+            )
+        } else {
+            builder.model_provider_for_role_with_reasoning(
+                role.role(),
+                role.provider(),
+                role.model().clone(),
+                role.reasoning_effort().cloned(),
+            )
+        };
+    }
+    builder = match spec.permission {
+        ResolvedPermissionSpec::Root {
+            policy,
+            review_rules,
+            workspace_review_notes,
+        } => {
+            if !review_rules.is_empty() {
+                builder = builder.permission_review_rules(review_rules);
+            }
+            builder = builder
+                .workspace_review_notes(WorkspaceReviewNotes::from_notes(workspace_review_notes))
+                .permission_review_workspace_root(spec.workspace_root.clone());
+            policy.apply_to(builder)
+        }
+        ResolvedPermissionSpec::Inherited(live_governance) => builder
+            .live_permission_governance(live_governance)
+            .permission_review_workspace_root(spec.workspace_root.clone()),
+    };
+
+    let extra_tools = if spec.depth == 0 {
+        spec.host.extra_tools.clone()
+    } else {
+        // Children never register Bridge tools (`delegatable_tool_names` also excludes them).
+        spec.host
+            .extra_tools
+            .iter()
+            .filter(|tool| tool.runner() != ToolRunner::Bridge)
+            .cloned()
+            .collect()
+    };
+
+    let mut profile_builder: CodingAgentProfileBuilder = coding_agent(&spec.workspace_root)
+        .readonly_resource_roots(spec.host.skill_roots.clone())
+        .host_path_policy(spec.host.host_path_policy.clone())
+        .limits(spec.host.workspace_tool_limits.clone())
+        .register_tools(extra_tools);
+    if let Some(project_rules) = spec.host.project_rules.clone() {
+        profile_builder = profile_builder.project_rules(project_rules);
+    }
+    if let Some(skill_catalog) = spec.host.skill_catalog.clone() {
+        profile_builder = profile_builder.skill_catalog(skill_catalog);
+    }
+    if let Some(retry_policy) = spec.retry_policy {
+        profile_builder = profile_builder.retry_policy(retry_policy);
+    }
+    if let Some(memory) = spec.host.durable_memory.clone() {
+        profile_builder = profile_builder.durable_memory(memory);
+    }
+    if let Some(launcher) = spec.host.browser_process_launcher.clone() {
+        profile_builder = profile_builder.browser_process_launcher(launcher);
+    }
+    if let Some(prompt_profile) = spec.prompt_profile_override {
+        profile_builder = profile_builder.prompt_profile(prompt_profile);
+    }
+    if let Some(working_dir) = spec.default_working_dir.as_ref() {
+        profile_builder = profile_builder.default_working_dir(working_dir.clone());
+    }
+
+    let mut host_for_children = Arc::clone(&spec.host);
+    let mut profile_tools = Vec::new();
+    if spec.full_coding {
+        let process_backend = spec
+            .host
+            .process_backend
+            .as_ref()
+            .ok_or(CodingRuntimeBuildError::MissingProcessBackend)?;
+        profile_builder = profile_builder.patch_tool().web_tools();
+
+        if spec.depth == 0 {
+            let process_session = process_backend.new_session();
+            let parent_process_permissions = process_session.permission_view();
+            if !spec.workspace_writable && !process_session.has_live_policy() {
+                profile_builder = profile_builder.read_only_patch_scope();
+            }
+            profile_builder = profile_builder.accepted_process_session(process_session);
+            if parent_process_permissions.is_some()
+                && host_for_children.parent_process_permissions.is_none()
+            {
+                let mut updated_host = (*host_for_children).clone();
+                updated_host.parent_process_permissions = parent_process_permissions;
+                host_for_children = Arc::new(updated_host);
+            }
+        } else {
+            let scope = spec.workspace_scope.as_ref().ok_or_else(|| {
+                CodingRuntimeBuildError::RuntimeBuild {
+                    source: RuntimeError::ChildRuntimeBuild {
+                        message: "child spec must carry a workspace scope".to_owned(),
+                    },
+                }
+            })?;
+            let effective_write_scope = if spec.workspace_writable {
+                scope.write_scope().to_vec()
+            } else {
+                Vec::new()
+            };
+            profile_builder = profile_builder
+                .patch_write_scope(effective_write_scope)
+                .forbidden_paths(scope.forbidden_paths().to_vec());
+            if !scope.read_scope().iter().any(|path| path == Path::new(".")) {
+                profile_builder = profile_builder.read_scope(scope.read_scope().to_vec());
+            }
+
+            let mut session_request =
+                ProcessSessionRequest::new().with_workspace_writable(spec.workspace_writable);
+            if let Some(dir) = spec.default_working_dir.as_ref() {
+                session_request = session_request.with_default_working_dir(dir);
+            }
+            if let Some(view) = spec.host.parent_process_permissions.clone() {
+                session_request = session_request.with_inherited_permissions(view);
+            }
+            let process_session =
+                process_backend
+                    .new_session_with(session_request)
+                    .map_err(|source| CodingRuntimeBuildError::RuntimeBuild {
+                        source: RuntimeError::ChildRuntimeBuild {
+                            message: source.to_string(),
+                        },
+                    })?;
+            let allow_local_workspace_process = spec.allowed_tools.as_ref().is_none_or(|tools| {
+                tools
+                    .iter()
+                    .any(|tool| tool.as_str() == CODING_LOOP_PROCESS_TOOL)
+            });
+            let use_accepted_session = allow_local_workspace_process
+                && (spec.workspace_writable
+                    || process_session.admission().sandbox_profile()
+                        == LocalWorkspaceProcessSandboxProfile::LocalWorkspace);
+            profile_builder = if use_accepted_session {
+                profile_builder.accepted_process_session(process_session)
+            } else {
+                profile_builder.read_only_process_session(process_session)
+            };
+        }
+
+        if let Some(install) = spec.subagent_install {
+            let role_summaries = host_for_children.role_catalog.enabled_role_summaries();
+            let child_factory: Arc<dyn ChildRuntimeFactory> = Arc::new(CodingChildRuntimeFactory {
+                host: Arc::clone(&host_for_children),
+            });
+            let manager = SubagentManager::runtime_controlled_at_depth(
+                spec.session_id.clone(),
+                install.config,
+                child_factory,
+                install.enabled,
+                spec.depth,
+            );
+            let [spawn_tool, send_tool, wait_tool, cancel_tool] =
+                subagent_registered_tools_with_roles(manager.clone(), &role_summaries)?;
+            builder = builder.subagent_manager(manager);
+            profile_tools.extend([spawn_tool, send_tool, wait_tool, cancel_tool]);
+        }
+    }
+
+    let profile = profile_builder.register_tools(profile_tools).build()?;
+    builder = profile
+        .apply_to(builder)
+        .map_err(|source| CodingRuntimeBuildError::RuntimeProfileApply { source })?;
+    if let Some(memory) = spec.host.durable_memory.clone() {
+        builder = builder.durable_memory(memory, spec.durable_memory_maintenance);
+    }
+    if let Some(loaded_session) = spec.loaded_session {
+        builder = builder.with_loaded_session(loaded_session);
+    }
+    if let Some(store) = spec.session_store {
+        builder = builder.session_store(store);
+    }
+
+    Ok((builder, profile))
+}
+
+/// Fractal coding child runtime factory backed by [`ResolvedAgentSpec::derive_child`]
+/// and [`assemble_coding_runtime`].
+#[derive(Clone)]
+pub(crate) struct CodingChildRuntimeFactory {
+    pub(crate) host: Arc<CodingAssemblyHost>,
 }
 
 impl ChildRuntimeFactory for CodingChildRuntimeFactory {
@@ -61,169 +552,59 @@ impl ChildRuntimeFactory for CodingChildRuntimeFactory {
         &self,
         input: ChildRuntimeInput,
     ) -> Result<BuiltChildRuntime, RuntimeError> {
-        let workspace_scope = input.workspace_scope;
-        let resolved = resolve_subagent_runtime(
-            &self.composition.role_catalog,
-            &SubagentResolutionInput {
-                task: &input.task,
-                parent_allowed_tools: &input.allowed_tools,
-                workspace_scope: &workspace_scope,
-                parent_workspace_writable: self.composition.parent_workspace_writable,
-                depth: input.depth,
-                max_depth: self.composition.subagent_config.max_depth(),
-                max_model_turns_cap: self.composition.subagent_config.max_model_turns(),
-                parent_primary_model: input.parent_primary_model.as_ref(),
-                fallback_provider: Arc::clone(&self.composition.provider),
-                fallback_model: &self.composition.model,
-                parent_generation_config: &input.parent_generation_config,
-            },
-        )
-        .map_err(|source| RuntimeError::ChildRuntimeBuild {
-            message: source.to_string(),
-        })?;
-
-        let child_workspace_writable = resolved.workspace_writable;
-        let workspace_root = self.composition.profile_builder.workspace_root();
-        let working_dir = input.task.working_dir().map(Path::to_path_buf);
-        let mut session_request =
-            ProcessSessionRequest::new().with_workspace_writable(child_workspace_writable);
-        if let Some(dir) = working_dir.as_ref() {
-            session_request = session_request.with_default_working_dir(dir);
-        }
-        if let Some(view) = self.composition.parent_process_permissions.clone() {
-            session_request = session_request.with_inherited_permissions(view);
-        }
-        let process_session = self
-            .composition
-            .process_backend
-            .new_session_with(session_request)
-            .map_err(|source| RuntimeError::ChildRuntimeBuild {
+        let parent_env =
+            input
+                .live_env
+                .as_ref()
+                .ok_or_else(|| RuntimeError::ChildRuntimeBuild {
+                    message: "coding child runtime requires live parent agent environment"
+                        .to_owned(),
+                })?;
+        let spec = ResolvedAgentSpec::derive_child(parent_env, &input, Arc::clone(&self.host))?;
+        let generation_config = spec.generation_config.clone();
+        let max_model_turns = spec.max_model_turns;
+        let timeout_secs = spec.timeout_secs;
+        let max_total_tokens = spec.max_total_tokens;
+        let resolved_role = spec.resolved_role.clone();
+        let inherits_parent_primary_model = spec.inherits_parent_primary_model;
+        let pinned_reasoning_effort = spec.pinned_reasoning_effort.clone();
+        let (builder, _profile) =
+            assemble_coding_runtime(spec).map_err(|source| RuntimeError::ChildRuntimeBuild {
                 message: source.to_string(),
             })?;
-        let allow_local_workspace_process = resolved
-            .allowed_tools
-            .iter()
-            .any(|tool| tool.as_str() == CODING_LOOP_PROCESS_TOOL);
-
-        let cache_key =
-            shared_child_prompt_cache_key(&input.parent_session_id, &resolved.role_name);
-        // Do not install `task_anchor` redundantly: the full delegated task is
-        // passed directly as the child's first User message.
-        let mut builder = Runtime::builder(input.session_id.clone())
-            .prompt_cache_key(cache_key)
-            .automatic_compaction(self.composition.automatic_compaction.clone())
-            .model_provider(Arc::clone(&resolved.provider), resolved.model.clone())
-            .tool_admission(ToolAdmission::allow_only(resolved.allowed_tools.clone()));
-        if let Some(retry_policy) = resolved.retry_policy {
-            builder = builder.model_retry_policy(retry_policy);
-        }
-        if let Some(limit) = self.composition.max_parallel_tool_calls {
-            builder = builder.max_parallel_tool_calls(limit);
-        }
-        if let Some(activity_hub) = input.activity_hub.clone() {
-            builder = builder.subagent_activity_hub(activity_hub);
-        }
-        if let Some(store) = input.session_store {
-            builder = builder.session_store(store);
-        }
-        if let Some(loaded) = input.loaded_session.and_then(|resumable| resumable.take()) {
-            builder = builder.with_loaded_session(loaded);
-        }
-        if let Some(agent_id) = input.agent_id {
-            builder = builder.permission_actor(merry_runtime::PermissionActor::Subagent {
-                agent_id,
-                display_name: input.task.display_name().map(str::to_owned),
-                role: Some(resolved.role_name.clone()),
-            });
-        }
-        let preloaded_files =
-            preload_context_files(workspace_root, &workspace_scope, input.task.context_files());
-        if let Some(handoff) =
-            render_subagent_handoff(input.task.expected_output(), &preloaded_files)
-        {
-            builder = builder.initial_context_summary(SUBAGENT_HANDOFF_CONTEXT_ID, &handoff);
-        }
-        let child_factory: Arc<dyn ChildRuntimeFactory> = Arc::new(self.clone());
-        let child_manager = SubagentManager::runtime_controlled_at_depth(
-            input.session_id.clone(),
-            self.composition.subagent_config,
-            child_factory,
-            resolved
-                .allowed_tools
-                .iter()
-                .any(|tool| tool.as_str() == "spawn_subagents"),
-            input.depth,
-        );
-        let role_summaries = self.composition.role_catalog.enabled_role_summaries();
-        let [spawn_tool, send_tool, wait_tool, cancel_tool] =
-            subagent_registered_tools_with_roles(child_manager.clone(), &role_summaries)
-                .map_err(RuntimeError::from)?;
-        builder = builder
-            .subagent_parent_scope(workspace_scope.clone())
-            .subagent_manager(child_manager);
-        let child_prompt_profile = build_child_prompt_profile(
-            &resolved.allowed_tools,
-            resolved.role_instructions.as_deref(),
-        )
-        .map_err(|source| RuntimeError::ChildRuntimeBuild {
-            message: source.to_string(),
-        })?;
-        let memory = self.composition.profile_builder.durable_memory_handle();
-        let effective_write_scope = if child_workspace_writable {
-            workspace_scope.write_scope().to_vec()
-        } else {
-            Vec::new()
-        };
-        let mut profile = self
-            .composition
-            .profile_builder
-            .clone()
-            .root(workspace_root)
-            .prompt_profile(child_prompt_profile)
-            .patch_write_scope(effective_write_scope)
-            .forbidden_paths(workspace_scope.forbidden_paths().to_vec())
-            .register_tools([spawn_tool, send_tool, wait_tool, cancel_tool]);
-        if let Some(dir) = working_dir {
-            profile = profile.default_working_dir(dir);
-        }
-        if let Some(retry_policy) = resolved.retry_policy {
-            profile = profile.retry_policy(retry_policy);
-        }
-        if !workspace_scope
-            .read_scope()
-            .iter()
-            .any(|path| path == Path::new("."))
-        {
-            profile = profile.read_scope(workspace_scope.read_scope().to_vec());
-        }
-        let use_accepted_session = allow_local_workspace_process
-            && (child_workspace_writable
-                || process_session.admission().sandbox_profile()
-                    == LocalWorkspaceProcessSandboxProfile::LocalWorkspace);
-        profile = if use_accepted_session {
-            profile.accepted_process_session(process_session)
-        } else {
-            profile.read_only_process_session(process_session)
-        };
-        let profile = profile
-            .build()
-            .map_err(|source| RuntimeError::ChildRuntimeBuild {
-                message: source.to_string(),
-            })?;
-        let mut builder = profile.apply_to(builder)?;
-        if let Some(memory) = memory {
-            builder = builder.durable_memory(memory, false);
-        }
-        let runtime = self.composition.policy.apply_to_child(builder).build()?;
+        let runtime = builder.build()?;
         Ok(BuiltChildRuntime {
             runtime,
-            generation_config: Some(resolved.generation_config),
-            max_model_turns: Some(resolved.max_model_turns),
-            timeout_secs: resolved.timeout_secs,
-            max_total_tokens: resolved.max_total_tokens,
-            resolved_role: Some(resolved.role_name),
+            generation_config,
+            max_model_turns,
+            timeout_secs,
+            max_total_tokens,
+            resolved_role,
+            inherits_parent_primary_model,
+            pinned_reasoning_effort,
         })
     }
+}
+
+fn compose_and_validate_child_working_dir(
+    workspace_root: &Path,
+    parent_effective_working_dir: &Path,
+    requested: Option<&Path>,
+) -> Result<Option<PathBuf>, RuntimeError> {
+    let Some(dir) =
+        ChildWorkspaceScope::compose_working_dir(parent_effective_working_dir, requested)
+    else {
+        return Ok(None);
+    };
+    let canonical_root =
+        std::fs::canonicalize(workspace_root).map_err(|error| RuntimeError::ChildRuntimeBuild {
+            message: format!("failed to canonicalize workspace root: {error}"),
+        })?;
+    merry_core::host_paths::validate_workspace_relative_working_dir(&canonical_root, &dir)
+        .map_err(|reason| RuntimeError::ChildRuntimeBuild {
+            message: format!("invalid child working_dir {:?}: {reason}", dir),
+        })?;
+    Ok(Some(dir))
 }
 
 fn build_child_prompt_profile(
@@ -263,4 +644,4 @@ fn shared_child_prompt_cache_key(parent_session_id: &SessionId, effective_role: 
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

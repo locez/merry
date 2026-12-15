@@ -7,10 +7,13 @@
 use crate::policy_prompt::builtin_subagent_role_instructions;
 use merry_core::ToolName;
 use merry_llm::{GenerationConfig, ModelName, ModelProvider, ModelRetryPolicy, ReasoningEffort};
-use merry_runtime::{ChildWorkspaceScope, ParentPrimaryModel, SubagentTaskSpec};
+use merry_runtime::{
+    CatalogContextWindowHint, ChildWorkspaceScope, LiveAgentEnv, SubagentTaskSpec,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    num::NonZeroU64,
     path::Path,
     sync::Arc,
 };
@@ -36,8 +39,10 @@ pub struct SubagentModelOverride {
     pub provider: Arc<dyn ModelProvider>,
     /// Target model identifier.
     pub model: ModelName,
-    /// Optional provider retry policy override.
-    pub retry_policy: Option<ModelRetryPolicy>,
+    /// Optional explicit preference context-window override for this model.
+    pub context_window_tokens: Option<NonZeroU64>,
+    /// Optional catalog/registry context-window hint for this override model.
+    pub catalog_context_window: Option<CatalogContextWindowHint>,
 }
 
 /// Global `[subagents.default]` overrides applied below role overrides and
@@ -165,7 +170,12 @@ impl SubagentRoleCatalog {
                 description: "fast read-only codebase researcher".to_owned(),
                 enabled: true,
                 workspace_access: SubagentWorkspaceAccess::ReadOnlyWorkspace,
-                default_allowed_tools: Some(tool_names(&["read_file", "run_process", "web_fetch"])),
+                default_allowed_tools: Some(tool_names(&[
+                    "read_file",
+                    "run_process",
+                    "web_fetch",
+                    "mcp_search",
+                ])),
                 default_max_model_turns: 30,
                 max_model_turns_override: None,
                 default_timeout_secs: Some(180),
@@ -373,28 +383,16 @@ impl SubagentRoleCatalog {
 
 /// Inputs to the pure [`resolve_subagent_runtime`] resolver.
 pub struct SubagentResolutionInput<'a> {
+    /// Live inheritable environment pulled from the immediate parent runtime.
+    pub parent_env: &'a LiveAgentEnv,
     /// Delegated child task contract.
     pub task: &'a SubagentTaskSpec,
-    /// Tools already bounded by the parent's admitted catalog.
-    pub parent_allowed_tools: &'a [ToolName],
     /// Child workspace scope validated against the parent.
     pub workspace_scope: &'a ChildWorkspaceScope,
-    /// Whether the parent workspace itself is writable.
-    pub parent_workspace_writable: bool,
-    /// Delegation depth assigned to this child (`parent.depth + 1`).
-    pub depth: u8,
     /// Maximum allowed delegation depth.
     pub max_depth: u8,
     /// Maximum configured child model-turn cap.
     pub max_model_turns_cap: u32,
-    /// Live snapshot of the parent's currently active primary provider/model.
-    pub parent_primary_model: Option<&'a ParentPrimaryModel>,
-    /// Fallback provider/model from initial composition when no live snapshot exists.
-    pub fallback_provider: Arc<dyn ModelProvider>,
-    /// Fallback model identifier from initial composition.
-    pub fallback_model: &'a ModelName,
-    /// Live parent generation config (including `reasoning_effort`).
-    pub parent_generation_config: &'a GenerationConfig,
 }
 
 /// Deterministic, fully resolved runtime specification for one child agent.
@@ -407,6 +405,16 @@ pub struct ResolvedSubagentRuntime {
     pub model: ModelName,
     /// Optional provider retry policy override.
     pub retry_policy: Option<ModelRetryPolicy>,
+    /// Resolved explicit context-window override (isolated per model).
+    pub context_window_tokens: Option<NonZeroU64>,
+    /// Resolved catalog context-window hint (isolated per model).
+    pub catalog_context_window: Option<CatalogContextWindowHint>,
+    /// Whether this child inherited the parent's primary model (false when a
+    /// role or `[subagents.default]` model override applied).
+    pub inherits_parent_primary_model: bool,
+    /// Explicit reasoning effort pinned by task, role, or `[subagents.default]`,
+    /// preserved across hot-wake parent generation-config synchronization.
+    pub pinned_reasoning_effort: Option<ReasoningEffort>,
     /// Resolved generation config (4-level inheritance).
     pub generation_config: GenerationConfig,
     /// Effective OS sandbox writability (capability intersection).
@@ -442,75 +450,98 @@ pub fn resolve_subagent_runtime(
         });
     }
 
+    let parent_env = input.parent_env;
+    let depth = parent_env.depth.saturating_add(1);
+    let parent_workspace_writable = !parent_env.workspace_scope.write_scope().is_empty();
+
     // 1. Workspace writability = strict capability intersection.
-    let task_forbids_writes =
-        input.task.write_scope_is_explicit() && input.workspace_scope.write_scope().is_empty();
-    let workspace_writable = input.parent_workspace_writable
+    let task_forbids_writes = input.workspace_scope.write_scope().is_empty();
+    let workspace_writable = parent_workspace_writable
         && role.workspace_access == SubagentWorkspaceAccess::ReadWriteWorkspace
         && !task_forbids_writes;
 
     // 2. Allowed tools = capability intersection + orphaned tool pruning.
     let mut allowed_tools = if input.task.allowed_tools_are_explicit() {
-        input.parent_allowed_tools.to_vec()
+        let requested_set: BTreeSet<&str> = input
+            .task
+            .allowed_tools()
+            .iter()
+            .map(ToolName::as_str)
+            .collect();
+        parent_env
+            .delegatable_tools
+            .iter()
+            .filter(|tool| requested_set.contains(tool.as_str()))
+            .cloned()
+            .collect()
     } else if let Some(role_tools) = role.default_allowed_tools.as_deref() {
         let role_set: BTreeSet<&str> = role_tools.iter().map(ToolName::as_str).collect();
-        input
-            .parent_allowed_tools
+        parent_env
+            .delegatable_tools
             .iter()
             .filter(|tool| role_set.contains(tool.as_str()))
             .cloned()
             .collect()
     } else {
-        input.parent_allowed_tools.to_vec()
+        parent_env.delegatable_tools.clone()
     };
 
     if !workspace_writable {
         allowed_tools.retain(|tool| tool.as_str() != "apply_patch");
     }
-    allowed_tools = prune_orphaned_tools(allowed_tools, input.depth, input.max_depth);
+    allowed_tools = prune_orphaned_tools(allowed_tools, depth, input.max_depth);
 
-    // 3. 4-level dynamic model & provider routing:
-    //    Level 2: role.model_override
-    //    Level 3: catalog.default_override.model_override
-    //    Level 4: live parent_primary_model (or initial fallback)
-    let parent_retry = input.parent_primary_model.map(|live| live.retry_policy);
-    let (provider, model, retry_policy) = if let Some(override_cfg) = role.model_override.as_ref() {
+    // 3. 4-level dynamic model, provider & strictly isolated context-window routing:
+    //    Level 2: role.model_override (uses ONLY override model's own window)
+    //    Level 3: catalog.default_override.model_override (uses ONLY override model's own window)
+    //    Level 4: live parent_env primary model (inherits parent window metadata)
+    let (
+        provider,
+        model,
+        retry_policy,
+        context_window_tokens,
+        catalog_context_window,
+        inherits_parent_primary_model,
+    ) = if let Some(override_cfg) = role.model_override.as_ref() {
         (
             Arc::clone(&override_cfg.provider),
             override_cfg.model.clone(),
-            parent_retry.or(override_cfg.retry_policy),
+            Some(parent_env.primary_retry_policy),
+            override_cfg.context_window_tokens,
+            override_cfg.catalog_context_window,
+            false,
         )
     } else if let Some(default_cfg) = catalog.default_override.model_override.as_ref() {
         (
             Arc::clone(&default_cfg.provider),
             default_cfg.model.clone(),
-            parent_retry.or(default_cfg.retry_policy),
-        )
-    } else if let Some(live) = input.parent_primary_model {
-        (
-            Arc::clone(&live.provider),
-            live.model.clone(),
-            Some(live.retry_policy),
+            Some(parent_env.primary_retry_policy),
+            default_cfg.context_window_tokens,
+            default_cfg.catalog_context_window,
+            false,
         )
     } else {
         (
-            Arc::clone(&input.fallback_provider),
-            input.fallback_model.clone(),
-            None,
+            Arc::clone(&parent_env.primary_provider),
+            parent_env.primary_model.clone(),
+            Some(parent_env.primary_retry_policy),
+            parent_env.primary_context_window,
+            parent_env.primary_catalog_context_window,
+            true,
         )
     };
 
     // 4. 4-level dynamic GenerationConfig inheritance:
     //    Base: live parent_generation_config (Level 4)
     //    Overlay reasoning_effort: default (Level 3) -> role (Level 2) -> task (Level 1)
-    let mut generation_config = input.parent_generation_config.clone();
-    if let Some(effort) = catalog.default_override.reasoning_effort.as_ref() {
-        generation_config = generation_config.with_reasoning_effort(Some(effort.clone()));
-    }
-    if let Some(effort) = role.reasoning_effort.as_ref() {
-        generation_config = generation_config.with_reasoning_effort(Some(effort.clone()));
-    }
-    if let Some(effort) = input.task.reasoning_effort() {
+    let pinned_reasoning_effort = input
+        .task
+        .reasoning_effort()
+        .or(role.reasoning_effort.as_ref())
+        .or(catalog.default_override.reasoning_effort.as_ref())
+        .cloned();
+    let mut generation_config = parent_env.primary_generation_config.clone();
+    if let Some(effort) = pinned_reasoning_effort.as_ref() {
         generation_config = generation_config.with_reasoning_effort(Some(effort.clone()));
     }
 
@@ -540,6 +571,10 @@ pub fn resolve_subagent_runtime(
         provider,
         model,
         retry_policy,
+        context_window_tokens,
+        catalog_context_window,
+        inherits_parent_primary_model,
+        pinned_reasoning_effort,
         generation_config,
         workspace_writable,
         allowed_tools,

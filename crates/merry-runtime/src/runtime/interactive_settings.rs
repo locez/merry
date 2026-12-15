@@ -21,22 +21,13 @@ impl Runtime {
                 .with_reasoning_effort(selected.reasoning_effort)
                 .with_catalog_context_window(selected.catalog_context_window)
         });
-        if role == crate::RuntimeModelRole::Primary
-            && let Some(ref cfg) = entry
-            && let Some(manager) = self.inner.subagents.manager.as_ref()
-        {
-            manager.update_parent_primary_model(crate::ParentPrimaryModel {
-                provider: cfg.provider(),
-                model: cfg.model().clone(),
-                retry_policy: cfg.retry_policy(),
-            });
-        }
         self.inner
             .models
             .role_overrides
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(role, entry);
+        self.inner.models.bump_settings_epoch();
     }
 
     pub(crate) async fn update_interactive_primary_catalog_context_window(
@@ -64,6 +55,8 @@ impl Runtime {
         {
             cfg.set_catalog_context_window(hint);
             overrides.insert(crate::RuntimeModelRole::Primary, Some(cfg));
+            drop(overrides);
+            self.inner.models.bump_settings_epoch();
         }
     }
 
@@ -78,14 +71,17 @@ impl Runtime {
         &self,
         mode: crate::PermissionReviewMode,
     ) {
-        *self.inner.permissions.review_mode.write().await = mode;
+        self.inner.permissions.governance.set_review_mode(mode);
     }
 
     pub(crate) async fn update_interactive_permission_admission_source(
         &self,
         source: Arc<dyn crate::PermissionAdmissionSource>,
     ) {
-        *self.inner.permissions.admission_source.write().await = Some(source);
+        self.inner
+            .permissions
+            .governance
+            .set_admission_source(Some(source));
     }
 
     pub(crate) async fn update_interactive_process_execution(
@@ -106,8 +102,12 @@ impl Runtime {
         &self,
         generation_config: merry_llm::GenerationConfig,
     ) {
-        if let Some(manager) = self.inner.subagents.manager.as_ref() {
-            manager.update_parent_generation_config(generation_config);
+        if self
+            .inner
+            .models
+            .set_live_generation_config(generation_config)
+        {
+            self.inner.models.bump_settings_epoch();
         }
     }
 
@@ -129,6 +129,7 @@ impl Runtime {
 
     pub(crate) async fn update_interactive_automatic_compaction(&self, config: CompactionConfig) {
         *self.inner.models.automatic_compaction.write().await = config;
+        self.inner.models.bump_settings_epoch();
     }
 
     pub(crate) async fn update_interactive_context_window_tokens(
@@ -136,6 +137,7 @@ impl Runtime {
         context_window_tokens: Option<NonZeroU64>,
     ) {
         *self.inner.models.context_window_tokens.write().await = context_window_tokens;
+        self.inner.models.bump_settings_epoch();
     }
 
     pub(crate) fn native_hook_handler(&self) -> Option<&Arc<dyn crate::RuntimeHookHandler>> {

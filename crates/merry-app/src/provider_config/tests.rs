@@ -327,12 +327,17 @@ fn primary_and_role_providers_keep_independent_service_tier_and_speed() {
     let pool = SiwcStorePool::new();
     let sub = cfg.subagents_config().unwrap();
     let coding = super::build_coding_subagents_config(
-        Some(&cfg),
-        &sub,
-        tmp.path(),
-        false,
-        false,
-        &pool,
+        super::CodingSubagentsBuildContext {
+            merry_config: Some(&cfg),
+            subagents: &sub,
+            workspace_root: tmp.path(),
+            workspace_writable: false,
+            runtime_controlled: false,
+            preferences: None,
+            model_cards: None,
+            paths: None,
+            siwc_pool: &pool,
+        },
         crate::cli_error::usage_error,
     )
     .unwrap();

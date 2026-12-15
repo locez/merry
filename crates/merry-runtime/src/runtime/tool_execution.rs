@@ -150,10 +150,14 @@ pub(super) async fn execute_tool_call_with_active_permit(
 
     let fully_trusted = inner
         .permissions
-        .review_mode
-        .read()
-        .await
+        .governance
+        .effective_review_mode()
         .is_fully_trusted();
+    let deny_trusted_external = inner
+        .tools
+        .admission
+        .as_ref()
+        .is_some_and(crate::ToolAdmission::denies_trusted_external);
     let mut context = context.with_plan_mode_read_only(plan_mode_active);
     let proposal = if requires_action_preflight(
         registered_tool.action_kind(),
@@ -297,6 +301,7 @@ pub(super) async fn execute_tool_call_with_active_permit(
             permissioned_network_lane: registered_tool.permissioned_network_lane(),
             allow_permissioned_network_tools: inner.tools.allow_permissioned_network_tools,
             plan_mode_active,
+            deny_trusted_external,
             fully_trusted,
             process_lanes: &process_lanes,
         },
@@ -304,6 +309,9 @@ pub(super) async fn execute_tool_call_with_active_permit(
     ) {
         ToolAdmissionOutcome::DenyPlanModeReadOnly => {
             return resolve_plan_mode_read_only_denial(inner, &pending).await;
+        }
+        ToolAdmissionOutcome::DenyReadOnlyTrustedExternal => {
+            return resolve_read_only_trusted_external_denial(inner, &pending, context).await;
         }
         ToolAdmissionOutcome::DenyActionPolicy => {
             return resolve_policy_denial(inner, &pending, &context).await;
@@ -517,6 +525,41 @@ async fn resolve_tool_admission_denial(
     pending: &PendingToolCall,
     context: ToolExecutionContext,
 ) -> Result<Vec<RuntimeJournalEvent>, RuntimeError> {
+    resolve_admission_denial_with_message(
+        inner,
+        pending,
+        context,
+        format!(
+            "tool {} is not admitted for this runtime scope",
+            pending.name()
+        ),
+    )
+    .await
+}
+
+async fn resolve_read_only_trusted_external_denial(
+    inner: &Arc<RuntimeInner>,
+    pending: &PendingToolCall,
+    context: ToolExecutionContext,
+) -> Result<Vec<RuntimeJournalEvent>, RuntimeError> {
+    resolve_admission_denial_with_message(
+        inner,
+        pending,
+        context,
+        format!(
+            "tool {} (trusted external action) is denied fail-closed for read-only subagent scope",
+            pending.name()
+        ),
+    )
+    .await
+}
+
+async fn resolve_admission_denial_with_message(
+    inner: &Arc<RuntimeInner>,
+    pending: &PendingToolCall,
+    context: ToolExecutionContext,
+    message: String,
+) -> Result<Vec<RuntimeJournalEvent>, RuntimeError> {
     if context.cancellation_token().is_cancelled() {
         return Err(RuntimeError::ToolExecutionCancelled {
             session_id: inner.session_id.clone(),
@@ -524,13 +567,7 @@ async fn resolve_tool_admission_denial(
         });
     }
 
-    let diagnostic = diagnostic_from_text(
-        DIAGNOSTIC_TOOL_NOT_ADMITTED,
-        format!(
-            "tool {} is not admitted for this runtime scope",
-            pending.name()
-        ),
-    );
+    let diagnostic = diagnostic_from_text(DIAGNOSTIC_TOOL_NOT_ADMITTED, message);
     let content = ToolOutput::json(
         serde_json::json!({
             "error": DIAGNOSTIC_TOOL_NOT_ADMITTED,

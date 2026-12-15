@@ -21,6 +21,7 @@ mod decision;
 pub(crate) mod environment;
 mod guidance;
 mod input;
+mod live_governance;
 mod payload;
 mod request_json;
 mod review;
@@ -54,6 +55,7 @@ pub(crate) use input::{
 pub use input::{
     parse_permission_request, request_permissions_tool, validate_permission_user_note,
 };
+pub use live_governance::LivePermissionGovernance;
 pub(crate) use payload::{
     permission_blocked_outcome, permission_denied_outcome, permission_invalid_arguments_outcome,
     permission_review_error_outcome,
@@ -271,6 +273,29 @@ impl PermissionReviewMode {
             Self::HostDecisionOnly => false,
             Self::ModelThenHostFallback => true,
             Self::FullyTrusted | Self::DenyAll => false,
+        }
+    }
+
+    /// Monotonic strictness rank used when combining a live parent mode with a
+    /// stricter child ceiling (`DenyAll` is strictest, `FullyTrusted` loosest).
+    pub(crate) const fn strictness_rank(self) -> u8 {
+        match self {
+            Self::FullyTrusted => 0,
+            Self::ModelThenHostFallback => 1,
+            Self::DefaultForTrust => 2,
+            Self::Required => 3,
+            Self::HostDecisionOnly => 4,
+            Self::DenyAll => 5,
+        }
+    }
+
+    /// Returns the stricter of two review modes.
+    #[must_use]
+    pub const fn strictest(a: Self, b: Self) -> Self {
+        if a.strictness_rank() >= b.strictness_rank() {
+            a
+        } else {
+            b
         }
     }
 }

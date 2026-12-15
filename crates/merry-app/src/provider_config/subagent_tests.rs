@@ -1,4 +1,4 @@
-use super::{SiwcStorePool, build_coding_subagents_config};
+use super::{CodingSubagentsBuildContext, SiwcStorePool, build_coding_subagents_config};
 use crate::cli_error::usage_error;
 use crate::coding::CodingSubagentsConfig;
 use crate::config::{MerryConfig, SubagentsConfig, XdgPaths};
@@ -33,12 +33,17 @@ fn build(
 ) -> Result<CodingSubagentsConfig, crate::cli_error::CliError> {
     let siwc_pool = SiwcStorePool::new();
     build_coding_subagents_config(
-        Some(config),
-        subagents,
-        root,
-        workspace_writable,
-        false,
-        &siwc_pool,
+        CodingSubagentsBuildContext {
+            merry_config: Some(config),
+            subagents,
+            workspace_root: root,
+            workspace_writable,
+            runtime_controlled: false,
+            preferences: None,
+            model_cards: None,
+            paths: None,
+            siwc_pool: &siwc_pool,
+        },
         usage_error,
     )
 }
@@ -395,5 +400,83 @@ description = "USER_OWNED_DESCRIPTION"
         trusted_role.max_model_turns_override,
         Some(7),
         "the project overlay still supplies fields the user role omits"
+    );
+}
+
+#[test]
+fn subagent_model_override_resolves_its_own_preference_and_catalog_window() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let paths = XdgPaths::from_parts(
+        PathBuf::from("/home/alice"),
+        Some(temp.path().join("config")),
+        Some(temp.path().join("state")),
+    )
+    .with_data_home(temp.path().join("data"));
+    std::fs::create_dir_all(paths.managed_secrets_dir()).expect("secrets dir");
+    std::fs::write(paths.managed_secrets_dir().join("main.key"), "sk-test\n").expect("key");
+    let user_cfg = r#"
+[providers.default]
+provider = "main"
+model = "gpt-4.1"
+
+[subagents.roles.explore]
+model = "claude-haiku-4-5"
+"#;
+    let managed_cfg = r#"
+version = 1
+
+[providers.main]
+display_name = "Main"
+default_model = "gpt-4.1"
+type = "openai-compatible"
+protocol = "chat_completions"
+base_url = "https://api.example.invalid/v1"
+api_key_file = "secrets/main.key"
+"#;
+    let config =
+        MerryConfig::load_with_managed_from_text(Some(user_cfg), Some(managed_cfg), &paths)
+            .expect("config parses")
+            .expect("config present");
+    let subagents = subagents_of(&config);
+    let mut prefs = crate::preferences::TuiPreferences::default();
+    prefs
+        .set_context_window_for_model("main", "gpt-4.1", std::num::NonZeroU64::new(200_000))
+        .expect("set primary window");
+    prefs
+        .set_context_window_for_model(
+            "main",
+            "claude-haiku-4-5",
+            std::num::NonZeroU64::new(64_000),
+        )
+        .expect("set override window");
+
+    let siwc_pool = SiwcStorePool::new();
+    let built = build_coding_subagents_config(
+        CodingSubagentsBuildContext {
+            merry_config: Some(&config),
+            subagents: &subagents,
+            workspace_root: temp.path(),
+            workspace_writable: false,
+            runtime_controlled: false,
+            preferences: Some(&prefs),
+            model_cards: None,
+            paths: Some(&paths),
+            siwc_pool: &siwc_pool,
+        },
+        usage_error,
+    )
+    .expect("build succeeds");
+    let override_cfg = built
+        .role_catalog()
+        .role("explore")
+        .expect("explore role")
+        .model_override
+        .as_ref()
+        .expect("explore model override");
+    assert_eq!(override_cfg.model.as_str(), "claude-haiku-4-5");
+    assert_eq!(
+        override_cfg.context_window_tokens,
+        std::num::NonZeroU64::new(64_000),
+        "override model must resolve its own preference window, not primary's 200k"
     );
 }

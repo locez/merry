@@ -399,6 +399,24 @@ impl ToolRegistry {
             .map(|entry| entry.input_validator.validate_call(call))
     }
 
+    pub(crate) fn delegatable_tool_names(&self) -> Vec<ToolName> {
+        self.order
+            .iter()
+            .filter_map(|name| {
+                let tool = &self.tools.get(name)?.tool;
+                if tool.runner() == ToolRunner::Bridge
+                    || matches!(
+                        tool.runtime_intrinsic(),
+                        Some(RuntimeIntrinsicTool::Plan(_))
+                    )
+                {
+                    return None;
+                }
+                Some(name.clone())
+            })
+            .collect()
+    }
+
     pub(crate) fn first_bridge_tool_name(&self) -> Option<&ToolName> {
         self.tools
             .iter()

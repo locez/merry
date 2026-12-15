@@ -8,7 +8,6 @@ mod manager;
 mod manager_helpers;
 mod messaging;
 mod protocol;
-mod scheduler;
 mod scope;
 mod spec;
 mod tools;
@@ -30,8 +29,8 @@ pub use protocol::{
     SubagentStatusLabel, SubagentStatusView, WaitMode, WaitSubagentsInput, WaitSubagentsOutput,
 };
 pub use scope::{
-    BuiltChildRuntime, ChildRuntimeFactory, ChildRuntimeInput, ChildWorkspaceScope,
-    ParentPrimaryModel, ResumableChildSession,
+    BuiltChildRuntime, ChildRuntimeFactory, ChildRuntimeInput, ChildWorkspaceScope, LiveAgentEnv,
+    ResumableChildSession, RoleProviderSnapshot,
 };
 use spec::validate_task_max_model_turns;
 pub use spec::{

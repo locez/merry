@@ -30,6 +30,7 @@ pub(super) struct ToolAdmissionInput<'a> {
     pub(super) permissioned_network_lane: bool,
     pub(super) allow_permissioned_network_tools: bool,
     pub(super) plan_mode_active: bool,
+    pub(super) deny_trusted_external: bool,
     pub(super) fully_trusted: bool,
     pub(super) process_lanes: &'a ProcessExecutionLanes,
 }
@@ -38,6 +39,8 @@ pub(super) struct ToolAdmissionInput<'a> {
 pub(super) enum ToolAdmissionOutcome {
     /// Blocked by the Plan Mode read-only edit gate.
     DenyPlanModeReadOnly,
+    /// Blocked fail-closed because read-only scope denies `TrustedExternal` calls (`mcp_call`).
+    DenyReadOnlyTrustedExternal,
     /// Blocked by default action policy with no matching admitted lane.
     DenyActionPolicy,
     /// Admitted to the generic registered [`crate::ToolExecutor`].
@@ -79,6 +82,13 @@ pub(super) fn evaluate_tool_admission(
     input: &ToolAdmissionInput<'_>,
     proposal: Option<ActionProposal>,
 ) -> ToolAdmissionOutcome {
+    // Read-only subagent fail-closed gate: deny `TrustedExternal` (e.g.
+    // `mcp_call`) even under fully-trusted permission mode while keeping
+    // read-only discovery (`mcp_search`) admitted and tool specs static.
+    if input.action_kind == ToolActionKind::TrustedExternal && input.deny_trusted_external {
+        return ToolAdmissionOutcome::DenyReadOnlyTrustedExternal;
+    }
+
     // Plan Mode read-only edit gate: block workspace file mutations even under
     // fully-trusted permission mode so design remains separate from coding.
     if input.action_kind == ToolActionKind::WorkspaceWrite && input.plan_mode_active {
@@ -343,6 +353,7 @@ mod tests {
                 permissioned_network_lane: false,
                 allow_permissioned_network_tools: false,
                 plan_mode_active: true,
+                deny_trusted_external: false,
                 fully_trusted: true,
                 process_lanes: &lanes,
             },
@@ -370,6 +381,7 @@ mod tests {
                 permissioned_network_lane: false,
                 allow_permissioned_network_tools: false,
                 plan_mode_active: false,
+                deny_trusted_external: false,
                 fully_trusted: false,
                 process_lanes: &lanes,
             },
@@ -405,6 +417,7 @@ mod tests {
                 permissioned_network_lane: false,
                 allow_permissioned_network_tools: false,
                 plan_mode_active: false,
+                deny_trusted_external: false,
                 fully_trusted: false,
                 process_lanes: &lanes,
             },
@@ -427,6 +440,7 @@ mod tests {
                 permissioned_network_lane: false,
                 allow_permissioned_network_tools: false,
                 plan_mode_active: false,
+                deny_trusted_external: false,
                 fully_trusted: true,
                 process_lanes: &lanes,
             },
@@ -464,6 +478,7 @@ mod tests {
                 permissioned_network_lane: false,
                 allow_permissioned_network_tools: false,
                 plan_mode_active: true,
+                deny_trusted_external: false,
                 fully_trusted: true,
                 process_lanes: &lanes,
             },
@@ -484,6 +499,7 @@ mod tests {
                 permissioned_network_lane: false,
                 allow_permissioned_network_tools: false,
                 plan_mode_active: true,
+                deny_trusted_external: false,
                 fully_trusted: true,
                 process_lanes: &lanes,
             },
@@ -513,6 +529,7 @@ mod tests {
                 permissioned_network_lane: false,
                 allow_permissioned_network_tools: false,
                 plan_mode_active: true,
+                deny_trusted_external: false,
                 fully_trusted: true,
                 process_lanes: &lanes,
             },
@@ -536,6 +553,7 @@ mod tests {
                 permissioned_network_lane: false,
                 allow_permissioned_network_tools: false,
                 plan_mode_active: true,
+                deny_trusted_external: false,
                 fully_trusted: true,
                 process_lanes: &lanes,
             },
@@ -547,6 +565,52 @@ mod tests {
         assert!(matches!(
             perm_outcome,
             ToolAdmissionOutcome::DenyPlanModeReadOnly
+        ));
+    }
+
+    #[test]
+    fn read_only_trusted_external_gate_denies_mcp_call_even_when_fully_trusted() {
+        let lanes = ProcessExecutionLanes::default();
+        let mcp_call = call("mcp_call", json!({ "server": "s", "tool": "mutate" }));
+        let denied = evaluate_tool_admission(
+            &ToolAdmissionInput {
+                pending: &mcp_call,
+                action_kind: ToolActionKind::TrustedExternal,
+                low_risk_workspace_patch_lane: false,
+                allow_low_risk_workspace_patches: false,
+                permissioned_network_lane: false,
+                allow_permissioned_network_tools: false,
+                plan_mode_active: false,
+                deny_trusted_external: true,
+                fully_trusted: true,
+                process_lanes: &lanes,
+            },
+            None,
+        );
+        assert!(matches!(
+            denied,
+            ToolAdmissionOutcome::DenyReadOnlyTrustedExternal
+        ));
+
+        let mcp_search = call("mcp_search", json!({ "query": "files" }));
+        let allowed = evaluate_tool_admission(
+            &ToolAdmissionInput {
+                pending: &mcp_search,
+                action_kind: ToolActionKind::ReadOnly,
+                low_risk_workspace_patch_lane: false,
+                allow_low_risk_workspace_patches: false,
+                permissioned_network_lane: false,
+                allow_permissioned_network_tools: false,
+                plan_mode_active: false,
+                deny_trusted_external: true,
+                fully_trusted: false,
+                process_lanes: &lanes,
+            },
+            None,
+        );
+        assert!(matches!(
+            allowed,
+            ToolAdmissionOutcome::ExecuteGeneric { .. }
         ));
     }
 }

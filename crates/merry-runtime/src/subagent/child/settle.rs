@@ -2,20 +2,14 @@
 
 use super::{
     super::{
-        SubagentActivityHub, SubagentStatusLabel,
+        SubagentActivityHub, SubagentManager, SubagentStatusLabel,
         activity::SubagentActivityReducer,
-        manager::SubagentManagerState,
-        manager_helpers::terminal_activity_for_agent,
-        scheduler::{
-            ChildScheduler, ReservedChildStart, reserve_queued_starts_locked,
-            start_reserved_children_iteratively,
-        },
+        manager_helpers::{ReservedChildStart, terminal_activity_for_agent},
     },
     ChildLoopLaunch,
 };
 use merry_core::{ErrorInfo, SubagentActivityPhase, SubagentId, SubagentTaskId};
 use std::sync::Arc;
-use tokio::sync::Mutex;
 
 struct ChildErrorTransition {
     claimed: bool,
@@ -23,7 +17,7 @@ struct ChildErrorTransition {
 }
 
 pub(in crate::subagent) async fn finish_child_with_status(
-    scheduler: ChildScheduler,
+    manager: SubagentManager,
     launch: &ChildLoopLaunch,
     reducer: &mut SubagentActivityReducer,
     status: SubagentStatusLabel,
@@ -31,17 +25,22 @@ pub(in crate::subagent) async fn finish_child_with_status(
     diagnostics: ErrorInfo,
 ) {
     let transition = update_child_after_error(
-        &scheduler.state,
+        &manager,
         &launch.agent_id,
-        status,
+        status.clone(),
         summary,
         diagnostics,
-        scheduler.effective_max_threads(),
     )
     .await;
+    if status == SubagentStatusLabel::Cancelled {
+        if let Some(child_manager) = launch.runtime.subagent_manager() {
+            Box::pin(child_manager.cancel_active_children()).await;
+        }
+        launch.runtime.shutdown_background_processes();
+    }
     if transition.claimed {
         settle_child_terminal(
-            scheduler,
+            manager,
             &launch.agent_id,
             reducer,
             launch.activity_hub.clone(),
@@ -49,19 +48,20 @@ pub(in crate::subagent) async fn finish_child_with_status(
         )
         .await;
     } else {
-        scheduler.notify.notify_waiters();
-        start_reserved_children_iteratively(scheduler, transition.to_start).await;
+        manager.inner.notify.notify_waiters();
+        manager.start_reserved_children(transition.to_start).await;
     }
 }
 
 async fn settle_child_terminal(
-    scheduler: ChildScheduler,
+    manager: SubagentManager,
     agent_id: &SubagentId,
     reducer: &mut SubagentActivityReducer,
     activity_hub: Option<Arc<SubagentActivityHub>>,
     to_start: Vec<ReservedChildStart>,
 ) {
-    let (terminal_activity, terminal_record, terminal_notification) = scheduler
+    let (terminal_activity, terminal_record, terminal_notification) = manager
+        .inner
         .state
         .lock()
         .await
@@ -81,12 +81,12 @@ async fn settle_child_terminal(
         publish_terminal_activity(activity_hub.as_deref(), reducer, phase, &summary);
     }
     if let (Some(status), Some(record)) = (terminal_notification, terminal_record) {
-        let sink = scheduler.attached_event_sink();
+        let sink = manager.attached_event_sink();
         super::super::events::emit_terminal_event_and_persist(sink.as_ref(), record, &status).await;
-        scheduler.enqueue_completion_notification(status).await;
+        manager.enqueue_completion_notification(status).await;
     }
-    scheduler.notify.notify_waiters();
-    start_reserved_children_iteratively(scheduler, to_start).await;
+    manager.inner.notify.notify_waiters();
+    manager.start_reserved_children(to_start).await;
 }
 
 pub(super) fn publish_terminal_activity(
@@ -116,14 +116,13 @@ pub(in crate::subagent) fn publish_terminal_activity_snapshot(
 }
 
 async fn update_child_after_error(
-    state: &Mutex<SubagentManagerState>,
+    manager: &SubagentManager,
     agent_id: &SubagentId,
     status: SubagentStatusLabel,
     summary: &str,
     diagnostics: ErrorInfo,
-    max_threads: usize,
 ) -> ChildErrorTransition {
-    let mut state = state.lock().await;
+    let mut state = manager.inner.state.lock().await;
     let mut claimed = false;
     if let Some(agent) = state.agents.get_mut(agent_id)
         && !agent.status.is_terminal()
@@ -135,6 +134,6 @@ async fn update_child_after_error(
     }
     ChildErrorTransition {
         claimed,
-        to_start: reserve_queued_starts_locked(&mut state, max_threads),
+        to_start: manager.reserve_queued_starts_locked(&mut state),
     }
 }

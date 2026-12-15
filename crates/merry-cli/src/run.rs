@@ -17,7 +17,8 @@ use crate::{
     },
     program_status::{ProgramStatusHandle, ProgramStatusKind, ProgramStatusReport},
     provider_config::{
-        RuntimePrimaryProviderConfig, RuntimeProviderBundle, build_coding_subagents_config,
+        CodingSubagentsBuildContext, RuntimePrimaryProviderConfig, RuntimeProviderBundle,
+        build_coding_subagents_config,
     },
     run::persistence::{
         HeadlessRunPersistence, headless_session_metadata, run_agent_loop_with_persistence,
@@ -508,12 +509,17 @@ async fn run_with_status(
         .await
         .map_err(unexpected)?;
     let coding_subagents = build_coding_subagents_config(
-        merry_config,
-        &subagents_cfg,
-        &root,
-        workspace.writable,
-        false,
-        &siwc_pool,
+        CodingSubagentsBuildContext {
+            merry_config,
+            subagents: &subagents_cfg,
+            workspace_root: &root,
+            workspace_writable: workspace.writable,
+            runtime_controlled: false,
+            preferences: (!args.no_preferences).then_some(&preferences),
+            model_cards: Some(&model_cards),
+            paths: Some(&paths),
+            siwc_pool: &siwc_pool,
+        },
         usage_error,
     )?;
     let runtime_input = HeadlessCodingRuntimeInput {

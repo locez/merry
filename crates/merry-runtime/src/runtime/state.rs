@@ -5,9 +5,9 @@ use crate::{
     memory::MemoryActivationSource,
     model_config::{ModelProviderConfig, RuntimeModelConfigs},
     permission::{
-        MAX_RECORDED_PERMISSION_DECISIONS, PermissionActor, PermissionAdmissionDecision,
-        PermissionAdmissionSource, PermissionRequest, PermissionReviewMode, PermissionReviewRules,
-        RecordedPermissionDecision, RuntimeTrustLevel, SessionReviewGuidance, WorkspaceReviewNotes,
+        LivePermissionGovernance, MAX_RECORDED_PERMISSION_DECISIONS, PermissionActor,
+        PermissionAdmissionDecision, PermissionRequest, RecordedPermissionDecision,
+        RuntimeTrustLevel,
     },
     process::{
         BackgroundProcessControl, PermissionedProcessRunnerFactory, ProcessSessionPermissions,
@@ -42,6 +42,8 @@ pub(super) struct ModelContextState {
     pub(super) configs: RuntimeModelConfigs,
     pub(super) role_overrides:
         std::sync::RwLock<BTreeMap<RuntimeModelRole, Option<ModelProviderConfig>>>,
+    pub(super) live_generation_config: std::sync::RwLock<merry_llm::GenerationConfig>,
+    pub(super) settings_epoch: AtomicU64,
     pub(super) automatic_compaction: RwLock<CompactionConfig>,
     pub(super) context_window_tokens: RwLock<Option<NonZeroU64>>,
     pub(super) prompt_profile: crate::PromptProfile,
@@ -49,6 +51,33 @@ pub(super) struct ModelContextState {
 }
 
 impl ModelContextState {
+    pub(super) fn live_generation_config_snapshot(&self) -> merry_llm::GenerationConfig {
+        self.live_generation_config
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(super) fn set_live_generation_config(&self, config: merry_llm::GenerationConfig) -> bool {
+        let mut guard = self
+            .live_generation_config
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *guard == config {
+            return false;
+        }
+        *guard = config;
+        true
+    }
+
+    pub(super) fn bump_settings_epoch(&self) -> u64 {
+        self.settings_epoch.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub(super) fn settings_epoch(&self) -> u64 {
+        self.settings_epoch.load(Ordering::Acquire)
+    }
+
     pub(super) fn config_sync(&self, role: RuntimeModelRole) -> Option<ModelProviderConfig> {
         let overrides = self
             .role_overrides
@@ -132,17 +161,13 @@ pub(super) struct ProcessExecutionLanes {
     pub(super) permissioned_runner_factory: Option<Arc<dyn PermissionedProcessRunnerFactory>>,
 }
 
-/// Permission trust level, review mode, rules, and decision history.
+/// Permission trust level, live governance, and decision history.
 pub(super) struct PermissionGovernanceState {
     pub(super) trust_level: RuntimeTrustLevel,
-    pub(super) review_mode: RwLock<PermissionReviewMode>,
-    pub(super) review_rules: PermissionReviewRules,
+    pub(super) governance: LivePermissionGovernance,
     pub(super) review_workspace_root: Option<PathBuf>,
     pub(super) actor: PermissionActor,
     pub(super) recorded_decisions: RwLock<VecDeque<RecordedPermissionDecision>>,
-    pub(super) review_guidance: SessionReviewGuidance,
-    pub(super) workspace_review_notes: WorkspaceReviewNotes,
-    pub(super) admission_source: RwLock<Option<Arc<dyn PermissionAdmissionSource>>>,
     pub(super) session_permissions: ProcessSessionPermissions,
 }
 
@@ -157,11 +182,11 @@ impl PermissionGovernanceState {
     }
 
     pub(super) fn review_guidance_snapshot(&self) -> Vec<crate::ReviewGuidanceEntry> {
-        self.review_guidance.snapshot()
+        self.governance.review_guidance().snapshot()
     }
 
     pub(super) fn workspace_review_notes_snapshot(&self) -> Vec<String> {
-        self.workspace_review_notes.snapshot()
+        self.governance.workspace_review_notes().snapshot()
     }
 
     pub(super) async fn record_decision(
@@ -169,7 +194,9 @@ impl PermissionGovernanceState {
         request: &PermissionRequest,
         decision: &PermissionAdmissionDecision,
     ) {
-        self.review_guidance.record_decision(request, decision);
+        self.governance
+            .review_guidance()
+            .record_decision(request, decision);
         let mut decisions = self.recorded_decisions.write().await;
         if decisions.len() >= MAX_RECORDED_PERMISSION_DECISIONS {
             decisions.pop_front();
@@ -187,7 +214,7 @@ pub(super) struct SubagentState {
     pub(super) event_sink: SubagentEventSink,
 }
 
-pub(super) struct RuntimeInner {
+pub(crate) struct RuntimeInner {
     pub(super) session_id: SessionId,
     pub(super) session: Arc<Mutex<SessionState>>,
     pub(super) active_step: Arc<AtomicBool>,
@@ -221,6 +248,85 @@ impl RuntimeInner {
 
     pub(super) fn visible_tool_specs(&self) -> Vec<merry_core::ToolSpec> {
         self.tools.visible_specs()
+    }
+
+    pub(crate) fn delegatable_tool_names(&self) -> Vec<merry_core::ToolName> {
+        let mut names = self.tools.registry.delegatable_tool_names();
+        if let Some(admission) = self.tools.admission.as_ref() {
+            names.retain(|name| admission.allows(name));
+        }
+        names
+    }
+
+    pub(crate) fn subagent_activity_hub(&self) -> Arc<SubagentActivityHub> {
+        Arc::clone(&self.subagents.activity_hub)
+    }
+
+    pub(crate) fn subagent_event_sink(&self) -> SubagentEventSink {
+        self.subagents.event_sink.clone()
+    }
+
+    pub(crate) fn child_session_store(&self) -> Option<FileSessionStore> {
+        self.persistence
+            .store
+            .as_ref()
+            .map(|store| store.subagents_store(&self.session_id))
+    }
+
+    pub(crate) async fn export_live_agent_env(
+        &self,
+        depth: u8,
+        workspace_root: Option<PathBuf>,
+        effective_working_dir: PathBuf,
+        workspace_scope: crate::ChildWorkspaceScope,
+    ) -> Option<crate::LiveAgentEnv> {
+        let workspace_root = workspace_root
+            .or_else(|| self.permissions.review_workspace_root.clone())
+            .unwrap_or_else(|| PathBuf::from("."));
+
+        const MAX_SNAPSHOT_ATTEMPTS: usize = 3;
+        for attempt in 0..MAX_SNAPSHOT_ATTEMPTS {
+            let start_epoch = self.models.settings_epoch();
+            let primary = self.models.config_sync(RuntimeModelRole::Primary)?;
+            let primary_context_window = *self.models.context_window_tokens.read().await;
+            let automatic_compaction = Some(self.models.automatic_compaction.read().await.clone());
+            let primary_generation_config = self.models.live_generation_config_snapshot();
+            let compaction_role = self
+                .models
+                .config_sync(RuntimeModelRole::ContextCompaction)
+                .map(crate::RoleProviderSnapshot::from_model_config);
+            let approval_review_role = self
+                .models
+                .config_sync(RuntimeModelRole::ApprovalReview)
+                .map(crate::RoleProviderSnapshot::from_model_config);
+            // Never export RuntimeModelRole::SummaryMemory to descendants.
+            if self.models.settings_epoch() != start_epoch && attempt + 1 < MAX_SNAPSHOT_ATTEMPTS {
+                continue;
+            }
+            return Some(crate::LiveAgentEnv {
+                owner_session_id: self.session_id.clone(),
+                depth,
+                workspace_root,
+                effective_working_dir,
+                primary_provider: primary.provider(),
+                primary_model: primary.model().clone(),
+                primary_context_window,
+                primary_catalog_context_window: primary.catalog_context_window(),
+                primary_retry_policy: primary.retry_policy(),
+                primary_generation_config,
+                compaction_role,
+                approval_review_role,
+                automatic_compaction,
+                history_retention: self.persistence.history_retention,
+                permission_governance: self.permissions.governance.derive_for_child(),
+                workspace_scope,
+                delegatable_tools: self.delegatable_tool_names(),
+                native_hooks: self.tools.hook_handler.clone(),
+                child_session_store: self.child_session_store(),
+                settings_epoch: start_epoch,
+            });
+        }
+        None
     }
 
     pub(super) fn resolve_final_output_contract(

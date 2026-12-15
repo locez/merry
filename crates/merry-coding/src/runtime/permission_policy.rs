@@ -126,7 +126,7 @@ impl CodingPermissionPolicy {
         }
     }
 
-    pub(super) fn apply_to(&self, mut builder: RuntimeBuilder) -> RuntimeBuilder {
+    pub(crate) fn apply_to(&self, mut builder: RuntimeBuilder) -> RuntimeBuilder {
         match self {
             Self::Default => {}
             Self::Required => {

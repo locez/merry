@@ -36,8 +36,12 @@ impl Runtime {
             (None, Some(contract)) => Some(self.inner.resolve_final_output_contract(&contract)?),
             (None, None) => None,
         };
-        if let Some(manager) = self.inner.subagents.manager.as_ref() {
-            manager.update_parent_generation_config(generation_config.clone());
+        if self
+            .inner
+            .models
+            .set_live_generation_config(generation_config.clone())
+        {
+            self.inner.models.bump_settings_epoch();
         }
         let step_token = parent_token.child_token();
         let producer_token = step_token.clone();

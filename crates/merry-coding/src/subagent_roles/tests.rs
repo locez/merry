@@ -1,8 +1,29 @@
 use super::*;
+use crate::child_runtime::tests::{default_governance, live_env_for};
 use merry_llm::testing::FakeModelProvider;
+use merry_runtime::CatalogContextWindowHint;
 
 fn fake_provider() -> Arc<dyn ModelProvider> {
     Arc::new(FakeModelProvider::new(Vec::new()))
+}
+
+fn live_env_for_test(
+    provider: Arc<dyn ModelProvider>,
+    model: &str,
+    retry_policy: ModelRetryPolicy,
+    generation: GenerationConfig,
+    tools: Vec<ToolName>,
+    writable: bool,
+) -> LiveAgentEnv {
+    let mut env = live_env_for(Path::new("."), provider, model, tools, default_governance());
+    env.primary_retry_policy = retry_policy;
+    env.primary_generation_config = generation;
+    env.workspace_scope = if writable {
+        ChildWorkspaceScope::workspace_root()
+    } else {
+        ChildWorkspaceScope::read_only_workspace_root()
+    };
+    env
 }
 
 #[test]
@@ -12,7 +33,8 @@ fn resolves_four_level_model_and_generation_inheritance() {
             model_override: Some(SubagentModelOverride {
                 provider: fake_provider(),
                 model: ModelName::new("default-sub-model").expect("valid"),
-                retry_policy: None,
+                context_window_tokens: NonZeroU64::new(128_000),
+                catalog_context_window: None,
             }),
             reasoning_effort: Some(ReasoningEffort::new("medium").expect("valid")),
             max_model_turns: None,
@@ -26,7 +48,10 @@ fn resolves_four_level_model_and_generation_inheritance() {
                 model_override: Some(SubagentModelOverride {
                     provider: fake_provider(),
                     model: ModelName::new("explore-fast-model").expect("valid"),
-                    retry_policy: Some(ModelRetryPolicy::disabled()),
+                    context_window_tokens: NonZeroU64::new(64_000),
+                    catalog_context_window: Some(CatalogContextWindowHint::ModelRegistry(
+                        NonZeroU64::new(64_000).expect("non-zero"),
+                    )),
                 }),
                 reasoning_effort: Some(ReasoningEffort::new("low").expect("valid")),
                 ..Default::default()
@@ -35,11 +60,6 @@ fn resolves_four_level_model_and_generation_inheritance() {
         .expect("explore overlay valid");
 
     let live_parent_retry = ModelRetryPolicy::coding_agent_default().with_quota_wait_enabled(true);
-    let parent_live = ParentPrimaryModel {
-        provider: fake_provider(),
-        model: ModelName::new("live-switched-parent").expect("valid"),
-        retry_policy: live_parent_retry,
-    };
     let parent_gen = GenerationConfig::default()
         .with_reasoning_effort(Some(ReasoningEffort::new("high").expect("valid")));
     let parent_tools = tool_names(&[
@@ -55,10 +75,21 @@ fn resolves_four_level_model_and_generation_inheritance() {
         "wait_subagents",
         "cancel_subagents",
     ]);
+    let mut parent_env = live_env_for_test(
+        fake_provider(),
+        "live-switched-parent",
+        live_parent_retry,
+        parent_gen.clone(),
+        parent_tools.clone(),
+        true,
+    );
+    parent_env.primary_context_window = NonZeroU64::new(200_000);
+    parent_env.primary_catalog_context_window = Some(CatalogContextWindowHint::ModelRegistry(
+        NonZeroU64::new(200_000).expect("non-zero"),
+    ));
     let scope = ChildWorkspaceScope::workspace_root();
-    let fallback_model = ModelName::new("initial-fallback").expect("valid");
 
-    // Role override wins over default & live parent.
+    // Role override wins over default & live parent AND isolates context window (64k, not 200k).
     let explore_task = SubagentTaskSpec::new("Find callers.", 80)
         .expect("valid")
         .with_max_model_turns_explicit(false)
@@ -67,22 +98,21 @@ fn resolves_four_level_model_and_generation_inheritance() {
     let resolved_explore = resolve_subagent_runtime(
         &catalog,
         &SubagentResolutionInput {
+            parent_env: &parent_env,
             task: &explore_task,
-            parent_allowed_tools: &parent_tools,
             workspace_scope: &scope,
-            parent_workspace_writable: true,
-            depth: 1,
             max_depth: 1,
             max_model_turns_cap: 120,
-            parent_primary_model: Some(&parent_live),
-            fallback_provider: fake_provider(),
-            fallback_model: &fallback_model,
-            parent_generation_config: &parent_gen,
         },
     )
     .expect("explore resolves");
     assert_eq!(resolved_explore.model.as_str(), "explore-fast-model");
     assert_eq!(resolved_explore.retry_policy, Some(live_parent_retry));
+    assert_eq!(
+        resolved_explore.context_window_tokens,
+        NonZeroU64::new(64_000)
+    );
+    assert!(!resolved_explore.inherits_parent_primary_model);
     assert_eq!(
         resolved_explore
             .generation_config
@@ -108,17 +138,11 @@ fn resolves_four_level_model_and_generation_inheritance() {
     let resolved_override = resolve_subagent_runtime(
         &catalog,
         &SubagentResolutionInput {
+            parent_env: &parent_env,
             task: &explicit_effort_task,
-            parent_allowed_tools: &parent_tools,
             workspace_scope: &scope,
-            parent_workspace_writable: true,
-            depth: 1,
             max_depth: 1,
             max_model_turns_cap: 120,
-            parent_primary_model: Some(&parent_live),
-            fallback_provider: fake_provider(),
-            fallback_model: &fallback_model,
-            parent_generation_config: &parent_gen,
         },
     )
     .expect("resolves");
@@ -130,29 +154,38 @@ fn resolves_four_level_model_and_generation_inheritance() {
         Some("xhigh")
     );
 
-    // Without default/role model overrides, live parent model & generation win!
+    // Without default/role model overrides, live parent model, window & generation win;
+    // parent RO narrows coder to RO.
     let bare_catalog = SubagentRoleCatalog::builtin();
+    let mut ro_parent = live_env_for_test(
+        fake_provider(),
+        "live-switched-parent",
+        live_parent_retry,
+        parent_gen,
+        parent_tools,
+        false,
+    );
+    ro_parent.primary_context_window = NonZeroU64::new(200_000);
     let coder_task = SubagentTaskSpec::new("Implement.", 80)
         .expect("valid")
         .with_max_model_turns_explicit(false);
     let resolved_coder = resolve_subagent_runtime(
         &bare_catalog,
         &SubagentResolutionInput {
+            parent_env: &ro_parent,
             task: &coder_task,
-            parent_allowed_tools: &parent_tools,
             workspace_scope: &scope,
-            parent_workspace_writable: false, // parent RO must narrow coder to RO!
-            depth: 1,
             max_depth: 1,
             max_model_turns_cap: 120,
-            parent_primary_model: Some(&parent_live),
-            fallback_provider: fake_provider(),
-            fallback_model: &fallback_model,
-            parent_generation_config: &parent_gen,
         },
     )
     .expect("coder resolves");
     assert_eq!(resolved_coder.model.as_str(), "live-switched-parent");
+    assert_eq!(
+        resolved_coder.context_window_tokens,
+        NonZeroU64::new(200_000)
+    );
+    assert!(resolved_coder.inherits_parent_primary_model);
     assert_eq!(
         resolved_coder
             .generation_config
@@ -160,23 +193,18 @@ fn resolves_four_level_model_and_generation_inheritance() {
             .map(ReasoningEffort::as_str),
         Some("high")
     );
+    assert!(!resolved_coder.workspace_writable);
     assert!(
-        !resolved_coder.workspace_writable,
-        "capability intersection must keep child read-only when parent workspace is read-only"
+        !resolved_coder
+            .allowed_tools
+            .iter()
+            .any(|t| t.as_str() == "apply_patch")
     );
     assert!(
         !resolved_coder
             .allowed_tools
             .iter()
-            .any(|t| t.as_str() == "apply_patch"),
-        "apply_patch must be pruned when workspace is read-only"
-    );
-    assert!(
-        !resolved_coder
-            .allowed_tools
-            .iter()
-            .any(|t| t.as_str() == "wait_subagents"),
-        "subagent control tools must be pruned at max_depth"
+            .any(|t| t.as_str() == "wait_subagents")
     );
 }
 
@@ -202,15 +230,22 @@ fn prunes_orphaned_background_tools_when_run_process_is_absent_and_respects_togg
         )
         .expect("browser role overlay valid");
 
-    let parent_tools = tool_names(&[
-        "read_file",
-        "browser_tab",
-        "browser_network",
-        "read_background_process",
-        "stop_background_process",
-        "request_permissions",
-        "wait_subagents",
-    ]);
+    let parent_env = live_env_for_test(
+        fake_provider(),
+        "fallback",
+        ModelRetryPolicy::disabled(),
+        GenerationConfig::default(),
+        tool_names(&[
+            "read_file",
+            "browser_tab",
+            "browser_network",
+            "read_background_process",
+            "stop_background_process",
+            "request_permissions",
+            "wait_subagents",
+        ]),
+        true,
+    );
     let task = SubagentTaskSpec::new("Check UI.", 20)
         .expect("valid")
         .with_role(Some("browser".to_owned()))
@@ -218,17 +253,11 @@ fn prunes_orphaned_background_tools_when_run_process_is_absent_and_respects_togg
     let resolved = resolve_subagent_runtime(
         &catalog,
         &SubagentResolutionInput {
+            parent_env: &parent_env,
             task: &task,
-            parent_allowed_tools: &parent_tools,
             workspace_scope: &ChildWorkspaceScope::workspace_root(),
-            parent_workspace_writable: true,
-            depth: 1,
             max_depth: 1,
             max_model_turns_cap: 80,
-            parent_primary_model: None,
-            fallback_provider: fake_provider(),
-            fallback_model: &ModelName::new("fallback").expect("valid"),
-            parent_generation_config: &GenerationConfig::default(),
         },
     )
     .expect("browser role resolves");
@@ -252,17 +281,11 @@ fn prunes_orphaned_background_tools_when_run_process_is_absent_and_respects_togg
     let err = resolve_subagent_runtime(
         &catalog,
         &SubagentResolutionInput {
+            parent_env: &parent_env,
             task: &review_task,
-            parent_allowed_tools: &parent_tools,
             workspace_scope: &ChildWorkspaceScope::workspace_root(),
-            parent_workspace_writable: true,
-            depth: 1,
             max_depth: 1,
             max_model_turns_cap: 80,
-            parent_primary_model: None,
-            fallback_provider: fake_provider(),
-            fallback_model: &ModelName::new("fallback").expect("valid"),
-            parent_generation_config: &GenerationConfig::default(),
         },
     )
     .err()
@@ -277,7 +300,6 @@ fn explicit_role_max_model_turns_beats_default_override_without_magic_numbers() 
             max_model_turns: Some(120),
             ..Default::default()
         });
-    // Explicit role overlay setting coder back to 80 must beat [subagents.default]=120.
     catalog
         .apply_role_overlay(
             "coder",
@@ -287,7 +309,6 @@ fn explicit_role_max_model_turns_beats_default_override_without_magic_numbers() 
             },
         )
         .expect("coder overlay valid");
-    // Custom role with no explicit max_model_turns must inherit [subagents.default]=120.
     catalog
         .apply_role_overlay(
             "custom_helper",
@@ -298,9 +319,15 @@ fn explicit_role_max_model_turns_beats_default_override_without_magic_numbers() 
         )
         .expect("custom role overlay valid");
 
+    let parent_env = live_env_for_test(
+        fake_provider(),
+        "fallback",
+        ModelRetryPolicy::disabled(),
+        GenerationConfig::default(),
+        Vec::new(),
+        true,
+    );
     let scope = ChildWorkspaceScope::workspace_root();
-    let fallback_model = ModelName::new("fallback").expect("valid");
-    let generation = GenerationConfig::default();
 
     let coder_task = SubagentTaskSpec::new("Code.", 120)
         .expect("valid")
@@ -310,17 +337,11 @@ fn explicit_role_max_model_turns_beats_default_override_without_magic_numbers() 
     let resolved_coder = resolve_subagent_runtime(
         &catalog,
         &SubagentResolutionInput {
+            parent_env: &parent_env,
             task: &coder_task,
-            parent_allowed_tools: &[],
             workspace_scope: &scope,
-            parent_workspace_writable: true,
-            depth: 1,
             max_depth: 1,
             max_model_turns_cap: 200,
-            parent_primary_model: None,
-            fallback_provider: fake_provider(),
-            fallback_model: &fallback_model,
-            parent_generation_config: &generation,
         },
     )
     .expect("coder resolves");
@@ -334,17 +355,11 @@ fn explicit_role_max_model_turns_beats_default_override_without_magic_numbers() 
     let resolved_custom = resolve_subagent_runtime(
         &catalog,
         &SubagentResolutionInput {
+            parent_env: &parent_env,
             task: &custom_task,
-            parent_allowed_tools: &[],
             workspace_scope: &scope,
-            parent_workspace_writable: true,
-            depth: 1,
             max_depth: 1,
             max_model_turns_cap: 200,
-            parent_primary_model: None,
-            fallback_provider: fake_provider(),
-            fallback_model: &fallback_model,
-            parent_generation_config: &generation,
         },
     )
     .expect("custom resolves");

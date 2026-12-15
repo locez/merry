@@ -232,27 +232,17 @@ pub fn resolve_runtime_selection(
         )));
     };
 
-    let provider_card =
-        paths.and_then(|xdg| load_cached_provider_model_card(xdg, &selected_alias, model.as_str()));
-    let resolved_card = model_cards.and_then(|registry| {
-        registry.resolve(
-            model.as_str(),
-            ModelCardLookupContext {
-                provider_kind: Some(effective_provider.kind()),
-                base_url: effective_provider.base_url(),
-                provider_card: provider_card.as_ref(),
-            },
-        )
-    });
-    let catalog_context_window = resolved_card
-        .as_ref()
-        .and_then(|resolved| resolved.catalog_window_hint())
-        .or_else(|| {
-            provider_card
-                .as_ref()
-                .and_then(|card| card.effective_context_window())
-                .map(CatalogContextWindowHint::ProviderCatalog)
-        });
+    let window_meta = resolve_model_window_metadata(
+        &selected_alias,
+        &effective_provider,
+        model.as_str(),
+        preferences,
+        model_cards,
+        paths,
+    );
+    let provider_card = window_meta.provider_card;
+    let resolved_card = window_meta.resolved_card;
+    let catalog_context_window = window_meta.catalog_context_window;
     let model_disallows_reasoning = resolved_card
         .as_ref()
         .and_then(|resolved| resolved.card.reasoning.as_ref())
@@ -343,13 +333,9 @@ pub fn resolve_runtime_selection(
     )?;
 
     let generation = GenerationConfig::default().with_reasoning_effort(reasoning_effort);
-    let context_window_tokens = env_provider.context_window_tokens().or_else(|| {
-        context_window_tokens_with_preferences(
-            preferences,
-            Some(&selected_alias),
-            Some(model.as_str()),
-        )
-    });
+    let context_window_tokens = env_provider
+        .context_window_tokens()
+        .or(window_meta.context_window_tokens);
     let automatic_compaction = automatic_compaction_with_preferences(Some(config), preferences)?;
     let max_parallel_tool_calls =
         max_parallel_tool_calls_with_preferences(Some(config), preferences)?;
@@ -373,6 +359,55 @@ pub fn resolve_runtime_selection(
         denied_secret_paths,
         siwc_pool,
     })
+}
+
+/// Resolved model-card and preference context-window metadata for one
+/// `(provider_alias, model)` pair, shared by primary and subagent override
+/// model resolution.
+pub(crate) struct ResolvedModelWindowMetadata {
+    pub(crate) provider_card: Option<merry::providers::ModelCard>,
+    pub(crate) resolved_card: Option<crate::model_cards::ResolvedModelCard>,
+    pub(crate) context_window_tokens: Option<NonZeroU64>,
+    pub(crate) catalog_context_window: Option<CatalogContextWindowHint>,
+}
+
+pub(crate) fn resolve_model_window_metadata(
+    provider_alias: &str,
+    effective_provider: &crate::config::EffectiveProviderConfig,
+    model: &str,
+    preferences: Option<&TuiPreferences>,
+    model_cards: Option<&ModelCardRegistry>,
+    paths: Option<&XdgPaths>,
+) -> ResolvedModelWindowMetadata {
+    let provider_card =
+        paths.and_then(|xdg| load_cached_provider_model_card(xdg, provider_alias, model));
+    let resolved_card = model_cards.and_then(|registry| {
+        registry.resolve(
+            model,
+            ModelCardLookupContext {
+                provider_kind: Some(effective_provider.kind()),
+                base_url: effective_provider.base_url(),
+                provider_card: provider_card.as_ref(),
+            },
+        )
+    });
+    let catalog_context_window = resolved_card
+        .as_ref()
+        .and_then(|resolved| resolved.catalog_window_hint())
+        .or_else(|| {
+            provider_card
+                .as_ref()
+                .and_then(|card| card.effective_context_window())
+                .map(CatalogContextWindowHint::ProviderCatalog)
+        });
+    let context_window_tokens =
+        context_window_tokens_with_preferences(preferences, Some(provider_alias), Some(model));
+    ResolvedModelWindowMetadata {
+        provider_card,
+        resolved_card,
+        context_window_tokens,
+        catalog_context_window,
+    }
 }
 
 /// Resolves the concrete retry policy for a configured profile and optional TUI

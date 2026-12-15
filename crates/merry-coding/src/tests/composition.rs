@@ -1,8 +1,7 @@
 use crate::{
-    CodingModelRoleConfig, CodingModelRoleConfigError, CodingPermissionPolicy,
-    CodingRuntimeBuildError, CodingRuntimeBuilder, CodingRuntimeInput, CodingSubagentsConfig,
+    CodingModelRoleConfig, CodingModelRoleConfigError, CodingRuntimeBuildError,
+    CodingRuntimeBuilder, CodingRuntimeInput, CodingSubagentsConfig,
     DEFAULT_CODING_AGENT_MAX_MODEL_TURNS,
-    runtime::CodingRuntimePolicy,
     tests::{completing_provider, process_backend},
 };
 use merry_core::{SessionId, ToolName};
@@ -167,32 +166,6 @@ fn full_builder_rejects_missing_process_backend() {
     assert!(matches!(
         error,
         CodingRuntimeBuildError::MissingProcessBackend
-    ));
-}
-
-#[test]
-fn coding_runtime_policy_rejects_duplicate_model_roles_at_its_boundary() {
-    let provider: Arc<dyn ModelProvider> = completing_provider();
-    let model = ModelName::new("debug-model").expect("model name should be valid");
-    let role = CodingModelRoleConfig::new(
-        RuntimeModelRole::ContextCompaction,
-        Arc::clone(&provider),
-        model,
-    )
-    .expect("secondary model role should be valid");
-
-    let error = match CodingRuntimePolicy::try_new(
-        vec![role.clone(), role],
-        CodingPermissionPolicy::default(),
-    ) {
-        Ok(_) => panic!("duplicate model roles must be rejected by the policy owner"),
-        Err(error) => error,
-    };
-    assert!(matches!(
-        error,
-        CodingRuntimeBuildError::DuplicateModelRole {
-            role: RuntimeModelRole::ContextCompaction
-        }
     ));
 }
 

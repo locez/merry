@@ -545,6 +545,18 @@ impl SubagentTaskSpec {
         self
     }
 
+    /// Populates inherited parent delegatable tools without marking the list as
+    /// explicitly requested by the caller, so role-default tool profiles remain active.
+    #[must_use]
+    pub(crate) fn with_inherited_allowed_tools<I>(mut self, tools: I) -> Self
+    where
+        I: IntoIterator<Item = ToolName>,
+    {
+        self.allowed_tools = tools.into_iter().collect();
+        self.allowed_tools_explicit = false;
+        self
+    }
+
     /// Replaces the optional display name, treating blank names as absent.
     #[must_use]
     pub fn with_display_name(mut self, display_name: Option<String>) -> Self {

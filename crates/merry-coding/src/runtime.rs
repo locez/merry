@@ -5,20 +5,21 @@
 //! [`merry_runtime::RuntimeBuilder`], but it does not own that state after the
 //! builder returns a [`CodingRuntime`].
 
-use crate::child_runtime::{CodingChildRuntimeFactory, CodingRuntimeComposition};
+use crate::child_runtime::{
+    CodingAssemblyHost, ResolvedAgentSpec, ResolvedPermissionSpec, ResolvedSubagentInstall,
+    assemble_coding_runtime,
+};
 use crate::{
-    CodingAgentProfile, CodingAgentProfileBuildError, CodingAgentProfileBuilder,
-    MIN_CODING_SUBAGENT_MODEL_TURNS, ProjectRulesLoadError, SubagentRoleCatalog, coding_agent,
-    load_root_project_rules,
+    CodingAgentProfile, CodingAgentProfileBuildError, MIN_CODING_SUBAGENT_MODEL_TURNS,
+    ProjectRulesLoadError, SubagentRoleCatalog, load_root_project_rules,
 };
 use merry_core::{CoreError, HostPathPolicy, SessionId};
 use merry_llm::{ModelName, ModelProvider, ModelRetryPolicy, ReasoningEffort};
 use merry_process::ProcessBackend;
 use merry_runtime::{
-    AgentLoopConfig, AgentLoopConfigError, ChildRuntimeFactory, CompactionConfig, DurableMemory,
-    FileSessionStore, HistoryRetention, LoadedSession, PermissionReviewRules, RegisteredTool,
-    Runtime, RuntimeBuilder, RuntimeError, RuntimeModelRole, SkillCatalog, SkillError,
-    SubagentConfig, SubagentError, SubagentManager, subagent_registered_tools_with_roles,
+    AgentLoopConfig, AgentLoopConfigError, CompactionConfig, DurableMemory, FileSessionStore,
+    HistoryRetention, LoadedSession, PermissionReviewRules, RegisteredTool, Runtime, RuntimeError,
+    RuntimeHookHandler, RuntimeModelRole, SkillCatalog, SkillError, SubagentConfig, SubagentError,
 };
 use merry_tools::{BrowserProcessLauncher, WorkspaceToolLimits};
 pub use permission_policy::{
@@ -38,6 +39,7 @@ pub struct CodingModelRoleConfig {
     role: RuntimeModelRole,
     provider: Arc<dyn ModelProvider>,
     model: ModelName,
+    retry_policy: Option<ModelRetryPolicy>,
     reasoning_effort: Option<ReasoningEffort>,
 }
 
@@ -55,8 +57,16 @@ impl CodingModelRoleConfig {
             role,
             provider,
             model,
+            retry_policy: None,
             reasoning_effort: None,
         })
+    }
+
+    /// Sets an optional explicit retry policy override for this runtime model role.
+    #[must_use]
+    pub fn with_retry_policy(mut self, retry_policy: Option<ModelRetryPolicy>) -> Self {
+        self.retry_policy = retry_policy;
+        self
     }
 
     /// Sets an optional reasoning-effort override for this runtime model role.
@@ -84,6 +94,12 @@ impl CodingModelRoleConfig {
         &self.model
     }
 
+    /// Returns the optional explicit retry policy override for this role.
+    #[must_use]
+    pub const fn retry_policy(&self) -> Option<ModelRetryPolicy> {
+        self.retry_policy
+    }
+
     /// Returns the optional reasoning-effort override for this role.
     #[must_use]
     pub fn reasoning_effort(&self) -> Option<&ReasoningEffort> {
@@ -98,97 +114,6 @@ pub enum CodingModelRoleConfigError {
     /// The primary provider/model belongs to [`CodingRuntimeInput::new`].
     #[error("primary model must be configured as the coding runtime's primary provider")]
     PrimaryRole,
-}
-
-/// Parent/child policy that must be applied to every coding runtime builder.
-///
-/// The policy contains only validated provider-neutral inputs. Runtime owns the
-/// meaning of model roles and permission admission; this type only forwards the
-/// same values to the parent and child builders.
-#[derive(Clone, Default)]
-pub(crate) struct CodingRuntimePolicy {
-    model_roles: Vec<CodingModelRoleConfig>,
-    permission: CodingPermissionPolicy,
-    permission_review_rules: PermissionReviewRules,
-    permission_review_guidance: merry_runtime::SessionReviewGuidance,
-    workspace_review_notes: merry_runtime::WorkspaceReviewNotes,
-    permission_review_workspace_root: Option<PathBuf>,
-}
-
-impl CodingRuntimePolicy {
-    pub(crate) fn try_new(
-        model_roles: Vec<CodingModelRoleConfig>,
-        permission: CodingPermissionPolicy,
-    ) -> Result<Self, CodingRuntimeBuildError> {
-        let mut configured_roles = BTreeSet::new();
-        for role in &model_roles {
-            if !configured_roles.insert(role.role()) {
-                return Err(CodingRuntimeBuildError::DuplicateModelRole { role: role.role() });
-            }
-        }
-        Ok(Self {
-            model_roles,
-            permission,
-            permission_review_rules: PermissionReviewRules::default(),
-            permission_review_guidance: merry_runtime::SessionReviewGuidance::new(),
-            workspace_review_notes: merry_runtime::WorkspaceReviewNotes::new(),
-            permission_review_workspace_root: None,
-        })
-    }
-
-    pub(crate) fn with_permission_review_rules(mut self, rules: PermissionReviewRules) -> Self {
-        self.permission_review_rules = rules;
-        self
-    }
-
-    pub(crate) fn with_workspace_review_notes(mut self, notes: Vec<String>) -> Self {
-        self.workspace_review_notes = merry_runtime::WorkspaceReviewNotes::from_notes(notes);
-        self
-    }
-
-    pub(crate) fn with_permission_review_workspace_root(
-        mut self,
-        root: impl Into<PathBuf>,
-    ) -> Self {
-        self.permission_review_workspace_root = Some(root.into());
-        self
-    }
-
-    pub(crate) fn apply_to(&self, builder: RuntimeBuilder) -> RuntimeBuilder {
-        self.apply_inner(builder, true)
-    }
-
-    pub(crate) fn apply_to_child(&self, builder: RuntimeBuilder) -> RuntimeBuilder {
-        self.apply_inner(builder, false)
-    }
-
-    fn apply_inner(
-        &self,
-        mut builder: RuntimeBuilder,
-        include_summary_memory: bool,
-    ) -> RuntimeBuilder {
-        for role in &self.model_roles {
-            if !include_summary_memory && role.role() == RuntimeModelRole::SummaryMemory {
-                continue;
-            }
-            builder = builder.model_provider_for_role_with_reasoning(
-                role.role(),
-                role.provider(),
-                role.model().clone(),
-                role.reasoning_effort().cloned(),
-            );
-        }
-        if !self.permission_review_rules.is_empty() {
-            builder = builder.permission_review_rules(self.permission_review_rules.clone());
-        }
-        builder = builder
-            .session_review_guidance(self.permission_review_guidance.clone())
-            .workspace_review_notes(self.workspace_review_notes.clone());
-        if let Some(root) = &self.permission_review_workspace_root {
-            builder = builder.permission_review_workspace_root(root.clone());
-        }
-        self.permission.apply_to(builder)
-    }
 }
 
 /// Typed subagent composition policy for a parent coding runtime.
@@ -288,6 +213,7 @@ pub struct CodingRuntimeInput {
     max_parallel_tool_calls: Option<std::num::NonZeroUsize>,
     context_window_tokens: Option<std::num::NonZeroU64>,
     catalog_context_window: Option<merry_runtime::CatalogContextWindowHint>,
+    native_hooks: Option<Arc<dyn RuntimeHookHandler>>,
 }
 
 impl CodingRuntimeInput {
@@ -323,6 +249,7 @@ impl CodingRuntimeInput {
             max_parallel_tool_calls: None,
             context_window_tokens: None,
             catalog_context_window: None,
+            native_hooks: None,
         }
     }
 
@@ -377,6 +304,7 @@ impl CodingRuntimeInput {
             max_parallel_tool_calls: None,
             context_window_tokens: None,
             catalog_context_window: None,
+            native_hooks: None,
         }
     }
 
@@ -523,6 +451,14 @@ impl CodingRuntimeInput {
         hint: merry_runtime::CatalogContextWindowHint,
     ) -> Self {
         self.catalog_context_window = Some(hint);
+        self
+    }
+
+    /// Installs an in-process Rust lifecycle hook handler inherited by
+    /// descendant subagents via [`merry_runtime::LiveAgentEnv`].
+    #[must_use]
+    pub fn with_hooks(mut self, handler: Arc<dyn RuntimeHookHandler>) -> Self {
+        self.native_hooks = Some(handler);
         self
     }
 }
@@ -672,12 +608,20 @@ impl CodingRuntimeBuilder {
             max_parallel_tool_calls,
             context_window_tokens,
             catalog_context_window,
+            native_hooks,
         } = input;
 
-        let policy = CodingRuntimePolicy::try_new(model_roles, permission)?
-            .with_permission_review_rules(permission_review_rules)
-            .with_workspace_review_notes(workspace_review_notes)
-            .with_permission_review_workspace_root(root.clone());
+        let mut configured_roles = BTreeSet::new();
+        for role in &model_roles {
+            if !configured_roles.insert(role.role()) {
+                return Err(CodingRuntimeBuildError::DuplicateModelRole { role: role.role() });
+            }
+        }
+
+        let full_coding = matches!(variant, CodingRuntimeVariant::FullCoding);
+        if full_coding && process_backend.is_none() {
+            return Err(CodingRuntimeBuildError::MissingProcessBackend);
+        }
 
         let project_rules = if workspace_writable {
             load_root_project_rules(&root)?
@@ -708,123 +652,101 @@ impl CodingRuntimeBuilder {
                 "runtime skill catalog loaded"
             );
         }
-        let mut runtime_builder = Runtime::builder(session_id.clone())
-            .automatic_compaction(automatic_compaction.clone())
-            .history_retention(history_retention)
-            .model_provider(Arc::clone(&provider), model.clone());
-        if let Some(limit) = max_parallel_tool_calls {
-            runtime_builder = runtime_builder.max_parallel_tool_calls(limit);
-        }
-        if let Some(tokens) = context_window_tokens {
-            runtime_builder = runtime_builder.context_window_tokens(tokens);
-        }
-        if let Some(hint) = catalog_context_window {
-            runtime_builder = runtime_builder.primary_catalog_context_window(hint);
-        }
-        if matches!(variant, CodingRuntimeVariant::FullCoding) {
-            runtime_builder = runtime_builder.coordinator_plan_tools();
-        }
 
-        let mut profile_builder: CodingAgentProfileBuilder = coding_agent(&root)
-            .readonly_resource_roots(skill_roots.clone())
-            .host_path_policy(host_path_policy)
-            .limits(workspace_tool_limits)
-            .register_tools(extra_tools);
-        if let Some(project_rules) = project_rules {
-            profile_builder = profile_builder.project_rules(project_rules);
-        }
-        if let Some(skill_catalog) = skill_catalog {
-            profile_builder = profile_builder.skill_catalog(skill_catalog);
-        }
-        if let Some(policy) = retry_policy {
-            profile_builder = profile_builder.retry_policy(policy);
-        }
-        if let Some(memory) = durable_memory.clone() {
-            profile_builder = profile_builder.durable_memory(memory);
-        }
-        if let Some(launcher) = browser_process_launcher {
-            profile_builder = profile_builder.browser_process_launcher(launcher);
-        }
+        let (subagent_config, subagent_install) = if full_coding && subagents.is_installed() {
+            let subagent_config = subagents.limits().with_model_turn_bounds(
+                MIN_CODING_SUBAGENT_MODEL_TURNS,
+                subagents.limits().max_model_turns(),
+            )?;
+            tracing::info!(
+                event = "runtime.subagents.enabled",
+                session_id = %session_id,
+                enabled = subagents.is_enabled(),
+                max_threads = subagent_config.max_threads(),
+                max_depth = subagent_config.max_depth(),
+                min_model_turns = subagent_config.min_model_turns(),
+                max_model_turns = subagent_config.max_model_turns(),
+                "runtime subagent tools installed"
+            );
+            (
+                subagent_config,
+                Some(ResolvedSubagentInstall {
+                    enabled: subagents.is_enabled(),
+                    config: subagent_config,
+                }),
+            )
+        } else {
+            (subagents.limits(), None)
+        };
 
-        let mut profile_tools = Vec::new();
-        if matches!(variant, CodingRuntimeVariant::FullCoding) {
-            let process_backend =
-                process_backend.ok_or(CodingRuntimeBuildError::MissingProcessBackend)?;
-            let process_session = process_backend.new_session();
-            let parent_process_permissions = process_session.permission_view();
-            profile_builder = profile_builder.patch_tool().web_tools();
-            // For static non-live backends without a live policy handle, keep
-            // `read_only_patch_scope()` enforced when starting read-only; live
-            // backends (`LiveProcessBackend`) govern `workspace_writable`
-            // dynamically via `LivePolicyHandle` so toggling `workspace (ro)
-            // <-> off` unlocks/locks `apply_patch` immediately.
-            if !workspace_writable && !process_session.has_live_policy() {
-                profile_builder = profile_builder.read_only_patch_scope();
+        let host = Arc::new(CodingAssemblyHost {
+            process_backend: if full_coding { process_backend } else { None },
+            parent_process_permissions: None,
+            skill_roots,
+            skill_catalog,
+            project_rules,
+            host_path_policy,
+            workspace_tool_limits,
+            extra_tools,
+            durable_memory,
+            browser_process_launcher,
+            subagent_config,
+            role_catalog: subagents.role_catalog().clone(),
+            max_parallel_tool_calls,
+        });
+
+        let workspace_scope = subagent_install.map(|_| {
+            if workspace_writable {
+                merry_runtime::ChildWorkspaceScope::workspace_root()
+            } else {
+                merry_runtime::ChildWorkspaceScope::read_only_workspace_root()
             }
-            let child_profile_builder = profile_builder.clone();
-            profile_builder = profile_builder.accepted_process_session(process_session);
-
-            if subagents.is_installed() {
-                let subagent_config = subagents.limits().with_model_turn_bounds(
-                    MIN_CODING_SUBAGENT_MODEL_TURNS,
-                    subagents.limits().max_model_turns(),
-                )?;
-                tracing::info!(
-                    event = "runtime.subagents.enabled",
-                    session_id = %session_id,
-                    enabled = subagents.is_enabled(),
-                    max_threads = subagent_config.max_threads(),
-                    max_depth = subagent_config.max_depth(),
-                    min_model_turns = subagent_config.min_model_turns(),
-                    max_model_turns = subagent_config.max_model_turns(),
-                    "runtime subagent tools installed"
-                );
-                let role_catalog = subagents.role_catalog().clone();
-                let role_summaries = role_catalog.enabled_role_summaries();
-                let composition = CodingRuntimeComposition {
-                    profile_builder: child_profile_builder,
-                    provider: Arc::clone(&provider),
-                    model: model.clone(),
-                    process_backend,
-                    parent_process_permissions,
-                    parent_workspace_writable: workspace_writable,
-                    subagent_config,
-                    role_catalog,
-                    automatic_compaction,
-                    max_parallel_tool_calls,
-                    policy: policy.clone(),
-                };
-                let child_factory: Arc<dyn ChildRuntimeFactory> =
-                    Arc::new(CodingChildRuntimeFactory::from_composition(composition));
-                let manager = SubagentManager::runtime_controlled(
-                    session_id.clone(),
-                    subagent_config,
-                    child_factory,
-                    subagents.is_enabled(),
-                );
-                let [spawn_tool, send_tool, wait_tool, cancel_tool] =
-                    subagent_registered_tools_with_roles(manager.clone(), &role_summaries)?;
-                runtime_builder = runtime_builder.subagent_manager(manager);
-                profile_tools.extend([spawn_tool, send_tool, wait_tool, cancel_tool]);
-            }
-        }
-
-        let profile = profile_builder.register_tools(profile_tools).build()?;
-        runtime_builder = profile
-            .apply_to(runtime_builder)
-            .map_err(|source| CodingRuntimeBuildError::RuntimeProfileApply { source })?;
-        runtime_builder = policy.apply_to(runtime_builder);
-        if let Some(memory) = durable_memory {
-            runtime_builder = runtime_builder.durable_memory(memory, true);
-        }
-        if let Some(loaded_session) = loaded_session {
-            runtime_builder = runtime_builder.with_loaded_session(loaded_session);
-        }
-        if let Some(store) = session_store {
-            runtime_builder = runtime_builder.session_store(store);
-        }
-
-        Ok((runtime_builder, profile))
+        });
+        let spec = ResolvedAgentSpec {
+            session_id,
+            prompt_cache_key: None,
+            depth: 0,
+            workspace_root: root,
+            default_working_dir: None,
+            workspace_writable,
+            workspace_scope,
+            provider,
+            model,
+            retry_policy,
+            context_window_tokens,
+            catalog_context_window,
+            automatic_compaction,
+            history_retention,
+            model_roles,
+            permission: ResolvedPermissionSpec::Root {
+                policy: permission,
+                review_rules: permission_review_rules,
+                workspace_review_notes,
+            },
+            permission_actor: merry_runtime::PermissionActor::MainAgent,
+            full_coding,
+            coordinator_plan_tools: full_coding,
+            allowed_tools: None,
+            deny_trusted_external: false,
+            prompt_profile_override: None,
+            initial_context_summaries: Vec::new(),
+            native_hooks,
+            durable_memory_maintenance: true,
+            session_store,
+            session_lock: false,
+            loaded_session,
+            activity_hub: None,
+            subagent_install,
+            host,
+            generation_config: None,
+            max_model_turns: None,
+            timeout_secs: None,
+            max_total_tokens: None,
+            resolved_role: None,
+            inherits_parent_primary_model: true,
+            pinned_reasoning_effort: None,
+        };
+        assemble_coding_runtime(spec)
     }
 }
 

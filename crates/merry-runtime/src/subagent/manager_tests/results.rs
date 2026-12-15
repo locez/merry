@@ -114,12 +114,17 @@ async fn completed_child_reports_explicit_result_and_changed_paths() {
 async fn child_model_request_uses_task_reasoning_effort() {
     let factory = Arc::new(RecordingModelChildFactory::new());
     let activity_hub = Arc::new(SubagentActivityHub::new());
+    let parent_id = SessionId::new("parent").expect("valid id");
     let manager = SubagentManager::new(
-        SessionId::new("parent").expect("valid id"),
+        parent_id.clone(),
         SubagentConfig::default(),
         factory.clone(),
     );
-    manager.attach_activity_hub(activity_hub);
+    let _parent = Runtime::builder(parent_id)
+        .subagent_activity_hub(activity_hub)
+        .subagent_manager(manager.clone())
+        .build()
+        .expect("parent runtime should build");
     let task = SubagentTaskSpec::new("Run a cheap child task.", 1)
         .expect("valid task")
         .with_reasoning_effort(Some(
@@ -398,6 +403,9 @@ pub(super) fn test_managed_subagent(
         completion_notification_acknowledged: false,
         runtime: None,
         generation_config: None,
+        inherits_parent_primary_model: true,
+        pinned_reasoning_effort: None,
+        synced_parent_settings_epoch: 0,
         event_tx: tokio::sync::broadcast::channel(16).0,
         pending_follow_ups: VecDeque::new(),
         resume_turn_override: None,
@@ -414,12 +422,17 @@ pub(super) fn test_managed_subagent(
 #[tokio::test(flavor = "current_thread")]
 async fn startup_error_after_terminal_claim_does_not_republish_terminal_activity() {
     let hub = Arc::new(SubagentActivityHub::new());
+    let parent_id = SessionId::new("startup-error-terminal-race").expect("valid session id");
     let manager = SubagentManager::new(
-        SessionId::new("startup-error-terminal-race").expect("valid session id"),
+        parent_id.clone(),
         SubagentConfig::default(),
         Arc::new(FakeChildFactory::new()),
     );
-    manager.attach_activity_hub(Arc::clone(&hub));
+    let _parent = Runtime::builder(parent_id)
+        .subagent_activity_hub(Arc::clone(&hub))
+        .subagent_manager(manager.clone())
+        .build()
+        .expect("parent runtime should build");
 
     let task = SubagentTaskSpec::new("Fail after parent cancellation.", 1).expect("valid task");
     let task_anchor = TaskAnchor::new(task.task()).expect("valid task anchor");
@@ -427,7 +440,7 @@ async fn startup_error_after_terminal_claim_does_not_republish_terminal_activity
     let task_id = SubagentTaskId::new("task-terminal-race").expect("valid task id");
     let cancellation_token = CancellationToken::new();
     {
-        let mut state = manager.state.lock().await;
+        let mut state = manager.inner.state.lock().await;
         state
             .batches
             .insert(1, SubagentBatch { max_concurrency: 1 });
@@ -476,7 +489,7 @@ async fn startup_error_after_terminal_claim_does_not_republish_terminal_activity
     let mut reducer = SubagentActivityReducer::new(agent_id.clone(), task_id, 1);
 
     finish_child_with_status(
-        manager.child_scheduler(),
+        manager.clone(),
         &launch,
         &mut reducer,
         SubagentStatusLabel::Failed,
