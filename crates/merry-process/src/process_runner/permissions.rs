@@ -23,6 +23,7 @@ use std::{
 #[derive(Debug, Clone)]
 pub struct WorkspaceProcessRunner {
     pub(super) cwd_root: PathBuf,
+    pub(super) default_working_dir: Option<PathBuf>,
     pub(super) environment: WorkspaceProcessEnvironment,
     pub(super) network_allowed: bool,
     pub(super) path_rules: Vec<PathAccessRule>,
@@ -42,6 +43,7 @@ impl WorkspaceProcessRunner {
     pub fn new_at_workspace_root(root: impl Into<PathBuf>) -> Self {
         Self {
             cwd_root: root.into(),
+            default_working_dir: None,
             environment: WorkspaceProcessEnvironment::from_current_process(),
             network_allowed: false,
             path_rules: Vec::new(),
@@ -51,6 +53,11 @@ impl WorkspaceProcessRunner {
             workspace_writable: true,
             background: BackgroundSupervisor::new(),
         }
+    }
+
+    pub(crate) fn with_default_working_dir(mut self, working_dir: Option<PathBuf>) -> Self {
+        self.default_working_dir = working_dir;
+        self
     }
 
     pub(crate) fn with_background(mut self, background: BackgroundSupervisor) -> Self {
@@ -144,7 +151,10 @@ impl WorkspaceProcessRunner {
         path_rules = normalize_path_rules(path_rules);
         crate::confinement::prepare_launch(
             intent,
-            &self.cwd_root,
+            crate::confinement::SandboxWorkspace {
+                root: &self.cwd_root,
+                default_working_dir: self.default_working_dir.as_deref(),
+            },
             &environment,
             effective_network,
             &path_rules,
@@ -164,6 +174,7 @@ impl WorkspaceProcessRunner {
 #[derive(Debug, Clone)]
 pub struct WorkspaceProcessRunnerFactory {
     pub(super) cwd_root: PathBuf,
+    pub(super) default_working_dir: Option<PathBuf>,
     pub(super) environment: WorkspaceProcessEnvironment,
     pub(super) path_rules: Vec<PathAccessRule>,
     network_policy: CapabilityPolicy,
@@ -182,6 +193,7 @@ impl WorkspaceProcessRunnerFactory {
     pub fn new_at_workspace_root(root: impl Into<PathBuf>) -> Self {
         Self {
             cwd_root: root.into(),
+            default_working_dir: None,
             environment: WorkspaceProcessEnvironment::from_current_process(),
             path_rules: Vec::new(),
             network_policy: CapabilityPolicy::Ask,
@@ -190,6 +202,11 @@ impl WorkspaceProcessRunnerFactory {
             workspace_writable: true,
             background: BackgroundSupervisor::new(),
         }
+    }
+
+    pub(crate) fn with_default_working_dir(mut self, working_dir: Option<PathBuf>) -> Self {
+        self.default_working_dir = working_dir;
+        self
     }
 
     pub(crate) fn with_background(mut self, background: BackgroundSupervisor) -> Self {
@@ -365,6 +382,7 @@ impl WorkspaceProcessRunnerFactory {
             .with_host_integrations(integrations)
             .with_host_integrations(snapshot.host_integrations().iter().copied());
         let mut runner = WorkspaceProcessRunner::new_at_workspace_root(self.cwd_root.clone())
+            .with_default_working_dir(self.default_working_dir.clone())
             .with_environment(environment)
             .with_path_rules(path_rules);
         if !self.workspace_writable {
@@ -492,6 +510,13 @@ impl WorkspaceProcessRunnerFactory {
         }
         Ok(())
     }
+
+    pub(crate) fn default_cwd_base(&self) -> PathBuf {
+        match self.default_working_dir.as_deref() {
+            Some(rel) => self.cwd_root.join(rel),
+            None => self.cwd_root.clone(),
+        }
+    }
 }
 
 impl PermissionedProcessRunnerFactory for WorkspaceProcessRunnerFactory {
@@ -573,9 +598,10 @@ impl PermissionedProcessRunnerFactory for WorkspaceProcessRunnerFactory {
         &self,
         intent: &ProcessActionIntent,
     ) -> Result<Vec<RequestedPathCapability>, ProcessRunnerError> {
+        let default_cwd_base = self.default_cwd_base();
         let references = merry_runtime::extract_shell_path_references(
             intent,
-            &self.cwd_root,
+            &default_cwd_base,
             Some(self.environment.home_path()),
         );
         self.missing_external_path_capabilities(&references)

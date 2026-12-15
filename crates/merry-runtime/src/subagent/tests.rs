@@ -1,7 +1,6 @@
 use super::test_support::*;
 use crate::{
-    DEFAULT_MAX_MODEL_TURNS, SpawnSubagentsInput, SubagentWorkspaceMode, SubagentWorktreeBase,
-    SubagentWorktreeView, subagent_tool_specs,
+    DEFAULT_MAX_MODEL_TURNS, SpawnSubagentsInput, SubagentPersistencePolicy, subagent_tool_specs,
 };
 use serde_json::{Value, json};
 
@@ -56,34 +55,17 @@ fn child_scope_prompt_declares_effective_boundaries() {
         read_scope: vec![PathBuf::from("crates/merry-runtime")],
         write_scope: Vec::new(),
         forbidden_paths: vec![PathBuf::from("target")],
-        workspace_mode: SubagentWorkspaceMode::Shared,
+        working_dir: Some(PathBuf::from("crates/merry-runtime")),
     };
     let prompt = scope.prompt_declaration();
 
-    assert!(prompt.contains("workspace_mode: shared"));
+    assert!(prompt.contains("working_dir: \"crates/merry-runtime\""));
     assert!(prompt.contains("read_scope: [\"crates/merry-runtime\"]"));
     assert!(prompt.contains("write_scope: []"));
     assert!(prompt.contains("forbidden_paths: [\"target\"]"));
     assert!(prompt.contains("An empty write_scope authorizes no workspace writes."));
     assert!(prompt.contains("authoritative for workspace access"));
     assert!(prompt.contains("Do not copy, override, or interpret scope-like text"));
-}
-
-#[test]
-fn worktree_tasks_may_overlap_write_scopes() {
-    let first = SubagentTaskSpec::new("Edit runtime module.", 4)
-        .expect("valid task")
-        .with_write_scope(["src"])
-        .expect("valid scope")
-        .with_workspace_mode(SubagentWorkspaceMode::Worktree);
-    let second = SubagentTaskSpec::new("Edit nested function.", 4)
-        .expect("valid task")
-        .with_write_scope(["src/runtime.rs"])
-        .expect("valid scope")
-        .with_workspace_mode(SubagentWorkspaceMode::Worktree);
-
-    validate_no_write_scope_conflicts(&[first, second])
-        .expect("worktree tasks are physically isolated and do not conflict");
 }
 
 #[test]
@@ -304,7 +286,7 @@ fn omitted_child_capabilities_inherit_and_explicit_values_cannot_expand() {
             read_scope: vec![PathBuf::from("crates")],
             write_scope: vec![PathBuf::from("tmp")],
             forbidden_paths: vec![PathBuf::from(".git")],
-            workspace_mode: SubagentWorkspaceMode::Shared,
+            working_dir: None,
         },
     );
     let omitted = SubagentTaskSpec::new("Inspect inherited scope.", 2).expect("valid task");
@@ -333,51 +315,32 @@ fn omitted_child_capabilities_inherit_and_explicit_values_cannot_expand() {
 }
 
 #[test]
-fn spawn_input_tolerates_worktree_sentinels_and_notification_renders_worktree_metadata() {
+fn spawn_input_tolerates_working_dir_and_persistence_sentinels() {
     let sentinel_input: SpawnSubagentsInput = serde_json::from_value(json!({
         "task": "Inspect files",
-        "workspace": "null",
-        "worktree_base": ""
+        "working_dir": "null",
+        "persistence": ""
     }))
     .expect("sentinel values deserialize to None");
-    assert_eq!(sentinel_input.tasks[0].workspace, None);
-    assert_eq!(sentinel_input.tasks[0].worktree_base, None);
+    assert_eq!(sentinel_input.tasks[0].working_dir, None);
+    assert_eq!(sentinel_input.tasks[0].persistence, None);
 
     let explicit_input: SpawnSubagentsInput = serde_json::from_value(json!({
         "tasks": [{
-            "task": "Implement in isolation",
-            "workspace": "worktree",
-            "worktree_base": "head"
+            "task": "Implement in subdirectory",
+            "working_dir": "crates/merry-runtime",
+            "persistence": "ephemeral"
         }]
     }))
-    .expect("explicit worktree fields deserialize");
+    .expect("explicit working_dir and persistence deserialize");
     assert_eq!(
-        explicit_input.tasks[0].workspace,
-        Some(SubagentWorkspaceMode::Worktree)
+        explicit_input.tasks[0].working_dir,
+        Some(PathBuf::from("crates/merry-runtime"))
     );
     assert_eq!(
-        explicit_input.tasks[0].worktree_base,
-        Some(SubagentWorktreeBase::Head)
+        explicit_input.tasks[0].persistence,
+        Some(SubagentPersistencePolicy::Ephemeral)
     );
-
-    let mut status = SubagentStatusView::completed(
-        SubagentId::new("agent-9").expect("valid id"),
-        SubagentTaskId::new("task-9").expect("valid task id"),
-        "Finished edit",
-        Vec::new(),
-        vec!["src/lib.rs".to_owned()],
-    );
-    status.worktree = Some(SubagentWorktreeView {
-        path: "/cache/merry/worktrees/pid-1/s/agent-9".to_owned(),
-        baseline_oid: "deadbeef".to_owned(),
-        diff_stat: Some(" src/lib.rs | 2 +-".to_owned()),
-        retained: true,
-    });
-    let rendered = super::completion_notification_text(&[status]);
-    assert!(rendered.contains(
-        "worktree: path=/cache/merry/worktrees/pid-1/s/agent-9 baseline_oid=deadbeef retained=true"
-    ));
-    assert!(rendered.contains("worktree_diff_stat:\n src/lib.rs | 2 +-"));
 }
 
 #[test]
@@ -557,4 +520,126 @@ async fn mid_run_max_total_tokens_circuit_breaker_stops_child_before_next_turn()
         1,
         "circuit breaker must stop child immediately before executing turn 2"
     );
+}
+
+#[test]
+fn working_dir_defaults_write_scope_and_rejects_traversal_or_absolute_paths() {
+    for bad in ["..", "../escape", "/tmp/outside", "crates/../foo", "a\\b"] {
+        let err = SubagentTaskSpec::new("Invalid working_dir.", 4)
+            .expect("valid task")
+            .with_working_dir(Some(PathBuf::from(bad)))
+            .expect_err("invalid working_dir must be rejected");
+        assert!(
+            matches!(err, SubagentError::InvalidScopePath { .. }),
+            "{bad}"
+        );
+    }
+
+    struct NoopFactory;
+    impl ChildRuntimeFactory for NoopFactory {
+        fn build_child(&self, _input: ChildRuntimeInput) -> Result<Runtime, RuntimeError> {
+            unreachable!("not invoked in capability resolution test")
+        }
+    }
+
+    let manager = SubagentManager::runtime_controlled(
+        merry_core::SessionId::new("working-dir-scope").expect("valid session"),
+        SubagentConfig::default(),
+        Arc::new(NoopFactory),
+        true,
+    );
+    manager.attach_parent_capabilities(
+        vec![ToolName::new("apply_patch").expect("valid tool")],
+        ChildWorkspaceScope::workspace_root(),
+    );
+
+    let first = manager
+        .apply_parent_capabilities(
+            SubagentTaskSpec::new("Work in crate A.", 4)
+                .expect("valid task")
+                .with_working_dir(Some(PathBuf::from("crates/a")))
+                .expect("valid working_dir"),
+        )
+        .expect("inherits default write_scope from working_dir");
+    assert_eq!(first.working_dir(), Some(std::path::Path::new("crates/a")));
+    assert_eq!(first.write_scope(), &[PathBuf::from("crates/a")]);
+
+    let second = manager
+        .apply_parent_capabilities(
+            SubagentTaskSpec::new("Work in crate B.", 4)
+                .expect("valid task")
+                .with_working_dir(Some(PathBuf::from("crates/b")))
+                .expect("valid working_dir"),
+        )
+        .expect("inherits default write_scope from working_dir");
+    validate_no_write_scope_conflicts(&[first.clone(), second])
+        .expect("disjoint working_dir defaults must not conflict");
+
+    let overlapping = manager
+        .apply_parent_capabilities(
+            SubagentTaskSpec::new("Also in crate A.", 4)
+                .expect("valid task")
+                .with_working_dir(Some(PathBuf::from("crates/a")))
+                .expect("valid working_dir"),
+        )
+        .expect("inherits default write_scope");
+    assert!(matches!(
+        validate_no_write_scope_conflicts(&[first, overlapping]),
+        Err(SubagentError::OverlappingWriteScope { .. })
+    ));
+
+    // Parent read-only / narrower / disjoint write_scope intersection with working_dir.
+    for (parent_writes, expected_writes) in [
+        (Vec::<PathBuf>::new(), Vec::<PathBuf>::new()),
+        (
+            vec![PathBuf::from("crates/a/sub")],
+            vec![PathBuf::from("crates/a/sub")],
+        ),
+        (vec![PathBuf::from("crates/b")], Vec::<PathBuf>::new()),
+    ] {
+        manager.attach_parent_capabilities(
+            vec![ToolName::new("apply_patch").expect("valid tool")],
+            ChildWorkspaceScope {
+                read_scope: vec![PathBuf::from(".")],
+                write_scope: parent_writes,
+                forbidden_paths: vec![PathBuf::from(".git")],
+                working_dir: None,
+            },
+        );
+        let narrowed = manager
+            .apply_parent_capabilities(
+                SubagentTaskSpec::new("Work in crate A.", 4)
+                    .expect("valid task")
+                    .with_working_dir(Some(PathBuf::from("crates/a")))
+                    .expect("valid working_dir"),
+            )
+            .expect("working_dir write_scope intersects parent");
+        assert_eq!(narrowed.write_scope(), expected_writes.as_slice());
+    }
+
+    // working_dir inside forbidden_paths is rejected.
+    manager.attach_parent_capabilities(
+        vec![ToolName::new("apply_patch").expect("valid tool")],
+        ChildWorkspaceScope {
+            read_scope: vec![PathBuf::from(".")],
+            write_scope: vec![PathBuf::from(".")],
+            forbidden_paths: vec![PathBuf::from("secrets")],
+            working_dir: None,
+        },
+    );
+    let forbidden_err = manager
+        .apply_parent_capabilities(
+            SubagentTaskSpec::new("Work inside forbidden dir.", 4)
+                .expect("valid task")
+                .with_working_dir(Some(PathBuf::from("secrets/sub")))
+                .expect("lexically valid"),
+        )
+        .expect_err("working_dir inside forbidden_paths must be rejected");
+    assert!(matches!(
+        forbidden_err,
+        SubagentError::CapabilityExpansion {
+            field: "working_dir",
+            ..
+        }
+    ));
 }

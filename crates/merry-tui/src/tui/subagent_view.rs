@@ -134,6 +134,7 @@ pub(crate) struct SubagentEntry {
     pub(crate) agent_id: String,
     pub(crate) task_id: String,
     pub(crate) display_name: Option<String>,
+    pub(crate) run_epoch: u64,
     pub(crate) phase: SubagentPhase,
     pub(crate) closed: bool,
     pub(crate) summary: String,
@@ -156,6 +157,7 @@ impl SubagentEntry {
             agent_id,
             task_id,
             display_name: None,
+            run_epoch: 0,
             phase,
             closed: false,
             summary: summary.clone(),
@@ -211,6 +213,17 @@ impl SubagentEntry {
     }
 
     pub(crate) fn apply_activity(&mut self, snapshot: &SubagentActivitySnapshot) {
+        if snapshot.run_epoch < self.run_epoch {
+            return;
+        }
+        if snapshot.run_epoch > self.run_epoch {
+            if self.run_epoch > 0 || snapshot.run_epoch > 1 || !self.phase.is_active() {
+                self.activity_log.clear();
+                self.conclusion = None;
+                self.diagnostic = None;
+            }
+            self.run_epoch = snapshot.run_epoch;
+        }
         self.phase = snapshot.phase.into();
         if self.phase.is_active() {
             self.closed = false;

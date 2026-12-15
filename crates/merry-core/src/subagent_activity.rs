@@ -23,6 +23,11 @@ pub enum SubagentActivityPhase {
 pub struct SubagentActivitySnapshot {
     pub subagent_id: SubagentId,
     pub task_id: SubagentTaskId,
+    /// Monotonic per-subagent run epoch incremented on every wake so newer
+    /// runs supersede previous terminal snapshots while dropping late events
+    /// from earlier epochs.
+    #[serde(default)]
+    pub run_epoch: u64,
     pub phase: SubagentActivityPhase,
     pub summary: String,
     pub updated_at_ms: u64,

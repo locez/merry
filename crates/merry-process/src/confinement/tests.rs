@@ -151,7 +151,7 @@ fn existing_git_user_files_are_readable_and_credentials_are_not() {
         WorkspaceProcessEnvironment::new("/usr/bin", home_path, "/tmp").expect("environment");
     let launch = prepare_launch(
         &sample_intent(),
-        Path::new("/workspace/merry"),
+        SandboxWorkspace::root(Path::new("/workspace/merry")),
         &environment,
         false,
         &[],
@@ -185,7 +185,7 @@ fn existing_git_user_files_are_readable_and_credentials_are_not() {
     );
     let blocked = prepare_launch(
         &sample_intent(),
-        Path::new("/workspace/merry"),
+        SandboxWorkspace::root(Path::new("/workspace/merry")),
         &environment,
         false,
         &[denied],
@@ -205,7 +205,7 @@ fn sample_launch(network: bool, workspace_writable: bool) -> SandboxLaunch {
         WorkspaceProcessEnvironment::new("/usr/bin", "/home/alice", "/tmp").expect("environment");
     prepare_launch(
         &sample_intent(),
-        Path::new("/workspace/merry"),
+        SandboxWorkspace::root(Path::new("/workspace/merry")),
         &environment,
         network,
         &[],
@@ -375,7 +375,7 @@ fn seatbelt_profile_emits_deny_rules_after_allows_for_product_private() {
     ];
     let launch = prepare_launch(
         &sample_intent(),
-        Path::new("/workspace/merry"),
+        SandboxWorkspace::root(Path::new("/workspace/merry")),
         &environment,
         false,
         &rules,
@@ -435,7 +435,7 @@ fn seatbelt_and_launch_keep_state_dir_readonly_while_honoring_deeper_memory_and_
     ];
     let launch = prepare_launch(
         &sample_intent(),
-        Path::new("/workspace/merry"),
+        SandboxWorkspace::root(Path::new("/workspace/merry")),
         &environment,
         false,
         &rules,
@@ -547,8 +547,16 @@ fn cwd_symlink_escaping_workspace_root_is_rejected() {
     .expect("intent");
 
     for writable in [true, false] {
-        let error = prepare_launch(&intent, &workspace, &environment, false, &[], &[], writable)
-            .expect_err("cwd symlink pointing outside workspace must be rejected");
+        let error = prepare_launch(
+            &intent,
+            SandboxWorkspace::root(&workspace),
+            &environment,
+            false,
+            &[],
+            &[],
+            writable,
+        )
+        .expect_err("cwd symlink pointing outside workspace must be rejected");
         assert!(
             error
                 .to_string()
@@ -588,7 +596,7 @@ fn gpg_agent_grants_only_validated_native_socket_never_auxiliary_sockets() {
 
     let launch = prepare_launch(
         &sample_intent(),
-        Path::new("/workspace/merry"),
+        SandboxWorkspace::root(Path::new("/workspace/merry")),
         &environment,
         false,
         &[],
@@ -640,7 +648,7 @@ fn seatbelt_profile_allows_direct_approved_write_on_product_readonly() {
     ];
     let launch = prepare_launch(
         &sample_intent(),
-        Path::new("/workspace/merry"),
+        SandboxWorkspace::root(Path::new("/workspace/merry")),
         &environment,
         false,
         &rules,
@@ -683,7 +691,7 @@ fn seatbelt_profile_reallows_explicitly_approved_child_inside_product_private() 
     ];
     let launch = prepare_launch(
         &sample_intent(),
-        Path::new("/workspace/merry"),
+        SandboxWorkspace::root(Path::new("/workspace/merry")),
         &environment,
         false,
         &rules,
@@ -758,7 +766,7 @@ fn prepare_launch_never_creates_directories_and_skips_missing_baseline_paths() {
 
     let launch = prepare_launch(
         &sample_intent(),
-        &workspace,
+        SandboxWorkspace::root(&workspace),
         &environment,
         false,
         &rules,
@@ -876,7 +884,7 @@ fn read_only_workspace_filters_overlapping_write_grants_and_landlock_parent_sugg
 
     let launch = prepare_launch(
         &sample_intent(),
-        &workspace,
+        SandboxWorkspace::root(&workspace),
         &environment,
         false,
         &rules,

@@ -39,6 +39,22 @@ where
     Ok(raw.and_then(|value| (!is_sentinel_str(&value)).then_some(value)))
 }
 
+pub(super) fn deserialize_optional_path_tolerant<'de, D>(
+    deserializer: D,
+) -> Result<Option<std::path::PathBuf>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = Option::<String>::deserialize(deserializer)?;
+    Ok(raw.and_then(|value| {
+        if is_sentinel_str(&value) {
+            None
+        } else {
+            Some(std::path::PathBuf::from(clean_path_str(value)))
+        }
+    }))
+}
+
 pub(super) fn deserialize_optional_enum_tolerant<'de, T, D>(
     deserializer: D,
 ) -> Result<Option<T>, D::Error>

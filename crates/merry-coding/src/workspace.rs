@@ -55,6 +55,7 @@ pub(crate) enum WorkspaceProcessRunnerConfig {
 #[derive(Clone)]
 pub(crate) struct WorkspaceCodingProfileBuilder {
     pub(crate) root: PathBuf,
+    pub(crate) default_working_dir: Option<PathBuf>,
     pub(crate) readonly_resource_roots: Vec<PathBuf>,
     pub(crate) limits: WorkspaceToolLimits,
     pub(crate) read_scope: Option<Vec<PathBuf>>,
@@ -74,6 +75,7 @@ impl WorkspaceCodingProfileBuilder {
     pub(crate) fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
+            default_working_dir: None,
             readonly_resource_roots: Vec::new(),
             limits: WorkspaceToolLimits::default(),
             read_scope: None,
@@ -96,6 +98,11 @@ impl WorkspaceCodingProfileBuilder {
     /// Replaces the workspace root.
     pub(crate) fn root(mut self, root: impl Into<PathBuf>) -> Self {
         self.root = root.into();
+        self
+    }
+
+    pub(crate) fn default_working_dir(mut self, working_dir: impl Into<PathBuf>) -> Self {
+        self.default_working_dir = Some(working_dir.into());
         self
     }
 
@@ -224,6 +231,7 @@ impl WorkspaceCodingProfileBuilder {
             }
         };
         let mut config = WorkspaceToolsConfig::new(self.root.clone())
+            .with_default_working_dir(self.default_working_dir)
             .with_readonly_resource_roots(self.readonly_resource_roots)
             .with_limits(self.limits)
             .with_read_scope(self.read_scope)

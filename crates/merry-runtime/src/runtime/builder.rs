@@ -967,7 +967,7 @@ impl RuntimeBuilder {
                 manager.attach_child_session_store(store.subagents_store(&self.session_id));
             }
             if !persisted_subagents.is_empty() {
-                manager.hydrate_persisted(persisted_subagents);
+                manager.hydrate_persisted(persisted_subagents)?;
             }
             if let Some(primary) = self.model_configs.get(RuntimeModelRole::Primary) {
                 manager.update_parent_primary_model(crate::ParentPrimaryModel {

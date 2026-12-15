@@ -38,6 +38,7 @@ impl Default for WorkspaceToolLimits {
 #[derive(Debug, Clone)]
 pub struct WorkspaceToolsConfig {
     pub(crate) root: PathBuf,
+    pub(crate) default_working_dir: Option<PathBuf>,
     pub(crate) readonly_resource_roots: Vec<PathBuf>,
     pub(crate) limits: WorkspaceToolLimits,
     pub(crate) read_scope: Option<Vec<PathBuf>>,
@@ -59,6 +60,7 @@ impl WorkspaceToolsConfig {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
+            default_working_dir: None,
             readonly_resource_roots: Vec::new(),
             limits: WorkspaceToolLimits::default(),
             read_scope: None,
@@ -90,6 +92,22 @@ impl WorkspaceToolsConfig {
     #[must_use]
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Returns the optional workspace-relative default working directory for
+    /// relative tool paths.
+    #[must_use]
+    pub fn default_working_dir(&self) -> Option<&Path> {
+        self.default_working_dir.as_deref()
+    }
+
+    /// Sets an optional workspace-relative subdirectory used as the base for
+    /// relative tool paths without narrowing the workspace root or changing
+    /// root-relative scope normalization.
+    #[must_use]
+    pub fn with_default_working_dir(mut self, path: Option<PathBuf>) -> Self {
+        self.default_working_dir = path;
+        self
     }
 
     /// Returns independent read-only resource roots, such as skill directories.
@@ -219,5 +237,14 @@ pub enum WorkspaceToolConfigError {
     InvalidScopePath {
         /// Rejected scope path.
         path: PathBuf,
+    },
+    /// A configured default working directory is invalid, missing, not a
+    /// directory, or escapes the workspace root.
+    #[error("invalid default working directory `{path}`: {reason}")]
+    InvalidDefaultWorkingDir {
+        /// Rejected default working directory path.
+        path: PathBuf,
+        /// Actionable validation failure detail.
+        reason: &'static str,
     },
 }

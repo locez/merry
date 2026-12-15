@@ -597,6 +597,64 @@ fn infer_missing_path_capabilities_handles_external_paths_and_filters_false_posi
 }
 
 #[test]
+fn infer_missing_path_capabilities_uses_default_working_dir_for_relative_shell_paths() {
+    let temp = tempfile::tempdir_in(super::super::sandbox_execution::fixture_root())
+        .expect("fixture tempdir");
+    let root = crate::resolve_host_path(temp.path());
+    let (workspace, home) = (root.join("workspace"), root.join("home"));
+    let foo_dir = workspace.join("crates/foo");
+    let bar_dir = workspace.join("crates/bar");
+    let outside_dir = root.join("outside");
+    let outside_secret = outside_dir.join("secret.txt");
+    for dir in [&foo_dir, &bar_dir, &home, &outside_dir] {
+        std::fs::create_dir_all(dir).expect("create fixture dir");
+    }
+    std::fs::write(bar_dir.join("lib.rs"), "pub fn ok() {}\n").expect("seed sibling");
+    std::fs::write(&outside_secret, "top-secret\n").expect("seed outside secret");
+
+    let env =
+        crate::WorkspaceProcessEnvironment::new("/usr/bin", &home, "/tmp").expect("sandbox env");
+    let factory = WorkspaceProcessRunnerFactory::new_at_workspace_root(&workspace)
+        .with_default_working_dir(Some(std::path::PathBuf::from("crates/foo")))
+        .with_environment(env)
+        .with_session_permissions(ProcessSessionPermissions::new());
+    let default_base = factory.backend().default_cwd_base();
+    assert_eq!(default_base, foo_dir);
+
+    let in_ws_ref = merry_runtime::ShellPathReference {
+        path: bar_dir.join("lib.rs"),
+        access: PathAccess::ReadOnly,
+    };
+    let in_ws_caps = factory
+        .backend()
+        .missing_external_path_capabilities(&[in_ws_ref])
+        .expect("infer in-workspace paths");
+    assert!(
+        in_ws_caps.is_empty(),
+        "sibling workspace path must not infer external capabilities: {in_ws_caps:?}"
+    );
+
+    let escape_ref = merry_runtime::ShellPathReference {
+        path: outside_secret.clone(),
+        access: PathAccess::ReadOnly,
+    };
+    let escape_caps = factory
+        .backend()
+        .missing_external_path_capabilities(&[escape_ref])
+        .expect("infer external path");
+    assert_eq!(
+        escape_caps
+            .iter()
+            .map(|cap| (cap.path(), cap.access()))
+            .collect::<Vec<_>>(),
+        vec![(
+            outside_secret.to_str().expect("utf8 path"),
+            PathAccess::ReadOnly
+        )]
+    );
+}
+
+#[test]
 fn read_only_workspace_rejects_workspace_git_and_ancestor_write_requests() {
     let temp = tempfile::tempdir_in(super::super::sandbox_execution::fixture_root())
         .expect("fixture tempdir");

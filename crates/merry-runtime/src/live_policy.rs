@@ -13,9 +13,7 @@
 use crate::{
     NetworkAccessDecision, NetworkAccessPolicy, PathAccess, PathAccessDecision, PathAccessRule,
     PathDenialReason, PathEvaluation, ProcessSessionPermissionSnapshot,
-    ProcessSessionPermissionView, WorkspaceAccessPolicy,
-    access_policy::{ResolvedPathRule, resolve_rule_path},
-    is_protected_in_unrestricted_mode,
+    ProcessSessionPermissionView, WorkspaceAccessPolicy, is_protected_in_unrestricted_mode,
 };
 use std::{
     path::{Path, PathBuf},
@@ -80,58 +78,20 @@ impl LivePolicyBaseline {
 /// live baseline without disconnecting live reload propagation.
 #[derive(Debug, Clone)]
 pub struct ChildWorkspacePolicyOverride {
-    workspace_root_canonical: Option<PathBuf>,
     workspace_writable: bool,
-    extra_resolved_rules: Vec<ResolvedPathRule>,
 }
 
 impl ChildWorkspacePolicyOverride {
     /// Creates a child override intersecting `workspace_writable`.
     #[must_use]
     pub fn new(workspace_writable: bool) -> Self {
-        Self {
-            workspace_root_canonical: None,
-            workspace_writable,
-            extra_resolved_rules: Vec::new(),
-        }
-    }
-
-    /// Overrides the effective workspace root (used by worktree-isolated subagents),
-    /// canonicalizing the root path once up front.
-    #[must_use]
-    pub fn with_workspace_root(mut self, root: impl Into<PathBuf>) -> Self {
-        self.workspace_root_canonical = Some(resolve_rule_path(&root.into()));
-        self
-    }
-
-    /// Appends child-specific static path rules (such as worktree `.git` baseline
-    /// rules), canonicalizing each path once up front.
-    #[must_use]
-    pub fn with_extra_path_rules(
-        mut self,
-        rules: impl IntoIterator<Item = PathAccessRule>,
-    ) -> Self {
-        self.extra_resolved_rules = rules
-            .into_iter()
-            .map(|rule| ResolvedPathRule::from_rule(&rule))
-            .collect();
-        self
-    }
-
-    #[must_use]
-    pub(crate) fn workspace_root_canonical(&self) -> Option<&Path> {
-        self.workspace_root_canonical.as_deref()
+        Self { workspace_writable }
     }
 
     /// Returns whether the child session is permitted to write to its workspace.
     #[must_use]
     pub const fn workspace_writable(&self) -> bool {
         self.workspace_writable
-    }
-
-    #[must_use]
-    pub(crate) fn extra_resolved_rules(&self) -> &[ResolvedPathRule] {
-        &self.extra_resolved_rules
     }
 }
 
@@ -192,7 +152,7 @@ impl LivePolicyHandle {
 
     /// Derives a child handle sharing the same atomic baseline lock while
     /// binding session grant evaluation strictly to the child's own
-    /// `session_permissions` and optional workspace/worktree overrides.
+    /// `session_permissions` and optional workspace writability override.
     #[must_use]
     pub fn for_child(
         &self,

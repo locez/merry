@@ -451,8 +451,8 @@ fn task_spec_from_input(
         context_files,
         expected_output,
         reasoning_effort,
-        workspace,
-        worktree_base,
+        working_dir,
+        persistence,
     } = input;
     let reasoning_effort = reasoning_effort
         .map(|value| merry_llm::ReasoningEffort::new(&value))
@@ -494,11 +494,13 @@ fn task_spec_from_input(
             .with_context_files(context_files)
             .map_err(InvalidSubagentToolArguments::from)?;
     }
-    if let Some(workspace_mode) = workspace {
-        task = task.with_workspace_mode(workspace_mode);
+    if let Some(working_dir) = working_dir {
+        task = task
+            .with_working_dir(Some(working_dir))
+            .map_err(InvalidSubagentToolArguments::from)?;
     }
-    if let Some(worktree_base) = worktree_base {
-        task = task.with_worktree_base(worktree_base);
+    if let Some(persistence) = persistence {
+        task = task.with_persistence(persistence);
     }
     Ok(task
         .with_expected_output(expected_output)

@@ -739,8 +739,8 @@ fn tilde_home_path_expands_for_read_and_triggers_permission_review_outside_works
         return;
     };
     let temp = TempWorkspace::new("tilde-path-expansion");
-    let v =
-        crate::path::validate_workspace_path_argument("~/.merry-x/c.toml", temp.path()).unwrap();
+    let v = crate::path::validate_workspace_path_argument("~/.merry-x/c.toml", temp.path(), None)
+        .unwrap();
     let want = home.join(".merry-x").join("c.toml");
     assert_eq!(
         (Path::new(&v.display), v.relative_spelling()),

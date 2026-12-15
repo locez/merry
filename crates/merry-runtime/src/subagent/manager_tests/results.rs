@@ -374,6 +374,43 @@ async fn cancelled_child_start_failure_handler_does_not_overwrite_parent_cancell
     );
 }
 
+pub(super) fn test_managed_subagent(
+    agent_id: SubagentId,
+    task_id: SubagentTaskId,
+    task: SubagentTaskSpec,
+    status: SubagentStatusLabel,
+    summary: &str,
+) -> ManagedSubagent {
+    let task_anchor = TaskAnchor::new(task.task()).expect("valid task anchor");
+    ManagedSubagent {
+        batch_id: 1,
+        agent_id,
+        task_id,
+        task,
+        task_anchor,
+        status,
+        summary: summary.to_owned(),
+        result: None,
+        output_paths: Vec::new(),
+        changed_paths: Vec::new(),
+        diagnostics: None,
+        cancellation_token: CancellationToken::new(),
+        completion_notification_acknowledged: false,
+        runtime: None,
+        generation_config: None,
+        event_tx: tokio::sync::broadcast::channel(16).0,
+        pending_follow_ups: VecDeque::new(),
+        resume_turn_override: None,
+        started_at: None,
+        turns_used: 0,
+        tool_calls: 0,
+        elapsed_ms: 0,
+        usage: None,
+        raw_output_bytes: 0,
+        run_epoch: 1,
+    }
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn startup_error_after_terminal_claim_does_not_republish_terminal_activity() {
     let hub = Arc::new(SubagentActivityHub::new());
@@ -394,37 +431,15 @@ async fn startup_error_after_terminal_claim_does_not_republish_terminal_activity
         state
             .batches
             .insert(1, SubagentBatch { max_concurrency: 1 });
-        state.agents.insert(
+        let mut managed = test_managed_subagent(
             agent_id.clone(),
-            ManagedSubagent {
-                batch_id: 1,
-                agent_id: agent_id.clone(),
-                task_id: task_id.clone(),
-                task: task.clone(),
-                task_anchor: task_anchor.clone(),
-                status: SubagentStatusLabel::Running,
-                summary: "child running".to_owned(),
-                result: None,
-                output_paths: Vec::new(),
-                changed_paths: Vec::new(),
-                diagnostics: None,
-                cancellation_token: cancellation_token.clone(),
-                completion_notification_acknowledged: false,
-                runtime: None,
-                generation_config: None,
-                event_tx: tokio::sync::broadcast::channel(16).0,
-                pending_follow_ups: VecDeque::new(),
-                resume_turn_override: None,
-                started_at: None,
-                turns_used: 0,
-                tool_calls: 0,
-                elapsed_ms: 0,
-                usage: None,
-                raw_output_bytes: 0,
-                workspace_lifecycle: None,
-                worktree: None,
-            },
+            task_id.clone(),
+            task.clone(),
+            SubagentStatusLabel::Running,
+            "child running",
         );
+        managed.cancellation_token = cancellation_token.clone();
+        state.agents.insert(agent_id.clone(), managed);
     }
 
     manager
@@ -449,6 +464,7 @@ async fn startup_error_after_terminal_claim_does_not_republish_terminal_activity
     let launch = ChildLoopLaunch {
         agent_id: agent_id.clone(),
         task_id: task_id.clone(),
+        run_epoch: 1,
         prompt: task.task().to_owned(),
         task,
         token: cancellation_token,
@@ -457,7 +473,7 @@ async fn startup_error_after_terminal_claim_does_not_republish_terminal_activity
         activity_hub: Some(Arc::clone(&hub)),
         event_tx: tokio::sync::broadcast::channel(16).0,
     };
-    let mut reducer = SubagentActivityReducer::new(agent_id.clone(), task_id);
+    let mut reducer = SubagentActivityReducer::new(agent_id.clone(), task_id, 1);
 
     finish_child_with_status(
         manager.child_scheduler(),
@@ -559,37 +575,15 @@ async fn runtime_builder_stores_manager_and_runtime_returns_subagent_snapshot() 
 #[test]
 fn max_model_turns_result_is_exposed_as_recoverable_blocked_child() {
     let task = SubagentTaskSpec::new("Continue the implementation.", 40).expect("valid task");
-    let task_anchor = TaskAnchor::new(task.task()).expect("valid task anchor");
     let agent_id = SubagentId::new("agent-budget-blocked").expect("valid agent id");
     let task_id = SubagentTaskId::new("task-budget-blocked").expect("valid task id");
-    let mut agent = ManagedSubagent {
-        batch_id: 1,
+    let mut agent = test_managed_subagent(
         agent_id,
         task_id,
         task,
-        task_anchor,
-        status: SubagentStatusLabel::Running,
-        summary: "child running".to_owned(),
-        result: None,
-        output_paths: Vec::new(),
-        changed_paths: Vec::new(),
-        diagnostics: None,
-        cancellation_token: CancellationToken::new(),
-        completion_notification_acknowledged: false,
-        runtime: None,
-        generation_config: None,
-        event_tx: tokio::sync::broadcast::channel(16).0,
-        pending_follow_ups: VecDeque::new(),
-        resume_turn_override: None,
-        started_at: None,
-        turns_used: 0,
-        tool_calls: 0,
-        elapsed_ms: 0,
-        usage: None,
-        raw_output_bytes: 0,
-        workspace_lifecycle: None,
-        worktree: None,
-    };
+        SubagentStatusLabel::Running,
+        "child running",
+    );
     let result = AgentLoopResult::new(
         AgentLoopStatus::Blocked {
             reason: AgentLoopBlockedReason::MaxModelTurnsReached {

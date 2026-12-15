@@ -2,8 +2,9 @@ use crate::{
     AgentLoopConfig, AgentRunMessage, Runtime, StepContext, StepInput, TaskAnchor,
     subagent::{
         ChildRuntimeInput, ChildWorkspaceScope, SubagentActivityHub, SubagentManager,
-        SubagentStatusLabel, SubagentTaskSpec,
+        SubagentPersistencePolicy, SubagentStatusLabel, SubagentTaskSpec,
         activity::SubagentActivityReducer,
+        events::PersistedSubagentRecord,
         scheduler::{
             ChildScheduler, ReservedChildStart, ReservedChildStartError, ReservedChildStartOutcome,
             reserve_queued_starts_locked, start_reserved_children_iteratively,
@@ -25,6 +26,7 @@ mod settle;
 pub(super) struct ChildLoopLaunch {
     pub(super) agent_id: SubagentId,
     pub(super) task_id: SubagentTaskId,
+    pub(super) run_epoch: u64,
     pub(super) task: SubagentTaskSpec,
     pub(super) prompt: String,
     pub(super) token: CancellationToken,
@@ -37,6 +39,7 @@ pub(super) struct ChildLoopLaunch {
 pub(super) struct ResumeChildLaunch {
     pub(super) agent_id: SubagentId,
     pub(super) task_id: SubagentTaskId,
+    pub(super) run_epoch: u64,
     pub(super) task: SubagentTaskSpec,
     pub(super) token: CancellationToken,
     pub(super) runtime: Runtime,
@@ -46,7 +49,7 @@ pub(super) struct ResumeChildLaunch {
 }
 
 /// Runs synchronous [`super::ChildRuntimeFactory::build_child_with_overrides`] on
-/// Tokio's blocking pool so worktree Git commands and handoff file reads never
+/// Tokio's blocking pool so handoff file reads and workspace validation never
 /// stall async worker threads or the single-threaded CLI/TUI executor.
 pub(super) async fn build_child_offloaded(
     factory: Arc<dyn super::ChildRuntimeFactory>,
@@ -74,7 +77,10 @@ impl SubagentManager {
         let default_generation_config =
             generation_config_for_child_task_with_parent(&task, &parent_generation_config);
         let activity_hub = self.attached_activity_hub();
-        let child_session_store = self.attached_child_session_store();
+        let child_session_store = match task.persistence() {
+            SubagentPersistencePolicy::InheritParent => self.attached_child_session_store(),
+            SubagentPersistencePolicy::Ephemeral => None,
+        };
         if token.is_cancelled() {
             self.mark_cancelled_and_schedule(&agent_id).await;
             return;
@@ -87,7 +93,6 @@ impl SubagentManager {
                 session_id: child_session_id,
                 session_store: child_session_store,
                 loaded_session: None,
-                existing_worktree: None,
                 task_anchor,
                 task: task.clone(),
                 allowed_tools: task.allowed_tools().to_vec(),
@@ -113,7 +118,6 @@ impl SubagentManager {
             }
         };
         if token.is_cancelled() {
-            super::events::finalize_child_workspace(built.workspace_lifecycle, true).await;
             self.mark_cancelled_and_schedule(&agent_id).await;
             return;
         }
@@ -123,11 +127,9 @@ impl SubagentManager {
             self.default_timeout_secs(),
             self.max_total_tokens(),
         );
-        let workspace_lifecycle = built.workspace_lifecycle;
-        let worktree_metadata = workspace_lifecycle.as_ref().map(|hook| hook.metadata());
         let runtime = built.runtime;
         let generation_config = built.generation_config.unwrap_or(default_generation_config);
-        let event_tx = {
+        let (event_tx, run_epoch) = {
             let mut state = self.state.lock().await;
             let Some(agent) = state.agents.get_mut(&agent_id) else {
                 return;
@@ -135,11 +137,7 @@ impl SubagentManager {
             agent.task = task.clone();
             agent.runtime = Some(runtime.clone());
             agent.generation_config = Some(generation_config.clone());
-            agent.workspace_lifecycle = workspace_lifecycle;
-            if let Some(metadata) = worktree_metadata {
-                agent.worktree = Some(metadata);
-            }
-            agent.event_tx.clone()
+            (agent.event_tx.clone(), agent.run_epoch)
         };
 
         let prompt = task.task().to_owned();
@@ -149,6 +147,7 @@ impl SubagentManager {
             ChildLoopLaunch {
                 agent_id,
                 task_id,
+                run_epoch,
                 task,
                 prompt,
                 token,
@@ -169,6 +168,7 @@ impl SubagentManager {
             ChildLoopLaunch {
                 agent_id: launch.agent_id,
                 task_id: launch.task_id,
+                run_epoch: launch.run_epoch,
                 task: launch.task,
                 prompt: launch.prompt,
                 token: launch.token,
@@ -190,7 +190,7 @@ impl SubagentManager {
         let mut state = self.state.lock().await;
         let mut terminal_activity = None;
         let mut terminal_notification = None;
-        let mut terminal_task = None;
+        let mut terminal_record = None;
         if let Some(agent) = state.agents.get_mut(agent_id) {
             if agent.status.is_terminal() {
                 return;
@@ -199,28 +199,24 @@ impl SubagentManager {
             agent.summary = summary.to_owned();
             agent.diagnostics = Some(diagnostics);
             terminal_activity = terminal_activity_for_agent(agent);
-            terminal_task = Some(agent.task.task().to_owned());
+            terminal_record = Some(PersistedSubagentRecord::from_managed(agent));
             terminal_notification = Some(agent.status_view());
         }
         let to_start = self.reserve_queued_starts_locked(&mut state);
         drop(state);
-        if let Some((task_id, phase, summary)) = terminal_activity {
+        if let Some((task_id, run_epoch, phase, summary)) = terminal_activity {
             publish_terminal_activity_snapshot(
                 self.attached_activity_hub(),
                 agent_id.clone(),
                 task_id,
+                run_epoch,
                 phase,
                 &summary,
             );
         }
-        if let Some(status) = terminal_notification {
+        if let (Some(status), Some(record)) = (terminal_notification, terminal_record) {
             let sink = self.attached_event_sink();
-            super::events::emit_terminal_event_and_persist(
-                sink.as_ref(),
-                terminal_task.unwrap_or_default(),
-                &status,
-            )
-            .await;
+            super::events::emit_terminal_event_and_persist(sink.as_ref(), record, &status).await;
             self.enqueue_completion_notification(status).await;
         }
         self.notify.notify_waiters();
@@ -231,7 +227,7 @@ impl SubagentManager {
         let mut state = self.state.lock().await;
         let mut terminal_activity = None;
         let mut terminal_notification = None;
-        let mut terminal_task = None;
+        let mut terminal_record = None;
         if let Some(agent) = state.agents.get_mut(agent_id)
             && !agent.status.is_terminal()
         {
@@ -242,28 +238,24 @@ impl SubagentManager {
                 "child cancellation requested before runtime start",
             ));
             terminal_activity = terminal_activity_for_agent(agent);
-            terminal_task = Some(agent.task.task().to_owned());
+            terminal_record = Some(PersistedSubagentRecord::from_managed(agent));
             terminal_notification = Some(agent.status_view());
         }
         let to_start = self.reserve_queued_starts_locked(&mut state);
         drop(state);
-        if let Some((task_id, phase, summary)) = terminal_activity {
+        if let Some((task_id, run_epoch, phase, summary)) = terminal_activity {
             publish_terminal_activity_snapshot(
                 self.attached_activity_hub(),
                 agent_id.clone(),
                 task_id,
+                run_epoch,
                 phase,
                 &summary,
             );
         }
-        if let Some(status) = terminal_notification {
+        if let (Some(status), Some(record)) = (terminal_notification, terminal_record) {
             let sink = self.attached_event_sink();
-            super::events::emit_terminal_event_and_persist(
-                sink.as_ref(),
-                terminal_task.unwrap_or_default(),
-                &status,
-            )
-            .await;
+            super::events::emit_terminal_event_and_persist(sink.as_ref(), record, &status).await;
             self.enqueue_completion_notification(status).await;
         }
         self.notify.notify_waiters();
@@ -283,15 +275,18 @@ pub(super) async fn spawn_reserved_child(
     let parent_generation_config = scheduler.live_parent_generation_snapshot();
     let default_generation_config =
         generation_config_for_child_task_with_parent(&start.task, &parent_generation_config);
+    let child_session_store = match start.task.persistence() {
+        SubagentPersistencePolicy::InheritParent => scheduler.attached_child_session_store(),
+        SubagentPersistencePolicy::Ephemeral => None,
+    };
     let built = build_child_offloaded(
         Arc::clone(&scheduler.factory),
         ChildRuntimeInput {
             parent_session_id: scheduler.parent_session_id.clone(),
             agent_id: Some(start.agent_id.clone()),
             session_id: child_session_id,
-            session_store: scheduler.attached_child_session_store(),
+            session_store: child_session_store,
             loaded_session: None,
-            existing_worktree: None,
             task_anchor: start.task_anchor.clone(),
             task: start.task.clone(),
             allowed_tools: start.task.allowed_tools().to_vec(),
@@ -306,7 +301,6 @@ pub(super) async fn spawn_reserved_child(
     .await
     .map_err(ReservedChildStartError::Factory)?;
     if start.cancellation_token.is_cancelled() {
-        super::events::finalize_child_workspace(built.workspace_lifecycle, true).await;
         return Ok(ReservedChildStartOutcome::Cancelled);
     }
 
@@ -316,11 +310,9 @@ pub(super) async fn spawn_reserved_child(
         scheduler.default_timeout_secs(),
         scheduler.max_total_tokens(),
     );
-    let workspace_lifecycle = built.workspace_lifecycle;
-    let worktree_metadata = workspace_lifecycle.as_ref().map(|hook| hook.metadata());
     let runtime = built.runtime;
     let generation_config = built.generation_config.unwrap_or(default_generation_config);
-    let event_tx = {
+    let (event_tx, run_epoch) = {
         let mut state = scheduler.state.lock().await;
         let Some(agent) = state.agents.get_mut(&start.agent_id) else {
             return Ok(ReservedChildStartOutcome::Cancelled);
@@ -328,14 +320,10 @@ pub(super) async fn spawn_reserved_child(
         agent.task = task.clone();
         agent.runtime = Some(runtime.clone());
         agent.generation_config = Some(generation_config.clone());
-        agent.workspace_lifecycle = workspace_lifecycle;
-        if let Some(metadata) = worktree_metadata {
-            agent.worktree = Some(metadata);
-        }
         if agent.started_at.is_none() {
             agent.started_at = Some(tokio::time::Instant::now());
         }
-        agent.event_tx.clone()
+        (agent.event_tx.clone(), agent.run_epoch)
     };
 
     let activity_hub = scheduler.attached_activity_hub();
@@ -346,6 +334,7 @@ pub(super) async fn spawn_reserved_child(
         ChildLoopLaunch {
             agent_id: start.agent_id.clone(),
             task_id: start.task_id.clone(),
+            run_epoch,
             prompt: task.task().to_owned(),
             task,
             token: start.cancellation_token.clone(),
@@ -365,8 +354,11 @@ fn spawn_child_loop(
     launch: ChildLoopLaunch,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut activity_reducer =
-            SubagentActivityReducer::new(launch.agent_id.clone(), launch.task_id.clone());
+        let mut activity_reducer = SubagentActivityReducer::new(
+            launch.agent_id.clone(),
+            launch.task_id.clone(),
+            launch.run_epoch,
+        );
         if let Some(hub) = launch.activity_hub.as_deref() {
             hub.publish(activity_reducer.starting(crate::plan::unix_time_ms()));
         }
@@ -604,12 +596,6 @@ fn spawn_child_loop(
             let to_start =
                 reserve_queued_starts_locked(&mut state_guard, scheduler.effective_max_threads());
             drop(state_guard);
-            super::events::finalize_agent_workspace_into_state(
-                &scheduler.state,
-                &launch.agent_id,
-                true,
-            )
-            .await;
             scheduler.notify.notify_waiters();
             start_reserved_children_iteratively(scheduler, to_start).await;
             return;
@@ -652,17 +638,6 @@ fn spawn_child_loop(
             drop(state_guard);
             return;
         }
-        // Finalize any isolated workspace BEFORE flipping `agent.status` to a
-        // terminal label so `wait()` and `snapshot()` never observe completion
-        // before worktree diff collection and fail-toward-keep cleanup settle.
-        let workspace_lifecycle = state_guard
-            .agents
-            .get(&launch.agent_id)
-            .and_then(|agent| agent.workspace_lifecycle.clone());
-        drop(state_guard);
-        let workspace_finalization =
-            super::events::finalize_child_workspace(workspace_lifecycle, true).await;
-        let mut state_guard = scheduler.state.lock().await;
         if let Some(agent) = state_guard.agents.get_mut(&launch.agent_id) {
             if let Some(started) = agent.started_at {
                 agent.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -755,24 +730,25 @@ fn spawn_child_loop(
                     }
                 }
             }
-            super::events::apply_workspace_finalization(agent, workspace_finalization);
         }
         state_guard.handles.remove(&launch.agent_id);
-        let (terminal_activity, terminal_notification, final_usage) = state_guard
+        let (terminal_activity, terminal_notification, terminal_record, final_usage) = state_guard
             .agents
             .get(&launch.agent_id)
             .map(|agent| {
+                let is_terminal = agent.status.is_terminal();
                 (
                     terminal_activity_for_agent(agent),
-                    agent.status.is_terminal().then(|| agent.status_view()),
+                    is_terminal.then(|| agent.status_view()),
+                    is_terminal.then(|| PersistedSubagentRecord::from_managed(agent)),
                     agent.usage,
                 )
             })
-            .unwrap_or((None, None, None));
+            .unwrap_or((None, None, None, None));
         let to_start =
             reserve_queued_starts_locked(&mut state_guard, scheduler.effective_max_threads());
         drop(state_guard);
-        if let Some((_task_id, phase, summary)) = terminal_activity {
+        if let Some((_task_id, _run_epoch, phase, summary)) = terminal_activity {
             publish_terminal_activity(
                 launch.activity_hub.as_deref(),
                 &mut activity_reducer,
@@ -780,13 +756,13 @@ fn spawn_child_loop(
                 &summary,
             );
         }
-        if let Some(status) = terminal_notification {
+        if let (Some(status), Some(record)) = (terminal_notification, terminal_record) {
             super::events::teardown_child_runtime(
                 sink.as_ref(),
                 &launch.runtime,
                 reported_usage,
                 final_usage,
-                launch.task.task().to_owned(),
+                record,
                 &status,
             )
             .await;

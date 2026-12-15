@@ -14,14 +14,15 @@ use super::scheduler::{
 use super::scope::ParentCapabilities;
 use super::spec::{validate_no_write_scope_conflicts, validate_task_max_model_turns};
 use super::{
-    ChildRuntimeFactory, ChildWorkspaceLifecycle, ChildWorkspaceScope, ParentPrimaryModel,
-    SubagentActivityHub, SubagentConfig, SubagentError, SubagentLimitBehavior, SubagentResultView,
-    SubagentStatusLabel, SubagentStatusView, SubagentTaskSpec, SubagentWorktreeView,
+    ChildRuntimeFactory, ChildWorkspaceScope, ParentPrimaryModel, SubagentActivityHub,
+    SubagentConfig, SubagentError, SubagentLimitBehavior, SubagentResultView, SubagentStatusLabel,
+    SubagentStatusView, SubagentTaskSpec,
 };
 use crate::{FileSessionStore, RuntimeError, TaskAnchor};
 use merry_core::{ErrorInfo, SubagentActivityPhase, SubagentId, SubagentTaskId, ToolName};
 use std::{
     collections::{BTreeMap, VecDeque},
+    path::Path,
     sync::{
         Arc, Mutex as StdMutex,
         atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
@@ -136,8 +137,7 @@ pub(super) struct ManagedSubagent {
     pub(super) elapsed_ms: u64,
     pub(super) usage: Option<merry_core::ModelUsage>,
     pub(super) raw_output_bytes: u64,
-    pub(super) workspace_lifecycle: Option<Arc<dyn ChildWorkspaceLifecycle>>,
-    pub(super) worktree: Option<SubagentWorktreeView>,
+    pub(super) run_epoch: u64,
 }
 
 impl SubagentManager {
@@ -312,14 +312,6 @@ impl SubagentManager {
             .clone()
     }
 
-    pub(super) fn parent_allowed_tools(&self) -> Option<Vec<ToolName>> {
-        self.parent_capabilities
-            .lock()
-            .expect("subagent parent capabilities mutex is not poisoned")
-            .as_ref()
-            .map(|capabilities| capabilities.allowed_tools.clone())
-    }
-
     pub(super) fn apply_parent_capabilities(
         &self,
         mut task: SubagentTaskSpec,
@@ -330,6 +322,12 @@ impl SubagentManager {
             .expect("subagent parent capabilities mutex is not poisoned")
             .clone();
         let Some(capabilities) = capabilities else {
+            if !task.write_scope_is_explicit()
+                && let Some(working_dir) = task.working_dir().map(Path::to_path_buf)
+            {
+                task = task.with_write_scope(vec![working_dir])?;
+            }
+            ensure_working_dir_not_forbidden(task.working_dir(), task.forbidden_paths())?;
             return Ok(task);
         };
 
@@ -362,6 +360,12 @@ impl SubagentManager {
                 task.write_scope(),
                 capabilities.workspace_scope.write_scope(),
             )?;
+        } else if let Some(working_dir) = task.working_dir().map(Path::to_path_buf) {
+            let narrowed = intersect_scope_paths(
+                std::slice::from_ref(&working_dir),
+                capabilities.workspace_scope.write_scope(),
+            );
+            task = task.with_write_scope(narrowed)?;
         } else {
             task = task.with_write_scope(capabilities.workspace_scope.write_scope().to_vec())?;
         }
@@ -377,6 +381,54 @@ impl SubagentManager {
             task = task.with_forbidden_paths(inherited_forbidden.to_vec())?;
         }
 
+        ensure_working_dir_not_forbidden(task.working_dir(), task.forbidden_paths())?;
+        Ok(task)
+    }
+
+    /// Clamps a restored child task against the current (possibly tightened)
+    /// parent session capabilities before cold-waking after a session resume.
+    pub(super) fn intersect_with_parent_capabilities(
+        &self,
+        mut task: SubagentTaskSpec,
+    ) -> Result<SubagentTaskSpec, SubagentError> {
+        let capabilities = self
+            .parent_capabilities
+            .lock()
+            .expect("subagent parent capabilities mutex is not poisoned")
+            .clone();
+        let Some(capabilities) = capabilities else {
+            ensure_working_dir_not_forbidden(task.working_dir(), task.forbidden_paths())?;
+            return Ok(task);
+        };
+
+        let clamped_tools = if task.allowed_tools_are_explicit() {
+            task.allowed_tools()
+                .iter()
+                .filter(|tool| capabilities.allowed_tools.contains(tool))
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        task = task.with_allowed_tools(clamped_tools);
+
+        let clamped_read =
+            intersect_scope_paths(task.read_scope(), capabilities.workspace_scope.read_scope());
+        task = task.with_read_scope(clamped_read)?;
+
+        let clamped_write = intersect_scope_paths(
+            task.write_scope(),
+            capabilities.workspace_scope.write_scope(),
+        );
+        task = task.with_write_scope(clamped_write)?;
+
+        let mut forbidden = capabilities.workspace_scope.forbidden_paths().to_vec();
+        forbidden.extend(task.forbidden_paths().iter().cloned());
+        forbidden.sort();
+        forbidden.dedup();
+        task = task.with_forbidden_paths(forbidden)?;
+
+        ensure_working_dir_not_forbidden(task.working_dir(), task.forbidden_paths())?;
         Ok(task)
     }
 
@@ -655,8 +707,7 @@ impl SubagentManager {
                 elapsed_ms: 0,
                 usage: None,
                 raw_output_bytes: 0,
-                workspace_lifecycle: None,
-                worktree: None,
+                run_epoch: 1,
             };
             state.agents.insert(agent_id.clone(), managed);
 
@@ -683,13 +734,7 @@ impl SubagentManager {
             .iter()
             .filter_map(|view| {
                 let agent = state.agents.get(&view.agent_id)?;
-                Some((
-                    view.clone(),
-                    PersistedSubagentRecord::from_status_view(
-                        agent.task.task().to_owned(),
-                        &agent.status_view(),
-                    ),
-                ))
+                Some((view.clone(), PersistedSubagentRecord::from_managed(agent)))
             })
             .collect::<Vec<_>>();
         drop(state);
@@ -803,28 +848,33 @@ impl SubagentManager {
                 terminal_activities.push((
                     agent.agent_id.clone(),
                     agent.task_id.clone(),
+                    agent.run_epoch,
                     SubagentActivityPhase::Cancelled,
                     agent.summary.clone(),
                 ));
-                cancelled_events.push((agent.task.task().to_owned(), agent.status_view()));
+                cancelled_events.push((
+                    PersistedSubagentRecord::from_managed(agent),
+                    agent.status_view(),
+                ));
             }
         }
         let agents = selected_statuses(&state, agent_ids);
         let to_start = self.reserve_queued_starts_locked(&mut state);
         drop(state);
         let activity_hub = self.attached_activity_hub();
-        for (agent_id, task_id, phase, summary) in terminal_activities {
+        for (agent_id, task_id, run_epoch, phase, summary) in terminal_activities {
             publish_terminal_activity_snapshot(
                 activity_hub.clone(),
                 agent_id,
                 task_id,
+                run_epoch,
                 phase,
                 &summary,
             );
         }
         let sink = self.attached_event_sink();
-        for (task, view) in cancelled_events {
-            emit_terminal_event_and_persist(sink.as_ref(), task, &view).await;
+        for (record, view) in cancelled_events {
+            emit_terminal_event_and_persist(sink.as_ref(), record, &view).await;
         }
         self.notify.notify_waiters();
         self.completion_notify.notify_waiters();
@@ -896,6 +946,6 @@ impl SubagentManager {
 }
 
 pub(super) use super::manager_helpers::{
-    ensure_scope_within_parent, initial_summary, paths_to_strings, selected_statuses,
-    wait_mode_satisfied,
+    ensure_scope_within_parent, ensure_working_dir_not_forbidden, initial_summary,
+    intersect_scope_paths, paths_to_strings, selected_statuses, wait_mode_satisfied,
 };

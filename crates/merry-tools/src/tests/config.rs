@@ -167,7 +167,152 @@ fn hidden_path_components_are_ordinary_spelling() {
 fn non_utf8_component_is_rejected_when_constructible() {
     let path = PathBuf::from(OsStr::new("plain"));
     let text = path.to_str().expect("plain path is utf8");
-    let validated = validate_workspace_path_argument(text, Path::new("/workspace"))
+    let validated = validate_workspace_path_argument(text, Path::new("/workspace"), None)
         .expect("plain path validates");
     assert_eq!(validated.display, "plain");
+}
+
+#[test]
+fn default_working_dir_anchors_relative_paths_without_scope_double_join_and_rejects_escapes() {
+    let temp = TempWorkspace::new("default-working-dir");
+    temp.write_text("Cargo.toml", "[workspace]\n");
+    temp.write_text("crates/foo/src/lib.rs", "pub fn hi() -> u32 { 1 }\n");
+
+    let tools = WorkspaceTools::new(
+        WorkspaceToolsConfig::new(temp.path().to_path_buf())
+            .with_default_working_dir(Some(PathBuf::from("crates/foo")))
+            .with_read_scope(Some(vec![PathBuf::from(".")]))
+            .with_patch_write_scope(Some(vec![PathBuf::from("crates/foo")])),
+    )
+    .expect("valid default_working_dir builds tools");
+
+    // Relative read resolves under crates/foo without double-joining scopes.
+    let read_rel = read_outcome(&tools, "src/lib.rs");
+    assert_eq!(read_rel.status(), ToolCallResultStatus::Succeeded);
+    assert_eq!(json_content(&read_rel)["path"], "crates/foo/src/lib.rs");
+    assert!(
+        json_content(&read_rel)["content"]
+            .as_str()
+            .expect("content")
+            .contains("pub fn hi()")
+    );
+
+    // Parent traversal within workspace root still reads root Cargo.toml under read_scope=["."].
+    let read_root = read_outcome(&tools, "../../Cargo.toml");
+    assert_eq!(read_root.status(), ToolCallResultStatus::Succeeded);
+    assert_eq!(json_content(&read_root)["path"], "Cargo.toml");
+
+    // Relative apply_patch targets crates/foo/src/lib.rs and matches root-relative write_scope=["crates/foo"].
+    let patch_in_scope = patch_outcome(
+        &tools,
+        "src/lib.rs",
+        "pub fn hi() -> u32 { 1 }",
+        "pub fn hi() -> u32 { 2 }",
+    );
+    assert_eq!(
+        patch_in_scope.status(),
+        ToolCallResultStatus::Succeeded,
+        "patch inside working_dir must match root-relative write_scope without double-joining: {patch_in_scope:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(temp.path().join("crates/foo/src/lib.rs")).expect("updated file"),
+        "pub fn hi() -> u32 { 2 }\n"
+    );
+
+    // Patching outside write_scope via .. is still denied.
+    let patch_outside_scope = patch_outcome(
+        &tools,
+        "../../Cargo.toml",
+        "[workspace]",
+        "[workspace] # bad",
+    );
+    assert_eq!(patch_outside_scope.status(), ToolCallResultStatus::Failed);
+
+    // Rejects traversal, absolute path, nonexistent dir, and file target.
+    for invalid in [
+        "../outside",
+        "/tmp",
+        "crates/missing",
+        "crates/foo/src/lib.rs",
+    ] {
+        let err = WorkspaceTools::new(
+            WorkspaceToolsConfig::new(temp.path().to_path_buf())
+                .with_default_working_dir(Some(PathBuf::from(invalid))),
+        )
+        .expect_err("invalid default_working_dir must fail");
+        assert!(
+            matches!(
+                err,
+                WorkspaceToolConfigError::InvalidDefaultWorkingDir { .. }
+            ),
+            "expected InvalidDefaultWorkingDir for {invalid}, got {err:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        let outside = TempWorkspace::new("default-working-dir-outside");
+        let link = temp.path().join("escape_link");
+        std::os::unix::fs::symlink(outside.path(), &link).expect("create escape symlink");
+        let err = WorkspaceTools::new(
+            WorkspaceToolsConfig::new(temp.path().to_path_buf())
+                .with_default_working_dir(Some(PathBuf::from("escape_link"))),
+        )
+        .expect_err("symlink escape default_working_dir must fail");
+        assert!(matches!(
+            err,
+            WorkspaceToolConfigError::InvalidDefaultWorkingDir { .. }
+        ));
+    }
+}
+
+#[test]
+fn default_working_dir_preserves_readonly_resource_roots_without_parent_traversal() {
+    let temp = TempWorkspace::new("working-dir-with-resources");
+    let resources_parent = TempWorkspace::new("readonly-skills-parent");
+    let skills_root = resources_parent.path().join("skills");
+    fs::create_dir_all(skills_root.join("my-skill")).expect("skills dir");
+    fs::write(skills_root.join("my-skill/SKILL.md"), "# My Skill\n").expect("skill file");
+    fs::write(
+        resources_parent.path().join("sibling-secret.txt"),
+        "do-not-read\n",
+    )
+    .expect("sibling secret");
+    temp.write_text("crates/foo/src/lib.rs", "pub const X: u32 = 7;\n");
+
+    let tools = WorkspaceTools::new(
+        WorkspaceToolsConfig::new(temp.path().to_path_buf())
+            .with_default_working_dir(Some(PathBuf::from("crates/foo")))
+            .with_readonly_resource_roots(vec![skills_root]),
+    )
+    .expect("tools with default_working_dir and readonly_resource_roots");
+
+    // Workspace-relative read resolves under crates/foo.
+    let ws_read = read_outcome(&tools, "src/lib.rs");
+    assert_eq!(ws_read.status(), ToolCallResultStatus::Succeeded);
+    assert_eq!(json_content(&ws_read)["path"], "crates/foo/src/lib.rs");
+
+    // Readonly resource root relative read still resolves without prepending crates/foo.
+    let skill_read = read_outcome(&tools, "my-skill/SKILL.md");
+    assert_eq!(
+        skill_read.status(),
+        ToolCallResultStatus::Succeeded,
+        "readonly resource root relative path must still resolve: {skill_read:?}"
+    );
+    assert_eq!(json_content(&skill_read)["path"], "my-skill/SKILL.md");
+    assert_eq!(json_content(&skill_read)["content"], "# My Skill\n");
+
+    // Parent traversal must never penetrate readonly_resource_roots.
+    for traversal in [
+        "../sibling-secret.txt",
+        "my-skill/../../sibling-secret.txt",
+        "sub/../my-skill/SKILL.md",
+    ] {
+        let blocked = read_outcome(&tools, traversal);
+        assert_eq!(
+            blocked.status(),
+            ToolCallResultStatus::Failed,
+            "traversal `{traversal}` must not resolve via readonly_resource_roots: {blocked:?}"
+        );
+    }
 }

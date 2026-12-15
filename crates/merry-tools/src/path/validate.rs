@@ -99,6 +99,7 @@ impl ValidatedToolPath {
 pub(crate) fn validate_workspace_path_argument(
     raw_path: &str,
     workspace_root: &Path,
+    default_working_dir: Option<&[String]>,
 ) -> Result<ValidatedToolPath, PathValidationError> {
     if raw_path.is_empty() {
         return Err(PathValidationError::new(
@@ -120,16 +121,21 @@ pub(crate) fn validate_workspace_path_argument(
     let requested = expanded_tilde
         .as_deref()
         .unwrap_or_else(|| Path::new(raw_path));
-    let (anchored, relative_text, clamp) = if requested.is_absolute() {
+    let (anchored, relative_text, clamp, mut components) = if requested.is_absolute() {
         match strip_workspace_root(requested, workspace_root)? {
-            Some(stripped) => (None, Cow::Owned(stripped), false),
+            Some(stripped) => (None, Cow::Owned(stripped), false, Vec::new()),
             None => {
                 let (anchor, remainder) = split_filesystem_root(requested)?;
-                (Some(anchor), Cow::Owned(remainder), true)
+                (Some(anchor), Cow::Owned(remainder), true, Vec::new())
             }
         }
     } else {
-        (None, Cow::Borrowed(raw_path), false)
+        (
+            None,
+            Cow::Borrowed(raw_path),
+            false,
+            default_working_dir.map_or_else(Vec::new, <[String]>::to_vec),
+        )
     };
     // Failure text reports the argument in the same form the success path
     // reports: workspace-relative for a rooted argument, and the normalized
@@ -143,7 +149,6 @@ pub(crate) fn validate_workspace_path_argument(
             None => text.to_owned(),
         }
     };
-    let mut components: Vec<String> = Vec::new();
     for component in Path::new(relative_text.as_ref()).components() {
         match component {
             Component::Normal(value) => {

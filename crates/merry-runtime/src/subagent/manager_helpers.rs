@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 pub(super) fn terminal_activity_for_agent(
     agent: &ManagedSubagent,
-) -> Option<(SubagentTaskId, SubagentActivityPhase, String)> {
+) -> Option<(SubagentTaskId, u64, SubagentActivityPhase, String)> {
     let phase = match agent.status {
         SubagentStatusLabel::Completed => SubagentActivityPhase::Completed,
         SubagentStatusLabel::Failed => SubagentActivityPhase::Failed,
@@ -18,7 +18,12 @@ pub(super) fn terminal_activity_for_agent(
         SubagentStatusLabel::Cancelled => SubagentActivityPhase::Cancelled,
         SubagentStatusLabel::Queued | SubagentStatusLabel::Running => return None,
     };
-    Some((agent.task_id.clone(), phase, agent.summary.clone()))
+    Some((
+        agent.task_id.clone(),
+        agent.run_epoch,
+        phase,
+        agent.summary.clone(),
+    ))
 }
 
 pub(super) fn wait_mode_satisfied(mode: WaitMode, agents: &[SubagentStatusView]) -> bool {
@@ -59,7 +64,6 @@ impl ManagedSubagent {
             elapsed_ms,
             usage: self.usage,
             raw_output_bytes: self.raw_output_bytes,
-            worktree: self.worktree.clone(),
         }
     }
 }
@@ -98,6 +102,41 @@ pub(super) fn ensure_scope_within_parent(
                 value: path.display().to_string(),
             });
         }
+    }
+    Ok(())
+}
+
+pub(super) fn intersect_scope_paths(child: &[PathBuf], parent: &[PathBuf]) -> Vec<PathBuf> {
+    let mut result = std::collections::BTreeSet::new();
+    for c in child {
+        for p in parent {
+            if p == Path::new(".") {
+                result.insert(c.clone());
+            } else if c == Path::new(".") || p.starts_with(c) {
+                result.insert(p.clone());
+            } else if c == p || c.starts_with(p) {
+                result.insert(c.clone());
+            }
+        }
+    }
+    result.into_iter().collect()
+}
+
+pub(super) fn ensure_working_dir_not_forbidden(
+    working_dir: Option<&Path>,
+    forbidden_paths: &[PathBuf],
+) -> Result<(), SubagentError> {
+    let Some(working_dir) = working_dir else {
+        return Ok(());
+    };
+    if forbidden_paths
+        .iter()
+        .any(|path| path == Path::new(".") || working_dir == path || working_dir.starts_with(path))
+    {
+        return Err(SubagentError::CapabilityExpansion {
+            field: "working_dir",
+            value: working_dir.display().to_string(),
+        });
     }
     Ok(())
 }

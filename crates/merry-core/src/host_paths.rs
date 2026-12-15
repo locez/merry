@@ -342,8 +342,7 @@ pub fn platform_data_base(
     )
 }
 
-/// Resolves the platform base directory for caches and ephemeral worktrees
-/// (`merry` is appended by callers).
+/// Resolves the platform base directory for caches (`merry` is appended by callers).
 ///
 /// An explicit absolute `XDG_CACHE_HOME` always wins. On Windows, falls back
 /// to `%LOCALAPPDATA%` when absolute, then `<home>/AppData/Local`. On Unix,
@@ -362,6 +361,50 @@ pub fn platform_cache_base(
         &["AppData", "Local"],
         ".cache",
     )
+}
+
+/// Validates a workspace-relative `working_dir` against a canonicalized root.
+/// Returns `Ok(None)` for `"."`, or `Ok(Some(components))` for an existing
+/// non-symlink subdirectory inside `canonical_root`.
+pub fn validate_workspace_relative_working_dir(
+    canonical_root: &Path,
+    working_dir: &Path,
+) -> Result<Option<Vec<String>>, &'static str> {
+    let text = working_dir.to_str().ok_or("path must be valid UTF-8")?;
+    if text == "." {
+        return Ok(None);
+    }
+    if text.is_empty()
+        || working_dir.is_absolute()
+        || text.contains('\\')
+        || text.chars().any(char::is_control)
+        || text.split('/').any(|s| matches!(s, "" | "." | ".."))
+    {
+        return Err("must be a normalized relative subdirectory");
+    }
+    let (mut current, mut components) = (canonical_root.to_path_buf(), Vec::new());
+    for component in working_dir.components() {
+        let Component::Normal(part) = component else {
+            return Err("must contain only normal relative path components");
+        };
+        current.push(part);
+        let meta = fs::symlink_metadata(&current)
+            .map_err(|_| "directory does not exist inside workspace")?;
+        if meta.file_type().is_symlink() {
+            return Err("symlinks are not allowed in default_working_dir");
+        }
+        if !meta.is_dir() {
+            return Err("path is not a directory");
+        }
+        let s = part.to_str().ok_or("path component must be UTF-8")?;
+        components.push(s.to_owned());
+    }
+    let canonical =
+        fs::canonicalize(&current).map_err(|_| "could not canonicalize target directory")?;
+    if !canonical.is_dir() || !canonical.starts_with(canonical_root) {
+        return Err("path escapes workspace root");
+    }
+    Ok(Some(components))
 }
 
 fn resolve_platform_base(

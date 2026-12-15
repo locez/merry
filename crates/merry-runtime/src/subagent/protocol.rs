@@ -6,68 +6,24 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
 
 use super::spec::{DEFAULT_MIN_MODEL_TURNS, MAX_TASK_BYTES};
+use std::path::PathBuf;
 use tolerant::{
     deserialize_optional_agent_ids_field, deserialize_optional_enum_tolerant,
-    deserialize_optional_paths_tolerant, deserialize_optional_string_tolerant, merge_agent_ids,
+    deserialize_optional_path_tolerant, deserialize_optional_paths_tolerant,
+    deserialize_optional_string_tolerant, merge_agent_ids,
 };
 
-/// Filesystem isolation mode for a child subagent.
+/// Session persistence policy for a child subagent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum SubagentWorkspaceMode {
-    /// Run inside the parent's shared workspace directory (default).
+pub enum SubagentPersistencePolicy {
+    /// Inherit parent session persistence (nested under `<parent_id>/subagents/<agent_id>` when the parent persists to disk).
     #[default]
-    Shared,
-    /// Run inside an isolated detached Git worktree outside the main repository.
-    Worktree,
-}
-
-impl SubagentWorkspaceMode {
-    /// Returns the stable provider-visible mode string.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Shared => "shared",
-            Self::Worktree => "worktree",
-        }
-    }
-}
-
-/// Snapshot source used when creating a child Git worktree.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum SubagentWorktreeBase {
-    /// Snapshot the parent's current working tree (tracked diff + small untracked files) on top of `HEAD` (default).
-    #[default]
-    WorkingTree,
-    /// Checkout clean `HEAD` without uncommitted working-tree edits.
-    Head,
-}
-
-impl SubagentWorktreeBase {
-    /// Returns the stable provider-visible worktree base string.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::WorkingTree => "working_tree",
-            Self::Head => "head",
-        }
-    }
-}
-
-/// Metadata reported for a child subagent executed inside an isolated Git worktree.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct SubagentWorktreeView {
-    /// Absolute path to the isolated Git worktree directory.
-    pub path: String,
-    /// Baseline commit OID against which net child changes are diffed.
-    pub baseline_oid: String,
-    /// Compact `git diff --stat <baseline_oid>` summary when net changes exist.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub diff_stat: Option<String>,
-    /// True when the worktree remains on disk (changes exist or cleanup skipped); false when auto-removed after zero net changes.
-    pub retained: bool,
+    InheritParent,
+    /// Omit the child's on-disk journal directory so it stays purely in-memory
+    /// and cannot be cold-woken after a parent session restart (the parent
+    /// session still records a compact registry entry).
+    Ephemeral,
 }
 
 /// Optional wait behavior for `spawn_subagents`.
@@ -251,15 +207,23 @@ pub struct SpawnSubagentTaskInput {
     #[serde(default, deserialize_with = "deserialize_optional_string_tolerant")]
     pub reasoning_effort: Option<String>,
     #[schemars(
-        description = "Optional filesystem isolation mode: `shared` (default, shares parent workspace) or `worktree` (isolated detached Git worktree outside the main repository; requires a Git workspace)."
+        description = "Optional existing workspace-relative subdirectory used as the child's default working directory for `run_process` and relative file paths without narrowing the OS sandbox root. When `write_scope` is omitted, this subdirectory becomes the default write scope."
     )]
-    #[serde(default, deserialize_with = "deserialize_optional_enum_tolerant")]
-    pub workspace: Option<SubagentWorkspaceMode>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_path_tolerant"
+    )]
+    pub working_dir: Option<PathBuf>,
     #[schemars(
-        description = "Optional snapshot base when `workspace` is `worktree`: `working_tree` (default, includes parent's uncommitted tracked edits and small untracked files) or `head` (clean `HEAD`)."
+        description = "Optional child session persistence policy: `inherit_parent` (default, nested under parent session when persisted) or `ephemeral` (omits the child's on-disk journal directory; cannot be cold-woken after parent session restart, while keeping a compact parent registry entry)."
     )]
-    #[serde(default, deserialize_with = "deserialize_optional_enum_tolerant")]
-    pub worktree_base: Option<SubagentWorktreeBase>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_enum_tolerant"
+    )]
+    pub persistence: Option<SubagentPersistencePolicy>,
 }
 
 /// Notice returned when a foreground wait hands active children off to background execution.
@@ -710,9 +674,6 @@ pub struct SubagentStatusView {
     /// (progress signature for polling loops).
     #[serde(default)]
     pub raw_output_bytes: u64,
-    /// Optional isolated Git worktree metadata when the child ran with `workspace: "worktree"`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub worktree: Option<SubagentWorktreeView>,
 }
 
 impl SubagentStatusView {
@@ -741,7 +702,6 @@ impl SubagentStatusView {
             elapsed_ms: 0,
             usage: None,
             raw_output_bytes: 0,
-            worktree: None,
         }
     }
 

@@ -63,6 +63,13 @@ pub enum RuntimeError {
         operation: &'static str,
     },
 
+    /// A synchronous subagent state transition could not acquire exclusive state access.
+    #[error("subagent state lock contention during {operation}")]
+    SubagentStateContention {
+        /// Subagent operation that observed lock contention.
+        operation: &'static str,
+    },
+
     /// A Plan Mode operation failed validation or referenced an unknown plan.
     #[error("plan error: {source}")]
     Plan {
@@ -436,6 +443,7 @@ impl RuntimeError {
             Self::AgentLoopConfig { .. } => "agent_loop_config",
             Self::ChildRuntimeBuild { .. } => "child_runtime_build",
             Self::InvalidSubagentSelection { .. } => "invalid_subagent_selection",
+            Self::SubagentStateContention { .. } => "subagent_state_contention",
             Self::Plan { .. } => "plan_error",
             Self::InvalidUserImageInput { .. } => "invalid_user_image_input",
             Self::UnknownToolCall { .. } => "unknown_tool_call",

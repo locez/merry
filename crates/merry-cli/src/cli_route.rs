@@ -20,11 +20,6 @@ pub(crate) async fn run(
     let permission_mode = cli.permission_mode();
     let auto_fallback = cli.auto_fallback();
     let trust_workspace = cli.trust_workspace();
-    let worktree_gc = matches!(
-        cli.command,
-        None | Some(CliCommand::Resume(_)) | Some(CliCommand::Run(_))
-    )
-    .then(|| tokio::task::spawn_blocking(merry::profiles::cleanup_orphaned_worktrees_default));
     let mut update_check = if matches!(cli.command, None | Some(CliCommand::Resume(_))) {
         crate::update::start_tui_update_check(merry_config.as_ref())
     } else {
@@ -100,26 +95,6 @@ pub(crate) async fn run(
         handle.shutdown().await;
     }
 
-    if let Some(gc_handle) = worktree_gc {
-        match tokio::time::timeout(std::time::Duration::from_secs(2), gc_handle).await {
-            Ok(Ok(report)) if report.removed_instances > 0 || report.removed_worktrees > 0 => {
-                tracing::debug!(
-                    removed_instances = report.removed_instances,
-                    removed_worktrees = report.removed_worktrees,
-                    pruned_repos = report.pruned_repos,
-                    skipped_live_instances = report.skipped_live_instances,
-                    "cleaned up orphaned subagent worktrees from exited processes"
-                );
-            }
-            Ok(Ok(_)) => {}
-            Ok(Err(error)) => {
-                tracing::warn!(error = %error, "orphaned worktree GC task failed");
-            }
-            Err(_) => {
-                tracing::debug!("orphaned worktree GC still running at CLI exit");
-            }
-        }
-    }
     exit
 }
 

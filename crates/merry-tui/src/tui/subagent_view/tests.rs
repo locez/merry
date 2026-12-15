@@ -78,6 +78,7 @@ fn subagent_card_and_status_chip_open_fullscreen_takeover_and_switch_agents() {
     state.update_subagent_activity(&[SubagentActivitySnapshot {
         subagent_id: agent_a.clone(),
         task_id: task_a.clone(),
+        run_epoch: 1,
         phase: SubagentActivityPhase::Running,
         summary: "Inspecting layout engine".to_owned(),
         updated_at_ms: 100,
@@ -254,4 +255,110 @@ fn subagent_display_name_renders_across_task_dock_timeline_and_takeover_while_ro
         "{takeover}"
     );
     assert!(takeover.contains("Guide Layout Audit"), "{takeover}");
+}
+
+#[test]
+fn subagent_view_resets_activity_log_on_newer_run_epoch_and_ignores_stale_epoch() {
+    let mut state = TuiState::new(
+        "/repo".into(),
+        "gpt-test".to_owned(),
+        Keymap::default(),
+        TuiTheme::default(),
+    );
+    let agent_id = SubagentId::new("agent-wake").expect("agent id");
+    let task_id = SubagentTaskId::new("task-wake").expect("task id");
+
+    state.update_subagent_activity(&[SubagentActivitySnapshot {
+        subagent_id: agent_id.clone(),
+        task_id: task_id.clone(),
+        run_epoch: 1,
+        phase: SubagentActivityPhase::Running,
+        summary: "epoch-1 step".to_owned(),
+        updated_at_ms: 100,
+    }]);
+    state.update_subagent_activity(&[SubagentActivitySnapshot {
+        subagent_id: agent_id.clone(),
+        task_id: task_id.clone(),
+        run_epoch: 1,
+        phase: SubagentActivityPhase::Completed,
+        summary: "epoch-1 done".to_owned(),
+        updated_at_ms: 200,
+    }]);
+
+    // Wake epoch 2 resets activity log and advances epoch.
+    state.update_subagent_activity(&[SubagentActivitySnapshot {
+        subagent_id: agent_id.clone(),
+        task_id: task_id.clone(),
+        run_epoch: 2,
+        phase: SubagentActivityPhase::Starting,
+        summary: "epoch-2 starting".to_owned(),
+        updated_at_ms: 250,
+    }]);
+    // Stale epoch 1 snapshot must be ignored.
+    state.update_subagent_activity(&[SubagentActivitySnapshot {
+        subagent_id: agent_id.clone(),
+        task_id,
+        run_epoch: 1,
+        phase: SubagentActivityPhase::Failed,
+        summary: "stale epoch-1 failure".to_owned(),
+        updated_at_ms: 999,
+    }]);
+
+    let entry = state.subagent_by_id("agent-wake").expect("entry exists");
+    assert_eq!(entry.run_epoch, 2);
+    assert_eq!(entry.summary, "epoch-2 starting");
+    assert_eq!(entry.activity_log.len(), 1);
+    assert_eq!(entry.activity_log[0].summary, "epoch-2 starting");
+}
+
+#[test]
+fn subagent_view_clears_restored_status_conclusion_and_diagnostic_on_wake_snapshot() {
+    use merry::events::SubagentStatusView;
+
+    let mut state = TuiState::new(
+        "/repo".into(),
+        "gpt-test".to_owned(),
+        Keymap::default(),
+        TuiTheme::default(),
+    );
+    let agent_id = SubagentId::new("agent-restored").expect("agent id");
+    let task_id = SubagentTaskId::new("task-restored").expect("task id");
+
+    let view: SubagentStatusView = serde_json::from_value(serde_json::json!({
+        "agent_id": agent_id.as_str(),
+        "task_id": task_id.as_str(),
+        "status": "blocked",
+        "summary": "Old completed run",
+        "result": { "conclusion": "Stale conclusion from epoch 1" },
+        "output_paths": [],
+        "changed_paths": [],
+        "diagnostics": { "code": "subagent_timeout", "message": "old timeout diagnostic" }
+    }))
+    .expect("valid status view");
+
+    // Restoring from status view leaves entry.run_epoch == 0 with terminal phase + old conclusion/diagnostic.
+    state.apply_subagent_status_views(&[view]);
+    let before = state
+        .subagent_by_id("agent-restored")
+        .expect("restored entry");
+    assert_eq!(before.run_epoch, 0);
+    assert!(before.conclusion.is_some());
+    assert!(before.diagnostic.is_some());
+
+    // Waking with run_epoch = 2 must clear stale conclusion, diagnostic, and previous activity log.
+    state.update_subagent_activity(&[SubagentActivitySnapshot {
+        subagent_id: agent_id,
+        task_id,
+        run_epoch: 2,
+        phase: SubagentActivityPhase::Starting,
+        summary: "starting wake run".to_owned(),
+        updated_at_ms: 500,
+    }]);
+
+    let after = state.subagent_by_id("agent-restored").expect("woken entry");
+    assert_eq!(after.run_epoch, 2);
+    assert_eq!(after.conclusion, None);
+    assert_eq!(after.diagnostic, None);
+    assert_eq!(after.activity_log.len(), 1);
+    assert_eq!(after.activity_log[0].summary, "starting wake run");
 }

@@ -126,7 +126,6 @@ fn build_factory(
         automatic_compaction: CompactionConfig::disabled(),
         max_parallel_tool_calls: None,
         policy,
-        worktree_manager: WorktreeIsolationManager::new(),
     })
 }
 
@@ -139,7 +138,6 @@ fn child_input(session: &str, allowed_tools: Vec<ToolName>) -> ChildRuntimeInput
         session_id: SessionId::new(session).expect("child session should be valid"),
         session_store: None,
         loaded_session: None,
-        existing_worktree: None,
         task_anchor: TaskAnchor::new("Exercise the child runtime.")
             .expect("child task anchor should be valid"),
         task,
@@ -520,7 +518,6 @@ async fn writable_child_with_explicit_write_scope_keeps_accepted_process_session
         automatic_compaction: CompactionConfig::disabled(),
         max_parallel_tool_calls: None,
         policy,
-        worktree_manager: WorktreeIsolationManager::new(),
     });
 
     let task = SubagentTaskSpec::new("Run verification command.", 4)
@@ -535,7 +532,6 @@ async fn writable_child_with_explicit_write_scope_keeps_accepted_process_session
             session_id: SessionId::new("child-writable-proc").expect("session id valid"),
             session_store: None,
             loaded_session: None,
-            existing_worktree: None,
             task_anchor: TaskAnchor::new("Run verification command.").expect("anchor valid"),
             task,
             allowed_tools: vec![ToolName::new("run_process").expect("tool name valid")],
@@ -607,7 +603,6 @@ async fn child_uses_dedicated_subagent_prompt_handoff_and_shared_role_cache_key(
                 session_id: SessionId::new(session).expect("child session valid"),
                 session_store: None,
                 loaded_session: None,
-                existing_worktree: None,
                 task_anchor: TaskAnchor::new("Find beta definition.").expect("anchor valid"),
                 task,
                 allowed_tools: vec![ToolName::new("read_file").expect("tool valid")],
@@ -796,5 +791,187 @@ async fn read_only_child_retains_connected_session_permissions_and_static_path_r
                 merry_runtime::SessionPermissionGrantKind::NetworkDomain(d) if d == "docs.rs"
             )),
         "runtime must share the exact same ProcessSessionPermissions as child_handle"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn child_runtime_never_invokes_summary_memory_on_first_turn() {
+    let temp = tempfile::tempdir().expect("tempdir should exist");
+    let primary_provider = Arc::new(FakeModelProvider::new(vec![Ok(completed_text(
+        "Child finished first turn.",
+    ))]));
+    let summary_provider = Arc::new(FakeModelProvider::new(vec![Ok(completed_text(
+        "Should never be called for child",
+    ))]));
+    let policy = CodingRuntimePolicy::try_new(
+        vec![
+            CodingModelRoleConfig::new(
+                RuntimeModelRole::SummaryMemory,
+                summary_provider.clone(),
+                ModelName::new("summary-model").expect("valid summary model"),
+            )
+            .expect("summary role config valid"),
+        ],
+        CodingPermissionPolicy::default(),
+    )
+    .expect("policy with SummaryMemory should be valid");
+
+    let factory = build_factory(temp.path(), primary_provider.clone(), policy);
+    let runtime = factory
+        .build_child(child_input(
+            "child-no-summary-memory",
+            vec![ToolName::new("read_file").expect("tool name")],
+        ))
+        .expect("child runtime should build");
+
+    let events = run_text_step(&runtime, "Inspect crates/merry-core/src/lib.rs.").await;
+    assert!(
+        events.iter().any(|event| matches!(
+            event.payload,
+            RuntimeJournalPayload::AssistantOutputRecorded { .. }
+        )),
+        "child first turn must complete normally"
+    );
+    // Allow any background topic task (if erroneously spawned) a chance to run, then shut down.
+    tokio::task::yield_now().await;
+    runtime.close().await.expect("child runtime closes cleanly");
+
+    assert_eq!(
+        primary_provider.recorded_requests().len(),
+        1,
+        "child primary provider should run once"
+    );
+    assert_eq!(
+        summary_provider.recorded_requests().len(),
+        0,
+        "child runtime must not register or invoke SummaryMemory on turn 1"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn child_runtime_with_working_dir_anchors_read_patch_and_process_tools() {
+    let temp = tempfile::tempdir().expect("tempdir should exist");
+    let sub = temp.path().join("crates/foo");
+    std::fs::create_dir_all(sub.join("src")).expect("create subdir");
+    std::fs::write(temp.path().join("root.txt"), "root-ok\n").expect("write root");
+    std::fs::write(sub.join("src/lib.rs"), "pub fn v() -> u32 { 1 }\n").expect("write lib");
+
+    let provider = Arc::new(FakeModelProvider::new(vec![
+        Ok(ModelEvent::Completed {
+            response: ModelResponse::new(
+                vec![
+                    ModelOutput::ToolCall {
+                        call: ModelToolCall::new(
+                            ModelToolCallId::new("call-read").expect("id"),
+                            ToolName::new("read_file").expect("tool"),
+                            ToolArguments::try_from(json!({ "path": "src/lib.rs" })).expect("args"),
+                        ),
+                    },
+                    ModelOutput::ToolCall {
+                        call: ModelToolCall::new(
+                            ModelToolCallId::new("call-patch").expect("id"),
+                            ToolName::new("apply_patch").expect("tool"),
+                            ToolArguments::try_from(json!({
+                                "patch": "*** Begin Patch\n*** Update File: src/lib.rs\n@@\n-pub fn v() -> u32 { 1 }\n+pub fn v() -> u32 { 2 }\n*** End Patch\n"
+                            }))
+                            .expect("args"),
+                        ),
+                    },
+                    ModelOutput::ToolCall {
+                        call: ModelToolCall::new(
+                            ModelToolCallId::new("call-proc").expect("id"),
+                            ToolName::new("run_process").expect("tool"),
+                            ToolArguments::try_from(json!({
+                                "command": "pwd && cat ../../root.txt"
+                            }))
+                            .expect("args"),
+                        ),
+                    },
+                ],
+                FinishReason::ToolCalls,
+                None,
+            ),
+        }),
+    ]));
+
+    let host_backend = Arc::new(
+        LocalProcessBackend::new(
+            temp.path(),
+            merry_process::ProcessBackendMode::Host,
+            merry_process::ProcessBackendOptions::new(),
+        )
+        .expect("host backend"),
+    );
+    let profile_builder = CodingAgentProfileBuilder::new(temp.path())
+        .patch_tool()
+        .retry_policy(ModelRetryPolicy::disabled())
+        .accepted_process_session(host_backend.new_session());
+    let factory = CodingChildRuntimeFactory::from_composition(CodingRuntimeComposition {
+        profile_builder,
+        provider,
+        model: ModelName::new("child-primary").expect("model"),
+        process_backend: host_backend,
+        parent_process_permissions: None,
+        parent_workspace_writable: true,
+        subagent_config: SubagentConfig::new(1, 1)
+            .expect("config")
+            .with_model_turn_bounds(1, 80)
+            .expect("bounds"),
+        role_catalog: SubagentRoleCatalog::builtin(),
+        automatic_compaction: CompactionConfig::disabled(),
+        max_parallel_tool_calls: None,
+        policy: CodingRuntimePolicy::try_new(Vec::new(), CodingPermissionPolicy::default())
+            .expect("policy"),
+    });
+
+    let task = SubagentTaskSpec::new("Edit and verify crate foo.", 4)
+        .expect("task")
+        .with_working_dir(Some(std::path::PathBuf::from("crates/foo")))
+        .expect("working_dir")
+        .with_read_scope(["."])
+        .expect("read_scope")
+        .with_write_scope(["crates/foo"])
+        .expect("write_scope");
+    let scope = ChildWorkspaceScope::from_task(&task);
+    let runtime = factory
+        .build_child(ChildRuntimeInput {
+            parent_session_id: SessionId::new("parent-wd").expect("parent"),
+            agent_id: None,
+            session_id: SessionId::new("child-wd").expect("child"),
+            session_store: None,
+            loaded_session: None,
+            task_anchor: TaskAnchor::new("Edit and verify crate foo.").expect("anchor"),
+            task,
+            allowed_tools: vec![
+                ToolName::new("read_file").expect("tool"),
+                ToolName::new("apply_patch").expect("tool"),
+                ToolName::new("run_process").expect("tool"),
+            ],
+            workspace_scope: scope,
+            depth: 1,
+            generation_config: GenerationConfig::default(),
+            parent_primary_model: None,
+            parent_generation_config: GenerationConfig::default(),
+            activity_hub: None,
+        })
+        .expect("child runtime builds with working_dir");
+
+    run_text_step(&runtime, "Run all three tools.").await;
+    for call_id in ["call-read", "call-patch", "call-proc"] {
+        let events = runtime
+            .execute_tool_call(
+                &merry_core::ToolCallId::new(call_id).expect("call id"),
+                merry_runtime::ToolExecutionContext::default(),
+            )
+            .await
+            .expect("tool executes");
+        assert!(
+            resolved_success(&events),
+            "tool {call_id} must succeed under working_dir: {events:?}"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(sub.join("src/lib.rs")).expect("patched file"),
+        "pub fn v() -> u32 { 2 }\n"
     );
 }

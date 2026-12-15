@@ -23,9 +23,8 @@ pub(crate) mod surface {
         ROOT_PROJECT_RULES_FILE, ResolvedSubagentRuntime, SubagentDefaultOverride,
         SubagentModelOverride, SubagentResolutionInput, SubagentRoleCatalog, SubagentRoleError,
         SubagentRoleOverlay, SubagentRoleSpec, SubagentWorkspaceAccess, WorkspaceToolLimits,
-        WorktreeError, WorktreeGcReport, WorktreeIsolationManager, cleanup_orphaned_worktrees,
-        cleanup_orphaned_worktrees_default, coding_agent, default_worktree_base_dir,
-        load_root_project_rules, load_workspace_prompt_file, resolve_subagent_runtime,
+        coding_agent, load_root_project_rules, load_workspace_prompt_file,
+        resolve_subagent_runtime,
     };
 }
 use merry_core::{

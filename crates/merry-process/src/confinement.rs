@@ -91,6 +91,11 @@ impl SandboxLaunch {
     }
 
     #[cfg(test)]
+    pub(crate) fn cwd(&self) -> &str {
+        &self.cwd
+    }
+
+    #[cfg(test)]
     pub(crate) fn read_only(&self) -> &[String] {
         &self.read_only
     }
@@ -155,21 +160,41 @@ pub fn probe_workspace_sandbox() -> Result<(), String> {
     }
 }
 
+pub(crate) struct SandboxWorkspace<'a> {
+    pub(crate) root: &'a Path,
+    pub(crate) default_working_dir: Option<&'a Path>,
+}
+
+#[cfg(test)]
+impl<'a> SandboxWorkspace<'a> {
+    pub(crate) const fn root(root: &'a Path) -> Self {
+        Self {
+            root,
+            default_working_dir: None,
+        }
+    }
+}
+
 pub(crate) fn prepare_launch(
     intent: &ProcessActionIntent,
-    cwd_root: &Path,
+    workspace: SandboxWorkspace<'_>,
     environment: &WorkspaceProcessEnvironment,
     network_allowed: bool,
     path_rules: &[PathAccessRule],
     required_rules: &[PathAccessRule],
     workspace_writable: bool,
 ) -> Result<SandboxLaunch, ProcessRunnerError> {
+    let cwd_root = workspace.root;
     let Some((program, args)) = intent.argv().split_first() else {
         return Err(ProcessRunnerError::infrastructure(
             "validated process argv was unexpectedly empty",
         ));
     };
-    let cwd = process_current_dir(Some(cwd_root), intent);
+    let default_cwd_base = match workspace.default_working_dir {
+        Some(rel) => cwd_root.join(rel),
+        None => cwd_root.to_path_buf(),
+    };
+    let cwd = process_current_dir(Some(&default_cwd_base), intent);
     let resolved_root = resolve_host_path(cwd_root);
     let resolved_cwd = resolve_host_path(&cwd);
     if resolved_cwd != resolved_root && !resolved_cwd.starts_with(&resolved_root) {

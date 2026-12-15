@@ -257,7 +257,7 @@ async fn finish_reserved_child_start(
     let mut state_guard = scheduler.state.lock().await;
     let mut terminal_activity = None;
     let mut terminal_notification = None;
-    let mut terminal_task = None;
+    let mut terminal_record = None;
     if let Some(agent) = state_guard.agents.get_mut(&start.agent_id)
         && !agent.status.is_terminal()
     {
@@ -265,7 +265,7 @@ async fn finish_reserved_child_start(
         agent.summary = summary.to_owned();
         agent.diagnostics = Some(diagnostics);
         terminal_activity = terminal_activity_for_agent(agent);
-        terminal_task = Some(agent.task.task().to_owned());
+        terminal_record = Some(super::events::PersistedSubagentRecord::from_managed(agent));
         terminal_notification = Some(agent.status_view());
     }
     pending.extend(reserve_queued_starts_locked(
@@ -273,23 +273,19 @@ async fn finish_reserved_child_start(
         scheduler.effective_max_threads(),
     ));
     drop(state_guard);
-    if let Some((task_id, phase, summary)) = terminal_activity {
+    if let Some((task_id, run_epoch, phase, summary)) = terminal_activity {
         publish_terminal_activity_snapshot(
             scheduler.attached_activity_hub(),
             start.agent_id.clone(),
             task_id,
+            run_epoch,
             phase,
             &summary,
         );
     }
-    if let Some(status) = terminal_notification {
+    if let (Some(status), Some(record)) = (terminal_notification, terminal_record) {
         let sink = scheduler.attached_event_sink();
-        super::events::emit_terminal_event_and_persist(
-            sink.as_ref(),
-            terminal_task.unwrap_or_else(|| start.task.task().to_owned()),
-            &status,
-        )
-        .await;
+        super::events::emit_terminal_event_and_persist(sink.as_ref(), record, &status).await;
         scheduler.enqueue_completion_notification(status).await;
     }
     scheduler.notify.notify_waiters();

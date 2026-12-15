@@ -13,13 +13,14 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 #[test]
-fn spawn_schema_exposes_roles_context_files_and_worktree() {
+fn spawn_schema_exposes_roles_context_files_and_working_dir() {
     let specs = subagent_tool_specs().expect("subagent tools build");
     let schema = serde_json::to_value(specs[0].input_schema()).expect("spawn schema serializes");
     assert!(schema.to_string().contains("context_files"));
     assert!(schema.to_string().contains("role"));
-    assert!(schema.to_string().contains("worktree_base"));
-    assert!(specs[0].description().contains("worktree"));
+    assert!(schema.to_string().contains("working_dir"));
+    assert!(!schema.to_string().contains("worktree_base"));
+    assert!(specs[0].description().contains("working_dir"));
 }
 
 #[test]

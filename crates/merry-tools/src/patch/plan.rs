@@ -23,7 +23,7 @@ use crate::{
     file::{decode_utf8, read_bounded},
     path::{
         NewWorkspacePath, ValidatedToolPath, open_file_for_read, resolve_existing_path,
-        resolve_new_file_path, validate_workspace_path_argument,
+        resolve_new_file_path,
     },
     state::{WorkspaceToolState, matches_any_scope_path},
 };
@@ -374,7 +374,8 @@ fn plan_apply_patch_file(
 ) -> Result<WorkspacePatchFilePlan, WorkspacePatchFilePlanError> {
     match file_patch.operation {
         WorkspacePatchOperation::Add { lines } => {
-            let relative = validate_workspace_path_argument(&file_patch.path, &state.root)
+            let relative = state
+                .validate_path_argument(&file_patch.path)
                 .map_err(WorkspacePatchFilePlanError::Path)?;
             let display = relative.display.clone();
             validate_patch_write_boundary(state, &relative).map_err(|error| {
@@ -451,7 +452,8 @@ fn resolve_existing_patch_path(
     requested: &str,
     is_cancelled: &dyn Fn() -> bool,
 ) -> Result<(ValidatedToolPath, PathBuf), WorkspacePatchFilePlanError> {
-    let relative = validate_workspace_path_argument(requested, &state.root)
+    let relative = state
+        .validate_path_argument(requested)
         .map_err(WorkspacePatchFilePlanError::Path)?;
     validate_patch_write_boundary(state, &relative).map_err(|error| {
         WorkspacePatchFilePlanError::Domain {
@@ -760,7 +762,7 @@ fn collect_patch_write_permission_requirement(
     let mut requested = Vec::new();
     let mut protected_target = false;
     for file_patch in files {
-        let Ok(relative) = validate_workspace_path_argument(&file_patch.path, &state.root) else {
+        let Ok(relative) = state.validate_path_argument(&file_patch.path) else {
             continue;
         };
         if validate_patch_write_boundary(state, &relative).is_err() {

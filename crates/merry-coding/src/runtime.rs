@@ -154,8 +154,23 @@ impl CodingRuntimePolicy {
         self
     }
 
-    pub(crate) fn apply_to(&self, mut builder: RuntimeBuilder) -> RuntimeBuilder {
+    pub(crate) fn apply_to(&self, builder: RuntimeBuilder) -> RuntimeBuilder {
+        self.apply_inner(builder, true)
+    }
+
+    pub(crate) fn apply_to_child(&self, builder: RuntimeBuilder) -> RuntimeBuilder {
+        self.apply_inner(builder, false)
+    }
+
+    fn apply_inner(
+        &self,
+        mut builder: RuntimeBuilder,
+        include_summary_memory: bool,
+    ) -> RuntimeBuilder {
         for role in &self.model_roles {
+            if !include_summary_memory && role.role() == RuntimeModelRole::SummaryMemory {
+                continue;
+            }
             builder = builder.model_provider_for_role_with_reasoning(
                 role.role(),
                 role.provider(),
@@ -778,7 +793,6 @@ impl CodingRuntimeBuilder {
                     automatic_compaction,
                     max_parallel_tool_calls,
                     policy: policy.clone(),
-                    worktree_manager: crate::WorktreeIsolationManager::new(),
                 };
                 let child_factory: Arc<dyn ChildRuntimeFactory> =
                     Arc::new(CodingChildRuntimeFactory::from_composition(composition));

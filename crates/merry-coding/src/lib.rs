@@ -16,7 +16,6 @@ mod search_tools;
 mod subagent_roles;
 mod workflow_commands;
 mod workspace;
-mod worktree;
 
 #[cfg(test)]
 mod tests;
@@ -41,10 +40,6 @@ pub use subagent_roles::{
     resolve_subagent_runtime,
 };
 pub use workflow_commands::CodingWorkflowCommand;
-pub use worktree::{
-    WorktreeError, WorktreeGcReport, WorktreeIsolationManager, cleanup_orphaned_worktrees,
-    cleanup_orphaned_worktrees_default, default_worktree_base_dir,
-};
 
 use merry_core::{CoreError, HostPathPolicy, ToolName};
 use merry_llm::ModelRetryPolicy;
@@ -287,6 +282,14 @@ impl CodingAgentProfileBuilder {
     #[must_use]
     pub fn root(mut self, root: impl Into<PathBuf>) -> Self {
         self.workspace = self.workspace.root(root);
+        self
+    }
+
+    /// Sets an optional workspace-relative subdirectory used as the default
+    /// working directory for relative tool paths without narrowing the root.
+    #[must_use]
+    pub fn default_working_dir(mut self, working_dir: impl Into<PathBuf>) -> Self {
+        self.workspace = self.workspace.default_working_dir(working_dir);
         self
     }
 

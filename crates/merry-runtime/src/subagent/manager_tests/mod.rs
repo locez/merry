@@ -347,6 +347,7 @@ fn apply_patch_tool_spec() -> ToolSpec {
     .expect("valid tool spec")
 }
 
+mod persistence;
 mod policy;
 mod results;
 mod scheduler;

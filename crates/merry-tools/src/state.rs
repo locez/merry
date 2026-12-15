@@ -22,6 +22,7 @@ use crate::{
 #[derive(Debug)]
 pub(crate) struct WorkspaceToolState {
     pub(crate) root: PathBuf,
+    pub(crate) default_working_dir: Option<Vec<String>>,
     pub(crate) readonly_resource_roots: Vec<PathBuf>,
     pub(crate) limits: WorkspaceToolLimits,
     pub(crate) read_scope: Option<Vec<String>>,
@@ -46,6 +47,11 @@ impl WorkspaceToolState {
         validate_limits(&config.limits)?;
 
         let root = canonical_root(config.root)?;
+        let default_working_dir = config
+            .default_working_dir
+            .map(|dir| validate_default_working_dir(&root, dir))
+            .transpose()?
+            .flatten();
         let mut readonly_resource_roots = Vec::with_capacity(config.readonly_resource_roots.len());
         for resource_root in config.readonly_resource_roots {
             if let Some(canonical) = canonical_optional_root(resource_root)?
@@ -98,6 +104,7 @@ impl WorkspaceToolState {
 
         Ok(Self {
             root,
+            default_working_dir,
             readonly_resource_roots,
             limits: config.limits,
             read_scope,
@@ -108,6 +115,17 @@ impl WorkspaceToolState {
             access_policy: config.access_policy,
             external_tree_policy: config.external_tree_policy,
         })
+    }
+
+    pub(crate) fn validate_path_argument(
+        &self,
+        raw_path: &str,
+    ) -> Result<ValidatedToolPath, crate::errors::PathValidationError> {
+        crate::path::validate_workspace_path_argument(
+            raw_path,
+            &self.root,
+            self.default_working_dir.as_deref(),
+        )
     }
 
     /// Returns whether `path` is denied for reads by Merry's host path policy.
@@ -403,6 +421,21 @@ fn canonical_root(root: PathBuf) -> Result<PathBuf, WorkspaceToolConfigError> {
     }
 
     Ok(canonical)
+}
+
+/// Validates an optional workspace-relative `default_working_dir` against the
+/// canonical workspace root via the shared `merry-core` validator.
+fn validate_default_working_dir(
+    canonical_root: &std::path::Path,
+    working_dir: PathBuf,
+) -> Result<Option<Vec<String>>, WorkspaceToolConfigError> {
+    merry_core::host_paths::validate_workspace_relative_working_dir(canonical_root, &working_dir)
+        .map_err(
+            |reason| WorkspaceToolConfigError::InvalidDefaultWorkingDir {
+                path: working_dir,
+                reason,
+            },
+        )
 }
 
 /// Canonicalizes an optional read-only resource root.

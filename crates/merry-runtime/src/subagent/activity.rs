@@ -65,15 +65,19 @@ impl SubagentActivityHub {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-            if state
-                .snapshots
-                .get(&snapshot.subagent_id)
-                .is_some_and(|previous| is_terminal_phase(previous.phase) && !is_terminal)
-            {
-                return;
+            let mut force_publish = is_terminal;
+            if let Some(previous) = state.snapshots.get(&snapshot.subagent_id) {
+                if snapshot.run_epoch < previous.run_epoch {
+                    return;
+                }
+                if snapshot.run_epoch > previous.run_epoch {
+                    force_publish = true;
+                } else if is_terminal_phase(previous.phase) && !is_terminal {
+                    return;
+                }
             }
 
-            let should_publish = is_terminal
+            let should_publish = force_publish
                 || state
                     .last_published_ms
                     .get(&subagent_id)
@@ -138,14 +142,16 @@ fn is_terminal_phase(phase: SubagentActivityPhase) -> bool {
 pub(crate) struct SubagentActivityReducer {
     subagent_id: SubagentId,
     task_id: SubagentTaskId,
+    run_epoch: u64,
     last_valid: Option<SubagentActivitySnapshot>,
 }
 
 impl SubagentActivityReducer {
-    pub(crate) fn new(subagent_id: SubagentId, task_id: SubagentTaskId) -> Self {
+    pub(crate) fn new(subagent_id: SubagentId, task_id: SubagentTaskId, run_epoch: u64) -> Self {
         Self {
             subagent_id,
             task_id,
+            run_epoch,
             last_valid: None,
         }
     }
@@ -239,6 +245,7 @@ impl SubagentActivityReducer {
         SubagentActivitySnapshot {
             subagent_id: self.subagent_id.clone(),
             task_id: self.task_id.clone(),
+            run_epoch: self.run_epoch,
             phase,
             summary: bounded_summary(summary),
             updated_at_ms,
@@ -288,18 +295,28 @@ mod tests {
         )
     }
 
-    fn snapshot(
+    fn snapshot_with_epoch(
         id: &str,
+        run_epoch: u64,
         phase: SubagentActivityPhase,
         updated_at_ms: u64,
     ) -> SubagentActivitySnapshot {
         SubagentActivitySnapshot {
             subagent_id: agent_id(id),
             task_id: task_id("task-1"),
+            run_epoch,
             phase,
             summary: "working".to_owned(),
             updated_at_ms,
         }
+    }
+
+    fn snapshot(
+        id: &str,
+        phase: SubagentActivityPhase,
+        updated_at_ms: u64,
+    ) -> SubagentActivitySnapshot {
+        snapshot_with_epoch(id, 1, phase, updated_at_ms)
     }
 
     fn tool_call(name: &str) -> PendingToolCall {
@@ -312,7 +329,7 @@ mod tests {
 
     #[test]
     fn reducer_maps_structured_events_and_ignores_assistant_text() {
-        let mut reducer = SubagentActivityReducer::new(agent_id("agent-1"), task_id("task-1"));
+        let mut reducer = SubagentActivityReducer::new(agent_id("agent-1"), task_id("task-1"), 1);
 
         let started = reducer
             .reduce(&RuntimeEvent::StepStarted { source: source() }, 10)
@@ -489,6 +506,72 @@ mod tests {
         drop(receiver);
         hub.publish(snapshot("agent-1", SubagentActivityPhase::Completed, 2));
 
+        assert_eq!(hub.current()[0].phase, SubagentActivityPhase::Completed);
+    }
+
+    #[test]
+    fn hub_advances_on_new_run_epoch_after_terminal_and_drops_stale_epoch() {
+        let hub = SubagentActivityHub::new();
+        let mut receiver = hub.subscribe();
+
+        hub.publish(snapshot_with_epoch(
+            "agent-1",
+            1,
+            SubagentActivityPhase::Starting,
+            100,
+        ));
+        let _ = receiver.borrow_and_update();
+        hub.publish(snapshot_with_epoch(
+            "agent-1",
+            1,
+            SubagentActivityPhase::Completed,
+            200,
+        ));
+        assert!(receiver.has_changed().expect("terminal published"));
+        let _ = receiver.borrow_and_update();
+
+        // Same epoch non-terminal after terminal stays ignored.
+        hub.publish(snapshot_with_epoch(
+            "agent-1",
+            1,
+            SubagentActivityPhase::Running,
+            210,
+        ));
+        assert_eq!(hub.current()[0].phase, SubagentActivityPhase::Completed);
+
+        // New wake epoch=2 immediately supersedes epoch=1 Completed even within coalesce window.
+        hub.publish(snapshot_with_epoch(
+            "agent-1",
+            2,
+            SubagentActivityPhase::Starting,
+            220,
+        ));
+        assert!(
+            receiver
+                .has_changed()
+                .expect("epoch 2 wake publishes immediately")
+        );
+        let snap = receiver.borrow_and_update().clone();
+        assert_eq!(snap[0].run_epoch, 2);
+        assert_eq!(snap[0].phase, SubagentActivityPhase::Starting);
+
+        // Stale late epoch=1 terminal event must be dropped.
+        hub.publish(snapshot_with_epoch(
+            "agent-1",
+            1,
+            SubagentActivityPhase::Failed,
+            999,
+        ));
+        assert_eq!(hub.current()[0].run_epoch, 2);
+        assert_eq!(hub.current()[0].phase, SubagentActivityPhase::Starting);
+
+        hub.publish(snapshot_with_epoch(
+            "agent-1",
+            2,
+            SubagentActivityPhase::Completed,
+            500,
+        ));
+        assert_eq!(hub.current()[0].run_epoch, 2);
         assert_eq!(hub.current()[0].phase, SubagentActivityPhase::Completed);
     }
 }

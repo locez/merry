@@ -61,31 +61,28 @@ async fn settle_child_terminal(
     activity_hub: Option<Arc<SubagentActivityHub>>,
     to_start: Vec<ReservedChildStart>,
 ) {
-    let (terminal_activity, terminal_task, terminal_notification) = scheduler
+    let (terminal_activity, terminal_record, terminal_notification) = scheduler
         .state
         .lock()
         .await
         .agents
         .get(agent_id)
         .map(|agent| {
+            let is_terminal = agent.status.is_terminal();
             (
                 terminal_activity_for_agent(agent),
-                Some(agent.task.task().to_owned()),
-                agent.status.is_terminal().then(|| agent.status_view()),
+                is_terminal
+                    .then(|| super::super::events::PersistedSubagentRecord::from_managed(agent)),
+                is_terminal.then(|| agent.status_view()),
             )
         })
         .unwrap_or((None, None, None));
-    if let Some((_task_id, phase, summary)) = terminal_activity {
+    if let Some((_task_id, _run_epoch, phase, summary)) = terminal_activity {
         publish_terminal_activity(activity_hub.as_deref(), reducer, phase, &summary);
     }
-    if let Some(status) = terminal_notification {
+    if let (Some(status), Some(record)) = (terminal_notification, terminal_record) {
         let sink = scheduler.attached_event_sink();
-        super::super::events::emit_terminal_event_and_persist(
-            sink.as_ref(),
-            terminal_task.unwrap_or_default(),
-            &status,
-        )
-        .await;
+        super::super::events::emit_terminal_event_and_persist(sink.as_ref(), record, &status).await;
         scheduler.enqueue_completion_notification(status).await;
     }
     scheduler.notify.notify_waiters();
@@ -107,13 +104,14 @@ pub(in crate::subagent) fn publish_terminal_activity_snapshot(
     hub: Option<Arc<SubagentActivityHub>>,
     agent_id: SubagentId,
     task_id: SubagentTaskId,
+    run_epoch: u64,
     phase: SubagentActivityPhase,
     summary: &str,
 ) {
     let Some(hub) = hub else {
         return;
     };
-    let mut reducer = SubagentActivityReducer::new(agent_id, task_id);
+    let mut reducer = SubagentActivityReducer::new(agent_id, task_id, run_epoch);
     publish_terminal_activity(Some(&hub), &mut reducer, phase, summary);
 }
 

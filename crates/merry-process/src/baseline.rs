@@ -13,9 +13,9 @@ use std::{
 /// subdirectories under `$XDG_CACHE_HOME` (default `~/.cache`).
 ///
 /// Merry never grants all of `$XDG_CACHE_HOME`, which may hold browser caches,
-/// unrelated CLI caches, or Merry's own worktree cache
-/// (`$XDG_CACHE_HOME/merry/worktrees`). Each subdirectory is granted only when
-/// it already exists on disk; Merry never pre-creates unused cache directories.
+/// unrelated CLI caches, or Merry's own private caches. Each subdirectory is
+/// granted only when it already exists on disk; Merry never pre-creates unused
+/// cache directories.
 const XDG_CACHE_DEV_SUBDIRS: &[&str] = &[
     // C / C++ / LLVM / Zig / Bazel
     "ccache",

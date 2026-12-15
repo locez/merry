@@ -105,7 +105,7 @@ impl PathEvaluation {
 /// Pre-resolved static path rule so hot-path evaluations never repeat
 /// `fs::canonicalize()` syscalls across multiple precedence passes.
 #[derive(Debug, Clone)]
-pub(crate) struct ResolvedPathRule {
+struct ResolvedPathRule {
     pub(crate) resolved: PathBuf,
     pub(crate) depth: usize,
     pub(crate) access: PathAccess,
@@ -296,7 +296,7 @@ impl WorkspaceAccessPolicy {
     #[must_use]
     pub fn is_protected_target(&self, path: &Path, requested: PathAccess) -> bool {
         let resolved = resolve_rule_path(path);
-        requires_built_in_product_review(&self.static_rules, &[], &resolved, requested)
+        requires_built_in_product_review(&self.static_rules, &resolved, requested)
     }
 
     /// Returns the blocking rule path when a directory grant is rejected by a
@@ -304,16 +304,15 @@ impl WorkspaceAccessPolicy {
     #[must_use]
     pub fn blocking_rule_path(&self, path: &Path, requested: PathAccess) -> Option<PathBuf> {
         let resolved = resolve_rule_path(path);
-        if let Some(rule_path) = effective_user_hard_deny_path(&self.static_rules, &[], &resolved) {
+        if let Some(rule_path) = effective_user_hard_deny_path(&self.static_rules, &resolved) {
             return Some(rule_path);
         }
-        if let Some(child_path) = covered_denied_descendant_path(&self.static_rules, &[], &resolved)
-        {
+        if let Some(child_path) = covered_denied_descendant_path(&self.static_rules, &resolved) {
             return Some(child_path);
         }
         if requested == PathAccess::ReadWrite
             && let Some(child_path) =
-                covered_protected_readonly_descendant_path(&self.static_rules, &[], &resolved)
+                covered_protected_readonly_descendant_path(&self.static_rules, &resolved)
         {
             return Some(child_path);
         }
@@ -337,19 +336,10 @@ impl WorkspaceAccessPolicy {
             return PathEvaluation::deny(PathDenialReason::InvalidAccess, git_metadata);
         }
 
-        let (effective_root, effective_writable, extra_rules) = match child {
-            Some(override_cfg) => (
-                override_cfg
-                    .workspace_root_canonical()
-                    .unwrap_or(&self.workspace_root_canonical),
-                self.workspace_writable && override_cfg.workspace_writable(),
-                override_cfg.extra_resolved_rules(),
-            ),
-            None => (
-                self.workspace_root_canonical.as_path(),
-                self.workspace_writable,
-                &[][..],
-            ),
+        let effective_root = self.workspace_root_canonical.as_path();
+        let effective_writable = match child {
+            Some(override_cfg) => self.workspace_writable && override_cfg.workspace_writable(),
+            None => self.workspace_writable,
         };
         let in_workspace = path_within(&resolved, effective_root);
 
@@ -357,7 +347,6 @@ impl WorkspaceAccessPolicy {
         //    review and runtime approvals.
         if let Some(reason) = user_hard_ceiling_reason(
             &self.static_rules,
-            extra_rules,
             &resolved,
             requested,
             in_workspace,
@@ -370,20 +359,15 @@ impl WorkspaceAccessPolicy {
         // 2. Directory grants (process sandbox) must not cover strictly nested
         //    denied, protected read-only, or read-only workspace paths.
         if check_descendants {
-            if covered_denied_descendant_path(&self.static_rules, extra_rules, &resolved).is_some()
-            {
+            if covered_denied_descendant_path(&self.static_rules, &resolved).is_some() {
                 return PathEvaluation::deny(
                     PathDenialReason::CoversDeniedDescendant,
                     git_metadata,
                 );
             }
             if requested == PathAccess::ReadWrite {
-                if covered_protected_readonly_descendant_path(
-                    &self.static_rules,
-                    extra_rules,
-                    &resolved,
-                )
-                .is_some()
+                if covered_protected_readonly_descendant_path(&self.static_rules, &resolved)
+                    .is_some()
                 {
                     return PathEvaluation::deny(
                         PathDenialReason::CoversProtectedReadOnlyDescendant,
@@ -409,7 +393,7 @@ impl WorkspaceAccessPolicy {
 
         // 4. Built-in Merry product protections (`ProductPrivate` credentials
         //    and `ProductReadOnly` writes) require explicit single-action review.
-        if requires_built_in_product_review(&self.static_rules, extra_rules, &resolved, requested) {
+        if requires_built_in_product_review(&self.static_rules, &resolved, requested) {
             let decision = if dynamic_rules_cover_path(once_grants.iter(), &resolved, requested) {
                 PathAccessDecision::Allow
             } else {
@@ -428,7 +412,7 @@ impl WorkspaceAccessPolicy {
             .map(ProcessSessionPermissionSnapshot::path_rules)
             .unwrap_or(&[]);
         if resolved_and_dynamic_rules_cover_path(
-            self.static_rules.iter().chain(extra_rules.iter()),
+            self.static_rules.iter(),
             once_grants.iter().chain(session_rules.iter()),
             &resolved,
             requested,
@@ -440,19 +424,9 @@ impl WorkspaceAccessPolicy {
     }
 }
 
-fn chained_rules<'a>(
-    base: &'a [ResolvedPathRule],
-    extra: &'a [ResolvedPathRule],
-) -> impl Iterator<Item = &'a ResolvedPathRule> + Clone {
-    base.iter().chain(extra.iter())
-}
-
-fn effective_user_hard_deny_path(
-    base: &[ResolvedPathRule],
-    extra: &[ResolvedPathRule],
-    resolved: &Path,
-) -> Option<PathBuf> {
-    chained_rules(base, extra)
+fn effective_user_hard_deny_path(rules: &[ResolvedPathRule], resolved: &Path) -> Option<PathBuf> {
+    rules
+        .iter()
         .filter(|entry| {
             entry.access == PathAccess::Deny && entry.source != PathAccessRuleSource::ProductPrivate
         })
@@ -462,20 +436,20 @@ fn effective_user_hard_deny_path(
 }
 
 fn user_hard_ceiling_reason(
-    base: &[ResolvedPathRule],
-    extra: &[ResolvedPathRule],
+    rules: &[ResolvedPathRule],
     resolved: &Path,
     requested: PathAccess,
     in_workspace: bool,
     workspace_writable: bool,
     workspace_depth: usize,
 ) -> Option<PathDenialReason> {
-    if effective_user_hard_deny_path(base, extra, resolved).is_some() {
+    if effective_user_hard_deny_path(rules, resolved).is_some() {
         return Some(PathDenialReason::UserHardDeny);
     }
 
     if requested == PathAccess::ReadWrite {
-        let deepest_trusted_ro_depth = chained_rules(base, extra)
+        let deepest_trusted_ro_depth = rules
+            .iter()
             .filter(|entry| {
                 entry.access == PathAccess::ReadOnly
                     && entry.source == PathAccessRuleSource::TrustedGlobalConfig
@@ -486,7 +460,7 @@ fn user_hard_ceiling_reason(
         if let Some(ro_depth) = deepest_trusted_ro_depth {
             let deeper_writable_workspace =
                 in_workspace && workspace_writable && workspace_depth > ro_depth;
-            let deeper_trusted_rw = chained_rules(base, extra).any(|entry| {
+            let deeper_trusted_rw = rules.iter().any(|entry| {
                 entry.access == PathAccess::ReadWrite
                     && entry.source == PathAccessRuleSource::TrustedGlobalConfig
                     && entry.depth > ro_depth
@@ -501,12 +475,9 @@ fn user_hard_ceiling_reason(
     None
 }
 
-fn covered_denied_descendant_path(
-    base: &[ResolvedPathRule],
-    extra: &[ResolvedPathRule],
-    resolved: &Path,
-) -> Option<PathBuf> {
-    chained_rules(base, extra)
+fn covered_denied_descendant_path(rules: &[ResolvedPathRule], resolved: &Path) -> Option<PathBuf> {
+    rules
+        .iter()
         .filter(|entry| entry.access == PathAccess::Deny)
         .find_map(|entry| {
             (entry.resolved != resolved && entry.resolved.starts_with(resolved))
@@ -528,13 +499,11 @@ fn trusted_global_rw_overrides_product_ro<'a>(
 }
 
 fn covered_protected_readonly_descendant_path(
-    base: &[ResolvedPathRule],
-    extra: &[ResolvedPathRule],
+    rules: &[ResolvedPathRule],
     resolved: &Path,
 ) -> Option<PathBuf> {
-    let rules = chained_rules(base, extra);
     rules
-        .clone()
+        .iter()
         .filter(|entry| {
             entry.access == PathAccess::ReadOnly
                 && entry.source == PathAccessRuleSource::ProductReadOnly
@@ -545,20 +514,18 @@ fn covered_protected_readonly_descendant_path(
                 return None;
             }
             let explicitly_writable =
-                trusted_global_rw_overrides_product_ro(rules.clone(), &entry.resolved, entry.depth);
+                trusted_global_rw_overrides_product_ro(rules.iter(), &entry.resolved, entry.depth);
             (!explicitly_writable).then(|| entry.resolved.clone())
         })
 }
 
 fn requires_built_in_product_review(
-    base: &[ResolvedPathRule],
-    extra: &[ResolvedPathRule],
+    rules: &[ResolvedPathRule],
     resolved: &Path,
     requested: PathAccess,
 ) -> bool {
-    let rules = chained_rules(base, extra);
     let deepest_private_depth = rules
-        .clone()
+        .iter()
         .filter(|entry| {
             entry.access == PathAccess::Deny
                 && entry.source == PathAccessRuleSource::ProductPrivate
@@ -568,7 +535,7 @@ fn requires_built_in_product_review(
         .max();
     if let Some(private_depth) = deepest_private_depth {
         let deeper_product_ro = requested == PathAccess::ReadOnly
-            && rules.clone().any(|entry| {
+            && rules.iter().any(|entry| {
                 entry.access == PathAccess::ReadOnly
                     && entry.source == PathAccessRuleSource::ProductReadOnly
                     && entry.depth > private_depth
@@ -581,7 +548,7 @@ fn requires_built_in_product_review(
 
     if requested == PathAccess::ReadWrite {
         let deepest_product_ro_depth = rules
-            .clone()
+            .iter()
             .filter(|entry| {
                 entry.access == PathAccess::ReadOnly
                     && entry.source == PathAccessRuleSource::ProductReadOnly
@@ -591,8 +558,8 @@ fn requires_built_in_product_review(
             .max();
         if let Some(ro_depth) = deepest_product_ro_depth {
             let writable_beats_ro =
-                trusted_global_rw_overrides_product_ro(rules.clone(), resolved, ro_depth)
-                    || rules.clone().any(|entry| {
+                trusted_global_rw_overrides_product_ro(rules.iter(), resolved, ro_depth)
+                    || rules.iter().any(|entry| {
                         entry.access == PathAccess::ReadWrite
                             && matches!(
                                 entry.source,
@@ -759,7 +726,7 @@ fn resolved_and_dynamic_rules_cover_path<'a>(
     best_match.is_some_and(|(_, access, _)| access.covers(requested))
 }
 
-pub(crate) fn resolve_rule_path(path: &Path) -> PathBuf {
+fn resolve_rule_path(path: &Path) -> PathBuf {
     resolve_path_with_existing_ancestor(&normalize_path_lexically(path))
 }
 

@@ -122,7 +122,7 @@ fn live_backend_tracks_read_only_workspace_isolates_host_children_and_supports_a
     let parent_session = backend.new_session();
     let live_handle = parent_session.live_policy_handle(&workspace, true);
     let child_session = backend
-        .new_session_with(ProcessSessionRequest::new().with_workspace_root(&workspace))
+        .new_session_with(ProcessSessionRequest::new())
         .expect("child session");
     let parent_perms = parent_session
         .session_permissions()
@@ -171,7 +171,7 @@ fn live_backend_tracks_read_only_workspace_isolates_host_children_and_supports_a
         child_snap.path_rules().is_empty()
             && child_snap.allowed_domains().is_empty()
             && child_snap.host_integrations().is_empty(),
-        "Host mode non-worktree child must not share parent's ProcessSessionPermissions"
+        "Host mode child must not share parent's ProcessSessionPermissions"
     );
 
     {
@@ -224,4 +224,120 @@ fn live_backend_tracks_read_only_workspace_isolates_host_children_and_supports_a
         ["docs.rs"],
         "unrelated domain grant must survive ssh_agent toggle"
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn default_working_dir_anchors_cwd_without_narrowing_workspace_root_and_rejects_escapes() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let workspace = temp.path().join("repo");
+    let sub = workspace.join("crates/foo");
+    std::fs::create_dir_all(&sub).expect("create subdir");
+    std::fs::write(workspace.join("root-marker.txt"), "at-root\n").expect("write root marker");
+    std::fs::write(sub.join("sub-marker.txt"), "at-sub\n").expect("write sub marker");
+
+    let backend = LocalProcessBackend::new(
+        &workspace,
+        ProcessBackendMode::Host,
+        ProcessBackendOptions::new(),
+    )
+    .expect("host backend");
+    let session = backend
+        .new_session_with(ProcessSessionRequest::new().with_default_working_dir("crates/foo"))
+        .expect("valid default_working_dir session");
+
+    let intent = merry_runtime::ProcessActionIntent::new(
+        vec!["sh".to_owned(), "-c".to_owned(), "pwd".to_owned()],
+        None,
+        merry_runtime::ProcessEnvPolicy::empty(),
+        None,
+        4096,
+        4096,
+    )
+    .expect("intent");
+    let output = session
+        .runner()
+        .run(intent, merry_runtime::ProcessRunnerContext::default())
+        .await
+        .expect("pwd runs");
+    let stdout = std::str::from_utf8(output.stdout_data()).expect("utf8 pwd stdout");
+    let observed_cwd = std::fs::canonicalize(stdout.trim()).expect("canonical pwd");
+    assert_eq!(
+        observed_cwd,
+        std::fs::canonicalize(&sub).expect("canonical subdir"),
+        "default_working_dir must anchor default cwd to crates/foo"
+    );
+
+    // Rejects traversal, absolute path, missing dir, file, and symlink escape.
+    for invalid in [
+        "..",
+        "../outside",
+        "/tmp",
+        "crates/missing",
+        "root-marker.txt",
+    ] {
+        assert!(
+            backend
+                .new_session_with(ProcessSessionRequest::new().with_default_working_dir(invalid))
+                .is_err(),
+            "invalid default_working_dir `{invalid}` must be rejected"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(&outside).expect("outside dir");
+        std::os::unix::fs::symlink(&outside, workspace.join("escape_link")).expect("symlink");
+        assert!(
+            backend
+                .new_session_with(
+                    ProcessSessionRequest::new().with_default_working_dir("escape_link")
+                )
+                .is_err(),
+            "symlink escape default_working_dir must be rejected"
+        );
+    }
+
+    #[cfg(all(feature = "sandbox", any(target_os = "linux", target_os = "macos")))]
+    {
+        let env = crate::WorkspaceProcessEnvironment::from_current_process()
+            .validate_for_workspace(&workspace)
+            .expect("validate sandbox env");
+        let intent = merry_runtime::ProcessActionIntent::new(
+            vec!["pwd".to_owned()],
+            None,
+            merry_runtime::ProcessEnvPolicy::empty(),
+            None,
+            4096,
+            4096,
+        )
+        .expect("intent");
+        let launch = crate::confinement::prepare_launch(
+            &intent,
+            crate::confinement::SandboxWorkspace {
+                root: &workspace,
+                default_working_dir: Some(std::path::Path::new("crates/foo")),
+            },
+            &env,
+            false,
+            &[],
+            &[],
+            true,
+        )
+        .expect("sandbox launch prepares");
+        assert_eq!(
+            std::fs::canonicalize(launch.cwd()).expect("canonical launch cwd"),
+            std::fs::canonicalize(&sub).expect("canonical sub"),
+            "sandbox launch cwd must anchor at default_working_dir"
+        );
+        let canonical_ws = std::fs::canonicalize(&workspace).expect("canonical ws");
+        assert!(
+            launch
+                .read_write()
+                .iter()
+                .any(|granted| std::fs::canonicalize(granted).ok().as_ref() == Some(&canonical_ws)),
+            "OS sandbox root grant must stay at full workspace_root, not narrow to default_working_dir: {:?}",
+            launch.read_write()
+        );
+    }
 }

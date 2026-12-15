@@ -31,6 +31,7 @@ fn subagent_activity_snapshot_round_trips_as_json() {
     let snapshot = SubagentActivitySnapshot {
         subagent_id: SubagentId::new("subagent-1").expect("valid subagent id"),
         task_id: SubagentTaskId::new("task-1").expect("valid task id"),
+        run_epoch: 2,
         phase: SubagentActivityPhase::Running,
         summary: "Reading protocol tests".to_owned(),
         updated_at_ms: 1_725_000_000_000,
@@ -41,12 +42,27 @@ fn subagent_activity_snapshot_round_trips_as_json() {
         json!({
             "subagent_id": "subagent-1",
             "task_id": "task-1",
+            "run_epoch": 2_u64,
             "phase": "running",
             "summary": "Reading protocol tests",
             "updated_at_ms": 1_725_000_000_000_u64
         })
     );
     assert_json_round_trip(&snapshot);
+}
+
+#[test]
+fn subagent_activity_snapshot_defaults_missing_run_epoch_to_zero() {
+    let legacy: SubagentActivitySnapshot = serde_json::from_value(json!({
+        "subagent_id": "subagent-1",
+        "task_id": "task-1",
+        "phase": "running",
+        "summary": "Legacy payload without run_epoch",
+        "updated_at_ms": 1_725_000_000_000_u64
+    }))
+    .expect("legacy payload without run_epoch must deserialize");
+    assert_eq!(legacy.run_epoch, 0);
+    assert_eq!(legacy.phase, SubagentActivityPhase::Running);
 }
 
 #[test]

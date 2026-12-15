@@ -1,5 +1,5 @@
 use super::handoff::{ContextFileRef, MAX_CONTEXT_FILE_REFS};
-use super::protocol::{SubagentWorkspaceMode, SubagentWorktreeBase};
+use super::protocol::SubagentPersistencePolicy;
 use merry_core::ToolName;
 use merry_llm::ReasoningEffort;
 use std::{
@@ -342,8 +342,8 @@ pub struct SubagentTaskSpec {
     context_files: Vec<ContextFileRef>,
     expected_output: Option<String>,
     reasoning_effort: Option<ReasoningEffort>,
-    workspace_mode: SubagentWorkspaceMode,
-    worktree_base: SubagentWorktreeBase,
+    working_dir: Option<PathBuf>,
+    persistence: SubagentPersistencePolicy,
 }
 
 pub(crate) fn validate_task_max_model_turns(
@@ -390,8 +390,8 @@ impl SubagentTaskSpec {
             context_files: Vec::new(),
             expected_output: None,
             reasoning_effort: None,
-            workspace_mode: SubagentWorkspaceMode::Shared,
-            worktree_base: SubagentWorktreeBase::WorkingTree,
+            working_dir: None,
+            persistence: SubagentPersistencePolicy::InheritParent,
         })
     }
 
@@ -522,16 +522,16 @@ impl SubagentTaskSpec {
         self.reasoning_effort.as_ref()
     }
 
-    /// Returns the requested filesystem isolation mode (`shared` or `worktree`).
+    /// Returns the optional workspace-relative default working directory for this child.
     #[must_use]
-    pub const fn workspace_mode(&self) -> SubagentWorkspaceMode {
-        self.workspace_mode
+    pub fn working_dir(&self) -> Option<&Path> {
+        self.working_dir.as_deref()
     }
 
-    /// Returns the requested snapshot base when `workspace_mode` is `worktree`.
+    /// Returns the child session persistence policy.
     #[must_use]
-    pub const fn worktree_base(&self) -> SubagentWorktreeBase {
-        self.worktree_base
+    pub const fn persistence(&self) -> SubagentPersistencePolicy {
+        self.persistence
     }
 
     /// Replaces the child's allowed tool list.
@@ -647,17 +647,26 @@ impl SubagentTaskSpec {
         self
     }
 
-    /// Sets the child's filesystem isolation mode (`shared` or `worktree`).
-    #[must_use]
-    pub const fn with_workspace_mode(mut self, workspace_mode: SubagentWorkspaceMode) -> Self {
-        self.workspace_mode = workspace_mode;
-        self
+    /// Sets the optional workspace-relative default working directory after lexical validation.
+    pub fn with_working_dir(mut self, working_dir: Option<PathBuf>) -> Result<Self, SubagentError> {
+        self.working_dir = match working_dir {
+            Some(path) => {
+                let validated = validate_scope_path(path)?;
+                if validated == Path::new(".") {
+                    None
+                } else {
+                    Some(validated)
+                }
+            }
+            None => None,
+        };
+        Ok(self)
     }
 
-    /// Sets the worktree snapshot base (`working_tree` or `head`).
+    /// Sets the child session persistence policy (`inherit_parent` or `ephemeral`).
     #[must_use]
-    pub const fn with_worktree_base(mut self, worktree_base: SubagentWorktreeBase) -> Self {
-        self.worktree_base = worktree_base;
+    pub const fn with_persistence(mut self, persistence: SubagentPersistencePolicy) -> Self {
+        self.persistence = persistence;
         self
     }
 }
@@ -693,19 +702,10 @@ pub(super) fn validate_scope_path(path: PathBuf) -> Result<PathBuf, SubagentErro
     Ok(path)
 }
 
-/// Rejects child batches where two shared-workspace write scopes overlap.
-///
-/// Tasks running in isolated `worktree` mode operate in distinct physical
-/// directories and do not conflict with shared or sibling worktree writers.
+/// Rejects child batches where two tasks have overlapping write scopes.
 pub fn validate_no_write_scope_conflicts(tasks: &[SubagentTaskSpec]) -> Result<(), SubagentError> {
     for (first_index, first) in tasks.iter().enumerate() {
-        if first.workspace_mode() != SubagentWorkspaceMode::Shared {
-            continue;
-        }
         for (second_offset, second) in tasks[first_index + 1..].iter().enumerate() {
-            if second.workspace_mode() != SubagentWorkspaceMode::Shared {
-                continue;
-            }
             let second_index = first_index + 1 + second_offset;
             for first_path in first.write_scope() {
                 for second_path in second.write_scope() {

@@ -44,7 +44,7 @@ pub(super) fn subagent_tool_specs_with_bounds_and_roles(
          {roles_clause} \
          {CHILD_MODEL_TURN_GUIDANCE} Configured child model-turn range: {min_model_turns}..={max_model_turns}. \
          Keep `tasks[].task` focused on the objective and ruled-out paths; declare path boundaries in `read_scope`, `write_scope`, and `forbidden_paths`. \
-         Set `tasks[].workspace` to `worktree` when a child needs an isolated detached Git worktree (for parallel edits or speculative changes; `worktree_base` defaults to `working_tree`). \
+         Set `tasks[].working_dir` to an existing workspace-relative subdirectory (for example a crate directory or `.merry/worktrees/<name>`) to anchor the child's default `cwd` and relative paths without narrowing the workspace sandbox root; when `write_scope` is omitted, `working_dir` becomes the default write scope. \
          In `tasks[].allowed_tools`, copy exact registered Merry tool names without provider namespace prefixes: use `run_process`, never `functions.run_process`."
     );
     let spawn_spec =

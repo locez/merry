@@ -375,19 +375,17 @@ impl ProcessSession {
 /// Request options for deriving a scoped [`ProcessSession`] from a [`ProcessBackend`].
 #[derive(Debug, Clone)]
 pub struct ProcessSessionRequest {
-    pub(crate) workspace_root: Option<PathBuf>,
+    pub(crate) default_working_dir: Option<PathBuf>,
     pub(crate) workspace_writable: bool,
     pub(crate) inherited_permissions: Option<ProcessSessionPermissionView>,
-    pub(crate) extra_path_rules: Vec<PathAccessRule>,
 }
 
 impl Default for ProcessSessionRequest {
     fn default() -> Self {
         Self {
-            workspace_root: None,
+            default_working_dir: None,
             workspace_writable: true,
             inherited_permissions: None,
-            extra_path_rules: Vec::new(),
         }
     }
 }
@@ -400,11 +398,12 @@ impl ProcessSessionRequest {
         Self::default()
     }
 
-    /// Overrides the workspace root directory for the new session (for example,
-    /// an isolated git worktree).
+    /// Sets an optional workspace-relative subdirectory used as the default
+    /// working directory for process actions without narrowing the OS sandbox
+    /// workspace root.
     #[must_use]
-    pub fn with_workspace_root(mut self, workspace_root: impl Into<PathBuf>) -> Self {
-        self.workspace_root = Some(workspace_root.into());
+    pub fn with_default_working_dir(mut self, working_dir: impl Into<PathBuf>) -> Self {
+        self.default_working_dir = Some(working_dir.into());
         self
     }
 
@@ -434,20 +433,10 @@ impl ProcessSessionRequest {
         self
     }
 
-    /// Appends additional filesystem rules for the new session.
+    /// Returns the optional workspace-relative default working directory.
     #[must_use]
-    pub fn with_extra_path_rules(
-        mut self,
-        rules: impl IntoIterator<Item = PathAccessRule>,
-    ) -> Self {
-        self.extra_path_rules = rules.into_iter().collect();
-        self
-    }
-
-    /// Returns the optional workspace root override.
-    #[must_use]
-    pub fn workspace_root(&self) -> Option<&Path> {
-        self.workspace_root.as_deref()
+    pub fn default_working_dir(&self) -> Option<&Path> {
+        self.default_working_dir.as_deref()
     }
 
     /// Returns whether the caller requested workspace writability.
@@ -460,12 +449,6 @@ impl ProcessSessionRequest {
     #[must_use]
     pub fn inherited_permissions(&self) -> Option<&ProcessSessionPermissionView> {
         self.inherited_permissions.as_ref()
-    }
-
-    /// Returns any extra filesystem access rules attached to this request.
-    #[must_use]
-    pub fn extra_path_rules(&self) -> &[PathAccessRule] {
-        &self.extra_path_rules
     }
 }
 

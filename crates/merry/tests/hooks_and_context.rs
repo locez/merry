@@ -631,3 +631,98 @@ async fn facade_run_with_ephemeral_context_and_wire_codec_validation() {
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].turn_volatile_input().len(), 1);
 }
+
+#[cfg(all(
+    feature = "sandbox",
+    feature = "bash-ast",
+    any(target_os = "linux", target_os = "macos")
+))]
+#[test]
+fn process_factory_infers_shell_paths_relative_to_default_working_dir() {
+    use merry_process::{
+        LocalProcessBackend, ProcessBackend, ProcessBackendMode, ProcessBackendOptions,
+        ProcessSessionRequest,
+    };
+    use merry_runtime::{PathAccess, ProcessActionIntent, ProcessEnvPolicy};
+
+    let fixture_root = [
+        std::env::var_os("XDG_RUNTIME_DIR"),
+        std::env::var_os("HOME"),
+    ]
+    .into_iter()
+    .flatten()
+    .map(std::path::PathBuf::from)
+    .find(|p| p.is_dir() && !p.starts_with("/tmp") && !p.starts_with("/var/tmp"))
+    .expect("non-tmp fixture root");
+    let temp = tempfile::tempdir_in(fixture_root).expect("fixture tempdir");
+    let root = std::fs::canonicalize(temp.path()).expect("canonical root");
+    let workspace = root.join("workspace");
+    let foo_dir = workspace.join("crates/foo");
+    let bar_dir = workspace.join("crates/bar");
+    let outside_dir = root.join("outside");
+    let outside_secret = outside_dir.join("secret.txt");
+    for dir in [&foo_dir, &bar_dir, &outside_dir] {
+        std::fs::create_dir_all(dir).expect("create fixture dir");
+    }
+    std::fs::write(bar_dir.join("lib.rs"), "pub fn ok() {}\n").expect("seed sibling");
+    std::fs::write(&outside_secret, "top-secret\n").expect("seed outside secret");
+
+    let backend = LocalProcessBackend::new(
+        &workspace,
+        ProcessBackendMode::Isolated,
+        ProcessBackendOptions::new(),
+    )
+    .expect("isolated process backend");
+    let session = backend
+        .new_session_with(ProcessSessionRequest::new().with_default_working_dir("crates/foo"))
+        .expect("scoped process session");
+    let factory = session.permissioned_factory();
+
+    let in_ws_intent = ProcessActionIntent::new(
+        vec![
+            "bash".to_owned(),
+            "-lc".to_owned(),
+            "cat ../bar/lib.rs".to_owned(),
+        ],
+        None,
+        ProcessEnvPolicy::empty(),
+        None,
+        4096,
+        4096,
+    )
+    .expect("in-workspace intent");
+    let in_ws_caps = factory
+        .infer_missing_path_capabilities(&in_ws_intent)
+        .expect("infer in-workspace paths");
+    assert!(
+        in_ws_caps.is_empty(),
+        "cat ../bar/lib.rs from crates/foo stays inside workspace: {in_ws_caps:?}"
+    );
+
+    let escape_intent = ProcessActionIntent::new(
+        vec![
+            "bash".to_owned(),
+            "-lc".to_owned(),
+            "cat ../../../outside/secret.txt".to_owned(),
+        ],
+        None,
+        ProcessEnvPolicy::empty(),
+        None,
+        4096,
+        4096,
+    )
+    .expect("escape intent");
+    let escape_caps = factory
+        .infer_missing_path_capabilities(&escape_intent)
+        .expect("infer external path");
+    assert_eq!(
+        escape_caps
+            .iter()
+            .map(|cap| (cap.path(), cap.access()))
+            .collect::<Vec<_>>(),
+        vec![(
+            outside_secret.to_str().expect("utf8 path"),
+            PathAccess::ReadOnly
+        )]
+    );
+}

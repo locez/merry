@@ -14,9 +14,10 @@ use merry_runtime::{
 };
 #[cfg(all(feature = "sandbox", any(target_os = "linux", target_os = "macos")))]
 use merry_runtime::{HostIntegration, PathAccessRule};
-#[cfg(all(feature = "sandbox", any(target_os = "linux", target_os = "macos")))]
-use std::path::Path;
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 /// Current local host-process backend.
 ///
@@ -152,23 +153,27 @@ impl LocalProcessBackend {
         Ok(Self {
             new_session: Arc::new(move || default_session.clone()),
             new_session_with: Arc::new(move |request| {
-                let effective_root = request
-                    .workspace_root
-                    .unwrap_or_else(|| workspace_root.clone());
+                let default_working_dir = request
+                    .default_working_dir
+                    .as_deref()
+                    .map(|dir| validate_default_working_dir(&workspace_root, dir))
+                    .transpose()?
+                    .flatten();
+                let default_cwd_root = match default_working_dir.as_ref() {
+                    Some(rel) => workspace_root.join(rel),
+                    None => workspace_root.clone(),
+                };
                 let runner = Arc::new(
-                    TokioProcessRunner::new_at_workspace_root(effective_root.clone())
+                    TokioProcessRunner::new_at_workspace_root(default_cwd_root)
                         .with_env_isolation(env_isolation.clone())?
                         .with_environment_overrides(environment_overrides.clone())?,
                 );
-                let mut combined_rules = path_rules.clone();
-                combined_rules.extend(request.extra_path_rules);
-                let child_private_paths =
-                    merry_runtime::extract_product_private_paths(&combined_rules);
+                let child_private_paths = merry_runtime::extract_product_private_paths(&path_rules);
                 let permissioned_factory = Arc::new(
                     UnrestrictedPermissionedProcessRunnerFactory::new(
                         Arc::clone(&runner) as Arc<dyn ProcessRunner>
                     )
-                    .with_product_private_paths(effective_root, child_private_paths),
+                    .with_product_private_paths(workspace_root.clone(), child_private_paths),
                 );
                 let child_permissions = match request.inherited_permissions.as_ref() {
                     Some(view) => ProcessSessionPermissions::from_inherited_view(view)?,
@@ -181,7 +186,7 @@ impl LocalProcessBackend {
                 )
                 .with_session_permissions(child_permissions)
                 .with_access_policy_inputs(
-                    combined_rules,
+                    path_rules.clone(),
                     workspace_writable && request.workspace_writable,
                 )
                 .with_network_policy_inputs(
@@ -278,6 +283,7 @@ impl LocalProcessBackend {
             new_session: Arc::new(move || {
                 Self::sandboxed_session(SandboxedSessionParts {
                     workspace_root: &child_workspace_root,
+                    default_working_dir: None,
                     environment: &child_environment,
                     path_rules: &child_path_rules,
                     network_policy,
@@ -290,10 +296,12 @@ impl LocalProcessBackend {
                 })
             }),
             new_session_with: Arc::new(move |request| {
-                let target_root = request
-                    .workspace_root
+                let default_working_dir = request
+                    .default_working_dir
                     .as_deref()
-                    .unwrap_or(&scoped_workspace_root);
+                    .map(|dir| validate_default_working_dir(&scoped_workspace_root, dir))
+                    .transpose()?
+                    .flatten();
                 // Intersection: a scoped session can narrow a writable backend
                 // to read-only, never widen a read-only backend to writable.
                 let effective_writable = workspace_writable && request.workspace_writable;
@@ -301,31 +309,11 @@ impl LocalProcessBackend {
                     Some(view) => ProcessSessionPermissions::from_inherited_view(view)?,
                     None => ProcessSessionPermissions::new(),
                 };
-                let mut combined_rules =
-                    Vec::with_capacity(scoped_path_rules.len() + request.extra_path_rules.len());
-                combined_rules.extend(scoped_path_rules.iter().cloned());
-                combined_rules.extend(request.extra_path_rules);
-                let validated_env = if request.workspace_root.is_some() {
-                    scoped_environment
-                        .clone()
-                        .validate_for_workspace(target_root)?
-                } else {
-                    scoped_environment.clone()
-                };
-                if request.workspace_root.is_some() || !combined_rules.is_empty() {
-                    let mut rules_runner =
-                        WorkspaceProcessRunner::new_at_workspace_root(target_root)
-                            .with_environment(validated_env.clone())
-                            .with_path_rules(combined_rules.iter().cloned());
-                    if !effective_writable {
-                        rules_runner = rules_runner.read_only_workspace();
-                    }
-                    rules_runner.ensure_sandbox_rules()?;
-                }
                 Ok(Self::sandboxed_session(SandboxedSessionParts {
-                    workspace_root: target_root,
-                    environment: &validated_env,
-                    path_rules: &combined_rules,
+                    workspace_root: &scoped_workspace_root,
+                    default_working_dir: default_working_dir.as_deref(),
+                    environment: &scoped_environment,
+                    path_rules: &scoped_path_rules,
                     network_policy,
                     allowed_domains: &allowed_domains,
                     browser_allow_local,
@@ -341,6 +329,7 @@ impl LocalProcessBackend {
     fn sandboxed_session(parts: SandboxedSessionParts<'_>) -> ProcessSession {
         let SandboxedSessionParts {
             workspace_root,
+            default_working_dir,
             environment,
             path_rules,
             network_policy,
@@ -352,11 +341,13 @@ impl LocalProcessBackend {
             background,
         } = parts;
         let mut runner = WorkspaceProcessRunner::new_at_workspace_root(workspace_root)
+            .with_default_working_dir(default_working_dir.map(Path::to_path_buf))
             .with_environment(environment.clone())
             .with_path_rules(path_rules.iter().cloned())
             .with_background(background.clone());
         let mut permissioned_factory =
             WorkspaceProcessRunnerFactory::new_at_workspace_root(workspace_root)
+                .with_default_working_dir(default_working_dir.map(Path::to_path_buf))
                 .with_environment(environment.clone())
                 .with_path_rules(path_rules.iter().cloned())
                 .with_network_policy(network_policy)
@@ -405,6 +396,7 @@ struct SandboxedBackendParts {
 #[cfg(all(feature = "sandbox", any(target_os = "linux", target_os = "macos")))]
 struct SandboxedSessionParts<'a> {
     workspace_root: &'a Path,
+    default_working_dir: Option<&'a Path>,
     environment: &'a WorkspaceProcessEnvironment,
     path_rules: &'a [PathAccessRule],
     network_policy: CapabilityPolicy,
@@ -702,15 +694,8 @@ impl ProcessBackend for LiveProcessBackend {
         &self,
         request: ProcessSessionRequest,
     ) -> Result<ProcessSession, ProcessBackendError> {
-        let mut child_override =
+        let child_override =
             merry_runtime::ChildWorkspacePolicyOverride::new(request.workspace_writable);
-        if let Some(root) = request.workspace_root.as_ref() {
-            child_override = child_override.with_workspace_root(root);
-        }
-        if !request.extra_path_rules.is_empty() {
-            child_override =
-                child_override.with_extra_path_rules(request.extra_path_rules.iter().cloned());
-        }
         let mut session = self
             .state
             .read()
@@ -725,6 +710,35 @@ impl ProcessBackend for LiveProcessBackend {
         }
         Ok(session)
     }
+}
+
+/// Validates an optional workspace-relative `default_working_dir` against
+/// `workspace_root`, rejecting absolute paths, parent traversal, missing
+/// directories, non-directories, and symlinks or symlink escapes.
+///
+/// Returns `Ok(None)` for `"."` (workspace root itself) and `Ok(Some(rel))`
+/// for a validated relative subdirectory.
+fn validate_default_working_dir(
+    workspace_root: &Path,
+    working_dir: &Path,
+) -> Result<Option<PathBuf>, ProcessBackendError> {
+    let canonical_root = std::fs::canonicalize(workspace_root).map_err(|error| {
+        ProcessBackendError::from(merry_runtime::ProcessRunnerError::infrastructure(format!(
+            "failed to canonicalize workspace root `{}`: {error}",
+            workspace_root.display()
+        )))
+    })?;
+    let components = merry_core::host_paths::validate_workspace_relative_working_dir(
+        &canonical_root,
+        working_dir,
+    )
+    .map_err(|reason| {
+        ProcessBackendError::from(merry_runtime::ProcessRunnerError::infrastructure(format!(
+            "invalid default_working_dir `{}`: {reason}",
+            working_dir.display()
+        )))
+    })?;
+    Ok(components.map(|parts| parts.into_iter().collect()))
 }
 
 /// Permissioned runner factory for the explicit unrestricted host backend.

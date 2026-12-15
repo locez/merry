@@ -6,25 +6,24 @@
 
 use super::manager::{
     ManagedSubagent, SUBAGENT_EVENT_CHANNEL_CAPACITY, SubagentInspectSession, SubagentManager,
-    SubagentManagerState,
 };
 use super::protocol::{
-    SubagentResultView, SubagentStatusLabel, SubagentStatusView, SubagentWorkspaceMode,
-    SubagentWorktreeView,
+    SubagentPersistencePolicy, SubagentResultView, SubagentStatusLabel, SubagentStatusView,
 };
-use super::scope::{ChildWorkspaceFinalization, ChildWorkspaceLifecycle};
 use super::spec::SubagentTaskSpec;
 use crate::{
-    FileSessionStore, LoadedSession, Runtime, SessionTranscriptItem, TaskAnchor,
+    FileSessionStore, LoadedSession, Runtime, RuntimeError, SessionTranscriptItem, TaskAnchor,
     session::SessionState, trajectory::RuntimeObservability,
 };
 use merry_core::{
     ErrorInfo, ModelUsage, RuntimeJournalEvent, RuntimeJournalPayload, SessionId, SubagentId,
-    SubagentStatus, SubagentTaskId,
+    SubagentStatus, SubagentTaskId, ToolName,
 };
+use merry_llm::ReasoningEffort;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::VecDeque,
+    path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
@@ -65,28 +64,87 @@ pub(crate) struct PersistedSubagentRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) usage: Option<ModelUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) worktree: Option<SubagentWorktreeView>,
+    pub(crate) max_model_turns: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) allowed_tools: Option<Vec<ToolName>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) read_scope: Option<Vec<PathBuf>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) write_scope: Option<Vec<PathBuf>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) forbidden_paths: Option<Vec<PathBuf>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) working_dir: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) max_total_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) reasoning_effort: Option<ReasoningEffort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) persistence: Option<SubagentPersistencePolicy>,
+    // TODO(0.3): drop after 0.1.x journal compatibility window
+    #[serde(
+        default,
+        rename = "worktree",
+        skip_serializing,
+        deserialize_with = "deserialize_legacy_worktree_present"
+    )]
+    pub(crate) legacy_worktree: bool,
+}
+
+fn deserialize_legacy_worktree_present<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<serde::de::IgnoredAny>::deserialize(deserializer)?.is_some())
 }
 
 impl PersistedSubagentRecord {
-    pub(crate) fn from_status_view(task: String, view: &SubagentStatusView) -> Self {
+    pub(super) fn from_managed(agent: &ManagedSubagent) -> Self {
+        let view = agent.status_view();
         Self {
-            agent_id: view.agent_id.clone(),
-            task_id: view.task_id.clone(),
-            task,
-            display_name: view.display_name.clone(),
-            role: view.role.clone(),
-            status: view.status.clone(),
-            summary: view.summary.clone(),
-            conclusion: view.result.as_ref().map(|res| res.conclusion.clone()),
-            output_paths: view.output_paths.clone(),
-            changed_paths: view.changed_paths.clone(),
-            diagnostic: view.diagnostics.clone(),
+            agent_id: view.agent_id,
+            task_id: view.task_id,
+            task: agent.task.task().to_owned(),
+            display_name: view.display_name,
+            role: view.role,
+            status: view.status,
+            summary: view.summary,
+            conclusion: view.result.map(|res| res.conclusion),
+            output_paths: view.output_paths,
+            changed_paths: view.changed_paths,
+            diagnostic: view.diagnostics,
             turns_used: view.turns_used,
             tool_calls: view.tool_calls,
             elapsed_ms: view.elapsed_ms,
             usage: view.usage,
-            worktree: view.worktree.clone(),
+            max_model_turns: agent
+                .task
+                .max_model_turns_is_explicit()
+                .then(|| agent.task.max_model_turns()),
+            allowed_tools: agent
+                .task
+                .allowed_tools_are_explicit()
+                .then(|| agent.task.allowed_tools().to_vec()),
+            read_scope: agent
+                .task
+                .read_scope_is_explicit()
+                .then(|| agent.task.read_scope().to_vec()),
+            write_scope: agent
+                .task
+                .write_scope_is_explicit()
+                .then(|| agent.task.write_scope().to_vec()),
+            forbidden_paths: agent
+                .task
+                .forbidden_paths_are_explicit()
+                .then(|| agent.task.forbidden_paths().to_vec()),
+            working_dir: agent.task.working_dir().map(Path::to_path_buf),
+            timeout_secs: agent.task.timeout_secs(),
+            max_total_tokens: agent.task.max_total_tokens(),
+            reasoning_effort: agent.task.reasoning_effort().cloned(),
+            persistence: Some(agent.task.persistence()),
+            legacy_worktree: false,
         }
     }
 }
@@ -241,7 +299,7 @@ pub(crate) fn usage_delta(previous: Option<ModelUsage>, current: ModelUsage) -> 
 /// corresponding terminal `RuntimeJournalPayload::Subagent*` event.
 pub(crate) async fn emit_terminal_event_and_persist(
     sink: Option<&SubagentEventSink>,
-    task: String,
+    record: PersistedSubagentRecord,
     view: &SubagentStatusView,
 ) {
     let Some(sink) = sink else {
@@ -286,98 +344,13 @@ pub(crate) async fn emit_terminal_event_and_persist(
         }
     };
     sink.emit_journal_payload(payload).await;
-    sink.upsert_persisted_subagent(PersistedSubagentRecord::from_status_view(task, view))
-        .await;
+    sink.upsert_persisted_subagent(record).await;
 }
 
 /// Timeout for flushing a child's durable session journal during teardown.
 const CHILD_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 /// Timeout for folding subagent token usage into the parent session during teardown.
 const CHILD_USAGE_ROLLUP_TIMEOUT: Duration = Duration::from_secs(2);
-/// Timeout for collecting isolated worktree diffs and running fail-toward-keep cleanup.
-const CHILD_WORKSPACE_FINALIZE_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// Runs an isolated child workspace finalization hook on a blocking worker thread
-/// with a bounded timeout, failing toward keeping the workspace on timeout/panic.
-pub(super) async fn finalize_child_workspace(
-    hook: Option<Arc<dyn ChildWorkspaceLifecycle>>,
-    allow_cleanup: bool,
-) -> Option<ChildWorkspaceFinalization> {
-    let hook = hook?;
-    let task = tokio::task::spawn_blocking(move || hook.finalize(allow_cleanup));
-    match tokio::time::timeout(CHILD_WORKSPACE_FINALIZE_TIMEOUT, task).await {
-        Ok(Ok(finalization)) => Some(finalization),
-        Ok(Err(error)) => {
-            tracing::warn!(
-                error = %error,
-                "child workspace finalization task panicked; failing toward keeping workspace"
-            );
-            None
-        }
-        Err(_) => {
-            tracing::warn!(
-                timeout_secs = CHILD_WORKSPACE_FINALIZE_TIMEOUT.as_secs(),
-                "child workspace finalization timed out; failing toward keeping workspace"
-            );
-            None
-        }
-    }
-}
-
-/// Merges a finalized isolated workspace result into one [`ManagedSubagent`] in place.
-pub(super) fn apply_workspace_finalization(
-    agent: &mut ManagedSubagent,
-    finalization: Option<ChildWorkspaceFinalization>,
-) {
-    let Some(finalization) = finalization else {
-        return;
-    };
-    if !finalization.changed_paths.is_empty() {
-        let mut merged = agent
-            .changed_paths
-            .iter()
-            .cloned()
-            .collect::<BTreeSet<String>>();
-        merged.extend(finalization.changed_paths);
-        agent.changed_paths = merged.into_iter().collect();
-    }
-    let removed = finalization
-        .worktree
-        .as_ref()
-        .is_some_and(|worktree| !worktree.retained);
-    if finalization.worktree.is_some() {
-        agent.worktree = finalization.worktree;
-    }
-    if removed {
-        // The isolated worktree directory was deleted after zero net changes;
-        // clear the cached runtime so a future wake creates a fresh worktree
-        // instead of executing tools inside a deleted directory.
-        agent.runtime = None;
-        agent.workspace_lifecycle = None;
-    }
-}
-
-/// Finalizes one agent's isolated workspace (if any) without holding the manager
-/// state lock across blocking git operations, then merges discovered paths and
-/// updated worktree metadata back into manager state.
-pub(super) async fn finalize_agent_workspace_into_state(
-    state: &Mutex<SubagentManagerState>,
-    agent_id: &SubagentId,
-    allow_cleanup: bool,
-) {
-    let hook = {
-        let guard = state.lock().await;
-        guard
-            .agents
-            .get(agent_id)
-            .and_then(|agent| agent.workspace_lifecycle.clone())
-    };
-    let finalization = finalize_child_workspace(hook, allow_cleanup).await;
-    let mut guard = state.lock().await;
-    if let Some(agent) = guard.agents.get_mut(agent_id) {
-        apply_workspace_finalization(agent, finalization);
-    }
-}
 
 /// Executes the strict 4-step child teardown sequence:
 /// 1. Flush child durable session store (bounded timeout)
@@ -389,7 +362,7 @@ pub(crate) async fn teardown_child_runtime(
     child_runtime: &Runtime,
     reported_usage: Option<ModelUsage>,
     final_usage: Option<ModelUsage>,
-    task: String,
+    record: PersistedSubagentRecord,
     view: &SubagentStatusView,
 ) {
     // Step 1: Flush child journal so immediate wake/inspect sees all turns on disk.
@@ -437,7 +410,7 @@ pub(crate) async fn teardown_child_runtime(
     child_runtime.shutdown_background_processes();
 
     // Step 4: Persist parent subagent record and emit terminal parent journal event.
-    emit_terminal_event_and_persist(sink, task, view).await;
+    emit_terminal_event_and_persist(sink, record, view).await;
 }
 
 /// Folds one incremental child usage delta into the parent session with bounded timeout.
@@ -505,14 +478,24 @@ impl SubagentManager {
 
     /// Hydrates historical subagent entries persisted in the parent's `journal.jsonl`
     /// when resuming a session, advancing `next_id` past all restored numeric suffixes.
-    pub(crate) fn hydrate_persisted(&self, records: Vec<PersistedSubagentRecord>) {
+    ///
+    /// Fails explicitly on state lock contention instead of silently skipping
+    /// hydration. Legacy `0.1.x` records omitting newer scope fields hydrate
+    /// fail-closed (never widening permissions).
+    pub(crate) fn hydrate_persisted(
+        &self,
+        records: Vec<PersistedSubagentRecord>,
+    ) -> Result<(), RuntimeError> {
         if records.is_empty() {
-            return;
+            return Ok(());
         }
         let mut max_numeric_id: u64 = 0;
-        let Ok(mut state) = self.state.try_lock() else {
-            return;
-        };
+        let mut state =
+            self.state
+                .try_lock()
+                .map_err(|_| RuntimeError::SubagentStateContention {
+                    operation: "hydrate_persisted",
+                })?;
         for record in records {
             if let Some(num) = record
                 .agent_id
@@ -546,12 +529,15 @@ impl SubagentManager {
             } else {
                 record.task
             };
-            let mut task_spec =
-                SubagentTaskSpec::new(task_text.clone(), self.max_model_turns().max(1))
-                    .unwrap_or_else(|_| {
-                        SubagentTaskSpec::new("resumed subagent task", 1)
-                            .expect("static task is valid")
-                    });
+            let explicit_max_turns = record.max_model_turns.filter(|turns| *turns > 0);
+            let effective_max_turns =
+                explicit_max_turns.unwrap_or_else(|| self.max_model_turns().max(1));
+            let mut task_spec = SubagentTaskSpec::new(task_text.clone(), effective_max_turns)
+                .unwrap_or_else(|_| {
+                    SubagentTaskSpec::new("resumed subagent task", effective_max_turns)
+                        .expect("static task is valid")
+                })
+                .with_max_model_turns_explicit(explicit_max_turns.is_some());
             if let Some(name) = record.display_name {
                 task_spec = task_spec.with_display_name(Some(name));
             }
@@ -560,9 +546,68 @@ impl SubagentManager {
             {
                 task_spec = updated;
             }
-            if record.worktree.is_some() {
-                task_spec = task_spec.with_workspace_mode(SubagentWorkspaceMode::Worktree);
+            // Fail-closed: legacy 0.1.x records without `allowed_tools` hydrate
+            // with an explicit empty tool list so cold-waking cannot inherit
+            // `run_process` or bypass empty read/write scopes.
+            task_spec = task_spec.with_allowed_tools(record.allowed_tools.unwrap_or_default());
+            let restored_read_scope = record.read_scope.unwrap_or_default();
+            task_spec = task_spec
+                .clone()
+                .with_read_scope(restored_read_scope)
+                .unwrap_or_else(|_| {
+                    task_spec
+                        .clone()
+                        .with_read_scope(Vec::<PathBuf>::new())
+                        .expect("empty read scope is always valid")
+                });
+            // Fail-closed: legacy 0.1.x records without `write_scope` (including
+            // legacy `worktree` records) hydrate with an explicit empty write scope
+            // so waking them can never widen write access on the main workspace.
+            let restored_write_scope = record.write_scope.unwrap_or_default();
+            task_spec = task_spec
+                .clone()
+                .with_write_scope(restored_write_scope)
+                .unwrap_or_else(|_| {
+                    task_spec
+                        .clone()
+                        .with_write_scope(Vec::<PathBuf>::new())
+                        .expect("empty write scope is always valid")
+                });
+            if let Some(forbidden_paths) = record.forbidden_paths {
+                match task_spec.clone().with_forbidden_paths(forbidden_paths) {
+                    Ok(updated) => task_spec = updated,
+                    Err(_) => {
+                        // Fail-closed: never silently drop invalid forbidden_paths.
+                        task_spec = task_spec
+                            .with_read_scope(Vec::<PathBuf>::new())
+                            .expect("empty read scope is always valid")
+                            .with_write_scope(Vec::<PathBuf>::new())
+                            .expect("empty write scope is always valid")
+                            .with_forbidden_paths([PathBuf::from(".")])
+                            .expect("root forbidden path is always valid");
+                    }
+                }
             }
+            if let Some(working_dir) = record.working_dir
+                && let Ok(updated) = task_spec.clone().with_working_dir(Some(working_dir))
+            {
+                task_spec = updated;
+            }
+            if let Some(timeout_secs) = record.timeout_secs
+                && let Ok(updated) = task_spec.clone().with_timeout_secs(Some(timeout_secs))
+            {
+                task_spec = updated;
+            }
+            if let Some(max_total_tokens) = record.max_total_tokens {
+                task_spec = task_spec.with_max_total_tokens(Some(max_total_tokens));
+            }
+            if let Some(reasoning_effort) = record.reasoning_effort {
+                task_spec = task_spec.with_reasoning_effort(Some(reasoning_effort));
+            }
+            if let Some(persistence) = record.persistence {
+                task_spec = task_spec.with_persistence(persistence);
+            }
+            let _ = record.legacy_worktree;
             let task_anchor = TaskAnchor::new(&task_text)
                 .unwrap_or_else(|_| TaskAnchor::new("resumed subagent task").expect("valid"));
             let result = record
@@ -596,8 +641,7 @@ impl SubagentManager {
                     elapsed_ms: record.elapsed_ms,
                     usage: record.usage,
                     raw_output_bytes: 0,
-                    workspace_lifecycle: None,
-                    worktree: record.worktree,
+                    run_epoch: 1,
                 },
             );
         }
@@ -611,22 +655,25 @@ impl SubagentManager {
             !state.agents.is_empty(),
             std::sync::atomic::Ordering::Release,
         );
+        Ok(())
     }
 
     /// Returns a lazy transcript snapshot and live event subscription for one subagent.
     pub async fn inspect(&self, agent_id: &SubagentId) -> Option<SubagentInspectSession> {
-        let (status, task, runtime, events) = {
+        let (status, task, runtime, persistence, events) = {
             let state = self.state.lock().await;
             let agent = state.agents.get(agent_id)?;
             (
                 agent.status_view(),
                 agent.task.task().to_owned(),
                 agent.runtime.clone(),
+                agent.task.persistence(),
                 agent.event_tx.subscribe(),
             )
         };
         let transcript = match runtime {
             Some(runtime) => runtime.session_transcript().await.unwrap_or_default(),
+            None if persistence == SubagentPersistencePolicy::Ephemeral => Vec::new(),
             None => self.lazy_load_child_transcript(agent_id).await,
         };
         Some(SubagentInspectSession {

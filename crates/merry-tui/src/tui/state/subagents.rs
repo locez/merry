@@ -139,6 +139,7 @@ impl TuiState {
                     snapshot.phase.into(),
                     snapshot.summary.clone(),
                 );
+                entry.run_epoch = snapshot.run_epoch;
                 entry.timeline_index = Some(timeline_index);
                 self.subagents.push(entry);
             }

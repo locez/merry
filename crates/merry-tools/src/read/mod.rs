@@ -24,10 +24,7 @@ use crate::{
         ERROR_INVALID_ARGUMENTS, ERROR_NOT_FILE, ERROR_READ_FAILED, failed_outcome,
     },
     file::read_bounded,
-    path::{
-        ValidatedToolPath, open_file_for_read, resolve_existing_path,
-        validate_workspace_path_argument,
-    },
+    path::{ValidatedToolPath, open_file_for_read, resolve_existing_path},
     state::WorkspaceToolState,
     trace::{
         WorkspaceTraceFinish, WorkspaceTracePath, WorkspaceTraceTarget, invalid_arguments_outcome,
@@ -202,7 +199,7 @@ fn read_file_blocking_checked(
     if is_cancelled() {
         return Err(ToolExecutionError::Cancelled);
     }
-    let relative = match validate_workspace_path_argument(&args.path, &state.root) {
+    let mut relative = match state.validate_path_argument(&args.path) {
         Ok(relative) => relative,
         Err(error) => {
             return Ok(failed_outcome(
@@ -236,23 +233,91 @@ fn read_file_blocking_checked(
             Some(relative.display),
         ));
     }
-    let resolved = match resolve_existing_path(&relative, state.read_roots()) {
-        Ok(Some(resolved)) => resolved,
-        Ok(None) => {
-            return Ok(failed_outcome(
-                READ_FILE_TOOL,
-                ERROR_FILE_NOT_FOUND,
-                "workspace file was not found",
-                Some(relative.display),
-            ));
+    let resolved = if state.default_working_dir.is_some()
+        && !state.readonly_resource_roots.is_empty()
+        && !Path::new(&args.path).is_absolute()
+        && merry_core::host_paths::expand_home_tilde_path(&args.path).is_none()
+    {
+        match resolve_existing_path(&relative, std::iter::once(&state.root)) {
+            Ok(Some(resolved)) => resolved,
+            Ok(None) => {
+                let raw_has_parent_dir = Path::new(&args.path)
+                    .components()
+                    .any(|component| matches!(component, std::path::Component::ParentDir));
+                let resource_hit = if raw_has_parent_dir {
+                    Ok(None)
+                } else {
+                    match crate::path::validate_workspace_path_argument(
+                        &args.path,
+                        &state.root,
+                        None,
+                    ) {
+                        Ok(resource_relative)
+                            if !resource_relative
+                                .components
+                                .iter()
+                                .any(|component| component == "..") =>
+                        {
+                            resolve_existing_path(
+                                &resource_relative,
+                                state.readonly_resource_roots.iter(),
+                            )
+                            .map(|found| found.map(|path| (resource_relative, path)))
+                        }
+                        Ok(_) | Err(_) => Ok(None),
+                    }
+                };
+                match resource_hit {
+                    Ok(Some((resource_relative, resolved))) => {
+                        relative = resource_relative;
+                        resolved
+                    }
+                    Ok(None) => {
+                        return Ok(failed_outcome(
+                            READ_FILE_TOOL,
+                            ERROR_FILE_NOT_FOUND,
+                            "workspace file was not found",
+                            Some(relative.display),
+                        ));
+                    }
+                    Err(error) => {
+                        return Ok(failed_outcome(
+                            READ_FILE_TOOL,
+                            error.code,
+                            error.message,
+                            Some(relative.display),
+                        ));
+                    }
+                }
+            }
+            Err(error) => {
+                return Ok(failed_outcome(
+                    READ_FILE_TOOL,
+                    error.code,
+                    error.message,
+                    Some(relative.display),
+                ));
+            }
         }
-        Err(error) => {
-            return Ok(failed_outcome(
-                READ_FILE_TOOL,
-                error.code,
-                error.message,
-                Some(relative.display),
-            ));
+    } else {
+        match resolve_existing_path(&relative, state.read_roots()) {
+            Ok(Some(resolved)) => resolved,
+            Ok(None) => {
+                return Ok(failed_outcome(
+                    READ_FILE_TOOL,
+                    ERROR_FILE_NOT_FOUND,
+                    "workspace file was not found",
+                    Some(relative.display),
+                ));
+            }
+            Err(error) => {
+                return Ok(failed_outcome(
+                    READ_FILE_TOOL,
+                    error.code,
+                    error.message,
+                    Some(relative.display),
+                ));
+            }
         }
     };
     if let Err(error) = state.validate_read_boundary(&relative, &resolved) {
