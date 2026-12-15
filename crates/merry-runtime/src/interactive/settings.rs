@@ -22,8 +22,8 @@ pub struct InteractivePrimaryModel {
 /// Subagent admission and concurrency settings for subsequent delegated work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InteractiveSubagentSettings {
-    pub(super) enabled: bool,
-    pub(super) config: SubagentConfig,
+    pub(crate) enabled: bool,
+    pub(crate) config: SubagentConfig,
 }
 
 impl InteractiveSubagentSettings {

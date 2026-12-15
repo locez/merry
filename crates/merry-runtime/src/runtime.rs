@@ -47,6 +47,11 @@ mod step;
 mod subagent_access;
 mod tool_batch;
 mod tool_execution;
+mod wait_tracker;
+
+pub(crate) use self::wait_tracker::{
+    ExternalWaitGuard, ExternalWaitTracker, sync_retry_wait_guard,
+};
 
 use self::auto_compaction::{
     compact_context_once_inner, compaction_input_for_policy,
@@ -213,6 +218,10 @@ impl Runtime {
             }
             notified.await;
         }
+    }
+
+    pub(crate) fn wait_tracker(&self) -> Arc<ExternalWaitTracker> {
+        Arc::clone(&self.inner.wait_tracker)
     }
 
     pub fn session_id(&self) -> &SessionId {

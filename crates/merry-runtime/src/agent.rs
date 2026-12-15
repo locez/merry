@@ -1,0 +1,382 @@
+//! Unified runtime-owned [`Agent`] kernel for interactive sessions and bounded turns.
+
+mod actor;
+mod actor_helpers;
+mod bridge_tools;
+mod clock;
+mod commands;
+mod handles;
+mod hooks;
+mod outcome;
+mod output;
+mod queue;
+mod run;
+mod settings;
+mod step;
+mod tool_hooks;
+mod tools;
+mod turn;
+
+pub use self::handles::{AgentControl, AgentInput, AgentInputItem, AgentInputSnapshot};
+pub use self::queue::InputDelivery;
+pub use self::run::AgentEventStream;
+pub use self::settings::{AgentModelSelection, AgentSettingsUpdate};
+pub use self::turn::{AgentError, AgentTurnResult, InterruptReason, TurnBudget, TurnRequest};
+pub use crate::AgentRunMessage;
+
+use self::{
+    actor::{AgentActor, AgentActorInput, IdleMode},
+    hooks::ActiveHandoffs,
+    run::AgentEventStreamParts,
+    settings::apply_settings_to_runtime,
+};
+use crate::{
+    AgentLoopConfigError, DEFAULT_AGENT_LOOP_MAX_MODEL_TURNS, FinalOutputContract, HookDecision,
+    HookInvocationId, Runtime, RuntimeError, StepContext, StructuredOutputRetryPolicy,
+    ToolExecutionOutcome,
+};
+use merry_core::{ToolCallBatchId, ToolCallId};
+use merry_llm::GenerationConfig;
+use std::time::Duration;
+use tokio::sync::{mpsc, watch};
+use tokio_stream::wrappers::ReceiverStream;
+
+/// Policy governing host-bridged tool and hook invocations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BridgePolicy {
+    /// Yield host-bridged tool batches and hook invocations on the run stream.
+    #[default]
+    HostDriven,
+    /// Block the turn cleanly if a bridge tool call is requested (default for `run_turn`).
+    BlockOnBridge,
+    /// Fail closed immediately when a bridge tool or subscribed bridge hook is encountered.
+    FailClosed,
+}
+
+/// Policy governing tool executor infrastructure failures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToolFailurePolicy {
+    /// Record executor infrastructure failures as failed tool results so the model can recover.
+    #[default]
+    RecoverAsToolResult,
+    /// Abort the run with an [`AgentError::Runtime`] after settling pending calls cleanly.
+    AbortOnInfrastructure,
+}
+
+/// Capability and boundary policies for an [`Agent`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AgentCapabilities {
+    /// Policy for host-bridged tools and hooks.
+    pub bridge_policy: BridgePolicy,
+    /// Policy for tool executor infrastructure failures.
+    pub tool_failure_policy: ToolFailurePolicy,
+}
+
+/// Configuration for [`Agent`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentConfig {
+    /// Default turn budget applied to session turns and `TurnRequest`s without an override.
+    pub default_budget: TurnBudget,
+    /// Boundary capabilities (bridge and tool-failure policies).
+    pub capabilities: AgentCapabilities,
+    /// Optional structured final-output contract.
+    pub final_output_contract: Option<FinalOutputContract>,
+    /// Retry policy for structured final-output validation/decoding failures.
+    pub structured_output_retry_policy: StructuredOutputRetryPolicy,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            default_budget: TurnBudget::default()
+                .with_max_model_turns(DEFAULT_AGENT_LOOP_MAX_MODEL_TURNS),
+            capabilities: AgentCapabilities::default(),
+            final_output_contract: None,
+            structured_output_retry_policy: StructuredOutputRetryPolicy::default(),
+        }
+    }
+}
+
+impl AgentConfig {
+    /// Overrides the default [`TurnBudget`].
+    #[must_use]
+    pub fn with_budget(mut self, budget: TurnBudget) -> Self {
+        self.default_budget = budget;
+        self
+    }
+
+    /// Overrides the [`BridgePolicy`].
+    #[must_use]
+    pub const fn with_bridge_policy(mut self, bridge_policy: BridgePolicy) -> Self {
+        self.capabilities.bridge_policy = bridge_policy;
+        self
+    }
+
+    /// Overrides the [`ToolFailurePolicy`].
+    #[must_use]
+    pub const fn with_tool_failure_policy(
+        mut self,
+        tool_failure_policy: ToolFailurePolicy,
+    ) -> Self {
+        self.capabilities.tool_failure_policy = tool_failure_policy;
+        self
+    }
+
+    /// Attaches a structured [`FinalOutputContract`].
+    #[must_use]
+    pub fn with_final_output_contract(mut self, contract: FinalOutputContract) -> Self {
+        self.final_output_contract = Some(contract);
+        self
+    }
+
+    /// Sets the retry policy for structured final-output validation failures.
+    #[must_use]
+    pub const fn with_structured_output_retry_policy(
+        mut self,
+        policy: StructuredOutputRetryPolicy,
+    ) -> Self {
+        self.structured_output_retry_policy = policy;
+        self
+    }
+}
+
+/// Unified runtime-backed agent supporting interactive sessions (`start_session`),
+/// streaming bounded turns (`start_turn`), and direct turn execution (`run_turn`).
+#[derive(Clone)]
+pub struct Agent {
+    runtime: Runtime,
+    config: AgentConfig,
+}
+
+impl Agent {
+    /// Creates a new [`Agent`] bound to the given session [`Runtime`].
+    #[must_use]
+    pub fn new(runtime: Runtime, config: AgentConfig) -> Self {
+        Self { runtime, config }
+    }
+
+    /// Borrows the underlying session [`Runtime`].
+    #[must_use]
+    pub fn runtime(&self) -> &Runtime {
+        &self.runtime
+    }
+
+    /// Applies live runtime settings while the agent is idle.
+    pub async fn apply_settings(&self, update: AgentSettingsUpdate) -> Result<(), AgentError> {
+        let _permit = self
+            .runtime
+            .acquire_active_step_permit()
+            .map_err(AgentError::from_permit_error)?;
+        apply_settings_to_runtime(&self.runtime, None, update).await
+    }
+
+    /// Closes the underlying session runtime.
+    pub async fn close(&self) -> Result<(), RuntimeError> {
+        self.runtime.close().await
+    }
+
+    /// Starts a long-lived interactive session run (`WaitForInput`).
+    ///
+    /// Closing this run does not close the runtime trajectory, allowing a subsequent
+    /// `start_session` or `start_turn` on the same [`Agent`].
+    pub fn start_session(&self, context: StepContext) -> Result<AgentRun, AgentError> {
+        self.spawn_run(context, self.config.clone(), IdleMode::WaitForInput)
+    }
+
+    /// Starts a bounded streaming turn (`ExitAfterTurn`) supporting steering and `AfterTurn` queues.
+    pub fn start_turn(&self, request: TurnRequest) -> Result<AgentRun, AgentError> {
+        let initial_budget = request
+            .budget
+            .unwrap_or_else(|| self.config.default_budget.clone());
+        self.spawn_run(
+            request.context,
+            self.config.clone(),
+            IdleMode::ExitAfterTurn {
+                initial_input: Box::new(request.input),
+                initial_budget,
+            },
+        )
+    }
+
+    /// Runs one bounded turn to completion without a host stream consumer.
+    ///
+    /// Automatically enforces [`BridgePolicy::BlockOnBridge`] when configured with
+    /// [`BridgePolicy::HostDriven`] so bridge tool calls never deadlock without a consumer.
+    pub async fn run_turn(&self, request: TurnRequest) -> Result<AgentTurnResult, AgentError> {
+        let mut config = self.config.clone();
+        if config.capabilities.bridge_policy == BridgePolicy::HostDriven {
+            config.capabilities.bridge_policy = BridgePolicy::BlockOnBridge;
+        }
+        let initial_budget = request
+            .budget
+            .unwrap_or_else(|| config.default_budget.clone());
+        let mut run = self.spawn_run(
+            request.context,
+            config,
+            IdleMode::ExitAfterTurn {
+                initial_input: Box::new(request.input),
+                initial_budget,
+            },
+        )?;
+        run.result().await
+    }
+
+    fn spawn_run(
+        &self,
+        context: StepContext,
+        mut config: AgentConfig,
+        idle_mode: IdleMode,
+    ) -> Result<AgentRun, AgentError> {
+        let (parent_token, context_gen_config, context_contract, _, _) = context.into_parts();
+        if context_contract.is_some() && config.final_output_contract.is_some() {
+            return Err(AgentError::Config {
+                source: AgentLoopConfigError::FinalOutputContractConfiguredTwice,
+            });
+        }
+        if let Some(contract) = context_contract {
+            config.final_output_contract = Some(contract);
+        }
+        let resolved_final_output = self
+            .runtime
+            .resolve_final_output_contract(config.final_output_contract.as_ref())?;
+        let loop_permit = self
+            .runtime
+            .acquire_active_step_permit()
+            .map_err(AgentError::from_permit_error)?;
+
+        let generation_config = if context_gen_config != GenerationConfig::default() {
+            context_gen_config
+        } else {
+            self.runtime.live_generation_config()
+        };
+
+        let loop_token = parent_token.child_token();
+        let (message_sender, message_receiver) = mpsc::channel(32);
+        let (rate_sender, rate_receiver) = watch::channel(None);
+        let (command_sender, command_receiver) = mpsc::channel(32);
+        let (bridge_sender, bridge_receiver) = mpsc::channel(4);
+        let (hook_sender, hook_receiver) = mpsc::channel(4);
+        let active_handoffs = ActiveHandoffs::new();
+        let bridge_watch = active_handoffs.subscribe_bridge();
+        let hook_watch = active_handoffs.subscribe_hook();
+        let is_session_mode = matches!(idle_mode, IdleMode::WaitForInput);
+
+        let actor = AgentActor::new(AgentActorInput {
+            runtime: self.runtime.clone(),
+            config,
+            resolved_final_output,
+            generation_config,
+            loop_token: loop_token.clone(),
+            loop_permit,
+            is_session_mode,
+            command_receiver,
+            subagent_event_receiver: self.runtime.subscribe_subagent_events(),
+            subagent_completion_notify: self.runtime.subagent_completion_notify(),
+            message_sender,
+            rate_sender,
+            bridge_receiver,
+            hook_receiver,
+            active_handoffs,
+        });
+        let producer_handle = tokio::spawn(async move { actor.run(idle_mode).await });
+
+        let stream = AgentEventStream::new(AgentEventStreamParts {
+            messages: ReceiverStream::new(message_receiver),
+            rate_updates: rate_receiver,
+            loop_token,
+            producer_handle,
+            bridge_sender,
+            bridge_watch,
+            hook_sender,
+            hook_watch,
+        });
+        Ok(AgentRun::new(
+            stream,
+            AgentInput::new(command_sender.clone()),
+            AgentControl::new(command_sender),
+        ))
+    }
+}
+
+/// Handle to one active [`Agent`] run (either interactive session or bounded turn).
+pub struct AgentRun {
+    stream: AgentEventStream,
+    input: AgentInput,
+    control: AgentControl,
+}
+
+impl AgentRun {
+    pub(crate) fn new(stream: AgentEventStream, input: AgentInput, control: AgentControl) -> Self {
+        Self {
+            stream,
+            input,
+            control,
+        }
+    }
+
+    /// Splits this run into independent event stream, input, and control handles.
+    #[must_use]
+    pub fn split(self) -> (AgentEventStream, AgentInput, AgentControl) {
+        (self.stream, self.input, self.control)
+    }
+
+    /// Returns a cloned input handle for submitting, steering, or queueing inputs.
+    #[must_use]
+    pub fn input(&self) -> AgentInput {
+        self.input.clone()
+    }
+
+    /// Returns a cloned control handle for interrupting, cancelling, or tuning the run.
+    #[must_use]
+    pub fn control(&self) -> AgentControl {
+        self.control.clone()
+    }
+
+    /// Returns the next ordered event, host tool batch, or bridged hook invocation.
+    pub async fn next_message(&mut self) -> Result<Option<AgentRunMessage>, AgentError> {
+        self.stream.next_message().await
+    }
+
+    /// Submits outcomes for the active host-bridged tool batch.
+    pub async fn submit_bridge_tool_outcomes(
+        &mut self,
+        batch_id: &ToolCallBatchId,
+        outcomes: Vec<(ToolCallId, ToolExecutionOutcome)>,
+    ) -> Result<(), AgentError> {
+        self.stream
+            .submit_bridge_tool_outcomes(batch_id, outcomes)
+            .await
+    }
+
+    /// Submits a typed decision for the active host-bridged hook invocation.
+    pub async fn submit_hook_decision(
+        &mut self,
+        invocation_id: &HookInvocationId,
+        decision: HookDecision,
+    ) -> Result<(), AgentError> {
+        self.stream
+            .submit_hook_decision(invocation_id, decision)
+            .await
+    }
+
+    /// Reports a fail-closed host hook error for the active hook invocation.
+    pub async fn fail_hook_invocation(
+        &mut self,
+        invocation_id: &HookInvocationId,
+        message: String,
+    ) -> Result<(), AgentError> {
+        self.stream
+            .fail_hook_invocation(invocation_id, message)
+            .await
+    }
+
+    /// Drains remaining events and returns the terminal [`AgentTurnResult`] for a bounded turn.
+    pub async fn result(&mut self) -> Result<AgentTurnResult, AgentError> {
+        self.stream.result().await
+    }
+
+    /// Cancels the run, draining and waiting gracefully up to `grace` before aborting.
+    pub async fn cancel_and_wait_with_grace(&mut self, grace: Duration) {
+        self.stream.cancel_and_wait_with_grace(grace).await;
+    }
+}

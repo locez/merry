@@ -232,6 +232,7 @@ pub(crate) struct RuntimeInner {
     pub(super) background_control: Option<Arc<dyn BackgroundProcessControl>>,
     pub(super) permissions: PermissionGovernanceState,
     pub(super) subagents: SubagentState,
+    pub(crate) wait_tracker: Arc<super::wait_tracker::ExternalWaitTracker>,
 }
 
 impl RuntimeInner {

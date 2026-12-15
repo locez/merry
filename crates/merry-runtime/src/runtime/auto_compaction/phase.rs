@@ -217,10 +217,16 @@ pub(in crate::runtime) async fn reduce_context_over_threshold(
                         Some(retry_tx),
                     );
                     tokio::pin!(compaction_fut);
+                    let mut retry_wait_guard = None;
                     let result = loop {
                         tokio::select! {
                             biased;
                             Some(retry_event) = retry_rx.recv() => {
+                                crate::runtime::sync_retry_wait_guard(
+                                    &inner.wait_tracker,
+                                    &mut retry_wait_guard,
+                                    &retry_event,
+                                );
                                 if !send_model_retry_event(inner, sender, token, retry_event).await {
                                     return CompactionPhaseOutcome::Aborted;
                                 }
@@ -228,6 +234,7 @@ pub(in crate::runtime) async fn reduce_context_over_threshold(
                             result = &mut compaction_fut => break result,
                         }
                     };
+                    drop(retry_wait_guard);
                     while !token.is_cancelled()
                         && let Ok(retry_event) = retry_rx.try_recv()
                     {

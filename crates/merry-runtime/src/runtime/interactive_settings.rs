@@ -98,6 +98,10 @@ impl Runtime {
         lanes.permissioned_runner_factory = Some(update.permissioned_factory);
     }
 
+    pub(crate) fn live_generation_config(&self) -> merry_llm::GenerationConfig {
+        self.inner.models.live_generation_config_snapshot()
+    }
+
     pub(crate) fn update_interactive_generation_config(
         &self,
         generation_config: merry_llm::GenerationConfig,

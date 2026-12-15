@@ -17,11 +17,12 @@ use super::{
 };
 use crate::{
     RegisteredTool, ToolActionKind, ToolExecutionContext, ToolExecutionError, ToolExecutionOutcome,
-    ToolExecutionResult, ToolExecutor, ToolExecutorFuture,
+    ToolExecutionResult, ToolExecutor, ToolExecutorFuture, runtime::ExternalWaitGuard,
 };
-use merry_core::{ErrorInfo, PendingToolCall};
+use merry_core::{ErrorInfo, PendingToolCall, SubagentId};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{sync::Arc, time::Duration};
+use tokio_util::sync::CancellationToken;
 
 const BACKGROUND_HANDOFF_MESSAGE: &str = "Foreground wait ended before all subagents finished. They were NOT cancelled and are still running in the background — do not spawn them again. You will be notified automatically when they complete.";
 
@@ -162,26 +163,27 @@ impl ToolExecutor for SpawnSubagentsExecutor {
                     .iter()
                     .map(|view| view.agent_id.clone())
                     .collect::<Vec<_>>();
-                let wait = self
-                    .manager
-                    .wait(&spawned_ids, mode, Some(foreground_budget));
-                let (wait_result, handoff_reason) = tokio::select! {
-                    biased;
-                    () = context.cancellation_token().cancelled() => {
-                        let snapshot = self.manager.status_for(&spawned_ids).await;
-                        let wait_snapshot = WaitSubagentsOutput::with_wait_state(
-                            snapshot,
-                            false,
-                            true,
-                        );
-                        (wait_snapshot, Some("parent_turn_interrupted"))
-                    }
-                    result = wait => {
-                        let wait_output = result.map_err(infrastructure_error)?;
+                let (wait_result, handoff_reason) = match wait_with_guard_and_steer(
+                    &self.manager,
+                    Some(&spawned_ids),
+                    mode,
+                    Some(foreground_budget),
+                    &context,
+                )
+                .await?
+                {
+                    SubagentWaitOutcome::Completed(wait_output) => {
                         let reason = (wait_output.timed_out && !wait_output.terminal)
                             .then_some("foreground_budget_elapsed");
                         (wait_output, reason)
                     }
+                    SubagentWaitOutcome::YieldedForSteer(wait_output) => {
+                        (wait_output, Some("yielded_for_steer"))
+                    }
+                    SubagentWaitOutcome::Cancelled(snapshot) => (
+                        WaitSubagentsOutput::with_wait_state(snapshot, false, true),
+                        Some("parent_turn_interrupted"),
+                    ),
                 };
                 if let Some(reason) = handoff_reason
                     && !wait_result.pending_agent_ids.is_empty()
@@ -257,14 +259,20 @@ impl ToolExecutor for SendSubagentMessageExecutor {
             {
                 let ids = [input.agent_id.clone()];
                 let timeout = self.manager.foreground_wait_budget();
-                let wait = self.manager.wait(&ids, WaitMode::All, Some(timeout));
-                let wait_result = tokio::select! {
-                    biased;
-                    () = context.cancellation_token().cancelled() => {
-                        let snapshot = self.manager.status_for(&ids).await;
+                let wait_result = match wait_with_guard_and_steer(
+                    &self.manager,
+                    Some(&ids),
+                    WaitMode::All,
+                    Some(timeout),
+                    &context,
+                )
+                .await?
+                {
+                    SubagentWaitOutcome::Completed(wait_output)
+                    | SubagentWaitOutcome::YieldedForSteer(wait_output) => wait_output,
+                    SubagentWaitOutcome::Cancelled(snapshot) => {
                         WaitSubagentsOutput::with_wait_state(snapshot, false, true)
                     }
-                    result = wait => result.map_err(infrastructure_error)?,
                 };
                 if let Some(first) = wait_result.agents.first() {
                     output.status = Some(first.status.clone());
@@ -320,18 +328,18 @@ impl ToolExecutor for WaitSubagentsExecutor {
             }
             let timeout = input.timeout_secs.map(Duration::from_secs);
             let mode = input.mode.unwrap_or(WaitMode::All);
-            let wait = async {
-                match input.agent_ids.as_deref() {
-                    Some(agent_ids) => self.manager.wait(agent_ids, mode, timeout).await,
-                    None => self.manager.wait_default(mode, timeout).await,
-                }
-            };
-            let output = tokio::select! {
-                biased;
-                () = context.cancellation_token().cancelled() => {
-                    return Err(ToolExecutionError::Cancelled);
-                }
-                output = wait => output.map_err(infrastructure_error)?,
+            let output = match wait_with_guard_and_steer(
+                &self.manager,
+                input.agent_ids.as_deref(),
+                mode,
+                timeout,
+                &context,
+            )
+            .await?
+            {
+                SubagentWaitOutcome::Completed(output)
+                | SubagentWaitOutcome::YieldedForSteer(output) => output,
+                SubagentWaitOutcome::Cancelled(_) => return Err(ToolExecutionError::Cancelled),
             };
 
             succeeded_json_output(
@@ -391,6 +399,65 @@ impl ToolExecutor for CancelSubagentsExecutor {
                 &WaitSubagentsToolOutput::from(output),
             )
         })
+    }
+}
+
+enum SubagentWaitOutcome {
+    Completed(WaitSubagentsOutput),
+    YieldedForSteer(WaitSubagentsOutput),
+    Cancelled(Vec<super::SubagentStatusView>),
+}
+
+async fn wait_with_guard_and_steer(
+    manager: &SubagentManager,
+    agent_ids: Option<&[SubagentId]>,
+    mode: WaitMode,
+    timeout: Option<Duration>,
+    context: &ToolExecutionContext,
+) -> Result<SubagentWaitOutcome, ToolExecutionError> {
+    let _wait_guard = manager
+        .owner_wait_tracker()
+        .map(|tracker| ExternalWaitGuard::enter(&tracker));
+    let steer_token = context.steer_notify();
+    let wait = async {
+        match agent_ids {
+            Some(ids) => manager.wait(ids, mode, timeout).await,
+            None => manager.wait_default(mode, timeout).await,
+        }
+    };
+    tokio::select! {
+        biased;
+        () = context.cancellation_token().cancelled() => {
+            let snapshot = snapshot_subagents(manager, agent_ids).await;
+            Ok(SubagentWaitOutcome::Cancelled(snapshot))
+        }
+        () = wait_for_steer(steer_token), if steer_token.is_some() => {
+            let snapshot = snapshot_subagents(manager, agent_ids).await;
+            manager.acknowledge_waited_statuses(&snapshot).await;
+            Ok(SubagentWaitOutcome::YieldedForSteer(
+                WaitSubagentsOutput::with_steer_yield(snapshot),
+            ))
+        }
+        result = wait => result
+            .map(SubagentWaitOutcome::Completed)
+            .map_err(infrastructure_error),
+    }
+}
+
+async fn snapshot_subagents(
+    manager: &SubagentManager,
+    agent_ids: Option<&[SubagentId]>,
+) -> Vec<super::SubagentStatusView> {
+    match agent_ids {
+        Some(ids) => manager.status_for(ids).await,
+        None => manager.status_for_default().await,
+    }
+}
+
+async fn wait_for_steer(steer_token: Option<&CancellationToken>) {
+    match steer_token {
+        Some(token) => token.cancelled().await,
+        None => std::future::pending::<()>().await,
     }
 }
 

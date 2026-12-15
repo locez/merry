@@ -108,12 +108,35 @@ enum NativeRunStatus<'a> {
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum NativeBlockedReason {
-    MaxModelTurnsReached { max_model_turns: usize },
-    MultiplePendingToolCalls { pending_count: usize },
-    StepCompletedWithPendingToolCall { pending_count: usize },
+    MaxModelTurnsReached {
+        max_model_turns: usize,
+    },
+    MultiplePendingToolCalls {
+        pending_count: usize,
+    },
+    StepCompletedWithPendingToolCall {
+        pending_count: usize,
+    },
     StepEndedWithoutTerminalEvent,
     FinalOutputToolNotCalled,
-    BridgeToolCallRequested { call_id: String, tool_name: String },
+    BridgeToolCallRequested {
+        call_id: String,
+        tool_name: String,
+    },
+    ActiveTimeout {
+        timeout_secs: u64,
+        elapsed_wall_secs: u64,
+    },
+    WaitTimeout {
+        wall_timeout_secs: u64,
+    },
+    TokenBudgetExceeded {
+        used_tokens: u64,
+        max_total_tokens: u64,
+    },
+    Interrupted {
+        reason: &'static str,
+    },
 }
 
 #[derive(Serialize)]
@@ -199,6 +222,28 @@ fn blocked_reason_to_wire(
                 tool_name: tool_name.to_string(),
             })
         }
+        AgentLoopBlockedReason::ActiveTimeout {
+            timeout_secs,
+            elapsed_wall_secs,
+        } => Ok(NativeBlockedReason::ActiveTimeout {
+            timeout_secs: *timeout_secs,
+            elapsed_wall_secs: *elapsed_wall_secs,
+        }),
+        AgentLoopBlockedReason::WaitTimeout { wall_timeout_secs } => {
+            Ok(NativeBlockedReason::WaitTimeout {
+                wall_timeout_secs: *wall_timeout_secs,
+            })
+        }
+        AgentLoopBlockedReason::TokenBudgetExceeded {
+            used_tokens,
+            max_total_tokens,
+        } => Ok(NativeBlockedReason::TokenBudgetExceeded {
+            used_tokens: *used_tokens,
+            max_total_tokens: *max_total_tokens,
+        }),
+        AgentLoopBlockedReason::Interrupted { reason } => Ok(NativeBlockedReason::Interrupted {
+            reason: reason.as_str(),
+        }),
         _ => Err(unsupported_protocol_variant("agent loop blocked reason")),
     }
 }

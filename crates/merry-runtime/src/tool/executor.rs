@@ -49,6 +49,7 @@ pub struct ToolExecutionContext {
     pub(super) approved_network_domains: Vec<String>,
     pub(super) output_sender: Option<tokio::sync::mpsc::Sender<crate::ProcessOutputChunk>>,
     pub(super) plan_mode_read_only: bool,
+    pub(super) steer_notify: Option<CancellationToken>,
 }
 
 impl ToolExecutionContext {
@@ -62,6 +63,7 @@ impl ToolExecutionContext {
             approved_network_domains: Vec::new(),
             output_sender: None,
             plan_mode_read_only: false,
+            steer_notify: None,
         }
     }
 
@@ -139,6 +141,19 @@ impl ToolExecutionContext {
     pub(crate) const fn is_plan_mode_read_only(&self) -> bool {
         self.plan_mode_read_only
     }
+
+    /// Attaches a level-triggered cooperative steering token for waiting tools.
+    #[must_use]
+    pub fn with_steer_notify(mut self, token: CancellationToken) -> Self {
+        self.steer_notify = Some(token);
+        self
+    }
+
+    /// Returns the level-triggered cooperative steering token, when configured.
+    #[must_use]
+    pub fn steer_notify(&self) -> Option<&CancellationToken> {
+        self.steer_notify.as_ref()
+    }
 }
 
 impl Default for ToolExecutionContext {
@@ -150,6 +165,7 @@ impl Default for ToolExecutionContext {
             approved_network_domains: Vec::new(),
             output_sender: None,
             plan_mode_read_only: false,
+            steer_notify: None,
         }
     }
 }

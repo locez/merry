@@ -113,6 +113,7 @@ pub use merry_llm::{
     ModelName, ModelProvider, ModelRetryPolicy, ParallelToolCalls, ProviderTierSpec,
     ReasoningEffort, ToolChoice,
 };
+pub use merry_runtime::agent::InterruptReason as AgentInterruptReason;
 pub use merry_runtime::{
     AUTO_COMPACT_THRESHOLD_PERCENT, AfterModelDecision, AfterModelStepContext,
     AfterToolCallContext, AfterToolDecision, AgentLoopBlockedReason, AgentLoopConfig,

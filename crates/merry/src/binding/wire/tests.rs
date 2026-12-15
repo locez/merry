@@ -84,3 +84,55 @@ fn interactive_settings_wire_accepts_anthropic_provider_extensions() {
     parse_interactive_settings_update(valid_anthropic)
         .expect("anthropic compaction provider with valid extensions should parse");
 }
+
+#[test]
+fn blocked_reason_wire_serializes_unified_agent_timeout_budget_and_interrupt_variants() {
+    let cases = [
+        (
+            AgentLoopBlockedReason::ActiveTimeout {
+                timeout_secs: 5,
+                elapsed_wall_secs: 25,
+            },
+            serde_json::json!({
+                "kind": "active_timeout",
+                "timeout_secs": 5,
+                "elapsed_wall_secs": 25
+            }),
+        ),
+        (
+            AgentLoopBlockedReason::WaitTimeout {
+                wall_timeout_secs: 15,
+            },
+            serde_json::json!({
+                "kind": "wait_timeout",
+                "wall_timeout_secs": 15
+            }),
+        ),
+        (
+            AgentLoopBlockedReason::TokenBudgetExceeded {
+                used_tokens: 1200,
+                max_total_tokens: 1000,
+            },
+            serde_json::json!({
+                "kind": "token_budget_exceeded",
+                "used_tokens": 1200,
+                "max_total_tokens": 1000
+            }),
+        ),
+        (
+            AgentLoopBlockedReason::Interrupted {
+                reason: merry_runtime::agent::InterruptReason::ParentRedirect,
+            },
+            serde_json::json!({
+                "kind": "interrupted",
+                "reason": "parent_redirect"
+            }),
+        ),
+    ];
+
+    for (reason, expected) in cases {
+        let wire = blocked_reason_to_wire(&reason).expect("blocked reason maps to wire");
+        let serialized = serde_json::to_value(&wire).expect("wire serializes");
+        assert_eq!(serialized, expected);
+    }
+}

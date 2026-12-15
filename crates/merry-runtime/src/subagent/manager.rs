@@ -963,6 +963,17 @@ impl SubagentManager {
         selected_statuses(&state, agent_ids)
     }
 
+    pub(super) async fn status_for_default(&self) -> Vec<SubagentStatusView> {
+        let state = self.inner.state.lock().await;
+        let ids = default_wait_target_ids(&state);
+        selected_statuses(&state, &ids)
+    }
+
+    pub(super) fn owner_wait_tracker(&self) -> Option<Arc<crate::runtime::ExternalWaitTracker>> {
+        self.upgrade_owner()
+            .map(|owner| Arc::clone(&owner.wait_tracker))
+    }
+
     pub(super) async fn acknowledge_waited_statuses(&self, agents: &[SubagentStatusView]) {
         let agent_ids = agents
             .iter()

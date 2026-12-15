@@ -68,6 +68,7 @@ pub(crate) struct ModelBackedPermissionAdmissionSource {
     review_guidance: Vec<ReviewGuidanceEntry>,
     workspace_review_notes: Vec<String>,
     environment: Option<PermissionReviewEnvironmentMetadata>,
+    wait_tracker: Option<Arc<crate::runtime::ExternalWaitTracker>>,
 }
 
 impl ModelBackedPermissionAdmissionSource {
@@ -112,7 +113,16 @@ impl ModelBackedPermissionAdmissionSource {
             review_guidance,
             workspace_review_notes,
             environment,
+            wait_tracker: None,
         })
+    }
+
+    pub(crate) fn with_wait_tracker(
+        mut self,
+        tracker: Arc<crate::runtime::ExternalWaitTracker>,
+    ) -> Self {
+        self.wait_tracker = Some(tracker);
+        self
     }
 }
 
@@ -141,15 +151,42 @@ impl PermissionAdmissionSource for ModelBackedPermissionAdmissionSource {
             if let Some(session_id) = context.session_id() {
                 stream_context = stream_context.with_session_id(session_id.clone());
             }
-            let text = complete_single_text(
-                Arc::clone(&self.provider),
-                self.retry_policy,
-                model_request,
-                stream_context,
-                &token,
-                None,
-            )
-            .await
+            let text = if let Some(tracker) = &self.wait_tracker {
+                let (retry_tx, mut retry_rx) = tokio::sync::mpsc::channel(8);
+                let completion = complete_single_text(
+                    Arc::clone(&self.provider),
+                    self.retry_policy,
+                    model_request,
+                    stream_context,
+                    &token,
+                    Some(retry_tx),
+                );
+                tokio::pin!(completion);
+                let mut retry_wait_guard = None;
+                loop {
+                    tokio::select! {
+                        biased;
+                        Some(event) = retry_rx.recv() => {
+                            crate::runtime::sync_retry_wait_guard(
+                                tracker,
+                                &mut retry_wait_guard,
+                                &event,
+                            );
+                        }
+                        result = &mut completion => break result,
+                    }
+                }
+            } else {
+                complete_single_text(
+                    Arc::clone(&self.provider),
+                    self.retry_policy,
+                    model_request,
+                    stream_context,
+                    &token,
+                    None,
+                )
+                .await
+            }
             .map_err(map_permission_review_completion_error)?;
             parse_permission_review_model_output(&text)
         })

@@ -243,6 +243,7 @@ impl InteractiveProducer {
                 receiver: &mut self.hook_receiver,
                 resolution_epoch: &self.hook_resolution_epoch,
                 sequence: &mut self.hook_sequence,
+                active_invocation: None,
             };
             run_pre_tool_wave_hooks(&wave, calls, is_bridge_tool, Some(&mut hook_bridge)).await
         };
@@ -307,6 +308,7 @@ impl InteractiveProducer {
                 receiver: &mut self.hook_receiver,
                 resolution_epoch: &self.hook_resolution_epoch,
                 sequence: &mut self.hook_sequence,
+                active_invocation: None,
             };
             run_post_runtime_tool_hooks(&wave, calls, &events, Some(&mut hook_bridge)).await
         };
@@ -782,6 +784,7 @@ impl InteractiveProducer {
                         receiver: &mut self.hook_receiver,
                         resolution_epoch: &self.hook_resolution_epoch,
                         sequence: &mut self.hook_sequence,
+                        active_invocation: None,
                     };
                     run_post_bridge_tool_hooks(
                         &self.runtime,

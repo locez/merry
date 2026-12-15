@@ -54,6 +54,7 @@ impl InteractiveProducer {
                 receiver: &mut self.hook_receiver,
                 resolution_epoch: &self.hook_resolution_epoch,
                 sequence: &mut self.hook_sequence,
+                active_invocation: None,
             };
             run_before_model_step_hook(
                 &ctx,
@@ -206,6 +207,7 @@ impl InteractiveProducer {
                     receiver: &mut self.hook_receiver,
                     resolution_epoch: &self.hook_resolution_epoch,
                     sequence: &mut self.hook_sequence,
+                    active_invocation: None,
                 };
                 run_after_model_step_hook(&ctx, &outcome, &assistant_text, Some(&mut hook_bridge))
                     .await

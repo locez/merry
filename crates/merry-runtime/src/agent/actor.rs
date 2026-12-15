@@ -1,0 +1,384 @@
+//! Unified agent loop actor supporting both interactive sessions and bounded turns.
+
+use super::{
+    AgentConfig, AgentError, AgentTurnResult, InterruptReason, TurnBudget,
+    actor_helpers::PendingSettlementKind,
+    clock::{ActiveBudgetClock, BudgetTrip},
+    commands::{AgentCommand, CommandAction, CommandMode},
+    hooks::{ActiveHandoffs, AfterStepOutcome, HookBridgeState, run_after_model_hook},
+    queue::AgentInputQueue,
+    step::{ModelPhaseOutcome, run_model_step_phase},
+};
+use crate::{
+    AgentLoopBlockedReason, AgentLoopStatus, AgentRunMessage, Runtime, StepInput, UserMessageInput,
+    agent_loop::{
+        TurnEphemeralState, classify_step_events, final_assistant_output_from_step,
+        take_subagent_notification_input,
+    },
+    bridge::BridgeToolResultCommand,
+    events::{ActiveStepPermit, RuntimeEventProjector},
+    final_output::ResolvedFinalOutputContract,
+    hooks::bridge::HookDecisionCommand,
+};
+use merry_core::{InteractiveRunState, RuntimeEvent, RuntimeJournalEvent};
+use merry_llm::GenerationConfig;
+use std::{
+    pin::Pin,
+    sync::{Arc, atomic::AtomicU64},
+};
+use tokio::sync::{Notify, broadcast, futures::Notified, mpsc, watch};
+use tokio_util::sync::CancellationToken;
+
+pub(crate) enum IdleMode {
+    WaitForInput,
+    ExitAfterTurn {
+        initial_input: Box<StepInput>,
+        initial_budget: TurnBudget,
+    },
+}
+
+pub(crate) struct InterruptRequest {
+    pub(crate) reason: InterruptReason,
+    pub(crate) redirect: Option<UserMessageInput>,
+}
+
+pub(crate) struct AgentActorInput {
+    pub(crate) runtime: Runtime,
+    pub(crate) config: AgentConfig,
+    pub(crate) resolved_final_output: Option<ResolvedFinalOutputContract>,
+    pub(crate) generation_config: GenerationConfig,
+    pub(crate) loop_token: CancellationToken,
+    pub(crate) loop_permit: ActiveStepPermit,
+    pub(crate) is_session_mode: bool,
+    pub(crate) command_receiver: mpsc::Receiver<AgentCommand>,
+    pub(crate) subagent_event_receiver: broadcast::Receiver<RuntimeJournalEvent>,
+    pub(crate) subagent_completion_notify: Option<Arc<Notify>>,
+    pub(crate) message_sender: mpsc::Sender<AgentRunMessage>,
+    pub(crate) rate_sender: watch::Sender<Option<RuntimeEvent>>,
+    pub(crate) bridge_receiver: mpsc::Receiver<BridgeToolResultCommand>,
+    pub(crate) hook_receiver: mpsc::Receiver<HookDecisionCommand>,
+    pub(crate) active_handoffs: ActiveHandoffs,
+}
+
+pub(crate) struct AgentActor {
+    pub(crate) runtime: Runtime,
+    pub(crate) config: AgentConfig,
+    pub(crate) resolved_final_output: Option<ResolvedFinalOutputContract>,
+    pub(crate) generation_config: GenerationConfig,
+    pub(crate) loop_token: CancellationToken,
+    pub(crate) loop_permit: ActiveStepPermit,
+    pub(crate) is_session_mode: bool,
+    pub(crate) in_active_turn: bool,
+    pub(crate) queue: AgentInputQueue,
+    pub(crate) command_receiver: mpsc::Receiver<AgentCommand>,
+    pub(crate) subagent_event_receiver: broadcast::Receiver<RuntimeJournalEvent>,
+    pub(crate) subagent_completion_notify: Option<Arc<Notify>>,
+    pub(crate) message_sender: mpsc::Sender<AgentRunMessage>,
+    pub(crate) rate_sender: watch::Sender<Option<RuntimeEvent>>,
+    pub(crate) bridge_receiver: mpsc::Receiver<BridgeToolResultCommand>,
+    pub(crate) bridge_batch_sequence: u64,
+    pub(crate) active_handoffs: ActiveHandoffs,
+    pub(crate) hook_bridge: Option<HookBridgeState>,
+    pub(crate) projector: RuntimeEventProjector,
+    pub(crate) turn_ephemeral: TurnEphemeralState,
+    pub(crate) phase_token: Option<CancellationToken>,
+    pub(crate) active_steer_token: Option<CancellationToken>,
+    pub(crate) active_interrupt: Option<InterruptRequest>,
+    pub(crate) cancel_requested: bool,
+    pub(crate) close_requested: bool,
+    pub(crate) budget_trip: Option<BudgetTrip>,
+    pub(crate) active_budget: TurnBudget,
+    pub(crate) effective_max_model_turns: Option<usize>,
+    pub(crate) turn_baseline_tokens: u64,
+    pub(crate) model_turns_run: usize,
+    pub(crate) structured_output_retries: usize,
+    pub(crate) retained_events: Vec<RuntimeJournalEvent>,
+}
+
+impl AgentActor {
+    pub(crate) fn new(input: AgentActorInput) -> Self {
+        input
+            .runtime
+            .update_interactive_generation_config(input.generation_config.clone());
+        let default_budget = input.config.default_budget.clone();
+        let effective_max_model_turns = default_budget.effective_max_model_turns();
+        Self {
+            runtime: input.runtime,
+            config: input.config,
+            resolved_final_output: input.resolved_final_output,
+            generation_config: input.generation_config,
+            loop_token: input.loop_token,
+            loop_permit: input.loop_permit,
+            is_session_mode: input.is_session_mode,
+            in_active_turn: false,
+            queue: AgentInputQueue::default(),
+            command_receiver: input.command_receiver,
+            subagent_event_receiver: input.subagent_event_receiver,
+            subagent_completion_notify: input.subagent_completion_notify,
+            message_sender: input.message_sender,
+            rate_sender: input.rate_sender,
+            bridge_receiver: input.bridge_receiver,
+            bridge_batch_sequence: 0,
+            active_handoffs: input.active_handoffs.clone(),
+            hook_bridge: Some(HookBridgeState {
+                receiver: input.hook_receiver,
+                resolution_epoch: AtomicU64::new(0),
+                active_invocation: input.active_handoffs.hook_invocation,
+                sequence: 0,
+            }),
+            projector: RuntimeEventProjector::new(),
+            turn_ephemeral: TurnEphemeralState::default(),
+            phase_token: None,
+            active_steer_token: None,
+            active_interrupt: None,
+            cancel_requested: false,
+            close_requested: false,
+            budget_trip: None,
+            active_budget: default_budget,
+            effective_max_model_turns,
+            turn_baseline_tokens: 0,
+            model_turns_run: 0,
+            structured_output_retries: 0,
+            retained_events: Vec::new(),
+        }
+    }
+
+    pub(crate) async fn run(
+        mut self,
+        mode: IdleMode,
+    ) -> Result<Option<AgentTurnResult>, AgentError> {
+        match mode {
+            IdleMode::WaitForInput => {
+                let result = Box::pin(self.run_session_loop()).await;
+                self.close_and_drain_commands();
+                let _ = self.send_state(InteractiveRunState::Closed).await;
+                let _ = self.send_event(RuntimeEvent::Closed).await;
+                result.map(|()| None)
+            }
+            IdleMode::ExitAfterTurn {
+                initial_input,
+                initial_budget,
+            } => {
+                let result = Box::pin(self.run_turn_loop(*initial_input, initial_budget)).await;
+                self.close_and_drain_commands();
+                result.map(Some)
+            }
+        }
+    }
+
+    pub(crate) async fn run_session_turn(&mut self, input: StepInput) -> Result<(), AgentError> {
+        let budget = self.config.default_budget.clone();
+        let turn_result = Box::pin(self.run_turn_loop(input, budget)).await?;
+        if !matches!(turn_result.status(), AgentLoopStatus::Completed)
+            && !self.loop_token.is_cancelled()
+            && !self.close_requested
+            && self.queue.pause_on_interrupt()
+        {
+            self.send_queue_changed().await?;
+        }
+        if !self.queue.can_auto_dispatch() {
+            self.send_waiting_if_open().await?;
+        }
+        Ok(())
+    }
+
+    async fn run_session_loop(&mut self) -> Result<(), AgentError> {
+        self.send_waiting_if_open().await?;
+        let mut subagent_events_open = true;
+        while !self.loop_token.is_cancelled() && !self.close_requested {
+            self.drain_stale_handoff_commands();
+            if self.queue.can_auto_dispatch()
+                && let Some(input) = self.accept_pending_queue_all().await?
+            {
+                self.run_session_turn(input).await?;
+                continue;
+            }
+
+            let notify = self.subagent_completion_notify.clone();
+            let mut subagent_notified = notify.as_ref().map(|n| Box::pin(n.notified()));
+            if let Some(fut) = subagent_notified.as_mut() {
+                fut.as_mut().enable();
+            }
+            if self.runtime.has_subagent_completion_notifications().await
+                && let Some(input) = take_subagent_notification_input(&self.runtime).await
+            {
+                self.run_session_turn(input).await?;
+                continue;
+            }
+
+            let command = tokio::select! {
+                _ = self.loop_token.cancelled() => break,
+                command = self.command_receiver.recv() => command,
+                subagent_event = self.subagent_event_receiver.recv(), if subagent_events_open => {
+                    subagent_events_open = self.forward_subagent_event(subagent_event).await?;
+                    continue;
+                }
+                () = wait_notified_opt(&mut subagent_notified), if subagent_notified.is_some() => {
+                    continue;
+                }
+            };
+            let Some(command) = command else {
+                break;
+            };
+            match self.handle_command(command, CommandMode::Waiting).await? {
+                CommandAction::Continue => {}
+                CommandAction::Close => break,
+                CommandAction::RunPending => {
+                    if let Some(input) = self.accept_pending_queue_all().await? {
+                        self.run_session_turn(input).await?;
+                    }
+                }
+                CommandAction::RunDirect(input) => {
+                    self.run_session_turn(input).await?;
+                }
+                CommandAction::RunCompaction {
+                    focus,
+                    policy,
+                    ack_sender,
+                } => {
+                    Box::pin(self.run_manual_compaction(focus, policy, ack_sender)).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn run_turn_loop(
+        &mut self,
+        initial_input: StepInput,
+        budget: TurnBudget,
+    ) -> Result<AgentTurnResult, AgentError> {
+        self.in_active_turn = true;
+        let result = Box::pin(self.run_turn_loop_inner(initial_input, budget)).await;
+        self.in_active_turn = false;
+        if result.is_err() {
+            if let Some(token) = self.phase_token.take() {
+                token.cancel();
+            }
+            self.active_steer_token = None;
+            self.invalidate_active_handoffs();
+            let _ = self
+                .settle_all_pending_tool_calls(PendingSettlementKind::Abandoned(
+                    "agent run exited with error before tool call resolved",
+                ))
+                .await;
+        }
+        result
+    }
+
+    async fn run_turn_loop_inner(
+        &mut self,
+        initial_input: StepInput,
+        budget: TurnBudget,
+    ) -> Result<AgentTurnResult, AgentError> {
+        self.reset_turn_state(budget).await;
+        let wait_tracker = self.runtime.wait_tracker();
+        let mut clock = ActiveBudgetClock::new(wait_tracker, &self.active_budget);
+        let mut next_input = Some(initial_input);
+
+        while let Some(input) = next_input.take() {
+            if let Some(early) = self.check_pre_step_stop(&mut next_input).await? {
+                return Ok(early);
+            }
+            if next_input.is_some() {
+                continue;
+            }
+
+            let step_events = match Box::pin(run_model_step_phase(self, input, &mut clock)).await? {
+                ModelPhaseOutcome::StepEvents(events) => events,
+                ModelPhaseOutcome::EarlyFinish {
+                    status,
+                    final_output,
+                } => return Ok(self.finish_turn(status, final_output, None).await),
+            };
+            if let Some(early) = self.resolve_post_phase_stop(&mut next_input).await? {
+                return Ok(early);
+            }
+            if next_input.is_some() {
+                continue;
+            }
+            if let Some(reason) = self.token_budget_overrun(false).await {
+                self.settle_all_pending_tool_calls(PendingSettlementKind::Abandoned(
+                    "agent turn exceeded token budget before tool call resolved",
+                ))
+                .await?;
+                return Ok(self
+                    .finish_turn(AgentLoopStatus::Blocked { reason }, None, None)
+                    .await);
+            }
+
+            let outcome = classify_step_events(&step_events, self.resolved_final_output.as_ref());
+            let assistant_text = final_assistant_output_from_step(&step_events);
+
+            match Box::pin(run_after_model_hook(
+                self,
+                &outcome,
+                &assistant_text,
+                &mut clock,
+            ))
+            .await?
+            {
+                AfterStepOutcome::Accept => {
+                    if let Some(early) = self.resolve_post_phase_stop(&mut next_input).await? {
+                        return Ok(early);
+                    }
+                    if next_input.is_some() {
+                        continue;
+                    }
+                }
+                AfterStepOutcome::ContinueWithInput {
+                    settled_events,
+                    input,
+                } => {
+                    self.send_journal_events(settled_events).await?;
+                    next_input = Some(input);
+                    continue;
+                }
+                AfterStepOutcome::Finish {
+                    settled_events,
+                    status,
+                    final_output,
+                } => {
+                    self.send_journal_events(settled_events).await?;
+                    if self.has_stop_signal() {
+                        if let Some(early) = self.resolve_post_phase_stop(&mut next_input).await? {
+                            return Ok(early);
+                        }
+                        if next_input.is_some() {
+                            continue;
+                        }
+                    }
+                    return Ok(self.finish_turn(status, final_output, None).await);
+                }
+            }
+
+            if let Some(result) = Box::pin(self.handle_step_outcome(
+                outcome,
+                assistant_text,
+                &mut clock,
+                &mut next_input,
+            ))
+            .await?
+            {
+                return Ok(result);
+            }
+        }
+
+        Ok(self
+            .finish_turn(
+                AgentLoopStatus::Blocked {
+                    reason: AgentLoopBlockedReason::StepEndedWithoutTerminalEvent,
+                },
+                None,
+                None,
+            )
+            .await)
+    }
+}
+
+async fn wait_notified_opt(fut: &mut Option<Pin<Box<Notified<'_>>>>) {
+    match fut.as_mut() {
+        Some(fut) => fut.as_mut().await,
+        None => std::future::pending::<()>().await,
+    }
+}

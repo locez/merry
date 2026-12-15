@@ -56,6 +56,7 @@ pub(super) async fn consume_model_stream(
     let mut output_rate = OutputRateTracker::default();
     let mut streamed_tool_calls: Vec<PendingToolCall> = Vec::new();
     let mut saw_reasoning = false;
+    let mut retry_wait_guard = None;
 
     loop {
         let item = wait_for_model_stream_item(
@@ -64,6 +65,7 @@ pub(super) async fn consume_model_stream(
             token,
             &mut stream,
             &mut retry_event_receiver,
+            &mut retry_wait_guard,
         )
         .await;
 

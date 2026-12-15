@@ -537,6 +537,9 @@ pub struct WaitSubagentsToolOutput {
     /// Explicit note when non-terminal children remain running in the background.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff_note: Option<String>,
+    /// True when the wait yielded early because a steering message arrived.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub yielded_for_steer: bool,
 }
 
 impl From<WaitSubagentsOutput> for WaitSubagentsToolOutput {
@@ -551,6 +554,7 @@ impl From<WaitSubagentsOutput> for WaitSubagentsToolOutput {
                 .collect(),
             pending_agent_ids: output.pending_agent_ids,
             handoff_note: output.handoff_note,
+            yielded_for_steer: output.yielded_for_steer,
         }
     }
 }
@@ -617,6 +621,9 @@ pub struct WaitSubagentsOutput {
     /// Explicit note when non-terminal children remain running in the background.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff_note: Option<String>,
+    /// True when the wait yielded early because a steering message arrived.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub yielded_for_steer: bool,
 }
 
 impl WaitSubagentsOutput {
@@ -646,7 +653,20 @@ impl WaitSubagentsOutput {
             terminal,
             pending_agent_ids,
             handoff_note,
+            yielded_for_steer: false,
         }
+    }
+
+    pub(crate) fn with_steer_yield(agents: Vec<SubagentStatusView>) -> Self {
+        let terminal = !agents.is_empty() && agents.iter().all(SubagentStatusView::is_terminal);
+        let mut output = Self::with_wait_state(agents, terminal, false);
+        output.yielded_for_steer = true;
+        if !output.pending_agent_ids.is_empty() {
+            output.handoff_note = Some(
+                "Wait yielded early for a steering message. Pending subagents were NOT cancelled and are still running in the background.".to_owned(),
+            );
+        }
+        output
     }
 }
 

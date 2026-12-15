@@ -141,6 +141,30 @@ pub enum AgentLoopBlockedReason {
         /// Bridge tool name.
         tool_name: ToolName,
     },
+    /// Active execution time (excluding tracked external waits) exceeded the turn timeout.
+    ActiveTimeout {
+        /// Configured active timeout in seconds.
+        timeout_secs: u64,
+        /// Total wall-clock elapsed seconds including paused waits.
+        elapsed_wall_secs: u64,
+    },
+    /// Total wall-clock duration (including external waits) exceeded the hard limit.
+    WaitTimeout {
+        /// Configured wall-clock timeout in seconds.
+        wall_timeout_secs: u64,
+    },
+    /// Cumulative token usage for the turn exceeded the configured token budget.
+    TokenBudgetExceeded {
+        /// Tokens consumed by the turn when tripped.
+        used_tokens: u64,
+        /// Configured maximum token budget.
+        max_total_tokens: u64,
+    },
+    /// Turn was interrupted cleanly without an automatic redirect.
+    Interrupted {
+        /// Reason the turn was interrupted.
+        reason: crate::agent::InterruptReason,
+    },
 }
 
 /// Runtime method error returned while an agent loop was running.

@@ -682,7 +682,8 @@ pub(super) async fn review_permission_request(
                 review_guidance,
                 workspace_review_notes,
                 environment,
-            )?;
+            )?
+            .with_wait_tracker(Arc::clone(&inner.wait_tracker));
             let model_result = source
                 .review(
                     request.clone(),
@@ -737,6 +738,7 @@ pub(super) async fn review_permission_request(
         let Some(source) = inner.permissions.governance.admission_source() else {
             return Err(crate::PermissionAdmissionError::ReviewModelUnavailable);
         };
+        let _wait_guard = super::ExternalWaitGuard::enter(&inner.wait_tracker);
         source
             .review(
                 request.clone(),
@@ -766,6 +768,7 @@ async fn host_fallback_or_error(
     };
     let review_context =
         permission_admission_context(inner, context).with_host_fallback_reason(reason);
+    let _wait_guard = super::ExternalWaitGuard::enter(&inner.wait_tracker);
     source.review(request, review_context).await
 }
 

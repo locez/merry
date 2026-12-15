@@ -23,6 +23,7 @@
 
 mod access_policy;
 mod action_policy;
+pub mod agent;
 mod agent_loop;
 mod bridge;
 mod checkpoint;
@@ -73,6 +74,11 @@ pub use access_policy::{
     extract_product_private_paths, is_git_metadata_path, is_protected_host_path_for_persistence,
     is_protected_in_unrestricted_mode, normalize_path_lexically, once_grants_cover_path,
     resolve_path_with_existing_ancestor,
+};
+pub use agent::{
+    Agent, AgentCapabilities, AgentConfig, AgentControl, AgentError, AgentEventStream, AgentInput,
+    AgentInputItem, AgentInputSnapshot, AgentModelSelection, AgentSettingsUpdate, AgentTurnResult,
+    BridgePolicy, InputDelivery, ToolFailurePolicy, TurnBudget, TurnRequest,
 };
 pub use agent_loop::{
     AgentLoopBlockedReason, AgentLoopConfig, AgentLoopConfigError, AgentLoopError, AgentLoopResult,

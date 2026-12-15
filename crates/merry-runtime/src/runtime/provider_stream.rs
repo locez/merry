@@ -1,4 +1,7 @@
-use super::{RuntimeInner, journal_emission::reserve_normal_event_slot};
+use super::{
+    ExternalWaitGuard, RuntimeInner, journal_emission::reserve_normal_event_slot,
+    sync_retry_wait_guard,
+};
 use crate::events::RuntimeJournalEventBatch;
 use futures_util::StreamExt;
 use merry_core::RuntimeJournalPayload;
@@ -22,11 +25,13 @@ where
     F: Future<Output = Result<ModelEventStream, ModelError>>,
 {
     tokio::pin!(setup);
+    let mut retry_wait_guard = None;
     loop {
         tokio::select! {
             biased;
             () = token.cancelled() => return None,
             Some(event) = retry_events.recv() => {
+                sync_retry_wait_guard(&inner.wait_tracker, &mut retry_wait_guard, &event);
                 if !send_model_retry_event(inner, sender, token, event).await {
                     return None;
                 }
@@ -69,12 +74,14 @@ pub(super) async fn wait_for_model_stream_item(
     token: &CancellationToken,
     stream: &mut Pin<Box<dyn futures_core::Stream<Item = Result<ModelEvent, ModelError>> + Send>>,
     retry_events: &mut mpsc::Receiver<ModelRetryEvent>,
+    retry_wait_guard: &mut Option<ExternalWaitGuard>,
 ) -> ModelStreamPoll {
     loop {
         tokio::select! {
             biased;
             () = token.cancelled() => return ModelStreamPoll::Cancelled,
             Some(event) = retry_events.recv() => {
+                sync_retry_wait_guard(&inner.wait_tracker, retry_wait_guard, &event);
                 let retry_scheduled = matches!(event, ModelRetryEvent::RetryScheduled { .. });
                 if !send_model_retry_event(inner, sender, token, event).await {
                     return ModelStreamPoll::Cancelled;

@@ -34,8 +34,8 @@ pub(crate) use helpers::{
     tool_resolution_is_policy_denied, tool_resolution_status, trace_loop_error, trace_loop_finish,
 };
 pub(crate) use hook_step::{
-    AfterStepHookAction, BeforeStepHookAction, StepHookContext, run_after_model_step_hook,
-    run_before_model_step_hook,
+    AfterStepHookAction, BeforeStepHookAction, StepHookContext, outcome_allows_after_model_hook,
+    run_after_model_step_hook, run_before_model_step_hook,
 };
 pub(crate) use tool_flow::{
     PendingLoopToolCall, PendingLoopToolWave, StepOutcome, classify_step_events,

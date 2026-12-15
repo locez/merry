@@ -450,6 +450,10 @@ pub(crate) fn blocked_reason_code(reason: &AgentLoopBlockedReason) -> &'static s
         }
         AgentLoopBlockedReason::FinalOutputToolNotCalled => "final_output_tool_not_called",
         AgentLoopBlockedReason::BridgeToolCallRequested { .. } => "bridge_tool_call_requested",
+        AgentLoopBlockedReason::ActiveTimeout { .. } => "active_timeout",
+        AgentLoopBlockedReason::WaitTimeout { .. } => "wait_timeout",
+        AgentLoopBlockedReason::TokenBudgetExceeded { .. } => "token_budget_exceeded",
+        AgentLoopBlockedReason::Interrupted { .. } => "interrupted",
     }
 }
 

@@ -95,6 +95,20 @@ fn format_blocked_reason(reason: &AgentLoopBlockedReason) -> String {
                 call_id.as_str()
             )
         }
+        AgentLoopBlockedReason::ActiveTimeout {
+            timeout_secs,
+            elapsed_wall_secs,
+        } => format!("active timeout reached ({timeout_secs}s active, {elapsed_wall_secs}s wall)"),
+        AgentLoopBlockedReason::WaitTimeout { wall_timeout_secs } => {
+            format!("wait timeout reached ({wall_timeout_secs}s wall)")
+        }
+        AgentLoopBlockedReason::TokenBudgetExceeded {
+            used_tokens,
+            max_total_tokens,
+        } => format!("token budget exceeded ({used_tokens}/{max_total_tokens} tokens)"),
+        AgentLoopBlockedReason::Interrupted { reason } => {
+            format!("interrupted ({reason})")
+        }
         _ => format!("{reason:?}"),
     }
 }
@@ -306,6 +320,36 @@ mod tests {
         assert!(rendered.contains("model quota wait: quota_exceeded (wait #1); retrying in 15m"));
         assert!(
             rendered.contains("model quota wait exhausted after 4 wait cycles (quota_exceeded)")
+        );
+    }
+
+    #[test]
+    fn format_blocked_reason_formats_timeout_budget_and_interrupt_variants() {
+        assert_eq!(
+            format_blocked_reason(&AgentLoopBlockedReason::ActiveTimeout {
+                timeout_secs: 5,
+                elapsed_wall_secs: 25,
+            }),
+            "active timeout reached (5s active, 25s wall)"
+        );
+        assert_eq!(
+            format_blocked_reason(&AgentLoopBlockedReason::WaitTimeout {
+                wall_timeout_secs: 15,
+            }),
+            "wait timeout reached (15s wall)"
+        );
+        assert_eq!(
+            format_blocked_reason(&AgentLoopBlockedReason::TokenBudgetExceeded {
+                used_tokens: 1200,
+                max_total_tokens: 1000,
+            }),
+            "token budget exceeded (1200/1000 tokens)"
+        );
+        assert_eq!(
+            format_blocked_reason(&AgentLoopBlockedReason::Interrupted {
+                reason: merry::AgentInterruptReason::UserCancel,
+            }),
+            "interrupted (user_cancel)"
         );
     }
 }

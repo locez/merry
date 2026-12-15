@@ -165,6 +165,7 @@ pub(crate) async fn run_agent_loop_stream_producer(
             receiver: &mut hook_receiver,
             resolution_epoch: &hook_resolution_epoch,
             sequence: &mut hook_sequence,
+            active_invocation: None,
         };
         let (step_generation_config, compaction_user_context, force_compact) =
             match run_before_model_step_hook(
@@ -288,6 +289,7 @@ pub(crate) async fn run_agent_loop_stream_producer(
             receiver: &mut hook_receiver,
             resolution_epoch: &hook_resolution_epoch,
             sequence: &mut hook_sequence,
+            active_invocation: None,
         };
         match run_after_model_step_hook(
             &after_ctx,
@@ -694,6 +696,7 @@ pub(crate) async fn run_agent_loop_stream_producer(
                         receiver: &mut hook_receiver,
                         resolution_epoch: &hook_resolution_epoch,
                         sequence: &mut hook_sequence,
+                        active_invocation: None,
                     };
                     let wave_outcome = match wave {
                         PendingLoopToolWave::Runtime(calls) => {

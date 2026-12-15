@@ -192,6 +192,7 @@ pub(in crate::runtime::tests) fn runtime_inner_with(
             activity_hub: Arc::new(crate::SubagentActivityHub::new()),
             event_sink: subagent_event_sink,
         },
+        wait_tracker: Arc::new(crate::runtime::ExternalWaitTracker::new()),
     }
 }
 

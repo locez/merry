@@ -247,6 +247,7 @@ impl RuntimeBuilder {
                 activity_hub: self.activity_hub,
                 event_sink: subagent_event_sink,
             },
+            wait_tracker: Arc::new(crate::runtime::ExternalWaitTracker::new()),
         });
 
         if let Some(manager) = inner.subagents.manager.as_ref() {

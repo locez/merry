@@ -8,7 +8,7 @@ use super::{
 use crate::{AgentRunMessage, PromptBlock, Runtime, RuntimeError, prompt::merge_prompt_blocks};
 use merry_core::ToolName;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 /// Host-to-runtime command resolving a pending bridged hook invocation.
@@ -27,6 +27,40 @@ pub(crate) struct StreamHookBridge<'a> {
     pub(crate) receiver: &'a mut mpsc::Receiver<HookDecisionCommand>,
     pub(crate) resolution_epoch: &'a AtomicU64,
     pub(crate) sequence: &'a mut u64,
+    pub(crate) active_invocation: Option<&'a watch::Sender<(u64, Option<HookInvocationId>)>>,
+}
+
+struct ActiveHookSlotGuard<'a> {
+    slot: Option<&'a watch::Sender<(u64, Option<HookInvocationId>)>>,
+    invocation_id: HookInvocationId,
+}
+
+impl<'a> ActiveHookSlotGuard<'a> {
+    fn enter(
+        slot: Option<&'a watch::Sender<(u64, Option<HookInvocationId>)>>,
+        invocation_id: HookInvocationId,
+    ) -> Self {
+        if let Some(tx) = slot {
+            tx.send_modify(|(_, active)| *active = Some(invocation_id.clone()));
+        }
+        Self {
+            slot,
+            invocation_id,
+        }
+    }
+}
+
+impl Drop for ActiveHookSlotGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(tx) = self.slot {
+            tx.send_modify(|(epoch, active)| {
+                if active.as_ref() == Some(&self.invocation_id) {
+                    *active = None;
+                    *epoch = epoch.saturating_add(1);
+                }
+            });
+        }
+    }
 }
 
 impl StreamHookBridge<'_> {
@@ -36,6 +70,10 @@ impl StreamHookBridge<'_> {
         id
     }
 
+    fn drain_stale_commands(&mut self) {
+        while self.receiver.try_recv().is_ok() {}
+    }
+
     pub(crate) async fn invoke(
         &mut self,
         runtime: &Runtime,
@@ -43,21 +81,47 @@ impl StreamHookBridge<'_> {
         token: &CancellationToken,
     ) -> Result<HookDecision, RuntimeError> {
         let expected_point = request.point();
-        let invocation_id = self.next_invocation_id();
-        let invocation = HookInvocation::new(invocation_id.clone(), request);
-        self.sender
-            .send(AgentRunMessage::HookInvocation { invocation })
-            .await
-            .map_err(|_| RuntimeError::AgentRunClosed {
+        if token.is_cancelled() {
+            return Err(RuntimeError::HookCancelled {
                 session_id: runtime.session_id().clone(),
-                message: "hook invocation receiver closed before the request was delivered",
-            })?;
+                hook_point: expected_point,
+            });
+        }
+        let invocation_id = self.next_invocation_id();
+        let active_guard =
+            ActiveHookSlotGuard::enter(self.active_invocation, invocation_id.clone());
+        let invocation = HookInvocation::new(invocation_id.clone(), request);
+        tokio::select! {
+            biased;
+            () = token.cancelled() => {
+                drop(active_guard);
+                self.resolution_epoch.fetch_add(1, Ordering::AcqRel);
+                self.drain_stale_commands();
+                return Err(RuntimeError::HookCancelled {
+                    session_id: runtime.session_id().clone(),
+                    hook_point: expected_point,
+                });
+            }
+            send_res = self.sender.send(AgentRunMessage::HookInvocation { invocation }) => {
+                if send_res.is_err() {
+                    drop(active_guard);
+                    self.resolution_epoch.fetch_add(1, Ordering::AcqRel);
+                    self.drain_stale_commands();
+                    return Err(RuntimeError::AgentRunClosed {
+                        session_id: runtime.session_id().clone(),
+                        message: "hook invocation receiver closed before the request was delivered",
+                    });
+                }
+            }
+        }
 
         loop {
             let command = tokio::select! {
                 biased;
                 () = token.cancelled() => {
+                    drop(active_guard);
                     self.resolution_epoch.fetch_add(1, Ordering::AcqRel);
+                    self.drain_stale_commands();
                     return Err(RuntimeError::HookCancelled {
                         session_id: runtime.session_id().clone(),
                         hook_point: expected_point,
@@ -71,6 +135,7 @@ impl StreamHookBridge<'_> {
                 ack_sender,
             }) = command
             else {
+                drop(active_guard);
                 self.resolution_epoch.fetch_add(1, Ordering::AcqRel);
                 return Err(RuntimeError::AgentRunClosed {
                     session_id: runtime.session_id().clone(),
@@ -114,11 +179,13 @@ impl StreamHookBridge<'_> {
                     }
                     self.resolution_epoch.fetch_add(1, Ordering::AcqRel);
                     let _ = ack_sender.send(Ok(()));
+                    drop(active_guard);
                     return Ok(decision);
                 }
                 Err(message) => {
                     self.resolution_epoch.fetch_add(1, Ordering::AcqRel);
                     let _ = ack_sender.send(Ok(()));
+                    drop(active_guard);
                     return Err(RuntimeError::HookFailed {
                         session_id: runtime.session_id().clone(),
                         hook_point: expected_point,
