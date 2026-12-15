@@ -55,23 +55,6 @@ where
     }))
 }
 
-pub(super) fn deserialize_optional_enum_tolerant<'de, T, D>(
-    deserializer: D,
-) -> Result<Option<T>, D::Error>
-where
-    T: Deserialize<'de>,
-    D: Deserializer<'de>,
-{
-    let raw = Option::<serde_json::Value>::deserialize(deserializer)?;
-    match raw {
-        None | Some(serde_json::Value::Null) => Ok(None),
-        Some(serde_json::Value::String(ref value)) if is_sentinel_str(value) => Ok(None),
-        Some(value) => T::deserialize(value)
-            .map(Some)
-            .map_err(serde::de::Error::custom),
-    }
-}
-
 pub(super) fn deserialize_optional_paths_tolerant<'de, D>(
     deserializer: D,
 ) -> Result<Option<Vec<String>>, D::Error>
@@ -119,19 +102,27 @@ where
     }
 }
 
-pub(super) fn merge_agent_ids<E: de::Error>(
+pub(super) fn merge_optional_agent_ids(
     agent_ids: Option<Vec<SubagentId>>,
     agent_id: Option<SubagentId>,
-) -> Result<Vec<SubagentId>, E> {
+) -> Option<Vec<SubagentId>> {
     match (agent_ids, agent_id) {
-        (Some(ids), None) => Ok(ids),
-        (None, Some(id)) => Ok(vec![id]),
+        (Some(ids), None) => Some(ids),
+        (None, Some(id)) => Some(vec![id]),
         (Some(mut ids), Some(id)) => {
             if !ids.contains(&id) {
                 ids.push(id);
             }
-            Ok(ids)
+            Some(ids)
         }
-        (None, None) => Err(de::Error::missing_field("agent_ids")),
+        (None, None) => None,
     }
+}
+
+pub(super) fn merge_agent_ids<E: de::Error>(
+    agent_ids: Option<Vec<SubagentId>>,
+    agent_id: Option<SubagentId>,
+) -> Result<Vec<SubagentId>, E> {
+    merge_optional_agent_ids(agent_ids, agent_id)
+        .ok_or_else(|| de::Error::missing_field("agent_ids"))
 }

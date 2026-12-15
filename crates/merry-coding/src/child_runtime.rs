@@ -584,6 +584,17 @@ impl ChildRuntimeFactory for CodingChildRuntimeFactory {
             pinned_reasoning_effort,
         })
     }
+
+    fn is_read_only_role(&self, role: Option<&str>) -> bool {
+        let requested_role = role.unwrap_or("coder");
+        self.host
+            .role_catalog
+            .role(requested_role)
+            .is_some_and(|spec| {
+                spec.enabled
+                    && spec.workspace_access == crate::SubagentWorkspaceAccess::ReadOnlyWorkspace
+            })
+    }
 }
 
 fn compose_and_validate_child_working_dir(

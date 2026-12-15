@@ -146,7 +146,7 @@ fn projector_describes_runtime_control_tools() {
                         {"task": "inspect runtime"},
                         {"task": "inspect TUI"}
                     ],
-                    "max_concurrency": 2
+                    "wait": "all"
                 }),
             ),
             source: source(),
@@ -158,7 +158,7 @@ fn projector_describes_runtime_control_tools() {
             call: pending_call_with_args(
                 "call-wait",
                 "wait_subagents",
-                json!({"agent_ids": ["a1", "a2"], "mode": "all", "timeout_ms": 30000}),
+                json!({"agent_ids": ["a1", "a2"], "mode": "all", "timeout_secs": 30}),
             ),
             source: source(),
         },
@@ -197,11 +197,11 @@ fn projector_describes_runtime_control_tools() {
         vec![
             (
                 "Delegated",
-                "spawn_subagents max_concurrency=2 tasks=[{\"task\":\"inspect runtime\"},{\"task\":\"inspect TUI\"}]"
+                "spawn_subagents tasks=[{\"task\":\"inspect runtime\"},{\"task\":\"inspect TUI\"}] wait=all"
             ),
             (
                 "Waited",
-                "wait_subagents agent_ids=[\"a1\",\"a2\"] mode=all timeout_ms=30000"
+                "wait_subagents agent_ids=[\"a1\",\"a2\"] mode=all timeout_secs=30"
             ),
             ("Cancelled", "cancel_subagents agent_ids=[\"a1\",\"a2\"]"),
         ]

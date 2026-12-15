@@ -1,16 +1,16 @@
 mod tolerant;
 
-use merry_core::{ErrorInfo, ModelUsage, SubagentId, SubagentTaskId, ToolName};
+use merry_core::{ErrorInfo, ModelUsage, SubagentId, SubagentTaskId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
 
-use super::spec::{DEFAULT_MIN_MODEL_TURNS, MAX_TASK_BYTES};
+use super::spec::MAX_TASK_BYTES;
 use std::path::PathBuf;
 use tolerant::{
-    deserialize_optional_agent_ids_field, deserialize_optional_enum_tolerant,
-    deserialize_optional_path_tolerant, deserialize_optional_paths_tolerant,
-    deserialize_optional_string_tolerant, merge_agent_ids,
+    deserialize_optional_agent_ids_field, deserialize_optional_path_tolerant,
+    deserialize_optional_paths_tolerant, deserialize_optional_string_tolerant, merge_agent_ids,
+    merge_optional_agent_ids,
 };
 
 /// Session persistence policy for a child subagent.
@@ -56,21 +56,10 @@ pub struct SpawnSubagentsInput {
     )]
     pub tasks: Vec<SpawnSubagentTaskInput>,
     #[schemars(
-        description = "Optional concurrency cap for this batch. Omit it to use the runtime scheduler default; zero queues all tasks until capacity is available.",
-        range(min = 0)
-    )]
-    pub max_concurrency: Option<usize>,
-    #[schemars(
         description = "Optional wait mode after spawning: `none` (default, return immediately), `all` (wait for every spawned child), or `any` (wait for the first terminal child). If the foreground budget expires or the turn is interrupted, running children stay alive in the background."
     )]
     #[serde(default)]
     pub wait: Option<SpawnWaitMode>,
-    #[schemars(
-        description = "Optional foreground wait deadline in seconds when `wait` is `all` or `any`. Exceeding it hands running children off to the background without cancelling them.",
-        range(min = 1)
-    )]
-    #[serde(default)]
-    pub foreground_budget_secs: Option<u64>,
 }
 
 impl<'de> Deserialize<'de> for SpawnSubagentsInput {
@@ -83,11 +72,7 @@ impl<'de> Deserialize<'de> for SpawnSubagentsInput {
         struct BatchWire {
             tasks: Vec<SpawnSubagentTaskInput>,
             #[serde(default)]
-            max_concurrency: Option<usize>,
-            #[serde(default)]
             wait: Option<SpawnWaitMode>,
-            #[serde(default)]
-            foreground_budget_secs: Option<u64>,
         }
 
         #[derive(Deserialize)]
@@ -96,11 +81,7 @@ impl<'de> Deserialize<'de> for SpawnSubagentsInput {
             #[serde(flatten)]
             task: SpawnSubagentTaskInput,
             #[serde(default)]
-            max_concurrency: Option<usize>,
-            #[serde(default)]
             wait: Option<SpawnWaitMode>,
-            #[serde(default)]
-            foreground_budget_secs: Option<u64>,
         }
 
         let value = serde_json::Value::deserialize(deserializer)?;
@@ -109,27 +90,21 @@ impl<'de> Deserialize<'de> for SpawnSubagentsInput {
                 serde_json::from_value(value).map_err(serde::de::Error::custom)?;
             Ok(Self {
                 tasks: batch.tasks,
-                max_concurrency: batch.max_concurrency,
                 wait: batch.wait,
-                foreground_budget_secs: batch.foreground_budget_secs,
             })
         } else if value.get("task").is_some() {
             let single: SingleWire =
                 serde_json::from_value(value).map_err(serde::de::Error::custom)?;
             Ok(Self {
                 tasks: vec![single.task],
-                max_concurrency: single.max_concurrency,
                 wait: single.wait,
-                foreground_budget_secs: single.foreground_budget_secs,
             })
         } else {
             let batch: BatchWire =
                 serde_json::from_value(value).map_err(serde::de::Error::custom)?;
             Ok(Self {
                 tasks: batch.tasks,
-                max_concurrency: batch.max_concurrency,
                 wait: batch.wait,
-                foreground_budget_secs: batch.foreground_budget_secs,
             })
         }
     }
@@ -140,74 +115,20 @@ impl<'de> Deserialize<'de> for SpawnSubagentsInput {
 #[serde(deny_unknown_fields)]
 pub struct SpawnSubagentTaskInput {
     #[schemars(
-        description = "Non-blank delegated task brief. Include the goal, already ruled-out paths, and exact target files/symbols; scope belongs in structured scope fields.",
+        description = "Non-blank delegated task brief. Include the goal, already ruled-out paths, exact target files/symbols, and desired report format.",
         length(min = 1, max = MAX_TASK_BYTES)
     )]
     pub task: String,
-    #[schemars(description = "Optional short display name for this child task.")]
+    #[schemars(description = "Optional short label for this child task.")]
     #[serde(default, deserialize_with = "deserialize_optional_string_tolerant")]
-    pub display_name: Option<String>,
+    pub name: Option<String>,
     #[schemars(
         description = "Optional specialist role for this child (for example `explore` for read-only codebase research, `coder` for implementation and local checks, or `review` for independent skeptical verification). Omit to use the default coding role."
     )]
     #[serde(default, deserialize_with = "deserialize_optional_string_tolerant")]
     pub role: Option<String>,
     #[schemars(
-        schema_with = "max_model_turns_schema",
-        description = "Optional positive child model-turn budget. Omit to use the configured default. If reached, wake the same child with `send_subagent_message` and `extra_model_turns` instead of respawning from scratch."
-    )]
-    #[serde(default)]
-    pub max_model_turns: Option<u32>,
-    #[schemars(
-        description = "Optional wall-clock timeout in seconds for this child task. Omit to use the runtime default.",
-        range(min = 1)
-    )]
-    #[serde(default)]
-    pub timeout_secs: Option<u64>,
-    /// Exact registered Merry tool names the child may use. Names are copied
-    /// verbatim from the current tool list without provider namespace prefixes;
-    /// use `run_process`, never `functions.run_process`.
-    #[schemars(
-        description = "Optional exact registered Merry tool names copied verbatim from the current tool list. Do not add provider namespace prefixes: use `run_process`, never `functions.run_process`."
-    )]
-    #[serde(default)]
-    pub allowed_tools: Option<Vec<ToolName>>,
-    #[schemars(
-        schema_with = "optional_scope_paths_schema",
-        description = "Optional normalized workspace-relative paths the child may read. Omit to inherit parent scope. Empty array authorizes no workspace reads."
-    )]
-    #[serde(default, deserialize_with = "deserialize_optional_paths_tolerant")]
-    pub read_scope: Option<Vec<String>>,
-    #[schemars(
-        schema_with = "optional_scope_paths_schema",
-        description = "Optional normalized workspace-relative paths the child may write. Omit to inherit parent scope. Empty array makes the child read-only. Parallel writable children must have disjoint write scopes."
-    )]
-    #[serde(default, deserialize_with = "deserialize_optional_paths_tolerant")]
-    pub write_scope: Option<Vec<String>>,
-    #[schemars(
-        schema_with = "optional_scope_paths_schema",
-        description = "Optional normalized workspace-relative paths the child must not access. Further restricts read_scope and write_scope."
-    )]
-    #[serde(default, deserialize_with = "deserialize_optional_paths_tolerant")]
-    pub forbidden_paths: Option<Vec<String>>,
-    #[schemars(
-        schema_with = "optional_context_files_schema",
-        description = "Optional workspace-relative files or line ranges (`path/to/file.rs` or `path/to/file.rs:1-120`) to preload into the child's initial handoff context before turn 1."
-    )]
-    #[serde(default, deserialize_with = "deserialize_optional_paths_tolerant")]
-    pub context_files: Option<Vec<String>>,
-    #[schemars(
-        description = "Optional format or acceptance checklist for the child's final report (injected into `<merry_subagent_handoff>`)."
-    )]
-    #[serde(default, deserialize_with = "deserialize_optional_string_tolerant")]
-    pub expected_output: Option<String>,
-    #[schemars(
-        description = "Optional child model reasoning-effort override supported by the configured provider."
-    )]
-    #[serde(default, deserialize_with = "deserialize_optional_string_tolerant")]
-    pub reasoning_effort: Option<String>,
-    #[schemars(
-        description = "Optional existing workspace-relative subdirectory used as the child's default working directory for `run_process` and relative file paths without narrowing the OS sandbox root. When `write_scope` is omitted, this subdirectory becomes the default write scope."
+        description = "Optional existing workspace-relative subdirectory used as the child's default working directory for `run_process` and relative file paths without narrowing the OS sandbox root. For writable roles with omitted `write_scope`, this subdirectory becomes the default write scope; read-only roles always keep an empty write scope."
     )]
     #[serde(
         default,
@@ -216,14 +137,16 @@ pub struct SpawnSubagentTaskInput {
     )]
     pub working_dir: Option<PathBuf>,
     #[schemars(
-        description = "Optional child session persistence policy: `inherit_parent` (default, nested under parent session when persisted) or `ephemeral` (omits the child's on-disk journal directory; cannot be cold-woken after parent session restart, while keeping a compact parent registry entry)."
+        schema_with = "optional_scope_paths_schema",
+        description = "Optional normalized workspace-relative paths the child may write. Omit to inherit parent scope (or `working_dir` for writable roles). Empty array makes the child read-only. Parallel writable children must have disjoint write scopes."
     )]
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_optional_enum_tolerant"
+    #[serde(default, deserialize_with = "deserialize_optional_paths_tolerant")]
+    pub write_scope: Option<Vec<String>>,
+    #[schemars(
+        description = "Optional child model reasoning-effort override supported by the configured provider."
     )]
-    pub persistence: Option<SubagentPersistencePolicy>,
+    #[serde(default, deserialize_with = "deserialize_optional_string_tolerant")]
+    pub reasoning_effort: Option<String>,
 }
 
 /// Notice returned when a foreground wait hands active children off to background execution.
@@ -238,7 +161,7 @@ pub struct BackgroundHandoffNotice {
     pub message: String,
 }
 
-/// Provider-visible output for `spawn_subagents`.
+/// Full runtime output returned by [`super::SubagentManager::spawn`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SpawnSubagentsOutput {
@@ -254,7 +177,7 @@ pub struct SpawnSubagentsOutput {
     pub background_handoff: Option<BackgroundHandoffNotice>,
 }
 
-/// Compact provider-visible view of an accepted child task.
+/// Full runtime view of an accepted child task.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SpawnedSubagentView {
@@ -275,6 +198,68 @@ pub struct SpawnedSubagentView {
     pub read_scope: Vec<String>,
     /// Workspace-relative paths the child may write.
     pub write_scope: Vec<String>,
+}
+
+/// Slim provider-visible output serialized by the `spawn_subagents` tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SpawnSubagentsToolOutput {
+    /// Accepted child tasks.
+    pub spawned: Vec<SpawnedSubagentToolView>,
+    /// Rejected child tasks with compact reasons.
+    pub rejected: Vec<RejectedSubagentView>,
+    /// Optional slim wait result when `wait` was set to `all` or `any`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_result: Option<WaitSubagentsToolOutput>,
+    /// Optional notice when foreground wait ended while children remain active in the background.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_handoff: Option<BackgroundHandoffNotice>,
+}
+
+impl From<SpawnSubagentsOutput> for SpawnSubagentsToolOutput {
+    fn from(output: SpawnSubagentsOutput) -> Self {
+        Self {
+            spawned: output
+                .spawned
+                .into_iter()
+                .map(SpawnedSubagentToolView::from)
+                .collect(),
+            rejected: output.rejected,
+            wait_result: output.wait_result.map(WaitSubagentsToolOutput::from),
+            background_handoff: output.background_handoff,
+        }
+    }
+}
+
+/// Slim provider-visible view of an accepted child task.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SpawnedSubagentToolView {
+    /// Runtime-owned child agent id.
+    pub agent_id: SubagentId,
+    /// Optional short label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Optional role name requested for this child.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// Compact status label.
+    pub status: SpawnedSubagentStatusLabel,
+    /// Workspace-relative paths the child may write.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub write_scope: Vec<String>,
+}
+
+impl From<SpawnedSubagentView> for SpawnedSubagentToolView {
+    fn from(view: SpawnedSubagentView) -> Self {
+        Self {
+            agent_id: view.agent_id,
+            name: view.display_name,
+            role: view.role,
+            status: view.status,
+            write_scope: view.write_scope,
+        }
+    }
 }
 
 /// Provider-visible status labels possible immediately after spawn.
@@ -330,22 +315,10 @@ pub struct SendSubagentMessageInput {
     #[serde(default)]
     pub delivery: Option<SubagentMessageDelivery>,
     #[schemars(
-        description = "Optional positive model-turn budget for the resumed turn when waking a blocked or completed child.",
-        range(min = 1)
-    )]
-    #[serde(default)]
-    pub extra_model_turns: Option<u32>,
-    #[schemars(
-        description = "When true, wait up to `timeout_ms` (or the foreground budget) for the child to settle after delivering or waking."
+        description = "When true, wait up to the configured foreground budget for the child to settle after delivering or waking."
     )]
     #[serde(default)]
     pub wait: Option<bool>,
-    #[schemars(
-        description = "Optional wait observation deadline in milliseconds when `wait` is true.",
-        range(min = 0)
-    )]
-    #[serde(default)]
-    pub timeout_ms: Option<u64>,
 }
 
 /// Strongly typed, non-ambiguous delivery outcome for `send_subagent_message`.
@@ -364,7 +337,7 @@ pub enum SendSubagentMessageOutcome {
     SessionClosing,
 }
 
-/// Provider-visible output for `send_subagent_message`.
+/// Full runtime output returned by [`super::SubagentManager::send_message_with_options`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SendSubagentMessageOutput {
@@ -382,6 +355,36 @@ pub struct SendSubagentMessageOutput {
     pub message: String,
 }
 
+/// Slim provider-visible output serialized by the `send_subagent_message` tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SendSubagentMessageToolOutput {
+    /// Target child agent id.
+    pub agent_id: SubagentId,
+    /// Non-ambiguous typed delivery outcome.
+    pub outcome: SendSubagentMessageOutcome,
+    /// Current child status label, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<SubagentStatusLabel>,
+    /// Optional slim wait result when `wait` was true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_result: Option<WaitSubagentsToolOutput>,
+    /// Concise human/coordinator-readable explanation.
+    pub message: String,
+}
+
+impl From<SendSubagentMessageOutput> for SendSubagentMessageToolOutput {
+    fn from(output: SendSubagentMessageOutput) -> Self {
+        Self {
+            agent_id: output.agent_id,
+            outcome: output.outcome,
+            status: output.status,
+            wait_result: output.wait_result.map(WaitSubagentsToolOutput::from),
+            message: output.message,
+        }
+    }
+}
+
 /// Wait behavior for `wait_subagents`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -394,8 +397,9 @@ pub enum WaitMode {
 
 /// Provider-visible input for `wait_subagents`.
 ///
-/// Tolerates both `agent_ids: [...]`, `agent_ids: "agent-1"`, and the singular
-/// alias `agent_id: "agent-1"`.
+/// Tolerates `agent_ids: [...]`, `agent_ids: "agent-1"`, the singular alias
+/// `agent_id: "agent-1"`, or omitting both to wait on all active and
+/// unacknowledged terminal children.
 #[merry_tools_macros::tool(
     crate = "crate",
     name = "wait_subagents",
@@ -404,21 +408,24 @@ pub enum WaitMode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct WaitSubagentsInput {
     #[schemars(
-        description = "Child agent ids to inspect or wait on. Provide at least one id; the result contains only these selected agents.",
+        description = "Optional child agent ids to inspect or wait on. Omit to target all active children plus any unacknowledged finished children; when provided, must contain at least one id.",
         length(min = 1)
     )]
-    pub agent_ids: Vec<SubagentId>,
+    #[serde(default)]
+    pub agent_ids: Option<Vec<SubagentId>>,
     #[schemars(
         description = "Optional completion mode. Use `any` for the first terminal child or `all` for every selected child; omit it for `all`."
     )]
+    #[serde(default)]
     pub mode: Option<WaitMode>,
-    /// Optional observation deadline in milliseconds. This is not a task
-    /// budget and a timeout never means that the child completed.
+    /// Optional observation deadline in seconds. This is not a task budget and
+    /// a timeout never means that the child completed.
     #[schemars(
-        description = "Observation deadline in milliseconds, not a task budget. Zero returns an immediate status snapshot; omit it to wait until the selected completion condition. A timed-out result is only a status snapshot and must not be reported as completion.",
+        description = "Observation deadline in seconds, not a task budget. Zero returns an immediate status snapshot; omit it to wait until the selected completion condition. A timed-out result is only a status snapshot and must not be reported as completion.",
         range(min = 0)
     )]
-    pub timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
 }
 
 impl<'de> Deserialize<'de> for WaitSubagentsInput {
@@ -436,15 +443,15 @@ impl<'de> Deserialize<'de> for WaitSubagentsInput {
             #[serde(default)]
             mode: Option<WaitMode>,
             #[serde(default)]
-            timeout_ms: Option<u64>,
+            timeout_secs: Option<u64>,
         }
 
         let wire = Wire::deserialize(deserializer)?;
-        let agent_ids = merge_agent_ids(wire.agent_ids, wire.agent_id)?;
+        let agent_ids = merge_optional_agent_ids(wire.agent_ids, wire.agent_id);
         Ok(Self {
             agent_ids,
             mode: wire.mode,
-            timeout_ms: wire.timeout_ms,
+            timeout_secs: wire.timeout_secs,
         })
     }
 }
@@ -514,35 +521,86 @@ fn optional_scope_paths_schema(_: &mut schemars::SchemaGenerator) -> schemars::S
     .expect("static optional subagent scope schema is valid")
 }
 
-fn optional_context_files_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
-    schemars::Schema::try_from(json!({
-        "description": "Optional workspace-relative files or line ranges (`path/to/file.rs` or `path/to/file.rs:1-120`) to preload into the child's handoff context.",
-        "anyOf": [
-            { "type": "null" },
-            {
-                "type": "array",
-                "items": {
-                    "type": "string",
-                    "minLength": 1,
-                    "description": "Normalized workspace-relative file path with optional `:start-end` 1-based line range."
-                }
-            }
-        ]
-    }))
-    .expect("static optional context_files schema is valid")
+/// Slim provider-visible output serialized by `wait_subagents` and `cancel_subagents`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WaitSubagentsToolOutput {
+    /// True when the requested wait mode is satisfied by the returned status snapshot.
+    pub terminal: bool,
+    /// True when the observation deadline elapsed before the requested mode became terminal.
+    pub timed_out: bool,
+    /// Slim status views for selected child agents.
+    pub agents: Vec<SubagentToolStatusView>,
+    /// Selected child ids that are still non-terminal in this snapshot.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_agent_ids: Vec<SubagentId>,
+    /// Explicit note when non-terminal children remain running in the background.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_note: Option<String>,
 }
 
-fn max_model_turns_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
-    schemars::Schema::try_from(json!({
-        "type": "integer",
-        "minimum": DEFAULT_MIN_MODEL_TURNS,
-        "default": super::spec::DEFAULT_MAX_MODEL_TURNS,
-        "description": "Optional positive child lifecycle model-turn budget. Omit for the configured default. If reached, wake the same child with `send_subagent_message` and `extra_model_turns`."
-    }))
-    .expect("static child model-turn schema is valid")
+impl From<WaitSubagentsOutput> for WaitSubagentsToolOutput {
+    fn from(output: WaitSubagentsOutput) -> Self {
+        Self {
+            terminal: output.terminal,
+            timed_out: output.timed_out,
+            agents: output
+                .agents
+                .into_iter()
+                .map(SubagentToolStatusView::from)
+                .collect(),
+            pending_agent_ids: output.pending_agent_ids,
+            handoff_note: output.handoff_note,
+        }
+    }
 }
 
-/// Provider-visible compact status output for `wait_subagents`.
+/// Slim provider-visible status view for one child agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SubagentToolStatusView {
+    /// Runtime-owned child agent id.
+    pub agent_id: SubagentId,
+    /// Optional short label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Optional specialist role name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// Compact lifecycle status.
+    pub status: SubagentStatusLabel,
+    /// Child-authored conclusion, when completed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conclusion: Option<String>,
+    /// Shared-workspace paths changed by the child.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_paths: Vec<String>,
+    /// Optional compact diagnostic when the child did not complete normally.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ErrorInfo>,
+}
+
+impl From<SubagentStatusView> for SubagentToolStatusView {
+    fn from(view: SubagentStatusView) -> Self {
+        let error = if view.status != SubagentStatusLabel::Completed {
+            view.diagnostics
+        } else {
+            None
+        };
+        Self {
+            agent_id: view.agent_id,
+            name: view.display_name,
+            role: view.role,
+            status: view.status,
+            conclusion: view.result.map(|result| result.conclusion),
+            changed_paths: view.changed_paths,
+            error,
+        }
+    }
+}
+
+/// Full runtime compact status output returned by [`super::SubagentManager::wait`],
+/// [`super::SubagentManager::wait_default`], and [`super::SubagentManager::cancel`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WaitSubagentsOutput {
@@ -632,7 +690,7 @@ impl SubagentStatusLabel {
     }
 }
 
-/// Provider-visible compact child status.
+/// Full runtime compact child status snapshot (used by Rust APIs, TUI, and notifications).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SubagentStatusView {

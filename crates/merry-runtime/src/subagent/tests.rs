@@ -1,7 +1,5 @@
 use super::test_support::*;
-use crate::{
-    DEFAULT_MAX_MODEL_TURNS, SpawnSubagentsInput, SubagentPersistencePolicy, subagent_tool_specs,
-};
+use crate::{DEFAULT_MAX_MODEL_TURNS, SpawnSubagentsInput, subagent_tool_specs};
 use serde_json::{Value, json};
 
 #[test]
@@ -177,13 +175,10 @@ fn subagent_tool_specs_are_stable_and_schema_backed() {
             "cancel_subagents"
         ]
     );
-    assert!(
-        specs[0]
-            .description()
-            .contains("exact registered Merry tool names")
-    );
-    assert!(specs[0].description().contains("functions.run_process"));
+    assert!(specs[0].description().contains("working_dir"));
+    assert!(specs[0].description().contains("write_scope"));
     assert!(specs[1].description().contains("Do NOT send status checks"));
+    assert!(specs[2].description().contains("timeout_secs"));
 
     for spec in &specs {
         let value = serde_json::to_value(spec.input_schema()).expect("schema serializes");
@@ -192,9 +187,10 @@ fn subagent_tool_specs_are_stable_and_schema_backed() {
 
     let spawn_schema =
         serde_json::to_string(specs[0].input_schema()).expect("spawn schema should serialize");
-    assert!(spawn_schema.contains("exact registered Merry tool names"));
-    assert!(spawn_schema.contains("functions.run_process"));
-    assert!(spawn_schema.contains("\"default\":1024"));
+    assert!(spawn_schema.contains("\"write_scope\""));
+    assert!(spawn_schema.contains("\"working_dir\""));
+    assert!(!spawn_schema.contains("allowed_tools"));
+    assert!(!spawn_schema.contains("max_model_turns"));
 }
 
 #[test]
@@ -334,31 +330,31 @@ fn omitted_child_capabilities_inherit_and_explicit_values_cannot_expand() {
 }
 
 #[test]
-fn spawn_input_tolerates_working_dir_and_persistence_sentinels() {
+fn spawn_input_tolerates_working_dir_and_name_sentinels() {
     let sentinel_input: SpawnSubagentsInput = serde_json::from_value(json!({
         "task": "Inspect files",
-        "working_dir": "null",
-        "persistence": ""
+        "name": "null",
+        "working_dir": "null"
     }))
     .expect("sentinel values deserialize to None");
+    assert_eq!(sentinel_input.tasks[0].name, None);
     assert_eq!(sentinel_input.tasks[0].working_dir, None);
-    assert_eq!(sentinel_input.tasks[0].persistence, None);
 
     let explicit_input: SpawnSubagentsInput = serde_json::from_value(json!({
         "tasks": [{
             "task": "Implement in subdirectory",
-            "working_dir": "crates/merry-runtime",
-            "persistence": "ephemeral"
+            "name": "runtime-worker",
+            "working_dir": "crates/merry-runtime"
         }]
     }))
-    .expect("explicit working_dir and persistence deserialize");
+    .expect("explicit working_dir and name deserialize");
+    assert_eq!(
+        explicit_input.tasks[0].name.as_deref(),
+        Some("runtime-worker")
+    );
     assert_eq!(
         explicit_input.tasks[0].working_dir,
         Some(PathBuf::from("crates/merry-runtime"))
-    );
-    assert_eq!(
-        explicit_input.tasks[0].persistence,
-        Some(SubagentPersistencePolicy::Ephemeral)
     );
 }
 
@@ -661,4 +657,47 @@ fn working_dir_defaults_write_scope_and_rejects_traversal_or_absolute_paths() {
             ..
         }
     ));
+
+    // Read-only role always forces empty write_scope even when sharing working_dir.
+    struct ReadOnlyRoleFactory;
+    impl ChildRuntimeFactory for ReadOnlyRoleFactory {
+        fn build_child(&self, _input: ChildRuntimeInput) -> Result<Runtime, RuntimeError> {
+            unreachable!("not invoked in capability resolution test")
+        }
+
+        fn is_read_only_role(&self, role: Option<&str>) -> bool {
+            role == Some("explore")
+        }
+    }
+
+    let (_ro_parent, ro_manager) = attach_test_parent_capabilities(
+        "working-dir-readonly-role",
+        Arc::new(ReadOnlyRoleFactory),
+        vec![ToolName::new("read_file").expect("valid tool")],
+        ChildWorkspaceScope::workspace_root(),
+    );
+    let ro_first = ro_manager
+        .apply_parent_capabilities(
+            SubagentTaskSpec::new("Explore crate foo (1).", 4)
+                .expect("valid task")
+                .with_role(Some("explore".to_owned()))
+                .expect("valid role")
+                .with_working_dir(Some(PathBuf::from("crates/foo")))
+                .expect("valid working_dir"),
+        )
+        .expect("read-only role resolves cleanly");
+    let ro_second = ro_manager
+        .apply_parent_capabilities(
+            SubagentTaskSpec::new("Explore crate foo (2).", 4)
+                .expect("valid task")
+                .with_role(Some("explore".to_owned()))
+                .expect("valid role")
+                .with_working_dir(Some(PathBuf::from("crates/foo")))
+                .expect("valid working_dir"),
+        )
+        .expect("read-only role resolves cleanly");
+    assert!(ro_first.write_scope().is_empty());
+    assert!(ro_second.write_scope().is_empty());
+    validate_no_write_scope_conflicts(&[ro_first, ro_second])
+        .expect("parallel read-only roles sharing working_dir must never conflict");
 }

@@ -618,5 +618,6 @@ fn max_model_turns_result_is_exposed_as_recoverable_blocked_child() {
     );
     let diagnostic = agent.diagnostics.as_ref().expect("blocked diagnostic");
     assert!(diagnostic.message().contains("send_subagent_message"));
-    assert!(diagnostic.message().contains("extra_model_turns"));
+    assert!(diagnostic.message().contains("message=..."));
+    assert!(!diagnostic.message().contains("extra_model_turns"));
 }

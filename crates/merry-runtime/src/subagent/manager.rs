@@ -4,9 +4,10 @@ use super::events::{
     to_public_subagent_status,
 };
 use super::manager_helpers::{
-    ReservedChildStart, batch_running_child_count, ensure_scope_within_parent,
-    ensure_working_dir_not_forbidden, initial_summary, intersect_scope_paths, paths_to_strings,
-    reserve_queued_starts_locked, running_child_count, selected_statuses, wait_mode_satisfied,
+    ReservedChildStart, batch_running_child_count, default_wait_target_ids,
+    ensure_scope_within_parent, ensure_working_dir_not_forbidden, initial_summary,
+    intersect_scope_paths, paths_to_strings, reserve_queued_starts_locked, running_child_count,
+    selected_statuses, wait_mode_satisfied,
 };
 use super::protocol::{
     RejectedSubagentView, SpawnSubagentsOutput, SpawnedSubagentStatusLabel, SpawnedSubagentView,
@@ -304,12 +305,21 @@ impl SubagentManager {
             .any(|agent| !agent.status.is_terminal())
     }
 
+    /// Returns whether the requested role resolves to a read-only workspace policy.
+    #[must_use]
+    pub(crate) fn is_read_only_role(&self, role: Option<&str>) -> bool {
+        self.inner.factory.is_read_only_role(role)
+    }
+
     pub(super) fn apply_parent_capabilities(
         &self,
         mut task: SubagentTaskSpec,
     ) -> Result<SubagentTaskSpec, SubagentError> {
+        let is_read_only_role = self.inner.factory.is_read_only_role(task.role());
         let Some(owner) = self.upgrade_owner() else {
-            if !task.write_scope_is_explicit()
+            if is_read_only_role {
+                task = task.with_write_scope(Vec::<PathBuf>::new())?;
+            } else if !task.write_scope_is_explicit()
                 && let Some(working_dir) = task.working_dir().map(Path::to_path_buf)
             {
                 task = task.with_write_scope(vec![working_dir])?;
@@ -357,7 +367,9 @@ impl SubagentManager {
             task = task.with_read_scope(parent_scope.read_scope().to_vec())?;
         }
 
-        if task.write_scope_is_explicit() {
+        if is_read_only_role {
+            task = task.with_write_scope(Vec::<PathBuf>::new())?;
+        } else if task.write_scope_is_explicit() {
             ensure_scope_within_parent(
                 "write_scope",
                 task.write_scope(),
@@ -554,7 +566,9 @@ impl SubagentManager {
 
         let mut state = self.inner.state.lock().await;
         for agent_id in agent_ids {
-            if let Some(agent) = state.agents.get_mut(agent_id) {
+            if let Some(agent) = state.agents.get_mut(agent_id)
+                && agent.status.is_terminal()
+            {
                 agent.completion_notification_acknowledged = true;
             }
         }
@@ -795,6 +809,27 @@ impl SubagentManager {
         })
     }
 
+    /// Waits for all active children plus any terminal children whose completion
+    /// has not yet been acknowledged via `wait_subagents` or `<subagent-notification>`.
+    pub async fn wait_default(
+        &self,
+        mode: WaitMode,
+        timeout: Option<Duration>,
+    ) -> Result<WaitSubagentsOutput, RuntimeError> {
+        let target_ids = {
+            let state = self.inner.state.lock().await;
+            default_wait_target_ids(&state)
+        };
+        if target_ids.is_empty() {
+            return Ok(WaitSubagentsOutput::with_wait_state(
+                Vec::new(),
+                true,
+                false,
+            ));
+        }
+        self.wait(&target_ids, mode, timeout).await
+    }
+
     /// Waits for selected children or returns their latest compact statuses on timeout.
     pub async fn wait(
         &self,
@@ -807,7 +842,8 @@ impl SubagentManager {
                 operation: "wait_subagents",
             });
         }
-        let deadline = timeout.map(|duration| tokio::time::Instant::now() + duration);
+        let deadline =
+            timeout.and_then(|duration| tokio::time::Instant::now().checked_add(duration));
         loop {
             let notified = self.inner.notify.notified();
             tokio::pin!(notified);
@@ -867,6 +903,7 @@ impl SubagentManager {
                     "subagent_cancelled",
                     "child cancellation requested by parent",
                 ));
+                agent.completion_notification_acknowledged = true;
                 terminal_activities.push((
                     agent.agent_id.clone(),
                     agent.task_id.clone(),
@@ -904,6 +941,7 @@ impl SubagentManager {
             }
             child_runtime.shutdown_background_processes();
         }
+        self.acknowledge_waited_statuses(&agents).await;
         self.inner.notify.notify_waiters();
         self.inner.completion_notify.notify_waiters();
         self.start_reserved_children(to_start).await;

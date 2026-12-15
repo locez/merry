@@ -125,8 +125,7 @@ fn spawn_child_event() -> ModelEvent {
         ToolArguments::try_from(json!({
             "tasks": [{
                 "task": "Run the child permission task.",
-                "max_model_turns": 2048,
-                "allowed_tools": ["request_permissions"],
+                "role": "review",
                 "write_scope": []
             }]
         }))

@@ -23,16 +23,17 @@ pub(crate) use manager_helpers::sanitize_diagnostic_message;
 pub use messaging::SendSubagentMessageOptions;
 pub use protocol::{
     BackgroundHandoffNotice, CancelSubagentsInput, RejectedSubagentView, SendSubagentMessageInput,
-    SendSubagentMessageOutcome, SendSubagentMessageOutput, SpawnSubagentTaskInput,
-    SpawnSubagentsInput, SpawnSubagentsOutput, SpawnWaitMode, SpawnedSubagentStatusLabel,
-    SpawnedSubagentView, SubagentMessageDelivery, SubagentPersistencePolicy, SubagentResultView,
-    SubagentStatusLabel, SubagentStatusView, WaitMode, WaitSubagentsInput, WaitSubagentsOutput,
+    SendSubagentMessageOutcome, SendSubagentMessageOutput, SendSubagentMessageToolOutput,
+    SpawnSubagentTaskInput, SpawnSubagentsInput, SpawnSubagentsOutput, SpawnSubagentsToolOutput,
+    SpawnWaitMode, SpawnedSubagentStatusLabel, SpawnedSubagentToolView, SpawnedSubagentView,
+    SubagentMessageDelivery, SubagentPersistencePolicy, SubagentResultView, SubagentStatusLabel,
+    SubagentStatusView, SubagentToolStatusView, WaitMode, WaitSubagentsInput, WaitSubagentsOutput,
+    WaitSubagentsToolOutput,
 };
 pub use scope::{
     BuiltChildRuntime, ChildRuntimeFactory, ChildRuntimeInput, ChildWorkspaceScope, LiveAgentEnv,
     ResumableChildSession, RoleProviderSnapshot,
 };
-use spec::validate_task_max_model_turns;
 pub use spec::{
     DEFAULT_FOREGROUND_WAIT_BUDGET_SECS, DEFAULT_MAX_MODEL_TURNS, DEFAULT_MIN_MODEL_TURNS,
     SubagentConfig, SubagentError, SubagentLimitBehavior, SubagentTaskSpec,
@@ -71,30 +72,16 @@ pub(crate) fn completion_notification_text(statuses: &[SubagentStatusView]) -> S
         text.push_str(status.status.as_str());
         text.push_str("\">\n");
 
-        text.push_str(&format!(
-            "stats: turns={} tool_calls={} elapsed_ms={} raw_output_bytes={}",
-            status.turns_used, status.tool_calls, status.elapsed_ms, status.raw_output_bytes
-        ));
-        if let Some(usage) = status.usage.as_ref() {
-            text.push_str(&format!(
-                " tokens_in={} tokens_out={}",
-                usage.input_tokens, usage.output_tokens
-            ));
-        }
-        text.push('\n');
-
-        text.push_str("summary: ");
-        text.push_str(&sanitize_inline_text(&status.summary));
-        text.push('\n');
-
         if !status.changed_paths.is_empty() {
             text.push_str("changed_paths: ");
             text.push_str(&status.changed_paths.join(", "));
             text.push('\n');
         }
 
-        if let Some(diagnostic) = status.diagnostics.as_ref() {
-            text.push_str("diagnostic: ");
+        if status.status != SubagentStatusLabel::Completed
+            && let Some(diagnostic) = status.diagnostics.as_ref()
+        {
+            text.push_str("error: ");
             text.push_str(diagnostic.code());
             text.push_str(": ");
             text.push_str(&sanitize_inline_text(diagnostic.message()));
@@ -133,7 +120,7 @@ pub(crate) fn completion_notification_text(statuses: &[SubagentStatusView]) -> S
                 }
                 _ => {
                     text.push_str(&format!(
-                        "continue: call send_subagent_message(agent_id=\"{}\", extra_model_turns=...) to resume this subagent with its retained transcript.\n",
+                        "continue: call send_subagent_message(agent_id=\"{}\", message=...) to resume this subagent with its retained transcript.\n",
                         status.agent_id.as_str()
                     ));
                 }

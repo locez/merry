@@ -1,7 +1,7 @@
 mod schema;
 
 pub use schema::subagent_tool_specs;
-use schema::subagent_tool_specs_with_bounds_and_roles;
+use schema::subagent_tool_specs_with_roles;
 
 use super::{
     BackgroundHandoffNotice, CANCEL_SUBAGENTS_TOOL_NAME, SEND_SUBAGENT_MESSAGE_TOOL_NAME,
@@ -9,10 +9,11 @@ use super::{
     SubagentTaskSpec, WAIT_SUBAGENTS_TOOL_NAME, WaitMode,
     protocol::{
         CancelSubagentsInput, SendSubagentMessageInput, SendSubagentMessageOutcome,
-        SpawnSubagentTaskInput, SpawnSubagentsInput, SpawnWaitMode, SubagentMessageDelivery,
-        WaitSubagentsInput, WaitSubagentsOutput,
+        SendSubagentMessageToolOutput, SpawnSubagentTaskInput, SpawnSubagentsInput,
+        SpawnSubagentsToolOutput, SpawnWaitMode, SubagentMessageDelivery, WaitSubagentsInput,
+        WaitSubagentsOutput, WaitSubagentsToolOutput,
     },
-    sanitize_diagnostic_message, validate_task_max_model_turns,
+    sanitize_diagnostic_message,
 };
 use crate::{
     RegisteredTool, ToolActionKind, ToolExecutionContext, ToolExecutionError, ToolExecutionOutcome,
@@ -38,11 +39,7 @@ pub fn subagent_registered_tools_with_roles(
     role_summaries: &[(String, String)],
 ) -> Result<[RegisteredTool; 4], merry_core::CoreError> {
     let [spawn_spec, send_spec, wait_spec, cancel_spec] =
-        subagent_tool_specs_with_bounds_and_roles(
-            manager.min_model_turns(),
-            manager.max_model_turns(),
-            role_summaries,
-        )?;
+        subagent_tool_specs_with_roles(role_summaries)?;
     Ok([
         RegisteredTool::new(
             spawn_spec,
@@ -101,28 +98,11 @@ impl ToolExecutor for SpawnSubagentsExecutor {
                 }
             };
             let wait_mode = input.wait.unwrap_or(SpawnWaitMode::None);
-            let foreground_budget = match input.foreground_budget_secs {
-                Some(0) => {
-                    return Ok(invalid_subagent_arguments_outcome(
-                        call.name().as_str(),
-                        InvalidSubagentToolArguments::new(
-                            "foreground_budget_secs must be greater than zero",
-                        ),
-                    ));
-                }
-                Some(secs) => Duration::from_secs(secs),
-                None => self.manager.foreground_wait_budget(),
-            };
+            let foreground_budget = self.manager.foreground_wait_budget();
             let mut tasks = match input
                 .tasks
                 .into_iter()
-                .map(|task| {
-                    task_spec_from_input(
-                        task,
-                        self.manager.min_model_turns(),
-                        self.manager.max_model_turns(),
-                    )
-                })
+                .map(|task| task_spec_from_input(task, self.manager.max_model_turns()))
                 .collect::<Result<Vec<_>, _>>()
             {
                 Ok(tasks) => tasks,
@@ -137,17 +117,12 @@ impl ToolExecutor for SpawnSubagentsExecutor {
                 for task in &mut tasks {
                     let requests_write_scope =
                         task.write_scope_is_explicit() && !task.write_scope().is_empty();
-                    let requests_write_role =
-                        matches!(task.role(), Some("coder" | "worker" | "implementer"));
-                    let requests_patch_tool = task
-                        .allowed_tools()
-                        .iter()
-                        .any(|tool| tool.as_str() == "apply_patch");
-                    if requests_write_scope || requests_write_role || requests_patch_tool {
+                    let requests_non_read_only_role = !self.manager.is_read_only_role(task.role());
+                    if requests_write_scope || requests_non_read_only_role {
                         let content = serde_json::json!({
                             "error": "plan_mode_read_only",
                             "tool": call.name().as_str(),
-                            "message": "Plan Mode is active: write-capable subagents are blocked. Delegate only read-only exploration/review tasks or exit Plan Mode first.",
+                            "message": "Plan Mode is active: write-capable subagents are blocked. Delegate only with a read-only `role` (for example `explore`) and without a non-empty `write_scope`, or exit Plan Mode first.",
                         })
                         .to_string();
                         return Ok(ToolExecutionOutcome::failed_json(
@@ -170,11 +145,7 @@ impl ToolExecutor for SpawnSubagentsExecutor {
             }
             let mut output = self
                 .manager
-                .spawn(
-                    tasks,
-                    input.max_concurrency,
-                    self.manager.session_token().clone(),
-                )
+                .spawn(tasks, None, self.manager.session_token().clone())
                 .await
                 .map_err(infrastructure_error)?;
 
@@ -224,7 +195,7 @@ impl ToolExecutor for SpawnSubagentsExecutor {
                 output.wait_result = Some(wait_result);
             }
 
-            spawn_json_output(&output)
+            spawn_json_output(&SpawnSubagentsToolOutput::from(output))
         })
     }
 }
@@ -264,22 +235,13 @@ impl ToolExecutor for SendSubagentMessageExecutor {
                     InvalidSubagentToolArguments::new("message must not be blank"),
                 ));
             }
-            if let Some(extra_turns) = input.extra_model_turns
-                && let Err(error) =
-                    validate_task_max_model_turns(extra_turns, 1, self.manager.max_model_turns())
-            {
-                return Ok(invalid_subagent_arguments_outcome(
-                    call.name().as_str(),
-                    InvalidSubagentToolArguments::from(error),
-                ));
-            }
             if context.cancellation_token().is_cancelled() {
                 return Err(ToolExecutionError::Cancelled);
             }
 
             let options = SendSubagentMessageOptions {
                 delivery: input.delivery.unwrap_or(SubagentMessageDelivery::Steer),
-                extra_model_turns: input.extra_model_turns,
+                extra_model_turns: None,
             };
             let mut output = self
                 .manager
@@ -294,10 +256,7 @@ impl ToolExecutor for SendSubagentMessageExecutor {
                 )
             {
                 let ids = [input.agent_id.clone()];
-                let timeout = input
-                    .timeout_ms
-                    .map(Duration::from_millis)
-                    .unwrap_or_else(|| self.manager.foreground_wait_budget());
+                let timeout = self.manager.foreground_wait_budget();
                 let wait = self.manager.wait(&ids, WaitMode::All, Some(timeout));
                 let wait_result = tokio::select! {
                     biased;
@@ -313,7 +272,10 @@ impl ToolExecutor for SendSubagentMessageExecutor {
                 output.wait_result = Some(wait_result);
             }
 
-            succeeded_json_output(SEND_SUBAGENT_MESSAGE_TOOL_NAME, &output)
+            succeeded_json_output(
+                SEND_SUBAGENT_MESSAGE_TOOL_NAME,
+                &SendSubagentMessageToolOutput::from(output),
+            )
         })
     }
 }
@@ -348,7 +310,7 @@ impl ToolExecutor for WaitSubagentsExecutor {
                     ));
                 }
             };
-            if input.agent_ids.is_empty() {
+            if input.agent_ids.as_ref().is_some_and(Vec::is_empty) {
                 return Ok(invalid_subagent_arguments_outcome(
                     call.name().as_str(),
                     InvalidSubagentToolArguments::new(
@@ -356,12 +318,14 @@ impl ToolExecutor for WaitSubagentsExecutor {
                     ),
                 ));
             }
-            let timeout = input.timeout_ms.map(Duration::from_millis);
-            let wait = self.manager.wait(
-                &input.agent_ids,
-                input.mode.unwrap_or(WaitMode::All),
-                timeout,
-            );
+            let timeout = input.timeout_secs.map(Duration::from_secs);
+            let mode = input.mode.unwrap_or(WaitMode::All);
+            let wait = async {
+                match input.agent_ids.as_deref() {
+                    Some(agent_ids) => self.manager.wait(agent_ids, mode, timeout).await,
+                    None => self.manager.wait_default(mode, timeout).await,
+                }
+            };
             let output = tokio::select! {
                 biased;
                 () = context.cancellation_token().cancelled() => {
@@ -370,7 +334,10 @@ impl ToolExecutor for WaitSubagentsExecutor {
                 output = wait => output.map_err(infrastructure_error)?,
             };
 
-            succeeded_json_output(WAIT_SUBAGENTS_TOOL_NAME, &output)
+            succeeded_json_output(
+                WAIT_SUBAGENTS_TOOL_NAME,
+                &WaitSubagentsToolOutput::from(output),
+            )
         })
     }
 }
@@ -419,7 +386,10 @@ impl ToolExecutor for CancelSubagentsExecutor {
                 .await
                 .map_err(infrastructure_error)?;
 
-            succeeded_json_output(CANCEL_SUBAGENTS_TOOL_NAME, &output)
+            succeeded_json_output(
+                CANCEL_SUBAGENTS_TOOL_NAME,
+                &WaitSubagentsToolOutput::from(output),
+            )
         })
     }
 }
@@ -435,63 +405,30 @@ where
 
 fn task_spec_from_input(
     input: SpawnSubagentTaskInput,
-    min_model_turns: u32,
     default_max_model_turns: u32,
 ) -> Result<SubagentTaskSpec, InvalidSubagentToolArguments> {
     let SpawnSubagentTaskInput {
         task,
-        display_name,
+        name,
         role,
-        max_model_turns,
-        timeout_secs,
-        allowed_tools,
-        read_scope,
-        write_scope,
-        forbidden_paths,
-        context_files,
-        expected_output,
-        reasoning_effort,
         working_dir,
-        persistence,
+        write_scope,
+        reasoning_effort,
     } = input;
     let reasoning_effort = reasoning_effort
         .map(|value| merry_llm::ReasoningEffort::new(&value))
         .transpose()
         .map_err(|error| InvalidSubagentToolArguments::new(error.to_string()))?;
 
-    let max_model_turns_explicit = max_model_turns.is_some();
-    let max_model_turns = max_model_turns.unwrap_or(default_max_model_turns);
-    validate_task_max_model_turns(max_model_turns, min_model_turns, default_max_model_turns)
-        .map_err(InvalidSubagentToolArguments::from)?;
-    let mut task = SubagentTaskSpec::new(task, max_model_turns)
+    let mut task = SubagentTaskSpec::new(task, default_max_model_turns)
         .map_err(InvalidSubagentToolArguments::from)?
-        .with_max_model_turns_explicit(max_model_turns_explicit)
-        .with_display_name(display_name)
+        .with_max_model_turns_explicit(false)
+        .with_display_name(name)
         .with_role(role)
-        .map_err(InvalidSubagentToolArguments::from)?
-        .with_timeout_secs(timeout_secs)
         .map_err(InvalidSubagentToolArguments::from)?;
-    if let Some(allowed_tools) = allowed_tools {
-        task = task.with_allowed_tools(allowed_tools);
-    }
-    if let Some(read_scope) = read_scope {
-        task = task
-            .with_read_scope(read_scope)
-            .map_err(InvalidSubagentToolArguments::from)?;
-    }
     if let Some(write_scope) = write_scope {
         task = task
             .with_write_scope(write_scope)
-            .map_err(InvalidSubagentToolArguments::from)?;
-    }
-    if let Some(forbidden_paths) = forbidden_paths {
-        task = task
-            .with_forbidden_paths(forbidden_paths)
-            .map_err(InvalidSubagentToolArguments::from)?;
-    }
-    if let Some(context_files) = context_files {
-        task = task
-            .with_context_files(context_files)
             .map_err(InvalidSubagentToolArguments::from)?;
     }
     if let Some(working_dir) = working_dir {
@@ -499,12 +436,7 @@ fn task_spec_from_input(
             .with_working_dir(Some(working_dir))
             .map_err(InvalidSubagentToolArguments::from)?;
     }
-    if let Some(persistence) = persistence {
-        task = task.with_persistence(persistence);
-    }
-    Ok(task
-        .with_expected_output(expected_output)
-        .with_reasoning_effort(reasoning_effort))
+    Ok(task.with_reasoning_effort(reasoning_effort))
 }
 
 fn succeeded_json_output<T>(tool_name: &str, output: &T) -> ToolExecutionResult
@@ -519,7 +451,7 @@ where
     Ok(ToolExecutionOutcome::succeeded_json(content))
 }
 
-fn spawn_json_output(output: &super::super::SpawnSubagentsOutput) -> ToolExecutionResult {
+fn spawn_json_output(output: &SpawnSubagentsToolOutput) -> ToolExecutionResult {
     let content = serde_json::to_string(output).map_err(|error| {
         ToolExecutionError::infrastructure(format!(
             "failed to serialize {SPAWN_SUBAGENTS_TOOL_NAME} output: {error}"
@@ -584,7 +516,6 @@ fn invalid_subagent_arguments_outcome(
         "recovery": {
             "input_contract": "Provide arguments matching the subagent tool input schema.",
             "scope_contract": "Paths must be normalized workspace-relative paths.",
-            "tool_name_contract": "allowed_tools entries must be exact registered Merry tool names copied from the current tool list. Use run_process, never functions.run_process.",
         }
     });
 

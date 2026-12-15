@@ -99,13 +99,13 @@ pub(in crate::subagent) fn apply_loop_result(
             match reason {
                 AgentLoopBlockedReason::MaxModelTurnsReached { max_model_turns } => {
                     agent.summary = format!(
-                        "child blocked after {max_model_turns} model turns; resume with send_subagent_message(agent_id=\"{}\", extra_model_turns=...)",
+                        "child blocked after {max_model_turns} model turns; resume with send_subagent_message(agent_id=\"{}\", message=...)",
                         agent.agent_id.as_str()
                     );
                     agent.diagnostics = Some(error_info(
                         "subagent_max_model_turns_reached",
                         format!(
-                            "child used all {max_model_turns} model turns. This is recoverable: call send_subagent_message(agent_id=\"{}\", extra_model_turns=...) to wake this same subagent with its retained transcript and context.",
+                            "child used all {max_model_turns} model turns. This is recoverable: call send_subagent_message(agent_id=\"{}\", message=...) to wake this same subagent with its retained transcript and context.",
                             agent.agent_id.as_str()
                         ),
                     ));

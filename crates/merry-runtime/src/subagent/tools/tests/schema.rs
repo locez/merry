@@ -1,6 +1,6 @@
 use super::{CapturingChildFactory, manager};
 use crate::{
-    SubagentConfig, SubagentManager, ToolActionKind,
+    SendSubagentMessageInput, SpawnSubagentsInput, ToolActionKind, WaitSubagentsInput,
     schema_contract::assert_provider_input_schema_fields_have_descriptions,
     subagent::tools::{subagent_registered_tools, subagent_tool_specs},
     subagent::{
@@ -8,96 +8,215 @@ use crate::{
         WAIT_SUBAGENTS_TOOL_NAME,
     },
 };
-use merry_core::SessionId;
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
-#[test]
-fn spawn_schema_exposes_roles_context_files_and_working_dir() {
-    let specs = subagent_tool_specs().expect("subagent tools build");
-    let schema = serde_json::to_value(specs[0].input_schema()).expect("spawn schema serializes");
-    assert!(schema.to_string().contains("context_files"));
-    assert!(schema.to_string().contains("role"));
-    assert!(schema.to_string().contains("working_dir"));
-    assert!(!schema.to_string().contains("worktree_base"));
-    assert!(specs[0].description().contains("working_dir"));
+fn object_property_names(schema: &Value) -> BTreeSet<String> {
+    schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .expect("schema has properties object")
+        .keys()
+        .cloned()
+        .collect()
+}
+
+fn spawn_task_item_properties(spawn_schema: &Value) -> BTreeSet<String> {
+    let tasks_items = &spawn_schema["properties"]["tasks"]["items"];
+    if let Some(ref_path) = tasks_items.get("$ref").and_then(Value::as_str) {
+        let def_name = ref_path
+            .rsplit('/')
+            .next()
+            .expect("valid $ref definition name");
+        let target = spawn_schema
+            .get("$defs")
+            .or_else(|| spawn_schema.get("definitions"))
+            .and_then(|defs| defs.get(def_name))
+            .expect("referenced task definition exists");
+        object_property_names(target)
+    } else {
+        object_property_names(tasks_items)
+    }
 }
 
 #[test]
-fn wait_schema_accepts_zero_deadline_as_status_snapshot() {
-    let specs = subagent_tool_specs().expect("subagent tools build");
-    let schema = serde_json::to_value(specs[2].input_schema()).expect("wait schema serializes");
-    assert!(schema.to_string().contains("minimum"));
-    assert!(schema.to_string().contains("\"minimum\":0"));
-    assert!(specs[2].description().contains("observation deadline"));
-
-    let validator = jsonschema::validator_for(specs[2].input_schema().as_schema().as_value())
-        .expect("wait schema compiles");
-    assert!(validator.is_valid(&json!({
-        "agent_ids": ["agent-1"],
-        "timeout_ms": 0
-    })));
-    assert!(
-        specs[2]
-            .description()
-            .contains(crate::subagent::tools::schema::WAIT_SEMANTIC_CHECKPOINT_GUIDANCE)
-    );
-    assert!(
-        !specs[2]
-            .description()
-            .contains("separate UI activity stream")
-    );
-}
-
-#[test]
-fn provider_visible_subagent_schemas_describe_fields_and_match_runtime_bounds() {
+fn slim_subagent_schemas_expose_only_contract_fields_and_reject_removed_fields() {
     let specs = subagent_tool_specs().expect("subagent tools build");
     for spec in &specs {
         assert_provider_input_schema_fields_have_descriptions(spec);
     }
 
     let spawn_schema = specs[0].input_schema().as_schema().as_value();
-    let spawn_validator = jsonschema::validator_for(spawn_schema).expect("spawn schema compiles");
+    let send_schema = specs[1].input_schema().as_schema().as_value();
+    let wait_schema = specs[2].input_schema().as_schema().as_value();
+    let cancel_schema = specs[3].input_schema().as_schema().as_value();
+
+    assert_eq!(
+        object_property_names(spawn_schema),
+        BTreeSet::from(["tasks".to_owned(), "wait".to_owned()])
+    );
+    assert_eq!(
+        spawn_task_item_properties(spawn_schema),
+        BTreeSet::from([
+            "name".to_owned(),
+            "reasoning_effort".to_owned(),
+            "role".to_owned(),
+            "task".to_owned(),
+            "working_dir".to_owned(),
+            "write_scope".to_owned(),
+        ])
+    );
+    assert_eq!(
+        object_property_names(send_schema),
+        BTreeSet::from([
+            "agent_id".to_owned(),
+            "delivery".to_owned(),
+            "message".to_owned(),
+            "wait".to_owned(),
+        ])
+    );
+    assert_eq!(
+        object_property_names(wait_schema),
+        BTreeSet::from([
+            "agent_ids".to_owned(),
+            "mode".to_owned(),
+            "timeout_secs".to_owned(),
+        ])
+    );
+    assert_eq!(
+        object_property_names(cancel_schema),
+        BTreeSet::from(["agent_ids".to_owned()])
+    );
+
+    // Neither descriptions nor schemas may leak removed legacy field names.
+    let removed_terms = [
+        "display_name",
+        "allowed_tools",
+        "context_files",
+        "expected_output",
+        "read_scope",
+        "forbidden_paths",
+        "max_model_turns",
+        "extra_model_turns",
+        "timeout_ms",
+        "max_concurrency",
+        "foreground_budget_secs",
+        "persistence",
+        "worktree_base",
+    ];
+    for spec in &specs {
+        let schema_str = serde_json::to_string(spec.input_schema()).expect("schema serializes");
+        for term in removed_terms {
+            assert!(
+                !spec.description().contains(term),
+                "{} description still mentions removed field {term:?}: {}",
+                spec.name(),
+                spec.description()
+            );
+            assert!(
+                !schema_str.contains(term),
+                "{} schema still mentions removed field {term:?}: {schema_str}",
+                spec.name()
+            );
+        }
+    }
+
+    // Strict deny_unknown_fields deserialization rejects every removed field.
+    for removed_spawn in [
+        json!({ "tasks": [{ "task": "x", "display_name": "a" }] }),
+        json!({ "tasks": [{ "task": "x", "allowed_tools": ["read_file"] }] }),
+        json!({ "tasks": [{ "task": "x", "context_files": ["src/lib.rs"] }] }),
+        json!({ "tasks": [{ "task": "x", "expected_output": "json" }] }),
+        json!({ "tasks": [{ "task": "x", "read_scope": ["."] }] }),
+        json!({ "tasks": [{ "task": "x", "forbidden_paths": [".git"] }] }),
+        json!({ "tasks": [{ "task": "x", "max_model_turns": 5 }] }),
+        json!({ "tasks": [{ "task": "x", "timeout_secs": 30 }] }),
+        json!({ "tasks": [{ "task": "x", "persistence": "ephemeral" }] }),
+        json!({ "tasks": [{ "task": "x" }], "max_concurrency": 1 }),
+        json!({ "tasks": [{ "task": "x" }], "foreground_budget_secs": 10 }),
+        json!({ "task": "x", "display_name": "a" }),
+        json!({ "task": "x", "max_concurrency": 1 }),
+    ] {
+        assert!(
+            serde_json::from_value::<SpawnSubagentsInput>(removed_spawn.clone()).is_err(),
+            "spawn_subagents must reject removed field payload: {removed_spawn}"
+        );
+    }
+    for removed_send in [
+        json!({ "agent_id": "agent-1", "message": "go", "extra_model_turns": 4 }),
+        json!({ "agent_id": "agent-1", "message": "go", "timeout_ms": 1000 }),
+    ] {
+        assert!(
+            serde_json::from_value::<SendSubagentMessageInput>(removed_send.clone()).is_err(),
+            "send_subagent_message must reject removed field payload: {removed_send}"
+        );
+    }
+    assert!(
+        serde_json::from_value::<WaitSubagentsInput>(json!({
+            "agent_ids": ["agent-1"],
+            "timeout_ms": 0
+        }))
+        .is_err(),
+        "wait_subagents must reject timeout_ms"
+    );
+}
+
+#[test]
+fn wait_schema_accepts_omitted_agent_ids_and_zero_timeout_secs() {
+    let specs = subagent_tool_specs().expect("subagent tools build");
+    let wait_schema = specs[2].input_schema().as_schema().as_value();
+    let validator = jsonschema::validator_for(wait_schema).expect("wait schema compiles");
+
+    assert!(validator.is_valid(&json!({})));
+    assert!(validator.is_valid(&json!({ "timeout_secs": 0 })));
+    assert!(validator.is_valid(&json!({
+        "agent_ids": ["agent-1"],
+        "mode": "any",
+        "timeout_secs": 0
+    })));
+    assert!(!validator.is_valid(&json!({ "agent_ids": [] })));
+    assert!(
+        specs[2]
+            .description()
+            .contains(crate::subagent::tools::schema::WAIT_SEMANTIC_CHECKPOINT_GUIDANCE)
+    );
+    assert!(specs[2].description().contains("timeout_secs"));
+    assert!(specs[2].description().contains("observation deadline"));
+
+    let cancel_validator =
+        jsonschema::validator_for(specs[3].input_schema().as_schema().as_value())
+            .expect("cancel schema compiles");
+    assert!(!cancel_validator.is_valid(&json!({ "agent_ids": [] })));
+}
+
+#[test]
+fn spawn_schema_validates_task_length_and_write_scope_paths() {
+    let specs = subagent_tool_specs().expect("subagent tools build");
+    let spawn_validator = jsonschema::validator_for(specs[0].input_schema().as_schema().as_value())
+        .expect("spawn schema compiles");
+
     let valid_task = json!({
         "tasks": [{
             "task": "Review the runtime.",
+            "name": "runtime-review",
             "role": "explore",
-            "max_model_turns": 20,
-            "read_scope": ["crates/merry-runtime"],
+            "working_dir": "crates/merry-runtime",
             "write_scope": ["tmp/output"],
-            "context_files": ["crates/merry-runtime/src/lib.rs:1-40"]
-        }]
+            "reasoning_effort": "low"
+        }],
+        "wait": "all"
     });
     if let Err(error) = spawn_validator.validate(&valid_task) {
         panic!("valid task rejected by schema: {error}");
     }
-
-    assert_eq!(
-        find_model_turns_schema(spawn_schema).and_then(|field| field["minimum"].as_u64()),
-        Some(1)
-    );
-
-    let mut zero_turns = valid_task.clone();
-    zero_turns["tasks"][0]["max_model_turns"] = json!(0);
-    assert!(!spawn_validator.is_valid(&zero_turns));
-
-    let mut above_default = valid_task.clone();
-    above_default["tasks"][0]["max_model_turns"] = json!(1025);
-    assert!(!spawn_validator.is_valid(&above_default));
 
     let mut oversized_task = valid_task.clone();
     oversized_task["tasks"][0]["task"] = json!("x".repeat(16 * 1024 + 1));
     assert!(!spawn_validator.is_valid(&oversized_task));
 
     let mut invalid_scope = valid_task;
-    invalid_scope["tasks"][0]["read_scope"] = json!(["../outside"]);
+    invalid_scope["tasks"][0]["write_scope"] = json!(["../outside"]);
     assert!(!spawn_validator.is_valid(&invalid_scope));
-
-    for spec in &specs[2..] {
-        let validator = jsonschema::validator_for(spec.input_schema().as_schema().as_value())
-            .expect("status operation schema compiles");
-        assert!(!validator.is_valid(&json!({ "agent_ids": [] })));
-    }
 }
 
 #[test]
@@ -108,6 +227,7 @@ fn subagent_tool_descriptions_explain_slimmed_contract_and_anti_micromanagement(
     assert!(specs[0].description().contains("explore"));
     assert!(specs[0].description().contains("coder"));
     assert!(specs[0].description().contains("review"));
+    assert!(specs[0].description().contains("working_dir"));
     assert!(specs[1].description().contains("Do NOT send status checks"));
     assert!(
         specs[2]
@@ -135,75 +255,4 @@ fn registered_subagent_tools_are_named_with_control_policy() {
     assert_eq!(tools[1].action_kind(), ToolActionKind::RuntimeControl);
     assert_eq!(tools[2].action_kind(), ToolActionKind::ReadOnly);
     assert_eq!(tools[3].action_kind(), ToolActionKind::RuntimeControl);
-}
-
-#[test]
-fn registered_subagent_schema_uses_manager_configured_model_turn_default() {
-    let config = SubagentConfig::default()
-        .with_max_model_turns(2048)
-        .expect("positive child model-turn limit");
-    let manager = SubagentManager::new(
-        SessionId::new("configured-schema").expect("valid session id"),
-        config,
-        Arc::new(CapturingChildFactory::default()),
-    );
-    let tools = subagent_registered_tools(manager).expect("registered tools should build");
-    let schema =
-        serde_json::to_value(tools[0].spec().input_schema()).expect("spawn schema serializes");
-
-    assert_eq!(
-        find_model_turns_schema(&schema).and_then(|field| field["minimum"].as_u64()),
-        Some(1)
-    );
-    assert_eq!(
-        find_model_turns_schema(&schema).and_then(|field| field["default"].as_u64()),
-        Some(2048)
-    );
-    assert_eq!(
-        find_model_turns_schema(&schema).and_then(|field| field["maximum"].as_u64()),
-        Some(2048)
-    );
-    assert!(
-        tools[0]
-            .spec()
-            .description()
-            .contains("Configured child model-turn range: 1..=2048")
-    );
-}
-
-#[test]
-fn registered_subagent_schema_uses_configured_model_turn_bounds() {
-    let config = SubagentConfig::default()
-        .with_model_turn_bounds(2048, 4096)
-        .expect("test model-turn bounds should be valid");
-    let manager = SubagentManager::new(
-        SessionId::new("configured-bounds").expect("valid session id"),
-        config,
-        Arc::new(CapturingChildFactory::default()),
-    );
-    let tools = subagent_registered_tools(manager).expect("registered tools should build");
-    let schema =
-        serde_json::to_value(tools[0].spec().input_schema()).expect("spawn schema serializes");
-
-    assert_eq!(
-        find_model_turns_schema(&schema).and_then(|field| field["minimum"].as_u64()),
-        Some(2048)
-    );
-    assert_eq!(
-        find_model_turns_schema(&schema).and_then(|field| field["default"].as_u64()),
-        Some(4096)
-    );
-    assert_eq!(
-        find_model_turns_schema(&schema).and_then(|field| field["maximum"].as_u64()),
-        Some(4096)
-    );
-}
-
-fn find_model_turns_schema(value: &Value) -> Option<&Value> {
-    let object = value.as_object()?;
-    object
-        .get("properties")
-        .and_then(Value::as_object)
-        .and_then(|properties| properties.get("max_model_turns"))
-        .or_else(|| object.values().find_map(find_model_turns_schema))
 }

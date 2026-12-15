@@ -308,8 +308,7 @@ impl ModelProvider for BlockingGrandchildProvider {
                     "spawn_subagents",
                     json!({
                         "tasks": [{
-                            "task": "Block forever until cancelled",
-                            "max_model_turns": 2
+                            "task": "Block forever until cancelled"
                         }],
                         "wait": "all"
                     }),
@@ -508,4 +507,335 @@ async fn blocker4_hot_wake_preserves_role_pinned_reasoning_effort() {
         Some("low"),
         "hot-wake must preserve role-pinned reasoning_effort = low instead of overwriting with parent high"
     );
+}
+
+/// Parallel `role = "explore"` children sharing the same `working_dir` (with
+/// `write_scope` omitted) must NOT trigger `OverlappingWriteScope`, must resolve
+/// to `write_scope == []`, and must stay read-only at tool/sandbox boundaries.
+#[tokio::test(flavor = "current_thread")]
+async fn parallel_explore_children_sharing_working_dir_stay_read_only_without_conflict() {
+    use merry_runtime::{AgentLoopConfig, AgentLoopStatus, StepInput};
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let workspace = temp.path().join("workspace");
+    let crate_dir = workspace.join("crates/foo");
+    std::fs::create_dir_all(&crate_dir).expect("create crates/foo");
+    std::fs::write(crate_dir.join("lib.rs"), "pub fn untouched() {}\n").expect("seed lib.rs");
+
+    let provider = Arc::new(FakeModelProvider::new_turns(vec![
+        // Parent spawns two parallel explore children sharing working_dir = "crates/foo".
+        vec![Ok(tool_call_turn(
+            "spawn-two-explore",
+            "spawn_subagents",
+            json!({
+                "tasks": [
+                    {
+                        "task": "Explore crates/foo (child A).",
+                        "name": "explore-a",
+                        "role": "explore",
+                        "working_dir": "crates/foo"
+                    },
+                    {
+                        "task": "Explore crates/foo (child B).",
+                        "name": "explore-b",
+                        "role": "explore",
+                        "working_dir": "crates/foo"
+                    }
+                ],
+                "wait": "all"
+            }),
+        ))],
+        // Child A tries apply_patch (must be denied).
+        vec![Ok(tool_call_turn(
+            "a-patch",
+            "apply_patch",
+            json!({
+                "patch": "*** Begin Patch\n*** Update File: lib.rs\n@@\n-pub fn untouched() {}\n+pub fn mutated() {}\n*** End Patch\n"
+            }),
+        ))],
+        // Child B finishes directly.
+        vec![Ok(completed_text("explore B done"))],
+        // Child A finishes after patch denial.
+        vec![Ok(completed_text("explore A done"))],
+        // Parent finishes.
+        vec![Ok(completed_text("parent synthesized both explores"))],
+    ]));
+
+    let root = CodingRuntimeBuilder::new(
+        CodingRuntimeInput::new(
+            SessionId::new("parallel-explore-working-dir").expect("id"),
+            &workspace,
+            provider.clone(),
+            ModelName::new("test-model").expect("model"),
+            process_backend_at(&workspace),
+        )
+        .with_subagents(CodingSubagentsConfig::enabled(
+            SubagentConfig::new(4, 1).expect("cfg"),
+        )),
+    )
+    .build()
+    .expect("root builds")
+    .into_runtime();
+
+    let result = root
+        .run_agent_loop(
+            StepInput::user_text("Run two parallel explore checks.").expect("valid input"),
+            StepContext::default(),
+            AgentLoopConfig::new(4).expect("valid loop config"),
+        )
+        .await
+        .expect("agent loop succeeds");
+    assert_eq!(result.status(), &AgentLoopStatus::Completed);
+
+    // Inspect the spawn_subagents tool result recorded in parent runtime:
+    // both tasks must be spawned (zero rejected) with empty write_scope omitted in slim JSON.
+    let spawn_output = root
+        .read_tool_output(&merry_core::ToolCallId::new("spawn-two-explore").expect("valid"))
+        .await
+        .expect("read tool output")
+        .expect("spawn output present");
+    let spawn_json: serde_json::Value =
+        serde_json::from_str(spawn_output.as_str()).expect("spawn output JSON");
+    assert_eq!(spawn_json["spawned"].as_array().map(Vec::len), Some(2));
+    assert_eq!(spawn_json["rejected"].as_array().map(Vec::len), Some(0));
+    for spawned in spawn_json["spawned"].as_array().expect("spawned array") {
+        assert!(
+            spawned.get("write_scope").is_none(),
+            "read-only explore child must have empty write_scope omitted: {spawned}"
+        );
+    }
+
+    // Both children must have observed `write_scope: []` in their runtime scope context
+    // and lib.rs must remain untouched.
+    let child_scope_requests: Vec<_> = provider
+        .recorded_requests()
+        .into_iter()
+        .filter(|req| {
+            req.dynamic_messages().iter().any(|msg| {
+                let text = msg.content().as_text();
+                text.contains("<merry_subagent_workspace_scope>")
+                    && text.contains("working_dir: \"crates/foo\"")
+            })
+        })
+        .collect();
+    assert!(
+        child_scope_requests.len() >= 2,
+        "expected both explore children to run with working_dir crates/foo"
+    );
+    for req in &child_scope_requests {
+        let scope_text = req
+            .dynamic_messages()
+            .iter()
+            .map(|msg| msg.content().as_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            scope_text.contains("write_scope: []"),
+            "explore child scope must be read-only: {scope_text}"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(crate_dir.join("lib.rs")).expect("read lib.rs"),
+        "pub fn untouched() {}\n",
+        "read-only explore child must not mutate crates/foo/lib.rs"
+    );
+    root.close().await.expect("close root");
+}
+
+/// Waking a role-capped `explore` child (role `max_model_turns = 2`, global ceiling `80`)
+/// after it hits `Blocked` via LLM `send_subagent_message` must preserve the role's 2-turn
+/// limit on both hot-wake AND post-restart cold-wake (never elevating to 80).
+#[tokio::test(flavor = "current_thread")]
+async fn waking_blocked_role_child_preserves_role_turn_cap_on_hot_and_cold_wake() {
+    use crate::SubagentModelOverride;
+    use merry_runtime::{AgentLoopConfig, AgentLoopStatus, StepInput};
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let workspace = temp.path().join("workspace");
+    let sessions_dir = temp.path().join("sessions");
+    std::fs::create_dir_all(&workspace).expect("workspace");
+    std::fs::create_dir_all(&sessions_dir).expect("sessions");
+    std::fs::write(workspace.join("README.md"), "hello\n").expect("seed readme");
+
+    let many_read_turns = |prefix: &str, count: usize| {
+        (1..=count)
+            .map(|idx| {
+                vec![Ok(tool_call_turn(
+                    &format!("{prefix}-t{idx}"),
+                    "read_file",
+                    json!({ "path": "README.md" }),
+                ))]
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let store = FileSessionStore::new(&sessions_dir);
+    let root_id = SessionId::new("role-cap-wake-root").expect("session id");
+    let build_root = |parent_provider: Arc<FakeModelProvider>,
+                      explore_provider: Arc<FakeModelProvider>,
+                      loaded: Option<LoadedSession>| {
+        let mut catalog = SubagentRoleCatalog::builtin();
+        catalog
+            .apply_role_overlay(
+                "explore",
+                SubagentRoleOverlay {
+                    max_model_turns: Some(2),
+                    model_override: Some(SubagentModelOverride {
+                        provider: explore_provider,
+                        model: ModelName::new("explore-model").expect("model"),
+                        context_window_tokens: None,
+                        catalog_context_window: None,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .expect("explore role overlay");
+        let mut builder = CodingRuntimeBuilder::new(
+            CodingRuntimeInput::new(
+                root_id.clone(),
+                &workspace,
+                parent_provider,
+                ModelName::new("parent-model").expect("model"),
+                process_backend_at(&workspace),
+            )
+            .with_subagents(
+                CodingSubagentsConfig::enabled(
+                    SubagentConfig::new(2, 1)
+                        .expect("cfg")
+                        .with_model_turn_bounds(1, 80)
+                        .expect("bounds"),
+                )
+                .with_role_catalog(catalog),
+            ),
+        )
+        .session_store(store.clone());
+        if let Some(loaded) = loaded {
+            builder = builder.with_loaded_session(loaded);
+        }
+        builder.build().expect("root builds").into_runtime()
+    };
+
+    // Phase 1 + 2 (same process):
+    // Explore provider has 10 scripted tool-call turns available, so if either the initial run
+    // or hot-wake elevated max_model_turns to 80, the child would burn >2 turns per wake.
+    let parent_v1 = Arc::new(FakeModelProvider::new_turns(vec![
+        vec![Ok(tool_call_turn(
+            "parent-spawn-explore",
+            "spawn_subagents",
+            json!({
+                "tasks": [{
+                    "task": "Explore README.md thoroughly.",
+                    "role": "explore"
+                }],
+                "wait": "all"
+            }),
+        ))],
+        vec![Ok(tool_call_turn(
+            "parent-hot-wake",
+            "send_subagent_message",
+            json!({
+                "agent_id": "agent-1",
+                "message": "Continue exploring (hot wake).",
+                "wait": true
+            }),
+        ))],
+        vec![Ok(completed_text("parent phase 1+2 done"))],
+    ]));
+    let explore_v1 = Arc::new(FakeModelProvider::new_turns(many_read_turns("hot", 10)));
+
+    let root = build_root(parent_v1, explore_v1.clone(), None);
+    let result = root
+        .run_agent_loop(
+            StepInput::user_text("Delegate and hot-wake explore.").expect("input"),
+            StepContext::default(),
+            AgentLoopConfig::new(5).expect("loop cfg"),
+        )
+        .await
+        .expect("phase 1+2 loop");
+    assert_eq!(result.status(), &AgentLoopStatus::Completed);
+
+    assert_eq!(
+        explore_v1.recorded_requests().len(),
+        4,
+        "initial (2) + hot-wake (2) must strictly stop at role max_model_turns=2"
+    );
+    let snapshot_after_hot = root
+        .subagent_snapshot()
+        .await
+        .expect("subagent snapshot present");
+    assert_eq!(snapshot_after_hot.len(), 1);
+    assert_eq!(snapshot_after_hot[0].status, SubagentStatusLabel::Blocked);
+    assert_eq!(snapshot_after_hot[0].turns_used, 4);
+    let hot_wake_json: serde_json::Value = serde_json::from_str(
+        root.read_tool_output(&merry_core::ToolCallId::new("parent-hot-wake").expect("valid"))
+            .await
+            .expect("read hot wake output")
+            .expect("hot wake output present")
+            .as_str(),
+    )
+    .expect("hot wake output JSON");
+    assert_eq!(hot_wake_json["status"], "blocked");
+    assert_eq!(
+        hot_wake_json["wait_result"]["agents"][0]["error"]["code"],
+        "subagent_max_model_turns_reached"
+    );
+
+    root.save_session().await.expect("save root session");
+    root.close().await.expect("close root");
+
+    // Phase 3 (cold-wake after session resume):
+    // Explore provider again offers 10 turns; cold-wake must strictly stop at 2 turns (not 80).
+    let parent_v2 = Arc::new(FakeModelProvider::new_turns(vec![
+        vec![Ok(tool_call_turn(
+            "parent-cold-wake",
+            "send_subagent_message",
+            json!({
+                "agent_id": "agent-1",
+                "message": "Continue exploring (cold wake).",
+                "wait": true
+            }),
+        ))],
+        vec![Ok(completed_text("parent cold-wake done"))],
+    ]));
+    let explore_v2 = Arc::new(FakeModelProvider::new_turns(many_read_turns("cold", 10)));
+    let loaded = LoadedSession::load(&store, &root_id)
+        .await
+        .expect("load saved root");
+    let resumed_root = build_root(parent_v2, explore_v2.clone(), Some(loaded));
+    let cold_result = resumed_root
+        .run_agent_loop(
+            StepInput::user_text("Cold-wake explore child.").expect("input"),
+            StepContext::default(),
+            AgentLoopConfig::new(4).expect("loop cfg"),
+        )
+        .await
+        .expect("cold-wake loop");
+    assert_eq!(cold_result.status(), &AgentLoopStatus::Completed);
+
+    assert_eq!(
+        explore_v2.recorded_requests().len(),
+        2,
+        "cold-wake must strictly honor role max_model_turns=2 (not global 80)"
+    );
+    let snapshot_after_cold = resumed_root
+        .subagent_snapshot()
+        .await
+        .expect("subagent snapshot after cold wake");
+    assert_eq!(snapshot_after_cold[0].status, SubagentStatusLabel::Blocked);
+    assert_eq!(snapshot_after_cold[0].turns_used, 6);
+    let cold_wake_json: serde_json::Value = serde_json::from_str(
+        resumed_root
+            .read_tool_output(&merry_core::ToolCallId::new("parent-cold-wake").expect("valid"))
+            .await
+            .expect("read cold wake output")
+            .expect("cold wake output present")
+            .as_str(),
+    )
+    .expect("cold wake output JSON");
+    assert_eq!(cold_wake_json["status"], "blocked");
+    assert_eq!(
+        cold_wake_json["wait_result"]["agents"][0]["error"]["code"],
+        "subagent_max_model_turns_reached"
+    );
+    resumed_root.close().await.expect("close resumed root");
 }

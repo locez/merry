@@ -180,6 +180,15 @@ pub(super) fn selected_statuses(
         .collect()
 }
 
+pub(super) fn default_wait_target_ids(state: &SubagentManagerState) -> Vec<SubagentId> {
+    state
+        .agents
+        .values()
+        .filter(|agent| !agent.status.is_terminal() || !agent.completion_notification_acknowledged)
+        .map(|agent| agent.agent_id.clone())
+        .collect()
+}
+
 pub(super) fn paths_to_strings(paths: &[PathBuf]) -> Vec<String> {
     paths
         .iter()

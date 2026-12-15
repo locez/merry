@@ -67,6 +67,8 @@ mod skills;
 
 mod subagents;
 
+mod subagents_permissions;
+
 fn resolved_tool_result(events: &[RuntimeJournalEvent]) -> &ToolCallResult {
     events
         .iter()

@@ -349,4 +349,9 @@ pub trait ChildRuntimeFactory: Send + Sync {
     ) -> Result<BuiltChildRuntime, RuntimeError> {
         self.build_child(input).map(BuiltChildRuntime::new)
     }
+
+    /// Returns true when the requested role resolves to a read-only workspace policy.
+    fn is_read_only_role(&self, _role: Option<&str>) -> bool {
+        false
+    }
 }

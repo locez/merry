@@ -2,7 +2,7 @@
 
 use super::{
     LiveAgentEnv, ResumableChildSession, SubagentManager, SubagentPersistencePolicy,
-    SubagentStatusLabel,
+    SubagentStatusLabel, SubagentTaskSpec,
     child::{PreparedChildStartMode, ResumeChildLaunch},
     events::child_session_id_for_agent,
     protocol::{SendSubagentMessageOutcome, SendSubagentMessageOutput, SubagentMessageDelivery},
@@ -158,6 +158,7 @@ impl SubagentManager {
             } else if let (Some(runtime), Some(generation_config)) =
                 (agent.runtime.clone(), agent.generation_config.clone())
             {
+                let previous_status = agent.status.clone();
                 let token = self.inner.session_token.child_token();
                 agent.cancellation_token = token.clone();
                 agent.run_epoch = agent.run_epoch.saturating_add(1);
@@ -166,10 +167,12 @@ impl SubagentManager {
                 agent.summary = "handling follow-up".to_owned();
                 agent.diagnostics = None;
                 agent.completion_notification_acknowledged = false;
-                let mut wake_task = agent.task.clone();
-                if let Some(extra_turns) = options.extra_model_turns {
-                    wake_task = wake_task.with_max_model_turns_unchecked(extra_turns);
-                }
+                let wake_task = apply_wake_turn_budget(
+                    agent.task.clone(),
+                    &previous_status,
+                    options.extra_model_turns,
+                    self.max_model_turns(),
+                );
                 let _ = agent
                     .event_tx
                     .send(merry_core::RuntimeEvent::QueuedInputAccepted {
@@ -224,10 +227,12 @@ impl SubagentManager {
                 agent.diagnostics = None;
                 agent.completion_notification_acknowledged = false;
 
-                let mut wake_task = agent.task.clone();
-                if let Some(extra_turns) = options.extra_model_turns {
-                    wake_task = wake_task.with_max_model_turns_unchecked(extra_turns);
-                }
+                let wake_task = apply_wake_turn_budget(
+                    agent.task.clone(),
+                    &previous_state.0,
+                    options.extra_model_turns,
+                    self.max_model_turns(),
+                );
                 rehydrate_candidate = Some((
                     agent.task_id.clone(),
                     run_epoch,
@@ -370,6 +375,28 @@ impl SubagentManager {
             message: outcome.2,
         })
     }
+}
+
+fn apply_wake_turn_budget(
+    task: SubagentTaskSpec,
+    previous_status: &SubagentStatusLabel,
+    extra_model_turns: Option<u32>,
+    default_max_model_turns: u32,
+) -> SubagentTaskSpec {
+    if let Some(turns) = extra_model_turns {
+        return task
+            .with_max_model_turns_unchecked(turns)
+            .with_max_model_turns_explicit(true);
+    }
+    if !task.max_model_turns_is_explicit() {
+        return task;
+    }
+    if *previous_status == SubagentStatusLabel::Blocked {
+        return task
+            .with_max_model_turns_unchecked(default_max_model_turns)
+            .with_max_model_turns_explicit(false);
+    }
+    task
 }
 
 /// Synchronizes live parent model, context-window, and compaction settings onto
