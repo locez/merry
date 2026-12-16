@@ -11,9 +11,9 @@ pub use providers::{
 };
 
 use crate::{
-    AgentLoopBlockedReason, AgentLoopStatus, CompactionOutcome, EphemeralTurnContext, HookDecision,
-    HookInvocation, HookInvocationId, HookPoint, HookSubscriptions, InteractiveInputItem,
-    InteractiveInputSnapshot, RunResult, RuntimeEvent, ToolHookFilter,
+    AgentInputItem, AgentInputSnapshot, AgentLoopBlockedReason, AgentLoopStatus, CompactionOutcome,
+    EphemeralTurnContext, HookDecision, HookInvocation, HookInvocationId, HookPoint,
+    HookSubscriptions, RunResult, RuntimeEvent, ToolHookFilter,
     binding::{
         OwnedAgentRunMessage, OwnedToolInvocationBatch, ToolInvocation, ToolInvocationContent,
         ToolInvocationResult, ToolInvocationSubmission,
@@ -372,19 +372,17 @@ struct NativeInteractiveSnapshot<'a> {
     paused: bool,
 }
 
-/// Serializes an [`InteractiveInputItem`] into JSON.
-pub fn interactive_input_item_to_json(
-    item: &InteractiveInputItem,
-) -> Result<String, serde_json::Error> {
+/// Serializes an [`AgentInputItem`] into JSON.
+pub fn interactive_input_item_to_json(item: &AgentInputItem) -> Result<String, serde_json::Error> {
     serde_json::to_string(&NativeInteractiveInputItem {
         id: item.id().as_u64(),
         text: item.text(),
     })
 }
 
-/// Serializes an [`InteractiveInputSnapshot`] into JSON.
+/// Serializes an [`AgentInputSnapshot`] into JSON.
 pub fn interactive_input_snapshot_to_json(
-    snapshot: &InteractiveInputSnapshot,
+    snapshot: &AgentInputSnapshot,
 ) -> Result<String, serde_json::Error> {
     let items = snapshot
         .items

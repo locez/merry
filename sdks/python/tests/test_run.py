@@ -26,48 +26,8 @@ class FinalAnswer(BaseModel):
     answer: str = Field(description="Structured answer text.")
 
 
-class InvalidMessageNative:
-    def __init__(self) -> None:
-        self.next_calls = 0
-
-    async def next(self) -> str:
-        self.next_calls += 1
-        return json.dumps(
-            {
-                "kind": "event",
-                "event": {
-                    "type": "session_started",
-                    "source": {"session_id": "invalid-message", "sequence": 1},
-                    "unsupported": True,
-                },
-            }
-        )
-
-    async def submit_tool_results(self, batch_id: str, results_json: str) -> str:
-        raise AssertionError(f"unexpected submission: {batch_id}, {results_json}")
-
-    async def submit_hook_decision(
-        self, invocation_id: str, decision_json: str
-    ) -> None:
-        raise AssertionError(
-            f"unexpected hook decision: {invocation_id}, {decision_json}"
-        )
-
-    async def fail_hook_invocation(self, invocation_id: str, message: str) -> None:
-        raise AssertionError(f"unexpected hook failure: {invocation_id}, {message}")
-
-    async def result(self) -> str:
-        raise AssertionError("invalid message must not request a result")
-
-    async def cancel(self) -> str:
-        raise AssertionError("invalid message must not request cancellation")
-
-
-class InvalidResultNative:
-    def __init__(self) -> None:
-        self.result_calls = 0
-
-    async def next(self) -> None:
+class _StubNativeRun:
+    async def next(self) -> str | None:
         return None
 
     async def submit_tool_results(self, batch_id: str, results_json: str) -> str:
@@ -84,11 +44,78 @@ class InvalidResultNative:
         raise AssertionError(f"unexpected hook failure: {invocation_id}, {message}")
 
     async def result(self) -> str:
-        self.result_calls += 1
-        return '{"status":"completed"}'
+        raise AssertionError("unexpected result call")
 
     async def cancel(self) -> str:
-        raise AssertionError("invalid result must not request cancellation")
+        raise AssertionError("unexpected cancel call")
+
+    async def submit(self, text: str, ephemeral_context_json: str | None = None) -> str:
+        raise AssertionError(f"unexpected submit: {text}, {ephemeral_context_json}")
+
+    async def steer(self, text: str) -> str:
+        raise AssertionError(f"unexpected steer: {text}")
+
+    async def queue(self, text: str) -> str:
+        raise AssertionError(f"unexpected queue: {text}")
+
+    async def update_input(self, input_id: int, text: str) -> None:
+        raise AssertionError(f"unexpected update_input: {input_id}, {text}")
+
+    async def remove_input(self, input_id: int) -> None:
+        raise AssertionError(f"unexpected remove_input: {input_id}")
+
+    async def set_paused(self, paused: bool) -> None:
+        raise AssertionError(f"unexpected set_paused: {paused}")
+
+    async def flush(self) -> None:
+        raise AssertionError("unexpected flush")
+
+    async def snapshot(self) -> str:
+        raise AssertionError("unexpected snapshot")
+
+    async def interrupt(self) -> None:
+        raise AssertionError("unexpected interrupt")
+
+    async def save_session(self, path: str | None = None) -> None:
+        raise AssertionError(f"unexpected save_session: {path}")
+
+    async def update_settings(self, settings_json: str) -> None:
+        raise AssertionError(f"unexpected update_settings: {settings_json}")
+
+    async def compact(
+        self, focus: str | None = None, policy_json: str | None = None
+    ) -> str | None:
+        raise AssertionError(f"unexpected compact: {focus}, {policy_json}")
+
+    async def close(self) -> None:
+        raise AssertionError("unexpected close")
+
+
+class InvalidMessageNative(_StubNativeRun):
+    def __init__(self) -> None:
+        self.next_calls = 0
+
+    async def next(self) -> str:
+        self.next_calls += 1
+        return json.dumps(
+            {
+                "kind": "event",
+                "event": {
+                    "type": "session_started",
+                    "source": {"session_id": "invalid-message", "sequence": 1},
+                    "unsupported": True,
+                },
+            }
+        )
+
+
+class InvalidResultNative(_StubNativeRun):
+    def __init__(self) -> None:
+        self.result_calls = 0
+
+    async def result(self) -> str:
+        self.result_calls += 1
+        return '{"status":"completed"}'
 
 
 def test_agent_run_preserves_event_order_and_terminal_result() -> None:
@@ -406,18 +433,23 @@ def test_close_after_the_run_reached_eof_keeps_the_completed_result() -> None:
     assert after.status is before.status
 
 
+async def _drain_pending_turn_prefix(run: AgentRun[BaseModel]) -> None:
+    for expected_type in (
+        "agent_run_state_changed",
+        "session_started",
+        "step_started",
+        "model_output_rate_updated",
+    ):
+        message = await run.next()
+        assert isinstance(message, merry.Event)
+        assert message.type.value == expected_type
+
+
 def test_direct_next_cancellation_persists_a_terminal_result() -> None:
     async def scenario() -> merry.RunResult[BaseModel]:
         native = pending_native_agent("direct-next-cancel")
         run = merry.Agent._from_native(native).stream("Wait for cancellation.")
-        for expected_type in (
-            "session_started",
-            "step_started",
-            "model_output_rate_updated",
-        ):
-            message = await run.next()
-            assert isinstance(message, merry.Event)
-            assert message.type.value == expected_type
+        await _drain_pending_turn_prefix(run)
         next_task = asyncio.create_task(run.next())
 
         with pytest.raises(asyncio.TimeoutError):
@@ -437,14 +469,7 @@ def test_concurrent_next_is_rejected_without_disrupting_active_run() -> None:
     async def scenario() -> merry.RunResult[BaseModel]:
         native = pending_native_agent("concurrent-next")
         run = merry.Agent._from_native(native).stream("Wait for cancellation.")
-        for expected_type in (
-            "session_started",
-            "step_started",
-            "model_output_rate_updated",
-        ):
-            message = await run.next()
-            assert isinstance(message, merry.Event)
-            assert message.type.value == expected_type
+        await _drain_pending_turn_prefix(run)
 
         active_task = asyncio.create_task(run.next())
         with pytest.raises(asyncio.TimeoutError):

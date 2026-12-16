@@ -94,7 +94,7 @@ pub(crate) fn public_event_kind_names(events: &[RuntimeEvent]) -> Vec<&'static s
             RuntimeEvent::SubagentCancelled { .. } => "SubagentCancelled",
             RuntimeEvent::RunFailed { .. } => "RunFailed",
             RuntimeEvent::RunCancelled { .. } => "RunCancelled",
-            RuntimeEvent::InteractiveRunStateChanged { .. } => "InteractiveRunStateChanged",
+            RuntimeEvent::AgentRunStateChanged { .. } => "AgentRunStateChanged",
             RuntimeEvent::QueuedInputAccepted { .. } => "QueuedInputAccepted",
             RuntimeEvent::QueuedInputsChanged { .. } => "QueuedInputsChanged",
             RuntimeEvent::Closed => "Closed",

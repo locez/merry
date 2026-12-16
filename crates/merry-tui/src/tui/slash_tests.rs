@@ -13,7 +13,7 @@ use super::{
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use merry::events::{
-    ErrorInfo, InteractiveRunState, QueuedInputView, RuntimeEvent, RuntimeEventSource, SessionId,
+    AgentRunState, ErrorInfo, QueuedInputView, RuntimeEvent, RuntimeEventSource, SessionId,
 };
 use ratatui::{Terminal, backend::TestBackend};
 use std::sync::Arc;
@@ -219,7 +219,7 @@ fn enter_executes_a_slash_completion_once_while_tab_only_completes() {
     );
 
     let mut mid_token = state();
-    mid_token.set_run_state(InteractiveRunState::RunningModel);
+    mid_token.set_run_state(AgentRunState::RunningModel);
     mid_token.insert_input_str("/stop");
     for _ in 0..3 {
         mid_token.handle_input_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
@@ -361,11 +361,11 @@ fn help_and_status_render_complete_bodies_at_supported_terminal_sizes() {
 #[test]
 fn status_reports_every_runtime_state_and_the_current_plan_phase() {
     for (run_state, expected) in [
-        (InteractiveRunState::WaitingForInput, "Run: ready"),
-        (InteractiveRunState::RunningModel, "Run: running model"),
-        (InteractiveRunState::RunningTool, "Run: running tool"),
-        (InteractiveRunState::Interrupting, "Run: interrupting"),
-        (InteractiveRunState::Closed, "Run: closed"),
+        (AgentRunState::WaitingForInput, "Run: ready"),
+        (AgentRunState::RunningModel, "Run: running model"),
+        (AgentRunState::RunningTool, "Run: running tool"),
+        (AgentRunState::Interrupting, "Run: interrupting"),
+        (AgentRunState::Closed, "Run: closed"),
     ] {
         let mut state = state();
         state
@@ -392,25 +392,25 @@ fn palette_slash_commands_reveal_feedback_from_plan_overlay() {
         for (command, run_state, effect, expected) in [
             (
                 PaletteCommand::ShowHelp,
-                InteractiveRunState::WaitingForInput,
+                AgentRunState::WaitingForInput,
                 ControllerEffect::None,
                 "Commands",
             ),
             (
                 PaletteCommand::ShowStatus,
-                InteractiveRunState::WaitingForInput,
+                AgentRunState::WaitingForInput,
                 ControllerEffect::None,
                 "Workspace: /repo",
             ),
             (
                 PaletteCommand::Interrupt,
-                InteractiveRunState::RunningModel,
+                AgentRunState::RunningModel,
                 ControllerEffect::Interrupt,
                 "⊘ Stopping…",
             ),
             (
                 PaletteCommand::SaveSession,
-                InteractiveRunState::RunningTool,
+                AgentRunState::RunningTool,
                 ControllerEffect::None,
                 "Stop the active run",
             ),
@@ -539,7 +539,7 @@ fn local_slash_input_bypasses_timeline_review_confirmation() {
 #[test]
 fn keyboard_stop_reveals_the_same_feedback_as_slash_stop() {
     let mut state = state();
-    state.set_run_state(InteractiveRunState::RunningModel);
+    state.set_run_state(AgentRunState::RunningModel);
 
     let effect = handle_key_action(KeyAction::Interrupt, &mut state);
     assert_eq!(effect, ControllerEffect::Interrupt);
@@ -576,7 +576,7 @@ fn stop_and_save_respect_the_current_run_state() {
     assert_timeline_feedback(&idle_stop, &["Nothing to stop", "No model or tool run"]);
 
     let mut running_stop = state();
-    running_stop.set_run_state(InteractiveRunState::RunningModel);
+    running_stop.set_run_state(AgentRunState::RunningModel);
     running_stop.insert_input_str("/stop");
     assert_eq!(
         handle_key_action(KeyAction::Submit, &mut running_stop),
@@ -585,7 +585,7 @@ fn stop_and_save_respect_the_current_run_state() {
     assert_timeline_feedback(&running_stop, &["⊘ Stopping…"]);
 
     let mut cancelled_stop = state();
-    cancelled_stop.set_run_state(InteractiveRunState::RunningModel);
+    cancelled_stop.set_run_state(AgentRunState::RunningModel);
     cancelled_stop.insert_input_str("/stop");
     assert_eq!(
         handle_key_action(KeyAction::Submit, &mut cancelled_stop),
@@ -632,7 +632,7 @@ fn stop_and_save_respect_the_current_run_state() {
     ));
 
     let mut interrupting = state();
-    interrupting.set_run_state(InteractiveRunState::Interrupting);
+    interrupting.set_run_state(AgentRunState::Interrupting);
     interrupting.insert_input_str("/stop");
     assert_eq!(
         handle_key_action(KeyAction::Submit, &mut interrupting),
@@ -640,7 +640,7 @@ fn stop_and_save_respect_the_current_run_state() {
     );
 
     let mut running_save = state();
-    running_save.set_run_state(InteractiveRunState::RunningTool);
+    running_save.set_run_state(AgentRunState::RunningTool);
     running_save.insert_input_str("/save");
     assert_eq!(
         handle_key_action(KeyAction::Submit, &mut running_save),
@@ -661,12 +661,12 @@ fn wrapped_command_feedback_stays_visible_at_the_bottom_of_a_full_timeline() {
     for (command, run_state, expected) in [
         (
             "/stop",
-            InteractiveRunState::Interrupting,
+            AgentRunState::Interrupting,
             "waiting for current step",
         ),
         (
             "/save",
-            InteractiveRunState::RunningTool,
+            AgentRunState::RunningTool,
             "before saving the session.",
         ),
     ] {
@@ -707,8 +707,8 @@ fn locally_accepted_input_closes_the_idle_save_window() {
 
     let mut projector = TuiProjector::default();
     projector.apply(
-        RuntimeEvent::InteractiveRunStateChanged {
-            state: InteractiveRunState::WaitingForInput,
+        RuntimeEvent::AgentRunStateChanged {
+            state: AgentRunState::WaitingForInput,
         },
         &mut state,
     );
@@ -735,14 +735,14 @@ fn locally_accepted_input_closes_the_idle_save_window() {
         &mut state,
     );
     projector.apply(
-        RuntimeEvent::InteractiveRunStateChanged {
-            state: InteractiveRunState::RunningModel,
+        RuntimeEvent::AgentRunStateChanged {
+            state: AgentRunState::RunningModel,
         },
         &mut state,
     );
     projector.apply(
-        RuntimeEvent::InteractiveRunStateChanged {
-            state: InteractiveRunState::WaitingForInput,
+        RuntimeEvent::AgentRunStateChanged {
+            state: AgentRunState::WaitingForInput,
         },
         &mut state,
     );
@@ -752,7 +752,7 @@ fn locally_accepted_input_closes_the_idle_save_window() {
 #[test]
 fn submitting_while_running_defers_timeline_item_until_runtime_accepts_it() {
     let mut state = state();
-    state.set_run_state(InteractiveRunState::RunningModel);
+    state.set_run_state(AgentRunState::RunningModel);
     state.insert_input_str("queued next");
     let submit = handle_key_action(KeyAction::Submit, &mut state);
     project_local_effect(&submit, &mut state);
@@ -768,8 +768,8 @@ fn submitting_while_running_defers_timeline_item_until_runtime_accepts_it() {
     );
     let mut projector = TuiProjector::default();
     projector.apply(
-        RuntimeEvent::InteractiveRunStateChanged {
-            state: InteractiveRunState::WaitingForInput,
+        RuntimeEvent::AgentRunStateChanged {
+            state: AgentRunState::WaitingForInput,
         },
         &mut state,
     );
@@ -911,7 +911,7 @@ fn new_resume_and_compact_slash_commands_respect_run_state_and_aliases() {
         assert_eq!(idle.input_text(), "");
 
         let mut running = state();
-        running.set_run_state(InteractiveRunState::RunningModel);
+        running.set_run_state(AgentRunState::RunningModel);
         running.insert_input_str(input);
         assert_eq!(
             handle_key_action(KeyAction::Submit, &mut running),
@@ -938,7 +938,7 @@ fn new_resume_and_compact_slash_commands_respect_run_state_and_aliases() {
         ("／rename 只读", "只读"),
     ] {
         let mut rename_with_title = state();
-        rename_with_title.set_run_state(InteractiveRunState::RunningModel);
+        rename_with_title.set_run_state(AgentRunState::RunningModel);
         rename_with_title.insert_input_str(input);
         assert_eq!(
             handle_key_action(KeyAction::Submit, &mut rename_with_title),
@@ -960,7 +960,7 @@ fn new_resume_and_compact_slash_commands_respect_run_state_and_aliases() {
     ));
 
     let mut resume_running = state();
-    resume_running.set_run_state(InteractiveRunState::RunningTool);
+    resume_running.set_run_state(AgentRunState::RunningTool);
     resume_running.insert_input_str("/resume");
     assert_eq!(
         handle_key_action(KeyAction::Submit, &mut resume_running),
@@ -981,7 +981,7 @@ fn new_resume_and_compact_slash_commands_respect_run_state_and_aliases() {
     );
 
     let mut compact_running = state();
-    compact_running.set_run_state(InteractiveRunState::RunningModel);
+    compact_running.set_run_state(AgentRunState::RunningModel);
     compact_running.insert_input_str("/compact");
     assert_eq!(
         handle_key_action(KeyAction::Submit, &mut compact_running),

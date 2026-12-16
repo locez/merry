@@ -50,7 +50,7 @@ class EventType(StrEnum):
     TODO_LIST_UPDATED = "todo_list_updated"
     RUN_FAILED = "run_failed"
     RUN_CANCELLED = "run_cancelled"
-    INTERACTIVE_RUN_STATE_CHANGED = "interactive_run_state_changed"
+    AGENT_RUN_STATE_CHANGED = "agent_run_state_changed"
     QUEUED_INPUT_ACCEPTED = "queued_input_accepted"
     QUEUED_INPUTS_CHANGED = "queued_inputs_changed"
     CLOSED = "closed"
@@ -274,8 +274,8 @@ class TodoItem:
             raise TypeError("todo item status must be a TodoStatus")
 
 
-class InteractiveRunState(StrEnum):
-    """Interactive driver state projected through the runtime event stream."""
+class AgentRunState(StrEnum):
+    """Agent run driver state projected through the runtime event stream."""
 
     WAITING_FOR_INPUT = "waiting_for_input"
     RUNNING_MODEL = "running_model"

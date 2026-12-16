@@ -18,7 +18,7 @@ use crate::{
     runtime::sync_retry_wait_guard,
 };
 use futures_util::StreamExt;
-use merry_core::{ErrorInfo, InteractiveRunState, PendingToolCall, RuntimeJournalEvent};
+use merry_core::{AgentRunState, ErrorInfo, PendingToolCall, RuntimeJournalEvent};
 use tokio_util::sync::CancellationToken;
 
 pub(crate) enum ModelPhaseOutcome {
@@ -175,7 +175,7 @@ pub(crate) async fn run_model_step_phase(
         step_index = actor.model_turns_run + 1,
         "runtime loop step start"
     );
-    actor.send_state(InteractiveRunState::RunningModel).await?;
+    actor.send_state(AgentRunState::RunningModel).await?;
 
     if force_compact {
         let compaction = Box::pin(execute_compaction_phase(

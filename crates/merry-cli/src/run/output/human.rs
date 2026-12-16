@@ -346,7 +346,7 @@ mod tests {
         );
         assert_eq!(
             format_blocked_reason(&AgentLoopBlockedReason::Interrupted {
-                reason: merry::AgentInterruptReason::UserCancel,
+                reason: merry::InterruptReason::UserCancel,
             }),
             "interrupted (user_cancel)"
         );

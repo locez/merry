@@ -2,7 +2,7 @@ use crate::unified_agent::support::{
     GatedTool, ProviderStep, ScriptedProvider, extract_user_texts, model_name, query_tool_spec,
     session_id, text_event, tool_call, tool_calls_event,
 };
-use merry_core::{InteractiveRunState, RuntimeEvent};
+use merry_core::{AgentRunState, RuntimeEvent};
 use merry_runtime::{
     AfterModelDecision, AfterModelStepContext, Agent, AgentConfig, AgentError,
     AgentLoopBlockedReason, AgentLoopStatus, AgentRunMessage, BeforeModelDecision, HookDecision,
@@ -275,8 +275,8 @@ async fn r3_b1_session_concurrent_handoff_submit_and_interrupt_never_deadlocks()
         {
             if matches!(
                 msg,
-                AgentRunMessage::Event(RuntimeEvent::InteractiveRunStateChanged {
-                    state: InteractiveRunState::WaitingForInput
+                AgentRunMessage::Event(RuntimeEvent::AgentRunStateChanged {
+                    state: AgentRunState::WaitingForInput
                 })
             ) {
                 break;
@@ -302,8 +302,8 @@ async fn r3_b1_session_concurrent_handoff_submit_and_interrupt_never_deadlocks()
                 AgentRunMessage::Event(RuntimeEvent::AssistantMessage { .. }) => {
                     completed_turn2 = true;
                 }
-                AgentRunMessage::Event(RuntimeEvent::InteractiveRunStateChanged {
-                    state: InteractiveRunState::WaitingForInput,
+                AgentRunMessage::Event(RuntimeEvent::AgentRunStateChanged {
+                    state: AgentRunState::WaitingForInput,
                 }) if completed_turn2 => break,
                 _ => {}
             }
@@ -372,8 +372,8 @@ async fn r3_b1_session_concurrent_handoff_submit_and_interrupt_never_deadlocks()
         {
             if matches!(
                 msg,
-                AgentRunMessage::Event(RuntimeEvent::InteractiveRunStateChanged {
-                    state: InteractiveRunState::WaitingForInput
+                AgentRunMessage::Event(RuntimeEvent::AgentRunStateChanged {
+                    state: AgentRunState::WaitingForInput
                 })
             ) {
                 break;
@@ -392,8 +392,8 @@ async fn r3_b1_session_concurrent_handoff_submit_and_interrupt_never_deadlocks()
                 AgentRunMessage::Event(RuntimeEvent::AssistantMessage { .. }) => {
                     saw_follow_up = true;
                 }
-                AgentRunMessage::Event(RuntimeEvent::InteractiveRunStateChanged {
-                    state: InteractiveRunState::WaitingForInput,
+                AgentRunMessage::Event(RuntimeEvent::AgentRunStateChanged {
+                    state: AgentRunState::WaitingForInput,
                 }) if saw_follow_up => break,
                 _ => {}
             }
@@ -622,16 +622,16 @@ async fn r2_b3_s1_s2_s5_accept_stop_signals_idle_extend_and_session_pause_on_blo
             .expect("ok")
         {
             match msg {
-                AgentRunMessage::Event(RuntimeEvent::InteractiveRunStateChanged {
-                    state: InteractiveRunState::RunningModel,
+                AgentRunMessage::Event(RuntimeEvent::AgentRunStateChanged {
+                    state: AgentRunState::RunningModel,
                 }) => saw_running_model = true,
                 AgentRunMessage::Event(RuntimeEvent::QueuedInputsChanged { inputs })
                     if saw_running_model && inputs.paused && !inputs.items.is_empty() =>
                 {
                     saw_paused_clone.store(true, Ordering::Release);
                 }
-                AgentRunMessage::Event(RuntimeEvent::InteractiveRunStateChanged {
-                    state: InteractiveRunState::WaitingForInput,
+                AgentRunMessage::Event(RuntimeEvent::AgentRunStateChanged {
+                    state: AgentRunState::WaitingForInput,
                 }) if saw_running_model => break,
                 _ => {}
             }

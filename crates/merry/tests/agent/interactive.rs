@@ -1,7 +1,8 @@
-use crate::{agent, bridge_tool, model_name, session_id, text_provider};
+use crate::{PendingProvider, agent, bridge_tool, model_name, session_id, text_provider};
 use merry::{
-    AgentBuilder, RuntimeEvent,
-    runtime::{AgentRunMessage, ToolExecutionOutcome},
+    AgentBuilder, AgentError, AgentLoopStatus, HookSubscriptions, RuntimeEvent,
+    binding::OwnedAgentRunMessage,
+    runtime::{AgentRunMessage, RuntimeAgentError, ToolExecutionOutcome},
 };
 use merry_core::ToolName;
 use merry_llm::{
@@ -22,10 +23,7 @@ async fn interactive_run_exposes_shared_handles_and_public_events() {
         .expect("interactive run should announce its initial state")
         .expect("interactive stream should remain healthy")
         .expect("interactive stream should remain open");
-    assert!(matches!(
-        first,
-        RuntimeEvent::InteractiveRunStateChanged { .. }
-    ));
+    assert!(matches!(first, RuntimeEvent::AgentRunStateChanged { .. }));
 
     input
         .submit("say hello")
@@ -174,7 +172,7 @@ async fn interactive_facade_uses_the_same_ordered_bridge_batch_contract() {
                 {
                     saw_final_output = true
                 }
-                RuntimeEvent::InteractiveRunStateChanged { .. } if saw_final_output => break,
+                RuntimeEvent::AgentRunStateChanged { .. } if saw_final_output => break,
                 _ => {}
             },
             AgentRunMessage::ToolInvocations { .. } => {
@@ -197,4 +195,145 @@ async fn interactive_facade_uses_the_same_ordered_bridge_batch_contract() {
     .await
     .expect("interactive stream should close")
     .expect("interactive stream should close cleanly");
+}
+
+#[tokio::test]
+async fn owned_session_run_split_handles_lifecycle_and_returns_run_closed_on_result() {
+    let agent = agent(text_provider("owned-session-reply"));
+    let run = agent
+        .start_session_owned()
+        .expect("owned session run should start");
+    let (mut stream, input, control) = run.split();
+
+    let first = tokio::time::timeout(std::time::Duration::from_secs(1), stream.next_message())
+        .await
+        .expect("initial state should arrive")
+        .expect("stream should be healthy")
+        .expect("stream should be open");
+    assert!(matches!(
+        first,
+        OwnedAgentRunMessage::Event(ref ev) if matches!(**ev, RuntimeEvent::AgentRunStateChanged { .. })
+    ));
+
+    input
+        .submit("hello owned session")
+        .await
+        .expect("submit should succeed");
+
+    let saw_reply = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        while let Some(msg) = stream.next_message().await.expect("stream healthy") {
+            if let OwnedAgentRunMessage::Event(ev) = msg
+                && matches!(*ev, RuntimeEvent::AssistantMessage { ref text, .. } if text == "owned-session-reply")
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .expect("reply should arrive");
+    assert!(saw_reply);
+
+    control.close().await.expect("control close should succeed");
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        while stream
+            .next_message()
+            .await
+            .expect("drain cleanly")
+            .is_some()
+        {}
+    })
+    .await
+    .expect("stream should drain to EOF");
+
+    let err = stream
+        .result()
+        .await
+        .expect_err("session run has no bounded terminal result");
+    assert!(matches!(
+        err,
+        AgentError::Run {
+            source: RuntimeAgentError::RunClosed
+        }
+    ));
+}
+
+#[tokio::test]
+async fn owned_bounded_stream_cancel_and_wait_until_closed_preserves_cancelled_result() {
+    let agent = agent(Arc::new(PendingProvider::new()));
+    let run = agent
+        .stream_with_owned_tool_handoff("wait until cancelled", None, None)
+        .expect("owned bounded run should start");
+    let (mut stream, _input, _control) = run.split();
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        stream.cancel_and_wait_until_closed(),
+    )
+    .await
+    .expect("cancel_and_wait_until_closed should settle")
+    .expect("cancel_and_wait_until_closed should succeed");
+
+    let first = stream.result().await.expect(
+        "bounded stream must still project cancelled RunResult after cancel_and_wait_until_closed",
+    );
+    assert!(matches!(first.status(), AgentLoopStatus::Cancelled { .. }));
+    let second = stream.result().await.expect("result should be idempotent");
+    assert_eq!(second, first);
+}
+
+#[tokio::test]
+async fn owned_stream_terminal_error_marks_stream_ended_for_subsequent_next_and_result() {
+    let agent = AgentBuilder::new(session_id("owned-terminal-err"))
+        .model_provider(text_provider("unreachable"), model_name())
+        .bridge_hook_subscriptions(HookSubscriptions::none().with_before_model_step(true))
+        .build()
+        .expect("agent should build");
+    let mut run = agent
+        .stream_with_owned_tool_handoff("trigger hook failure", None, None)
+        .expect("owned run should start");
+
+    let invocation = loop {
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(1), run.next_message())
+            .await
+            .expect("hook invocation should arrive")
+            .expect("stream healthy before hook failure")
+            .expect("stream open");
+        if let OwnedAgentRunMessage::HookInvocation { invocation } = msg {
+            break invocation;
+        }
+    };
+    run.fail_hook_invocation(invocation.id(), "policy backend down".to_owned())
+        .await
+        .expect("fail_hook_invocation should be accepted");
+
+    let terminal_err = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        loop {
+            match run.next_message().await {
+                Ok(Some(_)) => continue,
+                Ok(None) => panic!("expected terminal hook failure error, got EOF"),
+                Err(err) => break err,
+            }
+        }
+    })
+    .await
+    .expect("terminal error should arrive");
+    assert_eq!(terminal_err.diagnostic_code(), "hook_failed");
+
+    assert!(
+        run.next_message()
+            .await
+            .expect("subsequent next_message after terminal error returns EOF")
+            .is_none()
+    );
+    let result_err = run
+        .result()
+        .await
+        .expect_err("result after terminal error must not claim AgentRunNotFinished");
+    assert!(matches!(
+        result_err,
+        AgentError::Run {
+            source: RuntimeAgentError::RunClosed
+        }
+    ));
 }

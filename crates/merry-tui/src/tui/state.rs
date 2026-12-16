@@ -12,7 +12,7 @@ use crate::tui::{
 };
 use clipboard::ClipboardFeedback;
 use lifecycle::StopFeedbackState;
-use merry::events::{InteractiveRunState, SessionUsage};
+use merry::events::{AgentRunState, SessionUsage};
 use overlays::OverlayState;
 pub(crate) use pending_queue::PendingEditCommit;
 use std::{
@@ -125,7 +125,7 @@ pub(crate) struct TuiState {
     pending_local_echoes: Vec<String>,
     pending_local_run_start: bool,
     stop_feedback: StopFeedbackState,
-    run_state: InteractiveRunState,
+    run_state: AgentRunState,
     unseen_turn_outcome: Option<TurnOutcome>,
     active_run_started_at: Option<Instant>,
     last_completed_run_elapsed: Option<Duration>,
@@ -239,7 +239,7 @@ impl TuiState {
             pending_local_echoes: Vec::new(),
             pending_local_run_start: false,
             stop_feedback: StopFeedbackState::Idle,
-            run_state: InteractiveRunState::WaitingForInput,
+            run_state: AgentRunState::WaitingForInput,
             unseen_turn_outcome: None,
             active_run_started_at: None,
             last_completed_run_elapsed: None,

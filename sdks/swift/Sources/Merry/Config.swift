@@ -788,7 +788,7 @@ public enum OptionalUpdate<Value: Sendable & Equatable & Hashable>: Sendable, Eq
     case set(Value)
 }
 
-/// Live settings patch applied to an active [`InteractiveSession`].
+/// Live settings patch applied to an active [`AgentRun`].
 public struct InteractiveSettingsUpdate: Sendable, Equatable, Hashable {
     public var contextWindowTokens: OptionalUpdate<UInt64>
     public var generation: GenerationConfig?

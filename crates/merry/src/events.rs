@@ -2,7 +2,7 @@
 //! values.
 
 pub use merry_core::{
-    CompactionUsageWindow, ContextWindowSource, CoreError, ErrorInfo, InteractiveRunState,
+    AgentRunState, CompactionUsageWindow, ContextWindowSource, CoreError, ErrorInfo,
     ModelOutputRate, ModelUsage, OutputTimingQuality, OutputTokenSource, PendingToolCall,
     PendingToolCallBatch, PlanDocument, PlanDocumentStatus, PlanDocumentSummary, PlanId,
     PlanModeState, PlanReviewDecision, PlanSessionSnapshot, ProviderName, QueuedInputView,

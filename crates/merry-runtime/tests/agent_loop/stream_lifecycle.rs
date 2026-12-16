@@ -73,10 +73,7 @@ async fn run_agent_loop_stream_yields_step_events_before_provider_finishes() {
         )
         .await
         .expect("stream should yield before provider finishes");
-        if !matches!(
-            ev,
-            merry_core::RuntimeEvent::InteractiveRunStateChanged { .. }
-        ) {
+        if !matches!(ev, merry_core::RuntimeEvent::AgentRunStateChanged { .. }) {
             initial.push(ev);
         }
     }

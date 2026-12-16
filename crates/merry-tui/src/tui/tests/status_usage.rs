@@ -8,7 +8,7 @@ use crate::tui::{
     theme::TuiTheme,
 };
 use merry::events::{
-    CompactionUsageWindow, ContextWindowSource, InteractiveRunState, ModelOutputRate, ModelUsage,
+    AgentRunState, CompactionUsageWindow, ContextWindowSource, ModelOutputRate, ModelUsage,
     OutputTokenSource, RuntimeEvent, SessionUsage, UsageContextWindow,
 };
 use std::time::{Duration, Instant};
@@ -243,7 +243,7 @@ fn status_text_shows_compact_merry_shuttle_and_elapsed_while_running() {
     let mut state = repo_state("gpt-test");
     let now = Instant::now();
 
-    state.set_run_state_at(InteractiveRunState::RunningModel, now);
+    state.set_run_state_at(AgentRunState::RunningModel, now);
     assert_eq!(
         state.interaction_status_text_at(now + Duration::from_secs(37)),
         "Working… · 37s"
@@ -284,9 +284,9 @@ fn interaction_status_keeps_completed_run_elapsed_after_returning_ready() {
     let mut state = repo_state("gpt-test");
     let started = Instant::now();
 
-    state.set_run_state_at(InteractiveRunState::RunningModel, started);
+    state.set_run_state_at(AgentRunState::RunningModel, started);
     state.set_run_state_at(
-        InteractiveRunState::WaitingForInput,
+        AgentRunState::WaitingForInput,
         started + Duration::from_secs(42),
     );
 

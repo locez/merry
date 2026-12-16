@@ -3,7 +3,6 @@
 use crate::{
     config::{EphemeralTurnContextRecord, StructuredOutputOptionsRecord},
     error::{self, MerryFfiError},
-    interactive::MerryInteractiveRun,
     protocol::CompactionOutcomeInfo,
     run::MerryAgentRun,
     runtime,
@@ -75,17 +74,20 @@ impl MerryAgent {
             .inner
             .stream_with_owned_tool_handoff(&task, final_output, ephemeral_context)
             .map_err(error::from_agent_error)?;
-        Ok(Arc::new(MerryAgentRun::new(run)))
+        Ok(Arc::new(MerryAgentRun::new(
+            run,
+            self.session_store_path.clone(),
+        )))
     }
 
-    /// Starts a long-lived interactive run supporting queued inputs and live control.
-    pub fn start_interactive(&self) -> Result<Arc<MerryInteractiveRun>, MerryFfiError> {
+    /// Starts a long-lived session run supporting queued inputs, steering, and live control.
+    pub fn start_session(&self) -> Result<Arc<MerryAgentRun>, MerryFfiError> {
         let _guard = runtime::enter();
         let run = self
             .inner
-            .start_interactive_owned()
+            .start_session_owned()
             .map_err(error::from_agent_error)?;
-        Ok(Arc::new(MerryInteractiveRun::new(
+        Ok(Arc::new(MerryAgentRun::new(
             run,
             self.session_store_path.clone(),
         )))

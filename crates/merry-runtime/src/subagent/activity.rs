@@ -1,5 +1,5 @@
 use merry_core::{
-    InteractiveRunState, RuntimeEvent, SubagentActivityPhase, SubagentActivitySnapshot, SubagentId,
+    AgentRunState, RuntimeEvent, SubagentActivityPhase, SubagentActivitySnapshot, SubagentId,
     SubagentTaskId,
 };
 use std::{collections::BTreeMap, sync::Arc};
@@ -220,15 +220,15 @@ impl SubagentActivityReducer {
             RuntimeEvent::PlanSaved { .. } => {
                 (SubagentActivityPhase::Running, "plan saved".to_owned())
             }
-            RuntimeEvent::InteractiveRunStateChanged { state } => match state {
-                InteractiveRunState::WaitingForInput => (
+            RuntimeEvent::AgentRunStateChanged { state } => match state {
+                AgentRunState::WaitingForInput => (
                     SubagentActivityPhase::Waiting,
                     "waiting for input".to_owned(),
                 ),
-                InteractiveRunState::RunningModel | InteractiveRunState::RunningTool => {
+                AgentRunState::RunningModel | AgentRunState::RunningTool => {
                     (SubagentActivityPhase::Running, "working".to_owned())
                 }
-                InteractiveRunState::Interrupting | InteractiveRunState::Closed => return Ok(None),
+                AgentRunState::Interrupting | AgentRunState::Closed => return Ok(None),
             },
             _ => return Ok(None),
         };
@@ -388,8 +388,8 @@ mod tests {
 
         let waiting = reducer
             .reduce(
-                &RuntimeEvent::InteractiveRunStateChanged {
-                    state: InteractiveRunState::WaitingForInput,
+                &RuntimeEvent::AgentRunStateChanged {
+                    state: AgentRunState::WaitingForInput,
                 },
                 40,
             )

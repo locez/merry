@@ -148,7 +148,7 @@ agent = merry.Agent(
 )
 
 # Manual compaction is also available directly on Agent (outside an active run)
-# or on InteractiveSession, with optional focus text and per-call CompactionPolicy:
+# or on AgentRun (e.g. from agent.start_session()), with optional focus text and per-call CompactionPolicy:
 outcome = await agent.compact(
     focus="Preserve auth invariants",
     policy=merry.CompactionPolicy(retained_model_turns=2),
@@ -302,8 +302,9 @@ Rust shutdown cleanly.
 
 ## Interactive Sessions
 
-Use `agent.interactive()` for long-lived multi-turn sessions with `session.send(...)`,
-`session.queue` controls (`pause`, `resume`, `flush`, `snapshot`, `update`, `remove`),
+Use `agent.start_session()` for long-lived multi-turn sessions returning the unified
+`AgentRun` handle with `session.send(...)`, `session.steer(...)`, `session.queue(...)`,
+`session.input_queue` controls (`pause`, `resume`, `flush`, `snapshot`, `update`, `remove`),
 mid-turn `session.interrupt()`, hot settings updates (`session.update_settings(...)`),
 and manual compaction (`session.compact(...)`):
 
@@ -311,7 +312,7 @@ and manual compaction (`session.compact(...)`):
 import merry
 from merry import events
 
-async with agent.interactive(auto_tools=True) as session:
+async with agent.start_session(auto_tools=True) as session:
     # Apply runtime settings at the next model-request boundary
     await session.update_settings(context_window_tokens=128_000)
     await session.send("Hello!")

@@ -9,7 +9,7 @@ use crate::{
         theme::TuiTheme,
     },
 };
-use merry::events::{InteractiveRunState, RuntimeEvent};
+use merry::events::{AgentRunState, RuntimeEvent};
 use merry::process::ProcessSession;
 use merry::process::{
     AcceptedLocalWorkspaceProcessAdmission, ProcessActionIntent, ProcessExitStatus, ProcessRunner,
@@ -139,8 +139,8 @@ async fn runtime_process_stays_running_and_animates_until_the_backend_completes(
         {
             let running_tool = matches!(
                 event,
-                RuntimeEvent::InteractiveRunStateChanged {
-                    state: InteractiveRunState::RunningTool,
+                RuntimeEvent::AgentRunStateChanged {
+                    state: AgentRunState::RunningTool,
                 }
             );
             projector.apply(event, &mut state);

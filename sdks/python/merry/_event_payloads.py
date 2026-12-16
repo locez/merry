@@ -19,11 +19,11 @@ from ._event_lifecycle import (
     UsageUpdatedPayload,
 )
 from ._event_types import (
+    AgentRunState,
     EventDiagnostic,
     EventPayload,
     EventSource,
     EventType,
-    InteractiveRunState,
     PlanModeState,
     QueuedInput,
     QueuedInputs,
@@ -362,13 +362,13 @@ class TodoListUpdatedPayload(SourcedEventPayload):
 
 
 @dataclass(frozen=True, slots=True)
-class InteractiveRunStateChangedPayload(EventPayload):
-    event_type: ClassVar[EventType] = EventType.INTERACTIVE_RUN_STATE_CHANGED
-    state: InteractiveRunState
+class AgentRunStateChangedPayload(EventPayload):
+    event_type: ClassVar[EventType] = EventType.AGENT_RUN_STATE_CHANGED
+    state: AgentRunState
 
     def __post_init__(self) -> None:
-        if not isinstance(self.state, InteractiveRunState):
-            raise TypeError("interactive run state must be an InteractiveRunState")
+        if not isinstance(self.state, AgentRunState):
+            raise TypeError("agent run state must be an AgentRunState")
 
 
 @dataclass(frozen=True, slots=True)
@@ -451,7 +451,7 @@ EventPayloadValue: TypeAlias = (
     | TodoListUpdatedPayload
     | RunFailedPayload
     | RunCancelledPayload
-    | InteractiveRunStateChangedPayload
+    | AgentRunStateChangedPayload
     | QueuedInputAcceptedPayload
     | QueuedInputsChangedPayload
     | ClosedPayload

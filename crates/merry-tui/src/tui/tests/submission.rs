@@ -198,7 +198,7 @@ fn controller_submit_exits_scrolled_review_and_jumps_to_bottom_when_idle_or_runn
         controller::project_local_effect,
         render::{prepare_viewport, render_to_text},
     };
-    use merry::events::InteractiveRunState;
+    use merry::events::AgentRunState;
     use ratatui::layout::Size;
 
     let mut state = TuiState::new(
@@ -237,7 +237,7 @@ fn controller_submit_exits_scrolled_review_and_jumps_to_bottom_when_idle_or_runn
     assert!(!rendered.contains("New content"));
 
     // Submitting a follow-up while the model is actively running also exits review immediately.
-    state.set_run_state(InteractiveRunState::RunningModel);
+    state.set_run_state(AgentRunState::RunningModel);
     handle_key_action(KeyAction::ScrollUp, &mut state);
     prepare_viewport(&mut state, size);
     assert!(state.is_timeline_detached());

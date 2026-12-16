@@ -16,18 +16,18 @@ use tempfile::TempDir;
 use tokio::{net::TcpListener, sync::Notify};
 
 #[derive(Clone)]
-struct MockOpenAiServer {
+pub(super) struct MockOpenAiServer {
     responses: Arc<Mutex<VecDeque<MockReply>>>,
     hang_notify: Arc<Notify>,
 }
 
-enum MockReply {
+pub(super) enum MockReply {
     Sse(String),
     Hang,
 }
 
 impl MockOpenAiServer {
-    async fn start(replies: Vec<MockReply>) -> (String, Arc<Notify>) {
+    pub(super) async fn start(replies: Vec<MockReply>) -> (String, Arc<Notify>) {
         let hang_notify = Arc::new(Notify::new());
         let state = Self {
             responses: Arc::new(Mutex::new(VecDeque::from(replies))),
@@ -66,7 +66,7 @@ async fn handle_chat_completions(State(state): State<MockOpenAiServer>) -> Respo
     }
 }
 
-fn sse_text_turn(text: &str) -> String {
+pub(super) fn sse_text_turn(text: &str) -> String {
     let chunk1 = json!({
         "id": "chatcmpl-1",
         "choices": [{
@@ -116,7 +116,7 @@ fn sse_tool_call_turn(call_id: &str, name: &str, args_json: &str) -> String {
     format!("data: {chunk1}\n\ndata: {chunk2}\n\ndata: [DONE]\n\n")
 }
 
-fn mock_provider(base_url: String) -> ProviderConfig {
+pub(super) fn mock_provider(base_url: String) -> ProviderConfig {
     ProviderConfig::OpenAiCompatible {
         api_key: "test-key".to_owned(),
         model: "mock-model".to_owned(),
@@ -306,16 +306,17 @@ async fn interactive_session_manages_queue_persists_and_resumes() {
         .set_session_store(store_path.clone())
         .expect("session store");
     let agent = builder.build().await.expect("async build");
-    let interactive = agent.start_interactive().expect("start interactive");
+    let session = agent.start_session().expect("start session");
 
-    interactive
+    session
         .submit_input("start turn one".to_owned(), None)
         .await
         .expect("submit initial turn");
 
     let mut saw_first_reply = false;
     let mut saw_followup_reply = false;
-    while let Some(msg) = interactive.next_message().await.expect("next") {
+    let mut saw_agent_run_state_changed = false;
+    while let Some(msg) = session.next_message().await.expect("next") {
         match msg {
             AgentRunMessage::ToolInvocations {
                 batch_id,
@@ -323,28 +324,28 @@ async fn interactive_session_manages_queue_persists_and_resumes() {
             } => {
                 assert_eq!(invocations[0].call_id, "call_gate");
                 // Queue follow-ups while the first turn is held open at a tool boundary.
-                let first = interactive
+                let first = session
                     .submit_input("draft one".to_owned(), None)
                     .await
                     .expect("submit draft one");
-                let second = interactive
-                    .submit_input("draft two".to_owned(), None)
+                let second = session
+                    .queue_input("draft two".to_owned())
                     .await
-                    .expect("submit draft two");
-                interactive.set_paused(true).await.expect("pause");
-                interactive
+                    .expect("queue draft two");
+                session.set_paused(true).await.expect("pause");
+                session
                     .update_input(first.id, "edited one".to_owned())
                     .await
                     .expect("update draft one");
-                interactive
+                session
                     .remove_input(second.id)
                     .await
                     .expect("remove draft two");
-                let snap = interactive.snapshot().await.expect("snapshot");
+                let snap = session.input_snapshot().await.expect("input_snapshot");
                 assert!(snap.paused);
                 assert_eq!(snap.items.len(), 1);
                 assert_eq!(snap.items[0].text, "edited one");
-                interactive
+                session
                     .submit_tool_results(
                         batch_id,
                         vec![ToolInvocationResultItem::Succeeded {
@@ -358,9 +359,12 @@ async fn interactive_session_manages_queue_persists_and_resumes() {
                     .expect("submit gate result");
             }
             AgentRunMessage::Event { event_json } => {
+                if event_json.contains(r#""type":"agent_run_state_changed""#) {
+                    saw_agent_run_state_changed = true;
+                }
                 if event_json.contains("First interactive reply.") && !saw_first_reply {
                     saw_first_reply = true;
-                    interactive.flush().await.expect("flush paused queue");
+                    session.flush().await.expect("flush paused queue");
                 } else if event_json.contains("Follow-up interactive reply.") {
                     saw_followup_reply = true;
                 } else if saw_followup_reply
@@ -372,10 +376,10 @@ async fn interactive_session_manages_queue_persists_and_resumes() {
             AgentRunMessage::HookInvocation { .. } => {}
         }
     }
-    assert!(saw_first_reply && saw_followup_reply);
+    assert!(saw_first_reply && saw_followup_reply && saw_agent_run_state_changed);
 
-    interactive.save_session(None).await.expect("save session");
-    interactive.close().await.expect("close interactive");
+    session.save_session(None).await.expect("save session");
+    session.close().await.expect("close session");
     agent.close().await.expect("close agent");
 
     // Resume from persisted session store.

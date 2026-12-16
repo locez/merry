@@ -21,7 +21,7 @@ use crate::{
     final_output::ResolvedFinalOutputContract,
     hooks::bridge::HookDecisionCommand,
 };
-use merry_core::{InteractiveRunState, RuntimeEvent, RuntimeJournalEvent};
+use merry_core::{AgentRunState, RuntimeEvent, RuntimeJournalEvent};
 use merry_llm::GenerationConfig;
 use std::{pin::Pin, sync::Arc};
 use tokio::sync::{Notify, broadcast, futures::Notified, mpsc, watch};
@@ -150,7 +150,7 @@ impl AgentActor {
             IdleMode::WaitForInput => {
                 let result = Box::pin(self.run_session_loop()).await;
                 self.close_and_drain_commands();
-                let _ = self.send_state(InteractiveRunState::Closed).await;
+                let _ = self.send_state(AgentRunState::Closed).await;
                 let _ = self.send_event(RuntimeEvent::Closed).await;
                 result.map(|()| None)
             }

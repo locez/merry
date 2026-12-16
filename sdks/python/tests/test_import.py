@@ -10,7 +10,12 @@ def test_import_exposes_pythonic_agent_sdk_contract() -> None:
     assert merry.Agent is not None
     assert merry.AgentBuilder is not None
     assert merry.AgentRun is not None
-    assert merry.InteractiveSession is not None
+    assert merry.ManualHookAgentRun is not None
+    assert not hasattr(merry, "InteractiveSession")
+    assert not hasattr(merry, "ManualHookInteractiveSession")
+    assert not hasattr(merry._merry, "InteractiveRun")
+    assert events.AgentRunState is not None
+    assert events.AgentRunStateChangedPayload is not None
     assert merry.InputQueue is not None
     assert merry.Tool is not None
     assert callable(merry.tool)

@@ -18,7 +18,7 @@ pub struct RunResult {
 impl RunResult {
     pub(crate) async fn from_runtime(
         runtime: &Runtime,
-        result: merry_runtime::AgentTurnResult,
+        result: &merry_runtime::AgentTurnResult,
     ) -> Result<Self, AgentError> {
         let events = runtime
             .project_journal_events(result.events())

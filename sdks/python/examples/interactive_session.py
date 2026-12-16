@@ -30,7 +30,7 @@ def build_agent() -> merry.Agent:
 
 async def main() -> None:
     agent = build_agent()
-    async with agent.interactive() as session:
+    async with agent.start_session() as session:
         await session.send("Say hello in one sentence.")
         async for message in session:
             if isinstance(message, merry.ToolCallBatch):

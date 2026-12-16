@@ -1,6 +1,6 @@
 use crate::assert_json_round_trip;
 use merry_core::{
-    ErrorInfo, QueuedInputView, QueuedInputsView, RuntimeEvent, RuntimeEventSource,
+    AgentRunState, ErrorInfo, QueuedInputView, QueuedInputsView, RuntimeEvent, RuntimeEventSource,
     RuntimeJournalEvent, RuntimeJournalPayload, SessionId, ToolCallId,
 };
 use serde_json::json;
@@ -230,6 +230,35 @@ fn runtime_event_uses_stable_snake_case_tags_and_round_trips() {
         serde_json::from_value::<ErrorInfo>(json!({
             "code": " validation",
             "message": "Tool spec was invalid"
+        }))
+        .is_err()
+    );
+}
+
+#[test]
+fn agent_run_state_changed_serializes_with_canonical_wire_tag() {
+    for (state, wire_state) in [
+        (AgentRunState::WaitingForInput, "waiting_for_input"),
+        (AgentRunState::RunningModel, "running_model"),
+        (AgentRunState::RunningTool, "running_tool"),
+        (AgentRunState::Interrupting, "interrupting"),
+        (AgentRunState::Closed, "closed"),
+    ] {
+        let event = RuntimeEvent::AgentRunStateChanged { state };
+        let encoded = serde_json::to_value(&event).expect("event serializes");
+        assert_eq!(
+            encoded,
+            json!({
+                "type": "agent_run_state_changed",
+                "state": wire_state,
+            })
+        );
+        assert_json_round_trip(&event);
+    }
+    assert!(
+        serde_json::from_value::<RuntimeEvent>(json!({
+            "type": "interactive_run_state_changed",
+            "state": "waiting_for_input",
         }))
         .is_err()
     );

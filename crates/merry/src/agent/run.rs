@@ -90,10 +90,6 @@ impl AgentRun {
         self.inner.request_cancel();
     }
 
-    pub(crate) fn into_owned(self) -> crate::binding::OwnedAgentRun {
-        crate::binding::OwnedAgentRun::new(self)
-    }
-
     /// Returns the next event or tool invocation batch.
     ///
     /// `Ok(None)` means the producer reached its terminal boundary. Runtime
@@ -111,41 +107,6 @@ impl AgentRun {
             }
             merry_runtime::AgentRunMessage::ToolInvocations { batch } => {
                 self.tool_invocation_message(batch.id().clone(), batch.calls().to_vec())
-            }
-            _ => Err(AgentError::AgentRunProtocol {
-                message: "runtime emitted an unsupported agent run message",
-            }),
-        }
-    }
-
-    pub(crate) async fn next_owned_message(
-        &mut self,
-    ) -> Result<Option<crate::binding::OwnedAgentRunMessage>, AgentError> {
-        let Some(message) = self.next_runtime_message().await? else {
-            return Ok(None);
-        };
-
-        match message {
-            merry_runtime::AgentRunMessage::Event(event) => Ok(Some(
-                crate::binding::OwnedAgentRunMessage::Event(Box::new(event)),
-            )),
-            merry_runtime::AgentRunMessage::ToolInvocations { batch } => {
-                let Some(batch) = crate::binding::OwnedToolInvocationBatch::new(
-                    batch.id().clone(),
-                    batch.calls().to_vec(),
-                ) else {
-                    return Err(AgentError::AgentRunProtocol {
-                        message: "runtime emitted an empty tool invocation batch",
-                    });
-                };
-                Ok(Some(
-                    crate::binding::OwnedAgentRunMessage::ToolInvocations { batch },
-                ))
-            }
-            merry_runtime::AgentRunMessage::HookInvocation { invocation } => {
-                Ok(Some(crate::binding::OwnedAgentRunMessage::HookInvocation {
-                    invocation: Box::new(invocation),
-                }))
             }
             _ => Err(AgentError::AgentRunProtocol {
                 message: "runtime emitted an unsupported agent run message",
@@ -211,28 +172,6 @@ impl AgentRun {
         }
     }
 
-    pub(crate) async fn submit_hook_decision(
-        &mut self,
-        invocation_id: &merry_runtime::HookInvocationId,
-        decision: merry_runtime::HookDecision,
-    ) -> Result<(), AgentError> {
-        self.inner
-            .submit_hook_decision(invocation_id, decision)
-            .await
-            .map_err(AgentError::from)
-    }
-
-    pub(crate) async fn fail_hook_invocation(
-        &mut self,
-        invocation_id: &merry_runtime::HookInvocationId,
-        message: String,
-    ) -> Result<(), AgentError> {
-        self.inner
-            .fail_hook_invocation(invocation_id, message)
-            .await
-            .map_err(AgentError::from)
-    }
-
     /// Returns the terminal result after [`Self::next_message`] returned `Ok(None)`.
     pub async fn result(&mut self) -> Result<RunResult, AgentError> {
         if !self.ended {
@@ -246,7 +185,7 @@ impl AgentRun {
         if !self.ended {
             self.ended = true;
             match self.inner.cancel_and_result().await {
-                Ok(result) => match RunResult::from_runtime(&self.runtime, result).await {
+                Ok(result) => match RunResult::from_runtime(&self.runtime, &result).await {
                     Ok(run_result) => self.terminal_result = Some(run_result),
                     Err(error) => self.terminal_error = Some(error),
                 },
@@ -258,7 +197,7 @@ impl AgentRun {
 
     async fn finish_inner(&mut self) -> Result<RunResult, AgentError> {
         let result = self.inner.result().await.map_err(AgentError::from)?;
-        RunResult::from_runtime(&self.runtime, result).await
+        RunResult::from_runtime(&self.runtime, &result).await
     }
 
     fn tool_invocation_message(

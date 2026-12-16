@@ -5,5 +5,7 @@
 mod disabled_features;
 #[cfg(feature = "openai-compatible")]
 mod headless_sdk;
+#[cfg(feature = "openai-compatible")]
+mod session_concurrency;
 #[cfg(feature = "tui")]
 mod tui_session;

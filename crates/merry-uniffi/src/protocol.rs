@@ -5,7 +5,7 @@ use crate::{
     error::{self, MerryFfiError},
 };
 use merry::{
-    CompactionOutcome, InteractiveInputItem, InteractiveInputSnapshot,
+    AgentInputItem, AgentInputSnapshot, CompactionOutcome,
     binding::{
         ErrorInfo, OwnedAgentRunMessage, ToolCallId, ToolInvocationContent, ToolInvocationResult,
         ToolInvocationSubmission,
@@ -107,7 +107,7 @@ impl TryFrom<ToolInvocationSubmission> for ToolSubmissionStatus {
     }
 }
 
-/// Owned message emitted by `MerryAgentRun::next_message` and `MerryInteractiveRun::next_message`.
+/// Owned message emitted by `MerryAgentRun::next_message`.
 ///
 /// Exact JSON payload root types:
 /// - `Event.event_json`: raw `merry_core::RuntimeEvent` JSON (unwrapped).
@@ -176,8 +176,8 @@ pub struct InteractiveInputItemInfo {
     pub text: String,
 }
 
-impl From<&InteractiveInputItem> for InteractiveInputItemInfo {
-    fn from(item: &InteractiveInputItem) -> Self {
+impl From<&AgentInputItem> for InteractiveInputItemInfo {
+    fn from(item: &AgentInputItem) -> Self {
         Self {
             id: item.id().as_u64(),
             text: item.text().to_owned(),
@@ -200,8 +200,8 @@ pub struct InteractiveInputSnapshotInfo {
     pub paused: bool,
 }
 
-impl From<&InteractiveInputSnapshot> for InteractiveInputSnapshotInfo {
-    fn from(snapshot: &InteractiveInputSnapshot) -> Self {
+impl From<&AgentInputSnapshot> for InteractiveInputSnapshotInfo {
+    fn from(snapshot: &AgentInputSnapshot) -> Self {
         let items = snapshot
             .items
             .iter()

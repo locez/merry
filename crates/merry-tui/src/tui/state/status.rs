@@ -2,7 +2,7 @@
 
 use super::{TuiState, tier_display_label};
 use crate::tui::{state::TimelineItem, status::format_session_usage_full};
-use merry::events::InteractiveRunState;
+use merry::events::AgentRunState;
 use std::{
     borrow::Cow,
     time::{Duration, Instant},
@@ -36,11 +36,11 @@ impl TuiState {
         let [workspace, model, usage] = self.status_parts();
         let plan = self.plan.status_summary();
         let run = match self.run_state {
-            InteractiveRunState::WaitingForInput => "ready",
-            InteractiveRunState::RunningModel => "running model",
-            InteractiveRunState::RunningTool => "running tool",
-            InteractiveRunState::Interrupting => "interrupting",
-            InteractiveRunState::Closed => "closed",
+            AgentRunState::WaitingForInput => "ready",
+            AgentRunState::RunningModel => "running model",
+            AgentRunState::RunningTool => "running tool",
+            AgentRunState::Interrupting => "interrupting",
+            AgentRunState::Closed => "closed",
         };
         let tier_line = self
             .active_tier_spec()
@@ -72,16 +72,16 @@ impl TuiState {
             return status;
         }
         match self.run_state {
-            InteractiveRunState::WaitingForInput => self
+            AgentRunState::WaitingForInput => self
                 .comment_status_text()
                 .unwrap_or_else(|| self.ready_status_text()),
-            InteractiveRunState::RunningModel
-            | InteractiveRunState::RunningTool
-            | InteractiveRunState::Interrupting => {
+            AgentRunState::RunningModel
+            | AgentRunState::RunningTool
+            | AgentRunState::Interrupting => {
                 let label = self.active_phase_status_label_at(now);
                 self.active_status_text(&label, now)
             }
-            InteractiveRunState::Closed => "Closed".to_owned(),
+            AgentRunState::Closed => "Closed".to_owned(),
         }
     }
 
@@ -127,7 +127,7 @@ impl TuiState {
     /// Context-aware human label for the current active phase, including live
     /// retry or 429 quota-recovery countdown when scheduled.
     pub(crate) fn active_phase_status_label_at(&self, now: Instant) -> Cow<'static, str> {
-        if self.run_state == InteractiveRunState::RunningModel
+        if self.run_state == AgentRunState::RunningModel
             && let Some(retry) = &self.active_model_retry
         {
             if retry.attempting {
@@ -168,15 +168,15 @@ impl TuiState {
     /// "Running model" with natural stage cues).
     pub(crate) fn active_phase_label(&self) -> &'static str {
         match self.run_state {
-            InteractiveRunState::RunningModel => match self.timeline.last() {
+            AgentRunState::RunningModel => match self.timeline.last() {
                 Some(TimelineItem::Thinking { elapsed: None, .. }) => "Thinking…",
                 Some(TimelineItem::Assistant { .. }) => "Responding…",
                 _ => "Working…",
             },
-            InteractiveRunState::RunningTool => "Working…",
-            InteractiveRunState::Interrupting => "Stopping…",
-            InteractiveRunState::WaitingForInput => "Ready",
-            InteractiveRunState::Closed => "Closed",
+            AgentRunState::RunningTool => "Working…",
+            AgentRunState::Interrupting => "Stopping…",
+            AgentRunState::WaitingForInput => "Ready",
+            AgentRunState::Closed => "Closed",
         }
     }
 

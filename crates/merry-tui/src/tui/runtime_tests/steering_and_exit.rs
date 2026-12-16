@@ -6,7 +6,7 @@ use crate::tui::{
     session_list::TuiSessionStore,
     session_picker::SessionPickerSelection,
 };
-use merry::events::{InteractiveRunState, RuntimeEvent, UserMessageInput};
+use merry::events::{AgentRunState, RuntimeEvent, UserMessageInput};
 use merry::process::{
     ProcessActionIntent, ProcessExitStatus, ProcessRunner, ProcessRunnerContext,
     ProcessRunnerFuture, ProcessRunnerOutput,
@@ -139,8 +139,8 @@ async fn tui_submit_message_steers_at_next_boundary_and_save_on_exit_closes_traj
             {
                 saw_steered_reply = true;
             }
-            AgentRunMessage::Event(RuntimeEvent::InteractiveRunStateChanged {
-                state: InteractiveRunState::WaitingForInput,
+            AgentRunMessage::Event(RuntimeEvent::AgentRunStateChanged {
+                state: AgentRunState::WaitingForInput,
             }) if saw_steered_reply => {
                 break;
             }

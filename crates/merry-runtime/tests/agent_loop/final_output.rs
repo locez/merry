@@ -8,7 +8,7 @@ use crate::support::{
     tools::{ScriptedToolExecutor, final_output_contract},
 };
 use futures_util::StreamExt;
-use merry_core::{InteractiveRunState, RuntimeEvent, ToolCallResultStatus};
+use merry_core::{AgentRunState, RuntimeEvent, ToolCallResultStatus};
 use merry_llm::ModelInputItem;
 use merry_runtime::{
     AgentError, AgentLoopBlockedReason, AgentLoopConfig, AgentLoopConfigError, AgentLoopStatus,
@@ -67,7 +67,7 @@ async fn run_agent_loop_stream_completes_final_output_without_continuation_budge
     assert_eq!(
         public_event_kind_names(&events)
             .into_iter()
-            .filter(|name| *name != "InteractiveRunStateChanged")
+            .filter(|name| *name != "AgentRunStateChanged")
             .collect::<Vec<_>>(),
         [
             "SessionStarted",
@@ -579,8 +579,8 @@ async fn native_schema_mode_validates_retries_preserves_prefix_hash_and_resets_a
                     recorded_jsons.push(json);
                     saw_recorded = true;
                 }
-                RuntimeEvent::InteractiveRunStateChanged {
-                    state: InteractiveRunState::WaitingForInput,
+                RuntimeEvent::AgentRunStateChanged {
+                    state: AgentRunState::WaitingForInput,
                 } if saw_recorded => break,
                 _ => {}
             }

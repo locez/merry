@@ -95,6 +95,6 @@ pub(crate) fn build_anthropic_provider(
 
 pub(crate) fn parse_interactive_settings_update(
     payload: &str,
-) -> Result<merry::InteractiveSettingsUpdate, ProviderBuildError> {
+) -> Result<merry::AgentSettingsUpdate, ProviderBuildError> {
     wire::parse_interactive_settings_update(payload).map_err(ProviderBuildError)
 }

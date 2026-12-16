@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from ._event_payloads import (
+    AgentRunStateChangedPayload,
     AssistantMessageDeltaPayload,
     AssistantMessagePayload,
     ClosedPayload,
@@ -12,7 +13,6 @@ from ._event_payloads import (
     CompactionStartedPayload,
     EventPayloadValue,
     FinalOutputRecordedPayload,
-    InteractiveRunStateChangedPayload,
     ModelOutputRateUpdatedPayload,
     ModelRetryAttemptStartedPayload,
     ModelRetryExhaustedPayload,
@@ -44,11 +44,11 @@ from ._event_payloads import (
     UsageUpdatedPayload,
 )
 from ._event_types import (
+    AgentRunState,
     EventDiagnostic,
     EventPayload,
     EventSource,
     EventType,
-    InteractiveRunState,
     PlanModeState,
     QueuedInput,
     QueuedInputs,
@@ -83,6 +83,8 @@ class Event:
 
 
 __all__ = [
+    "AgentRunState",
+    "AgentRunStateChangedPayload",
     "AssistantMessageDeltaPayload",
     "AssistantMessagePayload",
     "ClosedPayload",
@@ -95,8 +97,6 @@ __all__ = [
     "EventSource",
     "EventType",
     "FinalOutputRecordedPayload",
-    "InteractiveRunState",
-    "InteractiveRunStateChangedPayload",
     "ModelOutputRate",
     "ModelOutputRateUpdatedPayload",
     "ModelRetryAttemptStartedPayload",

@@ -35,7 +35,7 @@ pub use plan::{
 };
 pub use proxy::{HttpProxyPolicy, ProxyUrl, ProxyUrlError, redact_url_userinfo_in_text};
 pub use runtime_event::{
-    ImageSummary, InteractiveRunState, QueuedInputView, QueuedInputsView, RuntimeEvent,
+    AgentRunState, ImageSummary, QueuedInputView, QueuedInputsView, RuntimeEvent,
     RuntimeEventSource, SubagentStatus, ToolOutput, ToolOutputKind, ToolOutputPreview,
     ToolOutputStream,
 };

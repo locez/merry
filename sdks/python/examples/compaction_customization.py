@@ -1,10 +1,12 @@
-"""Example demonstrating context compaction customization across Agent and InteractiveSession."""
+"""Example demonstrating context compaction customization across Agent and AgentRun."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
 import os
+
+from pydantic import BaseModel
 
 import merry
 from merry import (
@@ -89,7 +91,7 @@ def log_outcome(label: str, outcome: CompactionOutcome | None) -> None:
     )
 
 
-async def wait_for_assistant_turn(session: merry.InteractiveSession) -> None:
+async def wait_for_assistant_turn(session: merry.AgentRun[BaseModel]) -> None:
     async for message in session:
         if isinstance(message, Event) and isinstance(
             message.payload, events.AssistantMessagePayload
@@ -113,8 +115,8 @@ async def main() -> None:
         )
         log_outcome("agent.compact", outcome)
 
-        # 2. Interactive session: hot-update compaction settings and provider override.
-        async with agent.interactive(auto_tools=True) as session:
+        # 2. Long-lived session: hot-update compaction settings and provider override.
+        async with agent.start_session(auto_tools=True) as session:
             await session.update_settings(
                 compaction=CompactionConfig.from_policy(
                     CompactionPolicy(

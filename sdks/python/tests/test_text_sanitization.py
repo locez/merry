@@ -105,8 +105,8 @@ def test_native_agent_run_and_host_tool_sanitize_dirty_text() -> None:
         with pytest.raises(merry.MerryError):
             await agent.run("\x07\0\x1b")
 
-        async with agent.interactive() as session:
-            await session.queue.pause()
+        async with agent.start_session() as session:
+            await session.input_queue.pause()
             queued = await session.send("群友\x07你好\r\n世界\x1b\0\t!")
             assert queued.text == "群友你好\n世界\t!"
             with pytest.raises(merry.MerryError):

@@ -352,8 +352,8 @@ public struct TodoItem: Sendable, Equatable, Hashable, Codable {
     public let status: TodoStatus
 }
 
-/// Public interactive driver state.
-public enum InteractiveRunState: String, Sendable, Equatable, Hashable, Codable {
+/// Public agent run driver state.
+public enum AgentRunState: String, Sendable, Equatable, Hashable, Codable {
     case waitingForInput = "waiting_for_input"
     case runningModel = "running_model"
     case runningTool = "running_tool"
@@ -496,6 +496,10 @@ public enum BlockedReason: Sendable, Equatable, Hashable, Codable {
     case stepEndedWithoutTerminalEvent
     case finalOutputToolNotCalled
     case bridgeToolCallRequested(callID: String, toolName: String)
+    case activeTimeout(timeoutSecs: UInt64, elapsedWallSecs: UInt64)
+    case waitTimeout(wallTimeoutSecs: UInt64)
+    case tokenBudgetExceeded(usedTokens: UInt64, maxTotalTokens: UInt64)
+    case interrupted(reason: String)
     case unknown(kind: String)
 
     private enum CodingKeys: String, CodingKey {
@@ -504,6 +508,12 @@ public enum BlockedReason: Sendable, Equatable, Hashable, Codable {
         case pendingCount = "pending_count"
         case callID = "call_id"
         case toolName = "tool_name"
+        case timeoutSecs = "timeout_secs"
+        case elapsedWallSecs = "elapsed_wall_secs"
+        case wallTimeoutSecs = "wall_timeout_secs"
+        case usedTokens = "used_tokens"
+        case maxTotalTokens = "max_total_tokens"
+        case reason
     }
 
     public init(from decoder: any Decoder) throws {
@@ -531,6 +541,24 @@ public enum BlockedReason: Sendable, Equatable, Hashable, Codable {
                 callID: try container.decode(String.self, forKey: .callID),
                 toolName: try container.decode(String.self, forKey: .toolName)
             )
+        case "active_timeout":
+            self = .activeTimeout(
+                timeoutSecs: try container.decode(UInt64.self, forKey: .timeoutSecs),
+                elapsedWallSecs: try container.decode(UInt64.self, forKey: .elapsedWallSecs)
+            )
+        case "wait_timeout":
+            self = .waitTimeout(
+                wallTimeoutSecs: try container.decode(UInt64.self, forKey: .wallTimeoutSecs)
+            )
+        case "token_budget_exceeded":
+            self = .tokenBudgetExceeded(
+                usedTokens: try container.decode(UInt64.self, forKey: .usedTokens),
+                maxTotalTokens: try container.decode(UInt64.self, forKey: .maxTotalTokens)
+            )
+        case "interrupted":
+            self = .interrupted(
+                reason: try container.decode(String.self, forKey: .reason)
+            )
         default:
             self = .unknown(kind: kind)
         }
@@ -556,6 +584,20 @@ public enum BlockedReason: Sendable, Equatable, Hashable, Codable {
             try container.encode("bridge_tool_call_requested", forKey: .kind)
             try container.encode(callID, forKey: .callID)
             try container.encode(toolName, forKey: .toolName)
+        case let .activeTimeout(timeoutSecs, elapsedWallSecs):
+            try container.encode("active_timeout", forKey: .kind)
+            try container.encode(timeoutSecs, forKey: .timeoutSecs)
+            try container.encode(elapsedWallSecs, forKey: .elapsedWallSecs)
+        case let .waitTimeout(wallTimeoutSecs):
+            try container.encode("wait_timeout", forKey: .kind)
+            try container.encode(wallTimeoutSecs, forKey: .wallTimeoutSecs)
+        case let .tokenBudgetExceeded(usedTokens, maxTotalTokens):
+            try container.encode("token_budget_exceeded", forKey: .kind)
+            try container.encode(usedTokens, forKey: .usedTokens)
+            try container.encode(maxTotalTokens, forKey: .maxTotalTokens)
+        case let .interrupted(reason):
+            try container.encode("interrupted", forKey: .kind)
+            try container.encode(reason, forKey: .reason)
         case let .unknown(kind):
             try container.encode(kind, forKey: .kind)
         }

@@ -106,13 +106,13 @@ async fn mouse_move_scroll_and_keys_extend_running_review_timeout_before_auto_fo
         state::TIMELINE_REVIEW_IDLE_TIMEOUT,
         text_interaction::MouseInput,
     };
-    use merry::events::InteractiveRunState;
+    use merry::events::AgentRunState;
     use ratatui::layout::Position;
     use std::time::Duration;
 
     let mut state = populated_state();
     let size = Size::new(80, 24);
-    state.set_run_state(InteractiveRunState::RunningModel);
+    state.set_run_state(AgentRunState::RunningModel);
     handle_key_action(KeyAction::ScrollUp, &mut state);
     draw(&mut state, size);
     state.append_assistant_delta(None, "latest streamed response");

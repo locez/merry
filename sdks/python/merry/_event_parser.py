@@ -6,6 +6,7 @@ from collections.abc import Mapping
 
 from ._event_fields import EVENT_FIELDS
 from ._event_payloads import (
+    AgentRunStateChangedPayload,
     AssistantMessageDeltaPayload,
     AssistantMessagePayload,
     ClosedPayload,
@@ -13,7 +14,6 @@ from ._event_payloads import (
     CompactionStartedPayload,
     EventPayloadValue,
     FinalOutputRecordedPayload,
-    InteractiveRunStateChangedPayload,
     ModelOutputRateUpdatedPayload,
     ModelRetryAttemptStartedPayload,
     ModelRetryExhaustedPayload,
@@ -45,10 +45,10 @@ from ._event_payloads import (
     UsageUpdatedPayload,
 )
 from ._event_types import (
+    AgentRunState,
     EventDiagnostic,
     EventSource,
     EventType,
-    InteractiveRunState,
     PlanModeState,
     QueuedInput,
     QueuedInputs,
@@ -265,9 +265,9 @@ def _parse_payload(
             return RunFailedPayload(_diagnostic(data["diagnostic"]), _source(data))
         case EventType.RUN_CANCELLED:
             return RunCancelledPayload(_diagnostic(data["diagnostic"]), _source(data))
-        case EventType.INTERACTIVE_RUN_STATE_CHANGED:
-            return InteractiveRunStateChangedPayload(
-                _enum_value(InteractiveRunState, data["state"], "interactive run state")
+        case EventType.AGENT_RUN_STATE_CHANGED:
+            return AgentRunStateChangedPayload(
+                _enum_value(AgentRunState, data["state"], "agent run state")
             )
         case EventType.QUEUED_INPUT_ACCEPTED:
             return QueuedInputAcceptedPayload(_queued_inputs(data["inputs"]))

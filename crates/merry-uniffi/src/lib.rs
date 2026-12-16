@@ -10,7 +10,6 @@ mod auth;
 mod builder;
 mod config;
 mod error;
-mod interactive;
 mod logging;
 mod protocol;
 mod run;
@@ -33,7 +32,6 @@ pub use config::{
     WorkspaceConfigRecord, WorkspaceLimitsRecord,
 };
 pub use error::{MerryErrorDomainKind, MerryFfiError, MerryRetryabilityKind};
-pub use interactive::MerryInteractiveRun;
 pub use logging::{HostLogSink, LogLevel, LogRecord, install_log_sink};
 pub use protocol::{
     AgentRunMessage, CompactionOutcomeInfo, InteractiveInputItemInfo, InteractiveInputSnapshotInfo,

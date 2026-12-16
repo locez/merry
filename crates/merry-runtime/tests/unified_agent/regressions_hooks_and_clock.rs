@@ -384,8 +384,8 @@ async fn b5_s2_concurrent_wait_subagents_all_yield_and_acknowledge_completed_chi
                 {
                     saw_steered_reply = true;
                 }
-                AgentRunMessage::Event(RuntimeEvent::InteractiveRunStateChanged {
-                    state: merry_core::InteractiveRunState::WaitingForInput,
+                AgentRunMessage::Event(RuntimeEvent::AgentRunStateChanged {
+                    state: merry_core::AgentRunState::WaitingForInput,
                 }) if saw_steered_reply => {
                     break;
                 }

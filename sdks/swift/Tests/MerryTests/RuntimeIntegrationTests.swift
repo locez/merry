@@ -163,6 +163,42 @@ struct RuntimeIntegrationTests {
         }
     }
 
+    @Test func startSessionReturnsUnifiedAgentRunWithQueueAndClose() async throws {
+        try await Agent.withSession(
+            sessionID: "swift-unified-session-run",
+            provider: .openAICompatible(
+                apiKey: "test-key",
+                model: "gpt-4.1-mini",
+                baseURL: "http://127.0.0.1:1/v1",
+                protocol: .chatCompletions
+            )
+        ) { agent in
+            let session: AgentRun = try agent.startSession()
+            do {
+                _ = try await session.result()
+                Issue.record("Expected session.result() to fail fast")
+            } catch let MerryError.diagnostic(info) {
+                #expect(info.code == "runtime.session_run_unsupported_operation")
+                #expect(info.domain == .runtime)
+            }
+            do {
+                _ = try await session.cancel()
+                Issue.record("Expected session.cancel() to fail fast")
+            } catch let MerryError.diagnostic(info) {
+                #expect(info.code == "runtime.session_run_unsupported_operation")
+                #expect(info.domain == .runtime)
+            }
+            try await session.setPaused(true)
+            let item = try await session.queue("queued message")
+            #expect(item.text == "queued message")
+            let snapshot = try await session.queueSnapshot()
+            #expect(snapshot.paused)
+            #expect(snapshot.items.count == 1)
+            try await session.removeInput(id: item.id)
+            try await session.close()
+        }
+    }
+
     @Test func tuiHostCallbackRequiresProcessRunner() throws {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("merry-swift-tui-invalid-\(UUID().uuidString)")

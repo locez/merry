@@ -1,6 +1,8 @@
 """Public runtime event types and typed payloads."""
 
 from ._events import (
+    AgentRunState,
+    AgentRunStateChangedPayload,
     AssistantMessageDeltaPayload,
     AssistantMessagePayload,
     ClosedPayload,
@@ -13,8 +15,6 @@ from ._events import (
     EventSource,
     EventType,
     FinalOutputRecordedPayload,
-    InteractiveRunState,
-    InteractiveRunStateChangedPayload,
     ModelOutputRate,
     ModelOutputRateUpdatedPayload,
     ModelRetryAttemptStartedPayload,
@@ -63,6 +63,8 @@ from ._events import (
 )
 
 __all__ = [
+    "AgentRunState",
+    "AgentRunStateChangedPayload",
     "AssistantMessageDeltaPayload",
     "AssistantMessagePayload",
     "ClosedPayload",
@@ -75,8 +77,6 @@ __all__ = [
     "EventSource",
     "EventType",
     "FinalOutputRecordedPayload",
-    "InteractiveRunState",
-    "InteractiveRunStateChangedPayload",
     "ModelOutputRate",
     "ModelOutputRateUpdatedPayload",
     "ModelRetryAttemptStartedPayload",

@@ -2,7 +2,7 @@ use crate::support::{
     models::{BlockingFirstProvider, RecordingProvider, model_name},
     runtime::{session_id, start_session, wait_for_interactive_waiting},
 };
-use merry_core::{InteractiveRunState, RuntimeEvent};
+use merry_core::{AgentRunState, RuntimeEvent};
 use merry_llm::ModelName;
 use merry_runtime::{
     AgentError, AgentLoopConfig, BeforeModelDecision, CitationCompactionPolicy, CompactionConfig,
@@ -41,8 +41,8 @@ async fn interactive_run_starts_waiting_for_input() {
         .expect("state event");
     assert!(matches!(
         event,
-        RuntimeEvent::InteractiveRunStateChanged {
-            state: InteractiveRunState::WaitingForInput
+        RuntimeEvent::AgentRunStateChanged {
+            state: AgentRunState::WaitingForInput
         }
     ));
     assert!(provider.recorded_requests().is_empty());
@@ -70,8 +70,8 @@ async fn interactive_control_saves_at_a_waiting_boundary_without_closing_the_run
             .await
             .expect("stream error")
             .expect("waiting state"),
-        RuntimeEvent::InteractiveRunStateChanged {
-            state: InteractiveRunState::WaitingForInput
+        RuntimeEvent::AgentRunStateChanged {
+            state: AgentRunState::WaitingForInput
         }
     ));
     input
@@ -166,8 +166,8 @@ async fn submit_while_waiting_starts_model_turn() {
             .await
             .expect("stream error")
             .expect("state event"),
-        RuntimeEvent::InteractiveRunStateChanged {
-            state: InteractiveRunState::WaitingForInput
+        RuntimeEvent::AgentRunStateChanged {
+            state: AgentRunState::WaitingForInput
         }
     ));
 
@@ -266,8 +266,8 @@ async fn interactive_control_compacts_at_waiting_boundary_and_passes_focus() {
         match event {
             RuntimeEvent::CompactionStarted { .. } => saw_started = true,
             RuntimeEvent::CompactionCompleted { .. } => saw_completed = true,
-            RuntimeEvent::InteractiveRunStateChanged {
-                state: InteractiveRunState::WaitingForInput,
+            RuntimeEvent::AgentRunStateChanged {
+                state: AgentRunState::WaitingForInput,
             } if saw_completed => break,
             _ => {}
         }
@@ -330,8 +330,8 @@ async fn interactive_control_compact_returns_none_when_nothing_to_compact() {
     while let Some(event) = stream.next_event().await.expect("stream error") {
         match event {
             RuntimeEvent::CompactionStarted { .. } => saw_started = true,
-            RuntimeEvent::InteractiveRunStateChanged {
-                state: InteractiveRunState::WaitingForInput,
+            RuntimeEvent::AgentRunStateChanged {
+                state: AgentRunState::WaitingForInput,
             } => break,
             _ => {}
         }
@@ -412,8 +412,8 @@ async fn interactive_run_request_cancel_closes_while_waiting_for_input() {
         .expect("initial waiting state");
     assert!(matches!(
         initial,
-        RuntimeEvent::InteractiveRunStateChanged {
-            state: InteractiveRunState::WaitingForInput
+        RuntimeEvent::AgentRunStateChanged {
+            state: AgentRunState::WaitingForInput
         }
     ));
 
@@ -509,8 +509,8 @@ async fn interactive_before_model_force_compact_emits_live_compaction_events_in_
     while let Some(event) = stream.next_event().await.expect("stream error") {
         let is_waiting = matches!(
             event,
-            RuntimeEvent::InteractiveRunStateChanged {
-                state: InteractiveRunState::WaitingForInput
+            RuntimeEvent::AgentRunStateChanged {
+                state: AgentRunState::WaitingForInput
             }
         );
         turn_events.push(event);
@@ -524,8 +524,8 @@ async fn interactive_before_model_force_compact_emits_live_compaction_events_in_
         .position(|ev| {
             matches!(
                 ev,
-                RuntimeEvent::InteractiveRunStateChanged {
-                    state: InteractiveRunState::RunningModel
+                RuntimeEvent::AgentRunStateChanged {
+                    state: AgentRunState::RunningModel
                 }
             )
         })

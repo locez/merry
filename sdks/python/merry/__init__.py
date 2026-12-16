@@ -73,12 +73,7 @@ from ._hooks import (
     HookInvocation,
     HookPoint,
 )
-from ._interactive import (
-    InputQueue,
-    InteractiveInputItem,
-    InteractiveSession,
-    ManualHookInteractiveSession,
-)
+from ._input_queue import InputQueue, InteractiveInputItem
 from ._models import (
     BlockedReason,
     CompactionUsageWindow,
@@ -138,11 +133,9 @@ __all__ = [
     "Hooks",
     "InputQueue",
     "InteractiveInputItem",
-    "InteractiveSession",
     "InteractiveSettingsUpdate",
     "JsonContent",
     "ManualHookAgentRun",
-    "ManualHookInteractiveSession",
     "MerryCompactionError",
     "MerryConfigError",
     "MerryContextError",

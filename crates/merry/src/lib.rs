@@ -95,8 +95,6 @@ pub mod tools;
 
 pub use agent::{Agent, AgentBuilder, RunResult};
 pub use agent_loop::{coding_agent_loop_config, generic_agent_loop_config};
-// TODO(0.2-slice-5): delete once merry-py and merry-uniffi cut over to unified AgentRun in Slice 5.
-pub use binding::{InteractiveControl, InteractiveInput, LegacyInterruptReason as InterruptReason};
 pub use errors::{AgentBuildError, AgentError, AgentProfileError};
 pub use merry_core::{
     ContextWindowSource, HttpProxyPolicy, ProxyUrl, ProxyUrlError, RuntimeEvent, SessionId,
@@ -107,7 +105,6 @@ pub use merry_llm::{
     ModelName, ModelProvider, ModelRetryPolicy, ParallelToolCalls, ProviderTierSpec,
     ReasoningEffort, ToolChoice,
 };
-pub use merry_runtime::InterruptReason as AgentInterruptReason;
 pub use merry_runtime::{
     AUTO_COMPACT_THRESHOLD_PERCENT, AfterModelDecision, AfterModelStepContext,
     AfterToolCallContext, AfterToolDecision, AgentCapabilities, AgentConfig, AgentControl,
@@ -119,16 +116,10 @@ pub use merry_runtime::{
     CompactionPrompt, EphemeralContextScope, EphemeralTurnContext, FINAL_OUTPUT_TOOL_NAME,
     FileSessionStore, FinalOutput, HistoryRetention, HookDecision, HookError, HookFuture,
     HookInvocation, HookInvocationId, HookPoint, HookRegistry, HookRequest, HookSubscriptions,
-    InputDelivery, PromptBlock, PromptError, PromptProfile, QueuedInputId, ReasoningVisibility,
-    RuntimeHookHandler, RuntimeModelRole, SessionPreview, SessionPreviewMessage,
-    SessionPreviewRole, StructuredOutputConfig, StructuredOutputMode, StructuredOutputRetryPolicy,
-    ToolFailurePolicy, ToolHookFilter, TurnBudget, TurnRequest,
-};
-
-// TODO(0.2-slice-5): delete once merry-py and merry-uniffi cut over to unified AgentRun in Slice 5.
-pub use merry_runtime::{
-    AgentInputItem as InteractiveInputItem, AgentInputSnapshot as InteractiveInputSnapshot,
-    AgentSettingsUpdate as InteractiveSettingsUpdate,
+    InputDelivery, InterruptReason, PromptBlock, PromptError, PromptProfile, QueuedInputId,
+    ReasoningVisibility, RuntimeHookHandler, RuntimeModelRole, SessionPreview,
+    SessionPreviewMessage, SessionPreviewRole, StructuredOutputConfig, StructuredOutputMode,
+    StructuredOutputRetryPolicy, ToolFailurePolicy, ToolHookFilter, TurnBudget, TurnRequest,
 };
 pub use profile::{AgentProfile, AgentProfileContext};
 pub use stream::{AgentEventStream, StructuredAgentEventStream, StructuredRunResult};

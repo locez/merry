@@ -67,9 +67,9 @@ struct EventDecodingTests {
                 }
             ),
             (
-                #"{"type":"interactive_run_state_changed","state":"waiting_for_input"}"#,
+                #"{"type":"agent_run_state_changed","state":"waiting_for_input"}"#,
                 { event in
-                    event == .interactiveRunStateChanged(state: .waitingForInput)
+                    event == .agentRunStateChanged(state: .waitingForInput)
                 }
             ),
             (
@@ -214,5 +214,64 @@ struct EventDecodingTests {
         """
         let blocked = try JSONDecoder().decode(RunResult.self, from: Data(blockedJSON.utf8))
         #expect(blocked.status == .blocked(reason: .maxModelTurnsReached(maxModelTurns: 8)))
+
+        let legacyEvent = try JSONDecoder().decode(
+            RuntimeEvent.self,
+            from: Data(#"{"type":"interactive_run_state_changed","state":"waiting_for_input"}"#.utf8)
+        )
+        if case let .unknown(type, _) = legacyEvent {
+            #expect(type == "interactive_run_state_changed")
+        } else {
+            Issue.record("Expected legacy interactive_run_state_changed to decode as .unknown, got \(legacyEvent)")
+        }
+
+        let v02Reasons: [(String, BlockedReason)] = [
+            (
+                #"{"kind":"active_timeout","timeout_secs":30,"elapsed_wall_secs":42}"#,
+                .activeTimeout(timeoutSecs: 30, elapsedWallSecs: 42)
+            ),
+            (
+                #"{"kind":"wait_timeout","wall_timeout_secs":120}"#,
+                .waitTimeout(wallTimeoutSecs: 120)
+            ),
+            (
+                #"{"kind":"token_budget_exceeded","used_tokens":25000,"max_total_tokens":20000}"#,
+                .tokenBudgetExceeded(usedTokens: 25_000, maxTotalTokens: 20_000)
+            ),
+            (
+                #"{"kind":"interrupted","reason":"parent_redirect"}"#,
+                .interrupted(reason: "parent_redirect")
+            ),
+        ]
+        for (reasonJSON, expected) in v02Reasons {
+            let decoded = try JSONDecoder().decode(BlockedReason.self, from: Data(reasonJSON.utf8))
+            #expect(decoded == expected)
+            let reencoded = try JSONEncoder().encode(decoded)
+            let roundTripped = try JSONDecoder().decode(BlockedReason.self, from: reencoded)
+            #expect(roundTripped == expected)
+        }
+    }
+
+    @Test func encodeAndDecodeAllAgentRunStatesRoundTrip() throws {
+        let states: [(AgentRunState, String)] = [
+            (.waitingForInput, "waiting_for_input"),
+            (.runningModel, "running_model"),
+            (.runningTool, "running_tool"),
+            (.interrupting, "interrupting"),
+            (.closed, "closed"),
+        ]
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        for (state, wireState) in states {
+            let wireJSON = #"{"type":"agent_run_state_changed","state":"\#(wireState)"}"#
+            let decoded = try decoder.decode(RuntimeEvent.self, from: Data(wireJSON.utf8))
+            #expect(decoded == .agentRunStateChanged(state: state))
+            let encoded = try encoder.encode(decoded)
+            let encodedText = String(decoding: encoded, as: UTF8.self)
+            #expect(encodedText.contains(#""type":"agent_run_state_changed""#))
+            #expect(encodedText.contains(#""state":"\#(wireState)""#))
+            let roundTripped = try decoder.decode(RuntimeEvent.self, from: encoded)
+            #expect(roundTripped == .agentRunStateChanged(state: state))
+        }
     }
 }

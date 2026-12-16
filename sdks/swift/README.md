@@ -4,7 +4,7 @@ Idiomatic Swift 6 package wrapping Merry's UniFFI bindings (`crates/merry-uniffi
 
 It exposes two host-configured product modes while keeping all runtime state, ledger persistence, compaction, tool admission, retry policy, and background process supervision in Rust:
 
-- **Headless Agent SDK (`Agent`, `MerryTool`, `@Schemable`, `@Guide`, `@ToolBuilder`, `Hooks`, `InteractiveSession`)**: Structured `RuntimeEvent` streaming over `AsyncThrowingStream`, compile-time JSON Schema synthesis via Swift Macros (plus a zero-macro `JSONSchema` DSL), deterministic tool ordering, typed structured outputs, async lifecycle hooks, queued interactive inputs, compaction, and session persistence.
+- **Headless Agent SDK (`Agent`, `AgentRun`, `MerryTool`, `@Schemable`, `@Guide`, `@ToolBuilder`, `Hooks`)**: Structured `RuntimeEvent` streaming over `AsyncThrowingStream`, compile-time JSON Schema synthesis via Swift Macros (plus a zero-macro `JSONSchema` DSL), deterministic tool ordering, typed structured outputs, async lifecycle hooks, long-lived session queueing and steering, compaction, and session persistence.
 - **Interactive TUI (`TuiSession`, `TuiSession.Configuration`, `ProcessRunner`)**: Virtual-terminal VT/ANSI byte-stream I/O (`sendInput`, `resize`, `shutdown`, `wait`, OSC 52 / OSC 7501) for attaching Merry's `ratatui` interface to native terminal views, with optional host-delegated process execution (`ProcessRunner`) supervised in Rust.
 
 ## Quick Start

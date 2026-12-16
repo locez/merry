@@ -196,7 +196,7 @@ impl TuiProjector {
             RuntimeEvent::ModelRetryExhausted { .. } => {
                 state.clear_model_retry();
             }
-            RuntimeEvent::InteractiveRunStateChanged { state: run_state } => {
+            RuntimeEvent::AgentRunStateChanged { state: run_state } => {
                 state.apply_runtime_run_state(run_state);
             }
             RuntimeEvent::QueuedInputsChanged { inputs } => {

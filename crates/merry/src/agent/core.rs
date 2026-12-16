@@ -533,8 +533,11 @@ impl Agent {
                 .with_final_output_contract(contract),
             None => self.loop_config.clone(),
         };
-        self.stream_with_config(task, ephemeral_context, config)
-            .map(crate::binding::OwnedAgentRun::from)
+        let run = self.start_turn_runtime(task, ephemeral_context, config)?;
+        Ok(crate::binding::OwnedAgentRun::from_runtime_run(
+            self.runtime.clone(),
+            run,
+        ))
     }
 
     /// Starts a live stream whose terminal result is decoded as `T`.
@@ -592,13 +595,13 @@ impl Agent {
             .map_err(AgentError::from)
     }
 
-    // TODO(0.2-slice-5): delete once merry-py and merry-uniffi cut over to unified AgentRun in Slice 5.
-    /// Starts an owned interactive run for foreign-language bindings.
-    pub fn start_interactive_owned(
-        &self,
-    ) -> Result<crate::binding::OwnedInteractiveRun, AgentError> {
-        self.start_session()
-            .map(crate::binding::OwnedInteractiveRun::from_runtime_run)
+    /// Starts an owned long-lived session run (`WaitForInput`) for foreign-language bindings.
+    pub fn start_session_owned(&self) -> Result<crate::binding::OwnedAgentRun, AgentError> {
+        let run = self.start_session()?;
+        Ok(crate::binding::OwnedAgentRun::from_runtime_run(
+            self.runtime.clone(),
+            run,
+        ))
     }
 
     /// Manually compacts session history outside an active run, optionally
@@ -668,7 +671,24 @@ impl Agent {
             .run_turn(TurnRequest::new(input, self.step_context()))
             .await
             .map_err(AgentError::from)?;
-        RunResult::from_runtime(&self.runtime, result).await
+        RunResult::from_runtime(&self.runtime, &result).await
+    }
+
+    fn start_turn_runtime(
+        &self,
+        task: &str,
+        ephemeral_context: Option<EphemeralTurnContext>,
+        config: AgentLoopConfig,
+    ) -> Result<merry_runtime::AgentRun, AgentError> {
+        let mut input = StepInput::user_text(task).map_err(AgentError::from)?;
+        if let Some(ephemeral_context) = ephemeral_context {
+            input = input.with_ephemeral_context(ephemeral_context);
+        }
+        let runtime_agent =
+            RuntimeAgent::new(self.runtime.clone(), AgentConfig::from_loop_config(config));
+        runtime_agent
+            .start_turn(TurnRequest::new(input, self.step_context()))
+            .map_err(AgentError::from)
     }
 
     fn stream_with_config(
@@ -677,15 +697,7 @@ impl Agent {
         ephemeral_context: Option<EphemeralTurnContext>,
         config: AgentLoopConfig,
     ) -> Result<AgentRun, AgentError> {
-        let mut input = StepInput::user_text(task).map_err(AgentError::from)?;
-        if let Some(ephemeral_context) = ephemeral_context {
-            input = input.with_ephemeral_context(ephemeral_context);
-        }
-        let runtime_agent =
-            RuntimeAgent::new(self.runtime.clone(), AgentConfig::from_loop_config(config));
-        let stream = runtime_agent
-            .start_turn(TurnRequest::new(input, self.step_context()))
-            .map_err(AgentError::from)?;
+        let stream = self.start_turn_runtime(task, ephemeral_context, config)?;
         Ok(AgentRun::new(self.runtime.clone(), stream))
     }
 

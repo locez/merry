@@ -1,7 +1,7 @@
 //! Run lifecycle, stop feedback, and quit-guard state transitions for [`TuiState`].
 
 use super::{SessionModel, TimelineItem, TuiState, TurnOutcome};
-use merry::events::{InteractiveRunState, RuntimeEvent, SessionUsage};
+use merry::events::{AgentRunState, RuntimeEvent, SessionUsage};
 use std::time::Instant;
 
 /// A stop request moves from idle to pending, then completes at a cancellation boundary.
@@ -16,7 +16,7 @@ pub(super) enum StopFeedbackState {
 
 impl TuiState {
     pub(crate) fn begin_stop_feedback(&mut self) {
-        self.set_run_state(InteractiveRunState::Interrupting);
+        self.set_run_state(AgentRunState::Interrupting);
         if self.stop_feedback == StopFeedbackState::Idle {
             self.push_pending_stop_feedback("⊘ Stopping…", "");
         }
@@ -84,14 +84,14 @@ impl TuiState {
         self.push_pending_stop_feedback(title, detail);
     }
 
-    pub(crate) fn set_run_state(&mut self, state: InteractiveRunState) {
+    pub(crate) fn set_run_state(&mut self, state: AgentRunState) {
         self.set_run_state_at(state, Instant::now());
     }
 
     pub(crate) fn project_local_run_start(&mut self) {
-        if self.run_state == InteractiveRunState::WaitingForInput {
+        if self.run_state == AgentRunState::WaitingForInput {
             self.pending_local_run_start = true;
-            self.set_run_state(InteractiveRunState::RunningModel);
+            self.set_run_state(AgentRunState::RunningModel);
         }
     }
 
@@ -99,19 +99,19 @@ impl TuiState {
         self.pending_local_run_start = false;
     }
 
-    pub(crate) fn apply_runtime_run_state(&mut self, state: InteractiveRunState) {
+    pub(crate) fn apply_runtime_run_state(&mut self, state: AgentRunState) {
         // The producer's initial or previous Waiting event can race a locally submitted input.
-        if state == InteractiveRunState::WaitingForInput && self.pending_local_run_start {
+        if state == AgentRunState::WaitingForInput && self.pending_local_run_start {
             return;
         }
-        if state == InteractiveRunState::WaitingForInput && self.is_interrupting() {
+        if state == AgentRunState::WaitingForInput && self.is_interrupting() {
             self.complete_stop_feedback();
         }
         self.pending_local_run_start = false;
         self.set_run_state(state);
     }
 
-    pub(crate) fn set_run_state_at(&mut self, state: InteractiveRunState, now: Instant) {
+    pub(crate) fn set_run_state_at(&mut self, state: AgentRunState, now: Instant) {
         let was_active = is_active_run_state(self.run_state);
         let is_active = is_active_run_state(state);
         if is_active && !was_active {
@@ -124,7 +124,7 @@ impl TuiState {
         } else if !is_active {
             self.finish_reasoning();
             self.active_model_retry = None;
-            if was_active && state == InteractiveRunState::WaitingForInput {
+            if was_active && state == AgentRunState::WaitingForInput {
                 self.unseen_turn_outcome
                     .get_or_insert(TurnOutcome::Completed);
             }
@@ -218,12 +218,12 @@ impl TuiState {
     pub(crate) fn can_interrupt_run(&self) -> bool {
         matches!(
             self.run_state,
-            InteractiveRunState::RunningModel | InteractiveRunState::RunningTool
+            AgentRunState::RunningModel | AgentRunState::RunningTool
         )
     }
 
     pub(crate) fn is_interrupting(&self) -> bool {
-        self.run_state == InteractiveRunState::Interrupting
+        self.run_state == AgentRunState::Interrupting
     }
 
     pub(crate) fn cancel_input_or_mark_quit(&mut self) -> bool {
@@ -244,12 +244,10 @@ impl TuiState {
     }
 }
 
-fn is_active_run_state(state: InteractiveRunState) -> bool {
+fn is_active_run_state(state: AgentRunState) -> bool {
     matches!(
         state,
-        InteractiveRunState::RunningModel
-            | InteractiveRunState::RunningTool
-            | InteractiveRunState::Interrupting
+        AgentRunState::RunningModel | AgentRunState::RunningTool | AgentRunState::Interrupting
     )
 }
 

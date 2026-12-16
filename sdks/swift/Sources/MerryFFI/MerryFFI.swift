@@ -1601,9 +1601,9 @@ public protocol MerryAgentProtocol: AnyObject, Sendable {
     func sessionId()  -> String
     
     /**
-     * Starts a long-lived interactive run supporting queued inputs and live control.
+     * Starts a long-lived session run supporting queued inputs, steering, and live control.
      */
-    func startInteractive() throws  -> MerryInteractiveRun
+    func startSession() throws  -> MerryAgentRun
     
     /**
      * Starts a single-task run with host-tool and hook handoff.
@@ -1749,12 +1749,12 @@ open func sessionId() -> String  {
 }
     
     /**
-     * Starts a long-lived interactive run supporting queued inputs and live control.
+     * Starts a long-lived session run supporting queued inputs, steering, and live control.
      */
-open func startInteractive()throws  -> MerryInteractiveRun  {
-    return try  FfiConverterTypeMerryInteractiveRun_lift(try rustCallWithError(FfiConverterTypeMerryFfiError_lift) {
+open func startSession()throws  -> MerryAgentRun  {
+    return try  FfiConverterTypeMerryAgentRun_lift(try rustCallWithError(FfiConverterTypeMerryFfiError_lift) {
         uniffiCallStatus in
-    uniffi_merry_uniffi_fn_method_merryagent_start_interactive(
+    uniffi_merry_uniffi_fn_method_merryagent_start_session(
             self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
@@ -2340,14 +2340,25 @@ public func FfiConverterTypeMerryAgentBuilder_lift(_ handle: UInt64) throws -> M
 
 
 /**
- * Single-consumer owned agent run handle.
+ * Unified single-consumer owned agent run handle bridging output stream,
+ * input queue, and live control handles.
  */
 public protocol MerryAgentRunProtocol: AnyObject, Sendable {
     
     /**
-     * Cancels the run and waits for its durable terminal `RunResult` wire JSON.
+     * Cancels a bounded run and waits for its durable terminal `RunResult` wire JSON.
      */
     func cancel() async throws  -> String
+    
+    /**
+     * Closes the run, draining buffered events and releasing the session permit.
+     */
+    func close() async throws 
+    
+    /**
+     * Compacts context inside the run at an idle boundary.
+     */
+    func compact(focus: String?, policyJson: String?) async throws  -> CompactionOutcomeInfo?
     
     /**
      * Reports a fail-closed host hook error for the active hook invocation.
@@ -2355,15 +2366,40 @@ public protocol MerryAgentRunProtocol: AnyObject, Sendable {
     func failHookInvocation(invocationId: String, message: String) async throws 
     
     /**
+     * Clears pause state and dispatches pending queued input items when idle.
+     */
+    func flush() async throws 
+    
+    /**
+     * Returns a snapshot of the pending input queue and pause state.
+     */
+    func inputSnapshot() async throws  -> InteractiveInputSnapshotInfo
+    
+    /**
+     * Interrupts the currently active turn without closing a session run.
+     */
+    func interrupt() async throws 
+    
+    /**
      * Returns the next runtime event, host-tool batch, or subscribed hook invocation.
      */
     func nextMessage() async throws  -> AgentRunMessage?
     
     /**
+     * Queues a follow-up message to run after the active turn completes.
+     */
+    func queueInput(text: String) async throws  -> InteractiveInputItemInfo
+    
+    /**
+     * Removes a queued input item before it is dispatched.
+     */
+    func removeInput(inputId: UInt64) async throws 
+    
+    /**
      * Requests cooperative cancellation synchronously without blocking.
      *
      * Intended for Swift's `withTaskCancellationHandler` `onCancel` closure;
-     * follow with [`Self::cancel`] or [`Self::result`] to obtain the durable result.
+     * follow with [`Self::cancel`], [`Self::result`], or [`Self::close`].
      */
     func requestCancel() 
     
@@ -2373,18 +2409,49 @@ public protocol MerryAgentRunProtocol: AnyObject, Sendable {
     func result() async throws  -> String
     
     /**
+     * Saves the session to `path` (or the configured store path).
+     */
+    func saveSession(path: String?) async throws 
+    
+    /**
+     * Pauses or resumes automatic draining of queued inputs.
+     */
+    func setPaused(paused: Bool) async throws 
+    
+    /**
+     * Submits a steering message injected at the next safe step boundary.
+     */
+    func steerInput(text: String) async throws  -> InteractiveInputItemInfo
+    
+    /**
      * Submits a typed JSON `HookDecision` for the active hook invocation.
      */
     func submitHookDecision(invocationId: String, decisionJson: String) async throws 
+    
+    /**
+     * Enqueues one user message into the run's input queue.
+     */
+    func submitInput(text: String, ephemeralContext: EphemeralTurnContextRecord?) async throws  -> InteractiveInputItemInfo
     
     /**
      * Submits the complete ordered result set for the active tool invocation batch.
      */
     func submitToolResults(batchId: String, results: [ToolInvocationResultItem]) async throws  -> ToolSubmissionStatus
     
+    /**
+     * Updates a queued input item in place before it is dispatched.
+     */
+    func updateInput(inputId: UInt64, text: String) async throws 
+    
+    /**
+     * Applies a tri-state JSON settings update.
+     */
+    func updateSettings(settingsJson: String) async throws 
+    
 }
 /**
- * Single-consumer owned agent run handle.
+ * Unified single-consumer owned agent run handle bridging output stream,
+ * input queue, and live control handles.
  */
 open class MerryAgentRun: MerryAgentRunProtocol, @unchecked Sendable {
     fileprivate let handle: UInt64
@@ -2440,7 +2507,7 @@ open class MerryAgentRun: MerryAgentRunProtocol, @unchecked Sendable {
 
     
     /**
-     * Cancels the run and waits for its durable terminal `RunResult` wire JSON.
+     * Cancels a bounded run and waits for its durable terminal `RunResult` wire JSON.
      */
 open func cancel()async throws  -> String  {
     return
@@ -2459,6 +2526,44 @@ open func cancel()async throws  -> String  {
 }
     
     /**
+     * Closes the run, draining buffered events and releasing the session permit.
+     */
+open func close()async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_merry_uniffi_fn_method_merryagentrun_close(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_merry_uniffi_rust_future_poll_void,
+            completeFunc: ffi_merry_uniffi_rust_future_complete_void,
+            freeFunc: ffi_merry_uniffi_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeMerryFfiError_lift
+        )
+}
+    
+    /**
+     * Compacts context inside the run at an idle boundary.
+     */
+open func compact(focus: String?, policyJson: String?)async throws  -> CompactionOutcomeInfo?  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_merry_uniffi_fn_method_merryagentrun_compact(
+                        self.uniffiCloneHandle(),FfiConverterOptionString.lower(focus),FfiConverterOptionString.lower(policyJson)
+                )
+            },
+            pollFunc: ffi_merry_uniffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_merry_uniffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_merry_uniffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterOptionTypeCompactionOutcomeInfo.lift,
+            errorHandler: FfiConverterTypeMerryFfiError_lift
+        )
+}
+    
+    /**
      * Reports a fail-closed host hook error for the active hook invocation.
      */
 open func failHookInvocation(invocationId: String, message: String)async throws   {
@@ -2467,6 +2572,63 @@ open func failHookInvocation(invocationId: String, message: String)async throws 
             rustFutureFunc: {
                 uniffi_merry_uniffi_fn_method_merryagentrun_fail_hook_invocation(
                         self.uniffiCloneHandle(),FfiConverterString.lower(invocationId),FfiConverterString.lower(message)
+                )
+            },
+            pollFunc: ffi_merry_uniffi_rust_future_poll_void,
+            completeFunc: ffi_merry_uniffi_rust_future_complete_void,
+            freeFunc: ffi_merry_uniffi_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeMerryFfiError_lift
+        )
+}
+    
+    /**
+     * Clears pause state and dispatches pending queued input items when idle.
+     */
+open func flush()async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_merry_uniffi_fn_method_merryagentrun_flush(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_merry_uniffi_rust_future_poll_void,
+            completeFunc: ffi_merry_uniffi_rust_future_complete_void,
+            freeFunc: ffi_merry_uniffi_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeMerryFfiError_lift
+        )
+}
+    
+    /**
+     * Returns a snapshot of the pending input queue and pause state.
+     */
+open func inputSnapshot()async throws  -> InteractiveInputSnapshotInfo  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_merry_uniffi_fn_method_merryagentrun_input_snapshot(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_merry_uniffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_merry_uniffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_merry_uniffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeInteractiveInputSnapshotInfo_lift,
+            errorHandler: FfiConverterTypeMerryFfiError_lift
+        )
+}
+    
+    /**
+     * Interrupts the currently active turn without closing a session run.
+     */
+open func interrupt()async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_merry_uniffi_fn_method_merryagentrun_interrupt(
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_merry_uniffi_rust_future_poll_void,
@@ -2497,10 +2659,48 @@ open func nextMessage()async throws  -> AgentRunMessage?  {
 }
     
     /**
+     * Queues a follow-up message to run after the active turn completes.
+     */
+open func queueInput(text: String)async throws  -> InteractiveInputItemInfo  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_merry_uniffi_fn_method_merryagentrun_queue_input(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(text)
+                )
+            },
+            pollFunc: ffi_merry_uniffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_merry_uniffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_merry_uniffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeInteractiveInputItemInfo_lift,
+            errorHandler: FfiConverterTypeMerryFfiError_lift
+        )
+}
+    
+    /**
+     * Removes a queued input item before it is dispatched.
+     */
+open func removeInput(inputId: UInt64)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_merry_uniffi_fn_method_merryagentrun_remove_input(
+                        self.uniffiCloneHandle(),FfiConverterUInt64.lower(inputId)
+                )
+            },
+            pollFunc: ffi_merry_uniffi_rust_future_poll_void,
+            completeFunc: ffi_merry_uniffi_rust_future_complete_void,
+            freeFunc: ffi_merry_uniffi_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeMerryFfiError_lift
+        )
+}
+    
+    /**
      * Requests cooperative cancellation synchronously without blocking.
      *
      * Intended for Swift's `withTaskCancellationHandler` `onCancel` closure;
-     * follow with [`Self::cancel`] or [`Self::result`] to obtain the durable result.
+     * follow with [`Self::cancel`], [`Self::result`], or [`Self::close`].
      */
 open func requestCancel()  {try! rustCall() {
         uniffiCallStatus in
@@ -2530,6 +2730,63 @@ open func result()async throws  -> String  {
 }
     
     /**
+     * Saves the session to `path` (or the configured store path).
+     */
+open func saveSession(path: String?)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_merry_uniffi_fn_method_merryagentrun_save_session(
+                        self.uniffiCloneHandle(),FfiConverterOptionString.lower(path)
+                )
+            },
+            pollFunc: ffi_merry_uniffi_rust_future_poll_void,
+            completeFunc: ffi_merry_uniffi_rust_future_complete_void,
+            freeFunc: ffi_merry_uniffi_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeMerryFfiError_lift
+        )
+}
+    
+    /**
+     * Pauses or resumes automatic draining of queued inputs.
+     */
+open func setPaused(paused: Bool)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_merry_uniffi_fn_method_merryagentrun_set_paused(
+                        self.uniffiCloneHandle(),FfiConverterBool.lower(paused)
+                )
+            },
+            pollFunc: ffi_merry_uniffi_rust_future_poll_void,
+            completeFunc: ffi_merry_uniffi_rust_future_complete_void,
+            freeFunc: ffi_merry_uniffi_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeMerryFfiError_lift
+        )
+}
+    
+    /**
+     * Submits a steering message injected at the next safe step boundary.
+     */
+open func steerInput(text: String)async throws  -> InteractiveInputItemInfo  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_merry_uniffi_fn_method_merryagentrun_steer_input(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(text)
+                )
+            },
+            pollFunc: ffi_merry_uniffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_merry_uniffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_merry_uniffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeInteractiveInputItemInfo_lift,
+            errorHandler: FfiConverterTypeMerryFfiError_lift
+        )
+}
+    
+    /**
      * Submits a typed JSON `HookDecision` for the active hook invocation.
      */
 open func submitHookDecision(invocationId: String, decisionJson: String)async throws   {
@@ -2549,6 +2806,25 @@ open func submitHookDecision(invocationId: String, decisionJson: String)async th
 }
     
     /**
+     * Enqueues one user message into the run's input queue.
+     */
+open func submitInput(text: String, ephemeralContext: EphemeralTurnContextRecord?)async throws  -> InteractiveInputItemInfo  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_merry_uniffi_fn_method_merryagentrun_submit_input(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(text),FfiConverterOptionTypeEphemeralTurnContextRecord.lower(ephemeralContext)
+                )
+            },
+            pollFunc: ffi_merry_uniffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_merry_uniffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_merry_uniffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeInteractiveInputItemInfo_lift,
+            errorHandler: FfiConverterTypeMerryFfiError_lift
+        )
+}
+    
+    /**
      * Submits the complete ordered result set for the active tool invocation batch.
      */
 open func submitToolResults(batchId: String, results: [ToolInvocationResultItem])async throws  -> ToolSubmissionStatus  {
@@ -2563,6 +2839,44 @@ open func submitToolResults(batchId: String, results: [ToolInvocationResultItem]
             completeFunc: ffi_merry_uniffi_rust_future_complete_rust_buffer,
             freeFunc: ffi_merry_uniffi_rust_future_free_rust_buffer,
             liftFunc: FfiConverterTypeToolSubmissionStatus_lift,
+            errorHandler: FfiConverterTypeMerryFfiError_lift
+        )
+}
+    
+    /**
+     * Updates a queued input item in place before it is dispatched.
+     */
+open func updateInput(inputId: UInt64, text: String)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_merry_uniffi_fn_method_merryagentrun_update_input(
+                        self.uniffiCloneHandle(),FfiConverterUInt64.lower(inputId),FfiConverterString.lower(text)
+                )
+            },
+            pollFunc: ffi_merry_uniffi_rust_future_poll_void,
+            completeFunc: ffi_merry_uniffi_rust_future_complete_void,
+            freeFunc: ffi_merry_uniffi_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeMerryFfiError_lift
+        )
+}
+    
+    /**
+     * Applies a tri-state JSON settings update.
+     */
+open func updateSettings(settingsJson: String)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_merry_uniffi_fn_method_merryagentrun_update_settings(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(settingsJson)
+                )
+            },
+            pollFunc: ffi_merry_uniffi_rust_future_poll_void,
+            completeFunc: ffi_merry_uniffi_rust_future_complete_void,
+            freeFunc: ffi_merry_uniffi_rust_future_free_void,
+            liftFunc: { $0 },
             errorHandler: FfiConverterTypeMerryFfiError_lift
         )
 }
@@ -2610,494 +2924,6 @@ public func FfiConverterTypeMerryAgentRun_lift(_ handle: UInt64) throws -> Merry
 #endif
 @Sendable public func FfiConverterTypeMerryAgentRun_lower(_ value: MerryAgentRun) -> UInt64 {
     return FfiConverterTypeMerryAgentRun.lower(value)
-}
-
-
-
-
-
-
-/**
- * Long-lived interactive run bridging output stream, input queue, and control handles.
- */
-public protocol MerryInteractiveRunProtocol: AnyObject, Sendable {
-    
-    /**
-     * Closes the interactive run, draining buffered events and releasing the session permit.
-     */
-    func close() async throws 
-    
-    /**
-     * Compacts context inside the interactive run.
-     */
-    func compact(focus: String?, policyJson: String?) async throws  -> CompactionOutcomeInfo?
-    
-    /**
-     * Reports a fail-closed host hook error for the active interactive hook invocation.
-     */
-    func failHookInvocation(invocationId: String, message: String) async throws 
-    
-    /**
-     * Clears all pending queued input items.
-     */
-    func flush() async throws 
-    
-    /**
-     * Interrupts the currently active turn without closing the interactive run.
-     */
-    func interrupt() async throws 
-    
-    /**
-     * Returns the next runtime event, host-tool batch, or subscribed hook invocation.
-     */
-    func nextMessage() async throws  -> AgentRunMessage?
-    
-    /**
-     * Removes a queued input item before it is dispatched.
-     */
-    func removeInput(inputId: UInt64) async throws 
-    
-    /**
-     * Requests cooperative cancellation synchronously without blocking.
-     */
-    func requestCancel() 
-    
-    /**
-     * Saves the interactive session to `path` (or the configured store path).
-     */
-    func saveSession(path: String?) async throws 
-    
-    /**
-     * Pauses or resumes automatic draining of queued inputs.
-     */
-    func setPaused(paused: Bool) async throws 
-    
-    /**
-     * Returns a snapshot of the pending input queue and pause state.
-     */
-    func snapshot() async throws  -> InteractiveInputSnapshotInfo
-    
-    /**
-     * Submits a typed JSON `HookDecision` for the active interactive hook invocation.
-     */
-    func submitHookDecision(invocationId: String, decisionJson: String) async throws 
-    
-    /**
-     * Enqueues one user message into the interactive input queue.
-     */
-    func submitInput(text: String, ephemeralContext: EphemeralTurnContextRecord?) async throws  -> InteractiveInputItemInfo
-    
-    /**
-     * Submits the complete ordered result set for the active interactive tool batch.
-     */
-    func submitToolResults(batchId: String, results: [ToolInvocationResultItem]) async throws  -> ToolSubmissionStatus
-    
-    /**
-     * Updates a queued input item in place before it is dispatched.
-     */
-    func updateInput(inputId: UInt64, text: String) async throws 
-    
-    /**
-     * Applies a tri-state JSON `InteractiveSettingsUpdate`.
-     */
-    func updateSettings(settingsJson: String) async throws 
-    
-}
-/**
- * Long-lived interactive run bridging output stream, input queue, and control handles.
- */
-open class MerryInteractiveRun: MerryInteractiveRunProtocol, @unchecked Sendable {
-    fileprivate let handle: UInt64
-
-    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
-#if swift(>=5.8)
-    @_documentation(visibility: private)
-#endif
-    public struct NoHandle {
-        public init() {}
-    }
-
-    // TODO: We'd like this to be `private` but for Swifty reasons,
-    // we can't implement `FfiConverter` without making this `required` and we can't
-    // make it `required` without making it `public`.
-#if swift(>=5.8)
-    @_documentation(visibility: private)
-#endif
-    required public init(unsafeFromHandle handle: UInt64) {
-        self.handle = handle
-    }
-
-    // This constructor can be used to instantiate a fake object.
-    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
-    //
-    // - Warning:
-    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
-#if swift(>=5.8)
-    @_documentation(visibility: private)
-#endif
-    public init(noHandle: NoHandle) {
-        self.handle = 0
-    }
-
-#if swift(>=5.8)
-    @_documentation(visibility: private)
-#endif
-    public func uniffiCloneHandle() -> UInt64 {
-        return try! rustCall { uniffi_merry_uniffi_fn_clone_merryinteractiverun(self.handle, $0) }
-    }
-    // No primary constructor declared for this class.
-
-    deinit {
-        if handle == 0 {
-            // Mock objects have handle=0 don't try to free them
-            return
-        }
-
-        try! rustCall { uniffi_merry_uniffi_fn_free_merryinteractiverun(handle, $0) }
-    }
-
-    
-
-    
-    /**
-     * Closes the interactive run, draining buffered events and releasing the session permit.
-     */
-open func close()async throws   {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_merry_uniffi_fn_method_merryinteractiverun_close(
-                        self.uniffiCloneHandle()
-                )
-            },
-            pollFunc: ffi_merry_uniffi_rust_future_poll_void,
-            completeFunc: ffi_merry_uniffi_rust_future_complete_void,
-            freeFunc: ffi_merry_uniffi_rust_future_free_void,
-            liftFunc: { $0 },
-            errorHandler: FfiConverterTypeMerryFfiError_lift
-        )
-}
-    
-    /**
-     * Compacts context inside the interactive run.
-     */
-open func compact(focus: String?, policyJson: String?)async throws  -> CompactionOutcomeInfo?  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_merry_uniffi_fn_method_merryinteractiverun_compact(
-                        self.uniffiCloneHandle(),FfiConverterOptionString.lower(focus),FfiConverterOptionString.lower(policyJson)
-                )
-            },
-            pollFunc: ffi_merry_uniffi_rust_future_poll_rust_buffer,
-            completeFunc: ffi_merry_uniffi_rust_future_complete_rust_buffer,
-            freeFunc: ffi_merry_uniffi_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterOptionTypeCompactionOutcomeInfo.lift,
-            errorHandler: FfiConverterTypeMerryFfiError_lift
-        )
-}
-    
-    /**
-     * Reports a fail-closed host hook error for the active interactive hook invocation.
-     */
-open func failHookInvocation(invocationId: String, message: String)async throws   {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_merry_uniffi_fn_method_merryinteractiverun_fail_hook_invocation(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(invocationId),FfiConverterString.lower(message)
-                )
-            },
-            pollFunc: ffi_merry_uniffi_rust_future_poll_void,
-            completeFunc: ffi_merry_uniffi_rust_future_complete_void,
-            freeFunc: ffi_merry_uniffi_rust_future_free_void,
-            liftFunc: { $0 },
-            errorHandler: FfiConverterTypeMerryFfiError_lift
-        )
-}
-    
-    /**
-     * Clears all pending queued input items.
-     */
-open func flush()async throws   {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_merry_uniffi_fn_method_merryinteractiverun_flush(
-                        self.uniffiCloneHandle()
-                )
-            },
-            pollFunc: ffi_merry_uniffi_rust_future_poll_void,
-            completeFunc: ffi_merry_uniffi_rust_future_complete_void,
-            freeFunc: ffi_merry_uniffi_rust_future_free_void,
-            liftFunc: { $0 },
-            errorHandler: FfiConverterTypeMerryFfiError_lift
-        )
-}
-    
-    /**
-     * Interrupts the currently active turn without closing the interactive run.
-     */
-open func interrupt()async throws   {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_merry_uniffi_fn_method_merryinteractiverun_interrupt(
-                        self.uniffiCloneHandle()
-                )
-            },
-            pollFunc: ffi_merry_uniffi_rust_future_poll_void,
-            completeFunc: ffi_merry_uniffi_rust_future_complete_void,
-            freeFunc: ffi_merry_uniffi_rust_future_free_void,
-            liftFunc: { $0 },
-            errorHandler: FfiConverterTypeMerryFfiError_lift
-        )
-}
-    
-    /**
-     * Returns the next runtime event, host-tool batch, or subscribed hook invocation.
-     */
-open func nextMessage()async throws  -> AgentRunMessage?  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_merry_uniffi_fn_method_merryinteractiverun_next_message(
-                        self.uniffiCloneHandle()
-                )
-            },
-            pollFunc: ffi_merry_uniffi_rust_future_poll_rust_buffer,
-            completeFunc: ffi_merry_uniffi_rust_future_complete_rust_buffer,
-            freeFunc: ffi_merry_uniffi_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterOptionTypeAgentRunMessage.lift,
-            errorHandler: FfiConverterTypeMerryFfiError_lift
-        )
-}
-    
-    /**
-     * Removes a queued input item before it is dispatched.
-     */
-open func removeInput(inputId: UInt64)async throws   {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_merry_uniffi_fn_method_merryinteractiverun_remove_input(
-                        self.uniffiCloneHandle(),FfiConverterUInt64.lower(inputId)
-                )
-            },
-            pollFunc: ffi_merry_uniffi_rust_future_poll_void,
-            completeFunc: ffi_merry_uniffi_rust_future_complete_void,
-            freeFunc: ffi_merry_uniffi_rust_future_free_void,
-            liftFunc: { $0 },
-            errorHandler: FfiConverterTypeMerryFfiError_lift
-        )
-}
-    
-    /**
-     * Requests cooperative cancellation synchronously without blocking.
-     */
-open func requestCancel()  {try! rustCall() {
-        uniffiCallStatus in
-    uniffi_merry_uniffi_fn_method_merryinteractiverun_request_cancel(
-            self.uniffiCloneHandle(),uniffiCallStatus
-    )
-}
-}
-    
-    /**
-     * Saves the interactive session to `path` (or the configured store path).
-     */
-open func saveSession(path: String?)async throws   {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_merry_uniffi_fn_method_merryinteractiverun_save_session(
-                        self.uniffiCloneHandle(),FfiConverterOptionString.lower(path)
-                )
-            },
-            pollFunc: ffi_merry_uniffi_rust_future_poll_void,
-            completeFunc: ffi_merry_uniffi_rust_future_complete_void,
-            freeFunc: ffi_merry_uniffi_rust_future_free_void,
-            liftFunc: { $0 },
-            errorHandler: FfiConverterTypeMerryFfiError_lift
-        )
-}
-    
-    /**
-     * Pauses or resumes automatic draining of queued inputs.
-     */
-open func setPaused(paused: Bool)async throws   {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_merry_uniffi_fn_method_merryinteractiverun_set_paused(
-                        self.uniffiCloneHandle(),FfiConverterBool.lower(paused)
-                )
-            },
-            pollFunc: ffi_merry_uniffi_rust_future_poll_void,
-            completeFunc: ffi_merry_uniffi_rust_future_complete_void,
-            freeFunc: ffi_merry_uniffi_rust_future_free_void,
-            liftFunc: { $0 },
-            errorHandler: FfiConverterTypeMerryFfiError_lift
-        )
-}
-    
-    /**
-     * Returns a snapshot of the pending input queue and pause state.
-     */
-open func snapshot()async throws  -> InteractiveInputSnapshotInfo  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_merry_uniffi_fn_method_merryinteractiverun_snapshot(
-                        self.uniffiCloneHandle()
-                )
-            },
-            pollFunc: ffi_merry_uniffi_rust_future_poll_rust_buffer,
-            completeFunc: ffi_merry_uniffi_rust_future_complete_rust_buffer,
-            freeFunc: ffi_merry_uniffi_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterTypeInteractiveInputSnapshotInfo_lift,
-            errorHandler: FfiConverterTypeMerryFfiError_lift
-        )
-}
-    
-    /**
-     * Submits a typed JSON `HookDecision` for the active interactive hook invocation.
-     */
-open func submitHookDecision(invocationId: String, decisionJson: String)async throws   {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_merry_uniffi_fn_method_merryinteractiverun_submit_hook_decision(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(invocationId),FfiConverterString.lower(decisionJson)
-                )
-            },
-            pollFunc: ffi_merry_uniffi_rust_future_poll_void,
-            completeFunc: ffi_merry_uniffi_rust_future_complete_void,
-            freeFunc: ffi_merry_uniffi_rust_future_free_void,
-            liftFunc: { $0 },
-            errorHandler: FfiConverterTypeMerryFfiError_lift
-        )
-}
-    
-    /**
-     * Enqueues one user message into the interactive input queue.
-     */
-open func submitInput(text: String, ephemeralContext: EphemeralTurnContextRecord?)async throws  -> InteractiveInputItemInfo  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_merry_uniffi_fn_method_merryinteractiverun_submit_input(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(text),FfiConverterOptionTypeEphemeralTurnContextRecord.lower(ephemeralContext)
-                )
-            },
-            pollFunc: ffi_merry_uniffi_rust_future_poll_rust_buffer,
-            completeFunc: ffi_merry_uniffi_rust_future_complete_rust_buffer,
-            freeFunc: ffi_merry_uniffi_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterTypeInteractiveInputItemInfo_lift,
-            errorHandler: FfiConverterTypeMerryFfiError_lift
-        )
-}
-    
-    /**
-     * Submits the complete ordered result set for the active interactive tool batch.
-     */
-open func submitToolResults(batchId: String, results: [ToolInvocationResultItem])async throws  -> ToolSubmissionStatus  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_merry_uniffi_fn_method_merryinteractiverun_submit_tool_results(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(batchId),FfiConverterSequenceTypeToolInvocationResultItem.lower(results)
-                )
-            },
-            pollFunc: ffi_merry_uniffi_rust_future_poll_rust_buffer,
-            completeFunc: ffi_merry_uniffi_rust_future_complete_rust_buffer,
-            freeFunc: ffi_merry_uniffi_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterTypeToolSubmissionStatus_lift,
-            errorHandler: FfiConverterTypeMerryFfiError_lift
-        )
-}
-    
-    /**
-     * Updates a queued input item in place before it is dispatched.
-     */
-open func updateInput(inputId: UInt64, text: String)async throws   {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_merry_uniffi_fn_method_merryinteractiverun_update_input(
-                        self.uniffiCloneHandle(),FfiConverterUInt64.lower(inputId),FfiConverterString.lower(text)
-                )
-            },
-            pollFunc: ffi_merry_uniffi_rust_future_poll_void,
-            completeFunc: ffi_merry_uniffi_rust_future_complete_void,
-            freeFunc: ffi_merry_uniffi_rust_future_free_void,
-            liftFunc: { $0 },
-            errorHandler: FfiConverterTypeMerryFfiError_lift
-        )
-}
-    
-    /**
-     * Applies a tri-state JSON `InteractiveSettingsUpdate`.
-     */
-open func updateSettings(settingsJson: String)async throws   {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_merry_uniffi_fn_method_merryinteractiverun_update_settings(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(settingsJson)
-                )
-            },
-            pollFunc: ffi_merry_uniffi_rust_future_poll_void,
-            completeFunc: ffi_merry_uniffi_rust_future_complete_void,
-            freeFunc: ffi_merry_uniffi_rust_future_free_void,
-            liftFunc: { $0 },
-            errorHandler: FfiConverterTypeMerryFfiError_lift
-        )
-}
-    
-
-    
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeMerryInteractiveRun: FfiConverter {
-    typealias FfiType = UInt64
-    typealias SwiftType = MerryInteractiveRun
-
-    public static func lift(_ handle: UInt64) throws -> MerryInteractiveRun {
-        return MerryInteractiveRun(unsafeFromHandle: handle)
-    }
-
-    public static func lower(_ value: MerryInteractiveRun) -> UInt64 {
-        return value.uniffiCloneHandle()
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MerryInteractiveRun {
-        let handle: UInt64 = try readInt(&buf)
-        return try lift(handle)
-    }
-
-    public static func write(_ value: MerryInteractiveRun, into buf: inout [UInt8]) {
-        writeInt(&buf, lower(value))
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeMerryInteractiveRun_lift(_ handle: UInt64) throws -> MerryInteractiveRun {
-    return try FfiConverterTypeMerryInteractiveRun.lift(handle)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-@Sendable public func FfiConverterTypeMerryInteractiveRun_lower(_ value: MerryInteractiveRun) -> UInt64 {
-    return FfiConverterTypeMerryInteractiveRun.lower(value)
 }
 
 
@@ -5365,7 +5191,7 @@ public func FfiConverterTypeWorkspaceLimitsRecord_lift(_ buf: RustBuffer) throws
 
 
 /**
- * Owned message emitted by `MerryAgentRun::next_message` and `MerryInteractiveRun::next_message`.
+ * Owned message emitted by `MerryAgentRun::next_message`.
  *
  * Exact JSON payload root types:
  * - `Event.event_json`: raw `merry_core::RuntimeEvent` JSON (unwrapped).
@@ -8412,7 +8238,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_merry_uniffi_checksum_method_merryagent_session_id() != 28564) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_merry_uniffi_checksum_method_merryagent_start_interactive() != 56330) {
+    if (uniffi_merry_uniffi_checksum_method_merryagent_start_session() != 65) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_merry_uniffi_checksum_method_merryagent_stream() != 13769) {
@@ -8499,76 +8325,67 @@ private let initializationResult: InitializationResult = {
     if (uniffi_merry_uniffi_checksum_method_merryagentbuilder_set_workspace() != 278) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_merry_uniffi_checksum_method_merryinteractiverun_close() != 33818) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_merry_uniffi_checksum_method_merryinteractiverun_compact() != 43226) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_merry_uniffi_checksum_method_merryinteractiverun_fail_hook_invocation() != 30834) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_merry_uniffi_checksum_method_merryinteractiverun_flush() != 37215) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_merry_uniffi_checksum_method_merryinteractiverun_interrupt() != 37026) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_merry_uniffi_checksum_method_merryinteractiverun_next_message() != 1549) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_merry_uniffi_checksum_method_merryinteractiverun_remove_input() != 20951) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_merry_uniffi_checksum_method_merryinteractiverun_request_cancel() != 29273) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_merry_uniffi_checksum_method_merryinteractiverun_save_session() != 19137) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_merry_uniffi_checksum_method_merryinteractiverun_set_paused() != 50626) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_merry_uniffi_checksum_method_merryinteractiverun_snapshot() != 64136) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_merry_uniffi_checksum_method_merryinteractiverun_submit_hook_decision() != 4330) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_merry_uniffi_checksum_method_merryinteractiverun_submit_input() != 58819) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_merry_uniffi_checksum_method_merryinteractiverun_submit_tool_results() != 64139) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_merry_uniffi_checksum_method_merryinteractiverun_update_input() != 53364) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_merry_uniffi_checksum_method_merryinteractiverun_update_settings() != 37857) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_merry_uniffi_checksum_method_hostlogsink_on_log() != 57847) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_merry_uniffi_checksum_method_merryagentrun_cancel() != 10614) {
+    if (uniffi_merry_uniffi_checksum_method_merryagentrun_cancel() != 58430) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_merry_uniffi_checksum_method_merryagentrun_close() != 56760) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_merry_uniffi_checksum_method_merryagentrun_compact() != 34116) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_merry_uniffi_checksum_method_merryagentrun_fail_hook_invocation() != 14851) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_merry_uniffi_checksum_method_merryagentrun_flush() != 61637) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_merry_uniffi_checksum_method_merryagentrun_input_snapshot() != 42187) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_merry_uniffi_checksum_method_merryagentrun_interrupt() != 25248) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_merry_uniffi_checksum_method_merryagentrun_next_message() != 9856) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_merry_uniffi_checksum_method_merryagentrun_request_cancel() != 59170) {
+    if (uniffi_merry_uniffi_checksum_method_merryagentrun_queue_input() != 32699) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_merry_uniffi_checksum_method_merryagentrun_remove_input() != 6327) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_merry_uniffi_checksum_method_merryagentrun_request_cancel() != 17045) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_merry_uniffi_checksum_method_merryagentrun_result() != 64928) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_merry_uniffi_checksum_method_merryagentrun_save_session() != 19222) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_merry_uniffi_checksum_method_merryagentrun_set_paused() != 49249) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_merry_uniffi_checksum_method_merryagentrun_steer_input() != 34140) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_merry_uniffi_checksum_method_merryagentrun_submit_hook_decision() != 23812) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_merry_uniffi_checksum_method_merryagentrun_submit_input() != 20432) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_merry_uniffi_checksum_method_merryagentrun_submit_tool_results() != 45590) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_merry_uniffi_checksum_method_merryagentrun_update_input() != 45153) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_merry_uniffi_checksum_method_merryagentrun_update_settings() != 7736) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_merry_uniffi_checksum_method_hostprocessrunner_start() != 45667) {

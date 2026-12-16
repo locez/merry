@@ -3,7 +3,7 @@ use crate::unified_agent::support::{
     session_id, summary_contract, text_event, tool_call, tool_calls_event,
 };
 use merry_core::{
-    InteractiveRunState, PendingToolCall, RuntimeEvent, SubagentActivityPhase, ToolCallResultStatus,
+    AgentRunState, PendingToolCall, RuntimeEvent, SubagentActivityPhase, ToolCallResultStatus,
 };
 use merry_runtime::{
     Agent, AgentConfig, AgentLoopStatus, AgentRunMessage, BeforeModelDecision,
@@ -224,8 +224,8 @@ async fn interrupt_during_tool_execution_allows_next_turn_runtime_tools() {
                 {
                     saw_t2_text = true;
                 }
-                AgentRunMessage::Event(RuntimeEvent::InteractiveRunStateChanged {
-                    state: InteractiveRunState::WaitingForInput,
+                AgentRunMessage::Event(RuntimeEvent::AgentRunStateChanged {
+                    state: AgentRunState::WaitingForInput,
                 }) => {
                     waiting_count += 1;
                     if waiting_count == 1 {

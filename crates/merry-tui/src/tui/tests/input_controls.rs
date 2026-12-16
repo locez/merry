@@ -8,7 +8,7 @@ use crate::tui::{
     theme::TuiTheme,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use merry::events::InteractiveRunState;
+use merry::events::AgentRunState;
 
 #[test]
 fn configured_image_paste_binding_replaces_the_default() {
@@ -213,7 +213,7 @@ fn controller_respects_configured_ctrl_c_interrupt_binding() {
         .unwrap(),
         TuiTheme::default(),
     );
-    state.set_run_state(InteractiveRunState::RunningModel);
+    state.set_run_state(AgentRunState::RunningModel);
 
     let effect = handle_key_event(
         KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),

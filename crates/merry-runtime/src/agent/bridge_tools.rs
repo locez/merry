@@ -19,7 +19,7 @@ use crate::{
     hooks::wave::PostBridgeWaveOutcome,
 };
 use merry_core::{
-    InteractiveRunState, PendingToolCall, PendingToolCallBatch, ToolCallBatchId, ToolCallId,
+    AgentRunState, PendingToolCall, PendingToolCallBatch, ToolCallBatchId, ToolCallId,
 };
 use std::collections::BTreeSet;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -88,7 +88,7 @@ pub(crate) async fn run_bridge_tool_wave(
         return Ok(ToolWaveStatus::Continue);
     }
 
-    actor.send_state(InteractiveRunState::RunningTool).await?;
+    actor.send_state(AgentRunState::RunningTool).await?;
     let batch_id = next_agent_run_batch_id(&mut actor.bridge_batch_sequence)?;
     let batch =
         PendingToolCallBatch::new(batch_id, allowed_calls.clone()).map_err(RuntimeError::from)?;

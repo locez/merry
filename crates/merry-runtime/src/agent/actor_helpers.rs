@@ -14,7 +14,7 @@ use super::{
     tools::{ToolWaveStatus, execute_pending_tool_calls},
 };
 use crate::{CitationCompactionPolicy, CompactionOutcome, StepInput};
-use merry_core::InteractiveRunState;
+use merry_core::AgentRunState;
 use tokio::sync::oneshot;
 
 impl AgentActor {
@@ -310,7 +310,7 @@ impl AgentActor {
     ) -> Result<(), AgentError> {
         let phase_token = self.loop_token.child_token();
         self.phase_token = Some(phase_token.clone());
-        self.send_state(InteractiveRunState::RunningModel).await?;
+        self.send_state(AgentRunState::RunningModel).await?;
         let result = execute_compaction_phase(self, policy, focus, &phase_token, None).await?;
         self.phase_token = None;
         match result {

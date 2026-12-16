@@ -1,4 +1,4 @@
-"""Deterministic tests for compaction customization across config, builder, Agent, and InteractiveSession."""
+"""Deterministic tests for compaction customization across config, builder, Agent, and AgentRun."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import asyncio
 
 import pytest
 from _support import compaction_agent
+from pydantic import BaseModel
 from test_provider_extensions import capture_provider_request
 
 import merry
@@ -30,29 +31,31 @@ from merry._errors import NativeMerryError, _decode_native_error
 
 
 def test_compaction_policy_prompt_and_config_validation_and_builder_wiring() -> None:
-    with pytest.raises(ValueError, match="greater than zero"):
-        CompactionPolicy(retained_model_turns=0)
-    with pytest.raises(ValueError, match="greater than zero"):
-        CompactionPolicy(target_output_tokens=0)
-    with pytest.raises(ValueError, match="greater than zero"):
-        CompactionPolicy(max_accepted_output_bytes=0)
+    for factory in (
+        lambda: CompactionPolicy(retained_model_turns=0),
+        lambda: CompactionPolicy(target_output_tokens=0),
+        lambda: CompactionPolicy(max_accepted_output_bytes=0),
+    ):
+        with pytest.raises(ValueError, match="greater than zero"):
+            factory()
     with pytest.raises(ValueError, match="non-negative"):
         CompactionPolicy(one_shot_retained_tool_exchanges=-1)
-    with pytest.raises(TypeError, match="integer"):
-        CompactionPolicy(one_shot_retained_tool_exchanges=True)
-
-    with pytest.raises(ValueError, match="between 1 and 100"):
-        CompactionConfig(trigger_threshold_percent=0)
-    with pytest.raises(ValueError, match="between 1 and 100"):
-        CompactionConfig(trigger_threshold_percent=101)
-    with pytest.raises(TypeError, match="integer"):
-        CompactionConfig(trigger_threshold_percent=True)
-    with pytest.raises(ValueError, match="must not be blank"):
-        CompactionConfig(prompt="   \n\t ")
-    with pytest.raises(ValueError, match="must not be blank"):
-        CompactionPrompt.default().with_user_context("  \n ")
-    with pytest.raises(ValueError, match="must not be blank"):
-        CompactionPrompt.custom("  \t ")
+    for bad_bool_factory in (
+        lambda: CompactionPolicy(one_shot_retained_tool_exchanges=True),
+        lambda: CompactionConfig(trigger_threshold_percent=True),
+    ):
+        with pytest.raises(TypeError, match="integer"):
+            bad_bool_factory()
+    for bad_threshold in (0, 101):
+        with pytest.raises(ValueError, match="between 1 and 100"):
+            CompactionConfig(trigger_threshold_percent=bad_threshold)
+    for blank_factory in (
+        lambda: CompactionConfig(prompt="   \n\t "),
+        lambda: CompactionPrompt.default().with_user_context("  \n "),
+        lambda: CompactionPrompt.custom("  \t "),
+    ):
+        with pytest.raises(ValueError, match="must not be blank"):
+            blank_factory()
 
     # Zero one_shot_retained_tool_exchanges is accepted; CompactionPrompt sanitizes text
     zero_exchanges = CompactionPolicy(
@@ -250,18 +253,16 @@ def test_custom_trigger_threshold_fires_auto_compaction_with_default_prompt_user
     asyncio.run(asyncio.wait_for(scenario(), timeout=5.0))
 
 
-def test_interactive_hot_update_compaction_config_and_provider_switch_and_clear() -> (
-    None
-):
-    async def wait_idle(session: merry.InteractiveSession) -> list[Event]:
+def test_session_hot_update_compaction_config_and_provider_clear() -> None:
+    async def wait_idle(session: merry.AgentRun[BaseModel]) -> list[Event]:
         seen: list[Event] = []
         while True:
             item = await session.next()
             assert isinstance(item, Event)
             seen.append(item)
             if (
-                isinstance(item.payload, events.InteractiveRunStateChangedPayload)
-                and item.payload.state is events.InteractiveRunState.WAITING_FOR_INPUT
+                isinstance(item.payload, events.AgentRunStateChangedPayload)
+                and item.payload.state is events.AgentRunState.WAITING_FOR_INPUT
             ):
                 return seen
 
@@ -287,7 +288,7 @@ def test_interactive_hot_update_compaction_config_and_provider_switch_and_clear(
             ),
         )
 
-        async with agent.interactive() as session:
+        async with agent.start_session() as session:
             initial = await session.next()
             assert isinstance(initial, Event)
 
@@ -483,13 +484,10 @@ def test_before_model_force_compact_emits_compaction_events_in_stream_and_run() 
                 )
                 assert_compaction_event_sequence(live_events)
                 assert_compaction_event_sequence(stream_result.events)
-
                 # 2. Agent.run: RunResult.events receives compaction events
                 force_enabled = False
-                seed3 = await agent.run("seed 3")
-                assert seed3.status is RunStatus.COMPLETED
+                assert (await agent.run("seed 3")).status is RunStatus.COMPLETED
                 captured.get_nowait()
-
                 force_enabled = True
                 run_result = await agent.run("turn 4 run")
                 assert run_result.status is RunStatus.COMPLETED

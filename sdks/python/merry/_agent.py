@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Coroutine, Generator, Sequence
+from collections.abc import Sequence
 from types import TracebackType
 from typing import TYPE_CHECKING, Literal, Self, TypeVar, overload
 
@@ -27,13 +27,12 @@ from ._errors import (
     MerryError,
     NativeMerryError,
     _decode_native_error,
-    pending_agent_consumed_error,
     session_closed_error,
 )
 from ._hook_registry import Hooks
-from ._interactive import InteractiveSession, ManualHookInteractiveSession
 from ._json import dump_json, require_json_object
 from ._models import RunResult, ToolCallBatch, ToolSubmission
+from ._pending import PendingAgent
 from ._protocol import decode_optional_compaction_outcome, encode_compact_args
 from ._run import AgentRun, ManualHookAgentRun
 from ._schema import validate_model
@@ -44,48 +43,6 @@ if TYPE_CHECKING:
 
 _NativeAgent = _merry.Agent
 FinalOutputT = TypeVar("FinalOutputT", bound=BaseModel)
-
-
-class PendingAgent:
-    """Awaitable and async context manager returned by `Agent.resume` and `AgentBuilder.resume`.
-
-    Supports both `async with merry.Agent.resume(...) as agent:` and
-    `agent = await merry.Agent.resume(...)` with unified Rust-owned session
-    locking and cleanup semantics.
-    """
-
-    def __init__(
-        self,
-        resume: Callable[[], Coroutine[object, object, Agent]],
-    ) -> None:
-        self._resume = resume
-        self._started = False
-        self._agent: Agent | None = None
-
-    async def _resolve(self) -> Agent:
-        if self._started:
-            raise pending_agent_consumed_error()
-        self._started = True
-        return await self._resume()
-
-    def __await__(self) -> Generator[object, None, Agent]:
-        return self._resolve().__await__()
-
-    async def __aenter__(self) -> Agent:
-        agent = await self._resolve()
-        self._agent = agent
-        return agent
-
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        tb: TracebackType | None,
-    ) -> None:
-        agent = self._agent
-        self._agent = None
-        if agent is not None:
-            await agent.__aexit__(exc_type, exc, tb)
 
 
 class Agent:
@@ -360,59 +317,62 @@ class Agent:
             auto_hooks=True,
             auto_tools=True,
         ) as run:
-            async for message in run:
-                if isinstance(message, ToolCallBatch):
-                    await self._registry.execute(message)
+            async for _ in run:
+                pass
             return await run.result()
 
     @overload
-    def interactive(
+    def start_session(
         self,
         *,
         auto_hooks: Literal[True] = True,
         auto_tools: bool = False,
-    ) -> InteractiveSession: ...
+    ) -> AgentRun[BaseModel]: ...
 
     @overload
-    def interactive(
+    def start_session(
         self,
         *,
         auto_hooks: Literal[False],
         auto_tools: bool = False,
-    ) -> ManualHookInteractiveSession: ...
+    ) -> ManualHookAgentRun[BaseModel]: ...
 
     @overload
-    def interactive(
+    def start_session(
         self,
         *,
         auto_hooks: bool,
         auto_tools: bool = False,
-    ) -> InteractiveSession | ManualHookInteractiveSession: ...
+    ) -> AgentRun[BaseModel] | ManualHookAgentRun[BaseModel]: ...
 
-    def interactive(
+    def start_session(
         self,
         *,
         auto_hooks: bool = True,
         auto_tools: bool = False,
-    ) -> InteractiveSession | ManualHookInteractiveSession:
-        """Open a long-lived interactive session with input queueing and interrupts."""
+    ) -> AgentRun[BaseModel] | ManualHookAgentRun[BaseModel]:
+        """Start a long-lived session run with input queueing, steering, and interrupts."""
 
         try:
-            native_interactive = self._native_agent.start_interactive()
+            native_run = self._native_agent.start_session()
         except NativeMerryError as error:
             raise _decode_native_error(error) from error
         if auto_hooks:
-            return InteractiveSession(
-                native_interactive,
+            return AgentRun(
+                native_run,
+                None,
                 hooks=self._hooks,
                 tools=self._registry,
                 auto_tools=auto_tools,
+                session=True,
             )
-        return ManualHookInteractiveSession(
-            native_interactive,
+        return ManualHookAgentRun(
+            native_run,
+            None,
             hooks=self._hooks,
             tools=self._registry,
             auto_tools=auto_tools,
+            session=True,
         )
 
     @property

@@ -725,7 +725,7 @@ async fn force_compact_emits_compaction_events_in_order() {
         .expect("compactor request started");
     let first_event = loop {
         let ev = next_agent_run_event(&mut run).await;
-        if !matches!(ev, RuntimeEvent::InteractiveRunStateChanged { .. }) {
+        if !matches!(ev, RuntimeEvent::AgentRunStateChanged { .. }) {
             break ev;
         }
     };

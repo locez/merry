@@ -492,7 +492,7 @@ async fn submit_writes_metadata_immediately_so_mid_turn_crash_is_resumable() {
 #[tokio::test]
 async fn renamed_session_topic_survives_turn_settlement_and_save() {
     use crate::testing::ScriptedProvider;
-    use merry::events::{InteractiveRunState, RuntimeEvent, UserMessageInput};
+    use merry::events::{AgentRunState, RuntimeEvent, UserMessageInput};
     use merry::providers::{FinishReason, ModelEvent, ModelOutput, ModelResponse};
     use merry::runtime::AgentRunMessage;
 
@@ -530,13 +530,13 @@ async fn renamed_session_topic_survives_turn_settlement_and_save() {
     let mut saw_running = false;
     while let Some(message) = session.stream.next_message().await.expect("stream yields") {
         match message {
-            AgentRunMessage::Event(RuntimeEvent::InteractiveRunStateChanged {
-                state: InteractiveRunState::RunningModel,
+            AgentRunMessage::Event(RuntimeEvent::AgentRunStateChanged {
+                state: AgentRunState::RunningModel,
             }) => {
                 saw_running = true;
             }
-            AgentRunMessage::Event(RuntimeEvent::InteractiveRunStateChanged {
-                state: InteractiveRunState::WaitingForInput,
+            AgentRunMessage::Event(RuntimeEvent::AgentRunStateChanged {
+                state: AgentRunState::WaitingForInput,
             }) if saw_running => {
                 break;
             }
@@ -561,7 +561,7 @@ async fn renamed_session_topic_survives_turn_settlement_and_save() {
 async fn live_sandbox_update_switches_between_workspace_and_host_without_restart() {
     use crate::coding::{CodingSubagentsConfig, build_coding_session_builder_with_memory_root};
     use crate::testing::{ScriptedProvider, model_name, process_tool_call};
-    use merry::events::{InteractiveRunState, RuntimeEvent, UserMessageInput};
+    use merry::events::{AgentRunState, RuntimeEvent, UserMessageInput};
     use merry::process::{ProcessBackend, ProcessBackendMode, ProcessBackendOptions};
     use merry::providers::{FinishReason, ModelEvent, ModelOutput, ModelResponse};
     use merry::runtime::{AgentEventStream, AgentInput, AgentRunMessage};
@@ -692,8 +692,8 @@ async fn live_sandbox_update_switches_between_workspace_and_host_without_restart
                 AgentRunMessage::Event(RuntimeEvent::ToolCallFinished { .. }) => {
                     saw_tool_finished = true;
                 }
-                AgentRunMessage::Event(RuntimeEvent::InteractiveRunStateChanged {
-                    state: InteractiveRunState::WaitingForInput,
+                AgentRunMessage::Event(RuntimeEvent::AgentRunStateChanged {
+                    state: AgentRunState::WaitingForInput,
                 }) if saw_tool_finished => {
                     break;
                 }

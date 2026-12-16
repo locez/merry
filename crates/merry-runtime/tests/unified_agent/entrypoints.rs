@@ -3,7 +3,7 @@ use crate::unified_agent::support::{
     StreamingChunkProcessRunner, has_state, model_name, query_tool_spec, run_process_tool,
     session_id, summary_contract, text_event, tool_call, tool_calls_event,
 };
-use merry_core::{InteractiveRunState, RuntimeEvent};
+use merry_core::{AgentRunState, RuntimeEvent};
 use merry_llm::GenerationConfig;
 use merry_runtime::{
     Agent, AgentConfig, AgentError, AgentLoopBlockedReason, AgentLoopStatus, AgentModelSelection,
@@ -73,8 +73,8 @@ async fn three_entrypoints_share_parallel_tools_deltas_states_and_final_output()
         result.final_output_json().expect("json").json(),
         r#"{"summary":"all-good"}"#
     );
-    assert!(has_state(&observed, InteractiveRunState::RunningModel));
-    assert!(has_state(&observed, InteractiveRunState::RunningTool));
+    assert!(has_state(&observed, AgentRunState::RunningModel));
+    assert!(has_state(&observed, AgentRunState::RunningTool));
     assert!(
         observed
             .iter()
@@ -118,11 +118,9 @@ async fn three_entrypoints_share_parallel_tools_deltas_states_and_final_output()
     let first_msg = session1.next_message().await.expect("first msg");
     assert!(matches!(
         first_msg,
-        Some(AgentRunMessage::Event(
-            RuntimeEvent::InteractiveRunStateChanged {
-                state: InteractiveRunState::WaitingForInput
-            }
-        ))
+        Some(AgentRunMessage::Event(RuntimeEvent::AgentRunStateChanged {
+            state: AgentRunState::WaitingForInput
+        }))
     ));
     input1.submit("first turn").await.expect("submit");
     let mut session1_events = Vec::new();
@@ -135,8 +133,8 @@ async fn three_entrypoints_share_parallel_tools_deltas_states_and_final_output()
             let done = saw_final_output
                 && matches!(
                     ev,
-                    RuntimeEvent::InteractiveRunStateChanged {
-                        state: InteractiveRunState::WaitingForInput
+                    RuntimeEvent::AgentRunStateChanged {
+                        state: AgentRunState::WaitingForInput
                     }
                 );
             session1_events.push(ev);
@@ -145,10 +143,7 @@ async fn three_entrypoints_share_parallel_tools_deltas_states_and_final_output()
             }
         }
     }
-    assert!(has_state(
-        &session1_events,
-        InteractiveRunState::RunningTool
-    ));
+    assert!(has_state(&session1_events, AgentRunState::RunningTool));
     assert!(session1_events.iter().any(
         |e| matches!(e, RuntimeEvent::ToolCallOutputDelta { delta, .. } if delta.contains("chunk-b"))
     ));
@@ -182,8 +177,8 @@ async fn three_entrypoints_share_parallel_tools_deltas_states_and_final_output()
             if saw_second_final
                 && matches!(
                     ev,
-                    RuntimeEvent::InteractiveRunStateChanged {
-                        state: InteractiveRunState::WaitingForInput
+                    RuntimeEvent::AgentRunStateChanged {
+                        state: AgentRunState::WaitingForInput
                     }
                 )
             {
@@ -436,8 +431,8 @@ async fn queue_controls_tool_failure_policy_and_host_or_block_bridge_policies() 
             if saw_first
                 && matches!(
                     ev,
-                    RuntimeEvent::InteractiveRunStateChanged {
-                        state: InteractiveRunState::WaitingForInput
+                    RuntimeEvent::AgentRunStateChanged {
+                        state: AgentRunState::WaitingForInput
                     }
                 )
             {
@@ -467,8 +462,8 @@ async fn queue_controls_tool_failure_policy_and_host_or_block_bridge_policies() 
             if saw_assistant
                 && matches!(
                     ev,
-                    RuntimeEvent::InteractiveRunStateChanged {
-                        state: InteractiveRunState::WaitingForInput
+                    RuntimeEvent::AgentRunStateChanged {
+                        state: AgentRunState::WaitingForInput
                     }
                 )
             {

@@ -73,7 +73,7 @@ EVENT_FIELDS: dict[EventType, tuple[frozenset[str], frozenset[str]]] = {
     EventType.TODO_LIST_UPDATED: _event_fields("items", "source"),
     EventType.RUN_FAILED: _event_fields("diagnostic", "source"),
     EventType.RUN_CANCELLED: _event_fields("diagnostic", "source"),
-    EventType.INTERACTIVE_RUN_STATE_CHANGED: _event_fields("state"),
+    EventType.AGENT_RUN_STATE_CHANGED: _event_fields("state"),
     EventType.QUEUED_INPUT_ACCEPTED: _event_fields("inputs"),
     EventType.QUEUED_INPUTS_CHANGED: _event_fields("inputs"),
     EventType.CLOSED: _event_fields(),

@@ -1,4 +1,4 @@
-use merry_core::{InteractiveRunState, RuntimeEvent, SessionId};
+use merry_core::{AgentRunState, RuntimeEvent, SessionId};
 use merry_runtime::{
     Agent, AgentConfig, AgentError, AgentEventStream, AgentLoopConfig, AgentRun, ChildAgentFactory,
     ChildAgentInput, Runtime, StepContext, child_agent_config,
@@ -32,8 +32,8 @@ pub(crate) async fn wait_for_interactive_waiting(stream: &mut AgentEventStream) 
     while let Some(event) = stream.next_event().await.expect("interactive stream error") {
         if matches!(
             event,
-            RuntimeEvent::InteractiveRunStateChanged {
-                state: InteractiveRunState::WaitingForInput
+            RuntimeEvent::AgentRunStateChanged {
+                state: AgentRunState::WaitingForInput
             }
         ) {
             return;

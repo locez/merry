@@ -15,9 +15,7 @@ use super::{
     tool_hooks::{PreWaveResult, run_post_runtime_hooks, run_pre_tool_hooks},
 };
 use crate::{HookPoint, RuntimeError, ToolExecutionContext, hooks::bridge::has_after_tool_hook};
-use merry_core::{
-    InteractiveRunState, PendingToolCall, RuntimeEvent, RuntimeEventSource, ToolCallId,
-};
+use merry_core::{AgentRunState, PendingToolCall, RuntimeEvent, RuntimeEventSource, ToolCallId};
 use std::collections::BTreeSet;
 use tokio_util::sync::CancellationToken;
 
@@ -78,7 +76,7 @@ async fn run_runtime_tool_wave(
         return Ok(ToolWaveStatus::Continue);
     }
 
-    actor.send_state(InteractiveRunState::RunningTool).await?;
+    actor.send_state(AgentRunState::RunningTool).await?;
 
     let phase_token = actor.loop_token.child_token();
     actor.phase_token = Some(phase_token.clone());

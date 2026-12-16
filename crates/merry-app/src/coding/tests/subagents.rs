@@ -424,7 +424,7 @@ async fn custom_browser_role_routes_subagents_to_role_provider_and_model() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn interactive_primary_model_switch_routes_subsequent_subagents_to_new_model() {
-    use merry::events::{InteractiveRunState, RuntimeEvent};
+    use merry::events::{AgentRunState, RuntimeEvent};
     use merry::providers::{ModelName, ModelRetryPolicy};
     use merry::runtime::{AgentConfig, RuntimeAgent};
     use merry::{AgentModelSelection, AgentSettingsUpdate};
@@ -533,11 +533,11 @@ async fn interactive_primary_model_switch_routes_subsequent_subagents_to_new_mod
         .expect("interactive stream event should succeed")
     {
         match event {
-            RuntimeEvent::InteractiveRunStateChanged {
-                state: InteractiveRunState::WaitingForInput,
+            RuntimeEvent::AgentRunStateChanged {
+                state: AgentRunState::WaitingForInput,
             } if saw_active => break,
-            RuntimeEvent::InteractiveRunStateChanged { state }
-                if state != InteractiveRunState::WaitingForInput =>
+            RuntimeEvent::AgentRunStateChanged { state }
+                if state != AgentRunState::WaitingForInput =>
             {
                 saw_active = true;
             }

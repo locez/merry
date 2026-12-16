@@ -1,6 +1,6 @@
 use futures_util::StreamExt;
 use merry_core::{
-    InteractiveRunState, PendingToolCall, PlanDocumentStatus, PlanModeState, PlanReviewDecision,
+    AgentRunState, PendingToolCall, PlanDocumentStatus, PlanModeState, PlanReviewDecision,
     ProviderName, RuntimeEvent, RuntimeJournalPayload, SessionId, TodoStatus, ToolCallResultStatus,
     ToolInputSchema, ToolName, ToolSpec,
 };
@@ -453,8 +453,8 @@ async fn interactive_loop_pauses_on_exit_plan_mode_supports_revise_and_approve()
         .expect("initial state");
     assert!(matches!(
         initial,
-        RuntimeEvent::InteractiveRunStateChanged {
-            state: InteractiveRunState::WaitingForInput
+        RuntimeEvent::AgentRunStateChanged {
+            state: AgentRunState::WaitingForInput
         }
     ));
 
@@ -477,8 +477,8 @@ async fn interactive_loop_pauses_on_exit_plan_mode_supports_revise_and_approve()
                 assert_eq!(plan.summary.revision, 1);
                 plan_id_v1 = Some(plan.summary.id);
             }
-            RuntimeEvent::InteractiveRunStateChanged {
-                state: InteractiveRunState::WaitingForInput,
+            RuntimeEvent::AgentRunStateChanged {
+                state: AgentRunState::WaitingForInput,
             } if plan_id_v1.is_some() => {
                 saw_waiting = true;
                 break;
@@ -508,8 +508,8 @@ async fn interactive_loop_pauses_on_exit_plan_mode_supports_revise_and_approve()
             RuntimeEvent::PlanApprovalRequested { plan, .. } if plan.summary.revision == 2 => {
                 saw_v2 = true;
             }
-            RuntimeEvent::InteractiveRunStateChanged {
-                state: InteractiveRunState::WaitingForInput,
+            RuntimeEvent::AgentRunStateChanged {
+                state: AgentRunState::WaitingForInput,
             } if saw_v2 => {
                 saw_waiting_v2 = true;
                 break;
@@ -545,8 +545,8 @@ async fn interactive_loop_pauses_on_exit_plan_mode_supports_revise_and_approve()
             {
                 saw_final_text = true;
             }
-            RuntimeEvent::InteractiveRunStateChanged {
-                state: InteractiveRunState::WaitingForInput,
+            RuntimeEvent::AgentRunStateChanged {
+                state: AgentRunState::WaitingForInput,
             } if saw_final_text => {
                 break;
             }

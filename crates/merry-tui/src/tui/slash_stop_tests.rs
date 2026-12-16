@@ -7,9 +7,9 @@ use super::{
     theme::TuiTheme,
 };
 use merry::events::{
-    ErrorInfo, InteractiveRunState, PendingToolCall, QueuedInputView, RuntimeEvent,
-    RuntimeEventSource, SessionId, TOOL_CANCELLED_BY_USER_CODE, ToolCallArguments, ToolCallId,
-    ToolCallResult, ToolName, ToolOutput,
+    AgentRunState, ErrorInfo, PendingToolCall, QueuedInputView, RuntimeEvent, RuntimeEventSource,
+    SessionId, TOOL_CANCELLED_BY_USER_CODE, ToolCallArguments, ToolCallId, ToolCallResult,
+    ToolName, ToolOutput,
 };
 
 fn state() -> TuiState {
@@ -60,7 +60,7 @@ fn tool_cancelled_event(id: &str) -> RuntimeEvent {
 fn tool_cancellation_finishes_stop_without_reporting_an_error() {
     let mut state = state();
     let mut projector = TuiProjector::default();
-    state.set_run_state(InteractiveRunState::RunningTool);
+    state.set_run_state(AgentRunState::RunningTool);
     projector.apply(
         RuntimeEvent::ToolCallStarted {
             call: pending_tool_call("call-cancelled"),
@@ -76,8 +76,8 @@ fn tool_cancellation_finishes_stop_without_reporting_an_error() {
     );
     projector.apply(tool_cancelled_event("call-cancelled"), &mut state);
     projector.apply(
-        RuntimeEvent::InteractiveRunStateChanged {
-            state: InteractiveRunState::WaitingForInput,
+        RuntimeEvent::AgentRunStateChanged {
+            state: AgentRunState::WaitingForInput,
         },
         &mut state,
     );
@@ -114,7 +114,7 @@ fn tool_cancellation_finishes_stop_without_reporting_an_error() {
 fn batched_tool_cancellation_completes_stop_feedback_once() {
     let mut state = state();
     let mut projector = TuiProjector::default();
-    state.set_run_state(InteractiveRunState::RunningTool);
+    state.set_run_state(AgentRunState::RunningTool);
     for id in ["call-one", "call-two"] {
         projector.apply(
             RuntimeEvent::ToolCallStarted {
@@ -145,8 +145,8 @@ fn batched_tool_cancellation_completes_stop_feedback_once() {
         TimelineItem::Muted { title, .. } if title == "⊘ Stopped"
     )));
     projector.apply(
-        RuntimeEvent::InteractiveRunStateChanged {
-            state: InteractiveRunState::WaitingForInput,
+        RuntimeEvent::AgentRunStateChanged {
+            state: AgentRunState::WaitingForInput,
         },
         &mut state,
     );
@@ -179,7 +179,7 @@ fn batched_tool_cancellation_completes_stop_feedback_once() {
 fn compaction_cancellation_finishes_both_progress_and_stop_feedback() {
     let mut state = state();
     let mut projector = TuiProjector::default();
-    state.set_run_state(InteractiveRunState::RunningModel);
+    state.set_run_state(AgentRunState::RunningModel);
     projector.apply(
         RuntimeEvent::CompactionStarted {
             source: runtime_source(),
@@ -211,7 +211,7 @@ fn compaction_cancellation_finishes_both_progress_and_stop_feedback() {
 #[test]
 fn interleaved_stop_feedback_stays_chronological_and_finishes_latest() {
     let mut state = state();
-    state.set_run_state(InteractiveRunState::RunningModel);
+    state.set_run_state(AgentRunState::RunningModel);
 
     state.insert_input_str("/stop");
     assert_eq!(
@@ -252,7 +252,7 @@ fn interleaved_stop_feedback_stays_chronological_and_finishes_latest() {
 fn waiting_state_is_a_stop_completion_fallback_without_duplicates() {
     let mut state = state();
     let mut projector = TuiProjector::default();
-    state.set_run_state(InteractiveRunState::RunningModel);
+    state.set_run_state(AgentRunState::RunningModel);
     state.insert_input_str("/stop");
     assert_eq!(
         handle_key_action(KeyAction::Submit, &mut state),
@@ -261,8 +261,8 @@ fn waiting_state_is_a_stop_completion_fallback_without_duplicates() {
 
     for _ in 0..2 {
         projector.apply(
-            RuntimeEvent::InteractiveRunStateChanged {
-                state: InteractiveRunState::WaitingForInput,
+            RuntimeEvent::AgentRunStateChanged {
+                state: AgentRunState::WaitingForInput,
             },
             &mut state,
         );
@@ -288,7 +288,7 @@ fn waiting_state_is_a_stop_completion_fallback_without_duplicates() {
 #[test]
 fn slash_stop_feedback_is_idempotent_when_the_effect_is_locally_projected() {
     let mut state = state();
-    state.set_run_state(InteractiveRunState::RunningModel);
+    state.set_run_state(AgentRunState::RunningModel);
     state.insert_input_str("/stop");
 
     let stop = handle_key_action(KeyAction::Submit, &mut state);
@@ -320,8 +320,8 @@ fn stale_waiting_does_not_complete_stop_for_a_pending_local_run() {
     assert_eq!(stop, ControllerEffect::Interrupt);
     project_local_effect(&stop, &mut state);
     projector.apply(
-        RuntimeEvent::InteractiveRunStateChanged {
-            state: InteractiveRunState::WaitingForInput,
+        RuntimeEvent::AgentRunStateChanged {
+            state: AgentRunState::WaitingForInput,
         },
         &mut state,
     );
@@ -343,14 +343,14 @@ fn stale_waiting_does_not_complete_stop_for_a_pending_local_run() {
         &mut state,
     );
     projector.apply(
-        RuntimeEvent::InteractiveRunStateChanged {
-            state: InteractiveRunState::RunningModel,
+        RuntimeEvent::AgentRunStateChanged {
+            state: AgentRunState::RunningModel,
         },
         &mut state,
     );
     projector.apply(
-        RuntimeEvent::InteractiveRunStateChanged {
-            state: InteractiveRunState::Interrupting,
+        RuntimeEvent::AgentRunStateChanged {
+            state: AgentRunState::Interrupting,
         },
         &mut state,
     );
@@ -377,7 +377,7 @@ fn stale_waiting_does_not_complete_stop_for_a_pending_local_run() {
 fn stopping_during_active_thinking_freezes_timer_and_collapses_thinking() {
     let mut state = state();
     let mut projector = TuiProjector::default();
-    state.set_run_state(InteractiveRunState::RunningModel);
+    state.set_run_state(AgentRunState::RunningModel);
     state.append_reasoning_delta("analyzing what to do next...");
     assert!(matches!(
         state.timeline().first(),

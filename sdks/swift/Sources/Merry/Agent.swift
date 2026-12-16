@@ -595,7 +595,7 @@ public final class Agent: Sendable {
                 ephemeralContext: ephemeralContext?.toFFI()
             )
         }
-        return AgentRun(ffi: run, tools: tools, hooks: hooks)
+        return AgentRun(ffi: run, tools: tools, hooks: hooks, isSession: false)
     }
 
     /// Executes a single task to completion, dispatching Swift tools and hooks
@@ -657,12 +657,12 @@ public final class Agent: Sendable {
         return ManualAgentRun(ffi: run)
     }
 
-    /// Starts a long-lived interactive session supporting queued inputs and live control.
-    public func startInteractive() throws -> InteractiveSession {
-        let interactive = try withMappedError {
-            try ffi.startInteractive()
+    /// Starts a long-lived session run supporting queued inputs, steering, and live control.
+    public func startSession() throws -> AgentRun {
+        let session = try withMappedError {
+            try ffi.startSession()
         }
-        return InteractiveSession(ffi: interactive, tools: tools, hooks: hooks)
+        return AgentRun(ffi: session, tools: tools, hooks: hooks, isSession: true)
     }
 
     /// Runs context compaction and returns the checkpoint summary when compaction ran.

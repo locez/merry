@@ -5,7 +5,7 @@ use crate::support::{
     },
     runtime::{NoopChildFactory, session_id, start_session, wait_for_interactive_waiting},
 };
-use merry_core::{InteractiveRunState, RuntimeEvent};
+use merry_core::{AgentRunState, RuntimeEvent};
 use merry_llm::{GenerationConfig, ModelName, ModelRetryPolicy, ReasoningEffort};
 use merry_runtime::{
     AgentLoopConfig, AgentModelSelection, AgentSettingsUpdate, AgentSubagentSettings,
@@ -411,8 +411,8 @@ async fn interactive_ignores_stale_subagent_wakeup_after_wait_acknowledges_compl
     let (mut events, _input, control) = run.split();
     assert!(matches!(
         events.next_event().await.expect("interactive stream error"),
-        Some(RuntimeEvent::InteractiveRunStateChanged {
-            state: InteractiveRunState::WaitingForInput
+        Some(RuntimeEvent::AgentRunStateChanged {
+            state: AgentRunState::WaitingForInput
         })
     ));
 

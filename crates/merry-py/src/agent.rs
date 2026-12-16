@@ -1,6 +1,6 @@
 //! PyO3 adapter for the built Rust agent.
 
-use crate::{config, error, interactive::PyInteractiveRun, protocol, run::PyAgentRun};
+use crate::{config, error, protocol, run::PyAgentRun};
 use merry::Agent;
 use pyo3::prelude::*;
 use pyo3_async_runtimes::tokio::future_into_py;
@@ -71,24 +71,25 @@ impl PyAgent {
             .map(protocol::parse_ephemeral_turn_context)
             .transpose()
             .map_err(error::protocol_message_to_py)?;
+        let session_store_path = self.session_store_path.clone();
         let result = py.detach(move || {
             let _guard = pyo3_async_runtimes::tokio::get_runtime().enter();
             agent.stream_with_owned_tool_handoff(&task, final_output, ephemeral_context)
         });
         result
-            .map(PyAgentRun::new)
+            .map(|run| PyAgentRun::new(run, session_store_path))
             .map_err(error::agent_error_to_py)
     }
 
-    fn start_interactive(&self, py: Python<'_>) -> PyResult<PyInteractiveRun> {
+    fn start_session(&self, py: Python<'_>) -> PyResult<PyAgentRun> {
         let agent = Arc::clone(&self.inner);
         let session_store_path = self.session_store_path.clone();
         let result = py.detach(move || {
             let _guard = pyo3_async_runtimes::tokio::get_runtime().enter();
-            agent.start_interactive_owned()
+            agent.start_session_owned()
         });
         result
-            .map(|run| PyInteractiveRun::new(run, session_store_path))
+            .map(|run| PyAgentRun::new(run, session_store_path))
             .map_err(error::agent_error_to_py)
     }
 

@@ -10,7 +10,7 @@ use crate::{
     CitationCompactionPolicy, CompactionOutcome, EphemeralTurnContext, FileSessionStore, StepInput,
     UserMessageInput,
 };
-use merry_core::{InteractiveRunState, PlanId, PlanReviewDecision};
+use merry_core::{AgentRunState, PlanId, PlanReviewDecision};
 use tokio::sync::oneshot;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -251,7 +251,7 @@ impl AgentActor {
                     if queue_paused {
                         self.send_queue_changed().await?;
                     }
-                    self.send_state(InteractiveRunState::Interrupting).await?;
+                    self.send_state(AgentRunState::Interrupting).await?;
                     Ok(CommandAction::Continue)
                 } else if let Some(msg) = redirect {
                     match StepInput::from_user_messages([msg]) {

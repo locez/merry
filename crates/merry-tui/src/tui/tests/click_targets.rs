@@ -12,7 +12,7 @@ use crate::{
         theme::TuiTheme,
     },
 };
-use merry::events::InteractiveRunState;
+use merry::events::AgentRunState;
 use merry::providers::OpenAiProtocol;
 use ratatui::{buffer::Buffer, layout::Position, layout::Size};
 
@@ -131,7 +131,7 @@ fn stop_and_follow_chips_use_the_same_actions_as_the_keyboard() {
         text: "previous question".to_owned(),
     });
     state.jump_to_previous_user_input();
-    state.set_run_state(InteractiveRunState::RunningModel);
+    state.set_run_state(AgentRunState::RunningModel);
     let size = Size::new(100, 24);
     let buffer = draw(&mut state, size);
 

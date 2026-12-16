@@ -206,8 +206,8 @@ pub enum RuntimeEvent {
         diagnostic: ErrorInfo,
         source: RuntimeEventSource,
     },
-    /// Interactive driver state changed.
-    InteractiveRunStateChanged { state: InteractiveRunState },
+    /// Agent run driver state changed.
+    AgentRunStateChanged { state: AgentRunState },
     /// Queued pending inputs became provider-visible together as one turn.
     QueuedInputAccepted { inputs: Vec<QueuedInputView> },
     /// The read-only pending-input queue or its pause state changed.
@@ -428,10 +428,10 @@ impl ImageSummary {
     }
 }
 
-/// Public interactive driver state.
+/// Public agent run driver state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum InteractiveRunState {
+pub enum AgentRunState {
     WaitingForInput,
     RunningModel,
     RunningTool,

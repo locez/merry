@@ -532,8 +532,8 @@ fn projector_renders_retry_and_quota_wait_countdowns_and_clears_on_recovery() {
     );
     let mut projector = TuiProjector::default();
     projector.apply(
-        RuntimeEvent::InteractiveRunStateChanged {
-            state: merry::events::InteractiveRunState::RunningModel,
+        RuntimeEvent::AgentRunStateChanged {
+            state: merry::events::AgentRunState::RunningModel,
         },
         &mut state,
     );
@@ -620,8 +620,8 @@ fn projector_renders_retry_and_quota_wait_countdowns_and_clears_on_recovery() {
 
     // Transitioning back to WaitingForInput clears any active retry/quota-wait state.
     projector.apply(
-        RuntimeEvent::InteractiveRunStateChanged {
-            state: merry::events::InteractiveRunState::WaitingForInput,
+        RuntimeEvent::AgentRunStateChanged {
+            state: merry::events::AgentRunState::WaitingForInput,
         },
         &mut state,
     );

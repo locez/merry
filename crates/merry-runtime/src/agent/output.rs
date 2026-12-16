@@ -6,7 +6,7 @@ use super::{
     queue::{AcceptedAgentInput, step_input_from_accepted},
 };
 use crate::{AgentLoopStatus, AgentRunMessage, FinalOutput, StepInput};
-use merry_core::{InteractiveRunState, QueuedInputView, RuntimeEvent, RuntimeJournalEvent};
+use merry_core::{AgentRunState, QueuedInputView, RuntimeEvent, RuntimeJournalEvent};
 use tokio::sync::broadcast;
 
 pub(crate) enum PendingSettlementKind<'a> {
@@ -184,8 +184,8 @@ impl AgentActor {
         .await
     }
 
-    pub(crate) async fn send_state(&self, state: InteractiveRunState) -> Result<(), AgentError> {
-        self.send_event(RuntimeEvent::InteractiveRunStateChanged { state })
+    pub(crate) async fn send_state(&self, state: AgentRunState) -> Result<(), AgentError> {
+        self.send_event(RuntimeEvent::AgentRunStateChanged { state })
             .await
     }
 
@@ -208,8 +208,7 @@ impl AgentActor {
             && !self.close_requested
             && !self.runtime.has_subagent_completion_notifications().await
         {
-            self.send_state(InteractiveRunState::WaitingForInput)
-                .await?;
+            self.send_state(AgentRunState::WaitingForInput).await?;
         }
         Ok(())
     }

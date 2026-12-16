@@ -402,3 +402,31 @@ def test_event_parser_supports_plan_mode_and_todo_list_events() -> None:
                 "source": {"session_id": "session-1", "sequence": 6},
             }
         )
+
+
+def test_agent_run_state_changed_event_uses_canonical_wire_tag() -> None:
+    for wire_state, expected in (
+        ("waiting_for_input", events.AgentRunState.WAITING_FOR_INPUT),
+        ("running_model", events.AgentRunState.RUNNING_MODEL),
+        ("running_tool", events.AgentRunState.RUNNING_TOOL),
+        ("interrupting", events.AgentRunState.INTERRUPTING),
+        ("closed", events.AgentRunState.CLOSED),
+    ):
+        event = parse_event(
+            {
+                "type": "agent_run_state_changed",
+                "state": wire_state,
+            }
+        )
+        assert event.type is merry.EventType.AGENT_RUN_STATE_CHANGED
+        assert isinstance(event.payload, events.AgentRunStateChangedPayload)
+        assert event.payload.state is expected
+
+    legacy = parse_event(
+        {
+            "type": "interactive_run_state_changed",
+            "state": "waiting_for_input",
+        }
+    )
+    assert legacy.type is merry.EventType.UNKNOWN
+    assert isinstance(legacy.payload, events.UnknownEventPayload)

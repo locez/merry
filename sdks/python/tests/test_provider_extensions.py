@@ -188,7 +188,7 @@ def test_interactive_update_settings_forwards_and_validates_compaction_provider_
                 base_url="http://127.0.0.1:9/v1",
             ),
         )
-        async with agent.interactive() as session:
+        async with agent.start_session() as session:
             await session.update_settings(
                 compaction_provider=merry.Anthropic(
                     api_key="sk-ant-test",

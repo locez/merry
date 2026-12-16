@@ -3,7 +3,7 @@ use crate::unified_agent::support::{
     extract_user_texts, model_name, query_tool_spec, seed_compaction_ballast, session_id,
     summary_contract, text_event, text_event_with_usage, tool_call, tool_calls_event,
 };
-use merry_core::{InteractiveRunState, RuntimeEvent};
+use merry_core::{AgentRunState, RuntimeEvent};
 use merry_llm::{GenerationConfig, ModelEvent, ModelOutputProgress, ModelRetryPolicy};
 use merry_runtime::{
     Agent, AgentConfig, AgentError, AgentLoopBlockedReason, AgentLoopStatus, AgentModelSelection,
@@ -641,8 +641,8 @@ async fn s6_settings_persist_across_session_restart_and_result_joins_on_bridge_e
     while let Some(msg) = s1.next_message().await.expect("msg") {
         if matches!(
             msg,
-            AgentRunMessage::Event(RuntimeEvent::InteractiveRunStateChanged {
-                state: InteractiveRunState::WaitingForInput
+            AgentRunMessage::Event(RuntimeEvent::AgentRunStateChanged {
+                state: AgentRunState::WaitingForInput
             })
         ) {
             break;
@@ -660,8 +660,8 @@ async fn s6_settings_persist_across_session_restart_and_result_joins_on_bridge_e
     while let Some(msg) = s2.next_message().await.expect("msg 2") {
         if matches!(
             msg,
-            AgentRunMessage::Event(RuntimeEvent::InteractiveRunStateChanged {
-                state: InteractiveRunState::WaitingForInput
+            AgentRunMessage::Event(RuntimeEvent::AgentRunStateChanged {
+                state: AgentRunState::WaitingForInput
             })
         ) {
             break;

@@ -2,7 +2,7 @@ use crate::support::{
     models::{BlockingFirstProvider, RecordingProvider, model_name},
     runtime::{session_id, start_session},
 };
-use merry_core::{InteractiveRunState, RuntimeEvent};
+use merry_core::{AgentRunState, RuntimeEvent};
 use merry_llm::ModelMessageRole;
 use merry_runtime::{
     AgentLoopConfig, EphemeralContextScope, EphemeralTurnContext, InterruptReason, PromptBlock,
@@ -161,8 +161,8 @@ async fn pausing_for_edit_blocks_auto_dispatch_until_resumed_then_flushes_all_to
         }
         if matches!(
             event,
-            RuntimeEvent::InteractiveRunStateChanged {
-                state: InteractiveRunState::WaitingForInput
+            RuntimeEvent::AgentRunStateChanged {
+                state: AgentRunState::WaitingForInput
             }
         ) {
             reached_waiting = true;
@@ -311,8 +311,8 @@ async fn interrupt_pauses_pending_items_until_explicitly_flushed() {
     while let Some(event) = stream.next_event().await.expect("interactive stream error") {
         if matches!(
             event,
-            RuntimeEvent::InteractiveRunStateChanged {
-                state: InteractiveRunState::WaitingForInput
+            RuntimeEvent::AgentRunStateChanged {
+                state: AgentRunState::WaitingForInput
             }
         ) {
             waiting = true;
@@ -399,8 +399,8 @@ async fn queued_inputs_with_ephemeral_context_do_not_bleed_across_turns() {
     while let Some(event) = stream.next_event().await.expect("interactive stream error") {
         if matches!(
             event,
-            RuntimeEvent::InteractiveRunStateChanged {
-                state: InteractiveRunState::WaitingForInput
+            RuntimeEvent::AgentRunStateChanged {
+                state: AgentRunState::WaitingForInput
             }
         ) {
             completed_turns += 1;

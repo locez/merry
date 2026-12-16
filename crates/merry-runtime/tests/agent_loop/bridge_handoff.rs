@@ -11,8 +11,8 @@ use crate::support::{
     tools::{ScriptedToolExecutor, tool_spec},
 };
 use merry_core::{
-    InteractiveRunState, RuntimeEvent, RuntimeJournalPayload, ToolCallBatchId,
-    ToolCallResultStatus, ToolName,
+    AgentRunState, RuntimeEvent, RuntimeJournalPayload, ToolCallBatchId, ToolCallResultStatus,
+    ToolName,
 };
 use merry_runtime::{
     AgentError, AgentLoopBlockedReason, AgentLoopConfig, AgentLoopStatus, AgentRunMessage, Runtime,
@@ -94,7 +94,7 @@ async fn run_agent_loop_stream_resumes_same_loop_after_bridge_tool_result() {
     assert_eq!(
         public_event_kind_names(&events)
             .into_iter()
-            .filter(|name| *name != "InteractiveRunStateChanged")
+            .filter(|name| *name != "AgentRunStateChanged")
             .collect::<Vec<_>>(),
         [
             "SessionStarted",
@@ -409,8 +409,8 @@ async fn session_next_event_and_wait_until_closed_preserve_bridge_handoff_and_mi
     {
         match event {
             RuntimeEvent::AssistantMessage { .. } => saw_answer = true,
-            RuntimeEvent::InteractiveRunStateChanged {
-                state: InteractiveRunState::WaitingForInput,
+            RuntimeEvent::AgentRunStateChanged {
+                state: AgentRunState::WaitingForInput,
             } if saw_answer => break,
             _ => {}
         }
@@ -491,8 +491,8 @@ async fn session_next_event_and_wait_until_closed_preserve_bridge_handoff_and_mi
             RuntimeEvent::AssistantMessage { text, .. } if text == "mixed tools complete" => {
                 mixed_done = true;
             }
-            RuntimeEvent::InteractiveRunStateChanged {
-                state: InteractiveRunState::WaitingForInput,
+            RuntimeEvent::AgentRunStateChanged {
+                state: AgentRunState::WaitingForInput,
             } if mixed_done => break,
             _ => {}
         }

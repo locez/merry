@@ -169,7 +169,7 @@ fn derives_osc7501_program_status_across_run_lifecycle_and_acknowledgement() {
     );
 
     // Normal turn completion reports unseen `done` until the user interacts.
-    state.set_run_state(merry::events::InteractiveRunState::WaitingForInput);
+    state.set_run_state(merry::events::AgentRunState::WaitingForInput);
     assert_eq!(
         derive_tui_program_status(&state),
         ProgramStatusReport::done()
@@ -183,7 +183,7 @@ fn derives_osc7501_program_status_across_run_lifecycle_and_acknowledgement() {
     // Cancelled runs return straight to `idle` rather than reporting `done`.
     state.project_local_run_start();
     state.record_run_cancelled();
-    state.set_run_state(merry::events::InteractiveRunState::WaitingForInput);
+    state.set_run_state(merry::events::AgentRunState::WaitingForInput);
     assert_eq!(
         derive_tui_program_status(&state),
         ProgramStatusReport::idle()
@@ -192,7 +192,7 @@ fn derives_osc7501_program_status_across_run_lifecycle_and_acknowledgement() {
     // Failed runs report `error` with the diagnostic message until acknowledged.
     state.project_local_run_start();
     state.record_run_failed("model_unavailable", "upstream model timeout");
-    state.set_run_state(merry::events::InteractiveRunState::WaitingForInput);
+    state.set_run_state(merry::events::AgentRunState::WaitingForInput);
     assert_eq!(
         derive_tui_program_status(&state),
         ProgramStatusReport::error("upstream model timeout")
@@ -206,7 +206,7 @@ fn derives_osc7501_program_status_across_run_lifecycle_and_acknowledgement() {
     // Authentication failures report OSC 7501 `blocked(auth)` until acknowledged.
     state.project_local_run_start();
     state.record_run_failed("model_authentication", "ChatGPT re-authentication required");
-    state.set_run_state(merry::events::InteractiveRunState::WaitingForInput);
+    state.set_run_state(merry::events::AgentRunState::WaitingForInput);
     assert_eq!(
         derive_tui_program_status(&state),
         ProgramStatusReport::blocked(

@@ -326,14 +326,11 @@ pub(crate) fn extract_user_texts(request: &ModelRequest) -> Vec<String> {
         .collect()
 }
 
-pub(crate) fn has_state(
-    events: &[RuntimeEvent],
-    expected: merry_core::InteractiveRunState,
-) -> bool {
+pub(crate) fn has_state(events: &[RuntimeEvent], expected: merry_core::AgentRunState) -> bool {
     events.iter().any(|event| {
         matches!(
             event,
-            RuntimeEvent::InteractiveRunStateChanged { state } if *state == expected
+            RuntimeEvent::AgentRunStateChanged { state } if *state == expected
         )
     })
 }

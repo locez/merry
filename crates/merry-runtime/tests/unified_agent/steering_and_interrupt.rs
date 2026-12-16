@@ -2,7 +2,7 @@ use crate::unified_agent::support::{
     GatedTool, ProviderStep, ScriptedProvider, extract_user_texts, model_name, session_id,
     summary_contract, text_event, tool_call, tool_calls_event,
 };
-use merry_core::{InteractiveRunState, RuntimeEvent, ToolOutput};
+use merry_core::{AgentRunState, RuntimeEvent, ToolOutput};
 use merry_runtime::{
     Agent, AgentConfig, AgentLoopBlockedReason, AgentLoopStatus, AgentRunMessage,
     ChildAgentFactory, ChildAgentInput, FINAL_OUTPUT_TOOL_NAME, Runtime, StepContext, StepInput,
@@ -152,8 +152,8 @@ async fn steer_yields_wait_subagents_cooperatively_without_cancelling_child() {
                 {
                     saw_pivot_text = true;
                 }
-                AgentRunMessage::Event(RuntimeEvent::InteractiveRunStateChanged {
-                    state: InteractiveRunState::WaitingForInput,
+                AgentRunMessage::Event(RuntimeEvent::AgentRunStateChanged {
+                    state: AgentRunState::WaitingForInput,
                 }) if saw_pivot_text => {
                     break;
                 }
