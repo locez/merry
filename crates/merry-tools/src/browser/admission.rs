@@ -108,13 +108,12 @@ pub(crate) async fn evaluate_browser_url_admission(
         false
     };
 
+    let normalized_active = ctx
+        .active_authorized_host
+        .and_then(normalize_network_domain);
     let matches_active_authorized = ctx.skip_dns_on_active_host
-        && ctx.active_authorized_host.is_some()
-        && parsed
-            .host_str()
-            .and_then(normalize_network_domain)
-            .as_deref()
-            == ctx.active_authorized_host;
+        && normalized_active.is_some()
+        && parsed.host_str().and_then(normalize_network_domain) == normalized_active;
     if !matches_active_authorized {
         let dns_ssrf = SsrfPolicy::new(allow_local, allow_private);
         if let Some(timeout) = ctx.dns_timeout {

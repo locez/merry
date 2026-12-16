@@ -11,7 +11,7 @@ const MAX_SYMLINK_DEPTH: usize = 40;
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Creates `path` (and parents) with owner-only directory permissions (`0o700` on Unix).
-pub(crate) fn ensure_private_dir_sync(path: &Path) -> io::Result<()> {
+fn ensure_private_dir_sync(path: &Path) -> io::Result<()> {
     fs::create_dir_all(path)?;
     #[cfg(unix)]
     {
@@ -111,7 +111,7 @@ fn canonicalize_parent(path: &Path) -> io::Result<PathBuf> {
 }
 
 /// Atomically creates a brand-new private file (`create_new`), fsyncs, and applies owner-only ACLs.
-pub(crate) fn write_new_private_file_sync(path: &Path, content: &[u8]) -> io::Result<()> {
+fn write_new_private_file_sync(path: &Path, content: &[u8]) -> io::Result<()> {
     let mut opts = fs::OpenOptions::new();
     opts.create_new(true).write(true);
     #[cfg(unix)]

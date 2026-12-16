@@ -6,8 +6,6 @@ use merry::coding::MemoryLayout;
 use merry::paths::{HostPathPolicy, user_home_dir};
 use merry::permissions::{CapabilityPolicy, HostIntegration};
 use merry::process::{GpgAgentSockets, ProcessEnvIsolation};
-#[cfg(test)]
-use merry::providers::{GenerationConfig, ReasoningEffort};
 use merry::{CompactionConfig, HistoryRetention};
 use std::{env, ffi::OsString, path::PathBuf};
 
@@ -70,25 +68,6 @@ pub fn subagents_config(
         .map(MerryConfig::subagents_config)
         .transpose()
         .map(Option::unwrap_or_default)
-}
-
-#[cfg(test)]
-pub fn generation_config(
-    config: Option<&MerryConfig>,
-) -> Result<GenerationConfig, config::ConfigError> {
-    let reasoning_effort = main_reasoning_effort(config)?;
-    Ok(GenerationConfig::default().with_reasoning_effort(reasoning_effort))
-}
-
-#[cfg(test)]
-fn main_reasoning_effort(
-    config: Option<&MerryConfig>,
-) -> Result<Option<ReasoningEffort>, config::ConfigError> {
-    Ok(config
-        .map(MerryConfig::configured_default_provider)
-        .transpose()?
-        .flatten()
-        .and_then(|provider| provider.reasoning_effort))
 }
 
 fn action_process_env_isolation() -> ProcessEnvIsolation {
@@ -297,7 +276,7 @@ mod sandbox_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::{action_process_backend_options, generation_config, validate_loaded_config};
+    use super::{action_process_backend_options, validate_loaded_config};
     use crate::config::{MerryConfig, XdgPaths};
     use merry::coding::MemoryLayout;
     use merry::permissions::PathAccessRuleSource;
@@ -440,11 +419,13 @@ api_key_file = "secrets/opencode.key"
             "[providers.default]\nprovider = \"openai-compatible\"\nmodel = \"gpt-test\"\nreasoning_effort = \"high\"\n",
             "version = 1\n[providers.openai-compatible]\nreasoning_effort = \"low\"\napi_key_file = \"secrets/openai.key\"\n",
         );
-        let generation = generation_config(Some(&cfg)).expect("generation config should load");
-        assert_eq!(
-            generation.reasoning_effort().map(|e| e.as_str()),
-            Some("high")
+        let fallback = cfg
+            .effective_provider_reasoning_effort("openai-compatible")
+            .expect("provider reasoning effort should resolve");
+        let resolved = crate::runtime_selection::resolve_generation_reasoning_effort(
+            None, fallback, None, None,
         );
+        assert_eq!(resolved.as_ref().map(|e| e.as_str()), Some("high"));
     }
 
     #[test]
@@ -453,8 +434,13 @@ api_key_file = "secrets/opencode.key"
             "[providers.default]\nprovider = \"openai-compatible\"\nmodel = \"gpt-test\"\n",
             "version = 1\n[providers.openai-compatible]\napi_key_file = \"secrets/openai.key\"\n",
         );
-        let generation = generation_config(Some(&cfg)).expect("generation config should load");
-        assert_eq!(generation.reasoning_effort(), None);
+        let fallback = cfg
+            .effective_provider_reasoning_effort("openai-compatible")
+            .expect("provider reasoning effort should resolve");
+        let resolved = crate::runtime_selection::resolve_generation_reasoning_effort(
+            None, fallback, None, None,
+        );
+        assert_eq!(resolved, None);
     }
 
     #[test]

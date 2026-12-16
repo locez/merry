@@ -1,7 +1,5 @@
 //! Async Chrome DevTools Protocol (CDP) JSON-RPC client and telemetry ring buffers.
 
-#[cfg(test)]
-use super::admission::evaluate_network_host_with_active_tab;
 use super::{
     admission::{
         BrowserUrlAdmissionContext, BrowserUrlAdmissionError, evaluate_browser_url_admission,
@@ -9,8 +7,6 @@ use super::{
     ws::{WsMessage, WsReader, WsWriter},
 };
 use merry_runtime::LivePolicyHandle;
-#[cfg(test)]
-use merry_runtime::{NetworkAccessDecision, normalize_network_domain};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -581,24 +577,6 @@ async fn handle_paused_fetch_request(
     let _ = outgoing.send(OutgoingCommand::Text(command)).await;
 }
 
-/// Outcome of evaluating a paused CDP request against the unified network policy.
-#[cfg(test)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum CdpPolicyOutcome {
-    /// Host is explicitly authorized (matching `network = "allow"`, active
-    /// authorized tab host, once/session grant, or workspace `allowed_domains`).
-    /// Routable private-network targets are permitted (hard SSRF floors still apply).
-    Allowed,
-    /// Unapproved non-document subresource under `network = "ask"`: public CDN
-    /// subresources may proceed without prompt fatigue, while private-network
-    /// subresources stay blocked by SSRF to prevent LAN scanning.
-    AllowedPublicSubresourceOnly,
-    /// No live network policy is installed; fall back to fail-closed private SSRF.
-    NoPolicy,
-    /// Hard-denied or requires top-level document approval.
-    Blocked(BlockedNavigationReason),
-}
-
 pub(crate) async fn evaluate_cdp_fetch_url(
     raw_url: &str,
     is_document: bool,
@@ -646,54 +624,6 @@ pub(crate) async fn evaluate_cdp_fetch_url(
         }
         Err(BrowserUrlAdmissionError::RequireReview { host }) => {
             Some(BlockedNavigationReason::RequireReview { host })
-        }
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn evaluate_cdp_fetch_policy(
-    raw_host: &str,
-    is_document: bool,
-    guard: &CdpNetworkGuard,
-) -> CdpPolicyOutcome {
-    let Some(policy) = guard.live_network_policy.as_ref() else {
-        return CdpPolicyOutcome::NoPolicy;
-    };
-    let once_domains = guard
-        .once_domains
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
-    let active_authorized_host = guard
-        .active_authorized_host
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
-    match evaluate_network_host_with_active_tab(
-        policy,
-        raw_host,
-        &once_domains,
-        active_authorized_host.as_deref(),
-    ) {
-        NetworkAccessDecision::Allow => CdpPolicyOutcome::Allowed,
-        NetworkAccessDecision::Deny => {
-            CdpPolicyOutcome::Blocked(BlockedNavigationReason::NetworkDenied(format!(
-                "outbound browser navigation to {raw_host:?} is denied by current network policy"
-            )))
-        }
-        NetworkAccessDecision::RequireReview => {
-            // By design, under `network = "ask"` only top-level `Document`
-            // navigations/redirects require domain approval; subresources
-            // on an already-authorized page may proceed for public CDN hosts
-            // only (unapproved private-network subresources remain blocked by
-            // the DNS SSRF gate to prevent LAN/Tailscale scanning).
-            if is_document {
-                let host =
-                    normalize_network_domain(raw_host).unwrap_or_else(|| raw_host.to_owned());
-                CdpPolicyOutcome::Blocked(BlockedNavigationReason::RequireReview { host })
-            } else {
-                CdpPolicyOutcome::AllowedPublicSubresourceOnly
-            }
         }
     }
 }

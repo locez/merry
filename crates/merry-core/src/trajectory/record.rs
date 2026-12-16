@@ -68,7 +68,7 @@ pub enum TrajectoryPayloadKind {
     Json,
 }
 
-/// Complete payload projection used by the Web inspector.
+/// Bounded textual or JSON payload projection used by the Web inspector.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TrajectoryPayload {
@@ -94,7 +94,7 @@ impl TrajectoryPayload {
         self.kind
     }
 
-    /// Borrows the complete payload content.
+    /// Borrows the bounded payload content.
     #[must_use]
     pub fn content(&self) -> &str {
         &self.content

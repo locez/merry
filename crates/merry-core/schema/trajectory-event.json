@@ -212,7 +212,7 @@
       ]
     },
     "TrajectoryPayload": {
-      "description": "Complete payload projection used by the Web inspector.",
+      "description": "Bounded textual or JSON payload projection used by the Web inspector.",
       "type": "object",
       "properties": {
         "content": {

@@ -679,58 +679,104 @@ async fn browser_tab_snapshot_blocks_delayed_redirect_and_malformed_fetch_fails_
     server_task.abort();
 }
 
-#[test]
-fn cdp_fetch_policy_respects_active_authorized_host_and_deny_floor() {
-    use super::cdp::{
-        BlockedNavigationReason, CdpNetworkGuard, CdpPolicyOutcome, evaluate_cdp_fetch_policy,
+#[tokio::test]
+async fn cdp_fetch_policy_respects_active_authorized_host_and_deny_floor() {
+    use super::admission::{
+        BrowserUrlAdmissionContext, BrowserUrlAdmissionError, evaluate_browser_url_admission,
+        evaluate_network_host_with_active_tab,
     };
-    use std::sync::Mutex as StdMutex;
+    use merry_runtime::NetworkAccessDecision;
+    use url::Url;
 
     let policy =
         LivePolicyHandle::for_network(NetworkAccessPolicy::new(CapabilityPolicy::Ask, true));
-    // Intentionally store unnormalized host to verify normalization at evaluation time.
-    let active_host = Arc::new(StdMutex::new(Some("DOCS.EXAMPLE.COM.".to_owned())));
-    let guard = CdpNetworkGuard {
+    // Intentionally pass an unnormalized active host to verify consistent
+    // normalization across both host policy and active-host DNS skip checks.
+    let active_host = Some("DOCS.EXAMPLE.COM.");
+    let docs_url = Url::parse("https://docs.example.com/guide").expect("valid URL");
+    let evil_url = Url::parse("https://evil.example.com/landing").expect("valid URL");
+
+    let make_ctx = |active_authorized_host: Option<&'static str>,
+                    is_document: bool,
+                    skip_dns_on_active_host: bool| BrowserUrlAdmissionContext {
         allow_local: true,
-        live_network_policy: Some(policy.clone()),
-        once_domains: Arc::new(StdMutex::new(Vec::new())),
-        active_authorized_host: Arc::clone(&active_host),
+        live_network_policy: Some(&policy),
+        once_domains: &[],
+        active_authorized_host,
+        is_document,
+        skip_dns_on_active_host,
+        dns_timeout: None,
+        deny_subject: "outbound browser navigation",
     };
 
     assert_eq!(
-        evaluate_cdp_fetch_policy("docs.example.com", true, &guard),
-        CdpPolicyOutcome::Allowed
+        evaluate_network_host_with_active_tab(&policy, "docs.example.com", &[], active_host),
+        NetworkAccessDecision::Allow
     );
     assert_eq!(
-        evaluate_cdp_fetch_policy("evil.example.com", true, &guard),
-        CdpPolicyOutcome::Blocked(BlockedNavigationReason::RequireReview {
+        evaluate_browser_url_admission(
+            &docs_url,
+            docs_url.as_str(),
+            &make_ctx(active_host, true, true)
+        )
+        .await,
+        Ok(())
+    );
+    assert_eq!(
+        evaluate_browser_url_admission(
+            &evil_url,
+            evil_url.as_str(),
+            &make_ctx(active_host, true, false)
+        )
+        .await,
+        Err(BrowserUrlAdmissionError::RequireReview {
             host: "evil.example.com".to_owned(),
         })
     );
+
     policy.replace_baseline(LivePolicyBaseline::new(
         false,
         None,
         Vec::new(),
         NetworkAccessPolicy::new(CapabilityPolicy::Deny, true),
     ));
+    assert_eq!(
+        evaluate_network_host_with_active_tab(&policy, "docs.example.com", &[], active_host),
+        NetworkAccessDecision::Deny
+    );
     assert!(matches!(
-        evaluate_cdp_fetch_policy("docs.example.com", true, &guard),
-        CdpPolicyOutcome::Blocked(BlockedNavigationReason::NetworkDenied(_))
+        evaluate_browser_url_admission(
+            &docs_url,
+            docs_url.as_str(),
+            &make_ctx(active_host, true, true)
+        )
+        .await,
+        Err(BrowserUrlAdmissionError::NetworkDenied(_))
     ));
     assert!(matches!(
-        evaluate_cdp_fetch_policy("docs.example.com", false, &guard),
-        CdpPolicyOutcome::Blocked(BlockedNavigationReason::NetworkDenied(_))
+        evaluate_browser_url_admission(
+            &docs_url,
+            docs_url.as_str(),
+            &make_ctx(active_host, false, true)
+        )
+        .await,
+        Err(BrowserUrlAdmissionError::NetworkDenied(_))
     ));
+
     policy.replace_baseline(LivePolicyBaseline::new(
         false,
         None,
         Vec::new(),
         NetworkAccessPolicy::new(CapabilityPolicy::Ask, true),
     ));
-    *active_host.lock().expect("lock") = None;
     assert_eq!(
-        evaluate_cdp_fetch_policy("docs.example.com", true, &guard),
-        CdpPolicyOutcome::Blocked(BlockedNavigationReason::RequireReview {
+        evaluate_network_host_with_active_tab(&policy, "docs.example.com", &[], None),
+        NetworkAccessDecision::RequireReview
+    );
+    assert_eq!(
+        evaluate_browser_url_admission(&docs_url, docs_url.as_str(), &make_ctx(None, true, true))
+            .await,
+        Err(BrowserUrlAdmissionError::RequireReview {
             host: "docs.example.com".to_owned(),
         })
     );
