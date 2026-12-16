@@ -1,16 +1,10 @@
-use super::{results::test_managed_subagent, *};
+use super::*;
 use crate::{
-    FileSessionStore, SendSubagentMessageOptions, SendSubagentMessageOutcome, SubagentActivityHub,
-    SubagentPersistencePolicy, subagent::PersistedSubagentRecord,
+    FileSessionStore, SendSubagentMessageOutcome, SubagentActivityHub, SubagentPersistencePolicy,
+    subagent::PersistedSubagentRecord,
 };
 use merry_core::SubagentActivityPhase;
-use std::path::PathBuf;
-
-fn completed_text(text: &str) -> ModelEvent {
-    ModelEvent::Completed {
-        response: ModelResponse::new(vec![ModelOutput::text(text)], FinishReason::Stop, None),
-    }
-}
+use serde_json::json;
 
 #[tokio::test(flavor = "current_thread")]
 async fn legacy_0_1_x_journal_record_with_worktree_hydrates_fail_closed() {
@@ -35,40 +29,32 @@ async fn legacy_0_1_x_journal_record_with_worktree_hydrates_fail_closed() {
         }
     });
     let record: PersistedSubagentRecord =
-        serde_json::from_value(legacy_json).expect("0.1.x record with worktree must deserialize");
+        serde_json::from_value(legacy_json).expect("0.1.x record deserializes");
     assert!(record.legacy_worktree);
-    let reserialized = serde_json::to_value(&record).expect("record serializes");
     assert!(
-        reserialized.get("worktree").is_none(),
-        "legacy_worktree must not be re-serialized"
+        serde_json::to_value(&record)
+            .expect("ser")
+            .get("worktree")
+            .is_none()
     );
 
     let manager = SubagentManager::new(
         SessionId::new("legacy-hydrate-parent").expect("valid session"),
         SubagentConfig::new(2, 1).expect("valid config"),
-        Arc::new(FakeChildFactory::new()),
+        Arc::new(CountingChildFactory::new()),
     );
     manager
         .hydrate_persisted(vec![record])
-        .expect("0.1.x record hydrates cleanly");
+        .expect("hydrates cleanly");
 
     let state = manager.inner.state.lock().await;
     let agent = state
         .agents
         .get(&SubagentId::new("agent-7").expect("valid id"))
         .expect("hydrated agent exists");
-    assert!(
-        agent.task.allowed_tools_are_explicit() && agent.task.allowed_tools().is_empty(),
-        "0.1.x record missing allowed_tools must hydrate fail-closed with empty allowed_tools"
-    );
-    assert!(
-        agent.task.write_scope_is_explicit() && agent.task.write_scope().is_empty(),
-        "0.1.x record missing write_scope must hydrate fail-closed with empty write_scope"
-    );
-    assert!(
-        agent.task.read_scope_is_explicit() && agent.task.read_scope().is_empty(),
-        "0.1.x record missing read_scope must hydrate fail-closed with empty read_scope"
-    );
+    assert!(agent.task.allowed_tools_are_explicit() && agent.task.allowed_tools().is_empty());
+    assert!(agent.task.write_scope_is_explicit() && agent.task.write_scope().is_empty());
+    assert!(agent.task.read_scope_is_explicit() && agent.task.read_scope().is_empty());
     assert_eq!(agent.task.working_dir(), None);
 }
 
@@ -98,10 +84,9 @@ async fn persisted_subagent_record_round_trips_all_contract_fields_and_reports_l
         .with_persistence(SubagentPersistencePolicy::Ephemeral);
 
     let agent_id = SubagentId::new("agent-12").expect("valid agent id");
-    let task_id = SubagentTaskId::new("task-12").expect("valid task id");
     let mut managed = test_managed_subagent(
         agent_id.clone(),
-        task_id,
+        SubagentTaskId::new("task-12").expect("valid task id"),
         task.clone(),
         SubagentStatusLabel::Completed,
         "Audited",
@@ -115,12 +100,10 @@ async fn persisted_subagent_record_round_trips_all_contract_fields_and_reports_l
     managed.run_epoch = 2;
 
     let persisted = PersistedSubagentRecord::from_managed(&managed);
-    let wire = serde_json::to_string(&persisted).expect("record serializes");
     let decoded: PersistedSubagentRecord =
-        serde_json::from_str(&wire).expect("record deserializes");
+        serde_json::from_str(&serde_json::to_string(&persisted).expect("ser")).expect("de");
     assert_eq!(decoded, persisted);
 
-    // Implicit max_model_turns must serialize as None instead of freezing the default.
     let implicit_task = SubagentTaskSpec::new("Implicit budget", Some(80))
         .expect("valid task")
         .with_max_model_turns_explicit(false);
@@ -139,23 +122,21 @@ async fn persisted_subagent_record_round_trips_all_contract_fields_and_reports_l
     let manager = SubagentManager::new(
         SessionId::new("full-roundtrip-parent").expect("valid session"),
         SubagentConfig::new(2, 1).expect("valid config"),
-        Arc::new(FakeChildFactory::new()),
+        Arc::new(CountingChildFactory::new()),
     );
 
-    // Holding the state lock must fail explicitly instead of silently skipping hydration.
     let held_guard = manager.inner.state.lock().await;
     let contention = manager
         .hydrate_persisted(vec![decoded.clone()])
-        .expect_err("lock contention must return Err");
+        .expect_err("lock contention returns Err");
     assert!(matches!(
         contention,
-        crate::RuntimeError::SubagentStateContention {
+        RuntimeError::SubagentStateContention {
             operation: "hydrate_persisted"
         }
     ));
     drop(held_guard);
 
-    // Invalid forbidden_paths must hydrate fail-closed (never silently dropped).
     let mut bad_forbidden = decoded.clone();
     bad_forbidden.agent_id = SubagentId::new("agent-14").expect("id");
     bad_forbidden.forbidden_paths = Some(vec![PathBuf::from("../escape")]);
@@ -193,13 +174,17 @@ async fn persisted_subagent_record_round_trips_all_contract_fields_and_reports_l
 
 #[tokio::test(flavor = "current_thread")]
 async fn cold_wake_clamps_restored_task_to_tightened_parent_capabilities() {
-    struct CapturingWakeFactory {
-        captured: Arc<StdMutex<Option<ChildAgentInput>>>,
-    }
-    impl ChildAgentFactory for CapturingWakeFactory {
-        fn build_child(&self, input: ChildAgentInput) -> Result<Agent, crate::RuntimeError> {
-            *self.captured.lock().expect("lock") = Some(input.clone());
-            let provider = Arc::new(FakeModelProvider::new(vec![Ok(completed_text(
+    let temp = tempfile::tempdir().expect("tempdir");
+    let store = FileSessionStore::new(temp.path());
+    let captured = Arc::new(StdMutex::new(None));
+    let cap = Arc::clone(&captured);
+    let parent_id = SessionId::new("tightened-parent").expect("session");
+    let manager = SubagentManager::new(
+        parent_id.clone(),
+        SubagentConfig::new(2, 1).expect("config"),
+        child_factory(move |input| {
+            *cap.lock().expect("lock") = Some(input.clone());
+            let provider = Arc::new(FakeModelProvider::new(vec![Ok(text_event(
                 "Cold-woken reply",
             ))]));
             Runtime::builder(input.session_id)
@@ -207,23 +192,11 @@ async fn cold_wake_clamps_restored_task_to_tightened_parent_capabilities() {
                 .task_anchor(input.task_anchor)
                 .build()
                 .map(wrap_child_agent)
-        }
-    }
-
-    let temp = tempfile::tempdir().expect("tempdir");
-    let store = FileSessionStore::new(temp.path());
-    let captured = Arc::new(StdMutex::new(None));
-    let parent_id = SessionId::new("tightened-parent").expect("session");
-    let manager = SubagentManager::new(
-        parent_id.clone(),
-        SubagentConfig::new(2, 1).expect("config"),
-        Arc::new(CapturingWakeFactory {
-            captured: Arc::clone(&captured),
         }),
     );
-    let _parent = Runtime::builder(parent_id.clone())
-        .session_store(store.clone())
-        .register_tool(crate::subagent::test_support::noop_read_only_tool(
+    let _parent = Runtime::builder(parent_id)
+        .session_store(store)
+        .register_tool(noop_read_only_tool(
             ToolName::new("read_file").expect("tool"),
         ))
         .subagent_parent_scope(ChildWorkspaceScope {
@@ -234,7 +207,7 @@ async fn cold_wake_clamps_restored_task_to_tightened_parent_capabilities() {
         })
         .subagent_manager(manager.clone())
         .build()
-        .expect("parent runtime should build");
+        .expect("parent builds");
 
     let old_task = SubagentTaskSpec::new("Original broad task", Some(10))
         .expect("task")
@@ -260,33 +233,13 @@ async fn cold_wake_clamps_restored_task_to_tightened_parent_capabilities() {
         .hydrate_persisted(vec![PersistedSubagentRecord::from_managed(&managed)])
         .expect("hydrate");
 
-    let output = manager
-        .send_message_with_options(
-            &agent_id,
-            "Continue safely".to_owned(),
-            SendSubagentMessageOptions::default(),
-        )
-        .await
-        .expect("cold wake succeeds");
+    let (output, _) = wake_and_wait(&manager, &agent_id, "Continue safely").await;
     assert_eq!(output.outcome, SendSubagentMessageOutcome::Woken);
-    let _ = manager
-        .wait(
-            std::slice::from_ref(&agent_id),
-            WaitMode::All,
-            Some(Duration::from_secs(5)),
-        )
-        .await
-        .expect("wait completes");
 
-    let input = captured
-        .lock()
-        .expect("lock")
-        .clone()
-        .expect("factory received cold-wake input");
+    let input = captured.lock().expect("lock").clone().expect("captured");
     assert_eq!(
         input.allowed_tools,
-        vec![ToolName::new("read_file").expect("tool")],
-        "cold wake must intersect restored allowed_tools with tightened parent"
+        vec![ToolName::new("read_file").expect("tool")]
     );
     assert_eq!(
         input.workspace_scope.read_scope(),
@@ -302,100 +255,50 @@ async fn cold_wake_clamps_restored_task_to_tightened_parent_capabilities() {
 #[tokio::test(flavor = "current_thread")]
 async fn ephemeral_subagent_skips_disk_journal_allows_hot_wake_rejects_cold_wake_and_advances_activity_epoch()
  {
-    struct TwoTurnFactory {
-        provider: Arc<dyn ModelProvider>,
-    }
-    impl ChildAgentFactory for TwoTurnFactory {
-        fn build_child(&self, input: ChildAgentInput) -> Result<Agent, crate::RuntimeError> {
-            let mut builder = Runtime::builder(input.session_id)
-                .model_provider(
-                    Arc::clone(&self.provider),
-                    ModelName::new("test-model").expect("model"),
-                )
-                .task_anchor(input.task_anchor);
-            if let Some(store) = input.session_store {
-                builder = builder.session_store(store);
-            }
-            builder.build().map(wrap_child_agent)
-        }
-    }
-
     let temp = tempfile::tempdir().expect("tempdir");
     let store = FileSessionStore::new(temp.path());
     let parent_id = SessionId::new("ephemeral-parent").expect("session");
-
     let provider = Arc::new(FakeModelProvider::new(vec![
-        Ok(completed_text("Turn 1 done.")),
-        Ok(completed_text("Hot wake turn 2 done.")),
+        Ok(text_event("Turn 1 done.")),
+        Ok(text_event("Hot wake turn 2 done.")),
     ]));
     let hub = Arc::new(SubagentActivityHub::new());
     let manager = SubagentManager::new(
         parent_id.clone(),
         SubagentConfig::new(2, 1).expect("config"),
-        Arc::new(TwoTurnFactory { provider }),
+        Arc::new(ProviderChildFactory::new(provider)),
     );
     let _parent = Runtime::builder(parent_id.clone())
         .session_store(store.clone())
         .subagent_activity_hub(Arc::clone(&hub))
         .subagent_manager(manager.clone())
         .build()
-        .expect("parent runtime should build");
+        .expect("parent builds");
 
-    let spawned = manager
-        .spawn(
-            vec![
-                SubagentTaskSpec::new("Ephemeral probe", Some(4))
-                    .expect("task")
-                    .with_persistence(SubagentPersistencePolicy::Ephemeral),
-            ],
-            None,
-            CancellationToken::new(),
-        )
-        .await
-        .expect("spawn");
-    let agent_id = spawned.spawned[0].agent_id.clone();
-    let waited1 = manager
-        .wait(
-            std::slice::from_ref(&agent_id),
-            WaitMode::All,
-            Some(Duration::from_secs(5)),
-        )
-        .await
-        .expect("wait turn 1");
-    assert_eq!(waited1.agents[0].status, SubagentStatusLabel::Completed);
+    let (agent_id, s1) = spawn_and_wait_one(
+        &manager,
+        SubagentTaskSpec::new("Ephemeral probe", Some(4))
+            .expect("task")
+            .with_persistence(SubagentPersistencePolicy::Ephemeral),
+    )
+    .await;
+    assert_eq!(s1.status, SubagentStatusLabel::Completed);
     assert_eq!(hub.current()[0].run_epoch, 1);
     assert_eq!(hub.current()[0].phase, SubagentActivityPhase::Completed);
-
-    // Ephemeral child must NOT write any on-disk subagents/<agent_id> directory.
-    let subagents_dir = temp.path().join(parent_id.as_str()).join("subagents");
     assert!(
-        !subagents_dir.exists(),
-        "ephemeral child must not create child journal directory on disk"
+        !temp
+            .path()
+            .join(parent_id.as_str())
+            .join("subagents")
+            .exists()
     );
 
-    // Hot wake while parent is alive succeeds and advances activity hub to epoch 2.
-    let hot_wake = manager
-        .send_message_with_options(
-            &agent_id,
-            "Follow up while hot".to_owned(),
-            SendSubagentMessageOptions::default(),
-        )
-        .await
-        .expect("hot wake");
+    let (hot_wake, s2) = wake_and_wait(&manager, &agent_id, "Follow up while hot").await;
     assert_eq!(hot_wake.outcome, SendSubagentMessageOutcome::Woken);
-    let waited2 = manager
-        .wait(
-            std::slice::from_ref(&agent_id),
-            WaitMode::All,
-            Some(Duration::from_secs(5)),
-        )
-        .await
-        .expect("wait turn 2");
-    assert_eq!(waited2.agents[0].status, SubagentStatusLabel::Completed);
+    assert_eq!(s2.status, SubagentStatusLabel::Completed);
     assert_eq!(hub.current()[0].run_epoch, 2);
     assert_eq!(hub.current()[0].phase, SubagentActivityPhase::Completed);
 
-    // Capture persisted parent registry record and simulate parent restart.
     let persisted_record = {
         let state = manager.inner.state.lock().await;
         PersistedSubagentRecord::from_managed(state.agents.get(&agent_id).expect("agent"))
@@ -403,13 +306,13 @@ async fn ephemeral_subagent_skips_disk_journal_allows_hot_wake_rejects_cold_wake
     let restarted = SubagentManager::new(
         parent_id.clone(),
         SubagentConfig::new(2, 1).expect("config"),
-        Arc::new(FakeChildFactory::new()),
+        Arc::new(CountingChildFactory::new()),
     );
     let _restarted_parent = Runtime::builder(parent_id)
         .session_store(store)
         .subagent_manager(restarted.clone())
         .build()
-        .expect("restarted parent runtime should build");
+        .expect("restarted parent builds");
     restarted
         .hydrate_persisted(vec![persisted_record])
         .expect("hydrate");
@@ -426,72 +329,24 @@ async fn ephemeral_subagent_skips_disk_journal_allows_hot_wake_rejects_cold_wake
         cold_wake.outcome,
         SendSubagentMessageOutcome::NotFoundOrNotOwned
     );
+    assert!(cold_wake.message.contains("ephemeral"));
     assert!(
-        cold_wake.message.contains("ephemeral"),
-        "cold wake rejection must explain ephemeral policy: {}",
-        cold_wake.message
+        restarted
+            .inspect(&agent_id)
+            .await
+            .expect("inspectable")
+            .transcript
+            .is_empty()
     );
-    let inspected = restarted
-        .inspect(&agent_id)
-        .await
-        .expect("parent registry entry still inspectable");
-    assert!(inspected.transcript.is_empty());
-}
-
-struct BlockingChildFactory {
-    entered_tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
-    release_rx: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
-    provider: Arc<FakeModelProvider>,
-}
-
-impl BlockingChildFactory {
-    fn new(
-        provider: Arc<FakeModelProvider>,
-    ) -> (
-        Self,
-        tokio::sync::oneshot::Receiver<()>,
-        std::sync::mpsc::Sender<()>,
-    ) {
-        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        (
-            Self {
-                entered_tx: std::sync::Mutex::new(Some(entered_tx)),
-                release_rx: std::sync::Mutex::new(Some(release_rx)),
-                provider,
-            },
-            entered_rx,
-            release_tx,
-        )
-    }
-}
-
-impl ChildAgentFactory for BlockingChildFactory {
-    fn build_child(&self, input: ChildAgentInput) -> Result<Agent, RuntimeError> {
-        if let Some(tx) = self.entered_tx.lock().expect("lock").take() {
-            let _ = tx.send(());
-        }
-        if let Some(rx) = self.release_rx.lock().expect("lock").take() {
-            let _ = rx.recv();
-        }
-        Runtime::builder(input.session_id)
-            .model_provider(
-                Arc::clone(&self.provider) as Arc<dyn merry_llm::ModelProvider>,
-                ModelName::new("blocking-child").expect("valid model"),
-            )
-            .build()
-            .map(wrap_child_agent)
-    }
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn blocker3_cancel_during_cold_wake_does_not_resurrect_child() {
+async fn cancel_during_cold_wake_does_not_resurrect_child() {
     let temp = tempfile::tempdir().expect("tempdir");
     let store = FileSessionStore::new(temp.path());
-    let parent_id = SessionId::new("blocker3-cancel-parent").expect("id");
+    let parent_id = SessionId::new("cancel-cold-wake-parent").expect("id");
     let agent_id = SubagentId::new("agent-1").expect("id");
-    let task_id = SubagentTaskId::new("task-1").expect("id");
-    let child_provider = Arc::new(FakeModelProvider::new(vec![Ok(completed_text(
+    let child_provider = Arc::new(FakeModelProvider::new(vec![Ok(text_event(
         "should never run",
     ))]));
     let (factory, entered_rx, release_tx) = BlockingChildFactory::new(Arc::clone(&child_provider));
@@ -509,22 +364,22 @@ async fn blocker3_cancel_during_cold_wake_does_not_resurrect_child() {
 
     let managed = test_managed_subagent(
         agent_id.clone(),
-        task_id,
+        SubagentTaskId::new("task-1").expect("id"),
         SubagentTaskSpec::new("Persisted child", Some(4))
             .expect("task")
             .with_persistence(SubagentPersistencePolicy::InheritParent),
         SubagentStatusLabel::Completed,
         "done previously",
     );
-    let record = PersistedSubagentRecord::from_managed(&managed);
-    manager.hydrate_persisted(vec![record]).expect("hydrate");
+    manager
+        .hydrate_persisted(vec![PersistedSubagentRecord::from_managed(&managed)])
+        .expect("hydrate");
 
-    let wake_manager = manager.clone();
-    let wake_agent_id = agent_id.clone();
+    let (wake_mgr, wake_id) = (manager.clone(), agent_id.clone());
     let wake_task = tokio::spawn(async move {
-        wake_manager
+        wake_mgr
             .send_message_with_options(
-                &wake_agent_id,
+                &wake_id,
                 "Cold wake follow-up".to_owned(),
                 SendSubagentMessageOptions::default(),
             )
@@ -534,9 +389,8 @@ async fn blocker3_cancel_during_cold_wake_does_not_resurrect_child() {
     tokio::time::timeout(Duration::from_secs(5), entered_rx)
         .await
         .expect("factory entered")
-        .expect("entered channel open");
+        .expect("channel open");
 
-    // Cancel while cold-wake is awaiting factory build off the async pool.
     let cancelled = manager
         .cancel(std::slice::from_ref(&agent_id))
         .await
@@ -552,29 +406,21 @@ async fn blocker3_cancel_during_cold_wake_does_not_resurrect_child() {
     assert_eq!(wake_result.status, Some(SubagentStatusLabel::Cancelled));
 
     let state = manager.inner.state.lock().await;
-    assert!(
-        state.handles.is_empty(),
-        "cancelled cold-wake must not spawn or leak any task handle"
-    );
+    assert!(state.handles.is_empty());
     assert_eq!(
         state.agents.get(&agent_id).expect("agent").status,
         SubagentStatusLabel::Cancelled
     );
-    assert_eq!(
-        child_provider.recorded_requests().len(),
-        0,
-        "cancelled cold-wake must not execute any model step"
-    );
+    assert!(child_provider.recorded_requests().is_empty());
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn blocker3_shutdown_during_start_child_leaks_zero_handles() {
-    let parent_id = SessionId::new("blocker3-shutdown-parent").expect("id");
-    let child_provider = Arc::new(FakeModelProvider::new(vec![Ok(completed_text(
+async fn shutdown_during_start_child_leaks_zero_handles() {
+    let parent_id = SessionId::new("shutdown-start-child-parent").expect("id");
+    let child_provider = Arc::new(FakeModelProvider::new(vec![Ok(text_event(
         "should never run",
     ))]));
     let (factory, entered_rx, release_tx) = BlockingChildFactory::new(Arc::clone(&child_provider));
-
     let manager = SubagentManager::new(
         parent_id.clone(),
         SubagentConfig::new(2, 1).expect("cfg"),
@@ -585,9 +431,9 @@ async fn blocker3_shutdown_during_start_child_leaks_zero_handles() {
         .build()
         .expect("parent builds");
 
-    let spawn_manager = manager.clone();
+    let spawn_mgr = manager.clone();
     let spawn_task = tokio::spawn(async move {
-        spawn_manager
+        spawn_mgr
             .spawn(
                 vec![SubagentTaskSpec::new("Blocked build", Some(4)).expect("task")],
                 None,
@@ -599,9 +445,7 @@ async fn blocker3_shutdown_during_start_child_leaks_zero_handles() {
     tokio::time::timeout(Duration::from_secs(5), entered_rx)
         .await
         .expect("factory entered")
-        .expect("entered channel open");
-
-    // Shutdown while start_child is awaiting factory build.
+        .expect("channel open");
     manager.shutdown().await;
     release_tx.send(()).expect("release factory");
 
@@ -610,21 +454,13 @@ async fn blocker3_shutdown_during_start_child_leaks_zero_handles() {
         .expect("spawn finishes")
         .expect("join ok")
         .expect("spawn returns ok");
-    assert_eq!(spawn_result.spawned.len(), 1);
     let agent_id = spawn_result.spawned[0].agent_id.clone();
 
     let state = manager.inner.state.lock().await;
-    assert!(
-        state.handles.is_empty(),
-        "shutdown during start_child must leak zero task handles"
-    );
+    assert!(state.handles.is_empty());
     assert_eq!(
         state.agents.get(&agent_id).expect("agent").status,
         SubagentStatusLabel::Cancelled
     );
-    assert_eq!(
-        child_provider.recorded_requests().len(),
-        0,
-        "child cancelled by shutdown must not execute any model step"
-    );
+    assert!(child_provider.recorded_requests().is_empty());
 }

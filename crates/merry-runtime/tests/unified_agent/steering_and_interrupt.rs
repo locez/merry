@@ -1,37 +1,27 @@
-use crate::unified_agent::support::{
-    GatedTool, ProviderStep, ScriptedProvider, extract_user_texts, model_name, session_id,
-    summary_contract, text_event, tool_call, tool_calls_event,
+use crate::unified_agent::{
+    subagent_support::{child_factory, runtime_with_subagents},
+    support::{
+        EchoTool, GatedTool, ProviderStep, ScriptedProvider, await_notified, close_session,
+        extract_user_texts, model_name, read_tool_json, session_id, start_session_waiting,
+        summary_contract, text_event, tool_call, tool_calls_event, turn_req,
+    },
 };
-use merry_core::{AgentRunState, RuntimeEvent, ToolOutput};
+use merry_core::{AgentRunState, RuntimeEvent, ToolCallResultStatus};
 use merry_runtime::{
-    Agent, AgentConfig, AgentLoopBlockedReason, AgentLoopStatus, AgentRunMessage,
-    ChildAgentFactory, ChildAgentInput, FINAL_OUTPUT_TOOL_NAME, Runtime, StepContext, StepInput,
-    SubagentConfig, SubagentManager, TurnBudget, TurnRequest, UserMessageInput,
-    WaitSubagentsToolOutput, agent::InterruptReason, child_agent_config, subagent_registered_tools,
+    Agent, AgentConfig, AgentError, AgentLoopBlockedReason, AgentLoopStatus, AgentRunMessage,
+    FINAL_OUTPUT_TOOL_NAME, InterruptReason, Runtime, SubagentConfig, SubagentManager, TurnBudget,
+    UserMessageInput, WaitSubagentsToolOutput, child_agent_config, subagent_registered_tools,
 };
 use serde_json::json;
-use std::{sync::Arc, time::Duration};
+use std::{
+    num::NonZeroUsize,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 use tokio::{sync::Notify, time::timeout};
-use tokio_util::sync::CancellationToken;
-
-struct SlowChildFactory {
-    child_started: Arc<Notify>,
-    child_release: Arc<Notify>,
-}
-
-impl ChildAgentFactory for SlowChildFactory {
-    fn build_child(&self, input: ChildAgentInput) -> Result<Agent, merry_runtime::RuntimeError> {
-        let provider = ScriptedProvider::new(vec![ProviderStep::Gated {
-            started: Arc::clone(&self.child_started),
-            release: Arc::clone(&self.child_release),
-            events: vec![Ok(text_event("child done"))],
-        }]);
-        Runtime::builder(input.session_id)
-            .model_provider(Arc::new(provider), model_name())
-            .build()
-            .map(|rt| Agent::new(rt, child_agent_config()))
-    }
-}
 
 #[tokio::test(flavor = "current_thread")]
 async fn steer_waits_for_normal_tool_wave_atomicity_then_injects_next_step() {
@@ -52,22 +42,12 @@ async fn steer_waits_for_normal_tool_wave_atomicity_then_injects_next_step() {
     let agent = Agent::new(runtime, AgentConfig::default());
 
     let mut run = agent
-        .start_turn(TurnRequest::new(
-            StepInput::user_text("initial task").expect("input"),
-            StepContext::new(CancellationToken::new()),
-        ))
+        .start_turn(turn_req("initial task"))
         .expect("turn starts");
     let input = run.input();
-    let entered = gated.entered.notified();
-    tokio::pin!(entered);
-    entered.as_mut().enable();
-
     let run_task = tokio::spawn(async move { run.result().await });
-    timeout(Duration::from_secs(2), entered)
-        .await
-        .expect("tool entered");
+    await_notified(&gated.entered, "tool entered").await;
 
-    // Send steer while normal tool is running: tool must NOT be cancelled.
     input
         .steer("focus on edge cases")
         .await
@@ -77,32 +57,21 @@ async fn steer_waits_for_normal_tool_wave_atomicity_then_injects_next_step() {
     let result = run_task.await.expect("join").expect("result");
     assert_eq!(result.status(), &AgentLoopStatus::Completed);
     assert_eq!(result.final_output(), Some("steered answer"));
-
     let requests = provider.requests();
     assert_eq!(requests.len(), 2);
-    let user_msgs = extract_user_texts(&requests[1]);
     assert!(
-        user_msgs.iter().any(|m| m.contains("focus on edge cases")),
-        "next model step must include steer message: {user_msgs:?}"
+        extract_user_texts(&requests[1])
+            .iter()
+            .any(|m| m.contains("focus on edge cases"))
     );
-    assert!(
-        !requests[1].batch_continuations().is_empty(),
-        "normal tool must finish atomically and pass its result into step 2"
-    );
+    assert!(!requests[1].batch_continuations().is_empty());
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn steer_yields_wait_subagents_cooperatively_without_cancelling_child() {
     let child_started = Arc::new(Notify::new());
     let child_release = Arc::new(Notify::new());
-    let manager = SubagentManager::new(
-        session_id("unified-steer-wait-subagents"),
-        SubagentConfig::default(),
-        Arc::new(SlowChildFactory {
-            child_started: Arc::clone(&child_started),
-            child_release: Arc::clone(&child_release),
-        }),
-    );
+    let (cs, cr) = (Arc::clone(&child_started), Arc::clone(&child_release));
     let provider = ScriptedProvider::new(vec![
         ProviderStep::Events(vec![Ok(tool_calls_event(vec![tool_call(
             "c1",
@@ -116,29 +85,27 @@ async fn steer_yields_wait_subagents_cooperatively_without_cancelling_child() {
         )]))]),
         ProviderStep::Events(vec![Ok(text_event("pivoted after steer"))]),
     ]);
-    let mut builder = Runtime::builder(session_id("unified-steer-wait-subagents"))
-        .model_provider(Arc::new(provider.clone()), model_name())
-        .subagent_manager(manager.clone());
-    for tool in subagent_registered_tools(manager.clone()).expect("subagent tools") {
-        builder = builder.register_tool(tool);
-    }
-    let runtime = builder.build().expect("runtime builds");
+    let (runtime, _mgr) = runtime_with_subagents(
+        "unified-steer-wait-subagents",
+        provider.clone(),
+        SubagentConfig::default(),
+        child_factory(move |input| {
+            let p =
+                ScriptedProvider::gated_first(Arc::clone(&cs), Arc::clone(&cr), "child done", &[]);
+            Runtime::builder(input.session_id)
+                .model_provider(Arc::new(p), model_name())
+                .build()
+                .map(|rt| Agent::new(rt, child_agent_config()))
+        }),
+    );
     let agent = Agent::new(runtime.clone(), AgentConfig::default());
-
-    let (mut stream, input, control) = agent
-        .start_session(StepContext::new(CancellationToken::new()))
-        .expect("session starts")
-        .split();
+    let (mut stream, input, control) = start_session_waiting(&agent).await;
     input.submit("delegate and wait").await.expect("submit");
-    let child_started_wait = child_started.notified();
-    tokio::pin!(child_started_wait);
-    child_started_wait.as_mut().enable();
 
     let wait_started = Arc::new(Notify::new());
     let wait_started_clone = Arc::clone(&wait_started);
     let run_task = tokio::spawn(async move {
-        let mut saw_wait_tool = false;
-        let mut saw_pivot_text = false;
+        let (mut saw_wait_tool, mut saw_pivot_text) = (false, false);
         while let Some(msg) = stream.next_message().await? {
             match &msg {
                 AgentRunMessage::Event(RuntimeEvent::ToolCallStarted { call, .. })
@@ -154,26 +121,15 @@ async fn steer_yields_wait_subagents_cooperatively_without_cancelling_child() {
                 }
                 AgentRunMessage::Event(RuntimeEvent::AgentRunStateChanged {
                     state: AgentRunState::WaitingForInput,
-                }) if saw_pivot_text => {
-                    break;
-                }
+                }) if saw_pivot_text => break,
                 _ => {}
             }
         }
-        Ok::<_, merry_runtime::AgentError>((saw_wait_tool, saw_pivot_text, stream))
+        Ok::<_, AgentError>((saw_wait_tool, saw_pivot_text, stream))
     });
 
-    timeout(Duration::from_secs(2), child_started_wait)
-        .await
-        .expect("child started");
-    let wait_ready = wait_started.notified();
-    tokio::pin!(wait_ready);
-    wait_ready.as_mut().enable();
-    timeout(Duration::from_secs(2), wait_ready)
-        .await
-        .expect("wait_subagents started");
-
-    // Steer while wait_subagents is parked; must yield immediately without cancelling child!
+    await_notified(&child_started, "child started").await;
+    await_notified(&wait_started, "wait_subagents started").await;
     input
         .steer("stop waiting and answer now")
         .await
@@ -181,26 +137,14 @@ async fn steer_yields_wait_subagents_cooperatively_without_cancelling_child() {
 
     let (saw_wait_tool, saw_pivot_text, mut stream) = timeout(Duration::from_secs(2), run_task)
         .await
-        .expect("wait_subagents must yield immediately on steer")
+        .expect("wait_subagents yields immediately")
         .expect("join")
         .expect("session yielded");
-    assert!(saw_wait_tool);
-    assert!(saw_pivot_text);
+    assert!(saw_wait_tool && saw_pivot_text);
 
-    // Verify wait_subagents tool result serialized yielded_for_steer = true and child stayed running!
-    let wait_output_raw = runtime
-        .read_tool_output(&merry_core::ToolCallId::new("c2").expect("id"))
-        .await
-        .expect("read tool output")
-        .expect("wait_subagents output recorded");
-    let raw_json = match wait_output_raw {
-        ToolOutput::Json { json } | ToolOutput::Text { text: json } => json,
-    };
-    let parsed: WaitSubagentsToolOutput =
-        serde_json::from_str(&raw_json).expect("valid WaitSubagentsToolOutput");
-    assert!(parsed.yielded_for_steer, "must set yielded_for_steer=true");
-    assert!(!parsed.pending_agent_ids.is_empty(), "child stays pending");
-
+    let parsed: WaitSubagentsToolOutput = read_tool_json(&runtime, "c2").await;
+    assert!(parsed.yielded_for_steer);
+    assert!(!parsed.pending_agent_ids.is_empty());
     let requests = provider.requests();
     assert_eq!(requests.len(), 3);
     assert!(
@@ -209,15 +153,163 @@ async fn steer_yields_wait_subagents_cooperatively_without_cancelling_child() {
             .any(|t| t.contains("stop waiting and answer now"))
     );
 
-    // Cleanly release background child and close session
     child_release.notify_one();
-    control.close().await.expect("close session");
-    let _ = stream.wait_until_closed().await;
+    close_session(&mut stream, &control).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn concurrent_wait_subagents_all_yield_and_acknowledge_completed_children() {
+    let (fast_started, fast_release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let (slow_started, slow_release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let spawn_idx = AtomicUsize::new(0);
+    let (fs, fr, ss, sr) = (
+        Arc::clone(&fast_started),
+        Arc::clone(&fast_release),
+        Arc::clone(&slow_started),
+        Arc::clone(&slow_release),
+    );
+    let factory = child_factory(move |input| {
+        let step = if spawn_idx.fetch_add(1, Ordering::AcqRel) == 0 {
+            ProviderStep::Gated {
+                started: Arc::clone(&fs),
+                release: Arc::clone(&fr),
+                events: vec![Ok(text_event("fast child finished"))],
+            }
+        } else {
+            ProviderStep::Gated {
+                started: Arc::clone(&ss),
+                release: Arc::clone(&sr),
+                events: vec![Ok(text_event("slow child finished"))],
+            }
+        };
+        Runtime::builder(input.session_id)
+            .model_provider(Arc::new(ScriptedProvider::new(vec![step])), model_name())
+            .build()
+            .map(|rt| Agent::new(rt, child_agent_config()))
+    });
+    let sid = session_id("concurrent-wait-yield");
+    let manager = SubagentManager::new(sid.clone(), SubagentConfig::default(), factory);
+    let provider = ScriptedProvider::new(vec![
+        ProviderStep::Events(vec![Ok(tool_calls_event(vec![tool_call(
+            "sp-1",
+            "spawn_subagents",
+            json!({
+                "tasks": [
+                    {"task": "fast child", "write_scope": []},
+                    {"task": "slow child", "write_scope": []}
+                ]
+            }),
+        )]))]),
+        ProviderStep::Events(vec![Ok(tool_calls_event(vec![
+            tool_call(
+                "w-1",
+                "wait_subagents",
+                json!({"mode": "all", "timeout_secs": 300}),
+            ),
+            tool_call(
+                "w-2",
+                "wait_subagents",
+                json!({"mode": "all", "timeout_secs": 300}),
+            ),
+        ]))]),
+        ProviderStep::Events(vec![Ok(text_event(
+            "steered cleanly without dup notification",
+        ))]),
+    ]);
+    let mut builder = Runtime::builder(sid)
+        .model_provider(Arc::new(provider.clone()), model_name())
+        .subagent_manager(manager.clone())
+        .max_parallel_tool_calls(NonZeroUsize::new(2).expect("2"));
+    for tool in subagent_registered_tools(manager).expect("subagent tools") {
+        builder = builder.register_tool(tool);
+    }
+    let runtime = builder.build().expect("runtime builds");
+    let agent = Agent::new(runtime.clone(), AgentConfig::default());
+    let (mut stream, input, control) = start_session_waiting(&agent).await;
+    input
+        .submit("spawn two and wait in parallel")
+        .await
+        .expect("submit");
+
+    let wait_batch_started = Arc::new(Notify::new());
+    let fast_completed = Arc::new(Notify::new());
+    let (wbs, fc) = (Arc::clone(&wait_batch_started), Arc::clone(&fast_completed));
+    let run_task = tokio::spawn(async move {
+        let mut wait_starts = 0usize;
+        let mut saw_steered_reply = false;
+        while let Some(msg) = stream.next_message().await? {
+            match &msg {
+                AgentRunMessage::Event(RuntimeEvent::ToolCallBatchStarted { batch, .. }) => {
+                    wait_starts += batch
+                        .calls()
+                        .iter()
+                        .filter(|c| c.name().as_str() == "wait_subagents")
+                        .count();
+                    if wait_starts >= 2 {
+                        wbs.notify_one();
+                    }
+                }
+                AgentRunMessage::Event(RuntimeEvent::ToolCallStarted { call, .. })
+                    if call.name().as_str() == "wait_subagents" =>
+                {
+                    wait_starts += 1;
+                    if wait_starts >= 2 {
+                        wbs.notify_one();
+                    }
+                }
+                AgentRunMessage::Event(RuntimeEvent::SubagentCompleted { .. }) => {
+                    fc.notify_one();
+                }
+                AgentRunMessage::Event(RuntimeEvent::AssistantMessage { text, .. })
+                    if text.contains("steered cleanly without dup notification") =>
+                {
+                    saw_steered_reply = true;
+                }
+                AgentRunMessage::Event(RuntimeEvent::AgentRunStateChanged {
+                    state: AgentRunState::WaitingForInput,
+                }) if saw_steered_reply => break,
+                _ => {}
+            }
+        }
+        Ok::<_, AgentError>((saw_steered_reply, stream))
+    });
+
+    await_notified(&fast_started, "fast child started").await;
+    await_notified(&slow_started, "slow child started").await;
+    await_notified(&wait_batch_started, "both wait_subagents started").await;
+
+    fast_release.notify_one();
+    await_notified(&fast_completed, "fast child completed").await;
+    input.steer("pivot right now").await.expect("steer");
+
+    let (saw_steered_reply, mut stream) = timeout(Duration::from_secs(2), run_task)
+        .await
+        .expect("both wait_subagents yield")
+        .expect("join")
+        .expect("session yielded");
+    assert!(saw_steered_reply);
+
+    for call_id in ["w-1", "w-2"] {
+        let parsed: WaitSubagentsToolOutput = read_tool_json(&runtime, call_id).await;
+        assert!(parsed.yielded_for_steer, "{call_id} must yield for steer");
+    }
+    let reqs = provider.requests();
+    assert_eq!(reqs.len(), 3);
+    let step3_users = extract_user_texts(&reqs[2]);
+    assert!(step3_users.iter().any(|t| t.contains("pivot right now")));
+    assert!(
+        !step3_users
+            .iter()
+            .any(|t| t.contains("<subagent-notification>"))
+    );
+
+    slow_release.notify_one();
+    close_session(&mut stream, &control).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn atomic_interrupt_redirect_and_halt_contracts() {
-    // Part A: Interrupt with redirect=Some(msg) cancels slow tool cleanly and continues same AgentRun
+    // Part A: Interrupt with redirect=Some(msg) cancels slow tool cleanly and continues same AgentRun.
     let gated = GatedTool::new();
     let provider = ScriptedProvider::new(vec![
         ProviderStep::Events(vec![Ok(tool_calls_event(vec![tool_call(
@@ -234,17 +326,8 @@ async fn atomic_interrupt_redirect_and_halt_contracts() {
         .expect("runtime builds");
     let agent = Agent::new(runtime.clone(), AgentConfig::default());
 
-    let mut run = agent
-        .start_turn(TurnRequest::new(
-            StepInput::user_text("old task").expect("input"),
-            StepContext::new(CancellationToken::new()),
-        ))
-        .expect("start_turn");
+    let mut run = agent.start_turn(turn_req("old task")).expect("start_turn");
     let control = run.control();
-    let entered = gated.entered.notified();
-    tokio::pin!(entered);
-    entered.as_mut().enable();
-
     let run_task = tokio::spawn(async move {
         let mut saw_closed = false;
         while let Some(msg) = run.next_message().await? {
@@ -252,13 +335,9 @@ async fn atomic_interrupt_redirect_and_halt_contracts() {
                 saw_closed = true;
             }
         }
-        let result = run.result().await?;
-        Ok::<_, merry_runtime::AgentError>((saw_closed, result))
+        Ok::<_, AgentError>((saw_closed, run.result().await?))
     });
-
-    timeout(Duration::from_secs(2), entered)
-        .await
-        .expect("tool entered");
+    await_notified(&gated.entered, "tool entered").await;
     control
         .interrupt(
             InterruptReason::ParentRedirect,
@@ -272,7 +351,7 @@ async fn atomic_interrupt_redirect_and_halt_contracts() {
         .expect("redirected run completes")
         .expect("join")
         .expect("result");
-    assert!(!saw_closed, "redirect must not emit terminal Closed");
+    assert!(!saw_closed);
     assert_eq!(result.status(), &AgentLoopStatus::Completed);
     assert_eq!(result.final_output(), Some("redirected result"));
     assert!(runtime.pending_tool_calls().await.is_empty());
@@ -282,7 +361,7 @@ async fn atomic_interrupt_redirect_and_halt_contracts() {
             .any(|t| t.contains("new redirected task"))
     );
 
-    // Part B: Interrupt with redirect=None in ExitAfterTurn returns Blocked(Interrupted) & clean pending calls
+    // Part B: Interrupt with redirect=None in ExitAfterTurn returns Blocked(Interrupted).
     let gated2 = GatedTool::new();
     let provider2 = ScriptedProvider::new(vec![ProviderStep::Events(vec![Ok(tool_calls_event(
         vec![tool_call("c2", "slow_tool", json!({"query": "halt"}))],
@@ -294,21 +373,10 @@ async fn atomic_interrupt_redirect_and_halt_contracts() {
         .expect("runtime builds");
     let agent2 = Agent::new(runtime2.clone(), AgentConfig::default());
 
-    let mut run2 = agent2
-        .start_turn(TurnRequest::new(
-            StepInput::user_text("work").expect("input"),
-            StepContext::new(CancellationToken::new()),
-        ))
-        .expect("start_turn 2");
+    let mut run2 = agent2.start_turn(turn_req("work")).expect("start_turn 2");
     let control2 = run2.control();
-    let entered2 = gated2.entered.notified();
-    tokio::pin!(entered2);
-    entered2.as_mut().enable();
-
     let run2_task = tokio::spawn(async move { run2.result().await });
-    timeout(Duration::from_secs(2), entered2)
-        .await
-        .expect("tool 2 entered");
+    await_notified(&gated2.entered, "tool 2 entered").await;
     control2
         .interrupt(InterruptReason::UserCancel, None)
         .await
@@ -327,15 +395,11 @@ async fn atomic_interrupt_redirect_and_halt_contracts() {
             },
         }
     );
-    assert!(
-        runtime2.pending_tool_calls().await.is_empty(),
-        "pending_tool_calls must be empty after interrupt"
-    );
+    assert!(runtime2.pending_tool_calls().await.is_empty());
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn steer_rejects_premature_final_output_and_after_turn_and_extend_budget_rules() {
-    // 1. Premature merry_final_output rejected when NextBoundary steer arrived during model step
     let step1_started = Arc::new(Notify::new());
     let step1_release = Arc::new(Notify::new());
     let provider = ScriptedProvider::new(vec![
@@ -373,32 +437,21 @@ async fn steer_rejects_premature_final_output_and_after_turn_and_extend_budget_r
     let agent = Agent::new(runtime, config);
 
     let mut run = agent
-        .start_turn(TurnRequest::new(
-            StepInput::user_text("draft summary").expect("input"),
-            StepContext::new(CancellationToken::new()),
-        ))
+        .start_turn(turn_req("draft summary"))
         .expect("start_turn");
-    let input = run.input();
-    let control = run.control();
-
-    let s1 = step1_started.notified();
-    tokio::pin!(s1);
-    s1.as_mut().enable();
+    let (input, control) = (run.input(), run.control());
     let run_task = tokio::spawn(async move { run.result().await });
-    timeout(Duration::from_secs(2), s1)
-        .await
-        .expect("step 1 started");
+    await_notified(&step1_started, "step 1 started").await;
 
-    // Queue BOTH NextBoundary steer and AfterTurn follow-up, and extend budget past ceiling (2 + 10 => clamped to 3!)
     input.steer("include metric X").await.expect("steer");
     input
         .queue("now polish for after-turn")
         .await
         .expect("after-turn queue");
-    let updated_limit = control.extend_budget(10).await.expect("extend_budget");
     assert_eq!(
-        updated_limit, 3,
-        "extend_budget must clamp to max_turns_ceiling"
+        control.extend_budget(10).await.expect("extend_budget"),
+        3,
+        "extend_budget clamps to max_turns_ceiling"
     );
     step1_release.notify_one();
 
@@ -408,11 +461,7 @@ async fn steer_rejects_premature_final_output_and_after_turn_and_extend_budget_r
         .expect("join")
         .expect("result");
     assert_eq!(result.status(), &AgentLoopStatus::Completed);
-    assert_eq!(
-        result.model_turns_run(),
-        3,
-        "model_turns_run must not reset on extend_budget"
-    );
+    assert_eq!(result.model_turns_run(), 3);
     assert_eq!(
         result.final_output_json().expect("json").json(),
         r#"{"summary":"after-turn-completed"}"#
@@ -430,7 +479,7 @@ async fn steer_rejects_premature_final_output_and_after_turn_and_extend_budget_r
             .any(|t| t.contains("now polish for after-turn"))
     );
 
-    // 2. AfterTurn is NEVER consumed when turn finishes Blocked
+    // AfterTurn is NEVER consumed when turn finishes Blocked.
     let gated = GatedTool::new();
     let provider_blocked = ScriptedProvider::new(vec![ProviderStep::Events(vec![Ok(
         tool_calls_event(vec![tool_call("b1", "slow_tool", json!({"query": "x"}))]),
@@ -442,22 +491,12 @@ async fn steer_rejects_premature_final_output_and_after_turn_and_extend_budget_r
             .build()
             .expect("runtime builds");
     let agent_blocked = Agent::new(runtime_blocked, AgentConfig::default());
-
     let mut run_blocked = agent_blocked
-        .start_turn(TurnRequest::new(
-            StepInput::user_text("start").expect("input"),
-            StepContext::new(CancellationToken::new()),
-        ))
+        .start_turn(turn_req("start"))
         .expect("start_turn");
-    let input_b = run_blocked.input();
-    let control_b = run_blocked.control();
-    let entered_b = gated.entered.notified();
-    tokio::pin!(entered_b);
-    entered_b.as_mut().enable();
+    let (input_b, control_b) = (run_blocked.input(), run_blocked.control());
     let blocked_task = tokio::spawn(async move { run_blocked.result().await });
-    timeout(Duration::from_secs(2), entered_b)
-        .await
-        .expect("entered");
+    await_notified(&gated.entered, "entered").await;
     input_b
         .queue("must not run after interrupt")
         .await
@@ -475,9 +514,83 @@ async fn steer_rejects_premature_final_output_and_after_turn_and_extend_budget_r
             },
         }
     );
-    assert_eq!(
-        provider_blocked.requests().len(),
-        1,
-        "AfterTurn queue must never be consumed when turn terminates Blocked"
-    );
+    assert_eq!(provider_blocked.requests().len(), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn interrupt_during_tool_execution_allows_next_turn_runtime_tools() {
+    let gated = GatedTool::new();
+    let provider = ScriptedProvider::new(vec![
+        ProviderStep::Events(vec![Ok(tool_calls_event(vec![tool_call(
+            "t1-slow",
+            "slow_tool",
+            json!({"query": "first"}),
+        )]))]),
+        ProviderStep::Events(vec![Ok(tool_calls_event(vec![tool_call(
+            "t2-echo",
+            "fast_echo",
+            json!({"query": "second"}),
+        )]))]),
+        ProviderStep::Events(vec![Ok(text_event("turn 2 tool succeeded"))]),
+    ]);
+    let runtime = Runtime::builder(session_id("interrupt-next-tool"))
+        .model_provider(Arc::new(provider), model_name())
+        .register_tool(gated.registered("slow_tool"))
+        .register_tool(EchoTool::registered("fast_echo"))
+        .build()
+        .expect("runtime builds");
+    let agent = Agent::new(runtime.clone(), AgentConfig::default());
+    let (mut stream, input, control) = start_session_waiting(&agent).await;
+
+    input.submit("start slow turn").await.expect("submit 1");
+    let turn1_done = Arc::new(Notify::new());
+    let turn2_done = Arc::new(Notify::new());
+    let (t1d, t2d) = (Arc::clone(&turn1_done), Arc::clone(&turn2_done));
+    let driver = tokio::spawn(async move {
+        let (mut saw_t2_tool, mut saw_t2_text) = (false, false);
+        let mut waiting_count = 0usize;
+        while let Some(msg) = stream.next_message().await? {
+            match msg {
+                AgentRunMessage::Event(RuntimeEvent::ToolCallFinished { result, .. })
+                    if result.call_id().as_str() == "t2-echo"
+                        && result.status() == ToolCallResultStatus::Succeeded =>
+                {
+                    saw_t2_tool = true;
+                }
+                AgentRunMessage::Event(RuntimeEvent::AssistantMessage { text, .. })
+                    if text.contains("turn 2 tool succeeded") =>
+                {
+                    saw_t2_text = true;
+                }
+                AgentRunMessage::Event(RuntimeEvent::AgentRunStateChanged {
+                    state: AgentRunState::WaitingForInput,
+                }) => {
+                    waiting_count += 1;
+                    if waiting_count == 1 {
+                        t1d.notify_one();
+                    } else if saw_t2_text {
+                        t2d.notify_one();
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok::<_, AgentError>((saw_t2_tool, saw_t2_text, stream))
+    });
+
+    await_notified(&gated.entered, "slow tool entered").await;
+    control
+        .interrupt(InterruptReason::UserCancel, None)
+        .await
+        .expect("interrupt succeeds");
+    await_notified(&turn1_done, "turn 1 settled").await;
+    assert!(runtime.pending_tool_calls().await.is_empty());
+
+    input.submit("run normal tool").await.expect("submit 2");
+    await_notified(&turn2_done, "turn 2 settled").await;
+    control.close().await.expect("close");
+    let (saw_t2_tool, saw_t2_text, mut stream) = driver.await.expect("join").expect("stream ok");
+    stream.wait_until_closed().await.expect("closed cleanly");
+    assert!(saw_t2_tool && saw_t2_text);
 }

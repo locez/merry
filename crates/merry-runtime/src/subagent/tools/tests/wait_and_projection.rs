@@ -1,12 +1,13 @@
 use super::{
-    CapturingChildFactory, GatedTextFactory, assert_no_noisy_keys, manager, outcome_json,
-    pending_call,
+    CapturingChildFactory, ChildAgentFactory, GatedStep, GatedStepProvider, ProviderChildFactory,
+    assert_no_noisy_keys, child_factory, gated_text_factory, manager, outcome_json, pending_call,
+    text_event,
 };
 use crate::subagent::tools::SUBAGENT_INVALID_ARGUMENTS_CODE;
 use crate::{
-    Agent, ChildAgentFactory, ChildAgentInput, RuntimeError, SubagentResultView,
-    SubagentStatusLabel, SubagentStatusView, SubagentTaskSpec, ToolExecutionContext,
-    ToolExecutionError, ToolExecutor, WaitSubagentsOutput, WaitSubagentsToolOutput,
+    SubagentResultView, SubagentStatusLabel, SubagentStatusView, SubagentTaskSpec,
+    ToolExecutionContext, ToolExecutionError, ToolExecutor, WaitSubagentsOutput,
+    WaitSubagentsToolOutput,
     subagent::tools::{CancelSubagentsExecutor, WaitSubagentsExecutor},
     subagent::{
         CANCEL_SUBAGENTS_TOOL_NAME, WAIT_SUBAGENTS_TOOL_NAME, completion_notification_text,
@@ -14,37 +15,40 @@ use crate::{
 };
 use merry_core::{ErrorInfo, ModelUsage, SubagentId, SubagentTaskId, ToolCallResultStatus};
 use serde_json::json;
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 #[tokio::test(flavor = "current_thread")]
 async fn wait_tool_returns_slim_status_output() {
-    let manager = manager(Arc::new(CapturingChildFactory::default()));
-    let spawn = manager
+    let mgr = manager(Arc::new(CapturingChildFactory::default()));
+    let spawn = mgr
         .spawn(
-            vec![SubagentTaskSpec::new("Stay queued for wait.", Some(2)).expect("valid task")],
+            vec![SubagentTaskSpec::new("Stay queued for wait.", Some(2)).expect("valid")],
             Some(0),
             CancellationToken::new(),
         )
         .await
-        .expect("spawn should succeed");
-    let executor = WaitSubagentsExecutor::new(manager);
-    let call = pending_call(
-        WAIT_SUBAGENTS_TOOL_NAME,
-        json!({
-            "agent_ids": [spawn.spawned[0].agent_id],
-            "timeout_secs": 0
-        }),
-    );
-
-    let outcome = executor
-        .execute(call, ToolExecutionContext::default())
+        .expect("spawn");
+    let outcome = WaitSubagentsExecutor::new(mgr)
+        .execute(
+            pending_call(
+                WAIT_SUBAGENTS_TOOL_NAME,
+                json!({ "agent_ids": [spawn.spawned[0].agent_id], "timeout_secs": 0 }),
+            ),
+            ToolExecutionContext::default(),
+        )
         .await
-        .expect("wait execution should succeed");
+        .expect("wait succeeds");
     let payload = outcome_json(&outcome);
     assert_no_noisy_keys(&payload);
-    let output: WaitSubagentsToolOutput =
-        serde_json::from_value(payload.clone()).expect("wait output is structured");
+    let output: WaitSubagentsToolOutput = serde_json::from_value(payload.clone()).expect("parses");
 
     assert_eq!(output.agents.len(), 1);
     assert_eq!(output.agents[0].status, SubagentStatusLabel::Queued);
@@ -61,29 +65,25 @@ async fn cancel_tool_returns_slim_cancelled_status_output_and_acknowledges_wait_
     let mgr = manager(Arc::new(CapturingChildFactory::default()));
     let spawn = mgr
         .spawn(
-            vec![SubagentTaskSpec::new("Cancel queued child.", Some(2)).expect("valid task")],
+            vec![SubagentTaskSpec::new("Cancel queued child.", Some(2)).expect("valid")],
             Some(0),
             CancellationToken::new(),
         )
         .await
-        .expect("spawn should succeed");
-    let cancel_executor = CancelSubagentsExecutor::new(mgr.clone());
-    let call = pending_call(
-        CANCEL_SUBAGENTS_TOOL_NAME,
-        json!({
-            "agent_ids": [spawn.spawned[0].agent_id]
-        }),
-    );
-
-    let outcome = cancel_executor
-        .execute(call, ToolExecutionContext::default())
+        .expect("spawn");
+    let outcome = CancelSubagentsExecutor::new(mgr.clone())
+        .execute(
+            pending_call(
+                CANCEL_SUBAGENTS_TOOL_NAME,
+                json!({ "agent_ids": [spawn.spawned[0].agent_id] }),
+            ),
+            ToolExecutionContext::default(),
+        )
         .await
-        .expect("cancel execution should succeed");
+        .expect("cancel succeeds");
     let payload = outcome_json(&outcome);
     assert_no_noisy_keys(&payload);
-    let output: WaitSubagentsToolOutput =
-        serde_json::from_value(payload).expect("cancel output is structured");
-
+    let output: WaitSubagentsToolOutput = serde_json::from_value(payload).expect("parses");
     assert_eq!(output.agents.len(), 1);
     assert_eq!(output.agents[0].status, SubagentStatusLabel::Cancelled);
     assert_eq!(
@@ -91,19 +91,16 @@ async fn cancel_tool_returns_slim_cancelled_status_output_and_acknowledges_wait_
         Some("subagent_cancelled")
     );
 
-    // Subsequent wait_subagents({}) must treat the cancelled child as already acknowledged.
     let wait_outcome = WaitSubagentsExecutor::new(mgr)
         .execute(
             pending_call(WAIT_SUBAGENTS_TOOL_NAME, json!({})),
             ToolExecutionContext::default(),
         )
         .await
-        .expect("wait_default after cancel succeeds");
+        .expect("wait_default succeeds");
     let wait_out: WaitSubagentsToolOutput =
-        serde_json::from_value(outcome_json(&wait_outcome)).expect("wait output parses");
-    assert!(wait_out.terminal);
-    assert!(!wait_out.timed_out);
-    assert!(wait_out.agents.is_empty());
+        serde_json::from_value(outcome_json(&wait_outcome)).expect("parses");
+    assert!(wait_out.terminal && !wait_out.timed_out && wait_out.agents.is_empty());
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -114,88 +111,75 @@ async fn provider_input_shape_errors_return_failed_outcome() {
         json!({ "agent_ids": ["agent-1"], "unexpected": true }),
         json!({ "agent_ids": ["agent-1"], "timeout_ms": 0 }),
     ] {
-        let call = pending_call(WAIT_SUBAGENTS_TOOL_NAME, args);
         let outcome = executor
-            .execute(call, ToolExecutionContext::default())
+            .execute(
+                pending_call(WAIT_SUBAGENTS_TOOL_NAME, args),
+                ToolExecutionContext::default(),
+            )
             .await
-            .expect("invalid provider-visible input should resolve as failed outcome");
-        let diagnostic = outcome
-            .diagnostic()
-            .expect("failed input should include diagnostic");
+            .expect("invalid input resolves as failed outcome");
         let payload = outcome_json(&outcome);
-
         assert_eq!(outcome.status(), ToolCallResultStatus::Failed);
-        assert_eq!(diagnostic.code(), SUBAGENT_INVALID_ARGUMENTS_CODE);
+        assert_eq!(
+            outcome.diagnostic().expect("diag").code(),
+            SUBAGENT_INVALID_ARGUMENTS_CODE
+        );
         assert_eq!(payload["tool"], WAIT_SUBAGENTS_TOOL_NAME);
     }
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn wait_tool_without_timeout_honors_cancellation() {
-    let manager = manager(Arc::new(CapturingChildFactory::default()));
-    let spawn = manager
+    let mgr = manager(Arc::new(CapturingChildFactory::default()));
+    let spawn = mgr
         .spawn(
-            vec![
-                SubagentTaskSpec::new("Stay queued until cancellation.", Some(2))
-                    .expect("valid task"),
-            ],
+            vec![SubagentTaskSpec::new("Stay queued until cancellation.", Some(2)).expect("valid")],
             Some(0),
             CancellationToken::new(),
         )
         .await
-        .expect("spawn should succeed");
-    let executor = WaitSubagentsExecutor::new(manager);
-    let call = pending_call(
-        WAIT_SUBAGENTS_TOOL_NAME,
-        json!({
-            "agent_ids": [spawn.spawned[0].agent_id],
-            "mode": "all"
-        }),
-    );
+        .expect("spawn");
     let token = CancellationToken::new();
     token.cancel();
-
-    let error = executor
-        .execute(call, ToolExecutionContext::new(token))
+    let error = WaitSubagentsExecutor::new(mgr)
+        .execute(
+            pending_call(
+                WAIT_SUBAGENTS_TOOL_NAME,
+                json!({ "agent_ids": [spawn.spawned[0].agent_id], "mode": "all" }),
+            ),
+            ToolExecutionContext::new(token),
+        )
         .await
-        .expect_err("pre-cancelled wait should not resolve");
-
+        .expect_err("pre-cancelled wait must not resolve");
     assert!(matches!(error, ToolExecutionError::Cancelled));
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn wait_tool_handles_u64_max_timeout_secs_without_instant_overflow() {
-    let release = CancellationToken::new();
-    release.cancel();
-    let mgr = manager(Arc::new(GatedTextFactory::new(
-        release,
-        vec!["immediate completion"],
-    )));
+    let release = Arc::new(Notify::new());
+    release.notify_one();
+    let mgr = manager(gated_text_factory(None, release, &["immediate completion"]));
     let spawn = mgr
         .spawn(
-            vec![SubagentTaskSpec::new("Complete immediately.", Some(2)).expect("valid task")],
+            vec![SubagentTaskSpec::new("Complete immediately.", Some(2)).expect("valid")],
             None,
             CancellationToken::new(),
         )
         .await
-        .expect("spawn succeeds");
-    let executor = WaitSubagentsExecutor::new(mgr);
-    let call = pending_call(
-        WAIT_SUBAGENTS_TOOL_NAME,
-        json!({
-            "agent_ids": [spawn.spawned[0].agent_id],
-            "timeout_secs": u64::MAX
-        }),
-    );
-
-    let outcome = executor
-        .execute(call, ToolExecutionContext::default())
+        .expect("spawn");
+    let outcome = WaitSubagentsExecutor::new(mgr)
+        .execute(
+            pending_call(
+                WAIT_SUBAGENTS_TOOL_NAME,
+                json!({ "agent_ids": [spawn.spawned[0].agent_id], "timeout_secs": u64::MAX }),
+            ),
+            ToolExecutionContext::default(),
+        )
         .await
         .expect("u64::MAX timeout_secs must not panic");
     let output: WaitSubagentsToolOutput =
-        serde_json::from_value(outcome_json(&outcome)).expect("wait output parses");
-    assert!(output.terminal);
-    assert!(!output.timed_out);
+        serde_json::from_value(outcome_json(&outcome)).expect("parses");
+    assert!(output.terminal && !output.timed_out);
     assert_eq!(
         output.agents[0].conclusion.as_deref(),
         Some("immediate completion")
@@ -204,57 +188,38 @@ async fn wait_tool_handles_u64_max_timeout_secs_without_instant_overflow() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn wait_subagents_omitted_agent_ids_covers_unacknowledged_race_empty_and_zero_timeout() {
-    struct FastAndGatedFactory {
-        release_second: CancellationToken,
-        counter: std::sync::atomic::AtomicUsize,
-    }
-
-    impl ChildAgentFactory for FastAndGatedFactory {
-        fn build_child(&self, input: ChildAgentInput) -> Result<Agent, RuntimeError> {
-            let idx = self
-                .counter
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let release = if idx == 0 {
-                let immediate = CancellationToken::new();
-                immediate.cancel();
-                immediate
-            } else {
-                self.release_second.clone()
-            };
-            let reply = if idx == 0 {
-                "fast child finished first"
-            } else {
-                "slow child finished after release"
-            };
-            GatedTextFactory::new(release, vec![reply]).build_child(input)
-        }
-    }
-
-    let release_second = CancellationToken::new();
-    let mgr = manager(Arc::new(FastAndGatedFactory {
-        release_second: release_second.clone(),
-        counter: std::sync::atomic::AtomicUsize::new(0),
+    let release_second = Arc::new(Notify::new());
+    let counter = AtomicUsize::new(0);
+    let rel2 = Arc::clone(&release_second);
+    let mgr = manager(child_factory(move |input| {
+        let step = if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+            GatedStep::Events(vec![Ok(text_event("fast child finished first"))])
+        } else {
+            GatedStep::Gated {
+                entered: None,
+                release: Arc::clone(&rel2),
+                events: vec![Ok(text_event("slow child finished after release"))],
+            }
+        };
+        ProviderChildFactory::new(Arc::new(GatedStepProvider::new(vec![step]))).build_child(input)
     }));
     let wait_executor = WaitSubagentsExecutor::new(mgr.clone());
 
-    // Scenario B (empty manager): omitted agent_ids cleanly returns terminal=true, agents=[].
-    let empty_outcome = wait_executor
-        .execute(
-            pending_call(WAIT_SUBAGENTS_TOOL_NAME, json!({})),
-            ToolExecutionContext::default(),
-        )
-        .await
-        .expect("wait on empty manager should succeed");
-    let empty_raw = outcome_json(&empty_outcome);
+    // Scenario B (empty manager): omitted agent_ids returns terminal=true, agents=[].
+    let empty_raw = outcome_json(
+        &wait_executor
+            .execute(
+                pending_call(WAIT_SUBAGENTS_TOOL_NAME, json!({})),
+                ToolExecutionContext::default(),
+            )
+            .await
+            .expect("empty wait succeeds"),
+    );
     assert_no_noisy_keys(&empty_raw);
     assert!(empty_raw.get("pending_agent_ids").is_none());
-    let empty_out: WaitSubagentsToolOutput =
-        serde_json::from_value(empty_raw).expect("empty wait parses");
-    assert!(empty_out.terminal);
-    assert!(!empty_out.timed_out);
-    assert!(empty_out.agents.is_empty());
+    let empty_out: WaitSubagentsToolOutput = serde_json::from_value(empty_raw).expect("parses");
+    assert!(empty_out.terminal && !empty_out.timed_out && empty_out.agents.is_empty());
 
-    // Spawn two children: child 1 completes immediately (unacknowledged), child 2 stays running.
     let spawn = mgr
         .spawn(
             vec![
@@ -265,11 +230,12 @@ async fn wait_subagents_omitted_agent_ids_covers_unacknowledged_race_empty_and_z
             CancellationToken::new(),
         )
         .await
-        .expect("spawn succeeds");
-    let fast_id = spawn.spawned[0].agent_id.clone();
-    let slow_id = spawn.spawned[1].agent_id.clone();
+        .expect("spawn");
+    let (fast_id, slow_id) = (
+        spawn.spawned[0].agent_id.clone(),
+        spawn.spawned[1].agent_id.clone(),
+    );
 
-    // Wait until child 1 reaches Completed without calling mgr.wait() (keeps it unacknowledged).
     let notify = mgr.completion_notify();
     loop {
         let waiter = notify.notified();
@@ -285,25 +251,24 @@ async fn wait_subagents_omitted_agent_ids_covers_unacknowledged_race_empty_and_z
 
     // Scenario A: wait_subagents({}) captures BOTH unacknowledged fast child and running slow child.
     let release_task = tokio::spawn({
-        let release = release_second.clone();
+        let release = Arc::clone(&release_second);
         async move {
             tokio::task::yield_now().await;
-            release.cancel();
+            release.notify_one();
         }
     });
-    let all_outcome = wait_executor
-        .execute(
-            pending_call(WAIT_SUBAGENTS_TOOL_NAME, json!({})),
-            ToolExecutionContext::default(),
-        )
-        .await
-        .expect("wait_default succeeds");
+    let all_out: WaitSubagentsToolOutput = serde_json::from_value(outcome_json(
+        &wait_executor
+            .execute(
+                pending_call(WAIT_SUBAGENTS_TOOL_NAME, json!({})),
+                ToolExecutionContext::default(),
+            )
+            .await
+            .expect("wait_default succeeds"),
+    ))
+    .expect("parses");
     release_task.await.expect("release task");
-    let all_out: WaitSubagentsToolOutput =
-        serde_json::from_value(outcome_json(&all_outcome)).expect("wait_default parses");
-    assert!(all_out.terminal);
-    assert!(!all_out.timed_out);
-    assert_eq!(all_out.agents.len(), 2);
+    assert!(all_out.terminal && !all_out.timed_out && all_out.agents.len() == 2);
     assert_eq!(all_out.agents[0].agent_id, fast_id);
     assert_eq!(
         all_out.agents[0].conclusion.as_deref(),
@@ -315,26 +280,26 @@ async fn wait_subagents_omitted_agent_ids_covers_unacknowledged_race_empty_and_z
         Some("slow child finished after release")
     );
 
-    // Scenario B (all terminal & acknowledged): wait_subagents({}) returns empty terminal snapshot.
-    let acked_outcome = wait_executor
-        .execute(
-            pending_call(WAIT_SUBAGENTS_TOOL_NAME, json!({})),
-            ToolExecutionContext::default(),
-        )
-        .await
-        .expect("wait_default after acknowledgement succeeds");
-    let acked_out: WaitSubagentsToolOutput =
-        serde_json::from_value(outcome_json(&acked_outcome)).expect("acked wait parses");
-    assert!(acked_out.terminal);
-    assert!(!acked_out.timed_out);
-    assert!(acked_out.agents.is_empty());
+    // Scenario B (all acknowledged): wait_subagents({}) returns empty terminal snapshot.
+    let acked_out: WaitSubagentsToolOutput = serde_json::from_value(outcome_json(
+        &wait_executor
+            .execute(
+                pending_call(WAIT_SUBAGENTS_TOOL_NAME, json!({})),
+                ToolExecutionContext::default(),
+            )
+            .await
+            .expect("acked wait succeeds"),
+    ))
+    .expect("parses");
+    assert!(acked_out.terminal && !acked_out.timed_out && acked_out.agents.is_empty());
 
     // Scenario C: timeout_secs=0 returns immediate non-terminal snapshot for active child.
-    let release_third = CancellationToken::new();
-    let mgr_c = manager(Arc::new(GatedTextFactory::new(
-        release_third.clone(),
-        vec!["third"],
-    )));
+    let release_third = Arc::new(Notify::new());
+    let mgr_c = manager(gated_text_factory(
+        None,
+        Arc::clone(&release_third),
+        &["third"],
+    ));
     let spawn_c = mgr_c
         .spawn(
             vec![SubagentTaskSpec::new("Stay running", Some(4)).expect("valid")],
@@ -342,23 +307,23 @@ async fn wait_subagents_omitted_agent_ids_covers_unacknowledged_race_empty_and_z
             CancellationToken::new(),
         )
         .await
-        .expect("spawn succeeds");
-    let snap_outcome = WaitSubagentsExecutor::new(mgr_c.clone())
-        .execute(
-            pending_call(WAIT_SUBAGENTS_TOOL_NAME, json!({ "timeout_secs": 0 })),
-            ToolExecutionContext::default(),
-        )
-        .await
-        .expect("zero-timeout snapshot succeeds");
-    let snap_out: WaitSubagentsToolOutput =
-        serde_json::from_value(outcome_json(&snap_outcome)).expect("snapshot parses");
-    assert!(!snap_out.terminal);
-    assert!(snap_out.timed_out);
+        .expect("spawn");
+    let snap_out: WaitSubagentsToolOutput = serde_json::from_value(outcome_json(
+        &WaitSubagentsExecutor::new(mgr_c.clone())
+            .execute(
+                pending_call(WAIT_SUBAGENTS_TOOL_NAME, json!({ "timeout_secs": 0 })),
+                ToolExecutionContext::default(),
+            )
+            .await
+            .expect("zero-timeout snapshot succeeds"),
+    ))
+    .expect("parses");
+    assert!(!snap_out.terminal && snap_out.timed_out);
     assert_eq!(
         snap_out.pending_agent_ids,
         vec![spawn_c.spawned[0].agent_id.clone()]
     );
-    release_third.cancel();
+    release_third.notify_one();
     mgr_c.shutdown().await;
 }
 
@@ -377,9 +342,7 @@ fn slim_projection_and_completion_notification_omit_noisy_fields_and_preserve_si
         }),
         output_paths: vec!["legacy/out.md".to_owned()],
         changed_paths: vec!["src/lib.rs".to_owned()],
-        diagnostics: Some(
-            ErrorInfo::new("ignored_on_completed", "should not leak").expect("valid"),
-        ),
+        diagnostics: Some(ErrorInfo::new("ignored_on_completed", "should not leak").expect("v")),
         turns_used: 7,
         tool_calls: 12,
         elapsed_ms: 4321,
@@ -414,7 +377,7 @@ fn slim_projection_and_completion_notification_omit_noisy_fields_and_preserve_si
         completed.clone(),
         blocked.clone(),
     ]));
-    let serialized = serde_json::to_value(&wait_tool).expect("tool output serializes");
+    let serialized = serde_json::to_value(&wait_tool).expect("serializes");
     assert_no_noisy_keys(&serialized);
     assert!(serialized.get("pending_agent_ids").is_none());
 
@@ -452,7 +415,7 @@ fn slim_projection_and_completion_notification_omit_noisy_fields_and_preserve_si
     ] {
         assert!(
             !notification.contains(forbidden),
-            "notification must not contain {forbidden:?}:\n{notification}"
+            "unexpected {forbidden:?}:\n{notification}"
         );
     }
     assert!(notification.contains(

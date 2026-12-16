@@ -1,13 +1,16 @@
 mod unified_agent {
-    mod entrypoints;
-    mod regressions_hooks_and_clock;
-    mod regressions_lifecycle;
-    mod regressions_r2;
-    mod regressions_slice3b;
-    mod regressions_slice3b_r2;
-    mod regressions_slice3b_r3;
+    mod bridge_and_failures;
+    mod budgets;
+    mod entrypoints_and_lifecycle;
+    mod hooks;
+    mod input_queue_and_settings;
+    mod session_lifecycle;
     mod steering_and_interrupt;
-    mod subagent_cutover;
+    mod subagent_lifecycle;
+    mod subagent_messaging;
+    mod subagent_support;
+    mod subagent_wakeups;
     mod support;
-    mod wait_clock_and_budgets;
+    mod support_stubs;
+    mod wait_clock;
 }

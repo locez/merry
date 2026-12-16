@@ -1,7 +1,12 @@
+pub(crate) use crate::unified_agent::support_stubs::{
+    BarrierTool, DelayedPermissionSource, DelayedTool, EchoTool, FailingInfraTool,
+    FakeApplyPatchTool, GatedTool, StreamingChunkProcessRunner, StuckBeforeModelHook,
+    run_process_tool,
+};
 use futures_util::stream;
 use merry_core::{
-    ModelUsage, PendingToolCall, ProviderName, RuntimeEvent, SessionId, ToolInputSchema, ToolName,
-    ToolOutputStream, ToolSpec,
+    AgentRunState, ModelUsage, ProviderName, RuntimeEvent, SessionId, ToolCallId, ToolInputSchema,
+    ToolName, ToolOutput, ToolSpec,
 };
 use merry_llm::{
     FinishReason, ModelCapabilities, ModelError, ModelEvent, ModelEventStream, ModelMessageRole,
@@ -9,26 +14,39 @@ use merry_llm::{
     ModelRetryPolicy, ModelStreamContext, ModelToolCall, ModelToolCallId, ToolArguments,
 };
 use merry_runtime::{
-    AcceptedLocalWorkspaceProcessAdmission, Agent, AgentLoopStatus, FinalOutputContract,
-    PermissionAdmissionContext, PermissionAdmissionDecision, PermissionAdmissionError,
-    PermissionAdmissionFuture, PermissionAdmissionSource, PermissionRequest, PermissionReviewMode,
-    ProcessActionIntent, ProcessExitStatus, ProcessRunner, ProcessRunnerContext,
-    ProcessRunnerFuture, ProcessRunnerOutput, RegisteredTool, Runtime, StepContext, StepInput,
-    ToolExecutionContext, ToolExecutionError, ToolExecutionOutcome, ToolExecutor,
-    ToolExecutorFuture, TurnRequest, process_command_tool,
+    AcceptedLocalWorkspaceProcessAdmission, Agent, AgentConfig, AgentControl, AgentError,
+    AgentEventStream, AgentInput, AgentLoopStatus, AgentModelSelection, AgentRunMessage,
+    AgentSettingsUpdate, AgentTurnResult, CitationCompactionPolicy, CompactionConfig,
+    FinalOutputContract, PermissionAdmissionSource, PermissionReviewMode, Runtime,
+    RuntimeHookHandler, RuntimeModelRole, StepContext, StepInput, TurnBudget, TurnRequest,
 };
 use schemars::Schema;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
-    sync::{
-        Arc, Mutex, OnceLock,
-        atomic::{AtomicUsize, Ordering},
-    },
+    num::NonZeroU64,
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
-use tokio::sync::{Barrier, Notify};
+use tokio::{sync::Notify, time::timeout};
 use tokio_util::sync::CancellationToken;
+
+pub(crate) const VALID_COMPACTION_JSON: &str = r#"{
+  "confirmed_decisions": [],
+  "rejected_approaches": [],
+  "constraints_preferences_boundaries": [],
+  "corrected_misunderstandings": [],
+  "durable_conclusions": [
+    {"id": "c1", "text": "Compacted history summary.", "refs": ["h0", "h1"]}
+  ],
+  "open_questions": [],
+  "current_progress_and_next_steps": [],
+  "exact_details": [],
+  "handoffs": []
+}"#;
+
+pub(crate) const VALID_APPROVE_REVIEW_JSON: &str = r#"{"schema_version":"permission_review.v1","decision":"approve","risk":"low","user_authorization":"high","rationale":"Explicitly authorized by test."}"#;
 
 pub(crate) fn session_id(label: &str) -> SessionId {
     SessionId::new(label).expect("valid session id")
@@ -86,7 +104,6 @@ pub(crate) enum ProviderStep {
         delay: Duration,
         events: Vec<Result<ModelEvent, ModelError>>,
     },
-    /// Emits `Started`, then waits for `release` (or cancel) before returning `events`.
     Gated {
         started: Arc<Notify>,
         release: Arc<Notify>,
@@ -106,6 +123,33 @@ impl ScriptedProvider {
             requests: Arc::new(Mutex::new(Vec::new())),
             steps: Arc::new(Mutex::new(steps.into())),
         }
+    }
+
+    pub(crate) fn text_steps(texts: &[&str]) -> Self {
+        Self::new(
+            texts
+                .iter()
+                .map(|t| ProviderStep::Events(vec![Ok(text_event(t))]))
+                .collect(),
+        )
+    }
+
+    pub(crate) fn gated_first(
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+        first: &str,
+        rest: &[&str],
+    ) -> Self {
+        let mut steps = vec![ProviderStep::Gated {
+            started,
+            release,
+            events: vec![Ok(text_event(first))],
+        }];
+        steps.extend(
+            rest.iter()
+                .map(|t| ProviderStep::Events(vec![Ok(text_event(t))])),
+        );
+        Self::new(steps)
     }
 
     pub(crate) fn requests(&self) -> Vec<ModelRequest> {
@@ -138,22 +182,18 @@ impl ModelProvider for ScriptedProvider {
                 .lock()
                 .expect("steps lock")
                 .pop_front()
-                .unwrap_or_else(|| ProviderStep::Events(vec![Ok(text_event("fallback"))]));
+                .unwrap_or_else(|| ProviderStep::Events(vec![Ok(text_event("done"))]));
             match step {
                 ProviderStep::Events(events) => {
                     Ok(Box::pin(stream::iter(events)) as ModelEventStream)
                 }
                 ProviderStep::SetupError(err) => Err(err),
-                ProviderStep::DelayedEvents { delay, events } => {
-                    tokio::select! {
-                        () = context.cancellation_token().cancelled() => {
-                            Err(ModelError::Cancelled)
-                        }
-                        () = tokio::time::sleep(delay) => {
-                            Ok(Box::pin(stream::iter(events)) as ModelEventStream)
-                        }
+                ProviderStep::DelayedEvents { delay, events } => tokio::select! {
+                    () = context.cancellation_token().cancelled() => Err(ModelError::Cancelled),
+                    () = tokio::time::sleep(delay) => {
+                        Ok(Box::pin(stream::iter(events)) as ModelEventStream)
                     }
-                }
+                },
                 ProviderStep::Gated {
                     started,
                     release,
@@ -161,9 +201,7 @@ impl ModelProvider for ScriptedProvider {
                 } => {
                     started.notify_one();
                     tokio::select! {
-                        () = context.cancellation_token().cancelled() => {
-                            Err(ModelError::Cancelled)
-                        }
+                        () = context.cancellation_token().cancelled() => Err(ModelError::Cancelled),
                         () = release.notified() => {
                             Ok(Box::pin(stream::iter(events)) as ModelEventStream)
                         }
@@ -192,12 +230,7 @@ pub(crate) fn query_tool_spec(name: &str) -> ToolSpec {
 pub(crate) fn summary_contract() -> FinalOutputContract {
     let schema = Schema::try_from(json!({
         "type": "object",
-        "properties": {
-            "summary": {
-                "type": "string",
-                "description": "Short final summary."
-            }
-        },
+        "properties": { "summary": { "type": "string", "description": "Short final summary." } },
         "required": ["summary"],
         "additionalProperties": false
     }))
@@ -206,115 +239,87 @@ pub(crate) fn summary_contract() -> FinalOutputContract {
         .expect("valid contract")
 }
 
-/// Parallel-safe tool requiring `count` concurrent callers to arrive at a barrier.
-pub(crate) struct BarrierTool {
-    barrier: Arc<Barrier>,
+pub(crate) fn simple_agent(id: &str, provider: ScriptedProvider) -> Agent {
+    let runtime = Runtime::builder(session_id(id))
+        .model_provider(Arc::new(provider), model_name())
+        .build()
+        .expect("runtime builds");
+    Agent::new(runtime, AgentConfig::default())
 }
 
-impl BarrierTool {
-    pub(crate) fn registered(name: &str, count: usize) -> RegisteredTool {
-        RegisteredTool::read_only(
-            query_tool_spec(name),
-            Arc::new(Self {
-                barrier: Arc::new(Barrier::new(count)),
-            }),
-        )
-        .with_parallel_safe_execution()
-    }
+pub(crate) fn turn_req(text: &str) -> TurnRequest {
+    TurnRequest::new(
+        StepInput::user_text(text).expect("valid user text"),
+        StepContext::new(CancellationToken::new()),
+    )
 }
 
-impl ToolExecutor for BarrierTool {
-    fn execute<'a>(
-        &'a self,
-        call: PendingToolCall,
-        _context: ToolExecutionContext,
-    ) -> ToolExecutorFuture<'a> {
-        Box::pin(async move {
-            self.barrier.wait().await;
-            Ok(ToolExecutionOutcome::succeeded_text(format!(
-                "parallel-ok:{}",
-                call.id()
-            )))
-        })
-    }
+pub(crate) async fn run_text_turn(
+    agent: &Agent,
+    text: &str,
+) -> Result<AgentTurnResult, AgentError> {
+    agent.run_turn(turn_req(text)).await
 }
 
-/// Tool that signals `entered` and waits until `release` or cancellation (ignores `steer_notify`).
-#[derive(Clone)]
-pub(crate) struct GatedTool {
-    pub(crate) entered: Arc<Notify>,
-    pub(crate) release: Arc<Notify>,
+pub(crate) async fn run_budgeted_turn(
+    agent: &Agent,
+    text: &str,
+    budget: TurnBudget,
+) -> Result<AgentTurnResult, AgentError> {
+    agent.run_turn(turn_req(text).with_budget(budget)).await
 }
 
-impl GatedTool {
-    pub(crate) fn new() -> Self {
-        Self {
-            entered: Arc::new(Notify::new()),
-            release: Arc::new(Notify::new()),
+pub(crate) async fn await_notified(notify: &Notify, label: &str) {
+    timeout(Duration::from_secs(2), notify.notified())
+        .await
+        .expect(label);
+}
+
+pub(crate) async fn start_session_waiting(
+    agent: &Agent,
+) -> (AgentEventStream, AgentInput, AgentControl) {
+    let (mut stream, input, control) = agent
+        .start_session(StepContext::new(CancellationToken::new()))
+        .expect("session starts")
+        .split();
+    let first = stream
+        .next_event()
+        .await
+        .expect("stream error")
+        .expect("waiting event");
+    assert!(matches!(
+        first,
+        RuntimeEvent::AgentRunStateChanged {
+            state: AgentRunState::WaitingForInput
+        }
+    ));
+    (stream, input, control)
+}
+
+pub(crate) async fn drain_until_waiting(stream: &mut AgentEventStream) {
+    while let Some(msg) = timeout(Duration::from_secs(2), stream.next_message())
+        .await
+        .expect("timed out waiting for WaitingForInput")
+        .expect("session stream error")
+    {
+        if matches!(
+            msg,
+            AgentRunMessage::Event(RuntimeEvent::AgentRunStateChanged {
+                state: AgentRunState::WaitingForInput
+            })
+        ) {
+            return;
         }
     }
-
-    pub(crate) fn registered(&self, name: &str) -> RegisteredTool {
-        RegisteredTool::read_only(query_tool_spec(name), Arc::new(self.clone()))
-    }
+    panic!("session stream closed before WaitingForInput");
 }
 
-impl ToolExecutor for GatedTool {
-    fn execute<'a>(
-        &'a self,
-        call: PendingToolCall,
-        context: ToolExecutionContext,
-    ) -> ToolExecutorFuture<'a> {
-        Box::pin(async move {
-            self.entered.notify_one();
-            tokio::select! {
-                () = context.cancellation_token().cancelled() => Err(ToolExecutionError::Cancelled),
-                () = self.release.notified() => {
-                    Ok(ToolExecutionOutcome::succeeded_text(format!("completed:{}", call.id())))
-                }
-            }
-        })
-    }
-}
-
-pub(crate) fn run_process_tool() -> RegisteredTool {
-    process_command_tool(
-        ToolName::new("run_process").expect("valid tool name"),
-        "Execute a test process",
-    )
-    .expect("process tool builds")
-}
-
-/// Fake `ProcessRunner` emitting live stdout chunks via `output_sink` to prove `ToolCallOutputDelta`.
-pub(crate) struct StreamingChunkProcessRunner {
-    pub(crate) chunks: Vec<&'static str>,
-}
-
-impl ProcessRunner for StreamingChunkProcessRunner {
-    fn run<'a>(
-        &'a self,
-        intent: ProcessActionIntent,
-        context: ProcessRunnerContext,
-    ) -> ProcessRunnerFuture<'a> {
-        Box::pin(async move {
-            let mut stdout = String::new();
-            for chunk in &self.chunks {
-                stdout.push_str(chunk);
-                if let Some(sink) = context.output_sink() {
-                    sink.emit(ToolOutputStream::Stdout, chunk.as_bytes());
-                }
-            }
-            Ok(ProcessRunnerOutput::new(
-                &intent,
-                ProcessExitStatus::Exited(0),
-                stdout,
-                false,
-                String::new(),
-                false,
-            )
-            .expect("valid process output"))
-        })
-    }
+pub(crate) async fn close_session(stream: &mut AgentEventStream, control: &AgentControl) {
+    control.close().await.expect("session closes");
+    stream
+        .wait_until_closed()
+        .await
+        .expect("stream closes cleanly");
 }
 
 pub(crate) fn extract_user_texts(request: &ModelRequest) -> Vec<String> {
@@ -326,28 +331,26 @@ pub(crate) fn extract_user_texts(request: &ModelRequest) -> Vec<String> {
         .collect()
 }
 
-pub(crate) fn has_state(events: &[RuntimeEvent], expected: merry_core::AgentRunState) -> bool {
-    events.iter().any(|event| {
+pub(crate) fn has_state(events: &[RuntimeEvent], expected: AgentRunState) -> bool {
+    events.iter().any(|e| {
         matches!(
-            event,
+            e,
             RuntimeEvent::AgentRunStateChanged { state } if *state == expected
         )
     })
 }
 
-pub(crate) const VALID_COMPACTION_JSON: &str = r#"{
-  "confirmed_decisions": [],
-  "rejected_approaches": [],
-  "constraints_preferences_boundaries": [],
-  "corrected_misunderstandings": [],
-  "durable_conclusions": [
-    {"id": "c1", "text": "Compacted history summary.", "refs": ["h0", "h1"]}
-  ],
-  "open_questions": [],
-  "current_progress_and_next_steps": [],
-  "exact_details": [],
-  "handoffs": []
-}"#;
+pub(crate) async fn read_tool_json<T: DeserializeOwned>(runtime: &Runtime, call_id: &str) -> T {
+    let raw = runtime
+        .read_tool_output(&ToolCallId::new(call_id).expect("id"))
+        .await
+        .expect("read tool output")
+        .expect("tool output recorded");
+    let json_str = match raw {
+        ToolOutput::Json { json } | ToolOutput::Text { text: json } => json,
+    };
+    serde_json::from_str(&json_str).expect("valid tool json")
+}
 
 pub(crate) fn retry_policy_20s() -> ModelRetryPolicy {
     ModelRetryPolicy::new(
@@ -366,14 +369,10 @@ pub(crate) async fn seed_compaction_ballast(agent: &Agent) {
         format!("Old ballast.\n{}", "ballast ".repeat(24_000)),
         format!("Tail ballast.\n{}", "tail ".repeat(6_400)),
     ] {
-        let r = agent
-            .run_turn(TurnRequest::new(
-                StepInput::user_text(&seed).expect("seed"),
-                StepContext::new(CancellationToken::new()),
-            ))
-            .await
-            .expect("seed turn");
-        assert_eq!(r.status(), &AgentLoopStatus::Completed);
+        assert_eq!(
+            run_text_turn(agent, &seed).await.expect("seed").status(),
+            &AgentLoopStatus::Completed
+        );
     }
 }
 
@@ -399,78 +398,46 @@ pub(crate) fn build_permission_review_runtime(
     builder.build().expect("permission runtime builds")
 }
 
-/// Tool that sleeps for `delay` (cancelling cooperatively on `cancellation_token`).
-pub(crate) struct DelayedTool {
-    pub(crate) delay: Duration,
-}
-
-impl ToolExecutor for DelayedTool {
-    fn execute<'a>(
-        &'a self,
-        call: PendingToolCall,
-        context: ToolExecutionContext,
-    ) -> ToolExecutorFuture<'a> {
-        let delay = self.delay;
-        Box::pin(async move {
-            tokio::select! {
-                () = context.cancellation_token().cancelled() => Err(ToolExecutionError::Cancelled),
-                () = tokio::time::sleep(delay) => {
-                    Ok(ToolExecutionOutcome::succeeded_text(format!("done:{}", call.id())))
-                }
+pub(crate) async fn build_role_429_agent(
+    id: &str,
+    role: RuntimeModelRole,
+    primary: ScriptedProvider,
+    role_provider: ScriptedProvider,
+    enable_auto_compact: bool,
+    hook: Option<Arc<dyn RuntimeHookHandler>>,
+) -> Agent {
+    let runtime = match role {
+        RuntimeModelRole::ApprovalReview => {
+            build_permission_review_runtime(id, primary, PermissionReviewMode::Required, None)
+        }
+        RuntimeModelRole::ContextCompaction => {
+            let mut b = Runtime::builder(session_id(id))
+                .model_provider(Arc::new(primary), model_name())
+                .context_window_tokens(NonZeroU64::new(64_000).expect("window"))
+                .automatic_compaction(CompactionConfig::disabled());
+            if let Some(h) = hook {
+                b = b.hooks(h);
             }
-        })
-    }
-}
-
-/// Host permission source that approves after `delay` and counts review calls.
-pub(crate) struct DelayedPermissionSource {
-    delay: Duration,
-    calls: Arc<AtomicUsize>,
-}
-
-impl DelayedPermissionSource {
-    pub(crate) fn new(delay: Duration) -> Self {
-        Self {
-            delay,
-            calls: Arc::new(AtomicUsize::new(0)),
+            b.build().expect("compaction runtime builds")
+        }
+        _ => panic!("unsupported test role"),
+    };
+    let agent = Agent::new(runtime, AgentConfig::default());
+    let mut update = AgentSettingsUpdate::default().with_role_model(
+        role,
+        Some(AgentModelSelection::new(
+            Arc::new(role_provider),
+            model_name(),
+            retry_policy_20s(),
+        )),
+    );
+    if role == RuntimeModelRole::ContextCompaction {
+        seed_compaction_ballast(&agent).await;
+        if enable_auto_compact {
+            let policy = CitationCompactionPolicy::new(None, None, 1).expect("policy");
+            update = update.with_automatic_compaction(CompactionConfig::enabled(policy));
         }
     }
-
-    pub(crate) fn calls(&self) -> usize {
-        self.calls.load(Ordering::SeqCst)
-    }
-}
-
-impl PermissionAdmissionSource for DelayedPermissionSource {
-    fn review<'a>(
-        &'a self,
-        _request: PermissionRequest,
-        context: PermissionAdmissionContext,
-    ) -> PermissionAdmissionFuture<'a> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        let delay = self.delay;
-        Box::pin(async move {
-            tokio::select! {
-                () = context.cancellation_token().cancelled() => {
-                    Err(PermissionAdmissionError::Cancelled)
-                }
-                () = tokio::time::sleep(delay) => {
-                    Ok(PermissionAdmissionDecision::approved("host approved after wait"))
-                }
-            }
-        })
-    }
-}
-
-/// Tool that always returns an infrastructure error (`AbortOnInfrastructure` tests).
-pub(crate) struct FailingInfraTool;
-
-impl ToolExecutor for FailingInfraTool {
-    fn execute<'a>(
-        &'a self,
-        _call: PendingToolCall,
-        _context: ToolExecutionContext,
-    ) -> ToolExecutorFuture<'a> {
-        Box::pin(async { Err(ToolExecutionError::infrastructure("backend down")) })
-    }
+    agent.apply_settings(update).await.expect("apply settings");
+    agent
 }

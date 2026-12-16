@@ -723,27 +723,44 @@ async fn force_compact_emits_compaction_events_in_order() {
     compactor_started_rx
         .await
         .expect("compactor request started");
-    let first_event = loop {
+    let mut live_events = Vec::new();
+    loop {
         let ev = next_agent_run_event(&mut run).await;
-        if !matches!(ev, RuntimeEvent::AgentRunStateChanged { .. }) {
-            break ev;
+        let is_started = matches!(ev, RuntimeEvent::CompactionStarted { .. });
+        live_events.push(ev);
+        if is_started {
+            break;
         }
-    };
-    assert!(
-        matches!(first_event, RuntimeEvent::CompactionStarted { .. }),
-        "expected live CompactionStarted while compactor is gated, got: {first_event:?}"
-    );
+        assert!(
+            matches!(
+                live_events.last(),
+                Some(RuntimeEvent::AgentRunStateChanged { .. })
+            ),
+            "expected live CompactionStarted while compactor is gated, got: {:?}",
+            live_events.last()
+        );
+    }
 
     // Release compactor and collect remaining live events + final result.
     compactor_release_tx
         .send(())
         .expect("release gated compactor");
-    let mut live_events = vec![first_event];
     live_events.extend(drain_agent_run_events(&mut run).await);
     let stream_res = run.result().await.expect("stream force_compact succeeds");
     assert_eq!(stream_res.status(), &AgentLoopStatus::Completed);
     assert_journal_compaction_before_step(stream_res.events());
 
+    let live_running = live_events
+        .iter()
+        .position(|ev| {
+            matches!(
+                ev,
+                RuntimeEvent::AgentRunStateChanged {
+                    state: merry_core::AgentRunState::RunningModel
+                }
+            )
+        })
+        .expect("live RunningModel");
     let live_started = live_events
         .iter()
         .position(|ev| matches!(ev, RuntimeEvent::CompactionStarted { .. }))
@@ -763,7 +780,9 @@ async fn force_compact_emits_compaction_events_in_order() {
         .iter()
         .position(|ev| matches!(ev, RuntimeEvent::StepStarted { .. }))
         .expect("live StepStarted");
-    assert!(live_started < live_completed && live_completed < live_step);
+    assert!(
+        live_running < live_started && live_started < live_completed && live_completed < live_step
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]

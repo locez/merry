@@ -1,43 +1,25 @@
 use super::*;
+use crate::permission_prompt::PermissionOptionAction;
+use merry::events::{PendingToolCall, ToolCallArguments, ToolCallId, ToolName};
+use merry::permissions::{
+    ApprovalScope, CapabilityPolicy, PermissionAdmissionContext, PermissionAdmissionDecision,
+    PermissionAdmissionSource, parse_permission_request,
+};
+use tokio_util::sync::CancellationToken;
 
-#[tokio::test]
-async fn allow_workspace_persists_to_state_dir_with_0600_hot_reloads_and_deletes_cleanly() {
-    use crate::permission_prompt::PermissionOptionAction;
-    use crate::workspace_permissions::WorkspacePathAccess;
-    use merry::events::{PendingToolCall, ToolCallArguments, ToolCallId, ToolName};
-    use merry::permissions::{
-        ApprovalScope, CapabilityPolicy, PermissionAdmissionContext, PermissionAdmissionDecision,
-        PermissionAdmissionSource, parse_permission_request,
-    };
-    use tokio_util::sync::CancellationToken;
-
-    let fixture = tempfile::tempdir().expect("fixture tempdir");
-    let workspace = fixture.path().join("workspace");
-    let state_dir = fixture.path().join("state");
-    let external = fixture.path().join("external");
-    std::fs::create_dir_all(&workspace).expect("workspace dir");
-    std::fs::create_dir_all(&state_dir).expect("state dir");
-    std::fs::create_dir_all(&external).expect("external dir");
-    let external_file = external.join("shared.txt");
-    std::fs::write(&external_file, "hello\n").expect("seed external");
-
-    let provider = Arc::new(crate::testing::ScriptedProvider::new(Vec::new()));
-    let mut session = test_tui_runtime_session(
-        &workspace,
-        &state_dir,
-        "workspace-persist-tui-session",
-        provider,
-    )
-    .await;
-
+async fn submit_and_resolve_permission_review(
+    session: &mut TuiRuntimeSession,
+    call_id: &str,
+    requested: serde_json::Value,
+    action: PermissionOptionAction,
+    note: Option<&str>,
+    expected_allows_workspace: bool,
+) -> PermissionAdmissionDecision {
     let request = parse_permission_request(&PendingToolCall::new(
-        ToolCallId::new("call-ws-persist").expect("call id"),
+        ToolCallId::new(call_id).expect("call id"),
         ToolName::new("request_permissions").expect("tool name"),
         ToolCallArguments::try_from(serde_json::json!({
-            "requested": {
-                "network": true,
-                "paths": [{ "path": external_file.display().to_string(), "access": "ro" }]
-            },
+            "requested": requested,
             "for_action": { "command": "curl https://docs.rs", "cwd": "." }
         }))
         .expect("valid args"),
@@ -62,27 +44,60 @@ async fn allow_workspace_persists_to_state_dir_with_0600_hot_reloads_and_deletes
     let view = session
         .enqueue_permission_review(review_request)
         .expect("review overlay view");
-    assert!(view.allows_workspace_persistence);
+    assert_eq!(view.allows_workspace_persistence, expected_allows_workspace);
 
     let outcome = session
-        .resolve_permission_review(
-            &view.approval_id,
-            PermissionOptionAction::AllowWorkspace,
-            Some("Allow docs lookup for this repo".to_owned()),
-        )
+        .resolve_permission_review(&view.approval_id, action, note.map(str::to_owned))
         .await
-        .expect("resolve allow workspace");
+        .expect("resolve permission review");
     assert!(
         outcome.warning.is_none(),
         "unexpected warning: {:?}",
         outcome.warning
     );
 
-    // Settled decision uses Once (no duplicate session grant) and clears note from session guidance.
-    match review_task
+    review_task
         .await
         .expect("join review")
         .expect("review resolved")
+}
+
+#[tokio::test]
+async fn allow_workspace_persists_to_state_dir_with_0600_hot_reloads_and_deletes_cleanly() {
+    use crate::workspace_permissions::WorkspacePathAccess;
+
+    let fixture = tempfile::tempdir().expect("fixture tempdir");
+    let workspace = fixture.path().join("workspace");
+    let state_dir = fixture.path().join("state");
+    let external = fixture.path().join("external");
+    std::fs::create_dir_all(&workspace).expect("workspace dir");
+    std::fs::create_dir_all(&state_dir).expect("state dir");
+    std::fs::create_dir_all(&external).expect("external dir");
+    let external_file = external.join("shared.txt");
+    std::fs::write(&external_file, "hello\n").expect("seed external");
+
+    let provider = Arc::new(crate::testing::ScriptedProvider::new(Vec::new()));
+    let mut session = test_tui_runtime_session(
+        &workspace,
+        &state_dir,
+        "workspace-persist-tui-session",
+        provider,
+    )
+    .await;
+
+    // Settled decision uses Once (no duplicate session grant) and clears note from session guidance.
+    match submit_and_resolve_permission_review(
+        &mut session,
+        "call-ws-persist",
+        serde_json::json!({
+            "network": true,
+            "paths": [{ "path": external_file.display().to_string(), "access": "ro" }]
+        }),
+        PermissionOptionAction::AllowWorkspace,
+        Some("Allow docs lookup for this repo"),
+        true,
+    )
+    .await
     {
         PermissionAdmissionDecision::Approved(review) => {
             assert_eq!(review.approval_scope(), ApprovalScope::Once);
@@ -151,47 +166,15 @@ async fn allow_workspace_persists_to_state_dir_with_0600_hot_reloads_and_deletes
             .permission_review_presentation()
             .can_persist_workspace
     );
-    let ext_req = parse_permission_request(&PendingToolCall::new(
-        ToolCallId::new("call-ws-ext").expect("call id"),
-        ToolName::new("request_permissions").expect("tool name"),
-        ToolCallArguments::try_from(serde_json::json!({
-            "requested": { "network": true },
-            "for_action": { "command": "curl https://docs.rs", "cwd": "." }
-        }))
-        .expect("valid args"),
-    ))
-    .expect("valid permission request");
-    let source = Arc::clone(&session.permission_source);
-    let ext_review_task = tokio::spawn(async move {
-        source
-            .review(
-                ext_req,
-                PermissionAdmissionContext::new(CancellationToken::new()),
-            )
-            .await
-    });
-    let ext_review_request = session
-        .permission_requests
-        .recv()
-        .await
-        .expect("external review request");
-    let ext_view = session
-        .enqueue_permission_review(ext_review_request)
-        .expect("external review view");
-    assert!(!ext_view.allows_workspace_persistence);
-    let ext_outcome = session
-        .resolve_permission_review(
-            &ext_view.approval_id,
-            PermissionOptionAction::AllowWorkspace,
-            None,
-        )
-        .await
-        .expect("resolve without local process");
-    assert!(ext_outcome.warning.is_none());
-    match ext_review_task
-        .await
-        .expect("join ext review")
-        .expect("ext review resolved")
+    match submit_and_resolve_permission_review(
+        &mut session,
+        "call-ws-ext",
+        serde_json::json!({ "network": true }),
+        PermissionOptionAction::AllowWorkspace,
+        None,
+        false,
+    )
+    .await
     {
         PermissionAdmissionDecision::Approved(review) => {
             assert_eq!(review.approval_scope(), ApprovalScope::Session);
@@ -204,30 +187,34 @@ async fn allow_workspace_persists_to_state_dir_with_0600_hot_reloads_and_deletes
 
 #[tokio::test]
 async fn surgical_hot_reload_preserves_unrelated_grants_and_off_to_workspace_checks_trust() {
-    use merry::events::{PendingToolCall, ToolCallArguments, ToolCallId, ToolName};
-    use merry::permissions::{ApprovalScope, parse_permission_request};
     use merry::process::{PermissionedProcessRunnerFactory, ProcessBackend};
+
+    // `StaticPermissionedProcessRunnerFactory` rejects `HostIntegration` requests by design,
+    // so this test uses a minimal permissive factory to seed an `ssh-agent` session grant.
+    struct AcceptAllFactory(Arc<dyn merry::process::ProcessRunner>);
+    impl PermissionedProcessRunnerFactory for AcceptAllFactory {
+        fn runner_for(
+            &self,
+            _request: &merry::permissions::PermissionRequest,
+        ) -> Arc<dyn merry::process::ProcessRunner> {
+            Arc::clone(&self.0)
+        }
+    }
 
     let workspace = tempfile::tempdir().expect("workspace tempdir");
     let sessions = tempfile::tempdir().expect("sessions tempdir");
-    let provider_cfg = TuiProviderConfig::from_provider(
+    let mut session = start_configured_tui_session(
+        workspace.path(),
+        sessions.path(),
         Arc::new(crate::testing::ScriptedProvider::new(Vec::new())),
-        merry::providers::ModelName::new("test-model").expect("model"),
-    );
-    let config = crate::TuiConfig::new(workspace.path(), sessions.path(), provider_cfg)
-        .with_process(crate::TuiProcessConfig::local(SandboxMode::Off))
-        .with_permission_mode(PermissionMode::AlwaysApprove)
-        .with_skip_workspace_trust(false);
-    let session_store = TuiSessionStore::new(sessions.path().join("sessions"));
-    let mut session = start_tui_runtime_session_with_config(
-        &config,
-        session_store,
-        SessionPickerSelection::New,
+        TuiProcessConfig::local(SandboxMode::Off),
+        |cfg| {
+            cfg.with_permission_mode(PermissionMode::AlwaysApprove)
+                .with_skip_workspace_trust(false)
+        },
         &TuiPreferences::default(),
     )
-    .await
-    .map_err(|_| "start failed")
-    .expect("local TUI session starts");
+    .await;
 
     let live_backend = match session.local_process.as_ref() {
         Some(LocalProcessController::Direct {
@@ -255,15 +242,6 @@ async fn surgical_hot_reload_preserves_unrelated_grants_and_off_to_workspace_che
         .expect("args"),
     ))
     .expect("ssh req");
-    struct AcceptAllFactory(Arc<dyn merry::process::ProcessRunner>);
-    impl merry::process::PermissionedProcessRunnerFactory for AcceptAllFactory {
-        fn runner_for(
-            &self,
-            _request: &merry::permissions::PermissionRequest,
-        ) -> Arc<dyn merry::process::ProcessRunner> {
-            Arc::clone(&self.0)
-        }
-    }
     let _ = perms
         .clone()
         .with_factory(AcceptAllFactory(backend_session.runner()))
@@ -272,7 +250,7 @@ async fn surgical_hot_reload_preserves_unrelated_grants_and_off_to_workspace_che
 
     // 1. Toggling ssh_agent to Deny surgically revokes ONLY ssh_agent, preserving the path grant.
     let mut deny_ssh = TuiPreferences::default();
-    deny_ssh.permissions.ssh_agent = Some(merry::permissions::CapabilityPolicy::Deny);
+    deny_ssh.permissions.ssh_agent = Some(CapabilityPolicy::Deny);
     let outcome = session
         .apply_preferences(&deny_ssh)
         .await

@@ -1,238 +1,64 @@
+#[path = "runtime_tests/config.rs"]
+mod config;
 #[path = "runtime_tests/permissions.rs"]
 mod permissions;
+#[cfg(all(feature = "sandbox", any(target_os = "linux", target_os = "macos")))]
+#[path = "runtime_tests/sandbox.rs"]
+mod sandbox;
 #[path = "runtime_tests/steering_and_exit.rs"]
 mod steering_and_exit;
 
 use super::*;
 use crate::config::XdgPaths;
-use merry::providers::GenerationConfig;
+use crate::tui::{
+    config::{TuiConfig, TuiProcessConfig, TuiProviderConfig},
+    preferences::TuiPreferences,
+    session_list::TuiSessionStore,
+    session_picker::SessionPickerSelection,
+};
+use merry::providers::{
+    FinishReason, GenerationConfig, ModelError, ModelEvent, ModelOutput, ModelProvider,
+    ModelResponse,
+};
 
-#[test]
-fn default_tui_session_id_is_filesystem_safe() {
-    let session_id = default_tui_session_id();
-
-    assert!(!session_id.as_str().is_empty());
-    assert!(
-        session_id
-            .as_str()
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-    );
+fn text_completed_step(text: &str) -> Vec<Result<ModelEvent, ModelError>> {
+    vec![Ok(ModelEvent::Completed {
+        response: ModelResponse::new(vec![ModelOutput::text(text)], FinishReason::Stop, None),
+    })]
 }
 
-#[test]
-fn tui_reasoning_preference_overrides_provider_default() {
-    let paths = XdgPaths::from_parts(std::path::PathBuf::from("/home/alice"), None, None);
-    let config = MerryConfig::load_with_managed_from_text(
-        Some(
-            r#"
-[providers.default]
-provider = "compat"
-model = "gpt-test"
-reasoning_effort = "low"
-"#,
-        ),
-        Some(
-            r#"
-version = 1
-
-[providers.compat]
-type = "openai-compatible"
-api_key_file = "managed/secrets/compat.key"
-"#,
-        ),
-        &paths,
-    )
-    .expect("config should parse")
-    .expect("config should exist");
-    let mut preferences = TuiPreferences::default();
-    let model = merry::providers::ModelName::new("gpt-test").unwrap();
-    preferences
-        .set_reasoning_effort_for_model(
-            "compat",
-            "gpt-test",
-            Some(merry::providers::ReasoningEffort::new("high").unwrap()),
-        )
-        .expect("reasoning preference should be valid");
-
-    let generation = generation_config_with_preferences(Some(&config), &model, &preferences, None)
-        .expect("generation config should build");
-
-    assert_eq!(
-        generation.reasoning_effort().map(|effort| effort.as_str()),
-        Some("high")
-    );
-}
-
-#[test]
-fn selected_provider_reasoning_effort_is_used_when_preference_is_inherited() {
-    let paths = XdgPaths::from_parts(std::path::PathBuf::from("/home/alice"), None, None);
-    let config = MerryConfig::load_with_managed_from_text(
-        Some(
-            r#"
-[providers.default]
-provider = "compat"
-model = "gpt-test"
-"#,
-        ),
-        Some(
-            r#"
-version = 1
-
-[providers.compat]
-type = "openai-compatible"
-api_key_file = "managed/secrets/compat.key"
-
-[providers.alt]
-type = "openai-compatible"
-default_model = "alt-model"
-reasoning_effort = "high"
-api_key_file = "managed/secrets/alt.key"
-"#,
-        ),
-        &paths,
-    )
-    .expect("config should parse")
-    .expect("config should exist");
-    let mut preferences = TuiPreferences::default();
-    preferences.provider = Some("alt".to_owned());
-    let alt_model = merry::providers::ModelName::new("alt-model").unwrap();
-
-    let generation =
-        generation_config_with_preferences(Some(&config), &alt_model, &preferences, None)
-            .expect("generation config should build");
-
-    assert_eq!(
-        generation.reasoning_effort().map(|effort| effort.as_str()),
-        Some("high")
-    );
-}
-
-#[test]
-fn selected_provider_does_not_inherit_the_default_provider_service_tier() {
-    let paths = XdgPaths::from_parts(std::path::PathBuf::from("/home/alice"), None, None);
-    let config = MerryConfig::load_with_managed_from_text(
-        Some(
-            r#"
-[providers.default]
-provider = "compat"
-model = "gpt-test"
-service_tier = "priority"
-"#,
-        ),
-        Some(
-            r#"
-version = 1
-
-[providers.compat]
-type = "openai-compatible"
-api_key_file = "managed/secrets/compat.key"
-
-[providers.alt]
-type = "openai-compatible"
-default_model = "alt-model"
-api_key_file = "managed/secrets/alt.key"
-"#,
-        ),
-        &paths,
-    )
-    .expect("config should parse")
-    .expect("config should exist");
-
-    assert_eq!(
-        config
-            .effective_provider_tier("alt")
-            .expect("alt tier lookup"),
-        None
-    );
-    assert_eq!(
-        config.effective_provider_tier("compat").unwrap(),
-        Some("priority")
-    );
-}
-
-#[test]
-fn tui_compaction_strategies_only_change_retained_model_turns() {
-    let paths = XdgPaths::from_parts(std::path::PathBuf::from("/home/alice"), None, None);
-    let config = MerryConfig::load_optional_from_text(
-        Some(
-            r#"
-[runtime.auto_compaction]
-target_output_tokens = 9000
-max_accepted_output_bytes = 72000
-retained_model_turns = 5
-"#,
-        ),
-        &paths,
-    )
-    .expect("config should parse")
-    .expect("config should exist");
-
-    for (strategy, expected_turns) in [
-        (crate::tui::preferences::CompactionStrategy::Compact, 3),
-        (crate::tui::preferences::CompactionStrategy::Balanced, 5),
-        (
-            crate::tui::preferences::CompactionStrategy::PreserveDetail,
-            7,
-        ),
-    ] {
-        let mut preferences = TuiPreferences::default();
-        preferences.compaction_strategy = Some(strategy);
-        let policy = automatic_compaction_with_preferences(Some(&config), Some(&preferences))
-            .expect("TUI compaction config should build")
-            .policy();
-
-        assert_eq!(policy.retained_model_turns(), expected_turns);
-        assert_eq!(policy.target_output_tokens(), Some(9_000));
-        assert_eq!(policy.max_accepted_output_bytes(), Some(72_000));
-    }
-}
-
-async fn test_tui_runtime_session(
+async fn open_test_coding_session(
     workspace: &std::path::Path,
     sessions_dir: &std::path::Path,
     session_id: &str,
-    provider: Arc<dyn merry::providers::ModelProvider>,
-) -> TuiRuntimeSession {
-    use crate::coding::CodingSubagentsConfig;
-    use crate::testing::{FakeProcessRunner, model_name};
-    use merry::process::ProcessSession;
-    use merry::process::{
-        AcceptedLocalWorkspaceProcessAdmission, ProcessRunner,
-        StaticPermissionedProcessRunnerFactory,
-    };
+    provider: Arc<dyn ModelProvider>,
+    process_backend: Arc<dyn merry::process::ProcessBackend>,
+    permission_source: Arc<ChannelPermissionAdmissionSource>,
+) -> (
+    TuiSessionStore,
+    SessionId,
+    merry::coding::CodingSession,
+    CodingSessionRun,
+) {
+    use crate::coding::{CodingSubagentsConfig, build_coding_session_builder_with_memory_root};
+    use crate::testing::model_name;
 
     let session_store = TuiSessionStore::new(sessions_dir.to_path_buf());
     let state_store = session_store.session_state_store();
     let session_id = SessionId::new(session_id).expect("valid session id");
-    let runner: Arc<dyn ProcessRunner> = Arc::new(FakeProcessRunner::succeeding("ok\n"));
-    let permissioned_factory = Arc::new(StaticPermissionedProcessRunnerFactory::new(Arc::clone(
-        &runner,
-    )));
-    let (permission_source, permission_requests) = ChannelPermissionAdmissionSource::channel(8);
-    let permission_source = Arc::new(permission_source);
     let permission_policy = CodingPermissionPolicy::for_permission_mode(
         PermissionMode::AlwaysApprove.coding_mode(),
         AutoFallback::Deny.coding_fallback(),
-        Some(Arc::clone(&permission_source)
-            as Arc<dyn merry::permissions::PermissionAdmissionSource>),
+        Some(permission_source as Arc<dyn merry::permissions::PermissionAdmissionSource>),
     )
     .expect("permission policy should build");
-    let live_process_backend = Arc::new(LiveProcessBackend::from_session(
-        ProcessSession::from_parts(
-            AcceptedLocalWorkspaceProcessAdmission::accept_local_workspace(),
-            runner,
-            permissioned_factory,
-        ),
-    ));
-    let session = build_coding_session_builder(
+    let session = build_coding_session_builder_with_memory_root(
         HeadlessCodingRuntimeInput {
             session_id: session_id.as_str(),
             root: workspace,
             provider,
             model: model_name(),
-            process_backend: Arc::clone(&live_process_backend)
-                as Arc<dyn merry::process::ProcessBackend>,
+            process_backend,
             extra_tools: Vec::new(),
             automatic_compaction: merry::CompactionConfig::disabled(),
             history_retention: merry::HistoryRetention::default(),
@@ -250,21 +76,87 @@ async fn test_tui_runtime_session(
         permission_policy,
         merry::permissions::PermissionReviewRules::default(),
         None,
+        None,
     )
     .expect("coding session builder should build")
     .open(state_store, CodingSessionOpenMode::New)
     .await
     .expect("coding session should open");
-    let CodingSessionRun {
-        stream,
-        input,
-        control,
-        subagent_activity,
-        skills,
-    } = session
+    let run = session
         .start_session(GenerationConfig::default())
         .await
         .expect("interactive run should start");
+    (session_store, session_id, session, run)
+}
+
+async fn start_configured_tui_session(
+    workspace: &std::path::Path,
+    state_dir: &std::path::Path,
+    provider: Arc<dyn ModelProvider>,
+    process: TuiProcessConfig,
+    customize: impl FnOnce(TuiConfig) -> TuiConfig,
+    preferences: &TuiPreferences,
+) -> TuiRuntimeSession {
+    let provider_cfg = TuiProviderConfig::from_provider(provider, crate::testing::model_name());
+    let config =
+        customize(TuiConfig::new(workspace, state_dir, provider_cfg).with_process(process));
+    let session_store = TuiSessionStore::new(state_dir.join("sessions"));
+    start_tui_runtime_session_with_config(
+        &config,
+        session_store,
+        SessionPickerSelection::New,
+        preferences,
+    )
+    .await
+    .map_err(|_| "start failed")
+    .expect("configured TUI session should start")
+}
+
+async fn test_tui_runtime_session(
+    workspace: &std::path::Path,
+    sessions_dir: &std::path::Path,
+    session_id: &str,
+    provider: Arc<dyn ModelProvider>,
+) -> TuiRuntimeSession {
+    use crate::testing::FakeProcessRunner;
+    use merry::process::{
+        AcceptedLocalWorkspaceProcessAdmission, ProcessRunner, ProcessSession,
+        StaticPermissionedProcessRunnerFactory,
+    };
+
+    let runner: Arc<dyn ProcessRunner> = Arc::new(FakeProcessRunner::succeeding("ok\n"));
+    let permissioned_factory = Arc::new(StaticPermissionedProcessRunnerFactory::new(Arc::clone(
+        &runner,
+    )));
+    let live_process_backend = Arc::new(LiveProcessBackend::from_session(
+        ProcessSession::from_parts(
+            AcceptedLocalWorkspaceProcessAdmission::accept_local_workspace(),
+            runner,
+            permissioned_factory,
+        ),
+    ));
+    let (permission_source, permission_requests) = ChannelPermissionAdmissionSource::channel(8);
+    let permission_source = Arc::new(permission_source);
+    let (
+        session_store,
+        session_id,
+        session,
+        CodingSessionRun {
+            stream,
+            input,
+            control,
+            subagent_activity,
+            skills,
+        },
+    ) = open_test_coding_session(
+        workspace,
+        sessions_dir,
+        session_id,
+        provider,
+        Arc::clone(&live_process_backend) as Arc<dyn merry::process::ProcessBackend>,
+        Arc::clone(&permission_source),
+    )
+    .await;
     let mut metadata = TuiSessionMetadata::new(session_id, workspace.to_path_buf(), now_unix_ms());
     metadata.model = Some("test-model".to_owned());
 
@@ -368,11 +260,9 @@ async fn untouched_session_writes_no_metadata_and_cleans_up_on_discard() {
 #[tokio::test]
 async fn submit_writes_metadata_immediately_so_mid_turn_crash_is_resumable() {
     use futures_util::stream::{self, StreamExt};
-    use merry::events::UserMessageInput;
-    use merry::events::{ProviderName, RuntimeEvent};
+    use merry::events::{ProviderName, RuntimeEvent, UserMessageInput};
     use merry::providers::{
-        ModelCapabilities, ModelError, ModelEvent, ModelEventStream, ModelProvider,
-        ModelProviderFuture, ModelRequest, ModelStreamContext,
+        ModelCapabilities, ModelEventStream, ModelProviderFuture, ModelRequest, ModelStreamContext,
     };
     use merry::runtime::AgentRunMessage;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -493,16 +383,11 @@ async fn submit_writes_metadata_immediately_so_mid_turn_crash_is_resumable() {
 async fn renamed_session_topic_survives_turn_settlement_and_save() {
     use crate::testing::ScriptedProvider;
     use merry::events::{AgentRunState, RuntimeEvent, UserMessageInput};
-    use merry::providers::{FinishReason, ModelEvent, ModelOutput, ModelResponse};
     use merry::runtime::AgentRunMessage;
 
     let workspace = tempfile::tempdir().expect("workspace tempdir");
     let sessions = tempfile::tempdir().expect("sessions tempdir");
-    let provider = Arc::new(ScriptedProvider::new(vec![vec![Ok(
-        ModelEvent::Completed {
-            response: ModelResponse::new(vec![ModelOutput::text("done")], FinishReason::Stop, None),
-        },
-    )]]));
+    let provider = Arc::new(ScriptedProvider::new(vec![text_completed_step("done")]));
     let mut session = test_tui_runtime_session(
         workspace.path(),
         sessions.path(),
@@ -556,227 +441,10 @@ async fn renamed_session_topic_survives_turn_settlement_and_save() {
     assert!(persisted.topic_custom);
 }
 
-#[cfg(all(feature = "sandbox", any(target_os = "linux", target_os = "macos")))]
-#[tokio::test]
-async fn live_sandbox_update_switches_between_workspace_and_host_without_restart() {
-    use crate::coding::{CodingSubagentsConfig, build_coding_session_builder_with_memory_root};
-    use crate::testing::{ScriptedProvider, model_name, process_tool_call};
-    use merry::events::{AgentRunState, RuntimeEvent, UserMessageInput};
-    use merry::process::{ProcessBackend, ProcessBackendMode, ProcessBackendOptions};
-    use merry::providers::{FinishReason, ModelEvent, ModelOutput, ModelResponse};
-    use merry::runtime::{AgentEventStream, AgentInput, AgentRunMessage};
-    use merry::{AgentProcessExecutionUpdate, AgentSettingsUpdate};
-
-    let home_parent = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(std::path::PathBuf::from)
-        .filter(|path| path.is_dir() && !path.starts_with("/tmp") && !path.starts_with("/var/tmp"))
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .map(std::path::PathBuf::from)
-                .filter(|path| {
-                    path.is_dir() && !path.starts_with("/tmp") && !path.starts_with("/var/tmp")
-                })
-        })
-        .expect("writable fixture parent outside /tmp");
-    let fixture = tempfile::tempdir_in(home_parent).expect("fixture dir outside /tmp");
-    let workspace = fixture.path().join("workspace");
-    let sessions = fixture.path().join("sessions");
-    let outside_file = fixture.path().join("outside-sandbox.txt");
-    std::fs::create_dir_all(&workspace).expect("workspace dir");
-    std::fs::create_dir_all(&sessions).expect("sessions dir");
-
-    let write_confined = format!("printf 'confined' > '{}'", outside_file.display());
-    let write_host = format!("printf 'from-host' > '{}'", outside_file.display());
-    let write_reconfined = format!("printf 'reconfined' > '{}'", outside_file.display());
-    let done_step = |text: &str| {
-        vec![Ok(ModelEvent::Completed {
-            response: ModelResponse::new(vec![ModelOutput::text(text)], FinishReason::Stop, None),
-        })]
-    };
-
-    let provider = Arc::new(ScriptedProvider::new(vec![
-        vec![Ok(process_tool_call(
-            "call-1",
-            &[&write_confined],
-            Some("."),
-        )
-        .expect("turn 1 tool call"))],
-        done_step("turn 1 done"),
-        vec![Ok(
-            process_tool_call("call-2", &[&write_host], Some(".")).expect("turn 2 tool call")
-        )],
-        done_step("turn 2 done"),
-        vec![Ok(process_tool_call(
-            "call-3",
-            &[&write_reconfined],
-            Some("."),
-        )
-        .expect("turn 3 tool call"))],
-        done_step("turn 3 done"),
-    ]));
-
-    let live_backend = Arc::new(
-        LiveProcessBackend::new(
-            &workspace,
-            ProcessBackendMode::Isolated,
-            ProcessBackendOptions::new(),
-        )
-        .expect("live isolated backend"),
-    );
-    let session_store = TuiSessionStore::new(sessions);
-    let state_store = session_store.session_state_store();
-    let session_id = SessionId::new("live-sandbox-toggle-session").expect("valid session id");
-    let (permission_source, _permission_requests) = ChannelPermissionAdmissionSource::channel(8);
-    let permission_policy = CodingPermissionPolicy::for_permission_mode(
-        PermissionMode::AlwaysApprove.coding_mode(),
-        AutoFallback::Deny.coding_fallback(),
-        Some(Arc::new(permission_source) as Arc<dyn merry::permissions::PermissionAdmissionSource>),
-    )
-    .expect("permission policy");
-    let session = build_coding_session_builder_with_memory_root(
-        HeadlessCodingRuntimeInput {
-            session_id: session_id.as_str(),
-            root: &workspace,
-            provider,
-            model: model_name(),
-            process_backend: Arc::clone(&live_backend) as Arc<dyn ProcessBackend>,
-            extra_tools: Vec::new(),
-            automatic_compaction: merry::CompactionConfig::disabled(),
-            history_retention: merry::HistoryRetention::default(),
-            retry_policy: None,
-            context_compaction: None,
-            approval_review: None,
-            context_window_tokens: None,
-            catalog_context_window: None,
-            skill_roots: Vec::new(),
-            host_path_policy: merry::paths::HostPathPolicy::new(),
-            subagents: CodingSubagentsConfig::default(),
-            workspace_tool_limits: None,
-            workspace_writable: true,
-        },
-        permission_policy,
-        merry::permissions::PermissionReviewRules::default(),
-        None,
-        None,
-    )
-    .expect("coding session builder")
-    .open(state_store, CodingSessionOpenMode::New)
-    .await
-    .expect("coding session open");
-    let CodingSessionRun {
-        mut stream,
-        input,
-        control,
-        ..
-    } = session
-        .start_session(GenerationConfig::default())
-        .await
-        .expect("interactive run should start");
-
-    async fn run_turn_to_completion(
-        input: &AgentInput,
-        stream: &mut AgentEventStream,
-        prompt: &str,
-    ) {
-        input
-            .submit_message(
-                UserMessageInput::text_only(prompt).expect("prompt"),
-                None,
-                merry::InputDelivery::AfterTurn,
-            )
-            .await
-            .expect("submit");
-        let mut saw_tool_finished = false;
-        while let Some(message) = stream.next_message().await.expect("stream yield") {
-            match message {
-                AgentRunMessage::Event(RuntimeEvent::ToolCallFinished { .. }) => {
-                    saw_tool_finished = true;
-                }
-                AgentRunMessage::Event(RuntimeEvent::AgentRunStateChanged {
-                    state: AgentRunState::WaitingForInput,
-                }) if saw_tool_finished => {
-                    break;
-                }
-                _ => {}
-            }
-        }
-        assert!(
-            saw_tool_finished,
-            "turn `{prompt}` must execute its tool call"
-        );
-    }
-
-    // Turn 1: sandboxed — write outside workspace must be blocked.
-    run_turn_to_completion(&input, &mut stream, "turn 1").await;
-    assert!(
-        !outside_file.exists(),
-        "sandboxed workspace mode must block writes outside workspace"
-    );
-
-    // Hot-swap to Host mode without exiting or resuming the session.
-    let host_session = live_backend
-        .replace(
-            &workspace,
-            ProcessBackendMode::Host,
-            ProcessBackendOptions::new(),
-        )
-        .expect("replace to host");
-    control
-        .update_settings(AgentSettingsUpdate::default().with_process_execution(
-            AgentProcessExecutionUpdate::new(
-                host_session.admission(),
-                host_session.runner(),
-                host_session.permissioned_factory(),
-            ),
-        ))
-        .await
-        .expect("live switch to host should apply");
-
-    // Turn 2: host mode — write outside workspace now succeeds in the same session.
-    run_turn_to_completion(&input, &mut stream, "turn 2").await;
-    assert_eq!(
-        std::fs::read_to_string(&outside_file).expect("host mode should write outside file"),
-        "from-host"
-    );
-
-    // Hot-swap back to Workspace sandbox without exiting.
-    let isolated_session = live_backend
-        .replace(
-            &workspace,
-            ProcessBackendMode::Isolated,
-            ProcessBackendOptions::new(),
-        )
-        .expect("replace back to isolated");
-    control
-        .update_settings(AgentSettingsUpdate::default().with_process_execution(
-            AgentProcessExecutionUpdate::new(
-                isolated_session.admission(),
-                isolated_session.runner(),
-                isolated_session.permissioned_factory(),
-            ),
-        ))
-        .await
-        .expect("live switch back to workspace should apply");
-
-    // Turn 3: sandboxed again — overwrite outside workspace must be blocked again.
-    run_turn_to_completion(&input, &mut stream, "turn 3").await;
-    assert_eq!(
-        std::fs::read_to_string(&outside_file).expect("outside file should remain unchanged"),
-        "from-host"
-    );
-
-    control.close().await.expect("close session");
-}
-
 #[tokio::test]
 async fn configured_session_falls_back_on_invalid_persisted_model_and_applies_role_overrides() {
     use crate::testing::{ScriptedProvider, model_name};
-    use crate::tui::{
-        config::{TuiConfig, TuiProcessConfig, TuiProviderConfig},
-        preferences::{RoleModelOverride, TuiPreferences},
-        session_list::TuiSessionStore,
-        session_picker::SessionPickerSelection,
-    };
+    use crate::tui::preferences::RoleModelOverride;
 
     let temp = tempfile::tempdir().expect("tempdir");
     let workspace_root = temp.path().join("workspace");
@@ -784,26 +452,21 @@ async fn configured_session_falls_back_on_invalid_persisted_model_and_applies_ro
     std::fs::create_dir_all(&workspace_root).expect("workspace dir");
 
     let provider = Arc::new(ScriptedProvider::new(Vec::new()));
-    let provider_cfg = TuiProviderConfig::from_provider(provider, model_name());
-    let config = TuiConfig::new(&workspace_root, &state_dir, provider_cfg)
-        .with_process(TuiProcessConfig::disabled());
-
     // Corrupt persisted primary and role models must warn and fall back rather than bricking startup.
     let corrupt_prefs: TuiPreferences = serde_json::from_value(serde_json::json!({
         "provider_states": { "primary": { "model": "   " } },
         "context_compaction_model": { "provider": "primary", "model": "   " }
     }))
     .expect("corrupt preferences");
-    let session_store = TuiSessionStore::new(state_dir.join("sessions"));
-    let mut session = start_tui_runtime_session_with_config(
-        &config,
-        session_store,
-        SessionPickerSelection::New,
+    let mut session = start_configured_tui_session(
+        &workspace_root,
+        &state_dir,
+        provider,
+        TuiProcessConfig::disabled(),
+        |cfg| cfg,
         &corrupt_prefs,
     )
-    .await
-    .map_err(|_| "start failed")
-    .expect("corrupt persisted model must fall back to configured primary model");
+    .await;
     assert_eq!(session.model_label, model_name().as_str());
 
     // Valid primary and role model overrides apply live.

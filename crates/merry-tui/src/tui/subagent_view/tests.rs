@@ -15,12 +15,61 @@ use crate::tui::{
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use merry::events::{
     RuntimeEvent, RuntimeEventSource, SessionId, SubagentActivityPhase, SubagentActivitySnapshot,
-    SubagentId, SubagentTaskId,
+    SubagentId, SubagentStatusView, SubagentTaskId,
 };
 use ratatui::layout::{Position, Size};
+use serde_json::{Value, json};
 
 fn source() -> RuntimeEventSource {
     RuntimeEventSource::new(SessionId::new("test-session").expect("session id"), 1)
+}
+
+fn test_tui_state() -> TuiState {
+    TuiState::new(
+        "/repo".into(),
+        "gpt-test".to_owned(),
+        Keymap::default(),
+        TuiTheme::default(),
+    )
+}
+
+fn activity_snapshot(
+    agent_id: &str,
+    task_id: &str,
+    run_epoch: u64,
+    phase: SubagentActivityPhase,
+    summary: &str,
+    updated_at_ms: u64,
+) -> SubagentActivitySnapshot {
+    SubagentActivitySnapshot {
+        subagent_id: SubagentId::new(agent_id).expect("agent id"),
+        task_id: SubagentTaskId::new(task_id).expect("task id"),
+        run_epoch,
+        phase,
+        summary: summary.to_owned(),
+        updated_at_ms,
+    }
+}
+
+fn status_view(
+    agent_id: &str,
+    task_id: &str,
+    status: &str,
+    summary: &str,
+    result: Value,
+    diagnostics: Value,
+) -> SubagentStatusView {
+    serde_json::from_value(json!({
+        "agent_id": agent_id,
+        "task_id": task_id,
+        "status": status,
+        "summary": summary,
+        "result": result,
+        "output_paths": [],
+        "changed_paths": [],
+        "diagnostics": diagnostics
+    }))
+    .expect("valid status view")
 }
 
 fn rendered_buffer_text(buffer: &ratatui::buffer::Buffer) -> String {
@@ -53,40 +102,42 @@ fn find_text_position(buffer: &ratatui::buffer::Buffer, needle: &str) -> Option<
     None
 }
 
+fn click_text(
+    buffer: &ratatui::buffer::Buffer,
+    needle: &str,
+    dx: u16,
+    size: Size,
+    state: &mut TuiState,
+) -> ControllerEffect {
+    let (x, y) = find_text_position(buffer, needle).expect(needle);
+    handle_mouse_input(MouseInput::Down(Position::new(x + dx, y)), size, state)
+}
+
 #[test]
 fn subagent_card_and_status_chip_open_fullscreen_takeover_and_switch_agents() {
-    let mut state = TuiState::new(
-        "/repo".into(),
-        "gpt-test".to_owned(),
-        Keymap::default(),
-        TuiTheme::default(),
-    );
+    let mut state = test_tui_state();
     let mut projector = TuiProjector::default();
-    let agent_a = SubagentId::new("agent-alpha").expect("agent id");
-    let task_a = SubagentTaskId::new("task-1").expect("task id");
-    let agent_b = SubagentId::new("agent-beta").expect("agent id");
-    let task_b = SubagentTaskId::new("task-2").expect("task id");
 
     projector.apply(
         RuntimeEvent::SubagentStarted {
-            agent_id: agent_a.clone(),
-            task_id: task_a.clone(),
+            agent_id: SubagentId::new("agent-alpha").expect("agent id"),
+            task_id: SubagentTaskId::new("task-1").expect("task id"),
             source: source(),
         },
         &mut state,
     );
-    state.update_subagent_activity(&[SubagentActivitySnapshot {
-        subagent_id: agent_a.clone(),
-        task_id: task_a.clone(),
-        run_epoch: 1,
-        phase: SubagentActivityPhase::Running,
-        summary: "Inspecting layout engine".to_owned(),
-        updated_at_ms: 100,
-    }]);
+    state.update_subagent_activity(&[activity_snapshot(
+        "agent-alpha",
+        "task-1",
+        1,
+        SubagentActivityPhase::Running,
+        "Inspecting layout engine",
+        100,
+    )]);
     projector.apply(
         RuntimeEvent::SubagentCompleted {
-            agent_id: agent_b.clone(),
-            task_id: task_b.clone(),
+            agent_id: SubagentId::new("agent-beta").expect("agent id"),
+            task_id: SubagentTaskId::new("task-2").expect("task id"),
             summary: "Audit finished".to_owned(),
             output_paths: vec!["report.md".to_owned()],
             changed_paths: vec!["src/lib.rs".to_owned()],
@@ -99,57 +150,45 @@ fn subagent_card_and_status_chip_open_fullscreen_takeover_and_switch_agents() {
     let size = Size::new(100, 26);
     let buffer = render_to_buffer(&state, size.width, size.height);
     let text = rendered_buffer_text(&buffer);
-    assert!(text.contains("agent-alpha"), "{text}");
-    assert!(text.contains("[Inspect ▸]"), "{text}");
-    assert!(text.contains("[2 agents]"), "{text}");
+    for expected in ["agent-alpha", "[Inspect ▸]", "[2 agents]"] {
+        assert!(text.contains(expected), "{text}");
+    }
 
-    let (ax, ay) = find_text_position(&buffer, "Subagent agent-alpha").expect("subagent card");
     assert_eq!(
-        handle_mouse_input(MouseInput::Down(Position::new(ax, ay)), size, &mut state),
+        click_text(&buffer, "Subagent agent-alpha", 0, size, &mut state),
         ControllerEffect::RefreshSubagents
     );
     assert!(matches!(state.overlay(), Some(Overlay::SubagentInspect(_))));
 
     let takeover = render_to_buffer(&state, size.width, size.height);
     let takeover_text = rendered_buffer_text(&takeover);
-    assert!(
-        takeover_text.contains("Subagent · agent-alpha"),
-        "{takeover_text}"
-    );
-    assert!(
-        takeover_text.contains("Inspecting layout engine"),
-        "{takeover_text}"
-    );
-    assert!(takeover_text.contains("AGENTS"), "{takeover_text}");
-    assert!(
-        takeover_text.contains("Guide agent-alpha"),
-        "{takeover_text}"
-    );
-    assert!(takeover_text.contains("[Stop agent]"), "{takeover_text}");
+    for expected in [
+        "Subagent · agent-alpha",
+        "Inspecting layout engine",
+        "AGENTS",
+        "Guide agent-alpha",
+        "[Stop agent]",
+    ] {
+        assert!(takeover_text.contains(expected), "{takeover_text}");
+    }
 
-    let (stop_x, stop_y) = find_text_position(&takeover, "[Stop agent]").expect("stop button");
     assert_eq!(
-        handle_mouse_input(
-            MouseInput::Down(Position::new(stop_x + 1, stop_y)),
-            size,
-            &mut state
-        ),
+        click_text(&takeover, "[Stop agent]", 1, size, &mut state),
         ControllerEffect::CancelSubagent("agent-alpha".to_owned())
     );
-
-    let (bx, by) = find_text_position(&takeover, "agent-beta").expect("agent-beta in rail");
     assert_eq!(
-        handle_mouse_input(MouseInput::Down(Position::new(bx, by)), size, &mut state),
+        click_text(&takeover, "agent-beta", 0, size, &mut state),
         ControllerEffect::RefreshSubagents
     );
     let beta_text = render_to_text(&state, size.width, size.height);
-    assert!(beta_text.contains("Subagent · agent-beta"), "{beta_text}");
-    assert!(beta_text.contains("src/lib.rs"), "{beta_text}");
-    assert!(beta_text.contains("report.md"), "{beta_text}");
-    assert!(
-        beta_text.contains("Follow up with agent-beta"),
-        "{beta_text}"
-    );
+    for expected in [
+        "Subagent · agent-beta",
+        "src/lib.rs",
+        "report.md",
+        "Follow up with agent-beta",
+    ] {
+        assert!(beta_text.contains(expected), "{beta_text}");
+    }
 
     // Type a follow-up message directly inside the takeover composer and submit.
     for ch in "check tests too".chars() {
@@ -171,14 +210,12 @@ fn subagent_card_and_status_chip_open_fullscreen_takeover_and_switch_agents() {
             message: "check tests too".to_owned(),
         }
     );
-    let after_send = render_to_text(&state, size.width, size.height);
-    assert!(after_send.contains("check tests too"), "{after_send}");
+    assert!(render_to_text(&state, size.width, size.height).contains("check tests too"));
 
     assert_eq!(
         handle_mouse_scroll_down(Position::new(40, 10), size, &mut state),
         ControllerEffect::None
     );
-
     assert_eq!(
         handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &mut state),
         ControllerEffect::None
@@ -186,13 +223,8 @@ fn subagent_card_and_status_chip_open_fullscreen_takeover_and_switch_agents() {
     assert!(state.overlay().is_none());
 
     let parent = render_to_buffer(&state, size.width, size.height);
-    let (chip_x, chip_y) = find_text_position(&parent, "[2 agents]").expect("agents chip");
     assert_eq!(
-        handle_mouse_input(
-            MouseInput::Down(Position::new(chip_x + 1, chip_y)),
-            size,
-            &mut state,
-        ),
+        click_text(&parent, "[2 agents]", 1, size, &mut state),
         ControllerEffect::RefreshSubagents
     );
     assert!(matches!(state.overlay(), Some(Overlay::SubagentInspect(_))));
@@ -200,12 +232,7 @@ fn subagent_card_and_status_chip_open_fullscreen_takeover_and_switch_agents() {
 
 #[test]
 fn subagent_display_name_renders_across_task_dock_timeline_and_takeover_while_routing_by_id() {
-    let mut state = TuiState::new(
-        "/repo".into(),
-        "gpt-test".to_owned(),
-        Keymap::default(),
-        TuiTheme::default(),
-    );
+    let mut state = test_tui_state();
     let mut projector = TuiProjector::default();
     let agent_id = SubagentId::new("agent-1").expect("agent id");
     let task_id = SubagentTaskId::new("task-1").expect("task id");
@@ -223,8 +250,8 @@ fn subagent_display_name_renders_across_task_dock_timeline_and_takeover_while_ro
     );
     projector.apply(
         RuntimeEvent::SubagentStarted {
-            agent_id: agent_id.clone(),
-            task_id: task_id.clone(),
+            agent_id,
+            task_id,
             source: source(),
         },
         &mut state,
@@ -239,12 +266,9 @@ fn subagent_display_name_renders_across_task_dock_timeline_and_takeover_while_ro
     // Expanded Tasks dock shows display_name and routes clicks by agent_id.
     state.task_dock_mut().toggle_expanded();
     let expanded_buf = render_to_buffer(&state, size.width, size.height);
-    let expanded = rendered_buffer_text(&expanded_buf);
-    assert!(expanded.contains("Layout Audit"), "{expanded}");
-
-    let (dx, dy) = find_text_position(&expanded_buf, "Layout Audit").expect("dock row");
+    assert!(rendered_buffer_text(&expanded_buf).contains("Layout Audit"));
     assert_eq!(
-        handle_mouse_input(MouseInput::Down(Position::new(dx, dy)), size, &mut state),
+        click_text(&expanded_buf, "Layout Audit", 0, size, &mut state),
         ControllerEffect::RefreshSubagents
     );
     assert_eq!(state.inspected_subagent_id().as_deref(), Some("agent-1"));
@@ -259,50 +283,25 @@ fn subagent_display_name_renders_across_task_dock_timeline_and_takeover_while_ro
 
 #[test]
 fn subagent_view_resets_activity_log_on_newer_run_epoch_and_ignores_stale_epoch() {
-    let mut state = TuiState::new(
-        "/repo".into(),
-        "gpt-test".to_owned(),
-        Keymap::default(),
-        TuiTheme::default(),
-    );
-    let agent_id = SubagentId::new("agent-wake").expect("agent id");
-    let task_id = SubagentTaskId::new("task-wake").expect("task id");
+    use SubagentActivityPhase::{Completed, Failed, Running, Starting};
 
-    state.update_subagent_activity(&[SubagentActivitySnapshot {
-        subagent_id: agent_id.clone(),
-        task_id: task_id.clone(),
-        run_epoch: 1,
-        phase: SubagentActivityPhase::Running,
-        summary: "epoch-1 step".to_owned(),
-        updated_at_ms: 100,
-    }]);
-    state.update_subagent_activity(&[SubagentActivitySnapshot {
-        subagent_id: agent_id.clone(),
-        task_id: task_id.clone(),
-        run_epoch: 1,
-        phase: SubagentActivityPhase::Completed,
-        summary: "epoch-1 done".to_owned(),
-        updated_at_ms: 200,
-    }]);
-
-    // Wake epoch 2 resets activity log and advances epoch.
-    state.update_subagent_activity(&[SubagentActivitySnapshot {
-        subagent_id: agent_id.clone(),
-        task_id: task_id.clone(),
-        run_epoch: 2,
-        phase: SubagentActivityPhase::Starting,
-        summary: "epoch-2 starting".to_owned(),
-        updated_at_ms: 250,
-    }]);
-    // Stale epoch 1 snapshot must be ignored.
-    state.update_subagent_activity(&[SubagentActivitySnapshot {
-        subagent_id: agent_id.clone(),
-        task_id,
-        run_epoch: 1,
-        phase: SubagentActivityPhase::Failed,
-        summary: "stale epoch-1 failure".to_owned(),
-        updated_at_ms: 999,
-    }]);
+    let mut state = test_tui_state();
+    for (epoch, phase, summary, ts) in [
+        (1, Running, "epoch-1 step", 100),
+        (1, Completed, "epoch-1 done", 200),
+        // Wake epoch 2 resets activity log and advances epoch; stale epoch 1 must be ignored.
+        (2, Starting, "epoch-2 starting", 250),
+        (1, Failed, "stale epoch-1 failure", 999),
+    ] {
+        state.update_subagent_activity(&[activity_snapshot(
+            "agent-wake",
+            "task-wake",
+            epoch,
+            phase,
+            summary,
+            ts,
+        )]);
+    }
 
     let entry = state.subagent_by_id("agent-wake").expect("entry exists");
     assert_eq!(entry.run_epoch, 2);
@@ -313,99 +312,72 @@ fn subagent_view_resets_activity_log_on_newer_run_epoch_and_ignores_stale_epoch(
 
 #[test]
 fn subagent_view_clears_restored_status_conclusion_and_diagnostic_on_wake_snapshot() {
-    use merry::events::SubagentStatusView;
-
-    let mut state = TuiState::new(
-        "/repo".into(),
-        "gpt-test".to_owned(),
-        Keymap::default(),
-        TuiTheme::default(),
-    );
-    let agent_id = SubagentId::new("agent-restored").expect("agent id");
-    let task_id = SubagentTaskId::new("task-restored").expect("task id");
-
-    let view: SubagentStatusView = serde_json::from_value(serde_json::json!({
-        "agent_id": agent_id.as_str(),
-        "task_id": task_id.as_str(),
-        "status": "completed",
-        "summary": "Old completed run",
-        "result": { "conclusion": "Stale conclusion from epoch 1" },
-        "output_paths": [],
-        "changed_paths": [],
-        "diagnostics": { "code": "subagent_timeout", "message": "old timeout diagnostic" }
-    }))
-    .expect("valid status view");
+    let mut state = test_tui_state();
 
     // Restoring from status view leaves entry.run_epoch == 0 with terminal phase + old conclusion/diagnostic.
-    state.apply_subagent_status_views(&[view]);
-    let before = state
-        .subagent_by_id("agent-restored")
-        .expect("restored entry");
+    state.apply_subagent_status_views(&[status_view(
+        "agent-restored",
+        "task-restored",
+        "completed",
+        "Old completed run",
+        json!({ "conclusion": "Stale conclusion from epoch 1" }),
+        json!({ "code": "subagent_timeout", "message": "old timeout diagnostic" }),
+    )]);
+    let before = state.subagent_by_id("agent-restored").expect("restored");
     assert_eq!(before.run_epoch, 0);
-    assert!(before.conclusion.is_some());
-    assert!(before.diagnostic.is_some());
+    assert!(before.conclusion.is_some() && before.diagnostic.is_some());
 
     // Waking with run_epoch = 2 must clear stale conclusion, diagnostic, and previous activity log.
-    state.update_subagent_activity(&[SubagentActivitySnapshot {
-        subagent_id: agent_id,
-        task_id,
-        run_epoch: 2,
-        phase: SubagentActivityPhase::Starting,
-        summary: "starting wake run".to_owned(),
-        updated_at_ms: 500,
-    }]);
+    state.update_subagent_activity(&[activity_snapshot(
+        "agent-restored",
+        "task-restored",
+        2,
+        SubagentActivityPhase::Starting,
+        "starting wake run",
+        500,
+    )]);
 
-    let after = state.subagent_by_id("agent-restored").expect("woken entry");
+    let after = state.subagent_by_id("agent-restored").expect("woken");
     assert_eq!(after.run_epoch, 2);
-    assert_eq!(after.conclusion, None);
-    assert_eq!(after.diagnostic, None);
+    assert_eq!(
+        (after.conclusion.as_deref(), after.diagnostic.as_deref()),
+        (None, None)
+    );
     assert_eq!(after.activity_log.len(), 1);
     assert_eq!(after.activity_log[0].summary, "starting wake run");
 }
 
 #[test]
-fn subagent_view_renders_pure_json_structured_output_and_clears_stale_result_when_active() {
-    use merry::events::SubagentStatusView;
+fn subagent_view_renders_structured_output() {
+    let mut state = test_tui_state();
+    let structured = json!({ "verdict": "approved", "count": 3 });
+    let apply = |s: &mut TuiState, res: Value| {
+        s.apply_subagent_status_views(&[status_view(
+            "agent-json",
+            "task-json",
+            "completed",
+            "child completed",
+            res,
+            Value::Null,
+        )]);
+    };
 
-    let mut state = TuiState::new(
-        "/repo".into(),
-        "gpt-test".to_owned(),
-        Keymap::default(),
-        TuiTheme::default(),
+    apply(
+        &mut state,
+        json!({ "conclusion": "", "structured_output": structured }),
     );
-    let pure_json_view: SubagentStatusView = serde_json::from_value(serde_json::json!({
-        "agent_id": "agent-json",
-        "task_id": "task-json",
-        "status": "completed",
-        "summary": "child completed",
-        "result": {
-            "conclusion": "",
-            "structured_output": { "verdict": "approved", "count": 3 }
-        },
-        "output_paths": [],
-        "changed_paths": [],
-        "diagnostics": null
-    }))
-    .expect("valid pure-json status view");
-
-    state.apply_subagent_status_views(&[pure_json_view]);
     let entry = state.subagent_by_id("agent-json").expect("entry exists");
     let conclusion = entry
         .conclusion
         .as_deref()
-        .expect("structured output must populate rendered conclusion");
+        .expect("structured output populates conclusion");
     assert!(
         conclusion.contains("\"verdict\": \"approved\""),
         "{conclusion}"
     );
     assert!(conclusion.contains("\"count\": 3"), "{conclusion}");
 
-    let mut fallback = TuiState::new(
-        "/repo".into(),
-        "gpt-test".to_owned(),
-        Keymap::default(),
-        TuiTheme::default(),
-    );
+    let mut fallback = test_tui_state();
     super::append_fallback_summary(&mut fallback, entry);
     let assistant_texts: Vec<&str> = fallback
         .timeline()
@@ -420,139 +392,122 @@ fn subagent_view_renders_pure_json_structured_output_and_clears_stale_result_whe
     assert!(assistant_texts[0].contains("\"verdict\": \"approved\""));
 
     // Both text conclusion and structured_output render together without dropping either.
-    let mixed_view: SubagentStatusView = serde_json::from_value(serde_json::json!({
-        "agent_id": "agent-json",
-        "task_id": "task-json",
-        "status": "completed",
-        "summary": "child completed",
-        "result": {
-            "conclusion": "Checked all files.",
-            "structured_output": { "verdict": "approved", "count": 3 }
-        },
-        "output_paths": [],
-        "changed_paths": [],
-        "diagnostics": null
-    }))
-    .expect("valid mixed status view");
-    state.apply_subagent_status_views(&[mixed_view]);
+    apply(
+        &mut state,
+        json!({ "conclusion": "Checked all files.", "structured_output": structured }),
+    );
     let mixed = state
         .subagent_by_id("agent-json")
-        .expect("entry exists")
+        .expect("entry")
         .conclusion
         .as_deref()
-        .expect("mixed conclusion present");
+        .expect("mixed");
     assert!(mixed.contains("Checked all files."), "{mixed}");
     assert!(mixed.contains("\"verdict\": \"approved\""), "{mixed}");
+}
+
+#[test]
+fn subagent_view_clears_stale_result_and_diagnostic_across_transitions() {
+    let mut state = test_tui_state();
+    let apply = |s: &mut TuiState, status: &str, summary: &str, res: Value, diag: Value| {
+        s.apply_subagent_status_views(&[status_view(
+            "agent-json",
+            "task-json",
+            status,
+            summary,
+            res,
+            diag,
+        )]);
+    };
+    let pair = |s: &TuiState| {
+        let e = s.subagent_by_id("agent-json").expect("entry");
+        (e.conclusion.clone(), e.diagnostic.clone())
+    };
+
+    let seed_res = json!({ "conclusion": "Checked all files.", "structured_output": { "verdict": "approved" } });
+    apply(
+        &mut state,
+        "completed",
+        "child completed",
+        seed_res,
+        Value::Null,
+    );
+    assert!(pair(&state).0.is_some());
 
     // Transitioning back to Running via status view must clear stale conclusion & diagnostic.
-    let woken_running_view: SubagentStatusView = serde_json::from_value(serde_json::json!({
-        "agent_id": "agent-json",
-        "task_id": "task-json",
-        "status": "running",
-        "summary": "handling follow-up",
-        "result": null,
-        "output_paths": [],
-        "changed_paths": [],
-        "diagnostics": null
-    }))
-    .expect("valid running status view");
-    state.apply_subagent_status_views(&[woken_running_view]);
-    let running = state.subagent_by_id("agent-json").expect("entry exists");
-    assert_eq!(running.conclusion, None);
-    assert_eq!(running.diagnostic, None);
+    apply(
+        &mut state,
+        "running",
+        "handling follow-up",
+        Value::Null,
+        Value::Null,
+    );
+    assert_eq!(pair(&state), (None, None));
 
     // Blocked(with diagnostic) -> Completed(diagnostics: None) clears stale diagnostic,
     // and Completed(with result) -> Completed(result: None) clears stale conclusion.
-    let blocked_view: SubagentStatusView = serde_json::from_value(serde_json::json!({
-        "agent_id": "agent-json",
-        "task_id": "task-json",
-        "status": "blocked",
-        "summary": "blocked on missing output",
-        "result": { "conclusion": "must be ignored on non-completed" },
-        "output_paths": [],
-        "changed_paths": [],
-        "diagnostics": { "code": "subagent_final_output_missing", "message": "missing tool call" }
-    }))
-    .expect("valid blocked view");
-    state.apply_subagent_status_views(&[blocked_view]);
-    let blocked = state.subagent_by_id("agent-json").expect("entry exists");
-    assert_eq!(blocked.conclusion, None);
-    assert!(blocked.diagnostic.is_some());
-
-    let recovered_view: SubagentStatusView = serde_json::from_value(serde_json::json!({
-        "agent_id": "agent-json",
-        "task_id": "task-json",
-        "status": "completed",
-        "summary": "recovered",
-        "result": { "conclusion": "Recovered output" },
-        "output_paths": [],
-        "changed_paths": [],
-        "diagnostics": null
-    }))
-    .expect("valid recovered view");
-    state.apply_subagent_status_views(&[recovered_view]);
-    let recovered = state.subagent_by_id("agent-json").expect("entry exists");
-    assert_eq!(recovered.diagnostic, None);
-    assert_eq!(recovered.conclusion.as_deref(), Some("Recovered output"));
-
-    let empty_completed_view: SubagentStatusView = serde_json::from_value(serde_json::json!({
-        "agent_id": "agent-json",
-        "task_id": "task-json",
-        "status": "completed",
-        "summary": "completed without result",
-        "result": null,
-        "output_paths": [],
-        "changed_paths": [],
-        "diagnostics": null
-    }))
-    .expect("valid empty completed view");
-    state.apply_subagent_status_views(&[empty_completed_view]);
-    assert_eq!(
+    let missing_diag =
+        json!({ "code": "subagent_final_output_missing", "message": "missing tool call" });
+    apply(
+        &mut state,
+        "blocked",
+        "blocked",
+        json!({ "conclusion": "ignored" }),
+        missing_diag,
+    );
+    assert_eq!(state.subagent_by_id("agent-json").unwrap().conclusion, None);
+    assert!(
         state
             .subagent_by_id("agent-json")
-            .expect("entry exists")
-            .conclusion,
-        None
+            .unwrap()
+            .diagnostic
+            .is_some()
     );
+
+    apply(
+        &mut state,
+        "completed",
+        "recovered",
+        json!({ "conclusion": "Recovered output" }),
+        Value::Null,
+    );
+    assert_eq!(pair(&state), (Some("Recovered output".to_owned()), None));
+
+    apply(
+        &mut state,
+        "completed",
+        "completed without result",
+        Value::Null,
+        Value::Null,
+    );
+    assert_eq!(state.subagent_by_id("agent-json").unwrap().conclusion, None);
 
     // Live upsert_subagent transitions must clear stale conclusion/diagnostic across phases.
-    let make_update = |phase, diag: Option<&str>| crate::tui::state::SubagentUpdate {
-        agent_id: "agent-json".to_owned(),
-        task_id: "task-json".to_owned(),
-        display_name: None,
-        phase,
-        summary: "live event".to_owned(),
-        changed_paths: None,
-        output_paths: None,
-        diagnostic: diag.map(str::to_owned),
+    let upsert = |s: &mut TuiState, phase, diag: Option<&str>| {
+        s.upsert_subagent(crate::tui::state::SubagentUpdate {
+            agent_id: "agent-json".to_owned(),
+            task_id: "task-json".to_owned(),
+            display_name: None,
+            phase,
+            summary: "live event".to_owned(),
+            changed_paths: None,
+            output_paths: None,
+            diagnostic: diag.map(str::to_owned),
+        });
     };
-    state.apply_subagent_status_views(&[serde_json::from_value(serde_json::json!({
-        "agent_id": "agent-json",
-        "task_id": "task-json",
-        "status": "completed",
-        "summary": "done",
-        "result": { "conclusion": "Epoch 1 conclusion" },
-        "output_paths": [],
-        "changed_paths": [],
-        "diagnostics": null
-    }))
-    .expect("completed view")]);
-    state.upsert_subagent(make_update(super::SubagentPhase::Failed, Some("boom")));
-    let failed = state.subagent_by_id("agent-json").expect("entry");
-    assert_eq!(failed.conclusion, None);
-    assert_eq!(failed.diagnostic.as_deref(), Some("boom"));
-
-    state.upsert_subagent(make_update(super::SubagentPhase::Completed, None));
-    assert_eq!(
-        state
-            .subagent_by_id("agent-json")
-            .expect("entry")
-            .diagnostic,
-        None
+    apply(
+        &mut state,
+        "completed",
+        "done",
+        json!({ "conclusion": "Epoch 1 conclusion" }),
+        Value::Null,
     );
+    upsert(&mut state, super::SubagentPhase::Failed, Some("boom"));
+    assert_eq!(pair(&state), (None, Some("boom".to_owned())));
 
-    state.upsert_subagent(make_update(super::SubagentPhase::Running, None));
-    let active = state.subagent_by_id("agent-json").expect("entry");
-    assert_eq!(active.conclusion, None);
-    assert_eq!(active.diagnostic, None);
+    upsert(&mut state, super::SubagentPhase::Completed, None);
+    assert_eq!(state.subagent_by_id("agent-json").unwrap().diagnostic, None);
+
+    upsert(&mut state, super::SubagentPhase::Running, None);
+    assert_eq!(pair(&state), (None, None));
 }

@@ -2,22 +2,16 @@ mod execution;
 mod schema;
 mod wait_and_projection;
 
-use crate::{
-    Agent, ChildAgentFactory, ChildAgentInput, Runtime, RuntimeError, SubagentConfig,
-    SubagentManager, child_agent_config,
+use crate::subagent::test_support::{
+    ChildAgentFactory, ChildAgentInput, FakeModelProvider, GatedStep, GatedStepProvider,
+    ProviderChildFactory, SubagentConfig, SubagentManager, child_factory, text_event,
+    tool_call_event, wrap_child_agent,
 };
-use futures_util::stream;
-use merry_core::{
-    PendingToolCall, ProviderName, SessionId, ToolCallArguments, ToolCallId, ToolName, ToolOutput,
-};
-use merry_llm::{
-    FinishReason, ModelCapabilities, ModelError, ModelEvent, ModelEventStream, ModelName,
-    ModelOutput, ModelProvider, ModelProviderFuture, ModelRequest, ModelResponse,
-    ModelStreamContext,
-};
+use crate::{Agent, Runtime, RuntimeError};
+use merry_core::{PendingToolCall, SessionId, ToolCallArguments, ToolCallId, ToolName, ToolOutput};
 use serde_json::Value;
 use std::sync::{Arc, Mutex as StdMutex};
-use tokio_util::sync::CancellationToken;
+use tokio::sync::Notify;
 
 #[derive(Clone, Default)]
 struct CapturingChildFactory {
@@ -34,24 +28,17 @@ impl CapturingChildFactory {
     }
 
     fn inputs(&self) -> Vec<ChildAgentInput> {
-        self.inputs
-            .lock()
-            .expect("inputs mutex is not poisoned")
-            .clone()
+        self.inputs.lock().expect("inputs lock").clone()
     }
 }
 
 impl ChildAgentFactory for CapturingChildFactory {
     fn build_child(&self, input: ChildAgentInput) -> Result<Agent, RuntimeError> {
-        self.inputs
-            .lock()
-            .expect("inputs mutex is not poisoned")
-            .push(input.clone());
-
+        self.inputs.lock().expect("inputs lock").push(input.clone());
         let runtime = Runtime::builder(input.session_id)
             .task_anchor(input.task_anchor)
             .build()?;
-        Ok(Agent::new(runtime, child_agent_config()))
+        Ok(wrap_child_agent(runtime))
     }
 
     fn is_read_only_role(&self, role: Option<&str>) -> bool {
@@ -59,79 +46,14 @@ impl ChildAgentFactory for CapturingChildFactory {
     }
 }
 
-#[derive(Clone)]
-struct GatedTextProvider {
-    release: CancellationToken,
-    replies: Arc<StdMutex<Vec<String>>>,
-}
-
-impl ModelProvider for GatedTextProvider {
-    fn name(&self) -> &ProviderName {
-        static NAME: std::sync::OnceLock<ProviderName> = std::sync::OnceLock::new();
-        NAME.get_or_init(|| ProviderName::new("gated-test").expect("valid"))
-    }
-
-    fn capabilities(&self) -> &ModelCapabilities {
-        static CAPS: std::sync::OnceLock<ModelCapabilities> = std::sync::OnceLock::new();
-        CAPS.get_or_init(|| {
-            ModelCapabilities::new(true, true, false, true, None, None).expect("valid")
-        })
-    }
-
-    fn stream_model<'a>(
-        &'a self,
-        _request: ModelRequest,
-        context: ModelStreamContext,
-    ) -> ModelProviderFuture<'a, Result<ModelEventStream, ModelError>> {
-        let release = self.release.clone();
-        let reply = self.replies.lock().expect("replies lock").remove(0);
-        Box::pin(async move {
-            let event_stream = stream::once(async move {
-                tokio::select! {
-                    () = context.cancellation_token().cancelled() => Err(ModelError::Cancelled),
-                    () = release.cancelled() => Ok(ModelEvent::Completed {
-                        response: ModelResponse::new(
-                            vec![ModelOutput::text(&reply)],
-                            FinishReason::Stop,
-                            None,
-                        ),
-                    }),
-                }
-            });
-            Ok(Box::pin(event_stream) as ModelEventStream)
-        })
-    }
-}
-
-struct GatedTextFactory {
-    release: CancellationToken,
-    replies: Arc<StdMutex<Vec<String>>>,
-}
-
-impl GatedTextFactory {
-    fn new(release: CancellationToken, replies: Vec<&str>) -> Self {
-        Self {
-            release,
-            replies: Arc::new(StdMutex::new(
-                replies.into_iter().map(str::to_owned).collect(),
-            )),
-        }
-    }
-}
-
-impl ChildAgentFactory for GatedTextFactory {
-    fn build_child(&self, input: ChildAgentInput) -> Result<Agent, RuntimeError> {
-        let runtime = Runtime::builder(input.session_id)
-            .model_provider(
-                Arc::new(GatedTextProvider {
-                    release: self.release.clone(),
-                    replies: Arc::clone(&self.replies),
-                }),
-                ModelName::new("fake/child").expect("valid"),
-            )
-            .build()?;
-        Ok(Agent::new(runtime, child_agent_config()))
-    }
+fn gated_text_factory(
+    entered: Option<Arc<Notify>>,
+    release: Arc<Notify>,
+    replies: &[&str],
+) -> Arc<dyn ChildAgentFactory> {
+    Arc::new(ProviderChildFactory::new(Arc::new(
+        GatedStepProvider::gated_texts(entered, release, replies),
+    )))
 }
 
 fn manager(factory: Arc<dyn ChildAgentFactory>) -> SubagentManager {

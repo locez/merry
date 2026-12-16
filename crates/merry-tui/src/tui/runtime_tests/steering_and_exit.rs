@@ -1,17 +1,10 @@
 use super::*;
-use crate::testing::{ScriptedProvider, model_name, process_tool_call};
-use crate::tui::{
-    config::{TuiConfig, TuiProcessConfig, TuiProviderConfig},
-    preferences::TuiPreferences,
-    session_list::TuiSessionStore,
-    session_picker::SessionPickerSelection,
-};
+use crate::testing::{ScriptedProvider, process_tool_call};
 use merry::events::{AgentRunState, RuntimeEvent, UserMessageInput};
 use merry::process::{
     ProcessActionIntent, ProcessExitStatus, ProcessRunner, ProcessRunnerContext,
     ProcessRunnerFuture, ProcessRunnerOutput,
 };
-use merry::providers::{FinishReason, ModelEvent, ModelOutput, ModelResponse};
 use merry::runtime::AgentRunMessage;
 use tokio::sync::Notify;
 
@@ -60,32 +53,23 @@ async fn tui_submit_message_steers_at_next_boundary_and_save_on_exit_closes_traj
             Some("."),
         )
         .expect("tool call"))],
-        vec![Ok(ModelEvent::Completed {
-            response: ModelResponse::new(
-                vec![ModelOutput::text("steered answer")],
-                FinishReason::Stop,
-                None,
-            ),
-        })],
+        text_completed_step("steered answer"),
     ]));
-    let provider_cfg = TuiProviderConfig::from_provider(provider.clone(), model_name());
-    let config = TuiConfig::new(&workspace_root, &state_dir, provider_cfg)
-        .with_process(TuiProcessConfig::from_runner(Arc::new(GatedRunner {
+    let mut session = start_configured_tui_session(
+        &workspace_root,
+        &state_dir,
+        Arc::clone(&provider) as Arc<dyn ModelProvider>,
+        TuiProcessConfig::from_runner(Arc::new(GatedRunner {
             entered: Arc::clone(&entered),
             release: Arc::clone(&release),
-        })))
-        .with_permission_mode(PermissionMode::AlwaysApprove)
-        .without_durable_memory();
-    let session_store = TuiSessionStore::new(state_dir.join("sessions"));
-    let mut session = start_tui_runtime_session_with_config(
-        &config,
-        session_store,
-        SessionPickerSelection::New,
+        })),
+        |cfg| {
+            cfg.with_permission_mode(PermissionMode::AlwaysApprove)
+                .without_durable_memory()
+        },
         &TuiPreferences::default(),
     )
-    .await
-    .map_err(|_| "start failed")
-    .expect("TUI session starts");
+    .await;
 
     let trajectory = session.session.trajectory_handle();
     assert!(

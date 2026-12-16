@@ -2,7 +2,7 @@ use super::*;
 
 #[tokio::test]
 async fn runtime_controlled_manager_rejects_spawn_after_it_is_disabled() {
-    let factory = Arc::new(FakeChildFactory::new());
+    let factory = Arc::new(CountingChildFactory::new());
     let manager = SubagentManager::runtime_controlled(
         SessionId::new("dynamic-subagents-disabled").expect("valid session id"),
         SubagentConfig::default(),
@@ -21,7 +21,7 @@ async fn runtime_controlled_manager_rejects_spawn_after_it_is_disabled() {
             CancellationToken::new(),
         )
         .await
-        .expect("disabled spawn returns a structured rejection");
+        .expect("disabled spawn returns structured rejection");
 
     assert!(output.spawned.is_empty());
     assert_eq!(output.rejected.len(), 1);
@@ -32,7 +32,7 @@ async fn runtime_controlled_manager_rejects_spawn_after_it_is_disabled() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn runtime_controlled_manager_promotes_queued_children_after_thread_limit_increase() {
-    let factory = Arc::new(AlwaysPendingChildFactory::new());
+    let factory = Arc::new(CountingChildFactory::always_pending());
     let manager = SubagentManager::runtime_controlled(
         SessionId::new("dynamic-subagents-threads").expect("valid session id"),
         SubagentConfig::new(1, 1).expect("valid initial config"),
@@ -59,20 +59,16 @@ async fn runtime_controlled_manager_promotes_queued_children_after_thread_limit_
     assert_eq!(factory.started.load(Ordering::SeqCst), 1);
 
     manager
-        .update_policy(
-            true,
-            SubagentConfig::new(2, 1).expect("valid updated config"),
-        )
+        .update_policy(true, SubagentConfig::new(2, 1).expect("updated config"))
         .await
         .expect("thread limit update should apply");
 
     assert_eq!(factory.started.load(Ordering::SeqCst), 2);
-    let statuses = manager.snapshot().await;
-    assert_eq!(
-        statuses
-            .iter()
-            .filter(|agent| agent.status == SubagentStatusLabel::Running)
-            .count(),
-        2
-    );
+    let running = manager
+        .snapshot()
+        .await
+        .into_iter()
+        .filter(|agent| agent.status == SubagentStatusLabel::Running)
+        .count();
+    assert_eq!(running, 2);
 }
