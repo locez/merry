@@ -41,10 +41,11 @@ pub(crate) fn builder_consumed_to_py() -> PyErr {
     error_info_to_py(diagnostics::builder_consumed_error_info())
 }
 
-pub(crate) fn cancelled_operation_to_py() -> PyErr {
-    error_info_to_py(diagnostics::cancelled_operation_error_info())
+pub(crate) fn binding_run_error_to_py(error: merry::binding::BindingRunError) -> PyErr {
+    error_info_to_py(error.into_error_info())
 }
 
+#[cfg(feature = "test-utils")]
 pub(crate) fn run_state_message_to_py(message: impl AsRef<str>) -> PyErr {
     error_info_to_py(diagnostics::run_state_error_info(message.as_ref()))
 }

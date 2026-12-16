@@ -8,9 +8,11 @@
 pub mod config;
 pub mod diagnostics;
 mod lease;
+mod run;
 pub mod wire;
 
 pub use lease::{ExclusiveState, StateLease};
+pub use run::{BindingAgentRun, BindingRunError};
 
 pub use crate::agent::{
     ToolInvocation, ToolInvocationContent, ToolInvocationContentError, ToolInvocationResult,

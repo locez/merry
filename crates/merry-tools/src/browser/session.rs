@@ -1,17 +1,14 @@
 //! Session-scoped headless Chrome/Chromium lifecycle management for browser tools.
 
 use super::{
-    cdp::{CdpNetworkGuard, CdpSession, evaluate_network_host_with_active_tab},
+    cdp::{CdpNetworkGuard, CdpSession},
     launcher::{
         BrowserLaunchSpec, BrowserProcessHandle, BrowserProcessLauncher,
         LocalBrowserProcessLauncher, ProcessRunnerBrowserLauncher,
     },
     ws::connect_tcp_ws,
 };
-use crate::ssrf::SsrfPolicy;
-use merry_runtime::{
-    LivePolicyHandle, NetworkAccessDecision, ProcessRunner, normalize_network_domain,
-};
+use merry_runtime::{LivePolicyHandle, ProcessRunner, normalize_network_domain};
 use serde::Deserialize;
 use serde_json::json;
 use std::{
@@ -172,19 +169,6 @@ impl BrowserSessionManager {
     }
 
     #[cfg(test)]
-    pub(crate) fn with_test_cdp(config: BrowserConfig, cdp: CdpSession) -> Self {
-        Self {
-            config,
-            state: Mutex::new(Some(ActiveBrowserSession {
-                cdp: Arc::new(cdp),
-                process: None,
-            })),
-            once_approved_domains: Arc::new(StdMutex::new(Vec::new())),
-            active_authorized_host: Arc::new(StdMutex::new(None)),
-        }
-    }
-
-    #[cfg(test)]
     pub(crate) fn with_test_ws<R, W>(
         config: BrowserConfig,
         ws_r: super::ws::WsReader<R>,
@@ -217,51 +201,6 @@ impl BrowserSessionManager {
     #[must_use]
     pub(crate) fn config(&self) -> &BrowserConfig {
         &self.config
-    }
-
-    #[must_use]
-    pub(crate) fn effective_allow_local(&self) -> bool {
-        self.config.allow_local
-            && self
-                .config
-                .live_network_policy
-                .as_ref()
-                .is_none_or(LivePolicyHandle::network_allow_local)
-    }
-
-    #[must_use]
-    pub(crate) fn ssrf_policy(&self) -> SsrfPolicy {
-        SsrfPolicy::new(
-            self.effective_allow_local(),
-            self.config.live_network_policy.is_some(),
-        )
-    }
-
-    #[must_use]
-    pub(crate) fn evaluate_data_url_admission(&self) -> NetworkAccessDecision {
-        if self.effective_allow_local() {
-            NetworkAccessDecision::Allow
-        } else {
-            NetworkAccessDecision::Deny
-        }
-    }
-
-    #[must_use]
-    pub(crate) fn evaluate_host_admission(
-        &self,
-        host: &str,
-        once_domains: &[String],
-        active_authorized_host: Option<&str>,
-    ) -> NetworkAccessDecision {
-        match self.config.live_network_policy.as_ref() {
-            Some(policy) => evaluate_network_host_with_active_tab(
-                policy,
-                host,
-                once_domains,
-                active_authorized_host,
-            ),
-            None => NetworkAccessDecision::Allow,
-        }
     }
 
     pub(crate) fn scope_once_domains(&self, domains: &[String]) -> OnceDomainScope {

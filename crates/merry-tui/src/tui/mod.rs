@@ -363,7 +363,7 @@ async fn run_desktop_session(options: DesktopRunOptions<'_>) -> Result<(), CliEr
             settings_defaults,
             launch_mode,
         },
-        SessionLoopHost::Desktop {
+        SessionLoopHost::Desktop(Box::new(DesktopSessionHost {
             merry_config,
             active_config,
             paths,
@@ -376,7 +376,7 @@ async fn run_desktop_session(options: DesktopRunOptions<'_>) -> Result<(), CliEr
             update_notice,
             model_cards_registry,
             model_cards_sync,
-        },
+        })),
     )
     .await
 }
@@ -394,24 +394,24 @@ struct SessionLoopContext {
     launch_mode: LaunchMode,
 }
 
+struct DesktopSessionHost<'a> {
+    merry_config: Option<&'a MerryConfig>,
+    active_config: Option<MerryConfig>,
+    paths: XdgPaths,
+    provider_management: ProviderManagementService,
+    workspace_writable: bool,
+    sandbox_mode: SandboxMode,
+    permission_mode: PermissionMode,
+    auto_fallback: AutoFallback,
+    flag_overrides: TuiFlagOverrides,
+    update_notice: Option<tokio::sync::watch::Receiver<Option<String>>>,
+    model_cards_registry: std::sync::Arc<merry_app::model_cards::ModelCardRegistry>,
+    model_cards_sync: Option<merry_app::model_cards::ModelCardsSyncService>,
+}
+
 enum SessionLoopHost<'a> {
-    Direct {
-        config: &'a TuiConfig,
-    },
-    Desktop {
-        merry_config: Option<&'a MerryConfig>,
-        active_config: Option<MerryConfig>,
-        paths: XdgPaths,
-        provider_management: ProviderManagementService,
-        workspace_writable: bool,
-        sandbox_mode: SandboxMode,
-        permission_mode: PermissionMode,
-        auto_fallback: AutoFallback,
-        flag_overrides: TuiFlagOverrides,
-        update_notice: Option<tokio::sync::watch::Receiver<Option<String>>>,
-        model_cards_registry: std::sync::Arc<merry_app::model_cards::ModelCardRegistry>,
-        model_cards_sync: Option<merry_app::model_cards::ModelCardsSyncService>,
-    },
+    Direct { config: &'a TuiConfig },
+    Desktop(Box<DesktopSessionHost<'a>>),
 }
 
 async fn run_session_loop(
@@ -419,7 +419,7 @@ async fn run_session_loop(
     mut ctx: SessionLoopContext,
     mut host: SessionLoopHost<'_>,
 ) -> Result<(), CliError> {
-    let allow_cross_workspace_resume = matches!(host, SessionLoopHost::Desktop { .. });
+    let allow_cross_workspace_resume = matches!(host, SessionLoopHost::Desktop(_));
     let mut current_picker_theme = resolve_picker_theme(
         &ctx.preferences,
         &ctx.settings_defaults,
@@ -460,20 +460,17 @@ async fn run_session_loop(
             return Ok(());
         }
 
-        if let SessionLoopHost::Desktop {
-            paths,
-            workspace_writable,
-            sandbox_mode,
-            flag_overrides,
-            ..
-        } = &mut host
+        if let SessionLoopHost::Desktop(desktop) = &mut host
             && let SessionPickerSelection::Resume(ref mut metadata) = selection
             && metadata.workspace_root != ctx.workspace_root
         {
-            let effective_sandbox =
-                resolve_effective_sandbox(*flag_overrides, &ctx.preferences, *sandbox_mode);
+            let effective_sandbox = resolve_effective_sandbox(
+                desktop.flag_overrides,
+                &ctx.preferences,
+                desktop.sandbox_mode,
+            );
             let target_dir = metadata.workspace_root.clone();
-            let switch_paths = paths.clone();
+            let switch_paths = desktop.paths.clone();
             let prepared = tokio::task::spawn_blocking(move || {
                 if !target_dir.is_dir() {
                     return Err(format!("Directory not found: {}", target_dir.display()));
@@ -494,9 +491,9 @@ async fn run_session_loop(
                         Some(next) => {
                             metadata.workspace_root = next.root.clone();
                             ctx.workspace_root = next.root;
-                            *workspace_writable = next.writable;
+                            desktop.workspace_writable = next.writable;
                             ctx.input_history_store = InputHistoryStore::for_workspace(
-                                paths.data_dir(),
+                                desktop.paths.data_dir(),
                                 &ctx.workspace_root,
                             );
                             None
@@ -532,46 +529,39 @@ async fn run_session_loop(
                 )
                 .await
             }
-            SessionLoopHost::Desktop {
-                active_config,
-                provider_management,
-                workspace_writable,
-                sandbox_mode,
-                permission_mode,
-                auto_fallback,
-                flag_overrides,
-                model_cards_registry,
-                ..
-            } => {
-                let effective_sandbox =
-                    resolve_effective_sandbox(*flag_overrides, &ctx.preferences, *sandbox_mode);
-                let effective_permission_mode = resolve_effective_permission_mode(
-                    *flag_overrides,
+            SessionLoopHost::Desktop(desktop) => {
+                let effective_sandbox = resolve_effective_sandbox(
+                    desktop.flag_overrides,
                     &ctx.preferences,
-                    *permission_mode,
+                    desktop.sandbox_mode,
+                );
+                let effective_permission_mode = resolve_effective_permission_mode(
+                    desktop.flag_overrides,
+                    &ctx.preferences,
+                    desktop.permission_mode,
                 );
                 let effective_auto_fallback = resolve_effective_auto_fallback(
-                    *flag_overrides,
+                    desktop.flag_overrides,
                     &ctx.preferences,
-                    *auto_fallback,
+                    desktop.auto_fallback,
                 );
                 runtime::start_tui_runtime_session(
-                    active_config.as_ref(),
+                    desktop.active_config.as_ref(),
                     ctx.session_store.clone(),
                     selection,
                     &ctx.preferences,
                     runtime::TuiSessionLaunch {
                         sandbox_mode: effective_sandbox,
-                        configured_sandbox_mode: *sandbox_mode,
+                        configured_sandbox_mode: desktop.sandbox_mode,
                         permission_mode: effective_permission_mode,
                         auto_fallback: effective_auto_fallback,
-                        configured_permission_mode: *permission_mode,
-                        configured_auto_fallback: *auto_fallback,
-                        flag_overrides: *flag_overrides,
+                        configured_permission_mode: desktop.permission_mode,
+                        configured_auto_fallback: desktop.auto_fallback,
+                        flag_overrides: desktop.flag_overrides,
                         workspace_root: ctx.workspace_root.clone(),
-                        workspace_writable: *workspace_writable,
-                        siwc_pool: provider_management.siwc_pool().clone(),
-                        model_cards: std::sync::Arc::clone(model_cards_registry),
+                        workspace_writable: desktop.workspace_writable,
+                        siwc_pool: desktop.provider_management.siwc_pool().clone(),
+                        model_cards: std::sync::Arc::clone(&desktop.model_cards_registry),
                     },
                 )
                 .await
@@ -635,37 +625,27 @@ async fn run_session_loop(
                 update_notice: None,
                 model_cards_sync: None,
             },
-            SessionLoopHost::Desktop {
-                provider_management,
-                update_notice,
-                model_cards_sync,
-                ..
-            } => controller::ControllerHost {
+            SessionLoopHost::Desktop(desktop) => controller::ControllerHost {
                 preferences_store: &ctx.preferences_store,
                 input_history_store: &ctx.input_history_store,
-                provider_management: Some(provider_management),
+                provider_management: Some(&mut desktop.provider_management),
                 allow_cross_workspace_resume: true,
-                update_notice: update_notice.as_mut(),
-                model_cards_sync: model_cards_sync.as_ref(),
+                update_notice: desktop.update_notice.as_mut(),
+                model_cards_sync: desktop.model_cards_sync.as_ref(),
             },
         };
         let exit = controller::run_controller(terminal, session, state, controller_host).await?;
 
-        if let SessionLoopHost::Desktop {
-            merry_config,
-            active_config,
-            provider_management,
-            flag_overrides,
-            ..
-        } = &mut host
-        {
-            *active_config = provider_management
+        if let SessionLoopHost::Desktop(desktop) = &mut host {
+            desktop.active_config = desktop
+                .provider_management
                 .config()
                 .cloned()
-                .or_else(|| merry_config.cloned());
-            ctx.settings_defaults = TuiSettingsDefaults::from_config(active_config.as_ref())
-                .map_err(unexpected)?
-                .with_explicit_cli_flags(*flag_overrides);
+                .or_else(|| desktop.merry_config.cloned());
+            ctx.settings_defaults =
+                TuiSettingsDefaults::from_config(desktop.active_config.as_ref())
+                    .map_err(unexpected)?
+                    .with_explicit_cli_flags(desktop.flag_overrides);
         }
         ctx.preferences = ctx.preferences_store.load().await.map_err(unexpected)?;
         current_picker_theme = resolve_picker_theme(

@@ -2,7 +2,8 @@
 
 use super::cdp::deserialize_lenient_opt_string;
 use super::session::BrowserSessionManager;
-use merry_core::{ErrorInfo, PendingToolCall};
+use crate::errors::simple_tool_failed;
+use merry_core::PendingToolCall;
 use merry_runtime::{
     RegisteredTool, ToolActionKind, ToolBuildError, ToolExecutionContext, ToolExecutionError,
     ToolExecutionOutcome, ToolExecutor, ToolExecutorFuture,
@@ -89,9 +90,11 @@ impl ToolExecutor for BrowserNetworkTool {
             let input: BrowserNetworkInput = match call.arguments().deserialize_as() {
                 Ok(input) => input,
                 Err(error) => {
-                    return Ok(network_failed(
+                    return Ok(simple_tool_failed(
+                        BROWSER_NETWORK_TOOL,
                         "browser_network_invalid_arguments",
                         format!("invalid browser_network arguments: {error}"),
+                        None,
                     ));
                 }
             };
@@ -110,7 +113,9 @@ async fn execute_network_action(
 ) -> ToolExecutionOutcome {
     let cdp = match manager.session(false).await {
         Ok(cdp) => cdp,
-        Err(e) => return network_failed("browser_network_no_session", e),
+        Err(e) => {
+            return simple_tool_failed(BROWSER_NETWORK_TOOL, "browser_network_no_session", e, None);
+        }
     };
     let timeout = manager.config().default_timeout;
 
@@ -150,15 +155,19 @@ async fn execute_network_action(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             else {
-                return network_failed(
+                return simple_tool_failed(
+                    BROWSER_NETWORK_TOOL,
                     "browser_network_invalid_arguments",
-                    "`request_id` is required for details".to_owned(),
+                    "`request_id` is required for details",
+                    None,
                 );
             };
             let Some(entry) = cdp.network_entry(request_id) else {
-                return network_failed(
+                return simple_tool_failed(
+                    BROWSER_NETWORK_TOOL,
                     "browser_network_not_found",
                     format!("No captured network request with request_id={request_id:?}"),
+                    None,
                 );
             };
 
@@ -207,30 +216,4 @@ async fn execute_network_action(
             ToolExecutionOutcome::succeeded_json(payload.to_string()).with_model_text(pretty)
         }
     }
-}
-
-fn network_failed(code: &'static str, message: String) -> ToolExecutionOutcome {
-    let payload = json!({
-        "ok": false,
-        "tool": BROWSER_NETWORK_TOOL,
-        "error": {
-            "code": code,
-            "message": message,
-        }
-    });
-    let safe_msg: String = message
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(512)
-        .collect();
-    let diagnostic = ErrorInfo::new(
-        code,
-        if safe_msg.trim().is_empty() {
-            "browser_network action failed"
-        } else {
-            &safe_msg
-        },
-    )
-    .expect("sanitized browser_network diagnostic is valid");
-    ToolExecutionOutcome::failed_json(payload.to_string(), diagnostic)
 }

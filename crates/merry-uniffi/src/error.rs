@@ -124,12 +124,12 @@ pub(crate) fn from_provider_build_error(error: BindingProviderBuildError) -> Mer
     }
 }
 
-pub(crate) fn builder_consumed() -> MerryFfiError {
-    diagnostics::builder_consumed_error_info().into()
+pub(crate) fn from_binding_run_error(error: merry::binding::BindingRunError) -> MerryFfiError {
+    error.into_error_info().into()
 }
 
-pub(crate) fn cancelled_operation() -> MerryFfiError {
-    diagnostics::cancelled_operation_error_info().into()
+pub(crate) fn builder_consumed() -> MerryFfiError {
+    diagnostics::builder_consumed_error_info().into()
 }
 
 pub(crate) fn run_state_error(message: impl AsRef<str>) -> MerryFfiError {

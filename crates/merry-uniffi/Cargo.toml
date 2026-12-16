@@ -54,7 +54,6 @@ merry-tui = { path = "../merry-tui", version = "0.2.0", default-features = false
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
-tokio-util.workspace = true
 tracing.workspace = true
 uniffi.workspace = true
 

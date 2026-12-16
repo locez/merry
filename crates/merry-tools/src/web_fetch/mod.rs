@@ -1,18 +1,20 @@
 //! Lightweight HTTP fetcher with dual-gate SSRF protection and HTML-to-Markdown conversion.
 
-use crate::ssrf::{
-    SsrfPolicy, check_ssrf_url, check_ssrf_url_static, is_explicit_local_host, strip_brackets,
+use crate::{
+    errors::{network_domain_permission_required, simple_tool_failed},
+    ssrf::{
+        SsrfPolicy, check_ssrf_url, check_ssrf_url_static, effective_allow_local,
+        is_explicit_local_host, strip_brackets,
+    },
 };
-use merry_core::{ErrorInfo, PendingToolCall};
+use merry_core::PendingToolCall;
 use merry_runtime::{
-    LivePolicyHandle, NetworkAccessDecision, PermissionedAction, RegisteredTool,
-    RequestedCapability, ToolActionKind, ToolBuildError, ToolExecutionContext, ToolExecutionError,
-    ToolExecutionOutcome, ToolExecutor, ToolExecutorFuture, ToolPermissionRequirement,
-    normalize_network_domain,
+    LivePolicyHandle, NetworkAccessDecision, RegisteredTool, ToolActionKind, ToolBuildError,
+    ToolExecutionContext, ToolExecutionError, ToolExecutionOutcome, ToolExecutor,
+    ToolExecutorFuture, normalize_network_domain,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
-use serde_json::json;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use url::Url;
 
@@ -152,7 +154,8 @@ impl ToolExecutor for WebFetchTool {
             let input: WebFetchInput = match call.arguments().deserialize_as() {
                 Ok(input) => input,
                 Err(error) => {
-                    return Ok(web_fetch_failed(
+                    return Ok(simple_tool_failed(
+                        WEB_FETCH_TOOL,
                         "web_fetch_invalid_arguments",
                         format!("invalid web_fetch arguments: {error}"),
                         None,
@@ -176,7 +179,8 @@ async fn execute_fetch(
     let url = match Url::parse(input.url.trim()) {
         Ok(url) => url,
         Err(error) => {
-            return Ok(web_fetch_failed(
+            return Ok(simple_tool_failed(
+                WEB_FETCH_TOOL,
                 "web_fetch_invalid_url",
                 format!("invalid URL {:?}: {error}", input.url),
                 None,
@@ -184,18 +188,16 @@ async fn execute_fetch(
         }
     };
 
-    let effective_allow_local = config.allow_local
-        && config
-            .live_network_policy
-            .as_ref()
-            .is_none_or(LivePolicyHandle::network_allow_local);
+    let effective_allow_local =
+        effective_allow_local(config.allow_local, config.live_network_policy.as_ref());
     // Private/intranet targets are governed by the unified network permission
     // policy when attached; standalone callers without a policy stay fail-closed.
     let ssrf_policy = SsrfPolicy::new(effective_allow_local, config.live_network_policy.is_some());
 
     // 1. Unbypassable static SSRF checks before any policy prompt or DNS lookup.
     if let Err(reason) = check_ssrf_url_static(&url, ssrf_policy) {
-        return Ok(web_fetch_failed(
+        return Ok(simple_tool_failed(
+            WEB_FETCH_TOOL,
             "web_fetch_ssrf_blocked",
             reason,
             Some(url.as_str()),
@@ -209,7 +211,8 @@ async fn execute_fetch(
         match policy.evaluate_network_host(raw_host, approved_once_domains) {
             NetworkAccessDecision::Allow => {}
             NetworkAccessDecision::Deny => {
-                return Ok(web_fetch_failed(
+                return Ok(simple_tool_failed(
+                    WEB_FETCH_TOOL,
                     "web_fetch_network_denied",
                     format!(
                         "outbound network access to {:?} is denied by current network policy",
@@ -219,18 +222,11 @@ async fn execute_fetch(
                 ));
             }
             NetworkAccessDecision::RequireReview => {
-                let normalized_host =
-                    normalize_network_domain(raw_host).unwrap_or_else(|| raw_host.to_owned());
-                return Err(ToolExecutionError::permission_required(
-                    ToolPermissionRequirement::new(
-                        PermissionedAction::NetworkUrl {
-                            tool: WEB_FETCH_TOOL.to_owned(),
-                            url: url.to_string(),
-                            host: normalized_host.clone(),
-                        },
-                        vec![RequestedCapability::NetworkDomain(normalized_host)],
-                        Some(format!("Fetch {url}")),
-                    ),
+                return Err(network_domain_permission_required(
+                    WEB_FETCH_TOOL,
+                    url.as_str(),
+                    raw_host,
+                    format!("Fetch {url}"),
                 ));
             }
         }
@@ -240,7 +236,8 @@ async fn execute_fetch(
     let initial_addrs = match check_ssrf_url(&url, ssrf_policy).await {
         Ok(addrs) => addrs,
         Err(reason) => {
-            return Ok(web_fetch_failed(
+            return Ok(simple_tool_failed(
+                WEB_FETCH_TOOL,
                 "web_fetch_ssrf_blocked",
                 reason,
                 Some(url.as_str()),
@@ -251,7 +248,8 @@ async fn execute_fetch(
     let client = match build_pinned_client(config, &url, &initial_addrs) {
         Ok(client) => client,
         Err(error) => {
-            return Ok(web_fetch_failed(
+            return Ok(simple_tool_failed(
+                WEB_FETCH_TOOL,
                 "web_fetch_client_error",
                 error,
                 Some(url.as_str()),
@@ -285,7 +283,8 @@ async fn execute_fetch(
         match read_bounded_body(response, config.max_response_bytes).await {
             Ok(data) => data,
             Err(error) => {
-                return Ok(web_fetch_failed(
+                return Ok(simple_tool_failed(
+                    WEB_FETCH_TOOL,
                     "web_fetch_read_failed",
                     error,
                     Some(current_url.as_str()),
@@ -303,7 +302,8 @@ async fn execute_fetch(
 
     if status_code >= 400 {
         let detail = format!("HTTP {status_code} fetching {current_url}\n\n{model_body}");
-        return Ok(web_fetch_failed(
+        return Ok(simple_tool_failed(
+            WEB_FETCH_TOOL,
             "web_fetch_http_error",
             detail,
             Some(current_url.as_str()),
@@ -342,7 +342,8 @@ async fn follow_same_host_redirects(
             .send()
             .await
             .map_err(|error| {
-                Box::new(web_fetch_failed(
+                Box::new(simple_tool_failed(
+                    WEB_FETCH_TOOL,
                     "web_fetch_request_failed",
                     format!(
                         "HTTP request failed: {}",
@@ -363,7 +364,8 @@ async fn follow_same_host_redirects(
             return Ok(RedirectStep::Response(response));
         };
         let next_url = current_url.join(location).map_err(|error| {
-            Box::new(web_fetch_failed(
+            Box::new(simple_tool_failed(
+                WEB_FETCH_TOOL,
                 "web_fetch_invalid_redirect",
                 format!("invalid redirect location {location:?}: {error}"),
                 Some(current_url.as_str()),
@@ -379,14 +381,16 @@ async fn follow_same_host_redirects(
             });
         }
         if hop == MAX_REDIRECTS {
-            return Err(Box::new(web_fetch_failed(
+            return Err(Box::new(simple_tool_failed(
+                WEB_FETCH_TOOL,
                 "web_fetch_too_many_redirects",
                 format!("exceeded {MAX_REDIRECTS} same-host redirects"),
                 Some(next_url.as_str()),
             )));
         }
         if let Err(reason) = check_ssrf_url(&next_url, ssrf_policy).await {
-            return Err(Box::new(web_fetch_failed(
+            return Err(Box::new(simple_tool_failed(
+                WEB_FETCH_TOOL,
                 "web_fetch_ssrf_blocked",
                 reason,
                 Some(next_url.as_str()),
@@ -505,37 +509,6 @@ fn truncate_chars(text: &str, max_chars: usize) -> (String, bool) {
     (truncated, true)
 }
 
-fn web_fetch_failed(
-    code: &'static str,
-    message: String,
-    url: Option<&str>,
-) -> ToolExecutionOutcome {
-    let payload = json!({
-        "ok": false,
-        "tool": WEB_FETCH_TOOL,
-        "url": url,
-        "error": {
-            "code": code,
-            "message": message,
-        }
-    });
-    let safe_diag_msg: String = message
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(512)
-        .collect();
-    let diagnostic = ErrorInfo::new(
-        code,
-        if safe_diag_msg.trim().is_empty() {
-            "web_fetch failed"
-        } else {
-            &safe_diag_msg
-        },
-    )
-    .expect("sanitized web_fetch diagnostic is valid");
-    ToolExecutionOutcome::failed_json(payload.to_string(), diagnostic)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -548,6 +521,7 @@ mod tests {
     use merry_core::{
         PendingToolCall, ToolCallArguments, ToolCallId, ToolCallResultStatus, ToolName,
     };
+    use serde_json::json;
     use tokio::net::TcpListener;
     use tokio_util::sync::CancellationToken;
 

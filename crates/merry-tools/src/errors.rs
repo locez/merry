@@ -1,5 +1,8 @@
 use merry_core::ErrorInfo;
-use merry_runtime::ToolExecutionOutcome;
+use merry_runtime::{
+    PermissionedAction, RequestedCapability, ToolExecutionError, ToolExecutionOutcome,
+    ToolPermissionRequirement, normalize_network_domain,
+};
 use serde::Serialize;
 
 /// Declares every workspace tool error code and registers it for coverage.
@@ -299,6 +302,58 @@ impl FailureClass {
             Self::Other => None,
         }
     }
+}
+
+#[derive(Debug, Serialize)]
+struct SimpleFailureEnvelope<'a> {
+    ok: bool,
+    tool: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url: Option<&'a str>,
+    error: FailureError<'a>,
+}
+
+/// Builds a uniform JSON failure outcome for non-workspace built-in tools
+/// (`browser_tab`, `browser_network`, `web_fetch`) with sanitized diagnostics.
+pub(crate) fn simple_tool_failed(
+    tool: &'static str,
+    code: &'static str,
+    message: impl Into<String>,
+    url: Option<&str>,
+) -> ToolExecutionOutcome {
+    let message = message.into();
+    let envelope = SimpleFailureEnvelope {
+        ok: false,
+        tool,
+        url,
+        error: FailureError {
+            code,
+            message: &message,
+        },
+    };
+    ToolExecutionOutcome::failed_json(
+        serde_json::to_string(&envelope).expect("tool failure envelope serializes"),
+        failure_diagnostic(code, &message),
+    )
+}
+
+/// Builds a typed network-domain permission requirement for `browser_tab` and `web_fetch`.
+pub(crate) fn network_domain_permission_required(
+    tool: &'static str,
+    url: &str,
+    raw_host: &str,
+    reason: String,
+) -> ToolExecutionError {
+    let normalized_host = normalize_network_domain(raw_host).unwrap_or_else(|| raw_host.to_owned());
+    ToolExecutionError::permission_required(ToolPermissionRequirement::new(
+        PermissionedAction::NetworkUrl {
+            tool: tool.to_owned(),
+            url: url.to_owned(),
+            host: normalized_host.clone(),
+        },
+        vec![RequestedCapability::NetworkDomain(normalized_host)],
+        Some(reason),
+    ))
 }
 
 /// Builds a validated diagnostic without aborting the tool call on bad text.

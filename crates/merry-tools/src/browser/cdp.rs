@@ -1,8 +1,16 @@
 //! Async Chrome DevTools Protocol (CDP) JSON-RPC client and telemetry ring buffers.
 
-use super::ws::{WsMessage, WsReader, WsWriter};
-use crate::ssrf::{SsrfPolicy, check_ssrf_url, check_ssrf_url_static, validate_browser_data_url};
-use merry_runtime::{LivePolicyHandle, NetworkAccessDecision, normalize_network_domain};
+#[cfg(test)]
+use super::admission::evaluate_network_host_with_active_tab;
+use super::{
+    admission::{
+        BrowserUrlAdmissionContext, BrowserUrlAdmissionError, evaluate_browser_url_admission,
+    },
+    ws::{WsMessage, WsReader, WsWriter},
+};
+use merry_runtime::LivePolicyHandle;
+#[cfg(test)]
+use merry_runtime::{NetworkAccessDecision, normalize_network_domain};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -178,24 +186,6 @@ pub(crate) struct CdpNetworkGuard {
     pub(crate) active_authorized_host: Arc<Mutex<Option<String>>>,
 }
 
-/// Evaluates network host admission for an already-open tab, treating the tab's
-/// `active_authorized_host` (if matching `raw_host`) as an active once-grant
-/// while still enforcing live `CapabilityPolicy::Deny` floors.
-pub(crate) fn evaluate_network_host_with_active_tab(
-    policy: &LivePolicyHandle,
-    raw_host: &str,
-    once_domains: &[String],
-    active_authorized_host: Option<&str>,
-) -> NetworkAccessDecision {
-    if let Some(active) = active_authorized_host.and_then(normalize_network_domain)
-        && normalize_network_domain(raw_host).as_deref() == Some(active.as_str())
-    {
-        let active_once = [active];
-        return policy.evaluate_network_host(raw_host, &active_once);
-    }
-    policy.evaluate_network_host(raw_host, once_domains)
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct FetchRequestPausedParams {
@@ -218,16 +208,6 @@ pub(crate) struct CdpSession {
 }
 
 impl CdpSession {
-    /// Starts the CDP multiplex tasks over an established WebSocket connection.
-    #[cfg(test)]
-    pub(crate) fn from_ws<R, W>(ws_reader: WsReader<R>, ws_writer: WsWriter<W>) -> Self
-    where
-        R: AsyncRead + Unpin + Send + 'static,
-        W: AsyncWrite + Unpin + Send + 'static,
-    {
-        Self::from_ws_with_guard(ws_reader, ws_writer, None)
-    }
-
     /// Starts the CDP multiplex tasks with an optional async `Fetch.requestPaused`
     /// network/SSRF guard.
     pub(crate) fn from_ws_with_guard<R, W>(
@@ -573,13 +553,16 @@ async fn handle_paused_fetch_request(
     let url_str = paused.request.url.trim();
 
     let block_reason = evaluate_cdp_fetch_url(url_str, is_document, guard).await;
-    let id = next_id.fetch_add(1, Ordering::Relaxed);
     let command = match block_reason {
-        None => json!({
-            "id": id,
-            "method": "Fetch.continueRequest",
-            "params": { "requestId": paused.request_id },
-        }),
+        None => {
+            let id = next_id.fetch_add(1, Ordering::Relaxed);
+            json!({
+                "id": id,
+                "method": "Fetch.continueRequest",
+                "params": { "requestId": paused.request_id },
+            })
+            .to_string()
+        }
         Some(reason) => {
             if is_document {
                 let mut slot = blocked_navigation
@@ -592,22 +575,14 @@ async fn handle_paused_fetch_request(
                     });
                 }
             }
-            json!({
-                "id": id,
-                "method": "Fetch.failRequest",
-                "params": {
-                    "requestId": paused.request_id,
-                    "errorReason": "BlockedByClient",
-                },
-            })
+            fetch_fail_request_command(next_id, &paused.request_id)
         }
     };
-    let _ = outgoing
-        .send(OutgoingCommand::Text(command.to_string()))
-        .await;
+    let _ = outgoing.send(OutgoingCommand::Text(command)).await;
 }
 
 /// Outcome of evaluating a paused CDP request against the unified network policy.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CdpPolicyOutcome {
     /// Host is explicitly authorized (matching `network = "allow"`, active
@@ -640,55 +615,42 @@ pub(crate) async fn evaluate_cdp_fetch_url(
             )));
         }
     };
-    let effective_allow_local = guard.allow_local
-        && guard
-            .live_network_policy
-            .as_ref()
-            .is_none_or(LivePolicyHandle::network_allow_local);
-
-    if parsed.scheme() == "data" {
-        if let Err(reason) = validate_browser_data_url(raw_url) {
-            return Some(BlockedNavigationReason::Ssrf(reason));
-        }
-        if !effective_allow_local {
-            return Some(BlockedNavigationReason::NetworkDenied(
-                "local browser data: documents are disabled by browser.allow_local".to_owned(),
-            ));
-        }
-        return None;
-    }
-
-    let static_ssrf_policy =
-        SsrfPolicy::new(effective_allow_local, guard.live_network_policy.is_some());
-    if let Err(reason) = check_ssrf_url_static(&parsed, static_ssrf_policy) {
-        return Some(BlockedNavigationReason::Ssrf(reason));
-    }
-
-    let allow_private = if let Some(raw_host) = parsed.host_str() {
-        match evaluate_cdp_fetch_policy(raw_host, is_document, guard) {
-            CdpPolicyOutcome::Allowed => true,
-            CdpPolicyOutcome::AllowedPublicSubresourceOnly | CdpPolicyOutcome::NoPolicy => false,
-            CdpPolicyOutcome::Blocked(blocked) => return Some(blocked),
-        }
-    } else {
-        false
+    let once_domains = guard
+        .once_domains
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let active_authorized_host = guard
+        .active_authorized_host
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let ctx = BrowserUrlAdmissionContext {
+        allow_local: guard.allow_local,
+        live_network_policy: guard.live_network_policy.as_ref(),
+        once_domains: &once_domains,
+        active_authorized_host: active_authorized_host.as_deref(),
+        is_document,
+        skip_dns_on_active_host: false,
+        dns_timeout: Some(FETCH_SSRF_DNS_TIMEOUT),
+        deny_subject: "outbound browser navigation",
     };
-
-    let dns_ssrf_policy = SsrfPolicy::new(effective_allow_local, allow_private);
-    match tokio::time::timeout(
-        FETCH_SSRF_DNS_TIMEOUT,
-        check_ssrf_url(&parsed, dns_ssrf_policy),
-    )
-    .await
-    {
-        Ok(Ok(_)) => None,
-        Ok(Err(reason)) => Some(BlockedNavigationReason::Ssrf(reason)),
-        Err(_) => Some(BlockedNavigationReason::Ssrf(format!(
-            "DNS resolution timed out during SSRF validation for {raw_url:?}"
-        ))),
+    match evaluate_browser_url_admission(&parsed, raw_url, &ctx).await {
+        Ok(()) => None,
+        Err(BrowserUrlAdmissionError::InvalidDataUrl(reason))
+        | Err(BrowserUrlAdmissionError::Ssrf(reason)) => {
+            Some(BlockedNavigationReason::Ssrf(reason))
+        }
+        Err(BrowserUrlAdmissionError::NetworkDenied(reason)) => {
+            Some(BlockedNavigationReason::NetworkDenied(reason))
+        }
+        Err(BrowserUrlAdmissionError::RequireReview { host }) => {
+            Some(BlockedNavigationReason::RequireReview { host })
+        }
     }
 }
 
+#[cfg(test)]
 pub(crate) fn evaluate_cdp_fetch_policy(
     raw_host: &str,
     is_document: bool,

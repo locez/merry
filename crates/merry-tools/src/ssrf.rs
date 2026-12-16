@@ -37,6 +37,17 @@ impl SsrfPolicy {
     }
 }
 
+/// Computes the effective loopback-admission flag by intersecting static tool
+/// configuration with the live network policy (when attached).
+#[must_use]
+pub(crate) fn effective_allow_local(
+    allow_local: bool,
+    live_network_policy: Option<&merry_runtime::LivePolicyHandle>,
+) -> bool {
+    allow_local
+        && live_network_policy.is_none_or(merry_runtime::LivePolicyHandle::network_allow_local)
+}
+
 /// Returns whether an IP address is loopback, including IPv4-mapped IPv6 forms.
 #[must_use]
 pub fn is_loopback_ip(ip: IpAddr) -> bool {
