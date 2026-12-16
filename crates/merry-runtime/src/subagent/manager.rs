@@ -1,9 +1,9 @@
 use super::events::{PersistedSubagentRecord, SubagentEventSink, to_public_subagent_status};
 use super::manager_helpers::{
     ReservedChildStart, batch_running_child_count, default_wait_target_ids,
-    ensure_scope_within_parent, ensure_working_dir_not_forbidden, initial_summary,
-    intersect_scope_paths, paths_to_strings, reserve_queued_starts_locked, running_child_count,
-    selected_statuses, wait_mode_satisfied,
+    ensure_scope_within_parent, ensure_working_dir_not_forbidden, intersect_scope_paths,
+    paths_to_strings, reserve_queued_starts_locked, running_child_count, selected_statuses,
+    wait_mode_satisfied,
 };
 use super::protocol::{
     RejectedSubagentView, SpawnSubagentsOutput, SpawnedSubagentStatusLabel, SpawnedSubagentView,
@@ -15,8 +15,8 @@ use super::{
     SubagentStatusLabel, SubagentStatusView, SubagentTaskSpec,
 };
 use crate::{
-    Agent, AgentControl, AgentInput, FileSessionStore, RuntimeError, TaskAnchor,
-    runtime::RuntimeInner,
+    Agent, AgentControl, AgentError, AgentInput, FileSessionStore, InterruptReason, RuntimeError,
+    TaskAnchor, UserMessageInput, runtime::RuntimeInner,
 };
 use merry_core::{ErrorInfo, SessionId, SubagentId, SubagentTaskId};
 use std::{
@@ -24,7 +24,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex as StdMutex, OnceLock, Weak,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -54,15 +54,7 @@ pub(super) struct SubagentManagerInner {
     pub(super) owner_workspace_scope: OnceLock<ChildWorkspaceScope>,
     pub(super) workspace_root: OnceLock<PathBuf>,
     pub(super) effective_working_dir: OnceLock<PathBuf>,
-    pub(super) enabled: AtomicBool,
-    pub(super) max_threads: AtomicUsize,
-    pub(super) min_model_turns: AtomicU32,
-    pub(super) max_model_turns: AtomicU32,
-    pub(super) default_timeout_secs: AtomicU64,
-    pub(super) foreground_wait_budget_secs: AtomicU64,
-    pub(super) max_total_tokens: AtomicU64,
-    pub(super) limit_behavior: StdMutex<SubagentLimitBehavior>,
-    pub(super) has_agents: AtomicBool,
+    pub(super) policy: StdMutex<(bool, SubagentConfig)>,
     pub(super) factory: Arc<dyn ChildAgentFactory>,
     pub(super) state: Mutex<SubagentManagerState>,
     pub(super) notify: Notify,
@@ -97,6 +89,27 @@ pub(super) struct ActiveChildRun {
     pub(super) input: AgentInput,
     pub(super) control: AgentControl,
     pub(super) segment_id: u64,
+}
+
+impl ActiveChildRun {
+    pub(super) async fn deliver(
+        &self,
+        delivery: SubagentMessageDelivery,
+        message: &str,
+    ) -> Result<(), AgentError> {
+        match delivery {
+            SubagentMessageDelivery::Steer => self.input.steer(message).await.map(|_| ()),
+            SubagentMessageDelivery::Queue => self.input.queue(message).await.map(|_| ()),
+            SubagentMessageDelivery::Interrupt => match UserMessageInput::text_only(message) {
+                Ok(user_msg) => {
+                    self.control
+                        .interrupt(InterruptReason::ParentRedirect, Some(user_msg))
+                        .await
+                }
+                Err(_) => Ok(()),
+            },
+        }
+    }
 }
 
 /// Live lifecycle state of a child [`Agent`] run slot on [`ManagedSubagent`].
@@ -184,15 +197,7 @@ impl SubagentManager {
                 owner_workspace_scope: OnceLock::new(),
                 workspace_root: OnceLock::new(),
                 effective_working_dir: OnceLock::new(),
-                enabled: AtomicBool::new(enabled),
-                max_threads: AtomicUsize::new(config.max_threads()),
-                min_model_turns: AtomicU32::new(config.min_model_turns()),
-                max_model_turns: AtomicU32::new(config.max_model_turns().unwrap_or(0)),
-                default_timeout_secs: AtomicU64::new(config.default_timeout_secs().unwrap_or(0)),
-                foreground_wait_budget_secs: AtomicU64::new(config.foreground_wait_budget_secs()),
-                max_total_tokens: AtomicU64::new(config.max_total_tokens().unwrap_or(0)),
-                limit_behavior: StdMutex::new(config.limit_behavior()),
-                has_agents: AtomicBool::new(false),
+                policy: StdMutex::new((enabled, config)),
                 factory,
                 state: Mutex::new(SubagentManagerState::default()),
                 notify: Notify::new(),
@@ -233,16 +238,27 @@ impl SubagentManager {
         self.inner.owner_runtime.get().and_then(Weak::upgrade)
     }
 
+    fn owner_workspace_scope(&self) -> ChildWorkspaceScope {
+        self.inner
+            .owner_workspace_scope
+            .get()
+            .cloned()
+            .unwrap_or_else(ChildWorkspaceScope::workspace_root)
+    }
+
+    fn policy(&self) -> (bool, SubagentConfig) {
+        *self
+            .inner
+            .policy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Pulls the current live inheritable environment directly from the owning
     /// `RuntimeInner` via `Weak::upgrade()`.
     pub async fn live_env(&self) -> Option<LiveAgentEnv> {
         let owner = self.upgrade_owner()?;
-        let workspace_scope = self
-            .inner
-            .owner_workspace_scope
-            .get()
-            .cloned()
-            .unwrap_or_else(ChildWorkspaceScope::workspace_root);
+        let workspace_scope = self.owner_workspace_scope();
         let workspace_root = self.inner.workspace_root.get().cloned();
         let effective_working_dir = self
             .inner
@@ -277,36 +293,17 @@ impl SubagentManager {
 
     /// Returns the optional default per-child cumulative token circuit breaker.
     pub(crate) fn max_total_tokens(&self) -> Option<u64> {
-        match self.inner.max_total_tokens.load(Ordering::Acquire) {
-            0 => None,
-            limit => Some(limit),
-        }
-    }
-
-    fn effective_limit_behavior(&self) -> SubagentLimitBehavior {
-        *self
-            .inner
-            .limit_behavior
-            .lock()
-            .expect("subagent limit behavior mutex is not poisoned")
+        self.policy().1.max_total_tokens()
     }
 
     /// Returns the optional default wall-clock timeout in seconds for child tasks.
     pub(crate) fn default_timeout_secs(&self) -> Option<u64> {
-        match self.inner.default_timeout_secs.load(Ordering::Acquire) {
-            0 => None,
-            secs => Some(secs),
-        }
+        self.policy().1.default_timeout_secs()
     }
 
     /// Returns the configured foreground wait budget before handing off to background.
     pub(crate) fn foreground_wait_budget(&self) -> Duration {
-        Duration::from_secs(
-            self.inner
-                .foreground_wait_budget_secs
-                .load(Ordering::Acquire)
-                .max(1),
-        )
+        Duration::from_secs(self.policy().1.foreground_wait_budget_secs().max(1))
     }
 
     /// Returns the session-scoped cancellation token that owns all children
@@ -349,12 +346,7 @@ impl SubagentManager {
         };
 
         let parent_tools = owner.delegatable_tool_names();
-        let parent_scope = self
-            .inner
-            .owner_workspace_scope
-            .get()
-            .cloned()
-            .unwrap_or_else(ChildWorkspaceScope::workspace_root);
+        let parent_scope = self.owner_workspace_scope();
         let parent_working_dir = self
             .inner
             .effective_working_dir
@@ -406,15 +398,12 @@ impl SubagentManager {
         }
 
         let inherited_forbidden = parent_scope.forbidden_paths();
-        if task.forbidden_paths_are_explicit() {
-            let mut forbidden = inherited_forbidden.to_vec();
-            forbidden.extend(task.forbidden_paths().iter().cloned());
-            forbidden.sort();
-            forbidden.dedup();
-            task = task.with_forbidden_paths(forbidden)?;
+        let forbidden = if task.forbidden_paths_are_explicit() {
+            merge_forbidden_paths(inherited_forbidden, task.forbidden_paths())
         } else {
-            task = task.with_forbidden_paths(inherited_forbidden.to_vec())?;
-        }
+            inherited_forbidden.to_vec()
+        };
+        task = task.with_forbidden_paths(forbidden)?;
 
         ensure_working_dir_not_forbidden(task.working_dir(), task.forbidden_paths())?;
         Ok(task)
@@ -431,12 +420,7 @@ impl SubagentManager {
             return Ok(task);
         };
         let parent_tools = owner.delegatable_tool_names();
-        let parent_scope = self
-            .inner
-            .owner_workspace_scope
-            .get()
-            .cloned()
-            .unwrap_or_else(ChildWorkspaceScope::workspace_root);
+        let parent_scope = self.owner_workspace_scope();
 
         if task.allowed_tools_are_explicit() {
             let clamped_tools = task
@@ -456,10 +440,8 @@ impl SubagentManager {
         let clamped_write = intersect_scope_paths(task.write_scope(), parent_scope.write_scope());
         task = task.with_write_scope(clamped_write)?;
 
-        let mut forbidden = parent_scope.forbidden_paths().to_vec();
-        forbidden.extend(task.forbidden_paths().iter().cloned());
-        forbidden.sort();
-        forbidden.dedup();
+        let forbidden =
+            merge_forbidden_paths(parent_scope.forbidden_paths(), task.forbidden_paths());
         task = task.with_forbidden_paths(forbidden)?;
 
         ensure_working_dir_not_forbidden(task.working_dir(), task.forbidden_paths())?;
@@ -471,31 +453,11 @@ impl SubagentManager {
         enabled: bool,
         config: SubagentConfig,
     ) -> Result<(), RuntimeError> {
-        self.inner
-            .max_threads
-            .store(config.max_threads(), Ordering::Release);
-        self.inner
-            .min_model_turns
-            .store(config.min_model_turns(), Ordering::Release);
-        self.inner
-            .max_model_turns
-            .store(config.max_model_turns().unwrap_or(0), Ordering::Release);
-        self.inner.default_timeout_secs.store(
-            config.default_timeout_secs().unwrap_or(0),
-            Ordering::Release,
-        );
-        self.inner
-            .foreground_wait_budget_secs
-            .store(config.foreground_wait_budget_secs(), Ordering::Release);
-        self.inner
-            .max_total_tokens
-            .store(config.max_total_tokens().unwrap_or(0), Ordering::Release);
         *self
             .inner
-            .limit_behavior
+            .policy
             .lock()
-            .expect("subagent limit behavior mutex is not poisoned") = config.limit_behavior();
-        self.inner.enabled.store(enabled, Ordering::Release);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = (enabled, config);
         if enabled {
             let mut state = self.inner.state.lock().await;
             let starts = self.reserve_queued_starts_locked(&mut state);
@@ -506,11 +468,8 @@ impl SubagentManager {
     }
 
     pub(super) fn effective_max_threads(&self) -> usize {
-        if self.inner.enabled.load(Ordering::Acquire) {
-            self.inner.max_threads.load(Ordering::Acquire)
-        } else {
-            0
-        }
+        let (enabled, config) = self.policy();
+        if enabled { config.max_threads() } else { 0 }
     }
 
     /// Returns compact status views for all managed children.
@@ -523,18 +482,10 @@ impl SubagentManager {
             .collect()
     }
 
-    /// Returns the configured minimum model-turn budget for explicit child task inputs.
-    pub(crate) fn min_model_turns(&self) -> u32 {
-        self.inner.min_model_turns.load(Ordering::Acquire)
-    }
-
     /// Returns the optional configured maximum model-turn budget for explicit
     /// child task inputs and the fallback for omitted budgets (`None` = unbounded).
     pub(crate) fn max_model_turns(&self) -> Option<u32> {
-        match self.inner.max_model_turns.load(Ordering::Acquire) {
-            0 => None,
-            limit => Some(limit),
-        }
+        self.policy().1.max_model_turns()
     }
 
     /// Returns the notification primitive used to wake a parent continuation
@@ -588,38 +539,25 @@ impl SubagentManager {
         parent_token: CancellationToken,
     ) -> Result<SpawnSubagentsOutput, RuntimeError> {
         if self.inner.depth >= self.inner.max_depth {
-            return Ok(SpawnSubagentsOutput {
-                spawned: Vec::new(),
-                rejected: (0..tasks.len())
-                    .map(|task_index| RejectedSubagentView {
-                        task_index,
-                        reason: "maximum subagent delegation depth reached".to_owned(),
-                    })
-                    .collect(),
-                wait_result: None,
-                background_handoff: None,
-            });
+            return Ok(SpawnSubagentsOutput::reject_all(
+                tasks.len(),
+                "maximum subagent delegation depth reached",
+            ));
         }
-        if !self.inner.enabled.load(Ordering::Acquire) {
-            return Ok(SpawnSubagentsOutput {
-                spawned: Vec::new(),
-                rejected: (0..tasks.len())
-                    .map(|task_index| RejectedSubagentView {
-                        task_index,
-                        reason: "subagent spawning is disabled".to_owned(),
-                    })
-                    .collect(),
-                wait_result: None,
-                background_handoff: None,
-            });
+        let (enabled, config) = self.policy();
+        if !enabled {
+            return Ok(SpawnSubagentsOutput::reject_all(
+                tasks.len(),
+                "subagent spawning is disabled",
+            ));
         }
         let mut inherited_tasks = Vec::with_capacity(tasks.len());
         let mut rejected = Vec::new();
         for (task_index, task) in tasks.into_iter().enumerate() {
             if let Err(error) = super::spec::validate_task_max_model_turns(
                 task.max_model_turns(),
-                self.min_model_turns(),
-                self.max_model_turns(),
+                config.min_model_turns(),
+                config.max_model_turns(),
             ) {
                 rejected.push(RejectedSubagentView {
                     task_index,
@@ -649,12 +587,7 @@ impl SubagentManager {
                         reason: reason.clone(),
                     }),
             );
-            return Ok(SpawnSubagentsOutput {
-                spawned: Vec::new(),
-                rejected,
-                wait_result: None,
-                background_handoff: None,
-            });
+            return Ok(SpawnSubagentsOutput::immediate(Vec::new(), rejected));
         }
 
         let task_inputs = inherited_tasks
@@ -675,21 +608,18 @@ impl SubagentManager {
         }
 
         if accepted_tasks.is_empty() {
-            return Ok(SpawnSubagentsOutput {
-                spawned: Vec::new(),
-                rejected,
-                wait_result: None,
-                background_handoff: None,
-            });
+            return Ok(SpawnSubagentsOutput::immediate(Vec::new(), rejected));
         }
 
-        self.inner.has_agents.store(true, Ordering::Release);
         let batch_max_concurrency = max_concurrency
             .unwrap_or(accepted_tasks.len())
             .min(accepted_tasks.len());
         let mut spawned = Vec::with_capacity(accepted_tasks.len());
         let mut to_start = Vec::new();
         let mut state = self.inner.state.lock().await;
+        let (enabled, config) = self.policy();
+        let max_threads = if enabled { config.max_threads() } else { 0 };
+        let limit_behavior = config.limit_behavior();
         state.batches.insert(
             batch_id,
             SubagentBatch {
@@ -699,14 +629,13 @@ impl SubagentManager {
 
         for (task_index, agent_id, task_id, task, task_anchor) in accepted_tasks {
             let child_token = parent_token.child_token();
-            let starts_now = running_child_count(&state) < self.effective_max_threads()
+            let starts_now = running_child_count(&state) < max_threads
                 && batch_running_child_count(&state, batch_id) < batch_max_concurrency;
-            if !starts_now && self.effective_limit_behavior() == SubagentLimitBehavior::Fail {
+            if !starts_now && limit_behavior == SubagentLimitBehavior::Fail {
                 rejected.push(RejectedSubagentView {
                     task_index,
                     reason: format!(
-                        "maximum concurrent subagents ({}) reached (limit_behavior = fail)",
-                        self.effective_max_threads()
+                        "maximum concurrent subagents ({max_threads}) reached (limit_behavior = fail)"
                     ),
                 });
                 continue;
@@ -717,37 +646,15 @@ impl SubagentManager {
                 SubagentStatusLabel::Queued
             };
 
-            let (event_tx, _) = broadcast::channel(SUBAGENT_EVENT_CHANNEL_CAPACITY);
-            let managed = ManagedSubagent {
+            let managed = ManagedSubagent::new(
                 batch_id,
-                agent_id: agent_id.clone(),
-                task_id: task_id.clone(),
-                task: task.clone(),
-                task_anchor: task_anchor.clone(),
-                status: managed_status.clone(),
-                summary: initial_summary(managed_status),
-                result: None,
-                output_paths: Vec::new(),
-                changed_paths: Vec::new(),
-                diagnostics: None,
-                cancellation_token: child_token.clone(),
-                completion_notification_acknowledged: false,
-                agent: None,
-                run_state: ChildRunState::PendingStart,
-                generation_config: None,
-                inherits_parent_primary_model: true,
-                pinned_reasoning_effort: None,
-                synced_parent_settings_epoch: 0,
-                event_tx,
-                pending_queued_messages: VecDeque::new(),
-                started_at: starts_now.then(tokio::time::Instant::now),
-                turns_used: 0,
-                tool_calls: 0,
-                elapsed_ms: 0,
-                usage: None,
-                raw_output_bytes: 0,
-                run_epoch: 1,
-            };
+                agent_id.clone(),
+                task_id.clone(),
+                task.clone(),
+                task_anchor.clone(),
+                managed_status,
+                child_token.clone(),
+            );
             state.agents.insert(agent_id.clone(), managed);
 
             spawned.push(SpawnedSubagentView {
@@ -766,7 +673,14 @@ impl SubagentManager {
             });
 
             if starts_now {
-                to_start.push((agent_id, task_id, 1_u64, task, task_anchor, child_token));
+                to_start.push(ReservedChildStart {
+                    agent_id,
+                    task_id,
+                    run_epoch: 1,
+                    task,
+                    task_anchor,
+                    cancellation_token: child_token,
+                });
             }
         }
         let spawned_records = spawned
@@ -802,17 +716,9 @@ impl SubagentManager {
             }
         }
 
-        for (agent_id, task_id, run_epoch, task, task_anchor, child_token) in to_start {
-            self.start_child(agent_id, task_id, run_epoch, task, task_anchor, child_token)
-                .await;
-        }
+        self.start_reserved_children(to_start).await;
 
-        Ok(SpawnSubagentsOutput {
-            spawned,
-            rejected,
-            wait_result: None,
-            background_handoff: None,
-        })
+        Ok(SpawnSubagentsOutput::immediate(spawned, rejected))
     }
 
     /// Waits for all active children plus any terminal children whose completion
@@ -926,4 +832,12 @@ impl SubagentManager {
             .get(agent_id)
             .map(|agent| agent.cancellation_token.clone())
     }
+}
+
+fn merge_forbidden_paths(inherited: &[PathBuf], child: &[PathBuf]) -> Vec<PathBuf> {
+    let mut forbidden = inherited.to_vec();
+    forbidden.extend(child.iter().cloned());
+    forbidden.sort();
+    forbidden.dedup();
+    forbidden
 }

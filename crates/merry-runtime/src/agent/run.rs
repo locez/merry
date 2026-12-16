@@ -1,8 +1,9 @@
 //! Ordered single-consumer event and bridge handoff stream for [`crate::agent::AgentRun`].
 
-use super::{AgentError, AgentTurnResult, bridge_tools::submit_handoff_command};
+use super::{AgentError, AgentTurnResult};
 use crate::{
-    AgentRunMessage, HookDecision, HookInvocation, HookInvocationId, ToolExecutionOutcome,
+    AgentRunMessage, HookDecision, HookInvocation, HookInvocationId, RuntimeError,
+    ToolExecutionOutcome,
     bridge::{BridgeToolResultCommand, BridgeToolResultPayload},
     hooks::bridge::HookDecisionCommand,
 };
@@ -16,6 +17,104 @@ use tokio::{
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 
+struct HandoffSlot<Cmd, Pending, Id> {
+    sender: mpsc::Sender<Cmd>,
+    pending: Option<Pending>,
+    watch: watch::Receiver<(u64, Option<Id>)>,
+    observed_epoch: u64,
+}
+
+impl<Cmd, Pending, Id: PartialEq + Clone> HandoffSlot<Cmd, Pending, Id> {
+    fn new(sender: mpsc::Sender<Cmd>, mut watch: watch::Receiver<(u64, Option<Id>)>) -> Self {
+        let observed_epoch = watch.borrow_and_update().0;
+        Self {
+            sender,
+            pending: None,
+            watch,
+            observed_epoch,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.pending = None;
+    }
+
+    fn is_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    fn sync(&mut self, id_of: fn(&Pending) -> &Id) {
+        let (epoch, slot) = self.watch.borrow_and_update().clone();
+        if epoch != self.observed_epoch
+            || self
+                .pending
+                .as_ref()
+                .is_some_and(|pending| slot.as_ref() != Some(id_of(pending)))
+        {
+            self.pending = None;
+            self.observed_epoch = epoch;
+        }
+    }
+
+    fn try_latch(&mut self, pending: Pending, id_of: fn(&Pending) -> &Id) -> bool {
+        let (epoch, slot) = self.watch.borrow_and_update().clone();
+        if slot.as_ref() != Some(id_of(&pending)) {
+            return false;
+        }
+        self.observed_epoch = epoch;
+        self.pending = Some(pending);
+        true
+    }
+
+    async fn submit_inner(
+        &mut self,
+        expected_id: &Id,
+        id_of: fn(&Pending) -> &Id,
+        no_pending_error: AgentError,
+        mismatch_reason: &'static str,
+        build_command: impl FnOnce(oneshot::Sender<Result<(), RuntimeError>>) -> Cmd,
+        keep_pending_on_err: impl FnOnce(&RuntimeError) -> bool,
+    ) -> Result<(), AgentError> {
+        let Some(expected) = self.pending.as_ref() else {
+            return Err(no_pending_error);
+        };
+        if id_of(expected) != expected_id {
+            return Err(AgentError::InvalidInput {
+                reason: mismatch_reason,
+            });
+        }
+        let (ack_sender, ack_receiver) = oneshot::channel();
+        let command = build_command(ack_sender);
+        match submit_handoff_command(
+            &self.sender,
+            command,
+            ack_receiver,
+            &mut self.watch,
+            self.observed_epoch,
+            expected_id,
+            no_pending_error,
+        )
+        .await
+        {
+            Ok(Ok(())) => {
+                self.pending = None;
+                Ok(())
+            }
+            Ok(Err(error)) => {
+                if !keep_pending_on_err(&error) {
+                    self.pending = None;
+                }
+                Err(AgentError::from(error))
+            }
+            Err(error) => {
+                self.sync(id_of);
+                self.pending = None;
+                Err(error)
+            }
+        }
+    }
+}
+
 /// Ordered single-consumer event and bridge handoff stream for an [`crate::agent::AgentRun`].
 pub struct AgentEventStream {
     inner: Option<ReceiverStream<AgentRunMessage>>,
@@ -25,14 +124,8 @@ pub struct AgentEventStream {
     producer_handle: Option<JoinHandle<Result<Option<AgentTurnResult>, AgentError>>>,
     turn_result: Option<AgentTurnResult>,
     terminal_error: Option<AgentError>,
-    bridge_sender: mpsc::Sender<BridgeToolResultCommand>,
-    pending_tool_invocations: Option<PendingToolCallBatch>,
-    bridge_watch: watch::Receiver<(u64, Option<ToolCallBatchId>)>,
-    observed_bridge_epoch: u64,
-    hook_sender: mpsc::Sender<HookDecisionCommand>,
-    pending_hook_invocation: Option<HookInvocation>,
-    hook_watch: watch::Receiver<(u64, Option<HookInvocationId>)>,
-    observed_hook_epoch: u64,
+    bridge: HandoffSlot<BridgeToolResultCommand, PendingToolCallBatch, ToolCallBatchId>,
+    hook: HandoffSlot<HookDecisionCommand, HookInvocation, HookInvocationId>,
     buffered_handoff: Option<AgentRunMessage>,
 }
 
@@ -48,9 +141,7 @@ pub(crate) struct AgentEventStreamParts {
 }
 
 impl AgentEventStream {
-    pub(crate) fn new(mut parts: AgentEventStreamParts) -> Self {
-        let observed_bridge_epoch = parts.bridge_watch.borrow_and_update().0;
-        let observed_hook_epoch = parts.hook_watch.borrow_and_update().0;
+    pub(crate) fn new(parts: AgentEventStreamParts) -> Self {
         Self {
             inner: Some(parts.messages),
             rate_updates: parts.rate_updates,
@@ -59,54 +150,30 @@ impl AgentEventStream {
             producer_handle: Some(parts.producer_handle),
             turn_result: None,
             terminal_error: None,
-            bridge_sender: parts.bridge_sender,
-            pending_tool_invocations: None,
-            bridge_watch: parts.bridge_watch,
-            observed_bridge_epoch,
-            hook_sender: parts.hook_sender,
-            pending_hook_invocation: None,
-            hook_watch: parts.hook_watch,
-            observed_hook_epoch,
+            bridge: HandoffSlot::new(parts.bridge_sender, parts.bridge_watch),
+            hook: HandoffSlot::new(parts.hook_sender, parts.hook_watch),
             buffered_handoff: None,
         }
     }
 
     fn synchronize_bridge_resolution(&mut self) {
         if self.loop_token.is_cancelled() {
-            self.pending_tool_invocations = None;
-            self.pending_hook_invocation = None;
+            self.bridge.clear();
+            self.hook.clear();
             self.buffered_handoff = None;
             return;
         }
-        let (bridge_epoch, bridge_slot) = self.bridge_watch.borrow_and_update().clone();
-        if bridge_epoch != self.observed_bridge_epoch
-            || self
-                .pending_tool_invocations
-                .as_ref()
-                .is_some_and(|pending| bridge_slot.as_ref() != Some(pending.id()))
-        {
-            self.pending_tool_invocations = None;
-            self.observed_bridge_epoch = bridge_epoch;
-        }
-        let (hook_epoch, hook_slot) = self.hook_watch.borrow_and_update().clone();
-        if hook_epoch != self.observed_hook_epoch
-            || self
-                .pending_hook_invocation
-                .as_ref()
-                .is_some_and(|pending| hook_slot.as_ref() != Some(pending.id()))
-        {
-            self.pending_hook_invocation = None;
-            self.observed_hook_epoch = hook_epoch;
-        }
+        self.bridge.sync(PendingToolCallBatch::id);
+        self.hook.sync(HookInvocation::id);
     }
 
     /// Returns the next ordered runtime event, host tool batch, or bridged hook invocation.
     pub async fn next_message(&mut self) -> Result<Option<AgentRunMessage>, AgentError> {
         self.synchronize_bridge_resolution();
-        if self.pending_tool_invocations.is_some() {
+        if self.bridge.is_pending() {
             return Err(AgentError::ToolInvocationsPending);
         }
-        if self.pending_hook_invocation.is_some() {
+        if self.hook.is_pending() {
             return Err(AgentError::HookInvocationPending);
         }
         loop {
@@ -120,23 +187,19 @@ impl AgentEventStream {
                 message
             };
             match &message {
-                AgentRunMessage::ToolInvocations { batch } => {
-                    let (epoch, slot) = self.bridge_watch.borrow_and_update().clone();
-                    if slot.as_ref() != Some(batch.id()) {
-                        continue;
-                    }
-                    self.observed_bridge_epoch = epoch;
-                    self.pending_tool_invocations = Some(batch.clone());
+                AgentRunMessage::ToolInvocations { batch }
+                    if !self
+                        .bridge
+                        .try_latch(batch.clone(), PendingToolCallBatch::id) =>
+                {
+                    continue;
                 }
-                AgentRunMessage::HookInvocation { invocation } => {
-                    let (epoch, slot) = self.hook_watch.borrow_and_update().clone();
-                    if slot.as_ref() != Some(invocation.id()) {
-                        continue;
-                    }
-                    self.observed_hook_epoch = epoch;
-                    self.pending_hook_invocation = Some(invocation.clone());
+                AgentRunMessage::HookInvocation { invocation }
+                    if !self.hook.try_latch(invocation.clone(), HookInvocation::id) =>
+                {
+                    continue;
                 }
-                AgentRunMessage::Event(_) => {}
+                _ => {}
             }
             return Ok(Some(message));
         }
@@ -149,54 +212,33 @@ impl AgentEventStream {
         outcomes: Vec<(ToolCallId, ToolExecutionOutcome)>,
     ) -> Result<(), AgentError> {
         self.synchronize_bridge_resolution();
-        let Some(expected_batch) = self.pending_tool_invocations.as_ref() else {
-            return Err(AgentError::NoPendingToolInvocations);
-        };
-        if expected_batch.id() != batch_id {
-            return Err(AgentError::InvalidInput {
-                reason: "bridge tool batch id does not match pending batch",
-            });
-        }
-        if outcomes.is_empty() {
+        if self
+            .bridge
+            .pending
+            .as_ref()
+            .is_some_and(|b| b.id() == batch_id)
+            && outcomes.is_empty()
+        {
             return Err(AgentError::InvalidInput {
                 reason: "bridge tool outcome batch must not be empty",
             });
         }
-        let (ack_sender, ack_receiver) = oneshot::channel();
-        let command = BridgeToolResultCommand {
-            payload: BridgeToolResultPayload::Outcomes {
-                batch_id: batch_id.clone(),
-                outcomes,
-            },
-            ack_sender,
-        };
-        let result = submit_handoff_command(
-            &self.bridge_sender,
-            command,
-            ack_receiver,
-            &mut self.bridge_watch,
-            self.observed_bridge_epoch,
-            batch_id,
-            AgentError::NoPendingToolInvocations,
-        )
-        .await;
-        match result {
-            Ok(Ok(())) => {
-                self.pending_tool_invocations = None;
-                Ok(())
-            }
-            Ok(Err(error)) => {
-                if !error.is_retryable_bridge_tool_result() {
-                    self.pending_tool_invocations = None;
-                }
-                Err(AgentError::from(error))
-            }
-            Err(error) => {
-                self.synchronize_bridge_resolution();
-                self.pending_tool_invocations = None;
-                Err(error)
-            }
-        }
+        self.bridge
+            .submit_inner(
+                batch_id,
+                PendingToolCallBatch::id,
+                AgentError::NoPendingToolInvocations,
+                "bridge tool batch id does not match pending batch",
+                |ack_sender| BridgeToolResultCommand {
+                    payload: BridgeToolResultPayload::Outcomes {
+                        batch_id: batch_id.clone(),
+                        outcomes,
+                    },
+                    ack_sender,
+                },
+                RuntimeError::is_retryable_bridge_tool_result,
+            )
+            .await
     }
 
     /// Submits a typed decision for the active host-bridged hook invocation.
@@ -223,42 +265,20 @@ impl AgentEventStream {
         outcome: Result<HookDecision, String>,
     ) -> Result<(), AgentError> {
         self.synchronize_bridge_resolution();
-        let Some(expected) = self.pending_hook_invocation.as_ref() else {
-            return Err(AgentError::NoPendingHookInvocation);
-        };
-        if expected.id() != invocation_id {
-            return Err(AgentError::InvalidInput {
-                reason: "hook invocation id does not match pending invocation",
-            });
-        }
-        let (ack_sender, ack_receiver) = oneshot::channel();
-        let command = HookDecisionCommand {
-            invocation_id: invocation_id.clone(),
-            outcome,
-            ack_sender,
-        };
-        let result = submit_handoff_command(
-            &self.hook_sender,
-            command,
-            ack_receiver,
-            &mut self.hook_watch,
-            self.observed_hook_epoch,
-            invocation_id,
-            AgentError::NoPendingHookInvocation,
-        )
-        .await;
-        match result {
-            Ok(Ok(())) => {
-                self.pending_hook_invocation = None;
-                Ok(())
-            }
-            Ok(Err(error)) => Err(AgentError::from(error)),
-            Err(error) => {
-                self.synchronize_bridge_resolution();
-                self.pending_hook_invocation = None;
-                Err(error)
-            }
-        }
+        self.hook
+            .submit_inner(
+                invocation_id,
+                HookInvocation::id,
+                AgentError::NoPendingHookInvocation,
+                "hook invocation id does not match pending invocation",
+                |ack_sender| HookDecisionCommand {
+                    invocation_id: invocation_id.clone(),
+                    outcome,
+                    ack_sender,
+                },
+                |_| true,
+            )
+            .await
     }
 
     /// Requests cooperative cancellation without awaiting producer shutdown.
@@ -272,12 +292,12 @@ impl AgentEventStream {
         match self.next_message().await? {
             Some(AgentRunMessage::Event(event)) => Ok(Some(event)),
             Some(message @ AgentRunMessage::ToolInvocations { .. }) => {
-                self.pending_tool_invocations = None;
+                self.bridge.clear();
                 self.buffered_handoff = Some(message);
                 Err(AgentError::ToolInvocationsPending)
             }
             Some(message @ AgentRunMessage::HookInvocation { .. }) => {
-                self.pending_hook_invocation = None;
+                self.hook.clear();
                 self.buffered_handoff = Some(message);
                 Err(AgentError::HookInvocationPending)
             }
@@ -288,21 +308,7 @@ impl AgentEventStream {
     /// Drains remaining events until the run closes cleanly, preserving any unexpected host
     /// handoff for recovery via [`Self::next_message`].
     pub async fn wait_until_closed(&mut self) -> Result<(), AgentError> {
-        while let Some(message) = self.next_message().await? {
-            match message {
-                AgentRunMessage::Event(_) => continue,
-                message @ AgentRunMessage::ToolInvocations { .. } => {
-                    self.pending_tool_invocations = None;
-                    self.buffered_handoff = Some(message);
-                    return Err(AgentError::ToolInvocationsPending);
-                }
-                message @ AgentRunMessage::HookInvocation { .. } => {
-                    self.pending_hook_invocation = None;
-                    self.buffered_handoff = Some(message);
-                    return Err(AgentError::HookInvocationPending);
-                }
-            }
-        }
+        while self.next_event().await?.is_some() {}
         Ok(())
     }
 
@@ -322,9 +328,6 @@ impl AgentEventStream {
             };
             self.begin_cancellation();
             let _ = self.drain_and_join_producer().await;
-            return Err(error);
-        }
-        if let Some(error) = self.terminal_error.take() {
             return Err(error);
         }
         self.turn_result.take().ok_or(AgentError::RunClosed)
@@ -349,16 +352,14 @@ impl AgentEventStream {
 
     /// Cancels the run, drains remaining messages, and returns the terminal [`AgentTurnResult`].
     pub async fn cancel_and_result(&mut self) -> Result<AgentTurnResult, AgentError> {
-        self.begin_cancellation();
-        while self.receive_message().await.is_some() {}
-        self.join_producer().await?;
+        self.cancel_and_wait_until_closed().await?;
         self.turn_result.take().ok_or(AgentError::RunClosed)
     }
 
     fn begin_cancellation(&mut self) {
         self.loop_token.cancel();
-        self.pending_tool_invocations = None;
-        self.pending_hook_invocation = None;
+        self.bridge.clear();
+        self.hook.clear();
         self.buffered_handoff = None;
     }
 
@@ -433,6 +434,58 @@ impl AgentEventStream {
                 }
             }
         }
+    }
+}
+
+/// Sends a bridge tool or hook handoff command while watching for concurrent invalidation so
+/// host callers never deadlock on interrupt/cancel/timeout and never drop a concurrent `Ok(())`.
+async fn submit_handoff_command<C, Id: PartialEq>(
+    sender: &mpsc::Sender<C>,
+    command: C,
+    mut ack_receiver: oneshot::Receiver<Result<(), RuntimeError>>,
+    watch_rx: &mut watch::Receiver<(u64, Option<Id>)>,
+    expected_epoch: u64,
+    expected_id: &Id,
+    no_pending_error: AgentError,
+) -> Result<Result<(), RuntimeError>, AgentError> {
+    let stale = |(epoch, slot): &(u64, Option<Id>)| {
+        *epoch != expected_epoch || slot.as_ref() != Some(expected_id)
+    };
+    let sent = tokio::select! {
+        biased;
+        watch_res = watch_rx.wait_for(stale) => {
+            return Err(match watch_res {
+                Ok(_) => no_pending_error,
+                Err(_) => AgentError::RunClosed,
+            });
+        }
+        res = sender.send(command) => res,
+    };
+    if sent.is_err() {
+        return Err(AgentError::RunClosed);
+    }
+    let acked = tokio::select! {
+        biased;
+        res = &mut ack_receiver => res,
+        watch_res = watch_rx.wait_for(stale) => {
+            if let Ok(result) = ack_receiver.try_recv() {
+                Ok(result)
+            } else {
+                return Err(match watch_res {
+                    Ok(_) => no_pending_error,
+                    Err(_) => AgentError::RunClosed,
+                });
+            }
+        }
+    };
+    match acked {
+        Ok(Err(
+            RuntimeError::HookInvocationIdMismatch { .. }
+            | RuntimeError::BridgeToolResultBatchIdMismatch { .. },
+        )) if stale(&watch_rx.borrow()) => Err(no_pending_error),
+        Ok(result) => Ok(result),
+        Err(_) if stale(&watch_rx.borrow()) => Err(no_pending_error),
+        Err(_) => Err(AgentError::RunClosed),
     }
 }
 

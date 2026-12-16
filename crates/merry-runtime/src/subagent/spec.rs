@@ -194,40 +194,15 @@ impl SubagentConfig {
 
     /// Replaces the optional default model-turn budget inherited by child tasks
     /// that omit an explicit `max_model_turns` value (`None` = unbounded).
-    pub fn with_max_model_turns(
-        mut self,
-        max_model_turns: Option<u32>,
-    ) -> Result<Self, SubagentError> {
-        if let Some(max) = max_model_turns {
-            if max == 0 {
-                return Err(SubagentError::ZeroMaxModelTurns);
-            }
-            if self.min_model_turns > max {
-                return Err(SubagentError::MinExceedsMaxModelTurns {
-                    minimum: self.min_model_turns,
-                    maximum: max,
-                });
-            }
-        }
-        self.max_model_turns = max_model_turns;
-        Ok(self)
+    pub fn with_max_model_turns(self, max_model_turns: Option<u32>) -> Result<Self, SubagentError> {
+        let min = self.min_model_turns;
+        self.with_model_turn_bounds(min, max_model_turns)
     }
 
     /// Replaces the minimum model-turn budget accepted for explicit child tasks.
-    pub fn with_min_model_turns(mut self, min_model_turns: u32) -> Result<Self, SubagentError> {
-        if min_model_turns == 0 {
-            return Err(SubagentError::ZeroMinModelTurns);
-        }
-        if let Some(max) = self.max_model_turns
-            && min_model_turns > max
-        {
-            return Err(SubagentError::MinExceedsMaxModelTurns {
-                minimum: min_model_turns,
-                maximum: max,
-            });
-        }
-        self.min_model_turns = min_model_turns;
-        Ok(self)
+    pub fn with_min_model_turns(self, min_model_turns: u32) -> Result<Self, SubagentError> {
+        let max = self.max_model_turns;
+        self.with_model_turn_bounds(min_model_turns, max)
     }
 
     /// Replaces both model-turn bounds in one validated operation (`None` = unbounded max).
@@ -236,20 +211,7 @@ impl SubagentConfig {
         min_model_turns: u32,
         max_model_turns: Option<u32>,
     ) -> Result<Self, SubagentError> {
-        if min_model_turns == 0 {
-            return Err(SubagentError::ZeroMinModelTurns);
-        }
-        if let Some(max) = max_model_turns {
-            if max == 0 {
-                return Err(SubagentError::ZeroMaxModelTurns);
-            }
-            if min_model_turns > max {
-                return Err(SubagentError::MinExceedsMaxModelTurns {
-                    minimum: min_model_turns,
-                    maximum: max,
-                });
-            }
-        }
+        validate_model_turn_bounds(min_model_turns, max_model_turns)?;
         self.min_model_turns = min_model_turns;
         self.max_model_turns = max_model_turns;
         Ok(self)
@@ -353,11 +315,7 @@ pub struct SubagentTaskSpec {
     final_output_contract: Option<FinalOutputContract>,
 }
 
-pub(crate) fn validate_task_max_model_turns(
-    requested: Option<u32>,
-    minimum: u32,
-    maximum: Option<u32>,
-) -> Result<(), SubagentError> {
+fn validate_model_turn_bounds(minimum: u32, maximum: Option<u32>) -> Result<(), SubagentError> {
     if minimum == 0 {
         return Err(SubagentError::ZeroMinModelTurns);
     }
@@ -372,6 +330,15 @@ pub(crate) fn validate_task_max_model_turns(
             });
         }
     }
+    Ok(())
+}
+
+pub(crate) fn validate_task_max_model_turns(
+    requested: Option<u32>,
+    minimum: u32,
+    maximum: Option<u32>,
+) -> Result<(), SubagentError> {
+    validate_model_turn_bounds(minimum, maximum)?;
     let Some(requested) = requested else {
         return Ok(());
     };

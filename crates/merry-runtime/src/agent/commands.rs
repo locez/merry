@@ -1,9 +1,9 @@
 //! Internal actor command channel messages and dispatch handlers.
 
 use super::{
-    AgentError, AgentSettingsUpdate, InputDelivery, InterruptReason, QueuedInputId,
+    AgentError, AgentInputSnapshot, AgentSettingsUpdate, InputDelivery, InterruptReason,
+    QueuedInputId,
     actor::{AgentActor, InterruptRequest},
-    queue::AgentInputRecords,
     settings::apply_settings_to_runtime,
 };
 use crate::{
@@ -55,11 +55,8 @@ pub(crate) enum AgentCommand {
         paused: bool,
         ack_sender: oneshot::Sender<Result<(), AgentError>>,
     },
-    FlushPending {
-        ack_sender: oneshot::Sender<Result<(), AgentError>>,
-    },
     Snapshot {
-        ack_sender: oneshot::Sender<Result<AgentInputRecords, AgentError>>,
+        ack_sender: oneshot::Sender<Result<AgentInputSnapshot, AgentError>>,
     },
     Interrupt {
         reason: InterruptReason,
@@ -111,7 +108,6 @@ impl AgentCommand {
             | Self::Remove { ack_sender, .. }
             | Self::ReplacePendingOrder { ack_sender, .. }
             | Self::SetPendingPaused { ack_sender, .. }
-            | Self::FlushPending { ack_sender }
             | Self::Interrupt { ack_sender, .. }
             | Self::Cancel { ack_sender }
             | Self::UpdateSettings { ack_sender, .. }
@@ -147,18 +143,14 @@ impl AgentActor {
                 delivery,
                 ack_sender,
             } => {
-                let receipt = self
+                let id = self
                     .queue
                     .submit_message(message, ephemeral_context, delivery);
-                let queue_changed = receipt.is_ok();
                 let should_run = mode == CommandMode::Waiting && self.queue.can_auto_dispatch();
-                if queue_changed && mode == CommandMode::Running {
+                if mode == CommandMode::Running {
                     self.notify_steer_if_pending();
                 }
-                let _ = ack_sender.send(receipt);
-                if queue_changed {
-                    self.send_queue_changed().await?;
-                }
+                self.finish_queue_mutation(ack_sender, Ok(id), true).await?;
                 Ok(if should_run {
                     CommandAction::RunPending
                 } else {
@@ -172,28 +164,22 @@ impl AgentActor {
             } => {
                 let result = self.queue.update(id, &text);
                 let changed = result.is_ok();
-                let _ = ack_sender.send(result);
-                if changed {
-                    self.send_queue_changed().await?;
-                }
+                self.finish_queue_mutation(ack_sender, result, changed)
+                    .await?;
                 Ok(CommandAction::Continue)
             }
             AgentCommand::Remove { id, ack_sender } => {
                 let result = self.queue.remove(id);
                 let changed = result.is_ok();
-                let _ = ack_sender.send(result);
-                if changed {
-                    self.send_queue_changed().await?;
-                }
+                self.finish_queue_mutation(ack_sender, result, changed)
+                    .await?;
                 Ok(CommandAction::Continue)
             }
             AgentCommand::ReplacePendingOrder { ids, ack_sender } => {
                 let result = self.queue.replace_pending_order(ids);
                 let changed = result.is_ok();
-                let _ = ack_sender.send(result);
-                if changed {
-                    self.send_queue_changed().await?;
-                }
+                self.finish_queue_mutation(ack_sender, result, changed)
+                    .await?;
                 Ok(CommandAction::Continue)
             }
             AgentCommand::SetPendingPaused { paused, ack_sender } => {
@@ -203,26 +189,8 @@ impl AgentActor {
                 if mode == CommandMode::Running {
                     self.notify_steer_if_pending();
                 }
-                let _ = ack_sender.send(Ok(()));
-                if changed {
-                    self.send_queue_changed().await?;
-                }
-                Ok(if should_run {
-                    CommandAction::RunPending
-                } else {
-                    CommandAction::Continue
-                })
-            }
-            AgentCommand::FlushPending { ack_sender } => {
-                let changed = self.queue.set_paused(false);
-                let should_run = mode == CommandMode::Waiting && self.queue.has_pending();
-                if mode == CommandMode::Running {
-                    self.notify_steer_if_pending();
-                }
-                let _ = ack_sender.send(Ok(()));
-                if changed {
-                    self.send_queue_changed().await?;
-                }
+                self.finish_queue_mutation(ack_sender, Ok(()), changed)
+                    .await?;
                 Ok(if should_run {
                     CommandAction::RunPending
                 } else {
@@ -230,7 +198,7 @@ impl AgentActor {
                 })
             }
             AgentCommand::Snapshot { ack_sender } => {
-                let _ = ack_sender.send(Ok(self.queue.input_records()));
+                let _ = ack_sender.send(Ok(self.queue.input_snapshot()));
                 Ok(CommandAction::Continue)
             }
             AgentCommand::Interrupt {
@@ -242,15 +210,10 @@ impl AgentActor {
                     self.turn_ephemeral.clear();
                     let pause_queue = redirect.is_none() && self.is_session_mode;
                     self.active_interrupt = Some(InterruptRequest { reason, redirect });
-                    if let Some(token) = self.phase_token.as_ref() {
-                        token.cancel();
-                    }
-                    self.invalidate_active_handoffs();
-                    let queue_paused = pause_queue && self.queue.pause_on_interrupt();
-                    let _ = ack_sender.send(Ok(()));
-                    if queue_paused {
-                        self.send_queue_changed().await?;
-                    }
+                    self.cancel_active_phase();
+                    let queue_paused = pause_queue && self.queue.set_paused(true);
+                    self.finish_queue_mutation(ack_sender, Ok(()), queue_paused)
+                        .await?;
                     self.send_state(AgentRunState::Interrupting).await?;
                     Ok(CommandAction::Continue)
                 } else if let Some(msg) = redirect {
@@ -272,10 +235,7 @@ impl AgentActor {
             AgentCommand::Cancel { ack_sender } => {
                 self.cancel_requested = true;
                 self.loop_token.cancel();
-                if let Some(token) = self.phase_token.as_ref() {
-                    token.cancel();
-                }
-                self.invalidate_active_handoffs();
+                self.cancel_active_phase();
                 let _ = ack_sender.send(Ok(()));
                 Ok(if mode == CommandMode::Waiting {
                     CommandAction::Close
@@ -360,7 +320,7 @@ impl AgentActor {
                     Ok(event) => {
                         let _ = ack_sender.send(Ok(()));
                         if let Some(event) = event {
-                            self.send_journal_events(vec![event]).await?;
+                            self.project_and_send_event(event).await?;
                         }
                     }
                     Err(error) => {
@@ -385,10 +345,7 @@ impl AgentActor {
                 self.close_requested = true;
                 if mode == CommandMode::Running {
                     self.loop_token.cancel();
-                    if let Some(token) = self.phase_token.as_ref() {
-                        token.cancel();
-                    }
-                    self.invalidate_active_handoffs();
+                    self.cancel_active_phase();
                     let _ = ack_sender.send(Ok(()));
                     Ok(CommandAction::Continue)
                 } else {
@@ -397,6 +354,28 @@ impl AgentActor {
                 }
             }
         }
+    }
+
+    /// Always replies on `ack_sender` BEFORE awaiting `send_queue_changed()` so callers
+    /// never block behind a full event stream channel.
+    async fn finish_queue_mutation<T>(
+        &self,
+        ack_sender: oneshot::Sender<Result<T, AgentError>>,
+        result: Result<T, AgentError>,
+        changed: bool,
+    ) -> Result<(), AgentError> {
+        let _ = ack_sender.send(result);
+        if changed {
+            self.send_queue_changed().await?;
+        }
+        Ok(())
+    }
+
+    fn cancel_active_phase(&mut self) {
+        if let Some(token) = self.phase_token.as_ref() {
+            token.cancel();
+        }
+        self.invalidate_active_handoffs();
     }
 
     pub(crate) fn notify_steer_if_pending(&self) {
@@ -408,8 +387,7 @@ impl AgentActor {
     }
 
     pub(crate) fn invalidate_active_handoffs(&mut self) {
-        self.active_handoffs.invalidate_bridge_batch();
-        self.active_handoffs.invalidate_hook_invocation();
+        self.active_handoffs.invalidate_all();
         self.drain_stale_handoff_commands();
     }
 
@@ -421,15 +399,15 @@ impl AgentActor {
     }
 
     pub(crate) async fn drain_ready_commands(&mut self) -> Result<(), AgentError> {
-        while let Ok(command) = self.command_receiver.try_recv() {
+        while let Ok(command) = self.background.command_receiver.try_recv() {
             let _ = self.handle_command(command, CommandMode::Running).await?;
         }
         Ok(())
     }
 
     pub(crate) fn close_and_drain_commands(&mut self) {
-        self.command_receiver.close();
-        while let Ok(command) = self.command_receiver.try_recv() {
+        self.background.command_receiver.close();
+        while let Ok(command) = self.background.command_receiver.try_recv() {
             command.reject_closed();
         }
     }
@@ -440,67 +418,57 @@ impl AgentActor {
         decision: PlanReviewDecision,
         ack_sender: oneshot::Sender<Result<(), AgentError>>,
     ) -> Result<CommandAction, AgentError> {
-        match decision {
-            PlanReviewDecision::Approved { note } => {
-                match self.runtime.approve_plan(plan_id, note.clone()).await {
-                    Ok((doc, events)) => {
-                        let _ = ack_sender.send(Ok(()));
-                        self.send_journal_events(events).await?;
-                        let mut message = format!(
-                            "The user approved plan \"{}\" (`{}`). Plan Mode is now off and workspace edits are enabled. Proceed with implementing the approved plan.",
-                            doc.summary.title, doc.summary.file_name
-                        );
-                        if let Some(note) = note.as_deref().map(str::trim).filter(|n| !n.is_empty())
-                        {
-                            message.push_str("\n\nUser notes attached to approval:\n");
-                            message.push_str(note);
-                        }
-                        Ok(CommandAction::RunDirect(StepInput::loop_control_text(
-                            &message,
-                        )?))
+        let outcome = match decision {
+            PlanReviewDecision::Approved { note } => self
+                .runtime
+                .approve_plan(plan_id, note.clone())
+                .await
+                .map(|(doc, events)| {
+                    let mut message = format!(
+                        "The user approved plan \"{}\" (`{}`). Plan Mode is now off and workspace edits are enabled. Proceed with implementing the approved plan.",
+                        doc.summary.title, doc.summary.file_name
+                    );
+                    if let Some(note) = note.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+                        message.push_str("\n\nUser notes attached to approval:\n");
+                        message.push_str(note);
                     }
-                    Err(error) => {
-                        let _ = ack_sender.send(Err(AgentError::from(error)));
-                        Ok(CommandAction::Continue)
+                    (events, Some(message))
+                }),
+            PlanReviewDecision::ChangesRequested { feedback } => self
+                .runtime
+                .request_plan_changes(plan_id, feedback.clone())
+                .await
+                .map(|(doc, events)| {
+                    let message = format!(
+                        "The user requested changes to plan \"{}\" (`{}`) and kept Plan Mode active. Revise the plan with `write_plan` and call `exit_plan_mode` when ready for review again.\n\nUser feedback:\n{}",
+                        doc.summary.title,
+                        doc.summary.file_name,
+                        feedback.trim()
+                    );
+                    (events, Some(message))
+                }),
+            PlanReviewDecision::Abandoned => self
+                .runtime
+                .abandon_plan(plan_id)
+                .await
+                .map(|(_doc, events)| (events, None)),
+        };
+
+        match outcome {
+            Ok((events, follow_up)) => {
+                let _ = ack_sender.send(Ok(()));
+                self.send_journal_events(events).await?;
+                Ok(match follow_up {
+                    Some(message) => {
+                        CommandAction::RunDirect(StepInput::loop_control_text(&message)?)
                     }
-                }
+                    None => CommandAction::Continue,
+                })
             }
-            PlanReviewDecision::ChangesRequested { feedback } => {
-                match self
-                    .runtime
-                    .request_plan_changes(plan_id, feedback.clone())
-                    .await
-                {
-                    Ok((doc, events)) => {
-                        let _ = ack_sender.send(Ok(()));
-                        self.send_journal_events(events).await?;
-                        let message = format!(
-                            "The user requested changes to plan \"{}\" (`{}`) and kept Plan Mode active. Revise the plan with `write_plan` and call `exit_plan_mode` when ready for review again.\n\nUser feedback:\n{}",
-                            doc.summary.title,
-                            doc.summary.file_name,
-                            feedback.trim()
-                        );
-                        Ok(CommandAction::RunDirect(StepInput::loop_control_text(
-                            &message,
-                        )?))
-                    }
-                    Err(error) => {
-                        let _ = ack_sender.send(Err(AgentError::from(error)));
-                        Ok(CommandAction::Continue)
-                    }
-                }
+            Err(error) => {
+                let _ = ack_sender.send(Err(AgentError::from(error)));
+                Ok(CommandAction::Continue)
             }
-            PlanReviewDecision::Abandoned => match self.runtime.abandon_plan(plan_id).await {
-                Ok((_doc, events)) => {
-                    let _ = ack_sender.send(Ok(()));
-                    self.send_journal_events(events).await?;
-                    Ok(CommandAction::Continue)
-                }
-                Err(error) => {
-                    let _ = ack_sender.send(Err(AgentError::from(error)));
-                    Ok(CommandAction::Continue)
-                }
-            },
         }
     }
 }

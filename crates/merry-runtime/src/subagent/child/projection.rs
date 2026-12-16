@@ -54,12 +54,11 @@ impl ChildLoopProjection {
     }
 }
 
-pub(in crate::subagent) fn apply_loop_result(
+pub(super) fn merge_projection_stats(
     agent: &mut ManagedSubagent,
-    result: &AgentTurnResult,
     projection: &ChildLoopProjection,
+    fallback_turns: u32,
 ) {
-    agent.result = projection.result.clone();
     if !projection.changed_paths.is_empty() {
         let mut merged: BTreeSet<String> = agent.changed_paths.iter().cloned().collect();
         merged.extend(projection.changed_paths.iter().cloned());
@@ -68,10 +67,23 @@ pub(in crate::subagent) fn apply_loop_result(
     let turns_delta = if projection.turns_used > 0 {
         projection.turns_used
     } else {
-        u32::try_from(result.model_turns_run()).unwrap_or(u32::MAX)
+        fallback_turns
     };
     agent.turns_used = agent.turns_used.saturating_add(turns_delta);
     agent.tool_calls = agent.tool_calls.saturating_add(projection.tool_calls);
+}
+
+pub(in crate::subagent) fn apply_loop_result(
+    agent: &mut ManagedSubagent,
+    result: &AgentTurnResult,
+    projection: &ChildLoopProjection,
+) {
+    agent.result = projection.result.clone();
+    merge_projection_stats(
+        agent,
+        projection,
+        u32::try_from(result.model_turns_run()).unwrap_or(u32::MAX),
+    );
     if let Some(session_usage) = result.session_usage() {
         agent.usage = Some(session_usage.total);
     }

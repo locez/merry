@@ -1,25 +1,23 @@
 //! Thin subagent supervisor driving unified [`crate::Agent::start_turn`] runs.
 
 use crate::{
-    Agent, AgentRunMessage, InterruptReason, StepContext, StepInput, TaskAnchor, TurnBudget,
-    TurnRequest, UserMessageInput,
+    Agent, AgentRunMessage, StepContext, StepInput, TaskAnchor, TurnBudget, TurnRequest,
     subagent::{
         BuiltChildAgent, ChildAgentFactory, ChildAgentInput, ChildWorkspaceScope,
-        SubagentActivityHub, SubagentManager, SubagentMessageDelivery, SubagentPersistencePolicy,
-        SubagentStatusLabel, SubagentTaskSpec,
+        SubagentActivityHub, SubagentManager, SubagentPersistencePolicy, SubagentStatusLabel,
+        SubagentTaskSpec,
         activity::SubagentActivityReducer,
-        events::PersistedSubagentRecord,
         manager::{ActiveChildRun, ChildRunState},
-        manager_helpers::{ReservedChildStart, ReservedChildStartError, ReservedChildStartOutcome},
+        manager_helpers::ReservedChildStart,
     },
 };
-use merry_core::{ErrorInfo, SubagentId, SubagentTaskId};
+use merry_core::{SubagentId, SubagentTaskId};
 use merry_llm::{GenerationConfig, ReasoningEffort};
 pub(super) use projection::{ChildLoopProjection, apply_loop_result};
 #[cfg(test)]
 pub(super) use settle::finish_child_with_status;
 pub(super) use settle::publish_terminal_activity_snapshot;
-use settle::{finish_start_failure, settle_child_loop_outcome};
+use settle::{commit_terminal_transition, finish_start_failure, settle_child_loop_outcome};
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
@@ -38,18 +36,6 @@ pub(super) struct ChildLoopLaunch {
     pub(super) generation_config: GenerationConfig,
     pub(super) activity_hub: Option<Arc<SubagentActivityHub>>,
     pub(super) event_tx: broadcast::Sender<merry_core::RuntimeEvent>,
-}
-
-pub(super) struct ResumeChildLaunch {
-    pub(super) agent_id: SubagentId,
-    pub(super) task_id: SubagentTaskId,
-    pub(super) run_epoch: u64,
-    pub(super) task: SubagentTaskSpec,
-    pub(super) token: CancellationToken,
-    pub(super) agent: Agent,
-    pub(super) generation_config: GenerationConfig,
-    pub(super) event_tx: broadcast::Sender<merry_core::RuntimeEvent>,
-    pub(super) prompt: String,
 }
 
 pub(super) struct PreparedChildBuild {
@@ -75,9 +61,19 @@ pub(super) async fn build_child_offloaded(
         })?
 }
 
-pub(super) enum PreparedChildStartMode {
-    Initial,
-    ColdWake { prompt: String },
+pub(super) enum ChildSpawnPayload {
+    Prepared {
+        agent_id: SubagentId,
+        task_id: SubagentTaskId,
+        run_epoch: u64,
+        token: CancellationToken,
+        prepared: Box<PreparedChildBuild>,
+        cold_wake_prompt: Option<String>,
+    },
+    HotResume {
+        launch: Box<ChildLoopLaunch>,
+        synced_epoch_update: Option<u64>,
+    },
 }
 
 impl SubagentManager {
@@ -145,194 +141,154 @@ impl SubagentManager {
     }
 
     /// Atomically verifies liveness/epoch under `state`, commits a freshly built
-    /// child [`Agent`], spawns its supervisor, and inserts the task handle inside the
-    /// same critical section (zero TOCTOU window with `cancel()`/`shutdown()`).
-    pub(super) async fn commit_and_spawn_prepared_child(
-        &self,
-        agent_id: SubagentId,
-        task_id: SubagentTaskId,
-        run_epoch: u64,
-        token: CancellationToken,
-        prepared: PreparedChildBuild,
-        mode: PreparedChildStartMode,
-    ) -> bool {
+    /// or hot-resumed child [`Agent`], spawns its supervisor, and inserts the task
+    /// handle inside the same critical section (zero TOCTOU window with `cancel()`/`shutdown()`).
+    pub(super) async fn commit_and_spawn_child(&self, payload: ChildSpawnPayload) -> bool {
         let mut state = self.inner.state.lock().await;
-        let can_spawn = !self.inner.session_token.is_cancelled()
-            && !token.is_cancelled()
-            && state.agents.get(&agent_id).is_some_and(|agent| {
-                agent.status == SubagentStatusLabel::Running && agent.run_epoch == run_epoch
-            });
+        let (agent_id, run_epoch, token_cancelled) = match &payload {
+            ChildSpawnPayload::Prepared {
+                agent_id,
+                run_epoch,
+                token,
+                ..
+            } => (agent_id.clone(), *run_epoch, token.is_cancelled()),
+            ChildSpawnPayload::HotResume { launch, .. } => (
+                launch.agent_id.clone(),
+                launch.run_epoch,
+                launch.token.is_cancelled(),
+            ),
+        };
+        let still_running = state.agents.get(&agent_id).is_some_and(|agent| {
+            agent.status == SubagentStatusLabel::Running
+                && agent.run_epoch == run_epoch
+                && matches!(agent.run_state, ChildRunState::PendingStart)
+        });
+        let can_spawn =
+            !self.inner.session_token.is_cancelled() && !token_cancelled && still_running;
         if !can_spawn {
-            drop(state);
-            let _ = Box::pin(prepared.agent.close()).await;
+            match payload {
+                ChildSpawnPayload::Prepared { prepared, .. } => {
+                    drop(state);
+                    let _ = Box::pin(prepared.agent.close()).await;
+                }
+                ChildSpawnPayload::HotResume { .. } => {
+                    let to_start = if still_running {
+                        Vec::new()
+                    } else {
+                        self.reserve_queued_starts_locked(&mut state)
+                    };
+                    drop(state);
+                    if still_running {
+                        Box::pin(self.mark_cancelled_and_schedule(&agent_id, run_epoch)).await;
+                    } else {
+                        Box::pin(self.start_reserved_children(to_start)).await;
+                    }
+                }
+            }
             return false;
         }
         let Some(agent) = state.agents.get_mut(&agent_id) else {
-            drop(state);
-            let _ = Box::pin(prepared.agent.close()).await;
             return false;
         };
-        let prompt = match mode {
-            PreparedChildStartMode::ColdWake { prompt } => {
-                agent.summary = "handling follow-up".to_owned();
-                agent.diagnostics = None;
-                agent.completion_notification_acknowledged = false;
-                agent.started_at = Some(tokio::time::Instant::now());
-                let _ = agent
-                    .event_tx
-                    .send(merry_core::RuntimeEvent::QueuedInputAccepted {
-                        inputs: vec![merry_core::QueuedInputView {
-                            id: 0,
-                            text: prompt.clone(),
-                            position: 0,
-                        }],
-                    });
-                prompt
-            }
-            PreparedChildStartMode::Initial => {
-                if agent.started_at.is_none() {
-                    agent.started_at = Some(tokio::time::Instant::now());
-                }
-                prepared.task.task().to_owned()
-            }
-        };
-        agent.task = prepared.task.clone();
-        agent.agent = Some(prepared.agent.clone());
-        agent.generation_config = Some(prepared.generation_config.clone());
-        agent.inherits_parent_primary_model = prepared.inherits_parent_primary_model;
-        agent.pinned_reasoning_effort = prepared.pinned_reasoning_effort;
-        agent.synced_parent_settings_epoch = prepared.synced_parent_settings_epoch;
-        let event_tx = agent.event_tx.clone();
-        let handle = spawn_child_loop(
-            self.clone(),
-            ChildLoopLaunch {
-                agent_id: agent_id.clone(),
-                task_id,
-                run_epoch,
-                task: prepared.task,
-                prompt,
-                token,
-                agent: prepared.agent,
-                generation_config: prepared.generation_config,
-                activity_hub: prepared.activity_hub,
-                event_tx,
-            },
-        );
-        state.handles.insert(agent_id, handle);
-        true
-    }
-
-    pub(super) async fn start_child(
-        &self,
-        agent_id: SubagentId,
-        task_id: SubagentTaskId,
-        run_epoch: u64,
-        task: SubagentTaskSpec,
-        task_anchor: TaskAnchor,
-        token: CancellationToken,
-    ) {
-        if self.inner.session_token.is_cancelled() || token.is_cancelled() {
-            self.mark_cancelled_and_schedule(&agent_id, run_epoch).await;
-            return;
-        }
-        let prepared = match self
-            .build_child_agent_prepared(&agent_id, task, task_anchor, None)
-            .await
-        {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                self.mark_failed_and_schedule(
-                    &agent_id,
-                    run_epoch,
-                    "child runtime factory failed",
-                    error_info("subagent_factory_error", error.to_string()),
-                )
-                .await;
-                return;
-            }
-        };
-        if !self
-            .commit_and_spawn_prepared_child(
-                agent_id.clone(),
+        let launch = match payload {
+            ChildSpawnPayload::Prepared {
+                agent_id,
                 task_id,
                 run_epoch,
                 token,
                 prepared,
-                PreparedChildStartMode::Initial,
-            )
-            .await
-        {
-            self.mark_cancelled_and_schedule(&agent_id, run_epoch).await;
-        }
-    }
-
-    pub(super) async fn resume_child(
-        &self,
-        launch: ResumeChildLaunch,
-        synced_epoch_update: Option<u64>,
-    ) -> bool {
-        let activity_hub = self.attached_activity_hub();
-        let mut state = self.inner.state.lock().await;
-        let can_spawn = !self.inner.session_token.is_cancelled()
-            && !launch.token.is_cancelled()
-            && state.agents.get(&launch.agent_id).is_some_and(|agent| {
-                agent.status == SubagentStatusLabel::Running && agent.run_epoch == launch.run_epoch
-            });
-        if !can_spawn {
-            let still_running = state.agents.get(&launch.agent_id).is_some_and(|agent| {
-                agent.status == SubagentStatusLabel::Running && agent.run_epoch == launch.run_epoch
-            });
-            let to_start = if still_running {
-                Vec::new()
-            } else {
-                self.reserve_queued_starts_locked(&mut state)
-            };
-            drop(state);
-            if still_running {
-                self.mark_cancelled_and_schedule(&launch.agent_id, launch.run_epoch)
-                    .await;
-            } else {
-                self.start_reserved_children(to_start).await;
+                cold_wake_prompt,
+            } => {
+                let prompt = match cold_wake_prompt {
+                    Some(prompt) => {
+                        agent.summary = "handling follow-up".to_owned();
+                        agent.diagnostics = None;
+                        agent.completion_notification_acknowledged = false;
+                        agent.started_at = Some(tokio::time::Instant::now());
+                        agent.emit_wake_input_accepted(prompt.clone());
+                        prompt
+                    }
+                    None => {
+                        if agent.started_at.is_none() {
+                            agent.started_at = Some(tokio::time::Instant::now());
+                        }
+                        prepared.task.task().to_owned()
+                    }
+                };
+                agent.task = prepared.task.clone();
+                agent.agent = Some(prepared.agent.clone());
+                agent.generation_config = Some(prepared.generation_config.clone());
+                agent.inherits_parent_primary_model = prepared.inherits_parent_primary_model;
+                agent.pinned_reasoning_effort = prepared.pinned_reasoning_effort;
+                agent.synced_parent_settings_epoch = prepared.synced_parent_settings_epoch;
+                ChildLoopLaunch {
+                    agent_id,
+                    task_id,
+                    run_epoch,
+                    task: prepared.task,
+                    prompt,
+                    token,
+                    agent: prepared.agent,
+                    generation_config: prepared.generation_config,
+                    activity_hub: prepared.activity_hub,
+                    event_tx: agent.event_tx.clone(),
+                }
             }
-            return false;
-        }
-        if let Some(agent) = state.agents.get_mut(&launch.agent_id) {
-            agent.task = launch.task.clone();
-            agent.started_at = Some(tokio::time::Instant::now());
-            if let Some(synced_epoch) = synced_epoch_update {
-                agent.synced_parent_settings_epoch = synced_epoch;
-                agent.generation_config = Some(launch.generation_config.clone());
+            ChildSpawnPayload::HotResume {
+                launch,
+                synced_epoch_update,
+            } => {
+                agent.task = launch.task.clone();
+                agent.started_at = Some(tokio::time::Instant::now());
+                if let Some(synced_epoch) = synced_epoch_update {
+                    agent.synced_parent_settings_epoch = synced_epoch;
+                    agent.generation_config = Some(launch.generation_config.clone());
+                }
+                *launch
             }
-        }
+        };
         let handle_id = launch.agent_id.clone();
-        let handle = spawn_child_loop(
-            self.clone(),
-            ChildLoopLaunch {
-                agent_id: launch.agent_id,
-                task_id: launch.task_id,
-                run_epoch: launch.run_epoch,
-                task: launch.task,
-                prompt: launch.prompt,
-                token: launch.token,
-                agent: launch.agent,
-                generation_config: launch.generation_config,
-                activity_hub,
-                event_tx: launch.event_tx,
-            },
-        );
+        let handle = spawn_child_loop(self.clone(), launch);
         state.handles.insert(handle_id, handle);
         true
     }
 
+    async fn commit_pre_start_status(
+        &self,
+        agent_id: &SubagentId,
+        expected_run_epoch: u64,
+        status: SubagentStatusLabel,
+        summary: &str,
+        diagnostics: merry_core::ErrorInfo,
+    ) -> Vec<ReservedChildStart> {
+        let sink = self.attached_event_sink();
+        commit_terminal_transition(
+            self,
+            agent_id,
+            expected_run_epoch,
+            sink.as_ref(),
+            None,
+            true,
+            |agent, elapsed_ms| {
+                agent.elapsed_ms = elapsed_ms;
+                agent.status = status.clone();
+                agent.summary = summary.to_owned();
+                agent.diagnostics = Some(diagnostics.clone());
+            },
+        )
+        .await
+    }
+
+    #[cfg(test)]
     pub(super) async fn mark_failed_and_schedule(
         &self,
         agent_id: &SubagentId,
         expected_run_epoch: u64,
         summary: &str,
-        diagnostics: ErrorInfo,
+        diagnostics: merry_core::ErrorInfo,
     ) {
         let to_start = self
-            .mark_pre_start_terminal_step(
+            .commit_pre_start_status(
                 agent_id,
                 expected_run_epoch,
                 SubagentStatusLabel::Failed,
@@ -349,7 +305,7 @@ impl SubagentManager {
         expected_run_epoch: u64,
     ) {
         let to_start = self
-            .mark_pre_start_terminal_step(
+            .commit_pre_start_status(
                 agent_id,
                 expected_run_epoch,
                 SubagentStatusLabel::Cancelled,
@@ -363,164 +319,63 @@ impl SubagentManager {
         self.start_reserved_children(to_start).await;
     }
 
-    async fn mark_pre_start_terminal_step(
-        &self,
-        agent_id: &SubagentId,
-        expected_run_epoch: u64,
-        status: SubagentStatusLabel,
-        summary: &str,
-        diagnostics: ErrorInfo,
-    ) -> Vec<ReservedChildStart> {
-        let sink = self.attached_event_sink();
-        // Phase 1: Claim exclusive `CommittingTerminal` and persist preview while still non-terminal.
-        let preview = {
-            let mut state = self.inner.state.lock().await;
-            if let Some(agent) = state.agents.get_mut(agent_id)
-                && agent.run_epoch == expected_run_epoch
-                && !agent.status.is_terminal()
-                && !matches!(agent.run_state, ChildRunState::CommittingTerminal)
-            {
-                agent.run_state = ChildRunState::CommittingTerminal;
-                let elapsed_ms = agent
-                    .started_at
-                    .map(|s| u64::try_from(s.elapsed().as_millis()).unwrap_or(u64::MAX))
-                    .unwrap_or(agent.elapsed_ms);
-                let mut preview_agent = agent.clone();
-                preview_agent.elapsed_ms = elapsed_ms;
-                preview_agent.status = status.clone();
-                preview_agent.summary = summary.to_owned();
-                preview_agent.diagnostics = Some(diagnostics.clone());
-                Some((
-                    elapsed_ms,
-                    PersistedSubagentRecord::from_managed(&preview_agent),
-                ))
-            } else {
-                None
-            }
-        };
-        let Some((elapsed_ms, record)) = preview else {
-            return Vec::new();
-        };
-        super::events::persist_terminal_record(sink.as_ref(), record).await;
-
-        // Phase 2: Atomically commit terminal state under canonical lock order.
-        let (claimed, terminal_activity, terminal_view, to_start) = {
-            let mut notifications = self.inner.completion_notifications.lock().await;
-            let mut state = self.inner.state.lock().await;
-            let mut claimed = false;
-            let mut terminal_activity = None;
-            let mut terminal_view = None;
-            if let Some(agent) = state.agents.get_mut(agent_id)
-                && agent.run_epoch == expected_run_epoch
-                && !agent.status.is_terminal()
-            {
-                claimed = true;
-                agent.run_state = ChildRunState::PendingStart;
-                agent.pending_queued_messages.clear();
-                agent.elapsed_ms = elapsed_ms;
-                agent.status = status;
-                agent.summary = summary.to_owned();
-                agent.diagnostics = Some(diagnostics);
-                terminal_activity = terminal_activity_for_agent(agent);
-                let view = agent.status_view();
-                if !agent.completion_notification_acknowledged {
-                    notifications.push_back(view.clone());
-                }
-                terminal_view = Some(view);
-            }
-            let to_start = self.reserve_queued_starts_locked(&mut state);
-            (claimed, terminal_activity, terminal_view, to_start)
-        };
-
-        // Phase 3: Emit real-time journal event, activity snapshot, and wake waiters only if claimed.
-        if claimed {
-            if let Some(view) = terminal_view.as_ref() {
-                super::events::emit_terminal_journal_event(sink.as_ref(), view).await;
-            }
-            if let Some((task_id, run_epoch, phase, summary)) = terminal_activity {
-                publish_terminal_activity_snapshot(
-                    self.attached_activity_hub(),
-                    agent_id.clone(),
-                    task_id,
-                    run_epoch,
-                    phase,
-                    &summary,
-                );
-            }
-            self.inner.completion_notify.notify_waiters();
-            self.inner.notify.notify_waiters();
-        }
-        to_start
-    }
-
     pub(super) async fn start_reserved_children(&self, starts: Vec<ReservedChildStart>) {
         let mut pending = VecDeque::from(starts);
         while let Some(start) = pending.pop_front() {
-            match spawn_reserved_child(self.clone(), &start).await {
-                Ok(ReservedChildStartOutcome::Started) => {}
-                Ok(ReservedChildStartOutcome::Cancelled) => {
-                    pending.extend(
-                        self.mark_pre_start_terminal_step(
-                            &start.agent_id,
-                            start.run_epoch,
-                            SubagentStatusLabel::Cancelled,
-                            "child cancelled before runtime start",
-                            error_info(
-                                "subagent_cancelled",
-                                "child cancellation requested before runtime start",
-                            ),
-                        )
-                        .await,
-                    );
-                }
-                Err(error) => {
-                    let (summary, diagnostics) = error.failure_details();
-                    pending.extend(
-                        self.mark_pre_start_terminal_step(
-                            &start.agent_id,
-                            start.run_epoch,
-                            SubagentStatusLabel::Failed,
-                            summary,
-                            diagnostics,
-                        )
-                        .await,
-                    );
-                }
-            }
+            let (status, summary, diagnostics) = match self.try_spawn_reserved_child(&start).await {
+                Ok(true) => continue,
+                Ok(false) => (
+                    SubagentStatusLabel::Cancelled,
+                    "child cancelled before runtime start",
+                    error_info(
+                        "subagent_cancelled",
+                        "child cancellation requested before runtime start",
+                    ),
+                ),
+                Err(error) => (
+                    SubagentStatusLabel::Failed,
+                    "child runtime start failed",
+                    error_info("subagent_start_error", error.to_string()),
+                ),
+            };
+            pending.extend(
+                self.commit_pre_start_status(
+                    &start.agent_id,
+                    start.run_epoch,
+                    status,
+                    summary,
+                    diagnostics,
+                )
+                .await,
+            );
         }
     }
-}
 
-pub(super) async fn spawn_reserved_child(
-    manager: SubagentManager,
-    start: &ReservedChildStart,
-) -> Result<ReservedChildStartOutcome, ReservedChildStartError> {
-    if manager.inner.session_token.is_cancelled() || start.cancellation_token.is_cancelled() {
-        return Ok(ReservedChildStartOutcome::Cancelled);
-    }
-    let prepared = manager
-        .build_child_agent_prepared(
-            &start.agent_id,
-            start.task.clone(),
-            start.task_anchor.clone(),
-            None,
-        )
-        .await
-        .map_err(ReservedChildStartError::Factory)?;
-    let spawned = manager
-        .commit_and_spawn_prepared_child(
-            start.agent_id.clone(),
-            start.task_id.clone(),
-            start.run_epoch,
-            start.cancellation_token.clone(),
-            prepared,
-            PreparedChildStartMode::Initial,
-        )
-        .await;
-    if spawned {
-        Ok(ReservedChildStartOutcome::Started)
-    } else {
-        Ok(ReservedChildStartOutcome::Cancelled)
+    async fn try_spawn_reserved_child(
+        &self,
+        start: &ReservedChildStart,
+    ) -> Result<bool, crate::RuntimeError> {
+        if self.inner.session_token.is_cancelled() || start.cancellation_token.is_cancelled() {
+            return Ok(false);
+        }
+        let prepared = self
+            .build_child_agent_prepared(
+                &start.agent_id,
+                start.task.clone(),
+                start.task_anchor.clone(),
+                None,
+            )
+            .await?;
+        Ok(self
+            .commit_and_spawn_child(ChildSpawnPayload::Prepared {
+                agent_id: start.agent_id.clone(),
+                task_id: start.task_id.clone(),
+                run_epoch: start.run_epoch,
+                token: start.cancellation_token.clone(),
+                prepared: Box::new(prepared),
+                cold_wake_prompt: None,
+            })
+            .await)
     }
 }
 
@@ -576,34 +431,8 @@ fn spawn_child_loop(
         let mut accumulated_turns: u32 = 0;
         let mut accumulated_tool_calls: u32 = 0;
         let mut accumulated_changed_paths = std::collections::BTreeSet::new();
-        let (turn_result, child_projection) = loop {
+        let (turn_result, final_result) = loop {
             segment_id = segment_id.saturating_add(1);
-            let input = match StepInput::user_text(&current_prompt) {
-                Ok(input) => input,
-                Err(error) => {
-                    if segment_id == 1 {
-                        finish_start_failure(
-                            manager,
-                            &launch,
-                            &mut activity_reducer,
-                            "child task input was rejected",
-                            "subagent_input_error",
-                            error.to_string(),
-                        )
-                        .await;
-                        return;
-                    }
-                    break (
-                        Err(crate::AgentError::from(error)),
-                        ChildLoopProjection {
-                            result: None,
-                            changed_paths: accumulated_changed_paths.into_iter().collect(),
-                            tool_calls: accumulated_tool_calls,
-                            turns_used: accumulated_turns,
-                        },
-                    );
-                }
-            };
             let remaining_turns =
                 total_max_turns.map(|limit| limit.saturating_sub(accumulated_turns).max(1));
             let remaining_timeout = total_timeout.map(|t| {
@@ -614,42 +443,62 @@ fn spawn_child_loop(
                 .map_or(0, |u| u.total_tokens)
                 .saturating_sub(initial_tokens);
             let remaining_tokens = total_max_tokens.map(|t| t.saturating_sub(used_tokens).max(1));
-            let mut step_context = StepContext::new(launch.token.clone())
-                .with_generation_config(launch.generation_config.clone());
-            if let Some(contract) = launch.task.final_output_contract() {
-                step_context = step_context.with_final_output_contract(contract.clone());
-            }
-            let turn_request = TurnRequest::new(input, step_context).with_budget(
-                turn_budget_for_segment(remaining_turns, remaining_timeout, remaining_tokens),
-            );
-
-            let (mut stream, agent_input, agent_control) =
-                match launch.agent.start_turn(turn_request) {
-                    Ok(run) => run.split(),
-                    Err(error) => {
-                        if segment_id == 1 {
-                            finish_start_failure(
-                                manager,
-                                &launch,
-                                &mut activity_reducer,
-                                "child agent run failed to start",
-                                "subagent_stream_start_error",
-                                error.to_string(),
-                            )
-                            .await;
-                            return;
-                        }
-                        break (
-                            Err(error),
-                            ChildLoopProjection {
-                                result: None,
-                                changed_paths: accumulated_changed_paths.into_iter().collect(),
-                                tool_calls: accumulated_tool_calls,
-                                turns_used: accumulated_turns,
-                            },
-                        );
+            let started_run = StepInput::user_text(&current_prompt)
+                .map_err(|error| {
+                    (
+                        crate::AgentError::from(error),
+                        "child task input was rejected",
+                        "subagent_input_error",
+                    )
+                })
+                .and_then(|input| {
+                    let mut step_context = StepContext::new(launch.token.clone())
+                        .with_generation_config(launch.generation_config.clone());
+                    if let Some(contract) = launch.task.final_output_contract() {
+                        step_context = step_context.with_final_output_contract(contract.clone());
                     }
-                };
+                    let turn_request =
+                        TurnRequest::new(input, step_context).with_budget(turn_budget_for_segment(
+                            remaining_turns,
+                            remaining_timeout,
+                            remaining_tokens,
+                        ));
+                    launch.agent.start_turn(turn_request).map_err(|error| {
+                        (
+                            error,
+                            "child agent run failed to start",
+                            "subagent_stream_start_error",
+                        )
+                    })
+                });
+            let (mut stream, active_run) = match started_run {
+                Ok(run) => {
+                    let (stream, input, control) = run.split();
+                    (
+                        stream,
+                        ActiveChildRun {
+                            input,
+                            control,
+                            segment_id,
+                        },
+                    )
+                }
+                Err((error, summary, code)) => {
+                    if segment_id == 1 {
+                        finish_start_failure(
+                            manager,
+                            &launch,
+                            &mut activity_reducer,
+                            summary,
+                            code,
+                            error.to_string(),
+                        )
+                        .await;
+                        return;
+                    }
+                    break (Err(error), None);
+                }
+            };
 
             let mounted = {
                 let mut state = manager.inner.state.lock().await;
@@ -658,11 +507,7 @@ fn spawn_child_loop(
                     && !agent.status.is_terminal()
                     && !matches!(agent.run_state, ChildRunState::CommittingTerminal)
                 {
-                    agent.run_state = ChildRunState::Active(ActiveChildRun {
-                        input: agent_input.clone(),
-                        control: agent_control.clone(),
-                        segment_id,
-                    });
+                    agent.run_state = ChildRunState::Active(active_run.clone());
                     remaining_buffered.extend(std::mem::take(&mut agent.pending_queued_messages));
                     true
                 } else {
@@ -685,33 +530,9 @@ fn spawn_child_loop(
                 let mut delivery_done = remaining_buffered.is_empty();
                 let deliver_buffered = async {
                     while let Some((delivery, msg)) = remaining_buffered.front() {
-                        let delivered = match delivery {
-                            SubagentMessageDelivery::Steer => {
-                                agent_input.steer(msg).await.map(|_| ())
-                            }
-                            SubagentMessageDelivery::Queue => {
-                                agent_input.queue(msg).await.map(|_| ())
-                            }
-                            SubagentMessageDelivery::Interrupt => {
-                                match UserMessageInput::text_only(msg) {
-                                    Ok(user_msg) => {
-                                        agent_control
-                                            .interrupt(
-                                                InterruptReason::ParentRedirect,
-                                                Some(user_msg),
-                                            )
-                                            .await
-                                    }
-                                    Err(_) => Ok(()),
-                                }
-                            }
-                        };
-                        match delivered {
-                            Ok(()) => {
-                                remaining_buffered.pop_front();
-                            }
+                        match active_run.deliver(*delivery, msg).await {
                             Err(crate::AgentError::RunClosed) => break,
-                            Err(_) => {
+                            Ok(()) | Err(_) => {
                                 remaining_buffered.pop_front();
                             }
                         }
@@ -809,15 +630,13 @@ fn spawn_child_loop(
                 continue;
             }
 
-            break (
-                segment_result,
-                ChildLoopProjection {
-                    result: segment_projection.result,
-                    changed_paths: accumulated_changed_paths.into_iter().collect(),
-                    tool_calls: accumulated_tool_calls,
-                    turns_used: accumulated_turns,
-                },
-            );
+            break (segment_result, segment_projection.result);
+        };
+        let child_projection = ChildLoopProjection {
+            result: final_result,
+            changed_paths: accumulated_changed_paths.into_iter().collect(),
+            tool_calls: accumulated_tool_calls,
+            turns_used: accumulated_turns,
         };
 
         settle_child_loop_outcome(
@@ -835,5 +654,5 @@ fn spawn_child_loop(
 
 pub(super) use super::manager_helpers::{
     apply_built_task_overrides, error_info, generation_config_for_child_task_with_parent,
-    observed_event_output_bytes, terminal_activity_for_agent,
+    observed_event_output_bytes,
 };

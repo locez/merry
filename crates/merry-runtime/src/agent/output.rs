@@ -1,12 +1,13 @@
 //! Event projection, output emission, and pending-call settlement for [`super::actor::AgentActor`].
 
 use super::{
-    AgentError, AgentTurnResult, InputDelivery,
+    AgentError, AgentTurnResult, InputDelivery, InterruptReason,
     actor::AgentActor,
     queue::{AcceptedAgentInput, step_input_from_accepted},
 };
 use crate::{AgentLoopStatus, AgentRunMessage, FinalOutput, StepInput};
-use merry_core::{AgentRunState, QueuedInputView, RuntimeEvent, RuntimeJournalEvent};
+use merry_core::{AgentRunState, QueuedInputView, RuntimeEvent, RuntimeJournalEvent, ToolCallId};
+use std::collections::BTreeSet;
 use tokio::sync::broadcast;
 
 pub(crate) enum PendingSettlementKind<'a> {
@@ -15,15 +16,43 @@ pub(crate) enum PendingSettlementKind<'a> {
     ExecutionFailure(&'a str),
 }
 
+impl PendingSettlementKind<'static> {
+    pub(crate) fn for_interrupt(reason: InterruptReason) -> Self {
+        match reason {
+            InterruptReason::Timeout => {
+                Self::Abandoned("agent turn timed out before tool call resolved")
+            }
+            InterruptReason::TokenBudget => {
+                Self::Abandoned("agent turn exceeded token budget before tool call resolved")
+            }
+            InterruptReason::UserCancel
+            | InterruptReason::ParentRedirect
+            | InterruptReason::HostInterrupt => Self::UserInterrupted,
+        }
+    }
+}
+
 impl AgentActor {
     /// Durably settles every pending tool call in the runtime session, even if the output stream closed.
     pub(crate) async fn settle_all_pending_tool_calls(
         &mut self,
         kind: PendingSettlementKind<'_>,
     ) -> Result<(), AgentError> {
+        self.settle_pending_tool_calls(kind, None).await
+    }
+
+    /// Durably settles pending tool calls (optionally filtered to `only_call_ids`), even if the output stream closed.
+    pub(crate) async fn settle_pending_tool_calls(
+        &mut self,
+        kind: PendingSettlementKind<'_>,
+        only_call_ids: Option<&BTreeSet<ToolCallId>>,
+    ) -> Result<(), AgentError> {
         let pending = self.runtime.pending_tool_calls().await;
         let mut output_open = true;
-        for call in pending {
+        for call in pending
+            .into_iter()
+            .filter(|c| only_call_ids.is_none_or(|ids| ids.contains(c.id())))
+        {
             let events = match kind {
                 PendingSettlementKind::UserInterrupted => {
                     self.runtime

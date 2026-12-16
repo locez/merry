@@ -3,16 +3,17 @@
 use super::{
     AgentError, AgentLoopStatus, BridgePolicy, InputDelivery, ToolFailurePolicy,
     actor::AgentActor,
-    actor_helpers::PendingSettlementKind,
     bridge_tools::run_bridge_tool_wave,
     clock::ActiveBudgetClock,
-    commands::CommandMode,
     helpers::{
         PendingLoopToolCall, PendingLoopToolWave, partition_tool_waves,
         tool_execution_cancelled_diagnostic,
     },
-    hooks::fail_closed_tool_hook_violation,
-    tool_hooks::{PreWaveResult, run_post_runtime_hooks, run_pre_tool_hooks},
+    hooks::{
+        PreWaveResult, fail_closed_tool_hook_violation, run_post_runtime_hooks, run_pre_tool_hooks,
+        settle_cancelled_wave,
+    },
+    output::PendingSettlementKind,
 };
 use crate::{HookPoint, RuntimeError, ToolExecutionContext, hooks::bridge::has_after_tool_hook};
 use merry_core::{AgentRunState, PendingToolCall, RuntimeEvent, RuntimeEventSource, ToolCallId};
@@ -138,10 +139,8 @@ async fn run_runtime_tool_wave(
     };
     tokio::pin!(execution);
 
-    let mut commands_open = true;
     let mut output_open = true;
     let mut batch_events_open = true;
-    let mut subagent_events_open = true;
     let mut buffered_events = Vec::new();
 
     let error = loop {
@@ -172,15 +171,10 @@ async fn run_runtime_tool_wave(
                 };
                 emit_output_delta(actor, chunk).await?;
             }
-            command = actor.command_receiver.recv(), if commands_open => {
-                let Some(command) = command else {
-                    commands_open = false;
-                    continue;
-                };
-                actor.handle_command(command, CommandMode::Running).await?;
-            }
-            subagent_event = actor.subagent_event_receiver.recv(), if subagent_events_open => {
-                subagent_events_open = actor.forward_subagent_event(subagent_event).await?;
+            bg = actor.background.next_running(), if actor.background.is_open() => {
+                if let Some(bg) = bg {
+                    actor.handle_background_running(bg).await?;
+                }
             }
         }
     };
@@ -285,24 +279,18 @@ async fn handle_runtime_wave_error(
     match error {
         None => Ok(ToolWaveStatus::Continue),
         Some(RuntimeError::ToolExecutionCancelled { call_id, .. }) => {
-            actor
-                .settle_all_pending_tool_calls(actor.stop_settlement_kind())
-                .await?;
-            if actor.has_stop_signal() {
-                return Ok(ToolWaveStatus::Continue);
-            }
-            Ok(ToolWaveStatus::Finish {
-                status: AgentLoopStatus::Cancelled {
-                    diagnostic: tool_execution_cancelled_diagnostic(&call_id),
-                },
-                final_output: None,
-            })
+            settle_cancelled_wave(actor, tool_execution_cancelled_diagnostic(&call_id)).await
         }
         Some(err) => {
             let message = err.to_string();
             match actor.config.capabilities.tool_failure_policy {
                 ToolFailurePolicy::RecoverAsToolResult => {
-                    settle_wave_failures(actor, call_ids, &message).await?;
+                    actor
+                        .settle_pending_tool_calls(
+                            PendingSettlementKind::ExecutionFailure(&message),
+                            Some(call_ids),
+                        )
+                        .await?;
                     Ok(ToolWaveStatus::Continue)
                 }
                 ToolFailurePolicy::AbortOnInfrastructure => {
@@ -314,26 +302,6 @@ async fn handle_runtime_wave_error(
             }
         }
     }
-}
-
-pub(crate) async fn settle_wave_failures(
-    actor: &mut AgentActor,
-    call_ids: &BTreeSet<ToolCallId>,
-    message: &str,
-) -> Result<(), AgentError> {
-    let pending = actor.runtime.pending_tool_calls().await;
-    for call in pending.into_iter().filter(|c| call_ids.contains(c.id())) {
-        let events = actor
-            .runtime
-            .submit_tool_execution_failure_with_active_permit(
-                call.id(),
-                message,
-                &actor.loop_permit,
-            )
-            .await?;
-        actor.send_journal_events_best_effort(events).await;
-    }
-    Ok(())
 }
 
 async fn reject_mixed_final_output_batch(

@@ -100,7 +100,7 @@ impl SubagentActivityHub {
         });
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn current(&self) -> Vec<SubagentActivitySnapshot> {
         self.state
             .lock()
@@ -112,7 +112,6 @@ impl SubagentActivityHub {
     }
 
     #[cfg(test)]
-    #[allow(dead_code)]
     pub(crate) fn published_phases(&self) -> Vec<SubagentActivityPhase> {
         self.state
             .lock()
@@ -143,7 +142,6 @@ pub(crate) struct SubagentActivityReducer {
     subagent_id: SubagentId,
     task_id: SubagentTaskId,
     run_epoch: u64,
-    last_valid: Option<SubagentActivitySnapshot>,
 }
 
 impl SubagentActivityReducer {
@@ -152,7 +150,6 @@ impl SubagentActivityReducer {
             subagent_id,
             task_id,
             run_epoch,
-            last_valid: None,
         }
     }
 
@@ -162,11 +159,7 @@ impl SubagentActivityReducer {
         updated_at_ms: u64,
     ) -> Option<SubagentActivitySnapshot> {
         match self.try_reduce(event, updated_at_ms) {
-            Ok(Some(snapshot)) => {
-                self.last_valid = Some(snapshot.clone());
-                Some(snapshot)
-            }
-            Ok(None) => None,
+            Ok(snapshot) => snapshot,
             Err(error) => {
                 tracing::warn!(
                     subagent_id = %self.subagent_id,
@@ -180,9 +173,7 @@ impl SubagentActivityReducer {
     }
 
     pub(crate) fn starting(&mut self, updated_at_ms: u64) -> SubagentActivitySnapshot {
-        let snapshot = self.snapshot(SubagentActivityPhase::Starting, "starting", updated_at_ms);
-        self.last_valid = Some(snapshot.clone());
-        snapshot
+        self.snapshot(SubagentActivityPhase::Starting, "starting", updated_at_ms)
     }
 
     pub(crate) fn terminal(
@@ -191,14 +182,7 @@ impl SubagentActivityReducer {
         summary: &str,
         updated_at_ms: u64,
     ) -> SubagentActivitySnapshot {
-        let snapshot = self.snapshot(phase, summary, updated_at_ms);
-        self.last_valid = Some(snapshot.clone());
-        snapshot
-    }
-
-    #[cfg(test)]
-    fn last_valid(&self) -> Option<&SubagentActivitySnapshot> {
-        self.last_valid.as_ref()
+        self.snapshot(phase, summary, updated_at_ms)
     }
 
     fn try_reduce(
@@ -254,21 +238,8 @@ impl SubagentActivityReducer {
 }
 
 fn bounded_summary(summary: &str) -> String {
-    let sanitized = summary
-        .chars()
-        .map(|character| {
-            if character.is_control() {
-                ' '
-            } else {
-                character
-            }
-        })
-        .collect::<String>();
-    let mut end = sanitized.len().min(MAX_SUMMARY_BYTES);
-    while !sanitized.is_char_boundary(end) {
-        end -= 1;
-    }
-    sanitized[..end].to_owned()
+    let sanitized = super::manager_helpers::sanitize_control_chars(summary);
+    super::manager_helpers::truncate_utf8_prefix(&sanitized, MAX_SUMMARY_BYTES).to_owned()
 }
 
 #[cfg(test)]
@@ -348,7 +319,6 @@ mod tests {
             .expect("tool start projects activity");
         assert_eq!(tool.phase, SubagentActivityPhase::Running);
         assert_eq!(tool.summary, "tool: apply_patch");
-        assert_eq!(reducer.last_valid(), Some(&tool));
 
         assert!(
             reducer
@@ -361,7 +331,6 @@ mod tests {
                 )
                 .is_none()
         );
-        assert_eq!(reducer.last_valid(), Some(&tool));
 
         let plan_saved = reducer
             .reduce(

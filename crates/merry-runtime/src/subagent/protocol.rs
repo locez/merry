@@ -85,14 +85,7 @@ impl<'de> Deserialize<'de> for SpawnSubagentsInput {
         }
 
         let value = serde_json::Value::deserialize(deserializer)?;
-        if value.get("tasks").is_some() {
-            let batch: BatchWire =
-                serde_json::from_value(value).map_err(serde::de::Error::custom)?;
-            Ok(Self {
-                tasks: batch.tasks,
-                wait: batch.wait,
-            })
-        } else if value.get("task").is_some() {
+        if value.get("tasks").is_none() && value.get("task").is_some() {
             let single: SingleWire =
                 serde_json::from_value(value).map_err(serde::de::Error::custom)?;
             Ok(Self {
@@ -175,6 +168,32 @@ pub struct SpawnSubagentsOutput {
     /// Optional notice when foreground wait ended while children remain active in the background.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background_handoff: Option<BackgroundHandoffNotice>,
+}
+
+impl SpawnSubagentsOutput {
+    pub(super) fn immediate(
+        spawned: Vec<SpawnedSubagentView>,
+        rejected: Vec<RejectedSubagentView>,
+    ) -> Self {
+        Self {
+            spawned,
+            rejected,
+            wait_result: None,
+            background_handoff: None,
+        }
+    }
+
+    pub(super) fn reject_all(count: usize, reason: &str) -> Self {
+        Self::immediate(
+            Vec::new(),
+            (0..count)
+                .map(|task_index| RejectedSubagentView {
+                    task_index,
+                    reason: reason.to_owned(),
+                })
+                .collect(),
+        )
+    }
 }
 
 /// Full runtime view of an accepted child task.
@@ -591,22 +610,11 @@ pub struct SubagentToolStatusView {
 
 impl From<SubagentStatusView> for SubagentToolStatusView {
     fn from(view: SubagentStatusView) -> Self {
-        let error = if view.status != SubagentStatusLabel::Completed {
-            view.diagnostics
-        } else {
-            None
-        };
-        let (conclusion, structured_output) = if view.status == SubagentStatusLabel::Completed {
-            match view.result {
-                Some(result) => (
-                    (!result.conclusion.trim().is_empty()).then_some(result.conclusion),
-                    result.structured_output,
-                ),
-                None => (None, None),
-            }
-        } else {
-            (None, None)
-        };
+        let error = (view.status != SubagentStatusLabel::Completed)
+            .then_some(view.diagnostics)
+            .flatten();
+        let (conclusion, structured_output) =
+            SubagentStatusView::completed_result_parts(&view.status, view.result);
         Self {
             agent_id: view.agent_id,
             name: view.display_name,
@@ -802,6 +810,22 @@ impl SubagentStatusView {
 
     pub(super) fn is_terminal(&self) -> bool {
         self.status.is_terminal()
+    }
+
+    pub(super) fn completed_result_parts(
+        status: &SubagentStatusLabel,
+        result: Option<SubagentResultView>,
+    ) -> (Option<String>, Option<serde_json::Value>) {
+        if *status != SubagentStatusLabel::Completed {
+            return (None, None);
+        }
+        match result {
+            Some(result) => (
+                (!result.conclusion.trim().is_empty()).then_some(result.conclusion),
+                result.structured_output,
+            ),
+            None => (None, None),
+        }
     }
 }
 

@@ -2,19 +2,14 @@
 
 use super::AgentLoopBlockedReason;
 use crate::{
-    EphemeralContextScope, EphemeralTurnContext, FinalOutput, FinalOutputContract, PromptBlock,
-    Runtime, RuntimeError, StepContext, StepInput,
-    events::ActiveStepPermit,
+    EphemeralContextScope, EphemeralTurnContext, PromptBlock, Runtime, StepInput,
     final_output::{ResolvedFinalOutputContract, ResolvedStructuredOutputMode},
     subagent::completion_notification_text,
 };
 use merry_core::{
-    ErrorInfo, PendingToolCall, RuntimeJournalEvent, RuntimeJournalPayload, ToolCallBatchId,
-    ToolCallId,
+    ErrorInfo, PendingToolCall, RuntimeJournalEvent, RuntimeJournalPayload, ToolCallId,
 };
-use merry_llm::GenerationConfig;
 use std::collections::BTreeSet;
-use tokio_util::sync::CancellationToken;
 
 /// Tracks `AllSteps`-scoped ephemeral prompt blocks across continuation steps of one user turn.
 #[derive(Debug, Default)]
@@ -202,21 +197,6 @@ fn classify_pending_tool_call(
     }
 }
 
-pub(crate) fn build_step_context(
-    token: CancellationToken,
-    generation_config: GenerationConfig,
-    resolved_final_output: Option<&ResolvedFinalOutputContract>,
-    compaction_user_context: Option<String>,
-) -> StepContext {
-    let mut step_context = StepContext::new(token)
-        .with_generation_config(generation_config)
-        .with_compaction_user_context(compaction_user_context);
-    if let Some(resolved) = resolved_final_output.cloned() {
-        step_context = step_context.with_resolved_final_output(resolved);
-    }
-    step_context
-}
-
 pub(crate) fn final_assistant_output_from_step(events: &[RuntimeJournalEvent]) -> Option<String> {
     for event in events.iter().rev() {
         let RuntimeJournalPayload::AssistantOutputRecorded { text } = &event.payload else {
@@ -225,68 +205,6 @@ pub(crate) fn final_assistant_output_from_step(events: &[RuntimeJournalEvent]) -
         return Some(text.clone());
     }
     None
-}
-
-/// Outcome of validating and recording a structured final-output tool call.
-pub(crate) enum FinalOutputStepDecision {
-    Recorded {
-        final_output: FinalOutput,
-        events: Vec<RuntimeJournalEvent>,
-    },
-    ValidationFailed {
-        events: Vec<RuntimeJournalEvent>,
-        error_message: String,
-    },
-}
-
-/// Shared structured final-output validation and recording pipeline.
-pub(crate) async fn evaluate_and_record_final_output_call(
-    runtime: &Runtime,
-    contract: Option<&FinalOutputContract>,
-    call: PendingToolCall,
-    loop_permit: &ActiveStepPermit,
-) -> Result<FinalOutputStepDecision, RuntimeError> {
-    if let Some(Err(error)) = contract.map(|contract| contract.validate_call(&call)) {
-        let error_message = error.message();
-        let events = runtime
-            .submit_tool_input_validation_failure_with_active_permit(&call, error, loop_permit)
-            .await?;
-        return Ok(FinalOutputStepDecision::ValidationFailed {
-            events,
-            error_message,
-        });
-    }
-
-    if let Some(contract) = contract
-        && let Err(error_message) = validate_final_output(contract, &call)
-    {
-        let events = runtime
-            .submit_structured_output_failure_with_active_permit(
-                call.id(),
-                &error_message,
-                loop_permit,
-            )
-            .await?;
-        return Ok(FinalOutputStepDecision::ValidationFailed {
-            events,
-            error_message,
-        });
-    }
-
-    let (final_output, events) = runtime.record_final_output_tool_call(call).await?;
-    Ok(FinalOutputStepDecision::Recorded {
-        final_output,
-        events,
-    })
-}
-
-fn validate_final_output(
-    contract: &FinalOutputContract,
-    call: &PendingToolCall,
-) -> Result<(), String> {
-    let json = serde_json::to_string(call.arguments().as_object())
-        .map_err(|source| format!("structured output could not be serialized: {source}"))?;
-    contract.validate_output(&json)
 }
 
 pub(crate) async fn take_subagent_notification(runtime: &Runtime) -> Option<(StepInput, String)> {
@@ -309,13 +227,6 @@ pub(crate) async fn take_subagent_notification_input(runtime: &Runtime) -> Optio
     take_subagent_notification(runtime)
         .await
         .map(|(input, _)| input)
-}
-
-pub(crate) fn next_agent_run_batch_id(sequence: &mut u64) -> Result<ToolCallBatchId, RuntimeError> {
-    let batch_id =
-        ToolCallBatchId::new(&format!("agent-run-batch-{sequence}")).map_err(RuntimeError::from)?;
-    *sequence = (*sequence).saturating_add(1);
-    Ok(batch_id)
 }
 
 pub(crate) fn agent_loop_cancelled_diagnostic() -> ErrorInfo {

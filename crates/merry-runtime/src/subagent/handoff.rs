@@ -251,14 +251,9 @@ fn truncate_utf8(text: &str, max_bytes: usize) -> String {
         return text.to_owned();
     }
     let suffix = "\n...[truncated; inspect remaining lines with read_file]";
-    let limit = max_bytes.saturating_sub(suffix.len());
-    let mut end = limit.min(text.len());
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    let mut truncated = text[..end].to_owned();
-    truncated.push_str(suffix);
-    truncated
+    let prefix =
+        super::manager_helpers::truncate_utf8_prefix(text, max_bytes.saturating_sub(suffix.len()));
+    format!("{prefix}{suffix}")
 }
 
 #[cfg(test)]

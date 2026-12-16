@@ -117,12 +117,10 @@ impl ActiveBudgetClock {
             } else {
                 active_remaining.and_then(|remaining| now.checked_add(remaining))
             };
-            let next_deadline = match (active_deadline, self.wall_deadline) {
-                (Some(a), Some(w)) => Some(a.min(w)),
-                (Some(a), None) => Some(a),
-                (None, Some(w)) => Some(w),
-                (None, None) => None,
-            };
+            let next_deadline = [active_deadline, self.wall_deadline]
+                .into_iter()
+                .flatten()
+                .min();
 
             let sleep = sleep_until_opt(next_deadline);
             tokio::pin!(sleep);

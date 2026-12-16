@@ -3,22 +3,18 @@
 use super::{
     AgentError, AgentLoopBlockedReason, AgentLoopStatus, InputDelivery,
     actor::AgentActor,
-    actor_helpers::PendingSettlementKind,
     clock::ActiveBudgetClock,
-    commands::CommandMode,
-    helpers::{
-        FinalOutputStepDecision, build_step_context, evaluate_and_record_final_output_call,
-        take_subagent_notification,
-    },
+    helpers::take_subagent_notification,
     hooks::{BeforeStepOutcome, run_before_model_hook},
+    output::PendingSettlementKind,
 };
 use crate::{
-    CitationCompactionPolicy, CompactionOutcome, FinalOutput, RuntimeError, StepInput,
+    CitationCompactionPolicy, CompactionOutcome, FinalOutput, RuntimeError, StepContext, StepInput,
     final_output::{ResolvedStructuredOutputMode, parse_and_validate_native_final_output},
     runtime::sync_retry_wait_guard,
 };
 use futures_util::StreamExt;
-use merry_core::{AgentRunState, ErrorInfo, PendingToolCall, RuntimeJournalEvent};
+use merry_core::{AgentRunState, ErrorInfo, PendingToolCall, RuntimeJournalEvent, ToolCallId};
 use tokio_util::sync::CancellationToken;
 
 pub(crate) enum ModelPhaseOutcome {
@@ -61,8 +57,6 @@ pub(crate) async fn execute_compaction_phase(
     tokio::pin!(compact_fut);
 
     let mut started_emitted = false;
-    let mut commands_open = true;
-    let mut subagent_events_open = true;
     let mut retry_open = true;
     let mut retry_wait_guard = None;
     let result = loop {
@@ -73,7 +67,7 @@ pub(crate) async fn execute_compaction_phase(
                 started_emitted = true;
                 if started.is_ok() && !phase_token.is_cancelled() {
                     let event = actor.runtime.record_compaction_started().await;
-                    actor.send_journal_events(vec![event]).await?;
+                    actor.project_and_send_event(event).await?;
                 }
             }
             retry_event = retry_rx.recv(), if retry_open => {
@@ -84,7 +78,7 @@ pub(crate) async fn execute_compaction_phase(
                 sync_retry_wait_guard(&wait_tracker, &mut retry_wait_guard, &retry_event);
                 if !phase_token.is_cancelled() {
                     let event = actor.runtime.record_model_retry_event(retry_event).await;
-                    actor.send_journal_events(vec![event]).await?;
+                    actor.project_and_send_event(event).await?;
                 }
             }
             trip = wait_clock_opt(&mut clock), if clock_armed => {
@@ -92,15 +86,10 @@ pub(crate) async fn execute_compaction_phase(
                 phase_token.cancel();
             }
             result = &mut compact_fut => break result,
-            command = actor.command_receiver.recv(), if commands_open => {
-                let Some(command) = command else {
-                    commands_open = false;
-                    continue;
-                };
-                actor.handle_command(command, CommandMode::Running).await?;
-            }
-            subagent_event = actor.subagent_event_receiver.recv(), if subagent_events_open => {
-                subagent_events_open = actor.forward_subagent_event(subagent_event).await?;
+            bg = actor.background.next_running(), if actor.background.is_open() => {
+                if let Some(bg) = bg {
+                    actor.handle_background_running(bg).await?;
+                }
             }
         }
     };
@@ -108,17 +97,17 @@ pub(crate) async fn execute_compaction_phase(
 
     if !started_emitted && !phase_token.is_cancelled() && started_rx.try_recv().is_ok() {
         let event = actor.runtime.record_compaction_started().await;
-        actor.send_journal_events(vec![event]).await?;
+        actor.project_and_send_event(event).await?;
     }
     while !phase_token.is_cancelled()
         && let Ok(retry_event) = retry_rx.try_recv()
     {
         let event = actor.runtime.record_model_retry_event(retry_event).await;
-        actor.send_journal_events(vec![event]).await?;
+        actor.project_and_send_event(event).await?;
     }
     if let Ok(Some(ref outcome)) = result {
         let event = actor.runtime.record_compaction_completed(outcome).await;
-        actor.send_journal_events(vec![event]).await?;
+        actor.project_and_send_event(event).await?;
     }
     Ok(result)
 }
@@ -132,7 +121,7 @@ pub(crate) async fn run_model_step_phase(
     if !input.user_messages_for_history().is_empty()
         && let Some(event) = actor.runtime.activate_pending_plan_mode_for_prompt().await
     {
-        actor.send_journal_events(vec![event]).await?;
+        actor.project_and_send_event(event).await?;
     }
     actor.turn_ephemeral.prepare_step_input(&mut input);
     let phase_token = actor.loop_token.child_token();
@@ -196,12 +185,12 @@ pub(crate) async fn run_model_step_phase(
         }
     }
 
-    let step_context = build_step_context(
-        phase_token.clone(),
-        step_generation_config,
-        actor.resolved_final_output.as_ref(),
-        compaction_user_context,
-    );
+    let mut step_context = StepContext::new(phase_token.clone())
+        .with_generation_config(step_generation_config)
+        .with_compaction_user_context(compaction_user_context);
+    if let Some(resolved) = actor.resolved_final_output.clone() {
+        step_context = step_context.with_resolved_final_output(resolved);
+    }
     let stream = actor
         .runtime
         .step_with_active_permit(input, step_context, actor.loop_permit.clone())
@@ -212,8 +201,6 @@ pub(crate) async fn run_model_step_phase(
     actor.model_turns_run = actor.model_turns_run.saturating_add(1);
 
     let mut step_events = Vec::new();
-    let mut commands_open = true;
-    let mut subagent_events_open = true;
     tokio::pin!(stream);
     loop {
         let clock_armed = actor.budget_trip.is_none();
@@ -232,15 +219,10 @@ pub(crate) async fn run_model_step_phase(
                 }
                 actor.project_and_send_event(event).await?;
             }
-            command = actor.command_receiver.recv(), if commands_open => {
-                let Some(command) = command else {
-                    commands_open = false;
-                    continue;
-                };
-                actor.handle_command(command, CommandMode::Running).await?;
-            }
-            subagent_event = actor.subagent_event_receiver.recv(), if subagent_events_open => {
-                subagent_events_open = actor.forward_subagent_event(subagent_event).await?;
+            bg = actor.background.next_running(), if actor.background.is_open() => {
+                if let Some(bg) = bg {
+                    actor.handle_background_running(bg).await?;
+                }
             }
         }
     }
@@ -248,53 +230,88 @@ pub(crate) async fn run_model_step_phase(
     Ok(ModelPhaseOutcome::StepEvents(step_events))
 }
 
-/// Validates and records a `merry_final_output` tool call, checking continuation budget before dequeueing.
+async fn defer_final_output_call(
+    actor: &mut AgentActor,
+    call_id: &ToolCallId,
+    message: &str,
+) -> Result<(), AgentError> {
+    let events = actor
+        .runtime
+        .submit_tool_execution_failure_with_active_permit(call_id, message, &actor.loop_permit)
+        .await?;
+    actor.send_journal_events(events).await
+}
+
+async fn check_final_output_preemption_budget(
+    actor: &mut AgentActor,
+    abandon_reason: &str,
+) -> Result<Option<AgentLoopBlockedReason>, AgentError> {
+    if let Some(reason) = actor.continuation_budget_blocked().await {
+        actor
+            .settle_all_pending_tool_calls(PendingSettlementKind::Abandoned(abandon_reason))
+            .await?;
+        return Ok(Some(reason));
+    }
+    Ok(None)
+}
+
+fn retry_or_fail_structured_output(
+    actor: &mut AgentActor,
+    detail: &str,
+    retry_input: impl FnOnce() -> Result<StepInput, AgentError>,
+) -> Result<FinalOutputPhaseOutcome, AgentError> {
+    actor.structured_output_retries = actor.structured_output_retries.saturating_add(1);
+    if actor.can_retry_structured_output() {
+        Ok(FinalOutputPhaseOutcome::Retry(retry_input()?))
+    } else {
+        tracing::debug!(error = %detail, "structured output retry policy exhausted");
+        Ok(FinalOutputPhaseOutcome::Failed(
+            ErrorInfo::new(
+                "structured_output_invalid",
+                "structured final output could not be decoded as the requested type",
+            )
+            .expect("static structured output diagnostic code is valid"),
+        ))
+    }
+}
+
+/// Validates and records a `merry_final_output` tool call, checking preemption in strict
+/// Steer -> Subagent -> Deferred order before dequeueing.
 pub(crate) async fn evaluate_final_output_tool_phase(
     actor: &mut AgentActor,
     call: PendingToolCall,
 ) -> Result<FinalOutputPhaseOutcome, AgentError> {
     if actor.queue.has_delivery(InputDelivery::NextBoundary) {
-        if let Some(reason) = actor.continuation_budget_blocked().await {
-            actor
-                .settle_all_pending_tool_calls(PendingSettlementKind::Abandoned(
-                    "turn budget reached before handling steering input",
-                ))
-                .await?;
+        if let Some(reason) = check_final_output_preemption_budget(
+            actor,
+            "turn budget reached before handling steering input",
+        )
+        .await?
+        {
             return Ok(FinalOutputPhaseOutcome::BudgetBlocked(reason));
         }
-        let events = actor
-            .runtime
-            .submit_tool_execution_failure_with_active_permit(
-                call.id(),
-                "Final output deferred: a user steering message arrived before completion. Incorporate the new steering instruction and respond again.",
-                &actor.loop_permit,
-            )
-            .await?;
-        actor.send_journal_events(events).await?;
+        defer_final_output_call(
+            actor,
+            call.id(),
+            "Final output deferred: a user steering message arrived before completion. Incorporate the new steering instruction and respond again.",
+        )
+        .await?;
         return Ok(FinalOutputPhaseOutcome::SteerRejected);
     }
 
     if actor.runtime.has_subagent_completion_notifications().await {
-        if let Some(reason) = actor.continuation_budget_blocked().await {
-            actor
-                .settle_all_pending_tool_calls(PendingSettlementKind::Abandoned(
-                    "turn budget reached before handling subagent notification",
-                ))
-                .await?;
+        if let Some(reason) = check_final_output_preemption_budget(
+            actor,
+            "turn budget reached before handling subagent notification",
+        )
+        .await?
+        {
             return Ok(FinalOutputPhaseOutcome::BudgetBlocked(reason));
         }
         if let Some((notification_input, notification_text)) =
             take_subagent_notification(&actor.runtime).await
         {
-            let events = actor
-                .runtime
-                .submit_tool_execution_failure_with_active_permit(
-                    call.id(),
-                    &notification_text,
-                    &actor.loop_permit,
-                )
-                .await?;
-            actor.send_journal_events(events).await?;
+            defer_final_output_call(actor, call.id(), &notification_text).await?;
             return Ok(FinalOutputPhaseOutcome::SubagentPreempted(
                 notification_input,
             ));
@@ -302,24 +319,21 @@ pub(crate) async fn evaluate_final_output_tool_phase(
     }
 
     if actor.deferred_user_input.is_some() {
-        if let Some(reason) = actor.continuation_budget_blocked().await {
-            actor
-                .settle_all_pending_tool_calls(PendingSettlementKind::Abandoned(
-                    "turn budget reached before handling deferred user input",
-                ))
-                .await?;
+        if let Some(reason) = check_final_output_preemption_budget(
+            actor,
+            "turn budget reached before handling deferred user input",
+        )
+        .await?
+        {
             return Ok(FinalOutputPhaseOutcome::BudgetBlocked(reason));
         }
         if let Some(deferred) = actor.deferred_user_input.take() {
-            let events = actor
-                .runtime
-                .submit_tool_execution_failure_with_active_permit(
-                    call.id(),
-                    "Final output deferred: the original user request has not been processed yet because an earlier subagent completion notification was delivered first. Process the pending user request and submit final output afterward.",
-                    &actor.loop_permit,
-                )
-                .await?;
-            actor.send_journal_events(events).await?;
+            defer_final_output_call(
+                actor,
+                call.id(),
+                "Final output deferred: the original user request has not been processed yet because an earlier subagent completion notification was delivered first. Process the pending user request and submit final output afterward.",
+            )
+            .await?;
             return Ok(FinalOutputPhaseOutcome::SubagentPreempted(deferred));
         }
     }
@@ -328,33 +342,44 @@ pub(crate) async fn evaluate_final_output_tool_phase(
         .resolved_final_output
         .as_ref()
         .map(|resolved| resolved.contract());
-    match evaluate_and_record_final_output_call(&actor.runtime, contract, call, &actor.loop_permit)
-        .await?
-    {
-        FinalOutputStepDecision::Recorded {
-            final_output,
-            events,
-        } => {
+    if let Some(contract) = contract {
+        if let Err(error) = contract.validate_call(&call) {
+            let detail = error.message();
+            let events = actor
+                .runtime
+                .submit_tool_input_validation_failure_with_active_permit(
+                    &call,
+                    error,
+                    &actor.loop_permit,
+                )
+                .await?;
             actor.send_journal_events(events).await?;
-            Ok(FinalOutputPhaseOutcome::Recorded(final_output))
+            return retry_or_fail_structured_output(actor, &detail, || {
+                Ok(StepInput::no_new_user_input())
+            });
         }
-        FinalOutputStepDecision::ValidationFailed {
-            events,
-            error_message,
-        } => {
+        let validated = serde_json::to_string(call.arguments().as_object())
+            .map_err(|source| format!("structured output could not be serialized: {source}"))
+            .and_then(|json| contract.validate_output(&json));
+        if let Err(detail) = validated {
+            let events = actor
+                .runtime
+                .submit_structured_output_failure_with_active_permit(
+                    call.id(),
+                    &detail,
+                    &actor.loop_permit,
+                )
+                .await?;
             actor.send_journal_events(events).await?;
-            actor.structured_output_retries = actor.structured_output_retries.saturating_add(1);
-            if actor.can_retry_structured_output() {
-                Ok(FinalOutputPhaseOutcome::Retry(
-                    StepInput::no_new_user_input(),
-                ))
-            } else {
-                Ok(FinalOutputPhaseOutcome::Failed(structured_output_error(
-                    &error_message,
-                )))
-            }
+            return retry_or_fail_structured_output(actor, &detail, || {
+                Ok(StepInput::no_new_user_input())
+            });
         }
     }
+
+    let (final_output, events) = actor.runtime.record_final_output_tool_call(call).await?;
+    actor.send_journal_events(events).await?;
+    Ok(FinalOutputPhaseOutcome::Recorded(final_output))
 }
 
 /// Validates and records native (`NativeSchema` / `JsonObject`) final output when active.
@@ -379,37 +404,19 @@ pub(crate) async fn evaluate_native_final_output_phase(
             actor.send_journal_events(events).await?;
             Ok(Some(FinalOutputPhaseOutcome::Recorded(final_output)))
         }
-        Err(error_message) => {
-            actor.structured_output_retries = actor.structured_output_retries.saturating_add(1);
-            if actor.can_retry_structured_output() {
-                let prompt = format!(
-                    "Your previous response did not match the required structured JSON output schema ({error_message}). Respond again with only a valid JSON object matching the required schema."
-                );
-                let retry_input = StepInput::loop_control_text(&prompt)?;
-                Ok(Some(FinalOutputPhaseOutcome::Retry(retry_input)))
-            } else {
-                Ok(Some(FinalOutputPhaseOutcome::Failed(
-                    structured_output_error(&error_message),
-                )))
-            }
-        }
+        Err(detail) => retry_or_fail_structured_output(actor, &detail, || {
+            let prompt = format!(
+                "Your previous response did not match the required structured JSON output schema ({detail}). Respond again with only a valid JSON object matching the required schema."
+            );
+            Ok(StepInput::loop_control_text(&prompt)?)
+        })
+        .map(Some),
     }
 }
 
-pub(crate) async fn wait_clock_opt(
-    clock: &mut Option<&mut ActiveBudgetClock>,
-) -> super::clock::BudgetTrip {
+async fn wait_clock_opt(clock: &mut Option<&mut ActiveBudgetClock>) -> super::clock::BudgetTrip {
     match clock.as_mut() {
         Some(clock) => clock.wait_for_trip().await,
         None => std::future::pending().await,
     }
-}
-
-fn structured_output_error(detail: &str) -> ErrorInfo {
-    tracing::debug!(error = %detail, "structured output retry policy exhausted");
-    ErrorInfo::new(
-        "structured_output_invalid",
-        "structured final output could not be decoded as the requested type",
-    )
-    .expect("static structured output diagnostic code is valid")
 }

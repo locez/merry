@@ -60,12 +60,12 @@ pub(crate) fn completion_notification_text(statuses: &[SubagentStatusView]) -> S
         text.push('"');
         if let Some(name) = status.display_name.as_deref() {
             text.push_str(" name=\"");
-            text.push_str(&sanitize_inline_text(name));
+            text.push_str(&manager_helpers::sanitize_control_chars(name));
             text.push('"');
         }
         if let Some(role) = status.role.as_deref() {
             text.push_str(" role=\"");
-            text.push_str(&sanitize_inline_text(role));
+            text.push_str(&manager_helpers::sanitize_control_chars(role));
             text.push('"');
         }
         text.push_str(" status=\"");
@@ -84,7 +84,9 @@ pub(crate) fn completion_notification_text(statuses: &[SubagentStatusView]) -> S
             text.push_str("error: ");
             text.push_str(diagnostic.code());
             text.push_str(": ");
-            text.push_str(&sanitize_inline_text(diagnostic.message()));
+            text.push_str(&manager_helpers::sanitize_control_chars(
+                diagnostic.message(),
+            ));
             text.push('\n');
         }
 
@@ -147,40 +149,16 @@ pub(crate) fn completion_notification_text(statuses: &[SubagentStatusView]) -> S
 fn append_inline_result_block(text: &mut String, label: &str, body: &str, agent_id: &str) {
     text.push_str(label);
     text.push_str(":\n");
-    let (inlined, truncated) = truncate_utf8_with_flag(body, MAX_INLINE_CONCLUSION_BYTES);
+    let inlined = manager_helpers::truncate_utf8_prefix(body, MAX_INLINE_CONCLUSION_BYTES);
     text.push_str(inlined);
     if !inlined.ends_with('\n') {
         text.push('\n');
     }
-    if truncated {
+    if inlined.len() < body.len() {
         text.push_str(&format!(
             "...[truncated; call wait_subagents(agent_ids=[\"{agent_id}\"]) to read full output]\n"
         ));
     }
-}
-
-fn sanitize_inline_text(input: &str) -> String {
-    input
-        .chars()
-        .map(|character| {
-            if character.is_control() {
-                ' '
-            } else {
-                character
-            }
-        })
-        .collect()
-}
-
-fn truncate_utf8_with_flag(text: &str, max_bytes: usize) -> (&str, bool) {
-    if text.len() <= max_bytes {
-        return (text, false);
-    }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    (&text[..end], true)
 }
 
 /// Provider-visible tool name for spawning bounded child agents.

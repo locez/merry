@@ -1,13 +1,19 @@
 //! Pure helper functions and status projections for [`super::manager::SubagentManager`].
 
 use super::{
-    manager::{ManagedSubagent, SubagentManagerState},
+    manager::{
+        ChildRunState, ManagedSubagent, SUBAGENT_EVENT_CHANNEL_CAPACITY, SubagentManagerState,
+    },
     protocol::{SubagentStatusLabel, SubagentStatusView, WaitMode},
     spec::{SubagentError, SubagentTaskSpec},
 };
-use crate::{RuntimeError, TaskAnchor};
-use merry_core::{ErrorInfo, SubagentActivityPhase, SubagentId, SubagentTaskId};
-use std::path::{Path, PathBuf};
+use crate::TaskAnchor;
+use merry_core::{SubagentActivityPhase, SubagentId, SubagentTaskId};
+use std::{
+    collections::VecDeque,
+    path::{Path, PathBuf},
+};
+use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug)]
@@ -18,26 +24,6 @@ pub(super) struct ReservedChildStart {
     pub(super) task: SubagentTaskSpec,
     pub(super) task_anchor: TaskAnchor,
     pub(super) cancellation_token: CancellationToken,
-}
-
-pub(super) enum ReservedChildStartOutcome {
-    Started,
-    Cancelled,
-}
-
-pub(super) enum ReservedChildStartError {
-    Factory(RuntimeError),
-}
-
-impl ReservedChildStartError {
-    pub(super) fn failure_details(&self) -> (&'static str, ErrorInfo) {
-        match self {
-            Self::Factory(error) => (
-                "child runtime start failed",
-                error_info("subagent_start_error", error.to_string()),
-            ),
-        }
-    }
 }
 
 pub(super) fn reserve_queued_starts_locked(
@@ -137,6 +123,68 @@ pub(super) fn wait_mode_satisfied(mode: WaitMode, agents: &[SubagentStatusView])
 }
 
 impl ManagedSubagent {
+    pub(super) fn new(
+        batch_id: u64,
+        agent_id: SubagentId,
+        task_id: SubagentTaskId,
+        task: SubagentTaskSpec,
+        task_anchor: TaskAnchor,
+        status: SubagentStatusLabel,
+        cancellation_token: CancellationToken,
+    ) -> Self {
+        let (event_tx, _) = broadcast::channel(SUBAGENT_EVENT_CHANNEL_CAPACITY);
+        let started_at = (status == SubagentStatusLabel::Running).then(tokio::time::Instant::now);
+        let summary = initial_summary(status.clone());
+        Self {
+            batch_id,
+            agent_id,
+            task_id,
+            task,
+            task_anchor,
+            status,
+            summary,
+            result: None,
+            output_paths: Vec::new(),
+            changed_paths: Vec::new(),
+            diagnostics: None,
+            cancellation_token,
+            completion_notification_acknowledged: false,
+            agent: None,
+            run_state: ChildRunState::PendingStart,
+            generation_config: None,
+            inherits_parent_primary_model: true,
+            pinned_reasoning_effort: None,
+            synced_parent_settings_epoch: 0,
+            event_tx,
+            pending_queued_messages: VecDeque::new(),
+            started_at,
+            turns_used: 0,
+            tool_calls: 0,
+            elapsed_ms: 0,
+            usage: None,
+            raw_output_bytes: 0,
+            run_epoch: 1,
+        }
+    }
+
+    pub(super) fn current_elapsed_ms(&self) -> u64 {
+        self.started_at
+            .map(|started| u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or(self.elapsed_ms)
+    }
+
+    pub(super) fn emit_wake_input_accepted(&self, text: String) {
+        let _ = self
+            .event_tx
+            .send(merry_core::RuntimeEvent::QueuedInputAccepted {
+                inputs: vec![merry_core::QueuedInputView {
+                    id: 0,
+                    text,
+                    position: 0,
+                }],
+            });
+    }
+
     pub(super) fn status_view(&self) -> SubagentStatusView {
         let summary = if self.summary.is_empty() {
             fallback_summary(self.status.clone(), &self.task)
@@ -146,9 +194,7 @@ impl ManagedSubagent {
         let elapsed_ms = if self.status.is_terminal() {
             self.elapsed_ms
         } else {
-            self.started_at
-                .map(|started| u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX))
-                .unwrap_or(self.elapsed_ms)
+            self.current_elapsed_ms()
         };
 
         SubagentStatusView {
@@ -339,8 +385,8 @@ pub(super) fn observed_event_output_bytes(event: &merry_core::RuntimeEvent) -> u
     u64::try_from(bytes).unwrap_or(u64::MAX)
 }
 
-pub(crate) fn sanitize_diagnostic_message(message: String) -> String {
-    let sanitized = message
+pub(super) fn sanitize_control_chars(input: &str) -> String {
+    input
         .chars()
         .map(|character| {
             if character.is_control() {
@@ -349,7 +395,22 @@ pub(crate) fn sanitize_diagnostic_message(message: String) -> String {
                 character
             }
         })
-        .collect::<String>();
+        .collect()
+}
+
+pub(super) fn truncate_utf8_prefix(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+pub(crate) fn sanitize_diagnostic_message(message: String) -> String {
+    let sanitized = sanitize_control_chars(&message);
     let trimmed = sanitized.trim();
     let source = if trimmed.is_empty() {
         "child runtime failed without diagnostic detail"

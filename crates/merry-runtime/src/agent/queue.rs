@@ -1,6 +1,6 @@
 //! Unified pending-input queue with delivery semantics (`NextBoundary` vs `AfterTurn`).
 
-use super::AgentError;
+use super::{AgentError, AgentInputItem, AgentInputSnapshot};
 use crate::{
     EphemeralContextScope, EphemeralTurnContext, PromptBlock, QueuedInputId, StepInput,
     UserMessageInput, prompt::merge_prompt_blocks,
@@ -26,19 +26,6 @@ enum QueueEntry {
     },
     Accepted,
     Removed,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct AgentInputRecord {
-    pub(crate) id: QueuedInputId,
-    pub(crate) text: String,
-    pub(crate) delivery: InputDelivery,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct AgentInputRecords {
-    pub(crate) items: Vec<AgentInputRecord>,
-    pub(crate) paused: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,6 +63,7 @@ pub(crate) struct AgentInputQueue {
 }
 
 impl AgentInputQueue {
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn has_pending(&self) -> bool {
         !self.pending.is_empty()
@@ -102,7 +90,7 @@ impl AgentInputQueue {
         message: UserMessageInput,
         ephemeral_context: Option<EphemeralTurnContext>,
         delivery: InputDelivery,
-    ) -> Result<QueuedInputId, AgentError> {
+    ) -> QueuedInputId {
         self.next_id = self.next_id.saturating_add(1);
         let id = QueuedInputId::from_u64(self.next_id);
         self.pending.push_back(id);
@@ -114,7 +102,7 @@ impl AgentInputQueue {
                 delivery,
             },
         );
-        Ok(id)
+        id
     }
 
     pub(crate) fn update(&mut self, id: QueuedInputId, text: &str) -> Result<(), AgentError> {
@@ -181,14 +169,6 @@ impl AgentInputQueue {
         true
     }
 
-    pub(crate) fn pause_on_interrupt(&mut self) -> bool {
-        if self.pending.is_empty() || self.paused {
-            return false;
-        }
-        self.paused = true;
-        true
-    }
-
     /// Accepts all pending items (used when idle or explicitly flushed).
     pub(crate) fn accept_all_pending(&mut self) -> Vec<AcceptedAgentInput> {
         self.paused = false;
@@ -247,19 +227,19 @@ impl AgentInputQueue {
         }
     }
 
-    pub(crate) fn input_records(&self) -> AgentInputRecords {
-        AgentInputRecords {
+    pub(crate) fn input_snapshot(&self) -> AgentInputSnapshot {
+        AgentInputSnapshot {
             items: self
                 .pending
                 .iter()
                 .filter_map(|id| match self.items.get(id)? {
                     QueueEntry::Pending {
                         message, delivery, ..
-                    } => Some(AgentInputRecord {
-                        id: *id,
-                        text: message.text().to_owned(),
-                        delivery: *delivery,
-                    }),
+                    } => Some(AgentInputItem::new(
+                        *id,
+                        message.text().to_owned(),
+                        *delivery,
+                    )),
                     QueueEntry::Accepted | QueueEntry::Removed => None,
                 })
                 .collect(),
@@ -341,7 +321,7 @@ mod tests {
 
     fn submit_text(queue: &mut AgentInputQueue, text: &str) -> Result<QueuedInputId, AgentError> {
         let message = UserMessageInput::text_only(text)?;
-        queue.submit_message(message, None, InputDelivery::AfterTurn)
+        Ok(queue.submit_message(message, None, InputDelivery::AfterTurn))
     }
 
     fn image_message(bytes: Arc<[u8]>) -> UserMessageInput {
@@ -432,7 +412,7 @@ mod tests {
         let mut queue = AgentInputQueue::default();
         let id = submit_text(&mut queue, "follow up").expect("valid submit");
 
-        assert!(queue.pause_on_interrupt());
+        assert!(queue.set_paused(true));
         assert!(queue.snapshot().paused);
         assert!(!queue.can_auto_dispatch());
         assert_eq!(queue.snapshot().items[0].text, "follow up");
@@ -459,9 +439,7 @@ mod tests {
     fn queue_accepts_full_image_message_but_projects_text_only_views() {
         let mut queue = AgentInputQueue::default();
         let message = image_message(Arc::<[u8]>::from([137, 80, 78, 71, 13, 10, 26, 10]));
-        queue
-            .submit_message(message.clone(), None, InputDelivery::AfterTurn)
-            .expect("valid image message should queue");
+        queue.submit_message(message.clone(), None, InputDelivery::AfterTurn);
 
         let snapshot = queue.snapshot();
         assert_eq!(snapshot.items.len(), 1);
@@ -479,9 +457,7 @@ mod tests {
     fn queue_text_update_preserves_images_and_revalidates_labels() {
         let mut queue = AgentInputQueue::default();
         let message = image_message(Arc::<[u8]>::from([137, 80, 78, 71, 13, 10, 26, 10]));
-        let id = queue
-            .submit_message(message.clone(), None, InputDelivery::AfterTurn)
-            .expect("valid image message should queue");
+        let id = queue.submit_message(message.clone(), None, InputDelivery::AfterTurn);
 
         queue
             .update(id, "updated [Image #1]")
@@ -490,9 +466,7 @@ mod tests {
         assert_eq!(accepted[0].message().text(), "updated [Image #1]");
         assert_eq!(accepted[0].message().images(), message.images());
 
-        let second_id = queue
-            .submit_message(message, None, InputDelivery::AfterTurn)
-            .expect("second image message should queue");
+        let second_id = queue.submit_message(message, None, InputDelivery::AfterTurn);
         assert!(queue.update(second_id, "label removed").is_err());
         assert_eq!(queue.snapshot().items[0].text, "inspect [Image #1]");
     }
@@ -502,9 +476,7 @@ mod tests {
         let bytes = Arc::<[u8]>::from([137, 80, 78, 71, 13, 10, 26, 10]);
         let message = image_message(Arc::clone(&bytes));
         let mut queue = AgentInputQueue::default();
-        let id = queue
-            .submit_message(message, None, InputDelivery::AfterTurn)
-            .expect("valid image message should queue");
+        let id = queue.submit_message(message, None, InputDelivery::AfterTurn);
         assert_eq!(Arc::strong_count(&bytes), 2);
 
         queue.remove(id).expect("pending message should remove");
@@ -537,38 +509,34 @@ mod tests {
     #[test]
     fn step_input_from_accepted_merges_burst_ephemeral_contexts_in_order_and_promotes_scope() {
         let mut queue = AgentInputQueue::default();
-        queue
-            .submit_message(
-                UserMessageInput::text_only("first").expect("msg 1"),
-                Some(
-                    EphemeralTurnContext::new(
-                        vec![
-                            PromptBlock::new("shared", "v1").expect("block"),
-                            PromptBlock::new("only_first", "a").expect("block"),
-                        ],
-                        EphemeralContextScope::FirstStep,
-                    )
-                    .expect("ctx 1"),
-                ),
-                InputDelivery::AfterTurn,
-            )
-            .expect("submit 1");
-        queue
-            .submit_message(
-                UserMessageInput::text_only("second").expect("msg 2"),
-                Some(
-                    EphemeralTurnContext::new(
-                        vec![
-                            PromptBlock::new("shared", "v2").expect("block"),
-                            PromptBlock::new("only_second", "b").expect("block"),
-                        ],
-                        EphemeralContextScope::AllSteps,
-                    )
-                    .expect("ctx 2"),
-                ),
-                InputDelivery::AfterTurn,
-            )
-            .expect("submit 2");
+        queue.submit_message(
+            UserMessageInput::text_only("first").expect("msg 1"),
+            Some(
+                EphemeralTurnContext::new(
+                    vec![
+                        PromptBlock::new("shared", "v1").expect("block"),
+                        PromptBlock::new("only_first", "a").expect("block"),
+                    ],
+                    EphemeralContextScope::FirstStep,
+                )
+                .expect("ctx 1"),
+            ),
+            InputDelivery::AfterTurn,
+        );
+        queue.submit_message(
+            UserMessageInput::text_only("second").expect("msg 2"),
+            Some(
+                EphemeralTurnContext::new(
+                    vec![
+                        PromptBlock::new("shared", "v2").expect("block"),
+                        PromptBlock::new("only_second", "b").expect("block"),
+                    ],
+                    EphemeralContextScope::AllSteps,
+                )
+                .expect("ctx 2"),
+            ),
+            InputDelivery::AfterTurn,
+        );
 
         let accepted = queue.accept_all_pending();
         let step_input = step_input_from_accepted(&accepted).expect("step input");

@@ -1,14 +1,12 @@
 //! Unified runtime-owned [`Agent`] kernel for interactive sessions and bounded turns.
 
 mod actor;
-mod actor_helpers;
 mod bridge_tools;
 mod clock;
 mod commands;
 mod config;
 mod handles;
 mod helpers;
-mod hook_step;
 mod hooks;
 mod outcome;
 mod output;
@@ -16,7 +14,6 @@ mod queue;
 mod run;
 mod settings;
 mod step;
-mod tool_hooks;
 mod tools;
 mod turn;
 
@@ -249,17 +246,7 @@ impl Agent {
 
     /// Starts a bounded streaming turn (`ExitAfterTurn`) supporting steering and `AfterTurn` queues.
     pub fn start_turn(&self, request: TurnRequest) -> Result<AgentRun, AgentError> {
-        let initial_budget = request
-            .budget
-            .unwrap_or_else(|| self.config.default_budget.clone());
-        self.spawn_run(
-            request.context,
-            self.config.clone(),
-            IdleMode::ExitAfterTurn {
-                initial_input: Box::new(request.input),
-                initial_budget,
-            },
-        )
+        self.spawn_turn(request, self.config.clone())
     }
 
     /// Runs one bounded turn to completion without a host stream consumer.
@@ -271,18 +258,26 @@ impl Agent {
         if config.capabilities.bridge_policy == BridgePolicy::HostDriven {
             config.capabilities.bridge_policy = BridgePolicy::BlockOnBridge;
         }
+        let mut run = self.spawn_turn(request, config)?;
+        run.result().await
+    }
+
+    fn spawn_turn(
+        &self,
+        request: TurnRequest,
+        config: AgentConfig,
+    ) -> Result<AgentRun, AgentError> {
         let initial_budget = request
             .budget
             .unwrap_or_else(|| config.default_budget.clone());
-        let mut run = self.spawn_run(
+        self.spawn_run(
             request.context,
             config,
             IdleMode::ExitAfterTurn {
                 initial_input: Box::new(request.input),
                 initial_budget,
             },
-        )?;
-        run.result().await
+        )
     }
 
     fn spawn_run(
@@ -354,11 +349,11 @@ impl Agent {
             hook_sender,
             hook_watch,
         });
-        Ok(AgentRun::new(
+        Ok(AgentRun {
             stream,
-            AgentInput::new(command_sender.clone()),
-            AgentControl::new(command_sender),
-        ))
+            input: AgentInput::new(command_sender.clone()),
+            control: AgentControl::new(command_sender),
+        })
     }
 }
 
@@ -370,14 +365,6 @@ pub struct AgentRun {
 }
 
 impl AgentRun {
-    pub(crate) fn new(stream: AgentEventStream, input: AgentInput, control: AgentControl) -> Self {
-        Self {
-            stream,
-            input,
-            control,
-        }
-    }
-
     /// Splits this run into independent event stream, input, and control handles.
     #[must_use]
     pub fn split(self) -> (AgentEventStream, AgentInput, AgentControl) {

@@ -3,16 +3,15 @@
 use super::{
     AgentError, AgentLoopBlockedReason, AgentLoopStatus, AgentRunMessage, BridgePolicy,
     actor::AgentActor,
-    actor_helpers::PendingSettlementKind,
     clock::ActiveBudgetClock,
-    commands::CommandMode,
-    helpers::{
-        agent_loop_cancelled_diagnostic, next_agent_run_batch_id,
-        tool_execution_cancelled_diagnostic,
+    helpers::tool_execution_cancelled_diagnostic,
+    hooks::{
+        ActiveHandoffs, PreWaveResult, bridge_tool_unavailable_diagnostic,
+        finish_stopped_by_tool_hook, handle_tool_hook_error, run_post_bridge_hooks,
+        run_pre_tool_hooks, settle_cancelled_wave,
     },
-    hooks::{ActiveHandoffs, bridge_tool_unavailable_diagnostic},
-    tool_hooks::{PreWaveResult, run_post_bridge_hooks, run_pre_tool_hooks},
-    tools::{ToolWaveStatus, settle_wave_failures},
+    output::PendingSettlementKind,
+    tools::ToolWaveStatus,
 };
 use crate::{
     HookPoint, RuntimeError, bridge::validate_bridge_tool_result_command,
@@ -22,7 +21,6 @@ use merry_core::{
     AgentRunState, PendingToolCall, PendingToolCallBatch, ToolCallBatchId, ToolCallId,
 };
 use std::collections::BTreeSet;
-use tokio::sync::{mpsc, oneshot, watch};
 
 struct ActiveBridgeBatchGuard {
     handoffs: ActiveHandoffs,
@@ -89,7 +87,10 @@ pub(crate) async fn run_bridge_tool_wave(
     }
 
     actor.send_state(AgentRunState::RunningTool).await?;
-    let batch_id = next_agent_run_batch_id(&mut actor.bridge_batch_sequence)?;
+    let batch_id =
+        ToolCallBatchId::new(&format!("agent-run-batch-{}", actor.bridge_batch_sequence))
+            .map_err(RuntimeError::from)?;
+    actor.bridge_batch_sequence = actor.bridge_batch_sequence.saturating_add(1);
     let batch =
         PendingToolCallBatch::new(batch_id, allowed_calls.clone()).map_err(RuntimeError::from)?;
     let phase_token = actor.loop_token.child_token();
@@ -106,8 +107,6 @@ pub(crate) async fn run_bridge_tool_wave(
         ActiveBridgeBatchGuard::enter(&actor.active_handoffs, batch.id().clone());
 
     let message_sender = actor.message_sender.clone();
-    let mut commands_open = true;
-    let mut subagent_events_open = true;
     let send_permit = loop {
         let clock_armed = actor.budget_trip.is_none();
         tokio::select! {
@@ -117,100 +116,80 @@ pub(crate) async fn run_bridge_tool_wave(
                 actor.invalidate_active_handoffs();
                 phase_token.cancel();
             }
-            () = phase_token.cancelled() => {
-                drop(active_batch_guard);
-                actor.phase_token = None;
-                actor.drain_stale_handoff_commands();
-                return finish_bridge_wave(actor, &batch, &allowed_calls, Err(cancelled()), clock)
-                    .await;
-            }
+            () = phase_token.cancelled() => break Err(cancelled()),
             permit = message_sender.reserve() => match permit {
-                Ok(permit) => break permit,
-                Err(_) => {
-                    drop(active_batch_guard);
-                    actor.phase_token = None;
-                    actor.drain_stale_handoff_commands();
-                    actor
-                        .settle_all_pending_tool_calls(PendingSettlementKind::Abandoned(
-                            "agent run output stream closed before bridge batch could be delivered",
-                        ))
-                        .await?;
-                    return Err(AgentError::RunClosed);
-                }
+                Ok(permit) => break Ok(permit),
+                Err(_) => break Err(RuntimeError::AgentRunClosed {
+                    session_id: session_id.clone(),
+                    message: "agent run output stream closed before bridge batch could be delivered",
+                }),
             },
-            command = actor.command_receiver.recv(), if commands_open => {
-                let Some(command) = command else {
-                    commands_open = false;
-                    continue;
-                };
-                actor.handle_command(command, CommandMode::Running).await?;
-            }
-            subagent_event = actor.subagent_event_receiver.recv(), if subagent_events_open => {
-                subagent_events_open = actor.forward_subagent_event(subagent_event).await?;
+            bg = actor.background.next_running(), if actor.background.is_open() => {
+                if let Some(bg) = bg {
+                    actor.handle_background_running(bg).await?;
+                }
             }
         }
     };
-    send_permit.send(AgentRunMessage::ToolInvocations {
-        batch: batch.clone(),
-    });
 
-    let bridge_result = loop {
-        let clock_armed = actor.budget_trip.is_none();
-        tokio::select! {
-            biased;
-            trip = clock.wait_for_trip(), if clock_armed => {
-                actor.budget_trip = Some(trip);
-                actor.invalidate_active_handoffs();
-                phase_token.cancel();
-            }
-            () = phase_token.cancelled() => {
-                break Err(cancelled());
-            }
-            command = actor.bridge_receiver.recv() => {
-                let Some(command) = command else {
-                    break Err(RuntimeError::AgentRunClosed {
-                        session_id: actor.runtime.session_id().clone(),
-                        message: "bridge tool result channel closed before invocations resolved",
-                    });
-                };
-                let (ack_sender, result) = validate_bridge_tool_result_command(
-                    &actor.runtime,
-                    &batch,
-                    command,
-                    &actor.loop_permit,
-                )
-                .await;
-                match result {
-                    Ok(outcomes) => {
-                        let _ = ack_sender.send(Ok(()));
-                        actor.active_handoffs.clear_bridge_batch_if(batch.id());
-                        break Ok(outcomes);
+    let bridge_result = match send_permit {
+        Err(error) => Err(error),
+        Ok(permit) => {
+            permit.send(AgentRunMessage::ToolInvocations {
+                batch: batch.clone(),
+            });
+            loop {
+                let clock_armed = actor.budget_trip.is_none();
+                tokio::select! {
+                    biased;
+                    trip = clock.wait_for_trip(), if clock_armed => {
+                        actor.budget_trip = Some(trip);
+                        actor.invalidate_active_handoffs();
+                        phase_token.cancel();
                     }
-                    Err(err) if err.is_retryable_bridge_tool_result() => {
-                        let _ = ack_sender.send(Err(err));
+                    () = phase_token.cancelled() => break Err(cancelled()),
+                    command = actor.bridge_receiver.recv() => {
+                        let Some(command) = command else {
+                            break Err(RuntimeError::AgentRunClosed {
+                                session_id: session_id.clone(),
+                                message: "bridge tool result channel closed before invocations resolved",
+                            });
+                        };
+                        let (ack_sender, result) = validate_bridge_tool_result_command(
+                            &actor.runtime,
+                            &batch,
+                            command,
+                            &actor.loop_permit,
+                        )
+                        .await;
+                        match result {
+                            Ok(outcomes) => {
+                                let _ = ack_sender.send(Ok(()));
+                                actor.active_handoffs.clear_bridge_batch_if(batch.id());
+                                break Ok(outcomes);
+                            }
+                            Err(err) if err.is_retryable_bridge_tool_result() => {
+                                let _ = ack_sender.send(Err(err));
+                            }
+                            Err(err) => {
+                                let message = err.to_string();
+                                let _ = ack_sender.send(Err(RuntimeError::BridgeToolResultRejected {
+                                    session_id: session_id.clone(),
+                                    message: message.clone(),
+                                }));
+                                break Err(RuntimeError::BridgeToolResultRejected {
+                                    session_id: session_id.clone(),
+                                    message,
+                                });
+                            }
+                        }
                     }
-                    Err(err) => {
-                        let message = err.to_string();
-                        let _ = ack_sender.send(Err(RuntimeError::BridgeToolResultRejected {
-                            session_id: actor.runtime.session_id().clone(),
-                            message: message.clone(),
-                        }));
-                        break Err(RuntimeError::BridgeToolResultRejected {
-                            session_id: actor.runtime.session_id().clone(),
-                            message,
-                        });
+                    bg = actor.background.next_running(), if actor.background.is_open() => {
+                        if let Some(bg) = bg {
+                            actor.handle_background_running(bg).await?;
+                        }
                     }
                 }
-            }
-            command = actor.command_receiver.recv(), if commands_open => {
-                let Some(command) = command else {
-                    commands_open = false;
-                    continue;
-                };
-                actor.handle_command(command, CommandMode::Running).await?;
-            }
-            subagent_event = actor.subagent_event_receiver.recv(), if subagent_events_open => {
-                subagent_events_open = actor.forward_subagent_event(subagent_event).await?;
             }
         }
     };
@@ -236,8 +215,7 @@ async fn finish_bridge_wave(
                     .await?;
                 return Ok(ToolWaveStatus::Continue);
             }
-            let post = run_post_bridge_hooks(actor, batch.calls(), outcomes, clock).await?;
-            match post {
+            match run_post_bridge_hooks(actor, batch.calls(), outcomes, clock).await? {
                 Ok(PostBridgeWaveOutcome::Continue(final_outcomes)) => {
                     let events = actor
                         .runtime
@@ -264,119 +242,42 @@ async fn finish_bridge_wave(
                             .await?;
                         actor.send_journal_events(events).await?;
                     }
-                    actor
-                        .settle_all_pending_tool_calls(PendingSettlementKind::Abandoned(&reason))
-                        .await?;
-                    Ok(ToolWaveStatus::Finish {
-                        status: AgentLoopStatus::StoppedByHook {
-                            hook_point: HookPoint::AfterToolCall,
-                            reason,
-                        },
+                    finish_stopped_by_tool_hook(
+                        actor,
+                        HookPoint::AfterToolCall,
+                        reason,
                         final_output,
-                    })
-                }
-                Err(RuntimeError::HookCancelled { .. }) => {
-                    actor
-                        .settle_all_pending_tool_calls(actor.stop_settlement_kind())
-                        .await?;
-                    if actor.has_stop_signal() {
-                        return Ok(ToolWaveStatus::Continue);
-                    }
-                    Ok(ToolWaveStatus::Finish {
-                        status: AgentLoopStatus::Cancelled {
-                            diagnostic: agent_loop_cancelled_diagnostic(),
-                        },
-                        final_output: None,
-                    })
+                    )
+                    .await
                 }
                 Err(source) => {
-                    let _ = actor
-                        .settle_all_pending_tool_calls(PendingSettlementKind::Abandoned(
-                            "aborted after post-bridge after_tool_call hook failure",
-                        ))
-                        .await;
-                    Err(AgentError::Runtime { source })
+                    handle_tool_hook_error(
+                        actor,
+                        source,
+                        "aborted after post-bridge after_tool_call hook failure",
+                    )
+                    .await
                 }
             }
         }
         Err(RuntimeError::ToolExecutionCancelled { call_id, .. }) => {
-            actor
-                .settle_all_pending_tool_calls(actor.stop_settlement_kind())
-                .await?;
-            if actor.has_stop_signal() {
-                return Ok(ToolWaveStatus::Continue);
-            }
-            Ok(ToolWaveStatus::Finish {
-                status: AgentLoopStatus::Cancelled {
-                    diagnostic: tool_execution_cancelled_diagnostic(&call_id),
-                },
-                final_output: None,
-            })
+            settle_cancelled_wave(actor, tool_execution_cancelled_diagnostic(&call_id)).await
         }
-        Err(RuntimeError::AgentRunClosed { .. }) => {
+        Err(RuntimeError::AgentRunClosed { message, .. }) => {
             let _ = actor
-                .settle_all_pending_tool_calls(PendingSettlementKind::Abandoned(
-                    "bridge tool result channel closed before invocations resolved",
-                ))
+                .settle_all_pending_tool_calls(PendingSettlementKind::Abandoned(message))
                 .await;
             Err(AgentError::RunClosed)
         }
         Err(err) => {
             let call_ids: BTreeSet<_> = allowed_calls.iter().map(|c| c.id().clone()).collect();
-            settle_wave_failures(actor, &call_ids, &err.to_string()).await?;
+            actor
+                .settle_pending_tool_calls(
+                    PendingSettlementKind::ExecutionFailure(&err.to_string()),
+                    Some(&call_ids),
+                )
+                .await?;
             Ok(ToolWaveStatus::Continue)
         }
-    }
-}
-
-/// Sends a bridge tool or hook handoff command while watching for concurrent invalidation so
-/// host callers never deadlock on interrupt/cancel/timeout and never drop a concurrent `Ok(())`.
-pub(super) async fn submit_handoff_command<C, Id: PartialEq>(
-    sender: &mpsc::Sender<C>,
-    command: C,
-    mut ack_receiver: oneshot::Receiver<Result<(), RuntimeError>>,
-    watch_rx: &mut watch::Receiver<(u64, Option<Id>)>,
-    expected_epoch: u64,
-    expected_id: &Id,
-    no_pending_error: AgentError,
-) -> Result<Result<(), RuntimeError>, AgentError> {
-    let stale = |(epoch, slot): &(u64, Option<Id>)| {
-        *epoch != expected_epoch || slot.as_ref() != Some(expected_id)
-    };
-    let sent = tokio::select! {
-        biased;
-        watch_res = watch_rx.wait_for(stale) => {
-            return Err(match watch_res {
-                Ok(_) => no_pending_error,
-                Err(_) => AgentError::RunClosed,
-            });
-        }
-        res = sender.send(command) => res,
-    };
-    if sent.is_err() {
-        return Err(AgentError::RunClosed);
-    }
-    let acked = tokio::select! {
-        biased;
-        res = &mut ack_receiver => res,
-        watch_res = watch_rx.wait_for(stale) => {
-            if let Ok(result) = ack_receiver.try_recv() {
-                Ok(result)
-            } else {
-                return Err(match watch_res {
-                    Ok(_) => no_pending_error,
-                    Err(_) => AgentError::RunClosed,
-                });
-            }
-        }
-    };
-    match acked {
-        Ok(Err(
-            RuntimeError::HookInvocationIdMismatch { .. }
-            | RuntimeError::BridgeToolResultBatchIdMismatch { .. },
-        )) if stale(&watch_rx.borrow()) => Err(no_pending_error),
-        Ok(result) => Ok(result),
-        Err(_) if stale(&watch_rx.borrow()) => Err(no_pending_error),
-        Err(_) => Err(AgentError::RunClosed),
     }
 }

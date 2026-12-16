@@ -2,7 +2,7 @@
 
 use super::{
     AgentError, AgentSettingsUpdate, InputDelivery, InterruptReason, QueuedInputId,
-    commands::AgentCommand, queue::AgentInputRecords,
+    commands::AgentCommand,
 };
 use crate::{
     CitationCompactionPolicy, CompactionOutcome, EphemeralTurnContext, FileSessionStore,
@@ -10,6 +10,18 @@ use crate::{
 };
 use merry_core::{PlanId, PlanReviewDecision};
 use tokio::sync::{mpsc, oneshot};
+
+async fn send_command<T>(
+    sender: &mpsc::Sender<AgentCommand>,
+    build: impl FnOnce(oneshot::Sender<Result<T, AgentError>>) -> AgentCommand,
+) -> Result<T, AgentError> {
+    let (ack_sender, ack_receiver) = oneshot::channel();
+    sender
+        .send(build(ack_sender))
+        .await
+        .map_err(|_| AgentError::RunClosed)?;
+    ack_receiver.await.map_err(|_| AgentError::RunClosed)?
+}
 
 /// Cloneable input handle for submitting, steering, queueing, and managing pending user inputs.
 #[derive(Clone)]
@@ -62,83 +74,62 @@ impl AgentInput {
         delivery: InputDelivery,
     ) -> Result<AgentInputItem, AgentError> {
         let text = message.text().to_owned();
-        let (ack_sender, ack_receiver) = oneshot::channel();
-        self.command_sender
-            .send(AgentCommand::Submit {
-                message,
-                ephemeral_context,
-                delivery,
-                ack_sender,
-            })
-            .await
-            .map_err(|_| AgentError::RunClosed)?;
-        let id = ack_receiver.await.map_err(|_| AgentError::RunClosed)??;
-        Ok(AgentInputItem { id, text, delivery })
+        let id = send_command(&self.command_sender, |ack_sender| AgentCommand::Submit {
+            message,
+            ephemeral_context,
+            delivery,
+            ack_sender,
+        })
+        .await?;
+        Ok(AgentInputItem::new(id, text, delivery))
     }
 
     /// Updates a pending queued input's text by id.
     pub async fn update_by_id(&self, id: QueuedInputId, text: &str) -> Result<(), AgentError> {
-        let (ack_sender, ack_receiver) = oneshot::channel();
-        self.command_sender
-            .send(AgentCommand::Update {
-                id,
-                text: text.to_owned(),
-                ack_sender,
-            })
-            .await
-            .map_err(|_| AgentError::RunClosed)?;
-        ack_receiver.await.map_err(|_| AgentError::RunClosed)?
+        send_command(&self.command_sender, |ack_sender| AgentCommand::Update {
+            id,
+            text: text.to_owned(),
+            ack_sender,
+        })
+        .await
     }
 
     /// Removes a pending queued input by id.
     pub async fn remove_by_id(&self, id: QueuedInputId) -> Result<(), AgentError> {
-        let (ack_sender, ack_receiver) = oneshot::channel();
-        self.command_sender
-            .send(AgentCommand::Remove { id, ack_sender })
-            .await
-            .map_err(|_| AgentError::RunClosed)?;
-        ack_receiver.await.map_err(|_| AgentError::RunClosed)?
+        send_command(&self.command_sender, |ack_sender| AgentCommand::Remove {
+            id,
+            ack_sender,
+        })
+        .await
     }
 
     /// Reorders pending queued inputs.
     pub async fn replace_pending_order(&self, ids: Vec<QueuedInputId>) -> Result<(), AgentError> {
-        let (ack_sender, ack_receiver) = oneshot::channel();
-        self.command_sender
-            .send(AgentCommand::ReplacePendingOrder { ids, ack_sender })
-            .await
-            .map_err(|_| AgentError::RunClosed)?;
-        ack_receiver.await.map_err(|_| AgentError::RunClosed)?
+        send_command(&self.command_sender, |ack_sender| {
+            AgentCommand::ReplacePendingOrder { ids, ack_sender }
+        })
+        .await
     }
 
     /// Pauses or resumes automatic queue dispatch.
     pub async fn set_paused(&self, paused: bool) -> Result<(), AgentError> {
-        let (ack_sender, ack_receiver) = oneshot::channel();
-        self.command_sender
-            .send(AgentCommand::SetPendingPaused { paused, ack_sender })
-            .await
-            .map_err(|_| AgentError::RunClosed)?;
-        ack_receiver.await.map_err(|_| AgentError::RunClosed)?
+        send_command(&self.command_sender, |ack_sender| {
+            AgentCommand::SetPendingPaused { paused, ack_sender }
+        })
+        .await
     }
 
     /// Unpauses and dispatches pending inputs immediately when idle.
     pub async fn flush(&self) -> Result<(), AgentError> {
-        let (ack_sender, ack_receiver) = oneshot::channel();
-        self.command_sender
-            .send(AgentCommand::FlushPending { ack_sender })
-            .await
-            .map_err(|_| AgentError::RunClosed)?;
-        ack_receiver.await.map_err(|_| AgentError::RunClosed)?
+        self.set_paused(false).await
     }
 
     /// Returns a snapshot of currently pending inputs and pause state.
     pub async fn snapshot(&self) -> Result<AgentInputSnapshot, AgentError> {
-        let (ack_sender, ack_receiver) = oneshot::channel();
-        self.command_sender
-            .send(AgentCommand::Snapshot { ack_sender })
-            .await
-            .map_err(|_| AgentError::RunClosed)?;
-        let records = ack_receiver.await.map_err(|_| AgentError::RunClosed)??;
-        Ok(AgentInputSnapshot::from_records(records))
+        send_command(&self.command_sender, |ack_sender| AgentCommand::Snapshot {
+            ack_sender,
+        })
+        .await
     }
 }
 
@@ -151,6 +142,10 @@ pub struct AgentInputItem {
 }
 
 impl AgentInputItem {
+    pub(crate) fn new(id: QueuedInputId, text: String, delivery: InputDelivery) -> Self {
+        Self { id, text, delivery }
+    }
+
     /// Stable runtime-assigned identifier.
     #[must_use]
     pub const fn id(&self) -> QueuedInputId {
@@ -179,23 +174,6 @@ pub struct AgentInputSnapshot {
     pub paused: bool,
 }
 
-impl AgentInputSnapshot {
-    fn from_records(records: AgentInputRecords) -> Self {
-        Self {
-            items: records
-                .items
-                .into_iter()
-                .map(|record| AgentInputItem {
-                    id: record.id,
-                    text: record.text,
-                    delivery: record.delivery,
-                })
-                .collect(),
-            paused: records.paused,
-        }
-    }
-}
-
 /// Cloneable control handle for interrupting, cancelling, tuning, compacting, and closing a run.
 #[derive(Clone)]
 pub struct AgentControl {
@@ -213,39 +191,31 @@ impl AgentControl {
         reason: InterruptReason,
         redirect: Option<UserMessageInput>,
     ) -> Result<(), AgentError> {
-        let (ack_sender, ack_receiver) = oneshot::channel();
-        self.command_sender
-            .send(AgentCommand::Interrupt {
-                reason,
-                redirect,
-                ack_sender,
-            })
-            .await
-            .map_err(|_| AgentError::RunClosed)?;
-        ack_receiver.await.map_err(|_| AgentError::RunClosed)?
+        send_command(&self.command_sender, |ack_sender| AgentCommand::Interrupt {
+            reason,
+            redirect,
+            ack_sender,
+        })
+        .await
     }
 
     /// Requests terminal cancellation of the entire run.
     pub async fn cancel(&self) -> Result<(), AgentError> {
-        let (ack_sender, ack_receiver) = oneshot::channel();
-        self.command_sender
-            .send(AgentCommand::Cancel { ack_sender })
-            .await
-            .map_err(|_| AgentError::RunClosed)?;
-        ack_receiver.await.map_err(|_| AgentError::RunClosed)?
+        send_command(&self.command_sender, |ack_sender| AgentCommand::Cancel {
+            ack_sender,
+        })
+        .await
     }
 
     /// Applies live runtime settings updates at the next request boundary.
     pub async fn update_settings(&self, update: AgentSettingsUpdate) -> Result<(), AgentError> {
-        let (ack_sender, ack_receiver) = oneshot::channel();
-        self.command_sender
-            .send(AgentCommand::UpdateSettings {
+        send_command(&self.command_sender, |ack_sender| {
+            AgentCommand::UpdateSettings {
                 update: Box::new(update),
                 ack_sender,
-            })
-            .await
-            .map_err(|_| AgentError::RunClosed)?;
-        ack_receiver.await.map_err(|_| AgentError::RunClosed)?
+            }
+        })
+        .await
     }
 
     /// Runs manual context compaction at an idle boundary.
@@ -254,70 +224,60 @@ impl AgentControl {
         focus: Option<String>,
         policy: Option<CitationCompactionPolicy>,
     ) -> Result<Option<CompactionOutcome>, AgentError> {
-        let (ack_sender, ack_receiver) = oneshot::channel();
-        self.command_sender
-            .send(AgentCommand::CompactContext {
+        send_command(&self.command_sender, |ack_sender| {
+            AgentCommand::CompactContext {
                 focus,
                 policy,
                 ack_sender,
-            })
-            .await
-            .map_err(|_| AgentError::RunClosed)?;
-        ack_receiver.await.map_err(|_| AgentError::RunClosed)?
+            }
+        })
+        .await
     }
 
     /// Extends the active turn's model-turn limit by `extra_turns`, clamped to `max_turns_ceiling`.
     ///
     /// Returns the effective updated model-turn limit without resetting turns already run.
     pub async fn extend_budget(&self, extra_turns: usize) -> Result<usize, AgentError> {
-        let (ack_sender, ack_receiver) = oneshot::channel();
-        self.command_sender
-            .send(AgentCommand::ExtendBudget {
+        send_command(&self.command_sender, |ack_sender| {
+            AgentCommand::ExtendBudget {
                 extra_turns,
                 ack_sender,
-            })
-            .await
-            .map_err(|_| AgentError::RunClosed)?;
-        ack_receiver.await.map_err(|_| AgentError::RunClosed)?
+            }
+        })
+        .await
     }
 
     /// Saves the session to its configured store at an idle boundary.
     pub async fn save_session(&self) -> Result<(), AgentError> {
-        let (ack_sender, ack_receiver) = oneshot::channel();
-        self.command_sender
-            .send(AgentCommand::SaveSession {
+        send_command(&self.command_sender, |ack_sender| {
+            AgentCommand::SaveSession {
                 store: None,
                 ack_sender,
-            })
-            .await
-            .map_err(|_| AgentError::RunClosed)?;
-        ack_receiver.await.map_err(|_| AgentError::RunClosed)?
+            }
+        })
+        .await
     }
 
     /// Saves the session to an explicit [`FileSessionStore`] at an idle boundary.
     pub async fn save_session_to(&self, store: FileSessionStore) -> Result<(), AgentError> {
-        let (ack_sender, ack_receiver) = oneshot::channel();
-        self.command_sender
-            .send(AgentCommand::SaveSession {
+        send_command(&self.command_sender, |ack_sender| {
+            AgentCommand::SaveSession {
                 store: Some(store),
                 ack_sender,
-            })
-            .await
-            .map_err(|_| AgentError::RunClosed)?;
-        ack_receiver.await.map_err(|_| AgentError::RunClosed)?
+            }
+        })
+        .await
     }
 
     /// Toggles Plan Mode on or off (works both while idle and mid-turn).
     pub async fn set_plan_mode(&self, enabled: bool) -> Result<(), AgentError> {
-        let (ack_sender, ack_receiver) = oneshot::channel();
-        self.command_sender
-            .send(AgentCommand::SetPlanMode {
+        send_command(&self.command_sender, |ack_sender| {
+            AgentCommand::SetPlanMode {
                 enabled,
                 ack_sender,
-            })
-            .await
-            .map_err(|_| AgentError::RunClosed)?;
-        ack_receiver.await.map_err(|_| AgentError::RunClosed)?
+            }
+        })
+        .await
     }
 
     /// Submits a Plan review decision (`Approved`, `ChangesRequested`, or `Abandoned`)
@@ -327,25 +287,21 @@ impl AgentControl {
         plan_id: PlanId,
         decision: PlanReviewDecision,
     ) -> Result<(), AgentError> {
-        let (ack_sender, ack_receiver) = oneshot::channel();
-        self.command_sender
-            .send(AgentCommand::ResolvePlanReview {
+        send_command(&self.command_sender, |ack_sender| {
+            AgentCommand::ResolvePlanReview {
                 plan_id,
                 decision,
                 ack_sender,
-            })
-            .await
-            .map_err(|_| AgentError::RunClosed)?;
-        ack_receiver.await.map_err(|_| AgentError::RunClosed)?
+            }
+        })
+        .await
     }
 
     /// Closes an interactive session run cleanly without closing the underlying trajectory.
     pub async fn close(&self) -> Result<(), AgentError> {
-        let (ack_sender, ack_receiver) = oneshot::channel();
-        self.command_sender
-            .send(AgentCommand::Close { ack_sender })
-            .await
-            .map_err(|_| AgentError::RunClosed)?;
-        ack_receiver.await.map_err(|_| AgentError::RunClosed)?
+        send_command(&self.command_sender, |ack_sender| AgentCommand::Close {
+            ack_sender,
+        })
+        .await
     }
 }

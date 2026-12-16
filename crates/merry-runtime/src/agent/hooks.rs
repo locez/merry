@@ -1,22 +1,31 @@
-//! Model-step hook orchestration, shared hook select driver, and `FailClosed` diagnostics.
+//! Model-step and tool-wave hook orchestration, shared hook select driver, and `FailClosed` diagnostics.
 
 use super::{
-    AgentError, AgentLoopStatus, BridgePolicy,
+    AgentError, AgentLoopStatus, AgentRunMessage, BridgePolicy,
     actor::AgentActor,
-    actor_helpers::PendingSettlementKind,
     clock::ActiveBudgetClock,
-    commands::CommandMode,
-    helpers::StepOutcome,
-    hook_step::{
-        AfterStepHookAction, BeforeStepHookAction, StepHookContext,
-        outcome_allows_after_model_hook, run_after_model_step_hook, run_before_model_step_hook,
-    },
+    helpers::{PendingLoopToolCall, StepOutcome, agent_loop_cancelled_diagnostic},
+    output::PendingSettlementKind,
+    tools::ToolWaveStatus,
 };
 use crate::{
-    HookInvocationId, HookPoint, Runtime, StepInput,
-    hooks::bridge::{HookDecisionCommand, StreamHookBridge},
+    AfterModelDecision, AfterModelStepContext, BeforeModelDecision, BeforeModelStepContext,
+    HookInvocationId, HookPoint, Runtime, RuntimeError, StepInput,
+    events::ActiveStepPermit,
+    hooks::{
+        bridge::{
+            HookDecisionCommand, StreamHookBridge, evaluate_after_model_step,
+            evaluate_before_model_step, has_after_model_hook, has_before_model_hook,
+        },
+        wave::{
+            HookWaveContext, PostBridgeWaveOutcome, PostRuntimeToolOutcome, PreToolWaveOutcome,
+            run_post_bridge_tool_hooks, run_post_runtime_tool_hooks, run_pre_tool_wave_hooks,
+        },
+    },
 };
-use merry_core::{ErrorInfo, PendingToolCall, RuntimeJournalEvent, ToolCallBatchId};
+use merry_core::{
+    ErrorInfo, PendingToolCall, RuntimeJournalEvent, ToolCallBatchId, ToolCallId, ToolName,
+};
 use merry_llm::GenerationConfig;
 use std::future::Future;
 use tokio::sync::{mpsc, watch};
@@ -31,14 +40,8 @@ pub(crate) const SUBAGENT_HOOK_BRIDGE_UNAVAILABLE_CODE: &str = "subagent_hook_br
 /// Atomic `(epoch, Option<id>)` watch slots tracking currently live bridge tool and hook handoffs.
 #[derive(Clone)]
 pub(crate) struct ActiveHandoffs {
-    pub(crate) bridge_batch: watch::Sender<(u64, Option<ToolCallBatchId>)>,
+    bridge_batch: watch::Sender<(u64, Option<ToolCallBatchId>)>,
     pub(crate) hook_invocation: watch::Sender<(u64, Option<HookInvocationId>)>,
-}
-
-impl Default for ActiveHandoffs {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl ActiveHandoffs {
@@ -72,21 +75,18 @@ impl ActiveHandoffs {
         });
     }
 
-    pub(crate) fn invalidate_bridge_batch(&self) {
-        self.bridge_batch.send_modify(|(epoch, slot)| {
-            if slot.take().is_some() {
-                *epoch = epoch.saturating_add(1);
-            }
-        });
+    pub(crate) fn invalidate_all(&self) {
+        invalidate_slot(&self.bridge_batch);
+        invalidate_slot(&self.hook_invocation);
     }
+}
 
-    pub(crate) fn invalidate_hook_invocation(&self) {
-        self.hook_invocation.send_modify(|(epoch, slot)| {
-            if slot.take().is_some() {
-                *epoch = epoch.saturating_add(1);
-            }
-        });
-    }
+fn invalidate_slot<Id>(tx: &watch::Sender<(u64, Option<Id>)>) {
+    tx.send_modify(|(epoch, slot)| {
+        if slot.take().is_some() {
+            *epoch = epoch.saturating_add(1);
+        }
+    });
 }
 
 /// Owned hook-bridge channel state moved into hook futures so `AgentActor` can poll commands concurrently.
@@ -94,6 +94,53 @@ pub(crate) struct HookBridgeState {
     pub(crate) receiver: mpsc::Receiver<HookDecisionCommand>,
     pub(crate) active_invocation: watch::Sender<(u64, Option<HookInvocationId>)>,
     pub(crate) sequence: u64,
+}
+
+struct OwnedHookContext {
+    runtime: Runtime,
+    model_turn: usize,
+    max_model_turns: usize,
+    token: CancellationToken,
+    loop_permit: ActiveStepPermit,
+    sender: mpsc::Sender<AgentRunMessage>,
+    bridge_state: HookBridgeState,
+    bridge_enabled: bool,
+}
+
+impl OwnedHookContext {
+    fn bridge(&mut self) -> Option<StreamHookBridge<'_>> {
+        self.bridge_enabled.then_some(StreamHookBridge {
+            sender: &self.sender,
+            receiver: &mut self.bridge_state.receiver,
+            sequence: &mut self.bridge_state.sequence,
+            active_invocation: &self.bridge_state.active_invocation,
+        })
+    }
+
+    fn wave_and_bridge(&mut self) -> (HookWaveContext<'_>, Option<StreamHookBridge<'_>>) {
+        let wave = HookWaveContext {
+            runtime: &self.runtime,
+            model_turn: self.model_turn,
+            token: &self.token,
+            loop_permit: &self.loop_permit,
+        };
+        let bridge = self.bridge_enabled.then_some(StreamHookBridge {
+            sender: &self.sender,
+            receiver: &mut self.bridge_state.receiver,
+            sequence: &mut self.bridge_state.sequence,
+            active_invocation: &self.bridge_state.active_invocation,
+        });
+        (wave, bridge)
+    }
+
+    async fn settle_hook_stop(
+        &self,
+        reason: &str,
+    ) -> Result<Vec<RuntimeJournalEvent>, RuntimeError> {
+        self.runtime
+            .settle_pending_tool_calls_stopped_by_hook_with_active_permit(reason, &self.loop_permit)
+            .await
+    }
 }
 
 pub(crate) fn bridge_tool_unavailable_diagnostic(tool_name: &str) -> ErrorInfo {
@@ -104,7 +151,7 @@ pub(crate) fn bridge_tool_unavailable_diagnostic(tool_name: &str) -> ErrorInfo {
     .expect("static bridge unavailable diagnostic code is valid")
 }
 
-pub(crate) fn bridge_hook_unavailable_diagnostic(hook_point: HookPoint) -> ErrorInfo {
+fn bridge_hook_unavailable_diagnostic(hook_point: HookPoint) -> ErrorInfo {
     ErrorInfo::new(
         SUBAGENT_HOOK_BRIDGE_UNAVAILABLE_CODE,
         &format!("host hook bridge is unavailable for `{hook_point:?}` under FailClosed policy"),
@@ -135,21 +182,33 @@ pub(crate) fn fail_closed_tool_hook_violation(
     matched.then(|| bridge_hook_unavailable_diagnostic(hook_point))
 }
 
-/// Drives any hook future while concurrently polling the budget clock, live commands, and subagent events.
-pub(crate) async fn drive_hook_future<T, F>(
+async fn drive_bridged_hook<T, Fut>(
     actor: &mut AgentActor,
     phase_token: &CancellationToken,
+    model_turn: usize,
     clock: &mut ActiveBudgetClock,
-    fut: F,
+    run: impl FnOnce(OwnedHookContext) -> Fut,
 ) -> Result<T, AgentError>
 where
-    F: Future<Output = T>,
+    Fut: Future<Output = (T, OwnedHookContext)>,
 {
+    let Some(bridge_state) = actor.hook_bridge.take() else {
+        return Err(AgentError::RunClosed);
+    };
+    let owned = OwnedHookContext {
+        runtime: actor.runtime.clone(),
+        model_turn,
+        max_model_turns: actor.effective_max_model_turns.unwrap_or(usize::MAX),
+        token: phase_token.clone(),
+        loop_permit: actor.loop_permit.clone(),
+        sender: actor.message_sender.clone(),
+        bridge_state,
+        bridge_enabled: actor.config.capabilities.bridge_policy == BridgePolicy::HostDriven,
+    };
+
     actor.phase_token = Some(phase_token.clone());
-    let mut fut = Box::pin(fut);
-    let mut commands_open = true;
-    let mut subagent_events_open = true;
-    let output = loop {
+    let mut fut = Box::pin(run(owned));
+    let result = loop {
         let clock_armed = actor.budget_trip.is_none();
         tokio::select! {
             biased;
@@ -158,30 +217,21 @@ where
                 actor.invalidate_active_handoffs();
                 phase_token.cancel();
             }
-            output = &mut fut => break output,
-            command = actor.command_receiver.recv(), if commands_open => {
-                let Some(command) = command else {
-                    commands_open = false;
-                    continue;
-                };
-                if let Err(err) = actor.handle_command(command, CommandMode::Running).await {
-                    actor.phase_token = None;
-                    return Err(err);
-                }
-            }
-            subagent_event = actor.subagent_event_receiver.recv(), if subagent_events_open => {
-                match actor.forward_subagent_event(subagent_event).await {
-                    Ok(open) => subagent_events_open = open,
-                    Err(err) => {
-                        actor.phase_token = None;
-                        return Err(err);
-                    }
+            output = &mut fut => break Ok(output),
+            bg = actor.background.next_running(), if actor.background.is_open() => {
+                if let Some(bg) = bg
+                    && let Err(err) = actor.handle_background_running(bg).await
+                {
+                    phase_token.cancel();
+                    break Err(err);
                 }
             }
         }
     };
     actor.phase_token = None;
-    Ok(output)
+    let (result, owned) = result?;
+    actor.hook_bridge = Some(owned.bridge_state);
+    Ok(result)
 }
 
 pub(crate) enum BeforeStepOutcome {
@@ -203,8 +253,7 @@ pub(crate) async fn run_before_model_hook(
     phase_token: &CancellationToken,
     clock: &mut ActiveBudgetClock,
 ) -> Result<BeforeStepOutcome, AgentError> {
-    let bridge_policy = actor.config.capabilities.bridge_policy;
-    if bridge_policy == BridgePolicy::FailClosed
+    if actor.config.capabilities.bridge_policy == BridgePolicy::FailClosed
         && actor
             .runtime
             .bridge_hook_subscriptions()
@@ -218,59 +267,89 @@ pub(crate) async fn run_before_model_hook(
         });
     }
 
-    let Some(mut bridge_state) = actor.hook_bridge.take() else {
-        return Err(AgentError::RunClosed);
-    };
-    let runtime = actor.runtime.clone();
-    let loop_permit = actor.loop_permit.clone();
-    let sender = actor.message_sender.clone();
     let model_turn = actor.model_turns_run.saturating_add(1);
-    let max_model_turns = actor.effective_max_model_turns.unwrap_or(usize::MAX);
-    let generation_config = actor.generation_config.clone();
-    let hook_token = phase_token.clone();
-    let bridge_enabled = bridge_policy == BridgePolicy::HostDriven;
-
-    let (result, updated_input, bridge_state) =
-        drive_hook_future(actor, phase_token, clock, async move {
-            let ctx = StepHookContext {
-                runtime: &runtime,
-                model_turn,
-                max_model_turns,
-                loop_token: &hook_token,
-                loop_permit: &loop_permit,
-            };
-            let mut hook_bridge = StreamHookBridge {
-                sender: &sender,
-                receiver: &mut bridge_state.receiver,
-                sequence: &mut bridge_state.sequence,
-                active_invocation: &bridge_state.active_invocation,
-            };
-            let bridge = bridge_enabled.then_some(&mut hook_bridge);
-            let res = run_before_model_step_hook(&ctx, &mut input, generation_config, bridge).await;
-            (res, input, bridge_state)
-        })
-        .await?;
-    actor.hook_bridge = Some(bridge_state);
-
-    match result? {
-        BeforeStepHookAction::Proceed {
-            generation_config,
-            compaction_user_context,
-            force_compact,
-        } => Ok(BeforeStepOutcome::Proceed {
-            input: updated_input,
-            generation_config,
-            compaction_user_context,
-            force_compact,
-        }),
-        BeforeStepHookAction::Finish {
-            status,
-            final_output,
-        } => Ok(BeforeStepOutcome::Finish {
-            status,
-            final_output,
-        }),
-    }
+    let step_generation_config = actor.generation_config.clone();
+    let outcome = drive_bridged_hook(
+        actor,
+        phase_token,
+        model_turn,
+        clock,
+        |mut owned| async move {
+            let res = async {
+                if !has_before_model_hook(&owned.runtime, owned.bridge_enabled) {
+                    return Ok(BeforeStepOutcome::Proceed {
+                        input,
+                        generation_config: step_generation_config,
+                        compaction_user_context: None,
+                        force_compact: false,
+                    });
+                }
+                let context = BeforeModelStepContext {
+                    session_id: owned.runtime.session_id().clone(),
+                    model_turn: owned.model_turn,
+                    max_model_turns: owned.max_model_turns,
+                    session_usage: owned.runtime.usage().await,
+                    generation_config: step_generation_config.clone(),
+                };
+                let (runtime, token) = (owned.runtime.clone(), owned.token.clone());
+                let mut bridge = owned.bridge();
+                let decision =
+                    match evaluate_before_model_step(&runtime, context, &token, bridge.as_mut())
+                        .await
+                    {
+                        Ok(decision) => decision,
+                        Err(RuntimeError::HookCancelled { .. }) => {
+                            return Ok(BeforeStepOutcome::Finish {
+                                status: AgentLoopStatus::Cancelled {
+                                    diagnostic: agent_loop_cancelled_diagnostic(),
+                                },
+                                final_output: None,
+                            });
+                        }
+                        Err(source) => return Err(source),
+                    };
+                match decision {
+                    BeforeModelDecision::Continue {
+                        generation_override,
+                        dynamic_steering_note,
+                        force_compact,
+                        ephemeral_blocks,
+                        compaction_user_context,
+                    } => {
+                        if let Some(note) = dynamic_steering_note
+                            && !note.trim().is_empty()
+                        {
+                            input.append_steering_note(&note)?;
+                        }
+                        if !ephemeral_blocks.is_empty() {
+                            input.append_hook_ephemeral_blocks(ephemeral_blocks);
+                        }
+                        Ok(BeforeStepOutcome::Proceed {
+                            input,
+                            generation_config: generation_override
+                                .unwrap_or(step_generation_config),
+                            compaction_user_context,
+                            force_compact,
+                        })
+                    }
+                    BeforeModelDecision::StopTurn {
+                        reason,
+                        final_output,
+                    } => Ok(BeforeStepOutcome::Finish {
+                        status: AgentLoopStatus::StoppedByHook {
+                            hook_point: HookPoint::BeforeModelStep,
+                            reason,
+                        },
+                        final_output,
+                    }),
+                }
+            }
+            .await;
+            (res, owned)
+        },
+    )
+    .await?;
+    Ok(outcome?)
 }
 
 pub(crate) enum AfterStepOutcome {
@@ -286,15 +365,44 @@ pub(crate) enum AfterStepOutcome {
     },
 }
 
+fn outcome_allows_after_model_hook(outcome: &StepOutcome) -> bool {
+    matches!(
+        outcome,
+        StepOutcome::Completed
+            | StepOutcome::Pending(
+                PendingLoopToolCall::Runtime(_) | PendingLoopToolCall::Bridge(_)
+            )
+            | StepOutcome::PendingBatch(_)
+    )
+}
+
+fn pending_tool_names_for_outcome(outcome: &StepOutcome) -> Vec<ToolName> {
+    match outcome {
+        StepOutcome::Pending(
+            PendingLoopToolCall::Runtime(call) | PendingLoopToolCall::Bridge(call),
+        ) => vec![call.name().clone()],
+        StepOutcome::PendingBatch(calls) => calls
+            .iter()
+            .map(|call| match call {
+                PendingLoopToolCall::Runtime(c)
+                | PendingLoopToolCall::Bridge(c)
+                | PendingLoopToolCall::FinalOutput(c) => c.name().clone(),
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 pub(crate) async fn run_after_model_hook(
     actor: &mut AgentActor,
     outcome: &StepOutcome,
     assistant_text: &Option<String>,
     clock: &mut ActiveBudgetClock,
 ) -> Result<AfterStepOutcome, AgentError> {
-    let bridge_policy = actor.config.capabilities.bridge_policy;
-    if bridge_policy == BridgePolicy::FailClosed
-        && outcome_allows_after_model_hook(outcome)
+    if !outcome_allows_after_model_hook(outcome) {
+        return Ok(AfterStepOutcome::Accept);
+    }
+    if actor.config.capabilities.bridge_policy == BridgePolicy::FailClosed
         && actor
             .runtime
             .bridge_hook_subscriptions()
@@ -314,56 +422,271 @@ pub(crate) async fn run_after_model_hook(
         });
     }
 
-    let Some(mut bridge_state) = actor.hook_bridge.take() else {
-        return Err(AgentError::RunClosed);
-    };
-    let runtime = actor.runtime.clone();
-    let loop_permit = actor.loop_permit.clone();
-    let sender = actor.message_sender.clone();
     let model_turn = actor.model_turns_run;
-    let max_model_turns = actor.effective_max_model_turns.unwrap_or(usize::MAX);
     let phase_token = actor.loop_token.child_token();
-    let hook_token = phase_token.clone();
-    let bridge_enabled = bridge_policy == BridgePolicy::HostDriven;
-
-    let (result, bridge_state) = drive_hook_future(actor, &phase_token, clock, async move {
-        let ctx = StepHookContext {
-            runtime: &runtime,
-            model_turn,
-            max_model_turns,
-            loop_token: &hook_token,
-            loop_permit: &loop_permit,
-        };
-        let mut hook_bridge = StreamHookBridge {
-            sender: &sender,
-            receiver: &mut bridge_state.receiver,
-            sequence: &mut bridge_state.sequence,
-            active_invocation: &bridge_state.active_invocation,
-        };
-        let bridge = bridge_enabled.then_some(&mut hook_bridge);
-        let res = run_after_model_step_hook(&ctx, outcome, assistant_text, bridge).await;
-        (res, bridge_state)
-    })
+    let result = drive_bridged_hook(
+        actor,
+        &phase_token,
+        model_turn,
+        clock,
+        |mut owned| async move {
+            let res = async {
+                if !has_after_model_hook(&owned.runtime, owned.bridge_enabled) {
+                    return Ok(AfterStepOutcome::Accept);
+                }
+                let context = AfterModelStepContext {
+                    session_id: owned.runtime.session_id().clone(),
+                    model_turn: owned.model_turn,
+                    max_model_turns: owned.max_model_turns,
+                    assistant_text: assistant_text.clone(),
+                    pending_tool_names: pending_tool_names_for_outcome(outcome),
+                    is_final_turn: matches!(outcome, StepOutcome::Completed),
+                    session_usage: owned.runtime.usage().await,
+                };
+                let (runtime, token) = (owned.runtime.clone(), owned.token.clone());
+                let decision = {
+                    let mut bridge = owned.bridge();
+                    evaluate_after_model_step(&runtime, context, &token, bridge.as_mut()).await
+                };
+                let decision = match decision {
+                    Ok(decision) => decision,
+                    Err(RuntimeError::HookCancelled { .. }) => {
+                        let settled_events = owned
+                            .settle_hook_stop("cancelled during after_model_step hook")
+                            .await?;
+                        return Ok(AfterStepOutcome::Finish {
+                            settled_events,
+                            status: AgentLoopStatus::Cancelled {
+                                diagnostic: agent_loop_cancelled_diagnostic(),
+                            },
+                            final_output: None,
+                        });
+                    }
+                    Err(source) => {
+                        let _ = owned
+                            .settle_hook_stop("failed during after_model_step hook")
+                            .await;
+                        return Err(source);
+                    }
+                };
+                match decision {
+                    AfterModelDecision::Accept => Ok(AfterStepOutcome::Accept),
+                    AfterModelDecision::ContinueWithInput { text } => {
+                        let settled_events = owned
+                            .settle_hook_stop("skipped by after_model_step hook continuation")
+                            .await?;
+                        Ok(AfterStepOutcome::ContinueWithInput {
+                            settled_events,
+                            input: StepInput::loop_control_text(&text)?,
+                        })
+                    }
+                    AfterModelDecision::StopTurn {
+                        reason,
+                        final_output,
+                    } => {
+                        let settled_events = owned.settle_hook_stop(&reason).await?;
+                        Ok(AfterStepOutcome::Finish {
+                            settled_events,
+                            status: AgentLoopStatus::StoppedByHook {
+                                hook_point: HookPoint::AfterModelStep,
+                                reason,
+                            },
+                            final_output: final_output.or_else(|| assistant_text.clone()),
+                        })
+                    }
+                }
+            }
+            .await;
+            (res, owned)
+        },
+    )
     .await?;
-    actor.hook_bridge = Some(bridge_state);
+    Ok(result?)
+}
 
-    match result? {
-        AfterStepHookAction::Accept => Ok(AfterStepOutcome::Accept),
-        AfterStepHookAction::ContinueWithInput {
-            settled_events,
-            input,
-        } => Ok(AfterStepOutcome::ContinueWithInput {
-            settled_events,
-            input,
-        }),
-        AfterStepHookAction::Finish {
-            settled_events,
-            status,
-            final_output,
-        } => Ok(AfterStepOutcome::Finish {
-            settled_events,
-            status,
-            final_output,
-        }),
+pub(crate) enum PreWaveResult {
+    Proceed(Vec<PendingToolCall>),
+    Finish(ToolWaveStatus),
+}
+
+pub(crate) async fn settle_cancelled_wave(
+    actor: &mut AgentActor,
+    diagnostic: ErrorInfo,
+) -> Result<ToolWaveStatus, AgentError> {
+    actor
+        .settle_all_pending_tool_calls(actor.stop_settlement_kind())
+        .await?;
+    if actor.has_stop_signal() {
+        return Ok(ToolWaveStatus::Continue);
     }
+    Ok(ToolWaveStatus::Finish {
+        status: AgentLoopStatus::Cancelled { diagnostic },
+        final_output: None,
+    })
+}
+
+pub(crate) async fn handle_tool_hook_error(
+    actor: &mut AgentActor,
+    source: RuntimeError,
+    abandon_reason: &str,
+) -> Result<ToolWaveStatus, AgentError> {
+    if matches!(source, RuntimeError::HookCancelled { .. }) {
+        return settle_cancelled_wave(actor, agent_loop_cancelled_diagnostic()).await;
+    }
+    let _ = actor
+        .settle_all_pending_tool_calls(PendingSettlementKind::Abandoned(abandon_reason))
+        .await;
+    Err(AgentError::Runtime { source })
+}
+
+pub(crate) async fn finish_stopped_by_tool_hook(
+    actor: &mut AgentActor,
+    hook_point: HookPoint,
+    reason: String,
+    final_output: Option<String>,
+) -> Result<ToolWaveStatus, AgentError> {
+    actor
+        .settle_all_pending_tool_calls(PendingSettlementKind::Abandoned(&reason))
+        .await?;
+    Ok(ToolWaveStatus::Finish {
+        status: AgentLoopStatus::StoppedByHook { hook_point, reason },
+        final_output,
+    })
+}
+
+pub(crate) async fn run_pre_tool_hooks(
+    actor: &mut AgentActor,
+    calls: Vec<PendingToolCall>,
+    is_bridge_tool: bool,
+    clock: &mut ActiveBudgetClock,
+) -> Result<PreWaveResult, AgentError> {
+    if let Some(diagnostic) = fail_closed_tool_hook_violation(
+        &actor.runtime,
+        actor.config.capabilities.bridge_policy,
+        HookPoint::BeforeToolCall,
+        &calls,
+    ) {
+        actor
+            .settle_all_pending_tool_calls(PendingSettlementKind::Abandoned(diagnostic.message()))
+            .await?;
+        return Ok(PreWaveResult::Finish(ToolWaveStatus::Finish {
+            status: AgentLoopStatus::Failed { diagnostic },
+            final_output: None,
+        }));
+    }
+
+    let model_turn = actor.model_turns_run;
+    let phase_token = actor.loop_token.child_token();
+    let outcome = drive_bridged_hook(
+        actor,
+        &phase_token,
+        model_turn,
+        clock,
+        |mut owned| async move {
+            let res = {
+                let (wave, mut bridge) = owned.wave_and_bridge();
+                run_pre_tool_wave_hooks(&wave, calls, is_bridge_tool, bridge.as_mut()).await
+            };
+            (res, owned)
+        },
+    )
+    .await?;
+
+    match outcome {
+        Ok(PreToolWaveOutcome::Proceed {
+            pre_events,
+            allowed_calls,
+        }) => {
+            actor.send_journal_events(pre_events).await?;
+            Ok(PreWaveResult::Proceed(allowed_calls))
+        }
+        Ok(PreToolWaveOutcome::StoppedByHook {
+            pre_events,
+            reason,
+            final_output,
+        }) => {
+            actor.send_journal_events(pre_events).await?;
+            Ok(PreWaveResult::Finish(
+                finish_stopped_by_tool_hook(actor, HookPoint::BeforeToolCall, reason, final_output)
+                    .await?,
+            ))
+        }
+        Err(source) => Ok(PreWaveResult::Finish(
+            handle_tool_hook_error(actor, source, "aborted after before_tool_call hook failure")
+                .await?,
+        )),
+    }
+}
+
+pub(crate) async fn run_post_runtime_hooks(
+    actor: &mut AgentActor,
+    calls: &[PendingToolCall],
+    events: Vec<RuntimeJournalEvent>,
+    clock: &mut ActiveBudgetClock,
+) -> Result<Option<ToolWaveStatus>, AgentError> {
+    let model_turn = actor.model_turns_run;
+    let phase_token = actor.loop_token.child_token();
+    let events_ref = &events;
+    let outcome = drive_bridged_hook(
+        actor,
+        &phase_token,
+        model_turn,
+        clock,
+        |mut owned| async move {
+            let res = {
+                let (wave, mut bridge) = owned.wave_and_bridge();
+                run_post_runtime_tool_hooks(&wave, calls, events_ref, bridge.as_mut()).await
+            };
+            (res, owned)
+        },
+    )
+    .await?;
+
+    actor.send_journal_events_best_effort(events).await;
+    match outcome {
+        Ok(PostRuntimeToolOutcome::Continue) => Ok(None),
+        Ok(PostRuntimeToolOutcome::StoppedByHook {
+            reason,
+            final_output,
+        }) => Ok(Some(
+            finish_stopped_by_tool_hook(actor, HookPoint::AfterToolCall, reason, final_output)
+                .await?,
+        )),
+        Err(source) => Ok(Some(
+            handle_tool_hook_error(actor, source, "aborted after after_tool_call hook failure")
+                .await?,
+        )),
+    }
+}
+
+pub(crate) async fn run_post_bridge_hooks(
+    actor: &mut AgentActor,
+    calls: &[PendingToolCall],
+    outcomes: Vec<(ToolCallId, crate::ToolExecutionOutcome)>,
+    clock: &mut ActiveBudgetClock,
+) -> Result<Result<PostBridgeWaveOutcome, RuntimeError>, AgentError> {
+    let model_turn = actor.model_turns_run;
+    let phase_token = actor.loop_token.child_token();
+    drive_bridged_hook(
+        actor,
+        &phase_token,
+        model_turn,
+        clock,
+        |mut owned| async move {
+            let res = {
+                let (wave, mut bridge) = owned.wave_and_bridge();
+                run_post_bridge_tool_hooks(
+                    wave.runtime,
+                    calls,
+                    outcomes,
+                    wave.model_turn,
+                    wave.token,
+                    bridge.as_mut(),
+                )
+                .await
+            };
+            (res, owned)
+        },
+    )
+    .await
 }

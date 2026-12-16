@@ -3,7 +3,6 @@
 use super::{
     AgentConfig, AgentError, AgentLoopBlockedReason, AgentLoopStatus, AgentRunMessage,
     AgentTurnResult, InterruptReason, TurnBudget,
-    actor_helpers::PendingSettlementKind,
     clock::{ActiveBudgetClock, BudgetTrip},
     commands::{AgentCommand, CommandAction, CommandMode},
     helpers::{
@@ -11,6 +10,8 @@ use super::{
         take_subagent_notification_input,
     },
     hooks::{ActiveHandoffs, AfterStepOutcome, HookBridgeState, run_after_model_hook},
+    outcome::PhaseControl,
+    output::PendingSettlementKind,
     queue::AgentInputQueue,
     step::{ModelPhaseOutcome, run_model_step_phase},
 };
@@ -38,6 +39,61 @@ pub(crate) enum IdleMode {
 pub(crate) struct InterruptRequest {
     pub(crate) reason: InterruptReason,
     pub(crate) redirect: Option<UserMessageInput>,
+}
+
+pub(crate) enum BackgroundEvent {
+    Command(AgentCommand),
+    SubagentEvent(Result<RuntimeJournalEvent, broadcast::error::RecvError>),
+}
+
+/// Disjointly borrowable background channels (commands + subagent events) polled while running.
+pub(crate) struct ActorBackground {
+    pub(crate) command_receiver: mpsc::Receiver<AgentCommand>,
+    pub(crate) subagent_event_receiver: broadcast::Receiver<RuntimeJournalEvent>,
+    commands_open: bool,
+    subagent_events_open: bool,
+}
+
+impl ActorBackground {
+    fn new(
+        command_receiver: mpsc::Receiver<AgentCommand>,
+        subagent_event_receiver: broadcast::Receiver<RuntimeJournalEvent>,
+    ) -> Self {
+        Self {
+            command_receiver,
+            subagent_event_receiver,
+            commands_open: true,
+            subagent_events_open: true,
+        }
+    }
+
+    pub(crate) fn is_open(&self) -> bool {
+        self.commands_open || self.subagent_events_open
+    }
+
+    /// Cancel-safe biased wait giving live commands priority over subagent events.
+    pub(crate) async fn next_running(&mut self) -> Option<BackgroundEvent> {
+        loop {
+            if !self.is_open() {
+                return None;
+            }
+            tokio::select! {
+                biased;
+                command = self.command_receiver.recv(), if self.commands_open => {
+                    match command {
+                        Some(command) => return Some(BackgroundEvent::Command(command)),
+                        None => self.commands_open = false,
+                    }
+                }
+                event = self.subagent_event_receiver.recv(), if self.subagent_events_open => {
+                    if matches!(event, Err(broadcast::error::RecvError::Closed)) {
+                        self.subagent_events_open = false;
+                    }
+                    return Some(BackgroundEvent::SubagentEvent(event));
+                }
+            }
+        }
+    }
 }
 
 pub(crate) struct AgentActorInput {
@@ -68,8 +124,7 @@ pub(crate) struct AgentActor {
     pub(crate) is_session_mode: bool,
     pub(crate) in_active_turn: bool,
     pub(crate) queue: AgentInputQueue,
-    pub(crate) command_receiver: mpsc::Receiver<AgentCommand>,
-    pub(crate) subagent_event_receiver: broadcast::Receiver<RuntimeJournalEvent>,
+    pub(crate) background: ActorBackground,
     pub(crate) subagent_completion_notify: Option<Arc<Notify>>,
     pub(crate) message_sender: mpsc::Sender<AgentRunMessage>,
     pub(crate) rate_sender: watch::Sender<Option<RuntimeEvent>>,
@@ -111,8 +166,7 @@ impl AgentActor {
             is_session_mode: input.is_session_mode,
             in_active_turn: false,
             queue: AgentInputQueue::default(),
-            command_receiver: input.command_receiver,
-            subagent_event_receiver: input.subagent_event_receiver,
+            background: ActorBackground::new(input.command_receiver, input.subagent_event_receiver),
             subagent_completion_notify: input.subagent_completion_notify,
             message_sender: input.message_sender,
             rate_sender: input.rate_sender,
@@ -139,6 +193,23 @@ impl AgentActor {
             structured_output_retries: 0,
             retained_events: Vec::new(),
             deferred_user_input: None,
+        }
+    }
+
+    pub(crate) async fn handle_background_running(
+        &mut self,
+        event: BackgroundEvent,
+    ) -> Result<(), AgentError> {
+        match event {
+            BackgroundEvent::Command(command) => {
+                let _ = self.handle_command(command, CommandMode::Running).await?;
+                Ok(())
+            }
+            BackgroundEvent::SubagentEvent(event) => {
+                let open = self.forward_subagent_event(event).await?;
+                self.background.subagent_events_open = open;
+                Ok(())
+            }
         }
     }
 
@@ -171,7 +242,7 @@ impl AgentActor {
         if !matches!(turn_result.status(), AgentLoopStatus::Completed)
             && !self.loop_token.is_cancelled()
             && !self.close_requested
-            && self.queue.pause_on_interrupt()
+            && self.queue.set_paused(true)
         {
             self.send_queue_changed().await?;
         }
@@ -183,7 +254,6 @@ impl AgentActor {
 
     async fn run_session_loop(&mut self) -> Result<(), AgentError> {
         self.send_waiting_if_open().await?;
-        let mut subagent_events_open = true;
         while !self.loop_token.is_cancelled() && !self.close_requested {
             self.drain_stale_handoff_commands();
             if self.queue.can_auto_dispatch()
@@ -205,11 +275,12 @@ impl AgentActor {
                 continue;
             }
 
+            let subagent_events_open = self.background.subagent_events_open;
             let command = tokio::select! {
                 _ = self.loop_token.cancelled() => break,
-                command = self.command_receiver.recv() => command,
-                subagent_event = self.subagent_event_receiver.recv(), if subagent_events_open => {
-                    subagent_events_open = self.forward_subagent_event(subagent_event).await?;
+                command = self.background.command_receiver.recv() => command,
+                subagent_event = self.background.subagent_event_receiver.recv(), if subagent_events_open => {
+                    self.background.subagent_events_open = self.forward_subagent_event(subagent_event).await?;
                     continue;
                 }
                 () = wait_notified_opt(&mut subagent_notified), if subagent_notified.is_some() => {
@@ -256,39 +327,33 @@ impl AgentActor {
         );
         let result = Box::pin(self.run_turn_loop_inner(initial_input, budget)).await;
         self.in_active_turn = false;
-        match &result {
+        let (status, model_turns_run, diagnostic_code) = match &result {
             Ok(turn_result) => {
-                let (status, diagnostic_code) = match turn_result.status() {
+                let (status, code) = match turn_result.status() {
                     AgentLoopStatus::Completed => ("completed", ""),
                     AgentLoopStatus::Blocked { .. } => ("blocked", ""),
                     AgentLoopStatus::Cancelled { diagnostic } => ("cancelled", diagnostic.code()),
                     AgentLoopStatus::Failed { diagnostic } => ("failed", diagnostic.code()),
                     AgentLoopStatus::StoppedByHook { .. } => ("stopped_by_hook", ""),
                 };
-                tracing::info!(
-                    event = "runtime.loop.finish",
-                    session_id = self.runtime.session_id().as_str(),
-                    status,
-                    model_turns_run = turn_result.model_turns_run(),
-                    diagnostic_code,
-                    "runtime loop finish"
-                );
+                (status, turn_result.model_turns_run(), code)
             }
             Err(error) => {
-                let diagnostic_code = match error {
+                let code = match error {
                     AgentError::Runtime { source } => source.diagnostic_code(),
                     _ => "",
                 };
-                tracing::info!(
-                    event = "runtime.loop.finish",
-                    session_id = self.runtime.session_id().as_str(),
-                    status = "error",
-                    model_turns_run = self.model_turns_run,
-                    diagnostic_code,
-                    "runtime loop finish"
-                );
+                ("error", self.model_turns_run, code)
             }
-        }
+        };
+        tracing::info!(
+            event = "runtime.loop.finish",
+            session_id = self.runtime.session_id().as_str(),
+            status,
+            model_turns_run,
+            diagnostic_code,
+            "runtime loop finish"
+        );
         if result.is_err() {
             if let Some(token) = self.phase_token.take() {
                 token.cancel();
@@ -326,13 +391,21 @@ impl AgentActor {
             next_input = Some(notif);
         }
 
+        macro_rules! apply_phase_control {
+            ($expr:expr) => {
+                match $expr {
+                    PhaseControl::Proceed => {}
+                    PhaseControl::NextStep(step) => {
+                        next_input = Some(step);
+                        continue;
+                    }
+                    PhaseControl::Finish(result) => return Ok(*result),
+                }
+            };
+        }
+
         while let Some(input) = next_input.take() {
-            if let Some(early) = self.check_pre_step_stop(&mut next_input).await? {
-                return Ok(early);
-            }
-            if next_input.is_some() {
-                continue;
-            }
+            apply_phase_control!(self.check_pre_step_stop().await?);
 
             let step_events = match Box::pin(run_model_step_phase(self, input, &mut clock)).await? {
                 ModelPhaseOutcome::StepEvents(events) => events,
@@ -341,20 +414,14 @@ impl AgentActor {
                     final_output,
                 } => return Ok(self.finish_turn(status, final_output, None).await),
             };
-            if let Some(early) = self.resolve_post_phase_stop(&mut next_input).await? {
-                return Ok(early);
-            }
-            if next_input.is_some() {
-                continue;
-            }
+            apply_phase_control!(self.resolve_post_phase_stop().await?);
             if let Some(reason) = self.token_budget_overrun(false).await {
-                self.settle_all_pending_tool_calls(PendingSettlementKind::Abandoned(
-                    "agent turn exceeded token budget before tool call resolved",
-                ))
-                .await?;
-                return Ok(self
-                    .finish_turn(AgentLoopStatus::Blocked { reason }, None, None)
-                    .await);
+                return self
+                    .block_after_settling(
+                        "agent turn exceeded token budget before tool call resolved",
+                        reason,
+                    )
+                    .await;
             }
 
             let outcome = classify_step_events(&step_events, self.resolved_final_output.as_ref());
@@ -369,12 +436,7 @@ impl AgentActor {
             .await?
             {
                 AfterStepOutcome::Accept => {
-                    if let Some(early) = self.resolve_post_phase_stop(&mut next_input).await? {
-                        return Ok(early);
-                    }
-                    if next_input.is_some() {
-                        continue;
-                    }
+                    apply_phase_control!(self.resolve_post_phase_stop().await?);
                 }
                 AfterStepOutcome::ContinueWithInput {
                     settled_events,
@@ -391,37 +453,19 @@ impl AgentActor {
                 } => {
                     self.send_journal_events(settled_events).await?;
                     if self.has_stop_signal() {
-                        if let Some(early) = self.resolve_post_phase_stop(&mut next_input).await? {
-                            return Ok(early);
-                        }
-                        if next_input.is_some() {
-                            continue;
-                        }
+                        apply_phase_control!(self.resolve_post_phase_stop().await?);
                     }
                     return Ok(self.finish_turn(status, final_output, None).await);
                 }
             }
 
-            if let Some(result) = Box::pin(self.handle_step_outcome(
-                outcome,
-                assistant_text,
-                &mut clock,
-                &mut next_input,
-            ))
-            .await?
-            {
-                return Ok(result);
-            }
+            apply_phase_control!(
+                Box::pin(self.handle_step_outcome(outcome, assistant_text, &mut clock)).await?
+            );
         }
 
         Ok(self
-            .finish_turn(
-                AgentLoopStatus::Blocked {
-                    reason: AgentLoopBlockedReason::StepEndedWithoutTerminalEvent,
-                },
-                None,
-                None,
-            )
+            .finish_blocked(AgentLoopBlockedReason::StepEndedWithoutTerminalEvent)
             .await)
     }
 }
@@ -429,6 +473,6 @@ impl AgentActor {
 async fn wait_notified_opt(fut: &mut Option<Pin<Box<Notified<'_>>>>) {
     match fut.as_mut() {
         Some(fut) => fut.as_mut().await,
-        None => std::future::pending::<()>().await,
+        None => std::future::pending().await,
     }
 }
