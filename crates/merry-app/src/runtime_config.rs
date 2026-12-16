@@ -309,7 +309,7 @@ mod tests {
 
         let paths = XdgPaths::from_parts(PathBuf::from("/home/alice"), None, None);
         let config = MerryConfig::load_optional_from_text(
-            Some("[permissions]\nssh_agent = true\ngpg_agent = true\ndbus = true\n"),
+            Some("[permissions]\nssh_agent = \"allow\"\ngpg_agent = \"allow\"\ndbus = \"allow\"\n"),
             &paths,
         )
         .unwrap()
@@ -326,10 +326,12 @@ mod tests {
             ]
         );
 
-        let unconfigured =
-            MerryConfig::load_optional_from_text(Some("[permissions]\nnetwork = true\n"), &paths)
-                .unwrap()
-                .unwrap();
+        let unconfigured = MerryConfig::load_optional_from_text(
+            Some("[permissions]\nnetwork = \"ask\"\n"),
+            &paths,
+        )
+        .unwrap()
+        .unwrap();
         let options = action_process_backend_options(Some(&unconfigured), &[]).unwrap();
         assert!(
             options.host_integrations().is_empty(),

@@ -1,16 +1,12 @@
-use super::{ConfigError, secret_file};
+use super::ConfigError;
 use merry::paths::{
     HostPathPolicy, platform_cache_base, platform_config_base, platform_data_base,
     platform_state_base, strip_home_tilde_prefix, user_home_dir,
 };
 use std::{
-    env, fs,
-    io::{self, Write as _},
+    env,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
 };
-
-static LEGACY_COPY_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct XdgPaths {
@@ -164,10 +160,6 @@ impl XdgPaths {
         self.settings_dir().join("workspace-permissions.json")
     }
 
-    pub(crate) fn workspace_trust_file(&self) -> PathBuf {
-        self.settings_dir().join("workspace-trust.json")
-    }
-
     pub fn managed_config_dir(&self) -> PathBuf {
         self.data_dir.join("providers")
     }
@@ -184,12 +176,6 @@ impl XdgPaths {
                 self.settings_dir(),
             ])
             .with_product_writable_config([default_skills])
-    }
-
-    /// Previous location of the managed provider registry before it moved out
-    /// of writable `$XDG_CONFIG_HOME/merry`.
-    pub(super) fn legacy_managed_config_dir(&self) -> PathBuf {
-        self.config_dir.join("managed")
     }
 
     pub fn managed_providers_file(&self) -> PathBuf {
@@ -223,132 +209,6 @@ impl XdgPaths {
     pub fn update_check_file(&self) -> PathBuf {
         self.cache_dir.join("update-check.json")
     }
-
-    /// Idempotently copies legacy settings files from `$XDG_STATE_HOME/merry`
-    /// into `$XDG_DATA_HOME/merry/settings` without modifying or deleting the
-    /// source files and without overwriting existing targets.
-    ///
-    /// TODO: Remove legacy `$XDG_STATE_HOME/merry` settings copy once pre-#114
-    /// installations are no longer supported (Refs: #114).
-    pub(super) fn copy_legacy_settings_if_missing(&self) -> Result<(), ConfigError> {
-        for (legacy, target, private) in [
-            (
-                self.state_dir.join("tui-preferences.toml"),
-                self.tui_preferences_file(),
-                false,
-            ),
-            (
-                self.state_dir.join("workspace-trust.json"),
-                self.workspace_trust_file(),
-                true,
-            ),
-            (
-                self.state_dir.join("workspace-permissions.json"),
-                self.workspace_permissions_file(),
-                true,
-            ),
-        ] {
-            copy_legacy_file_no_clobber(&legacy, &target, private)?;
-        }
-        Ok(())
-    }
-}
-
-fn copy_legacy_file_no_clobber(
-    legacy: &Path,
-    target: &Path,
-    private: bool,
-) -> Result<(), ConfigError> {
-    if legacy == target {
-        return Ok(());
-    }
-    match fs::symlink_metadata(legacy) {
-        Ok(meta) if meta.file_type().is_file() => {}
-        Ok(_) => return Ok(()),
-        Err(err) if is_missing(&err) => return Ok(()),
-        Err(source) => {
-            return Err(ConfigError::Read {
-                path: legacy.to_path_buf(),
-                source,
-            });
-        }
-    }
-    match fs::symlink_metadata(target) {
-        Ok(_) => return Ok(()),
-        Err(err) if is_missing(&err) => {}
-        Err(source) => {
-            return Err(ConfigError::Read {
-                path: target.to_path_buf(),
-                source,
-            });
-        }
-    }
-    let bytes = match fs::read(legacy) {
-        Ok(bytes) => bytes,
-        Err(err) if is_missing(&err) => return Ok(()),
-        Err(source) => {
-            return Err(ConfigError::Read {
-                path: legacy.to_path_buf(),
-                source,
-            });
-        }
-    };
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent).map_err(|err| {
-            ConfigError::Invalid(format!("failed to create {}: {err}", parent.display()))
-        })?;
-    }
-    write_file_no_clobber(target, &bytes, private).map_err(|err| {
-        ConfigError::Invalid(format!(
-            "failed to copy legacy settings file {} to {}: {err}",
-            legacy.display(),
-            target.display()
-        ))
-    })
-}
-
-fn write_file_no_clobber(target: &Path, bytes: &[u8], private: bool) -> io::Result<()> {
-    let parent = target
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "target path has no parent"))?;
-    let name = target
-        .file_name()
-        .and_then(|v| v.to_str())
-        .unwrap_or("settings");
-    let seq = LEGACY_COPY_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let temp = parent.join(format!(".{name}.copy-{}-{seq}.tmp", std::process::id()));
-    if private {
-        secret_file::write_new_private_file_sync(&temp, bytes)?;
-    } else {
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o644);
-        }
-        let mut file = options.open(&temp)?;
-        let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
-        drop(file);
-        if let Err(err) = write_result {
-            let _ = fs::remove_file(&temp);
-            return Err(err);
-        }
-    }
-    let link_result = fs::hard_link(&temp, target);
-    let _ = fs::remove_file(&temp);
-    match link_result {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-        Err(err) => Err(err),
-    }
-}
-
-fn is_missing(err: &io::Error) -> bool {
-    matches!(
-        err.kind(),
-        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-    )
 }
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -391,24 +251,6 @@ pub(super) fn resolve_config_relative_path(
     } else {
         Ok(config_dir.join(path))
     }
-}
-
-/// Resolves a provider `api_key_file` relative to `$XDG_DATA_HOME/merry/providers`.
-///
-/// Compatibility shim for registries relocated from `$XDG_CONFIG_HOME/merry/managed`,
-/// whose `providers.toml` stored `managed/secrets/<file>` relative to `config_dir`.
-/// TODO: Remove the `managed/secrets/` prefix compatibility once pre-relocation
-/// managed registries are no longer supported.
-pub(super) fn resolve_provider_api_key_file_path(
-    value: &str,
-    providers_dir: &Path,
-    home: &Path,
-) -> Result<PathBuf, ConfigError> {
-    let normalized = value
-        .strip_prefix("managed/")
-        .filter(|rest| rest.starts_with("secrets/"))
-        .unwrap_or(value);
-    resolve_config_relative_path(normalized, providers_dir, home)
 }
 
 pub(super) fn resolve_path_access_rule_path(

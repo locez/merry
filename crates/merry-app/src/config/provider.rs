@@ -1,6 +1,6 @@
 use super::{
     ConfigError, MerryConfig, default_true, managed_provider::ProviderAlias,
-    resolve_provider_api_key_file_path,
+    resolve_config_relative_path,
 };
 use merry::providers::{
     AnthropicProviderConfig, AnthropicSpeed, MAX_EXTRA_BODY_DEPTH, ModelName, ModelRetryPolicy,
@@ -301,7 +301,7 @@ fn resolve_api_key_file_path(
             "managed provider {alias:?} is missing api_key_file"
         ))
     })?;
-    resolve_provider_api_key_file_path(path, providers_dir, home)
+    resolve_config_relative_path(path, providers_dir, home)
 }
 
 /// Parses one reasoning-effort config value under its own config path.

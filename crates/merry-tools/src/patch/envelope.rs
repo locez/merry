@@ -3,9 +3,7 @@
 //! These types are the single definition of that payload: the tool serializes
 //! them and presentation consumers deserialize them, so a field cannot drift
 //! between the writer and a reader in another crate. The model receives a
-//! separate operation summary. Fields added after the first
-//! release stay optional with `serde(default)` so a resumed session can still
-//! read an envelope recorded by an older build.
+//! separate operation summary.
 
 use serde::{Deserialize, Serialize};
 
@@ -21,7 +19,7 @@ impl WorkspacePatchSuccess {
     pub(crate) fn model_text(&self) -> String {
         let mut text = "Applied patch:".to_owned();
         for change in &self.changes {
-            let operation = match change.operation() {
+            let operation = match change.op {
                 WorkspacePatchOperationKind::Add => "added",
                 WorkspacePatchOperationKind::Update => "updated",
                 WorkspacePatchOperationKind::Delete => "deleted",
@@ -44,16 +42,11 @@ impl WorkspacePatchSuccess {
 pub struct WorkspacePatchSuccessChange {
     /// Workspace-relative path using `/` separators.
     pub path: String,
-    /// File operation, absent in envelopes recorded before it was reported,
-    /// which only ever described updates.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub op: Option<WorkspacePatchOperationKind>,
+    /// File operation that produced this change.
+    pub op: WorkspacePatchOperationKind,
     pub hunks: usize,
-    /// Line counts, absent in envelopes recorded before line counts existed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lines_before: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lines_after: Option<usize>,
+    pub lines_before: usize,
+    pub lines_after: usize,
     pub bytes_before: usize,
     pub bytes_after: usize,
     /// Context-only hunks that were dropped from this file's update sections.
@@ -62,17 +55,6 @@ pub struct WorkspacePatchSuccessChange {
     /// Hunk lines of the change, empty for an add or delete.
     #[serde(default)]
     pub lines: Vec<WorkspacePatchSuccessLine>,
-}
-
-impl WorkspacePatchSuccessChange {
-    /// Resolves the file operation.
-    ///
-    /// An envelope recorded before the operation was reported only ever
-    /// described updates, so an absent operation is an update.
-    #[must_use]
-    pub fn operation(&self) -> WorkspacePatchOperationKind {
-        self.op.unwrap_or(WorkspacePatchOperationKind::Update)
-    }
 }
 
 /// File operation that produced a successful change entry.
@@ -139,10 +121,10 @@ mod tests {
             tool: "apply_patch".to_owned(),
             changes: vec![WorkspacePatchSuccessChange {
                 path: "dir/note.txt".to_owned(),
-                op: Some(WorkspacePatchOperationKind::Update),
+                op: WorkspacePatchOperationKind::Update,
                 hunks: 1,
-                lines_before: Some(3),
-                lines_after: Some(3),
+                lines_before: 3,
+                lines_after: 3,
                 bytes_before: 22,
                 bytes_after: 24,
                 ignored_context_hunks: 2,
@@ -160,32 +142,26 @@ mod tests {
             serde_json::from_str(&json).expect("serialized envelope should deserialize");
 
         assert_eq!(restored, envelope);
-        assert_eq!(
-            restored.changes[0].operation(),
-            WorkspacePatchOperationKind::Update
-        );
+        assert_eq!(restored.changes[0].op, WorkspacePatchOperationKind::Update);
     }
 
     #[test]
-    fn success_envelope_reads_a_legacy_entry_as_an_update() {
-        // Shape recorded before the operation and line counts were reported.
-        let json = r#"{"ok":true,"tool":"apply_patch","changes":[
-            {"path":"hello.txt","hunks":1,"bytes_before":0,"bytes_after":12}
-        ]}"#;
-
-        let restored: WorkspacePatchSuccess =
-            serde_json::from_str(json).expect("legacy envelope should deserialize");
-
-        let change = &restored.changes[0];
-        assert_eq!(change.operation(), WorkspacePatchOperationKind::Update);
-        assert_eq!(change.lines_before, None);
-        assert_eq!(change.lines_after, None);
-        assert!(change.lines.is_empty());
+    fn success_envelope_requires_op_and_line_counts() {
+        for missing in [
+            r#"{"ok":true,"tool":"apply_patch","changes":[{"path":"hello.txt","hunks":1,"lines_before":0,"lines_after":1,"bytes_before":0,"bytes_after":12}]}"#,
+            r#"{"ok":true,"tool":"apply_patch","changes":[{"path":"hello.txt","op":"update","hunks":1,"lines_after":1,"bytes_before":0,"bytes_after":12}]}"#,
+            r#"{"ok":true,"tool":"apply_patch","changes":[{"path":"hello.txt","op":"update","hunks":1,"lines_before":0,"bytes_before":0,"bytes_after":12}]}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<WorkspacePatchSuccess>(missing).is_err(),
+                "missing required field must be rejected: {missing}"
+            );
+        }
     }
 
     #[test]
     fn success_envelope_keeps_an_unknown_line_kind_readable() {
-        let json = r#"{"ok":true,"tool":"apply_patch","changes":[{"path":"note.txt","hunks":1,"bytes_before":1,"bytes_after":2,
+        let json = r#"{"ok":true,"tool":"apply_patch","changes":[{"path":"note.txt","op":"update","hunks":1,"lines_before":1,"lines_after":1,"bytes_before":1,"bytes_after":2,
             "lines":[{"kind":"something-new","text":"line"}]}]}"#;
 
         let restored: WorkspacePatchSuccess =
@@ -199,15 +175,12 @@ mod tests {
 
     #[test]
     fn success_envelope_keeps_an_unknown_operation_readable() {
-        let json = r#"{"ok":true,"tool":"apply_patch","changes":[{"path":"note.txt","op":"something-new","hunks":1,"bytes_before":1,"bytes_after":2}]}"#;
+        let json = r#"{"ok":true,"tool":"apply_patch","changes":[{"path":"note.txt","op":"something-new","hunks":1,"lines_before":1,"lines_after":1,"bytes_before":1,"bytes_after":2}]}"#;
 
         let restored: WorkspacePatchSuccess =
             serde_json::from_str(json).expect("future operations should not fail the result");
 
-        assert_eq!(
-            restored.changes[0].operation(),
-            WorkspacePatchOperationKind::Unknown
-        );
+        assert_eq!(restored.changes[0].op, WorkspacePatchOperationKind::Unknown);
     }
 
     #[test]
@@ -217,10 +190,10 @@ mod tests {
             tool: "apply_patch".to_owned(),
             changes: vec![WorkspacePatchSuccessChange {
                 path: "gone.txt".to_owned(),
-                op: Some(WorkspacePatchOperationKind::Delete),
+                op: WorkspacePatchOperationKind::Delete,
                 hunks: 0,
-                lines_before: Some(4),
-                lines_after: Some(0),
+                lines_before: 4,
+                lines_after: 0,
                 bytes_before: 30,
                 bytes_after: 0,
                 ignored_context_hunks: 0,

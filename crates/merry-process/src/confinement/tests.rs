@@ -17,7 +17,7 @@ fn exclusion_inside_a_grant_fails_closed() {
     )
     .expect_err("deny inside a grant");
     let message = error.to_string();
-    assert!(message.contains("deny_paths"), "{message}");
+    assert!(message.contains("denied path"), "{message}");
     assert!(message.contains("/workspace/secret"), "{message}");
     assert!(message.contains("writable workspace"), "{message}");
 }

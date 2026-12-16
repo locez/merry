@@ -56,15 +56,15 @@ test("decodes the canonical Rust trajectory fixture", () => {
   assert.equal(events[3].latest_sequence, 43n);
 });
 
-test("accepts legacy safe numeric counters and normalizes them to bigint", () => {
-  const snapshot = decodeSnapshot({
-    ...fixture.snapshot,
-    revision: 1,
-    latest_sequence: 43,
-  });
-
-  assert.equal(snapshot.revision, 1n);
-  assert.equal(snapshot.latest_sequence, 43n);
+test("rejects legacy numeric counters", () => {
+  assert.throws(
+    () => decodeSnapshot({ ...fixture.snapshot, revision: 1 }),
+    /revision must be a non-negative integer string/,
+  );
+  assert.throws(
+    () => decodeSnapshot({ ...fixture.snapshot, latest_sequence: 43 }),
+    /latest_sequence must be a non-negative integer string/,
+  );
 });
 
 test("defaults serde-compatible optional fields and accepts boolean tool schemas", () => {

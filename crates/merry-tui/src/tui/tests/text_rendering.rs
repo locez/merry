@@ -68,8 +68,8 @@ fn renderer_applies_configured_semantic_theme_colors() {
             added: 1,
             removed: 1,
             hunks: 1,
-            lines_before: Some(3),
-            lines_after: Some(3),
+            lines_before: 3,
+            lines_after: 3,
             bytes_before: 8,
             bytes_after: 6,
             lines: vec![

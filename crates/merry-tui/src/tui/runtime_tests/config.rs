@@ -6,11 +6,11 @@ fn load_provider_config(default_extra: &str, alt_extra: Option<&str>) -> MerryCo
         "[providers.default]\nprovider = \"compat\"\nmodel = \"gpt-test\"\n{default_extra}\n"
     );
     let mut managed_toml = String::from(
-        "version = 1\n\n[providers.compat]\ntype = \"openai-compatible\"\napi_key_file = \"managed/secrets/compat.key\"\n",
+        "version = 1\n\n[providers.compat]\ntype = \"openai-compatible\"\napi_key_file = \"secrets/compat.key\"\n",
     );
     if let Some(alt) = alt_extra {
         managed_toml.push_str(&format!(
-            "\n[providers.alt]\ntype = \"openai-compatible\"\ndefault_model = \"alt-model\"\napi_key_file = \"managed/secrets/alt.key\"\n{alt}\n"
+            "\n[providers.alt]\ntype = \"openai-compatible\"\ndefault_model = \"alt-model\"\napi_key_file = \"secrets/alt.key\"\n{alt}\n"
         ));
     }
     let paths = XdgPaths::from_parts(std::path::PathBuf::from("/home/alice"), None, None);

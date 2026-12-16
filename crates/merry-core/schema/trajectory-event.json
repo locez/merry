@@ -261,17 +261,13 @@
           "type": "integer",
           "format": "uint32",
           "minimum": 0
-        },
-        "truncated": {
-          "type": "boolean"
         }
       },
       "additionalProperties": false,
       "required": [
         "id",
         "sequence_order",
-        "content",
-        "truncated"
+        "content"
       ]
     },
     "TrajectoryPromptSnapshot": {
@@ -446,10 +442,6 @@
               "description": "Content retained for inspection.",
               "type": "string"
             },
-            "truncated": {
-              "description": "Legacy truncation marker retained for snapshot compatibility.",
-              "type": "boolean"
-            },
             "type": {
               "type": "string",
               "const": "message"
@@ -458,8 +450,7 @@
           "additionalProperties": false,
           "required": [
             "type",
-            "content",
-            "truncated"
+            "content"
           ]
         },
         {
@@ -504,11 +495,6 @@
           "description": "A tool call requested by the model.",
           "type": "string",
           "const": "tool_call"
-        },
-        {
-          "description": "A legacy standalone tool result retained for persisted snapshot compatibility.\n\nNew runtime projections attach tool output to the corresponding `ToolCall`\nrecord instead of emitting this kind separately.",
-          "type": "string",
-          "const": "tool_result"
         },
         {
           "description": "Context compaction or a compacted checkpoint.",
@@ -565,14 +551,6 @@
           "type": "boolean",
           "default": false,
           "x-merry-output-required": true
-        },
-        "history_truncated_before": {
-          "type": [
-            "string",
-            "null"
-          ],
-          "x-merry-output-required": true,
-          "x-merry-wire-type": "u64"
         },
         "latest_sequence": {
           "type": "string",

@@ -292,11 +292,11 @@ fn a_stdin_task_moves_permission_review_off_stdin() {
     );
 }
 
-/// Writes committed state for `session_id` and returns its `state.json` path.
+/// Writes committed state for `session_id` and returns its `journal.jsonl` path.
 fn save_existing_session_state(sessions_dir: &Path, session_id: &str, bytes: &[u8]) -> PathBuf {
     let session_dir = sessions_dir.join(session_id);
     std::fs::create_dir_all(&session_dir).expect("session dir should be created");
-    let state_path = session_dir.join("state.json");
+    let state_path = session_dir.join("journal.jsonl");
     std::fs::write(&state_path, bytes).expect("existing session state should be written");
     state_path
 }

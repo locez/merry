@@ -71,10 +71,10 @@ pub(super) fn execute_apply_patch_plan(
         );
         written_changes.push(WorkspacePatchSuccessChange {
             path: relative_display,
-            op: Some(operation),
+            op: operation,
             hunks: change.hunks,
-            lines_before: Some(lines_before),
-            lines_after: Some(lines_after),
+            lines_before,
+            lines_after,
             bytes_before: change.bytes_before,
             bytes_after: content_after.len(),
             ignored_context_hunks,

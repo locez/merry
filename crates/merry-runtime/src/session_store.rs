@@ -15,8 +15,6 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 const JOURNAL_FILE_NAME: &str = "journal.jsonl";
 
-const LEGACY_STATE_FILE_NAME: &str = "state.json";
-
 const SESSION_LOCK_FILE_NAME: &str = ".session.lock";
 
 const PLANS_DIR_NAME: &str = "plans";
@@ -445,7 +443,7 @@ impl FileSessionStore {
     /// worker thread; journals larger than the cap preview only the leading
     /// prefix so memory and CPU stay bounded. Returns `compatible = false` with
     /// empty messages when the session has no compatible journal (for example,
-    /// legacy `state.json` only or an unsupported format version) instead of
+    /// a missing journal or an unsupported format version) instead of
     /// failing the picker UI.
     pub async fn load_session_preview(
         &self,
@@ -541,22 +539,15 @@ impl FileSessionStore {
     ///
     /// Saving appends `journal.jsonl`, so a new run that reuses an id would
     /// mix its transcript into an existing session. Callers that start a
-    /// session check this first and refuse the id. A legacy `state.json` still
-    /// occupies the id; those sessions are not resumed.
+    /// session check this first and refuse the id.
     pub async fn contains_session(
         &self,
         session_id: &SessionId,
     ) -> Result<bool, SessionStoreError> {
-        for name in [JOURNAL_FILE_NAME, LEGACY_STATE_FILE_NAME] {
-            let path = self.session_dir(session_id).join(name);
-            if tokio::fs::try_exists(&path)
-                .await
-                .map_err(|source| io_error(path.clone(), source))?
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        let path = self.journal_path(session_id);
+        tokio::fs::try_exists(&path)
+            .await
+            .map_err(|source| io_error(path, source))
     }
 
     /// Returns the directory containing durable state and archive files for `session_id`.
@@ -779,19 +770,6 @@ impl FileSessionStore {
             .join(file_name);
         match tokio::fs::read_to_string(&path).await {
             Ok(content) => Ok(Some(content)),
-            Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(source) => Err(io_error(path, source)),
-        }
-    }
-
-    pub(crate) async fn read_legacy_bytes(
-        &self,
-        session_id: &SessionId,
-        file_name: &str,
-    ) -> Result<Option<Vec<u8>>, SessionStoreError> {
-        let path = self.session_dir(session_id).join(file_name);
-        match tokio::fs::read(&path).await {
-            Ok(bytes) => Ok(Some(bytes)),
             Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(source) => Err(io_error(path, source)),
         }

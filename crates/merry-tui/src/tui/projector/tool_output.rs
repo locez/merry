@@ -411,7 +411,7 @@ pub(super) fn parse_apply_patch_view(
         .changes
         .into_iter()
         .map(|change| {
-            let operation = match change.operation() {
+            let operation = match change.op {
                 WorkspacePatchOperationKind::Add => PatchOperationView::Add,
                 WorkspacePatchOperationKind::Update => PatchOperationView::Update,
                 WorkspacePatchOperationKind::Delete => PatchOperationView::Delete,
@@ -447,7 +447,7 @@ pub(super) fn parse_apply_patch_view(
             // A delete reports no hunk lines because the whole file leaves at
             // once, so the file's own line count is the honest removal count.
             let (added, removed) = if operation == PatchOperationView::Delete {
-                (0, change.lines_before.unwrap_or(0))
+                (0, change.lines_before)
             } else {
                 (hunk_added, hunk_removed)
             };

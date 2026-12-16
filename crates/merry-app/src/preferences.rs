@@ -1,20 +1,15 @@
 mod defaults;
-mod migration;
 #[cfg(test)]
 mod tests;
 
 pub use defaults::{BUILTIN_SUBAGENT_ROLES, SubagentRoleDefaults, TuiSettingsDefaults};
-use migration::{
-    LegacyTuiPreferences, PreferencesVersion, StoredTuiPreferencesV2, StoredTuiPreferencesV3,
-};
 
 use crate::{
     coding::{AutoFallback, PermissionMode, SandboxMode, TuiFlagOverrides},
     config::{
         BrandMarkMode, ConfiguredProviderKind, CopyButtonPosition, HeaderItemKind,
         MAX_MAX_READING_WIDTH, MAX_MOUSE_SCROLL_LINES, MIN_MAX_READING_WIDTH, ProviderAlias,
-        TextSizingMode, ThemePreset, deserialize_opt_integration_policy,
-        deserialize_opt_network_policy, parse_provider_tier, provider_tier_spec,
+        TextSizingMode, ThemePreset, parse_provider_tier, provider_tier_spec,
     },
 };
 use merry::coding::SubagentLimitBehavior;
@@ -170,29 +165,13 @@ pub struct TuiPermissionPreferences {
     pub permission_mode: Option<PermissionMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_fallback: Option<AutoFallback>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_opt_network_policy"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<CapabilityPolicy>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_opt_integration_policy"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_agent: Option<CapabilityPolicy>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_opt_integration_policy"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpg_agent: Option<CapabilityPolicy>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_opt_integration_policy"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dbus: Option<CapabilityPolicy>,
 }
 
@@ -631,6 +610,12 @@ impl TuiPreferences {
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct PreferencesVersion {
+    #[serde(default = "preferences_version")]
+    version: u32,
+}
+
 fn preferences_version() -> u32 {
     PREFERENCES_VERSION
 }
@@ -650,23 +635,7 @@ impl TuiPreferencesStore {
         &self.path
     }
 
-    #[cfg(test)]
     pub async fn load(&self) -> Result<TuiPreferences, PreferencesError> {
-        self.load_with_default_provider(None).await
-    }
-
-    pub async fn load_with_default_provider(
-        &self,
-        default_provider: Option<&str>,
-    ) -> Result<TuiPreferences, PreferencesError> {
-        self.load_with_defaults(default_provider, |_| None).await
-    }
-
-    pub async fn load_with_defaults(
-        &self,
-        default_provider: Option<&str>,
-        default_model_lookup: impl Fn(&str) -> Option<String>,
-    ) -> Result<TuiPreferences, PreferencesError> {
         let text = match tokio::fs::read_to_string(&self.path).await {
             Ok(text) => text,
             Err(source) if source.kind() == io::ErrorKind::NotFound => {
@@ -674,44 +643,23 @@ impl TuiPreferencesStore {
             }
             Err(source) => return Err(io_error("read", &self.path, source)),
         };
-        let version = toml::from_str::<PreferencesVersion>(&text)
+        let path_version = toml::from_str::<PreferencesVersion>(&text)
             .map_err(|source| PreferencesError::Parse {
                 path: self.path.clone(),
                 source: Box::new(source),
             })?
             .version;
-        let preferences = match version {
-            1 => toml::from_str::<LegacyTuiPreferences>(&text)
-                .map_err(|source| PreferencesError::Parse {
-                    path: self.path.clone(),
-                    source: Box::new(source),
-                })?
-                .migrate(default_provider, &default_model_lookup)?,
-            2 => toml::from_str::<StoredTuiPreferencesV2>(&text)
-                .map_err(|source| PreferencesError::Parse {
-                    path: self.path.clone(),
-                    source: Box::new(source),
-                })?
-                .migrate(default_provider, &default_model_lookup)?,
-            3 => toml::from_str::<StoredTuiPreferencesV3>(&text)
-                .map_err(|source| PreferencesError::Parse {
-                    path: self.path.clone(),
-                    source: Box::new(source),
-                })?
-                .migrate(default_provider, &default_model_lookup)?,
-            PREFERENCES_VERSION => toml::from_str::<TuiPreferences>(&text).map_err(|source| {
-                PreferencesError::Parse {
-                    path: self.path.clone(),
-                    source: Box::new(source),
-                }
-            })?,
-            path_version => {
-                return Err(PreferencesError::UnsupportedVersion {
-                    path_version,
-                    supported_version: PREFERENCES_VERSION,
-                });
-            }
-        };
+        if path_version != PREFERENCES_VERSION {
+            return Err(PreferencesError::UnsupportedVersion {
+                path_version,
+                supported_version: PREFERENCES_VERSION,
+            });
+        }
+        let preferences =
+            toml::from_str::<TuiPreferences>(&text).map_err(|source| PreferencesError::Parse {
+                path: self.path.clone(),
+                source: Box::new(source),
+            })?;
         preferences.validate()?;
         Ok(preferences)
     }

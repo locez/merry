@@ -25,12 +25,12 @@ version = 1
 [providers.compat]
 type = "openai-compatible"
 reasoning_effort = "low"
-api_key_file = "managed/secrets/compat.key"
+api_key_file = "secrets/compat.key"
 
 [providers.alt]
 type = "openai-compatible"
 reasoning_effort = "max ultra"
-api_key_file = "managed/secrets/alt.key"
+api_key_file = "secrets/alt.key"
 "#,
         ),
         &paths,
@@ -203,131 +203,47 @@ async fn preferences_store_round_trips_tui_roles_and_permissions() {
 }
 
 #[tokio::test]
-async fn migrates_legacy_model_into_the_selected_provider_history() {
+async fn rejects_unsupported_preferences_versions_with_typed_error() {
     let temp = tempfile::tempdir().expect("tempdir should be created");
     let path = temp.path().join("merry/tui-preferences.toml");
     tokio::fs::create_dir_all(path.parent().expect("preferences parent"))
         .await
         .expect("preferences parent");
-    tokio::fs::write(
-        &path,
-        r#"
-version = 1
-provider = "opencode"
-model = "deepseek-v4-pro"
-"#,
-    )
-    .await
-    .expect("v1 preferences");
-    let store = TuiPreferencesStore::new(path);
+    let store = TuiPreferencesStore::new(path.clone());
 
-    let migrated = store
-        .load_with_default_provider(Some("anthropic"))
-        .await
-        .expect("v1 preferences should migrate");
-
-    assert_eq!(migrated.provider.as_deref(), Some("opencode"));
-    assert_eq!(
-        migrated.model_for_provider("opencode"),
-        Some("deepseek-v4-pro")
-    );
-    assert_eq!(migrated.model_for_provider("anthropic"), None);
-}
-
-#[tokio::test]
-async fn migrates_version_two_reasoning_only_to_its_selected_provider() {
-    let temp = tempfile::tempdir().expect("tempdir should be created");
-    let path = temp.path().join("merry/tui-preferences.toml");
-    tokio::fs::create_dir_all(path.parent().expect("preferences parent"))
-        .await
-        .expect("preferences parent");
-    tokio::fs::write(
-        &path,
-        r#"
-version = 2
-provider = "opencode"
-models = { opencode = "model-a", anthropic = "model-b" }
-reasoning_effort = "max ultra"
-"#,
-    )
-    .await
-    .expect("v2 preferences");
-    let store = TuiPreferencesStore::new(path);
-
-    let migrated = store
-        .load_with_default_provider(Some("anthropic"))
-        .await
-        .expect("v2 preferences should migrate");
-
-    assert_eq!(migrated.model_for_provider("opencode"), Some("model-a"));
-    assert_eq!(migrated.model_for_provider("anthropic"), Some("model-b"));
-    assert_eq!(
-        migrated
-            .reasoning_effort_for_model("opencode", "model-a")
-            .map(ReasoningEffort::as_str),
-        Some("max ultra")
-    );
-    assert_eq!(
-        migrated.reasoning_effort_for_model("anthropic", "model-b"),
-        None
-    );
-}
-
-#[tokio::test]
-async fn migrates_version_three_global_window_and_provider_reasoning_into_per_model_slots() {
-    let temp = tempfile::tempdir().expect("tempdir should be created");
-    let path = temp.path().join("merry/tui-preferences.toml");
-    tokio::fs::create_dir_all(path.parent().expect("preferences parent"))
-        .await
-        .expect("preferences parent");
-    tokio::fs::write(
-        &path,
-        r#"
-version = 3
-provider = "compat"
-context_window_tokens = 128000
-
-[provider_states.compat]
-reasoning_effort = "high"
-
-[provider_states.anthropic]
-model = "claude-opus-4-6"
-reasoning_effort = "medium"
-"#,
-    )
-    .await
-    .expect("v3 preferences");
-    let store = TuiPreferencesStore::new(path);
-
-    let migrated = store
-        .load_with_defaults(Some("compat"), |alias| {
-            (alias == "compat").then(|| "gpt-5.4".to_owned())
-        })
-        .await
-        .expect("v3 preferences should migrate");
-
-    assert_eq!(
-        migrated
-            .context_window_for_model("compat", "gpt-5.4")
-            .map(std::num::NonZeroU64::get),
-        Some(128_000)
-    );
-    assert_eq!(
-        migrated.context_window_for_model("anthropic", "claude-opus-4-6"),
-        None
-    );
-    assert_eq!(
-        migrated
-            .reasoning_effort_for_model("compat", "gpt-5.4")
-            .map(ReasoningEffort::as_str),
-        Some("high")
-    );
-    assert_eq!(
-        migrated
-            .reasoning_effort_for_model("anthropic", "claude-opus-4-6")
-            .map(ReasoningEffort::as_str),
-        Some("medium")
-    );
+    for (version, body) in [
+        (
+            1,
+            "version = 1\nprovider = \"opencode\"\nmodel = \"deepseek-v4-pro\"\n",
+        ),
+        (
+            2,
+            "version = 2\nprovider = \"opencode\"\nmodels = { opencode = \"model-a\" }\nreasoning_effort = \"high\"\n",
+        ),
+        (
+            3,
+            "version = 3\nprovider = \"compat\"\ncontext_window_tokens = 128000\n",
+        ),
+        (5, "version = 5\nfuture_field = true\n"),
+    ] {
+        tokio::fs::write(&path, body)
+            .await
+            .expect("write preferences");
+        let error = store
+            .load()
+            .await
+            .expect_err("non-v4 preferences must fail with UnsupportedVersion");
+        assert!(
+            matches!(
+                error,
+                PreferencesError::UnsupportedVersion {
+                    path_version,
+                    supported_version: 4,
+                } if path_version == version
+            ),
+            "version {version}: unexpected error {error:?}"
+        );
+    }
 }
 
 #[test]
@@ -446,33 +362,24 @@ fn provider_state_keeps_one_model_and_reasoning_pair() {
 }
 
 #[tokio::test]
-async fn loads_legacy_boolean_permission_preferences_as_capability_policies() {
-    use merry::permissions::CapabilityPolicy;
-
+async fn rejects_legacy_boolean_permission_preferences() {
     let temp = tempfile::tempdir().expect("tempdir should be created");
     let path = temp.path().join("merry/tui-preferences.toml");
     tokio::fs::create_dir_all(path.parent().expect("preferences parent"))
         .await
         .expect("preferences parent");
-    tokio::fs::write(
-        &path,
-        r#"
-version = 3
+    let store = TuiPreferencesStore::new(path.clone());
 
-[permissions]
-network = false
-ssh_agent = true
-gpg_agent = false
-dbus = true
-"#,
-    )
-    .await
-    .expect("write legacy preferences");
-
-    let store = TuiPreferencesStore::new(path);
-    let loaded = store.load().await.expect("legacy preferences should load");
-    assert_eq!(loaded.permissions.network, Some(CapabilityPolicy::Deny));
-    assert_eq!(loaded.permissions.ssh_agent, Some(CapabilityPolicy::Allow));
-    assert_eq!(loaded.permissions.gpg_agent, Some(CapabilityPolicy::Ask));
-    assert_eq!(loaded.permissions.dbus, Some(CapabilityPolicy::Allow));
+    for field in ["network", "ssh_agent", "gpg_agent", "dbus"] {
+        tokio::fs::write(
+            &path,
+            format!("version = 4\n\n[permissions]\n{field} = true\n"),
+        )
+        .await
+        .expect("write boolean preference");
+        assert!(
+            matches!(store.load().await, Err(PreferencesError::Parse { .. })),
+            "boolean {field} preference must be rejected"
+        );
+    }
 }

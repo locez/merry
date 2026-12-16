@@ -207,18 +207,12 @@ struct AutoCompactionToml {
     target_output_tokens: Option<u64>,
     max_accepted_output_bytes: Option<usize>,
     retained_model_turns: Option<usize>,
-    one_shot_window_percent: Option<u64>,
     one_shot_retained_tool_exchanges: Option<usize>,
     reasoning_effort: Option<String>,
-    model_output_token_limit: Option<u64>,
-    retained_raw_tail_items: Option<usize>,
-    max_ref_excerpt_bytes: Option<usize>,
-    max_carried_prior_refs: Option<usize>,
 }
 
 impl AutoCompactionToml {
     fn to_config(&self) -> Result<CompactionConfig, ConfigError> {
-        self.validate_removed_fields()?;
         let reasoning_effort = parse_reasoning_effort(
             "runtime.auto_compaction.reasoning_effort",
             self.reasoning_effort.as_deref(),
@@ -244,40 +238,6 @@ impl AutoCompactionToml {
         };
         Ok(config.with_reasoning_effort(reasoning_effort))
     }
-
-    fn validate_removed_fields(&self) -> Result<(), ConfigError> {
-        if self.one_shot_window_percent.is_some() {
-            return Err(ConfigError::Invalid("runtime.auto_compaction.one_shot_window_percent was removed; compaction now selects its strategy by request fit".to_owned()));
-        }
-        if self.retained_model_turns.is_some() && self.retained_raw_tail_items.is_some() {
-            return Err(ConfigError::Invalid(
-                "runtime.auto_compaction cannot set both retained_model_turns and removed field retained_raw_tail_items"
-                    .to_owned(),
-            ));
-        }
-        if self.model_output_token_limit.is_some() {
-            return Err(removed_auto_compaction_field("model_output_token_limit"));
-        }
-        if self.retained_raw_tail_items.is_some() {
-            return Err(ConfigError::Invalid(
-                "runtime.auto_compaction.retained_raw_tail_items was removed; use retained_model_turns and choose the value explicitly"
-                    .to_owned(),
-            ));
-        }
-        if self.max_ref_excerpt_bytes.is_some() {
-            return Err(removed_auto_compaction_field("max_ref_excerpt_bytes"));
-        }
-        if self.max_carried_prior_refs.is_some() {
-            return Err(removed_auto_compaction_field("max_carried_prior_refs"));
-        }
-        Ok(())
-    }
-}
-
-fn removed_auto_compaction_field(field: &str) -> ConfigError {
-    ConfigError::Invalid(format!(
-        "runtime.auto_compaction.{field} was removed; supported fields are enabled, retained_model_turns, target_output_tokens, max_accepted_output_bytes, and one_shot_retained_tool_exchanges"
-    ))
 }
 
 #[cfg(test)]
@@ -385,68 +345,20 @@ retained_model_turns = 4
     }
 
     #[test]
-    fn runtime_auto_compaction_rejects_removed_fields_even_when_disabled() {
+    fn runtime_auto_compaction_rejects_removed_fields_as_unknown() {
         let paths = XdgPaths::from_parts(home(), None, None);
-        let cases = [
-            (
-                "model_output_token_limit = 256",
-                "Merry config is invalid: runtime.auto_compaction.model_output_token_limit was removed; supported fields are enabled, retained_model_turns, target_output_tokens, max_accepted_output_bytes, and one_shot_retained_tool_exchanges",
-            ),
-            (
-                "retained_raw_tail_items = 4",
-                "Merry config is invalid: runtime.auto_compaction.retained_raw_tail_items was removed; use retained_model_turns and choose the value explicitly",
-            ),
-            (
-                "max_ref_excerpt_bytes = 900",
-                "Merry config is invalid: runtime.auto_compaction.max_ref_excerpt_bytes was removed; supported fields are enabled, retained_model_turns, target_output_tokens, max_accepted_output_bytes, and one_shot_retained_tool_exchanges",
-            ),
-            (
-                "max_carried_prior_refs = 12",
-                "Merry config is invalid: runtime.auto_compaction.max_carried_prior_refs was removed; supported fields are enabled, retained_model_turns, target_output_tokens, max_accepted_output_bytes, and one_shot_retained_tool_exchanges",
-            ),
-            (
-                "one_shot_window_percent = 150",
-                "Merry config is invalid: runtime.auto_compaction.one_shot_window_percent was removed; compaction now selects its strategy by request fit",
-            ),
-        ];
-
-        for (field, expected) in cases {
+        for (name, field) in [
+            ("model_output_token_limit", "model_output_token_limit = 256"),
+            ("retained_raw_tail_items", "retained_raw_tail_items = 4"),
+            ("max_ref_excerpt_bytes", "max_ref_excerpt_bytes = 900"),
+            ("max_carried_prior_refs", "max_carried_prior_refs = 12"),
+            ("one_shot_window_percent", "one_shot_window_percent = 150"),
+        ] {
             let text = format!("[runtime.auto_compaction]\nenabled = false\n{field}\n");
-            let config = MerryConfig::load_optional_from_text(Some(&text), &paths)
-                .expect("removed fields remain readable for precise validation")
-                .expect("config should be present");
-            let error = config
-                .automatic_compaction_config()
-                .expect_err("removed field must fail even when disabled");
-
-            assert_eq!(error.to_string(), expected);
+            let error = MerryConfig::load_optional_from_text(Some(&text), &paths)
+                .expect_err("removed field must fail strict TOML parsing");
+            assert!(error.to_string().contains(name), "{name}: {error}");
         }
-    }
-
-    #[test]
-    fn runtime_auto_compaction_rejects_old_and_new_retention_fields_together() {
-        let paths = XdgPaths::from_parts(home(), None, None);
-        let config = MerryConfig::load_optional_from_text(
-            Some(
-                r#"
-[runtime.auto_compaction]
-retained_model_turns = 5
-retained_raw_tail_items = 10
-"#,
-            ),
-            &paths,
-        )
-        .expect("removed field remains readable for precise validation")
-        .expect("config should be present");
-
-        let error = config
-            .automatic_compaction_config()
-            .expect_err("old and new retention fields must conflict");
-
-        assert_eq!(
-            error.to_string(),
-            "Merry config is invalid: runtime.auto_compaction cannot set both retained_model_turns and removed field retained_raw_tail_items"
-        );
     }
 
     #[test]
@@ -468,7 +380,7 @@ model = "gpt-compact"
 version = 1
 
 [providers.openai-compatible]
-api_key_file = "managed/secrets/openai.key"
+api_key_file = "secrets/openai.key"
 "#,
             ),
             &paths,
@@ -505,7 +417,7 @@ model = "gpt-review"
 version = 1
 
 [providers.openai-compatible]
-api_key_file = "managed/secrets/openai.key"
+api_key_file = "secrets/openai.key"
 "#,
             ),
             &paths,
@@ -638,7 +550,7 @@ model = "gpt-compact"
 version = 1
 
 [providers.openai-compatible]
-api_key_file = "managed/secrets/openai.key"
+api_key_file = "secrets/openai.key"
 "#,
             ),
             &paths,

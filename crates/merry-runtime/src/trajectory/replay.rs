@@ -120,7 +120,7 @@ impl RuntimeObservability {
                         continue;
                     };
                     record.set_summary(Some(truncate_summary(text)));
-                    record.set_message_details(text.to_owned(), false);
+                    record.set_message_details(text.to_owned());
                     Some(record)
                 }
                 SeedItem::AssistantText { text } => {
@@ -136,7 +136,7 @@ impl RuntimeObservability {
                         continue;
                     };
                     record.set_summary(Some(truncate_summary(text)));
-                    record.set_message_details(text.to_owned(), false);
+                    record.set_message_details(text.to_owned());
                     Some(record)
                 }
                 SeedItem::ToolCall { call } => {

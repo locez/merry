@@ -63,19 +63,19 @@ fn process_envelope_preserves_the_artifact_wire_contract() {
 }
 
 #[test]
-fn process_envelope_reads_historical_status_and_optional_metadata() {
+fn process_envelope_reads_optional_metadata_and_unknown_fields_and_rejects_legacy_integer_status() {
     let envelope: ProcessOutputEnvelope<'_> = serde_json::from_value(json!({
         "kind": "process_action",
-        "status": 7,
-        "stdout": {"text": "legacy output\n"},
+        "status": {"kind": "exited", "code": 7},
+        "stdout": {"text": "captured output\n"},
         "permission_profile_id": "process.retired_profile",
         "permission_review": {"rationale": "recorded admission reason"},
         "future_metadata": {"version": 2},
     }))
-    .expect("historical fields and unknown metadata remain readable");
+    .expect("optional fields and unknown metadata remain readable");
     assert_eq!(envelope.exit_code(), Some(7));
     assert_eq!(envelope.ok(), None);
-    assert_eq!(envelope.stdout().text(), "legacy output\n");
+    assert_eq!(envelope.stdout().text(), "captured output\n");
     assert_eq!(envelope.stdout().utf8(), None);
     assert!(!envelope.stdout().truncated());
     assert_eq!(envelope.stderr().text(), "");
@@ -86,6 +86,16 @@ fn process_envelope_reads_historical_status_and_optional_metadata() {
     assert_eq!(
         envelope.permission_rationale(),
         Some("recorded admission reason")
+    );
+
+    assert!(
+        serde_json::from_value::<ProcessOutputEnvelope<'_>>(json!({
+            "kind": "process_action",
+            "status": 7,
+            "stdout": {"text": "legacy output\n"},
+        }))
+        .is_err(),
+        "legacy bare integer exit status must be rejected"
     );
 }
 

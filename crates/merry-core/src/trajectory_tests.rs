@@ -23,7 +23,7 @@ fn trajectory_record_serialization_keeps_unknown_timing_explicit() {
 }
 
 #[test]
-fn trajectory_wire_counters_round_trip_string_and_legacy_number_forms() {
+fn trajectory_wire_counters_round_trip_decimal_strings_and_reject_numbers() {
     let id = TrajectoryRecordId::new("record-1").expect("valid record id");
     let mut record = TrajectoryRecord::new(
         id,
@@ -34,19 +34,28 @@ fn trajectory_wire_counters_round_trip_string_and_legacy_number_forms() {
         4,
     );
     record.set_turn_id(Some(TrajectoryTurnId::new(7).expect("valid turn id")));
-    let mut json = serde_json::to_value(&record).expect("record serializes");
+    let json = serde_json::to_value(&record).expect("record serializes");
+    assert_eq!(json["start_sequence"], "4");
     assert_eq!(json["turn_id"], "7");
-    json["start_sequence"] = serde_json::json!(9);
-    json["turn_id"] = serde_json::json!(8);
     let restored: TrajectoryRecord =
-        serde_json::from_value(json).expect("legacy numeric counters remain readable");
-    assert_eq!(restored.start_sequence(), 9);
-    assert_eq!(restored.turn_id().map(TrajectoryTurnId::value), Some(8));
+        serde_json::from_value(json.clone()).expect("decimal string counters deserialize");
+    assert_eq!(restored.start_sequence(), 4);
+    assert_eq!(restored.turn_id().map(TrajectoryTurnId::value), Some(7));
+
+    for field in ["start_sequence", "turn_id"] {
+        let mut legacy = json.clone();
+        legacy[field] = serde_json::json!(9);
+        assert!(
+            serde_json::from_value::<TrajectoryRecord>(legacy).is_err(),
+            "legacy numeric {field} must be rejected"
+        );
+    }
 }
 
 #[test]
 fn trajectory_turn_id_rejects_zero_on_construction_and_deserialization() {
     assert!(TrajectoryTurnId::new(0).is_err());
+    assert!(serde_json::from_str::<TrajectoryTurnId>(r#""0""#).is_err());
     assert!(serde_json::from_str::<TrajectoryTurnId>("0").is_err());
 }
 
@@ -87,7 +96,6 @@ fn snapshot_retains_all_records_without_a_history_cap() {
     }
 
     assert_eq!(snapshot.records().len(), 4_097);
-    assert_eq!(snapshot.history_truncated_before(), None);
 }
 
 #[test]
@@ -113,37 +121,31 @@ fn trajectory_wire_counters_preserve_full_width_and_nullable_timing() {
         u64::MAX,
     );
     let base = serde_json::to_value(&record).expect("record serializes");
-    for counter in [
-        serde_json::json!(u64::MAX),
-        serde_json::json!(u64::MAX.to_string()),
+    let mut input = base.clone();
+    for field in [
+        "start_sequence",
+        "started_at_ms",
+        "finished_at_ms",
+        "turn_id",
     ] {
-        let mut input = base.clone();
-        for field in [
-            "start_sequence",
-            "started_at_ms",
-            "finished_at_ms",
-            "turn_id",
-        ] {
-            input[field] = counter.clone();
-        }
-        let restored: TrajectoryRecord =
-            serde_json::from_value(input).expect("full-width counters");
-        assert_eq!(restored.start_sequence(), u64::MAX);
-        assert_eq!(restored.started_at_ms(), Some(u64::MAX));
-        assert_eq!(restored.finished_at_ms(), Some(u64::MAX));
-        assert_eq!(
-            restored.turn_id().map(TrajectoryTurnId::value),
-            Some(u64::MAX)
-        );
-        let encoded = serde_json::to_value(restored).expect("restored record serializes");
-        for field in [
-            "start_sequence",
-            "started_at_ms",
-            "finished_at_ms",
-            "turn_id",
-        ] {
-            assert_eq!(encoded[field], serde_json::json!(u64::MAX.to_string()));
-        }
+        input[field] = serde_json::json!(u64::MAX.to_string());
+    }
+    let restored: TrajectoryRecord = serde_json::from_value(input).expect("full-width counters");
+    assert_eq!(restored.start_sequence(), u64::MAX);
+    assert_eq!(restored.started_at_ms(), Some(u64::MAX));
+    assert_eq!(restored.finished_at_ms(), Some(u64::MAX));
+    assert_eq!(
+        restored.turn_id().map(TrajectoryTurnId::value),
+        Some(u64::MAX)
+    );
+    let encoded = serde_json::to_value(restored).expect("restored record serializes");
+    for field in [
+        "start_sequence",
+        "started_at_ms",
+        "finished_at_ms",
+        "turn_id",
+    ] {
+        assert_eq!(encoded[field], serde_json::json!(u64::MAX.to_string()));
     }
     let restored: TrajectoryRecord = serde_json::from_value(base).expect("nullable fields");
     assert_eq!(restored.started_at_ms(), None);
@@ -169,6 +171,8 @@ fn trajectory_wire_counters_reject_negative_fractional_and_overflow_values() {
         "turn_id",
     ] {
         for invalid in [
+            serde_json::json!(1),
+            serde_json::json!(u64::MAX),
             serde_json::json!(-1),
             serde_json::json!(1.5),
             serde_json::json!("-1"),

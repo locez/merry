@@ -1,26 +1,14 @@
-//! Shared full-width counter decoding with legacy-number compatibility.
+//! Shared full-width decimal-string serialization for `u64` wire counters.
 
 use super::TrajectoryTurnId;
-use serde::{Deserialize, de};
+use serde::de;
 
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum WireU64 {
-    String(String),
-    Number(u64),
-}
-
-impl WireU64 {
-    fn parse<Error: de::Error>(self) -> Result<u64, Error> {
-        match self {
-            Self::String(value) => value.parse().map_err(de::Error::custom),
-            Self::Number(value) => Ok(value),
-        }
-    }
+fn parse_u64_str<Error: de::Error>(value: String) -> Result<u64, Error> {
+    value.parse().map_err(de::Error::custom)
 }
 
 pub(super) mod u64_as_string {
-    use super::WireU64;
+    use super::parse_u64_str;
     use serde::{Deserialize, Deserializer, Serializer};
 
     pub fn serialize<Output>(value: &u64, serializer: Output) -> Result<Output::Ok, Output::Error>
@@ -34,12 +22,12 @@ pub(super) mod u64_as_string {
     where
         Input: Deserializer<'de>,
     {
-        WireU64::deserialize(deserializer)?.parse()
+        parse_u64_str(String::deserialize(deserializer)?)
     }
 }
 
 pub(super) mod optional_u64_as_string {
-    use super::WireU64;
+    use super::parse_u64_str;
     use serde::{Deserialize, Deserializer, Serializer};
 
     pub fn serialize<Output>(
@@ -59,14 +47,14 @@ pub(super) mod optional_u64_as_string {
     where
         Input: Deserializer<'de>,
     {
-        Option::<WireU64>::deserialize(deserializer)?
-            .map(WireU64::parse)
+        Option::<String>::deserialize(deserializer)?
+            .map(parse_u64_str)
             .transpose()
     }
 }
 
 pub(super) mod optional_turn_id_as_string {
-    use super::{TrajectoryTurnId, WireU64};
+    use super::{TrajectoryTurnId, parse_u64_str};
     use serde::{Deserialize, Deserializer, Serializer, de};
 
     pub fn serialize<Output>(
@@ -88,8 +76,8 @@ pub(super) mod optional_turn_id_as_string {
     where
         Input: Deserializer<'de>,
     {
-        Option::<WireU64>::deserialize(deserializer)?
-            .map(|value| TrajectoryTurnId::new(value.parse()?).map_err(de::Error::custom))
+        Option::<String>::deserialize(deserializer)?
+            .map(|value| TrajectoryTurnId::new(parse_u64_str(value)?).map_err(de::Error::custom))
             .transpose()
     }
 }

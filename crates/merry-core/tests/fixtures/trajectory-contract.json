@@ -3,7 +3,6 @@
     {
       "snapshot": {
         "closed": false,
-        "history_truncated_before": null,
         "latest_sequence": "43",
         "prompt": {
           "dynamic_context_count": "2",
@@ -12,8 +11,7 @@
             {
               "content": "Stable runtime instructions",
               "id": "prompt-1",
-              "sequence_order": 0,
-              "truncated": false
+              "sequence_order": 0
             }
           ]
         },
@@ -21,7 +19,6 @@
           {
             "details": {
               "content": "Inspect the repository",
-              "truncated": false,
               "type": "message"
             },
             "diagnostic": null,
@@ -143,8 +140,7 @@
           {
             "content": "Stable runtime instructions",
             "id": "prompt-1",
-            "sequence_order": 0,
-            "truncated": false
+            "sequence_order": 0
           }
         ]
       },
@@ -159,7 +155,6 @@
   ],
   "snapshot": {
     "closed": false,
-    "history_truncated_before": null,
     "latest_sequence": "43",
     "prompt": {
       "dynamic_context_count": "2",
@@ -168,8 +163,7 @@
         {
           "content": "Stable runtime instructions",
           "id": "prompt-1",
-          "sequence_order": 0,
-          "truncated": false
+          "sequence_order": 0
         }
       ]
     },
@@ -177,7 +171,6 @@
       {
         "details": {
           "content": "Inspect the repository",
-          "truncated": false,
           "type": "message"
         },
         "diagnostic": null,

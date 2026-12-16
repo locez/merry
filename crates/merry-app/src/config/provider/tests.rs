@@ -180,7 +180,7 @@ fn default_level_service_tier_is_rejected_for_anthropic_providers() {
         Some(
             "[providers.default]\nprovider = \"claude\"\nmodel = \"claude-sonnet-test\"\nservice_tier = \"priority\"\n",
         ),
-        "version = 1\n[providers.claude]\ntype = \"anthropic\"\napi_key_file = \"managed/secrets/claude.key\"\n",
+        "version = 1\n[providers.claude]\ntype = \"anthropic\"\napi_key_file = \"secrets/claude.key\"\n",
     );
     let err = cfg.default_provider().unwrap_err();
     assert!(
@@ -202,7 +202,7 @@ fn ultrafast_service_tier_requires_the_responses_protocol() {
                 "[providers.default]\nprovider = \"compat\"\nmodel = \"gpt-test\"\n{dt}\n"
             )),
             &format!(
-                "version = 1\n[providers.compat]\ntype = \"openai-compatible\"\nprotocol = \"{proto}\"\n{pt}\napi_key_file = \"managed/secrets/compat.key\"\n"
+                "version = 1\n[providers.compat]\ntype = \"openai-compatible\"\nprotocol = \"{proto}\"\n{pt}\napi_key_file = \"secrets/compat.key\"\n"
             ),
         )
     };
@@ -226,7 +226,7 @@ fn ultrafast_service_tier_requires_the_responses_protocol() {
 fn parses_chat_completions_protocol_and_anthropic_provider() {
     let openai = load_managed(
         Some("[providers.default]\nprovider = \"compat\"\nmodel = \"gpt-test\"\n"),
-        "version = 1\n[providers.compat]\ntype = \"openai-compatible\"\nprotocol = \"chat_completions\"\napi_key_file = \"managed/secrets/compat.key\"\n",
+        "version = 1\n[providers.compat]\ntype = \"openai-compatible\"\nprotocol = \"chat_completions\"\napi_key_file = \"secrets/compat.key\"\n",
     )
     .default_provider()
     .expect("default provider should validate");
@@ -240,7 +240,7 @@ fn parses_chat_completions_protocol_and_anthropic_provider() {
 
     let anthropic = load_managed(
         Some("[providers.default]\nprovider = \"claude\"\nmodel = \"claude-sonnet-test\"\n"),
-        "version = 1\n[providers.claude]\ntype = \"anthropic\"\nbase_url = \"https://anthropic.example.test\"\napi_version = \"2023-06-01\"\ndefault_max_output_tokens = 2048\napi_key_file = \"managed/secrets/claude.key\"\n",
+        "version = 1\n[providers.claude]\ntype = \"anthropic\"\nbase_url = \"https://anthropic.example.test\"\napi_version = \"2023-06-01\"\ndefault_max_output_tokens = 2048\napi_key_file = \"secrets/claude.key\"\n",
     )
     .default_provider()
     .expect("default provider should validate");

@@ -21,8 +21,6 @@ pub enum ThemePreset {
     #[default]
     Sakura,
     /// Terminal-following ANSI 16-color accents over transparent dark surfaces.
-    // Keep legacy "ansi" alias for existing config.toml and preferences.json files.
-    #[serde(alias = "ansi")]
     Terminal,
     /// Deep indigo night surfaces with cool sky-blue and violet accents.
     TokyoNight,
@@ -298,14 +296,10 @@ pub enum BrandMarkMode {
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, Default, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum CopyButtonPosition {
-    #[serde(alias = "top_left")]
     TopLeft,
     #[default]
-    #[serde(alias = "top_right")]
     TopRight,
-    #[serde(alias = "bottom_left")]
     BottomLeft,
-    #[serde(alias = "bottom_right")]
     BottomRight,
 }
 
@@ -414,7 +408,6 @@ impl TuiThemeToml {
 #[derive(Debug, Deserialize, Clone, Default, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct TuiKeymapToml {
-    #[serde(alias = "submit_next")]
     pub submit: Option<String>,
     pub cancel_input_or_quit: Option<String>,
     pub insert_newline: Option<String>,

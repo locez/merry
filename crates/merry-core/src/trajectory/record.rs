@@ -34,11 +34,6 @@ pub enum TrajectoryRecordKind {
     AssistantMessage,
     /// A tool call requested by the model.
     ToolCall,
-    /// A legacy standalone tool result retained for persisted snapshot compatibility.
-    ///
-    /// New runtime projections attach tool output to the corresponding `ToolCall`
-    /// record instead of emitting this kind separately.
-    ToolResult,
     /// Context compaction or a compacted checkpoint.
     Compaction,
     /// A runtime lifecycle or diagnostic record.
@@ -105,9 +100,7 @@ impl TrajectoryPayload {
         &self.content
     }
 
-    /// Returns the legacy truncation marker.
-    ///
-    /// New runtime projections retain complete content and return `false`.
+    /// Returns whether `content` is a bounded preview truncated from a larger tool output.
     #[must_use]
     pub fn truncated(&self) -> bool {
         self.truncated
@@ -184,8 +177,6 @@ pub enum TrajectoryRecordDetails {
     Message {
         /// Content retained for inspection.
         content: String,
-        /// Legacy truncation marker retained for snapshot compatibility.
-        truncated: bool,
     },
     /// A model tool call and its optional result.
     Tool {
@@ -398,8 +389,8 @@ impl TrajectoryRecord {
     }
 
     /// Stores complete message content for inspection.
-    pub fn set_message_details(&mut self, content: String, truncated: bool) {
-        self.details = TrajectoryRecordDetails::Message { content, truncated };
+    pub fn set_message_details(&mut self, content: String) {
+        self.details = TrajectoryRecordDetails::Message { content };
     }
 
     /// Stores a normalized tool call and its registered tool name.

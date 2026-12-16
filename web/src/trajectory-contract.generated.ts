@@ -48,9 +48,8 @@ export type TrajectoryPromptBlock = {
   readonly "content": string;
   readonly "id": TrajectoryRecordId;
   readonly "sequence_order": number;
-  readonly "truncated": boolean;
 };
-export const TRAJECTORY_PROMPT_BLOCK_FIELDS = ["content","id","sequence_order","truncated"] as const;
+export const TRAJECTORY_PROMPT_BLOCK_FIELDS = ["content","id","sequence_order"] as const;
 
 export type TrajectoryPromptSnapshot = {
   readonly "dynamic_context_count": WireInteger;
@@ -83,27 +82,25 @@ export type TrajectoryRecordDetails = {
   readonly "type": "none";
 } | {
   readonly "content": string;
-  readonly "truncated": boolean;
   readonly "type": "message";
 } | {
   readonly "tool": TrajectoryToolDetails;
   readonly "type": "tool";
 };
 export const TRAJECTORY_RECORD_DETAILS_NONE_FIELDS = ["type"] as const;
-export const TRAJECTORY_RECORD_DETAILS_MESSAGE_FIELDS = ["content","truncated","type"] as const;
+export const TRAJECTORY_RECORD_DETAILS_MESSAGE_FIELDS = ["content","type"] as const;
 export const TRAJECTORY_RECORD_DETAILS_TOOL_FIELDS = ["tool","type"] as const;
 
 export type TrajectoryRecordId = string;
 
-export type TrajectoryRecordKind = "user_input" | "assistant_message" | "tool_call" | "tool_result" | "compaction" | "lifecycle";
-export const TRAJECTORY_RECORD_KIND_VALUES = ["user_input","assistant_message","tool_call","tool_result","compaction","lifecycle"] as const;
+export type TrajectoryRecordKind = "user_input" | "assistant_message" | "tool_call" | "compaction" | "lifecycle";
+export const TRAJECTORY_RECORD_KIND_VALUES = ["user_input","assistant_message","tool_call","compaction","lifecycle"] as const;
 
 export type TrajectoryRecordStatus = "pending" | "running" | "succeeded" | "failed" | "cancelled" | "completed";
 export const TRAJECTORY_RECORD_STATUS_VALUES = ["pending","running","succeeded","failed","cancelled","completed"] as const;
 
 export type TrajectorySnapshot = {
   readonly "closed": boolean;
-  readonly "history_truncated_before": WireInteger | null;
   readonly "latest_sequence": WireInteger;
   readonly "prompt": TrajectoryPromptSnapshot;
   readonly "records": readonly TrajectoryRecord[];
@@ -111,7 +108,7 @@ export type TrajectorySnapshot = {
   readonly "session_id": SessionId;
   readonly "tool_specs": readonly ToolSpec[];
 };
-export const TRAJECTORY_SNAPSHOT_FIELDS = ["closed","history_truncated_before","latest_sequence","prompt","records","revision","session_id","tool_specs"] as const;
+export const TRAJECTORY_SNAPSHOT_FIELDS = ["closed","latest_sequence","prompt","records","revision","session_id","tool_specs"] as const;
 
 export type TrajectoryToolDetails = {
   readonly "arguments": JsonObject;

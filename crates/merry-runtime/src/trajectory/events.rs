@@ -50,7 +50,7 @@ impl RuntimeObservability {
                 record.set_label("Assistant message".to_owned());
                 let text = assistant_text.unwrap_or(text.as_str());
                 record.set_summary(Some(truncate_summary(text)));
-                record.set_message_details(text.to_owned(), false);
+                record.set_message_details(text.to_owned());
                 self.publish(Some(record), event.sequence);
             }
             RuntimeJournalPayload::ToolCallPending { call }
@@ -167,7 +167,7 @@ impl RuntimeObservability {
             record.set_sequence_order(index as u32);
             record.set_turn_id(turn_id);
             record.set_summary(Some(truncate_summary(&input.text)));
-            record.set_message_details(input.text.clone(), false);
+            record.set_message_details(input.text.clone());
             let record_id = record.id().clone();
             self.publish(Some(record), sequence);
             self.set_active_parent(record_id);

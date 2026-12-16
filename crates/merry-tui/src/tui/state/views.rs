@@ -228,10 +228,8 @@ pub(crate) struct PatchChangeView {
     pub(crate) added: usize,
     pub(crate) removed: usize,
     pub(crate) hunks: usize,
-    pub(crate) lines_before: Option<usize>,
-    pub(crate) lines_after: Option<usize>,
-    /// Byte counts are part of every recorded envelope, unlike the line counts
-    /// that older sessions predate.
+    pub(crate) lines_before: usize,
+    pub(crate) lines_after: usize,
     pub(crate) bytes_before: usize,
     pub(crate) bytes_after: usize,
     pub(crate) lines: Vec<PatchLineView>,

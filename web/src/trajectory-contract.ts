@@ -50,10 +50,6 @@ export function decodeSnapshot(value: unknown): TrajectorySnapshot {
     revision: readU64(object.revision, "revision"),
     latest_sequence: readU64(object.latest_sequence, "latest_sequence"),
     closed: object.closed === undefined ? false : readBoolean(object.closed, "closed"),
-    history_truncated_before: readNullableU64(
-      object.history_truncated_before,
-      "history_truncated_before",
-    ),
     prompt: decodePrompt(object.prompt),
     tool_specs: readArray(object.tool_specs, "tool_specs").map(decodeToolSpec),
     records: readArray(object.records, "records").map(decodeRecord),
@@ -132,7 +128,6 @@ function decodeDetails(value: unknown): TrajectoryRecordDetails {
     return {
       type,
       content: readString(object.content, "record.details.content"),
-      truncated: readBoolean(object.truncated, "record.details.truncated"),
     };
   }
   if (type === "tool") {
@@ -171,7 +166,6 @@ function decodePromptBlock(value: unknown): TrajectoryPromptBlock {
     id: readString(object.id, "prompt block.id"),
     sequence_order: readNumber(object.sequence_order, "prompt block.sequence_order"),
     content: readString(object.content, "prompt block.content"),
-    truncated: readBoolean(object.truncated, "prompt block.truncated"),
   };
 }
 
@@ -313,9 +307,6 @@ function readU64(value: unknown, field: string): WireInteger {
     } catch {
       throw new Error(`${field} must be a non-negative integer`);
     }
-  }
-  if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) {
-    return BigInt(value);
   }
   throw new Error(`${field} must be a non-negative integer string`);
 }

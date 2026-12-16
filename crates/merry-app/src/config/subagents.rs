@@ -631,7 +631,7 @@ version = 1
 [providers.openai-compatible]
 type = "openai-compatible"
 base_url = "https://api.openai.com/v1"
-api_key_file = "managed/secrets/openai.key"
+api_key_file = "secrets/openai.key"
 "#,
             ),
             &paths,

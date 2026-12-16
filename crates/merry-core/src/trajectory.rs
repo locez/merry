@@ -3,10 +3,7 @@
 //! The `x-merry-*` schema extensions describe normalized client types and
 //! serialized-field presence for generators consuming this contract.
 
-use crate::{
-    CoreError, SessionId, ToolSpec,
-    trajectory::serialization::{optional_u64_as_string, u64_as_string},
-};
+use crate::{CoreError, SessionId, ToolSpec, trajectory::serialization::u64_as_string};
 pub use prompt::{TrajectoryPromptBlock, TrajectoryPromptSnapshot};
 pub use record::{
     TrajectoryLane, TrajectoryPayload, TrajectoryPayloadKind, TrajectoryRecord,
@@ -99,15 +96,6 @@ pub struct TrajectorySnapshot {
     #[serde(default)]
     #[schemars(extend("x-merry-output-required" = true))]
     closed: bool,
-    #[serde(with = "optional_u64_as_string")]
-    #[schemars(
-        with = "Option<String>",
-        extend(
-            "x-merry-wire-type" = "u64",
-            "x-merry-output-required" = true
-        )
-    )]
-    history_truncated_before: Option<u64>,
     prompt: TrajectoryPromptSnapshot,
     tool_specs: Vec<ToolSpec>,
     records: Vec<TrajectoryRecord>,
@@ -122,7 +110,6 @@ impl TrajectorySnapshot {
             revision: 0,
             latest_sequence: 0,
             closed: false,
-            history_truncated_before: None,
             prompt: TrajectoryPromptSnapshot::default(),
             tool_specs: Vec::new(),
             records: Vec::new(),
@@ -166,14 +153,6 @@ impl TrajectorySnapshot {
     /// the lifecycle state accidentally.
     pub fn reopen(&mut self) {
         self.closed = false;
-    }
-
-    /// Returns the legacy sequence marker for snapshots that evicted history.
-    ///
-    /// New runtime projections retain every record and return `None`.
-    #[must_use]
-    pub fn history_truncated_before(&self) -> Option<u64> {
-        self.history_truncated_before
     }
 
     /// Borrows records in stable sequence order.

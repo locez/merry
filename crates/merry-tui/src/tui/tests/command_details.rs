@@ -72,7 +72,7 @@ pub(super) fn completed_command(
             result,
             output: Some(ToolOutput::Json {
                 json: json!({
-                    "kind": "process_action", "status": status,
+                    "kind": "process_action", "status": {"kind": "exited", "code": status},
                     "stdout": {"text": output}, "stderr": {"text": ""},
                 })
                 .to_string(),
@@ -936,7 +936,7 @@ fn history_position_follows_commands_that_finish_while_the_viewer_is_open() {
             output: Some(ToolOutput::Json {
                 json: json!({
                     "kind": "process_action",
-                    "status": 0,
+                    "status": {"kind": "exited", "code": 0},
                     "stdout": {"text": "early output"},
                     "stderr": {"text": ""},
                 })

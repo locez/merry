@@ -545,12 +545,9 @@ async fn load_session_preview_extracts_turns_and_marks_incompatible_journals() {
         ]
     );
 
-    let legacy_id = SessionId::new("legacy-only-session").unwrap();
-    let legacy_dir = store.session_dir(&legacy_id);
-    tokio::fs::create_dir_all(&legacy_dir).await.unwrap();
-    tokio::fs::write(legacy_dir.join("state.json"), b"{}")
-        .await
-        .unwrap();
-    let legacy = store.load_session_preview(&legacy_id, 4).await.unwrap();
-    assert!(!legacy.compatible && legacy.messages.is_empty());
+    let missing_id = SessionId::new("missing-journal-session").unwrap();
+    let missing_dir = store.session_dir(&missing_id);
+    tokio::fs::create_dir_all(&missing_dir).await.unwrap();
+    let missing = store.load_session_preview(&missing_id, 4).await.unwrap();
+    assert!(!missing.compatible && missing.messages.is_empty());
 }

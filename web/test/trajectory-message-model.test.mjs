@@ -25,7 +25,7 @@ function message(id, kind, sequence, turnId, text) {
     diagnostic: null,
     started_at_ms: null,
     finished_at_ms: null,
-    details: { type: "message", content: text, truncated: false },
+    details: { type: "message", content: text },
   };
 }
 
@@ -82,12 +82,12 @@ test("turn groups render by logical turn number when records arrive out of order
 test("prompt updates decode as a session-level event", () => {
   const event = decodeEvent({
     type: "prompt_updated",
-    revision: 4,
-    latest_sequence: 9,
+    revision: "4",
+    latest_sequence: "9",
     prompt: {
-      stable_blocks: [{ id: "prompt-1", sequence_order: 0, content: "stable", truncated: false }],
-      dynamic_context_count: 2,
-      latest_dynamic_sequence: 9,
+      stable_blocks: [{ id: "prompt-1", sequence_order: 0, content: "stable" }],
+      dynamic_context_count: "2",
+      latest_dynamic_sequence: "9",
     },
   });
 
@@ -102,7 +102,6 @@ test("trajectory counters decode losslessly from decimal strings", async () => {
     revision: "9007199254740993",
     latest_sequence: "18446744073709551615",
     closed: true,
-    history_truncated_before: null,
     prompt: {
       stable_blocks: [],
       dynamic_context_count: "2",

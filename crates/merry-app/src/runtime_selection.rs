@@ -508,31 +508,10 @@ fn resolve_role_provider(
     Ok(None)
 }
 
-/// Loads persisted `tui-preferences.toml` using the configured default provider
-/// and provider default models for V1–V3 preference migration.
-pub async fn load_tui_preferences(
-    merry_config: Option<&MerryConfig>,
-    paths: &XdgPaths,
-) -> Result<TuiPreferences, CliError> {
-    let default_provider = merry_config
-        .map(MerryConfig::configured_default_provider)
-        .transpose()
-        .map_err(unexpected)?
-        .flatten();
-    let default_provider_alias = default_provider
-        .as_ref()
-        .map(|provider| provider.alias.as_str());
+/// Loads persisted `tui-preferences.toml`.
+pub async fn load_tui_preferences(paths: &XdgPaths) -> Result<TuiPreferences, CliError> {
     TuiPreferencesStore::new(paths.tui_preferences_file())
-        .load_with_defaults(default_provider_alias, |alias| {
-            if let Some(default) = default_provider.as_ref()
-                && default.alias == alias
-            {
-                return Some(default.model.clone());
-            }
-            merry_config
-                .and_then(|cfg| cfg.provider_profile(alias).ok())
-                .and_then(|profile| profile.default_model().map(|m| m.as_str().to_owned()))
-        })
+        .load()
         .await
         .map_err(unexpected)
 }

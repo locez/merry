@@ -195,14 +195,7 @@ pub async fn run_with_config(
     let preferences_store = TuiPreferencesStore::new(state_dir.join("tui-preferences.toml"));
     let input_history_store = InputHistoryStore::for_workspace(&state_dir, &workspace_root);
     let settings_defaults = config::settings_defaults_from_tui_config(&config);
-    let mut preferences = preferences_store
-        .load_with_defaults(settings_defaults.provider.as_deref(), |alias| {
-            settings_defaults
-                .default_model_for_provider(Some(alias))
-                .map(str::to_owned)
-        })
-        .await
-        .map_err(unexpected)?;
+    let mut preferences = preferences_store.load().await.map_err(unexpected)?;
     let mut current_picker_theme =
         resolve_picker_theme(&preferences, &settings_defaults, &configured_theme);
     let mut current_picker_brand = preferences.brand_mark.unwrap_or(ui.brand_mark);
@@ -337,14 +330,7 @@ pub async fn run_with_config(
         )
         .await?;
 
-        preferences = preferences_store
-            .load_with_defaults(settings_defaults.provider.as_deref(), |alias| {
-                settings_defaults
-                    .default_model_for_provider(Some(alias))
-                    .map(str::to_owned)
-            })
-            .await
-            .map_err(unexpected)?;
+        preferences = preferences_store.load().await.map_err(unexpected)?;
         current_picker_theme =
             resolve_picker_theme(&preferences, &settings_defaults, &configured_theme);
         current_picker_brand = preferences.brand_mark.unwrap_or(ui.brand_mark);
@@ -407,11 +393,7 @@ async fn run_desktop_session(options: DesktopRunOptions<'_>) -> Result<(), CliEr
         .map_err(crate::cli_error::unexpected)?
         .with_explicit_cli_flags(flag_overrides);
     let mut preferences = preferences_store
-        .load_with_defaults(settings_defaults.provider.as_deref(), |alias| {
-            settings_defaults
-                .default_model_for_provider(Some(alias))
-                .map(str::to_owned)
-        })
+        .load()
         .await
         .map_err(crate::cli_error::unexpected)?;
     let startup_sandbox = resolve_effective_sandbox(flag_overrides, &preferences, sandbox_mode);
@@ -647,11 +629,7 @@ async fn run_desktop_session(options: DesktopRunOptions<'_>) -> Result<(), CliEr
             .map_err(crate::cli_error::unexpected)?
             .with_explicit_cli_flags(flag_overrides);
         preferences = preferences_store
-            .load_with_defaults(settings_defaults.provider.as_deref(), |alias| {
-                settings_defaults
-                    .default_model_for_provider(Some(alias))
-                    .map(str::to_owned)
-            })
+            .load()
             .await
             .map_err(crate::cli_error::unexpected)?;
         current_picker_theme =

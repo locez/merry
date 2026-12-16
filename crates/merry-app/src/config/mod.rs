@@ -16,10 +16,7 @@ pub(crate) mod managed_provider;
 mod mcp;
 mod paths;
 pub use paths::XdgPaths;
-use paths::{
-    resolve_config_relative_path, resolve_path_access_rule_path,
-    resolve_provider_api_key_file_path, resolve_user_path,
-};
+use paths::{resolve_config_relative_path, resolve_path_access_rule_path, resolve_user_path};
 mod provider;
 mod runtime;
 pub(crate) mod secret_file;
@@ -88,8 +85,6 @@ impl MerryConfig {
     }
 
     pub fn load_optional(paths: &XdgPaths) -> Result<Option<Self>, ConfigError> {
-        relocate_legacy_managed_dir(paths)?;
-        paths.copy_legacy_settings_if_missing()?;
         let user_text = read_optional_config_text(paths.config_file())?;
         let managed_text = read_optional_managed_config_text(&paths.managed_providers_file())?;
         Self::from_texts(user_text.as_deref(), managed_text.as_deref(), paths)
@@ -192,8 +187,7 @@ impl MerryConfig {
             .values()
             .filter_map(|provider| provider.api_key_file.as_deref())
         {
-            let resolved =
-                resolve_provider_api_key_file_path(path, &providers_dir, self.paths.home())?;
+            let resolved = resolve_config_relative_path(path, &providers_dir, self.paths.home())?;
             // Files already inside `providers_dir` are covered by the directory
             // deny below; skipping them keeps the denied path list (and profile
             // hash) stable as providers change in Settings. Any external key
@@ -212,38 +206,12 @@ impl MerryConfig {
             .with_product_writable_config(writable_skills))
     }
 
-    /// Returns extra path grants from trusted global config.
-    ///
-    /// `readonly_paths` and `readwrite_paths` add trees. `deny_paths` and
-    /// `paths` are rejected because the workspace sandbox cannot withhold a
-    /// subdirectory of an allowed path.
+    /// Returns extra path grants from trusted global config (`readonly_paths`
+    /// and `readwrite_paths`).
     pub fn trusted_global_path_rules(&self) -> Result<Vec<PathAccessRule>, ConfigError> {
         let Some(permissions) = self.raw.permissions.as_ref() else {
             return Ok(Vec::new());
         };
-        let mut removed = Vec::new();
-        if !permissions.deny_paths.is_empty() {
-            removed.push(format!(
-                "deny_paths ({})",
-                permissions.deny_paths.join(", ")
-            ));
-        }
-        if !permissions.paths.is_empty() {
-            let entries = permissions
-                .paths
-                .iter()
-                .map(|rule| format!("{} {}", rule.path, rule.access.label()))
-                .collect::<Vec<_>>()
-                .join(", ");
-            removed.push(format!("paths ({entries})"));
-        }
-        if !removed.is_empty() {
-            return Err(ConfigError::Invalid(format!(
-                "[permissions] {} is not applied by the workspace sandbox. Remove it from {}. Extra trees belong in readonly_paths or readwrite_paths.",
-                removed.join("; "),
-                self.paths.config_file().display()
-            )));
-        }
         let mut rules = Vec::new();
         for path in &permissions.readonly_paths {
             let path =
@@ -268,8 +236,7 @@ impl MerryConfig {
 
     /// Returns the three-state network policy (`deny`, `ask`, or `allow`).
     ///
-    /// Defaults to [`CapabilityPolicy::Ask`]. Legacy `network = true` maps to
-    /// `Ask` and `network = false` maps to `Deny`.
+    /// Defaults to [`CapabilityPolicy::Ask`].
     pub fn network_policy(&self) -> CapabilityPolicy {
         self.raw
             .permissions
@@ -297,8 +264,7 @@ impl MerryConfig {
     /// Returns the three-state policy for one host integration (`deny`, `ask`,
     /// or `allow`).
     ///
-    /// Defaults to [`CapabilityPolicy::Ask`]. Legacy `true` maps to `Allow` and
-    /// `false` maps to `Ask`.
+    /// Defaults to [`CapabilityPolicy::Ask`].
     pub fn host_integration_policy(&self, integration: HostIntegration) -> CapabilityPolicy {
         let Some(permissions) = self.raw.permissions.as_ref() else {
             return CapabilityPolicy::Ask;
@@ -422,150 +388,6 @@ impl MerryConfig {
     }
 }
 
-/// Moves a legacy `$XDG_CONFIG_HOME/merry/managed` directory to
-/// `$XDG_DATA_HOME/merry/providers` when the new directory does not yet exist.
-///
-/// Compatibility shim so existing users keep their Settings-managed providers
-/// and secrets when `config_dir` becomes writable by sandboxed actions.
-/// TODO: Remove once pre-relocation managed directories are no longer supported.
-fn relocate_legacy_managed_dir(paths: &XdgPaths) -> Result<(), ConfigError> {
-    let legacy_dir = paths.legacy_managed_config_dir();
-    let target_dir = paths.managed_config_dir();
-    if legacy_dir == target_dir {
-        return Ok(());
-    }
-    match fs::symlink_metadata(&legacy_dir) {
-        Ok(metadata) if metadata.file_type().is_dir() => {}
-        Ok(_) => return Ok(()),
-        Err(source)
-            if matches!(
-                source.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-            ) =>
-        {
-            return Ok(());
-        }
-        Err(source) => {
-            return Err(ConfigError::Read {
-                path: legacy_dir,
-                source,
-            });
-        }
-    }
-    let legacy_registry = legacy_dir.join("providers.toml");
-    if !fs::symlink_metadata(&legacy_registry).is_ok_and(|metadata| metadata.file_type().is_file())
-    {
-        return Ok(());
-    }
-    match fs::symlink_metadata(&target_dir) {
-        Ok(_) => {
-            tracing::warn!(
-                legacy = %legacy_dir.display(),
-                target = %target_dir.display(),
-                "legacy managed provider directory still exists alongside the active providers directory; leaving it untouched"
-            );
-            return Ok(());
-        }
-        Err(source) if source.kind() == io::ErrorKind::NotFound => {}
-        Err(source) if source.kind() == io::ErrorKind::NotADirectory => return Ok(()),
-        Err(source) => {
-            return Err(ConfigError::Read {
-                path: target_dir,
-                source,
-            });
-        }
-    }
-
-    if let Some(parent) = target_dir.parent() {
-        fs::create_dir_all(parent).map_err(|source| {
-            ConfigError::Invalid(format!(
-                "failed to create parent directory {} for legacy provider relocation: {source}",
-                parent.display()
-            ))
-        })?;
-    }
-    match fs::rename(&legacy_dir, &target_dir) {
-        Ok(()) => {
-            tracing::info!(
-                from = %legacy_dir.display(),
-                to = %target_dir.display(),
-                "relocated legacy managed provider directory"
-            );
-            Ok(())
-        }
-        Err(source)
-            if matches!(
-                source.kind(),
-                io::ErrorKind::AlreadyExists | io::ErrorKind::DirectoryNotEmpty
-            ) && target_dir.exists() =>
-        {
-            Ok(())
-        }
-        Err(source) if source.kind() == io::ErrorKind::CrossesDevices => {
-            move_managed_dir_cross_device(&legacy_dir, &target_dir).map_err(|copy_err| {
-                ConfigError::Invalid(format!(
-                    "failed to move legacy provider directory {} to {}: {copy_err}",
-                    legacy_dir.display(),
-                    target_dir.display()
-                ))
-            })?;
-            tracing::info!(
-                from = %legacy_dir.display(),
-                to = %target_dir.display(),
-                "relocated legacy managed provider directory across filesystems"
-            );
-            Ok(())
-        }
-        Err(source) => Err(ConfigError::Invalid(format!(
-            "failed to move legacy provider directory {} to {}: {source}",
-            legacy_dir.display(),
-            target_dir.display()
-        ))),
-    }
-}
-
-fn move_managed_dir_cross_device(legacy_dir: &Path, target_dir: &Path) -> io::Result<()> {
-    let parent = target_dir.parent().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "target providers directory has no parent",
-        )
-    })?;
-    let temp_dir = parent.join(format!(".providers.relocate-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&temp_dir);
-    let copy_result = (|| -> io::Result<()> {
-        secret_file::ensure_private_dir_sync(&temp_dir)?;
-        copy_private_file_sync(
-            &legacy_dir.join("providers.toml"),
-            &temp_dir.join("providers.toml"),
-        )?;
-        let legacy_secrets = legacy_dir.join("secrets");
-        if fs::symlink_metadata(&legacy_secrets).is_ok_and(|metadata| metadata.file_type().is_dir())
-        {
-            let temp_secrets = temp_dir.join("secrets");
-            secret_file::ensure_private_dir_sync(&temp_secrets)?;
-            for entry in fs::read_dir(&legacy_secrets)? {
-                let entry = entry?;
-                if entry.file_type()?.is_file() {
-                    copy_private_file_sync(&entry.path(), &temp_secrets.join(entry.file_name()))?;
-                }
-            }
-        }
-        fs::rename(&temp_dir, target_dir)
-    })();
-    if let Err(error) = copy_result {
-        let _ = fs::remove_dir_all(&temp_dir);
-        return Err(error);
-    }
-    let _ = fs::remove_dir_all(legacy_dir);
-    Ok(())
-}
-
-fn copy_private_file_sync(from: &Path, to: &Path) -> io::Result<()> {
-    let content = fs::read(from)?;
-    secret_file::write_new_private_file_sync(to, &content)
-}
-
 fn read_optional_config_text(path: &Path) -> Result<Option<String>, ConfigError> {
     match fs::read_to_string(path) {
         Ok(text) => Ok(Some(text)),
@@ -686,62 +508,21 @@ struct UpdatesToml {
     check: bool,
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum CapabilityPolicyInput {
-    Policy(CapabilityPolicy),
-    Bool(bool),
-}
-
-pub(crate) fn deserialize_opt_network_policy<'de, D>(
-    deserializer: D,
-) -> Result<Option<CapabilityPolicy>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Ok(
-        Option::<CapabilityPolicyInput>::deserialize(deserializer)?.map(|input| match input {
-            CapabilityPolicyInput::Policy(policy) => policy,
-            CapabilityPolicyInput::Bool(true) => CapabilityPolicy::Ask,
-            CapabilityPolicyInput::Bool(false) => CapabilityPolicy::Deny,
-        }),
-    )
-}
-
-pub(crate) fn deserialize_opt_integration_policy<'de, D>(
-    deserializer: D,
-) -> Result<Option<CapabilityPolicy>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Ok(
-        Option::<CapabilityPolicyInput>::deserialize(deserializer)?.map(|input| match input {
-            CapabilityPolicyInput::Policy(policy) => policy,
-            CapabilityPolicyInput::Bool(true) => CapabilityPolicy::Allow,
-            CapabilityPolicyInput::Bool(false) => CapabilityPolicy::Ask,
-        }),
-    )
-}
-
 #[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct PermissionsToml {
-    #[serde(default, deserialize_with = "deserialize_opt_network_policy")]
+    #[serde(default)]
     network: Option<CapabilityPolicy>,
-    #[serde(default, deserialize_with = "deserialize_opt_integration_policy")]
+    #[serde(default)]
     ssh_agent: Option<CapabilityPolicy>,
-    #[serde(default, deserialize_with = "deserialize_opt_integration_policy")]
+    #[serde(default)]
     dbus: Option<CapabilityPolicy>,
-    #[serde(default, deserialize_with = "deserialize_opt_integration_policy")]
+    #[serde(default)]
     gpg_agent: Option<CapabilityPolicy>,
     #[serde(default)]
     readonly_paths: Vec<String>,
     #[serde(default)]
     readwrite_paths: Vec<String>,
-    #[serde(default)]
-    deny_paths: Vec<String>,
-    #[serde(default)]
-    paths: Vec<PathRuleToml>,
     #[serde(default)]
     environment: Vec<EnvironmentVariableToml>,
     review: Option<PermissionReviewToml>,
@@ -765,33 +546,6 @@ struct PermissionReviewToml {
 struct EnvironmentVariableToml {
     name: String,
     value: String,
-}
-
-#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-struct PathRuleToml {
-    path: String,
-    access: PathAccessToml,
-}
-
-#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "kebab-case")]
-enum PathAccessToml {
-    #[serde(alias = "readonly", alias = "read-only")]
-    Ro,
-    #[serde(alias = "readwrite", alias = "read-write")]
-    Rw,
-    Deny,
-}
-
-impl PathAccessToml {
-    const fn label(self) -> &'static str {
-        match self {
-            Self::Ro => "ro",
-            Self::Rw => "rw",
-            Self::Deny => "deny",
-        }
-    }
 }
 
 #[derive(Debug, Deserialize, Clone, PartialEq, Eq)]

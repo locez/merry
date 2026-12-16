@@ -67,46 +67,29 @@ impl SessionState {
         store: &FileSessionStore,
         session_id: &SessionId,
     ) -> Result<Self, SessionStoreError> {
-        match store.read_journal_bytes(session_id).await {
-            Ok(bytes) => {
-                let ReplayedJournal {
-                    mut session,
-                    truncate_to_len,
-                } = session_from_journal(session_id, &bytes, &images_dir(store, session_id))
-                    .await?;
-                let mut plan_contents = BTreeMap::new();
-                for summary in session.plan_state().summaries() {
-                    if let Some(content) =
-                        store.read_plan_file(session_id, &summary.file_name).await?
-                    {
-                        plan_contents.insert(summary.id.clone(), content);
-                    }
-                }
-                session.plan_state_mut().set_contents(plan_contents);
-                session.set_tracked_store_dir(store.sessions_dir().to_path_buf());
-                if let Some(valid_len) = truncate_to_len
-                    && let Err(error) = store.truncate_journal_tail(session_id, valid_len).await
-                {
-                    tracing::warn!(
-                        session_id = %session_id,
-                        error = %error,
-                        "could not truncate incomplete trailing journal line"
-                    );
-                }
-                return Ok(session);
+        let bytes = store.read_journal_bytes(session_id).await?;
+        let ReplayedJournal {
+            mut session,
+            truncate_to_len,
+        } = session_from_journal(session_id, &bytes, &images_dir(store, session_id)).await?;
+        let mut plan_contents = BTreeMap::new();
+        for summary in session.plan_state().summaries() {
+            if let Some(content) = store.read_plan_file(session_id, &summary.file_name).await? {
+                plan_contents.insert(summary.id.clone(), content);
             }
-            Err(SessionStoreError::Io { source, .. })
-                if source.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
         }
-        if let Some(bytes) = store.read_legacy_bytes(session_id, "state.json").await? {
-            let actual = legacy_format_version(&bytes).unwrap_or(6);
-            return Err(SessionStoreError::UnsupportedFormatVersion { actual });
+        session.plan_state_mut().set_contents(plan_contents);
+        session.set_tracked_store_dir(store.sessions_dir().to_path_buf());
+        if let Some(valid_len) = truncate_to_len
+            && let Err(error) = store.truncate_journal_tail(session_id, valid_len).await
+        {
+            tracing::warn!(
+                session_id = %session_id,
+                error = %error,
+                "could not truncate incomplete trailing journal line"
+            );
         }
-        Err(SessionStoreError::Io {
-            path: store.journal_path(session_id),
-            source: std::io::Error::new(std::io::ErrorKind::NotFound, "session journal is missing"),
-        })
+        Ok(session)
     }
 
     pub(crate) fn persistable_bundle(&self) -> Result<PersistableSessionBundle, SessionStoreError> {
@@ -477,13 +460,4 @@ pub(super) fn invalid_document(reason: &'static str) -> SessionStoreError {
 
 pub(super) fn runtime_error_to_invalid_document(_error: RuntimeError) -> SessionStoreError {
     invalid_document("stored transcript is invalid")
-}
-
-fn legacy_format_version(bytes: &[u8]) -> Option<u32> {
-    serde_json::from_slice::<serde_json::Value>(bytes)
-        .ok()?
-        .get("format_version")?
-        .as_u64()?
-        .try_into()
-        .ok()
 }

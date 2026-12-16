@@ -67,7 +67,7 @@ async fn product_private_paths_are_not_inherited_as_task_grants() {
     let state_journal = paths.sessions_dir().join("s1/journal.jsonl");
     let state_input_history = paths.input_history_dir().join("workspace.jsonl");
     let state_log = paths.default_log_file().to_path_buf();
-    let state_trust = paths.workspace_trust_file();
+    let state_trust = paths.settings_dir().join("workspace-trust.json");
     fs::write(&state_journal, "{\"event\":\"started\"}\n").unwrap();
     fs::write(&state_input_history, "\"previous prompt\"\n").unwrap();
     fs::write(&state_log, "{\"level\":\"INFO\"}\n").unwrap();

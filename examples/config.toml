@@ -54,13 +54,10 @@ check = true
 
 [permissions]
 # Global config is user-trusted. readonly_paths and readwrite_paths add trees
-# outside the workspace, on top of the built-in baseline. deny_paths and paths
-# are rejected: the sandbox cannot withhold a subdirectory of an allowed path.
+# outside the workspace, on top of the built-in baseline.
 # Project-local config must not silently authorize host-wide access.
 #
 # Three-state capability policies: "deny", "ask" (default), or "allow".
-# Legacy booleans remain supported (network: true -> "ask", false -> "deny";
-# host integrations: true -> "allow", false -> "ask").
 #
 # network controls outbound network access for sandboxed actions:
 #   "ask"   (default) actions can request network and go through permission_mode
@@ -175,7 +172,6 @@ retained_model_turns = 5
 # and this many newest covered tool exchanges. Reduce the count down to zero if
 # necessary; roll over text only as a last resort. Exact artifacts remain on disk.
 # one_shot_retained_tool_exchanges = 5
-# one_shot_window_percent was removed: actual request fit replaces ratio thresholds.
 
 [runtime.history_retention]
 # Policy for compacted session history:
@@ -297,7 +293,7 @@ copy_button_position = "top-right"
 items = ["workspace", "model", "context", "cache", "rate"]
 
 [tui.theme]
-# Built-in base preset: "sakura" (default), "terminal" (alias "ansi"), "tokyo-night",
+# Built-in base preset: "sakura" (default), "terminal", "tokyo-night",
 # "catppuccin-mocha", "nord", "paper-light", or "everforest".
 # Set transparent = true to clear the main canvas, status bar, and modal backgrounds so
 # terminal opacity/blur shows through. Both options can also be switched live

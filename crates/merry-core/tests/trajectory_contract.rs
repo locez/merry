@@ -22,7 +22,7 @@ fn canonical_fixture() -> serde_json::Value {
     );
     input.set_summary(Some("Inspect the repository".to_owned()));
     input.set_turn_id(Some(turn_id));
-    input.set_message_details("Inspect the repository".to_owned(), false);
+    input.set_message_details("Inspect the repository".to_owned());
     input.finish(TrajectoryRecordStatus::Completed, 42);
 
     let call_id = ToolCallId::new("call-1").expect("valid tool call id");
@@ -70,7 +70,6 @@ fn canonical_fixture() -> serde_json::Value {
         TrajectoryRecordId::new("prompt-1").expect("valid prompt id"),
         0,
         "Stable runtime instructions".to_owned(),
-        false,
     ));
     snapshot.add_dynamic_context(2, 41);
     snapshot.upsert_record(input);

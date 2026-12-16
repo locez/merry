@@ -14,23 +14,16 @@ pub struct TrajectoryPromptBlock {
     id: TrajectoryRecordId,
     sequence_order: u32,
     content: String,
-    truncated: bool,
 }
 
 impl TrajectoryPromptBlock {
     /// Creates a prompt block with its stable identity and complete content.
     #[must_use]
-    pub fn new(
-        id: TrajectoryRecordId,
-        sequence_order: u32,
-        content: String,
-        truncated: bool,
-    ) -> Self {
+    pub fn new(id: TrajectoryRecordId, sequence_order: u32, content: String) -> Self {
         Self {
             id,
             sequence_order,
             content,
-            truncated,
         }
     }
 
@@ -50,14 +43,6 @@ impl TrajectoryPromptBlock {
     #[must_use]
     pub fn content(&self) -> &str {
         &self.content
-    }
-
-    /// Returns the legacy truncation marker.
-    ///
-    /// New runtime projections retain complete content and return `false`.
-    #[must_use]
-    pub fn truncated(&self) -> bool {
-        self.truncated
     }
 }
 

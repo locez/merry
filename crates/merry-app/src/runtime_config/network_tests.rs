@@ -53,22 +53,22 @@ async fn network_config_is_a_ceiling_not_preauthorization() {
         (None, true, PermissionReviewMode::HostDecisionOnly),
         (Some(""), true, PermissionReviewMode::HostDecisionOnly),
         (
-            Some("[permissions]\nnetwork = true\n"),
+            Some("[permissions]\nnetwork = \"ask\"\n"),
             true,
             PermissionReviewMode::HostDecisionOnly,
         ),
         (
-            Some("[permissions]\nnetwork = false\n"),
+            Some("[permissions]\nnetwork = \"deny\"\n"),
             false,
             PermissionReviewMode::HostDecisionOnly,
         ),
         (
-            Some("[permissions]\nnetwork = false\n"),
+            Some("[permissions]\nnetwork = \"deny\"\n"),
             false,
             PermissionReviewMode::Required,
         ),
         (
-            Some("[permissions]\nnetwork = false\n"),
+            Some("[permissions]\nnetwork = \"deny\"\n"),
             false,
             PermissionReviewMode::FullyTrusted,
         ),

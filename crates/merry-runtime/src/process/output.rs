@@ -2,8 +2,8 @@
 //!
 //! The process executor writes this envelope and presentation consumers read it.
 //! Execution input and recovery metadata remain writer-owned additional fields.
-//! Readers accept historical omissions and integer exit statuses, but a present
-//! stream must contain text so malformed output cannot silently become empty.
+//! Readers accept historical omissions, but a present stream must contain
+//! text so malformed output cannot silently become empty.
 
 use super::{ProcessExitStatus, ProcessPermissionProfileId, ProcessRunnerOutput};
 use crate::PermissionAdmissionReview;
@@ -31,7 +31,7 @@ pub struct ProcessOutputEnvelope<'a> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     permission_profile_id: Option<Cow<'a, str>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    status: Option<ProcessOutputStatus>,
+    status: Option<ProcessExitStatusWire>,
     #[serde(default)]
     stdout: ProcessOutputStream<'a>,
     #[serde(default)]
@@ -50,7 +50,7 @@ impl<'a> ProcessOutputEnvelope<'a> {
             kind: ProcessOutputKind::ProcessAction,
             ok: Some(output.ok()),
             permission_profile_id: Some(permission_profile_id.as_str().into()),
-            status: Some(ProcessOutputStatus::Current(output.status())),
+            status: Some(ProcessExitStatusWire::from(output.status())),
             stdout: ProcessOutputStream::new(
                 output.stdout_data(),
                 output.stdout_text(),
@@ -83,13 +83,10 @@ impl<'a> ProcessOutputEnvelope<'a> {
         self.permission_review.as_ref()?.rationale.as_deref()
     }
 
-    /// Returns a normal exit code from current or historical status encoding.
+    /// Returns the normal exit code, when recorded.
     #[must_use]
     pub fn exit_code(&self) -> Option<i64> {
-        match self.status.as_ref()? {
-            ProcessOutputStatus::Current(status) => status.exit_code().map(i64::from),
-            ProcessOutputStatus::Legacy(code) => Some(*code),
-        }
+        self.status?.into_status().exit_code().map(i64::from)
     }
 
     /// Borrows captured stdout, empty when omitted in a historical artifact.
@@ -119,27 +116,7 @@ impl<'a> ProcessOutputEnvelope<'a> {
             stderr_truncated: self.stderr.truncated,
             stderr_utf8: self.stderr.utf8.unwrap_or(true),
         };
-        let status = match self.status.as_ref()? {
-            ProcessOutputStatus::Current(status) => *status,
-            ProcessOutputStatus::Legacy(code) => {
-                let mut text = format!("exit {code}");
-                append_model_stream(
-                    &mut text,
-                    "stdout",
-                    streams.stdout,
-                    streams.stdout_truncated,
-                    streams.stdout_utf8,
-                );
-                append_model_stream(
-                    &mut text,
-                    "stderr",
-                    streams.stderr,
-                    streams.stderr_truncated,
-                    streams.stderr_utf8,
-                );
-                return Some(text);
-            }
-        };
+        let status = self.status?.into_status();
         let header = match status {
             ProcessExitStatus::Exited(code) => format!("exit {code}"),
             ProcessExitStatus::Cancelled => "cancelled".to_owned(),
@@ -415,26 +392,38 @@ enum ProcessOutputKind {
     ProcessAction,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
-enum ProcessOutputStatus {
-    Current(#[serde(with = "ProcessExitStatusWire")] ProcessExitStatus),
-    Legacy(i64),
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(
-    remote = "ProcessExitStatus",
-    tag = "kind",
-    content = "code",
-    rename_all = "snake_case"
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "code", rename_all = "snake_case")]
 enum ProcessExitStatusWire {
     Exited(i32),
     Cancelled,
     FailedToStart,
     DomainFailed,
     Running,
+}
+
+impl From<ProcessExitStatus> for ProcessExitStatusWire {
+    fn from(status: ProcessExitStatus) -> Self {
+        match status {
+            ProcessExitStatus::Exited(code) => Self::Exited(code),
+            ProcessExitStatus::Cancelled => Self::Cancelled,
+            ProcessExitStatus::FailedToStart => Self::FailedToStart,
+            ProcessExitStatus::DomainFailed => Self::DomainFailed,
+            ProcessExitStatus::Running => Self::Running,
+        }
+    }
+}
+
+impl ProcessExitStatusWire {
+    const fn into_status(self) -> ProcessExitStatus {
+        match self {
+            Self::Exited(code) => ProcessExitStatus::Exited(code),
+            Self::Cancelled => ProcessExitStatus::Cancelled,
+            Self::FailedToStart => ProcessExitStatus::FailedToStart,
+            Self::DomainFailed => ProcessExitStatus::DomainFailed,
+            Self::Running => ProcessExitStatus::Running,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

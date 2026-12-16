@@ -55,7 +55,7 @@ fn projector_renders_process_calls_as_ran_with_preview() {
         RuntimeEvent::ToolCallFinished {
             result: ToolCallResult::succeeded(ToolCallId::new("call-process").unwrap()),
             output: Some(ToolOutput::Json {
-                json: r#"{"kind":"process_action","status":0,"stdout":{"text":"hello world\n","bytes":12,"truncated":false},"stderr":{"text":"","bytes":0,"truncated":false}}"#.to_owned(),
+                json: r#"{"kind":"process_action","status":{"kind":"exited","code":0},"stdout":{"text":"hello world\n","bytes":12,"truncated":false},"stderr":{"text":"","bytes":0,"truncated":false}}"#.to_owned(),
             }),
             source: source(),
         },
@@ -233,7 +233,7 @@ fn projector_keeps_process_preview_lines_intact() {
             result: ToolCallResult::succeeded(ToolCallId::new("call-process").unwrap()),
             output: Some(ToolOutput::Json {
                 json: format!(
-                    r#"{{"kind":"process_action","status":0,"stdout":{{"text":"{}\n","bytes":160,"truncated":false}},"stderr":{{"text":"","bytes":0,"truncated":false}}}}"#,
+                    r#"{{"kind":"process_action","status":{{"kind":"exited","code":0}},"stdout":{{"text":"{}\n","bytes":160,"truncated":false}},"stderr":{{"text":"","bytes":0,"truncated":false}}}}"#,
                     "x".repeat(150)
                 ),
             }),
@@ -277,7 +277,7 @@ fn projector_limits_process_preview_to_five_output_lines() {
         RuntimeEvent::ToolCallFinished {
             result: ToolCallResult::succeeded(ToolCallId::new("call-process-five-lines").unwrap()),
             output: Some(ToolOutput::Json {
-                json: r#"{"kind":"process_action","status":0,"stdout":{"text":"one\ntwo\nthree\nfour\nfive\nsix\n","bytes":28,"truncated":false},"stderr":{"text":"stderr should not be previewed\n","bytes":28,"truncated":false}}"#.to_owned(),
+                json: r#"{"kind":"process_action","status":{"kind":"exited","code":0},"stdout":{"text":"one\ntwo\nthree\nfour\nfive\nsix\n","bytes":28,"truncated":false},"stderr":{"text":"stderr should not be previewed\n","bytes":28,"truncated":false}}"#.to_owned(),
             }),
             source: source(),
         },

@@ -4,21 +4,11 @@ use merry::permissions::{CapabilityPolicy, HostIntegration, PathAccess, PathAcce
 use std::path::{Path, PathBuf};
 
 #[test]
-fn network_option_supports_three_state_policy_and_legacy_booleans() {
+fn network_option_supports_three_state_policy_and_rejects_booleans() {
     let paths = XdgPaths::from_parts(home(), None, None);
     for (text, policy, allowed) in [
         ("", CapabilityPolicy::Ask, true),
         ("[permissions]\n", CapabilityPolicy::Ask, true),
-        (
-            "[permissions]\nnetwork = true\n",
-            CapabilityPolicy::Ask,
-            true,
-        ),
-        (
-            "[permissions]\nnetwork = false\n",
-            CapabilityPolicy::Deny,
-            false,
-        ),
         (
             "[permissions]\nnetwork = \"ask\"\n",
             CapabilityPolicy::Ask,
@@ -41,14 +31,17 @@ fn network_option_supports_three_state_policy_and_legacy_booleans() {
         assert_eq!(config.network_policy(), policy, "{text}");
         assert_eq!(config.network_requests_allowed(), allowed, "{text}");
     }
-    for value in ["0", "\"false\"", "\"maybe\"", "[]"] {
+    for value in ["true", "false", "0", "\"false\"", "\"maybe\"", "[]"] {
         let text = format!("[permissions]\nnetwork = {value}\n");
-        assert!(MerryConfig::load_optional_from_text(Some(&text), &paths).is_err());
+        assert!(
+            MerryConfig::load_optional_from_text(Some(&text), &paths).is_err(),
+            "{value} should be rejected"
+        );
     }
 }
 
 #[test]
-fn host_integrations_support_three_state_policy_and_legacy_booleans() {
+fn host_integrations_support_three_state_policy_and_reject_booleans() {
     let paths = XdgPaths::from_parts(home(), None, None);
     let config = MerryConfig::load_optional_from_text(
         Some(
@@ -82,24 +75,15 @@ gpg_agent = "ask"
         vec![HostIntegration::SessionBus]
     );
 
-    let legacy_false = MerryConfig::load_optional_from_text(
-        Some("[permissions]\nssh_agent = false\ndbus = false\ngpg_agent = false\n"),
-        &paths,
-    )
-    .expect("legacy false should parse")
-    .expect("config present");
-    for integration in [
-        HostIntegration::SshAgent,
-        HostIntegration::SessionBus,
-        HostIntegration::GpgAgent,
-    ] {
-        assert_eq!(
-            legacy_false.host_integration_policy(integration),
-            CapabilityPolicy::Ask
-        );
+    for key in ["ssh_agent", "dbus", "gpg_agent"] {
+        for value in ["true", "false"] {
+            let text = format!("[permissions]\n{key} = {value}\n");
+            assert!(
+                MerryConfig::load_optional_from_text(Some(&text), &paths).is_err(),
+                "{key} = {value} should be rejected"
+            );
+        }
     }
-    assert!(legacy_false.host_integrations().is_empty());
-    assert!(legacy_false.denied_host_integrations().is_empty());
 }
 
 #[test]
@@ -120,33 +104,19 @@ review_paths = ["/abc/d"]
 }
 
 #[test]
-fn every_legacy_path_key_is_named_when_rejected() {
+fn removed_legacy_path_keys_are_rejected_as_unknown_fields() {
     let paths = XdgPaths::from_parts(home(), None, None);
-    let config = MerryConfig::load_optional_from_text(
-        Some(
-            r#"
-[permissions]
-readonly_paths = ["/etc", "~/logs", "shared-readonly"]
-readwrite_paths = ["../foo"]
-deny_paths = ["~/.ssh"]
-
-[[permissions.paths]]
-path = "/var/log/foo"
-access = "ro"
-"#,
+    for (name, snippet) in [
+        ("deny_paths", "[permissions]\ndeny_paths = [\"~/.ssh\"]\n"),
+        (
+            "paths",
+            "[[permissions.paths]]\npath = \"/var/log/foo\"\naccess = \"ro\"\n",
         ),
-        &paths,
-    )
-    .expect("config should parse")
-    .expect("config should be present");
-
-    let message = config
-        .trusted_global_path_rules()
-        .expect_err("removed path keys")
-        .to_string();
-    assert!(message.contains("deny_paths (~/.ssh)"), "{message}");
-    assert!(message.contains("paths (/var/log/foo ro)"), "{message}");
-    assert!(!message.contains("readonly_paths (/etc"), "{message}");
+    ] {
+        let error = MerryConfig::load_optional_from_text(Some(snippet), &paths)
+            .expect_err("removed path key must fail strict TOML parsing");
+        assert!(error.to_string().contains(name), "{name}: {error}");
+    }
 }
 
 #[test]
@@ -203,9 +173,9 @@ fn parses_host_integrations_for_outer_ceiling_and_inner_preauthorization() {
         Some(
             r#"
 [permissions]
-ssh_agent = true
-dbus = true
-gpg_agent = true
+ssh_agent = "allow"
+dbus = "allow"
+gpg_agent = "allow"
 "#,
         ),
         &paths,
@@ -302,24 +272,6 @@ environment = [
     .expect("NUL environment config should parse")
     .expect("NUL environment config should be present");
     assert!(nul_value.process_environment_overrides().is_err());
-}
-
-#[test]
-fn rejects_unknown_path_access() {
-    let paths = XdgPaths::from_parts(home(), None, None);
-    let error = MerryConfig::load_optional_from_text(
-        Some(
-            r#"
-[[permissions.paths]]
-path = "/etc"
-access = "write"
-"#,
-        ),
-        &paths,
-    )
-    .expect_err("unknown path access should fail parsing");
-
-    assert!(error.to_string().contains("access"));
 }
 
 #[test]

@@ -387,7 +387,7 @@ async fn run_with_status(
     let preferences = if args.no_preferences {
         TuiPreferences::default()
     } else {
-        load_tui_preferences(merry_config, &paths).await?
+        load_tui_preferences(&paths).await?
     };
     let effective_sandbox = resolve_effective_sandbox(explicit_flags, &preferences, sandbox_mode);
     let effective_permission_mode =

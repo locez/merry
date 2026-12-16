@@ -4,8 +4,7 @@ import type { TrajectoryRecord, WireInteger } from "./trajectory-contract.js";
 export function isConversationMessage(record: TrajectoryRecord): boolean {
   return record.kind === "user_input"
     || record.kind === "assistant_message"
-    || record.kind === "tool_call"
-    || record.kind === "tool_result";
+    || record.kind === "tool_call";
 }
 
 /** Stable ordering for records that share a journal sequence. */

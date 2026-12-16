@@ -675,7 +675,6 @@ fn ensure_exclusions_are_enforceable(
                 continue;
             }
             conflicts.push(sandbox_rule_conflict(
-                rule,
                 &path,
                 grant,
                 workspace,
@@ -693,7 +692,6 @@ fn ensure_exclusions_are_enforceable(
 }
 
 fn sandbox_rule_conflict(
-    rule: &PathAccessRule,
     path: &Path,
     grant: &Path,
     workspace: &Path,
@@ -703,7 +701,7 @@ fn sandbox_rule_conflict(
 ) -> String {
     format!(
         "conflicting sandbox rules: {} is inside {}. {}",
-        blocked_rule_label(rule, path),
+        blocked_rule_label(path),
         allowed_directory_label(
             grant,
             workspace,
@@ -715,13 +713,8 @@ fn sandbox_rule_conflict(
     )
 }
 
-fn blocked_rule_label(rule: &PathAccessRule, path: &Path) -> String {
-    match rule.source() {
-        PathAccessRuleSource::TrustedGlobalConfig => {
-            format!("deny_paths entry `{}`", path.display())
-        }
-        _ => format!("denied path `{}`", path.display()),
-    }
+fn blocked_rule_label(path: &Path) -> String {
+    format!("denied path `{}`", path.display())
 }
 
 fn allowed_directory_label(
@@ -810,10 +803,13 @@ fn conflict_fix(path: &Path, grant: &Path, workspace: &Path, workspace_writable:
         } else {
             "The workspace is granted read-only, so a path inside it cannot be blocked."
         };
-        return format!("Remove `{}` from deny_paths. {reason}", path.display());
+        return format!(
+            "Keep `{}` outside the workspace or adjust the sandbox rules. {reason}",
+            path.display()
+        );
     }
     format!(
-        "Remove `{}` from deny_paths. It has to be outside `{}`.",
+        "Denied path `{}` must stay outside `{}`.",
         path.display(),
         grant.display()
     )

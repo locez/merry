@@ -352,7 +352,6 @@ fn example_config_toml_matches_current_schema_and_resolves_user_defaults() {
         ("top-right", CopyButtonPosition::TopRight),
         ("bottom-left", CopyButtonPosition::BottomLeft),
         ("bottom-right", CopyButtonPosition::BottomRight),
-        ("bottom_left", CopyButtonPosition::BottomLeft),
     ] {
         let parsed = MerryConfig::load_optional_from_text(
             Some(&format!("[tui]\ncopy_button_position = '{raw}'")),
@@ -368,14 +367,16 @@ fn example_config_toml_matches_current_schema_and_resolves_user_defaults() {
             expected
         );
     }
-    assert!(
-        MerryConfig::load_optional_from_text(
-            Some("[tui]\ncopy_button_position = 'center'"),
-            &paths,
-        )
-        .is_err(),
-        "unknown copy_button_position should fail validation"
-    );
+    for invalid in ["center", "top_left", "bottom_left"] {
+        assert!(
+            MerryConfig::load_optional_from_text(
+                Some(&format!("[tui]\ncopy_button_position = '{invalid}'")),
+                &paths,
+            )
+            .is_err(),
+            "{invalid} copy_button_position should fail validation"
+        );
+    }
 
     let preset = MerryConfig::load_optional_from_text(
         Some("[tui.theme]\npreset = 'tokyo-night'\ntransparent = true\nheader_bg = '#112233'"),
@@ -391,31 +392,35 @@ fn example_config_toml_matches_current_schema_and_resolves_user_defaults() {
     assert_eq!(preset_tui.theme.transparent, Some(true));
     assert_eq!(preset_tui.theme.header_bg.as_deref(), Some("#112233"));
 
-    for raw in ["terminal", "ansi"] {
-        let parsed = MerryConfig::load_optional_from_text(
-            Some(&format!("[tui.theme]\npreset = '{raw}'")),
-            &paths,
-        )
-        .expect("terminal preset and legacy ansi alias should parse")
-        .expect("config should be present");
-        assert_eq!(
-            parsed
-                .tui_config()
-                .expect("valid preset config")
-                .theme
-                .preset,
-            Some(crate::config::ThemePreset::Terminal)
-        );
-    }
+    let parsed =
+        MerryConfig::load_optional_from_text(Some("[tui.theme]\npreset = 'terminal'"), &paths)
+            .expect("terminal preset should parse")
+            .expect("config should be present");
+    assert_eq!(
+        parsed
+            .tui_config()
+            .expect("valid preset config")
+            .theme
+            .preset,
+        Some(crate::config::ThemePreset::Terminal)
+    );
     assert_eq!(
         serde_json::to_string(&crate::config::ThemePreset::Terminal)
             .expect("terminal preset should serialize"),
         "\"terminal\""
     );
-    assert_eq!(
-        serde_json::from_str::<crate::config::ThemePreset>("\"ansi\"")
-            .expect("legacy ansi json preference should deserialize"),
-        crate::config::ThemePreset::Terminal
+    assert!(
+        MerryConfig::load_optional_from_text(Some("[tui.theme]\npreset = 'ansi'"), &paths).is_err(),
+        "removed ansi preset alias should be rejected"
+    );
+    assert!(
+        serde_json::from_str::<crate::config::ThemePreset>("\"ansi\"").is_err(),
+        "removed ansi preset alias should be rejected in JSON"
+    );
+    assert!(
+        MerryConfig::load_optional_from_text(Some("[tui.keymap]\nsubmit_next = 'enter'"), &paths,)
+            .is_err(),
+        "removed submit_next keymap alias should be rejected"
     );
 
     assert!(
@@ -560,7 +565,7 @@ fn rejects_invalid_log_level_format_and_relative_log_path() {
 }
 
 #[test]
-fn relocates_legacy_managed_provider_directory_and_resolves_legacy_secret_paths() {
+fn host_path_policy_protects_providers_dir_and_keeps_config_readonly_except_skills() {
     let temp = tempfile::tempdir().expect("tempdir");
     let paths = XdgPaths::from_parts(
         temp.path().join("home"),
@@ -569,16 +574,11 @@ fn relocates_legacy_managed_provider_directory_and_resolves_legacy_secret_paths(
     )
     .with_data_home(temp.path().join("data"));
 
-    let legacy_dir = paths.config_dir().join("managed");
-    let legacy_secrets = legacy_dir.join("secrets");
-    std::fs::create_dir_all(&legacy_secrets).expect("create legacy secrets dir");
+    std::fs::create_dir_all(paths.managed_secrets_dir()).expect("create secrets dir");
+    let expected_secret = paths.managed_secrets_dir().join("deepseek-1-0.key");
+    std::fs::write(&expected_secret, "sk-managed-secret\n").expect("write secret");
     std::fs::write(
-        legacy_secrets.join("deepseek-1-0.key"),
-        "sk-legacy-secret\n",
-    )
-    .expect("write legacy secret");
-    std::fs::write(
-        legacy_dir.join("providers.toml"),
+        paths.managed_providers_file(),
         r#"
 version = 1
 
@@ -588,29 +588,18 @@ default_model = "deepseek-chat"
 type = "openai-compatible"
 protocol = "chat_completions"
 base_url = "https://api.deepseek.com/v1"
-api_key_file = "managed/secrets/deepseek-1-0.key"
+api_key_file = "secrets/deepseek-1-0.key"
 "#,
     )
-    .expect("write legacy registry");
+    .expect("write managed registry");
 
     let config = MerryConfig::load_optional(&paths)
-        .expect("config should relocate and load")
-        .expect("relocated registry should be loaded");
-
-    assert!(
-        !legacy_dir.exists(),
-        "legacy managed directory should be moved out of writable config_dir"
-    );
-    assert!(paths.managed_providers_file().is_file());
-    let expected_secret = paths.managed_secrets_dir().join("deepseek-1-0.key");
-    assert_eq!(
-        std::fs::read_to_string(&expected_secret).expect("moved secret should be readable"),
-        "sk-legacy-secret\n"
-    );
+        .expect("config should load")
+        .expect("managed registry should be loaded");
 
     let provider = config
         .provider_by_alias("deepseek")
-        .expect("relocated provider should resolve");
+        .expect("provider should resolve");
     match provider {
         crate::config::EffectiveProviderConfig::OpenAiCompatible(openai) => {
             assert_eq!(
@@ -619,7 +608,7 @@ api_key_file = "managed/secrets/deepseek-1-0.key"
             );
             assert_eq!(
                 openai.resolve_api_key().expect("key should read"),
-                "sk-legacy-secret"
+                "sk-managed-secret"
             );
         }
         other => panic!("expected openai-compatible provider, got {other:?}"),
@@ -630,7 +619,7 @@ api_key_file = "managed/secrets/deepseek-1-0.key"
     assert_eq!(
         policy.denied(),
         &[paths.managed_config_dir()],
-        "relocated managed/secrets/... path should stay covered by providers_dir"
+        "secrets/... path should stay covered by providers_dir"
     );
     assert_eq!(
         policy.product_readonly(),
@@ -647,42 +636,6 @@ api_key_file = "managed/secrets/deepseek-1-0.key"
         policy.product_writable_config(),
         &[paths.config_dir().join("skills")],
         "default skills directory should remain writable under read-only config_dir"
-    );
-}
-
-#[test]
-fn does_not_overwrite_existing_providers_dir_when_legacy_managed_dir_also_exists() {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let paths = XdgPaths::from_parts(
-        temp.path().join("home"),
-        Some(temp.path().join("config")),
-        Some(temp.path().join("state")),
-    )
-    .with_data_home(temp.path().join("data"));
-
-    let legacy_dir = paths.config_dir().join("managed");
-    std::fs::create_dir_all(&legacy_dir).expect("create legacy dir");
-    std::fs::write(
-        legacy_dir.join("providers.toml"),
-        "version = 1\n[providers.legacy]\ntype = \"openai-compatible\"\napi_key_file = \"managed/secrets/old.key\"\n",
-    )
-    .expect("write legacy registry");
-
-    std::fs::create_dir_all(paths.managed_secrets_dir()).expect("create new providers dir");
-    std::fs::write(
-        paths.managed_providers_file(),
-        "version = 1\n[providers.current]\ntype = \"openai-compatible\"\napi_key_file = \"secrets/new.key\"\n",
-    )
-    .expect("write new registry");
-
-    let config = MerryConfig::load_optional(&paths)
-        .expect("config should load existing providers dir")
-        .expect("config should be present");
-
-    assert_eq!(config.provider_aliases(), vec!["current".to_owned()]);
-    assert!(
-        legacy_dir.exists(),
-        "legacy directory should be left untouched when target already exists"
     );
 }
 

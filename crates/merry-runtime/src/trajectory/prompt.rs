@@ -120,7 +120,6 @@ pub(super) fn prompt_block(content: &str, sequence_order: u32) -> Option<Traject
         id,
         sequence_order,
         content.to_owned(),
-        false,
     ))
 }
 

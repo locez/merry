@@ -170,7 +170,7 @@ function renderSummary(
       ${summaryMetric("Turns", turns.toString(), "lavender")}
       ${summaryMetric("Calls", calls.toString(), "orange")}
       <div class="summary-spacer"></div>
-      <span class="summary-note">${records.length} records${snapshot.history_truncated_before === null ? "" : ` &middot; history before #${snapshot.history_truncated_before} is bounded`} &middot; journal-backed</span>
+      <span class="summary-note">${records.length} records &middot; journal-backed</span>
     </section>`;
 }
 
@@ -491,7 +491,7 @@ function renderSummaryEvidence(record: TrajectoryRecord, toolSpecs: readonly Too
       </div>`;
   }
   if (record.details.type === "message") {
-    return `${codeSection("Message", record.details.content, "text")}${truncationNotice(record.details.truncated)}`;
+    return codeSection("Message", record.details.content, "text");
   }
   return record.summary === null
     ? ""
@@ -503,7 +503,7 @@ function renderPayloadTab(record: TrajectoryRecord): string {
     return codeSection("Arguments", formatJsonContent(record.details.tool.arguments_json || jsonPretty(record.details.tool.arguments)), "json");
   }
   if (record.details.type === "message") {
-    return codeSection("Message", record.details.content, "text") + truncationNotice(record.details.truncated);
+    return codeSection("Message", record.details.content, "text");
   }
   return record.summary === null
     ? emptyInspectorSection("No payload recorded for this event.")

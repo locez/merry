@@ -369,11 +369,13 @@ fn run_uses_managed_provider_and_tui_preferences_without_providers_default() {
     std::fs::write(
         settings_dir.join("tui-preferences.toml"),
         r#"
-version = 3
+version = 4
 provider = "openai-compatible"
 
 [provider_states.openai-compatible]
 model = "pref-selected-model"
+
+[provider_states.openai-compatible.models.pref-selected-model]
 reasoning_effort = "high"
 
 [permissions]
@@ -566,7 +568,7 @@ api_key_file = "secrets/second.key"
     std::fs::create_dir_all(&settings_dir).expect("settings dir");
     std::fs::write(
         settings_dir.join("tui-preferences.toml"),
-        "version = 3\nprovider = \"first\"\n",
+        "version = 4\nprovider = \"first\"\n",
     )
     .expect("write preferences");
 

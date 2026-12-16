@@ -38,7 +38,7 @@ fn projector_projects_apply_patch_using_patch_tool_format() {
         RuntimeEvent::ToolCallFinished {
             result: ToolCallResult::succeeded(ToolCallId::new("call-patch").unwrap()),
             output: Some(ToolOutput::Json {
-                json: r#"{"ok":true,"tool":"apply_patch","changes":[{"path":"crates/merry-cli/src/tui/render.rs","hunks":1,"bytes_before":120,"bytes_after":121,"lines":[{"kind":"context","old_line":10,"new_line":10,"text":"    let old = true;"},{"kind":"remove","old_line":11,"text":"    lines.push(old);"},{"kind":"add","new_line":11,"text":"    lines.push(new);"}]}]}"#.to_owned(),
+                json: r#"{"ok":true,"tool":"apply_patch","changes":[{"path":"crates/merry-cli/src/tui/render.rs","op":"update","hunks":1,"lines_before":20,"lines_after":20,"bytes_before":120,"bytes_after":121,"lines":[{"kind":"context","old_line":10,"new_line":10,"text":"    let old = true;"},{"kind":"remove","old_line":11,"text":"    lines.push(old);"},{"kind":"add","new_line":11,"text":"    lines.push(new);"}]}]}"#.to_owned(),
             }),
             source: source(),
         },
@@ -54,13 +54,9 @@ fn projector_projects_apply_patch_using_patch_tool_format() {
     assert_eq!(changes[0].path, "crates/merry-cli/src/tui/render.rs");
     assert_eq!(changes[0].added, 1);
     assert_eq!(changes[0].removed, 1);
-    assert_eq!(
-        changes[0].operation,
-        PatchOperationView::Update,
-        "envelopes recorded before the op field describe updates"
-    );
-    assert_eq!(changes[0].lines_before, None);
-    assert_eq!(changes[0].lines_after, None);
+    assert_eq!(changes[0].operation, PatchOperationView::Update);
+    assert_eq!(changes[0].lines_before, 20);
+    assert_eq!(changes[0].lines_after, 20);
     assert_eq!(
         changes[0].lines,
         vec![
@@ -96,7 +92,7 @@ fn projector_projects_apply_patch_add_file_line_numbers() {
         RuntimeEvent::ToolCallFinished {
             result: ToolCallResult::succeeded(ToolCallId::new("call-add-file").unwrap()),
             output: Some(ToolOutput::Json {
-                json: r#"{"ok":true,"tool":"apply_patch","changes":[{"path":"hello.txt","hunks":1,"bytes_before":0,"bytes_after":12}]}"#.to_owned(),
+                json: r#"{"ok":true,"tool":"apply_patch","changes":[{"path":"hello.txt","op":"add","hunks":1,"lines_before":0,"lines_after":2,"bytes_before":0,"bytes_after":12}]}"#.to_owned(),
             }),
             source: source(),
         },
@@ -157,8 +153,8 @@ fn projector_reads_delete_and_line_counts_from_the_envelope() {
         changes[0].removed, 4,
         "a delete removes the whole file, so its line count is the removal count"
     );
-    assert_eq!(changes[0].lines_before, Some(4));
-    assert_eq!(changes[0].lines_after, Some(0));
+    assert_eq!(changes[0].lines_before, 4);
+    assert_eq!(changes[0].lines_after, 0);
 
     let collapsed = render_to_text(&state, 180, 32);
     assert!(
@@ -206,7 +202,7 @@ fn projector_derives_patch_line_numbers_from_hunk_headers() {
         RuntimeEvent::ToolCallFinished {
             result: ToolCallResult::succeeded(ToolCallId::new("call-numbered-patch").unwrap()),
             output: Some(ToolOutput::Json {
-                json: r#"{"ok":true,"tool":"apply_patch","changes":[{"path":"hello_world.py","hunks":1,"bytes_before":209,"bytes_after":222}]}"#.to_owned(),
+                json: r#"{"ok":true,"tool":"apply_patch","changes":[{"path":"hello_world.py","op":"update","hunks":1,"lines_before":6,"lines_after":6,"bytes_before":209,"bytes_after":222}]}"#.to_owned(),
             }),
             source: source(),
         },
@@ -317,8 +313,8 @@ fn renderer_shows_apply_patch_as_edited_block() {
             added: 1,
             removed: 1,
             hunks: 1,
-            lines_before: Some(810),
-            lines_after: Some(911),
+            lines_before: 810,
+            lines_after: 911,
             bytes_before: 120,
             bytes_after: 121,
             lines: vec![
@@ -434,8 +430,8 @@ fn renderer_shows_patch_summary_and_colored_diff_when_expanded() {
             added: 1,
             removed: 1,
             hunks: 1,
-            lines_before: Some(6),
-            lines_after: Some(6),
+            lines_before: 6,
+            lines_after: 6,
             bytes_before: 20,
             bytes_after: 21,
             lines: vec![
@@ -483,8 +479,8 @@ fn renderer_names_created_and_deleted_files_instead_of_edits() {
                 added: 3,
                 removed: 0,
                 hunks: 1,
-                lines_before: Some(0),
-                lines_after: Some(3),
+                lines_before: 0,
+                lines_after: 3,
                 bytes_before: 0,
                 bytes_after: 24,
                 lines: vec![PatchLineView::add("new", Some(1))],
@@ -496,8 +492,8 @@ fn renderer_names_created_and_deleted_files_instead_of_edits() {
                 added: 0,
                 removed: 4,
                 hunks: 0,
-                lines_before: Some(4),
-                lines_after: Some(0),
+                lines_before: 4,
+                lines_after: 0,
                 bytes_before: 30,
                 bytes_after: 0,
                 lines: vec![],
@@ -516,36 +512,6 @@ fn renderer_names_created_and_deleted_files_instead_of_edits() {
         !text.contains("hunk(s)"),
         "add and delete changes have no hunks to count: {text}"
     );
-}
-
-#[test]
-fn renderer_keeps_byte_only_envelopes_readable() {
-    let mut state = TuiState::new(
-        "/repo/merry".into(),
-        "gpt-test".to_owned(),
-        Keymap::default(),
-        TuiTheme::default(),
-    );
-    state.push_timeline_item(TimelineItem::Patch {
-        changes: vec![PatchChangeView {
-            path: "hello.txt".to_owned(),
-            operation: PatchOperationView::Update,
-            added: 2,
-            removed: 0,
-            hunks: 1,
-            lines_before: None,
-            lines_after: None,
-            bytes_before: 12,
-            bytes_after: 33,
-            lines: vec![PatchLineView::add("hello", Some(3))],
-            omitted_lines: 0,
-        }],
-        expanded: true,
-    });
-    let text = render_to_text(&state, 180, 32);
-
-    assert!(text.contains("Edited hello.txt (+2 -0)"));
-    assert!(text.contains("1 hunk(s), - -> - lines, 12 -> 33 bytes"));
 }
 
 #[test]

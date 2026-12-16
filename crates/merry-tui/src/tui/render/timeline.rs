@@ -345,19 +345,13 @@ fn patch_change_detail(change: &PatchChangeView) -> String {
     }
     segments.push(format!(
         "{} -> {} lines",
-        optional_size(change.lines_before),
-        optional_size(change.lines_after)
+        change.lines_before, change.lines_after
     ));
     segments.push(format!(
         "{} -> {} bytes",
         change.bytes_before, change.bytes_after
     ));
     format!("  {}", segments.join(", "))
-}
-
-/// Renders a stored size that a replayed envelope may not carry.
-fn optional_size(value: Option<usize>) -> String {
-    value.map_or_else(|| "-".to_owned(), |value| value.to_string())
 }
 
 pub(super) fn expanded_title_line(state: &TuiState, title: &str) -> Line<'static> {

@@ -246,15 +246,12 @@ fn trajectory_retains_complete_long_messages_prompts_and_tool_output() {
 
     let snapshot = observability.snapshot();
     assert_eq!(snapshot.prompt().stable_blocks()[0].content(), long_text);
-    assert!(!snapshot.prompt().stable_blocks()[0].truncated());
 
-    let merry_core::TrajectoryRecordDetails::Message { content, truncated } =
-        snapshot.records()[0].details()
+    let merry_core::TrajectoryRecordDetails::Message { content } = snapshot.records()[0].details()
     else {
         panic!("user input should retain message details");
     };
     assert_eq!(content, &long_text);
-    assert!(!truncated);
 
     let tool_record = snapshot
         .records()
@@ -294,7 +291,6 @@ fn assistant_output_events_retain_exact_message_details() {
         record.details(),
         &TrajectoryRecordDetails::Message {
             content: "assistant answer".to_owned(),
-            truncated: false,
         }
     );
 }
