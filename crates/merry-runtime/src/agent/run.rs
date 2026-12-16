@@ -24,6 +24,7 @@ pub struct AgentEventStream {
     loop_token: CancellationToken,
     producer_handle: Option<JoinHandle<Result<Option<AgentTurnResult>, AgentError>>>,
     turn_result: Option<AgentTurnResult>,
+    terminal_error: Option<AgentError>,
     bridge_sender: mpsc::Sender<BridgeToolResultCommand>,
     pending_tool_invocations: Option<PendingToolCallBatch>,
     bridge_watch: watch::Receiver<(u64, Option<ToolCallBatchId>)>,
@@ -32,6 +33,7 @@ pub struct AgentEventStream {
     pending_hook_invocation: Option<HookInvocation>,
     hook_watch: watch::Receiver<(u64, Option<HookInvocationId>)>,
     observed_hook_epoch: u64,
+    buffered_handoff: Option<AgentRunMessage>,
 }
 
 pub(crate) struct AgentEventStreamParts {
@@ -56,6 +58,7 @@ impl AgentEventStream {
             loop_token: parts.loop_token,
             producer_handle: Some(parts.producer_handle),
             turn_result: None,
+            terminal_error: None,
             bridge_sender: parts.bridge_sender,
             pending_tool_invocations: None,
             bridge_watch: parts.bridge_watch,
@@ -64,10 +67,17 @@ impl AgentEventStream {
             pending_hook_invocation: None,
             hook_watch: parts.hook_watch,
             observed_hook_epoch,
+            buffered_handoff: None,
         }
     }
 
     fn synchronize_bridge_resolution(&mut self) {
+        if self.loop_token.is_cancelled() {
+            self.pending_tool_invocations = None;
+            self.pending_hook_invocation = None;
+            self.buffered_handoff = None;
+            return;
+        }
         let (bridge_epoch, bridge_slot) = self.bridge_watch.borrow_and_update().clone();
         if bridge_epoch != self.observed_bridge_epoch
             || self
@@ -100,9 +110,14 @@ impl AgentEventStream {
             return Err(AgentError::HookInvocationPending);
         }
         loop {
-            let Some(message) = self.receive_message().await else {
-                self.join_producer().await?;
-                return Ok(None);
+            let message = if let Some(buffered) = self.buffered_handoff.take() {
+                buffered
+            } else {
+                let Some(message) = self.receive_message().await else {
+                    self.join_producer().await?;
+                    return Ok(None);
+                };
+                message
             };
             match &message {
                 AgentRunMessage::ToolInvocations { batch } => {
@@ -246,6 +261,57 @@ impl AgentEventStream {
         }
     }
 
+    /// Requests cooperative cancellation without awaiting producer shutdown.
+    pub fn request_cancel(&self) {
+        self.loop_token.cancel();
+    }
+
+    /// Returns the next runtime event, preserving any unexpected host tool or hook handoff
+    /// for recovery via [`Self::next_message`].
+    pub async fn next_event(&mut self) -> Result<Option<RuntimeEvent>, AgentError> {
+        match self.next_message().await? {
+            Some(AgentRunMessage::Event(event)) => Ok(Some(event)),
+            Some(message @ AgentRunMessage::ToolInvocations { .. }) => {
+                self.pending_tool_invocations = None;
+                self.buffered_handoff = Some(message);
+                Err(AgentError::ToolInvocationsPending)
+            }
+            Some(message @ AgentRunMessage::HookInvocation { .. }) => {
+                self.pending_hook_invocation = None;
+                self.buffered_handoff = Some(message);
+                Err(AgentError::HookInvocationPending)
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Drains remaining events until the run closes cleanly, preserving any unexpected host
+    /// handoff for recovery via [`Self::next_message`].
+    pub async fn wait_until_closed(&mut self) -> Result<(), AgentError> {
+        while let Some(message) = self.next_message().await? {
+            match message {
+                AgentRunMessage::Event(_) => continue,
+                message @ AgentRunMessage::ToolInvocations { .. } => {
+                    self.pending_tool_invocations = None;
+                    self.buffered_handoff = Some(message);
+                    return Err(AgentError::ToolInvocationsPending);
+                }
+                message @ AgentRunMessage::HookInvocation { .. } => {
+                    self.pending_hook_invocation = None;
+                    self.buffered_handoff = Some(message);
+                    return Err(AgentError::HookInvocationPending);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Cancels the run, draining buffered messages and awaiting producer shutdown.
+    pub async fn cancel_and_wait_until_closed(&mut self) -> Result<(), AgentError> {
+        self.begin_cancellation();
+        self.drain_and_join_producer().await
+    }
+
     /// Drains remaining events and returns the terminal [`AgentTurnResult`] for a bounded turn.
     pub async fn result(&mut self) -> Result<AgentTurnResult, AgentError> {
         while let Some(message) = self.next_message().await? {
@@ -255,7 +321,10 @@ impl AgentEventStream {
                 AgentRunMessage::HookInvocation { .. } => AgentError::HookInvocationPending,
             };
             self.begin_cancellation();
-            self.drain_and_join_producer().await;
+            let _ = self.drain_and_join_producer().await;
+            return Err(error);
+        }
+        if let Some(error) = self.terminal_error.take() {
             return Err(error);
         }
         self.turn_result.take().ok_or(AgentError::RunClosed)
@@ -264,34 +333,50 @@ impl AgentEventStream {
     /// Cancels the run, draining and waiting gracefully up to `grace`, then aborting if stuck.
     pub async fn cancel_and_wait_with_grace(&mut self, grace: Duration) {
         self.begin_cancellation();
-        let finished = tokio::time::timeout(grace, self.drain_and_join_producer()).await;
-        if finished.is_err()
-            && let Some(handle) = self.producer_handle.take()
-        {
-            handle.abort();
-            let _ = handle.await;
+        match tokio::time::timeout(grace, self.drain_and_join_producer()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                self.terminal_error = Some(error);
+            }
+            Err(_) => {
+                if let Some(handle) = self.producer_handle.take() {
+                    handle.abort();
+                    let _ = tokio::time::timeout(Duration::from_millis(200), handle).await;
+                }
+            }
         }
+    }
+
+    /// Cancels the run, drains remaining messages, and returns the terminal [`AgentTurnResult`].
+    pub async fn cancel_and_result(&mut self) -> Result<AgentTurnResult, AgentError> {
+        self.begin_cancellation();
+        while self.receive_message().await.is_some() {}
+        self.join_producer().await?;
+        self.turn_result.take().ok_or(AgentError::RunClosed)
     }
 
     fn begin_cancellation(&mut self) {
         self.loop_token.cancel();
         self.pending_tool_invocations = None;
         self.pending_hook_invocation = None;
+        self.buffered_handoff = None;
     }
 
-    async fn drain_and_join_producer(&mut self) {
+    async fn drain_and_join_producer(&mut self) -> Result<(), AgentError> {
         while self.receive_message().await.is_some() {}
-        if let Some(handle) = self.producer_handle.as_mut() {
-            let _ = handle.await;
-            self.producer_handle = None;
-        }
+        self.join_producer().await
     }
 
     async fn join_producer(&mut self) -> Result<(), AgentError> {
-        let Some(handle) = self.producer_handle.take() else {
+        if let Some(error) = self.terminal_error.take() {
+            return Err(error);
+        }
+        let Some(handle) = self.producer_handle.as_mut() else {
             return Ok(());
         };
-        match handle.await {
+        let join_result = handle.await;
+        self.producer_handle = None;
+        match join_result {
             Ok(Ok(turn_result)) => {
                 if let Some(result) = turn_result {
                     self.turn_result = Some(result);

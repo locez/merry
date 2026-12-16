@@ -1,13 +1,14 @@
 //! Cloneable input and control handles for an active [`crate::agent::AgentRun`].
 
 use super::{
-    AgentError, AgentSettingsUpdate, InputDelivery, InterruptReason, commands::AgentCommand,
-    queue::AgentInputRecords,
+    AgentError, AgentSettingsUpdate, InputDelivery, InterruptReason, QueuedInputId,
+    commands::AgentCommand, queue::AgentInputRecords,
 };
 use crate::{
-    CitationCompactionPolicy, CompactionOutcome, EphemeralTurnContext, QueuedInputId,
+    CitationCompactionPolicy, CompactionOutcome, EphemeralTurnContext, FileSessionStore,
     UserMessageInput,
 };
+use merry_core::{PlanId, PlanReviewDecision};
 use tokio::sync::{mpsc, oneshot};
 
 /// Cloneable input handle for submitting, steering, queueing, and managing pending user inputs.
@@ -25,6 +26,17 @@ impl AgentInput {
     pub async fn submit(&self, text: &str) -> Result<AgentInputItem, AgentError> {
         let message = UserMessageInput::text_only(text)?;
         self.submit_message(message, None, InputDelivery::AfterTurn)
+            .await
+    }
+
+    /// Submits text with turn-scoped non-persisted ephemeral context.
+    pub async fn submit_with_ephemeral_context(
+        &self,
+        text: &str,
+        ephemeral_context: EphemeralTurnContext,
+    ) -> Result<AgentInputItem, AgentError> {
+        let message = UserMessageInput::text_only(text)?;
+        self.submit_message(message, Some(ephemeral_context), InputDelivery::AfterTurn)
             .await
     }
 
@@ -262,6 +274,64 @@ impl AgentControl {
         self.command_sender
             .send(AgentCommand::ExtendBudget {
                 extra_turns,
+                ack_sender,
+            })
+            .await
+            .map_err(|_| AgentError::RunClosed)?;
+        ack_receiver.await.map_err(|_| AgentError::RunClosed)?
+    }
+
+    /// Saves the session to its configured store at an idle boundary.
+    pub async fn save_session(&self) -> Result<(), AgentError> {
+        let (ack_sender, ack_receiver) = oneshot::channel();
+        self.command_sender
+            .send(AgentCommand::SaveSession {
+                store: None,
+                ack_sender,
+            })
+            .await
+            .map_err(|_| AgentError::RunClosed)?;
+        ack_receiver.await.map_err(|_| AgentError::RunClosed)?
+    }
+
+    /// Saves the session to an explicit [`FileSessionStore`] at an idle boundary.
+    pub async fn save_session_to(&self, store: FileSessionStore) -> Result<(), AgentError> {
+        let (ack_sender, ack_receiver) = oneshot::channel();
+        self.command_sender
+            .send(AgentCommand::SaveSession {
+                store: Some(store),
+                ack_sender,
+            })
+            .await
+            .map_err(|_| AgentError::RunClosed)?;
+        ack_receiver.await.map_err(|_| AgentError::RunClosed)?
+    }
+
+    /// Toggles Plan Mode on or off (works both while idle and mid-turn).
+    pub async fn set_plan_mode(&self, enabled: bool) -> Result<(), AgentError> {
+        let (ack_sender, ack_receiver) = oneshot::channel();
+        self.command_sender
+            .send(AgentCommand::SetPlanMode {
+                enabled,
+                ack_sender,
+            })
+            .await
+            .map_err(|_| AgentError::RunClosed)?;
+        ack_receiver.await.map_err(|_| AgentError::RunClosed)?
+    }
+
+    /// Submits a Plan review decision (`Approved`, `ChangesRequested`, or `Abandoned`)
+    /// at an idle boundary.
+    pub async fn resolve_plan_review(
+        &self,
+        plan_id: PlanId,
+        decision: PlanReviewDecision,
+    ) -> Result<(), AgentError> {
+        let (ack_sender, ack_receiver) = oneshot::channel();
+        self.command_sender
+            .send(AgentCommand::ResolvePlanReview {
+                plan_id,
+                decision,
                 ack_sender,
             })
             .await

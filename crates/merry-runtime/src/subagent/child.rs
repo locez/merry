@@ -1,19 +1,26 @@
+//! Thin subagent supervisor driving unified [`crate::Agent::start_turn`] runs.
+
 use crate::{
-    AgentLoopConfig, AgentRunMessage, Runtime, StepContext, StepInput, TaskAnchor,
+    Agent, AgentRunMessage, InterruptReason, StepContext, StepInput, TaskAnchor, TurnBudget,
+    TurnRequest, UserMessageInput,
     subagent::{
-        ChildRuntimeInput, ChildWorkspaceScope, SubagentActivityHub, SubagentManager,
-        SubagentPersistencePolicy, SubagentStatusLabel, SubagentTaskSpec,
+        BuiltChildAgent, ChildAgentFactory, ChildAgentInput, ChildWorkspaceScope,
+        SubagentActivityHub, SubagentManager, SubagentMessageDelivery, SubagentPersistencePolicy,
+        SubagentStatusLabel, SubagentTaskSpec,
         activity::SubagentActivityReducer,
         events::PersistedSubagentRecord,
+        manager::{ActiveChildRun, ChildRunState},
         manager_helpers::{ReservedChildStart, ReservedChildStartError, ReservedChildStartOutcome},
     },
 };
 use merry_core::{ErrorInfo, SubagentId, SubagentTaskId};
 use merry_llm::{GenerationConfig, ReasoningEffort};
 pub(super) use projection::{ChildLoopProjection, apply_loop_result};
-use settle::publish_terminal_activity;
-pub(super) use settle::{finish_child_with_status, publish_terminal_activity_snapshot};
-use std::{collections::VecDeque, sync::Arc};
+#[cfg(test)]
+pub(super) use settle::finish_child_with_status;
+pub(super) use settle::publish_terminal_activity_snapshot;
+use settle::{finish_start_failure, settle_child_loop_outcome};
+use std::{collections::VecDeque, sync::Arc, time::Duration};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
@@ -27,7 +34,7 @@ pub(super) struct ChildLoopLaunch {
     pub(super) task: SubagentTaskSpec,
     pub(super) prompt: String,
     pub(super) token: CancellationToken,
-    pub(super) runtime: Runtime,
+    pub(super) agent: Agent,
     pub(super) generation_config: GenerationConfig,
     pub(super) activity_hub: Option<Arc<SubagentActivityHub>>,
     pub(super) event_tx: broadcast::Sender<merry_core::RuntimeEvent>,
@@ -39,7 +46,7 @@ pub(super) struct ResumeChildLaunch {
     pub(super) run_epoch: u64,
     pub(super) task: SubagentTaskSpec,
     pub(super) token: CancellationToken,
-    pub(super) runtime: Runtime,
+    pub(super) agent: Agent,
     pub(super) generation_config: GenerationConfig,
     pub(super) event_tx: broadcast::Sender<merry_core::RuntimeEvent>,
     pub(super) prompt: String,
@@ -47,7 +54,7 @@ pub(super) struct ResumeChildLaunch {
 
 pub(super) struct PreparedChildBuild {
     pub(super) task: SubagentTaskSpec,
-    pub(super) runtime: Runtime,
+    pub(super) agent: Agent,
     pub(super) generation_config: GenerationConfig,
     pub(super) inherits_parent_primary_model: bool,
     pub(super) pinned_reasoning_effort: Option<ReasoningEffort>,
@@ -55,17 +62,16 @@ pub(super) struct PreparedChildBuild {
     pub(super) activity_hub: Option<Arc<SubagentActivityHub>>,
 }
 
-/// Runs synchronous [`super::ChildRuntimeFactory::build_child_with_overrides`] on
-/// Tokio's blocking pool so handoff file reads and workspace validation never
-/// stall async worker threads or the single-threaded CLI/TUI executor.
+/// Runs synchronous [`ChildAgentFactory::build_child_with_overrides`] on Tokio's
+/// blocking pool so handoff file reads and workspace validation never stall async workers.
 pub(super) async fn build_child_offloaded(
-    factory: Arc<dyn super::ChildRuntimeFactory>,
-    input: ChildRuntimeInput,
-) -> Result<super::BuiltChildRuntime, crate::RuntimeError> {
+    factory: Arc<dyn ChildAgentFactory>,
+    input: ChildAgentInput,
+) -> Result<BuiltChildAgent, crate::RuntimeError> {
     tokio::task::spawn_blocking(move || factory.build_child_with_overrides(input))
         .await
         .map_err(|error| crate::RuntimeError::ChildRuntimeBuild {
-            message: format!("child runtime factory task panicked: {error}"),
+            message: format!("child agent factory task panicked: {error}"),
         })?
 }
 
@@ -75,9 +81,8 @@ pub(super) enum PreparedChildStartMode {
 }
 
 impl SubagentManager {
-    /// Builds one child runtime off the async worker pool using the live parent
-    /// environment and returns the resolved runtime + execution metadata.
-    pub(super) async fn build_child_runtime_prepared(
+    /// Builds one child [`Agent`] off the async worker pool using the live parent environment.
+    pub(super) async fn build_child_agent_prepared(
         &self,
         agent_id: &SubagentId,
         task: SubagentTaskSpec,
@@ -103,7 +108,7 @@ impl SubagentManager {
         };
         let built = build_child_offloaded(
             Arc::clone(&self.inner.factory),
-            ChildRuntimeInput {
+            ChildAgentInput {
                 parent_session_id: self.inner.parent_session_id.clone(),
                 agent_id: Some(agent_id.clone()),
                 session_id: child_session_id,
@@ -129,7 +134,7 @@ impl SubagentManager {
         let generation_config = built.generation_config.unwrap_or(default_generation_config);
         Ok(PreparedChildBuild {
             task,
-            runtime: built.runtime,
+            agent: built.agent,
             generation_config,
             inherits_parent_primary_model: built.inherits_parent_primary_model,
             pinned_reasoning_effort: built.pinned_reasoning_effort,
@@ -139,7 +144,7 @@ impl SubagentManager {
     }
 
     /// Atomically verifies liveness/epoch under `state`, commits a freshly built
-    /// child runtime, spawns its loop, and inserts the task handle inside the
+    /// child [`Agent`], spawns its supervisor, and inserts the task handle inside the
     /// same critical section (zero TOCTOU window with `cancel()`/`shutdown()`).
     pub(super) async fn commit_and_spawn_prepared_child(
         &self,
@@ -158,12 +163,12 @@ impl SubagentManager {
             });
         if !can_spawn {
             drop(state);
-            let _ = Box::pin(prepared.runtime.close()).await;
+            let _ = Box::pin(prepared.agent.close()).await;
             return false;
         }
         let Some(agent) = state.agents.get_mut(&agent_id) else {
             drop(state);
-            let _ = Box::pin(prepared.runtime.close()).await;
+            let _ = Box::pin(prepared.agent.close()).await;
             return false;
         };
         let prompt = match mode {
@@ -191,7 +196,7 @@ impl SubagentManager {
             }
         };
         agent.task = prepared.task.clone();
-        agent.runtime = Some(prepared.runtime.clone());
+        agent.agent = Some(prepared.agent.clone());
         agent.generation_config = Some(prepared.generation_config.clone());
         agent.inherits_parent_primary_model = prepared.inherits_parent_primary_model;
         agent.pinned_reasoning_effort = prepared.pinned_reasoning_effort;
@@ -206,7 +211,7 @@ impl SubagentManager {
                 task: prepared.task,
                 prompt,
                 token,
-                runtime: prepared.runtime,
+                agent: prepared.agent,
                 generation_config: prepared.generation_config,
                 activity_hub: prepared.activity_hub,
                 event_tx,
@@ -226,17 +231,18 @@ impl SubagentManager {
         token: CancellationToken,
     ) {
         if self.inner.session_token.is_cancelled() || token.is_cancelled() {
-            self.mark_cancelled_and_schedule(&agent_id).await;
+            self.mark_cancelled_and_schedule(&agent_id, run_epoch).await;
             return;
         }
         let prepared = match self
-            .build_child_runtime_prepared(&agent_id, task, task_anchor, None)
+            .build_child_agent_prepared(&agent_id, task, task_anchor, None)
             .await
         {
             Ok(prepared) => prepared,
             Err(error) => {
                 self.mark_failed_and_schedule(
                     &agent_id,
+                    run_epoch,
                     "child runtime factory failed",
                     error_info("subagent_factory_error", error.to_string()),
                 )
@@ -255,7 +261,7 @@ impl SubagentManager {
             )
             .await
         {
-            self.mark_cancelled_and_schedule(&agent_id).await;
+            self.mark_cancelled_and_schedule(&agent_id, run_epoch).await;
         }
     }
 
@@ -272,16 +278,30 @@ impl SubagentManager {
                 agent.status == SubagentStatusLabel::Running && agent.run_epoch == launch.run_epoch
             });
         if !can_spawn {
-            let to_start = self.reserve_queued_starts_locked(&mut state);
+            let still_running = state.agents.get(&launch.agent_id).is_some_and(|agent| {
+                agent.status == SubagentStatusLabel::Running && agent.run_epoch == launch.run_epoch
+            });
+            let to_start = if still_running {
+                Vec::new()
+            } else {
+                self.reserve_queued_starts_locked(&mut state)
+            };
             drop(state);
-            self.start_reserved_children(to_start).await;
+            if still_running {
+                self.mark_cancelled_and_schedule(&launch.agent_id, launch.run_epoch)
+                    .await;
+            } else {
+                self.start_reserved_children(to_start).await;
+            }
             return false;
         }
-        if let Some(synced_epoch) = synced_epoch_update
-            && let Some(agent) = state.agents.get_mut(&launch.agent_id)
-        {
-            agent.synced_parent_settings_epoch = synced_epoch;
-            agent.generation_config = Some(launch.generation_config.clone());
+        if let Some(agent) = state.agents.get_mut(&launch.agent_id) {
+            agent.task = launch.task.clone();
+            agent.started_at = Some(tokio::time::Instant::now());
+            if let Some(synced_epoch) = synced_epoch_update {
+                agent.synced_parent_settings_epoch = synced_epoch;
+                agent.generation_config = Some(launch.generation_config.clone());
+            }
         }
         let handle_id = launch.agent_id.clone();
         let handle = spawn_child_loop(
@@ -293,7 +313,7 @@ impl SubagentManager {
                 task: launch.task,
                 prompt: launch.prompt,
                 token: launch.token,
-                runtime: launch.runtime,
+                agent: launch.agent,
                 generation_config: launch.generation_config,
                 activity_hub,
                 event_tx: launch.event_tx,
@@ -306,82 +326,167 @@ impl SubagentManager {
     pub(super) async fn mark_failed_and_schedule(
         &self,
         agent_id: &SubagentId,
+        expected_run_epoch: u64,
         summary: &str,
         diagnostics: ErrorInfo,
     ) {
-        let mut state = self.inner.state.lock().await;
-        let mut terminal_activity = None;
-        let mut terminal_notification = None;
-        let mut terminal_record = None;
-        if let Some(agent) = state.agents.get_mut(agent_id) {
-            if agent.status.is_terminal() {
-                return;
-            }
-            agent.status = SubagentStatusLabel::Failed;
-            agent.summary = summary.to_owned();
-            agent.diagnostics = Some(diagnostics);
-            terminal_activity = terminal_activity_for_agent(agent);
-            terminal_record = Some(PersistedSubagentRecord::from_managed(agent));
-            terminal_notification = Some(agent.status_view());
-        }
-        let to_start = self.reserve_queued_starts_locked(&mut state);
-        drop(state);
-        if let Some((task_id, run_epoch, phase, summary)) = terminal_activity {
-            publish_terminal_activity_snapshot(
-                self.attached_activity_hub(),
-                agent_id.clone(),
-                task_id,
-                run_epoch,
-                phase,
-                &summary,
-            );
-        }
-        if let (Some(status), Some(record)) = (terminal_notification, terminal_record) {
-            let sink = self.attached_event_sink();
-            super::events::emit_terminal_event_and_persist(sink.as_ref(), record, &status).await;
-            self.enqueue_completion_notification(status).await;
-        }
-        self.inner.notify.notify_waiters();
+        let to_start = self
+            .mark_pre_start_terminal_step(
+                agent_id,
+                expected_run_epoch,
+                SubagentStatusLabel::Failed,
+                summary,
+                diagnostics,
+            )
+            .await;
         self.start_reserved_children(to_start).await;
     }
 
-    pub(super) async fn mark_cancelled_and_schedule(&self, agent_id: &SubagentId) {
-        let mut state = self.inner.state.lock().await;
-        let mut terminal_activity = None;
-        let mut terminal_notification = None;
-        let mut terminal_record = None;
-        if let Some(agent) = state.agents.get_mut(agent_id)
-            && !agent.status.is_terminal()
-        {
-            agent.status = SubagentStatusLabel::Cancelled;
-            agent.summary = "child cancelled before runtime start".to_owned();
-            agent.diagnostics = Some(error_info(
-                "subagent_cancelled",
-                "child cancellation requested before runtime start",
-            ));
-            terminal_activity = terminal_activity_for_agent(agent);
-            terminal_record = Some(PersistedSubagentRecord::from_managed(agent));
-            terminal_notification = Some(agent.status_view());
-        }
-        let to_start = self.reserve_queued_starts_locked(&mut state);
-        drop(state);
-        if let Some((task_id, run_epoch, phase, summary)) = terminal_activity {
-            publish_terminal_activity_snapshot(
-                self.attached_activity_hub(),
-                agent_id.clone(),
-                task_id,
-                run_epoch,
-                phase,
-                &summary,
-            );
-        }
-        if let (Some(status), Some(record)) = (terminal_notification, terminal_record) {
-            let sink = self.attached_event_sink();
-            super::events::emit_terminal_event_and_persist(sink.as_ref(), record, &status).await;
-            self.enqueue_completion_notification(status).await;
-        }
-        self.inner.notify.notify_waiters();
+    pub(super) async fn mark_cancelled_and_schedule(
+        &self,
+        agent_id: &SubagentId,
+        expected_run_epoch: u64,
+    ) {
+        let to_start = self
+            .mark_pre_start_terminal_step(
+                agent_id,
+                expected_run_epoch,
+                SubagentStatusLabel::Cancelled,
+                "child cancelled before runtime start",
+                error_info(
+                    "subagent_cancelled",
+                    "child cancellation requested before runtime start",
+                ),
+            )
+            .await;
         self.start_reserved_children(to_start).await;
+    }
+
+    async fn mark_pre_start_terminal_step(
+        &self,
+        agent_id: &SubagentId,
+        expected_run_epoch: u64,
+        status: SubagentStatusLabel,
+        summary: &str,
+        diagnostics: ErrorInfo,
+    ) -> Vec<ReservedChildStart> {
+        let sink = self.attached_event_sink();
+        // Phase 1: Claim exclusive `CommittingTerminal` and persist preview while still non-terminal.
+        let preview = {
+            let mut state = self.inner.state.lock().await;
+            if let Some(agent) = state.agents.get_mut(agent_id)
+                && agent.run_epoch == expected_run_epoch
+                && !agent.status.is_terminal()
+                && !matches!(agent.run_state, ChildRunState::CommittingTerminal)
+            {
+                agent.run_state = ChildRunState::CommittingTerminal;
+                let elapsed_ms = agent
+                    .started_at
+                    .map(|s| u64::try_from(s.elapsed().as_millis()).unwrap_or(u64::MAX))
+                    .unwrap_or(agent.elapsed_ms);
+                let mut preview_agent = agent.clone();
+                preview_agent.elapsed_ms = elapsed_ms;
+                preview_agent.status = status.clone();
+                preview_agent.summary = summary.to_owned();
+                preview_agent.diagnostics = Some(diagnostics.clone());
+                Some((
+                    elapsed_ms,
+                    PersistedSubagentRecord::from_managed(&preview_agent),
+                ))
+            } else {
+                None
+            }
+        };
+        let Some((elapsed_ms, record)) = preview else {
+            return Vec::new();
+        };
+        super::events::persist_terminal_record(sink.as_ref(), record).await;
+
+        // Phase 2: Atomically commit terminal state under canonical lock order.
+        let (claimed, terminal_activity, terminal_view, to_start) = {
+            let mut notifications = self.inner.completion_notifications.lock().await;
+            let mut state = self.inner.state.lock().await;
+            let mut claimed = false;
+            let mut terminal_activity = None;
+            let mut terminal_view = None;
+            if let Some(agent) = state.agents.get_mut(agent_id)
+                && agent.run_epoch == expected_run_epoch
+                && !agent.status.is_terminal()
+            {
+                claimed = true;
+                agent.run_state = ChildRunState::PendingStart;
+                agent.pending_queued_messages.clear();
+                agent.elapsed_ms = elapsed_ms;
+                agent.status = status;
+                agent.summary = summary.to_owned();
+                agent.diagnostics = Some(diagnostics);
+                terminal_activity = terminal_activity_for_agent(agent);
+                let view = agent.status_view();
+                if !agent.completion_notification_acknowledged {
+                    notifications.push_back(view.clone());
+                }
+                terminal_view = Some(view);
+            }
+            let to_start = self.reserve_queued_starts_locked(&mut state);
+            (claimed, terminal_activity, terminal_view, to_start)
+        };
+
+        // Phase 3: Emit real-time journal event, activity snapshot, and wake waiters only if claimed.
+        if claimed {
+            if let Some(view) = terminal_view.as_ref() {
+                super::events::emit_terminal_journal_event(sink.as_ref(), view).await;
+            }
+            if let Some((task_id, run_epoch, phase, summary)) = terminal_activity {
+                publish_terminal_activity_snapshot(
+                    self.attached_activity_hub(),
+                    agent_id.clone(),
+                    task_id,
+                    run_epoch,
+                    phase,
+                    &summary,
+                );
+            }
+            self.inner.completion_notify.notify_waiters();
+            self.inner.notify.notify_waiters();
+        }
+        to_start
+    }
+
+    pub(super) async fn start_reserved_children(&self, starts: Vec<ReservedChildStart>) {
+        let mut pending = VecDeque::from(starts);
+        while let Some(start) = pending.pop_front() {
+            match spawn_reserved_child(self.clone(), &start).await {
+                Ok(ReservedChildStartOutcome::Started) => {}
+                Ok(ReservedChildStartOutcome::Cancelled) => {
+                    pending.extend(
+                        self.mark_pre_start_terminal_step(
+                            &start.agent_id,
+                            start.run_epoch,
+                            SubagentStatusLabel::Cancelled,
+                            "child cancelled before runtime start",
+                            error_info(
+                                "subagent_cancelled",
+                                "child cancellation requested before runtime start",
+                            ),
+                        )
+                        .await,
+                    );
+                }
+                Err(error) => {
+                    let (summary, diagnostics) = error.failure_details();
+                    pending.extend(
+                        self.mark_pre_start_terminal_step(
+                            &start.agent_id,
+                            start.run_epoch,
+                            SubagentStatusLabel::Failed,
+                            summary,
+                            diagnostics,
+                        )
+                        .await,
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -393,7 +498,7 @@ pub(super) async fn spawn_reserved_child(
         return Ok(ReservedChildStartOutcome::Cancelled);
     }
     let prepared = manager
-        .build_child_runtime_prepared(
+        .build_child_agent_prepared(
             &start.agent_id,
             start.task.clone(),
             start.task_anchor.clone(),
@@ -418,6 +523,21 @@ pub(super) async fn spawn_reserved_child(
     }
 }
 
+fn turn_budget_for_segment(
+    max_model_turns: u32,
+    remaining_timeout: Option<Duration>,
+    remaining_tokens: Option<u64>,
+) -> TurnBudget {
+    let mut budget = TurnBudget::default().with_max_model_turns(max_model_turns as usize);
+    if let Some(timeout) = remaining_timeout {
+        budget = budget.with_active_timeout(timeout);
+    }
+    if let Some(max_tokens) = remaining_tokens {
+        budget = budget.with_max_total_tokens(max_tokens);
+    }
+    budget
+}
+
 fn spawn_child_loop(
     manager: SubagentManager,
     launch: ChildLoopLaunch,
@@ -439,418 +559,274 @@ fn spawn_child_loop(
             })
             .await;
         }
-        let mut reported_usage = launch.runtime.usage().await.map(|u| u.total);
+        let mut reported_usage = launch.agent.runtime().usage().await.map(|u| u.total);
+        let initial_tokens = reported_usage.map_or(0, |u| u.total_tokens);
+        let epoch_started_at = tokio::time::Instant::now();
 
-        let input = match StepInput::user_text(&launch.prompt) {
-            Ok(input) => input,
-            Err(error) => {
-                let cancelled = launch.token.is_cancelled();
-                finish_child_with_status(
-                    manager,
-                    &launch,
-                    &mut activity_reducer,
-                    if cancelled {
-                        SubagentStatusLabel::Cancelled
-                    } else {
-                        SubagentStatusLabel::Failed
-                    },
-                    if cancelled {
-                        "child cancelled before runtime stream"
-                    } else {
-                        "child task input was rejected"
-                    },
-                    if cancelled {
-                        error_info(
-                            "subagent_cancelled",
-                            "child cancellation requested before runtime stream",
+        let total_max_turns = launch.task.max_model_turns();
+        let total_timeout = launch.task.timeout_secs().map(Duration::from_secs);
+        let total_max_tokens = launch.task.max_total_tokens();
+        let mut current_prompt = launch.prompt.clone();
+        let mut remaining_buffered = VecDeque::new();
+        let mut segment_id: u64 = 0;
+        let mut accumulated_turns: u32 = 0;
+        let mut accumulated_tool_calls: u32 = 0;
+        let mut accumulated_changed_paths = std::collections::BTreeSet::new();
+        let (turn_result, child_projection) = loop {
+            segment_id = segment_id.saturating_add(1);
+            let input = match StepInput::user_text(&current_prompt) {
+                Ok(input) => input,
+                Err(error) => {
+                    if segment_id == 1 {
+                        finish_start_failure(
+                            manager,
+                            &launch,
+                            &mut activity_reducer,
+                            "child task input was rejected",
+                            "subagent_input_error",
+                            error.to_string(),
                         )
-                    } else {
-                        error_info("subagent_input_error", error.to_string())
-                    },
-                )
-                .await;
+                        .await;
+                        return;
+                    }
+                    break (
+                        Err(crate::AgentError::from(error)),
+                        ChildLoopProjection {
+                            result: None,
+                            changed_paths: accumulated_changed_paths.into_iter().collect(),
+                            tool_calls: accumulated_tool_calls,
+                            turns_used: accumulated_turns,
+                        },
+                    );
+                }
+            };
+            let remaining_turns = total_max_turns.saturating_sub(accumulated_turns).max(1);
+            let remaining_timeout = total_timeout.map(|t| {
+                t.saturating_sub(epoch_started_at.elapsed())
+                    .max(Duration::from_millis(1))
+            });
+            let used_tokens = reported_usage
+                .map_or(0, |u| u.total_tokens)
+                .saturating_sub(initial_tokens);
+            let remaining_tokens = total_max_tokens.map(|t| t.saturating_sub(used_tokens).max(1));
+            let turn_request = TurnRequest::new(
+                input,
+                StepContext::new(launch.token.clone())
+                    .with_generation_config(launch.generation_config.clone()),
+            )
+            .with_budget(turn_budget_for_segment(
+                remaining_turns,
+                remaining_timeout,
+                remaining_tokens,
+            ));
+
+            let (mut stream, agent_input, agent_control) =
+                match launch.agent.start_turn(turn_request) {
+                    Ok(run) => run.split(),
+                    Err(error) => {
+                        if segment_id == 1 {
+                            finish_start_failure(
+                                manager,
+                                &launch,
+                                &mut activity_reducer,
+                                "child agent run failed to start",
+                                "subagent_stream_start_error",
+                                error.to_string(),
+                            )
+                            .await;
+                            return;
+                        }
+                        break (
+                            Err(error),
+                            ChildLoopProjection {
+                                result: None,
+                                changed_paths: accumulated_changed_paths.into_iter().collect(),
+                                tool_calls: accumulated_tool_calls,
+                                turns_used: accumulated_turns,
+                            },
+                        );
+                    }
+                };
+
+            let mounted = {
+                let mut state = manager.inner.state.lock().await;
+                if let Some(agent) = state.agents.get_mut(&launch.agent_id)
+                    && agent.run_epoch == launch.run_epoch
+                    && !agent.status.is_terminal()
+                    && !matches!(agent.run_state, ChildRunState::CommittingTerminal)
+                {
+                    agent.run_state = ChildRunState::Active(ActiveChildRun {
+                        input: agent_input.clone(),
+                        control: agent_control.clone(),
+                        segment_id,
+                    });
+                    remaining_buffered.extend(std::mem::take(&mut agent.pending_queued_messages));
+                    true
+                } else {
+                    false
+                }
+            };
+            if !mounted {
+                stream.request_cancel();
+                stream
+                    .cancel_and_wait_with_grace(Duration::from_secs(1))
+                    .await;
                 return;
             }
-        };
-        let config = match AgentLoopConfig::new(launch.task.max_model_turns() as usize) {
-            Ok(config) => config,
-            Err(error) => {
-                let cancelled = launch.token.is_cancelled();
-                finish_child_with_status(
-                    manager,
-                    &launch,
-                    &mut activity_reducer,
-                    if cancelled {
-                        SubagentStatusLabel::Cancelled
-                    } else {
-                        SubagentStatusLabel::Failed
-                    },
-                    if cancelled {
-                        "child cancelled before runtime stream"
-                    } else {
-                        "child loop configuration was rejected"
-                    },
-                    if cancelled {
-                        error_info(
-                            "subagent_cancelled",
-                            "child cancellation requested before runtime stream",
-                        )
-                    } else {
-                        error_info("subagent_config_error", error.to_string())
-                    },
-                )
-                .await;
-                return;
+            if segment_id > 1 {
+                manager.inner.notify.notify_waiters();
             }
-        };
 
-        // If waking/resuming after a turn limit, timeout, or cancellation left
-        // unresolved tool calls in the child session, settle them cleanly so
-        // the next provider turn never sends an orphaned tool_use block.
-        let dangling = launch.runtime.pending_tool_calls().await;
-        for call in dangling {
-            let output = crate::ToolOutput::text(
-                "previous subagent turn ended before this tool call executed; continue with the coordinator's follow-up instruction",
-            );
-            let result = merry_core::ToolCallResult::failed(
-                call.id().clone(),
-                error_info(
-                    "subagent_turn_interrupted",
-                    "previous subagent turn ended before this tool call executed",
-                ),
-            );
-            let _ = launch.runtime.submit_tool_result(result, output).await;
-        }
+            let mut stream_error = None;
+            {
+                let mut delivery_done = remaining_buffered.is_empty();
+                let deliver_buffered = async {
+                    while let Some((delivery, msg)) = remaining_buffered.front() {
+                        let delivered = match delivery {
+                            SubagentMessageDelivery::Steer => {
+                                agent_input.steer(msg).await.map(|_| ())
+                            }
+                            SubagentMessageDelivery::Queue => {
+                                agent_input.queue(msg).await.map(|_| ())
+                            }
+                            SubagentMessageDelivery::Interrupt => {
+                                match UserMessageInput::text_only(msg) {
+                                    Ok(user_msg) => {
+                                        agent_control
+                                            .interrupt(
+                                                InterruptReason::ParentRedirect,
+                                                Some(user_msg),
+                                            )
+                                            .await
+                                    }
+                                    Err(_) => Ok(()),
+                                }
+                            }
+                        };
+                        match delivered {
+                            Ok(()) => {
+                                remaining_buffered.pop_front();
+                            }
+                            Err(crate::AgentError::RunClosed) => break,
+                            Err(_) => {
+                                remaining_buffered.pop_front();
+                            }
+                        }
+                    }
+                };
+                tokio::pin!(deliver_buffered);
 
-        let loop_token = launch.token.clone();
-        let mut stream = match launch.runtime.run_agent_loop_stream(
-            input,
-            StepContext::new(loop_token.clone())
-                .with_generation_config(launch.generation_config.clone()),
-            config,
-        ) {
-            Ok(stream) => stream,
-            Err(error) => {
-                let cancelled = loop_token.is_cancelled();
-                finish_child_with_status(
-                    manager,
-                    &launch,
-                    &mut activity_reducer,
-                    if cancelled {
-                        SubagentStatusLabel::Cancelled
-                    } else {
-                        SubagentStatusLabel::Failed
-                    },
-                    if cancelled {
-                        "child cancelled before runtime stream"
-                    } else {
-                        "child runtime stream failed to start"
-                    },
-                    if cancelled {
-                        error_info(
-                            "subagent_cancelled",
-                            "child cancellation requested before runtime stream",
-                        )
-                    } else {
-                        error_info("subagent_stream_start_error", error.to_string())
-                    },
-                )
-                .await;
-                return;
-            }
-        };
-
-        let timeout_deadline = launch
-            .task
-            .timeout_secs()
-            .map(|secs| tokio::time::Instant::now() + std::time::Duration::from_secs(secs));
-        let mut timed_out = false;
-        let mut token_budget_exceeded = false;
-        let mut bridge_request = None;
-        loop {
-            let next_msg = match timeout_deadline {
-                Some(deadline) => {
-                    match tokio::time::timeout_at(deadline, stream.next_message()).await {
-                        Ok(msg) => msg,
-                        Err(_) => {
-                            timed_out = true;
-                            loop_token.cancel();
+                loop {
+                    let next = tokio::select! {
+                        biased;
+                        () = &mut deliver_buffered, if !delivery_done => {
+                            delivery_done = true;
+                            continue;
+                        }
+                        msg = stream.next_message() => msg,
+                    };
+                    match next {
+                        Ok(Some(message)) => {
+                            if let AgentRunMessage::Event(event) = message {
+                                if let merry_core::RuntimeEvent::UsageUpdated { usage, .. } = &event
+                                {
+                                    super::events::fold_incremental_child_usage(
+                                        sink.as_ref(),
+                                        &mut reported_usage,
+                                        usage.total,
+                                    )
+                                    .await;
+                                }
+                                let delta_bytes = observed_event_output_bytes(&event);
+                                if delta_bytes > 0 {
+                                    let mut guard = manager.inner.state.lock().await;
+                                    if let Some(agent) = guard.agents.get_mut(&launch.agent_id)
+                                        && agent.run_epoch == launch.run_epoch
+                                        && !agent.status.is_terminal()
+                                    {
+                                        agent.raw_output_bytes =
+                                            agent.raw_output_bytes.saturating_add(delta_bytes);
+                                    }
+                                }
+                                let _ = launch.event_tx.send(event.clone());
+                                if let Some(hub) = launch.activity_hub.as_deref()
+                                    && let Some(snapshot) =
+                                        activity_reducer.reduce(&event, crate::plan::unix_time_ms())
+                                {
+                                    hub.publish(snapshot);
+                                }
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(error) => {
+                            stream_error = Some(error);
                             break;
                         }
                     }
                 }
-                None => stream.next_message().await,
-            };
-            let Ok(Some(message)) = next_msg else {
-                break;
-            };
-            match message {
-                AgentRunMessage::Event(event) => {
-                    if let merry_core::RuntimeEvent::UsageUpdated { usage, .. } = &event {
-                        super::events::fold_incremental_child_usage(
-                            sink.as_ref(),
-                            &mut reported_usage,
-                            usage.total,
-                        )
-                        .await;
-                        if let Some(limit) = launch.task.max_total_tokens()
-                            && usage
-                                .total
-                                .input_tokens
-                                .saturating_add(usage.total.output_tokens)
-                                > limit
-                        {
-                            token_budget_exceeded = true;
-                            loop_token.cancel();
-                        }
-                    }
-                    let delta_bytes = observed_event_output_bytes(&event);
-                    if delta_bytes > 0 {
-                        let mut guard = manager.inner.state.lock().await;
-                        if let Some(agent) = guard.agents.get_mut(&launch.agent_id) {
-                            agent.raw_output_bytes =
-                                agent.raw_output_bytes.saturating_add(delta_bytes);
-                        }
-                    }
-                    let _ = launch.event_tx.send(event.clone());
-                    if let Some(hub) = launch.activity_hub.as_deref()
-                        && let Some(snapshot) =
-                            activity_reducer.reduce(&event, crate::plan::unix_time_ms())
-                    {
-                        hub.publish(snapshot);
-                    }
-                    if token_budget_exceeded {
-                        break;
-                    }
-                }
-                AgentRunMessage::ToolInvocations { batch } => {
-                    bridge_request = batch.calls().first().cloned();
-                    break;
-                }
-                AgentRunMessage::HookInvocation { .. } => {
-                    break;
-                }
             }
-        }
-        let (loop_result, loop_error) = if timed_out || token_budget_exceeded {
-            drop(stream);
-            (None, None)
-        } else if let Some(call) = bridge_request.as_ref() {
-            tracing::warn!(
-                subagent_id = %launch.agent_id,
-                task_id = %launch.task_id,
-                tool_name = %call.name(),
-                "child runtime has no bridge host for requested tool"
-            );
-            drop(stream);
-            (None, None)
-        } else {
-            match stream.result().await {
-                Ok(result) => (Some(result), None),
-                Err(error) => (None, Some(error)),
-            }
-        };
-        let child_projection = match loop_result.as_ref() {
-            Some(result) => ChildLoopProjection::from_result(&launch.runtime, result).await,
-            None => ChildLoopProjection::default(),
-        };
 
-        let mut state_guard = manager.inner.state.lock().await;
-        if state_guard
-            .agents
-            .get(&launch.agent_id)
-            .is_some_and(|agent| agent.status == SubagentStatusLabel::Cancelled)
-        {
-            state_guard.handles.remove(&launch.agent_id);
-            let to_start = manager.reserve_queued_starts_locked(&mut state_guard);
-            drop(state_guard);
-            if let Some(child_manager) = launch.runtime.subagent_manager() {
-                Box::pin(child_manager.cancel_active_children()).await;
-            }
-            launch.runtime.shutdown_background_processes();
-            manager.inner.notify.notify_waiters();
-            manager.start_reserved_children(to_start).await;
-            return;
-        }
-        let next_follow_up = state_guard
-            .agents
-            .get_mut(&launch.agent_id)
-            .and_then(|agent| {
-                if loop_token.is_cancelled() || agent.status == SubagentStatusLabel::Cancelled {
-                    None
-                } else {
-                    let prompt = agent.pending_follow_ups.pop_front()?;
-                    let turn_override = agent.resume_turn_override.take();
-                    Some((prompt, turn_override))
+            let segment_result = match stream_error {
+                Some(error) => Err(error),
+                None => stream.result().await,
+            };
+            let segment_projection = match segment_result.as_ref() {
+                Ok(result) => {
+                    ChildLoopProjection::from_result(launch.agent.runtime(), result).await
                 }
+                Err(_) => ChildLoopProjection::default(),
+            };
+            accumulated_turns = accumulated_turns.saturating_add(segment_projection.turns_used);
+            accumulated_tool_calls =
+                accumulated_tool_calls.saturating_add(segment_projection.tool_calls);
+            accumulated_changed_paths.extend(segment_projection.changed_paths);
+
+            let within_time_budget =
+                total_timeout.is_none_or(|limit| epoch_started_at.elapsed() < limit);
+            let within_token_budget = total_max_tokens.is_none_or(|limit| {
+                reported_usage
+                    .map_or(0, |u| u.total_tokens)
+                    .saturating_sub(initial_tokens)
+                    < limit
             });
-        if let Some((next_prompt, turn_override)) = next_follow_up {
-            if let Some(agent) = state_guard.agents.get_mut(&launch.agent_id) {
-                if let Some(result) = loop_result.as_ref() {
-                    apply_loop_result(agent, result, child_projection);
-                }
-                agent.status = SubagentStatusLabel::Running;
-                agent.summary = "handling follow-up".to_owned();
-                agent.diagnostics = None;
+            let should_continue = segment_result.as_ref().is_ok_and(|result| {
+                matches!(
+                    result.status(),
+                    crate::AgentLoopStatus::Completed
+                        | crate::AgentLoopStatus::StoppedByHook { .. }
+                )
+            }) && !launch.token.is_cancelled()
+                && !remaining_buffered.is_empty()
+                && total_max_turns > accumulated_turns
+                && within_time_budget
+                && within_token_budget;
+
+            if should_continue && let Some((_delivery, next_msg)) = remaining_buffered.pop_front() {
+                current_prompt = next_msg;
+                continue;
             }
-            let handle_id = launch.agent_id.clone();
-            let mut next_task = launch.task;
-            if let Some(extra_turns) = turn_override {
-                next_task = next_task.with_max_model_turns_unchecked(extra_turns);
-            }
-            let handle = spawn_child_loop(
-                manager.clone(),
-                ChildLoopLaunch {
-                    task: next_task,
-                    prompt: next_prompt,
-                    ..launch
+
+            break (
+                segment_result,
+                ChildLoopProjection {
+                    result: segment_projection.result,
+                    changed_paths: accumulated_changed_paths.into_iter().collect(),
+                    tool_calls: accumulated_tool_calls,
+                    turns_used: accumulated_turns,
                 },
             );
-            state_guard.handles.insert(handle_id, handle);
-            drop(state_guard);
-            return;
-        }
-        if let Some(agent) = state_guard.agents.get_mut(&launch.agent_id) {
-            if let Some(started) = agent.started_at {
-                agent.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            }
-            if token_budget_exceeded {
-                let limit = launch.task.max_total_tokens().unwrap_or(0);
-                agent.usage = reported_usage.or(agent.usage);
-                agent.status = SubagentStatusLabel::Blocked;
-                agent.summary = format!(
-                    "child exceeded max_total_tokens budget ({limit}); inspect partial progress before continuing"
-                );
-                agent.result = None;
-                agent.diagnostics = Some(error_info(
-                    "subagent_token_budget_exceeded",
-                    format!("child exceeded configured max_total_tokens budget ({limit})"),
-                ));
-            } else if timed_out {
-                let secs = launch.task.timeout_secs().unwrap_or(0);
-                agent.status = SubagentStatusLabel::Blocked;
-                agent.summary = format!(
-                    "child timed out after {secs}s; resume with send_subagent_message if more time is needed"
-                );
-                agent.result = None;
-                agent.diagnostics = Some(error_info(
-                    "subagent_timeout",
-                    format!(
-                        "child exceeded wall-clock timeout of {secs}s. Call send_subagent_message(agent_id=\"{}\") to continue with its retained transcript.",
-                        launch.agent_id.as_str()
-                    ),
-                ));
-            } else if let Some(error) = loop_error {
-                agent.status = SubagentStatusLabel::Failed;
-                agent.summary = "child runtime stream failed".to_owned();
-                agent.result = None;
-                agent.diagnostics = Some(error_info("subagent_stream_error", error));
-            } else {
-                match loop_result {
-                    Some(result) => {
-                        apply_loop_result(agent, &result, child_projection);
-                        if let (Some(limit), Some(usage)) =
-                            (launch.task.max_total_tokens(), agent.usage)
-                            && usage.input_tokens.saturating_add(usage.output_tokens) > limit
-                            && agent.status != SubagentStatusLabel::Completed
-                        {
-                            agent.status = SubagentStatusLabel::Blocked;
-                            agent.summary = format!(
-                                "child exceeded max_total_tokens budget ({limit}); inspect partial progress before continuing"
-                            );
-                            agent.diagnostics = Some(error_info(
-                                "subagent_token_budget_exceeded",
-                                format!(
-                                    "child exceeded configured max_total_tokens budget ({limit})"
-                                ),
-                            ));
-                        }
-                    }
-                    None if loop_token.is_cancelled() => {
-                        agent.status = SubagentStatusLabel::Cancelled;
-                        agent.summary = "child cancelled before stream result".to_owned();
-                        agent.result = None;
-                        agent.diagnostics = Some(error_info(
-                            "subagent_cancelled",
-                            "child stream ended after cancellation without a result",
-                        ));
-                    }
-                    None if bridge_request.is_some() => {
-                        let call = bridge_request
-                            .as_ref()
-                            .expect("bridge request guard ensures a call is present");
-                        agent.status = SubagentStatusLabel::Failed;
-                        agent.summary =
-                            format!("child bridge tool {} has no host", call.name().as_str());
-                        agent.result = None;
-                        agent.diagnostics = Some(error_info(
-                            "subagent_bridge_unavailable",
-                            format!(
-                                "child bridge tool {} requested without a bridge host",
-                                call.name().as_str()
-                            ),
-                        ));
-                    }
-                    None => {
-                        agent.status = SubagentStatusLabel::Failed;
-                        agent.summary = "child runtime stream ended without result".to_owned();
-                        agent.result = None;
-                        agent.diagnostics = Some(error_info(
-                            "subagent_stream_result_missing",
-                            "child runtime stream ended without a durable result",
-                        ));
-                    }
-                }
-            }
-        }
-        state_guard.handles.remove(&launch.agent_id);
-        let (terminal_activity, terminal_notification, terminal_record, final_usage) = state_guard
-            .agents
-            .get(&launch.agent_id)
-            .map(|agent| {
-                let is_terminal = agent.status.is_terminal();
-                (
-                    terminal_activity_for_agent(agent),
-                    is_terminal.then(|| agent.status_view()),
-                    is_terminal.then(|| PersistedSubagentRecord::from_managed(agent)),
-                    agent.usage,
-                )
-            })
-            .unwrap_or((None, None, None, None));
-        let to_start = manager.reserve_queued_starts_locked(&mut state_guard);
-        drop(state_guard);
-        if launch.token.is_cancelled()
-            || terminal_notification
-                .as_ref()
-                .is_some_and(|view| view.status == SubagentStatusLabel::Cancelled)
-        {
-            if let Some(child_manager) = launch.runtime.subagent_manager() {
-                Box::pin(child_manager.cancel_active_children()).await;
-            }
-            launch.runtime.shutdown_background_processes();
-        }
-        if let Some((_task_id, _run_epoch, phase, summary)) = terminal_activity {
-            publish_terminal_activity(
-                launch.activity_hub.as_deref(),
-                &mut activity_reducer,
-                phase,
-                &summary,
-            );
-        }
-        if let (Some(status), Some(record)) = (terminal_notification, terminal_record) {
-            super::events::teardown_child_runtime(
-                sink.as_ref(),
-                &launch.runtime,
-                reported_usage,
-                final_usage,
-                record,
-                &status,
-            )
-            .await;
-            manager.enqueue_completion_notification(status).await;
-        }
-        manager.inner.notify.notify_waiters();
-        manager.start_reserved_children(to_start).await;
+        };
+
+        settle_child_loop_outcome(
+            manager,
+            &launch,
+            &mut activity_reducer,
+            sink.as_ref(),
+            reported_usage,
+            turn_result,
+            child_projection,
+        )
+        .await;
     })
 }
 
@@ -858,80 +834,3 @@ pub(super) use super::manager_helpers::{
     apply_built_task_overrides, error_info, generation_config_for_child_task_with_parent,
     observed_event_output_bytes, terminal_activity_for_agent,
 };
-
-impl SubagentManager {
-    pub(super) async fn start_reserved_children(&self, starts: Vec<ReservedChildStart>) {
-        let mut pending = VecDeque::from(starts);
-        while let Some(start) = pending.pop_front() {
-            match spawn_reserved_child(self.clone(), &start).await {
-                Ok(ReservedChildStartOutcome::Started) => {}
-                Ok(ReservedChildStartOutcome::Cancelled) => {
-                    self.finish_reserved_child_start(
-                        &start,
-                        &mut pending,
-                        SubagentStatusLabel::Cancelled,
-                        "child cancelled before runtime start",
-                        error_info(
-                            "subagent_cancelled",
-                            "child cancellation requested before runtime start",
-                        ),
-                    )
-                    .await;
-                }
-                Err(error) => {
-                    let (summary, diagnostics) = error.failure_details();
-                    self.finish_reserved_child_start(
-                        &start,
-                        &mut pending,
-                        SubagentStatusLabel::Failed,
-                        summary,
-                        diagnostics,
-                    )
-                    .await;
-                }
-            }
-        }
-    }
-
-    async fn finish_reserved_child_start(
-        &self,
-        start: &ReservedChildStart,
-        pending: &mut VecDeque<ReservedChildStart>,
-        status: SubagentStatusLabel,
-        summary: &'static str,
-        diagnostics: ErrorInfo,
-    ) {
-        let mut state_guard = self.inner.state.lock().await;
-        let mut terminal_activity = None;
-        let mut terminal_notification = None;
-        let mut terminal_record = None;
-        if let Some(agent) = state_guard.agents.get_mut(&start.agent_id)
-            && !agent.status.is_terminal()
-        {
-            agent.status = status;
-            agent.summary = summary.to_owned();
-            agent.diagnostics = Some(diagnostics);
-            terminal_activity = terminal_activity_for_agent(agent);
-            terminal_record = Some(PersistedSubagentRecord::from_managed(agent));
-            terminal_notification = Some(agent.status_view());
-        }
-        pending.extend(self.reserve_queued_starts_locked(&mut state_guard));
-        drop(state_guard);
-        if let Some((task_id, run_epoch, phase, summary)) = terminal_activity {
-            publish_terminal_activity_snapshot(
-                self.attached_activity_hub(),
-                start.agent_id.clone(),
-                task_id,
-                run_epoch,
-                phase,
-                &summary,
-            );
-        }
-        if let (Some(status), Some(record)) = (terminal_notification, terminal_record) {
-            let sink = self.attached_event_sink();
-            super::events::emit_terminal_event_and_persist(sink.as_ref(), record, &status).await;
-            self.enqueue_completion_notification(status).await;
-        }
-        self.inner.notify.notify_waiters();
-    }
-}

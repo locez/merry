@@ -1,9 +1,9 @@
 use crate::support::{
     models::{ScriptedModelProvider, completed_text_event, model_name},
-    runtime::session_id,
+    runtime::{run_turn, session_id},
 };
 use merry_runtime::{
-    AgentLoopConfig, AgentLoopStatus, ChildRuntimeFactory, ChildRuntimeInput, Runtime,
+    Agent, AgentLoopConfig, AgentLoopStatus, ChildAgentFactory, ChildAgentInput, Runtime,
     RuntimeError, StepContext, StepInput, SubagentConfig, SubagentManager, SubagentStatusLabel,
     SubagentTaskSpec,
 };
@@ -12,8 +12,8 @@ use tokio_util::sync::CancellationToken;
 
 struct FailingChildFactory;
 
-impl ChildRuntimeFactory for FailingChildFactory {
-    fn build_child(&self, _input: ChildRuntimeInput) -> Result<Runtime, RuntimeError> {
+impl ChildAgentFactory for FailingChildFactory {
+    fn build_child(&self, _input: ChildAgentInput) -> Result<Agent, RuntimeError> {
         Err(RuntimeError::InvalidStepInput {
             reason: "synthetic child startup failure",
         })
@@ -78,14 +78,14 @@ async fn child_terminal_update_is_delivered_before_deferred_parent_input() {
         provider.clone(),
         manager,
     );
-    let result = runtime
-        .run_agent_loop(
-            StepInput::user_text("Continue the parent task.").expect("valid parent input"),
-            StepContext::new(CancellationToken::new()),
-            AgentLoopConfig::new(3).expect("valid loop budget"),
-        )
-        .await
-        .expect("parent loop should complete");
+    let result = run_turn(
+        &runtime,
+        StepInput::user_text("Continue the parent task.").expect("valid parent input"),
+        StepContext::new(CancellationToken::new()),
+        AgentLoopConfig::new(3).expect("valid loop budget"),
+    )
+    .await
+    .expect("parent loop should complete");
 
     assert_eq!(result.status(), &AgentLoopStatus::Completed);
     assert_eq!(result.model_turns_run(), 2);

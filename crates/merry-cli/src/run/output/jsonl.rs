@@ -2,7 +2,7 @@
 
 use crate::cli_error::{CliError, stdout_error, unexpected};
 use merry::AgentLoopStatus;
-use merry::coding::AgentLoopResult;
+use merry::coding::AgentTurnResult;
 use merry::events::{RuntimeEvent, SessionId, SessionUsage};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
@@ -23,7 +23,7 @@ where
 
 pub(super) async fn write_agent_loop_result<W>(
     session_id: &SessionId,
-    result: &AgentLoopResult,
+    result: &AgentTurnResult,
     usage: Option<&SessionUsage>,
     writer: &mut W,
 ) -> Result<(), CliError>

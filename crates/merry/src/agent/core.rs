@@ -3,7 +3,6 @@
 use super::run::AgentRun;
 use crate::{
     errors::{AgentBuildError, AgentError},
-    interactive::InteractiveRun,
     profile::{AgentProfile, AgentProfileContext},
     providers::{ConfiguredModelProvider, RuntimeBuilderProviderExt},
     run_result::RunResult,
@@ -15,10 +14,11 @@ use crate::{
 use merry_core::{SessionId, ToolInputSchema, ToolName, ToolSpec};
 use merry_llm::{GenerationConfig, ModelName, ModelProvider};
 use merry_runtime::{
-    AgentLoopConfig, CitationCompactionPolicy, CompactionConfig, CompactionOutcome,
-    EphemeralTurnContext, FileSessionStore, FinalOutputContract, HistoryRetention, Runtime,
-    RuntimeBuilder, RuntimeModelRole, RuntimeProfile, StepContext, StepInput,
-    StructuredOutputConfig, StructuredOutputRetryPolicy,
+    Agent as RuntimeAgent, AgentConfig, AgentLoopConfig, CitationCompactionPolicy,
+    CompactionConfig, CompactionOutcome, EphemeralTurnContext, FileSessionStore,
+    FinalOutputContract, HistoryRetention, Runtime, RuntimeBuilder, RuntimeModelRole,
+    RuntimeProfile, StepContext, StepInput, StructuredOutputConfig, StructuredOutputRetryPolicy,
+    TurnBudget, TurnRequest,
 };
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
@@ -583,20 +583,22 @@ impl Agent {
         ))
     }
 
-    /// Starts an interactive run with the same runtime event and loop contracts.
-    pub fn start_interactive(&self) -> Result<InteractiveRun, AgentError> {
-        self.runtime
-            .start_interactive_agent_run(self.step_context(), self.loop_config.clone())
-            .map(InteractiveRun::new)
+    /// Starts a long-lived session run (`WaitForInput`) on the unified runtime [`RuntimeAgent`].
+    pub fn start_session(&self) -> Result<merry_runtime::AgentRun, AgentError> {
+        let config = AgentConfig::from_loop_config(self.loop_config.clone())
+            .with_budget(TurnBudget::default());
+        RuntimeAgent::new(self.runtime.clone(), config)
+            .start_session(self.step_context())
             .map_err(AgentError::from)
     }
 
+    // TODO(0.2-slice-5): delete once merry-py and merry-uniffi cut over to unified AgentRun in Slice 5.
     /// Starts an owned interactive run for foreign-language bindings.
     pub fn start_interactive_owned(
         &self,
     ) -> Result<crate::binding::OwnedInteractiveRun, AgentError> {
-        self.start_interactive()
-            .map(crate::binding::OwnedInteractiveRun::new)
+        self.start_session()
+            .map(crate::binding::OwnedInteractiveRun::from_runtime_run)
     }
 
     /// Manually compacts session history outside an active run, optionally
@@ -660,9 +662,10 @@ impl Agent {
         if let Some(ephemeral_context) = ephemeral_context {
             input = input.with_ephemeral_context(ephemeral_context);
         }
-        let result = self
-            .runtime
-            .run_agent_loop(input, self.step_context(), config)
+        let runtime_agent =
+            RuntimeAgent::new(self.runtime.clone(), AgentConfig::from_loop_config(config));
+        let result = runtime_agent
+            .run_turn(TurnRequest::new(input, self.step_context()))
             .await
             .map_err(AgentError::from)?;
         RunResult::from_runtime(&self.runtime, result).await
@@ -678,9 +681,10 @@ impl Agent {
         if let Some(ephemeral_context) = ephemeral_context {
             input = input.with_ephemeral_context(ephemeral_context);
         }
-        let stream = self
-            .runtime
-            .run_agent_loop_stream(input, self.step_context(), config)
+        let runtime_agent =
+            RuntimeAgent::new(self.runtime.clone(), AgentConfig::from_loop_config(config));
+        let stream = runtime_agent
+            .start_turn(TurnRequest::new(input, self.step_context()))
             .map_err(AgentError::from)?;
         Ok(AgentRun::new(self.runtime.clone(), stream))
     }

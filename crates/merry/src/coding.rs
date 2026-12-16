@@ -32,20 +32,22 @@ use merry_core::{
     ToolOutput,
 };
 use merry_llm::GenerationConfig;
+use merry_runtime::{
+    Agent as RuntimeAgent, LoadedSession, Runtime, SessionReservation, StepContext, StepInput,
+};
 pub use merry_runtime::{
-    AgentLoopConfig, AgentLoopControl, AgentLoopInput, AgentLoopResult, AgentRun, AgentRunMessage,
-    BackgroundProcessId, BackgroundProcessLookupError, BackgroundProcessOutput,
-    BackgroundProcessStop, BackgroundProcessSummary, CatalogContextWindowHint,
-    CitationCompactionPolicy, DEFAULT_CONTEXT_WINDOW_FALLBACK_TOKENS,
-    DEFAULT_FOREGROUND_WAIT_BUDGET_SECS, DurableMemory, FileSessionStore, InteractiveError,
-    InteractiveProcessExecutionUpdate, InteractiveRunEventStream, InteractiveRunMessage,
-    InteractiveSettingsUpdate, InteractiveSubagentSettings, MemoryLayout, RuntimeError,
-    RuntimeModelRole, SessionStoreError, SessionTranscriptItem, SkillMetadata,
-    SubagentActivityReceiver, SubagentConfig, SubagentInspectSession, SubagentLimitBehavior,
-    SubagentStatusView, WaitSubagentsOutput, resolve_effective_context_window,
+    AgentConfig, AgentControl, AgentError as RuntimeAgentError, AgentEventStream, AgentInput,
+    AgentLoopConfig, AgentModelSelection, AgentProcessExecutionUpdate, AgentRun, AgentRunMessage,
+    AgentSettingsUpdate, AgentSubagentSettings, AgentTurnResult, BackgroundProcessId,
+    BackgroundProcessLookupError, BackgroundProcessOutput, BackgroundProcessStop,
+    BackgroundProcessSummary, CatalogContextWindowHint, CitationCompactionPolicy,
+    DEFAULT_CONTEXT_WINDOW_FALLBACK_TOKENS, DEFAULT_FOREGROUND_WAIT_BUDGET_SECS, DurableMemory,
+    FileSessionStore, InputDelivery, InterruptReason, MemoryLayout, RuntimeError, RuntimeModelRole,
+    SessionStoreError, SessionTranscriptItem, SkillMetadata, SubagentActivityReceiver,
+    SubagentConfig, SubagentInspectSession, SubagentLimitBehavior, SubagentStatusView, TurnBudget,
+    TurnRequest, WaitSubagentsOutput, resolve_effective_context_window,
     resolve_effective_context_window_with_hint,
 };
-use merry_runtime::{LoadedSession, Runtime, SessionReservation, StepContext, StepInput};
 use std::path::{Path, PathBuf};
 pub use surface::*;
 use thiserror::Error;
@@ -348,15 +350,15 @@ impl CodingSessionBuilder {
     }
 }
 
-/// Interactive handles returned by [`CodingSession::start_interactive`].
-pub struct InteractiveCodingRun {
+/// Active session handles returned by [`CodingSession::start_session`].
+pub struct CodingSessionRun {
     /// Live stream of runtime events and turn messages.
-    pub stream: InteractiveRunEventStream,
-    /// Handle for submitting user prompts and queued inputs.
-    pub input: AgentLoopInput,
-    /// Handle for interrupting turns, compacting context, updating settings,
+    pub stream: AgentEventStream,
+    /// Handle for submitting, steering, and queueing user inputs.
+    pub input: AgentInput,
+    /// Handle for interrupting turns, compacting context, plan controls, updating settings,
     /// and saving the session while running.
-    pub control: AgentLoopControl,
+    pub control: AgentControl,
     /// Watch channel carrying live UI-only subagent activity snapshots.
     pub subagent_activity: SubagentActivityReceiver,
     /// Loaded skill metadata available in this session.
@@ -420,21 +422,21 @@ impl CodingSession {
         self.agent.loop_config().clone()
     }
 
-    /// Starts an interactive coding run with live event streaming, input queue,
-    /// runtime settings control, and subagent activity watch channel.
-    pub async fn start_interactive(
+    /// Starts a long-lived coding session run (`WaitForInput`) with live event
+    /// streaming, input queue, runtime settings control, and subagent activity watch channel.
+    pub async fn start_session(
         &self,
         generation: GenerationConfig,
-    ) -> Result<InteractiveCodingRun, RuntimeError> {
+    ) -> Result<CodingSessionRun, RuntimeAgentError> {
         let handle = self.handle();
         let skills = handle.skills().await;
-        let interactive = self.agent.runtime().start_interactive_agent_run(
-            StepContext::default().with_generation_config(generation),
-            self.loop_config(),
-        )?;
+        let config =
+            AgentConfig::from_loop_config(self.loop_config()).with_budget(TurnBudget::default());
+        let run = RuntimeAgent::new(self.agent.runtime().clone(), config)
+            .start_session(StepContext::default().with_generation_config(generation))?;
         let subagent_activity = handle.subscribe_subagent_activity();
-        let (stream, input, control) = interactive.split();
-        Ok(InteractiveCodingRun {
+        let (stream, input, control) = run.split();
+        Ok(CodingSessionRun {
             stream,
             input,
             control,
@@ -443,15 +445,15 @@ impl CodingSession {
         })
     }
 
-    /// Starts a single-shot streaming coding run (used by headless CLI or
+    /// Starts a single-shot streaming coding turn (used by headless CLI or
     /// non-interactive Web/SDK tasks).
-    pub fn run_stream(
+    pub fn start_turn(
         &self,
         task: &str,
         generation: GenerationConfig,
-    ) -> Result<AgentRun, RuntimeError> {
+    ) -> Result<AgentRun, RuntimeAgentError> {
         self.handle()
-            .run_agent_loop_stream(task, generation, self.loop_config())
+            .start_turn(task, generation, self.loop_config())
     }
 
     /// Closes the underlying session, releasing any held session reservation
@@ -671,404 +673,24 @@ impl CodingSessionHandle {
         self.runtime.save_session_to(store).await
     }
 
-    /// Starts a single-shot agent loop stream with an explicit loop config and
-    /// generation settings.
-    pub fn run_agent_loop_stream(
+    /// Starts a single-shot streaming turn with an explicit loop config and
+    /// generation settings on the unified [`RuntimeAgent`].
+    pub fn start_turn(
         &self,
         task: &str,
         generation: GenerationConfig,
         loop_config: AgentLoopConfig,
-    ) -> Result<AgentRun, RuntimeError> {
+    ) -> Result<AgentRun, RuntimeAgentError> {
         let input = StepInput::user_text(task)?;
         let context = StepContext::default().with_generation_config(generation);
-        self.runtime
-            .run_agent_loop_stream(input, context, loop_config)
+        RuntimeAgent::new(
+            self.runtime.clone(),
+            AgentConfig::from_loop_config(loop_config)
+                .with_tool_failure_policy(merry_runtime::ToolFailurePolicy::AbortOnInfrastructure),
+        )
+        .start_turn(TurnRequest::new(input, context))
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use merry_llm::{
-        FinishReason, ModelCapabilities, ModelError, ModelEvent, ModelEventStream, ModelName,
-        ModelOutput, ModelProvider, ModelProviderFuture, ModelRequest, ModelResponse,
-        ModelStreamContext,
-    };
-    use merry_process::{LocalProcessBackend, ProcessBackendMode, ProcessBackendOptions};
-    use std::sync::{Arc, OnceLock};
-
-    struct StaticProvider;
-
-    impl ModelProvider for StaticProvider {
-        fn name(&self) -> &merry_core::ProviderName {
-            static NAME: OnceLock<merry_core::ProviderName> = OnceLock::new();
-            NAME.get_or_init(|| merry_core::ProviderName::new("coding-session-test").unwrap())
-        }
-
-        fn capabilities(&self) -> &ModelCapabilities {
-            static CAPS: OnceLock<ModelCapabilities> = OnceLock::new();
-            CAPS.get_or_init(|| {
-                ModelCapabilities::new(true, true, false, true, None, None).unwrap()
-            })
-        }
-
-        fn stream_model<'a>(
-            &'a self,
-            _request: ModelRequest,
-            _context: ModelStreamContext,
-        ) -> ModelProviderFuture<'a, Result<ModelEventStream, ModelError>> {
-            Box::pin(async move {
-                let response =
-                    ModelResponse::new(vec![ModelOutput::text("ok")], FinishReason::Stop, None);
-                let stream: ModelEventStream = Box::pin(futures_util::stream::iter([
-                    Ok(ModelEvent::Started),
-                    Ok(ModelEvent::Completed { response }),
-                ]));
-                Ok(stream)
-            })
-        }
-    }
-
-    fn test_input(session_id: &str, workspace: &std::path::Path) -> CodingRuntimeInput {
-        let backend = Arc::new(
-            LocalProcessBackend::new(
-                workspace,
-                ProcessBackendMode::Host,
-                ProcessBackendOptions::new(),
-            )
-            .expect("host backend should build"),
-        );
-        CodingRuntimeInput::new(
-            SessionId::new(session_id).expect("valid session id"),
-            workspace,
-            Arc::new(StaticProvider),
-            ModelName::new("test-model").expect("valid model"),
-            backend,
-        )
-    }
-
-    #[tokio::test]
-    async fn coding_session_open_enforces_lock_and_new_collision_and_resume() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let workspace = temp.path().join("workspace");
-        std::fs::create_dir_all(&workspace).expect("workspace dir");
-        let store = FileSessionStore::new(temp.path().join("sessions"));
-
-        // 1. Open new session, hold lock, verify concurrent resume returns AlreadyOpen.
-        let session = CodingSession::builder(test_input("webui-session-1", &workspace))
-            .open(store.clone(), CodingSessionOpenMode::New)
-            .await
-            .expect("new coding session should open");
-        assert_eq!(session.session_id().as_str(), "webui-session-1");
-        assert_eq!(
-            session.trajectory_handle().session_id().as_str(),
-            "webui-session-1"
-        );
-
-        let locked = CodingSession::builder(test_input("webui-session-1", &workspace))
-            .open(store.clone(), CodingSessionOpenMode::Resume)
-            .await;
-        assert!(matches!(
-            locked,
-            Err(CodingSessionOpenError::ResumeUnavailable {
-                kind: CodingSessionResumeFailure::AlreadyOpen,
-                ..
-            })
-        ));
-
-        // 2. Save session, release lock, verify New refuses existing state and Resume succeeds.
-        session
-            .handle()
-            .save_session_to(store.clone())
-            .await
-            .expect("session should save");
-        drop(session);
-
-        let collision = CodingSession::builder(test_input("webui-session-1", &workspace))
-            .open(store.clone(), CodingSessionOpenMode::New)
-            .await;
-        assert!(matches!(
-            collision,
-            Err(CodingSessionOpenError::SessionAlreadyExists { .. })
-        ));
-
-        let resumed = CodingSession::builder(test_input("webui-session-1", &workspace))
-            .open(store.clone(), CodingSessionOpenMode::Resume)
-            .await
-            .expect("saved session should resume");
-        let interactive = resumed
-            .start_interactive(GenerationConfig::default())
-            .await
-            .expect("interactive run should start");
-        assert!(interactive.skills.is_empty());
-    }
-
-    #[test]
-    fn classify_resume_error_matches_locked_and_corrupt_store_errors() {
-        assert_eq!(
-            classify_resume_error(&RuntimeError::SessionStore {
-                source: SessionStoreError::UnsupportedFormatVersion { actual: 6 },
-            }),
-            Some(CodingSessionResumeFailure::IncompatibleFormat)
-        );
-        assert_eq!(
-            classify_resume_error(&RuntimeError::SessionStore {
-                source: SessionStoreError::InvalidDocument {
-                    reason: "legacy journal",
-                },
-            }),
-            Some(CodingSessionResumeFailure::IncompatibleFormat)
-        );
-        assert_eq!(
-            classify_resume_error(&RuntimeError::SessionStore {
-                source: SessionStoreError::SessionAlreadyReserved {
-                    session_id: SessionId::new("busy").expect("valid id"),
-                },
-            }),
-            Some(CodingSessionResumeFailure::AlreadyOpen)
-        );
-    }
-
-    #[tokio::test]
-    async fn coding_session_discard_if_empty_removes_untouched_dir() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let workspace = temp.path().join("workspace");
-        std::fs::create_dir_all(&workspace).expect("workspace dir");
-        let store = FileSessionStore::new(temp.path().join("sessions"));
-        let session_id = SessionId::new("untouched-session").expect("valid session id");
-
-        let mut session = CodingSession::builder(test_input("untouched-session", &workspace))
-            .open(store.clone(), CodingSessionOpenMode::New)
-            .await
-            .expect("session should open");
-        assert!(store.session_dir(&session_id).exists());
-
-        session.discard_if_empty().await;
-        assert!(!store.session_dir(&session_id).exists());
-    }
-
-    #[tokio::test]
-    async fn coding_session_builder_with_durable_memory_at_creates_scoped_memory_without_env() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let workspace = temp.path().join("workspace");
-        let memory_root = temp.path().join("explicit-memory");
-        std::fs::create_dir_all(&workspace).expect("workspace dir");
-
-        let _session = CodingSession::builder(test_input("memory-root-session", &workspace))
-            .with_durable_memory_at(&memory_root)
-            .build()
-            .expect("session with explicit memory root should build");
-
-        assert!(memory_root.join("global").join("MEMORY.md").is_file());
-        assert!(memory_root.join("workspaces").is_dir());
-    }
-
-    #[tokio::test]
-    async fn coding_session_delegates_to_unified_agent_facade() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let workspace = temp.path().join("workspace");
-        std::fs::create_dir_all(&workspace).expect("workspace dir");
-
-        let session = CodingSession::builder(test_input("unified-agent-session", &workspace))
-            .build()
-            .expect("coding session should build");
-        assert_eq!(session.session_id(), session.as_agent().session_id());
-
-        let result = session
-            .as_agent()
-            .run("hello from unified facade")
-            .await
-            .expect("agent run should succeed");
-        assert_eq!(result.final_output(), Some("ok"));
-
-        let transcript = session
-            .handle()
-            .session_transcript()
-            .await
-            .expect("transcript should load");
-        assert!(
-            !transcript.is_empty(),
-            "CodingSession and its underlying Agent must share one runtime session"
-        );
-
-        let agent = session.into_agent();
-        assert_eq!(
-            agent.session_handle().session_id().as_str(),
-            "unified-agent-session"
-        );
-    }
-
-    #[tokio::test]
-    async fn coding_session_into_agent_preserves_session_reservation_until_agent_drops() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let workspace = temp.path().join("workspace");
-        std::fs::create_dir_all(&workspace).expect("workspace dir");
-        let store = FileSessionStore::new(temp.path().join("sessions"));
-
-        let session = CodingSession::builder(test_input("into-agent-lock", &workspace))
-            .open(store.clone(), CodingSessionOpenMode::New)
-            .await
-            .expect("coding session should open");
-        session
-            .handle()
-            .save_session_to(store.clone())
-            .await
-            .expect("session should save");
-
-        let agent = session.into_agent();
-        let agent_clone = agent.clone();
-
-        // While the Agent (or any clone) is alive, concurrent resume must still see AlreadyOpen.
-        let locked = CodingSession::builder(test_input("into-agent-lock", &workspace))
-            .open(store.clone(), CodingSessionOpenMode::Resume)
-            .await;
-        assert!(matches!(
-            locked,
-            Err(CodingSessionOpenError::ResumeUnavailable {
-                kind: CodingSessionResumeFailure::AlreadyOpen,
-                ..
-            })
-        ));
-
-        drop(agent);
-        let still_locked = CodingSession::builder(test_input("into-agent-lock", &workspace))
-            .open(store.clone(), CodingSessionOpenMode::Resume)
-            .await;
-        assert!(matches!(
-            still_locked,
-            Err(CodingSessionOpenError::ResumeUnavailable {
-                kind: CodingSessionResumeFailure::AlreadyOpen,
-                ..
-            })
-        ));
-
-        // Once the last Agent clone drops, the reservation releases and resume succeeds.
-        drop(agent_clone);
-        let resumed = CodingSession::builder(test_input("into-agent-lock", &workspace))
-            .open(store, CodingSessionOpenMode::Resume)
-            .await
-            .expect("resume should succeed after Agent drops");
-        assert_eq!(resumed.session_id().as_str(), "into-agent-lock");
-    }
-
-    #[tokio::test]
-    async fn coding_session_into_runtime_retains_lock_and_into_agent_close_releases_it() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let workspace = temp.path().join("workspace");
-        std::fs::create_dir_all(&workspace).expect("workspace dir");
-        let store = FileSessionStore::new(temp.path().join("sessions"));
-
-        let session = CodingSession::builder(test_input("into-runtime-lock", &workspace))
-            .open(store.clone(), CodingSessionOpenMode::New)
-            .await
-            .expect("coding session should open");
-        session
-            .handle()
-            .save_session_to(store.clone())
-            .await
-            .expect("session should save");
-
-        let runtime = session.into_runtime();
-        let locked = CodingSession::builder(test_input("into-runtime-lock", &workspace))
-            .open(store.clone(), CodingSessionOpenMode::Resume)
-            .await;
-        assert!(
-            matches!(
-                locked,
-                Err(CodingSessionOpenError::ResumeUnavailable {
-                    kind: CodingSessionResumeFailure::AlreadyOpen,
-                    ..
-                })
-            ),
-            "into_runtime() must preserve exclusive session reservation"
-        );
-        runtime.close().await.expect("runtime close should succeed");
-
-        let reopened = CodingSession::builder(test_input("into-runtime-lock", &workspace))
-            .open(store.clone(), CodingSessionOpenMode::Resume)
-            .await
-            .expect("resume should succeed immediately after runtime.close()");
-        let agent = reopened.into_agent();
-        let _clone_still_alive = agent.clone();
-        agent.close().await.expect("agent close should succeed");
-
-        let reopened_again = CodingSession::builder(test_input("into-runtime-lock", &workspace))
-            .open(store, CodingSessionOpenMode::Resume)
-            .await
-            .expect("into_agent().close() must release session reservation even with live clones");
-        assert_eq!(reopened_again.session_id().as_str(), "into-runtime-lock");
-    }
-
-    #[tokio::test]
-    async fn runtime_builder_with_profile_preserves_explicit_retry_policy() {
-        use merry_llm::{ModelError, ModelRetryPolicy};
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        #[derive(Clone)]
-        struct AlwaysTransientErrorProvider {
-            attempts: Arc<AtomicUsize>,
-        }
-
-        impl ModelProvider for AlwaysTransientErrorProvider {
-            fn name(&self) -> &merry_core::ProviderName {
-                static NAME: OnceLock<merry_core::ProviderName> = OnceLock::new();
-                NAME.get_or_init(|| merry_core::ProviderName::new("retry-test").unwrap())
-            }
-
-            fn capabilities(&self) -> &ModelCapabilities {
-                static CAPS: OnceLock<ModelCapabilities> = OnceLock::new();
-                CAPS.get_or_init(|| {
-                    ModelCapabilities::new(true, true, false, true, None, None).unwrap()
-                })
-            }
-
-            fn stream_model<'a>(
-                &'a self,
-                _request: ModelRequest,
-                _context: ModelStreamContext,
-            ) -> ModelProviderFuture<'a, Result<ModelEventStream, ModelError>> {
-                let attempts = Arc::clone(&self.attempts);
-                Box::pin(async move {
-                    attempts.fetch_add(1, Ordering::SeqCst);
-                    Err(ModelError::provider(
-                        merry_llm::ProviderErrorKind::Unavailable,
-                        "transient outage",
-                    ))
-                })
-            }
-        }
-
-        let temp = tempfile::tempdir().expect("tempdir");
-        let workspace = temp.path().join("workspace");
-        std::fs::create_dir_all(&workspace).expect("workspace dir");
-
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let provider = Arc::new(AlwaysTransientErrorProvider {
-            attempts: Arc::clone(&attempts),
-        });
-        let single_attempt = ModelRetryPolicy::disabled();
-        let profile = crate::profiles::coding_agent(&workspace)
-            .build()
-            .expect("coding profile");
-        let agent =
-            crate::AgentBuilder::new(SessionId::new("retry-order-check").expect("session id"))
-                .provider(
-                    crate::providers::ConfiguredModelProvider::primary(
-                        provider,
-                        ModelName::new("test-model").expect("valid model"),
-                    )
-                    .with_retry_policy(single_attempt),
-                )
-                .profile(profile)
-                .expect("profile apply")
-                .build()
-                .expect("agent build");
-
-        let _ = agent.run("hello").await;
-        assert_eq!(
-            attempts.load(Ordering::SeqCst),
-            1,
-            "profile default retry policy must not clobber explicit provider retry policy"
-        );
-    }
-}
+mod tests;

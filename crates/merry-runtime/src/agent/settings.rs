@@ -2,9 +2,9 @@
 
 use super::AgentError;
 use crate::{
-    CatalogContextWindowHint, CompactionConfig, InteractivePrimaryModel,
-    InteractiveProcessExecutionUpdate, InteractiveSubagentSettings, PermissionAdmissionSource,
-    PermissionReviewMode, Runtime, RuntimeModelRole,
+    AcceptedLocalWorkspaceProcessAdmission, CatalogContextWindowHint, CompactionConfig,
+    PermissionAdmissionSource, PermissionReviewMode, PermissionedProcessRunnerFactory,
+    ProcessRunner, Runtime, RuntimeModelRole, SubagentConfig,
 };
 use merry_llm::{GenerationConfig, ModelName, ModelProvider, ModelRetryPolicy, ReasoningEffort};
 use std::{
@@ -15,11 +15,50 @@ use std::{
 /// Provider-neutral model selection for subsequent agent requests.
 #[derive(Clone)]
 pub struct AgentModelSelection {
-    provider: Arc<dyn ModelProvider>,
-    model: ModelName,
-    retry_policy: ModelRetryPolicy,
-    reasoning_effort: Option<ReasoningEffort>,
-    catalog_context_window: Option<CatalogContextWindowHint>,
+    pub(crate) provider: Arc<dyn ModelProvider>,
+    pub(crate) model: ModelName,
+    pub(crate) retry_policy: ModelRetryPolicy,
+    pub(crate) reasoning_effort: Option<ReasoningEffort>,
+    pub(crate) catalog_context_window: Option<CatalogContextWindowHint>,
+}
+
+/// Subagent admission and concurrency settings for subsequent delegated work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentSubagentSettings {
+    pub(crate) enabled: bool,
+    pub(crate) config: SubagentConfig,
+}
+
+impl AgentSubagentSettings {
+    /// Creates subagent admission and concurrency settings.
+    #[must_use]
+    pub fn new(enabled: bool, config: SubagentConfig) -> Self {
+        Self { enabled, config }
+    }
+}
+
+/// Replacement local-workspace process execution lane for subsequent tool actions.
+#[derive(Clone)]
+pub struct AgentProcessExecutionUpdate {
+    pub(crate) admission: AcceptedLocalWorkspaceProcessAdmission,
+    pub(crate) runner: Arc<dyn ProcessRunner>,
+    pub(crate) permissioned_factory: Arc<dyn PermissionedProcessRunnerFactory>,
+}
+
+impl AgentProcessExecutionUpdate {
+    /// Creates a replacement process execution lane update.
+    #[must_use]
+    pub fn new(
+        admission: AcceptedLocalWorkspaceProcessAdmission,
+        runner: Arc<dyn ProcessRunner>,
+        permissioned_factory: Arc<dyn PermissionedProcessRunnerFactory>,
+    ) -> Self {
+        Self {
+            admission,
+            runner,
+            permissioned_factory,
+        }
+    }
 }
 
 impl AgentModelSelection {
@@ -55,12 +94,6 @@ impl AgentModelSelection {
         self.catalog_context_window = catalog_context_window;
         self
     }
-
-    fn into_interactive_model(self) -> InteractivePrimaryModel {
-        InteractivePrimaryModel::new(self.provider, self.model, self.retry_policy)
-            .with_reasoning_effort(self.reasoning_effort)
-            .with_catalog_context_window(self.catalog_context_window)
-    }
 }
 
 /// Live settings update applicable to an [`crate::Agent`] (idle) or [`crate::AgentControl`] (running).
@@ -69,14 +102,14 @@ pub struct AgentSettingsUpdate {
     pub(crate) generation_config: Option<GenerationConfig>,
     primary_model: Option<AgentModelSelection>,
     role_models: Vec<(RuntimeModelRole, Option<AgentModelSelection>)>,
-    subagents: Option<InteractiveSubagentSettings>,
+    subagents: Option<AgentSubagentSettings>,
     automatic_compaction: Option<CompactionConfig>,
     context_window_tokens: Option<Option<NonZeroU64>>,
     primary_catalog_context_window: Option<(ModelName, Option<CatalogContextWindowHint>)>,
     max_parallel_tool_calls: Option<NonZeroUsize>,
     permission_review_mode: Option<PermissionReviewMode>,
     permission_admission_source: Option<Arc<dyn PermissionAdmissionSource>>,
-    process_execution: Option<InteractiveProcessExecutionUpdate>,
+    process_execution: Option<AgentProcessExecutionUpdate>,
 }
 
 impl AgentSettingsUpdate {
@@ -107,7 +140,7 @@ impl AgentSettingsUpdate {
 
     /// Replaces subagent admission and concurrency settings.
     #[must_use]
-    pub fn with_subagents(mut self, subagents: InteractiveSubagentSettings) -> Self {
+    pub fn with_subagents(mut self, subagents: AgentSubagentSettings) -> Self {
         self.subagents = Some(subagents);
         self
     }
@@ -165,7 +198,7 @@ impl AgentSettingsUpdate {
     #[must_use]
     pub fn with_process_execution(
         mut self,
-        process_execution: InteractiveProcessExecutionUpdate,
+        process_execution: AgentProcessExecutionUpdate,
     ) -> Self {
         self.process_execution = Some(process_execution);
         self
@@ -190,19 +223,11 @@ pub(crate) async fn apply_settings_to_runtime(
     }
     if let Some(primary_model) = update.primary_model {
         runtime
-            .update_interactive_role_model(
-                RuntimeModelRole::Primary,
-                Some(primary_model.into_interactive_model()),
-            )
+            .update_interactive_role_model(RuntimeModelRole::Primary, Some(primary_model))
             .await;
     }
     for (role, model) in update.role_models {
-        runtime
-            .update_interactive_role_model(
-                role,
-                model.map(AgentModelSelection::into_interactive_model),
-            )
-            .await;
+        runtime.update_interactive_role_model(role, model).await;
     }
     if let Some((model, hint)) = update.primary_catalog_context_window {
         runtime

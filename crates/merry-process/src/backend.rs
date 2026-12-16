@@ -486,7 +486,7 @@ pub struct PreparedLiveReplace<'a> {
 
 impl PreparedLiveReplace<'_> {
     /// Borrows the prepared parent [`ProcessSession`] (with runners and
-    /// factories ready for `InteractiveProcessExecutionUpdate`) before commit.
+    /// factories ready for `AgentProcessExecutionUpdate`) before commit.
     #[must_use]
     pub fn session(&self) -> &ProcessSession {
         &self.next_session

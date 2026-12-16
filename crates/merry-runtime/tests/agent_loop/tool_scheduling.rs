@@ -458,14 +458,14 @@ async fn parallel_batch_emits_fast_tool_finished_before_slow_sibling_completes()
         .build()
         .expect("runtime should build");
 
-    let mut stream = runtime
-        .run_agent_loop_stream(
-            merry_runtime::StepInput::user_text("Run slow and fast calls concurrently.")
-                .expect("valid input"),
-            merry_runtime::StepContext::new(tokio_util::sync::CancellationToken::new()),
-            merry_runtime::AgentLoopConfig::default(),
-        )
-        .expect("stream should start");
+    let mut stream = crate::support::runtime::start_turn(
+        &runtime,
+        merry_runtime::StepInput::user_text("Run slow and fast calls concurrently.")
+            .expect("valid input"),
+        merry_runtime::StepContext::new(tokio_util::sync::CancellationToken::new()),
+        merry_runtime::AgentLoopConfig::default(),
+    )
+    .expect("stream should start");
 
     let mut saw_fast_finished = false;
     let mut saw_slow_finished = false;

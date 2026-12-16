@@ -1,8 +1,4 @@
-use super::child::{error_info, publish_terminal_activity_snapshot};
-use super::events::{
-    PersistedSubagentRecord, SubagentEventSink, emit_terminal_event_and_persist,
-    to_public_subagent_status,
-};
+use super::events::{PersistedSubagentRecord, SubagentEventSink, to_public_subagent_status};
 use super::manager_helpers::{
     ReservedChildStart, batch_running_child_count, default_wait_target_ids,
     ensure_scope_within_parent, ensure_working_dir_not_forbidden, initial_summary,
@@ -14,12 +10,15 @@ use super::protocol::{
     WaitMode, WaitSubagentsOutput,
 };
 use super::{
-    ChildRuntimeFactory, ChildWorkspaceScope, LiveAgentEnv, SubagentActivityHub, SubagentConfig,
-    SubagentError, SubagentLimitBehavior, SubagentResultView, SubagentStatusLabel,
-    SubagentStatusView, SubagentTaskSpec,
+    ChildAgentFactory, ChildWorkspaceScope, LiveAgentEnv, SubagentActivityHub, SubagentConfig,
+    SubagentError, SubagentLimitBehavior, SubagentMessageDelivery, SubagentResultView,
+    SubagentStatusLabel, SubagentStatusView, SubagentTaskSpec,
 };
-use crate::{FileSessionStore, RuntimeError, TaskAnchor, runtime::RuntimeInner};
-use merry_core::{ErrorInfo, SessionId, SubagentActivityPhase, SubagentId, SubagentTaskId};
+use crate::{
+    Agent, AgentControl, AgentInput, FileSessionStore, RuntimeError, TaskAnchor,
+    runtime::RuntimeInner,
+};
+use merry_core::{ErrorInfo, SessionId, SubagentId, SubagentTaskId};
 use std::{
     collections::{BTreeMap, VecDeque},
     path::{Path, PathBuf},
@@ -64,7 +63,7 @@ pub(super) struct SubagentManagerInner {
     pub(super) max_total_tokens: AtomicU64,
     pub(super) limit_behavior: StdMutex<SubagentLimitBehavior>,
     pub(super) has_agents: AtomicBool,
-    pub(super) factory: Arc<dyn ChildRuntimeFactory>,
+    pub(super) factory: Arc<dyn ChildAgentFactory>,
     pub(super) state: Mutex<SubagentManagerState>,
     pub(super) notify: Notify,
     pub(super) completion_notifications: Mutex<VecDeque<SubagentStatusView>>,
@@ -92,6 +91,27 @@ pub(super) struct SubagentBatch {
     pub(super) max_concurrency: usize,
 }
 
+/// Live input/control handles mounted while a child [`Agent`] turn is running.
+#[derive(Clone)]
+pub(super) struct ActiveChildRun {
+    pub(super) input: AgentInput,
+    pub(super) control: AgentControl,
+    pub(super) segment_id: u64,
+}
+
+/// Live lifecycle state of a child [`Agent`] run slot on [`ManagedSubagent`].
+#[derive(Clone)]
+pub(super) enum ChildRunState {
+    /// Child has not mounted an active run yet (or is idle/terminal between epochs).
+    PendingStart,
+    /// Child has mounted an active [`AgentRun`] accepting live `steer`/`queue`/`interrupt`.
+    Active(ActiveChildRun),
+    /// Child's event stream finished and its supervisor is running pre-terminal teardown.
+    Draining,
+    /// Exclusive terminal-persistence ownership claimed while persisting the final snapshot.
+    CommittingTerminal,
+}
+
 #[derive(Clone)]
 pub(super) struct ManagedSubagent {
     pub(super) batch_id: u64,
@@ -107,14 +127,14 @@ pub(super) struct ManagedSubagent {
     pub(super) diagnostics: Option<ErrorInfo>,
     pub(super) cancellation_token: CancellationToken,
     pub(super) completion_notification_acknowledged: bool,
-    pub(super) runtime: Option<crate::Runtime>,
+    pub(super) agent: Option<Agent>,
+    pub(super) run_state: ChildRunState,
     pub(super) generation_config: Option<merry_llm::GenerationConfig>,
     pub(super) inherits_parent_primary_model: bool,
     pub(super) pinned_reasoning_effort: Option<merry_llm::ReasoningEffort>,
     pub(super) synced_parent_settings_epoch: u64,
     pub(super) event_tx: broadcast::Sender<merry_core::RuntimeEvent>,
-    pub(super) pending_follow_ups: VecDeque<String>,
-    pub(super) resume_turn_override: Option<u32>,
+    pub(super) pending_queued_messages: VecDeque<(SubagentMessageDelivery, String)>,
     pub(super) started_at: Option<tokio::time::Instant>,
     pub(super) turns_used: u32,
     pub(super) tool_calls: u32,
@@ -130,7 +150,7 @@ impl SubagentManager {
     pub fn new(
         parent_session_id: SessionId,
         config: SubagentConfig,
-        factory: Arc<dyn ChildRuntimeFactory>,
+        factory: Arc<dyn ChildAgentFactory>,
     ) -> Self {
         Self::runtime_controlled(parent_session_id, config, factory, true)
     }
@@ -140,7 +160,7 @@ impl SubagentManager {
     pub fn runtime_controlled(
         parent_session_id: SessionId,
         config: SubagentConfig,
-        factory: Arc<dyn ChildRuntimeFactory>,
+        factory: Arc<dyn ChildAgentFactory>,
         enabled: bool,
     ) -> Self {
         Self::runtime_controlled_at_depth(parent_session_id, config, factory, enabled, 0)
@@ -151,7 +171,7 @@ impl SubagentManager {
     pub fn runtime_controlled_at_depth(
         parent_session_id: SessionId,
         config: SubagentConfig,
-        factory: Arc<dyn ChildRuntimeFactory>,
+        factory: Arc<dyn ChildAgentFactory>,
         enabled: bool,
         depth: u8,
     ) -> Self {
@@ -530,7 +550,9 @@ impl SubagentManager {
 
         let mut state = self.inner.state.lock().await;
         for status in &statuses {
-            if let Some(agent) = state.agents.get_mut(&status.agent_id) {
+            if let Some(agent) = state.agents.get_mut(&status.agent_id)
+                && agent.status.is_terminal()
+            {
                 agent.completion_notification_acknowledged = true;
             }
         }
@@ -539,25 +561,6 @@ impl SubagentManager {
 
     pub(crate) async fn has_completion_notifications(&self) -> bool {
         !self.inner.completion_notifications.lock().await.is_empty()
-    }
-
-    pub(super) async fn enqueue_completion_notification(&self, status: SubagentStatusView) {
-        // Queue and acknowledgement paths all take these locks in this order.
-        // The state check closes the race where wait() observes a terminal
-        // child just before its completion notification is enqueued.
-        let mut notifications = self.inner.completion_notifications.lock().await;
-        let state_guard = self.inner.state.lock().await;
-        if state_guard
-            .agents
-            .get(&status.agent_id)
-            .is_some_and(|agent| agent.completion_notification_acknowledged)
-        {
-            return;
-        }
-        notifications.push_back(status);
-        drop(state_guard);
-        drop(notifications);
-        self.inner.completion_notify.notify_waiters();
     }
 
     async fn acknowledge_completion_notifications(&self, agent_ids: &[SubagentId]) {
@@ -726,14 +729,14 @@ impl SubagentManager {
                 diagnostics: None,
                 cancellation_token: child_token.clone(),
                 completion_notification_acknowledged: false,
-                runtime: None,
+                agent: None,
+                run_state: ChildRunState::PendingStart,
                 generation_config: None,
                 inherits_parent_primary_model: true,
                 pinned_reasoning_effort: None,
                 synced_parent_settings_epoch: 0,
                 event_tx,
-                pending_follow_ups: VecDeque::new(),
-                resume_turn_override: None,
+                pending_queued_messages: VecDeque::new(),
                 started_at: starts_now.then(tokio::time::Instant::now),
                 turns_used: 0,
                 tool_calls: 0,
@@ -872,80 +875,6 @@ impl SubagentManager {
                 None => notified.as_mut().await,
             }
         }
-    }
-
-    /// Cancels selected children and returns their compact statuses.
-    pub async fn cancel(
-        &self,
-        agent_ids: &[SubagentId],
-    ) -> Result<WaitSubagentsOutput, RuntimeError> {
-        if agent_ids.is_empty() {
-            return Err(RuntimeError::InvalidSubagentSelection {
-                operation: "cancel_subagents",
-            });
-        }
-        let mut state = self.inner.state.lock().await;
-        let mut terminal_activities = Vec::new();
-        let mut cancelled_events = Vec::new();
-        let mut cascade_runtimes = Vec::new();
-        for agent_id in agent_ids {
-            if let Some(agent) = state.agents.get_mut(agent_id) {
-                if let Some(runtime) = agent.runtime.clone() {
-                    cascade_runtimes.push(runtime);
-                }
-                if agent.status.is_terminal() {
-                    continue;
-                }
-                agent.cancellation_token.cancel();
-                agent.status = SubagentStatusLabel::Cancelled;
-                agent.summary = "child cancelled by parent".to_owned();
-                agent.diagnostics = Some(error_info(
-                    "subagent_cancelled",
-                    "child cancellation requested by parent",
-                ));
-                agent.completion_notification_acknowledged = true;
-                terminal_activities.push((
-                    agent.agent_id.clone(),
-                    agent.task_id.clone(),
-                    agent.run_epoch,
-                    SubagentActivityPhase::Cancelled,
-                    agent.summary.clone(),
-                ));
-                cancelled_events.push((
-                    PersistedSubagentRecord::from_managed(agent),
-                    agent.status_view(),
-                ));
-            }
-        }
-        let agents = selected_statuses(&state, agent_ids);
-        let to_start = self.reserve_queued_starts_locked(&mut state);
-        drop(state);
-        let activity_hub = self.attached_activity_hub();
-        for (agent_id, task_id, run_epoch, phase, summary) in terminal_activities {
-            publish_terminal_activity_snapshot(
-                activity_hub.clone(),
-                agent_id,
-                task_id,
-                run_epoch,
-                phase,
-                &summary,
-            );
-        }
-        let sink = self.attached_event_sink();
-        for (record, view) in cancelled_events {
-            emit_terminal_event_and_persist(sink.as_ref(), record, &view).await;
-        }
-        for child_runtime in cascade_runtimes {
-            if let Some(child_manager) = child_runtime.subagent_manager() {
-                Box::pin(child_manager.cancel_active_children()).await;
-            }
-            child_runtime.shutdown_background_processes();
-        }
-        self.acknowledge_waited_statuses(&agents).await;
-        self.inner.notify.notify_waiters();
-        self.inner.completion_notify.notify_waiters();
-        self.start_reserved_children(to_start).await;
-        Ok(WaitSubagentsOutput::new(agents))
     }
 
     pub(super) fn reserve_queued_starts_locked(

@@ -1,7 +1,7 @@
 //! Provider, compaction, and interactive settings wire codecs for foreign bindings.
 
 use crate::{
-    CitationCompactionPolicy, CompactionConfig, InteractiveSettingsUpdate, RuntimeModelRole,
+    AgentSettingsUpdate, CitationCompactionPolicy, CompactionConfig, RuntimeModelRole,
     providers::{ConfiguredModelProvider, ProviderExtraBody, ProviderHeaders},
 };
 use merry_core::HttpProxyPolicy;
@@ -523,17 +523,17 @@ fn build_provider_from_wire(
     }
 }
 
-/// Parses a tri-state JSON [`InteractiveSettingsUpdate`] payload.
+/// Parses a tri-state JSON [`AgentSettingsUpdate`] payload.
 pub fn parse_interactive_settings_update(
     payload: &str,
-) -> Result<InteractiveSettingsUpdate, BindingProviderBuildError> {
+) -> Result<AgentSettingsUpdate, BindingProviderBuildError> {
     let wire =
         serde_json::from_str::<NativeInteractiveSettingsUpdate>(payload).map_err(|error| {
             BindingProviderBuildError::Config(format!(
                 "interactive settings payload is invalid: {error}"
             ))
         })?;
-    let mut update = InteractiveSettingsUpdate::default();
+    let mut update = AgentSettingsUpdate::default();
     if let Some(tokens_opt) = wire.context_window_tokens {
         let parsed = tokens_opt
             .map(|value| {
@@ -564,7 +564,7 @@ pub fn parse_interactive_settings_update(
         let role_model = provider_opt
             .map(|provider_wire| {
                 build_provider_from_wire(provider_wire)
-                    .map(ConfiguredModelProvider::into_interactive_model)
+                    .map(ConfiguredModelProvider::into_agent_model)
             })
             .transpose()?;
         update = update.with_role_model(RuntimeModelRole::ContextCompaction, role_model);

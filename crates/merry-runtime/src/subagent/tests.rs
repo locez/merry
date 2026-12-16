@@ -263,7 +263,7 @@ fn task_capability_fields_record_whether_the_parent_authored_them() {
 
 fn attach_test_parent_capabilities(
     session_name: &str,
-    factory: Arc<dyn ChildRuntimeFactory>,
+    factory: Arc<dyn ChildAgentFactory>,
     tools: Vec<ToolName>,
     scope: ChildWorkspaceScope,
 ) -> (Runtime, SubagentManager) {
@@ -287,9 +287,11 @@ fn attach_test_parent_capabilities(
 #[test]
 fn omitted_child_capabilities_inherit_and_explicit_values_cannot_expand() {
     struct CapabilityFactory;
-    impl ChildRuntimeFactory for CapabilityFactory {
-        fn build_child(&self, input: ChildRuntimeInput) -> Result<Runtime, RuntimeError> {
-            Runtime::builder(input.session_id).build()
+    impl ChildAgentFactory for CapabilityFactory {
+        fn build_child(&self, input: ChildAgentInput) -> Result<Agent, RuntimeError> {
+            Runtime::builder(input.session_id)
+                .build()
+                .map(wrap_child_agent)
         }
     }
 
@@ -377,8 +379,8 @@ fn zero_subagent_budget_errors_report_exact_variants() {
 #[tokio::test(flavor = "current_thread")]
 async fn limit_behavior_fail_preserves_original_task_index_after_earlier_rejection() {
     struct StaticChildFactory;
-    impl ChildRuntimeFactory for StaticChildFactory {
-        fn build_child(&self, input: ChildRuntimeInput) -> Result<Runtime, RuntimeError> {
+    impl ChildAgentFactory for StaticChildFactory {
+        fn build_child(&self, input: ChildAgentInput) -> Result<Agent, RuntimeError> {
             let provider = Arc::new(merry_llm::testing::FakeModelProvider::new(vec![Ok(
                 merry_llm::ModelEvent::Completed {
                     response: merry_llm::ModelResponse::new(
@@ -394,6 +396,7 @@ async fn limit_behavior_fail_preserves_original_task_index_after_earlier_rejecti
                     merry_llm::ModelName::new("test-model").expect("valid model"),
                 )
                 .build()
+                .map(wrap_child_agent)
         }
     }
 
@@ -475,8 +478,8 @@ async fn mid_run_max_total_tokens_circuit_breaker_stops_child_before_next_turn()
     struct TokenLimitFactory {
         provider: Arc<FakeModelProvider>,
     }
-    impl ChildRuntimeFactory for TokenLimitFactory {
-        fn build_child(&self, input: ChildRuntimeInput) -> Result<Runtime, RuntimeError> {
+    impl ChildAgentFactory for TokenLimitFactory {
+        fn build_child(&self, input: ChildAgentInput) -> Result<Agent, RuntimeError> {
             let schema = schemars::Schema::try_from(json!({ "type": "object" })).expect("schema");
             let spec = ToolSpec::new(
                 ToolName::new("noop_probe").expect("valid name"),
@@ -494,6 +497,7 @@ async fn mid_run_max_total_tokens_circuit_breaker_stops_child_before_next_turn()
                     Arc::new(NoopExecutor),
                 ))
                 .build()
+                .map(wrap_child_agent)
         }
     }
 
@@ -551,8 +555,8 @@ fn working_dir_defaults_write_scope_and_rejects_traversal_or_absolute_paths() {
     }
 
     struct NoopFactory;
-    impl ChildRuntimeFactory for NoopFactory {
-        fn build_child(&self, _input: ChildRuntimeInput) -> Result<Runtime, RuntimeError> {
+    impl ChildAgentFactory for NoopFactory {
+        fn build_child(&self, _input: ChildAgentInput) -> Result<Agent, RuntimeError> {
             unreachable!("not invoked in capability resolution test")
         }
     }
@@ -660,8 +664,8 @@ fn working_dir_defaults_write_scope_and_rejects_traversal_or_absolute_paths() {
 
     // Read-only role always forces empty write_scope even when sharing working_dir.
     struct ReadOnlyRoleFactory;
-    impl ChildRuntimeFactory for ReadOnlyRoleFactory {
-        fn build_child(&self, _input: ChildRuntimeInput) -> Result<Runtime, RuntimeError> {
+    impl ChildAgentFactory for ReadOnlyRoleFactory {
+        fn build_child(&self, _input: ChildAgentInput) -> Result<Agent, RuntimeError> {
             unreachable!("not invoked in capability resolution test")
         }
 

@@ -68,15 +68,14 @@ async fn parent_builder_composes_full_coding_runtime_and_loop_policy() {
     }
 
     let loop_config = coding_runtime.loop_config();
-    let result = coding_runtime
-        .runtime()
-        .run_agent_loop(
-            StepInput::user_text("Inspect the workspace.").expect("input should be valid"),
-            StepContext::default(),
-            loop_config,
-        )
-        .await
-        .expect("coding loop should complete");
+    let result = super::run_turn(
+        coding_runtime.runtime(),
+        StepInput::user_text("Inspect the workspace.").expect("input should be valid"),
+        StepContext::default(),
+        loop_config,
+    )
+    .await
+    .expect("coding loop should complete");
     assert!(matches!(
         result.status(),
         merry_runtime::AgentLoopStatus::Completed
@@ -133,15 +132,14 @@ async fn command_generation_builder_is_read_only_even_with_full_policy_inputs() 
         );
     }
 
-    let result = coding_runtime
-        .runtime()
-        .run_agent_loop(
-            StepInput::user_text("Describe the workspace.").expect("input should be valid"),
-            StepContext::default(),
-            coding_runtime.loop_config(),
-        )
-        .await
-        .expect("read-only loop should complete");
+    let result = super::run_turn(
+        coding_runtime.runtime(),
+        StepInput::user_text("Describe the workspace.").expect("input should be valid"),
+        StepContext::default(),
+        coding_runtime.loop_config(),
+    )
+    .await
+    .expect("read-only loop should complete");
     assert!(matches!(
         result.status(),
         merry_runtime::AgentLoopStatus::Completed

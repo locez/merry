@@ -185,3 +185,148 @@ async fn next_message_skips_stale_handoffs_latches_new_epoch_and_submits_active_
     drop(hook_watch_tx);
     drop(bridge_watch_tx);
 }
+
+fn build_test_stream(
+    producer_handle: tokio::task::JoinHandle<
+        Result<Option<crate::AgentTurnResult>, crate::AgentError>,
+    >,
+) -> (
+    AgentEventStream,
+    mpsc::Sender<AgentRunMessage>,
+    watch::Sender<Option<merry_core::RuntimeEvent>>,
+) {
+    let (message_tx, message_rx) = mpsc::channel(4);
+    let (rate_tx, rate_rx) = watch::channel(None);
+    let (bridge_tx, _bridge_rx) = mpsc::channel(1);
+    let (_bridge_watch_tx, bridge_watch_rx) = watch::channel((0u64, None));
+    let (hook_tx, _hook_rx) = mpsc::channel(1);
+    let (_hook_watch_tx, hook_watch_rx) = watch::channel((0u64, None));
+    let stream = AgentEventStream::new(AgentEventStreamParts {
+        messages: ReceiverStream::new(message_rx),
+        rate_updates: rate_rx,
+        loop_token: CancellationToken::new(),
+        producer_handle,
+        bridge_sender: bridge_tx,
+        bridge_watch: bridge_watch_rx,
+        hook_sender: hook_tx,
+        hook_watch: hook_watch_rx,
+    });
+    (stream, message_tx, rate_tx)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn producer_panic_surfaces_as_producer_task_failed() {
+    // 1. Direct `next_message()` propagation on panic.
+    let (mut stream, message_tx, rate_tx) = build_test_stream(tokio::spawn(async {
+        panic!("boom in producer");
+    }));
+    drop(message_tx);
+    drop(rate_tx);
+    let err = stream
+        .next_message()
+        .await
+        .expect_err("panicking producer must surface ProducerTaskFailed");
+    assert!(
+        matches!(err, crate::AgentError::ProducerTaskFailed { ref reason } if reason.contains("boom in producer")),
+        "expected ProducerTaskFailed, got {err:?}"
+    );
+
+    // 2. `cancel_and_wait_until_closed()` propagates real producer error instead of swallowing it.
+    let (mut stream, message_tx, rate_tx) = build_test_stream(tokio::spawn(async {
+        panic!("boom during cancel");
+    }));
+    drop(message_tx);
+    drop(rate_tx);
+    let err = stream
+        .cancel_and_wait_until_closed()
+        .await
+        .expect_err("cancel_and_wait_until_closed must propagate producer failure");
+    assert!(
+        matches!(err, crate::AgentError::ProducerTaskFailed { ref reason } if reason.contains("boom during cancel")),
+        "expected ProducerTaskFailed, got {err:?}"
+    );
+
+    // 3. `cancel_and_wait_with_grace()` preserves real producer error for `result()` instead of `RunClosed`.
+    let (mut stream, message_tx, rate_tx) = build_test_stream(tokio::spawn(async {
+        Err(crate::AgentError::ProducerTaskFailed {
+            reason: "real producer error".to_owned(),
+        })
+    }));
+    drop(message_tx);
+    drop(rate_tx);
+    stream
+        .cancel_and_wait_with_grace(std::time::Duration::from_secs(1))
+        .await;
+    let err = stream
+        .result()
+        .await
+        .expect_err("result() after cancel_and_wait_with_grace must preserve producer error");
+    assert!(
+        matches!(err, crate::AgentError::ProducerTaskFailed { ref reason } if reason == "real producer error"),
+        "expected preserved ProducerTaskFailed, got {err:?}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn b1_cancel_and_wait_with_grace_aborts_producer_stalled_after_channel_eof() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    struct DropFlag(Arc<AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let runtime = crate::Runtime::builder(SessionId::new("b1-eof-stall").expect("session id"))
+        .build()
+        .expect("runtime builds");
+    let permit = runtime
+        .acquire_active_step_permit()
+        .expect("permit acquired");
+    let dropped = Arc::new(AtomicBool::new(false));
+    let dropped_clone = Arc::clone(&dropped);
+    let (message_tx, message_rx) = mpsc::channel(4);
+    let (rate_tx, rate_rx) = watch::channel(None);
+    let (bridge_tx, _bridge_rx) = mpsc::channel(1);
+    let (_bridge_watch_tx, bridge_watch_rx) = watch::channel((0u64, None));
+    let (hook_tx, _hook_rx) = mpsc::channel(1);
+    let (_hook_watch_tx, hook_watch_rx) = watch::channel((0u64, None));
+
+    // Producer drops message/rate senders (EOF!) and then stalls holding `ActiveStepPermit`.
+    let producer_handle = tokio::spawn(async move {
+        let _permit = permit;
+        let _guard = DropFlag(dropped_clone);
+        drop(message_tx);
+        drop(rate_tx);
+        std::future::pending::<Result<Option<crate::AgentTurnResult>, crate::AgentError>>().await
+    });
+
+    let mut stream = AgentEventStream::new(AgentEventStreamParts {
+        messages: ReceiverStream::new(message_rx),
+        rate_updates: rate_rx,
+        loop_token: CancellationToken::new(),
+        producer_handle,
+        bridge_sender: bridge_tx,
+        bridge_watch: bridge_watch_rx,
+        hook_sender: hook_tx,
+        hook_watch: hook_watch_rx,
+    });
+
+    // Grace timeout expires while `join_producer()` is mid-await after channel EOF.
+    stream
+        .cancel_and_wait_with_grace(std::time::Duration::from_millis(25))
+        .await;
+
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "producer stalled after channel EOF must be genuinely aborted on grace timeout"
+    );
+    // Permit must now be released so an immediate new turn/permit acquisition succeeds.
+    let _next_permit = runtime
+        .acquire_active_step_permit()
+        .expect("ActiveStepPermit must be released once stalled producer is aborted");
+}

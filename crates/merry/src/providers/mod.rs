@@ -91,20 +91,20 @@ impl ConfiguredModelProvider {
         self
     }
 
-    /// Converts this configured provider into an interactive model selection
-    /// suitable for [`crate::InteractiveSettingsUpdate`].
+    /// Converts this configured provider into an [`merry_runtime::AgentModelSelection`]
+    /// suitable for [`crate::AgentSettingsUpdate`].
     ///
     /// Defaults to [`ModelRetryPolicy::coding_agent_default`] when no explicit
     /// retry policy was attached to this component.
     #[must_use]
-    pub fn into_interactive_model(self) -> merry_runtime::InteractivePrimaryModel {
+    pub fn into_agent_model(self) -> merry_runtime::AgentModelSelection {
         let ProviderComponentParts {
             provider,
             model,
             retry_policy,
             ..
         } = self.into_parts();
-        merry_runtime::InteractivePrimaryModel::new(
+        merry_runtime::AgentModelSelection::new(
             provider,
             model,
             retry_policy.unwrap_or_else(ModelRetryPolicy::coding_agent_default),

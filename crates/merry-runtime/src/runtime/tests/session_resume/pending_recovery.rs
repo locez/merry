@@ -31,7 +31,8 @@ async fn abandoning_pending_tool_calls_makes_a_stalled_session_saveable() {
         .expect("pending call records");
     runtime
         .inner
-        .project_journal_events(std::slice::from_ref(&pending_event));
+        .project_journal_events_with_tool_outputs(std::slice::from_ref(&pending_event))
+        .await;
     let trajectory_before_abandonment = runtime
         .trajectory_snapshot()
         .await

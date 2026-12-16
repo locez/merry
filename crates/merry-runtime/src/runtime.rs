@@ -308,11 +308,20 @@ impl Runtime {
 
     /// Saves the current resume-safe session state to the configured store.
     pub async fn save_session(&self) -> Result<(), RuntimeError> {
+        let active_permit = self.acquire_active_step_permit()?;
+        self.save_session_with_active_permit(&active_permit).await
+    }
+
+    pub(crate) async fn save_session_with_active_permit(
+        &self,
+        active_permit: &ActiveStepPermit,
+    ) -> Result<(), RuntimeError> {
         let store = match self.inner.persistence.store.clone() {
             Some(store) => store,
             None => FileSessionStore::default_store()?,
         };
-        self.save_session_to(store).await
+        self.save_session_to_with_active_permit(store, active_permit)
+            .await
     }
 
     /// Lists background processes retained by this session.
@@ -694,23 +703,6 @@ impl Runtime {
             self.inner.commit_journal_events(events).await;
         }
         result
-    }
-
-    pub(crate) async fn execute_tool_call_batch_with_active_permit(
-        &self,
-        calls: Vec<PendingToolCall>,
-        context: ToolExecutionContext,
-        _active_permit: &ActiveStepPermit,
-    ) -> tool_batch::ToolBatchExecution {
-        let execution =
-            tool_batch::execute_tool_call_batch_with_active_permit(&self.inner, calls, context)
-                .await;
-        if execution.is_successful() {
-            self.inner.commit_journal_events(execution.events()).await;
-        } else {
-            self.inner.project_journal_events(execution.events());
-        }
-        execution
     }
 
     pub(crate) async fn execute_tool_call_batch_streaming_with_active_permit(

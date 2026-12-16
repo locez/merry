@@ -2,7 +2,7 @@
 
 use merry_core::ToolCallId;
 use merry_runtime::{
-    AgentLoopConfigError, AgentLoopError, FinalOutputContractError, InteractiveError, RuntimeError,
+    AgentError as RuntimeAgentError, AgentLoopConfigError, FinalOutputContractError, RuntimeError,
 };
 use thiserror::Error;
 
@@ -113,12 +113,12 @@ pub enum AgentError {
         #[source]
         source: RuntimeError,
     },
-    /// The runtime loop stopped on a method error.
-    #[error("agent loop failed: {source}")]
-    Loop {
-        /// Underlying loop failure, including preserved runtime context.
+    /// The unified runtime agent run failed or rejected an operation.
+    #[error("agent run failed: {source}")]
+    Run {
+        /// Underlying runtime agent error.
         #[source]
-        source: AgentLoopError,
+        source: RuntimeAgentError,
     },
     /// The requested structured-output schema was not accepted by runtime.
     #[error("structured output contract is invalid: {source}")]
@@ -147,14 +147,6 @@ pub enum AgentError {
         /// Underlying serde decoding failure.
         #[source]
         source: serde_json::Error,
-    },
-    /// The runtime rejected an interactive operation or ended its interactive
-    /// producer before the requested handoff completed.
-    #[error("interactive agent operation failed: {source}")]
-    Interactive {
-        /// Underlying interactive runtime failure.
-        #[source]
-        source: InteractiveError,
     },
     /// A tool invocation result set does not match the active batch.
     #[error(
@@ -201,12 +193,6 @@ pub enum AgentError {
         /// Stable protocol failure detail.
         message: &'static str,
     },
-    /// The runtime emitted an unsupported interactive message.
-    #[error("interactive protocol error: {message}")]
-    InteractiveProtocol {
-        /// Stable protocol failure detail.
-        message: &'static str,
-    },
 }
 
 impl AgentError {
@@ -215,11 +201,19 @@ impl AgentError {
     pub fn diagnostic_code(&self) -> &'static str {
         match self {
             Self::Runtime { source } => source.diagnostic_code(),
-            Self::Loop { source } => source.runtime_error().diagnostic_code(),
+            Self::Run { source } => match source {
+                RuntimeAgentError::Runtime { source } => source.diagnostic_code(),
+                RuntimeAgentError::Config { .. } => "agent_loop_config",
+                RuntimeAgentError::AlreadyRunning { .. } => "step_already_active",
+                RuntimeAgentError::ToolInvocationsPending => "tool_batch_pending",
+                RuntimeAgentError::NoPendingToolInvocations => "tool_batch_not_pending",
+                RuntimeAgentError::HookInvocationPending => "hook_invocation_pending",
+                RuntimeAgentError::NoPendingHookInvocation => "hook_invocation_not_pending",
+                _ => "agent_run_error",
+            },
             Self::FinalOutputContract { .. } => "final_output_contract",
             Self::StructuredOutputNotRecorded { .. } => "structured_output_not_recorded",
             Self::StructuredOutputDecode { .. } => "structured_output_decode",
-            Self::Interactive { .. } => "interactive_error",
             Self::ToolInvocationBatchMismatch { .. } => "tool_batch_mismatch",
             Self::ToolInvocationBatchResolved => "tool_batch_resolved",
             Self::ToolInvocationBatchPending => "tool_batch_pending",
@@ -231,7 +225,6 @@ impl AgentError {
             Self::AgentRunResultConsumed => "agent_run_result_consumed",
             Self::AgentRunResultMissing => "agent_run_result_missing",
             Self::AgentRunProtocol { .. } => "agent_run_protocol",
-            Self::InteractiveProtocol { .. } => "interactive_protocol",
         }
     }
 
@@ -263,14 +256,11 @@ impl From<RuntimeError> for AgentError {
     }
 }
 
-impl From<AgentLoopError> for AgentError {
-    fn from(source: AgentLoopError) -> Self {
-        Self::Loop { source }
-    }
-}
-
-impl From<InteractiveError> for AgentError {
-    fn from(source: InteractiveError) -> Self {
-        Self::Interactive { source }
+impl From<RuntimeAgentError> for AgentError {
+    fn from(source: RuntimeAgentError) -> Self {
+        match source {
+            RuntimeAgentError::Runtime { source } => Self::Runtime { source },
+            other => Self::Run { source: other },
+        }
     }
 }

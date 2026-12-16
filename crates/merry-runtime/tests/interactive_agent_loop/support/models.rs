@@ -1,11 +1,10 @@
 use futures_util::stream;
-use merry_core::{ModelUsage, ProviderName, ToolName};
+use merry_core::{ModelUsage, ProviderName};
 use merry_llm::{
     FinishReason, ModelCapabilities, ModelError, ModelEvent, ModelEventStream, ModelName,
     ModelOutput, ModelProvider, ModelProviderFuture, ModelRequest, ModelResponse,
-    ModelStreamContext, ModelToolCall, ModelToolCallId, ToolArguments,
+    ModelStreamContext,
 };
-use serde_json::json;
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 
@@ -29,34 +28,6 @@ pub(crate) fn completed_text_event_with_usage(text: &str) -> ModelEvent {
             vec![ModelOutput::text(text)],
             FinishReason::Stop,
             Some(ModelUsage::new(100, 10)),
-        ),
-    }
-}
-
-pub(crate) fn model_tool_call(id: &str, name: &str) -> ModelToolCall {
-    ModelToolCall::new(
-        ModelToolCallId::new(id).expect("valid model tool call id"),
-        ToolName::new(name).expect("valid tool name"),
-        ToolArguments::try_from(json!({"query": "test query"})).expect("valid model arguments"),
-    )
-}
-
-pub(crate) fn completed_tool_call_event(call: ModelToolCall) -> ModelEvent {
-    ModelEvent::Completed {
-        response: ModelResponse::new(
-            vec![ModelOutput::tool_call(call)],
-            FinishReason::ToolCalls,
-            None,
-        ),
-    }
-}
-
-pub(crate) fn completed_tool_call_batch_event(calls: Vec<ModelToolCall>) -> ModelEvent {
-    ModelEvent::Completed {
-        response: ModelResponse::new(
-            calls.into_iter().map(ModelOutput::tool_call).collect(),
-            FinishReason::ToolCalls,
-            None,
         ),
     }
 }

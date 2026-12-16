@@ -1,16 +1,16 @@
 //! Internal actor command channel messages and dispatch handlers.
 
 use super::{
-    AgentError, AgentSettingsUpdate, InputDelivery, InterruptReason,
+    AgentError, AgentSettingsUpdate, InputDelivery, InterruptReason, QueuedInputId,
     actor::{AgentActor, InterruptRequest},
     queue::AgentInputRecords,
     settings::apply_settings_to_runtime,
 };
 use crate::{
-    CitationCompactionPolicy, CompactionOutcome, EphemeralTurnContext, QueuedInputId, StepInput,
+    CitationCompactionPolicy, CompactionOutcome, EphemeralTurnContext, FileSessionStore, StepInput,
     UserMessageInput,
 };
-use merry_core::InteractiveRunState;
+use merry_core::{InteractiveRunState, PlanId, PlanReviewDecision};
 use tokio::sync::oneshot;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +82,19 @@ pub(crate) enum AgentCommand {
         extra_turns: usize,
         ack_sender: oneshot::Sender<Result<usize, AgentError>>,
     },
+    SaveSession {
+        store: Option<FileSessionStore>,
+        ack_sender: oneshot::Sender<Result<(), AgentError>>,
+    },
+    SetPlanMode {
+        enabled: bool,
+        ack_sender: oneshot::Sender<Result<(), AgentError>>,
+    },
+    ResolvePlanReview {
+        plan_id: PlanId,
+        decision: PlanReviewDecision,
+        ack_sender: oneshot::Sender<Result<(), AgentError>>,
+    },
     Close {
         ack_sender: oneshot::Sender<Result<(), AgentError>>,
     },
@@ -102,6 +115,9 @@ impl AgentCommand {
             | Self::Interrupt { ack_sender, .. }
             | Self::Cancel { ack_sender }
             | Self::UpdateSettings { ack_sender, .. }
+            | Self::SaveSession { ack_sender, .. }
+            | Self::SetPlanMode { ack_sender, .. }
+            | Self::ResolvePlanReview { ack_sender, .. }
             | Self::Close { ack_sender } => {
                 let _ = ack_sender.send(Err(AgentError::RunClosed));
             }
@@ -315,6 +331,56 @@ impl AgentActor {
                 let _ = ack_sender.send(Ok(updated));
                 Ok(CommandAction::Continue)
             }
+            AgentCommand::SaveSession { store, ack_sender } => {
+                let result = if mode == CommandMode::Waiting {
+                    match store {
+                        Some(store) => self
+                            .runtime
+                            .save_session_to_with_active_permit(store, &self.loop_permit)
+                            .await
+                            .map_err(AgentError::from),
+                        None => self
+                            .runtime
+                            .save_session_with_active_permit(&self.loop_permit)
+                            .await
+                            .map_err(AgentError::from),
+                    }
+                } else {
+                    Err(AgentError::RequiresIdle)
+                };
+                let _ = ack_sender.send(result);
+                Ok(CommandAction::Continue)
+            }
+            AgentCommand::SetPlanMode {
+                enabled,
+                ack_sender,
+            } => {
+                let turn_in_flight = mode == CommandMode::Running;
+                match self.runtime.set_plan_mode(enabled, turn_in_flight).await {
+                    Ok(event) => {
+                        let _ = ack_sender.send(Ok(()));
+                        if let Some(event) = event {
+                            self.send_journal_events(vec![event]).await?;
+                        }
+                    }
+                    Err(error) => {
+                        let _ = ack_sender.send(Err(AgentError::from(error)));
+                    }
+                }
+                Ok(CommandAction::Continue)
+            }
+            AgentCommand::ResolvePlanReview {
+                plan_id,
+                decision,
+                ack_sender,
+            } => {
+                if mode != CommandMode::Waiting {
+                    let _ = ack_sender.send(Err(AgentError::RequiresIdle));
+                    return Ok(CommandAction::Continue);
+                }
+                self.handle_plan_review_decision(plan_id, decision, ack_sender)
+                    .await
+            }
             AgentCommand::Close { ack_sender } => {
                 self.close_requested = true;
                 if mode == CommandMode::Running {
@@ -365,6 +431,76 @@ impl AgentActor {
         self.command_receiver.close();
         while let Ok(command) = self.command_receiver.try_recv() {
             command.reject_closed();
+        }
+    }
+
+    async fn handle_plan_review_decision(
+        &mut self,
+        plan_id: PlanId,
+        decision: PlanReviewDecision,
+        ack_sender: oneshot::Sender<Result<(), AgentError>>,
+    ) -> Result<CommandAction, AgentError> {
+        match decision {
+            PlanReviewDecision::Approved { note } => {
+                match self.runtime.approve_plan(plan_id, note.clone()).await {
+                    Ok((doc, events)) => {
+                        let _ = ack_sender.send(Ok(()));
+                        self.send_journal_events(events).await?;
+                        let mut message = format!(
+                            "The user approved plan \"{}\" (`{}`). Plan Mode is now off and workspace edits are enabled. Proceed with implementing the approved plan.",
+                            doc.summary.title, doc.summary.file_name
+                        );
+                        if let Some(note) = note.as_deref().map(str::trim).filter(|n| !n.is_empty())
+                        {
+                            message.push_str("\n\nUser notes attached to approval:\n");
+                            message.push_str(note);
+                        }
+                        Ok(CommandAction::RunDirect(StepInput::loop_control_text(
+                            &message,
+                        )?))
+                    }
+                    Err(error) => {
+                        let _ = ack_sender.send(Err(AgentError::from(error)));
+                        Ok(CommandAction::Continue)
+                    }
+                }
+            }
+            PlanReviewDecision::ChangesRequested { feedback } => {
+                match self
+                    .runtime
+                    .request_plan_changes(plan_id, feedback.clone())
+                    .await
+                {
+                    Ok((doc, events)) => {
+                        let _ = ack_sender.send(Ok(()));
+                        self.send_journal_events(events).await?;
+                        let message = format!(
+                            "The user requested changes to plan \"{}\" (`{}`) and kept Plan Mode active. Revise the plan with `write_plan` and call `exit_plan_mode` when ready for review again.\n\nUser feedback:\n{}",
+                            doc.summary.title,
+                            doc.summary.file_name,
+                            feedback.trim()
+                        );
+                        Ok(CommandAction::RunDirect(StepInput::loop_control_text(
+                            &message,
+                        )?))
+                    }
+                    Err(error) => {
+                        let _ = ack_sender.send(Err(AgentError::from(error)));
+                        Ok(CommandAction::Continue)
+                    }
+                }
+            }
+            PlanReviewDecision::Abandoned => match self.runtime.abandon_plan(plan_id).await {
+                Ok((_doc, events)) => {
+                    let _ = ack_sender.send(Ok(()));
+                    self.send_journal_events(events).await?;
+                    Ok(CommandAction::Continue)
+                }
+                Err(error) => {
+                    let _ = ack_sender.send(Err(AgentError::from(error)));
+                    Ok(CommandAction::Continue)
+                }
+            },
         }
     }
 }

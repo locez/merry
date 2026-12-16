@@ -2,12 +2,12 @@ use crate::unified_agent::support::{
     GatedTool, ProviderStep, ScriptedProvider, extract_user_texts, model_name, session_id,
     summary_contract, text_event, tool_call, tool_calls_event,
 };
-use merry_core::{RuntimeEvent, ToolOutput};
+use merry_core::{InteractiveRunState, RuntimeEvent, ToolOutput};
 use merry_runtime::{
     Agent, AgentConfig, AgentLoopBlockedReason, AgentLoopStatus, AgentRunMessage,
-    ChildRuntimeFactory, ChildRuntimeInput, FINAL_OUTPUT_TOOL_NAME, Runtime, StepContext,
-    StepInput, SubagentConfig, SubagentManager, TurnBudget, TurnRequest, UserMessageInput,
-    WaitSubagentsToolOutput, agent::InterruptReason, subagent_registered_tools,
+    ChildAgentFactory, ChildAgentInput, FINAL_OUTPUT_TOOL_NAME, Runtime, StepContext, StepInput,
+    SubagentConfig, SubagentManager, TurnBudget, TurnRequest, UserMessageInput,
+    WaitSubagentsToolOutput, agent::InterruptReason, child_agent_config, subagent_registered_tools,
 };
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
@@ -19,11 +19,8 @@ struct SlowChildFactory {
     child_release: Arc<Notify>,
 }
 
-impl ChildRuntimeFactory for SlowChildFactory {
-    fn build_child(
-        &self,
-        input: ChildRuntimeInput,
-    ) -> Result<Runtime, merry_runtime::RuntimeError> {
+impl ChildAgentFactory for SlowChildFactory {
+    fn build_child(&self, input: ChildAgentInput) -> Result<Agent, merry_runtime::RuntimeError> {
         let provider = ScriptedProvider::new(vec![ProviderStep::Gated {
             started: Arc::clone(&self.child_started),
             release: Arc::clone(&self.child_release),
@@ -32,6 +29,7 @@ impl ChildRuntimeFactory for SlowChildFactory {
         Runtime::builder(input.session_id)
             .model_provider(Arc::new(provider), model_name())
             .build()
+            .map(|rt| Agent::new(rt, child_agent_config()))
     }
 }
 
@@ -127,13 +125,11 @@ async fn steer_yields_wait_subagents_cooperatively_without_cancelling_child() {
     let runtime = builder.build().expect("runtime builds");
     let agent = Agent::new(runtime.clone(), AgentConfig::default());
 
-    let mut run = agent
-        .start_turn(TurnRequest::new(
-            StepInput::user_text("delegate and wait").expect("input"),
-            StepContext::new(CancellationToken::new()),
-        ))
-        .expect("turn starts");
-    let input = run.input();
+    let (mut stream, input, control) = agent
+        .start_session(StepContext::new(CancellationToken::new()))
+        .expect("session starts")
+        .split();
+    input.submit("delegate and wait").await.expect("submit");
     let child_started_wait = child_started.notified();
     tokio::pin!(child_started_wait);
     child_started_wait.as_mut().enable();
@@ -142,16 +138,29 @@ async fn steer_yields_wait_subagents_cooperatively_without_cancelling_child() {
     let wait_started_clone = Arc::clone(&wait_started);
     let run_task = tokio::spawn(async move {
         let mut saw_wait_tool = false;
-        while let Some(msg) = run.next_message().await? {
-            if let AgentRunMessage::Event(RuntimeEvent::ToolCallStarted { call, .. }) = &msg
-                && call.name().as_str() == "wait_subagents"
-            {
-                saw_wait_tool = true;
-                wait_started_clone.notify_one();
+        let mut saw_pivot_text = false;
+        while let Some(msg) = stream.next_message().await? {
+            match &msg {
+                AgentRunMessage::Event(RuntimeEvent::ToolCallStarted { call, .. })
+                    if call.name().as_str() == "wait_subagents" =>
+                {
+                    saw_wait_tool = true;
+                    wait_started_clone.notify_one();
+                }
+                AgentRunMessage::Event(RuntimeEvent::AssistantMessage { text, .. })
+                    if text.contains("pivoted after steer") =>
+                {
+                    saw_pivot_text = true;
+                }
+                AgentRunMessage::Event(RuntimeEvent::InteractiveRunStateChanged {
+                    state: InteractiveRunState::WaitingForInput,
+                }) if saw_pivot_text => {
+                    break;
+                }
+                _ => {}
             }
         }
-        let result = run.result().await?;
-        Ok::<_, merry_runtime::AgentError>((saw_wait_tool, result))
+        Ok::<_, merry_runtime::AgentError>((saw_wait_tool, saw_pivot_text, stream))
     });
 
     timeout(Duration::from_secs(2), child_started_wait)
@@ -170,14 +179,13 @@ async fn steer_yields_wait_subagents_cooperatively_without_cancelling_child() {
         .await
         .expect("steer accepted");
 
-    let (saw_wait_tool, result) = timeout(Duration::from_secs(2), run_task)
+    let (saw_wait_tool, saw_pivot_text, mut stream) = timeout(Duration::from_secs(2), run_task)
         .await
         .expect("wait_subagents must yield immediately on steer")
         .expect("join")
-        .expect("turn completed");
+        .expect("session yielded");
     assert!(saw_wait_tool);
-    assert_eq!(result.status(), &AgentLoopStatus::Completed);
-    assert_eq!(result.final_output(), Some("pivoted after steer"));
+    assert!(saw_pivot_text);
 
     // Verify wait_subagents tool result serialized yielded_for_steer = true and child stayed running!
     let wait_output_raw = runtime
@@ -201,8 +209,10 @@ async fn steer_yields_wait_subagents_cooperatively_without_cancelling_child() {
             .any(|t| t.contains("stop waiting and answer now"))
     );
 
-    // Cleanly release background child
+    // Cleanly release background child and close session
     child_release.notify_one();
+    control.close().await.expect("close session");
+    let _ = stream.wait_until_closed().await;
 }
 
 #[tokio::test(flavor = "current_thread")]

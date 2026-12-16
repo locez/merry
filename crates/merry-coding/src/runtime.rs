@@ -550,8 +550,12 @@ impl CodingRuntimeBuilder {
         let runtime = builder
             .build_with_reservation(reservation)
             .map_err(|source| CodingRuntimeBuildError::RuntimeBuild { source })?;
-        Ok(CodingRuntime {
+        let agent = merry_runtime::Agent::new(
             runtime,
+            merry_runtime::AgentConfig::from_loop_config(loop_config.clone()),
+        );
+        Ok(CodingRuntime {
+            agent,
             profile,
             loop_config,
         })
@@ -568,8 +572,12 @@ impl CodingRuntimeBuilder {
             .resume_from_store_without_automatic_savepoints(store)
             .await
             .map_err(|source| CodingRuntimeBuildError::RuntimeBuild { source })?;
-        Ok(CodingRuntime {
+        let agent = merry_runtime::Agent::new(
             runtime,
+            merry_runtime::AgentConfig::from_loop_config(loop_config.clone()),
+        );
+        Ok(CodingRuntime {
+            agent,
             profile,
             loop_config,
         })
@@ -750,24 +758,36 @@ impl CodingRuntimeBuilder {
     }
 }
 
-/// A built parent coding runtime and the policy that governs its loop.
+/// A built parent coding [`merry_runtime::Agent`] and the policy that governs it.
 pub struct CodingRuntime {
-    runtime: Runtime,
+    agent: merry_runtime::Agent,
     profile: CodingAgentProfile,
     loop_config: AgentLoopConfig,
 }
 
 impl CodingRuntime {
+    /// Borrows the unified [`merry_runtime::Agent`] owned by this composition result.
+    #[must_use]
+    pub fn agent(&self) -> &merry_runtime::Agent {
+        &self.agent
+    }
+
+    /// Consumes the composition result and returns its unified [`merry_runtime::Agent`].
+    #[must_use]
+    pub fn into_agent(self) -> merry_runtime::Agent {
+        self.agent
+    }
+
     /// Borrows the runtime state handle owned by this composition result.
     #[must_use]
     pub fn runtime(&self) -> &Runtime {
-        &self.runtime
+        self.agent.runtime()
     }
 
     /// Consumes the composition result and returns its runtime handle.
     #[must_use]
     pub fn into_runtime(self) -> Runtime {
-        self.runtime
+        self.agent.runtime().clone()
     }
 
     /// Borrows the shared coding profile used by this runtime.

@@ -204,9 +204,9 @@ impl AgentRun {
             .await
         {
             Ok(()) => Ok(ToolInvocationSubmission::Accepted),
-            Err(merry_runtime::RuntimeError::BridgeToolResultRejected { .. }) => {
-                Ok(ToolInvocationSubmission::RejectedAndRecorded)
-            }
+            Err(merry_runtime::AgentError::Runtime {
+                source: merry_runtime::RuntimeError::BridgeToolResultRejected { .. },
+            }) => Ok(ToolInvocationSubmission::RejectedAndRecorded),
             Err(error) => Err(AgentError::from(error)),
         }
     }
@@ -244,11 +244,13 @@ impl AgentRun {
     /// Cancels the run and waits for a durable cancelled terminal result.
     pub async fn cancel(&mut self) -> Result<RunResult, AgentError> {
         if !self.ended {
-            self.inner.cancel_and_wait().await;
             self.ended = true;
-            match self.finish_inner().await {
-                Ok(result) => self.terminal_result = Some(result),
-                Err(error) => self.terminal_error = Some(error),
+            match self.inner.cancel_and_result().await {
+                Ok(result) => match RunResult::from_runtime(&self.runtime, result).await {
+                    Ok(run_result) => self.terminal_result = Some(run_result),
+                    Err(error) => self.terminal_error = Some(error),
+                },
+                Err(error) => self.terminal_error = Some(AgentError::from(error)),
             }
         }
         self.take_terminal_result()

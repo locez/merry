@@ -46,7 +46,7 @@ pub enum RuntimeError {
     AgentLoopConfig {
         /// Invalid loop configuration detail.
         #[source]
-        source: crate::agent_loop::AgentLoopConfigError,
+        source: crate::AgentLoopConfigError,
     },
 
     /// A child runtime factory could not materialize its runtime profile.

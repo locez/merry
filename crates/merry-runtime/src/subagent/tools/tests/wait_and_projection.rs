@@ -4,7 +4,7 @@ use super::{
 };
 use crate::subagent::tools::SUBAGENT_INVALID_ARGUMENTS_CODE;
 use crate::{
-    ChildRuntimeFactory, ChildRuntimeInput, Runtime, RuntimeError, SubagentResultView,
+    Agent, ChildAgentFactory, ChildAgentInput, RuntimeError, SubagentResultView,
     SubagentStatusLabel, SubagentStatusView, SubagentTaskSpec, ToolExecutionContext,
     ToolExecutionError, ToolExecutor, WaitSubagentsOutput, WaitSubagentsToolOutput,
     subagent::tools::{CancelSubagentsExecutor, WaitSubagentsExecutor},
@@ -206,8 +206,8 @@ async fn wait_subagents_omitted_agent_ids_covers_unacknowledged_race_empty_and_z
         counter: std::sync::atomic::AtomicUsize,
     }
 
-    impl ChildRuntimeFactory for FastAndGatedFactory {
-        fn build_child(&self, input: ChildRuntimeInput) -> Result<Runtime, RuntimeError> {
+    impl ChildAgentFactory for FastAndGatedFactory {
+        fn build_child(&self, input: ChildAgentInput) -> Result<Agent, RuntimeError> {
             let idx = self
                 .counter
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);

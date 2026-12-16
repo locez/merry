@@ -36,14 +36,14 @@ async fn agent_loop_preserves_transcript_tool_exchanges_until_compaction() {
         executor,
     );
 
-    let result = runtime
-        .run_agent_loop(
-            StepInput::user_text("Search twice, then answer.").expect("valid step input"),
-            StepContext::new(CancellationToken::new()),
-            AgentLoopConfig::new(4).expect("valid loop config"),
-        )
-        .await
-        .expect("agent loop should run");
+    let result = crate::support::runtime::run_turn(
+        &runtime,
+        StepInput::user_text("Search twice, then answer.").expect("valid step input"),
+        StepContext::new(CancellationToken::new()),
+        AgentLoopConfig::new(4).expect("valid loop config"),
+    )
+    .await
+    .expect("agent loop should run");
 
     assert_eq!(result.status(), &AgentLoopStatus::Completed);
     assert_eq!(result.model_turns_run(), 3);
@@ -151,14 +151,14 @@ async fn compaction_removes_only_covered_tool_exchanges_after_successful_install
         ScriptedToolExecutor::succeeding_text("old search result"),
     );
 
-    let result = runtime
-        .run_agent_loop(
-            StepInput::user_text("Use the tool once.").expect("valid input"),
-            StepContext::default(),
-            AgentLoopConfig::new(2).expect("valid config"),
-        )
-        .await
-        .expect("loop runs");
+    let result = crate::support::runtime::run_turn(
+        &runtime,
+        StepInput::user_text("Use the tool once.").expect("valid input"),
+        StepContext::default(),
+        AgentLoopConfig::new(2).expect("valid config"),
+    )
+    .await
+    .expect("loop runs");
     assert_eq!(result.status(), &AgentLoopStatus::Completed);
 
     runtime

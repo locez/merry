@@ -1,23 +1,20 @@
 //! Unified parallel runtime tool-wave executor with live output deltas and level-triggered steering.
 
 use super::{
-    AgentError, BridgePolicy, InputDelivery, ToolFailurePolicy,
+    AgentError, AgentLoopStatus, BridgePolicy, InputDelivery, ToolFailurePolicy,
     actor::AgentActor,
     actor_helpers::PendingSettlementKind,
     bridge_tools::run_bridge_tool_wave,
     clock::ActiveBudgetClock,
     commands::CommandMode,
-    hooks::fail_closed_tool_hook_violation,
-    tool_hooks::{PreWaveResult, run_post_runtime_hooks, run_pre_tool_hooks},
-};
-use crate::{
-    AgentLoopStatus, HookPoint, RuntimeError, ToolExecutionContext,
-    agent_loop::{
+    helpers::{
         PendingLoopToolCall, PendingLoopToolWave, partition_tool_waves,
         tool_execution_cancelled_diagnostic,
     },
-    hooks::bridge::has_after_tool_hook,
+    hooks::fail_closed_tool_hook_violation,
+    tool_hooks::{PreWaveResult, run_post_runtime_hooks, run_pre_tool_hooks},
 };
+use crate::{HookPoint, RuntimeError, ToolExecutionContext, hooks::bridge::has_after_tool_hook};
 use merry_core::{
     InteractiveRunState, PendingToolCall, RuntimeEvent, RuntimeEventSource, ToolCallId,
 };
@@ -108,6 +105,24 @@ async fn run_runtime_tool_wave(
     let (output_tx, mut output_rx) = tokio::sync::mpsc::channel(64);
     let (batch_events_tx, mut batch_events_rx) = tokio::sync::mpsc::channel(64);
 
+    for call in &allowed_calls {
+        tracing::info!(
+            event = "runtime.tool.pending",
+            session_id = actor.runtime.session_id().as_str(),
+            step_index = actor.model_turns_run,
+            tool_call_id = call.id().as_str(),
+            tool_name = call.name().as_str(),
+            "runtime loop saw pending tool"
+        );
+        tracing::info!(
+            event = "runtime.tool.execute.start",
+            session_id = actor.runtime.session_id().as_str(),
+            step_index = actor.model_turns_run,
+            tool_call_id = call.id().as_str(),
+            tool_name = call.name().as_str(),
+            "runtime loop tool execution start"
+        );
+    }
     let runtime = actor.runtime.clone();
     let loop_permit = actor.loop_permit.clone();
     let exec_context = ToolExecutionContext::new(phase_token.clone())
@@ -145,6 +160,7 @@ async fn run_runtime_tool_wave(
                     batch_events_open = false;
                     continue;
                 };
+                trace_resolved_tool_events(actor, &call_events);
                 if needs_post_hooks {
                     buffered_events.extend(call_events);
                 } else {
@@ -178,6 +194,7 @@ async fn run_runtime_tool_wave(
         let _ = emit_output_delta(actor, chunk).await;
     }
     while let Ok(call_events) = batch_events_rx.try_recv() {
+        trace_resolved_tool_events(actor, &call_events);
         if needs_post_hooks {
             buffered_events.extend(call_events);
         } else {
@@ -230,6 +247,36 @@ async fn emit_output_delta(
             source: RuntimeEventSource::new(actor.runtime.session_id().clone(), 0),
         })
         .await
+}
+
+fn trace_resolved_tool_events(actor: &AgentActor, events: &[merry_core::RuntimeJournalEvent]) {
+    for event in events {
+        if let merry_core::RuntimeJournalPayload::ToolCallResolved { result } = &event.payload {
+            let diagnostic_code = result
+                .diagnostic()
+                .map(merry_core::ErrorInfo::code)
+                .unwrap_or("");
+            if matches!(
+                diagnostic_code,
+                "action_policy_denied" | "permission_request_denied" | "permission_review_failed"
+            ) {
+                continue;
+            }
+            let status = match result.status() {
+                merry_core::ToolCallResultStatus::Succeeded => "succeeded",
+                merry_core::ToolCallResultStatus::Failed => "failed",
+            };
+            tracing::info!(
+                event = "runtime.tool.execute.finish",
+                session_id = actor.runtime.session_id().as_str(),
+                step_index = actor.model_turns_run,
+                tool_call_id = result.call_id().as_str(),
+                status,
+                diagnostic_code,
+                "runtime loop tool execution finish"
+            );
+        }
+    }
 }
 
 async fn handle_runtime_wave_error(

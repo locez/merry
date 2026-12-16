@@ -1,6 +1,6 @@
 use crate::support::{
     models::{ScriptedModelProvider, completed_text_event},
-    runtime::{run_default_loop, runtime_with_provider},
+    runtime::{run_default_loop, runtime_with_provider, start_turn},
 };
 use merry_core::RuntimeEvent;
 use merry_llm::{ModelError, ModelEvent, ModelOutputProgress};
@@ -55,13 +55,13 @@ async fn live_output_is_forwarded_without_entering_the_stream_result() {
         "bounded-stream-telemetry",
         ScriptedModelProvider::new(vec![long_output(10_000)]),
     );
-    let mut run = runtime
-        .run_agent_loop_stream(
-            StepInput::user_text("finish").unwrap(),
-            StepContext::default(),
-            AgentLoopConfig::default(),
-        )
-        .unwrap();
+    let mut run = start_turn(
+        &runtime,
+        StepInput::user_text("finish").unwrap(),
+        StepContext::default(),
+        AgentLoopConfig::default(),
+    )
+    .unwrap();
     let mut deltas = 0;
     let mut samples = 0;
     while let Some(message) = run.next_message().await.unwrap() {

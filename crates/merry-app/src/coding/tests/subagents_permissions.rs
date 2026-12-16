@@ -138,14 +138,18 @@ async fn child_permission_request_carries_subagent_actor_attribution() {
         (actor, view.actor_label, lines)
     });
 
-    let result = runtime
-        .run_agent_loop(
-            StepInput::user_text("Delegate network check.").expect("valid input"),
-            StepContext::default(),
+    let result = merry::runtime::RuntimeAgent::new(
+        runtime,
+        merry::runtime::AgentConfig::from_loop_config(
             AgentLoopConfig::new(4).expect("valid loop config"),
-        )
-        .await
-        .expect("agent loop completes");
+        ),
+    )
+    .run_turn(merry::runtime::TurnRequest::new(
+        StepInput::user_text("Delegate network check.").expect("valid input"),
+        StepContext::default(),
+    ))
+    .await
+    .expect("agent loop completes");
     assert_eq!(result.status(), &AgentLoopStatus::Completed);
 
     let (actor, actor_label, lines) = reviewer_task.await.expect("reviewer task completes");
@@ -330,14 +334,18 @@ async fn subagent_inherits_parent_session_review_guidance_for_ai_reviewer() {
         .expect("approve with note");
     });
 
-    let result = runtime
-        .run_agent_loop(
-            StepInput::user_text("Fetch docs and delegate.").expect("valid input"),
-            StepContext::default(),
+    let result = merry::runtime::RuntimeAgent::new(
+        runtime,
+        merry::runtime::AgentConfig::from_loop_config(
             AgentLoopConfig::new(6).expect("valid loop config"),
-        )
-        .await
-        .expect("agent loop completes");
+        ),
+    )
+    .run_turn(merry::runtime::TurnRequest::new(
+        StepInput::user_text("Fetch docs and delegate.").expect("valid input"),
+        StepContext::default(),
+    ))
+    .await
+    .expect("agent loop completes");
     assert_eq!(result.status(), &AgentLoopStatus::Completed);
     reviewer_task.await.expect("reviewer task completes");
 

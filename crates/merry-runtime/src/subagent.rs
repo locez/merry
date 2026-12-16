@@ -1,6 +1,7 @@
 //! Runtime-owned parallel subagent tool contracts.
 
 mod activity;
+mod cancel;
 mod child;
 mod events;
 mod handoff;
@@ -31,8 +32,8 @@ pub use protocol::{
     WaitSubagentsToolOutput,
 };
 pub use scope::{
-    BuiltChildRuntime, ChildRuntimeFactory, ChildRuntimeInput, ChildWorkspaceScope, LiveAgentEnv,
-    ResumableChildSession, RoleProviderSnapshot,
+    BuiltChildAgent, ChildAgentFactory, ChildAgentInput, ChildWorkspaceScope, LiveAgentEnv,
+    ResumableChildSession, RoleProviderSnapshot, child_agent_config,
 };
 pub use spec::{
     DEFAULT_FOREGROUND_WAIT_BUDGET_SECS, DEFAULT_MAX_MODEL_TURNS, DEFAULT_MIN_MODEL_TURNS,
@@ -106,7 +107,7 @@ pub(crate) fn completion_notification_text(statuses: &[SubagentStatusView]) -> S
 
         if status.status == SubagentStatusLabel::Blocked {
             match status.diagnostics.as_ref().map(|diag| diag.code()) {
-                Some("subagent_timeout") => {
+                Some("subagent_timeout" | "subagent_active_timeout" | "subagent_wait_timeout") => {
                     text.push_str(&format!(
                         "continue: child timed out; call send_subagent_message(agent_id=\"{}\", message=...) to resume with its retained transcript or adjust the plan.\n",
                         status.agent_id.as_str()

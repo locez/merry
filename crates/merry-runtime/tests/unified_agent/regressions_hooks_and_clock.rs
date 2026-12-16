@@ -7,12 +7,11 @@ use merry_core::{PendingToolCall, RuntimeEvent, ToolCallId, ToolOutput};
 use merry_llm::{ModelError, ProviderErrorKind};
 use merry_runtime::{
     Agent, AgentConfig, AgentLoopBlockedReason, AgentLoopStatus, AgentModelSelection,
-    AgentRunMessage, AgentSettingsUpdate, ChildRuntimeFactory, ChildRuntimeInput,
-    HookSubscriptions, PermissionReviewMode, RegisteredTool, Runtime, RuntimeModelRole,
-    StepContext, StepInput, SubagentConfig, SubagentManager, ToolExecutionContext,
-    ToolExecutionOutcome, ToolExecutor, ToolExecutorFuture, ToolHookFilter, TurnBudget,
-    TurnRequest, UserMessageInput, WaitSubagentsToolOutput, agent::InterruptReason,
-    subagent_registered_tools,
+    AgentRunMessage, AgentSettingsUpdate, ChildAgentFactory, ChildAgentInput, HookSubscriptions,
+    PermissionReviewMode, RegisteredTool, Runtime, RuntimeModelRole, StepContext, StepInput,
+    SubagentConfig, SubagentManager, ToolExecutionContext, ToolExecutionOutcome, ToolExecutor,
+    ToolExecutorFuture, ToolHookFilter, TurnBudget, TurnRequest, UserMessageInput,
+    WaitSubagentsToolOutput, agent::InterruptReason, subagent_registered_tools,
 };
 use serde_json::json;
 use std::{
@@ -54,11 +53,8 @@ struct TwoGatedChildrenFactory {
     slow_release: Arc<Notify>,
 }
 
-impl ChildRuntimeFactory for TwoGatedChildrenFactory {
-    fn build_child(
-        &self,
-        input: ChildRuntimeInput,
-    ) -> Result<Runtime, merry_runtime::RuntimeError> {
+impl ChildAgentFactory for TwoGatedChildrenFactory {
+    fn build_child(&self, input: ChildAgentInput) -> Result<Agent, merry_runtime::RuntimeError> {
         let idx = self.spawn_index.fetch_add(1, Ordering::AcqRel);
         let step = if idx == 0 {
             ProviderStep::Gated {
@@ -77,6 +73,7 @@ impl ChildRuntimeFactory for TwoGatedChildrenFactory {
         Runtime::builder(input.session_id)
             .model_provider(Arc::new(provider), model_name())
             .build()
+            .map(|rt| Agent::new(rt, merry_runtime::child_agent_config()))
     }
 }
 
@@ -337,13 +334,14 @@ async fn b5_s2_concurrent_wait_subagents_all_yield_and_acknowledge_completed_chi
     let runtime = builder.build().expect("runtime builds");
     let agent = Agent::new(runtime.clone(), AgentConfig::default());
 
-    let mut run = agent
-        .start_turn(TurnRequest::new(
-            StepInput::user_text("spawn two and wait in parallel").expect("input"),
-            StepContext::new(CancellationToken::new()),
-        ))
-        .expect("start_turn");
-    let input = run.input();
+    let (mut stream, input, control) = agent
+        .start_session(StepContext::new(CancellationToken::new()))
+        .expect("start_session")
+        .split();
+    input
+        .submit("spawn two and wait in parallel")
+        .await
+        .expect("submit");
     let fast_wait = fast_started.notified();
     tokio::pin!(fast_wait);
     fast_wait.as_mut().enable();
@@ -357,7 +355,8 @@ async fn b5_s2_concurrent_wait_subagents_all_yield_and_acknowledge_completed_chi
     let fast_completed_clone = Arc::clone(&fast_completed);
     let run_task = tokio::spawn(async move {
         let mut wait_starts = 0usize;
-        while let Some(msg) = run.next_message().await? {
+        let mut saw_steered_reply = false;
+        while let Some(msg) = stream.next_message().await? {
             match &msg {
                 AgentRunMessage::Event(RuntimeEvent::ToolCallBatchStarted { batch, .. }) => {
                     wait_starts += batch
@@ -380,10 +379,20 @@ async fn b5_s2_concurrent_wait_subagents_all_yield_and_acknowledge_completed_chi
                 AgentRunMessage::Event(RuntimeEvent::SubagentCompleted { .. }) => {
                     fast_completed_clone.notify_one();
                 }
+                AgentRunMessage::Event(RuntimeEvent::AssistantMessage { text, .. })
+                    if text.contains("steered cleanly without dup notification") =>
+                {
+                    saw_steered_reply = true;
+                }
+                AgentRunMessage::Event(RuntimeEvent::InteractiveRunStateChanged {
+                    state: merry_core::InteractiveRunState::WaitingForInput,
+                }) if saw_steered_reply => {
+                    break;
+                }
                 _ => {}
             }
         }
-        run.result().await
+        Ok::<_, merry_runtime::AgentError>((saw_steered_reply, stream))
     });
 
     timeout(Duration::from_secs(2), fast_wait)
@@ -414,16 +423,12 @@ async fn b5_s2_concurrent_wait_subagents_all_yield_and_acknowledge_completed_chi
         .await
         .expect("steer accepted");
 
-    let result = timeout(Duration::from_secs(2), run_task)
+    let (saw_steered_reply, mut stream) = timeout(Duration::from_secs(2), run_task)
         .await
         .expect("both wait_subagents must yield without hanging")
         .expect("join")
-        .expect("turn completes");
-    assert_eq!(result.status(), &AgentLoopStatus::Completed);
-    assert_eq!(
-        result.final_output(),
-        Some("steered cleanly without dup notification")
-    );
+        .expect("session yielded");
+    assert!(saw_steered_reply);
 
     // Both wait_subagents tool results must report yielded_for_steer = true.
     for call_id in ["w-1", "w-2"] {
@@ -456,6 +461,8 @@ async fn b5_s2_concurrent_wait_subagents_all_yield_and_acknowledge_completed_chi
     );
 
     slow_release.notify_one();
+    control.close().await.expect("close session");
+    let _ = stream.wait_until_closed().await;
 }
 
 /// [S1] ActiveBudgetClock tracks exact paused deltas across interleaved waits, prioritizes

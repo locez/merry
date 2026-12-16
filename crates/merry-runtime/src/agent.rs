@@ -5,7 +5,10 @@ mod actor_helpers;
 mod bridge_tools;
 mod clock;
 mod commands;
+mod config;
 mod handles;
+mod helpers;
+mod hook_step;
 mod hooks;
 mod outcome;
 mod output;
@@ -17,12 +20,18 @@ mod tool_hooks;
 mod tools;
 mod turn;
 
+pub use self::config::{
+    AgentLoopBlockedReason, AgentLoopConfig, AgentLoopConfigError, AgentLoopStatus,
+    AgentRunMessage, DEFAULT_AGENT_LOOP_MAX_MODEL_TURNS, QueuedInputId,
+    StructuredOutputRetryPolicy,
+};
 pub use self::handles::{AgentControl, AgentInput, AgentInputItem, AgentInputSnapshot};
 pub use self::queue::InputDelivery;
 pub use self::run::AgentEventStream;
-pub use self::settings::{AgentModelSelection, AgentSettingsUpdate};
+pub use self::settings::{
+    AgentModelSelection, AgentProcessExecutionUpdate, AgentSettingsUpdate, AgentSubagentSettings,
+};
 pub use self::turn::{AgentError, AgentTurnResult, InterruptReason, TurnBudget, TurnRequest};
-pub use crate::AgentRunMessage;
 
 use self::{
     actor::{AgentActor, AgentActorInput, IdleMode},
@@ -31,11 +40,10 @@ use self::{
     settings::apply_settings_to_runtime,
 };
 use crate::{
-    AgentLoopConfigError, DEFAULT_AGENT_LOOP_MAX_MODEL_TURNS, FinalOutputContract, HookDecision,
-    HookInvocationId, Runtime, RuntimeError, StepContext, StructuredOutputRetryPolicy,
-    ToolExecutionOutcome,
+    CitationCompactionPolicy, CompactionOutcome, FileSessionStore, FinalOutputContract,
+    HookDecision, HookInvocationId, Runtime, RuntimeError, StepContext, ToolExecutionOutcome,
 };
-use merry_core::{ToolCallBatchId, ToolCallId};
+use merry_core::{RuntimeEvent, SessionId, ToolCallBatchId, ToolCallId};
 use merry_llm::GenerationConfig;
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
@@ -98,6 +106,18 @@ impl Default for AgentConfig {
 }
 
 impl AgentConfig {
+    /// Builds an [`AgentConfig`] from a bounded [`AgentLoopConfig`].
+    #[must_use]
+    pub fn from_loop_config(config: AgentLoopConfig) -> Self {
+        let mut agent_config = Self::default()
+            .with_budget(TurnBudget::default().with_max_model_turns(config.max_model_turns()))
+            .with_structured_output_retry_policy(config.structured_output_retry_policy());
+        if let Some(contract) = config.final_output_contract().cloned() {
+            agent_config = agent_config.with_final_output_contract(contract);
+        }
+        agent_config
+    }
+
     /// Overrides the default [`TurnBudget`].
     #[must_use]
     pub fn with_budget(mut self, budget: TurnBudget) -> Self {
@@ -161,6 +181,18 @@ impl Agent {
         &self.runtime
     }
 
+    /// Returns the session identifier owned by this agent.
+    #[must_use]
+    pub fn session_id(&self) -> &SessionId {
+        self.runtime.session_id()
+    }
+
+    /// Borrows the agent's immutable loop configuration.
+    #[must_use]
+    pub fn config(&self) -> &AgentConfig {
+        &self.config
+    }
+
     /// Applies live runtime settings while the agent is idle.
     pub async fn apply_settings(&self, update: AgentSettingsUpdate) -> Result<(), AgentError> {
         let _permit = self
@@ -168,6 +200,38 @@ impl Agent {
             .acquire_active_step_permit()
             .map_err(AgentError::from_permit_error)?;
         apply_settings_to_runtime(&self.runtime, None, update).await
+    }
+
+    /// Runs context compaction while the agent is idle.
+    pub async fn compact(
+        &self,
+        focus: Option<String>,
+        policy: Option<CitationCompactionPolicy>,
+    ) -> Result<Option<CompactionOutcome>, AgentError> {
+        self.runtime
+            .compact_context(
+                policy,
+                focus,
+                StepContext::new(tokio_util::sync::CancellationToken::new()),
+            )
+            .await
+            .map_err(AgentError::from_permit_error)
+    }
+
+    /// Persists the current resume-safe session state to the configured store while idle.
+    pub async fn save(&self) -> Result<(), AgentError> {
+        self.runtime
+            .save_session()
+            .await
+            .map_err(AgentError::from_permit_error)
+    }
+
+    /// Persists the current resume-safe session state to an explicit store while idle.
+    pub async fn save_to(&self, store: FileSessionStore) -> Result<(), AgentError> {
+        self.runtime
+            .save_session_to(store)
+            .await
+            .map_err(AgentError::from_permit_error)
     }
 
     /// Closes the underlying session runtime.
@@ -337,6 +401,16 @@ impl AgentRun {
         self.stream.next_message().await
     }
 
+    /// Returns the next runtime event, rejecting unexpected host tool or hook handoffs.
+    pub async fn next_event(&mut self) -> Result<Option<RuntimeEvent>, AgentError> {
+        self.stream.next_event().await
+    }
+
+    /// Requests cooperative cancellation without awaiting producer shutdown.
+    pub fn request_cancel(&self) {
+        self.stream.request_cancel();
+    }
+
     /// Submits outcomes for the active host-bridged tool batch.
     pub async fn submit_bridge_tool_outcomes(
         &mut self,
@@ -378,5 +452,10 @@ impl AgentRun {
     /// Cancels the run, draining and waiting gracefully up to `grace` before aborting.
     pub async fn cancel_and_wait_with_grace(&mut self, grace: Duration) {
         self.stream.cancel_and_wait_with_grace(grace).await;
+    }
+
+    /// Cancels the run, drains remaining messages, and returns the terminal [`AgentTurnResult`].
+    pub async fn cancel_and_result(&mut self) -> Result<AgentTurnResult, AgentError> {
+        self.stream.cancel_and_result().await
     }
 }

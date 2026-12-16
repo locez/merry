@@ -360,6 +360,7 @@ async fn cancelled_child_start_failure_handler_does_not_overwrite_parent_cancell
     manager
         .mark_failed_and_schedule(
             &agent_id,
+            1,
             "child runtime start failed",
             error_info(
                 "subagent_start_error",
@@ -401,14 +402,14 @@ pub(super) fn test_managed_subagent(
         diagnostics: None,
         cancellation_token: CancellationToken::new(),
         completion_notification_acknowledged: false,
-        runtime: None,
+        agent: None,
+        run_state: crate::subagent::manager::ChildRunState::PendingStart,
         generation_config: None,
         inherits_parent_primary_model: true,
         pinned_reasoning_effort: None,
         synced_parent_settings_epoch: 0,
         event_tx: tokio::sync::broadcast::channel(16).0,
-        pending_follow_ups: VecDeque::new(),
-        resume_turn_override: None,
+        pending_queued_messages: VecDeque::new(),
         started_at: None,
         turns_used: 0,
         tool_calls: 0,
@@ -481,7 +482,7 @@ async fn startup_error_after_terminal_claim_does_not_republish_terminal_activity
         prompt: task.task().to_owned(),
         task,
         token: cancellation_token,
-        runtime,
+        agent: wrap_child_agent(runtime),
         generation_config,
         activity_hub: Some(Arc::clone(&hub)),
         event_tx: tokio::sync::broadcast::channel(16).0,
@@ -597,7 +598,7 @@ fn max_model_turns_result_is_exposed_as_recoverable_blocked_child() {
         SubagentStatusLabel::Running,
         "child running",
     );
-    let result = AgentLoopResult::new(
+    let result = AgentTurnResult::new(
         AgentLoopStatus::Blocked {
             reason: AgentLoopBlockedReason::MaxModelTurnsReached {
                 max_model_turns: 40,
@@ -607,9 +608,10 @@ fn max_model_turns_result_is_exposed_as_recoverable_blocked_child() {
         40,
         None,
         None,
+        None,
     );
 
-    apply_loop_result(&mut agent, &result, ChildLoopProjection::default());
+    apply_loop_result(&mut agent, &result, &ChildLoopProjection::default());
 
     assert_eq!(agent.status, SubagentStatusLabel::Blocked);
     assert_eq!(
@@ -620,4 +622,76 @@ fn max_model_turns_result_is_exposed_as_recoverable_blocked_child() {
     assert!(diagnostic.message().contains("send_subagent_message"));
     assert!(diagnostic.message().contains("message=..."));
     assert!(!diagnostic.message().contains("extra_model_turns"));
+}
+
+#[test]
+fn blocked_reasons_map_to_dedicated_subagent_diagnostics_and_summaries() {
+    let cases = [
+        (
+            AgentLoopBlockedReason::ActiveTimeout {
+                timeout_secs: 30,
+                elapsed_wall_secs: 45,
+            },
+            "subagent_active_timeout",
+            "30s active",
+        ),
+        (
+            AgentLoopBlockedReason::WaitTimeout {
+                wall_timeout_secs: 1800,
+            },
+            "subagent_wait_timeout",
+            "1800s",
+        ),
+        (
+            AgentLoopBlockedReason::TokenBudgetExceeded {
+                used_tokens: 1500,
+                max_total_tokens: 1000,
+            },
+            "subagent_token_budget_exceeded",
+            "1500/1000",
+        ),
+        (
+            AgentLoopBlockedReason::Interrupted {
+                reason: crate::InterruptReason::ParentRedirect,
+            },
+            "subagent_interrupted",
+            "parent_redirect",
+        ),
+    ];
+
+    for (reason, expected_code, expected_summary_fragment) in cases {
+        let task = SubagentTaskSpec::new("Test blocked projection.", 10).expect("valid task");
+        let mut agent = test_managed_subagent(
+            SubagentId::new("agent-proj").expect("valid"),
+            SubagentTaskId::new("task-proj").expect("valid"),
+            task,
+            SubagentStatusLabel::Running,
+            "running",
+        );
+        let result = AgentTurnResult::new(
+            AgentLoopStatus::Blocked { reason },
+            Vec::new(),
+            3,
+            None,
+            None,
+            None,
+        );
+        apply_loop_result(&mut agent, &result, &ChildLoopProjection::default());
+        assert_eq!(agent.status, SubagentStatusLabel::Blocked);
+        assert_eq!(
+            agent.diagnostics.as_ref().map(ErrorInfo::code),
+            Some(expected_code)
+        );
+        assert!(
+            agent.summary.contains(expected_summary_fragment),
+            "expected summary {:?} to contain {:?}",
+            agent.summary,
+            expected_summary_fragment
+        );
+        assert!(
+            !agent.summary.contains("child blocked:"),
+            "summary must use dedicated wording instead of Debug fallback: {:?}",
+            agent.summary
+        );
+    }
 }

@@ -4,7 +4,8 @@ use crate::support::{
 };
 use merry_core::{SessionId, ToolCallId};
 use merry_runtime::{
-    AgentLoopConfig, Runtime, StepContext, StepInput, ToolActionKind, ToolExecutor,
+    Agent, AgentConfig, AgentError, AgentLoopConfig, AgentRun, AgentTurnResult, Runtime,
+    StepContext, StepInput, ToolActionKind, ToolExecutor, TurnRequest,
 };
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -67,16 +68,42 @@ pub(crate) fn runtime_with_bridge_tool(session: &str, provider: ScriptedModelPro
         .expect("runtime should build")
 }
 
-pub(crate) async fn run_default_loop(
+pub(crate) async fn run_turn(
     runtime: &Runtime,
-    text: &str,
-) -> merry_runtime::AgentLoopResult {
-    runtime
-        .run_agent_loop(
-            StepInput::user_text(text).expect("valid step input"),
-            StepContext::new(CancellationToken::new()),
-            AgentLoopConfig::default(),
-        )
+    input: StepInput,
+    context: StepContext,
+    config: AgentLoopConfig,
+) -> Result<AgentTurnResult, AgentError> {
+    Agent::new(runtime.clone(), AgentConfig::from_loop_config(config))
+        .run_turn(TurnRequest::new(input, context))
         .await
-        .expect("agent loop should run")
+}
+
+pub(crate) fn start_turn(
+    runtime: &Runtime,
+    input: StepInput,
+    context: StepContext,
+    config: AgentLoopConfig,
+) -> Result<AgentRun, AgentError> {
+    Agent::new(runtime.clone(), AgentConfig::from_loop_config(config))
+        .start_turn(TurnRequest::new(input, context))
+}
+
+pub(crate) fn start_session(
+    runtime: &Runtime,
+    context: StepContext,
+    config: AgentLoopConfig,
+) -> Result<AgentRun, AgentError> {
+    Agent::new(runtime.clone(), AgentConfig::from_loop_config(config)).start_session(context)
+}
+
+pub(crate) async fn run_default_loop(runtime: &Runtime, text: &str) -> AgentTurnResult {
+    run_turn(
+        runtime,
+        StepInput::user_text(text).expect("valid step input"),
+        StepContext::new(CancellationToken::new()),
+        AgentLoopConfig::default(),
+    )
+    .await
+    .expect("agent loop should run")
 }

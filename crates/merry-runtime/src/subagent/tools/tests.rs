@@ -3,7 +3,8 @@ mod schema;
 mod wait_and_projection;
 
 use crate::{
-    ChildRuntimeFactory, ChildRuntimeInput, Runtime, RuntimeError, SubagentConfig, SubagentManager,
+    Agent, ChildAgentFactory, ChildAgentInput, Runtime, RuntimeError, SubagentConfig,
+    SubagentManager, child_agent_config,
 };
 use futures_util::stream;
 use merry_core::{
@@ -20,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Default)]
 struct CapturingChildFactory {
-    inputs: Arc<StdMutex<Vec<ChildRuntimeInput>>>,
+    inputs: Arc<StdMutex<Vec<ChildAgentInput>>>,
     read_only_roles: Vec<String>,
 }
 
@@ -32,7 +33,7 @@ impl CapturingChildFactory {
         }
     }
 
-    fn inputs(&self) -> Vec<ChildRuntimeInput> {
+    fn inputs(&self) -> Vec<ChildAgentInput> {
         self.inputs
             .lock()
             .expect("inputs mutex is not poisoned")
@@ -40,16 +41,17 @@ impl CapturingChildFactory {
     }
 }
 
-impl ChildRuntimeFactory for CapturingChildFactory {
-    fn build_child(&self, input: ChildRuntimeInput) -> Result<Runtime, RuntimeError> {
+impl ChildAgentFactory for CapturingChildFactory {
+    fn build_child(&self, input: ChildAgentInput) -> Result<Agent, RuntimeError> {
         self.inputs
             .lock()
             .expect("inputs mutex is not poisoned")
             .push(input.clone());
 
-        Runtime::builder(input.session_id)
+        let runtime = Runtime::builder(input.session_id)
             .task_anchor(input.task_anchor)
-            .build()
+            .build()?;
+        Ok(Agent::new(runtime, child_agent_config()))
     }
 
     fn is_read_only_role(&self, role: Option<&str>) -> bool {
@@ -117,9 +119,9 @@ impl GatedTextFactory {
     }
 }
 
-impl ChildRuntimeFactory for GatedTextFactory {
-    fn build_child(&self, input: ChildRuntimeInput) -> Result<Runtime, RuntimeError> {
-        Runtime::builder(input.session_id)
+impl ChildAgentFactory for GatedTextFactory {
+    fn build_child(&self, input: ChildAgentInput) -> Result<Agent, RuntimeError> {
+        let runtime = Runtime::builder(input.session_id)
             .model_provider(
                 Arc::new(GatedTextProvider {
                     release: self.release.clone(),
@@ -127,11 +129,12 @@ impl ChildRuntimeFactory for GatedTextFactory {
                 }),
                 ModelName::new("fake/child").expect("valid"),
             )
-            .build()
+            .build()?;
+        Ok(Agent::new(runtime, child_agent_config()))
     }
 }
 
-fn manager(factory: Arc<dyn ChildRuntimeFactory>) -> SubagentManager {
+fn manager(factory: Arc<dyn ChildAgentFactory>) -> SubagentManager {
     SubagentManager::new(
         SessionId::new("parent").expect("valid session id"),
         SubagentConfig::default(),

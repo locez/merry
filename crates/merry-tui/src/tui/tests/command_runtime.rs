@@ -113,9 +113,12 @@ async fn runtime_process_stays_running_and_animates_until_the_backend_completes(
             host_path_policy: merry::paths::HostPathPolicy::new(),
         })
         .expect("coding runtime should build");
-        let run = runtime
-            .start_interactive_agent_run(StepContext::default(), AgentLoopConfig::default())
-            .expect("interactive run should start");
+        let run = merry::runtime::RuntimeAgent::new(
+            runtime.clone(),
+            merry::runtime::AgentConfig::from_loop_config(AgentLoopConfig::default()),
+        )
+        .start_session(StepContext::default())
+        .expect("interactive run should start");
         let (mut stream, input, control) = run.split();
         let mut state = TuiState::new(
             workspace.path().to_owned(),

@@ -1,7 +1,7 @@
 use crate::{agent, bridge_tool, model_name, session_id, text_provider};
 use merry::{
     AgentBuilder, RuntimeEvent,
-    rust::{InteractiveMessage, ToolInvocationContent, ToolInvocationResult},
+    runtime::{AgentRunMessage, ToolExecutionOutcome},
 };
 use merry_core::ToolName;
 use merry_llm::{
@@ -14,13 +14,10 @@ use std::sync::Arc;
 #[tokio::test]
 async fn interactive_run_exposes_shared_handles_and_public_events() {
     let agent = agent(text_provider("interactive"));
-    let run = agent
-        .start_interactive()
-        .expect("interactive run should start");
+    let run = agent.start_session().expect("session run should start");
     let (mut events, input, control) = run.split();
 
-    assert_eq!(input.run_id(), control.run_id());
-    let first = tokio::time::timeout(std::time::Duration::from_secs(1), events.next())
+    let first = tokio::time::timeout(std::time::Duration::from_secs(1), events.next_event())
         .await
         .expect("interactive run should announce its initial state")
         .expect("interactive stream should remain healthy")
@@ -36,7 +33,7 @@ async fn interactive_run_exposes_shared_handles_and_public_events() {
         .expect("interactive input should be accepted");
     let saw_output = tokio::time::timeout(std::time::Duration::from_secs(1), async {
         while let Some(event) = events
-            .next()
+            .next_event()
             .await
             .expect("interactive stream should remain healthy")
         {
@@ -106,12 +103,12 @@ async fn interactive_facade_uses_the_same_ordered_bridge_batch_contract() {
         .build()
         .expect("interactive bridge agent should build");
     let run = agent
-        .start_interactive()
-        .expect("interactive bridge run should start");
+        .start_session()
+        .expect("session bridge run should start");
     let (mut stream, input, control) = run.split();
 
     let _ = stream
-        .next()
+        .next_event()
         .await
         .expect("initial interactive message should be readable")
         .expect("interactive stream should remain open");
@@ -120,7 +117,7 @@ async fn interactive_facade_uses_the_same_ordered_bridge_batch_contract() {
         .await
         .expect("interactive input should be accepted");
 
-    let mut batch = loop {
+    let batch = loop {
         let message =
             tokio::time::timeout(std::time::Duration::from_secs(1), stream.next_message())
                 .await
@@ -128,14 +125,14 @@ async fn interactive_facade_uses_the_same_ordered_bridge_batch_contract() {
                 .expect("interactive stream should remain healthy")
                 .expect("interactive stream should remain open");
         match message {
-            InteractiveMessage::Event(_) => {}
-            InteractiveMessage::ToolInvocations { batch } => break batch,
-            _ => panic!("unexpected future interactive message variant"),
+            AgentRunMessage::Event(_) => {}
+            AgentRunMessage::ToolInvocations { batch } => break batch,
+            _ => panic!("unexpected future message variant"),
         }
     };
     assert_eq!(
         batch
-            .invocations()
+            .calls()
             .iter()
             .map(|invocation| invocation.id().as_str())
             .collect::<Vec<_>>(),
@@ -143,21 +140,20 @@ async fn interactive_facade_uses_the_same_ordered_bridge_batch_contract() {
     );
 
     let results = batch
-        .invocations()
+        .calls()
         .iter()
         .rev()
         .map(|invocation| {
-            ToolInvocationResult::succeeded(
+            (
                 invocation.id().clone(),
-                ToolInvocationContent::text(format!("result for {}", invocation.name())),
+                ToolExecutionOutcome::succeeded_text(format!("result for {}", invocation.name())),
             )
         })
         .collect();
-    batch
-        .submit(results)
+    stream
+        .submit_bridge_tool_outcomes(batch.id(), results)
         .await
         .expect("complete interactive bridge batch should be accepted");
-    drop(batch);
 
     let mut finished = 0;
     let mut saw_final_output = false;
@@ -171,7 +167,7 @@ async fn interactive_facade_uses_the_same_ordered_bridge_batch_contract() {
             break;
         };
         match message {
-            InteractiveMessage::Event(event) => match event.as_ref() {
+            AgentRunMessage::Event(event) => match event {
                 RuntimeEvent::ToolCallFinished { .. } => finished += 1,
                 RuntimeEvent::AssistantMessage { text, .. }
                     if text == "interactive bridge complete" =>
@@ -181,7 +177,7 @@ async fn interactive_facade_uses_the_same_ordered_bridge_batch_contract() {
                 RuntimeEvent::InteractiveRunStateChanged { .. } if saw_final_output => break,
                 _ => {}
             },
-            InteractiveMessage::ToolInvocations { .. } => {
+            AgentRunMessage::ToolInvocations { .. } => {
                 panic!("interactive emitted a second handoff before continuation completed")
             }
             _ => panic!("unexpected future interactive message variant"),

@@ -18,8 +18,8 @@ use crate::{
         state::{TimelineItem, TuiState},
     },
 };
-use merry::coding::InteractiveError;
-use merry::{InterruptReason, QueuedInputId};
+use merry::QueuedInputId;
+use merry::coding::{InterruptReason, RuntimeAgentError};
 use tokio::{sync::mpsc, task::JoinSet};
 
 pub(super) struct InputHistoryController<'a> {
@@ -248,9 +248,9 @@ pub(super) async fn dispatch_effect(
             {
                 Ok(()) => {}
                 Err(
-                    InteractiveError::AlreadyAccepted
-                    | InteractiveError::AlreadyRemoved
-                    | InteractiveError::UnknownInput,
+                    RuntimeAgentError::AlreadyAccepted
+                    | RuntimeAgentError::AlreadyRemoved
+                    | RuntimeAgentError::UnknownInput,
                 ) => {}
                 Err(error) => {
                     state.push_timeline_item(TimelineItem::Diagnostic {
@@ -272,9 +272,9 @@ pub(super) async fn dispatch_effect(
             {
                 Ok(()) => {}
                 Err(
-                    InteractiveError::AlreadyAccepted
-                    | InteractiveError::AlreadyRemoved
-                    | InteractiveError::UnknownInput,
+                    RuntimeAgentError::AlreadyAccepted
+                    | RuntimeAgentError::AlreadyRemoved
+                    | RuntimeAgentError::UnknownInput,
                 ) => {}
                 Err(error) => {
                     tracing::debug!(error = %error, id, "pending remove ignored");
@@ -429,7 +429,7 @@ pub(super) async fn dispatch_effect(
         ControllerEffect::Interrupt => {
             let control = session.control.clone();
             background_tasks.spawn(async move {
-                if let Err(error) = control.interrupt(InterruptReason::User).await {
+                if let Err(error) = control.interrupt(InterruptReason::UserCancel, None).await {
                     tracing::warn!(error = %error, "interactive interrupt request failed");
                 }
             });
@@ -534,7 +534,7 @@ pub(super) async fn dispatch_effect(
             let control = session.control.clone();
             let sender = compaction_tx.clone();
             background_tasks.spawn(async move {
-                let result = control.compact_context(focus).await;
+                let result = control.compact(focus, None).await;
                 let _ = sender.send(CompactionCompletion::new(result)).await;
             });
             Ok(None)

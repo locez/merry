@@ -4,10 +4,11 @@ use super::{
 };
 use crate::subagent::tools::{SUBAGENT_INVALID_ARGUMENTS_CODE, SUBAGENT_SPAWN_REJECTED_CODE};
 use crate::{
-    ChildRuntimeFactory, ChildRuntimeInput, DEFAULT_MAX_MODEL_TURNS, RegisteredTool, Runtime,
+    Agent, ChildAgentFactory, ChildAgentInput, DEFAULT_MAX_MODEL_TURNS, RegisteredTool, Runtime,
     RuntimeError, SendSubagentMessageOutcome, SendSubagentMessageToolOutput,
     SpawnSubagentsToolOutput, SubagentConfig, SubagentManager, SubagentStatusLabel,
     SubagentTaskSpec, ToolExecutionContext, ToolExecutionOutcome, ToolExecutor, WaitMode,
+    child_agent_config,
     subagent::tools::{
         CancelSubagentsExecutor, SendSubagentMessageExecutor, SpawnSubagentsExecutor,
         WaitSubagentsExecutor,
@@ -469,8 +470,8 @@ async fn send_subagent_message_auto_renews_blocked_max_turns_child_without_extra
         steps: Arc<Mutex<Vec<ModelResponse>>>,
     }
 
-    impl ChildRuntimeFactory for BlockedChildFactory {
-        fn build_child(&self, input: ChildRuntimeInput) -> Result<Runtime, RuntimeError> {
+    impl ChildAgentFactory for BlockedChildFactory {
+        fn build_child(&self, input: ChildAgentInput) -> Result<Agent, RuntimeError> {
             let tool_spec = ToolSpec::new(
                 ToolName::new("read_file").expect("valid"),
                 "Read text",
@@ -484,7 +485,7 @@ async fn send_subagent_message_auto_renews_blocked_max_turns_child_without_extra
                 .expect("valid schema"),
             )
             .expect("valid spec");
-            Runtime::builder(input.session_id)
+            let runtime = Runtime::builder(input.session_id)
                 .register_tool(RegisteredTool::read_only(
                     tool_spec,
                     Arc::new(NoopReadExecutor),
@@ -495,7 +496,8 @@ async fn send_subagent_message_auto_renews_blocked_max_turns_child_without_extra
                     }),
                     ModelName::new("fake/child").expect("valid"),
                 )
-                .build()
+                .build()?;
+            Ok(Agent::new(runtime, child_agent_config()))
         }
     }
 

@@ -70,12 +70,23 @@ pub fn classify_agent_error(error: &AgentError) -> MerryErrorInfo {
         AgentError::ToolInvocationBatchMismatch { .. }
         | AgentError::ToolInvocationBatchResolved
         | AgentError::ToolInvocationBatchPending
-        | AgentError::ToolInvocationBatchNotPending => (
+        | AgentError::ToolInvocationBatchNotPending
+        | AgentError::Run {
+            source:
+                merry_runtime::AgentError::ToolInvocationsPending
+                | merry_runtime::AgentError::NoPendingToolInvocations,
+        } => (
             MerryErrorDomain::Tool,
             MerryRetryability::UserActionRequired,
             "Submit exactly one result for every invocation in the active batch.",
         ),
-        AgentError::HookInvocationPending | AgentError::HookInvocationNotPending => (
+        AgentError::HookInvocationPending
+        | AgentError::HookInvocationNotPending
+        | AgentError::Run {
+            source:
+                merry_runtime::AgentError::HookInvocationPending
+                | merry_runtime::AgentError::NoPendingHookInvocation,
+        } => (
             MerryErrorDomain::Runtime,
             MerryRetryability::UserActionRequired,
             "Resolve the active hook invocation before advancing the run.",
@@ -92,11 +103,8 @@ pub fn classify_agent_error(error: &AgentError) -> MerryErrorInfo {
         | AgentError::Runtime {
             source: crate::runtime::RuntimeError::AgentLoopConfig { .. },
         }
-        | AgentError::Interactive {
-            source:
-                crate::runtime::InteractiveError::Runtime {
-                    source: crate::runtime::RuntimeError::AgentLoopConfig { .. },
-                },
+        | AgentError::Run {
+            source: merry_runtime::AgentError::Config { .. },
         } => (
             MerryErrorDomain::Config,
             MerryRetryability::UserActionRequired,
@@ -108,38 +116,38 @@ pub fn classify_agent_error(error: &AgentError) -> MerryErrorInfo {
             MerryRetryability::NotRetryable,
             "Inspect the terminal run result before retrying structured decoding.",
         ),
-        AgentError::Interactive {
-            source: crate::runtime::InteractiveError::Runtime { source },
-        }
-        | AgentError::Runtime { source }
-            if matches!(
-                source,
+        AgentError::Runtime {
+            source:
                 crate::runtime::RuntimeError::Compaction { .. }
-                    | crate::runtime::RuntimeError::CompactionModelRequest { .. }
-                    | crate::runtime::RuntimeError::CompactionModelWindowTooSmall { .. }
-                    | crate::runtime::RuntimeError::CompactionModelRequestTooLarge { .. }
-                    | crate::runtime::RuntimeError::CompactionModelSetup { .. }
-                    | crate::runtime::RuntimeError::CompactionModelStream { .. }
-                    | crate::runtime::RuntimeError::CompactionModelTruncated { .. }
-            ) =>
-        {
-            (
-                MerryErrorDomain::Compaction,
-                MerryRetryability::Unknown,
-                "Inspect the compaction diagnostic and policy limits before retrying.",
-            )
-        }
-        AgentError::Interactive { .. } | AgentError::InteractiveProtocol { .. } => (
-            MerryErrorDomain::Runtime,
-            MerryRetryability::UserActionRequired,
-            "Review the interactive run lifecycle.",
+                | crate::runtime::RuntimeError::CompactionModelRequest { .. }
+                | crate::runtime::RuntimeError::CompactionModelWindowTooSmall { .. }
+                | crate::runtime::RuntimeError::CompactionModelRequestTooLarge { .. }
+                | crate::runtime::RuntimeError::CompactionModelSetup { .. }
+                | crate::runtime::RuntimeError::CompactionModelStream { .. }
+                | crate::runtime::RuntimeError::CompactionModelTruncated { .. },
+        } => (
+            MerryErrorDomain::Compaction,
+            MerryRetryability::Unknown,
+            "Inspect the compaction diagnostic and policy limits before retrying.",
         ),
         AgentError::ToolHandoffRequired => (
             MerryErrorDomain::Tool,
             MerryRetryability::UserActionRequired,
             "Use the host-tool handoff API for bridge tools.",
         ),
-        AgentError::Runtime { .. } | AgentError::Loop { .. } => (
+        AgentError::Run {
+            source: merry_runtime::AgentError::ProducerTaskFailed { .. },
+        } => (
+            MerryErrorDomain::Runtime,
+            MerryRetryability::NotRetryable,
+            "Inspect the producer task panic diagnostic before starting a new run.",
+        ),
+        AgentError::Run { .. } => (
+            MerryErrorDomain::Runtime,
+            MerryRetryability::UserActionRequired,
+            "Review the agent run lifecycle and returned diagnostic before retrying.",
+        ),
+        AgentError::Runtime { .. } => (
             MerryErrorDomain::Runtime,
             MerryRetryability::Unknown,
             "Inspect the returned diagnostic before retrying.",

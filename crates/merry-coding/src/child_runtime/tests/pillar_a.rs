@@ -7,8 +7,8 @@ use crate::{
 };
 use merry_core::{PendingToolCall, ToolInputSchema, ToolSpec};
 use merry_runtime::{
-    AgentLoopConfig, BeforeToolDecision, CatalogContextWindowHint, CitationCompactionPolicy,
-    FileSessionStore, HookRegistry, InteractivePrimaryModel, InteractiveSettingsUpdate,
+    Agent, AgentConfig, AgentModelSelection, AgentSettingsUpdate, BeforeToolDecision,
+    CatalogContextWindowHint, CitationCompactionPolicy, FileSessionStore, HookRegistry,
     RegisteredTool, RuntimeHookHandler, SendSubagentMessageOptions, SubagentPersistencePolicy,
     SubagentStatusLabel, ToolActionKind, ToolExecutionContext, ToolExecutionOutcome, ToolExecutor,
     ToolExecutorFuture, WaitMode,
@@ -92,20 +92,11 @@ pub(super) async fn resolved_model_window(runtime: &Runtime) -> Option<u64> {
         .map(|ctx| ctx.resolved_model_window_tokens)
 }
 
-pub(super) async fn apply_live_settings(runtime: &Runtime, update: InteractiveSettingsUpdate) {
-    let run = runtime
-        .start_interactive_agent_run(
-            StepContext::default(),
-            AgentLoopConfig::new(8).expect("cfg"),
-        )
-        .expect("interactive run starts");
-    let (mut stream, _input, control) = run.split();
-    control
-        .update_settings(update)
+pub(super) async fn apply_live_settings(runtime: &Runtime, update: AgentSettingsUpdate) {
+    Agent::new(runtime.clone(), AgentConfig::default())
+        .apply_settings(update)
         .await
         .expect("settings update succeeds");
-    control.close().await.expect("close interactive run");
-    while stream.next_message().await.ok().flatten().is_some() {}
 }
 
 pub(super) async fn spawn_and_wait_one(
@@ -251,7 +242,7 @@ async fn pillar_a2_override_model_prevents_parent_context_window_pollution() {
         CitationCompactionPolicy::new(None, None, 1).expect("policy"),
     ));
 
-    let factory = CodingChildRuntimeFactory {
+    let factory = CodingChildAgentFactory {
         host: host_for_test(temp.path(), catalog, 1),
     };
     let task = SubagentTaskSpec::new("Explore codebase.", 4)
@@ -268,9 +259,9 @@ async fn pillar_a2_override_model_prevents_parent_context_window_pollution() {
         .expect("child builds");
     assert!(!built.inherits_parent_primary_model);
 
-    let _ = run_text_step(&built.runtime, "Check window.").await;
+    let _ = run_text_step(built.agent.runtime(), "Check window.").await;
     assert_eq!(
-        resolved_model_window(&built.runtime).await,
+        resolved_model_window(built.agent.runtime()).await,
         Some(64_000),
         "override model must use strictly 64k window, never parent's 200k"
     );
@@ -366,13 +357,13 @@ async fn pillar_a3_fractal_depth_0_to_1_to_2_and_nested_persistence() {
         .with_write_scope(["crates/foo"])
         .expect("ws")
         .with_persistence(SubagentPersistencePolicy::InheritParent);
-    let d1_factory = CodingChildRuntimeFactory {
+    let d1_factory = CodingChildAgentFactory {
         host: host_for_test(&workspace, SubagentRoleCatalog::builtin(), 2),
     };
     let d1_id = merry_core::SubagentId::new("agent-1").expect("id");
     let d1_session = SessionId::new("agent-1").expect("id");
     let depth1 = d1_factory
-        .build_child_with_overrides(ChildRuntimeInput {
+        .build_child_with_overrides(ChildAgentInput {
             parent_session_id: root_env.owner_session_id.clone(),
             agent_id: Some(d1_id),
             session_id: d1_session,
@@ -388,12 +379,14 @@ async fn pillar_a3_fractal_depth_0_to_1_to_2_and_nested_persistence() {
             activity_hub: None,
         })
         .expect("depth=1 builds")
-        .runtime;
+        .agent
+        .runtime()
+        .clone();
 
     // Switch depth=1 live primary model to model_b (zero push locks!).
     apply_live_settings(
         &depth1,
-        InteractiveSettingsUpdate::default().with_primary_model(InteractivePrimaryModel::new(
+        AgentSettingsUpdate::default().with_primary_model(AgentModelSelection::new(
             model_b.clone(),
             ModelName::new("model-b").expect("model-b"),
             ModelRetryPolicy::disabled(),
@@ -524,7 +517,7 @@ async fn pillar_a4_live_permission_governance_and_hot_wake_settings_sync() {
         vec![Ok(permission_call_event())],
         vec![Ok(permission_call_2)],
     ]));
-    let factory = CodingChildRuntimeFactory {
+    let factory = CodingChildAgentFactory {
         host: host_for_test(temp.path(), SubagentRoleCatalog::builtin(), 1),
     };
     let perm_env = live_env_for(
@@ -541,7 +534,9 @@ async fn pillar_a4_live_permission_governance_and_hot_wake_settings_sync() {
             vec![ToolName::new("request_permissions").expect("tool")],
             perm_env,
         ))
-        .expect("child builds");
+        .expect("child builds")
+        .runtime()
+        .clone();
 
     // Parent tightens review_mode FullyTrusted -> HostDecisionOnly & swaps admission_source.
     parent_gov.set_review_mode(PermissionReviewMode::HostDecisionOnly);
@@ -655,8 +650,8 @@ async fn pillar_a4_live_permission_governance_and_hot_wake_settings_sync() {
 
     apply_live_settings(
         &root,
-        InteractiveSettingsUpdate::default()
-            .with_primary_model(InteractivePrimaryModel::new(
+        AgentSettingsUpdate::default()
+            .with_primary_model(AgentModelSelection::new(
                 provider_v2.clone(),
                 ModelName::new("model-v2").expect("model"),
                 ModelRetryPolicy::disabled(),
@@ -875,7 +870,7 @@ async fn pillar_a6_delegatable_tools_native_hooks_and_readonly_mcp_fail_closed()
         .subagent_manager(SubagentManager::new(
             SessionId::new("root-bridge-plan").expect("id"),
             SubagentConfig::new(2, 1).expect("cfg"),
-            Arc::new(CodingChildRuntimeFactory {
+            Arc::new(CodingChildAgentFactory {
                 host: host_for_test(temp.path(), SubagentRoleCatalog::builtin(), 1),
             }),
         ))

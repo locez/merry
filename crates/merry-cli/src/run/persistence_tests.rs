@@ -206,20 +206,18 @@ fn assert_transcript_contains_user_input(transcript: &[SessionTranscriptItem], e
     );
 }
 
-/// Text settlement records for a tool call the run never got a result for.
-const ABANDONED_TOOL_RESULT_TEXT: &str = concat!(
-    "Tool execution was abandoned: the headless run settled before this tool ",
-    "call produced a result"
-);
-
 fn assert_transcript_records_abandoned_tool_call(transcript: &[SessionTranscriptItem]) {
     assert!(
         transcript.iter().any(|item| matches!(
             item,
             SessionTranscriptItem::ToolResult {
+                result,
                 output: Some(ToolOutput::Text { text }),
                 ..
-            } if text == ABANDONED_TOOL_RESULT_TEXT
+            } if result
+                .diagnostic()
+                .is_some_and(|d| d.code() == "tool_abandoned_by_run_settlement")
+                && text.starts_with("Tool execution was abandoned:")
         )),
         "settlement should record why the pending call never resolved: {transcript:?}"
     );

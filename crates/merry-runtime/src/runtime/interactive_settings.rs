@@ -14,7 +14,7 @@ impl Runtime {
     pub(crate) async fn update_interactive_role_model(
         &self,
         role: crate::RuntimeModelRole,
-        model: Option<crate::InteractivePrimaryModel>,
+        model: Option<crate::AgentModelSelection>,
     ) {
         let entry = model.map(|selected| {
             ModelProviderConfig::new(selected.provider, selected.model, selected.retry_policy)
@@ -86,7 +86,7 @@ impl Runtime {
 
     pub(crate) async fn update_interactive_process_execution(
         &self,
-        update: crate::InteractiveProcessExecutionUpdate,
+        update: crate::AgentProcessExecutionUpdate,
     ) {
         let mut lanes = self.inner.process_lanes.write().await;
         lanes.low_risk_runner = Some(Arc::clone(&update.runner));

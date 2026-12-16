@@ -37,10 +37,10 @@ use crate::{
     workspace_trust::{TrustWorkspace, remember_trust_async},
 };
 use merry::{
-    InteractivePrimaryModel, InteractiveSettingsUpdate,
+    AgentModelSelection, AgentSettingsUpdate,
     coding::{
-        CodingSessionOpenError, CodingSessionOpenMode, InteractiveCodingRun,
-        InteractiveSubagentSettings, RuntimeModelRole,
+        AgentSubagentSettings, CodingSessionOpenError, CodingSessionOpenMode, CodingSessionRun,
+        RuntimeModelRole,
     },
     mcp::McpToolset,
     paths::HostPathPolicy,
@@ -260,14 +260,14 @@ pub(crate) async fn start_tui_runtime_session_with_config(
         other => TuiSessionStartError::Fatal(unexpected(other)),
     })?;
 
-    let InteractiveCodingRun {
+    let CodingSessionRun {
         stream,
         input,
         control,
         subagent_activity,
         skills,
     } = session
-        .start_interactive(generation)
+        .start_session(generation)
         .await
         .map_err(unexpected)?;
 
@@ -281,7 +281,7 @@ pub(crate) async fn start_tui_runtime_session_with_config(
             .is_some_and(|binding| binding.reasoning_effort.is_some())
     {
         let startup_update = attach_role_models_with_preferences(
-            InteractiveSettingsUpdate::default(),
+            AgentSettingsUpdate::default(),
             &provider,
             &model,
             merry_app::runtime_selection::effective_retry_policy_with_preferences(
@@ -398,7 +398,7 @@ impl TuiRuntimeSession {
             .and_then(|resolved| resolved.catalog_window_hint());
         self.control
             .update_settings(
-                InteractiveSettingsUpdate::default()
+                AgentSettingsUpdate::default()
                     .with_primary_catalog_context_window(model.clone(), hint),
             )
             .await
@@ -626,7 +626,7 @@ impl TuiRuntimeSession {
         merry_config: Option<&MerryConfig>,
         preferences: &TuiPreferences,
         primary: PrimarySettingsInput<'_>,
-    ) -> Result<InteractiveSettingsUpdate, CliError> {
+    ) -> Result<AgentSettingsUpdate, CliError> {
         let subagents = subagents_with_preferences(merry_config, Some(preferences), false)?;
         let automatic_compaction =
             automatic_compaction_with_preferences(merry_config, Some(preferences))?;
@@ -651,13 +651,13 @@ impl TuiRuntimeSession {
             Some(primary.provider_alias),
             Some(primary.model.as_str()),
         );
-        Ok(InteractiveSettingsUpdate::default()
+        Ok(AgentSettingsUpdate::default()
             .with_primary_model(
-                InteractivePrimaryModel::new(primary.provider, primary.model, primary.retry_policy)
+                AgentModelSelection::new(primary.provider, primary.model, primary.retry_policy)
                     .with_catalog_context_window(primary.catalog_hint),
             )
             .with_generation_config(primary.generation.clone())
-            .with_subagents(InteractiveSubagentSettings::new(
+            .with_subagents(AgentSubagentSettings::new(
                 subagents.is_enabled(),
                 subagents.limits(),
             ))
@@ -675,7 +675,7 @@ impl TuiRuntimeSession {
         workspace_permissions: &WorkspacePermissions,
         clear_policy: SessionGrantClearPolicy,
     ) -> Result<bool, CliError> {
-        let mut update = InteractiveSettingsUpdate::default();
+        let mut update = AgentSettingsUpdate::default();
         let backend_arc;
         let prepared = match (&self.provider_source, self.local_process.as_ref()) {
             (

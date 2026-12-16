@@ -199,14 +199,18 @@ async fn subagent_with_narrow_tools_keeps_stable_profile_and_runtime_admission()
     )
     .expect("replace root project rules after parent build");
 
-    let result = runtime
-        .run_agent_loop(
-            StepInput::user_text("Delegate fixture inspection.").expect("valid input"),
-            StepContext::default(),
+    let result = merry::runtime::RuntimeAgent::new(
+        runtime,
+        merry::runtime::AgentConfig::from_loop_config(
             AgentLoopConfig::new(3).expect("valid loop config"),
-        )
-        .await
-        .expect("agent loop should run");
+        ),
+    )
+    .run_turn(merry::runtime::TurnRequest::new(
+        StepInput::user_text("Delegate fixture inspection.").expect("valid input"),
+        StepContext::default(),
+    ))
+    .await
+    .expect("agent loop should run");
 
     assert_eq!(result.status(), &AgentLoopStatus::Completed);
     let requests = provider.recorded_requests();
@@ -386,14 +390,18 @@ async fn custom_browser_role_routes_subagents_to_role_provider_and_model() {
     )
     .expect("runtime should build");
 
-    let result = runtime
-        .run_agent_loop(
-            StepInput::user_text("Verify UI.").expect("valid input"),
-            StepContext::default(),
+    let result = merry::runtime::RuntimeAgent::new(
+        runtime,
+        merry::runtime::AgentConfig::from_loop_config(
             AgentLoopConfig::new(3).expect("valid loop config"),
-        )
-        .await
-        .expect("agent loop should run");
+        ),
+    )
+    .run_turn(merry::runtime::TurnRequest::new(
+        StepInput::user_text("Verify UI.").expect("valid input"),
+        StepContext::default(),
+    ))
+    .await
+    .expect("agent loop should run");
     assert_eq!(result.status(), &AgentLoopStatus::Completed);
 
     // Parent tool description must advertise the custom browser role.
@@ -418,7 +426,8 @@ async fn custom_browser_role_routes_subagents_to_role_provider_and_model() {
 async fn interactive_primary_model_switch_routes_subsequent_subagents_to_new_model() {
     use merry::events::{InteractiveRunState, RuntimeEvent};
     use merry::providers::{ModelName, ModelRetryPolicy};
-    use merry::{InteractivePrimaryModel, InteractiveSettingsUpdate};
+    use merry::runtime::{AgentConfig, RuntimeAgent};
+    use merry::{AgentModelSelection, AgentSettingsUpdate};
 
     let temp = tempfile::tempdir().expect("tempdir");
     let workspace = temp.path().join("workspace");
@@ -493,17 +502,17 @@ async fn interactive_primary_model_switch_routes_subsequent_subagents_to_new_mod
     )
     .expect("runtime should build");
 
-    let run = runtime
-        .start_interactive_agent_run(
-            StepContext::default(),
-            AgentLoopConfig::new(4).expect("valid loop config"),
-        )
-        .expect("interactive run should start");
+    let run = RuntimeAgent::new(
+        runtime,
+        AgentConfig::from_loop_config(AgentLoopConfig::new(4).expect("valid loop config")),
+    )
+    .start_session(StepContext::default())
+    .expect("interactive run should start");
     let (mut stream, input, control) = run.split();
 
     control
-        .update_settings(InteractiveSettingsUpdate::default().with_primary_model(
-            InteractivePrimaryModel::new(
+        .update_settings(AgentSettingsUpdate::default().with_primary_model(
+            AgentModelSelection::new(
                 Arc::new(switched_provider.clone()),
                 ModelName::new("switched-model").expect("valid switched model"),
                 ModelRetryPolicy::disabled(),
@@ -662,14 +671,18 @@ async fn subagent_emits_journal_events_rolls_up_usage_persists_and_resumes_with_
     .expect("runtime builds")
     .into_runtime();
 
-    let result = runtime
-        .run_agent_loop(
-            StepInput::user_text("Run an audit.").expect("valid input"),
-            StepContext::default(),
+    let result = merry::runtime::RuntimeAgent::new(
+        runtime.clone(),
+        merry::runtime::AgentConfig::from_loop_config(
             AgentLoopConfig::new(4).expect("valid loop config"),
-        )
-        .await
-        .expect("agent loop succeeds");
+        ),
+    )
+    .run_turn(merry::runtime::TurnRequest::new(
+        StepInput::user_text("Run an audit.").expect("valid input"),
+        StepContext::default(),
+    ))
+    .await
+    .expect("agent loop succeeds");
     assert_eq!(result.status(), &AgentLoopStatus::Completed);
 
     // 1. Journal events must contain Spawned (with display_name/role), Started, and Completed (with usage).

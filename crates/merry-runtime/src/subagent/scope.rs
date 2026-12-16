@@ -1,8 +1,8 @@
 use super::{SubagentActivityHub, SubagentTaskSpec};
 use crate::{
-    CatalogContextWindowHint, CompactionConfig, FileSessionStore, HistoryRetention,
-    LivePermissionGovernance, LoadedSession, Runtime, RuntimeError, RuntimeHookHandler, TaskAnchor,
-    model_config::ModelProviderConfig,
+    Agent, AgentConfig, BridgePolicy, CatalogContextWindowHint, CompactionConfig, FileSessionStore,
+    HistoryRetention, LivePermissionGovernance, LoadedSession, Runtime, RuntimeError,
+    RuntimeHookHandler, TaskAnchor, ToolFailurePolicy, model_config::ModelProviderConfig,
 };
 use merry_core::{SessionId, SubagentId, ToolName};
 use merry_llm::{GenerationConfig, ModelName, ModelProvider, ModelRetryPolicy, ReasoningEffort};
@@ -12,8 +12,16 @@ use std::{
     sync::{Arc, Mutex as StdMutex},
 };
 
+/// Default fail-closed, tool-recovering [`AgentConfig`] enforced for child agents.
+#[must_use]
+pub fn child_agent_config() -> AgentConfig {
+    AgentConfig::default()
+        .with_bridge_policy(BridgePolicy::FailClosed)
+        .with_tool_failure_policy(ToolFailurePolicy::RecoverAsToolResult)
+}
+
 /// Cloneable single-take container carrying a persisted child [`LoadedSession`]
-/// across the synchronous [`ChildRuntimeFactory`] boundary when waking a
+/// across the synchronous [`ChildAgentFactory`] boundary when waking a
 /// subagent after parent session resume.
 #[derive(Clone)]
 pub struct ResumableChildSession {
@@ -115,9 +123,9 @@ pub struct LiveAgentEnv {
     pub settings_epoch: u64,
 }
 
-/// Runtime-owned input passed to [`ChildRuntimeFactory`] when starting one child.
+/// Runtime-owned input passed to [`ChildAgentFactory`] when starting one child.
 #[derive(Clone)]
-pub struct ChildRuntimeInput {
+pub struct ChildAgentInput {
     /// Session id owned by the parent runtime (used for shared prompt-cache keys).
     pub parent_session_id: SessionId,
     /// Stable subagent identifier assigned by the parent manager (used for actor
@@ -149,15 +157,16 @@ pub struct ChildRuntimeInput {
     pub activity_hub: Option<Arc<SubagentActivityHub>>,
 }
 
-/// Constructed child runtime plus optional resolved per-role execution overrides.
-pub struct BuiltChildRuntime {
-    /// Built child runtime handle.
-    pub runtime: Runtime,
+/// Constructed child [`Agent`] plus optional resolved per-role execution overrides.
+pub struct BuiltChildAgent {
+    /// Built child agent handle (configured with `BridgePolicy::FailClosed` and
+    /// `ToolFailurePolicy::RecoverAsToolResult`).
+    pub agent: Agent,
     /// Optional resolved generation config (e.g. 4-level role/default/parent inheritance).
     pub generation_config: Option<GenerationConfig>,
     /// Optional resolved effective model-turn budget (e.g. role default when task omitted it).
     pub max_model_turns: Option<u32>,
-    /// Optional resolved effective wall-clock timeout in seconds.
+    /// Optional resolved effective active timeout in seconds.
     pub timeout_secs: Option<u64>,
     /// Optional resolved cumulative token circuit breaker.
     pub max_total_tokens: Option<u64>,
@@ -171,12 +180,12 @@ pub struct BuiltChildRuntime {
     pub pinned_reasoning_effort: Option<ReasoningEffort>,
 }
 
-impl BuiltChildRuntime {
-    /// Wraps a plain built child runtime with no execution overrides.
+impl BuiltChildAgent {
+    /// Wraps a built child [`Agent`] with no execution overrides.
     #[must_use]
-    pub fn new(runtime: Runtime) -> Self {
+    pub fn new(agent: Agent) -> Self {
         Self {
-            runtime,
+            agent,
             generation_config: None,
             max_model_turns: None,
             timeout_secs: None,
@@ -185,6 +194,12 @@ impl BuiltChildRuntime {
             inherits_parent_primary_model: true,
             pinned_reasoning_effort: None,
         }
+    }
+
+    /// Wraps a built child [`Runtime`] into a fail-closed child [`Agent`].
+    #[must_use]
+    pub fn from_runtime(runtime: Runtime) -> Self {
+        Self::new(Agent::new(runtime, child_agent_config()))
     }
 }
 
@@ -336,18 +351,18 @@ fn prompt_scope_paths(paths: &[PathBuf]) -> String {
     .expect("workspace scope paths are serializable")
 }
 
-/// Object-safe factory for constructing bounded child runtimes.
-pub trait ChildRuntimeFactory: Send + Sync {
-    /// Builds a child runtime from runtime-owned delegation input.
-    fn build_child(&self, input: ChildRuntimeInput) -> Result<Runtime, RuntimeError>;
+/// Object-safe factory for constructing bounded child [`Agent`]s.
+pub trait ChildAgentFactory: Send + Sync {
+    /// Builds a child agent from runtime-owned delegation input.
+    fn build_child(&self, input: ChildAgentInput) -> Result<Agent, RuntimeError>;
 
-    /// Builds a child runtime along with optional resolved per-role execution
+    /// Builds a child agent along with optional resolved per-role execution
     /// overrides (generation config, turns, timeout, token cap, effective role).
     fn build_child_with_overrides(
         &self,
-        input: ChildRuntimeInput,
-    ) -> Result<BuiltChildRuntime, RuntimeError> {
-        self.build_child(input).map(BuiltChildRuntime::new)
+        input: ChildAgentInput,
+    ) -> Result<BuiltChildAgent, RuntimeError> {
+        self.build_child(input).map(BuiltChildAgent::new)
     }
 
     /// Returns true when the requested role resolves to a read-only workspace policy.

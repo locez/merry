@@ -1,7 +1,7 @@
 //! Projects child-loop results and exact tool evidence into manager-owned records.
 
 use crate::{
-    AgentLoopBlockedReason, AgentLoopResult, AgentLoopStatus, Runtime,
+    AgentLoopBlockedReason, AgentLoopStatus, AgentTurnResult, Runtime,
     subagent::{
         APPLY_PATCH_TOOL_NAME, SubagentResultView, SubagentStatusLabel, child::error_info,
         manager::ManagedSubagent, spec::validate_scope_path,
@@ -18,10 +18,11 @@ pub(in crate::subagent) struct ChildLoopProjection {
     pub(super) result: Option<SubagentResultView>,
     pub(super) changed_paths: Vec<String>,
     pub(super) tool_calls: u32,
+    pub(super) turns_used: u32,
 }
 
 impl ChildLoopProjection {
-    pub(super) async fn from_result(runtime: &Runtime, result: &AgentLoopResult) -> Self {
+    pub(super) async fn from_result(runtime: &Runtime, result: &AgentTurnResult) -> Self {
         let explicit_result = match result.status() {
             AgentLoopStatus::Completed | AgentLoopStatus::StoppedByHook { .. } => result
                 .final_output()
@@ -45,24 +46,28 @@ impl ChildLoopProjection {
             result: explicit_result,
             changed_paths: changed_paths_from_child_events(runtime, result.events()).await,
             tool_calls: u32::try_from(tool_calls).unwrap_or(u32::MAX),
+            turns_used: u32::try_from(result.model_turns_run()).unwrap_or(u32::MAX),
         }
     }
 }
 
 pub(in crate::subagent) fn apply_loop_result(
     agent: &mut ManagedSubagent,
-    result: &AgentLoopResult,
-    projection: ChildLoopProjection,
+    result: &AgentTurnResult,
+    projection: &ChildLoopProjection,
 ) {
-    agent.result = projection.result;
+    agent.result = projection.result.clone();
     if !projection.changed_paths.is_empty() {
         let mut merged: BTreeSet<String> = agent.changed_paths.iter().cloned().collect();
-        merged.extend(projection.changed_paths);
+        merged.extend(projection.changed_paths.iter().cloned());
         agent.changed_paths = merged.into_iter().collect();
     }
-    agent.turns_used = agent
-        .turns_used
-        .saturating_add(u32::try_from(result.model_turns_run()).unwrap_or(u32::MAX));
+    let turns_delta = if projection.turns_used > 0 {
+        projection.turns_used
+    } else {
+        u32::try_from(result.model_turns_run()).unwrap_or(u32::MAX)
+    };
+    agent.turns_used = agent.turns_used.saturating_add(turns_delta);
     agent.tool_calls = agent.tool_calls.saturating_add(projection.tool_calls);
     if let Some(session_usage) = result.session_usage() {
         agent.usage = Some(session_usage.total);
@@ -110,6 +115,63 @@ pub(in crate::subagent) fn apply_loop_result(
                         ),
                     ));
                 }
+                AgentLoopBlockedReason::ActiveTimeout {
+                    timeout_secs,
+                    elapsed_wall_secs,
+                } => {
+                    agent.summary = format!(
+                        "child hit active timeout after {timeout_secs}s active ({elapsed_wall_secs}s wall); resume with send_subagent_message(agent_id=\"{}\", message=...)",
+                        agent.agent_id.as_str()
+                    );
+                    agent.diagnostics = Some(error_info(
+                        "subagent_active_timeout",
+                        format!(
+                            "child exceeded active execution timeout of {timeout_secs}s ({elapsed_wall_secs}s wall). Call send_subagent_message(agent_id=\"{}\", message=...) to continue with its retained transcript.",
+                            agent.agent_id.as_str()
+                        ),
+                    ));
+                }
+                AgentLoopBlockedReason::WaitTimeout { wall_timeout_secs } => {
+                    agent.summary = format!(
+                        "child hit wall-clock timeout after {wall_timeout_secs}s; resume with send_subagent_message(agent_id=\"{}\", message=...)",
+                        agent.agent_id.as_str()
+                    );
+                    agent.diagnostics = Some(error_info(
+                        "subagent_wait_timeout",
+                        format!(
+                            "child exceeded hard wall-clock timeout of {wall_timeout_secs}s. Call send_subagent_message(agent_id=\"{}\", message=...) to continue with its retained transcript.",
+                            agent.agent_id.as_str()
+                        ),
+                    ));
+                }
+                AgentLoopBlockedReason::TokenBudgetExceeded {
+                    used_tokens,
+                    max_total_tokens,
+                } => {
+                    agent.summary = format!(
+                        "child exceeded max_total_tokens budget ({used_tokens}/{max_total_tokens}); inspect partial progress before continuing"
+                    );
+                    agent.diagnostics = Some(error_info(
+                        "subagent_token_budget_exceeded",
+                        format!(
+                            "child exceeded configured max_total_tokens budget ({used_tokens}/{max_total_tokens}). Inspect partial progress or call send_subagent_message(agent_id=\"{}\", message=...) with a narrower focus.",
+                            agent.agent_id.as_str()
+                        ),
+                    ));
+                }
+                AgentLoopBlockedReason::Interrupted { reason } => {
+                    agent.summary = format!(
+                        "child interrupted ({reason}); resume with send_subagent_message(agent_id=\"{}\", message=...)",
+                        agent.agent_id.as_str()
+                    );
+                    agent.diagnostics = Some(error_info(
+                        "subagent_interrupted",
+                        format!(
+                            "child was interrupted ({reason}) with its transcript intact. Call send_subagent_message(agent_id=\"{}\", message=...) to resume.",
+                            agent.agent_id.as_str()
+                        ),
+                    ));
+                }
                 _ => {
                     agent.summary = format!("child blocked: {reason:?}");
                     agent.diagnostics = Some(error_info("subagent_blocked", format!("{reason:?}")));
@@ -130,6 +192,11 @@ pub(super) async fn changed_paths_from_child_events(
         match &event.payload {
             RuntimeJournalPayload::ToolCallPending { call } => {
                 pending_tool_names.insert(call.id().clone(), call.name().clone());
+            }
+            RuntimeJournalPayload::ToolCallBatchPending { batch } => {
+                for call in batch.calls() {
+                    pending_tool_names.insert(call.id().clone(), call.name().clone());
+                }
             }
             RuntimeJournalPayload::ToolCallResolved { result }
                 if result.status() == ToolCallResultStatus::Succeeded

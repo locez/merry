@@ -5,13 +5,6 @@ use merry_core::{RuntimeJournalEvent, RuntimeJournalPayload, ToolCallId};
 use tokio::sync::mpsc;
 
 impl RuntimeInner {
-    /// Projects recorded journal events into the in-memory trajectory.
-    pub(super) fn project_journal_events(&self, events: &[RuntimeJournalEvent]) {
-        for event in events {
-            self.trajectory.observe_journal_event(event);
-        }
-    }
-
     /// Projects events and refreshes the resume savepoint after session state is recorded.
     pub(super) async fn commit_journal_events(&self, events: &[RuntimeJournalEvent]) {
         self.project_journal_events_with_tool_outputs(events).await;

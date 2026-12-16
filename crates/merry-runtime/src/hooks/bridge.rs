@@ -7,7 +7,6 @@ use super::{
 };
 use crate::{AgentRunMessage, PromptBlock, Runtime, RuntimeError, prompt::merge_prompt_blocks};
 use merry_core::ToolName;
-use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -25,24 +24,21 @@ pub(crate) struct HookDecisionCommand {
 pub(crate) struct StreamHookBridge<'a> {
     pub(crate) sender: &'a mpsc::Sender<AgentRunMessage>,
     pub(crate) receiver: &'a mut mpsc::Receiver<HookDecisionCommand>,
-    pub(crate) resolution_epoch: &'a AtomicU64,
     pub(crate) sequence: &'a mut u64,
-    pub(crate) active_invocation: Option<&'a watch::Sender<(u64, Option<HookInvocationId>)>>,
+    pub(crate) active_invocation: &'a watch::Sender<(u64, Option<HookInvocationId>)>,
 }
 
 struct ActiveHookSlotGuard<'a> {
-    slot: Option<&'a watch::Sender<(u64, Option<HookInvocationId>)>>,
+    slot: &'a watch::Sender<(u64, Option<HookInvocationId>)>,
     invocation_id: HookInvocationId,
 }
 
 impl<'a> ActiveHookSlotGuard<'a> {
     fn enter(
-        slot: Option<&'a watch::Sender<(u64, Option<HookInvocationId>)>>,
+        slot: &'a watch::Sender<(u64, Option<HookInvocationId>)>,
         invocation_id: HookInvocationId,
     ) -> Self {
-        if let Some(tx) = slot {
-            tx.send_modify(|(_, active)| *active = Some(invocation_id.clone()));
-        }
+        slot.send_modify(|(_, active)| *active = Some(invocation_id.clone()));
         Self {
             slot,
             invocation_id,
@@ -52,14 +48,12 @@ impl<'a> ActiveHookSlotGuard<'a> {
 
 impl Drop for ActiveHookSlotGuard<'_> {
     fn drop(&mut self) {
-        if let Some(tx) = self.slot {
-            tx.send_modify(|(epoch, active)| {
-                if active.as_ref() == Some(&self.invocation_id) {
-                    *active = None;
-                    *epoch = epoch.saturating_add(1);
-                }
-            });
-        }
+        self.slot.send_modify(|(epoch, active)| {
+            if active.as_ref() == Some(&self.invocation_id) {
+                *active = None;
+                *epoch = epoch.saturating_add(1);
+            }
+        });
     }
 }
 
@@ -95,7 +89,6 @@ impl StreamHookBridge<'_> {
             biased;
             () = token.cancelled() => {
                 drop(active_guard);
-                self.resolution_epoch.fetch_add(1, Ordering::AcqRel);
                 self.drain_stale_commands();
                 return Err(RuntimeError::HookCancelled {
                     session_id: runtime.session_id().clone(),
@@ -105,7 +98,6 @@ impl StreamHookBridge<'_> {
             send_res = self.sender.send(AgentRunMessage::HookInvocation { invocation }) => {
                 if send_res.is_err() {
                     drop(active_guard);
-                    self.resolution_epoch.fetch_add(1, Ordering::AcqRel);
                     self.drain_stale_commands();
                     return Err(RuntimeError::AgentRunClosed {
                         session_id: runtime.session_id().clone(),
@@ -120,7 +112,6 @@ impl StreamHookBridge<'_> {
                 biased;
                 () = token.cancelled() => {
                     drop(active_guard);
-                    self.resolution_epoch.fetch_add(1, Ordering::AcqRel);
                     self.drain_stale_commands();
                     return Err(RuntimeError::HookCancelled {
                         session_id: runtime.session_id().clone(),
@@ -136,7 +127,6 @@ impl StreamHookBridge<'_> {
             }) = command
             else {
                 drop(active_guard);
-                self.resolution_epoch.fetch_add(1, Ordering::AcqRel);
                 return Err(RuntimeError::AgentRunClosed {
                     session_id: runtime.session_id().clone(),
                     message: "hook decision channel closed before invocation was resolved",
@@ -177,13 +167,11 @@ impl StreamHookBridge<'_> {
                         let _ = ack_sender.send(Err(err));
                         continue;
                     }
-                    self.resolution_epoch.fetch_add(1, Ordering::AcqRel);
                     let _ = ack_sender.send(Ok(()));
                     drop(active_guard);
                     return Ok(decision);
                 }
                 Err(message) => {
-                    self.resolution_epoch.fetch_add(1, Ordering::AcqRel);
                     let _ = ack_sender.send(Ok(()));
                     drop(active_guard);
                     return Err(RuntimeError::HookFailed {

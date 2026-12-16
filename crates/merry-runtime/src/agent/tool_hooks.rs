@@ -1,16 +1,16 @@
 //! Pre-tool and post-tool hook orchestration with live command/clock polling and complete settlement.
 
 use super::{
-    AgentError, BridgePolicy,
+    AgentError, AgentLoopStatus, BridgePolicy,
     actor::AgentActor,
     actor_helpers::PendingSettlementKind,
     clock::ActiveBudgetClock,
+    helpers::agent_loop_cancelled_diagnostic,
     hooks::{drive_hook_future, fail_closed_tool_hook_violation},
     tools::ToolWaveStatus,
 };
 use crate::{
-    AgentLoopStatus, HookPoint, RuntimeError,
-    agent_loop::agent_loop_cancelled_diagnostic,
+    HookPoint, RuntimeError,
     hooks::{
         bridge::StreamHookBridge,
         wave::{
@@ -68,9 +68,8 @@ pub(crate) async fn run_pre_tool_hooks(
         let mut hook_bridge = StreamHookBridge {
             sender: &sender,
             receiver: &mut bridge_state.receiver,
-            resolution_epoch: &bridge_state.resolution_epoch,
             sequence: &mut bridge_state.sequence,
-            active_invocation: Some(&bridge_state.active_invocation),
+            active_invocation: &bridge_state.active_invocation,
         };
         let bridge = bridge_enabled.then_some(&mut hook_bridge);
         let res = run_pre_tool_wave_hooks(&wave, calls, is_bridge_tool, bridge).await;
@@ -158,9 +157,8 @@ pub(crate) async fn run_post_runtime_hooks(
             let mut hook_bridge = StreamHookBridge {
                 sender: &sender,
                 receiver: &mut bridge_state.receiver,
-                resolution_epoch: &bridge_state.resolution_epoch,
                 sequence: &mut bridge_state.sequence,
-                active_invocation: Some(&bridge_state.active_invocation),
+                active_invocation: &bridge_state.active_invocation,
             };
             let bridge = bridge_enabled.then_some(&mut hook_bridge);
             let res = run_post_runtime_tool_hooks(&wave, &calls_owned, &events, bridge).await;
@@ -232,9 +230,8 @@ pub(crate) async fn run_post_bridge_hooks(
         let mut hook_bridge = StreamHookBridge {
             sender: &sender,
             receiver: &mut bridge_state.receiver,
-            resolution_epoch: &bridge_state.resolution_epoch,
             sequence: &mut bridge_state.sequence,
-            active_invocation: Some(&bridge_state.active_invocation),
+            active_invocation: &bridge_state.active_invocation,
         };
         let res = run_post_bridge_tool_hooks(
             &runtime,

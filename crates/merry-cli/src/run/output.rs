@@ -7,11 +7,14 @@ use crate::{
 use human::{write_agent_loop_summary_to, write_human_progress_event};
 use jsonl::{write_agent_loop_result, write_public_runtime_event};
 use merry::AgentLoopConfig;
-use merry::coding::{AgentLoopResult, AgentRunMessage, CodingSessionHandle};
+use merry::coding::{AgentRunMessage, AgentTurnResult, CodingSessionHandle};
 use merry::events::{RuntimeEvent, SessionId, SessionUsage};
 use merry::providers::GenerationConfig;
+use std::time::Duration;
 use tokio::io::{AsyncWrite, AsyncWriteExt, BufWriter};
 use tokio_util::sync::CancellationToken;
+
+const HEADLESS_CANCEL_GRACE: Duration = Duration::from_secs(5);
 
 mod human;
 
@@ -98,7 +101,7 @@ impl RunOutput {
     pub(super) async fn write_result<W>(
         &self,
         session_id: &SessionId,
-        result: &AgentLoopResult,
+        result: &AgentTurnResult,
         usage: Option<&SessionUsage>,
         writer: &mut W,
     ) -> Result<(), CliError>
@@ -126,7 +129,7 @@ where
     W: AsyncWrite + Unpin,
 {
     let mut writer = BufWriter::new(writer);
-    let mut stream = match session.run_agent_loop_stream(task, generation, config) {
+    let mut stream = match session.start_turn(task, generation, config) {
         Ok(stream) => stream,
         Err(error) => {
             return SettledRun {
@@ -139,7 +142,7 @@ where
         let next = tokio::select! {
             biased;
             () = cancellation.cancelled() => {
-                stream.cancel_and_wait().await;
+                stream.cancel_and_wait_with_grace(HEADLESS_CANCEL_GRACE).await;
                 break;
             }
             message = stream.next_message() => message,
@@ -147,7 +150,9 @@ where
         let event = match next {
             Ok(Some(AgentRunMessage::Event(event))) => event,
             Ok(Some(AgentRunMessage::ToolInvocations { batch })) => {
-                stream.cancel_and_wait().await;
+                stream
+                    .cancel_and_wait_with_grace(HEADLESS_CANCEL_GRACE)
+                    .await;
                 return SettledRun {
                     runtime_result: Err(unexpected(format!(
                         "CLI received {} host tool invocations, but this path requires runtime-owned tools",
@@ -157,7 +162,9 @@ where
                 };
             }
             Ok(Some(_)) => {
-                stream.cancel_and_wait().await;
+                stream
+                    .cancel_and_wait_with_grace(HEADLESS_CANCEL_GRACE)
+                    .await;
                 return SettledRun {
                     runtime_result: Err(unexpected(
                         "runtime emitted an unsupported agent run message",
@@ -167,7 +174,9 @@ where
             }
             Ok(None) => break,
             Err(error) => {
-                stream.cancel_and_wait().await;
+                stream
+                    .cancel_and_wait_with_grace(HEADLESS_CANCEL_GRACE)
+                    .await;
                 return SettledRun {
                     runtime_result: Err(unexpected(error)),
                     presentation_result: Ok(()),
@@ -175,7 +184,9 @@ where
             }
         };
         if let Err(error) = output.write_event(&event, &mut writer).await {
-            stream.cancel_and_wait().await;
+            stream
+                .cancel_and_wait_with_grace(HEADLESS_CANCEL_GRACE)
+                .await;
             return SettledRun {
                 runtime_result: Ok(RunExitStatus::Incomplete),
                 presentation_result: Err(error),

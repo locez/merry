@@ -52,7 +52,10 @@ pub(super) fn reserve_queued_starts_locked(
     let queued_ids = state
         .agents
         .values()
-        .filter(|agent| agent.status == SubagentStatusLabel::Queued)
+        .filter(|agent| {
+            agent.status == SubagentStatusLabel::Queued
+                && matches!(agent.run_state, super::manager::ChildRunState::PendingStart)
+        })
         .map(|agent| agent.agent_id.clone())
         .collect::<Vec<_>>();
     let mut starts = Vec::new();
@@ -270,7 +273,7 @@ pub(super) fn fallback_summary(status: SubagentStatusLabel, task: &SubagentTaskS
 
 pub(super) fn apply_built_task_overrides(
     mut task: SubagentTaskSpec,
-    built: &super::BuiltChildRuntime,
+    built: &super::BuiltChildAgent,
     fallback_timeout_secs: Option<u64>,
     fallback_max_total_tokens: Option<u64>,
 ) -> SubagentTaskSpec {

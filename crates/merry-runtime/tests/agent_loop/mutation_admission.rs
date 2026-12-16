@@ -34,14 +34,14 @@ async fn agent_loop_rejects_concurrent_pending_consumption_during_tool_execution
     );
     let loop_runtime = runtime.clone();
     let loop_handle = tokio::spawn(async move {
-        loop_runtime
-            .run_agent_loop(
-                StepInput::user_text("Search notes.").expect("valid step input"),
-                StepContext::new(CancellationToken::new()),
-                AgentLoopConfig::default(),
-            )
-            .await
-            .expect("agent loop should complete")
+        crate::support::runtime::run_turn(
+            &loop_runtime,
+            StepInput::user_text("Search notes.").expect("valid step input"),
+            StepContext::new(CancellationToken::new()),
+            AgentLoopConfig::default(),
+        )
+        .await
+        .expect("agent loop should complete")
     });
 
     started_rx
@@ -96,14 +96,14 @@ async fn agent_loop_running_step_rejects_concurrent_context_summary_write() {
         .expect("runtime should build");
     let loop_runtime = runtime.clone();
     let loop_handle = tokio::spawn(async move {
-        loop_runtime
-            .run_agent_loop(
-                StepInput::user_text("Block inside provider.").expect("valid step input"),
-                StepContext::new(CancellationToken::new()),
-                AgentLoopConfig::default(),
-            )
-            .await
-            .expect("agent loop should complete after provider release")
+        crate::support::runtime::run_turn(
+            &loop_runtime,
+            StepInput::user_text("Block inside provider.").expect("valid step input"),
+            StepContext::new(CancellationToken::new()),
+            AgentLoopConfig::default(),
+        )
+        .await
+        .expect("agent loop should complete after provider release")
     });
 
     started_rx
@@ -156,14 +156,14 @@ async fn agent_loop_tool_execution_rejects_concurrent_context_entry_write() {
     let runtime = runtime_with_tool("agent-loop-context-tool-admission", provider, executor);
     let loop_runtime = runtime.clone();
     let loop_handle = tokio::spawn(async move {
-        loop_runtime
-            .run_agent_loop(
-                StepInput::user_text("Search notes.").expect("valid step input"),
-                StepContext::new(CancellationToken::new()),
-                AgentLoopConfig::default(),
-            )
-            .await
-            .expect("agent loop should complete after tool release")
+        crate::support::runtime::run_turn(
+            &loop_runtime,
+            StepInput::user_text("Search notes.").expect("valid step input"),
+            StepContext::new(CancellationToken::new()),
+            AgentLoopConfig::default(),
+        )
+        .await
+        .expect("agent loop should complete after tool release")
     });
 
     started_rx

@@ -32,7 +32,7 @@ pub(super) use input::project_local_effect;
 pub(crate) use input::{
     apply_clipboard_image_completion, handle_key_action, handle_key_event, handle_paste_event,
 };
-use merry::coding::{InteractiveError, InteractiveRunMessage};
+use merry::coding::{AgentRunMessage, RuntimeAgentError};
 pub(crate) use pointer::handle_mouse_input;
 use ratatui::layout::{Rect, Size};
 pub(crate) use scroll::{
@@ -117,11 +117,11 @@ pub(crate) enum ControllerExit {
 }
 
 pub(super) struct CompactionCompletion {
-    result: Result<Option<merry::CompactionOutcome>, InteractiveError>,
+    result: Result<Option<merry::CompactionOutcome>, RuntimeAgentError>,
 }
 
 impl CompactionCompletion {
-    pub(super) fn new(result: Result<Option<merry::CompactionOutcome>, InteractiveError>) -> Self {
+    pub(super) fn new(result: Result<Option<merry::CompactionOutcome>, RuntimeAgentError>) -> Self {
         Self { result }
     }
 
@@ -135,7 +135,7 @@ impl CompactionCompletion {
                     body: "Conversation history is already within the retained tail.".to_owned(),
                 });
             }
-            Err(InteractiveError::CompactRequiresIdle) => {
+            Err(RuntimeAgentError::RequiresIdle) => {
                 state.follow_latest();
                 state.push_timeline_item(crate::tui::state::TimelineItem::LocalCommand {
                     title: "Compaction unavailable".to_owned(),
@@ -675,7 +675,7 @@ pub(crate) async fn run_controller(
                         break;
                     };
                     match message {
-                        InteractiveRunMessage::Event(event) => {
+                        AgentRunMessage::Event(event) => {
                             let was_active = state.is_active_run();
                             let stream_progress = matches!(event,
                                 merry::events::RuntimeEvent::AssistantMessageDelta { .. }
@@ -712,7 +712,7 @@ pub(crate) async fn run_controller(
                                 render_once(terminal, &mut state)?;
                             }
                         }
-                        InteractiveRunMessage::ToolInvocations { batch } => {
+                        AgentRunMessage::ToolInvocations { batch } => {
                             return Err(unexpected(format!(
                                 "Rust TUI received {} host tool invocations, but its coding profile requires runtime-owned tools",
                                 batch.calls().len()

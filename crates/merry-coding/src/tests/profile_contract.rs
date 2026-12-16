@@ -583,14 +583,14 @@ async fn web_fetch_session_domain_grant_can_be_inspected_and_revoked_live() {
     let runtime = coding.runtime();
 
     // 1. First turn prompts host, approves docs.rs for session, and records grant.
-    let turn1 = runtime
-        .run_agent_loop(
-            StepInput::user_text("Fetch docs 1").expect("input"),
-            StepContext::default(),
-            AgentLoopConfig::new(4).expect("loop config"),
-        )
-        .await
-        .expect("turn 1 finishes");
+    let turn1 = super::run_turn(
+        runtime,
+        StepInput::user_text("Fetch docs 1").expect("input"),
+        StepContext::default(),
+        AgentLoopConfig::new(4).expect("loop config"),
+    )
+    .await
+    .expect("turn 1 finishes");
     assert_eq!(turn1.status(), &AgentLoopStatus::Completed);
     assert_eq!(prompt_count.load(Ordering::SeqCst), 1);
 
@@ -609,14 +609,14 @@ async fn web_fetch_session_domain_grant_can_be_inspected_and_revoked_live() {
     let grant_id = domain_grant.id();
 
     // 2. Second turn reuses the session grant without prompting again.
-    let turn2 = runtime
-        .run_agent_loop(
-            StepInput::user_text("Fetch docs 2").expect("input"),
-            StepContext::default(),
-            AgentLoopConfig::new(4).expect("loop config"),
-        )
-        .await
-        .expect("turn 2 finishes");
+    let turn2 = super::run_turn(
+        runtime,
+        StepInput::user_text("Fetch docs 2").expect("input"),
+        StepContext::default(),
+        AgentLoopConfig::new(4).expect("loop config"),
+    )
+    .await
+    .expect("turn 2 finishes");
     assert_eq!(turn2.status(), &AgentLoopStatus::Completed);
     assert_eq!(
         prompt_count.load(Ordering::SeqCst),
@@ -632,14 +632,14 @@ async fn web_fetch_session_domain_grant_can_be_inspected_and_revoked_live() {
     );
     assert!(!runtime.active_permission_grants().has_elevated_network());
 
-    let turn3 = runtime
-        .run_agent_loop(
-            StepInput::user_text("Fetch docs 3").expect("input"),
-            StepContext::default(),
-            AgentLoopConfig::new(4).expect("loop config"),
-        )
-        .await
-        .expect("turn 3 finishes");
+    let turn3 = super::run_turn(
+        runtime,
+        StepInput::user_text("Fetch docs 3").expect("input"),
+        StepContext::default(),
+        AgentLoopConfig::new(4).expect("loop config"),
+    )
+    .await
+    .expect("turn 3 finishes");
     assert_eq!(turn3.status(), &AgentLoopStatus::Completed);
     assert_eq!(
         prompt_count.load(Ordering::SeqCst),

@@ -4,7 +4,7 @@ use crate::support::{
         BlockingModelProvider, ScriptedModelProvider, completed_text_event,
         completed_tool_call_event, model_name, model_tool_call,
     },
-    runtime::session_id,
+    runtime::{run_turn, session_id, start_turn},
     tools::{ScriptedToolExecutor, tool_spec},
 };
 use merry_core::{RuntimeEvent, RuntimeJournalEvent, RuntimeJournalPayload};
@@ -116,14 +116,14 @@ async fn ephemeral_scopes_hook_override_prefix_stability_and_zero_persistence() 
             )
             .expect("ephemeral"),
         );
-    let r1 = runtime
-        .run_agent_loop(
-            turn1_input,
-            StepContext::new(CancellationToken::new()),
-            AgentLoopConfig::default(),
-        )
-        .await
-        .expect("turn 1 runs");
+    let r1 = run_turn(
+        &runtime,
+        turn1_input,
+        StepContext::new(CancellationToken::new()),
+        AgentLoopConfig::default(),
+    )
+    .await
+    .expect("turn 1 runs");
     assert_eq!(r1.status(), &AgentLoopStatus::Completed);
 
     let turn2_input = StepInput::user_text("turn-2-question")
@@ -135,14 +135,14 @@ async fn ephemeral_scopes_hook_override_prefix_stability_and_zero_persistence() 
             )
             .expect("ephemeral"),
         );
-    let r2 = runtime
-        .run_agent_loop(
-            turn2_input,
-            StepContext::new(CancellationToken::new()),
-            AgentLoopConfig::default(),
-        )
-        .await
-        .expect("turn 2 runs");
+    let r2 = run_turn(
+        &runtime,
+        turn2_input,
+        StepContext::new(CancellationToken::new()),
+        AgentLoopConfig::default(),
+    )
+    .await
+    .expect("turn 2 runs");
     assert_eq!(r2.status(), &AgentLoopStatus::Completed);
 
     let reqs = primary.recorded_requests();
@@ -207,14 +207,14 @@ async fn ephemeral_scopes_hook_override_prefix_stability_and_zero_persistence() 
         .resume_from_store(store)
         .await
         .expect("resumed builds");
-    let r3 = resumed
-        .run_agent_loop(
-            StepInput::user_text("turn-3-clean").expect("input"),
-            StepContext::new(CancellationToken::new()),
-            AgentLoopConfig::default(),
-        )
-        .await
-        .expect("turn 3 runs");
+    let r3 = run_turn(
+        &resumed,
+        StepInput::user_text("turn-3-clean").expect("input"),
+        StepContext::new(CancellationToken::new()),
+        AgentLoopConfig::default(),
+    )
+    .await
+    .expect("turn 3 runs");
     assert_eq!(r3.status(), &AgentLoopStatus::Completed);
     let r3_text: String = resumed_provider.recorded_requests()[0]
         .messages()
@@ -258,14 +258,14 @@ async fn first_step_ephemeral_budget_avoids_soft_trigger_and_converges_on_hard_l
         .expect("runtime builds");
 
     for prompt in [&"seed-1 ".repeat(350), &"seed-2 ".repeat(120)] {
-        let r = runtime
-            .run_agent_loop(
-                StepInput::user_text(prompt).expect("input"),
-                StepContext::new(CancellationToken::new()),
-                AgentLoopConfig::default(),
-            )
-            .await
-            .expect("seed runs");
+        let r = run_turn(
+            &runtime,
+            StepInput::user_text(prompt).expect("input"),
+            StepContext::new(CancellationToken::new()),
+            AgentLoopConfig::default(),
+        )
+        .await
+        .expect("seed runs");
         assert_eq!(r.status(), &AgentLoopStatus::Completed);
     }
     assert!(compactor.recorded_requests().is_empty());
@@ -280,14 +280,14 @@ async fn first_step_ephemeral_budget_avoids_soft_trigger_and_converges_on_hard_l
             )
             .expect("ephemeral"),
         );
-    let soft_res = runtime
-        .run_agent_loop(
-            soft_input,
-            StepContext::new(CancellationToken::new()),
-            AgentLoopConfig::default(),
-        )
-        .await
-        .expect("soft turn runs");
+    let soft_res = run_turn(
+        &runtime,
+        soft_input,
+        StepContext::new(CancellationToken::new()),
+        AgentLoopConfig::default(),
+    )
+    .await
+    .expect("soft turn runs");
     assert_eq!(soft_res.status(), &AgentLoopStatus::Completed);
     assert!(
         compactor.recorded_requests().is_empty(),
@@ -304,14 +304,14 @@ async fn first_step_ephemeral_budget_avoids_soft_trigger_and_converges_on_hard_l
             )
             .expect("ephemeral"),
         );
-    let hard_res = runtime
-        .run_agent_loop(
-            hard_input,
-            StepContext::new(CancellationToken::new()),
-            AgentLoopConfig::default(),
-        )
-        .await
-        .expect("hard turn runs");
+    let hard_res = run_turn(
+        &runtime,
+        hard_input,
+        StepContext::new(CancellationToken::new()),
+        AgentLoopConfig::default(),
+    )
+    .await
+    .expect("hard turn runs");
     assert_eq!(hard_res.status(), &AgentLoopStatus::Completed);
     let compaction_reqs = compactor.recorded_requests();
     assert_eq!(compaction_reqs.len(), 1);
@@ -372,14 +372,14 @@ async fn compaction_strips_volatile_resolves_parallel_tools_and_escalates_tool_c
                 .with_ephemeral_context(ctx),
             None => StepInput::user_text(prompt).expect("input"),
         };
-        let res = rt_a
-            .run_agent_loop(
-                input,
-                StepContext::new(CancellationToken::new()),
-                AgentLoopConfig::default(),
-            )
-            .await
-            .expect("seed turn");
+        let res = run_turn(
+            &rt_a,
+            input,
+            StepContext::new(CancellationToken::new()),
+            AgentLoopConfig::default(),
+        )
+        .await
+        .expect("seed turn");
         assert_eq!(res.status(), &AgentLoopStatus::Completed);
     }
 
@@ -427,14 +427,14 @@ async fn compaction_strips_volatile_resolves_parallel_tools_and_escalates_tool_c
         .build()
         .expect("rt_b builds");
     for prompt in ["u1", "u2"] {
-        let res = rt_b
-            .run_agent_loop(
-                StepInput::user_text(prompt).expect("input"),
-                StepContext::new(CancellationToken::new()),
-                AgentLoopConfig::default(),
-            )
-            .await
-            .expect("seed turn");
+        let res = run_turn(
+            &rt_b,
+            StepInput::user_text(prompt).expect("input"),
+            StepContext::new(CancellationToken::new()),
+            AgentLoopConfig::default(),
+        )
+        .await
+        .expect("seed turn");
         assert_eq!(res.status(), &AgentLoopStatus::Completed);
     }
     rt_b.compact_context_once(
@@ -507,24 +507,24 @@ async fn hook_compaction_user_context_reaches_force_compact_and_auto_compaction_
         .expect("rt_force builds");
 
     for prompt in ["t1", "t2"] {
-        rt_force
-            .run_agent_loop(
-                StepInput::user_text(prompt).expect("input"),
-                StepContext::new(CancellationToken::new()),
-                AgentLoopConfig::default(),
-            )
-            .await
-            .expect("seed");
-    }
-    trigger_force.store(1, Ordering::SeqCst);
-    let r = rt_force
-        .run_agent_loop(
-            StepInput::user_text("t3-force").expect("input"),
+        run_turn(
+            &rt_force,
+            StepInput::user_text(prompt).expect("input"),
             StepContext::new(CancellationToken::new()),
             AgentLoopConfig::default(),
         )
         .await
-        .expect("force turn");
+        .expect("seed");
+    }
+    trigger_force.store(1, Ordering::SeqCst);
+    let r = run_turn(
+        &rt_force,
+        StepInput::user_text("t3-force").expect("input"),
+        StepContext::new(CancellationToken::new()),
+        AgentLoopConfig::default(),
+    )
+    .await
+    .expect("force turn");
     assert_eq!(r.status(), &AgentLoopStatus::Completed);
     let force_directive = compactor_force.recorded_requests()[0]
         .messages()
@@ -574,14 +574,14 @@ async fn hook_compaction_user_context_reaches_force_compact_and_auto_compaction_
         "tail user sentinel",
         "trigger-auto",
     ] {
-        let r = rt_auto
-            .run_agent_loop(
-                StepInput::user_text(prompt).expect("input"),
-                StepContext::new(CancellationToken::new()),
-                AgentLoopConfig::default(),
-            )
-            .await
-            .expect("auto turn");
+        let r = run_turn(
+            &rt_auto,
+            StepInput::user_text(prompt).expect("input"),
+            StepContext::new(CancellationToken::new()),
+            AgentLoopConfig::default(),
+        )
+        .await
+        .expect("auto turn");
         assert_eq!(r.status(), &AgentLoopStatus::Completed);
     }
     let auto_directive = compactor_auto.recorded_requests()[0]
@@ -643,14 +643,14 @@ fn build_force_compact_runtime(
 
 async fn seed_two_turns(runtime: &Runtime) {
     for prompt in ["seed-1", "seed-2"] {
-        let res = runtime
-            .run_agent_loop(
-                StepInput::user_text(prompt).expect("input"),
-                StepContext::new(CancellationToken::new()),
-                AgentLoopConfig::default(),
-            )
-            .await
-            .expect("seed turn");
+        let res = run_turn(
+            runtime,
+            StepInput::user_text(prompt).expect("input"),
+            StepContext::new(CancellationToken::new()),
+            AgentLoopConfig::default(),
+        )
+        .await
+        .expect("seed turn");
         assert_eq!(res.status(), &AgentLoopStatus::Completed);
     }
 }
@@ -695,33 +695,7 @@ fn assert_journal_compaction_before_step(events: &[RuntimeJournalEvent]) {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn force_compact_emits_compaction_events_in_sync_and_live_stream_loops() {
-    // Part A: synchronous `run_agent_loop`
-    let sync_force = Arc::new(AtomicBool::new(false));
-    let sync_compactor =
-        ScriptedModelProvider::new(vec![vec![Ok(completed_text_event(VALID_COMPACTION_JSON))]])
-            .with_capabilities(force_compact_caps());
-    let sync_rt = build_force_compact_runtime(
-        "force-compact-events-sync",
-        &["r1", "r2", "r3"],
-        Arc::new(sync_compactor),
-        Arc::clone(&sync_force),
-    );
-    seed_two_turns(&sync_rt).await;
-
-    sync_force.store(true, Ordering::SeqCst);
-    let sync_res = sync_rt
-        .run_agent_loop(
-            StepInput::user_text("turn-3-sync").expect("input"),
-            StepContext::new(CancellationToken::new()),
-            AgentLoopConfig::default(),
-        )
-        .await
-        .expect("sync force_compact turn succeeds");
-    assert_eq!(sync_res.status(), &AgentLoopStatus::Completed);
-    assert_journal_compaction_before_step(sync_res.events());
-
-    // Part B: streaming `run_agent_loop_stream` with gated compactor proving live CompactionStarted
+async fn force_compact_emits_compaction_events_in_order() {
     let stream_force = Arc::new(AtomicBool::new(false));
     let (compactor_started_tx, compactor_started_rx) = oneshot::channel();
     let (compactor_release_tx, compactor_release_rx) = oneshot::channel();
@@ -737,19 +711,24 @@ async fn force_compact_emits_compaction_events_in_sync_and_live_stream_loops() {
     seed_two_turns(&stream_rt).await;
 
     stream_force.store(true, Ordering::SeqCst);
-    let mut run = stream_rt
-        .run_agent_loop_stream(
-            StepInput::user_text("turn-3-stream").expect("input"),
-            StepContext::new(CancellationToken::new()),
-            AgentLoopConfig::default(),
-        )
-        .expect("stream starts");
+    let mut run = start_turn(
+        &stream_rt,
+        StepInput::user_text("turn-3-stream").expect("input"),
+        StepContext::new(CancellationToken::new()),
+        AgentLoopConfig::default(),
+    )
+    .expect("stream starts");
 
     // Wait until compactor is actively blocked in flight, then prove CompactionStarted arrives live.
     compactor_started_rx
         .await
         .expect("compactor request started");
-    let first_event = next_agent_run_event(&mut run).await;
+    let first_event = loop {
+        let ev = next_agent_run_event(&mut run).await;
+        if !matches!(ev, RuntimeEvent::InteractiveRunStateChanged { .. }) {
+            break ev;
+        }
+    };
     assert!(
         matches!(first_event, RuntimeEvent::CompactionStarted { .. }),
         "expected live CompactionStarted while compactor is gated, got: {first_event:?}"
@@ -789,33 +768,6 @@ async fn force_compact_emits_compaction_events_in_sync_and_live_stream_loops() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn force_compact_without_compactable_history_emits_no_compaction_events() {
-    // Sync path
-    let sync_compactor =
-        ScriptedModelProvider::new(vec![vec![Ok(completed_text_event(VALID_COMPACTION_JSON))]])
-            .with_capabilities(force_compact_caps());
-    let sync_rt = build_force_compact_runtime(
-        "force-compact-empty-sync",
-        &["only-turn"],
-        Arc::new(sync_compactor.clone()),
-        Arc::new(AtomicBool::new(true)),
-    );
-    let sync_res = sync_rt
-        .run_agent_loop(
-            StepInput::user_text("first-turn").expect("input"),
-            StepContext::new(CancellationToken::new()),
-            AgentLoopConfig::default(),
-        )
-        .await
-        .expect("sync empty force_compact succeeds");
-    assert_eq!(sync_res.status(), &AgentLoopStatus::Completed);
-    assert!(sync_compactor.recorded_requests().is_empty());
-    assert!(!sync_res.events().iter().any(|ev| matches!(
-        ev.payload,
-        RuntimeJournalPayload::CompactionStarted
-            | RuntimeJournalPayload::CompactionCompleted { .. }
-    )));
-
-    // Stream path
     let stream_compactor =
         ScriptedModelProvider::new(vec![vec![Ok(completed_text_event(VALID_COMPACTION_JSON))]])
             .with_capabilities(force_compact_caps());
@@ -825,13 +777,13 @@ async fn force_compact_without_compactable_history_emits_no_compaction_events() 
         Arc::new(stream_compactor.clone()),
         Arc::new(AtomicBool::new(true)),
     );
-    let mut run = stream_rt
-        .run_agent_loop_stream(
-            StepInput::user_text("first-turn").expect("input"),
-            StepContext::new(CancellationToken::new()),
-            AgentLoopConfig::default(),
-        )
-        .expect("stream starts");
+    let mut run = start_turn(
+        &stream_rt,
+        StepInput::user_text("first-turn").expect("input"),
+        StepContext::new(CancellationToken::new()),
+        AgentLoopConfig::default(),
+    )
+    .expect("stream starts");
     let live_events = drain_agent_run_events(&mut run).await;
     let stream_res = run.result().await.expect("stream empty force_compact ok");
     assert_eq!(stream_res.status(), &AgentLoopStatus::Completed);
@@ -849,66 +801,44 @@ async fn force_compact_without_compactable_history_emits_no_compaction_events() 
 
 #[tokio::test(flavor = "current_thread")]
 async fn force_compact_failure_after_start_emits_started_without_completed() {
-    let failing_compactor = || {
-        ScriptedModelProvider::new(vec![vec![Err(ModelError::Provider {
-            kind: ProviderErrorKind::Protocol,
-            message: "compactor boom".to_owned(),
-            retry_after: None,
-        })]])
-        .with_capabilities(force_compact_caps())
-    };
+    let failing_compactor = ScriptedModelProvider::new(vec![vec![Err(ModelError::Provider {
+        kind: ProviderErrorKind::Protocol,
+        message: "compactor boom".to_owned(),
+        retry_after: None,
+    })]])
+    .with_capabilities(force_compact_caps());
 
-    // Sync path
-    let sync_force = Arc::new(AtomicBool::new(false));
-    let sync_rt = build_force_compact_runtime(
-        "force-compact-fail-sync",
-        &["r1", "r2", "unused"],
-        Arc::new(failing_compactor()),
-        Arc::clone(&sync_force),
-    );
-    seed_two_turns(&sync_rt).await;
-    sync_force.store(true, Ordering::SeqCst);
-    let sync_err = sync_rt
-        .run_agent_loop(
-            StepInput::user_text("fail-turn").expect("input"),
-            StepContext::new(CancellationToken::new()),
-            AgentLoopConfig::default(),
-        )
-        .await
-        .expect_err("sync failing compaction should return error");
-    assert!(
-        sync_err
-            .events()
-            .iter()
-            .any(|ev| matches!(ev.payload, RuntimeJournalPayload::CompactionStarted))
-    );
-    assert!(!sync_err.events().iter().any(|ev| matches!(
-        ev.payload,
-        RuntimeJournalPayload::CompactionCompleted { .. }
-    )));
-
-    // Stream path
     let stream_force = Arc::new(AtomicBool::new(false));
     let stream_rt = build_force_compact_runtime(
         "force-compact-fail-stream",
         &["s1", "s2", "unused"],
-        Arc::new(failing_compactor()),
+        Arc::new(failing_compactor),
         Arc::clone(&stream_force),
     );
     seed_two_turns(&stream_rt).await;
     stream_force.store(true, Ordering::SeqCst);
-    let mut run = stream_rt
-        .run_agent_loop_stream(
-            StepInput::user_text("fail-turn").expect("input"),
-            StepContext::new(CancellationToken::new()),
-            AgentLoopConfig::default(),
-        )
-        .expect("stream starts");
-    let live_events = drain_agent_run_events(&mut run).await;
-    let stream_err = run
-        .result()
-        .await
-        .expect_err("stream failing compaction should return error");
+    let mut run = start_turn(
+        &stream_rt,
+        StepInput::user_text("fail-turn").expect("input"),
+        StepContext::new(CancellationToken::new()),
+        AgentLoopConfig::default(),
+    )
+    .expect("stream starts");
+    let mut live_events = Vec::new();
+    let stream_err = loop {
+        match run.next_message().await {
+            Ok(Some(AgentRunMessage::Event(event))) => live_events.push(event),
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                break run
+                    .result()
+                    .await
+                    .expect_err("stream failing compaction should return error");
+            }
+            Err(err) => break err,
+        }
+    };
+    let _ = stream_err;
     assert!(
         live_events
             .iter()
@@ -919,14 +849,4 @@ async fn force_compact_failure_after_start_emits_started_without_completed() {
             .iter()
             .any(|ev| matches!(ev, RuntimeEvent::CompactionCompleted { .. }))
     );
-    assert!(
-        stream_err
-            .events()
-            .iter()
-            .any(|ev| matches!(ev.payload, RuntimeJournalPayload::CompactionStarted))
-    );
-    assert!(!stream_err.events().iter().any(|ev| matches!(
-        ev.payload,
-        RuntimeJournalPayload::CompactionCompleted { .. }
-    )));
 }

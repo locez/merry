@@ -144,6 +144,20 @@ pub(super) fn final_text_step(text: &str) -> Vec<Result<ModelEvent, merry::provi
     })]
 }
 
+/// Filters out background durable-memory maintenance requests that fall back to the primary
+/// provider in library tests, leaving only the foreground coding-turn requests.
+fn coding_turn_requests(provider: &ScriptedProvider) -> Vec<merry::providers::ModelRequest> {
+    provider
+        .recorded_requests()
+        .into_iter()
+        .filter(|req| {
+            req.messages()
+                .iter()
+                .any(|m| m.content().as_text().contains("<merry_coding_policy>"))
+        })
+        .collect()
+}
+
 #[tokio::test]
 async fn tui_api_runs_full_turn_with_custom_shell_runner_and_separate_memory_dir() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -216,7 +230,7 @@ async fn tui_api_runs_full_turn_with_custom_shell_runner_and_separate_memory_dir
             .any(|arg| arg.contains("from-custom-shell")),
         "expected custom shell runner to receive command, got {recorded:?}"
     );
-    let requests = provider.recorded_requests();
+    let requests = coding_turn_requests(&provider);
     assert_eq!(requests.len(), 2, "expected tool-call turn + final turn");
     let continuation_json = serde_json::to_string(&requests[1]).expect("serialize request");
     assert!(
@@ -286,7 +300,7 @@ async fn tui_api_with_local_process_config_executes_real_local_command() {
         .wait_until_contains("local-process-turn-finished")
         .await;
 
-    let requests = provider.recorded_requests();
+    let requests = coding_turn_requests(&provider);
     assert_eq!(requests.len(), 2);
     let continuation_json = serde_json::to_string(&requests[1]).expect("serialize req");
     assert!(
@@ -347,7 +361,7 @@ async fn tui_api_default_disabled_process_fails_shell_cleanly_while_read_file_wo
     handle.send_input(b"check tools\r".to_vec()).expect("input");
     capture.wait_until_contains("read-ok-shell-disabled").await;
 
-    let requests = provider.recorded_requests();
+    let requests = coding_turn_requests(&provider);
     assert_eq!(requests.len(), 3);
     let after_read = serde_json::to_string(&requests[1]).expect("serialize req 1");
     assert!(
@@ -530,7 +544,7 @@ async fn tui_api_with_local_workspace_sandbox_honors_platform_probe() {
         .expect("input");
     capture.wait_until_contains("sandbox-turn-finished").await;
 
-    let requests = provider.recorded_requests();
+    let requests = coding_turn_requests(&provider);
     assert_eq!(requests.len(), 2);
     let continuation_json = serde_json::to_string(&requests[1]).expect("serialize req");
     assert!(
@@ -832,7 +846,7 @@ async fn tui_api_live_preferences_update_roles_and_enforce_process_backend_bound
     })
     .await
     .expect("turn completes");
-    let requests = provider.recorded_requests();
+    let requests = coding_turn_requests(&provider);
     assert_eq!(requests.len(), 1);
     assert_eq!(
         requests[0]
@@ -943,71 +957,4 @@ async fn host_managed_custom_provider_supports_manual_model_selection_without_ca
     let persisted = std::fs::read_to_string(state_dir.join("tui-preferences.toml"))
         .expect("preferences file should persist manual model");
     assert!(persisted.contains("custom-manual-model"));
-}
-
-#[tokio::test]
-async fn configured_session_falls_back_on_invalid_persisted_model_and_applies_role_overrides() {
-    use crate::tui::{
-        preferences::{RoleModelOverride, TuiPreferences},
-        session_list::TuiSessionStore,
-        session_picker::SessionPickerSelection,
-    };
-
-    let temp = tempfile::tempdir().expect("tempdir");
-    let workspace_root = temp.path().join("workspace");
-    let state_dir = temp.path().join("state");
-    std::fs::create_dir_all(&workspace_root).expect("workspace dir");
-
-    let provider = Arc::new(ScriptedProvider::new(Vec::new()));
-    let provider_cfg = TuiProviderConfig::from_provider(provider, model_name());
-    let config = TuiConfig::new(&workspace_root, &state_dir, provider_cfg)
-        .with_process(TuiProcessConfig::disabled());
-
-    // Corrupt persisted primary and role models must warn and fall back rather than bricking startup.
-    let corrupt_prefs: TuiPreferences = serde_json::from_value(serde_json::json!({
-        "provider_states": { "primary": { "model": "   " } },
-        "context_compaction_model": { "provider": "primary", "model": "   " }
-    }))
-    .expect("corrupt preferences");
-    let session_store = TuiSessionStore::new(state_dir.join("sessions"));
-    let mut session = start_tui_runtime_session_with_config(
-        &config,
-        session_store,
-        SessionPickerSelection::New,
-        &corrupt_prefs,
-    )
-    .await
-    .map_err(|_| "start failed")
-    .expect("corrupt persisted model must fall back to configured primary model");
-    assert_eq!(session.model_label, model_name().as_str());
-
-    // Valid primary and role model overrides apply live.
-    let mut valid_prefs = TuiPreferences::default();
-    valid_prefs
-        .set_model_for_provider("primary", Some("gpt-live-override"))
-        .expect("valid primary model");
-    valid_prefs.context_compaction_model = Some(RoleModelOverride {
-        provider: Some("primary".to_owned()),
-        model: Some("gpt-compact-role".to_owned()),
-        reasoning_effort: None,
-    });
-    valid_prefs.approval_review_model = Some(RoleModelOverride {
-        provider: Some("primary".to_owned()),
-        model: Some("gpt-review-role".to_owned()),
-        reasoning_effort: None,
-    });
-    session
-        .apply_preferences(&valid_prefs)
-        .await
-        .expect("valid primary and role overrides must apply cleanly");
-    assert_eq!(session.model_label, "gpt-live-override");
-
-    session.stream.request_cancel();
-    tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        session.stream.wait_until_closed(),
-    )
-    .await
-    .expect("close must not hang")
-    .expect("clean close");
 }

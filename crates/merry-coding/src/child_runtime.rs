@@ -15,14 +15,15 @@ use merry_core::{HostPathPolicy, SessionId, ToolName};
 use merry_llm::{GenerationConfig, ModelName, ModelProvider, ModelRetryPolicy, ReasoningEffort};
 use merry_process::{ProcessBackend, ProcessSessionRequest};
 use merry_runtime::{
-    BuiltChildRuntime, CatalogContextWindowHint, ChildRuntimeFactory, ChildRuntimeInput,
-    ChildWorkspaceScope, CompactionConfig, DurableMemory, FileSessionStore, HistoryRetention,
-    LiveAgentEnv, LivePermissionGovernance, LoadedSession, LocalWorkspaceProcessSandboxProfile,
-    PermissionActor, PermissionReviewRules, ProcessSessionPermissionView, ProjectRules,
-    PromptBlock, PromptProfile, RegisteredTool, Runtime, RuntimeBuilder, RuntimeError,
-    RuntimeHookHandler, RuntimeModelRole, SUBAGENT_HANDOFF_CONTEXT_ID, SkillCatalog,
-    SubagentActivityHub, SubagentConfig, SubagentManager, SubagentPersistencePolicy, ToolAdmission,
-    ToolRunner, WorkspaceReviewNotes, preload_context_files, render_subagent_handoff,
+    Agent, AgentConfig, BuiltChildAgent, CatalogContextWindowHint, ChildAgentFactory,
+    ChildAgentInput, ChildWorkspaceScope, CompactionConfig, DurableMemory, FileSessionStore,
+    HistoryRetention, LiveAgentEnv, LivePermissionGovernance, LoadedSession,
+    LocalWorkspaceProcessSandboxProfile, PermissionActor, PermissionReviewRules,
+    ProcessSessionPermissionView, ProjectRules, PromptBlock, PromptProfile, RegisteredTool,
+    Runtime, RuntimeBuilder, RuntimeError, RuntimeHookHandler, RuntimeModelRole,
+    SUBAGENT_HANDOFF_CONTEXT_ID, SkillCatalog, SubagentActivityHub, SubagentConfig,
+    SubagentManager, SubagentPersistencePolicy, ToolAdmission, ToolRunner, WorkspaceReviewNotes,
+    child_agent_config, preload_context_files, render_subagent_handoff,
     subagent_registered_tools_with_roles,
 };
 use merry_tools::{BrowserProcessLauncher, WorkspaceToolLimits};
@@ -108,7 +109,7 @@ pub(crate) struct ResolvedAgentSpec {
     pub(crate) activity_hub: Option<Arc<SubagentActivityHub>>,
     pub(crate) subagent_install: Option<ResolvedSubagentInstall>,
     pub(crate) host: Arc<CodingAssemblyHost>,
-    // Child execution metadata returned in `BuiltChildRuntime`:
+    // Child execution metadata returned in `BuiltChildAgent`:
     pub(crate) generation_config: Option<GenerationConfig>,
     pub(crate) max_model_turns: Option<u32>,
     pub(crate) timeout_secs: Option<u64>,
@@ -126,7 +127,7 @@ impl ResolvedAgentSpec {
     /// context windows.
     pub(crate) fn derive_child(
         parent_env: &LiveAgentEnv,
-        input: &ChildRuntimeInput,
+        input: &ChildAgentInput,
         host: Arc<CodingAssemblyHost>,
     ) -> Result<Self, RuntimeError> {
         let depth = parent_env.depth.saturating_add(1);
@@ -501,7 +502,7 @@ pub(crate) fn assemble_coding_runtime(
 
         if let Some(install) = spec.subagent_install {
             let role_summaries = host_for_children.role_catalog.enabled_role_summaries();
-            let child_factory: Arc<dyn ChildRuntimeFactory> = Arc::new(CodingChildRuntimeFactory {
+            let child_factory: Arc<dyn ChildAgentFactory> = Arc::new(CodingChildAgentFactory {
                 host: Arc::clone(&host_for_children),
             });
             let manager = SubagentManager::runtime_controlled_at_depth(
@@ -535,30 +536,42 @@ pub(crate) fn assemble_coding_runtime(
     Ok((builder, profile))
 }
 
-/// Fractal coding child runtime factory backed by [`ResolvedAgentSpec::derive_child`]
-/// and [`assemble_coding_runtime`].
+/// Step 2 (Unique Agent Assembly Path): builds a unified [`merry_runtime::Agent`]
+/// and [`CodingAgentProfile`] identically for `depth = 0`, `1`, `2`, ...
+pub(crate) fn assemble_coding_agent(
+    spec: ResolvedAgentSpec,
+    agent_config: AgentConfig,
+) -> Result<(Agent, CodingAgentProfile), CodingRuntimeBuildError> {
+    let (builder, profile) = assemble_coding_runtime(spec)?;
+    let runtime = builder
+        .build()
+        .map_err(|source| CodingRuntimeBuildError::RuntimeBuild { source })?;
+    Ok((Agent::new(runtime, agent_config), profile))
+}
+
+/// Fractal coding child agent factory backed by [`ResolvedAgentSpec::derive_child`]
+/// and [`assemble_coding_agent`].
 #[derive(Clone)]
-pub(crate) struct CodingChildRuntimeFactory {
+pub(crate) struct CodingChildAgentFactory {
     pub(crate) host: Arc<CodingAssemblyHost>,
 }
 
-impl ChildRuntimeFactory for CodingChildRuntimeFactory {
-    fn build_child(&self, input: ChildRuntimeInput) -> Result<Runtime, RuntimeError> {
+impl ChildAgentFactory for CodingChildAgentFactory {
+    fn build_child(&self, input: ChildAgentInput) -> Result<Agent, RuntimeError> {
         self.build_child_with_overrides(input)
-            .map(|built| built.runtime)
+            .map(|built| built.agent)
     }
 
     fn build_child_with_overrides(
         &self,
-        input: ChildRuntimeInput,
-    ) -> Result<BuiltChildRuntime, RuntimeError> {
+        input: ChildAgentInput,
+    ) -> Result<BuiltChildAgent, RuntimeError> {
         let parent_env =
             input
                 .live_env
                 .as_ref()
                 .ok_or_else(|| RuntimeError::ChildRuntimeBuild {
-                    message: "coding child runtime requires live parent agent environment"
-                        .to_owned(),
+                    message: "coding child agent requires live parent agent environment".to_owned(),
                 })?;
         let spec = ResolvedAgentSpec::derive_child(parent_env, &input, Arc::clone(&self.host))?;
         let generation_config = spec.generation_config.clone();
@@ -568,13 +581,14 @@ impl ChildRuntimeFactory for CodingChildRuntimeFactory {
         let resolved_role = spec.resolved_role.clone();
         let inherits_parent_primary_model = spec.inherits_parent_primary_model;
         let pinned_reasoning_effort = spec.pinned_reasoning_effort.clone();
-        let (builder, _profile) =
-            assemble_coding_runtime(spec).map_err(|source| RuntimeError::ChildRuntimeBuild {
-                message: source.to_string(),
+        let (agent, _profile) =
+            assemble_coding_agent(spec, child_agent_config()).map_err(|source| {
+                RuntimeError::ChildRuntimeBuild {
+                    message: source.to_string(),
+                }
             })?;
-        let runtime = builder.build()?;
-        Ok(BuiltChildRuntime {
-            runtime,
+        Ok(BuiltChildAgent {
+            agent,
             generation_config,
             max_model_turns,
             timeout_secs,

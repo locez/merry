@@ -1,8 +1,7 @@
 //! Turn request, budget, result, error, and interrupt contracts for [`crate::Agent`].
 
-use crate::{
-    AgentLoopConfigError, AgentLoopStatus, FinalOutput, RuntimeError, StepContext, StepInput,
-};
+use super::{AgentLoopConfigError, AgentLoopStatus};
+use crate::{FinalOutput, PlanError, RuntimeError, StepContext, StepInput};
 use merry_core::{RuntimeJournalEvent, SessionId, SessionUsage};
 use std::{fmt, time::Duration};
 use thiserror::Error;
@@ -275,6 +274,12 @@ pub enum AgentError {
     Config {
         #[from]
         source: AgentLoopConfigError,
+    },
+    /// Plan control operation failed.
+    #[error("plan control failed: {source}")]
+    Plan {
+        #[from]
+        source: PlanError,
     },
     /// Underlying runtime error.
     #[error("runtime error: {source}")]

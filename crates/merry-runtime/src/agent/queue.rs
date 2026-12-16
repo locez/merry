@@ -332,3 +332,258 @@ pub(crate) fn step_input_from_accepted(accepted: &[AcceptedAgentInput]) -> Optio
     }
     Some(input)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{UserImageInput, UserMessageInput};
+    use std::sync::Arc;
+
+    fn submit_text(queue: &mut AgentInputQueue, text: &str) -> Result<QueuedInputId, AgentError> {
+        let message = UserMessageInput::text_only(text)?;
+        queue.submit_message(message, None, InputDelivery::AfterTurn)
+    }
+
+    fn image_message(bytes: Arc<[u8]>) -> UserMessageInput {
+        UserMessageInput::new(
+            "inspect [Image #1]",
+            vec![UserImageInput::png("[Image #1]", bytes, 2, 3).expect("valid image input")],
+        )
+        .expect("valid image message")
+    }
+
+    #[test]
+    fn queue_update_remove_and_reorder_pending_items() {
+        let mut queue = AgentInputQueue::default();
+        let first = submit_text(&mut queue, "first").expect("valid first");
+        let second = submit_text(&mut queue, "second").expect("valid second");
+
+        queue
+            .update(first, "updated")
+            .expect("pending item updates");
+        queue
+            .replace_pending_order(vec![second, first])
+            .expect("pending item reorders");
+        queue.remove(first).expect("pending item removes");
+
+        let snapshot = queue.snapshot();
+        assert_eq!(snapshot.items.len(), 1);
+        assert_eq!(snapshot.items[0].id, second.as_u64());
+        assert_eq!(snapshot.items[0].text, "second");
+        assert_eq!(snapshot.items[0].position, 0);
+
+        // Verify queue error variants for unknown, removed, duplicate, and stale orders.
+        assert!(matches!(
+            queue.remove(QueuedInputId::from_u64(999)),
+            Err(AgentError::UnknownInput)
+        ));
+        assert!(matches!(
+            queue.update(first, "again"),
+            Err(AgentError::AlreadyRemoved)
+        ));
+        assert!(matches!(
+            queue.replace_pending_order(vec![second, second]),
+            Err(AgentError::StalePendingOrder { .. })
+        ));
+        let third = submit_text(&mut queue, "third").expect("valid third");
+        assert!(matches!(
+            queue.replace_pending_order(vec![second, second]),
+            Err(AgentError::InvalidPendingOrder { .. })
+        ));
+        assert!(matches!(
+            queue.replace_pending_order(vec![second, first]),
+            Err(AgentError::AlreadyRemoved)
+        ));
+        assert!(matches!(
+            queue.update(third, "   "),
+            Err(AgentError::InvalidInput { .. })
+        ));
+    }
+
+    #[test]
+    fn queue_pause_blocks_auto_dispatch_and_accept_all_flushes_together() {
+        let mut queue = AgentInputQueue::default();
+        let first = submit_text(&mut queue, "first").expect("valid first");
+        submit_text(&mut queue, "second").expect("valid second");
+
+        assert!(queue.can_auto_dispatch());
+        assert!(queue.set_paused(true));
+        assert!(queue.snapshot().paused);
+        assert!(!queue.can_auto_dispatch());
+
+        queue.update(first, "first edited").expect("edit succeeds");
+        assert!(queue.set_paused(false));
+        assert!(queue.can_auto_dispatch());
+
+        let accepted = queue.accept_all_pending();
+        assert_eq!(
+            accepted
+                .iter()
+                .map(|item| item.view().text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["first edited", "second"]
+        );
+        assert!(!queue.has_pending());
+        assert!(!queue.snapshot().paused);
+    }
+
+    #[test]
+    fn queue_interrupt_pauses_pending_items_and_removing_last_unpauses() {
+        let mut queue = AgentInputQueue::default();
+        let id = submit_text(&mut queue, "follow up").expect("valid submit");
+
+        assert!(queue.pause_on_interrupt());
+        assert!(queue.snapshot().paused);
+        assert!(!queue.can_auto_dispatch());
+        assert_eq!(queue.snapshot().items[0].text, "follow up");
+
+        queue.remove(id).expect("pending item removes");
+        assert!(!queue.has_pending());
+        assert!(!queue.snapshot().paused);
+    }
+
+    #[test]
+    fn queue_rejects_edit_after_acceptance() {
+        let mut queue = AgentInputQueue::default();
+        let id = submit_text(&mut queue, "x").expect("valid submit");
+        let accepted = queue.accept_all_pending();
+        assert_eq!(accepted[0].view().text, "x");
+
+        let err = queue
+            .update(id, "changed")
+            .expect_err("accepted item should not update");
+        assert!(matches!(err, AgentError::AlreadyAccepted));
+    }
+
+    #[test]
+    fn queue_accepts_full_image_message_but_projects_text_only_views() {
+        let mut queue = AgentInputQueue::default();
+        let message = image_message(Arc::<[u8]>::from([137, 80, 78, 71, 13, 10, 26, 10]));
+        queue
+            .submit_message(message.clone(), None, InputDelivery::AfterTurn)
+            .expect("valid image message should queue");
+
+        let snapshot = queue.snapshot();
+        assert_eq!(snapshot.items.len(), 1);
+        assert_eq!(snapshot.items[0].text, message.text());
+
+        let accepted = queue.accept_all_pending();
+        assert_eq!(accepted.len(), 1);
+        assert_eq!(accepted[0].view().text, message.text());
+        assert_eq!(accepted[0].message(), &message);
+        let input = step_input_from_accepted(&accepted).expect("accepted input should compile");
+        assert_eq!(input.user_messages(), [message]);
+    }
+
+    #[test]
+    fn queue_text_update_preserves_images_and_revalidates_labels() {
+        let mut queue = AgentInputQueue::default();
+        let message = image_message(Arc::<[u8]>::from([137, 80, 78, 71, 13, 10, 26, 10]));
+        let id = queue
+            .submit_message(message.clone(), None, InputDelivery::AfterTurn)
+            .expect("valid image message should queue");
+
+        queue
+            .update(id, "updated [Image #1]")
+            .expect("label-preserving update should succeed");
+        let accepted = queue.accept_all_pending();
+        assert_eq!(accepted[0].message().text(), "updated [Image #1]");
+        assert_eq!(accepted[0].message().images(), message.images());
+
+        let second_id = queue
+            .submit_message(message, None, InputDelivery::AfterTurn)
+            .expect("second image message should queue");
+        assert!(queue.update(second_id, "label removed").is_err());
+        assert_eq!(queue.snapshot().items[0].text, "inspect [Image #1]");
+    }
+
+    #[test]
+    fn removing_pending_image_message_releases_image_bytes() {
+        let bytes = Arc::<[u8]>::from([137, 80, 78, 71, 13, 10, 26, 10]);
+        let message = image_message(Arc::clone(&bytes));
+        let mut queue = AgentInputQueue::default();
+        let id = queue
+            .submit_message(message, None, InputDelivery::AfterTurn)
+            .expect("valid image message should queue");
+        assert_eq!(Arc::strong_count(&bytes), 2);
+
+        queue.remove(id).expect("pending message should remove");
+
+        assert_eq!(Arc::strong_count(&bytes), 1);
+    }
+
+    #[test]
+    fn queue_sanitizes_control_characters_and_rejects_control_only_input() {
+        let mut queue = AgentInputQueue::default();
+        let id = submit_text(&mut queue, "line1\r\nline2\rline3\x07\0")
+            .expect("CR/CRLF normalize and control characters are stripped");
+        assert_eq!(queue.snapshot().items[0].text, "line1\nline2\nline3");
+
+        queue
+            .update(id, "updated\r\nline2\rline3\x1b")
+            .expect("updated CR/CRLF normalize and control characters are stripped");
+        assert_eq!(queue.snapshot().items[0].text, "updated\nline2\nline3");
+
+        let err = queue
+            .update(id, "\x07\0\x1b")
+            .expect_err("control-only update becomes blank and stays rejected");
+        assert!(matches!(err, AgentError::InvalidInput { .. }));
+        assert!(
+            UserMessageInput::text_only("\x07\0\x1b").is_err(),
+            "control-only submission must also be rejected"
+        );
+    }
+
+    #[test]
+    fn step_input_from_accepted_merges_burst_ephemeral_contexts_in_order_and_promotes_scope() {
+        let mut queue = AgentInputQueue::default();
+        queue
+            .submit_message(
+                UserMessageInput::text_only("first").expect("msg 1"),
+                Some(
+                    EphemeralTurnContext::new(
+                        vec![
+                            PromptBlock::new("shared", "v1").expect("block"),
+                            PromptBlock::new("only_first", "a").expect("block"),
+                        ],
+                        EphemeralContextScope::FirstStep,
+                    )
+                    .expect("ctx 1"),
+                ),
+                InputDelivery::AfterTurn,
+            )
+            .expect("submit 1");
+        queue
+            .submit_message(
+                UserMessageInput::text_only("second").expect("msg 2"),
+                Some(
+                    EphemeralTurnContext::new(
+                        vec![
+                            PromptBlock::new("shared", "v2").expect("block"),
+                            PromptBlock::new("only_second", "b").expect("block"),
+                        ],
+                        EphemeralContextScope::AllSteps,
+                    )
+                    .expect("ctx 2"),
+                ),
+                InputDelivery::AfterTurn,
+            )
+            .expect("submit 2");
+
+        let accepted = queue.accept_all_pending();
+        let step_input = step_input_from_accepted(&accepted).expect("step input");
+        let merged = step_input
+            .ephemeral_context()
+            .expect("merged ephemeral context");
+        assert_eq!(merged.scope(), EphemeralContextScope::AllSteps);
+        let pairs: Vec<(&str, &str)> = merged
+            .blocks()
+            .iter()
+            .map(|b| (b.tag(), b.text()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![("shared", "v2"), ("only_first", "a"), ("only_second", "b")]
+        );
+    }
+}

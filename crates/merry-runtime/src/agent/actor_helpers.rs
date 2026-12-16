@@ -3,19 +3,17 @@
 pub(crate) use super::output::PendingSettlementKind;
 
 use super::{
-    AgentError, AgentTurnResult, InputDelivery, InterruptReason, TurnBudget,
+    AgentError, AgentLoopBlockedReason, AgentLoopStatus, AgentTurnResult, InputDelivery,
+    InterruptReason, TurnBudget,
     actor::AgentActor,
     clock::ActiveBudgetClock,
+    helpers::{
+        PendingLoopToolCall, agent_loop_cancelled_diagnostic, take_subagent_notification_input,
+    },
     step::execute_compaction_phase,
     tools::{ToolWaveStatus, execute_pending_tool_calls},
 };
-use crate::{
-    AgentLoopBlockedReason, AgentLoopStatus, CitationCompactionPolicy, CompactionOutcome,
-    StepInput,
-    agent_loop::{
-        PendingLoopToolCall, agent_loop_cancelled_diagnostic, take_subagent_notification_input,
-    },
-};
+use crate::{CitationCompactionPolicy, CompactionOutcome, StepInput};
 use merry_core::InteractiveRunState;
 use tokio::sync::oneshot;
 
@@ -72,6 +70,7 @@ impl AgentActor {
         self.model_turns_run = 0;
         self.structured_output_retries = 0;
         self.retained_events.clear();
+        self.deferred_user_input = None;
         self.turn_baseline_tokens = self
             .runtime
             .usage()
@@ -240,6 +239,12 @@ impl AgentActor {
         &mut self,
         next_input: &mut Option<StepInput>,
     ) -> Result<Option<AgentTurnResult>, AgentError> {
+        if self.runtime.awaiting_plan_approval().await {
+            return Ok(Some(
+                self.finish_turn(AgentLoopStatus::Completed, None, None)
+                    .await,
+            ));
+        }
         if let Some(reason) = self.continuation_budget_blocked().await {
             return Ok(Some(
                 self.finish_turn(AgentLoopStatus::Blocked { reason }, None, None)

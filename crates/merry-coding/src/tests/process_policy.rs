@@ -241,16 +241,14 @@ async fn run_parent_child_policy(
         .expect("parent coding runtime should build");
     let mut activity = coding_runtime.runtime().subscribe_subagent_activity();
 
-    let result = coding_runtime
-        .runtime()
-        .run_agent_loop(
-            StepInput::user_text("Delegate the child permission task.")
-                .expect("input should be valid"),
-            StepContext::default(),
-            AgentLoopConfig::new(3).expect("loop config should be valid"),
-        )
-        .await
-        .expect("parent loop should complete");
+    let result = super::run_turn(
+        coding_runtime.runtime(),
+        StepInput::user_text("Delegate the child permission task.").expect("input should be valid"),
+        StepContext::default(),
+        AgentLoopConfig::new(3).expect("loop config should be valid"),
+    )
+    .await
+    .expect("parent loop should complete");
     assert_eq!(result.status(), &AgentLoopStatus::Completed);
 
     let snapshots = tokio::time::timeout(Duration::from_secs(2), async {
@@ -504,15 +502,14 @@ async fn sandboxed_run_process_auto_preflights_external_path_and_reuses_session_
     )))
     .build()
     .unwrap();
-    let res = rt
-        .runtime()
-        .run_agent_loop(
-            StepInput::user_text("Read").unwrap(),
-            StepContext::default(),
-            AgentLoopConfig::new(4).unwrap(),
-        )
-        .await
-        .unwrap();
+    let res = super::run_turn(
+        rt.runtime(),
+        StepInput::user_text("Read").unwrap(),
+        StepContext::default(),
+        AgentLoopConfig::new(4).unwrap(),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         (res.status(), approver.calls()),
         (&AgentLoopStatus::Completed, 1)

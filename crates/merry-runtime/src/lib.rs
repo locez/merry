@@ -24,7 +24,6 @@
 mod access_policy;
 mod action_policy;
 pub mod agent;
-mod agent_loop;
 mod bridge;
 mod checkpoint;
 mod compaction;
@@ -34,7 +33,6 @@ mod error;
 mod events;
 mod final_output;
 mod hooks;
-mod interactive;
 mod live_policy;
 mod memory;
 mod model_completion;
@@ -77,13 +75,11 @@ pub use access_policy::{
 };
 pub use agent::{
     Agent, AgentCapabilities, AgentConfig, AgentControl, AgentError, AgentEventStream, AgentInput,
-    AgentInputItem, AgentInputSnapshot, AgentModelSelection, AgentSettingsUpdate, AgentTurnResult,
-    BridgePolicy, InputDelivery, ToolFailurePolicy, TurnBudget, TurnRequest,
-};
-pub use agent_loop::{
-    AgentLoopBlockedReason, AgentLoopConfig, AgentLoopConfigError, AgentLoopError, AgentLoopResult,
-    AgentLoopStatus, AgentRun, AgentRunMessage, DEFAULT_AGENT_LOOP_MAX_MODEL_TURNS,
-    StructuredOutputRetryPolicy,
+    AgentInputItem, AgentInputSnapshot, AgentLoopBlockedReason, AgentLoopConfig,
+    AgentLoopConfigError, AgentLoopStatus, AgentModelSelection, AgentProcessExecutionUpdate,
+    AgentRun, AgentRunMessage, AgentSettingsUpdate, AgentSubagentSettings, AgentTurnResult,
+    BridgePolicy, DEFAULT_AGENT_LOOP_MAX_MODEL_TURNS, InputDelivery, InterruptReason,
+    QueuedInputId, StructuredOutputRetryPolicy, ToolFailurePolicy, TurnBudget, TurnRequest,
 };
 pub use checkpoint::{
     CheckpointError, CheckpointId, CheckpointRef, CheckpointRefId, CheckpointRefManifest,
@@ -114,12 +110,6 @@ pub use hooks::{
     BeforeModelDecision, BeforeModelStepContext, BeforeToolCallContext, BeforeToolDecision,
     HookDecision, HookError, HookFuture, HookInvocation, HookInvocationId, HookPoint, HookRegistry,
     HookRequest, HookSubscriptions, RuntimeHookHandler, ToolHookFilter,
-};
-pub use interactive::{
-    AgentLoopControl, AgentLoopInput, InteractiveAgentRun, InteractiveError, InteractiveInputItem,
-    InteractiveInputSnapshot, InteractivePrimaryModel, InteractiveProcessExecutionUpdate,
-    InteractiveRunEventStream, InteractiveRunId, InteractiveRunMessage, InteractiveSettingsUpdate,
-    InteractiveSubagentSettings, InterruptReason, QueuedInputId,
 };
 pub use live_policy::{ChildWorkspacePolicyOverride, LivePolicyBaseline, LivePolicyHandle};
 pub use merry_core::{
@@ -190,8 +180,8 @@ pub use skill::{
 };
 pub use step::StepContext;
 pub use subagent::{
-    BackgroundHandoffNotice, BuiltChildRuntime, CancelSubagentsInput, ChildRuntimeFactory,
-    ChildRuntimeInput, ChildWorkspaceScope, ContextFileRef, DEFAULT_FOREGROUND_WAIT_BUDGET_SECS,
+    BackgroundHandoffNotice, BuiltChildAgent, CancelSubagentsInput, ChildAgentFactory,
+    ChildAgentInput, ChildWorkspaceScope, ContextFileRef, DEFAULT_FOREGROUND_WAIT_BUDGET_SECS,
     DEFAULT_MAX_MODEL_TURNS, DEFAULT_MIN_MODEL_TURNS, LiveAgentEnv, MAX_CONTEXT_FILE_REFS,
     MAX_CONTEXT_FILES_TOTAL_BYTES, PreloadedContextFile, RejectedSubagentView,
     ResumableChildSession, RoleProviderSnapshot, SUBAGENT_HANDOFF_CONTEXT_ID,
@@ -203,7 +193,7 @@ pub use subagent::{
     SubagentLimitBehavior, SubagentManager, SubagentMessageDelivery, SubagentPersistencePolicy,
     SubagentResultView, SubagentStatusLabel, SubagentStatusView, SubagentTaskSpec,
     SubagentToolStatusView, WaitMode, WaitSubagentsInput, WaitSubagentsOutput,
-    WaitSubagentsToolOutput, preload_context_files, render_subagent_handoff,
+    WaitSubagentsToolOutput, child_agent_config, preload_context_files, render_subagent_handoff,
     subagent_registered_tools, subagent_registered_tools_with_roles, subagent_tool_specs,
     validate_no_write_scope_conflicts,
 };

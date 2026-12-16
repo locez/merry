@@ -102,6 +102,9 @@ impl AgentActor {
         final_output_json: Option<FinalOutput>,
     ) -> AgentTurnResult {
         self.turn_ephemeral.clear();
+        if let Some(event) = self.runtime.complete_deferred_plan_mode_exit().await {
+            self.send_journal_events_best_effort(vec![event]).await;
+        }
         let session_usage = self.runtime.usage().await;
         AgentTurnResult::new(
             status,

@@ -32,7 +32,7 @@ use crate::{
     workspace_permissions::WorkspacePermissionsStore,
     workspace_trust::{self, TrustWorkspace},
 };
-use merry::coding::{AgentLoopResult, CodingSessionOpenError, CodingSessionOpenMode};
+use merry::coding::{AgentTurnResult, CodingSessionOpenError, CodingSessionOpenMode};
 use merry::events::{SessionId, ToolInputSchema};
 use merry::{AgentLoopConfig, AgentLoopStatus, FileSessionStore};
 use std::path::{Path, PathBuf};
@@ -52,7 +52,7 @@ pub(crate) enum RunExitStatus {
 }
 
 impl RunExitStatus {
-    fn from_agent_loop_result(result: &AgentLoopResult) -> Self {
+    fn from_agent_loop_result(result: &AgentTurnResult) -> Self {
         match result.status() {
             AgentLoopStatus::Completed => Self::Completed,
             AgentLoopStatus::Failed { .. }

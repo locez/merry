@@ -1,20 +1,19 @@
 //! Single model-step execution, compaction retry tracking, and structured final-output evaluation.
 
 use super::{
-    AgentError, InputDelivery,
+    AgentError, AgentLoopBlockedReason, AgentLoopStatus, InputDelivery,
     actor::AgentActor,
     actor_helpers::PendingSettlementKind,
     clock::ActiveBudgetClock,
     commands::CommandMode,
-    hooks::{BeforeStepOutcome, run_before_model_hook},
-};
-use crate::{
-    AgentLoopBlockedReason, AgentLoopStatus, CitationCompactionPolicy, CompactionOutcome,
-    FinalOutput, RuntimeError, StepInput,
-    agent_loop::{
+    helpers::{
         FinalOutputStepDecision, build_step_context, evaluate_and_record_final_output_call,
         take_subagent_notification,
     },
+    hooks::{BeforeStepOutcome, run_before_model_hook},
+};
+use crate::{
+    CitationCompactionPolicy, CompactionOutcome, FinalOutput, RuntimeError, StepInput,
     final_output::{ResolvedStructuredOutputMode, parse_and_validate_native_final_output},
     runtime::sync_retry_wait_guard,
 };
@@ -130,6 +129,11 @@ pub(crate) async fn run_model_step_phase(
     mut input: StepInput,
     clock: &mut ActiveBudgetClock,
 ) -> Result<ModelPhaseOutcome, AgentError> {
+    if !input.user_messages_for_history().is_empty()
+        && let Some(event) = actor.runtime.activate_pending_plan_mode_for_prompt().await
+    {
+        actor.send_journal_events(vec![event]).await?;
+    }
     actor.turn_ephemeral.prepare_step_input(&mut input);
     let phase_token = actor.loop_token.child_token();
 
@@ -165,6 +169,12 @@ pub(crate) async fn run_model_step_phase(
     }
 
     actor.phase_token = Some(phase_token.clone());
+    tracing::info!(
+        event = "runtime.step.start",
+        session_id = actor.runtime.session_id().as_str(),
+        step_index = actor.model_turns_run + 1,
+        "runtime loop step start"
+    );
     actor.send_state(InteractiveRunState::RunningModel).await?;
 
     if force_compact {
@@ -288,6 +298,29 @@ pub(crate) async fn evaluate_final_output_tool_phase(
             return Ok(FinalOutputPhaseOutcome::SubagentPreempted(
                 notification_input,
             ));
+        }
+    }
+
+    if actor.deferred_user_input.is_some() {
+        if let Some(reason) = actor.continuation_budget_blocked().await {
+            actor
+                .settle_all_pending_tool_calls(PendingSettlementKind::Abandoned(
+                    "turn budget reached before handling deferred user input",
+                ))
+                .await?;
+            return Ok(FinalOutputPhaseOutcome::BudgetBlocked(reason));
+        }
+        if let Some(deferred) = actor.deferred_user_input.take() {
+            let events = actor
+                .runtime
+                .submit_tool_execution_failure_with_active_permit(
+                    call.id(),
+                    "Final output deferred: the original user request has not been processed yet because an earlier subagent completion notification was delivered first. Process the pending user request and submit final output afterward.",
+                    &actor.loop_permit,
+                )
+                .await?;
+            actor.send_journal_events(events).await?;
+            return Ok(FinalOutputPhaseOutcome::SubagentPreempted(deferred));
         }
     }
 

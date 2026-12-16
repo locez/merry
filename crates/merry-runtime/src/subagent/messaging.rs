@@ -1,25 +1,32 @@
-//! Coordinator-to-subagent messaging and wake/resume lifecycle.
+//! Coordinator-to-subagent messaging (`Steer` / `Queue` / `Interrupt`) and wake/resume lifecycle.
 
 use super::{
     LiveAgentEnv, ResumableChildSession, SubagentManager, SubagentPersistencePolicy,
     SubagentStatusLabel, SubagentTaskSpec,
     child::{PreparedChildStartMode, ResumeChildLaunch},
     events::child_session_id_for_agent,
+    manager::ChildRunState,
     protocol::{SendSubagentMessageOutcome, SendSubagentMessageOutput, SubagentMessageDelivery},
     spec::validate_task_max_model_turns,
 };
-use crate::{InteractivePrimaryModel, LoadedSession, RuntimeError, RuntimeModelRole};
+use crate::{
+    AgentError, AgentModelSelection, AgentSettingsUpdate, InterruptReason, LoadedSession,
+    RuntimeError, RuntimeModelRole, UserMessageInput,
+};
 use merry_core::SubagentId;
 use merry_llm::ReasoningEffort;
 use std::sync::Arc;
 
-/// Maximum queued follow-up messages buffered per active child before reporting `Saturated`.
+/// Maximum queued follow-up messages buffered before an active run mounts before reporting `Saturated`.
 const MAX_PENDING_FOLLOW_UPS: usize = 16;
+/// Bounded wait budget for a `Draining` / closing child supervisor to finish teardown
+/// (covers `5s` child journal flush + `2s` usage rollup + slack).
+const DRAIN_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 
 /// Delivery options for [`SubagentManager::send_message_with_options`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SendSubagentMessageOptions {
-    /// Whether to steer at the next safe checkpoint (front of queue) or append.
+    /// Delivery policy when the child is active (`Steer`, `Queue`, or `Interrupt`).
     pub delivery: SubagentMessageDelivery,
     /// Optional additional/override turn budget when waking a terminal child.
     pub extra_model_turns: Option<u32>,
@@ -36,11 +43,6 @@ impl Default for SendSubagentMessageOptions {
 
 impl SubagentManager {
     /// Sends a follow-up message directly to a subagent session (used by TUI Takeover).
-    ///
-    /// If the subagent is currently running or queued, the message is queued and
-    /// executes after the current turn settles. If the subagent has reached a
-    /// terminal state with a retained runtime, a new turn is launched on that
-    /// same child session.
     pub async fn send_message(
         &self,
         agent_id: &SubagentId,
@@ -61,21 +63,20 @@ impl SubagentManager {
         }
     }
 
-    /// Sends a follow-up instruction to a running child or wakes a terminal
-    /// child with its retained transcript and `agent_id`, returning a typed,
-    /// non-ambiguous delivery outcome.
+    /// Sends a live `Steer` / `Queue` / `Interrupt` instruction to a running child,
+    /// buffers for a queued child, or wakes a terminal child with its retained
+    /// transcript and `agent_id`.
     pub async fn send_message_with_options(
         &self,
         agent_id: &SubagentId,
         message: String,
         options: SendSubagentMessageOptions,
     ) -> Result<SendSubagentMessageOutput, RuntimeError> {
-        let trimmed = message.trim();
-        if trimmed.is_empty() {
-            return Err(RuntimeError::InvalidSubagentSelection {
+        let validated = UserMessageInput::text_only(message.trim()).map_err(|_| {
+            RuntimeError::InvalidSubagentSelection {
                 operation: "send_subagent_message",
-            });
-        }
+            }
+        })?;
         if self.inner.session_token.is_cancelled() {
             return Ok(SendSubagentMessageOutput {
                 agent_id: agent_id.clone(),
@@ -94,286 +95,466 @@ impl SubagentManager {
             )?;
         }
 
-        let message = trimmed.to_owned();
-        let mut hot_wake: Option<(ResumeChildLaunch, bool, Option<ReasoningEffort>, u64)> = None;
-        let mut rehydrate_candidate = None;
-        let outcome = {
-            let mut state = self.inner.state.lock().await;
-            let Some(agent) = state.agents.get_mut(agent_id) else {
-                return Ok(SendSubagentMessageOutput {
-                    agent_id: agent_id.clone(),
-                    outcome: SendSubagentMessageOutcome::NotFoundOrNotOwned,
-                    status: None,
-                    wait_result: None,
-                    message: format!("unknown subagent id: {agent_id}"),
-                });
-            };
-            if !agent.status.is_terminal() {
-                if agent.pending_follow_ups.len() >= MAX_PENDING_FOLLOW_UPS {
+        let message = validated.text().to_owned();
+        // Loop at most twice: if the child is `Draining` or an `Active` run closed
+        // (`Err(AgentError::RunClosed)`), wait for teardown to commit terminal state
+        // and retry once to land cleanly on hot-wake.
+        for attempt in 0..2 {
+            let mut live_delivery = None;
+            let mut draining_wait = None;
+            let mut hot_wake: Option<(ResumeChildLaunch, bool, Option<ReasoningEffort>, u64)> =
+                None;
+            let mut rehydrate_candidate = None;
+
+            let outcome = {
+                // Acquire locks in canonical order (`completion_notifications` then `state`)
+                // so hot/cold wake can atomically clear stale unread notifications from the
+                // previous epoch without deadlocking.
+                let mut notifications = self.inner.completion_notifications.lock().await;
+                let mut state = self.inner.state.lock().await;
+                let Some(agent) = state.agents.get_mut(agent_id) else {
                     return Ok(SendSubagentMessageOutput {
                         agent_id: agent_id.clone(),
-                        outcome: SendSubagentMessageOutcome::Saturated,
-                        status: Some(agent.status.clone()),
+                        outcome: SendSubagentMessageOutcome::NotFoundOrNotOwned,
+                        status: None,
                         wait_result: None,
-                        message: format!(
-                            "subagent {agent_id} already has {MAX_PENDING_FOLLOW_UPS} queued messages"
-                        ),
+                        message: format!("unknown subagent id: {agent_id}"),
                     });
-                }
-                let position = match options.delivery {
-                    SubagentMessageDelivery::Steer => {
-                        agent.pending_follow_ups.push_front(message.clone());
-                        0
-                    }
-                    SubagentMessageDelivery::Queue => {
-                        let pos = agent.pending_follow_ups.len();
-                        agent.pending_follow_ups.push_back(message.clone());
-                        pos
-                    }
                 };
-                if let Some(extra_turns) = options.extra_model_turns {
-                    agent.resume_turn_override = Some(extra_turns);
-                }
-                let _ = agent
-                    .event_tx
-                    .send(merry_core::RuntimeEvent::QueuedInputAccepted {
-                        inputs: vec![merry_core::QueuedInputView {
-                            id: 0,
-                            text: message.clone(),
-                            position,
-                        }],
-                    });
-                (
-                    SendSubagentMessageOutcome::Accepted,
-                    agent.status.clone(),
-                    match options.delivery {
-                        SubagentMessageDelivery::Steer => {
-                            "steering message accepted for next safe checkpoint".to_owned()
+                if !agent.status.is_terminal() {
+                    match &agent.run_state {
+                        ChildRunState::Active(active_run) => {
+                            live_delivery =
+                                Some((active_run.clone(), agent.status.clone(), agent.run_epoch));
+                            (
+                                SendSubagentMessageOutcome::Accepted,
+                                agent.status.clone(),
+                                delivery_accepted_message(options.delivery),
+                            )
                         }
-                        SubagentMessageDelivery::Queue => {
-                            "follow-up message queued after current turn".to_owned()
+                        ChildRunState::Draining | ChildRunState::CommittingTerminal => {
+                            draining_wait = Some((agent.status.clone(), agent.run_epoch));
+                            (
+                                SendSubagentMessageOutcome::SessionClosing,
+                                agent.status.clone(),
+                                "child agent run is draining before message could be delivered"
+                                    .to_owned(),
+                            )
                         }
-                    },
-                )
-            } else if let (Some(runtime), Some(generation_config)) =
-                (agent.runtime.clone(), agent.generation_config.clone())
-            {
-                let previous_status = agent.status.clone();
-                let token = self.inner.session_token.child_token();
-                agent.cancellation_token = token.clone();
-                agent.run_epoch = agent.run_epoch.saturating_add(1);
-                let run_epoch = agent.run_epoch;
-                agent.status = SubagentStatusLabel::Running;
-                agent.summary = "handling follow-up".to_owned();
-                agent.diagnostics = None;
-                agent.completion_notification_acknowledged = false;
-                let wake_task = apply_wake_turn_budget(
-                    agent.task.clone(),
-                    &previous_status,
-                    options.extra_model_turns,
-                    self.max_model_turns(),
-                );
-                let _ = agent
-                    .event_tx
-                    .send(merry_core::RuntimeEvent::QueuedInputAccepted {
-                        inputs: vec![merry_core::QueuedInputView {
-                            id: 0,
-                            text: message.clone(),
-                            position: 0,
-                        }],
-                    });
-                hot_wake = Some((
-                    ResumeChildLaunch {
-                        agent_id: agent_id.clone(),
-                        task_id: agent.task_id.clone(),
-                        run_epoch,
-                        task: wake_task,
-                        token,
-                        runtime,
-                        generation_config,
-                        event_tx: agent.event_tx.clone(),
-                        prompt: message.clone(),
-                    },
-                    agent.inherits_parent_primary_model,
-                    agent.pinned_reasoning_effort.clone(),
-                    agent.synced_parent_settings_epoch,
-                ));
-                (
-                    SendSubagentMessageOutcome::Woken,
-                    SubagentStatusLabel::Running,
-                    format!("woke subagent {agent_id} with its retained transcript and context"),
-                )
-            } else if agent.task.persistence() != SubagentPersistencePolicy::Ephemeral
-                && self.attached_child_session_store().is_some()
-            {
-                // Restored from parent session resume: claim the Running state
-                // and install a fresh cancellation token BEFORE dropping the lock
-                // so concurrent cancel()/shutdown() immediately cancels this wake
-                // and concurrent wake calls queue cleanly instead of double-spawning.
-                let previous_state = (
-                    agent.status.clone(),
-                    agent.summary.clone(),
-                    agent.diagnostics.clone(),
-                    agent.completion_notification_acknowledged,
-                    agent.run_epoch,
-                    agent.cancellation_token.clone(),
-                );
-                let token = self.inner.session_token.child_token();
-                agent.cancellation_token = token.clone();
-                agent.run_epoch = agent.run_epoch.saturating_add(1);
-                let run_epoch = agent.run_epoch;
-                agent.status = SubagentStatusLabel::Running;
-                agent.summary = "waking persisted subagent".to_owned();
-                agent.diagnostics = None;
-                agent.completion_notification_acknowledged = false;
+                        ChildRunState::PendingStart => {
+                            if agent.pending_queued_messages.len() >= MAX_PENDING_FOLLOW_UPS {
+                                return Ok(SendSubagentMessageOutput {
+                                    agent_id: agent_id.clone(),
+                                    outcome: SendSubagentMessageOutcome::Saturated,
+                                    status: Some(agent.status.clone()),
+                                    wait_result: None,
+                                    message: format!(
+                                        "subagent {agent_id} already has {MAX_PENDING_FOLLOW_UPS} queued messages"
+                                    ),
+                                });
+                            }
+                            match options.delivery {
+                                SubagentMessageDelivery::Steer
+                                | SubagentMessageDelivery::Interrupt => {
+                                    let insert_at = agent
+                                        .pending_queued_messages
+                                        .iter()
+                                        .position(|(delivery, _)| {
+                                            *delivery == SubagentMessageDelivery::Queue
+                                        })
+                                        .unwrap_or(agent.pending_queued_messages.len());
+                                    agent
+                                        .pending_queued_messages
+                                        .insert(insert_at, (options.delivery, message.clone()));
+                                }
+                                SubagentMessageDelivery::Queue => {
+                                    agent
+                                        .pending_queued_messages
+                                        .push_back((options.delivery, message.clone()));
+                                }
+                            }
+                            (
+                                SendSubagentMessageOutcome::Accepted,
+                                agent.status.clone(),
+                                delivery_accepted_message(options.delivery),
+                            )
+                        }
+                    }
+                } else if let (Some(child_agent), Some(generation_config)) =
+                    (agent.agent.clone(), agent.generation_config.clone())
+                {
+                    notifications.retain(|status| status.agent_id != *agent_id);
+                    let previous_status = agent.status.clone();
+                    let token = self.inner.session_token.child_token();
+                    agent.cancellation_token = token.clone();
+                    agent.run_epoch = agent.run_epoch.saturating_add(1);
+                    let run_epoch = agent.run_epoch;
+                    agent.run_state = ChildRunState::PendingStart;
+                    agent.status = SubagentStatusLabel::Running;
+                    agent.summary = "handling follow-up".to_owned();
+                    agent.diagnostics = None;
+                    agent.completion_notification_acknowledged = false;
+                    let wake_task = apply_wake_turn_budget(
+                        agent.task.clone(),
+                        &previous_status,
+                        options.extra_model_turns,
+                        self.max_model_turns(),
+                    );
+                    let _ = agent
+                        .event_tx
+                        .send(merry_core::RuntimeEvent::QueuedInputAccepted {
+                            inputs: vec![merry_core::QueuedInputView {
+                                id: 0,
+                                text: message.clone(),
+                                position: 0,
+                            }],
+                        });
+                    hot_wake = Some((
+                        ResumeChildLaunch {
+                            agent_id: agent_id.clone(),
+                            task_id: agent.task_id.clone(),
+                            run_epoch,
+                            task: wake_task,
+                            token,
+                            agent: child_agent,
+                            generation_config,
+                            event_tx: agent.event_tx.clone(),
+                            prompt: message.clone(),
+                        },
+                        agent.inherits_parent_primary_model,
+                        agent.pinned_reasoning_effort.clone(),
+                        agent.synced_parent_settings_epoch,
+                    ));
+                    (
+                        SendSubagentMessageOutcome::Woken,
+                        SubagentStatusLabel::Running,
+                        format!(
+                            "woke subagent {agent_id} with its retained transcript and context"
+                        ),
+                    )
+                } else if agent.task.persistence() != SubagentPersistencePolicy::Ephemeral
+                    && self.attached_child_session_store().is_some()
+                {
+                    notifications.retain(|status| status.agent_id != *agent_id);
+                    let previous_state = (
+                        agent.status.clone(),
+                        agent.summary.clone(),
+                        agent.diagnostics.clone(),
+                        agent.completion_notification_acknowledged,
+                        agent.run_epoch,
+                        agent.cancellation_token.clone(),
+                    );
+                    let token = self.inner.session_token.child_token();
+                    agent.cancellation_token = token.clone();
+                    agent.run_epoch = agent.run_epoch.saturating_add(1);
+                    let run_epoch = agent.run_epoch;
+                    agent.run_state = ChildRunState::PendingStart;
+                    agent.status = SubagentStatusLabel::Running;
+                    agent.summary = "waking persisted subagent".to_owned();
+                    agent.diagnostics = None;
+                    agent.completion_notification_acknowledged = false;
 
-                let wake_task = apply_wake_turn_budget(
-                    agent.task.clone(),
-                    &previous_state.0,
-                    options.extra_model_turns,
-                    self.max_model_turns(),
-                );
-                rehydrate_candidate = Some((
-                    agent.task_id.clone(),
-                    run_epoch,
-                    token,
-                    wake_task,
-                    agent.task_anchor.clone(),
-                    previous_state,
-                ));
-                (
-                    SendSubagentMessageOutcome::Woken,
-                    SubagentStatusLabel::Running,
-                    format!("woke persisted subagent {agent_id} from its saved child journal"),
-                )
-            } else {
-                let message = if agent.task.persistence() == SubagentPersistencePolicy::Ephemeral {
-                    format!(
-                        "subagent {agent_id} used persistence=\"ephemeral\" and has no saved child journal to cold-wake after session restart"
+                    let wake_task = apply_wake_turn_budget(
+                        agent.task.clone(),
+                        &previous_state.0,
+                        options.extra_model_turns,
+                        self.max_model_turns(),
+                    );
+                    rehydrate_candidate = Some((
+                        agent.task_id.clone(),
+                        run_epoch,
+                        token,
+                        wake_task,
+                        agent.task_anchor.clone(),
+                        previous_state,
+                    ));
+                    (
+                        SendSubagentMessageOutcome::Woken,
+                        SubagentStatusLabel::Running,
+                        format!("woke persisted subagent {agent_id} from its saved child journal"),
                     )
                 } else {
-                    format!("subagent {agent_id} never started a child runtime and cannot be woken")
-                };
-                return Ok(SendSubagentMessageOutput {
-                    agent_id: agent_id.clone(),
-                    outcome: SendSubagentMessageOutcome::NotFoundOrNotOwned,
-                    status: Some(agent.status.clone()),
-                    wait_result: None,
-                    message,
-                });
-            }
-        };
-
-        let mut outcome = outcome;
-        if let Some((mut launch, inherits_primary, pinned_effort, synced_epoch)) = hot_wake {
-            let mut synced_epoch_update = None;
-            if let Some(live_env) = self.live_env().await
-                && live_env.settings_epoch != synced_epoch
-            {
-                sync_hot_child_live_settings(
-                    &mut launch,
-                    inherits_primary,
-                    pinned_effort.as_ref(),
-                    &live_env,
-                )
-                .await;
-                synced_epoch_update = Some(live_env.settings_epoch);
-            }
-            if !self.resume_child(launch, synced_epoch_update).await {
-                if self.inner.session_token.is_cancelled() {
-                    outcome = (
-                        SendSubagentMessageOutcome::SessionClosing,
-                        SubagentStatusLabel::Cancelled,
-                        "parent session closed while waking subagent".to_owned(),
-                    );
-                } else {
-                    outcome.1 = SubagentStatusLabel::Cancelled;
-                }
-            }
-        }
-
-        if let Some((task_id, run_epoch, token, wake_task, task_anchor, previous_state)) =
-            rehydrate_candidate
-        {
-            let restore_if_still_claimed = |state: &mut super::manager::SubagentManagerState| {
-                if let Some(agent) = state.agents.get_mut(agent_id)
-                    && agent.status == SubagentStatusLabel::Running
-                    && agent.run_epoch == run_epoch
-                    && !token.is_cancelled()
-                    && !self.inner.session_token.is_cancelled()
-                {
-                    agent.status = previous_state.0;
-                    agent.summary = previous_state.1;
-                    agent.diagnostics = previous_state.2;
-                    agent.completion_notification_acknowledged = previous_state.3;
-                    agent.run_epoch = previous_state.4;
-                    agent.cancellation_token = previous_state.5;
-                }
-            };
-            let wake_task = match self.intersect_with_parent_capabilities(wake_task) {
-                Ok(task) => task,
-                Err(error) => {
-                    let mut state = self.inner.state.lock().await;
-                    restore_if_still_claimed(&mut state);
-                    return Err(RuntimeError::ChildRuntimeBuild {
-                        message: error.to_string(),
+                    let msg = if agent.task.persistence() == SubagentPersistencePolicy::Ephemeral {
+                        format!(
+                            "subagent {agent_id} used persistence=\"ephemeral\" and has no saved child journal to cold-wake after session restart"
+                        )
+                    } else {
+                        format!(
+                            "subagent {agent_id} never started a child agent and cannot be woken"
+                        )
+                    };
+                    return Ok(SendSubagentMessageOutput {
+                        agent_id: agent_id.clone(),
+                        outcome: SendSubagentMessageOutcome::NotFoundOrNotOwned,
+                        status: Some(agent.status.clone()),
+                        wait_result: None,
+                        message: msg,
                     });
                 }
             };
-            let store = self.attached_child_session_store();
-            let child_session_id = child_session_id_for_agent(agent_id);
-            let loaded_session = match store.as_ref() {
-                Some(store) => LoadedSession::load(store, &child_session_id)
-                    .await
-                    .ok()
-                    .map(ResumableChildSession::new),
-                None => None,
-            };
-            let prepared = match self
-                .build_child_runtime_prepared(agent_id, wake_task, task_anchor, loaded_session)
-                .await
-            {
-                Ok(prepared) => prepared,
-                Err(error) => {
-                    let mut state = self.inner.state.lock().await;
-                    restore_if_still_claimed(&mut state);
-                    return Err(error);
+
+            if let Some((status, observed_epoch)) = draining_wait {
+                if attempt == 0
+                    && self
+                        .wait_for_child_drain(agent_id, observed_epoch, None)
+                        .await
+                {
+                    continue;
                 }
+                return Ok(SendSubagentMessageOutput {
+                    agent_id: agent_id.clone(),
+                    outcome: SendSubagentMessageOutcome::SessionClosing,
+                    status: Some(status),
+                    wait_result: None,
+                    message: "child agent run closed before message was delivered".to_owned(),
+                });
+            }
+
+            if let Some((active_run, status, live_run_epoch)) = live_delivery {
+                let live_segment_id = active_run.segment_id;
+                let delivered = match options.delivery {
+                    SubagentMessageDelivery::Steer => {
+                        active_run.input.steer(&message).await.map(|_| ())
+                    }
+                    SubagentMessageDelivery::Queue => {
+                        active_run.input.queue(&message).await.map(|_| ())
+                    }
+                    SubagentMessageDelivery::Interrupt => {
+                        active_run
+                            .control
+                            .interrupt(InterruptReason::ParentRedirect, Some(validated.clone()))
+                            .await
+                    }
+                };
+                match delivered {
+                    Ok(()) => {
+                        return Ok(SendSubagentMessageOutput {
+                            agent_id: agent_id.clone(),
+                            outcome: SendSubagentMessageOutcome::Accepted,
+                            status: Some(status),
+                            wait_result: None,
+                            message: outcome.2,
+                        });
+                    }
+                    Err(AgentError::RunClosed)
+                        if attempt == 0
+                            && self
+                                .wait_for_child_drain(
+                                    agent_id,
+                                    live_run_epoch,
+                                    Some(live_segment_id),
+                                )
+                                .await =>
+                    {
+                        continue;
+                    }
+                    Err(_) => {
+                        return Ok(SendSubagentMessageOutput {
+                            agent_id: agent_id.clone(),
+                            outcome: SendSubagentMessageOutcome::SessionClosing,
+                            status: Some(status),
+                            wait_result: None,
+                            message: "child agent run closed before message was delivered"
+                                .to_owned(),
+                        });
+                    }
+                }
+            }
+
+            let mut outcome = outcome;
+            if let Some((mut launch, inherits_primary, pinned_effort, synced_epoch)) = hot_wake {
+                let mut synced_epoch_update = None;
+                if let Some(live_env) = self.live_env().await
+                    && live_env.settings_epoch != synced_epoch
+                    && sync_hot_child_live_settings(
+                        &mut launch,
+                        inherits_primary,
+                        pinned_effort.as_ref(),
+                        &live_env,
+                    )
+                    .await
+                {
+                    synced_epoch_update = Some(live_env.settings_epoch);
+                }
+                if !self.resume_child(launch, synced_epoch_update).await {
+                    if self.inner.session_token.is_cancelled() {
+                        outcome = (
+                            SendSubagentMessageOutcome::SessionClosing,
+                            SubagentStatusLabel::Cancelled,
+                            "parent session closed while waking subagent".to_owned(),
+                        );
+                    } else {
+                        outcome.1 = SubagentStatusLabel::Cancelled;
+                    }
+                }
+            }
+
+            if let Some((task_id, run_epoch, token, wake_task, task_anchor, previous_state)) =
+                rehydrate_candidate
+            {
+                let wake_task = match self.intersect_with_parent_capabilities(wake_task) {
+                    Ok(task) => task,
+                    Err(error) => {
+                        self.rollback_cold_wake_claim(agent_id, run_epoch, &token, previous_state)
+                            .await;
+                        return Err(RuntimeError::ChildRuntimeBuild {
+                            message: error.to_string(),
+                        });
+                    }
+                };
+                let store = self.attached_child_session_store();
+                let child_session_id = child_session_id_for_agent(agent_id);
+                let loaded_session = match store.as_ref() {
+                    Some(store) => LoadedSession::load(store, &child_session_id)
+                        .await
+                        .ok()
+                        .map(ResumableChildSession::new),
+                    None => None,
+                };
+                let prepared = match self
+                    .build_child_agent_prepared(agent_id, wake_task, task_anchor, loaded_session)
+                    .await
+                {
+                    Ok(prepared) => prepared,
+                    Err(error) => {
+                        self.rollback_cold_wake_claim(agent_id, run_epoch, &token, previous_state)
+                            .await;
+                        return Err(error);
+                    }
+                };
+                let spawned = self
+                    .commit_and_spawn_prepared_child(
+                        agent_id.clone(),
+                        task_id,
+                        run_epoch,
+                        token,
+                        prepared,
+                        PreparedChildStartMode::ColdWake { prompt: message },
+                    )
+                    .await;
+                if !spawned {
+                    self.mark_cancelled_and_schedule(agent_id, run_epoch).await;
+                    if self.inner.session_token.is_cancelled() {
+                        outcome = (
+                            SendSubagentMessageOutcome::SessionClosing,
+                            SubagentStatusLabel::Cancelled,
+                            "parent session closed while waking persisted subagent".to_owned(),
+                        );
+                    } else {
+                        outcome.1 = SubagentStatusLabel::Cancelled;
+                    }
+                }
+            }
+
+            return Ok(SendSubagentMessageOutput {
+                agent_id: agent_id.clone(),
+                outcome: outcome.0,
+                status: Some(outcome.1),
+                wait_result: None,
+                message: outcome.2,
+            });
+        }
+
+        unreachable!("messaging loop exits within two attempts")
+    }
+
+    async fn rollback_cold_wake_claim(
+        &self,
+        agent_id: &SubagentId,
+        run_epoch: u64,
+        token: &tokio_util::sync::CancellationToken,
+        previous_state: (
+            SubagentStatusLabel,
+            String,
+            Option<merry_core::ErrorInfo>,
+            bool,
+            u64,
+            tokio_util::sync::CancellationToken,
+        ),
+    ) {
+        let (restored, to_start) = {
+            let mut state = self.inner.state.lock().await;
+            if let Some(agent) = state.agents.get_mut(agent_id)
+                && agent.status == SubagentStatusLabel::Running
+                && agent.run_epoch == run_epoch
+                && !token.is_cancelled()
+                && !self.inner.session_token.is_cancelled()
+            {
+                agent.run_state = ChildRunState::PendingStart;
+                agent.pending_queued_messages.clear();
+                agent.status = previous_state.0;
+                agent.summary = previous_state.1;
+                agent.diagnostics = previous_state.2;
+                agent.completion_notification_acknowledged = previous_state.3;
+                agent.run_epoch = previous_state.4;
+                agent.cancellation_token = previous_state.5;
+                (true, self.reserve_queued_starts_locked(&mut state))
+            } else {
+                (false, Vec::new())
+            }
+        };
+        if restored {
+            self.inner.completion_notify.notify_waiters();
+            self.inner.notify.notify_waiters();
+            self.start_reserved_children(to_start).await;
+        }
+    }
+
+    /// Waits up to [`DRAIN_WAIT_TIMEOUT`] for `agent_id`'s `observed_epoch` to settle into
+    /// terminal status, advance to a newer epoch, or mount a newer continuation segment,
+    /// ignoring spurious sibling wakeups.
+    async fn wait_for_child_drain(
+        &self,
+        agent_id: &SubagentId,
+        observed_epoch: u64,
+        observed_segment: Option<u64>,
+    ) -> bool {
+        let deadline = tokio::time::Instant::now() + DRAIN_WAIT_TIMEOUT;
+        loop {
+            if self.inner.session_token.is_cancelled() {
+                return false;
+            }
+            let notified = self.inner.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let settled = {
+                let state = self.inner.state.lock().await;
+                state.agents.get(agent_id).is_none_or(|a| {
+                    a.status.is_terminal()
+                        || a.run_epoch != observed_epoch
+                        || matches!(a.run_state, ChildRunState::PendingStart)
+                        || matches!(
+                            &a.run_state,
+                            ChildRunState::Active(active)
+                                if observed_segment.is_some_and(|seg| active.segment_id != seg)
+                        )
+                })
             };
-            let spawned = self
-                .commit_and_spawn_prepared_child(
-                    agent_id.clone(),
-                    task_id,
-                    run_epoch,
-                    token,
-                    prepared,
-                    PreparedChildStartMode::ColdWake { prompt: message },
-                )
-                .await;
-            if !spawned {
-                if self.inner.session_token.is_cancelled() {
-                    outcome = (
-                        SendSubagentMessageOutcome::SessionClosing,
-                        SubagentStatusLabel::Cancelled,
-                        "parent session closed while waking persisted subagent".to_owned(),
-                    );
-                } else {
-                    let mut state = self.inner.state.lock().await;
-                    let to_start = self.reserve_queued_starts_locked(&mut state);
-                    drop(state);
-                    self.start_reserved_children(to_start).await;
-                    outcome.1 = SubagentStatusLabel::Cancelled;
+            if settled {
+                return !self.inner.session_token.is_cancelled();
+            }
+            tokio::select! {
+                biased;
+                () = self.inner.session_token.cancelled() => return false,
+                res = tokio::time::timeout_at(deadline, notified.as_mut()) => {
+                    if res.is_err() {
+                        return false;
+                    }
                 }
             }
         }
+    }
+}
 
-        Ok(SendSubagentMessageOutput {
-            agent_id: agent_id.clone(),
-            outcome: outcome.0,
-            status: Some(outcome.1),
-            wait_result: None,
-            message: outcome.2,
-        })
+fn delivery_accepted_message(delivery: SubagentMessageDelivery) -> String {
+    match delivery {
+        SubagentMessageDelivery::Steer => {
+            "steering message accepted for next safe checkpoint".to_owned()
+        }
+        SubagentMessageDelivery::Queue => "follow-up message queued after current turn".to_owned(),
+        SubagentMessageDelivery::Interrupt => {
+            "interrupt redirect delivered to active child run".to_owned()
+        }
     }
 }
 
@@ -400,47 +581,35 @@ fn apply_wake_turn_budget(
 }
 
 /// Synchronizes live parent model, context-window, and compaction settings onto
-/// an idle retained child runtime before launching its next turn (zero race,
-/// tool list and order remain untouched for prompt/KV cache stability).
+/// an idle retained child [`crate::Agent`] via [`crate::Agent::apply_settings`]
+/// before launching its next turn (zero race, tool list and order remain untouched).
 async fn sync_hot_child_live_settings(
     launch: &mut ResumeChildLaunch,
     inherits_parent_primary_model: bool,
     pinned_reasoning_effort: Option<&ReasoningEffort>,
     parent_env: &LiveAgentEnv,
-) {
+) -> bool {
+    let mut update = AgentSettingsUpdate::default();
     if inherits_parent_primary_model {
-        launch
-            .runtime
-            .update_interactive_role_model(
-                RuntimeModelRole::Primary,
-                Some(InteractivePrimaryModel {
-                    provider: Arc::clone(&parent_env.primary_provider),
-                    model: parent_env.primary_model.clone(),
-                    retry_policy: parent_env.primary_retry_policy,
-                    reasoning_effort: None,
-                    catalog_context_window: parent_env.primary_catalog_context_window,
-                }),
+        update = update
+            .with_primary_model(
+                AgentModelSelection::new(
+                    Arc::clone(&parent_env.primary_provider),
+                    parent_env.primary_model.clone(),
+                    parent_env.primary_retry_policy,
+                )
+                .with_catalog_context_window(parent_env.primary_catalog_context_window),
             )
-            .await;
-        launch
-            .runtime
-            .update_interactive_context_window_tokens(parent_env.primary_context_window)
-            .await;
+            .with_context_window_tokens(parent_env.primary_context_window);
         let mut synced_generation = parent_env.primary_generation_config.clone();
         if let Some(effort) = pinned_reasoning_effort.or_else(|| launch.task.reasoning_effort()) {
             synced_generation = synced_generation.with_reasoning_effort(Some(effort.clone()));
         }
-        launch
-            .runtime
-            .update_interactive_generation_config(synced_generation.clone());
+        update = update.with_generation_config(synced_generation.clone());
         launch.generation_config = synced_generation;
     }
-
     if let Some(compaction) = parent_env.automatic_compaction.clone() {
-        launch
-            .runtime
-            .update_interactive_automatic_compaction(compaction)
-            .await;
+        update = update.with_automatic_compaction(compaction);
     }
     for (role, snapshot) in [
         (
@@ -452,16 +621,15 @@ async fn sync_hot_child_live_settings(
             &parent_env.approval_review_role,
         ),
     ] {
-        let model = snapshot.as_ref().map(|snap| InteractivePrimaryModel {
-            provider: Arc::clone(&snap.provider),
-            model: snap.model.clone(),
-            retry_policy: snap.retry_policy,
-            reasoning_effort: snap.reasoning_effort.clone(),
-            catalog_context_window: None,
+        let model = snapshot.as_ref().map(|snap| {
+            AgentModelSelection::new(
+                Arc::clone(&snap.provider),
+                snap.model.clone(),
+                snap.retry_policy,
+            )
+            .with_reasoning_effort(snap.reasoning_effort.clone())
         });
-        launch
-            .runtime
-            .update_interactive_role_model(role, model)
-            .await;
+        update = update.with_role_model(role, model);
     }
+    launch.agent.apply_settings(update).await.is_ok()
 }

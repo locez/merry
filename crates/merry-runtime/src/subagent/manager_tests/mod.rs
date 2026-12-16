@@ -33,12 +33,13 @@ impl FakeChildFactory {
     }
 }
 
-impl ChildRuntimeFactory for FakeChildFactory {
-    fn build_child(&self, input: ChildRuntimeInput) -> Result<Runtime, crate::RuntimeError> {
+impl ChildAgentFactory for FakeChildFactory {
+    fn build_child(&self, input: ChildAgentInput) -> Result<Agent, crate::RuntimeError> {
         self.started.fetch_add(1, Ordering::SeqCst);
         Runtime::builder(input.session_id)
             .task_anchor(input.task_anchor)
             .build()
+            .map(wrap_child_agent)
     }
 }
 
@@ -59,8 +60,8 @@ impl FailsFirstChildFactory {
     }
 }
 
-impl ChildRuntimeFactory for FailsFirstChildFactory {
-    fn build_child(&self, input: ChildRuntimeInput) -> Result<Runtime, crate::RuntimeError> {
+impl ChildAgentFactory for FailsFirstChildFactory {
+    fn build_child(&self, input: ChildAgentInput) -> Result<Agent, crate::RuntimeError> {
         let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
         if call == 1 {
             return Err(crate::RuntimeError::InvalidStepInput {
@@ -71,6 +72,7 @@ impl ChildRuntimeFactory for FailsFirstChildFactory {
         Runtime::builder(input.session_id)
             .task_anchor(input.task_anchor)
             .build()
+            .map(wrap_child_agent)
     }
 }
 
@@ -87,13 +89,14 @@ impl PendingChildFactory {
     }
 }
 
-impl ChildRuntimeFactory for PendingChildFactory {
-    fn build_child(&self, input: ChildRuntimeInput) -> Result<Runtime, crate::RuntimeError> {
+impl ChildAgentFactory for PendingChildFactory {
+    fn build_child(&self, input: ChildAgentInput) -> Result<Agent, crate::RuntimeError> {
         let started = self.started.fetch_add(1, Ordering::SeqCst);
         if started == 0 {
             return Runtime::builder(input.session_id)
                 .task_anchor(input.task_anchor)
-                .build();
+                .build()
+                .map(wrap_child_agent);
         }
 
         let provider = PendingModelProvider::new();
@@ -104,6 +107,7 @@ impl ChildRuntimeFactory for PendingChildFactory {
                 merry_llm::ModelName::new("fake/pending").expect("valid model name"),
             )
             .build()
+            .map(wrap_child_agent)
     }
 }
 
@@ -120,8 +124,8 @@ impl AlwaysPendingChildFactory {
     }
 }
 
-impl ChildRuntimeFactory for AlwaysPendingChildFactory {
-    fn build_child(&self, input: ChildRuntimeInput) -> Result<Runtime, crate::RuntimeError> {
+impl ChildAgentFactory for AlwaysPendingChildFactory {
+    fn build_child(&self, input: ChildAgentInput) -> Result<Agent, crate::RuntimeError> {
         self.started.fetch_add(1, Ordering::SeqCst);
         Runtime::builder(input.session_id)
             .task_anchor(input.task_anchor)
@@ -130,6 +134,7 @@ impl ChildRuntimeFactory for AlwaysPendingChildFactory {
                 ModelName::new("fake/pending").expect("valid model name"),
             )
             .build()
+            .map(wrap_child_agent)
     }
 }
 
@@ -198,8 +203,8 @@ impl RecordingModelChildFactory {
     }
 }
 
-impl ChildRuntimeFactory for RecordingModelChildFactory {
-    fn build_child(&self, input: ChildRuntimeInput) -> Result<Runtime, crate::RuntimeError> {
+impl ChildAgentFactory for RecordingModelChildFactory {
+    fn build_child(&self, input: ChildAgentInput) -> Result<Agent, crate::RuntimeError> {
         Runtime::builder(input.session_id)
             .task_anchor(input.task_anchor)
             .model_provider(
@@ -207,13 +212,14 @@ impl ChildRuntimeFactory for RecordingModelChildFactory {
                 ModelName::new("fake/recording-child").expect("valid model name"),
             )
             .build()
+            .map(wrap_child_agent)
     }
 }
 
 struct ReportingChildFactory;
 
-impl ChildRuntimeFactory for ReportingChildFactory {
-    fn build_child(&self, input: ChildRuntimeInput) -> Result<Runtime, crate::RuntimeError> {
+impl ChildAgentFactory for ReportingChildFactory {
+    fn build_child(&self, input: ChildAgentInput) -> Result<Agent, crate::RuntimeError> {
         let provider = ScriptedStepProvider::new(vec![
             vec![Ok(ModelEvent::Completed {
                 response: ModelResponse::new(
@@ -248,6 +254,7 @@ impl ChildRuntimeFactory for ReportingChildFactory {
                 Arc::new(FakeWorkspacePatchExecutor),
             ))
             .build()
+            .map(wrap_child_agent)
     }
 }
 
@@ -356,8 +363,8 @@ struct GateChildFactory {
     release: CancellationToken,
 }
 
-impl ChildRuntimeFactory for GateChildFactory {
-    fn build_child(&self, input: ChildRuntimeInput) -> Result<Runtime, crate::RuntimeError> {
+impl ChildAgentFactory for GateChildFactory {
+    fn build_child(&self, input: ChildAgentInput) -> Result<Agent, crate::RuntimeError> {
         let provider = ScriptedStepProvider::with_release(
             vec![vec![Ok(ModelEvent::Completed {
                 response: ModelResponse::new(
@@ -375,6 +382,7 @@ impl ChildRuntimeFactory for GateChildFactory {
                 ModelName::new("fake/gated-child").expect("valid model"),
             )
             .build()
+            .map(wrap_child_agent)
     }
 }
 
@@ -382,7 +390,7 @@ impl ChildRuntimeFactory for GateChildFactory {
 async fn spawn_reports_partial_rejections_alongside_spawned_tasks() {
     let release = CancellationToken::new();
     release.cancel();
-    let factory: Arc<dyn ChildRuntimeFactory> = Arc::new(GateChildFactory { release });
+    let factory: Arc<dyn ChildAgentFactory> = Arc::new(GateChildFactory { release });
     let config = SubagentConfig::new(2, 1)
         .expect("valid config")
         .with_model_turn_bounds(2, 10)
@@ -415,7 +423,7 @@ async fn spawn_reports_partial_rejections_alongside_spawned_tasks() {
 #[tokio::test(flavor = "current_thread")]
 async fn spawn_tool_decouples_child_cancellation_from_tool_phase_token() {
     let release = CancellationToken::new();
-    let factory: Arc<dyn ChildRuntimeFactory> = Arc::new(GateChildFactory {
+    let factory: Arc<dyn ChildAgentFactory> = Arc::new(GateChildFactory {
         release: release.clone(),
     });
     let manager = SubagentManager::new(
@@ -467,7 +475,7 @@ async fn spawn_tool_decouples_child_cancellation_from_tool_phase_token() {
 #[tokio::test(flavor = "current_thread")]
 async fn shutdown_cancels_active_children_and_reclaims_handles() {
     let release = CancellationToken::new();
-    let factory: Arc<dyn ChildRuntimeFactory> = Arc::new(GateChildFactory { release });
+    let factory: Arc<dyn ChildAgentFactory> = Arc::new(GateChildFactory { release });
     let manager = SubagentManager::new(
         SessionId::new("shutdown-parent").expect("valid session id"),
         SubagentConfig::new(2, 1).expect("valid config"),
@@ -493,7 +501,7 @@ async fn shutdown_cancels_active_children_and_reclaims_handles() {
 #[tokio::test(flavor = "current_thread")]
 async fn non_interactive_agent_loop_waits_for_active_subagents_before_completing() {
     let release = CancellationToken::new();
-    let child_factory: Arc<dyn ChildRuntimeFactory> = Arc::new(GateChildFactory {
+    let child_factory: Arc<dyn ChildAgentFactory> = Arc::new(GateChildFactory {
         release: release.clone(),
     });
     let parent_provider = ScriptedStepProvider::new(vec![
@@ -558,13 +566,18 @@ async fn non_interactive_agent_loop_waits_for_active_subagents_before_completing
         }
     });
 
-    let result = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        runtime.run_agent_loop(
-            crate::StepInput::user_text("Delegate and wait.").expect("valid input"),
-            crate::StepContext::default(),
+    let agent = Agent::new(
+        runtime,
+        crate::AgentConfig::from_loop_config(
             crate::AgentLoopConfig::new(6).expect("valid loop config"),
         ),
+    );
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        agent.run_turn(crate::TurnRequest::new(
+            crate::StepInput::user_text("Delegate and wait.").expect("valid input"),
+            crate::StepContext::default(),
+        )),
     )
     .await
     .expect("parent loop should not hang")

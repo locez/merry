@@ -1,20 +1,21 @@
 //! Unified agent loop actor supporting both interactive sessions and bounded turns.
 
 use super::{
-    AgentConfig, AgentError, AgentTurnResult, InterruptReason, TurnBudget,
+    AgentConfig, AgentError, AgentLoopBlockedReason, AgentLoopStatus, AgentRunMessage,
+    AgentTurnResult, InterruptReason, TurnBudget,
     actor_helpers::PendingSettlementKind,
     clock::{ActiveBudgetClock, BudgetTrip},
     commands::{AgentCommand, CommandAction, CommandMode},
+    helpers::{
+        TurnEphemeralState, classify_step_events, final_assistant_output_from_step,
+        take_subagent_notification_input,
+    },
     hooks::{ActiveHandoffs, AfterStepOutcome, HookBridgeState, run_after_model_hook},
     queue::AgentInputQueue,
     step::{ModelPhaseOutcome, run_model_step_phase},
 };
 use crate::{
-    AgentLoopBlockedReason, AgentLoopStatus, AgentRunMessage, Runtime, StepInput, UserMessageInput,
-    agent_loop::{
-        TurnEphemeralState, classify_step_events, final_assistant_output_from_step,
-        take_subagent_notification_input,
-    },
+    Runtime, StepInput, UserMessageInput,
     bridge::BridgeToolResultCommand,
     events::{ActiveStepPermit, RuntimeEventProjector},
     final_output::ResolvedFinalOutputContract,
@@ -22,10 +23,7 @@ use crate::{
 };
 use merry_core::{InteractiveRunState, RuntimeEvent, RuntimeJournalEvent};
 use merry_llm::GenerationConfig;
-use std::{
-    pin::Pin,
-    sync::{Arc, atomic::AtomicU64},
-};
+use std::{pin::Pin, sync::Arc};
 use tokio::sync::{Notify, broadcast, futures::Notified, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -93,6 +91,7 @@ pub(crate) struct AgentActor {
     pub(crate) model_turns_run: usize,
     pub(crate) structured_output_retries: usize,
     pub(crate) retained_events: Vec<RuntimeJournalEvent>,
+    pub(crate) deferred_user_input: Option<StepInput>,
 }
 
 impl AgentActor {
@@ -122,7 +121,6 @@ impl AgentActor {
             active_handoffs: input.active_handoffs.clone(),
             hook_bridge: Some(HookBridgeState {
                 receiver: input.hook_receiver,
-                resolution_epoch: AtomicU64::new(0),
                 active_invocation: input.active_handoffs.hook_invocation,
                 sequence: 0,
             }),
@@ -140,6 +138,7 @@ impl AgentActor {
             model_turns_run: 0,
             structured_output_retries: 0,
             retained_events: Vec::new(),
+            deferred_user_input: None,
         }
     }
 
@@ -249,8 +248,47 @@ impl AgentActor {
         budget: TurnBudget,
     ) -> Result<AgentTurnResult, AgentError> {
         self.in_active_turn = true;
+        tracing::info!(
+            event = "runtime.loop.start",
+            session_id = self.runtime.session_id().as_str(),
+            max_model_turns = budget.effective_max_model_turns().unwrap_or(0),
+            "runtime loop start"
+        );
         let result = Box::pin(self.run_turn_loop_inner(initial_input, budget)).await;
         self.in_active_turn = false;
+        match &result {
+            Ok(turn_result) => {
+                let (status, diagnostic_code) = match turn_result.status() {
+                    AgentLoopStatus::Completed => ("completed", ""),
+                    AgentLoopStatus::Blocked { .. } => ("blocked", ""),
+                    AgentLoopStatus::Cancelled { diagnostic } => ("cancelled", diagnostic.code()),
+                    AgentLoopStatus::Failed { diagnostic } => ("failed", diagnostic.code()),
+                    AgentLoopStatus::StoppedByHook { .. } => ("stopped_by_hook", ""),
+                };
+                tracing::info!(
+                    event = "runtime.loop.finish",
+                    session_id = self.runtime.session_id().as_str(),
+                    status,
+                    model_turns_run = turn_result.model_turns_run(),
+                    diagnostic_code,
+                    "runtime loop finish"
+                );
+            }
+            Err(error) => {
+                let diagnostic_code = match error {
+                    AgentError::Runtime { source } => source.diagnostic_code(),
+                    _ => "",
+                };
+                tracing::info!(
+                    event = "runtime.loop.finish",
+                    session_id = self.runtime.session_id().as_str(),
+                    status = "error",
+                    model_turns_run = self.model_turns_run,
+                    diagnostic_code,
+                    "runtime loop finish"
+                );
+            }
+        }
         if result.is_err() {
             if let Some(token) = self.phase_token.take() {
                 token.cancel();
@@ -275,6 +313,18 @@ impl AgentActor {
         let wait_tracker = self.runtime.wait_tracker();
         let mut clock = ActiveBudgetClock::new(wait_tracker, &self.active_budget);
         let mut next_input = Some(initial_input);
+        if !self.is_session_mode
+            && self.runtime.has_subagent_completion_notifications().await
+            && let Some(notif) = take_subagent_notification_input(&self.runtime).await
+        {
+            if next_input
+                .as_ref()
+                .is_some_and(|input| !input.user_messages().is_empty())
+            {
+                self.deferred_user_input = next_input.take();
+            }
+            next_input = Some(notif);
+        }
 
         while let Some(input) = next_input.take() {
             if let Some(early) = self.check_pre_step_stop(&mut next_input).await? {

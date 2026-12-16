@@ -50,7 +50,6 @@ pub mod binding;
 pub mod coding;
 mod errors;
 pub mod events;
-mod interactive;
 #[cfg(feature = "mcp")]
 pub mod mcp;
 pub mod observability;
@@ -66,15 +65,15 @@ pub mod runtime {
 
     pub use merry_core::{RuntimeJournalEvent, RuntimeJournalPayload};
     pub use merry_runtime::{
-        AgentLoopControl, AgentLoopInput, AgentLoopResult, AgentRun, AgentRunMessage,
-        CitationCompactionPolicy, DEFAULT_CONTEXT_WINDOW_FALLBACK_TOKENS,
-        DEFAULT_FOREGROUND_WAIT_BUDGET_SECS, DurableMemory, FinalOutputContract, InteractiveError,
-        InteractiveRunEventStream, InteractiveRunMessage, InteractiveSubagentSettings,
-        LoadedSession, MemoryLayout, ProjectRules, RegisteredTool, Runtime, RuntimeBuilder,
-        RuntimeError, RuntimeModelRole, RuntimeProfile, RuntimeProfileBuilder, SessionReservation,
+        Agent as RuntimeAgent, AgentConfig, AgentControl, AgentError as RuntimeAgentError,
+        AgentEventStream, AgentInput, AgentRun, AgentRunMessage, AgentSubagentSettings,
+        AgentTurnResult, CitationCompactionPolicy, DEFAULT_CONTEXT_WINDOW_FALLBACK_TOKENS,
+        DEFAULT_FOREGROUND_WAIT_BUDGET_SECS, DurableMemory, FinalOutputContract, LoadedSession,
+        MemoryLayout, ProjectRules, RegisteredTool, Runtime, RuntimeBuilder, RuntimeError,
+        RuntimeModelRole, RuntimeProfile, RuntimeProfileBuilder, SessionReservation,
         SessionStoreError, StepContext, StepInput, StructuredOutputConfig, StructuredOutputMode,
         SubagentConfig, SubagentLimitBehavior, ToolExecutionContext, ToolExecutionError,
-        ToolExecutionOutcome, ToolExecutor, ToolExecutorFuture,
+        ToolExecutionOutcome, ToolExecutor, ToolExecutorFuture, TurnBudget, TurnRequest,
     };
 }
 /// Rust-only lifetime-bearing adapter types for advanced hosts.
@@ -88,9 +87,6 @@ pub mod rust {
         AgentRun, AgentRunMessage, ToolInvocation, ToolInvocationBatch, ToolInvocationContent,
         ToolInvocationContentError, ToolInvocationResult, ToolInvocationSubmission,
     };
-    pub use super::interactive::{
-        InteractiveMessage, InteractiveToolInvocation, InteractiveToolInvocationBatch,
-    };
     pub use super::stream::StructuredAgentRun;
 }
 mod run_result;
@@ -99,11 +95,9 @@ pub mod tools;
 
 pub use agent::{Agent, AgentBuilder, RunResult};
 pub use agent_loop::{coding_agent_loop_config, generic_agent_loop_config};
+// TODO(0.2-slice-5): delete once merry-py and merry-uniffi cut over to unified AgentRun in Slice 5.
+pub use binding::{InteractiveControl, InteractiveInput, LegacyInterruptReason as InterruptReason};
 pub use errors::{AgentBuildError, AgentError, AgentProfileError};
-pub use interactive::{
-    InteractiveControl, InteractiveEventStream, InteractiveInput, InteractiveInputItem,
-    InteractiveInputSnapshot, InteractiveRun,
-};
 pub use merry_core::{
     ContextWindowSource, HttpProxyPolicy, ProxyUrl, ProxyUrlError, RuntimeEvent, SessionId,
     ToolCallArguments, ToolName, ToolOutput,
@@ -113,20 +107,28 @@ pub use merry_llm::{
     ModelName, ModelProvider, ModelRetryPolicy, ParallelToolCalls, ProviderTierSpec,
     ReasoningEffort, ToolChoice,
 };
-pub use merry_runtime::agent::InterruptReason as AgentInterruptReason;
+pub use merry_runtime::InterruptReason as AgentInterruptReason;
 pub use merry_runtime::{
     AUTO_COMPACT_THRESHOLD_PERCENT, AfterModelDecision, AfterModelStepContext,
-    AfterToolCallContext, AfterToolDecision, AgentLoopBlockedReason, AgentLoopConfig,
-    AgentLoopConfigError, AgentLoopStatus, ArchiveConfig, BeforeModelDecision,
-    BeforeModelStepContext, BeforeToolCallContext, BeforeToolDecision, CitationCompactionPolicy,
-    CompactionConfig, CompactionError, CompactionOutcome, CompactionPrompt, EphemeralContextScope,
-    EphemeralTurnContext, FINAL_OUTPUT_TOOL_NAME, FileSessionStore, FinalOutput, HistoryRetention,
-    HookDecision, HookError, HookFuture, HookInvocation, HookInvocationId, HookPoint, HookRegistry,
-    HookRequest, HookSubscriptions, InteractivePrimaryModel, InteractiveProcessExecutionUpdate,
-    InteractiveSettingsUpdate, InterruptReason, PromptBlock, PromptError, PromptProfile,
-    QueuedInputId, ReasoningVisibility, RuntimeHookHandler, RuntimeModelRole, SessionPreview,
-    SessionPreviewMessage, SessionPreviewRole, StructuredOutputConfig, StructuredOutputMode,
-    StructuredOutputRetryPolicy, ToolHookFilter,
+    AfterToolCallContext, AfterToolDecision, AgentCapabilities, AgentConfig, AgentControl,
+    AgentInput, AgentInputItem, AgentInputSnapshot, AgentLoopBlockedReason, AgentLoopConfig,
+    AgentLoopConfigError, AgentLoopStatus, AgentModelSelection, AgentProcessExecutionUpdate,
+    AgentSettingsUpdate, AgentSubagentSettings, AgentTurnResult, ArchiveConfig,
+    BeforeModelDecision, BeforeModelStepContext, BeforeToolCallContext, BeforeToolDecision,
+    BridgePolicy, CitationCompactionPolicy, CompactionConfig, CompactionError, CompactionOutcome,
+    CompactionPrompt, EphemeralContextScope, EphemeralTurnContext, FINAL_OUTPUT_TOOL_NAME,
+    FileSessionStore, FinalOutput, HistoryRetention, HookDecision, HookError, HookFuture,
+    HookInvocation, HookInvocationId, HookPoint, HookRegistry, HookRequest, HookSubscriptions,
+    InputDelivery, PromptBlock, PromptError, PromptProfile, QueuedInputId, ReasoningVisibility,
+    RuntimeHookHandler, RuntimeModelRole, SessionPreview, SessionPreviewMessage,
+    SessionPreviewRole, StructuredOutputConfig, StructuredOutputMode, StructuredOutputRetryPolicy,
+    ToolFailurePolicy, ToolHookFilter, TurnBudget, TurnRequest,
+};
+
+// TODO(0.2-slice-5): delete once merry-py and merry-uniffi cut over to unified AgentRun in Slice 5.
+pub use merry_runtime::{
+    AgentInputItem as InteractiveInputItem, AgentInputSnapshot as InteractiveInputSnapshot,
+    AgentSettingsUpdate as InteractiveSettingsUpdate,
 };
 pub use profile::{AgentProfile, AgentProfileContext};
 pub use stream::{AgentEventStream, StructuredAgentEventStream, StructuredRunResult};

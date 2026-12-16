@@ -9,11 +9,11 @@ use merry_llm::{ModelError, ModelEvent, ProviderErrorKind};
 use merry_runtime::{
     Agent, AgentConfig, AgentLoopBlockedReason, AgentLoopStatus, AgentModelSelection,
     AgentRunMessage, AgentSettingsUpdate, BeforeModelDecision, BeforeModelStepContext,
-    BridgePolicy, ChildRuntimeFactory, ChildRuntimeInput, CitationCompactionPolicy,
-    CompactionConfig, HookFuture, HookSubscriptions, PermissionAdmissionSource,
-    PermissionReviewMode, RegisteredTool, Runtime, RuntimeHookHandler, RuntimeModelRole,
-    StepContext, StepInput, SubagentConfig, SubagentManager, ToolHookFilter, TurnBudget,
-    TurnRequest, subagent_registered_tools,
+    BridgePolicy, ChildAgentFactory, ChildAgentInput, CitationCompactionPolicy, CompactionConfig,
+    HookFuture, HookSubscriptions, PermissionAdmissionSource, PermissionReviewMode, RegisteredTool,
+    Runtime, RuntimeHookHandler, RuntimeModelRole, StepContext, StepInput, SubagentConfig,
+    SubagentManager, ToolHookFilter, TurnBudget, TurnRequest, child_agent_config,
+    subagent_registered_tools,
 };
 use serde_json::json;
 use std::{collections::BTreeSet, num::NonZeroU64, sync::Arc, time::Duration};
@@ -23,11 +23,8 @@ struct DelayedChildFactory {
     delay: Duration,
 }
 
-impl ChildRuntimeFactory for DelayedChildFactory {
-    fn build_child(
-        &self,
-        input: ChildRuntimeInput,
-    ) -> Result<Runtime, merry_runtime::RuntimeError> {
+impl ChildAgentFactory for DelayedChildFactory {
+    fn build_child(&self, input: ChildAgentInput) -> Result<Agent, merry_runtime::RuntimeError> {
         let provider = ScriptedProvider::new(vec![ProviderStep::DelayedEvents {
             delay: self.delay,
             events: vec![Ok(text_event("child finished after wait"))],
@@ -35,6 +32,7 @@ impl ChildRuntimeFactory for DelayedChildFactory {
         Runtime::builder(input.session_id)
             .model_provider(Arc::new(provider), model_name())
             .build()
+            .map(|rt| Agent::new(rt, child_agent_config()))
     }
 }
 

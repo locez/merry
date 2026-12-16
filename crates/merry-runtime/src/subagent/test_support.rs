@@ -7,14 +7,15 @@ pub(super) use super::{
         SpawnedSubagentStatusLabel, SpawnedSubagentView, SubagentStatusLabel, SubagentStatusView,
         WaitMode, WaitSubagentsOutput,
     },
-    scope::{ChildRuntimeFactory, ChildRuntimeInput, ChildWorkspaceScope},
+    scope::{ChildAgentFactory, ChildAgentInput, ChildWorkspaceScope, child_agent_config},
     spec::{
         MAX_TASK_BYTES, SubagentConfig, SubagentError, SubagentTaskSpec,
         validate_no_write_scope_conflicts,
     },
 };
 pub(super) use crate::{
-    AgentLoopBlockedReason, AgentLoopResult, AgentLoopStatus, Runtime, RuntimeError, TaskAnchor,
+    Agent, AgentLoopBlockedReason, AgentLoopStatus, AgentTurnResult, Runtime, RuntimeError,
+    TaskAnchor,
 };
 pub(super) use merry_core::{SubagentId, SubagentTaskId, ToolName};
 pub(super) use std::{collections::VecDeque, path::PathBuf, sync::Arc, time::Duration};
@@ -40,4 +41,8 @@ pub(super) fn noop_read_only_tool(name: ToolName) -> crate::RegisteredTool {
     .expect("valid schema");
     let spec = merry_core::ToolSpec::new(name, "test tool", schema).expect("valid spec");
     crate::RegisteredTool::read_only(spec, Arc::new(NoopToolExecutor))
+}
+
+pub(super) fn wrap_child_agent(runtime: Runtime) -> Agent {
+    Agent::new(runtime, child_agent_config())
 }

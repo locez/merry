@@ -17,14 +17,19 @@ pub use crate::agent::{
     ToolInvocationSubmission,
 };
 use crate::{
-    AgentError, HookDecision, HookInvocation, HookInvocationId, InteractiveControl,
-    InteractiveEventStream, InteractiveInput, InteractiveRun, RunResult, RuntimeEvent,
-    agent::AgentRun,
+    AgentError, HookDecision, HookInvocation, HookInvocationId, RunResult, RuntimeEvent,
+    agent::{AgentRun, order_tool_invocation_results},
 };
 use merry_core::PendingToolCall;
 pub use merry_core::{
     ErrorInfo, MerryErrorDomain, MerryErrorInfo, MerryRetryability, ToolCallBatchId, ToolCallId,
     ToolInputSchema, ToolSpec,
+};
+use merry_runtime::{
+    AgentControl, AgentEventStream as RuntimeAgentEventStream, AgentInput, AgentInputItem,
+    AgentInputSnapshot, AgentRun as RuntimeAgentRun, AgentRunMessage as RuntimeAgentRunMessage,
+    AgentSettingsUpdate, CitationCompactionPolicy, CompactionOutcome, EphemeralTurnContext,
+    FileSessionStore, InterruptReason as RuntimeInterruptReason, QueuedInputId,
 };
 
 /// An owned message returned by a foreign-language agent run.
@@ -118,11 +123,6 @@ impl OwnedToolInvocationBatch {
 }
 
 /// Owned single-consumer run handle intended for foreign-language bindings.
-///
-/// The handle exposes no runtime storage. It only owns the facade run and the
-/// current batch view needed to bridge a language boundary without Rust
-/// lifetimes. Rust continues to validate every submitted call and owns the
-/// durable terminal result.
 pub struct OwnedAgentRun {
     inner: AgentRun,
     pending_batch: Option<OwnedToolInvocationBatch>,
@@ -168,9 +168,6 @@ impl OwnedAgentRun {
     }
 
     /// Submits the complete result set for the active batch.
-    ///
-    /// The batch id and every call id are checked by the Rust facade. A
-    /// correctable validation error leaves the batch active for retry.
     pub async fn submit_tool_invocation_results(
         &mut self,
         batch_id: &ToolCallBatchId,
@@ -184,8 +181,16 @@ impl OwnedAgentRun {
             .inner
             .submit_tool_invocation_results(batch_id, &invocations, results)
             .await;
-        if result.is_ok() {
-            self.pending_batch = None;
+        match &result {
+            Ok(_)
+            | Err(AgentError::Run {
+                source:
+                    merry_runtime::AgentError::NoPendingToolInvocations
+                    | merry_runtime::AgentError::RunClosed,
+            }) => {
+                self.pending_batch = None;
+            }
+            Err(_) => {}
         }
         result
     }
@@ -203,8 +208,16 @@ impl OwnedAgentRun {
             .inner
             .submit_hook_decision(invocation_id, decision)
             .await;
-        if result.is_ok() {
-            self.pending_hook = None;
+        match &result {
+            Ok(())
+            | Err(AgentError::Run {
+                source:
+                    merry_runtime::AgentError::NoPendingHookInvocation
+                    | merry_runtime::AgentError::RunClosed,
+            }) => {
+                self.pending_hook = None;
+            }
+            Err(_) => {}
         }
         result
     }
@@ -222,16 +235,21 @@ impl OwnedAgentRun {
             .inner
             .fail_hook_invocation(invocation_id, message)
             .await;
-        if result.is_ok() {
-            self.pending_hook = None;
+        match &result {
+            Ok(())
+            | Err(AgentError::Run {
+                source:
+                    merry_runtime::AgentError::NoPendingHookInvocation
+                    | merry_runtime::AgentError::RunClosed,
+            }) => {
+                self.pending_hook = None;
+            }
+            Err(_) => {}
         }
         result
     }
 
     /// Returns the terminal result after the run reaches EOF.
-    ///
-    /// A successful result is retained and returned again on repeated calls so
-    /// a binding can recover after cancellation of a concurrent operation.
     pub async fn result(&mut self) -> Result<RunResult, AgentError> {
         if let Some(result) = self.terminal_result.as_ref() {
             return Ok(result.clone());
@@ -242,8 +260,6 @@ impl OwnedAgentRun {
     }
 
     /// Cancels the run and waits for its durable terminal result.
-    ///
-    /// A successful result is retained and returned again on repeated calls.
     pub async fn cancel(&mut self) -> Result<RunResult, AgentError> {
         if let Some(result) = self.terminal_result.as_ref() {
             return Ok(result.clone());
@@ -262,15 +278,116 @@ impl From<AgentRun> for OwnedAgentRun {
     }
 }
 
-/// Owned single-consumer interactive output stream for foreign-language bindings.
+// TODO(0.2-slice-5): delete once merry-py and merry-uniffi cut over to unified AgentRun in Slice 5.
+/// Temporary binding-only interrupt reason shim delegating to [`merry_runtime::InterruptReason`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegacyInterruptReason {
+    /// User-initiated interrupt mapped to `InterruptReason::UserCancel`.
+    User,
+}
+
+// TODO(0.2-slice-5): delete once merry-py and merry-uniffi cut over to unified AgentRun in Slice 5.
+/// Temporary binding-only input handle adapter delegating to [`AgentInput`].
+#[derive(Clone)]
+pub struct InteractiveInput {
+    inner: AgentInput,
+}
+
+impl InteractiveInput {
+    pub async fn submit(&self, text: &str) -> Result<AgentInputItem, merry_runtime::AgentError> {
+        self.inner.submit(text).await
+    }
+
+    pub async fn submit_with_ephemeral_context(
+        &self,
+        text: &str,
+        ephemeral_context: EphemeralTurnContext,
+    ) -> Result<AgentInputItem, merry_runtime::AgentError> {
+        self.inner
+            .submit_with_ephemeral_context(text, ephemeral_context)
+            .await
+    }
+
+    pub async fn update_by_id(
+        &self,
+        id: QueuedInputId,
+        text: &str,
+    ) -> Result<(), merry_runtime::AgentError> {
+        self.inner.update_by_id(id, text).await
+    }
+
+    pub async fn remove_by_id(&self, id: QueuedInputId) -> Result<(), merry_runtime::AgentError> {
+        self.inner.remove_by_id(id).await
+    }
+
+    pub async fn set_paused(&self, paused: bool) -> Result<(), merry_runtime::AgentError> {
+        self.inner.set_paused(paused).await
+    }
+
+    pub async fn flush(&self) -> Result<(), merry_runtime::AgentError> {
+        self.inner.flush().await
+    }
+
+    pub async fn snapshot(&self) -> Result<AgentInputSnapshot, merry_runtime::AgentError> {
+        self.inner.snapshot().await
+    }
+}
+
+// TODO(0.2-slice-5): delete once merry-py and merry-uniffi cut over to unified AgentRun in Slice 5.
+/// Temporary binding-only control handle adapter delegating to [`AgentControl`].
+#[derive(Clone)]
+pub struct InteractiveControl {
+    inner: AgentControl,
+}
+
+impl InteractiveControl {
+    pub async fn interrupt(
+        &self,
+        reason: LegacyInterruptReason,
+    ) -> Result<(), merry_runtime::AgentError> {
+        let mapped = match reason {
+            LegacyInterruptReason::User => RuntimeInterruptReason::UserCancel,
+        };
+        self.inner.interrupt(mapped, None).await
+    }
+
+    pub async fn save_session_to(
+        &self,
+        store: FileSessionStore,
+    ) -> Result<(), merry_runtime::AgentError> {
+        self.inner.save_session_to(store).await
+    }
+
+    pub async fn update_settings(
+        &self,
+        update: AgentSettingsUpdate,
+    ) -> Result<(), merry_runtime::AgentError> {
+        self.inner.update_settings(update).await
+    }
+
+    pub async fn compact_context_with_policy(
+        &self,
+        focus: Option<String>,
+        policy: Option<CitationCompactionPolicy>,
+    ) -> Result<Option<CompactionOutcome>, merry_runtime::AgentError> {
+        self.inner.compact(focus, policy).await
+    }
+
+    pub async fn close(&self) -> Result<(), merry_runtime::AgentError> {
+        self.inner.close().await
+    }
+}
+
+// TODO(0.2-slice-5): delete once merry-py and merry-uniffi cut over to unified AgentRun in Slice 5.
+/// Owned single-consumer interactive output stream delegating to unified [`RuntimeAgentEventStream`].
 pub struct OwnedInteractiveStream {
-    inner: InteractiveEventStream,
+    inner: RuntimeAgentEventStream,
     pending_batch: Option<OwnedToolInvocationBatch>,
     pending_hook: Option<HookInvocation>,
 }
 
 impl OwnedInteractiveStream {
-    pub(crate) fn new(inner: InteractiveEventStream) -> Self {
+    fn new(inner: RuntimeAgentEventStream) -> Self {
         Self {
             inner,
             pending_batch: None,
@@ -280,22 +397,10 @@ impl OwnedInteractiveStream {
 
     /// Returns the next runtime event, host tool invocation batch, or subscribed hook invocation.
     pub async fn next_message(&mut self) -> Result<Option<OwnedAgentRunMessage>, AgentError> {
-        let message = self.inner.next_owned_message().await?;
-        match &message {
-            Some(OwnedAgentRunMessage::ToolInvocations { batch }) => {
-                self.pending_batch = Some(batch.clone());
-                self.pending_hook = None;
-            }
-            Some(OwnedAgentRunMessage::HookInvocation { invocation }) => {
-                self.pending_hook = Some((**invocation).clone());
-                self.pending_batch = None;
-            }
-            Some(OwnedAgentRunMessage::Event(_)) | None => {
-                self.pending_batch = None;
-                self.pending_hook = None;
-            }
-        }
-        Ok(message)
+        let message = self.inner.next_message().await.map_err(AgentError::from)?;
+        let owned = convert_runtime_message(message)?;
+        update_pending_slots(&owned, &mut self.pending_batch, &mut self.pending_hook);
+        Ok(owned)
     }
 
     /// Submits the complete result set for the active interactive tool batch.
@@ -304,28 +409,8 @@ impl OwnedInteractiveStream {
         batch_id: &ToolCallBatchId,
         results: Vec<ToolInvocationResult>,
     ) -> Result<ToolInvocationSubmission, AgentError> {
-        let Some(batch) = self.pending_batch.as_ref() else {
-            return Err(AgentError::ToolInvocationBatchNotPending);
-        };
-        let invocations = batch.invocations.clone();
-        let result = self
-            .inner
-            .submit_owned_tool_invocation_results(batch_id, &invocations, results)
-            .await;
-        match &result {
-            Ok(_) => {
-                self.pending_batch = None;
-            }
-            Err(AgentError::Interactive {
-                source:
-                    merry_runtime::InteractiveError::NoPendingToolInvocations { .. }
-                    | merry_runtime::InteractiveError::RunClosed { .. },
-            }) => {
-                self.pending_batch = None;
-            }
-            Err(_) => {}
-        }
-        result
+        submit_stream_tool_results(&mut self.inner, &mut self.pending_batch, batch_id, results)
+            .await
     }
 
     /// Submits a typed decision for the active interactive bridged hook invocation.
@@ -334,23 +419,13 @@ impl OwnedInteractiveStream {
         invocation_id: &HookInvocationId,
         decision: HookDecision,
     ) -> Result<(), AgentError> {
-        if self.pending_hook.is_none() {
-            return Err(AgentError::HookInvocationNotPending);
-        }
-        let result = self
-            .inner
-            .submit_owned_hook_decision(invocation_id, decision)
-            .await;
-        match &result {
-            Ok(()) => self.pending_hook = None,
-            Err(AgentError::Interactive {
-                source:
-                    merry_runtime::InteractiveError::NoPendingHookInvocation { .. }
-                    | merry_runtime::InteractiveError::RunClosed { .. },
-            }) => self.pending_hook = None,
-            Err(_) => {}
-        }
-        result
+        submit_stream_hook_decision(
+            &mut self.inner,
+            &mut self.pending_hook,
+            invocation_id,
+            decision,
+        )
+        .await
     }
 
     /// Reports a fail-closed host hook error for the active interactive bridged hook invocation.
@@ -359,23 +434,13 @@ impl OwnedInteractiveStream {
         invocation_id: &HookInvocationId,
         message: String,
     ) -> Result<(), AgentError> {
-        if self.pending_hook.is_none() {
-            return Err(AgentError::HookInvocationNotPending);
-        }
-        let result = self
-            .inner
-            .fail_owned_hook_invocation(invocation_id, message)
-            .await;
-        match &result {
-            Ok(()) => self.pending_hook = None,
-            Err(AgentError::Interactive {
-                source:
-                    merry_runtime::InteractiveError::NoPendingHookInvocation { .. }
-                    | merry_runtime::InteractiveError::RunClosed { .. },
-            }) => self.pending_hook = None,
-            Err(_) => {}
-        }
-        result
+        fail_stream_hook_invocation(
+            &mut self.inner,
+            &mut self.pending_hook,
+            invocation_id,
+            message,
+        )
+        .await
     }
 
     /// Requests cancellation of the interactive producer without awaiting shutdown.
@@ -383,16 +448,19 @@ impl OwnedInteractiveStream {
         self.inner.request_cancel();
     }
 
-    /// Cancels the interactive producer, drains buffered messages, and waits
-    /// for durable shutdown (releasing the session's active step permit).
+    /// Cancels the interactive producer, drains buffered messages, and waits for durable shutdown.
     pub async fn cancel_and_wait_until_closed(&mut self) -> Result<(), AgentError> {
         self.pending_batch = None;
         self.pending_hook = None;
-        self.inner.cancel_and_wait_until_closed().await
+        self.inner
+            .cancel_and_wait_until_closed()
+            .await
+            .map_err(AgentError::from)
     }
 }
 
-/// Owned interactive run handle intended for foreign-language bindings.
+// TODO(0.2-slice-5): delete once merry-py and merry-uniffi cut over to unified AgentRun in Slice 5.
+/// Owned interactive run handle delegating directly to unified [`RuntimeAgentRun`].
 pub struct OwnedInteractiveRun {
     stream: OwnedInteractiveStream,
     input: InteractiveInput,
@@ -400,19 +468,155 @@ pub struct OwnedInteractiveRun {
 }
 
 impl OwnedInteractiveRun {
-    pub(crate) fn new(run: InteractiveRun) -> Self {
+    pub(crate) fn from_runtime_run(run: RuntimeAgentRun) -> Self {
         let (stream, input, control) = run.split();
         Self {
             stream: OwnedInteractiveStream::new(stream),
-            input,
-            control,
+            input: InteractiveInput { inner: input },
+            control: InteractiveControl { inner: control },
         }
     }
 
-    /// Splits this interactive run into its owned output stream, input queue
-    /// handle, and control handle.
+    /// Splits this interactive run into its owned output stream, input queue handle, and control handle.
     #[must_use]
     pub fn split(self) -> (OwnedInteractiveStream, InteractiveInput, InteractiveControl) {
         (self.stream, self.input, self.control)
+    }
+}
+
+fn convert_runtime_message(
+    message: Option<RuntimeAgentRunMessage>,
+) -> Result<Option<OwnedAgentRunMessage>, AgentError> {
+    match message {
+        Some(RuntimeAgentRunMessage::Event(event)) => {
+            Ok(Some(OwnedAgentRunMessage::Event(Box::new(event))))
+        }
+        Some(RuntimeAgentRunMessage::ToolInvocations { batch }) => {
+            let Some(batch) =
+                OwnedToolInvocationBatch::new(batch.id().clone(), batch.calls().to_vec())
+            else {
+                return Err(AgentError::AgentRunProtocol {
+                    message: "runtime emitted an empty tool invocation batch",
+                });
+            };
+            Ok(Some(OwnedAgentRunMessage::ToolInvocations { batch }))
+        }
+        Some(RuntimeAgentRunMessage::HookInvocation { invocation }) => {
+            Ok(Some(OwnedAgentRunMessage::HookInvocation {
+                invocation: Box::new(invocation),
+            }))
+        }
+        None => Ok(None),
+        _ => Err(AgentError::AgentRunProtocol {
+            message: "runtime emitted an unsupported agent run message",
+        }),
+    }
+}
+
+fn update_pending_slots(
+    message: &Option<OwnedAgentRunMessage>,
+    pending_batch: &mut Option<OwnedToolInvocationBatch>,
+    pending_hook: &mut Option<HookInvocation>,
+) {
+    match message {
+        Some(OwnedAgentRunMessage::ToolInvocations { batch }) => {
+            *pending_batch = Some(batch.clone());
+            *pending_hook = None;
+        }
+        Some(OwnedAgentRunMessage::HookInvocation { invocation }) => {
+            *pending_hook = Some((**invocation).clone());
+            *pending_batch = None;
+        }
+        Some(OwnedAgentRunMessage::Event(_)) | None => {
+            *pending_batch = None;
+            *pending_hook = None;
+        }
+    }
+}
+
+async fn submit_stream_tool_results(
+    stream: &mut RuntimeAgentEventStream,
+    pending_batch: &mut Option<OwnedToolInvocationBatch>,
+    batch_id: &ToolCallBatchId,
+    results: Vec<ToolInvocationResult>,
+) -> Result<ToolInvocationSubmission, AgentError> {
+    let Some(batch) = pending_batch.as_ref() else {
+        return Err(AgentError::ToolInvocationBatchNotPending);
+    };
+    let ordered_results = order_tool_invocation_results(&batch.invocations, results)?;
+    let result = stream
+        .submit_bridge_tool_outcomes(batch_id, ordered_results)
+        .await;
+    match result {
+        Ok(()) => {
+            *pending_batch = None;
+            Ok(ToolInvocationSubmission::Accepted)
+        }
+        Err(merry_runtime::AgentError::Runtime {
+            source: merry_runtime::RuntimeError::BridgeToolResultRejected { .. },
+        }) => {
+            *pending_batch = None;
+            Ok(ToolInvocationSubmission::RejectedAndRecorded)
+        }
+        Err(
+            err @ (merry_runtime::AgentError::NoPendingToolInvocations
+            | merry_runtime::AgentError::RunClosed),
+        ) => {
+            *pending_batch = None;
+            Err(AgentError::from(err))
+        }
+        Err(err) => Err(AgentError::from(err)),
+    }
+}
+
+async fn submit_stream_hook_decision(
+    stream: &mut RuntimeAgentEventStream,
+    pending_hook: &mut Option<HookInvocation>,
+    invocation_id: &HookInvocationId,
+    decision: HookDecision,
+) -> Result<(), AgentError> {
+    if pending_hook.is_none() {
+        return Err(AgentError::HookInvocationNotPending);
+    }
+    let result = stream.submit_hook_decision(invocation_id, decision).await;
+    match result {
+        Ok(()) => {
+            *pending_hook = None;
+            Ok(())
+        }
+        Err(
+            err @ (merry_runtime::AgentError::NoPendingHookInvocation
+            | merry_runtime::AgentError::RunClosed),
+        ) => {
+            *pending_hook = None;
+            Err(AgentError::from(err))
+        }
+        Err(err) => Err(AgentError::from(err)),
+    }
+}
+
+async fn fail_stream_hook_invocation(
+    stream: &mut RuntimeAgentEventStream,
+    pending_hook: &mut Option<HookInvocation>,
+    invocation_id: &HookInvocationId,
+    message: String,
+) -> Result<(), AgentError> {
+    if pending_hook.is_none() {
+        return Err(AgentError::HookInvocationNotPending);
+    }
+    let result = stream.fail_hook_invocation(invocation_id, message).await;
+    match result {
+        Ok(()) => {
+            *pending_hook = None;
+            Ok(())
+        }
+        Err(
+            err @ (merry_runtime::AgentError::NoPendingHookInvocation
+            | merry_runtime::AgentError::RunClosed),
+        ) => {
+            *pending_hook = None;
+            Err(AgentError::from(err))
+        }
+        Err(err) => Err(AgentError::from(err)),
     }
 }

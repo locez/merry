@@ -69,7 +69,10 @@ pub(crate) async fn dispatch_effect(
         ControllerEffect::ApprovePlan { plan_id, note } => {
             if let Err(error) = session
                 .control
-                .approve_plan(plan_id.clone(), note.clone())
+                .resolve_plan_review(
+                    plan_id.clone(),
+                    merry::events::PlanReviewDecision::Approved { note: note.clone() },
+                )
                 .await
             {
                 state.show_error_dialog("Plan approval failed", error.to_string());
@@ -78,14 +81,26 @@ pub(crate) async fn dispatch_effect(
         ControllerEffect::RequestPlanChanges { plan_id, feedback } => {
             if let Err(error) = session
                 .control
-                .request_plan_changes(plan_id.clone(), feedback.clone())
+                .resolve_plan_review(
+                    plan_id.clone(),
+                    merry::events::PlanReviewDecision::ChangesRequested {
+                        feedback: feedback.clone(),
+                    },
+                )
                 .await
             {
                 state.show_error_dialog("Plan revision failed", error.to_string());
             }
         }
         ControllerEffect::AbandonPlan(plan_id) => {
-            if let Err(error) = session.control.abandon_plan(plan_id.clone()).await {
+            if let Err(error) = session
+                .control
+                .resolve_plan_review(
+                    plan_id.clone(),
+                    merry::events::PlanReviewDecision::Abandoned,
+                )
+                .await
+            {
                 state.show_error_dialog("Plan abandon failed", error.to_string());
             }
         }

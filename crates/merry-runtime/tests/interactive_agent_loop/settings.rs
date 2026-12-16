@@ -3,13 +3,13 @@ use crate::support::{
         BlockingFirstProvider, RecordingProvider, completed_text_event,
         completed_text_event_with_usage, model_name,
     },
-    runtime::{NoopChildFactory, session_id, wait_for_interactive_waiting},
+    runtime::{NoopChildFactory, session_id, start_session, wait_for_interactive_waiting},
 };
 use merry_core::{InteractiveRunState, RuntimeEvent};
 use merry_llm::{GenerationConfig, ModelName, ModelRetryPolicy, ReasoningEffort};
 use merry_runtime::{
-    AgentLoopConfig, CitationCompactionPolicy, CompactionConfig, InteractivePrimaryModel,
-    InteractiveSettingsUpdate, InteractiveSubagentSettings, Runtime, StepContext, SubagentConfig,
+    AgentLoopConfig, AgentModelSelection, AgentSettingsUpdate, AgentSubagentSettings,
+    CitationCompactionPolicy, CompactionConfig, Runtime, StepContext, SubagentConfig,
     SubagentManager, SubagentTaskSpec, WaitMode, subagent_registered_tools,
 };
 use std::{num::NonZeroU64, sync::Arc};
@@ -32,12 +32,12 @@ async fn interactive_settings_update_changes_the_next_request_generation_config(
     let initial_generation = GenerationConfig::default().with_reasoning_effort(Some(
         ReasoningEffort::new("low").expect("valid reasoning effort"),
     ));
-    let run = runtime
-        .start_interactive_agent_run(
-            StepContext::new(CancellationToken::new()).with_generation_config(initial_generation),
-            AgentLoopConfig::default(),
-        )
-        .expect("interactive run starts");
+    let run = start_session(
+        &runtime,
+        StepContext::new(CancellationToken::new()).with_generation_config(initial_generation),
+        AgentLoopConfig::default(),
+    )
+    .expect("interactive run starts");
     let (mut stream, input, control) = run.split();
     let _ = stream
         .next_event()
@@ -51,9 +51,7 @@ async fn interactive_settings_update_changes_the_next_request_generation_config(
         ReasoningEffort::new("high").expect("valid reasoning effort"),
     ));
     control
-        .update_settings(
-            InteractiveSettingsUpdate::default().with_generation_config(updated_generation),
-        )
+        .update_settings(AgentSettingsUpdate::default().with_generation_config(updated_generation))
         .await
         .expect("settings update accepted");
     input.submit("second").await.expect("second queued");
@@ -89,12 +87,12 @@ async fn interactive_settings_update_changes_the_next_request_primary_model() {
         .model_provider(Arc::new(first_provider.clone()), first_model.clone())
         .build()
         .expect("runtime builds");
-    let run = runtime
-        .start_interactive_agent_run(
-            StepContext::new(CancellationToken::new()),
-            AgentLoopConfig::default(),
-        )
-        .expect("interactive run starts");
+    let run = start_session(
+        &runtime,
+        StepContext::new(CancellationToken::new()),
+        AgentLoopConfig::default(),
+    )
+    .expect("interactive run starts");
     let (mut stream, input, control) = run.split();
     let _ = stream
         .next_event()
@@ -105,8 +103,8 @@ async fn interactive_settings_update_changes_the_next_request_primary_model() {
     input.submit("first").await.expect("first queued");
     wait_for_interactive_waiting(&mut stream).await;
     control
-        .update_settings(InteractiveSettingsUpdate::default().with_primary_model(
-            InteractivePrimaryModel::new(
+        .update_settings(AgentSettingsUpdate::default().with_primary_model(
+            AgentModelSelection::new(
                 Arc::new(second_provider.clone()),
                 second_model.clone(),
                 ModelRetryPolicy::disabled(),
@@ -133,12 +131,12 @@ async fn interactive_settings_update_changes_automatic_compaction_at_request_bou
         .automatic_compaction(CompactionConfig::disabled())
         .build()
         .expect("runtime builds");
-    let run = runtime
-        .start_interactive_agent_run(
-            StepContext::new(CancellationToken::new()),
-            AgentLoopConfig::default(),
-        )
-        .expect("interactive run starts");
+    let run = start_session(
+        &runtime,
+        StepContext::new(CancellationToken::new()),
+        AgentLoopConfig::default(),
+    )
+    .expect("interactive run starts");
     let (mut stream, _input, control) = run.split();
     let _ = stream
         .next_event()
@@ -150,9 +148,7 @@ async fn interactive_settings_update_changes_automatic_compaction_at_request_bou
     let updated = CompactionConfig::enabled(policy);
 
     control
-        .update_settings(
-            InteractiveSettingsUpdate::default().with_automatic_compaction(updated.clone()),
-        )
+        .update_settings(AgentSettingsUpdate::default().with_automatic_compaction(updated.clone()))
         .await
         .expect("settings update accepted");
 
@@ -170,12 +166,12 @@ async fn interactive_settings_update_changes_context_window_at_request_boundary(
         .model_provider(Arc::new(provider), model_name())
         .build()
         .expect("runtime builds");
-    let run = runtime
-        .start_interactive_agent_run(
-            StepContext::new(CancellationToken::new()),
-            AgentLoopConfig::default(),
-        )
-        .expect("interactive run starts");
+    let run = start_session(
+        &runtime,
+        StepContext::new(CancellationToken::new()),
+        AgentLoopConfig::default(),
+    )
+    .expect("interactive run starts");
     let (mut stream, input, control) = run.split();
     let _ = stream
         .next_event()
@@ -195,8 +191,7 @@ async fn interactive_settings_update_changes_context_window_at_request_boundary(
 
     control
         .update_settings(
-            InteractiveSettingsUpdate::default()
-                .with_context_window_tokens(NonZeroU64::new(128_000)),
+            AgentSettingsUpdate::default().with_context_window_tokens(NonZeroU64::new(128_000)),
         )
         .await
         .expect("settings update accepted");
@@ -213,7 +208,7 @@ async fn interactive_settings_update_changes_context_window_at_request_boundary(
 
     control
         .update_settings(
-            InteractiveSettingsUpdate::default().with_primary_catalog_context_window(
+            AgentSettingsUpdate::default().with_primary_catalog_context_window(
                 ModelName::new("fake/other").expect("valid model"),
                 Some(merry_runtime::CatalogContextWindowHint::ModelRegistry(
                     NonZeroU64::new(999_000).expect("nz"),
@@ -224,7 +219,7 @@ async fn interactive_settings_update_changes_context_window_at_request_boundary(
         .expect("mismatched model hint ignored");
     control
         .update_settings(
-            InteractiveSettingsUpdate::default()
+            AgentSettingsUpdate::default()
                 .with_context_window_tokens(None)
                 .with_primary_catalog_context_window(
                     model_name(),
@@ -260,12 +255,12 @@ async fn interactive_settings_update_does_not_interrupt_the_active_model_request
         .model_provider(Arc::new(first_provider.clone()), first_model.clone())
         .build()
         .expect("runtime builds");
-    let run = runtime
-        .start_interactive_agent_run(
-            StepContext::new(CancellationToken::new()),
-            AgentLoopConfig::default(),
-        )
-        .expect("interactive run starts");
+    let run = start_session(
+        &runtime,
+        StepContext::new(CancellationToken::new()),
+        AgentLoopConfig::default(),
+    )
+    .expect("interactive run starts");
     let (mut stream, input, control) = run.split();
     let _ = stream
         .next_event()
@@ -280,8 +275,8 @@ async fn interactive_settings_update_does_not_interrupt_the_active_model_request
         .expect("start signal sent");
     timeout(
         Duration::from_secs(1),
-        control.update_settings(InteractiveSettingsUpdate::default().with_primary_model(
-            InteractivePrimaryModel::new(
+        control.update_settings(AgentSettingsUpdate::default().with_primary_model(
+            AgentModelSelection::new(
                 Arc::new(second_provider.clone()),
                 second_model.clone(),
                 ModelRetryPolicy::disabled(),
@@ -331,12 +326,12 @@ async fn interactive_subagent_setting_keeps_the_tool_profile_stable() {
         .register_tool(cancel)
         .build()
         .expect("runtime builds");
-    let run = runtime
-        .start_interactive_agent_run(
-            StepContext::new(CancellationToken::new()),
-            AgentLoopConfig::default(),
-        )
-        .expect("interactive run starts");
+    let run = start_session(
+        &runtime,
+        StepContext::new(CancellationToken::new()),
+        AgentLoopConfig::default(),
+    )
+    .expect("interactive run starts");
     let (mut stream, input, control) = run.split();
     let _ = stream
         .next_event()
@@ -347,9 +342,10 @@ async fn interactive_subagent_setting_keeps_the_tool_profile_stable() {
     input.submit("first").await.expect("first queued");
     wait_for_interactive_waiting(&mut stream).await;
     control
-        .update_settings(InteractiveSettingsUpdate::default().with_subagents(
-            InteractiveSubagentSettings::new(true, SubagentConfig::default()),
-        ))
+        .update_settings(
+            AgentSettingsUpdate::default()
+                .with_subagents(AgentSubagentSettings::new(true, SubagentConfig::default())),
+        )
         .await
         .expect("settings update accepted");
     input.submit("second").await.expect("second queued");
@@ -406,12 +402,12 @@ async fn interactive_ignores_stale_subagent_wakeup_after_wait_acknowledges_compl
         .subagent_manager(manager)
         .build()
         .expect("runtime builds");
-    let run = runtime
-        .start_interactive_agent_run(
-            StepContext::new(CancellationToken::new()),
-            AgentLoopConfig::default(),
-        )
-        .expect("interactive run starts");
+    let run = start_session(
+        &runtime,
+        StepContext::new(CancellationToken::new()),
+        AgentLoopConfig::default(),
+    )
+    .expect("interactive run starts");
     let (mut events, _input, control) = run.split();
     assert!(matches!(
         events.next_event().await.expect("interactive stream error"),

@@ -330,13 +330,16 @@ pub(crate) async fn generate_command_plan(
     environment: &CommandGenerationEnvironment,
     generation: GenerationConfig,
 ) -> Result<CommandPlan, CliError> {
-    let result = runtime
-        .run_agent_loop(
+    let agent = merry::runtime::RuntimeAgent::new(
+        runtime.clone(),
+        merry::AgentConfig::from_loop_config(command_generation_loop_config()?),
+    );
+    let result = agent
+        .run_turn(merry::TurnRequest::new(
             StepInput::user_text(&command_generation_prompt(request, environment))
                 .map_err(unexpected)?,
             StepContext::default().with_generation_config(generation),
-            command_generation_loop_config()?,
-        )
+        ))
         .await
         .map_err(unexpected)?;
 

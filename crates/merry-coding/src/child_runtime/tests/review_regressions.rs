@@ -9,9 +9,9 @@ use merry_llm::{
     ToolArguments, testing::FakeModelProvider,
 };
 use merry_runtime::{
-    FileSessionStore, InteractivePrimaryModel, InteractiveSettingsUpdate, LoadedSession,
+    Agent, AgentConfig, AgentModelSelection, AgentSettingsUpdate, FileSessionStore, LoadedSession,
     SendSubagentMessageOptions, SendSubagentMessageOutcome, StepContext, SubagentConfig,
-    SubagentPersistencePolicy, SubagentStatusLabel, SubagentTaskSpec, WaitMode,
+    SubagentPersistencePolicy, SubagentStatusLabel, SubagentTaskSpec, TurnRequest, WaitMode,
 };
 use serde_json::json;
 use std::{
@@ -439,7 +439,7 @@ async fn blocker4_hot_wake_preserves_role_pinned_reasoning_effort() {
         .with_reasoning_effort(Some(ReasoningEffort::new("high").expect("high")));
     apply_live_settings(
         &root,
-        InteractiveSettingsUpdate::default().with_generation_config(high_gen.clone()),
+        AgentSettingsUpdate::default().with_generation_config(high_gen.clone()),
     )
     .await;
 
@@ -465,8 +465,8 @@ async fn blocker4_hot_wake_preserves_role_pinned_reasoning_effort() {
     // Parent switches primary model and window while keeping parent reasoning_effort = high.
     apply_live_settings(
         &root,
-        InteractiveSettingsUpdate::default()
-            .with_primary_model(InteractivePrimaryModel::new(
+        AgentSettingsUpdate::default()
+            .with_primary_model(AgentModelSelection::new(
                 provider_v2.clone(),
                 ModelName::new("model-v2").expect("model"),
                 ModelRetryPolicy::disabled(),
@@ -577,14 +577,16 @@ async fn parallel_explore_children_sharing_working_dir_stay_read_only_without_co
     .expect("root builds")
     .into_runtime();
 
-    let result = root
-        .run_agent_loop(
-            StepInput::user_text("Run two parallel explore checks.").expect("valid input"),
-            StepContext::default(),
-            AgentLoopConfig::new(4).expect("valid loop config"),
-        )
-        .await
-        .expect("agent loop succeeds");
+    let result = Agent::new(
+        root.clone(),
+        AgentConfig::from_loop_config(AgentLoopConfig::new(4).expect("valid loop config")),
+    )
+    .run_turn(TurnRequest::new(
+        StepInput::user_text("Run two parallel explore checks.").expect("valid input"),
+        StepContext::default(),
+    ))
+    .await
+    .expect("agent loop succeeds");
     assert_eq!(result.status(), &AgentLoopStatus::Completed);
 
     // Inspect the spawn_subagents tool result recorded in parent runtime:
@@ -744,14 +746,16 @@ async fn waking_blocked_role_child_preserves_role_turn_cap_on_hot_and_cold_wake(
     let explore_v1 = Arc::new(FakeModelProvider::new_turns(many_read_turns("hot", 10)));
 
     let root = build_root(parent_v1, explore_v1.clone(), None);
-    let result = root
-        .run_agent_loop(
-            StepInput::user_text("Delegate and hot-wake explore.").expect("input"),
-            StepContext::default(),
-            AgentLoopConfig::new(5).expect("loop cfg"),
-        )
-        .await
-        .expect("phase 1+2 loop");
+    let result = Agent::new(
+        root.clone(),
+        AgentConfig::from_loop_config(AgentLoopConfig::new(5).expect("loop cfg")),
+    )
+    .run_turn(TurnRequest::new(
+        StepInput::user_text("Delegate and hot-wake explore.").expect("input"),
+        StepContext::default(),
+    ))
+    .await
+    .expect("phase 1+2 loop");
     assert_eq!(result.status(), &AgentLoopStatus::Completed);
 
     assert_eq!(
@@ -802,14 +806,16 @@ async fn waking_blocked_role_child_preserves_role_turn_cap_on_hot_and_cold_wake(
         .await
         .expect("load saved root");
     let resumed_root = build_root(parent_v2, explore_v2.clone(), Some(loaded));
-    let cold_result = resumed_root
-        .run_agent_loop(
-            StepInput::user_text("Cold-wake explore child.").expect("input"),
-            StepContext::default(),
-            AgentLoopConfig::new(4).expect("loop cfg"),
-        )
-        .await
-        .expect("cold-wake loop");
+    let cold_result = Agent::new(
+        resumed_root.clone(),
+        AgentConfig::from_loop_config(AgentLoopConfig::new(4).expect("loop cfg")),
+    )
+    .run_turn(TurnRequest::new(
+        StepInput::user_text("Cold-wake explore child.").expect("input"),
+        StepContext::default(),
+    ))
+    .await
+    .expect("cold-wake loop");
     assert_eq!(cold_result.status(), &AgentLoopStatus::Completed);
 
     assert_eq!(

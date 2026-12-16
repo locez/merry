@@ -4,7 +4,7 @@ use crate::support::{
         model_tool_call_with_arguments,
     },
     process::RecordingProcessRunner,
-    runtime::session_id,
+    runtime::{run_turn, session_id},
     tracing::capture_traces_for,
 };
 use merry_core::ToolName;
@@ -43,7 +43,8 @@ async fn agent_loop_traces_loop_steps_tool_process_and_terminal_status() {
 
     let (result, logs) = capture_traces_for(
         "agent-loop-tracing",
-        runtime.run_agent_loop(
+        run_turn(
+            &runtime,
             StepInput::user_text("Check rustc version.").expect("valid step input"),
             StepContext::new(CancellationToken::new()),
             AgentLoopConfig::new(8).expect("valid config"),

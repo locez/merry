@@ -113,9 +113,9 @@ pub(super) fn child_input_with_env(
     task: SubagentTaskSpec,
     allowed_tools: Vec<ToolName>,
     env: LiveAgentEnv,
-) -> ChildRuntimeInput {
+) -> ChildAgentInput {
     let workspace_scope = ChildWorkspaceScope::from_task(&task);
-    ChildRuntimeInput {
+    ChildAgentInput {
         parent_session_id: env.owner_session_id.clone(),
         agent_id: None,
         session_id: SessionId::new(session).expect("child session valid"),
@@ -292,7 +292,7 @@ async fn child_runtime_uses_inherited_compaction_and_approval_providers() {
         reasoning_effort: None,
     });
 
-    let factory = CodingChildRuntimeFactory {
+    let factory = CodingChildAgentFactory {
         host: host_for_test(temp.path(), SubagentRoleCatalog::builtin(), 1),
     };
     let task = SubagentTaskSpec::new("Exercise roles.", 4).expect("task");
@@ -303,7 +303,9 @@ async fn child_runtime_uses_inherited_compaction_and_approval_providers() {
             Vec::new(),
             env.clone(),
         ))
-        .expect("child builds");
+        .expect("child builds")
+        .runtime()
+        .clone();
     run_text_step(&runtime, "old history").await;
     run_text_step(&runtime, "retained history").await;
     let outcome = runtime
@@ -329,7 +331,9 @@ async fn child_runtime_uses_inherited_compaction_and_approval_providers() {
             vec![ToolName::new("request_permissions").expect("tool")],
             env,
         ))
-        .expect("approval child builds");
+        .expect("approval child builds")
+        .runtime()
+        .clone();
     run_text_step(&approval_child, "Run permissioned command.").await;
     let pending = approval_child.pending_tool_calls().await;
     let resolved = approval_child
@@ -400,7 +404,7 @@ async fn writable_child_keeps_accepted_process_session_and_working_dir_anchoring
     );
     let mut host = (*host_for_test(temp.path(), SubagentRoleCatalog::builtin(), 1)).clone();
     host.process_backend = Some(host_backend);
-    let factory = CodingChildRuntimeFactory {
+    let factory = CodingChildAgentFactory {
         host: Arc::new(host),
     };
 
@@ -426,7 +430,9 @@ async fn writable_child_keeps_accepted_process_session_and_working_dir_anchoring
         .expect("write_scope");
     let runtime = factory
         .build_child(child_input_with_env("child-wd", task, tools, env))
-        .expect("child builds");
+        .expect("child builds")
+        .runtime()
+        .clone();
 
     run_text_step(&runtime, "Run all three tools.").await;
     for call_id in ["call-read", "call-patch", "call-proc"] {
@@ -466,7 +472,7 @@ async fn child_uses_dedicated_subagent_prompt_handoff_and_shared_role_cache_key(
         Ok(completed_text("done 1")),
         Ok(completed_text("done 2")),
     ]));
-    let factory = CodingChildRuntimeFactory {
+    let factory = CodingChildAgentFactory {
         host: host_for_test(temp.path(), SubagentRoleCatalog::builtin(), 1),
     };
     let env = live_env_for(
@@ -497,6 +503,8 @@ async fn child_uses_dedicated_subagent_prompt_handoff_and_shared_role_cache_key(
                 env.clone(),
             ))
             .expect("explore builds")
+            .runtime()
+            .clone()
     };
 
     run_text_step(&build_explore("child-explore-1"), "Find beta.").await;

@@ -7,25 +7,11 @@
 use crate::{Runtime, RuntimeError, ToolExecutionOutcome, events::ActiveStepPermit};
 use merry_core::{PendingToolCall, PendingToolCallBatch, ToolCallBatchId, ToolCallId};
 use std::collections::BTreeSet;
-use tokio::sync::{mpsc, oneshot};
-use tokio_util::sync::CancellationToken;
+use tokio::sync::oneshot;
 
 pub(crate) struct BridgeToolResultCommand {
     pub(crate) payload: BridgeToolResultPayload,
     pub(crate) ack_sender: oneshot::Sender<Result<(), RuntimeError>>,
-}
-
-impl BridgeToolResultCommand {
-    pub(crate) fn outcomes(
-        batch_id: ToolCallBatchId,
-        outcomes: Vec<(ToolCallId, ToolExecutionOutcome)>,
-        ack_sender: oneshot::Sender<Result<(), RuntimeError>>,
-    ) -> Self {
-        Self {
-            payload: BridgeToolResultPayload::Outcomes { batch_id, outcomes },
-            ack_sender,
-        }
-    }
 }
 
 pub(crate) enum BridgeToolResultPayload {
@@ -33,16 +19,6 @@ pub(crate) enum BridgeToolResultPayload {
         batch_id: ToolCallBatchId,
         outcomes: Vec<(ToolCallId, ToolExecutionOutcome)>,
     },
-}
-
-pub(crate) async fn receive_bridge_tool_result(
-    receiver: &mut mpsc::Receiver<BridgeToolResultCommand>,
-    token: &CancellationToken,
-) -> Option<BridgeToolResultCommand> {
-    tokio::select! {
-        command = receiver.recv() => command,
-        () = token.cancelled() => None,
-    }
 }
 
 pub(crate) async fn validate_bridge_tool_result_command(

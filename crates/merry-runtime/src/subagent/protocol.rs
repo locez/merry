@@ -289,8 +289,10 @@ pub enum SubagentMessageDelivery {
     /// Inject at the next safe checkpoint (default; does not break active tool atomicity).
     #[default]
     Steer,
-    /// Queue behind any already-buffered follow-up messages.
+    /// Queue to run only after the active turn completes cleanly.
     Queue,
+    /// Atomically interrupt the active step/tool wave and redirect immediately in the same run.
+    Interrupt,
 }
 
 /// Provider-visible input for `send_subagent_message`.
@@ -310,7 +312,7 @@ pub struct SendSubagentMessageInput {
     )]
     pub message: String,
     #[schemars(
-        description = "Optional delivery mode when the child is active: `steer` (default, next safe checkpoint) or `queue` (after buffered follow-ups). Ignored when waking a terminal child."
+        description = "Optional delivery mode when the child is active: `steer` (default, inject at next safe step boundary), `queue` (run only after the active turn completes), or `interrupt` (atomically interrupt the active step/tool and redirect immediately in place). Ignored when waking a terminal child."
     )]
     #[serde(default)]
     pub delivery: Option<SubagentMessageDelivery>,

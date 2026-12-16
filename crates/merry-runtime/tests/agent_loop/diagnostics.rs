@@ -1,5 +1,5 @@
 use crate::support::{
-    events::{assert_sanitized_policy_denial_json, event_kind_names, pending_tool_call},
+    events::{assert_sanitized_policy_denial_json, event_kind_names},
     models::{
         ScriptedModelProvider, completed_text_event, completed_tool_call_event, model_name,
         model_tool_call, model_tool_call_with_arguments,
@@ -100,7 +100,8 @@ async fn provider_request_trace_includes_checkpoint_budget_diagnostics_without_p
 
     let (result, logs) = capture_traces_for(
         "agent-loop-context-budget-trace",
-        runtime.run_agent_loop(
+        crate::support::runtime::run_turn(
+            &runtime,
             StepInput::user_text("Use a short request.").expect("valid step input"),
             StepContext::new(CancellationToken::new()),
             AgentLoopConfig::new(2).expect("valid config"),
@@ -141,7 +142,8 @@ async fn provider_request_is_blocked_when_context_budget_is_unavailable() {
 
     let (result, logs) = capture_traces_for(
         "agent-loop-context-budget-unavailable",
-        runtime.run_agent_loop(
+        crate::support::runtime::run_turn(
+            &runtime,
             StepInput::user_text("Use a short request.").expect("valid step input"),
             StepContext::new(CancellationToken::new()),
             AgentLoopConfig::new(2).expect("valid config"),
@@ -178,7 +180,8 @@ async fn provider_request_still_runs_when_budget_is_unavailable_and_auto_compact
 
     let (result, logs) = capture_traces_for(
         "agent-loop-disabled-context-budget-unavailable",
-        runtime.run_agent_loop(
+        crate::support::runtime::run_turn(
+            &runtime,
             StepInput::user_text("Use a short request.").expect("valid step input"),
             StepContext::new(CancellationToken::new()),
             AgentLoopConfig::new(2).expect("valid config"),
@@ -269,7 +272,8 @@ async fn denied_registered_tool_resolves_failed_and_agent_loop_continues_once() 
 
     let (result, logs) = capture_traces_for(
         "agent-loop-policy-denied",
-        runtime.run_agent_loop(
+        crate::support::runtime::run_turn(
+            &runtime,
             StepInput::user_text("Call denied tool.").expect("valid step input"),
             StepContext::new(CancellationToken::new()),
             AgentLoopConfig::default(),
@@ -334,7 +338,7 @@ async fn denied_registered_tool_resolves_failed_and_agent_loop_continues_once() 
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn executor_infrastructure_error_preserves_events_and_pending_call() {
+async fn executor_infrastructure_error_settles_pending_call_and_surfaces_runtime_error() {
     let provider = ScriptedModelProvider::new(vec![vec![Ok(completed_tool_call_event(
         model_tool_call("call-infra-error", "search_notes"),
     ))]]);
@@ -343,80 +347,36 @@ async fn executor_infrastructure_error_preserves_events_and_pending_call() {
 
     let (result, logs) = capture_traces_for(
         "agent-loop-infra-error",
-        runtime.run_agent_loop(
+        merry_runtime::Agent::new(
+            runtime.clone(),
+            merry_runtime::AgentConfig::default()
+                .with_tool_failure_policy(merry_runtime::ToolFailurePolicy::AbortOnInfrastructure),
+        )
+        .run_turn(merry_runtime::TurnRequest::new(
             StepInput::user_text("Search notes.").expect("valid step input"),
             StepContext::new(CancellationToken::new()),
-            AgentLoopConfig::default(),
-        ),
+        )),
     )
     .await;
     let err = result.expect_err("infrastructure error should stop the loop as a method error");
 
-    assert_eq!(
-        event_kind_names(err.events()),
-        ["SessionStarted", "StepStarted", "ToolCallPending"]
-    );
-    let pending = pending_tool_call(err.events()).clone();
     assert!(matches!(
-        err.runtime_error(),
-        RuntimeError::ToolExecutionFailed { call_id, .. } if call_id == pending.id()
+        err,
+        merry_runtime::AgentError::Runtime {
+            source: RuntimeError::ToolExecutionFailed { ref call_id, ref message, .. }
+        } if call_id.as_str() == "call-infra-error" && message == "temporary executor outage"
     ));
-    assert_eq!(runtime.pending_tool_calls().await, vec![pending]);
+    assert!(
+        runtime.pending_tool_calls().await.is_empty(),
+        "infrastructure abort must settle pending tool calls cleanly"
+    );
     assert!(logs.contains("\"event\":\"runtime.loop.finish\""));
     assert!(logs.contains("\"status\":\"error\""));
     assert!(logs.contains("\"diagnostic_code\":\"tool_execution_failed\""));
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn agent_loop_stream_infrastructure_error_preserves_events_and_pending_call() {
-    let provider = ScriptedModelProvider::new(vec![vec![Ok(completed_tool_call_event(
-        model_tool_call("call-stream-infra-error", "search_notes"),
-    ))]]);
-    let executor = ScriptedToolExecutor::infrastructure_error("temporary stream executor outage");
-    let runtime = runtime_with_tool("agent-loop-stream-infra-error", provider, executor);
-
-    let (err, logs) = capture_traces_for("agent-loop-stream-infra-error", async {
-        let mut stream = runtime
-            .run_agent_loop_stream(
-                StepInput::user_text("Search notes.").expect("valid step input"),
-                StepContext::new(CancellationToken::new()),
-                AgentLoopConfig::default(),
-            )
-            .expect("agent loop stream should start");
-        while stream
-            .next_message()
-            .await
-            .expect("agent run messages should be readable")
-            .is_some()
-        {}
-        stream
-            .result()
-            .await
-            .expect_err("stream should preserve the executor infrastructure error")
-    })
-    .await;
-
-    assert_eq!(
-        event_kind_names(err.events()),
-        ["SessionStarted", "StepStarted", "ToolCallPending"]
-    );
-    let pending = pending_tool_call(err.events()).clone();
-    assert!(matches!(
-        err.runtime_error(),
-        RuntimeError::ToolExecutionFailed {
-            call_id,
-            message,
-            ..
-        } if call_id == pending.id() && message == "temporary stream executor outage"
-    ));
-    assert_eq!(runtime.pending_tool_calls().await, vec![pending]);
-    assert!(logs.contains("\"event\":\"runtime.loop.finish\""));
-    assert!(logs.contains("\"status\":\"error\""));
-    assert!(logs.contains("\"diagnostic_code\":\"tool_execution_failed\""));
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn agent_loop_tool_execution_cancellation_returns_cancelled_and_keeps_pending() {
+async fn agent_loop_tool_execution_cancellation_returns_cancelled_and_settles_pending() {
     let (started_tx, started_rx) = oneshot::channel();
     let (_release_tx, release_rx) = oneshot::channel();
     let provider = ScriptedModelProvider::new(vec![
@@ -436,14 +396,14 @@ async fn agent_loop_tool_execution_cancellation_returns_cancelled_and_keeps_pend
     let loop_runtime = runtime.clone();
     let loop_token = token.clone();
     let loop_handle = tokio::spawn(async move {
-        loop_runtime
-            .run_agent_loop(
-                StepInput::user_text("Search notes.").expect("valid step input"),
-                StepContext::new(loop_token),
-                AgentLoopConfig::default(),
-            )
-            .await
-            .expect("tool cancellation should return a loop status, not a method error")
+        crate::support::runtime::run_turn(
+            &loop_runtime,
+            StepInput::user_text("Search notes.").expect("valid step input"),
+            StepContext::new(loop_token),
+            AgentLoopConfig::default(),
+        )
+        .await
+        .expect("tool cancellation should return a loop status, not a method error")
     });
 
     started_rx
@@ -457,33 +417,25 @@ async fn agent_loop_tool_execution_cancellation_returns_cancelled_and_keeps_pend
 
     assert!(matches!(
         result.status(),
-        AgentLoopStatus::Cancelled {
-            diagnostic
-        } if diagnostic.code() == "tool_execution_cancelled"
-            && diagnostic.message().contains("call-loop-cancelled-tool")
+        AgentLoopStatus::Cancelled { diagnostic }
+            if diagnostic.code() == "agent_loop_cancelled"
     ));
     assert_eq!(result.model_turns_run(), 1);
     assert_eq!(
         event_kind_names(result.events()),
-        ["SessionStarted", "StepStarted", "ToolCallPending"]
+        [
+            "SessionStarted",
+            "StepStarted",
+            "ToolCallPending",
+            "ToolCallResolved"
+        ]
     );
-    let pending = pending_tool_call(result.events()).clone();
-    assert_eq!(runtime.pending_tool_calls().await, vec![pending.clone()]);
+    assert!(
+        runtime.pending_tool_calls().await.is_empty(),
+        "cancelled tool execution must settle pending calls cleanly"
+    );
     assert_eq!(executor.calls().len(), 1);
     assert_eq!(provider.recorded_requests().len(), 1);
-
-    assert!(
-        runtime
-            .read_tool_output(pending.id())
-            .await
-            .expect("tool output query succeeds")
-            .is_none(),
-        "cancelled loop tool execution must not record tool output"
-    );
-    assert!(result.events().iter().all(|event| !matches!(
-        event.payload,
-        RuntimeJournalPayload::ToolCallResolved { .. }
-    )));
 
     runtime
         .record_context_summary(

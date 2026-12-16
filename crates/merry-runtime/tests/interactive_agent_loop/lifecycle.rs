@@ -1,13 +1,12 @@
 use crate::support::{
     models::{BlockingFirstProvider, RecordingProvider, model_name},
-    runtime::{session_id, wait_for_interactive_waiting},
+    runtime::{session_id, start_session, wait_for_interactive_waiting},
 };
 use merry_core::{InteractiveRunState, RuntimeEvent};
 use merry_llm::ModelName;
 use merry_runtime::{
-    AgentLoopConfig, BeforeModelDecision, CitationCompactionPolicy, CompactionConfig,
-    FileSessionStore, HookRegistry, InteractiveError, Runtime, RuntimeModelRole,
-    SessionTranscriptItem, StepContext,
+    AgentError, AgentLoopConfig, BeforeModelDecision, CitationCompactionPolicy, CompactionConfig,
+    FileSessionStore, HookRegistry, Runtime, RuntimeModelRole, SessionTranscriptItem, StepContext,
 };
 use std::sync::{
     Arc,
@@ -27,12 +26,12 @@ async fn interactive_run_starts_waiting_for_input() {
         .build()
         .expect("runtime builds");
 
-    let run = runtime
-        .start_interactive_agent_run(
-            StepContext::new(CancellationToken::new()),
-            AgentLoopConfig::default(),
-        )
-        .expect("interactive run starts");
+    let run = start_session(
+        &runtime,
+        StepContext::new(CancellationToken::new()),
+        AgentLoopConfig::default(),
+    )
+    .expect("interactive run starts");
     let (mut stream, _input, _control) = run.split();
 
     let event = stream
@@ -58,12 +57,12 @@ async fn interactive_control_saves_at_a_waiting_boundary_without_closing_the_run
         .model_provider(Arc::new(RecordingProvider::new()), model_name())
         .build()
         .expect("runtime builds");
-    let run = runtime
-        .start_interactive_agent_run(
-            StepContext::new(CancellationToken::new()),
-            AgentLoopConfig::default(),
-        )
-        .expect("interactive run starts");
+    let run = start_session(
+        &runtime,
+        StepContext::new(CancellationToken::new()),
+        AgentLoopConfig::default(),
+    )
+    .expect("interactive run starts");
     let (mut stream, input, control) = run.split();
     assert!(matches!(
         stream
@@ -120,12 +119,12 @@ async fn interactive_control_returns_waiting_save_failures_through_the_ack() {
     let runtime = Runtime::builder(session_id("interactive-save-error"))
         .build()
         .expect("runtime builds");
-    let run = runtime
-        .start_interactive_agent_run(
-            StepContext::new(CancellationToken::new()),
-            AgentLoopConfig::default(),
-        )
-        .expect("interactive run starts");
+    let run = start_session(
+        &runtime,
+        StepContext::new(CancellationToken::new()),
+        AgentLoopConfig::default(),
+    )
+    .expect("interactive run starts");
     let (mut stream, _input, control) = run.split();
     let _ = stream
         .next_event()
@@ -137,7 +136,7 @@ async fn interactive_control_returns_waiting_save_failures_through_the_ack() {
         .save_session_to(FileSessionStore::new(blocked_root))
         .await
         .expect_err("write failure reaches the caller");
-    assert!(matches!(error, InteractiveError::Runtime { .. }));
+    assert!(matches!(error, AgentError::Runtime { .. }));
 
     control.close().await.expect("interactive run closes");
     stream
@@ -154,12 +153,12 @@ async fn submit_while_waiting_starts_model_turn() {
         .build()
         .expect("runtime builds");
 
-    let run = runtime
-        .start_interactive_agent_run(
-            StepContext::new(CancellationToken::new()),
-            AgentLoopConfig::default(),
-        )
-        .expect("interactive run starts");
+    let run = start_session(
+        &runtime,
+        StepContext::new(CancellationToken::new()),
+        AgentLoopConfig::default(),
+    )
+    .expect("interactive run starts");
     let (mut stream, input, _control) = run.split();
     assert!(matches!(
         stream
@@ -196,12 +195,12 @@ async fn close_during_running_model_reaches_closed_event() {
         .build()
         .expect("runtime builds");
 
-    let run = runtime
-        .start_interactive_agent_run(
-            StepContext::new(CancellationToken::new()),
-            AgentLoopConfig::default(),
-        )
-        .expect("interactive run starts");
+    let run = start_session(
+        &runtime,
+        StepContext::new(CancellationToken::new()),
+        AgentLoopConfig::default(),
+    )
+    .expect("interactive run starts");
     let (mut stream, input, control) = run.split();
     let _ = stream
         .next_event()
@@ -236,12 +235,12 @@ async fn interactive_control_compacts_at_waiting_boundary_and_passes_focus() {
         .build()
         .expect("runtime builds");
 
-    let run = runtime
-        .start_interactive_agent_run(
-            StepContext::new(CancellationToken::new()),
-            AgentLoopConfig::default(),
-        )
-        .expect("interactive run starts");
+    let run = start_session(
+        &runtime,
+        StepContext::new(CancellationToken::new()),
+        AgentLoopConfig::default(),
+    )
+    .expect("interactive run starts");
     let (mut stream, input, control) = run.split();
     let _ = stream
         .next_event()
@@ -257,7 +256,7 @@ async fn interactive_control_compacts_at_waiting_boundary_and_passes_focus() {
     let compact_control = control.clone();
     let compact_task = tokio::spawn(async move {
         compact_control
-            .compact_context(Some("preserve auth invariant".to_owned()))
+            .compact(Some("preserve auth invariant".to_owned()), None)
             .await
     });
 
@@ -311,12 +310,12 @@ async fn interactive_control_compact_returns_none_when_nothing_to_compact() {
         .build()
         .expect("runtime builds");
 
-    let run = runtime
-        .start_interactive_agent_run(
-            StepContext::new(CancellationToken::new()),
-            AgentLoopConfig::default(),
-        )
-        .expect("interactive run starts");
+    let run = start_session(
+        &runtime,
+        StepContext::new(CancellationToken::new()),
+        AgentLoopConfig::default(),
+    )
+    .expect("interactive run starts");
     let (mut stream, _input, control) = run.split();
     let _ = stream
         .next_event()
@@ -325,7 +324,7 @@ async fn interactive_control_compact_returns_none_when_nothing_to_compact() {
         .expect("initial waiting state");
 
     let compact_control = control.clone();
-    let compact_task = tokio::spawn(async move { compact_control.compact_context(None).await });
+    let compact_task = tokio::spawn(async move { compact_control.compact(None, None).await });
 
     let mut saw_started = false;
     while let Some(event) = stream.next_event().await.expect("stream error") {
@@ -363,12 +362,12 @@ async fn interactive_control_compact_rejects_while_model_turn_is_active() {
         .build()
         .expect("runtime builds");
 
-    let run = runtime
-        .start_interactive_agent_run(
-            StepContext::new(CancellationToken::new()),
-            AgentLoopConfig::default(),
-        )
-        .expect("interactive run starts");
+    let run = start_session(
+        &runtime,
+        StepContext::new(CancellationToken::new()),
+        AgentLoopConfig::default(),
+    )
+    .expect("interactive run starts");
     let (mut stream, input, control) = run.split();
     let _ = stream
         .next_event()
@@ -379,10 +378,10 @@ async fn interactive_control_compact_rejects_while_model_turn_is_active() {
     started_rx.await.expect("provider step starts");
 
     let error = control
-        .compact_context(None)
+        .compact(None, None)
         .await
         .expect_err("compaction while running should reject");
-    assert!(matches!(error, InteractiveError::CompactRequiresIdle));
+    assert!(matches!(error, AgentError::RequiresIdle));
 
     control.close().await.expect("close accepted");
     stream
@@ -399,12 +398,12 @@ async fn interactive_run_request_cancel_closes_while_waiting_for_input() {
         .build()
         .expect("runtime builds");
 
-    let run = runtime
-        .start_interactive_agent_run(
-            StepContext::new(CancellationToken::new()),
-            AgentLoopConfig::default(),
-        )
-        .expect("interactive run starts");
+    let run = start_session(
+        &runtime,
+        StepContext::new(CancellationToken::new()),
+        AgentLoopConfig::default(),
+    )
+    .expect("interactive run starts");
     let (mut stream, _input, _control) = run.split();
     let initial = stream
         .next_event()
@@ -470,12 +469,12 @@ async fn interactive_before_model_force_compact_emits_live_compaction_events_in_
         .build()
         .expect("runtime builds");
 
-    let run = runtime
-        .start_interactive_agent_run(
-            StepContext::new(CancellationToken::new()),
-            AgentLoopConfig::default(),
-        )
-        .expect("interactive run starts");
+    let run = start_session(
+        &runtime,
+        StepContext::new(CancellationToken::new()),
+        AgentLoopConfig::default(),
+    )
+    .expect("interactive run starts");
     let (mut stream, input, control) = run.split();
     let _ = stream
         .next_event()

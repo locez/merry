@@ -38,11 +38,11 @@ use crate::tui::session_list::{TuiSessionMetadata, TuiSessionStore, now_unix_ms}
 use crate::tui::session_picker::SessionPickerSelection;
 use crate::tui::state::SessionModel;
 use crate::workspace_permissions::{WorkspacePermissions, WorkspacePermissionsStore};
-use merry::InteractiveSettingsUpdate;
+use merry::AgentSettingsUpdate;
 use merry::coding::{
-    AgentLoopControl, AgentLoopInput, CodingSession, CodingSessionHandle, CodingSessionOpenError,
-    CodingSessionOpenMode, CodingSessionResumeFailure, InteractiveCodingRun, InteractiveError,
-    InteractiveRunEventStream,
+    AgentControl, AgentEventStream, AgentInput, CodingSession, CodingSessionHandle,
+    CodingSessionOpenError, CodingSessionOpenMode, CodingSessionResumeFailure, CodingSessionRun,
+    InputDelivery, RuntimeAgentError,
 };
 use merry::events::{SessionId, SessionTranscriptItem, SkillMetadata};
 use merry::mcp::McpServerDiagnostic;
@@ -116,10 +116,10 @@ pub(crate) struct TuiRuntimeSession {
     pub(crate) startup_warnings: Vec<McpServerDiagnostic>,
     session: CodingSession,
     session_store: TuiSessionStore,
-    pub(crate) stream: InteractiveRunEventStream,
+    pub(crate) stream: AgentEventStream,
     pub(crate) subagent_activity: SubagentActivityReceiver,
-    pub(crate) input: AgentLoopInput,
-    pub(crate) control: AgentLoopControl,
+    pub(crate) input: AgentInput,
+    pub(crate) control: AgentControl,
     pub(crate) skills: Vec<SkillMetadata>,
     flag_overrides: TuiFlagOverrides,
     configured_sandbox_mode: SandboxMode,
@@ -412,14 +412,14 @@ pub(crate) async fn start_tui_runtime_session(
         }
         other => TuiSessionStartError::Fatal(unexpected(other)),
     })?;
-    let InteractiveCodingRun {
+    let CodingSessionRun {
         stream,
         input,
         control,
         subagent_activity,
         skills,
     } = session
-        .start_interactive(generation)
+        .start_session(generation)
         .await
         .map_err(unexpected)?;
     if preferences
@@ -442,7 +442,7 @@ pub(crate) async fn start_tui_runtime_session(
             usage_error,
         )?;
         let startup_update =
-            attach_live_role_models(InteractiveSettingsUpdate::default(), &bundle, preferences);
+            attach_live_role_models(AgentSettingsUpdate::default(), &bundle, preferences);
         control
             .update_settings(startup_update)
             .await
@@ -830,8 +830,10 @@ impl TuiRuntimeSession {
         &mut self,
         message: merry::events::UserMessageInput,
         fallback_text: &str,
-    ) -> Result<(), InteractiveError> {
-        self.input.submit_message(message).await?;
+    ) -> Result<(), RuntimeAgentError> {
+        self.input
+            .submit_message(message, None, InputDelivery::NextBoundary)
+            .await?;
         let fallback_topic = if self.metadata.topic.is_none() {
             let topic = crate::tui::session_list::compact_session_text(fallback_text);
             (!topic.is_empty()).then_some(topic)
@@ -899,6 +901,7 @@ impl TuiRuntimeSession {
             .map_err(unexpected)?;
         write_session_metadata(&self.session_store, &self.metadata).await?;
         self.metadata_written = true;
+        let _ = self.session.as_agent().close().await;
         Ok(())
     }
 

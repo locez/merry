@@ -139,15 +139,14 @@ async fn external_read_file_and_apply_patch_enforce_unified_access_policy_and_sc
     .build()
     .expect("coding runtime should build");
 
-    let result = coding_runtime
-        .runtime()
-        .run_agent_loop(
-            StepInput::user_text("exercise external file permissions").expect("valid input"),
-            StepContext::default(),
-            AgentLoopConfig::new(12).expect("valid config"),
-        )
-        .await
-        .expect("loop should complete");
+    let result = super::run_turn(
+        coding_runtime.runtime(),
+        StepInput::user_text("exercise external file permissions").expect("valid input"),
+        StepContext::default(),
+        AgentLoopConfig::new(12).expect("valid config"),
+    )
+    .await
+    .expect("loop should complete");
     assert_eq!(result.status(), &AgentLoopStatus::Completed);
 
     let seen = admission.seen_requests();
@@ -272,15 +271,14 @@ async fn ask_mode_passes_reversible_local_git_directly_and_clamps_destructive_re
     .build()
     .expect("coding runtime should build");
 
-    let result = coding_runtime
-        .runtime()
-        .run_agent_loop(
-            StepInput::user_text("exercise git and rm review scopes").expect("valid input"),
-            StepContext::default(),
-            AgentLoopConfig::new(8).expect("valid config"),
-        )
-        .await
-        .expect("loop should complete");
+    let result = super::run_turn(
+        coding_runtime.runtime(),
+        StepInput::user_text("exercise git and rm review scopes").expect("valid input"),
+        StepContext::default(),
+        AgentLoopConfig::new(8).expect("valid config"),
+    )
+    .await
+    .expect("loop should complete");
     assert_eq!(result.status(), &AgentLoopStatus::Completed);
 
     let seen = admission.seen_requests();
@@ -403,16 +401,15 @@ async fn unrestricted_sandbox_off_allows_external_and_config_edits_and_reviews_p
     .build()
     .expect("coding runtime should build");
 
-    let result = coding_runtime
-        .runtime()
-        .run_agent_loop(
-            StepInput::user_text("edit config and read external in unrestricted mode")
-                .expect("valid input"),
-            StepContext::default(),
-            AgentLoopConfig::new(8).expect("valid config"),
-        )
-        .await
-        .expect("loop should complete");
+    let result = super::run_turn(
+        coding_runtime.runtime(),
+        StepInput::user_text("edit config and read external in unrestricted mode")
+            .expect("valid input"),
+        StepContext::default(),
+        AgentLoopConfig::new(8).expect("valid config"),
+    )
+    .await
+    .expect("loop should complete");
     assert_eq!(result.status(), &AgentLoopStatus::Completed);
     let seen = admission.seen_requests();
     assert_eq!(
@@ -495,15 +492,14 @@ async fn auto_mode_ai_approval_retains_low_risk_external_read_for_session() {
     .build()
     .expect("coding runtime should build");
 
-    let result = coding_runtime
-        .runtime()
-        .run_agent_loop(
-            StepInput::user_text("read external doc twice").expect("valid input"),
-            StepContext::default(),
-            AgentLoopConfig::new(6).expect("valid config"),
-        )
-        .await
-        .expect("loop should complete");
+    let result = super::run_turn(
+        coding_runtime.runtime(),
+        StepInput::user_text("read external doc twice").expect("valid input"),
+        StepContext::default(),
+        AgentLoopConfig::new(6).expect("valid config"),
+    )
+    .await
+    .expect("loop should complete");
     assert_eq!(result.status(), &AgentLoopStatus::Completed);
     assert_eq!(
         approval_model.recorded_requests().len(),
@@ -577,15 +573,14 @@ async fn trusted_readonly_write_ceiling_denies_patch_without_prompting_or_crashi
     .build()
     .expect("coding runtime should build");
 
-    let result = coding_runtime
-        .runtime()
-        .run_agent_loop(
-            StepInput::user_text("attempt write to trusted readonly path").expect("input"),
-            StepContext::default(),
-            AgentLoopConfig::new(4).expect("config"),
-        )
-        .await
-        .expect("loop must complete cleanly instead of crashing with RuntimeError");
+    let result = super::run_turn(
+        coding_runtime.runtime(),
+        StepInput::user_text("attempt write to trusted readonly path").expect("input"),
+        StepContext::default(),
+        AgentLoopConfig::new(4).expect("config"),
+    )
+    .await
+    .expect("loop must complete cleanly instead of crashing with RuntimeError");
     assert_eq!(result.status(), &AgentLoopStatus::Completed);
     assert!(
         admission.seen_requests().is_empty(),
@@ -798,14 +793,14 @@ async fn revoking_session_grants_immediately_re_restricts_file_and_process_tools
     let runtime = coding_runtime.runtime();
 
     // Run 1: r1 prompts (1), r2 reuses grant (still 1).
-    let run1 = runtime
-        .run_agent_loop(
-            StepInput::user_text("read twice").expect("input"),
-            StepContext::default(),
-            AgentLoopConfig::new(6).expect("config"),
-        )
-        .await
-        .expect("run 1");
+    let run1 = super::run_turn(
+        runtime,
+        StepInput::user_text("read twice").expect("input"),
+        StepContext::default(),
+        AgentLoopConfig::new(6).expect("config"),
+    )
+    .await
+    .expect("run 1");
     assert_eq!(run1.status(), &AgentLoopStatus::Completed);
     assert_eq!(admission.seen_requests().len(), 1);
 
@@ -824,26 +819,26 @@ async fn revoking_session_grants_immediately_re_restricts_file_and_process_tools
     assert!(runtime.active_permission_grants().is_empty());
 
     // Run 2: r3 MUST immediately re-trigger approval (count 1 -> 2).
-    let run2 = runtime
-        .run_agent_loop(
-            StepInput::user_text("read again after revoke").expect("input"),
-            StepContext::default(),
-            AgentLoopConfig::new(4).expect("config"),
-        )
-        .await
-        .expect("run 2");
+    let run2 = super::run_turn(
+        runtime,
+        StepInput::user_text("read again after revoke").expect("input"),
+        StepContext::default(),
+        AgentLoopConfig::new(4).expect("config"),
+    )
+    .await
+    .expect("run 2");
     assert_eq!(run2.status(), &AgentLoopStatus::Completed);
     assert_eq!(admission.seen_requests().len(), 2);
 
     // Run 3: p1 prompts (3), n1 prompts (4), n2 reuses network grant (still 4).
-    let run3 = runtime
-        .run_agent_loop(
-            StepInput::user_text("patch and net").expect("input"),
-            StepContext::default(),
-            AgentLoopConfig::new(6).expect("config"),
-        )
-        .await
-        .expect("run 3");
+    let run3 = super::run_turn(
+        runtime,
+        StepInput::user_text("patch and net").expect("input"),
+        StepContext::default(),
+        AgentLoopConfig::new(6).expect("config"),
+    )
+    .await
+    .expect("run 3");
     assert_eq!(run3.status(), &AgentLoopStatus::Completed);
     assert_eq!(admission.seen_requests().len(), 4);
     assert!(runtime.active_permission_grants().has_elevated_network());
@@ -853,14 +848,14 @@ async fn revoking_session_grants_immediately_re_restricts_file_and_process_tools
     runtime.clear_session_grants().expect("clear grants");
     assert!(runtime.active_permission_grants().grants().is_empty());
 
-    let run4 = runtime
-        .run_agent_loop(
-            StepInput::user_text("patch and net after clear").expect("input"),
-            StepContext::default(),
-            AgentLoopConfig::new(6).expect("config"),
-        )
-        .await
-        .expect("run 4");
+    let run4 = super::run_turn(
+        runtime,
+        StepInput::user_text("patch and net after clear").expect("input"),
+        StepContext::default(),
+        AgentLoopConfig::new(6).expect("config"),
+    )
+    .await
+    .expect("run 4");
     assert_eq!(run4.status(), &AgentLoopStatus::Completed);
     assert_eq!(admission.seen_requests().len(), 6);
     assert_eq!(std::fs::read_to_string(&external_file).expect("v3"), "v3\n");

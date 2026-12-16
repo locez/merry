@@ -1,6 +1,6 @@
 use crate::support::{
     models::{BlockingFirstProvider, RecordingProvider, model_name},
-    runtime::session_id,
+    runtime::{session_id, start_session},
 };
 use merry_core::{InteractiveRunState, RuntimeEvent};
 use merry_llm::ModelMessageRole;
@@ -23,12 +23,12 @@ async fn submit_while_waiting_starts_turn_immediately() {
         .build()
         .expect("runtime builds");
 
-    let run = runtime
-        .start_interactive_agent_run(
-            StepContext::new(CancellationToken::new()),
-            AgentLoopConfig::default(),
-        )
-        .expect("interactive run starts");
+    let run = start_session(
+        &runtime,
+        StepContext::new(CancellationToken::new()),
+        AgentLoopConfig::default(),
+    )
+    .expect("interactive run starts");
     let (mut stream, input, _control) = run.split();
     let _ = stream
         .next_event()
@@ -62,12 +62,12 @@ async fn pending_burst_before_boundary_becomes_two_user_messages_in_one_request(
         .build()
         .expect("runtime builds");
 
-    let run = runtime
-        .start_interactive_agent_run(
-            StepContext::new(CancellationToken::new()),
-            AgentLoopConfig::default(),
-        )
-        .expect("interactive run starts");
+    let run = start_session(
+        &runtime,
+        StepContext::new(CancellationToken::new()),
+        AgentLoopConfig::default(),
+    )
+    .expect("interactive run starts");
     let (mut stream, input, _control) = run.split();
     let _ = stream
         .next_event()
@@ -126,12 +126,12 @@ async fn pausing_for_edit_blocks_auto_dispatch_until_resumed_then_flushes_all_to
         .build()
         .expect("runtime builds");
 
-    let run = runtime
-        .start_interactive_agent_run(
-            StepContext::new(CancellationToken::new()),
-            AgentLoopConfig::default(),
-        )
-        .expect("interactive run starts");
+    let run = start_session(
+        &runtime,
+        StepContext::new(CancellationToken::new()),
+        AgentLoopConfig::default(),
+    )
+    .expect("interactive run starts");
     let (mut stream, input, _control) = run.split();
     let _ = stream
         .next_event()
@@ -142,7 +142,7 @@ async fn pausing_for_edit_blocks_auto_dispatch_until_resumed_then_flushes_all_to
     input.submit("initial").await.expect("initial queued");
     started_rx.await.expect("first provider step starts");
 
-    let mut first = input.submit("draft one").await.expect("first queued");
+    let first = input.submit("draft one").await.expect("first queued");
     input.submit("draft two").await.expect("second queued");
 
     // User starts editing item 1 in the UI -> runtime pauses auto-dispatch.
@@ -173,8 +173,8 @@ async fn pausing_for_edit_blocks_auto_dispatch_until_resumed_then_flushes_all_to
     assert_eq!(provider.recorded_requests().len(), 1);
 
     // User finishes editing and resumes -> all pending items flush together in one burst.
-    first
-        .update("edited one")
+    input
+        .update_by_id(first.id(), "edited one")
         .await
         .expect("pending edit succeeds");
     input.set_paused(false).await.expect("resume succeeds");
@@ -206,12 +206,12 @@ async fn input_handle_updates_removes_and_reorders_pending_items() {
         .build()
         .expect("runtime builds");
 
-    let run = runtime
-        .start_interactive_agent_run(
-            StepContext::new(CancellationToken::new()),
-            AgentLoopConfig::default(),
-        )
-        .expect("interactive run starts");
+    let run = start_session(
+        &runtime,
+        StepContext::new(CancellationToken::new()),
+        AgentLoopConfig::default(),
+    )
+    .expect("interactive run starts");
     let (mut stream, input, _control) = run.split();
     let _ = stream
         .next_event()
@@ -222,20 +222,23 @@ async fn input_handle_updates_removes_and_reorders_pending_items() {
     input.submit("initial").await.expect("initial queued");
     started_rx.await.expect("first provider step starts");
 
-    let mut first = input.submit("first").await.expect("first queued");
+    let first = input.submit("first").await.expect("first queued");
     let second = input.submit("second").await.expect("second queued");
 
-    first
-        .update("updated")
+    input
+        .update_by_id(first.id(), "updated")
         .await
         .expect("pending input updates");
     let mut snapshot = input.snapshot().await.expect("snapshot");
     snapshot.items.swap(0, 1);
     input
-        .replace_pending_order(&snapshot.items)
+        .replace_pending_order(snapshot.items.iter().map(|item| item.id()).collect())
         .await
         .expect("pending input reorders");
-    second.remove().await.expect("pending input removes");
+    input
+        .remove_by_id(second.id())
+        .await
+        .expect("pending input removes");
 
     let snapshot = input.snapshot().await.expect("snapshot");
     assert_eq!(snapshot.items.len(), 1);
@@ -269,12 +272,12 @@ async fn interrupt_pauses_pending_items_until_explicitly_flushed() {
         .build()
         .expect("runtime builds");
 
-    let run = runtime
-        .start_interactive_agent_run(
-            StepContext::new(CancellationToken::new()),
-            AgentLoopConfig::default(),
-        )
-        .expect("interactive run starts");
+    let run = start_session(
+        &runtime,
+        StepContext::new(CancellationToken::new()),
+        AgentLoopConfig::default(),
+    )
+    .expect("interactive run starts");
     let (mut stream, input, control) = run.split();
     let _ = stream
         .next_event()
@@ -287,7 +290,7 @@ async fn interrupt_pauses_pending_items_until_explicitly_flushed() {
     input.submit("x").await.expect("x queued");
     input.submit("y").await.expect("y queued");
     control
-        .interrupt(InterruptReason::User)
+        .interrupt(InterruptReason::HostInterrupt, None)
         .await
         .expect("interrupt accepted");
 
@@ -354,12 +357,12 @@ async fn queued_inputs_with_ephemeral_context_do_not_bleed_across_turns() {
         .build()
         .expect("runtime builds");
 
-    let run = runtime
-        .start_interactive_agent_run(
-            StepContext::new(CancellationToken::new()),
-            AgentLoopConfig::default(),
-        )
-        .expect("interactive run starts");
+    let run = start_session(
+        &runtime,
+        StepContext::new(CancellationToken::new()),
+        AgentLoopConfig::default(),
+    )
+    .expect("interactive run starts");
     let (mut stream, input, _control) = run.split();
     let _ = stream
         .next_event()

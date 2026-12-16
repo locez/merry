@@ -194,10 +194,10 @@ async fn persisted_subagent_record_round_trips_all_contract_fields_and_reports_l
 #[tokio::test(flavor = "current_thread")]
 async fn cold_wake_clamps_restored_task_to_tightened_parent_capabilities() {
     struct CapturingWakeFactory {
-        captured: Arc<StdMutex<Option<ChildRuntimeInput>>>,
+        captured: Arc<StdMutex<Option<ChildAgentInput>>>,
     }
-    impl ChildRuntimeFactory for CapturingWakeFactory {
-        fn build_child(&self, input: ChildRuntimeInput) -> Result<Runtime, crate::RuntimeError> {
+    impl ChildAgentFactory for CapturingWakeFactory {
+        fn build_child(&self, input: ChildAgentInput) -> Result<Agent, crate::RuntimeError> {
             *self.captured.lock().expect("lock") = Some(input.clone());
             let provider = Arc::new(FakeModelProvider::new(vec![Ok(completed_text(
                 "Cold-woken reply",
@@ -206,6 +206,7 @@ async fn cold_wake_clamps_restored_task_to_tightened_parent_capabilities() {
                 .model_provider(provider, ModelName::new("test-model").expect("model"))
                 .task_anchor(input.task_anchor)
                 .build()
+                .map(wrap_child_agent)
         }
     }
 
@@ -304,8 +305,8 @@ async fn ephemeral_subagent_skips_disk_journal_allows_hot_wake_rejects_cold_wake
     struct TwoTurnFactory {
         provider: Arc<dyn ModelProvider>,
     }
-    impl ChildRuntimeFactory for TwoTurnFactory {
-        fn build_child(&self, input: ChildRuntimeInput) -> Result<Runtime, crate::RuntimeError> {
+    impl ChildAgentFactory for TwoTurnFactory {
+        fn build_child(&self, input: ChildAgentInput) -> Result<Agent, crate::RuntimeError> {
             let mut builder = Runtime::builder(input.session_id)
                 .model_provider(
                     Arc::clone(&self.provider),
@@ -315,7 +316,7 @@ async fn ephemeral_subagent_skips_disk_journal_allows_hot_wake_rejects_cold_wake
             if let Some(store) = input.session_store {
                 builder = builder.session_store(store);
             }
-            builder.build()
+            builder.build().map(wrap_child_agent)
         }
     }
 
@@ -465,8 +466,8 @@ impl BlockingChildFactory {
     }
 }
 
-impl ChildRuntimeFactory for BlockingChildFactory {
-    fn build_child(&self, input: ChildRuntimeInput) -> Result<Runtime, RuntimeError> {
+impl ChildAgentFactory for BlockingChildFactory {
+    fn build_child(&self, input: ChildAgentInput) -> Result<Agent, RuntimeError> {
         if let Some(tx) = self.entered_tx.lock().expect("lock").take() {
             let _ = tx.send(());
         }
@@ -479,6 +480,7 @@ impl ChildRuntimeFactory for BlockingChildFactory {
                 ModelName::new("blocking-child").expect("valid model"),
             )
             .build()
+            .map(wrap_child_agent)
     }
 }
 

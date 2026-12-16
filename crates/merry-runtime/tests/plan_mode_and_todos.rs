@@ -10,9 +10,9 @@ use merry_llm::{
     ModelStreamContext, ModelToolCall, ModelToolCallId, ToolArguments,
 };
 use merry_runtime::{
-    AgentLoopConfig, FileSessionStore, LoadedSession, PermissionReviewMode, RegisteredTool,
-    Runtime, RuntimeTrustLevel, StepContext, StepInput, ToolActionKind, ToolExecutionContext,
-    ToolExecutionOutcome, ToolExecutor, ToolExecutorFuture, UserMessageInput,
+    Agent, AgentConfig, AgentLoopConfig, FileSessionStore, LoadedSession, PermissionReviewMode,
+    RegisteredTool, Runtime, RuntimeTrustLevel, StepContext, StepInput, ToolActionKind,
+    ToolExecutionContext, ToolExecutionOutcome, ToolExecutor, ToolExecutorFuture,
 };
 use schemars::Schema;
 use serde_json::{Map, json};
@@ -436,11 +436,12 @@ async fn interactive_loop_pauses_on_exit_plan_mode_supports_revise_and_approve()
         .build()
         .expect("runtime builds");
 
-    let run = runtime
-        .start_interactive_agent_run(
-            StepContext::default(),
-            AgentLoopConfig::new(16).expect("valid config"),
-        )
+    let agent = Agent::new(
+        runtime.clone(),
+        AgentConfig::from_loop_config(AgentLoopConfig::new(16).expect("valid config")),
+    );
+    let run = agent
+        .start_session(StepContext::default())
         .expect("interactive loop starts");
     let (mut stream, input, control) = run.split();
 
@@ -463,9 +464,7 @@ async fn interactive_loop_pauses_on_exit_plan_mode_supports_revise_and_approve()
         .await
         .expect("set_plan_mode queued");
     input
-        .submit_message(
-            UserMessageInput::new("Plan the API migration", Vec::new()).expect("valid text"),
-        )
+        .submit("Plan the API migration")
         .await
         .expect("input queued");
 
@@ -493,7 +492,12 @@ async fn interactive_loop_pauses_on_exit_plan_mode_supports_revise_and_approve()
 
     // Request changes -> model revises to v2 and pauses again
     control
-        .request_plan_changes(plan_id.clone(), "Add integration tests".to_owned())
+        .resolve_plan_review(
+            plan_id.clone(),
+            PlanReviewDecision::ChangesRequested {
+                feedback: "Add integration tests".to_owned(),
+            },
+        )
         .await
         .expect("request_plan_changes sent");
 
@@ -517,7 +521,12 @@ async fn interactive_loop_pauses_on_exit_plan_mode_supports_revise_and_approve()
 
     // Approve with optional inline comment note -> exits Plan Mode and runs implementation
     control
-        .approve_plan(plan_id.clone(), Some("Keep PR small.".to_owned()))
+        .resolve_plan_review(
+            plan_id.clone(),
+            PlanReviewDecision::Approved {
+                note: Some("Keep PR small.".to_owned()),
+            },
+        )
         .await
         .expect("approve_plan sent");
 

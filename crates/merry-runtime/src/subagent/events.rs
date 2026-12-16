@@ -295,11 +295,22 @@ pub(crate) fn usage_delta(previous: Option<ModelUsage>, current: ModelUsage) -> 
     ))
 }
 
-/// Persists the final subagent snapshot into the parent session and emits the
-/// corresponding terminal `RuntimeJournalPayload::Subagent*` event.
-pub(crate) async fn emit_terminal_event_and_persist(
+/// Persists the final subagent snapshot into the parent session store before
+/// committing observable terminal state.
+pub(crate) async fn persist_terminal_record(
     sink: Option<&SubagentEventSink>,
     record: PersistedSubagentRecord,
+) {
+    let Some(sink) = sink else {
+        return;
+    };
+    sink.upsert_persisted_subagent(record).await;
+}
+
+/// Emits the terminal `RuntimeJournalPayload::Subagent*` event for a claimed
+/// terminal subagent status.
+pub(crate) async fn emit_terminal_journal_event(
+    sink: Option<&SubagentEventSink>,
     view: &SubagentStatusView,
 ) {
     let Some(sink) = sink else {
@@ -344,7 +355,6 @@ pub(crate) async fn emit_terminal_event_and_persist(
         }
     };
     sink.emit_journal_payload(payload).await;
-    sink.upsert_persisted_subagent(record).await;
 }
 
 /// Timeout for flushing a child's durable session journal during teardown.
@@ -352,20 +362,18 @@ const CHILD_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 /// Timeout for folding subagent token usage into the parent session during teardown.
 const CHILD_USAGE_ROLLUP_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Executes the strict 4-step child teardown sequence:
+/// Executes pre-terminal child teardown while the child is still non-terminal:
 /// 1. Flush child durable session store (bounded timeout)
 /// 2. Reconcile any remaining unreported token usage into parent (bounded timeout + fallback)
 /// 3. Clean up any surviving background processes owned by the child
-/// 4. Persist final parent subagent snapshot and emit parent terminal journal event
-pub(crate) async fn teardown_child_runtime(
+pub(crate) async fn flush_and_teardown_child_runtime(
     sink: Option<&SubagentEventSink>,
+    agent_id: &SubagentId,
     child_runtime: &Runtime,
     reported_usage: Option<ModelUsage>,
     final_usage: Option<ModelUsage>,
-    record: PersistedSubagentRecord,
-    view: &SubagentStatusView,
 ) {
-    // Step 1: Flush child journal so immediate wake/inspect sees all turns on disk.
+    // Step 1: Flush child journal so immediate wake/inspect/cancel sees all turns on disk.
     match tokio::time::timeout(
         CHILD_FLUSH_TIMEOUT,
         child_runtime.flush_attached_session_store(),
@@ -375,14 +383,14 @@ pub(crate) async fn teardown_child_runtime(
         Ok(Ok(())) => {}
         Ok(Err(error)) => {
             tracing::warn!(
-                subagent_id = %view.agent_id,
+                subagent_id = %agent_id,
                 error = %error,
                 "failed to flush child session store during teardown"
             );
         }
         Err(_) => {
             tracing::warn!(
-                subagent_id = %view.agent_id,
+                subagent_id = %agent_id,
                 timeout_secs = CHILD_FLUSH_TIMEOUT.as_secs(),
                 "timed out flushing child session store during teardown"
             );
@@ -400,7 +408,7 @@ pub(crate) async fn teardown_child_runtime(
         .is_err()
     {
         tracing::warn!(
-            subagent_id = %view.agent_id,
+            subagent_id = %agent_id,
             timeout_secs = CHILD_USAGE_ROLLUP_TIMEOUT.as_secs(),
             "timed out folding subagent token usage into parent session; continuing teardown"
         );
@@ -408,9 +416,6 @@ pub(crate) async fn teardown_child_runtime(
 
     // Step 3: Stop any surviving background processes spawned by the child.
     child_runtime.shutdown_background_processes();
-
-    // Step 4: Persist parent subagent record and emit terminal parent journal event.
-    emit_terminal_event_and_persist(sink, record, view).await;
 }
 
 /// Folds one incremental child usage delta into the parent session with bounded timeout.
@@ -604,14 +609,14 @@ impl SubagentManager {
                     diagnostics,
                     cancellation_token: CancellationToken::new(),
                     completion_notification_acknowledged: true,
-                    runtime: None,
+                    agent: None,
+                    run_state: super::manager::ChildRunState::PendingStart,
                     generation_config: None,
                     inherits_parent_primary_model: true,
                     pinned_reasoning_effort: None,
                     synced_parent_settings_epoch: 0,
                     event_tx,
-                    pending_follow_ups: VecDeque::new(),
-                    resume_turn_override: None,
+                    pending_queued_messages: VecDeque::new(),
                     started_at: None,
                     turns_used: record.turns_used,
                     tool_calls: record.tool_calls,
@@ -637,19 +642,23 @@ impl SubagentManager {
 
     /// Returns a lazy transcript snapshot and live event subscription for one subagent.
     pub async fn inspect(&self, agent_id: &SubagentId) -> Option<SubagentInspectSession> {
-        let (status, task, runtime, persistence, events) = {
+        let (status, task, child_agent, persistence, events) = {
             let state = self.inner.state.lock().await;
             let agent = state.agents.get(agent_id)?;
             (
                 agent.status_view(),
                 agent.task.task().to_owned(),
-                agent.runtime.clone(),
+                agent.agent.clone(),
                 agent.task.persistence(),
                 agent.event_tx.subscribe(),
             )
         };
-        let transcript = match runtime {
-            Some(runtime) => runtime.session_transcript().await.unwrap_or_default(),
+        let transcript = match child_agent {
+            Some(child_agent) => child_agent
+                .runtime()
+                .session_transcript()
+                .await
+                .unwrap_or_default(),
             None if persistence == SubagentPersistencePolicy::Ephemeral => Vec::new(),
             None => self.lazy_load_child_transcript(agent_id).await,
         };
@@ -680,41 +689,176 @@ impl SubagentManager {
     /// processes without cancelling `self.inner.session_token`, so this manager
     /// remains wakeable if its owning runtime is resumed later.
     pub(crate) async fn cancel_active_children(&self) {
-        let (terminal_activities, cancelled_events, child_runtimes) = {
+        let cancelled_diag = super::manager_helpers::error_info(
+            "subagent_cancelled",
+            "child cancellation cascaded from parent",
+        );
+        // Phase 1: Transition live targets to `Draining` while keeping `status` non-terminal so
+        // graceful supervisors can settle and preserve authoritative disk records.
+        let (candidates, handles, running_controls, child_runtimes) = {
             let mut state = self.inner.state.lock().await;
-            let mut terminal_activities = Vec::new();
-            let mut cancelled_events = Vec::new();
+            let mut candidates = Vec::new();
+            let mut handles = Vec::new();
+            let mut running_controls = Vec::new();
             let mut child_runtimes = Vec::new();
+            let non_terminal_ids: Vec<SubagentId> = state
+                .agents
+                .values()
+                .filter(|agent| !agent.status.is_terminal())
+                .map(|agent| agent.agent_id.clone())
+                .collect();
+            for agent_id in &non_terminal_ids {
+                if let Some(handle) = state.handles.remove(agent_id) {
+                    handles.push((agent_id.clone(), handle));
+                }
+            }
             for agent in state.agents.values_mut() {
-                if let Some(runtime) = agent.runtime.clone() {
-                    child_runtimes.push(runtime);
+                if let Some(child_agent) = agent.agent.as_ref() {
+                    child_runtimes.push(child_agent.runtime().clone());
                 }
                 if agent.status.is_terminal() {
                     continue;
                 }
+                if let super::manager::ChildRunState::Active(active_run) = &agent.run_state {
+                    running_controls.push(active_run.control.clone());
+                }
+                if !matches!(
+                    agent.run_state,
+                    super::manager::ChildRunState::CommittingTerminal
+                ) {
+                    agent.run_state = super::manager::ChildRunState::Draining;
+                }
                 agent.cancellation_token.cancel();
-                agent.status = SubagentStatusLabel::Cancelled;
-                agent.summary = "child cancelled by parent".to_owned();
-                agent.diagnostics = Some(super::manager_helpers::error_info(
-                    "subagent_cancelled",
-                    "child cancellation cascaded from parent",
-                ));
-                terminal_activities.push((
-                    agent.agent_id.clone(),
-                    agent.task_id.clone(),
-                    agent.run_epoch,
-                    merry_core::SubagentActivityPhase::Cancelled,
-                    agent.summary.clone(),
-                ));
-                cancelled_events.push((
-                    PersistedSubagentRecord::from_managed(agent),
-                    agent.status_view(),
-                ));
+                agent.completion_notification_acknowledged = true;
+                candidates.push((agent.agent_id.clone(), agent.run_epoch));
             }
-            (terminal_activities, cancelled_events, child_runtimes)
+            (candidates, handles, running_controls, child_runtimes)
         };
+
+        // Phase 2: Bounded cancellation, handle unwind, and cascade cleanup BEFORE building any
+        // fallback preview record (prevents overwriting records already persisted by graceful settle).
+        const CASCADE_GRACE: Duration = Duration::from_secs(2);
+        const ABORT_UNWIND_TIMEOUT: Duration = Duration::from_millis(200);
+        let deadline = tokio::time::Instant::now() + CASCADE_GRACE;
+        if !running_controls.is_empty() {
+            let _ = tokio::time::timeout_at(
+                deadline,
+                futures_util::future::join_all(running_controls.into_iter().map(
+                    |control| async move {
+                        let _ = control.cancel().await;
+                    },
+                )),
+            )
+            .await;
+        }
+        let mut aborted_ids = std::collections::HashSet::new();
+        if !handles.is_empty() {
+            let mut aborted_handles = Vec::new();
+            for (agent_id, mut handle) in handles {
+                if tokio::time::timeout_at(deadline, &mut handle)
+                    .await
+                    .is_err()
+                {
+                    handle.abort();
+                    aborted_ids.insert(agent_id);
+                    aborted_handles.push(handle);
+                }
+            }
+            if !aborted_handles.is_empty() {
+                let _ = tokio::time::timeout(
+                    ABORT_UNWIND_TIMEOUT,
+                    futures_util::future::join_all(aborted_handles),
+                )
+                .await;
+            }
+        }
+        for child_runtime in child_runtimes {
+            if let Some(child_manager) = child_runtime.subagent_manager() {
+                Box::pin(child_manager.cancel_active_children()).await;
+            }
+            child_runtime.shutdown_background_processes();
+        }
+
+        // Phase 2b: Claim exclusive `CommittingTerminal` and persist ONLY targets still non-terminal.
+        let targets = {
+            let mut state = self.inner.state.lock().await;
+            let mut targets = Vec::new();
+            for (agent_id, expected_epoch) in &candidates {
+                if let Some(agent) = state.agents.get_mut(agent_id)
+                    && agent.run_epoch == *expected_epoch
+                    && !agent.status.is_terminal()
+                    && (!matches!(
+                        agent.run_state,
+                        super::manager::ChildRunState::CommittingTerminal
+                    ) || aborted_ids.contains(agent_id))
+                {
+                    agent.run_state = super::manager::ChildRunState::CommittingTerminal;
+                    let elapsed_ms = agent
+                        .started_at
+                        .map(|s| u64::try_from(s.elapsed().as_millis()).unwrap_or(u64::MAX))
+                        .unwrap_or(agent.elapsed_ms);
+                    let mut preview = agent.clone();
+                    preview.elapsed_ms = elapsed_ms;
+                    preview.status = SubagentStatusLabel::Cancelled;
+                    preview.summary = "child cancelled by parent".to_owned();
+                    preview.diagnostics = Some(cancelled_diag.clone());
+                    targets.push((
+                        agent_id.clone(),
+                        *expected_epoch,
+                        elapsed_ms,
+                        PersistedSubagentRecord::from_managed(&preview),
+                    ));
+                }
+            }
+            targets
+        };
+        let sink = self.attached_event_sink();
+        for (_, _, _, record) in &targets {
+            persist_terminal_record(sink.as_ref(), record.clone()).await;
+        }
+
+        // Phase 3: Atomically commit `Cancelled` under canonical lock order, mark acknowledged,
+        // and purge any stale queued notifications for every cancelled candidate.
+        let (claimed_activities, claimed_views) = {
+            let mut notifications = self.inner.completion_notifications.lock().await;
+            let mut state = self.inner.state.lock().await;
+            for (agent_id, expected_epoch) in &candidates {
+                if let Some(agent) = state.agents.get_mut(agent_id)
+                    && agent.run_epoch == *expected_epoch
+                {
+                    agent.completion_notification_acknowledged = true;
+                    notifications.retain(|status| status.agent_id != *agent_id);
+                }
+            }
+            let mut claimed_activities = Vec::new();
+            let mut claimed_views = Vec::new();
+            for (agent_id, expected_epoch, elapsed_ms, _) in targets {
+                if let Some(agent) = state.agents.get_mut(&agent_id)
+                    && agent.run_epoch == expected_epoch
+                    && !agent.status.is_terminal()
+                {
+                    agent.run_state = super::manager::ChildRunState::PendingStart;
+                    agent.pending_queued_messages.clear();
+                    agent.elapsed_ms = elapsed_ms;
+                    agent.status = SubagentStatusLabel::Cancelled;
+                    agent.summary = "child cancelled by parent".to_owned();
+                    agent.diagnostics = Some(cancelled_diag.clone());
+                    claimed_activities.push((
+                        agent.agent_id.clone(),
+                        agent.task_id.clone(),
+                        agent.run_epoch,
+                        merry_core::SubagentActivityPhase::Cancelled,
+                        agent.summary.clone(),
+                    ));
+                    claimed_views.push(agent.status_view());
+                }
+            }
+            (claimed_activities, claimed_views)
+        };
+
+        // Phase 4: Emit real-time journal events, activity snapshots, and wake waiters for claimed items.
         let activity_hub = self.attached_activity_hub();
-        for (agent_id, task_id, run_epoch, phase, summary) in terminal_activities {
+        for (agent_id, task_id, run_epoch, phase, summary) in claimed_activities {
             super::child::publish_terminal_activity_snapshot(
                 activity_hub.clone(),
                 agent_id,
@@ -724,17 +868,12 @@ impl SubagentManager {
                 &summary,
             );
         }
-        let sink = self.attached_event_sink();
-        for (record, view) in cancelled_events {
-            emit_terminal_event_and_persist(sink.as_ref(), record, &view).await;
+        for view in &claimed_views {
+            emit_terminal_journal_event(sink.as_ref(), view).await;
         }
-        self.inner.notify.notify_waiters();
-        self.inner.completion_notify.notify_waiters();
-        for child_runtime in child_runtimes {
-            if let Some(child_manager) = child_runtime.subagent_manager() {
-                Box::pin(child_manager.cancel_active_children()).await;
-            }
-            child_runtime.shutdown_background_processes();
+        if !claimed_views.is_empty() {
+            self.inner.completion_notify.notify_waiters();
+            self.inner.notify.notify_waiters();
         }
     }
 
@@ -747,6 +886,8 @@ impl SubagentManager {
             let mut state = self.inner.state.lock().await;
             for agent in state.agents.values_mut() {
                 if !agent.status.is_terminal() {
+                    agent.run_state = super::manager::ChildRunState::PendingStart;
+                    agent.pending_queued_messages.clear();
                     agent.cancellation_token.cancel();
                     agent.status = SubagentStatusLabel::Cancelled;
                     agent.summary = "child cancelled during parent shutdown".to_owned();
@@ -764,27 +905,38 @@ impl SubagentManager {
         self.inner.completion_notify.notify_waiters();
 
         const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+        const ABORT_UNWIND_TIMEOUT: Duration = Duration::from_millis(200);
+        let deadline = tokio::time::Instant::now() + SHUTDOWN_TIMEOUT;
+        let mut aborted_handles = Vec::new();
         for mut handle in handles {
-            if tokio::time::timeout(SHUTDOWN_TIMEOUT, &mut handle)
+            if tokio::time::timeout_at(deadline, &mut handle)
                 .await
                 .is_err()
             {
                 handle.abort();
+                aborted_handles.push(handle);
             }
         }
+        if !aborted_handles.is_empty() {
+            let _ = tokio::time::timeout(
+                ABORT_UNWIND_TIMEOUT,
+                futures_util::future::join_all(aborted_handles),
+            )
+            .await;
+        }
 
-        let child_runtimes = {
+        let child_agents = {
             let state = self.inner.state.lock().await;
             state
                 .agents
                 .values()
-                .filter_map(|agent| agent.runtime.clone())
+                .filter_map(|agent| agent.agent.clone())
                 .collect::<Vec<_>>()
         };
-        for child_runtime in child_runtimes {
-            if Box::pin(child_runtime.close()).await.is_err() {
-                Box::pin(child_runtime.shutdown_subagents()).await;
-                child_runtime.shutdown_background_processes();
+        for child_agent in child_agents {
+            if Box::pin(child_agent.close()).await.is_err() {
+                Box::pin(child_agent.runtime().shutdown_subagents()).await;
+                child_agent.runtime().shutdown_background_processes();
             }
         }
     }

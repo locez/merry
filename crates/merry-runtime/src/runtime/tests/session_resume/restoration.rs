@@ -92,7 +92,8 @@ async fn resumed_runtime_reopens_persisted_trajectory_for_append() {
     );
     resumed
         .inner
-        .project_journal_events(std::slice::from_ref(&next_event));
+        .project_journal_events_with_tool_outputs(std::slice::from_ref(&next_event))
+        .await;
     let appended = resumed
         .trajectory_snapshot()
         .await

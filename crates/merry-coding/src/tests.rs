@@ -50,6 +50,20 @@ fn process_backend() -> Arc<dyn merry_process::ProcessBackend> {
     Arc::new(LocalProcessBackend::from_session(session))
 }
 
+async fn run_turn(
+    runtime: &merry_runtime::Runtime,
+    input: merry_runtime::StepInput,
+    context: merry_runtime::StepContext,
+    config: merry_runtime::AgentLoopConfig,
+) -> Result<merry_runtime::AgentTurnResult, merry_runtime::AgentError> {
+    merry_runtime::Agent::new(
+        runtime.clone(),
+        merry_runtime::AgentConfig::from_loop_config(config),
+    )
+    .run_turn(merry_runtime::TurnRequest::new(input, context))
+    .await
+}
+
 mod access_policy;
 
 mod composition;

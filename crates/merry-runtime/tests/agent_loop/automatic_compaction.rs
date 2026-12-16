@@ -264,14 +264,14 @@ async fn auto_compaction_keeps_current_tool_turn_raw_during_continuation() {
         .build()
         .expect("runtime should build");
 
-    let result = runtime
-        .run_agent_loop(
-            StepInput::user_text(&original_task).expect("valid step input"),
-            StepContext::new(CancellationToken::new()),
-            AgentLoopConfig::new(2).expect("valid loop config"),
-        )
-        .await
-        .expect("agent loop should run");
+    let result = crate::support::runtime::run_turn(
+        &runtime,
+        StepInput::user_text(&original_task).expect("valid step input"),
+        StepContext::new(CancellationToken::new()),
+        AgentLoopConfig::new(2).expect("valid loop config"),
+    )
+    .await
+    .expect("agent loop should run");
 
     assert_eq!(result.status(), &AgentLoopStatus::Completed);
     assert_eq!(
@@ -439,14 +439,14 @@ async fn auto_compacted_agent_loop_continuation_keeps_checkpoint_refs_and_stable
     let retained_prelude = run_default_loop(&runtime, "retained prelude user sentinel").await;
     assert_eq!(retained_prelude.status(), &AgentLoopStatus::Completed);
 
-    let result = runtime
-        .run_agent_loop(
-            StepInput::user_text(&original_task).expect("valid step input"),
-            StepContext::new(CancellationToken::new()),
-            AgentLoopConfig::new(3).expect("valid loop config"),
-        )
-        .await
-        .expect("agent loop should run");
+    let result = crate::support::runtime::run_turn(
+        &runtime,
+        StepInput::user_text(&original_task).expect("valid step input"),
+        StepContext::new(CancellationToken::new()),
+        AgentLoopConfig::new(3).expect("valid loop config"),
+    )
+    .await
+    .expect("agent loop should run");
 
     assert_eq!(result.status(), &AgentLoopStatus::Completed);
     assert_eq!(result.model_turns_run(), 3);

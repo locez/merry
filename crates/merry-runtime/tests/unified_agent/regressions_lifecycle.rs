@@ -8,7 +8,7 @@ use merry_llm::{GenerationConfig, ModelEvent, ModelOutputProgress, ModelRetryPol
 use merry_runtime::{
     Agent, AgentConfig, AgentError, AgentLoopBlockedReason, AgentLoopStatus, AgentModelSelection,
     AgentRunMessage, AgentSettingsUpdate, BeforeModelDecision, BeforeModelStepContext,
-    BridgePolicy, ChildRuntimeFactory, ChildRuntimeInput, CompactionConfig, FINAL_OUTPUT_TOOL_NAME,
+    BridgePolicy, ChildAgentFactory, ChildAgentInput, CompactionConfig, FINAL_OUTPUT_TOOL_NAME,
     HookFuture, HookSubscriptions, RegisteredTool, Runtime, RuntimeHookHandler, RuntimeModelRole,
     StepContext, StepInput, SubagentConfig, SubagentManager, ToolFailurePolicy, TurnBudget,
     TurnRequest, UserMessageInput, agent::InterruptReason, subagent_registered_tools,
@@ -66,17 +66,15 @@ impl RuntimeHookHandler for UncooperativeBeforeModelHook {
 
 struct FastChildFactory;
 
-impl ChildRuntimeFactory for FastChildFactory {
-    fn build_child(
-        &self,
-        input: ChildRuntimeInput,
-    ) -> Result<Runtime, merry_runtime::RuntimeError> {
+impl ChildAgentFactory for FastChildFactory {
+    fn build_child(&self, input: ChildAgentInput) -> Result<Agent, merry_runtime::RuntimeError> {
         let provider = ScriptedProvider::new(vec![ProviderStep::Events(vec![Ok(text_event(
             "fast child result",
         ))])]);
         Runtime::builder(input.session_id)
             .model_provider(Arc::new(provider), model_name())
             .build()
+            .map(|rt| Agent::new(rt, merry_runtime::child_agent_config()))
     }
 }
 

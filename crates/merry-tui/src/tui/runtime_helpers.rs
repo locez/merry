@@ -18,7 +18,7 @@ use crate::{
     workspace_trust::{TrustWorkspace, lookup_stored_trust_async},
 };
 use merry::{
-    InteractivePrimaryModel, InteractiveProcessExecutionUpdate, InteractiveSettingsUpdate,
+    AgentModelSelection, AgentProcessExecutionUpdate, AgentSettingsUpdate,
     coding::RuntimeModelRole,
     events::SessionId,
     permissions::{CapabilityPolicy, PermissionReviewRequest},
@@ -84,7 +84,7 @@ pub(super) fn prepare_live_process_execution<'a>(
     effective_sandbox: SandboxMode,
     options: ProcessBackendOptions,
     clear_policy: SessionGrantClearPolicy,
-) -> Result<(PreparedLiveReplace<'a>, InteractiveProcessExecutionUpdate), CliError> {
+) -> Result<(PreparedLiveReplace<'a>, AgentProcessExecutionUpdate), CliError> {
     if effective_sandbox == SandboxMode::Workspace
         && let Err(error) = merry::process::probe_workspace_sandbox()
     {
@@ -98,7 +98,7 @@ pub(super) fn prepare_live_process_execution<'a>(
             clear_policy,
         )
         .map_err(CodingRuntimeError::from)?;
-    let exec_update = InteractiveProcessExecutionUpdate::new(
+    let exec_update = AgentProcessExecutionUpdate::new(
         prepared.session().admission(),
         prepared.session().runner(),
         prepared.session().permissioned_factory(),
@@ -107,10 +107,10 @@ pub(super) fn prepare_live_process_execution<'a>(
 }
 
 pub(super) fn attach_live_role_models(
-    update: InteractiveSettingsUpdate,
+    update: AgentSettingsUpdate,
     bundle: &RuntimeProviderBundle,
     preferences: &TuiPreferences,
-) -> InteractiveSettingsUpdate {
+) -> AgentSettingsUpdate {
     attach_role_models_with_preferences(
         update,
         &bundle.primary.provider,
@@ -126,25 +126,25 @@ pub(super) fn attach_live_role_models(
 }
 
 pub(super) fn attach_role_models_with_preferences(
-    mut update: InteractiveSettingsUpdate,
+    mut update: AgentSettingsUpdate,
     primary_provider: &Arc<dyn ModelProvider>,
     primary_model: &ModelName,
     retry_policy: ModelRetryPolicy,
     context_compaction: Option<&merry::profiles::CodingModelRoleConfig>,
     approval_review: Option<&merry::profiles::CodingModelRoleConfig>,
     preferences: &TuiPreferences,
-) -> InteractiveSettingsUpdate {
+) -> AgentSettingsUpdate {
     let build_role = |role_cfg: Option<&merry::profiles::CodingModelRoleConfig>,
                       effort: Option<merry::providers::ReasoningEffort>|
-     -> Option<InteractivePrimaryModel> {
+     -> Option<AgentModelSelection> {
         if let Some(cfg) = role_cfg {
             Some(
-                InteractivePrimaryModel::new(cfg.provider(), cfg.model().clone(), retry_policy)
+                AgentModelSelection::new(cfg.provider(), cfg.model().clone(), retry_policy)
                     .with_reasoning_effort(effort),
             )
         } else if effort.is_some() {
             Some(
-                InteractivePrimaryModel::new(
+                AgentModelSelection::new(
                     Arc::clone(primary_provider),
                     primary_model.clone(),
                     retry_policy,

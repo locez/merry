@@ -1,20 +1,24 @@
 //! Model-step hook orchestration, shared hook select driver, and `FailClosed` diagnostics.
 
 use super::{
-    AgentError, BridgePolicy, actor::AgentActor, actor_helpers::PendingSettlementKind,
-    clock::ActiveBudgetClock, commands::CommandMode,
-};
-use crate::{
-    AgentLoopStatus, HookInvocationId, HookPoint, Runtime, StepInput,
-    agent_loop::{
-        AfterStepHookAction, BeforeStepHookAction, StepHookContext, StepOutcome,
+    AgentError, AgentLoopStatus, BridgePolicy,
+    actor::AgentActor,
+    actor_helpers::PendingSettlementKind,
+    clock::ActiveBudgetClock,
+    commands::CommandMode,
+    helpers::StepOutcome,
+    hook_step::{
+        AfterStepHookAction, BeforeStepHookAction, StepHookContext,
         outcome_allows_after_model_hook, run_after_model_step_hook, run_before_model_step_hook,
     },
+};
+use crate::{
+    HookInvocationId, HookPoint, Runtime, StepInput,
     hooks::bridge::{HookDecisionCommand, StreamHookBridge},
 };
 use merry_core::{ErrorInfo, PendingToolCall, RuntimeJournalEvent, ToolCallBatchId};
 use merry_llm::GenerationConfig;
-use std::{future::Future, sync::atomic::AtomicU64};
+use std::future::Future;
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -88,7 +92,6 @@ impl ActiveHandoffs {
 /// Owned hook-bridge channel state moved into hook futures so `AgentActor` can poll commands concurrently.
 pub(crate) struct HookBridgeState {
     pub(crate) receiver: mpsc::Receiver<HookDecisionCommand>,
-    pub(crate) resolution_epoch: AtomicU64,
     pub(crate) active_invocation: watch::Sender<(u64, Option<HookInvocationId>)>,
     pub(crate) sequence: u64,
 }
@@ -239,9 +242,8 @@ pub(crate) async fn run_before_model_hook(
             let mut hook_bridge = StreamHookBridge {
                 sender: &sender,
                 receiver: &mut bridge_state.receiver,
-                resolution_epoch: &bridge_state.resolution_epoch,
                 sequence: &mut bridge_state.sequence,
-                active_invocation: Some(&bridge_state.active_invocation),
+                active_invocation: &bridge_state.active_invocation,
             };
             let bridge = bridge_enabled.then_some(&mut hook_bridge);
             let res = run_before_model_step_hook(&ctx, &mut input, generation_config, bridge).await;
@@ -319,8 +321,7 @@ pub(crate) async fn run_after_model_hook(
     let loop_permit = actor.loop_permit.clone();
     let sender = actor.message_sender.clone();
     let model_turn = actor.model_turns_run;
-    // Pass `usize::MAX` so live `ExtendBudget` updates are enforced uniformly by `check_pre_step_stop`.
-    let max_model_turns = usize::MAX;
+    let max_model_turns = actor.effective_max_model_turns.unwrap_or(usize::MAX);
     let phase_token = actor.loop_token.child_token();
     let hook_token = phase_token.clone();
     let bridge_enabled = bridge_policy == BridgePolicy::HostDriven;
@@ -336,9 +337,8 @@ pub(crate) async fn run_after_model_hook(
         let mut hook_bridge = StreamHookBridge {
             sender: &sender,
             receiver: &mut bridge_state.receiver,
-            resolution_epoch: &bridge_state.resolution_epoch,
             sequence: &mut bridge_state.sequence,
-            active_invocation: Some(&bridge_state.active_invocation),
+            active_invocation: &bridge_state.active_invocation,
         };
         let bridge = bridge_enabled.then_some(&mut hook_bridge);
         let res = run_after_model_step_hook(&ctx, outcome, assistant_text, bridge).await;
