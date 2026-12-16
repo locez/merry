@@ -40,6 +40,70 @@
 //!     .build()?;
 //!
 //! let _result = agent.run("Summarize the workspace.").await?;
+//! agent.close().await?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # Unified Sessions, Ephemeral Context & Structured Output
+//!
+//! ```no_run
+//! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+//! use merry::{
+//!     AgentBuilder, EphemeralContextScope, EphemeralTurnContext, PromptBlock, RuntimeEvent,
+//!     SessionId, StructuredOutputConfig, StructuredOutputMode, providers::openai_compatible,
+//! };
+//! use schemars::JsonSchema;
+//! use serde::Deserialize;
+//!
+//! #[derive(Deserialize, JsonSchema)]
+//! struct Summary {
+//!     verdict: String,
+//! }
+//!
+//! let provider = openai_compatible()
+//!     .api_key("sk-...")?
+//!     .model_name("gpt-4.1-mini")?
+//!     .build()?;
+//!
+//! let agent = AgentBuilder::new(SessionId::new("session-demo")?)
+//!     .provider(provider)
+//!     .build()?;
+//!
+//! // Long-lived session on the unified AgentRun handle:
+//! let run = agent.start_session()?;
+//! let (mut events, input, control) = run.split();
+//! input.submit("Inspect the workspace.").await?;
+//! input.steer("Focus on public API changes.").await?;
+//! while let Some(event) = events.next_event().await? {
+//!     match event {
+//!         RuntimeEvent::AgentRunStateChanged { .. } => {}
+//!         RuntimeEvent::AssistantMessage { text, .. } => {
+//!             println!("{text}");
+//!             break;
+//!         }
+//!         _ => {}
+//!     }
+//! }
+//! control.close().await?;
+//! events.wait_until_closed().await?;
+//!
+//! // Turn-scoped ephemeral context + configurable structured output transport:
+//! let ephemeral = EphemeralTurnContext::new(
+//!     vec![PromptBlock::new("ide", "Open file: src/lib.rs")?],
+//!     EphemeralContextScope::FirstStep,
+//! )?;
+//! let _turn = agent
+//!     .run_with_ephemeral_context("Explain this file.", ephemeral)
+//!     .await?;
+//! let _structured = agent
+//!     .run_structured_with_config::<Summary>(
+//!         "Give a one-line verdict.",
+//!         StructuredOutputConfig::new().with_mode(StructuredOutputMode::Auto),
+//!     )
+//!     .await?;
+//!
+//! agent.close().await?;
 //! # Ok(())
 //! # }
 //! ```

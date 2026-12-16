@@ -57,7 +57,9 @@ let result = try await Agent.withSession(
 }
 ```
 
-### Structured Final Outputs
+### Structured Final Outputs & Ephemeral Context
+
+Pass `structuredOutputOptions` to select the transport mode (`.tool` default, `.auto`, `.nativeSchema`, or `.jsonObject`) and optional turn-scoped `ephemeralContext` blocks appended after the cacheable prompt prefix (never persisted to the session journal):
 
 ```swift
 @Schemable("Code review summary")
@@ -71,8 +73,67 @@ struct ReviewSummary {
 
 let summary: ReviewSummary = try await agent.run(
     "Summarize the diff",
-    returning: ReviewSummary.self
+    returning: ReviewSummary.self,
+    structuredOutputOptions: StructuredOutputOptions(mode: .auto, strict: true),
+    ephemeralContext: EphemeralContext(
+        blocks: [PromptBlock(tag: "branch", text: "Current branch: main")],
+        scope: .firstStep
+    )
 )
+```
+
+### Unified Long-Lived Sessions (`AgentRun`)
+
+`agent.stream(...)` and `agent.startSession()` return the same unified `AgentRun` type with event streaming, queued user inputs, mid-turn steering (`steer`), follow-up queueing (`queue`), interrupts, hot settings updates, and manual compaction:
+
+```swift
+let session: AgentRun = try agent.startSession()
+let consumer = Task {
+    for try await event in session.events {
+        switch event {
+        case let .agentRunStateChanged(state):
+            _ = state // .waitingForInput, .runningModel, .runningTool, .interrupting, .closed
+        case let .assistantMessage(text, _):
+            print(text)
+        default:
+            break
+        }
+    }
+}
+
+try await session.updateSettings(
+    InteractiveSettingsUpdate(contextWindowTokens: .set(128_000))
+)
+try await session.send(
+    "Review the latest commit.",
+    ephemeralContext: EphemeralContext(
+        blocks: [PromptBlock(tag: "editor", text: "Open file: Sources/App.swift")]
+    )
+)
+try await session.steer("Focus on concurrency safety.")
+try await session.queue("Then propose a minimal test.")
+try await session.close()
+try await consumer.value
+```
+
+### Provider Extensions & ChatGPT Plan Auth
+
+Providers support per-provider tier/speed (`OpenAIServiceTier`, `AnthropicSpeed`), explicit proxy routing (`ProxyPolicy`), custom `headers` / `extraBody`, and Sign in with ChatGPT (`.chatGPTPlan` with a `BearerTokenProvider` closure):
+
+```swift
+let result = try await Agent.withSession(
+    sessionID: "chatgpt-plan-demo",
+    provider: .chatGPTPlan(
+        model: "gpt-5.4",
+        serviceTier: .priority,
+        proxyPolicy: .systemEnv
+    ),
+    bearerTokenProvider: { rejectedToken in
+        try await authStore.validAccessToken(forceRefreshIfEqualTo: rejectedToken)
+    }
+) { agent in
+    try await agent.run("Summarize the workspace.")
+}
 ```
 
 ### Interactive TUI over a Virtual Terminal

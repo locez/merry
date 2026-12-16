@@ -62,8 +62,8 @@ https://github.com/user-attachments/assets/f7272d03-d4b8-4ae4-9ba7-547e3bc726f2
       在 Linux 通过 <strong>Landlock + seccomp</strong>、在 macOS 通过 <strong>Seatbelt</strong> 约束所有命令执行（未经批准默认断网）；Windows 采用主机模式并结合 Job Object 清理进程树。统一三态能力策略（<code>deny</code> / <code>ask</code> / <code>allow</code>）、Tree-sitter Bash AST 风险检测、AI + 人工权限审查、实时 <code>/permissions</code> 面板，以及自动剥离 <code>MERRY_*</code> 凭据。
     </td>
     <td width="50%" valign="top">
-      <h3>并行子代理与 Worktree 隔离</h3>
-      内置 <code>explore</code>、<code>coder</code>、<code>review</code> 专家角色并支持自定义角色（<code>.merry/roles/&lt;name&gt;.toml</code>）、Git worktree 隔离、按角色独立配置提供商/模型/预算，以及在 <code>/tasks</code> 面板中实时观测。
+      <h3>并行子代理与独立工作目录</h3>
+      内置 <code>explore</code>、<code>coder</code>、<code>review</code> 专家角色并支持自定义角色（<code>.merry/roles/&lt;name&gt;.toml</code>）、VCS 无关的按任务 <code>working_dir</code> 目录范围约束、按角色独立配置提供商/模型/预算，以及在 <code>/tasks</code> 面板中实时观测。
     </td>
   </tr>
   <tr>
@@ -303,9 +303,10 @@ let agent = AgentBuilder::new(SessionId::new("example")?)
     .build()?;
 
 let result = agent.run("Inspect the repository and summarize key modules.").await?;
+agent.close().await?;
 ```
 
-支持使用 `#[merry::tool]` 声明强类型异步工具、配置上下文窗口与自动压缩、通过跨进程会话锁保护并发访问，以及借助 `HookRegistry` 拦截模型或工具轮次。详见 [docs.rs/merry](https://docs.rs/merry) 与 [`crates/merry/src/lib.rs`](crates/merry/src/lib.rs)。
+支持使用 `#[merry::tool]` 声明强类型异步工具、通过 `agent.start_session()` 运行统一长会话（`steer`、`queue`、热更新设置与手动压缩）、注入轮次级 `EphemeralTurnContext`、配置结构化输出模式（`StructuredOutputConfig`）、通过跨进程会话锁保护并发访问，以及借助 `HookRegistry` 拦截模型或工具轮次。详见 [docs.rs/merry](https://docs.rs/merry) 与 [`crates/merry/src/lib.rs`](crates/merry/src/lib.rs)。
 
 ### Python（[`merry-agent`](https://pypi.org/project/merry-agent/)）
 
@@ -328,23 +329,22 @@ async def lookup_order(
     return f"order {order_id}: shipped"
 
 
-agent = merry.Agent(
+async with merry.Agent(
     session_id="example",
     provider=merry.Anthropic(api_key="sk-ant-...", model="claude-sonnet-4-5"),
     system_prompt="You are a concise assistant.",
     tools=[lookup_order],
-)
-
-async with agent.stream("Check order A123.") as run:
-    async for message in run:
-        if isinstance(message, merry.ToolCallBatch):
-            await agent.execute_tool_batch(message)
-        elif isinstance(message.payload, events.AssistantMessageDeltaPayload):
-            print(message.payload.delta, end="")
-    result = await run.result()
+) as agent:
+    async with agent.stream("Check order A123.", auto_tools=True) as run:
+        async for message in run:
+            if isinstance(message, merry.Event) and isinstance(
+                message.payload, events.AssistantMessageDeltaPayload
+            ):
+                print(message.payload.delta, end="")
+        result = await run.result()
 ```
 
-支持 `Agent(...)` / `await Agent.resume(...)`、`@merry.tool` 装饰器、上下文压缩配置、生命周期钩子（`merry.Hooks`）、结构化输出以及交互式会话（`agent.interactive()`）。详见 [`sdks/python/README.md`](sdks/python/README.md) 与 [`sdks/python/CAPABILITY_MATRIX.md`](sdks/python/CAPABILITY_MATRIX.md)。
+支持 `async with Agent(...)` / `Agent.resume(...)`、`@merry.tool` 装饰器、上下文压缩配置、生命周期钩子（`merry.Hooks`）、`EphemeralContext`、`StructuredOutputOptions`，以及通过 `agent.stream(...)` 和 `agent.start_session()` 统一返回的 `AgentRun` 长会话控制（`send`、`steer`、`queue`、`update_settings`、`compact`）。详见 [`sdks/python/README.md`](sdks/python/README.md) 与 [`sdks/python/CAPABILITY_MATRIX.md`](sdks/python/CAPABILITY_MATRIX.md)。
 
 ### Swift 6（[`sdks/swift`](sdks/swift/README.md)）
 
@@ -376,7 +376,7 @@ let result = try await Agent.withSession(
 }
 ```
 
-同时提供 **`TuiSession`**，可将 Merry 完整的交互式 `ratatui` 终端界面通过虚拟 VT/ANSI 字节流（`AsyncStream<Data>`）直接嵌入原生 SwiftUI / UIKit / AppKit 终端视图，并可选接入宿主侧 `ProcessRunner` 执行回调。详见 [`sdks/swift/README.md`](sdks/swift/README.md)。
+支持跨 `agent.stream(...)` 与 `agent.startSession()` 统一的 `AgentRun` 句柄（`send`、`steer`、`queue`、`updateSettings`、`compact`）、`StructuredOutputOptions`、`EphemeralContext`、`.chatGPTPlan` 鉴权（`BearerTokenProvider`），同时提供 **`TuiSession`**，可将 Merry 完整的交互式 `ratatui` 终端界面通过虚拟 VT/ANSI 字节流（`AsyncStream<Data>`）直接嵌入原生 SwiftUI / UIKit / AppKit 终端视图，并可选接入宿主侧 `ProcessRunner` 执行回调。详见 [`sdks/swift/README.md`](sdks/swift/README.md)。
 
 ---
 

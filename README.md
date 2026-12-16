@@ -62,8 +62,8 @@ What started as a personal terminal agent grew into a **runtime-first Rust archi
       Confines every command with Linux <strong>Landlock + seccomp</strong> or macOS <strong>Seatbelt</strong> (network closed unless approved); Windows uses host mode with Job Object cleanup. Unified 3-state capability policy (<code>deny</code> / <code>ask</code> / <code>allow</code>), Tree-sitter Bash AST guard, AI + human review, live <code>/permissions</code> UI, and automatic <code>MERRY_*</code> secret scrubbing.
     </td>
     <td width="50%" valign="top">
-      <h3>Parallel Subagents &amp; Worktrees</h3>
-      Built-in <code>explore</code>, <code>coder</code>, and <code>review</code> specialists plus custom roles (<code>.merry/roles/&lt;name&gt;.toml</code>), Git worktree isolation, independent per-role provider/model/budget overrides, and live monitoring in the <code>/tasks</code> dock.
+      <h3>Parallel Subagents &amp; Working Dirs</h3>
+      Built-in <code>explore</code>, <code>coder</code>, and <code>review</code> specialists plus custom roles (<code>.merry/roles/&lt;name&gt;.toml</code>), VCS-agnostic per-task <code>working_dir</code> scoping, independent per-role provider/model/budget overrides, and live monitoring in the <code>/tasks</code> dock.
     </td>
   </tr>
   <tr>
@@ -303,9 +303,10 @@ let agent = AgentBuilder::new(SessionId::new("example")?)
     .build()?;
 
 let result = agent.run("Inspect the repository and summarize key modules.").await?;
+agent.close().await?;
 ```
 
-Declare typed async tools with `#[merry::tool]`, configure context windows and auto-compaction, guard concurrent access with cross-process session locks, and intercept turns via `HookRegistry`. See [docs.rs/merry](https://docs.rs/merry) and [`crates/merry/src/lib.rs`](crates/merry/src/lib.rs).
+Declare typed async tools with `#[merry::tool]`, run unified long-lived sessions with `agent.start_session()` (`steer`, `queue`, live settings &amp; compaction), inject turn-scoped `EphemeralTurnContext`, choose structured output modes (`StructuredOutputConfig`), guard concurrent access with cross-process session locks, and intercept turns via `HookRegistry`. See [docs.rs/merry](https://docs.rs/merry) and [`crates/merry/src/lib.rs`](crates/merry/src/lib.rs).
 
 ### Python ([`merry-agent`](https://pypi.org/project/merry-agent/))
 
@@ -328,23 +329,22 @@ async def lookup_order(
     return f"order {order_id}: shipped"
 
 
-agent = merry.Agent(
+async with merry.Agent(
     session_id="example",
     provider=merry.Anthropic(api_key="sk-ant-...", model="claude-sonnet-4-5"),
     system_prompt="You are a concise assistant.",
     tools=[lookup_order],
-)
-
-async with agent.stream("Check order A123.") as run:
-    async for message in run:
-        if isinstance(message, merry.ToolCallBatch):
-            await agent.execute_tool_batch(message)
-        elif isinstance(message.payload, events.AssistantMessageDeltaPayload):
-            print(message.payload.delta, end="")
-    result = await run.result()
+) as agent:
+    async with agent.stream("Check order A123.", auto_tools=True) as run:
+        async for message in run:
+            if isinstance(message, merry.Event) and isinstance(
+                message.payload, events.AssistantMessageDeltaPayload
+            ):
+                print(message.payload.delta, end="")
+        result = await run.result()
 ```
 
-Supports `Agent(...)` / `await Agent.resume(...)`, `@merry.tool`, context compaction, lifecycle hooks (`merry.Hooks`), structured outputs, and interactive sessions (`agent.interactive()`). See [`sdks/python/README.md`](sdks/python/README.md) and [`sdks/python/CAPABILITY_MATRIX.md`](sdks/python/CAPABILITY_MATRIX.md).
+Supports `async with Agent(...)` / `Agent.resume(...)`, `@merry.tool`, context compaction, lifecycle hooks (`merry.Hooks`), `EphemeralContext`, `StructuredOutputOptions`, and unified `AgentRun` sessions via `agent.stream(...)` and `agent.start_session()` (`send`, `steer`, `queue`, `update_settings`, `compact`). See [`sdks/python/README.md`](sdks/python/README.md) and [`sdks/python/CAPABILITY_MATRIX.md`](sdks/python/CAPABILITY_MATRIX.md).
 
 ### Swift 6 ([`sdks/swift`](sdks/swift/README.md))
 
@@ -376,7 +376,7 @@ let result = try await Agent.withSession(
 }
 ```
 
-Also exposes **`TuiSession`** to embed Merry's full interactive `ratatui` interface inside native SwiftUI/UIKit/AppKit terminal views over a virtual VT/ANSI byte stream (`AsyncStream<Data>`), with optional host-delegated `ProcessRunner` execution. See [`sdks/swift/README.md`](sdks/swift/README.md).
+Supports unified `AgentRun` handles across `agent.stream(...)` and `agent.startSession()` (`send`, `steer`, `queue`, `updateSettings`, `compact`), `StructuredOutputOptions`, `EphemeralContext`, `.chatGPTPlan` auth (`BearerTokenProvider`), and **`TuiSession`** to embed Merry's full interactive `ratatui` interface inside native SwiftUI/UIKit/AppKit terminal views over a virtual VT/ANSI byte stream (`AsyncStream<Data>`), with optional host-delegated `ProcessRunner` execution. See [`sdks/swift/README.md`](sdks/swift/README.md).
 
 ---
 

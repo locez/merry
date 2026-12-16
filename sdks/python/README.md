@@ -60,12 +60,16 @@ agent = merry.Agent(
         api_key="...",
         model="gpt-4.1-mini",
         base_url="https://api.example.test/v1",
+        service_tier=merry.OpenAIServiceTier.PRIORITY,
+        headers={"X-Request-Source": "sdk-demo"},
+        extra_body={"user": "demo-user"},
     ),
     system_prompt=merry.PromptProfile(
         base_instructions="You are a concise engineering assistant.",
         stable_blocks=[
             merry.PromptBlock("style", "Prefer direct answers with exact paths."),
         ],
+        reasoning_visibility=merry.ReasoningVisibility.USER_FACING,
     ),
     generation=merry.GenerationConfig(
         max_output_tokens=2048,
@@ -96,6 +100,7 @@ agent = merry.Agent(
         api_key="...",
         model="claude-sonnet-4-5",
         context_window_tokens=200_000,
+        speed=merry.AnthropicSpeed.FAST,
     ),
 )
 ```
@@ -278,20 +283,31 @@ by exception type only (never exposing sensitive messages), mapped to
 ## Streaming And Running
 
 `Agent.run()` executes registered host tools automatically and returns the
-durable `RunResult`. `Agent.stream()` returns an async context manager yielding
-typed `merry.Event` and `merry.ToolCallBatch` messages:
+durable `RunResult`. `Agent.stream()` returns the unified `AgentRun` async
+context manager (`auto_tools=False` yields `ToolCallBatch` for explicit control;
+pass `auto_tools=True` to execute registered tools automatically). Both `run()`
+and `stream()` also accept turn-scoped `ephemeral_context` blocks appended
+after the cacheable prompt prefix (never persisted to the session journal):
 
 ```python
 import merry
 from merry import events
 
-async with agent.stream("Inspect the repository and summarize the result.") as run:
+ephemeral = merry.EphemeralContext(
+    [merry.PromptBlock("ide_state", "Active file: src/app.py")],
+    scope=merry.EphemeralContextScope.FIRST_STEP,
+)
+
+async with agent.stream(
+    "Inspect the repository and summarize the result.",
+    ephemeral_context=ephemeral,
+    auto_tools=True,
+) as run:
     async for message in run:
-        if isinstance(message, merry.Event):
-            if isinstance(message.payload, events.AssistantMessageDeltaPayload):
-                print(message.payload.delta, end="")
-        elif isinstance(message, merry.ToolCallBatch):
-            await agent.execute_tool_batch(message)
+        if isinstance(message, merry.Event) and isinstance(
+            message.payload, events.AssistantMessageDeltaPayload
+        ):
+            print(message.payload.delta, end="")
     result = await run.result()
 
 assert result.status is merry.RunStatus.COMPLETED
@@ -300,12 +316,14 @@ assert result.status is merry.RunStatus.COMPLETED
 Leaving the `async with` block cancels any unfinished run and awaits durable
 Rust shutdown cleanly.
 
-## Interactive Sessions
+## Unified Long-Lived Sessions (`AgentRun`)
 
-Use `agent.start_session()` for long-lived multi-turn sessions returning the unified
-`AgentRun` handle with `session.send(...)`, `session.steer(...)`, `session.queue(...)`,
-`session.input_queue` controls (`pause`, `resume`, `flush`, `snapshot`, `update`, `remove`),
-mid-turn `session.interrupt()`, hot settings updates (`session.update_settings(...)`),
+Use `agent.start_session()` for long-lived multi-turn sessions returning the
+same unified `AgentRun` handle with `session.send(..., ephemeral_context=...)`,
+`session.steer(...)` (inject at next safe step boundary), `session.queue(...)`
+(run after active turn completes), `session.input_queue` controls (`pause`,
+`resume`, `flush`, `snapshot`, `update`, `remove`), mid-turn
+`session.interrupt()`, hot settings updates (`session.update_settings(...)`),
 and manual compaction (`session.compact(...)`):
 
 ```python
@@ -315,11 +333,22 @@ from merry import events
 async with agent.start_session(auto_tools=True) as session:
     # Apply runtime settings at the next model-request boundary
     await session.update_settings(context_window_tokens=128_000)
-    await session.send("Hello!")
+    await session.send(
+        "Hello!",
+        ephemeral_context=merry.EphemeralContext(
+            [merry.PromptBlock("context", "Current branch: main")]
+        ),
+    )
+    await session.steer("Keep your reply to one sentence.")
+    await session.queue("Then list two follow-up checks.")
+
     async for message in session:
-        if isinstance(message, merry.Event) and isinstance(
-            message.payload, events.AssistantMessagePayload
-        ):
+        if not isinstance(message, merry.Event):
+            continue
+        if isinstance(message.payload, events.AgentRunStateChangedPayload):
+            # AgentRunState: WAITING_FOR_INPUT / RUNNING_MODEL / RUNNING_TOOL / INTERRUPTING / CLOSED
+            pass
+        elif isinstance(message.payload, events.AssistantMessagePayload):
             print(message.payload.text)
             break
 
@@ -331,7 +360,9 @@ async with agent.start_session(auto_tools=True) as session:
 ## Structured Final Output
 
 Pass a strict Pydantic model to `run()` or `stream()` to install the Rust-owned
-final output contract:
+final output contract. Optionally pass `structured_output_options` to select
+transport mode (`TOOL` default, `AUTO`, `NATIVE_SCHEMA`, or `JSON_OBJECT`),
+strictness, or markdown-fence handling:
 
 ```python
 from pydantic import BaseModel, ConfigDict, Field
@@ -347,6 +378,10 @@ class Answer(BaseModel):
 result = await agent.run(
     "Summarize the repository and give one practical next step.",
     final_output_model=Answer,
+    structured_output_options=merry.StructuredOutputOptions(
+        mode=merry.StructuredOutputMode.AUTO,
+        strict=True,
+    ),
 )
 assert result.structured_output is not None
 ```
