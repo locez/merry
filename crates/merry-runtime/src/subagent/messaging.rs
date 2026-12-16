@@ -41,6 +41,17 @@ impl Default for SendSubagentMessageOptions {
     }
 }
 
+/// Saved pre-wake snapshot restored if cold-wake construction fails before commit.
+struct ColdWakeRollbackState {
+    status: SubagentStatusLabel,
+    summary: String,
+    result: Option<super::SubagentResultView>,
+    diagnostics: Option<merry_core::ErrorInfo>,
+    completion_notification_acknowledged: bool,
+    run_epoch: u64,
+    cancellation_token: tokio_util::sync::CancellationToken,
+}
+
 impl SubagentManager {
     /// Sends a follow-up message directly to a subagent session (used by TUI Takeover).
     pub async fn send_message(
@@ -88,7 +99,7 @@ impl SubagentManager {
             });
         }
         if let Some(extra_turns) = options.extra_model_turns {
-            validate_task_max_model_turns(extra_turns, 1, self.max_model_turns()).map_err(
+            validate_task_max_model_turns(Some(extra_turns), 1, self.max_model_turns()).map_err(
                 |_| RuntimeError::InvalidSubagentSelection {
                     operation: "send_subagent_message",
                 },
@@ -185,6 +196,7 @@ impl SubagentManager {
                 {
                     notifications.retain(|status| status.agent_id != *agent_id);
                     let previous_status = agent.status.clone();
+                    let previous_diagnostic = agent.diagnostics.take();
                     let token = self.inner.session_token.child_token();
                     agent.cancellation_token = token.clone();
                     agent.run_epoch = agent.run_epoch.saturating_add(1);
@@ -192,13 +204,19 @@ impl SubagentManager {
                     agent.run_state = ChildRunState::PendingStart;
                     agent.status = SubagentStatusLabel::Running;
                     agent.summary = "handling follow-up".to_owned();
-                    agent.diagnostics = None;
+                    agent.result = None;
                     agent.completion_notification_acknowledged = false;
+                    let default_wake_turns = self
+                        .inner
+                        .factory
+                        .default_role_max_model_turns(agent.task.role())
+                        .or_else(|| self.max_model_turns());
                     let wake_task = apply_wake_turn_budget(
                         agent.task.clone(),
                         &previous_status,
+                        previous_diagnostic.as_ref().map(|d| d.code()),
                         options.extra_model_turns,
-                        self.max_model_turns(),
+                        default_wake_turns,
                     );
                     let _ = agent
                         .event_tx
@@ -236,14 +254,16 @@ impl SubagentManager {
                     && self.attached_child_session_store().is_some()
                 {
                     notifications.retain(|status| status.agent_id != *agent_id);
-                    let previous_state = (
-                        agent.status.clone(),
-                        agent.summary.clone(),
-                        agent.diagnostics.clone(),
-                        agent.completion_notification_acknowledged,
-                        agent.run_epoch,
-                        agent.cancellation_token.clone(),
-                    );
+                    let previous_state = ColdWakeRollbackState {
+                        status: agent.status.clone(),
+                        summary: agent.summary.clone(),
+                        result: agent.result.clone(),
+                        diagnostics: agent.diagnostics.clone(),
+                        completion_notification_acknowledged: agent
+                            .completion_notification_acknowledged,
+                        run_epoch: agent.run_epoch,
+                        cancellation_token: agent.cancellation_token.clone(),
+                    };
                     let token = self.inner.session_token.child_token();
                     agent.cancellation_token = token.clone();
                     agent.run_epoch = agent.run_epoch.saturating_add(1);
@@ -251,14 +271,21 @@ impl SubagentManager {
                     agent.run_state = ChildRunState::PendingStart;
                     agent.status = SubagentStatusLabel::Running;
                     agent.summary = "waking persisted subagent".to_owned();
+                    agent.result = None;
                     agent.diagnostics = None;
                     agent.completion_notification_acknowledged = false;
 
+                    let default_wake_turns = self
+                        .inner
+                        .factory
+                        .default_role_max_model_turns(agent.task.role())
+                        .or_else(|| self.max_model_turns());
                     let wake_task = apply_wake_turn_budget(
                         agent.task.clone(),
-                        &previous_state.0,
+                        &previous_state.status,
+                        previous_state.diagnostics.as_ref().map(|d| d.code()),
                         options.extra_model_turns,
-                        self.max_model_turns(),
+                        default_wake_turns,
                     );
                     rehydrate_candidate = Some((
                         agent.task_id.clone(),
@@ -463,14 +490,7 @@ impl SubagentManager {
         agent_id: &SubagentId,
         run_epoch: u64,
         token: &tokio_util::sync::CancellationToken,
-        previous_state: (
-            SubagentStatusLabel,
-            String,
-            Option<merry_core::ErrorInfo>,
-            bool,
-            u64,
-            tokio_util::sync::CancellationToken,
-        ),
+        previous_state: ColdWakeRollbackState,
     ) {
         let (restored, to_start) = {
             let mut state = self.inner.state.lock().await;
@@ -482,12 +502,14 @@ impl SubagentManager {
             {
                 agent.run_state = ChildRunState::PendingStart;
                 agent.pending_queued_messages.clear();
-                agent.status = previous_state.0;
-                agent.summary = previous_state.1;
-                agent.diagnostics = previous_state.2;
-                agent.completion_notification_acknowledged = previous_state.3;
-                agent.run_epoch = previous_state.4;
-                agent.cancellation_token = previous_state.5;
+                agent.status = previous_state.status;
+                agent.summary = previous_state.summary;
+                agent.result = previous_state.result;
+                agent.diagnostics = previous_state.diagnostics;
+                agent.completion_notification_acknowledged =
+                    previous_state.completion_notification_acknowledged;
+                agent.run_epoch = previous_state.run_epoch;
+                agent.cancellation_token = previous_state.cancellation_token;
                 (true, self.reserve_queued_starts_locked(&mut state))
             } else {
                 (false, Vec::new())
@@ -561,18 +583,21 @@ fn delivery_accepted_message(delivery: SubagentMessageDelivery) -> String {
 fn apply_wake_turn_budget(
     task: SubagentTaskSpec,
     previous_status: &SubagentStatusLabel,
+    previous_diagnostic_code: Option<&str>,
     extra_model_turns: Option<u32>,
-    default_max_model_turns: u32,
+    default_max_model_turns: Option<u32>,
 ) -> SubagentTaskSpec {
     if let Some(turns) = extra_model_turns {
         return task
-            .with_max_model_turns_unchecked(turns)
+            .with_max_model_turns_unchecked(Some(turns))
             .with_max_model_turns_explicit(true);
     }
     if !task.max_model_turns_is_explicit() {
         return task;
     }
-    if *previous_status == SubagentStatusLabel::Blocked {
+    if *previous_status == SubagentStatusLabel::Blocked
+        && previous_diagnostic_code == Some("subagent_max_model_turns_reached")
+    {
         return task
             .with_max_model_turns_unchecked(default_max_model_turns)
             .with_max_model_turns_explicit(false);

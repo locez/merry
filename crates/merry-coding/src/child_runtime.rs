@@ -288,7 +288,7 @@ impl ResolvedAgentSpec {
             subagent_install,
             host,
             generation_config: Some(resolved.generation_config),
-            max_model_turns: Some(resolved.max_model_turns),
+            max_model_turns: resolved.max_model_turns,
             timeout_secs: resolved.timeout_secs,
             max_total_tokens: resolved.max_total_tokens,
             resolved_role: Some(resolved.role_name),
@@ -608,6 +608,14 @@ impl ChildAgentFactory for CodingChildAgentFactory {
                 spec.enabled
                     && spec.workspace_access == crate::SubagentWorkspaceAccess::ReadOnlyWorkspace
             })
+    }
+
+    fn default_role_max_model_turns(&self, role: Option<&str>) -> Option<u32> {
+        crate::subagent_roles::resolve_role_default_max_model_turns(
+            &self.host.role_catalog,
+            role,
+            self.host.subagent_config.max_model_turns(),
+        )
     }
 }
 

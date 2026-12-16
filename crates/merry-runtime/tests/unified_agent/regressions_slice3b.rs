@@ -443,7 +443,7 @@ async fn b2_cancel_flushes_child_journal_before_returning_and_hot_wake_does_not_
 
     let spawned = manager
         .spawn(
-            vec![SubagentTaskSpec::new("do work then stall", 6).expect("spec")],
+            vec![SubagentTaskSpec::new("do work then stall", Some(6)).expect("spec")],
             None,
             CancellationToken::new(),
         )
@@ -555,7 +555,7 @@ async fn b3_child_producer_failure_preserves_real_error_in_diagnostics() {
     );
     let spawned = manager
         .spawn(
-            vec![SubagentTaskSpec::new("trigger producer error", 4).expect("spec")],
+            vec![SubagentTaskSpec::new("trigger producer error", Some(4)).expect("spec")],
             None,
             CancellationToken::new(),
         )
@@ -628,7 +628,7 @@ async fn b5_cancel_stuck_child_converges_within_cancel_grace() {
 
     let spawned = manager
         .spawn(
-            vec![SubagentTaskSpec::new("hang inside hook", 4).expect("spec")],
+            vec![SubagentTaskSpec::new("hang inside hook", Some(4)).expect("spec")],
             None,
             CancellationToken::new(),
         )
@@ -723,7 +723,7 @@ async fn s3_deferred_user_input_preempts_final_output_tool_until_processed() {
     // Produce a pending unacknowledged subagent completion notification BEFORE starting parent turn.
     let spawned = manager
         .spawn(
-            vec![SubagentTaskSpec::new("pre-turn child", 2).expect("spec")],
+            vec![SubagentTaskSpec::new("pre-turn child", Some(2)).expect("spec")],
             None,
             CancellationToken::new(),
         )

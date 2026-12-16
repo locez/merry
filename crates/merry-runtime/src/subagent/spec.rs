@@ -1,5 +1,6 @@
 use super::handoff::{ContextFileRef, MAX_CONTEXT_FILE_REFS};
 use super::protocol::SubagentPersistencePolicy;
+use crate::FinalOutputContract;
 use merry_core::ToolName;
 use merry_llm::ReasoningEffort;
 use std::{
@@ -15,13 +16,6 @@ pub const DEFAULT_FOREGROUND_WAIT_BUDGET_SECS: u64 = 120;
 pub(crate) const MAX_TASK_BYTES: usize = 16 * 1024;
 /// Default minimum model-turn budget for a generic child task.
 pub const DEFAULT_MIN_MODEL_TURNS: u32 = 1;
-/// Default bounded child loop model-turn count.
-///
-/// A small single-digit budget is too restrictive for a child that needs to
-/// inspect files, use tools, verify the result, and report a conclusion. The
-/// limit remains bounded, but is intentionally generous and configurable at
-/// the runtime level.
-pub const DEFAULT_MAX_MODEL_TURNS: u32 = 1024;
 /// Default maximum number of concurrent child agents.
 pub(crate) const DEFAULT_MAX_THREADS: usize = 6;
 /// Default child delegation depth.
@@ -126,7 +120,7 @@ pub struct SubagentConfig {
     max_threads: usize,
     max_depth: u8,
     min_model_turns: u32,
-    max_model_turns: u32,
+    max_model_turns: Option<u32>,
     default_timeout_secs: Option<u64>,
     foreground_wait_budget_secs: u64,
     limit_behavior: SubagentLimitBehavior,
@@ -146,7 +140,7 @@ impl SubagentConfig {
             max_threads,
             max_depth,
             min_model_turns: DEFAULT_MIN_MODEL_TURNS,
-            max_model_turns: DEFAULT_MAX_MODEL_TURNS,
+            max_model_turns: None,
             default_timeout_secs: None,
             foreground_wait_budget_secs: DEFAULT_FOREGROUND_WAIT_BUDGET_SECS,
             limit_behavior: SubagentLimitBehavior::Queue,
@@ -198,17 +192,22 @@ impl SubagentConfig {
         Ok(self)
     }
 
-    /// Replaces the default model-turn budget inherited by child tasks that
-    /// omit an explicit `max_model_turns` value.
-    pub fn with_max_model_turns(mut self, max_model_turns: u32) -> Result<Self, SubagentError> {
-        if max_model_turns == 0 {
-            return Err(SubagentError::ZeroMaxModelTurns);
-        }
-        if self.min_model_turns > max_model_turns {
-            return Err(SubagentError::MinExceedsMaxModelTurns {
-                minimum: self.min_model_turns,
-                maximum: max_model_turns,
-            });
+    /// Replaces the optional default model-turn budget inherited by child tasks
+    /// that omit an explicit `max_model_turns` value (`None` = unbounded).
+    pub fn with_max_model_turns(
+        mut self,
+        max_model_turns: Option<u32>,
+    ) -> Result<Self, SubagentError> {
+        if let Some(max) = max_model_turns {
+            if max == 0 {
+                return Err(SubagentError::ZeroMaxModelTurns);
+            }
+            if self.min_model_turns > max {
+                return Err(SubagentError::MinExceedsMaxModelTurns {
+                    minimum: self.min_model_turns,
+                    maximum: max,
+                });
+            }
         }
         self.max_model_turns = max_model_turns;
         Ok(self)
@@ -219,41 +218,48 @@ impl SubagentConfig {
         if min_model_turns == 0 {
             return Err(SubagentError::ZeroMinModelTurns);
         }
-        if min_model_turns > self.max_model_turns {
+        if let Some(max) = self.max_model_turns
+            && min_model_turns > max
+        {
             return Err(SubagentError::MinExceedsMaxModelTurns {
                 minimum: min_model_turns,
-                maximum: self.max_model_turns,
+                maximum: max,
             });
         }
         self.min_model_turns = min_model_turns;
         Ok(self)
     }
 
-    /// Replaces both model-turn bounds in one validated operation.
+    /// Replaces both model-turn bounds in one validated operation (`None` = unbounded max).
     pub fn with_model_turn_bounds(
         mut self,
         min_model_turns: u32,
-        max_model_turns: u32,
+        max_model_turns: Option<u32>,
     ) -> Result<Self, SubagentError> {
         if min_model_turns == 0 {
             return Err(SubagentError::ZeroMinModelTurns);
         }
-        if max_model_turns == 0 {
-            return Err(SubagentError::ZeroMaxModelTurns);
-        }
-        if min_model_turns > max_model_turns {
-            return Err(SubagentError::MinExceedsMaxModelTurns {
-                minimum: min_model_turns,
-                maximum: max_model_turns,
-            });
+        if let Some(max) = max_model_turns {
+            if max == 0 {
+                return Err(SubagentError::ZeroMaxModelTurns);
+            }
+            if min_model_turns > max {
+                return Err(SubagentError::MinExceedsMaxModelTurns {
+                    minimum: min_model_turns,
+                    maximum: max,
+                });
+            }
         }
         self.min_model_turns = min_model_turns;
         self.max_model_turns = max_model_turns;
         Ok(self)
     }
 
-    /// Validates one explicit child budget against this runtime configuration.
-    pub fn validate_task_max_model_turns(self, requested: u32) -> Result<(), SubagentError> {
+    /// Validates one optional child budget against this runtime configuration.
+    pub fn validate_task_max_model_turns(
+        self,
+        requested: Option<u32>,
+    ) -> Result<(), SubagentError> {
         validate_task_max_model_turns(requested, self.min_model_turns, self.max_model_turns)
     }
 
@@ -275,9 +281,9 @@ impl SubagentConfig {
         self.max_depth
     }
 
-    /// Returns the default maximum number of model turns for one child task.
+    /// Returns the optional default maximum number of model turns for one child task.
     #[must_use]
-    pub fn max_model_turns(self) -> u32 {
+    pub fn max_model_turns(self) -> Option<u32> {
         self.max_model_turns
     }
 
@@ -312,7 +318,7 @@ impl Default for SubagentConfig {
             max_threads: DEFAULT_MAX_THREADS,
             max_depth: DEFAULT_MAX_DEPTH,
             min_model_turns: DEFAULT_MIN_MODEL_TURNS,
-            max_model_turns: DEFAULT_MAX_MODEL_TURNS,
+            max_model_turns: None,
             default_timeout_secs: None,
             foreground_wait_budget_secs: DEFAULT_FOREGROUND_WAIT_BUDGET_SECS,
             limit_behavior: SubagentLimitBehavior::Queue,
@@ -321,13 +327,13 @@ impl Default for SubagentConfig {
     }
 }
 
-/// Parent-authored specification for a bounded child agent task.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Parent-authored specification for a child agent task.
+#[derive(Debug, Clone, PartialEq)]
 pub struct SubagentTaskSpec {
     display_name: Option<String>,
     role: Option<String>,
     task: String,
-    max_model_turns: u32,
+    max_model_turns: Option<u32>,
     max_model_turns_explicit: bool,
     timeout_secs: Option<u64>,
     max_total_tokens: Option<u64>,
@@ -344,31 +350,54 @@ pub struct SubagentTaskSpec {
     reasoning_effort: Option<ReasoningEffort>,
     working_dir: Option<PathBuf>,
     persistence: SubagentPersistencePolicy,
+    final_output_contract: Option<FinalOutputContract>,
 }
 
 pub(crate) fn validate_task_max_model_turns(
-    requested: u32,
+    requested: Option<u32>,
     minimum: u32,
-    maximum: u32,
+    maximum: Option<u32>,
 ) -> Result<(), SubagentError> {
+    if minimum == 0 {
+        return Err(SubagentError::ZeroMinModelTurns);
+    }
+    if let Some(max) = maximum {
+        if max == 0 {
+            return Err(SubagentError::ZeroMaxModelTurns);
+        }
+        if minimum > max {
+            return Err(SubagentError::MinExceedsMaxModelTurns {
+                minimum,
+                maximum: max,
+            });
+        }
+    }
+    let Some(requested) = requested else {
+        return Ok(());
+    };
     if requested == 0 {
         return Err(SubagentError::ZeroMaxModelTurns);
     }
     if requested < minimum {
         return Err(SubagentError::BelowConfiguredMinModelTurns { requested, minimum });
     }
-    if requested > maximum {
+    if let Some(maximum) = maximum
+        && requested > maximum
+    {
         return Err(SubagentError::ExceedsConfiguredMaxModelTurns { requested, maximum });
     }
     Ok(())
 }
 
 impl SubagentTaskSpec {
-    /// Creates a child task specification from validated task text and model-turn bound.
-    pub fn new(task: impl Into<String>, max_model_turns: u32) -> Result<Self, SubagentError> {
+    /// Creates a child task specification from validated task text and optional model-turn bound.
+    pub fn new(
+        task: impl Into<String>,
+        max_model_turns: Option<u32>,
+    ) -> Result<Self, SubagentError> {
         let task = task.into();
         validate_task_text(&task)?;
-        if max_model_turns == 0 {
+        if max_model_turns == Some(0) {
             return Err(SubagentError::ZeroMaxModelTurns);
         }
         Ok(Self {
@@ -376,7 +405,7 @@ impl SubagentTaskSpec {
             role: None,
             task,
             max_model_turns,
-            max_model_turns_explicit: true,
+            max_model_turns_explicit: max_model_turns.is_some(),
             timeout_secs: None,
             max_total_tokens: None,
             allowed_tools: Vec::new(),
@@ -392,11 +421,15 @@ impl SubagentTaskSpec {
             reasoning_effort: None,
             working_dir: None,
             persistence: SubagentPersistencePolicy::InheritParent,
+            final_output_contract: None,
         })
     }
 
-    pub(crate) fn with_max_model_turns_unchecked(mut self, max_model_turns: u32) -> Self {
+    pub(crate) fn with_max_model_turns_unchecked(mut self, max_model_turns: Option<u32>) -> Self {
         self.max_model_turns = max_model_turns;
+        if max_model_turns.is_none() {
+            self.max_model_turns_explicit = false;
+        }
         self
     }
 
@@ -404,7 +437,7 @@ impl SubagentTaskSpec {
     /// (as opposed to filled from the runtime default).
     #[must_use]
     pub fn with_max_model_turns_explicit(mut self, explicit: bool) -> Self {
-        self.max_model_turns_explicit = explicit;
+        self.max_model_turns_explicit = explicit && self.max_model_turns.is_some();
         self
     }
 
@@ -454,9 +487,9 @@ impl SubagentTaskSpec {
         &self.task
     }
 
-    /// Returns the maximum number of bounded child model turns.
+    /// Returns the optional maximum number of child model turns (`None` = unbounded).
     #[must_use]
-    pub fn max_model_turns(&self) -> u32 {
+    pub fn max_model_turns(&self) -> Option<u32> {
         self.max_model_turns
     }
 
@@ -532,6 +565,12 @@ impl SubagentTaskSpec {
     #[must_use]
     pub const fn persistence(&self) -> SubagentPersistencePolicy {
         self.persistence
+    }
+
+    /// Returns the optional structured final-output contract enforced on this child.
+    #[must_use]
+    pub fn final_output_contract(&self) -> Option<&FinalOutputContract> {
+        self.final_output_contract.as_ref()
     }
 
     /// Replaces the child's allowed tool list.
@@ -679,6 +718,17 @@ impl SubagentTaskSpec {
     #[must_use]
     pub const fn with_persistence(mut self, persistence: SubagentPersistencePolicy) -> Self {
         self.persistence = persistence;
+        self
+    }
+
+    /// Attaches an optional runtime-owned [`FinalOutputContract`] for this child task.
+    ///
+    /// Only the contract's JSON Schema and [`crate::StructuredOutputConfig`] are persisted
+    /// across cold wakes; any in-process [`FinalOutputContract::with_output_decoder`]
+    /// closure is not serialized.
+    #[must_use]
+    pub fn with_final_output_contract(mut self, contract: Option<FinalOutputContract>) -> Self {
+        self.final_output_contract = contract;
         self
     }
 }

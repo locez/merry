@@ -232,7 +232,7 @@ async fn run_parent_child_policy(
     .with_subagents(CodingSubagentsConfig::enabled(
         SubagentConfig::new(1, 1)
             .expect("subagent limits should be valid")
-            .with_model_turn_bounds(2048, 2048)
+            .with_model_turn_bounds(2048, Some(2048))
             .expect("coding subagent bounds should be valid"),
     ));
     let coding_runtime = CodingRuntimeBuilder::new(input)

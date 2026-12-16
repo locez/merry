@@ -80,7 +80,7 @@ async fn r2_b1_send_message_during_draining_or_run_closed_wakes_without_losing_m
 
         let spawned = manager
             .spawn(
-                vec![SubagentTaskSpec::new("finish and flush", 4).expect("spec")],
+                vec![SubagentTaskSpec::new("finish and flush", Some(4)).expect("spec")],
                 None,
                 CancellationToken::new(),
             )
@@ -238,8 +238,8 @@ async fn r2_b2_buffered_messages_and_high_volume_text_deltas_do_not_deadlock() {
     let spawned = manager
         .spawn(
             vec![
-                SubagentTaskSpec::new("hold concurrency slot", 4).expect("spec 1"),
-                SubagentTaskSpec::new("burst deltas with buffered msgs", 6).expect("spec 2"),
+                SubagentTaskSpec::new("hold concurrency slot", Some(4)).expect("spec 1"),
+                SubagentTaskSpec::new("burst deltas with buffered msgs", Some(6)).expect("spec 2"),
             ],
             Some(1),
             CancellationToken::new(),
@@ -415,7 +415,7 @@ async fn r2_b3_stale_epoch1_pre_start_cleanup_never_kills_epoch2() {
         let spawn_task = tokio::spawn(async move {
             spawn_manager
                 .spawn(
-                    vec![SubagentTaskSpec::new("slow epoch 1 build", 4).expect("spec")],
+                    vec![SubagentTaskSpec::new("slow epoch 1 build", Some(4)).expect("spec")],
                     None,
                     CancellationToken::new(),
                 )
@@ -656,7 +656,7 @@ async fn r2_s2_and_s5_wake_clears_stale_notification_and_rejects_control_only_in
 
     let spawned = manager
         .spawn(
-            vec![SubagentTaskSpec::new("run epoch 1", 4).expect("spec")],
+            vec![SubagentTaskSpec::new("run epoch 1", Some(4)).expect("spec")],
             None,
             CancellationToken::new(),
         )

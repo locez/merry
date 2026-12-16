@@ -74,7 +74,7 @@ async fn legacy_0_1_x_journal_record_with_worktree_hydrates_fail_closed() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn persisted_subagent_record_round_trips_all_contract_fields_and_reports_lock_contention() {
-    let task = SubagentTaskSpec::new("Audit crate contracts", 24)
+    let task = SubagentTaskSpec::new("Audit crate contracts", Some(24))
         .expect("valid task")
         .with_display_name(Some("Contract Audit".to_owned()))
         .with_role(Some("coder".to_owned()))
@@ -121,7 +121,7 @@ async fn persisted_subagent_record_round_trips_all_contract_fields_and_reports_l
     assert_eq!(decoded, persisted);
 
     // Implicit max_model_turns must serialize as None instead of freezing the default.
-    let implicit_task = SubagentTaskSpec::new("Implicit budget", 80)
+    let implicit_task = SubagentTaskSpec::new("Implicit budget", Some(80))
         .expect("valid task")
         .with_max_model_turns_explicit(false);
     let implicit_managed = test_managed_subagent(
@@ -166,7 +166,7 @@ async fn persisted_subagent_record_round_trips_all_contract_fields_and_reports_l
         .expect("hydration succeeds when unlocked");
     let state = manager.inner.state.lock().await;
     let restored = state.agents.get(&agent_id).expect("restored agent exists");
-    assert_eq!(restored.task.max_model_turns(), 24);
+    assert_eq!(restored.task.max_model_turns(), Some(24));
     assert!(restored.task.max_model_turns_is_explicit());
     assert_eq!(restored.task.allowed_tools(), task.allowed_tools());
     assert_eq!(restored.task.read_scope(), task.read_scope());
@@ -236,7 +236,7 @@ async fn cold_wake_clamps_restored_task_to_tightened_parent_capabilities() {
         .build()
         .expect("parent runtime should build");
 
-    let old_task = SubagentTaskSpec::new("Original broad task", 10)
+    let old_task = SubagentTaskSpec::new("Original broad task", Some(10))
         .expect("task")
         .with_allowed_tools([
             ToolName::new("read_file").expect("tool"),
@@ -344,7 +344,7 @@ async fn ephemeral_subagent_skips_disk_journal_allows_hot_wake_rejects_cold_wake
     let spawned = manager
         .spawn(
             vec![
-                SubagentTaskSpec::new("Ephemeral probe", 4)
+                SubagentTaskSpec::new("Ephemeral probe", Some(4))
                     .expect("task")
                     .with_persistence(SubagentPersistencePolicy::Ephemeral),
             ],
@@ -510,7 +510,7 @@ async fn blocker3_cancel_during_cold_wake_does_not_resurrect_child() {
     let managed = test_managed_subagent(
         agent_id.clone(),
         task_id,
-        SubagentTaskSpec::new("Persisted child", 4)
+        SubagentTaskSpec::new("Persisted child", Some(4))
             .expect("task")
             .with_persistence(SubagentPersistencePolicy::InheritParent),
         SubagentStatusLabel::Completed,
@@ -589,7 +589,7 @@ async fn blocker3_shutdown_during_start_child_leaks_zero_handles() {
     let spawn_task = tokio::spawn(async move {
         spawn_manager
             .spawn(
-                vec![SubagentTaskSpec::new("Blocked build", 4).expect("task")],
+                vec![SubagentTaskSpec::new("Blocked build", Some(4)).expect("task")],
                 None,
                 CancellationToken::new(),
             )

@@ -327,7 +327,7 @@ fn subagent_view_clears_restored_status_conclusion_and_diagnostic_on_wake_snapsh
     let view: SubagentStatusView = serde_json::from_value(serde_json::json!({
         "agent_id": agent_id.as_str(),
         "task_id": task_id.as_str(),
-        "status": "blocked",
+        "status": "completed",
         "summary": "Old completed run",
         "result": { "conclusion": "Stale conclusion from epoch 1" },
         "output_paths": [],
@@ -361,4 +361,198 @@ fn subagent_view_clears_restored_status_conclusion_and_diagnostic_on_wake_snapsh
     assert_eq!(after.diagnostic, None);
     assert_eq!(after.activity_log.len(), 1);
     assert_eq!(after.activity_log[0].summary, "starting wake run");
+}
+
+#[test]
+fn subagent_view_renders_pure_json_structured_output_and_clears_stale_result_when_active() {
+    use merry::events::SubagentStatusView;
+
+    let mut state = TuiState::new(
+        "/repo".into(),
+        "gpt-test".to_owned(),
+        Keymap::default(),
+        TuiTheme::default(),
+    );
+    let pure_json_view: SubagentStatusView = serde_json::from_value(serde_json::json!({
+        "agent_id": "agent-json",
+        "task_id": "task-json",
+        "status": "completed",
+        "summary": "child completed",
+        "result": {
+            "conclusion": "",
+            "structured_output": { "verdict": "approved", "count": 3 }
+        },
+        "output_paths": [],
+        "changed_paths": [],
+        "diagnostics": null
+    }))
+    .expect("valid pure-json status view");
+
+    state.apply_subagent_status_views(&[pure_json_view]);
+    let entry = state.subagent_by_id("agent-json").expect("entry exists");
+    let conclusion = entry
+        .conclusion
+        .as_deref()
+        .expect("structured output must populate rendered conclusion");
+    assert!(
+        conclusion.contains("\"verdict\": \"approved\""),
+        "{conclusion}"
+    );
+    assert!(conclusion.contains("\"count\": 3"), "{conclusion}");
+
+    let mut fallback = TuiState::new(
+        "/repo".into(),
+        "gpt-test".to_owned(),
+        Keymap::default(),
+        TuiTheme::default(),
+    );
+    super::append_fallback_summary(&mut fallback, entry);
+    let assistant_texts: Vec<&str> = fallback
+        .timeline()
+        .iter()
+        .filter_map(|item| match item {
+            super::TimelineItem::Assistant { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(assistant_texts.len(), 1);
+    assert!(!assistant_texts[0].trim().is_empty());
+    assert!(assistant_texts[0].contains("\"verdict\": \"approved\""));
+
+    // Both text conclusion and structured_output render together without dropping either.
+    let mixed_view: SubagentStatusView = serde_json::from_value(serde_json::json!({
+        "agent_id": "agent-json",
+        "task_id": "task-json",
+        "status": "completed",
+        "summary": "child completed",
+        "result": {
+            "conclusion": "Checked all files.",
+            "structured_output": { "verdict": "approved", "count": 3 }
+        },
+        "output_paths": [],
+        "changed_paths": [],
+        "diagnostics": null
+    }))
+    .expect("valid mixed status view");
+    state.apply_subagent_status_views(&[mixed_view]);
+    let mixed = state
+        .subagent_by_id("agent-json")
+        .expect("entry exists")
+        .conclusion
+        .as_deref()
+        .expect("mixed conclusion present");
+    assert!(mixed.contains("Checked all files."), "{mixed}");
+    assert!(mixed.contains("\"verdict\": \"approved\""), "{mixed}");
+
+    // Transitioning back to Running via status view must clear stale conclusion & diagnostic.
+    let woken_running_view: SubagentStatusView = serde_json::from_value(serde_json::json!({
+        "agent_id": "agent-json",
+        "task_id": "task-json",
+        "status": "running",
+        "summary": "handling follow-up",
+        "result": null,
+        "output_paths": [],
+        "changed_paths": [],
+        "diagnostics": null
+    }))
+    .expect("valid running status view");
+    state.apply_subagent_status_views(&[woken_running_view]);
+    let running = state.subagent_by_id("agent-json").expect("entry exists");
+    assert_eq!(running.conclusion, None);
+    assert_eq!(running.diagnostic, None);
+
+    // Blocked(with diagnostic) -> Completed(diagnostics: None) clears stale diagnostic,
+    // and Completed(with result) -> Completed(result: None) clears stale conclusion.
+    let blocked_view: SubagentStatusView = serde_json::from_value(serde_json::json!({
+        "agent_id": "agent-json",
+        "task_id": "task-json",
+        "status": "blocked",
+        "summary": "blocked on missing output",
+        "result": { "conclusion": "must be ignored on non-completed" },
+        "output_paths": [],
+        "changed_paths": [],
+        "diagnostics": { "code": "subagent_final_output_missing", "message": "missing tool call" }
+    }))
+    .expect("valid blocked view");
+    state.apply_subagent_status_views(&[blocked_view]);
+    let blocked = state.subagent_by_id("agent-json").expect("entry exists");
+    assert_eq!(blocked.conclusion, None);
+    assert!(blocked.diagnostic.is_some());
+
+    let recovered_view: SubagentStatusView = serde_json::from_value(serde_json::json!({
+        "agent_id": "agent-json",
+        "task_id": "task-json",
+        "status": "completed",
+        "summary": "recovered",
+        "result": { "conclusion": "Recovered output" },
+        "output_paths": [],
+        "changed_paths": [],
+        "diagnostics": null
+    }))
+    .expect("valid recovered view");
+    state.apply_subagent_status_views(&[recovered_view]);
+    let recovered = state.subagent_by_id("agent-json").expect("entry exists");
+    assert_eq!(recovered.diagnostic, None);
+    assert_eq!(recovered.conclusion.as_deref(), Some("Recovered output"));
+
+    let empty_completed_view: SubagentStatusView = serde_json::from_value(serde_json::json!({
+        "agent_id": "agent-json",
+        "task_id": "task-json",
+        "status": "completed",
+        "summary": "completed without result",
+        "result": null,
+        "output_paths": [],
+        "changed_paths": [],
+        "diagnostics": null
+    }))
+    .expect("valid empty completed view");
+    state.apply_subagent_status_views(&[empty_completed_view]);
+    assert_eq!(
+        state
+            .subagent_by_id("agent-json")
+            .expect("entry exists")
+            .conclusion,
+        None
+    );
+
+    // Live upsert_subagent transitions must clear stale conclusion/diagnostic across phases.
+    let make_update = |phase, diag: Option<&str>| crate::tui::state::SubagentUpdate {
+        agent_id: "agent-json".to_owned(),
+        task_id: "task-json".to_owned(),
+        display_name: None,
+        phase,
+        summary: "live event".to_owned(),
+        changed_paths: None,
+        output_paths: None,
+        diagnostic: diag.map(str::to_owned),
+    };
+    state.apply_subagent_status_views(&[serde_json::from_value(serde_json::json!({
+        "agent_id": "agent-json",
+        "task_id": "task-json",
+        "status": "completed",
+        "summary": "done",
+        "result": { "conclusion": "Epoch 1 conclusion" },
+        "output_paths": [],
+        "changed_paths": [],
+        "diagnostics": null
+    }))
+    .expect("completed view")]);
+    state.upsert_subagent(make_update(super::SubagentPhase::Failed, Some("boom")));
+    let failed = state.subagent_by_id("agent-json").expect("entry");
+    assert_eq!(failed.conclusion, None);
+    assert_eq!(failed.diagnostic.as_deref(), Some("boom"));
+
+    state.upsert_subagent(make_update(super::SubagentPhase::Completed, None));
+    assert_eq!(
+        state
+            .subagent_by_id("agent-json")
+            .expect("entry")
+            .diagnostic,
+        None
+    );
+
+    state.upsert_subagent(make_update(super::SubagentPhase::Running, None));
+    let active = state.subagent_by_id("agent-json").expect("entry");
+    assert_eq!(active.conclusion, None);
+    assert_eq!(active.diagnostic, None);
 }

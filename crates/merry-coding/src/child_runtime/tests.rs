@@ -60,7 +60,7 @@ pub(super) fn host_for_test(
         browser_process_launcher: None,
         subagent_config: SubagentConfig::new(2, max_depth)
             .expect("subagent config valid")
-            .with_model_turn_bounds(1, 80)
+            .with_model_turn_bounds(1, Some(80))
             .expect("turn bounds valid"),
         role_catalog,
         max_parallel_tool_calls: None,
@@ -223,7 +223,7 @@ fn explicit_empty_write_scope_requests_read_only_child_workspace() {
         default_governance(),
     );
 
-    let ro_task = SubagentTaskSpec::new("Read assigned files.", 1)
+    let ro_task = SubagentTaskSpec::new("Read assigned files.", Some(1))
         .expect("valid task")
         .with_write_scope(Vec::<&str>::new())
         .expect("empty write scope valid");
@@ -234,13 +234,13 @@ fn explicit_empty_write_scope_requests_read_only_child_workspace() {
             task: &ro_task,
             workspace_scope: &ChildWorkspaceScope::from_task(&ro_task),
             max_depth: 1,
-            max_model_turns_cap: 80,
+            max_model_turns_cap: Some(80),
         },
     )
     .expect("ro resolves");
     assert!(!ro.workspace_writable);
 
-    let rw_task = SubagentTaskSpec::new("Edit assigned files.", 1)
+    let rw_task = SubagentTaskSpec::new("Edit assigned files.", Some(1))
         .expect("valid task")
         .with_write_scope(["src"])
         .expect("write scope valid");
@@ -251,7 +251,7 @@ fn explicit_empty_write_scope_requests_read_only_child_workspace() {
             task: &rw_task,
             workspace_scope: &ChildWorkspaceScope::from_task(&rw_task),
             max_depth: 1,
-            max_model_turns_cap: 80,
+            max_model_turns_cap: Some(80),
         },
     )
     .expect("rw resolves");
@@ -295,7 +295,7 @@ async fn child_runtime_uses_inherited_compaction_and_approval_providers() {
     let factory = CodingChildAgentFactory {
         host: host_for_test(temp.path(), SubagentRoleCatalog::builtin(), 1),
     };
-    let task = SubagentTaskSpec::new("Exercise roles.", 4).expect("task");
+    let task = SubagentTaskSpec::new("Exercise roles.", Some(4)).expect("task");
     let runtime = factory
         .build_child(child_input_with_env(
             "child-compaction",
@@ -420,7 +420,7 @@ async fn writable_child_keeps_accepted_process_session_and_working_dir_anchoring
         tools.clone(),
         default_governance(),
     );
-    let task = SubagentTaskSpec::new("Edit and verify crate foo.", 4)
+    let task = SubagentTaskSpec::new("Edit and verify crate foo.", Some(4))
         .expect("task")
         .with_working_dir(Some(PathBuf::from("crates/foo")))
         .expect("working_dir")
@@ -484,7 +484,7 @@ async fn child_uses_dedicated_subagent_prompt_handoff_and_shared_role_cache_key(
     );
 
     let build_explore = |session: &str| {
-        let task = SubagentTaskSpec::new("Find beta definition.", 8)
+        let task = SubagentTaskSpec::new("Find beta definition.", Some(8))
             .expect("task")
             .with_role(Some("explore".to_owned()))
             .expect("role")

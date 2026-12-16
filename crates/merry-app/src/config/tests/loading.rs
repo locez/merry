@@ -495,9 +495,12 @@ fn example_config_toml_matches_current_schema_and_resolves_user_defaults() {
         subagents.limits().limit_behavior(),
         merry::runtime::SubagentLimitBehavior::Queue
     );
-    assert_eq!(subagents.roles()["explore"].max_model_turns, Some(30));
-    assert_eq!(subagents.roles()["coder"].max_model_turns, Some(80));
-    assert_eq!(subagents.roles()["review"].max_model_turns, Some(40));
+    assert_eq!(subagents.limits().max_model_turns(), None);
+    assert_eq!(subagents.limits().default_timeout_secs(), None);
+    assert_eq!(subagents.limits().max_total_tokens(), None);
+    assert_eq!(subagents.roles()["explore"].max_model_turns, None);
+    assert_eq!(subagents.roles()["coder"].max_model_turns, None);
+    assert_eq!(subagents.roles()["review"].max_model_turns, None);
 }
 
 #[test]

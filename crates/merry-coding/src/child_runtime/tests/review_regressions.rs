@@ -79,7 +79,7 @@ async fn blocker1_role_default_tools_enforced_through_manager_spawn_and_0_2_cold
 
     let (_, review_status) = spawn_and_wait_one(
         review_root.subagent_manager().expect("mgr"),
-        SubagentTaskSpec::new("Review target.txt.", 4)
+        SubagentTaskSpec::new("Review target.txt.", Some(4))
             .expect("task")
             .with_role(Some("review".to_owned()))
             .expect("role"),
@@ -142,7 +142,7 @@ async fn blocker1_role_default_tools_enforced_through_manager_spawn_and_0_2_cold
 
     let (explore_id, explore_status) = spawn_and_wait_one(
         explore_root.subagent_manager().expect("mgr"),
-        SubagentTaskSpec::new("Explore workspace.", 4)
+        SubagentTaskSpec::new("Explore workspace.", Some(4))
             .expect("task")
             .with_role(Some("explore".to_owned()))
             .expect("role")
@@ -367,7 +367,7 @@ async fn blocker2_root_close_cancels_and_reaps_blocking_depth2_grandchild() {
 
     let spawned = manager
         .spawn(
-            vec![SubagentTaskSpec::new("Spawn depth=2 worker.", 4).expect("task")],
+            vec![SubagentTaskSpec::new("Spawn depth=2 worker.", Some(4)).expect("task")],
             None,
             StepContext::default().cancellation_token().clone(),
         )
@@ -446,7 +446,7 @@ async fn blocker4_hot_wake_preserves_role_pinned_reasoning_effort() {
     let manager = root.subagent_manager().expect("mgr");
     let (agent_id, status1) = spawn_and_wait_one(
         manager,
-        SubagentTaskSpec::new("Explore with low reasoning.", 4)
+        SubagentTaskSpec::new("Explore with low reasoning.", Some(4))
             .expect("task")
             .with_role(Some("explore".to_owned()))
             .expect("role"),
@@ -704,7 +704,7 @@ async fn waking_blocked_role_child_preserves_role_turn_cap_on_hot_and_cold_wake(
                 CodingSubagentsConfig::enabled(
                     SubagentConfig::new(2, 1)
                         .expect("cfg")
-                        .with_model_turn_bounds(1, 80)
+                        .with_model_turn_bounds(1, Some(80))
                         .expect("bounds"),
                 )
                 .with_role_catalog(catalog),
@@ -844,4 +844,103 @@ async fn waking_blocked_role_child_preserves_role_turn_cap_on_hot_and_cold_wake(
         "subagent_max_model_turns_reached"
     );
     resumed_root.close().await.expect("close resumed root");
+}
+
+/// Under an unbounded global ceiling (`None`) and a role-capped `explore` (`max_model_turns = 2`),
+/// an explicit `Some(1)` child hitting `subagent_max_model_turns_reached` and hot-woken without
+/// `extra_model_turns` must renew to the role cap (`2`), never elevating to unbounded (`None`).
+#[tokio::test(flavor = "current_thread")]
+async fn hot_waking_explicit_capped_role_child_under_unbounded_global_obeys_role_cap() {
+    use crate::SubagentModelOverride;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("workspace");
+    std::fs::write(workspace.join("README.md"), "hello\n").expect("seed readme");
+
+    let explore_provider = Arc::new(FakeModelProvider::new_turns(
+        (1..=10)
+            .map(|idx| {
+                vec![Ok(tool_call_turn(
+                    &format!("exp-t{idx}"),
+                    "read_file",
+                    json!({ "path": "README.md" }),
+                ))]
+            })
+            .collect(),
+    ));
+    let mut catalog = SubagentRoleCatalog::builtin();
+    catalog
+        .apply_role_overlay(
+            "explore",
+            SubagentRoleOverlay {
+                max_model_turns: Some(2),
+                model_override: Some(SubagentModelOverride {
+                    provider: explore_provider.clone(),
+                    model: ModelName::new("explore-model").expect("model"),
+                    context_window_tokens: None,
+                    catalog_context_window: None,
+                }),
+                ..Default::default()
+            },
+        )
+        .expect("explore overlay");
+
+    let root = CodingRuntimeBuilder::new(
+        CodingRuntimeInput::new(
+            SessionId::new("role-cap-hot-wake-unbounded").expect("id"),
+            &workspace,
+            Arc::new(FakeModelProvider::new(Vec::new())),
+            ModelName::new("parent-model").expect("model"),
+            process_backend_at(&workspace),
+        )
+        .with_subagents(
+            CodingSubagentsConfig::enabled(SubagentConfig::new(2, 1).expect("unbounded cfg"))
+                .with_role_catalog(catalog),
+        ),
+    )
+    .build()
+    .expect("root builds")
+    .into_runtime();
+
+    let manager = root.subagent_manager().expect("mgr");
+    let (agent_id, blocked) = spawn_and_wait_one(
+        manager,
+        SubagentTaskSpec::new("Explore with explicit 1-turn cap.", Some(1))
+            .expect("task")
+            .with_role(Some("explore".to_owned()))
+            .expect("role"),
+    )
+    .await;
+    assert_eq!(blocked.status, SubagentStatusLabel::Blocked);
+    assert_eq!(
+        blocked.diagnostics.as_ref().map(|d| d.code()),
+        Some("subagent_max_model_turns_reached")
+    );
+    assert_eq!(explore_provider.recorded_requests().len(), 1);
+
+    let wake = manager
+        .send_message_with_options(
+            &agent_id,
+            "Continue exploring.".to_owned(),
+            SendSubagentMessageOptions::default(),
+        )
+        .await
+        .expect("hot wake succeeds");
+    assert_eq!(wake.outcome, SendSubagentMessageOutcome::Woken);
+    let waited = manager
+        .wait(
+            std::slice::from_ref(&agent_id),
+            WaitMode::All,
+            Some(Duration::from_secs(5)),
+        )
+        .await
+        .expect("wait completes");
+    assert_eq!(waited.agents[0].status, SubagentStatusLabel::Blocked);
+    assert_eq!(
+        explore_provider.recorded_requests().len(),
+        3,
+        "explicit initial (1) + hot wake renewed to role cap (2) = 3 total turns"
+    );
+    root.close().await.expect("close root");
 }

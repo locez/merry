@@ -22,7 +22,7 @@ async fn wait_tool_returns_slim_status_output() {
     let manager = manager(Arc::new(CapturingChildFactory::default()));
     let spawn = manager
         .spawn(
-            vec![SubagentTaskSpec::new("Stay queued for wait.", 2).expect("valid task")],
+            vec![SubagentTaskSpec::new("Stay queued for wait.", Some(2)).expect("valid task")],
             Some(0),
             CancellationToken::new(),
         )
@@ -61,7 +61,7 @@ async fn cancel_tool_returns_slim_cancelled_status_output_and_acknowledges_wait_
     let mgr = manager(Arc::new(CapturingChildFactory::default()));
     let spawn = mgr
         .spawn(
-            vec![SubagentTaskSpec::new("Cancel queued child.", 2).expect("valid task")],
+            vec![SubagentTaskSpec::new("Cancel queued child.", Some(2)).expect("valid task")],
             Some(0),
             CancellationToken::new(),
         )
@@ -135,7 +135,10 @@ async fn wait_tool_without_timeout_honors_cancellation() {
     let manager = manager(Arc::new(CapturingChildFactory::default()));
     let spawn = manager
         .spawn(
-            vec![SubagentTaskSpec::new("Stay queued until cancellation.", 2).expect("valid task")],
+            vec![
+                SubagentTaskSpec::new("Stay queued until cancellation.", Some(2))
+                    .expect("valid task"),
+            ],
             Some(0),
             CancellationToken::new(),
         )
@@ -170,7 +173,7 @@ async fn wait_tool_handles_u64_max_timeout_secs_without_instant_overflow() {
     )));
     let spawn = mgr
         .spawn(
-            vec![SubagentTaskSpec::new("Complete immediately.", 2).expect("valid task")],
+            vec![SubagentTaskSpec::new("Complete immediately.", Some(2)).expect("valid task")],
             None,
             CancellationToken::new(),
         )
@@ -255,8 +258,8 @@ async fn wait_subagents_omitted_agent_ids_covers_unacknowledged_race_empty_and_z
     let spawn = mgr
         .spawn(
             vec![
-                SubagentTaskSpec::new("Fast task", 4).expect("valid"),
-                SubagentTaskSpec::new("Slow task", 4).expect("valid"),
+                SubagentTaskSpec::new("Fast task", Some(4)).expect("valid"),
+                SubagentTaskSpec::new("Slow task", Some(4)).expect("valid"),
             ],
             None,
             CancellationToken::new(),
@@ -334,7 +337,7 @@ async fn wait_subagents_omitted_agent_ids_covers_unacknowledged_race_empty_and_z
     )));
     let spawn_c = mgr_c
         .spawn(
-            vec![SubagentTaskSpec::new("Stay running", 4).expect("valid")],
+            vec![SubagentTaskSpec::new("Stay running", Some(4)).expect("valid")],
             None,
             CancellationToken::new(),
         )
@@ -370,6 +373,7 @@ fn slim_projection_and_completion_notification_omit_noisy_fields_and_preserve_si
         summary: "child completed".to_owned(),
         result: Some(SubagentResultView {
             conclusion: "Fixed parser bug in lib.rs.".to_owned(),
+            structured_output: None,
         }),
         output_paths: vec!["legacy/out.md".to_owned()],
         changed_paths: vec!["src/lib.rs".to_owned()],

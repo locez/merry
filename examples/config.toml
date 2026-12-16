@@ -206,33 +206,34 @@ limit_behavior = "queue"
 # review = true
 
 # Global subagent defaults (omitted provider/model/reasoning_effort inherit the live primary model).
+# Budgets default to unbounded (matching MainAgent); uncomment to set explicit caps.
 [subagents.default]
 # provider = "openai-compatible"
 # model = "gpt-4.1"
 # reasoning_effort = "medium"
-max_model_turns = 80
-timeout_secs = 600
+# max_model_turns = 80
+# timeout_secs = 600
 # max_total_tokens = 500000
 
-# Built-in role overrides (each role can independently override provider, model, reasoning_effort, and budgets).
+# Built-in role overrides (each role can independently override provider, model, reasoning_effort, and optional budgets).
 [subagents.roles.explore]
 # provider = "openai-compatible"
 # model = "gpt-4.1-mini"
 # reasoning_effort = "low"
-max_model_turns = 30
-timeout_secs = 180
+# max_model_turns = 30
+# timeout_secs = 180
 
 [subagents.roles.coder]
 # model = "claude-sonnet-4-5"
 # reasoning_effort = "high"
-max_model_turns = 80
-timeout_secs = 600
+# max_model_turns = 80
+# timeout_secs = 600
 
 [subagents.roles.review]
 # model = "o3"
 # reasoning_effort = "high"
-max_model_turns = 40
-timeout_secs = 300
+# max_model_turns = 40
+# timeout_secs = 300
 
 # Custom roles can also be defined here or in `.merry/roles/<name>.toml`.
 # [subagents.roles.browser]

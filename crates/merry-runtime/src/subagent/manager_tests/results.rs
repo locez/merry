@@ -16,7 +16,7 @@ async fn manager_wait_returns_compact_statuses() {
     );
     let output = manager
         .spawn(
-            vec![SubagentTaskSpec::new("Complete task.", 1).expect("valid")],
+            vec![SubagentTaskSpec::new("Complete task.", Some(1)).expect("valid")],
             Some(1),
             CancellationToken::new(),
         )
@@ -47,7 +47,7 @@ async fn completed_child_has_no_output_paths_until_artifact_handoff_exists() {
     );
     let output = manager
         .spawn(
-            vec![SubagentTaskSpec::new("Complete without artifact.", 1).expect("valid")],
+            vec![SubagentTaskSpec::new("Complete without artifact.", Some(1)).expect("valid")],
             Some(1),
             CancellationToken::new(),
         )
@@ -77,7 +77,7 @@ async fn completed_child_reports_explicit_result_and_changed_paths() {
     );
     let output = manager
         .spawn(
-            vec![SubagentTaskSpec::new("Patch the status file.", 4).expect("valid")],
+            vec![SubagentTaskSpec::new("Patch the status file.", Some(4)).expect("valid")],
             Some(1),
             CancellationToken::new(),
         )
@@ -125,7 +125,7 @@ async fn child_model_request_uses_task_reasoning_effort() {
         .subagent_manager(manager.clone())
         .build()
         .expect("parent runtime should build");
-    let task = SubagentTaskSpec::new("Run a cheap child task.", 1)
+    let task = SubagentTaskSpec::new("Run a cheap child task.", Some(1))
         .expect("valid task")
         .with_reasoning_effort(Some(
             ReasoningEffort::new("low").expect("valid reasoning effort"),
@@ -166,7 +166,7 @@ async fn child_model_request_omits_reasoning_effort_when_task_does_not_set_it() 
     );
     let output = manager
         .spawn(
-            vec![SubagentTaskSpec::new("Run a default child task.", 1).expect("valid task")],
+            vec![SubagentTaskSpec::new("Run a default child task.", Some(1)).expect("valid task")],
             Some(1),
             CancellationToken::new(),
         )
@@ -199,8 +199,8 @@ async fn manager_cancel_marks_selected_children_cancelled() {
     let output = manager
         .spawn(
             vec![
-                SubagentTaskSpec::new("Cancel this task.", 2).expect("valid"),
-                SubagentTaskSpec::new("Leave this task queued.", 2).expect("valid"),
+                SubagentTaskSpec::new("Cancel this task.", Some(2)).expect("valid"),
+                SubagentTaskSpec::new("Leave this task queued.", Some(2)).expect("valid"),
             ],
             Some(1),
             CancellationToken::new(),
@@ -246,7 +246,7 @@ async fn manager_cancel_cancels_selected_child_token() {
     );
     let output = manager
         .spawn(
-            vec![SubagentTaskSpec::new("Cancel token.", 2).expect("valid")],
+            vec![SubagentTaskSpec::new("Cancel token.", Some(2)).expect("valid")],
             Some(1),
             CancellationToken::new(),
         )
@@ -276,7 +276,7 @@ async fn manager_cancel_does_not_rewrite_terminal_children() {
     );
     let output = manager
         .spawn(
-            vec![SubagentTaskSpec::new("Complete then cancel.", 1).expect("valid")],
+            vec![SubagentTaskSpec::new("Complete then cancel.", Some(1)).expect("valid")],
             Some(1),
             CancellationToken::new(),
         )
@@ -311,7 +311,7 @@ async fn cancelled_child_completion_does_not_overwrite_parent_cancellation() {
     );
     let output = manager
         .spawn(
-            vec![SubagentTaskSpec::new("Cancel before loop settles.", 2).expect("valid")],
+            vec![SubagentTaskSpec::new("Cancel before loop settles.", Some(2)).expect("valid")],
             Some(1),
             CancellationToken::new(),
         )
@@ -345,7 +345,10 @@ async fn cancelled_child_start_failure_handler_does_not_overwrite_parent_cancell
     );
     let output = manager
         .spawn(
-            vec![SubagentTaskSpec::new("Cancel before start failure handler.", 2).expect("valid")],
+            vec![
+                SubagentTaskSpec::new("Cancel before start failure handler.", Some(2))
+                    .expect("valid"),
+            ],
             Some(1),
             CancellationToken::new(),
         )
@@ -435,7 +438,8 @@ async fn startup_error_after_terminal_claim_does_not_republish_terminal_activity
         .build()
         .expect("parent runtime should build");
 
-    let task = SubagentTaskSpec::new("Fail after parent cancellation.", 1).expect("valid task");
+    let task =
+        SubagentTaskSpec::new("Fail after parent cancellation.", Some(1)).expect("valid task");
     let task_anchor = TaskAnchor::new(task.task()).expect("valid task anchor");
     let agent_id = SubagentId::new("agent-terminal-race").expect("valid agent id");
     let task_id = SubagentTaskId::new("task-terminal-race").expect("valid task id");
@@ -524,7 +528,7 @@ async fn manager_wait_without_timeout_observes_status_changed_before_await() {
     );
     let output = manager
         .spawn(
-            vec![SubagentTaskSpec::new("Already complete before wait.", 1).expect("valid")],
+            vec![SubagentTaskSpec::new("Already complete before wait.", Some(1)).expect("valid")],
             Some(1),
             CancellationToken::new(),
         )
@@ -563,7 +567,7 @@ async fn runtime_builder_stores_manager_and_runtime_returns_subagent_snapshot() 
     );
     manager
         .spawn(
-            vec![SubagentTaskSpec::new("Snapshot task.", 1).expect("valid")],
+            vec![SubagentTaskSpec::new("Snapshot task.", Some(1)).expect("valid")],
             Some(1),
             CancellationToken::new(),
         )
@@ -588,7 +592,7 @@ async fn runtime_builder_stores_manager_and_runtime_returns_subagent_snapshot() 
 
 #[test]
 fn max_model_turns_result_is_exposed_as_recoverable_blocked_child() {
-    let task = SubagentTaskSpec::new("Continue the implementation.", 40).expect("valid task");
+    let task = SubagentTaskSpec::new("Continue the implementation.", Some(40)).expect("valid task");
     let agent_id = SubagentId::new("agent-budget-blocked").expect("valid agent id");
     let task_id = SubagentTaskId::new("task-budget-blocked").expect("valid task id");
     let mut agent = test_managed_subagent(
@@ -660,7 +664,7 @@ fn blocked_reasons_map_to_dedicated_subagent_diagnostics_and_summaries() {
     ];
 
     for (reason, expected_code, expected_summary_fragment) in cases {
-        let task = SubagentTaskSpec::new("Test blocked projection.", 10).expect("valid task");
+        let task = SubagentTaskSpec::new("Test blocked projection.", Some(10)).expect("valid task");
         let mut agent = test_managed_subagent(
             SubagentId::new("agent-proj").expect("valid"),
             SubagentTaskId::new("task-proj").expect("valid"),

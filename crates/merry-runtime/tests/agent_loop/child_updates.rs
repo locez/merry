@@ -43,7 +43,7 @@ async fn child_terminal_update_is_delivered_before_deferred_parent_input() {
     let spawned = manager
         .spawn(
             vec![
-                SubagentTaskSpec::new("Finish before the parent turn.", 1)
+                SubagentTaskSpec::new("Finish before the parent turn.", Some(1))
                     .expect("valid child task"),
             ],
             None,

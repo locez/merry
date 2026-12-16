@@ -561,8 +561,8 @@ pub fn build_coding_subagents_config(
         BTreeMap::new()
     };
     for (name, role_cfg) in project_roles {
-        if let Some(turns) = role_cfg.max_model_turns {
-            highest_turns = highest_turns.max(turns);
+        if let (Some(current), Some(turns)) = (highest_turns, role_cfg.max_model_turns) {
+            highest_turns = Some(current.max(turns));
         }
         let overlay = build_role_overlay(&name, &role_cfg, &mut overlay_ctx)?;
         catalog
@@ -572,8 +572,8 @@ pub fn build_coding_subagents_config(
 
     // Layer 2: user `[subagents.roles.<name>]` in config.toml (takes precedence)
     for (name, role_cfg) in subagents.roles() {
-        if let Some(turns) = role_cfg.max_model_turns {
-            highest_turns = highest_turns.max(turns);
+        if let (Some(current), Some(turns)) = (highest_turns, role_cfg.max_model_turns) {
+            highest_turns = Some(current.max(turns));
         }
         let overlay = build_role_overlay(name, role_cfg, &mut overlay_ctx)?;
         catalog
@@ -586,7 +586,7 @@ pub fn build_coding_subagents_config(
         .apply_toggles(subagents.toggle())
         .map_err(|error| map_usage_error(error.to_string()))?;
 
-    if highest_turns > limits.max_model_turns() {
+    if highest_turns != limits.max_model_turns() {
         limits = limits
             .with_model_turn_bounds(limits.min_model_turns(), highest_turns)
             .map_err(|error| map_usage_error(error.to_string()))?;

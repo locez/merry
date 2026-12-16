@@ -244,18 +244,25 @@ impl SubagentEntry {
             self.summary = view.summary.clone();
             self.record_log(self.phase, view.summary.clone());
         }
-        if let Some(result) = &view.result {
-            self.conclusion = Some(result.conclusion.clone());
-        }
+        self.conclusion = (view.status == SubagentStatusLabel::Completed)
+            .then_some(view.result.as_ref())
+            .flatten()
+            .and_then(|result| {
+                format_subagent_result_display(
+                    &result.conclusion,
+                    result.structured_output.as_ref(),
+                )
+            });
         if !view.changed_paths.is_empty() {
             self.changed_paths = view.changed_paths.clone();
         }
         if !view.output_paths.is_empty() {
             self.output_paths = view.output_paths.clone();
         }
-        if let Some(diag) = &view.diagnostics {
-            self.diagnostic = Some(format!("{}: {}", diag.code(), diag.message()));
-        }
+        self.diagnostic = view
+            .diagnostics
+            .as_ref()
+            .map(|diag| format!("{}: {}", diag.code(), diag.message()));
     }
 }
 
@@ -535,7 +542,9 @@ fn append_fallback_summary(child: &mut TuiState, entry: &SubagentEntry) {
             detail: entry.summary.clone(),
         });
     }
-    if let Some(conclusion) = &entry.conclusion {
+    if let Some(conclusion) = &entry.conclusion
+        && !conclusion.trim().is_empty()
+    {
         child.push_timeline_item(TimelineItem::Assistant {
             text: conclusion.clone(),
         });
@@ -557,5 +566,19 @@ fn append_fallback_summary(child: &mut TuiState, entry: &SubagentEntry) {
             title: "Output artifacts".to_owned(),
             detail: entry.output_paths.join(", "),
         });
+    }
+}
+
+fn format_subagent_result_display(
+    conclusion: &str,
+    structured_output: Option<&serde_json::Value>,
+) -> Option<String> {
+    let text = (!conclusion.trim().is_empty()).then_some(conclusion);
+    let structured = structured_output.and_then(|value| serde_json::to_string_pretty(value).ok());
+    match (text, structured) {
+        (Some(text), Some(json)) => Some(format!("{text}\n\n```json\n{json}\n```")),
+        (Some(text), None) => Some(text.to_owned()),
+        (None, Some(json)) => Some(format!("```json\n{json}\n```")),
+        (None, None) => None,
     }
 }

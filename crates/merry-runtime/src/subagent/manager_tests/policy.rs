@@ -16,7 +16,7 @@ async fn runtime_controlled_manager_rejects_spawn_after_it_is_disabled() {
 
     let output = manager
         .spawn(
-            vec![SubagentTaskSpec::new("Must not start.", 1).expect("valid task")],
+            vec![SubagentTaskSpec::new("Must not start.", Some(1)).expect("valid task")],
             None,
             CancellationToken::new(),
         )
@@ -42,8 +42,8 @@ async fn runtime_controlled_manager_promotes_queued_children_after_thread_limit_
     let output = manager
         .spawn(
             vec![
-                SubagentTaskSpec::new("First pending task.", 1).expect("valid task"),
-                SubagentTaskSpec::new("Second queued task.", 1).expect("valid task"),
+                SubagentTaskSpec::new("First pending task.", Some(1)).expect("valid task"),
+                SubagentTaskSpec::new("Second queued task.", Some(1)).expect("valid task"),
             ],
             None,
             CancellationToken::new(),

@@ -128,6 +128,7 @@ impl SubagentManager {
         let task = apply_built_task_overrides(
             task,
             &built,
+            self.max_model_turns(),
             self.default_timeout_secs(),
             self.max_total_tokens(),
         );
@@ -524,11 +525,14 @@ pub(super) async fn spawn_reserved_child(
 }
 
 fn turn_budget_for_segment(
-    max_model_turns: u32,
+    max_model_turns: Option<u32>,
     remaining_timeout: Option<Duration>,
     remaining_tokens: Option<u64>,
 ) -> TurnBudget {
-    let mut budget = TurnBudget::default().with_max_model_turns(max_model_turns as usize);
+    let mut budget = TurnBudget::default();
+    if let Some(turns) = max_model_turns {
+        budget = budget.with_max_model_turns(turns as usize);
+    }
     if let Some(timeout) = remaining_timeout {
         budget = budget.with_active_timeout(timeout);
     }
@@ -600,7 +604,8 @@ fn spawn_child_loop(
                     );
                 }
             };
-            let remaining_turns = total_max_turns.saturating_sub(accumulated_turns).max(1);
+            let remaining_turns =
+                total_max_turns.map(|limit| limit.saturating_sub(accumulated_turns).max(1));
             let remaining_timeout = total_timeout.map(|t| {
                 t.saturating_sub(epoch_started_at.elapsed())
                     .max(Duration::from_millis(1))
@@ -609,16 +614,14 @@ fn spawn_child_loop(
                 .map_or(0, |u| u.total_tokens)
                 .saturating_sub(initial_tokens);
             let remaining_tokens = total_max_tokens.map(|t| t.saturating_sub(used_tokens).max(1));
-            let turn_request = TurnRequest::new(
-                input,
-                StepContext::new(launch.token.clone())
-                    .with_generation_config(launch.generation_config.clone()),
-            )
-            .with_budget(turn_budget_for_segment(
-                remaining_turns,
-                remaining_timeout,
-                remaining_tokens,
-            ));
+            let mut step_context = StepContext::new(launch.token.clone())
+                .with_generation_config(launch.generation_config.clone());
+            if let Some(contract) = launch.task.final_output_contract() {
+                step_context = step_context.with_final_output_contract(contract.clone());
+            }
+            let turn_request = TurnRequest::new(input, step_context).with_budget(
+                turn_budget_for_segment(remaining_turns, remaining_timeout, remaining_tokens),
+            );
 
             let (mut stream, agent_input, agent_control) =
                 match launch.agent.start_turn(turn_request) {
@@ -797,7 +800,7 @@ fn spawn_child_loop(
                 )
             }) && !launch.token.is_cancelled()
                 && !remaining_buffered.is_empty()
-                && total_max_turns > accumulated_turns
+                && total_max_turns.is_none_or(|limit| limit > accumulated_turns)
                 && within_time_budget
                 && within_token_budget;
 

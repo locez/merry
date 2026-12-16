@@ -18,7 +18,7 @@ async fn parent_builder_composes_full_coding_runtime_and_loop_policy() {
     let subagents = CodingSubagentsConfig::enabled(
         SubagentConfig::new(2, 1)
             .expect("subagent limits should be valid")
-            .with_model_turn_bounds(2048, 2048)
+            .with_model_turn_bounds(2048, Some(2048))
             .expect("coding subagent bounds should be valid"),
     );
     let input = CodingRuntimeInput::new(
@@ -98,7 +98,7 @@ async fn command_generation_builder_is_read_only_even_with_full_policy_inputs() 
     .with_subagents(CodingSubagentsConfig::enabled(
         SubagentConfig::new(2, 1)
             .expect("subagent limits should be valid")
-            .with_model_turn_bounds(2048, 2048)
+            .with_model_turn_bounds(2048, Some(2048))
             .expect("coding subagent bounds should be valid"),
     ));
 

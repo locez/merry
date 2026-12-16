@@ -136,7 +136,7 @@ async fn subagent_interrupt_delivery_redirects_in_place_without_epoch_bump_or_te
 
     let spawned = manager
         .spawn(
-            vec![SubagentTaskSpec::new("Run slow probe.", 6).expect("valid")],
+            vec![SubagentTaskSpec::new("Run slow probe.", Some(6)).expect("valid")],
             None,
             CancellationToken::new(),
         )
@@ -261,7 +261,7 @@ async fn subagent_steer_and_queue_honor_completed_vs_blocked_boundaries() {
     entered.as_mut().enable();
     let spawned = mgr
         .spawn(
-            vec![SubagentTaskSpec::new("Run work.", 6).expect("valid")],
+            vec![SubagentTaskSpec::new("Run work.", Some(6)).expect("valid")],
             None,
             CancellationToken::new(),
         )
@@ -355,7 +355,7 @@ async fn subagent_steer_and_queue_honor_completed_vs_blocked_boundaries() {
     s1.as_mut().enable();
     let spawn_b = mgr_b
         .spawn(
-            vec![SubagentTaskSpec::new("Hit 1-turn budget.", 1).expect("valid")],
+            vec![SubagentTaskSpec::new("Hit 1-turn budget.", Some(1)).expect("valid")],
             None,
             CancellationToken::new(),
         )
@@ -455,7 +455,7 @@ async fn subagent_graceful_cancel_preserves_stats_changed_paths_usage_and_persis
     s2.as_mut().enable();
     let spawned = mgr
         .spawn(
-            vec![SubagentTaskSpec::new("Patch then pause.", 6).expect("valid")],
+            vec![SubagentTaskSpec::new("Patch then pause.", Some(6)).expect("valid")],
             None,
             CancellationToken::new(),
         )
@@ -556,7 +556,7 @@ async fn subagent_hot_wake_applies_settings_in_place_without_rebuilding_child() 
 
     let spawned = mgr
         .spawn(
-            vec![SubagentTaskSpec::new("Initial pass.", 4).expect("valid")],
+            vec![SubagentTaskSpec::new("Initial pass.", Some(4)).expect("valid")],
             None,
             CancellationToken::new(),
         )

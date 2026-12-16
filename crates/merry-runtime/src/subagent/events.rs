@@ -12,12 +12,13 @@ use super::protocol::{
 };
 use super::spec::SubagentTaskSpec;
 use crate::{
-    FileSessionStore, LoadedSession, Runtime, RuntimeError, SessionTranscriptItem, TaskAnchor,
-    session::SessionState, trajectory::RuntimeObservability,
+    FileSessionStore, FinalOutputContract, LoadedSession, Runtime, RuntimeError,
+    SessionTranscriptItem, StructuredOutputConfig, TaskAnchor, session::SessionState,
+    trajectory::RuntimeObservability,
 };
 use merry_core::{
     ErrorInfo, ModelUsage, RuntimeJournalEvent, RuntimeJournalPayload, SessionId, SubagentId,
-    SubagentStatus, SubagentTaskId, ToolName,
+    SubagentStatus, SubagentTaskId, ToolInputSchema, ToolName,
 };
 use merry_llm::ReasoningEffort;
 use serde::{Deserialize, Serialize};
@@ -29,6 +30,26 @@ use std::{
 };
 use tokio::sync::{Mutex, broadcast};
 use tokio_util::sync::CancellationToken;
+
+/// Durable representation of a child's [`FinalOutputContract`] persisted inside
+/// the parent session journal so cold-woken children preserve structured output.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PersistedFinalOutputContract {
+    pub(crate) schema: serde_json::Value,
+    pub(crate) config: StructuredOutputConfig,
+}
+
+impl PersistedFinalOutputContract {
+    fn into_contract(self, agent_id: &SubagentId) -> Result<FinalOutputContract, RuntimeError> {
+        let map_err = |error: &dyn std::fmt::Display| RuntimeError::ChildRuntimeBuild {
+            message: format!("invalid persisted final_output_contract for {agent_id}: {error}"),
+        };
+        let schema = schemars::Schema::try_from(self.schema).map_err(|e| map_err(&e))?;
+        let tool_schema = ToolInputSchema::new(schema).map_err(|e| map_err(&e))?;
+        FinalOutputContract::with_config(tool_schema, self.config).map_err(|e| map_err(&e))
+    }
+}
 
 /// Compact, durable record of one subagent persisted inside the parent's `journal.jsonl`.
 ///
@@ -49,6 +70,8 @@ pub(crate) struct PersistedSubagentRecord {
     pub(crate) summary: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) conclusion: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) structured_output: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) output_paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -83,6 +106,8 @@ pub(crate) struct PersistedSubagentRecord {
     pub(crate) reasoning_effort: Option<ReasoningEffort>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) persistence: Option<SubagentPersistencePolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) final_output_contract: Option<PersistedFinalOutputContract>,
     // TODO(0.3): drop after 0.1.x journal compatibility window
     #[serde(
         default,
@@ -103,15 +128,39 @@ where
 impl PersistedSubagentRecord {
     pub(super) fn from_managed(agent: &ManagedSubagent) -> Self {
         let view = agent.status_view();
+        let (conclusion, structured_output) = if view.status == SubagentStatusLabel::Completed {
+            match view.result {
+                Some(res) => (
+                    (!res.conclusion.trim().is_empty()).then_some(res.conclusion),
+                    res.structured_output,
+                ),
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+        let t = &agent.task;
+        let final_output_contract =
+            t.final_output_contract()
+                .map(|contract| PersistedFinalOutputContract {
+                    schema: contract
+                        .tool_spec()
+                        .input_schema()
+                        .as_schema()
+                        .as_value()
+                        .clone(),
+                    config: contract.config(),
+                });
         Self {
             agent_id: view.agent_id,
             task_id: view.task_id,
-            task: agent.task.task().to_owned(),
+            task: t.task().to_owned(),
             display_name: view.display_name,
             role: view.role,
             status: view.status,
             summary: view.summary,
-            conclusion: view.result.map(|res| res.conclusion),
+            conclusion,
+            structured_output,
             output_paths: view.output_paths,
             changed_paths: view.changed_paths,
             diagnostic: view.diagnostics,
@@ -119,31 +168,26 @@ impl PersistedSubagentRecord {
             tool_calls: view.tool_calls,
             elapsed_ms: view.elapsed_ms,
             usage: view.usage,
-            max_model_turns: agent
-                .task
+            max_model_turns: t
                 .max_model_turns_is_explicit()
-                .then(|| agent.task.max_model_turns()),
-            allowed_tools: agent
-                .task
+                .then(|| t.max_model_turns())
+                .flatten(),
+            allowed_tools: t
                 .allowed_tools_are_explicit()
-                .then(|| agent.task.allowed_tools().to_vec()),
-            read_scope: agent
-                .task
-                .read_scope_is_explicit()
-                .then(|| agent.task.read_scope().to_vec()),
-            write_scope: agent
-                .task
+                .then(|| t.allowed_tools().to_vec()),
+            read_scope: t.read_scope_is_explicit().then(|| t.read_scope().to_vec()),
+            write_scope: t
                 .write_scope_is_explicit()
-                .then(|| agent.task.write_scope().to_vec()),
-            forbidden_paths: agent
-                .task
+                .then(|| t.write_scope().to_vec()),
+            forbidden_paths: t
                 .forbidden_paths_are_explicit()
-                .then(|| agent.task.forbidden_paths().to_vec()),
-            working_dir: agent.task.working_dir().map(Path::to_path_buf),
-            timeout_secs: agent.task.timeout_secs(),
-            max_total_tokens: agent.task.max_total_tokens(),
-            reasoning_effort: agent.task.reasoning_effort().cloned(),
-            persistence: Some(agent.task.persistence()),
+                .then(|| t.forbidden_paths().to_vec()),
+            working_dir: t.working_dir().map(Path::to_path_buf),
+            timeout_secs: t.timeout_secs(),
+            max_total_tokens: t.max_total_tokens(),
+            reasoning_effort: t.reasoning_effort().cloned(),
+            persistence: Some(t.persistence()),
+            final_output_contract,
             legacy_worktree: false,
         }
     }
@@ -471,6 +515,8 @@ impl SubagentManager {
                 .map_err(|_| RuntimeError::SubagentStateContention {
                     operation: "hydrate_persisted",
                 })?;
+        let mut hydrated = Vec::with_capacity(records.len());
+        let mut seen_ids = std::collections::HashSet::with_capacity(records.len());
         for record in records {
             if let Some(num) = record
                 .agent_id
@@ -481,7 +527,9 @@ impl SubagentManager {
             {
                 max_numeric_id = max_numeric_id.max(num);
             }
-            if state.agents.contains_key(&record.agent_id) {
+            if state.agents.contains_key(&record.agent_id)
+                || !seen_ids.insert(record.agent_id.clone())
+            {
                 continue;
             }
             let (status, summary, diagnostics) = if record.status.is_terminal() {
@@ -505,17 +553,15 @@ impl SubagentManager {
                 record.task
             };
             let explicit_max_turns = record.max_model_turns.filter(|turns| *turns > 0);
-            let effective_max_turns =
-                explicit_max_turns.unwrap_or_else(|| self.max_model_turns().max(1));
-            let mut task_spec = SubagentTaskSpec::new(task_text.clone(), effective_max_turns)
+            let mut task_spec = SubagentTaskSpec::new(task_text.clone(), explicit_max_turns)
                 .unwrap_or_else(|_| {
-                    SubagentTaskSpec::new("resumed subagent task", effective_max_turns)
+                    SubagentTaskSpec::new("resumed subagent task", explicit_max_turns)
                         .expect("static task is valid")
                 })
-                .with_max_model_turns_explicit(explicit_max_turns.is_some());
-            if let Some(name) = record.display_name {
-                task_spec = task_spec.with_display_name(Some(name));
-            }
+                .with_max_model_turns_explicit(explicit_max_turns.is_some())
+                .with_display_name(record.display_name)
+                .with_max_total_tokens(record.max_total_tokens)
+                .with_reasoning_effort(record.reasoning_effort);
             if let Some(role) = record.role
                 && let Ok(updated) = task_spec.clone().with_role(Some(role))
             {
@@ -529,10 +575,9 @@ impl SubagentManager {
             } else if record.persistence.is_none() {
                 task_spec = task_spec.with_allowed_tools(Vec::new());
             }
-            let restored_read_scope = record.read_scope.unwrap_or_default();
             task_spec = task_spec
                 .clone()
-                .with_read_scope(restored_read_scope)
+                .with_read_scope(record.read_scope.unwrap_or_default())
                 .unwrap_or_else(|_| {
                     task_spec
                         .clone()
@@ -542,10 +587,9 @@ impl SubagentManager {
             // Fail-closed: legacy 0.1.x records without `write_scope` (including
             // legacy `worktree` records) hydrate with an explicit empty write scope
             // so waking them can never widen write access on the main workspace.
-            let restored_write_scope = record.write_scope.unwrap_or_default();
             task_spec = task_spec
                 .clone()
-                .with_write_scope(restored_write_scope)
+                .with_write_scope(record.write_scope.unwrap_or_default())
                 .unwrap_or_else(|_| {
                     task_spec
                         .clone()
@@ -577,55 +621,58 @@ impl SubagentManager {
             {
                 task_spec = updated;
             }
-            if let Some(max_total_tokens) = record.max_total_tokens {
-                task_spec = task_spec.with_max_total_tokens(Some(max_total_tokens));
-            }
-            if let Some(reasoning_effort) = record.reasoning_effort {
-                task_spec = task_spec.with_reasoning_effort(Some(reasoning_effort));
-            }
             if let Some(persistence) = record.persistence {
                 task_spec = task_spec.with_persistence(persistence);
+            }
+            if let Some(persisted_contract) = record.final_output_contract {
+                let contract = persisted_contract.into_contract(&record.agent_id)?;
+                task_spec = task_spec.with_final_output_contract(Some(contract));
             }
             let _ = record.legacy_worktree;
             let task_anchor = TaskAnchor::new(&task_text)
                 .unwrap_or_else(|_| TaskAnchor::new("resumed subagent task").expect("valid"));
-            let result = record
-                .conclusion
-                .and_then(SubagentResultView::from_conclusion);
+            let result = (status == SubagentStatusLabel::Completed)
+                .then(|| {
+                    SubagentResultView::from_parts(
+                        record.conclusion.as_deref(),
+                        record.structured_output,
+                    )
+                })
+                .flatten();
             let (event_tx, _) = broadcast::channel(SUBAGENT_EVENT_CHANNEL_CAPACITY);
-            state.agents.insert(
-                record.agent_id.clone(),
-                ManagedSubagent {
-                    batch_id: 0,
-                    agent_id: record.agent_id,
-                    task_id: record.task_id,
-                    task: task_spec,
-                    task_anchor,
-                    status,
-                    summary,
-                    result,
-                    output_paths: record.output_paths,
-                    changed_paths: record.changed_paths,
-                    diagnostics,
-                    cancellation_token: CancellationToken::new(),
-                    completion_notification_acknowledged: true,
-                    agent: None,
-                    run_state: super::manager::ChildRunState::PendingStart,
-                    generation_config: None,
-                    inherits_parent_primary_model: true,
-                    pinned_reasoning_effort: None,
-                    synced_parent_settings_epoch: 0,
-                    event_tx,
-                    pending_queued_messages: VecDeque::new(),
-                    started_at: None,
-                    turns_used: record.turns_used,
-                    tool_calls: record.tool_calls,
-                    elapsed_ms: record.elapsed_ms,
-                    usage: record.usage,
-                    raw_output_bytes: 0,
-                    run_epoch: 1,
-                },
-            );
+            hydrated.push(ManagedSubagent {
+                batch_id: 0,
+                agent_id: record.agent_id,
+                task_id: record.task_id,
+                task: task_spec,
+                task_anchor,
+                status,
+                summary,
+                result,
+                output_paths: record.output_paths,
+                changed_paths: record.changed_paths,
+                diagnostics,
+                cancellation_token: CancellationToken::new(),
+                completion_notification_acknowledged: true,
+                agent: None,
+                run_state: super::manager::ChildRunState::PendingStart,
+                generation_config: None,
+                inherits_parent_primary_model: true,
+                pinned_reasoning_effort: None,
+                synced_parent_settings_epoch: 0,
+                event_tx,
+                pending_queued_messages: VecDeque::new(),
+                started_at: None,
+                turns_used: record.turns_used,
+                tool_calls: record.tool_calls,
+                elapsed_ms: record.elapsed_ms,
+                usage: record.usage,
+                raw_output_bytes: 0,
+                run_epoch: 1,
+            });
+        }
+        for managed in hydrated {
+            state.agents.insert(managed.agent_id.clone(), managed);
         }
         if max_numeric_id > 0 {
             self.inner.next_id.fetch_max(

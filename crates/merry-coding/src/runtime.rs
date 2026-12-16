@@ -673,7 +673,7 @@ impl CodingRuntimeBuilder {
                 max_threads = subagent_config.max_threads(),
                 max_depth = subagent_config.max_depth(),
                 min_model_turns = subagent_config.min_model_turns(),
-                max_model_turns = subagent_config.max_model_turns(),
+                max_model_turns = ?subagent_config.max_model_turns(),
                 "runtime subagent tools installed"
             );
             (

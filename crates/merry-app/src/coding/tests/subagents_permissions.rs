@@ -111,7 +111,7 @@ async fn child_permission_request_carries_subagent_actor_attribution() {
             subagents: CodingSubagentsConfig::enabled(
                 SubagentConfig::new(2, 1)
                     .expect("valid subagent config")
-                    .with_model_turn_bounds(1, 80)
+                    .with_model_turn_bounds(1, Some(80))
                     .expect("valid bounds"),
             ),
             workspace_tool_limits: None,
@@ -306,7 +306,7 @@ async fn subagent_inherits_parent_session_review_guidance_for_ai_reviewer() {
             subagents: CodingSubagentsConfig::enabled(
                 SubagentConfig::new(2, 1)
                     .expect("valid subagent config")
-                    .with_model_turn_bounds(1, 80)
+                    .with_model_turn_bounds(1, Some(80))
                     .expect("valid bounds"),
             ),
             workspace_tool_limits: None,

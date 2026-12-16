@@ -226,21 +226,30 @@ description = "inflated budget"
 max_model_turns = 500
 "#,
     );
-    let config = config_from_text(PROVIDER_ONLY);
+    let config = config_from_text(
+        r#"
+[providers.default]
+provider = "openai-compatible"
+model = "gpt-4.1"
+
+[subagents.default]
+max_model_turns = 80
+"#,
+    );
     let subagents = subagents_of(&config);
 
     let read_only = build(&config, &subagents, temp.path(), false).expect("build should succeed");
     assert_eq!(
         read_only.limits().max_model_turns(),
-        80,
-        "an untrusted project role must not widen the model-turn ceiling"
+        Some(80),
+        "an untrusted project role must not widen an explicit model-turn ceiling"
     );
 
     let trusted = build(&config, &subagents, temp.path(), true).expect("build should succeed");
     assert_eq!(
         trusted.limits().max_model_turns(),
-        500,
-        "a trusted project role keeps widening the ceiling"
+        Some(500),
+        "a trusted project role keeps widening an explicit ceiling"
     );
 }
 

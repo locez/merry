@@ -378,7 +378,7 @@ async fn interactive_ignores_stale_subagent_wakeup_after_wait_acknowledges_compl
     let spawned = manager
         .spawn(
             vec![
-                SubagentTaskSpec::new("Complete before the interactive run.", 1)
+                SubagentTaskSpec::new("Complete before the interactive run.", Some(1))
                     .expect("valid child task"),
             ],
             None,

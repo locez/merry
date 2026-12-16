@@ -103,7 +103,7 @@ impl ToolExecutor for SpawnSubagentsExecutor {
             let mut tasks = match input
                 .tasks
                 .into_iter()
-                .map(|task| task_spec_from_input(task, self.manager.max_model_turns()))
+                .map(task_spec_from_input)
                 .collect::<Result<Vec<_>, _>>()
             {
                 Ok(tasks) => tasks,
@@ -472,7 +472,6 @@ where
 
 fn task_spec_from_input(
     input: SpawnSubagentTaskInput,
-    default_max_model_turns: u32,
 ) -> Result<SubagentTaskSpec, InvalidSubagentToolArguments> {
     let SpawnSubagentTaskInput {
         task,
@@ -487,9 +486,8 @@ fn task_spec_from_input(
         .transpose()
         .map_err(|error| InvalidSubagentToolArguments::new(error.to_string()))?;
 
-    let mut task = SubagentTaskSpec::new(task, default_max_model_turns)
+    let mut task = SubagentTaskSpec::new(task, None)
         .map_err(InvalidSubagentToolArguments::from)?
-        .with_max_model_turns_explicit(false)
         .with_display_name(name)
         .with_role(role)
         .map_err(InvalidSubagentToolArguments::from)?;

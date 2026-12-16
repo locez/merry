@@ -2,7 +2,8 @@ use super::{SubagentActivityHub, SubagentTaskSpec};
 use crate::{
     Agent, AgentConfig, BridgePolicy, CatalogContextWindowHint, CompactionConfig, FileSessionStore,
     HistoryRetention, LivePermissionGovernance, LoadedSession, Runtime, RuntimeError,
-    RuntimeHookHandler, TaskAnchor, ToolFailurePolicy, model_config::ModelProviderConfig,
+    RuntimeHookHandler, StructuredOutputRetryPolicy, TaskAnchor, ToolFailurePolicy, TurnBudget,
+    model_config::ModelProviderConfig,
 };
 use merry_core::{SessionId, SubagentId, ToolName};
 use merry_llm::{GenerationConfig, ModelName, ModelProvider, ModelRetryPolicy, ReasoningEffort};
@@ -12,12 +13,19 @@ use std::{
     sync::{Arc, Mutex as StdMutex},
 };
 
+/// Default number of automatic structured-output self-correction retries for child agents.
+const DEFAULT_CHILD_STRUCTURED_OUTPUT_RETRIES: usize = 2;
+
 /// Default fail-closed, tool-recovering [`AgentConfig`] enforced for child agents.
 #[must_use]
 pub fn child_agent_config() -> AgentConfig {
     AgentConfig::default()
+        .with_budget(TurnBudget::default())
         .with_bridge_policy(BridgePolicy::FailClosed)
         .with_tool_failure_policy(ToolFailurePolicy::RecoverAsToolResult)
+        .with_structured_output_retry_policy(StructuredOutputRetryPolicy::new(
+            DEFAULT_CHILD_STRUCTURED_OUTPUT_RETRIES,
+        ))
 }
 
 /// Cloneable single-take container carrying a persisted child [`LoadedSession`]
@@ -368,5 +376,11 @@ pub trait ChildAgentFactory: Send + Sync {
     /// Returns true when the requested role resolves to a read-only workspace policy.
     fn is_read_only_role(&self, _role: Option<&str>) -> bool {
         false
+    }
+
+    /// Returns the optional default model-turn budget for the requested role
+    /// (used when renewing an exhausted explicit turn budget on hot/cold wake).
+    fn default_role_max_model_turns(&self, _role: Option<&str>) -> Option<u32> {
+        None
     }
 }

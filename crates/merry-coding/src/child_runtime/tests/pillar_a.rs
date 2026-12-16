@@ -178,7 +178,7 @@ async fn pillar_a1_root_and_child_align_retention_compaction_windows_and_hooks()
         .await
         .expect("root live env");
     let host = host_for_test(temp.path(), SubagentRoleCatalog::builtin(), 1);
-    let task = SubagentTaskSpec::new("child align task", 4).expect("task");
+    let task = SubagentTaskSpec::new("child align task", Some(4)).expect("task");
     let input = child_input_with_env(
         "child-align",
         task,
@@ -245,7 +245,7 @@ async fn pillar_a2_override_model_prevents_parent_context_window_pollution() {
     let factory = CodingChildAgentFactory {
         host: host_for_test(temp.path(), catalog, 1),
     };
-    let task = SubagentTaskSpec::new("Explore codebase.", 4)
+    let task = SubagentTaskSpec::new("Explore codebase.", Some(4))
         .expect("task")
         .with_role(Some("explore".to_owned()))
         .expect("role");
@@ -350,7 +350,7 @@ async fn pillar_a3_fractal_depth_0_to_1_to_2_and_nested_persistence() {
     assert_eq!(root_env.effective_working_dir, PathBuf::from("."));
 
     // Depth 0 -> Depth 1 (`working_dir = "crates/foo"`, `write_scope = ["crates/foo"]`).
-    let d1_task = SubagentTaskSpec::new("Depth 1 lead.", 8)
+    let d1_task = SubagentTaskSpec::new("Depth 1 lead.", Some(8))
         .expect("task")
         .with_working_dir(Some(PathBuf::from("crates/foo")))
         .expect("wd")
@@ -406,7 +406,7 @@ async fn pillar_a3_fractal_depth_0_to_1_to_2_and_nested_persistence() {
     // Depth 1 -> Depth 2 with relative working_dir = "sub" -> normalized to "crates/foo/sub".
     let (gc_id, d2_status) = spawn_and_wait_one(
         d1_manager,
-        SubagentTaskSpec::new("Grandchild task.", 6)
+        SubagentTaskSpec::new("Grandchild task.", Some(6))
             .expect("task")
             .with_working_dir(Some(PathBuf::from("sub")))
             .expect("relative wd")
@@ -530,7 +530,7 @@ async fn pillar_a4_live_permission_governance_and_hot_wake_settings_sync() {
     let in_flight_child = factory
         .build_child(child_input_with_env(
             "child-live-gov",
-            SubagentTaskSpec::new("Permission test.", 4).expect("task"),
+            SubagentTaskSpec::new("Permission test.", Some(4)).expect("task"),
             vec![ToolName::new("request_permissions").expect("tool")],
             perm_env,
         ))
@@ -628,7 +628,7 @@ async fn pillar_a4_live_permission_governance_and_hot_wake_settings_sync() {
     let manager = root.subagent_manager().expect("root manager");
     let (agent_id, status1) = spawn_and_wait_one(
         manager,
-        SubagentTaskSpec::new("Initial turn.", 4).expect("task"),
+        SubagentTaskSpec::new("Initial turn.", Some(4)).expect("task"),
     )
     .await;
     assert_eq!(status1.status, SubagentStatusLabel::Completed);
@@ -640,7 +640,7 @@ async fn pillar_a4_live_permission_governance_and_hot_wake_settings_sync() {
 
     let (override_id, override_status1) = spawn_and_wait_one(
         manager,
-        SubagentTaskSpec::new("Explore on 64k.", 4)
+        SubagentTaskSpec::new("Explore on 64k.", Some(4))
             .expect("task")
             .with_role(Some("explore".to_owned()))
             .expect("role"),
@@ -793,7 +793,7 @@ async fn pillar_a5_zero_session_topic_leak_from_parent_summary_memory() {
     let manager = root.subagent_manager().expect("manager");
     let (_agent_id, status) = spawn_and_wait_one(
         manager,
-        SubagentTaskSpec::new("Inspect file.", 4).expect("task"),
+        SubagentTaskSpec::new("Inspect file.", Some(4)).expect("task"),
     )
     .await;
     assert_eq!(
@@ -926,7 +926,7 @@ async fn pillar_a6_delegatable_tools_native_hooks_and_readonly_mcp_fail_closed()
     let manager = root.subagent_manager().expect("mgr");
     let (_agent_id, status) = spawn_and_wait_one(
         manager,
-        SubagentTaskSpec::new("Search MCP only.", 4)
+        SubagentTaskSpec::new("Search MCP only.", Some(4))
             .expect("task")
             .with_write_scope(Vec::<&str>::new())
             .expect("ro write scope"),

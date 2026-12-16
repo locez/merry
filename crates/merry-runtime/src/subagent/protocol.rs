@@ -578,6 +578,9 @@ pub struct SubagentToolStatusView {
     /// Child-authored conclusion, when completed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conclusion: Option<String>,
+    /// Validated structured JSON output when a [`crate::FinalOutputContract`] completed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured_output: Option<serde_json::Value>,
     /// Shared-workspace paths changed by the child.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changed_paths: Vec<String>,
@@ -593,12 +596,24 @@ impl From<SubagentStatusView> for SubagentToolStatusView {
         } else {
             None
         };
+        let (conclusion, structured_output) = if view.status == SubagentStatusLabel::Completed {
+            match view.result {
+                Some(result) => (
+                    (!result.conclusion.trim().is_empty()).then_some(result.conclusion),
+                    result.structured_output,
+                ),
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
         Self {
             agent_id: view.agent_id,
             name: view.display_name,
             role: view.role,
             status: view.status,
-            conclusion: view.result.map(|result| result.conclusion),
+            conclusion,
+            structured_output,
             changed_paths: view.changed_paths,
             error,
         }
@@ -796,15 +811,25 @@ impl SubagentStatusView {
 pub struct SubagentResultView {
     /// Child-authored conclusion. This is not truncated by runtime.
     pub conclusion: String,
+    /// Validated structured JSON payload when a [`crate::FinalOutputContract`] completed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured_output: Option<serde_json::Value>,
 }
 
 impl SubagentResultView {
-    pub(super) fn from_conclusion(conclusion: impl Into<String>) -> Option<Self> {
-        let conclusion = conclusion.into();
-        if conclusion.trim().is_empty() {
-            None
-        } else {
-            Some(Self { conclusion })
+    pub(super) fn from_parts(
+        conclusion: Option<&str>,
+        structured_output: Option<serde_json::Value>,
+    ) -> Option<Self> {
+        let conclusion = conclusion
+            .filter(|text| !text.trim().is_empty())
+            .map(str::to_owned);
+        match (conclusion, structured_output) {
+            (None, None) => None,
+            (conclusion, structured_output) => Some(Self {
+                conclusion: conclusion.unwrap_or_default(),
+                structured_output,
+            }),
         }
     }
 }

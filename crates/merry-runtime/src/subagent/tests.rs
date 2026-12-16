@@ -1,19 +1,19 @@
 use super::test_support::*;
-use crate::{DEFAULT_MAX_MODEL_TURNS, SpawnSubagentsInput, subagent_tool_specs};
+use crate::{SpawnSubagentsInput, subagent_tool_specs};
 use serde_json::{Value, json};
 
 #[test]
 fn subagent_task_rejects_blank_task_and_zero_steps() {
-    let blank = SubagentTaskSpec::new(" ", 4).expect_err("blank task should fail");
+    let blank = SubagentTaskSpec::new(" ", Some(4)).expect_err("blank task should fail");
     assert!(blank.to_string().contains("task must not be blank"));
 
     let too_long = "x".repeat(MAX_TASK_BYTES + 1);
     let too_long_error =
-        SubagentTaskSpec::new(too_long, 4).expect_err("oversized task should fail");
+        SubagentTaskSpec::new(too_long, Some(4)).expect_err("oversized task should fail");
     assert!(matches!(too_long_error, SubagentError::TaskTooLong));
 
-    let zero =
-        SubagentTaskSpec::new("Review src/lib.rs.", 0).expect_err("zero max steps should fail");
+    let zero = SubagentTaskSpec::new("Review src/lib.rs.", Some(0))
+        .expect_err("zero max steps should fail");
     assert!(
         zero.to_string()
             .contains("max_model_turns must be greater than zero")
@@ -22,7 +22,7 @@ fn subagent_task_rejects_blank_task_and_zero_steps() {
 
 #[test]
 fn scope_paths_must_be_relative_and_normalized() {
-    SubagentTaskSpec::new("Read the whole workspace.", 4)
+    SubagentTaskSpec::new("Read the whole workspace.", Some(4))
         .expect("valid task")
         .with_read_scope(["."])
         .expect("workspace root is a valid scope");
@@ -36,7 +36,7 @@ fn scope_paths_must_be_relative_and_normalized() {
         "C:\\tmp",
         "bad\npath",
     ] {
-        let error = SubagentTaskSpec::new("Read scoped path.", 4)
+        let error = SubagentTaskSpec::new("Read scoped path.", Some(4))
             .expect("valid task")
             .with_read_scope([invalid])
             .expect_err("invalid scope should fail");
@@ -68,11 +68,11 @@ fn child_scope_prompt_declares_effective_boundaries() {
 
 #[test]
 fn conflicting_child_write_scopes_are_rejected_before_spawn() {
-    let first = SubagentTaskSpec::new("Edit runtime module.", 4)
+    let first = SubagentTaskSpec::new("Edit runtime module.", Some(4))
         .expect("valid task")
         .with_write_scope(["src"])
         .expect("valid scope");
-    let second = SubagentTaskSpec::new("Edit nested function.", 4)
+    let second = SubagentTaskSpec::new("Edit nested function.", Some(4))
         .expect("valid task")
         .with_write_scope(["src/runtime.rs"])
         .expect("valid scope");
@@ -84,11 +84,11 @@ fn conflicting_child_write_scopes_are_rejected_before_spawn() {
 
 #[test]
 fn read_only_tasks_may_overlap_read_scope() {
-    let first = SubagentTaskSpec::new("Read runtime module.", 4)
+    let first = SubagentTaskSpec::new("Read runtime module.", Some(4))
         .expect("valid task")
         .with_read_scope(["src/runtime.rs"])
         .expect("valid scope");
-    let second = SubagentTaskSpec::new("Read runtime tests.", 4)
+    let second = SubagentTaskSpec::new("Read runtime tests.", Some(4))
         .expect("valid task")
         .with_read_scope(["src/runtime.rs"])
         .expect("valid scope");
@@ -98,7 +98,7 @@ fn read_only_tasks_may_overlap_read_scope() {
 
 #[test]
 fn task_spec_preserves_forbidden_paths_and_expected_output() {
-    let task = SubagentTaskSpec::new("Check generated report.", 4)
+    let task = SubagentTaskSpec::new("Check generated report.", Some(4))
         .expect("valid task")
         .with_forbidden_paths(["target", ".git"])
         .expect("valid forbidden paths")
@@ -145,18 +145,29 @@ fn spawned_status_serializes_as_typed_label() {
 }
 
 #[test]
-fn subagent_config_uses_a_reasonable_child_model_turn_default() {
-    assert_eq!(SubagentConfig::default().max_model_turns(), 1024);
-    assert_eq!(DEFAULT_MAX_MODEL_TURNS, 1024);
+fn subagent_config_defaults_to_unbounded_budgets() {
+    let config = SubagentConfig::default();
+    assert_eq!(config.max_model_turns(), None);
+    assert_eq!(config.default_timeout_secs(), None);
+    assert_eq!(config.max_total_tokens(), None);
 }
 
 #[test]
-fn subagent_config_accepts_small_sdk_model_turn_budgets() {
+fn subagent_config_accepts_explicit_and_unbounded_model_turn_budgets() {
     let config = SubagentConfig::default()
-        .with_max_model_turns(20)
+        .with_max_model_turns(Some(20))
         .expect("positive SDK budget should be accepted");
+    assert_eq!(config.max_model_turns(), Some(20));
 
-    assert_eq!(config.max_model_turns(), 20);
+    let unbounded = config
+        .with_max_model_turns(None)
+        .expect("unbounded budget should be accepted");
+    assert_eq!(unbounded.max_model_turns(), None);
+
+    let zero_err = SubagentConfig::default()
+        .with_max_model_turns(Some(0))
+        .expect_err("zero max_model_turns must be rejected");
+    assert_eq!(zero_err, SubagentError::ZeroMaxModelTurns);
 }
 
 #[test]
@@ -191,6 +202,7 @@ fn subagent_tool_specs_are_stable_and_schema_backed() {
     assert!(spawn_schema.contains("\"working_dir\""));
     assert!(!spawn_schema.contains("allowed_tools"));
     assert!(!spawn_schema.contains("max_model_turns"));
+    assert!(!spawn_schema.contains("output_schema"));
 }
 
 #[test]
@@ -229,7 +241,7 @@ fn wait_output_serializes_compact_status_and_paths() {
 
 #[test]
 fn allowed_tools_are_validated_as_tool_names() {
-    let task = SubagentTaskSpec::new("Read files.", 4)
+    let task = SubagentTaskSpec::new("Read files.", Some(4))
         .expect("valid task")
         .with_allowed_tools([ToolName::new("read_file").expect("valid tool name")]);
 
@@ -241,7 +253,7 @@ fn allowed_tools_are_validated_as_tool_names() {
 
 #[test]
 fn task_capability_fields_record_whether_the_parent_authored_them() {
-    let omitted = SubagentTaskSpec::new("Inspect the runtime.", 2).expect("valid task");
+    let omitted = SubagentTaskSpec::new("Inspect the runtime.", Some(2)).expect("valid task");
     assert!(!omitted.allowed_tools_are_explicit());
     assert!(!omitted.read_scope_is_explicit());
     assert!(!omitted.write_scope_is_explicit());
@@ -306,7 +318,7 @@ fn omitted_child_capabilities_inherit_and_explicit_values_cannot_expand() {
             working_dir: None,
         },
     );
-    let omitted = SubagentTaskSpec::new("Inspect inherited scope.", 2).expect("valid task");
+    let omitted = SubagentTaskSpec::new("Inspect inherited scope.", Some(2)).expect("valid task");
     let inherited = manager
         .apply_parent_capabilities(omitted)
         .expect("omitted capabilities should inherit");
@@ -318,7 +330,7 @@ fn omitted_child_capabilities_inherit_and_explicit_values_cannot_expand() {
     assert!(inherited.write_scope_is_explicit());
     assert!(inherited.forbidden_paths_are_explicit());
 
-    let expanded = SubagentTaskSpec::new("Expand scope.", 2)
+    let expanded = SubagentTaskSpec::new("Expand scope.", Some(2))
         .expect("valid task")
         .with_read_scope([PathBuf::from(".")])
         .expect("valid scope");
@@ -402,7 +414,7 @@ async fn limit_behavior_fail_preserves_original_task_index_after_earlier_rejecti
 
     let config = SubagentConfig::new(1, 1)
         .expect("valid config")
-        .with_max_model_turns(4)
+        .with_max_model_turns(Some(4))
         .expect("valid max turns")
         .with_limit_behavior(crate::SubagentLimitBehavior::Fail);
     let manager = SubagentManager::new(
@@ -415,9 +427,9 @@ async fn limit_behavior_fail_preserves_original_task_index_after_earlier_rejecti
     let output = manager
         .spawn(
             vec![
-                SubagentTaskSpec::new("Too many turns.", 10).expect("valid spec"),
-                SubagentTaskSpec::new("Occupies slot.", 2).expect("valid spec"),
-                SubagentTaskSpec::new("Exceeds max_threads.", 2).expect("valid spec"),
+                SubagentTaskSpec::new("Too many turns.", Some(10)).expect("valid spec"),
+                SubagentTaskSpec::new("Occupies slot.", Some(2)).expect("valid spec"),
+                SubagentTaskSpec::new("Exceeds max_threads.", Some(2)).expect("valid spec"),
             ],
             None,
             CancellationToken::new(),
@@ -514,7 +526,7 @@ async fn mid_run_max_total_tokens_circuit_breaker_stops_child_before_next_turn()
     );
     let spawned = manager
         .spawn(
-            vec![SubagentTaskSpec::new("Loop with tool.", 5).expect("valid task")],
+            vec![SubagentTaskSpec::new("Loop with tool.", Some(5)).expect("valid task")],
             None,
             CancellationToken::new(),
         )
@@ -544,7 +556,7 @@ async fn mid_run_max_total_tokens_circuit_breaker_stops_child_before_next_turn()
 #[test]
 fn working_dir_defaults_write_scope_and_rejects_traversal_or_absolute_paths() {
     for bad in ["..", "../escape", "/tmp/outside", "crates/../foo", "a\\b"] {
-        let err = SubagentTaskSpec::new("Invalid working_dir.", 4)
+        let err = SubagentTaskSpec::new("Invalid working_dir.", Some(4))
             .expect("valid task")
             .with_working_dir(Some(PathBuf::from(bad)))
             .expect_err("invalid working_dir must be rejected");
@@ -570,7 +582,7 @@ fn working_dir_defaults_write_scope_and_rejects_traversal_or_absolute_paths() {
 
     let first = manager
         .apply_parent_capabilities(
-            SubagentTaskSpec::new("Work in crate A.", 4)
+            SubagentTaskSpec::new("Work in crate A.", Some(4))
                 .expect("valid task")
                 .with_working_dir(Some(PathBuf::from("crates/a")))
                 .expect("valid working_dir"),
@@ -581,7 +593,7 @@ fn working_dir_defaults_write_scope_and_rejects_traversal_or_absolute_paths() {
 
     let second = manager
         .apply_parent_capabilities(
-            SubagentTaskSpec::new("Work in crate B.", 4)
+            SubagentTaskSpec::new("Work in crate B.", Some(4))
                 .expect("valid task")
                 .with_working_dir(Some(PathBuf::from("crates/b")))
                 .expect("valid working_dir"),
@@ -592,7 +604,7 @@ fn working_dir_defaults_write_scope_and_rejects_traversal_or_absolute_paths() {
 
     let overlapping = manager
         .apply_parent_capabilities(
-            SubagentTaskSpec::new("Also in crate A.", 4)
+            SubagentTaskSpec::new("Also in crate A.", Some(4))
                 .expect("valid task")
                 .with_working_dir(Some(PathBuf::from("crates/a")))
                 .expect("valid working_dir"),
@@ -625,7 +637,7 @@ fn working_dir_defaults_write_scope_and_rejects_traversal_or_absolute_paths() {
         );
         let narrowed = narrow_manager
             .apply_parent_capabilities(
-                SubagentTaskSpec::new("Work in crate A.", 4)
+                SubagentTaskSpec::new("Work in crate A.", Some(4))
                     .expect("valid task")
                     .with_working_dir(Some(PathBuf::from("crates/a")))
                     .expect("valid working_dir"),
@@ -648,7 +660,7 @@ fn working_dir_defaults_write_scope_and_rejects_traversal_or_absolute_paths() {
     );
     let forbidden_err = forbidden_manager
         .apply_parent_capabilities(
-            SubagentTaskSpec::new("Work inside forbidden dir.", 4)
+            SubagentTaskSpec::new("Work inside forbidden dir.", Some(4))
                 .expect("valid task")
                 .with_working_dir(Some(PathBuf::from("secrets/sub")))
                 .expect("lexically valid"),
@@ -682,7 +694,7 @@ fn working_dir_defaults_write_scope_and_rejects_traversal_or_absolute_paths() {
     );
     let ro_first = ro_manager
         .apply_parent_capabilities(
-            SubagentTaskSpec::new("Explore crate foo (1).", 4)
+            SubagentTaskSpec::new("Explore crate foo (1).", Some(4))
                 .expect("valid task")
                 .with_role(Some("explore".to_owned()))
                 .expect("valid role")
@@ -692,7 +704,7 @@ fn working_dir_defaults_write_scope_and_rejects_traversal_or_absolute_paths() {
         .expect("read-only role resolves cleanly");
     let ro_second = ro_manager
         .apply_parent_capabilities(
-            SubagentTaskSpec::new("Explore crate foo (2).", 4)
+            SubagentTaskSpec::new("Explore crate foo (2).", Some(4))
                 .expect("valid task")
                 .with_role(Some("explore".to_owned()))
                 .expect("valid role")

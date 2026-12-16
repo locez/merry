@@ -274,14 +274,16 @@ pub(super) fn fallback_summary(status: SubagentStatusLabel, task: &SubagentTaskS
 pub(super) fn apply_built_task_overrides(
     mut task: SubagentTaskSpec,
     built: &super::BuiltChildAgent,
+    fallback_max_model_turns: Option<u32>,
     fallback_timeout_secs: Option<u64>,
     fallback_max_total_tokens: Option<u64>,
 ) -> SubagentTaskSpec {
-    if let Some(turns) = built.max_model_turns
-        && turns > 0
-    {
-        task = task.with_max_model_turns_unchecked(turns);
-    }
+    let effective_max_turns = built
+        .max_model_turns
+        .filter(|turns| *turns > 0)
+        .or_else(|| task.max_model_turns())
+        .or(fallback_max_model_turns);
+    task = task.with_max_model_turns_unchecked(effective_max_turns);
     let effective_timeout = built
         .timeout_secs
         .or_else(|| task.timeout_secs())
@@ -331,6 +333,7 @@ pub(super) fn observed_event_output_bytes(event: &merry_core::RuntimeEvent) -> u
         merry_core::RuntimeEvent::ToolCallFinished { output, .. } => {
             output.as_ref().map_or(0, |value| value.as_str().len())
         }
+        merry_core::RuntimeEvent::FinalOutputRecorded { json, .. } => json.len(),
         _ => 0,
     };
     u64::try_from(bytes).unwrap_or(u64::MAX)

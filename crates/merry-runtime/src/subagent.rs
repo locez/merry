@@ -36,9 +36,8 @@ pub use scope::{
     ResumableChildSession, RoleProviderSnapshot, child_agent_config,
 };
 pub use spec::{
-    DEFAULT_FOREGROUND_WAIT_BUDGET_SECS, DEFAULT_MAX_MODEL_TURNS, DEFAULT_MIN_MODEL_TURNS,
-    SubagentConfig, SubagentError, SubagentLimitBehavior, SubagentTaskSpec,
-    validate_no_write_scope_conflicts,
+    DEFAULT_FOREGROUND_WAIT_BUDGET_SECS, DEFAULT_MIN_MODEL_TURNS, SubagentConfig, SubagentError,
+    SubagentLimitBehavior, SubagentTaskSpec, validate_no_write_scope_conflicts,
 };
 pub use tools::{
     subagent_registered_tools, subagent_registered_tools_with_roles, subagent_tool_specs,
@@ -89,19 +88,26 @@ pub(crate) fn completion_notification_text(statuses: &[SubagentStatusView]) -> S
             text.push('\n');
         }
 
-        if let Some(result) = status.result.as_ref() {
-            text.push_str("conclusion:\n");
-            let (inlined, truncated) =
-                truncate_utf8_with_flag(&result.conclusion, MAX_INLINE_CONCLUSION_BYTES);
-            text.push_str(inlined);
-            if !inlined.ends_with('\n') {
-                text.push('\n');
+        if status.status == SubagentStatusLabel::Completed
+            && let Some(result) = status.result.as_ref()
+        {
+            if !result.conclusion.trim().is_empty() {
+                append_inline_result_block(
+                    &mut text,
+                    "conclusion",
+                    &result.conclusion,
+                    status.agent_id.as_str(),
+                );
             }
-            if truncated {
-                text.push_str(&format!(
-                    "...[truncated; call wait_subagents(agent_ids=[\"{}\"]) to read full output]\n",
-                    status.agent_id.as_str()
-                ));
+            if let Some(structured) = result.structured_output.as_ref()
+                && let Ok(compact_json) = serde_json::to_string(structured)
+            {
+                append_inline_result_block(
+                    &mut text,
+                    "structured_output",
+                    &compact_json,
+                    status.agent_id.as_str(),
+                );
             }
         }
 
@@ -136,6 +142,21 @@ pub(crate) fn completion_notification_text(statuses: &[SubagentStatusView]) -> S
     }
     text.push_str("</subagent-notification>");
     text
+}
+
+fn append_inline_result_block(text: &mut String, label: &str, body: &str, agent_id: &str) {
+    text.push_str(label);
+    text.push_str(":\n");
+    let (inlined, truncated) = truncate_utf8_with_flag(body, MAX_INLINE_CONCLUSION_BYTES);
+    text.push_str(inlined);
+    if !inlined.ends_with('\n') {
+        text.push('\n');
+    }
+    if truncated {
+        text.push_str(&format!(
+            "...[truncated; call wait_subagents(agent_ids=[\"{agent_id}\"]) to read full output]\n"
+        ));
+    }
 }
 
 fn sanitize_inline_text(input: &str) -> String {

@@ -88,7 +88,7 @@ async fn exposes_subagent_tools_when_enabled() {
             subagents: CodingSubagentsConfig::enabled(
                 SubagentConfig::new(2, 1)
                     .expect("valid subagent config")
-                    .with_model_turn_bounds(2048, 2048)
+                    .with_model_turn_bounds(2048, Some(2048))
                     .expect("coding subagent bounds should be valid"),
             ),
             workspace_tool_limits: None,
@@ -185,7 +185,7 @@ async fn subagent_with_narrow_tools_keeps_stable_profile_and_runtime_admission()
             subagents: CodingSubagentsConfig::enabled(
                 SubagentConfig::new(2, 1)
                     .expect("valid subagent config")
-                    .with_model_turn_bounds(2048, 2048)
+                    .with_model_turn_bounds(2048, Some(2048))
                     .expect("coding subagent bounds should be valid"),
             ),
             workspace_tool_limits: None,
@@ -381,7 +381,7 @@ async fn custom_browser_role_routes_subagents_to_role_provider_and_model() {
             subagents: CodingSubagentsConfig::enabled(
                 SubagentConfig::new(2, 1)
                     .expect("valid subagent config")
-                    .with_model_turn_bounds(1, 80)
+                    .with_model_turn_bounds(1, Some(80))
                     .expect("coding subagent bounds should be valid"),
             )
             .with_role_catalog(catalog),
@@ -494,7 +494,7 @@ async fn interactive_primary_model_switch_routes_subsequent_subagents_to_new_mod
                 true,
                 SubagentConfig::new(2, 1)
                     .expect("valid subagent config")
-                    .with_model_turn_bounds(1, 80)
+                    .with_model_turn_bounds(1, Some(80))
                     .expect("coding subagent bounds should be valid"),
             ),
             workspace_tool_limits: None,
@@ -653,7 +653,7 @@ async fn subagent_emits_journal_events_rolls_up_usage_persists_and_resumes_with_
         subagents: CodingSubagentsConfig::enabled(
             SubagentConfig::new(2, 1)
                 .expect("valid subagent config")
-                .with_model_turn_bounds(1, 80)
+                .with_model_turn_bounds(1, Some(80))
                 .expect("valid bounds"),
         ),
         workspace_tool_limits: None,

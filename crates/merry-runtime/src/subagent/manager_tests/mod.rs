@@ -354,6 +354,7 @@ fn apply_patch_tool_spec() -> ToolSpec {
     .expect("valid tool spec")
 }
 
+mod final_output;
 mod persistence;
 mod policy;
 mod results;
@@ -393,7 +394,7 @@ async fn spawn_reports_partial_rejections_alongside_spawned_tasks() {
     let factory: Arc<dyn ChildAgentFactory> = Arc::new(GateChildFactory { release });
     let config = SubagentConfig::new(2, 1)
         .expect("valid config")
-        .with_model_turn_bounds(2, 10)
+        .with_model_turn_bounds(2, Some(10))
         .expect("valid bounds");
     let manager = SubagentManager::new(
         SessionId::new("partial-reject-parent").expect("valid session id"),
@@ -401,11 +402,11 @@ async fn spawn_reports_partial_rejections_alongside_spawned_tasks() {
         factory,
     );
 
-    let valid = SubagentTaskSpec::new("Valid child task.", 4)
+    let valid = SubagentTaskSpec::new("Valid child task.", Some(4))
         .expect("valid task")
         .with_write_scope(Vec::<&str>::new())
         .expect("valid empty write scope");
-    let invalid_budget = SubagentTaskSpec::new("Out-of-bounds budget task.", 1)
+    let invalid_budget = SubagentTaskSpec::new("Out-of-bounds budget task.", Some(1))
         .expect("valid spec")
         .with_write_scope(Vec::<&str>::new())
         .expect("valid empty write scope");
@@ -481,7 +482,7 @@ async fn shutdown_cancels_active_children_and_reclaims_handles() {
         SubagentConfig::new(2, 1).expect("valid config"),
         factory,
     );
-    let task = SubagentTaskSpec::new("Long running task.", 4)
+    let task = SubagentTaskSpec::new("Long running task.", Some(4))
         .expect("valid task")
         .with_write_scope(Vec::<&str>::new())
         .expect("valid scope");

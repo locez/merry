@@ -24,9 +24,12 @@ pub(in crate::subagent) struct ChildLoopProjection {
 impl ChildLoopProjection {
     pub(super) async fn from_result(runtime: &Runtime, result: &AgentTurnResult) -> Self {
         let explicit_result = match result.status() {
-            AgentLoopStatus::Completed | AgentLoopStatus::StoppedByHook { .. } => result
-                .final_output()
-                .and_then(SubagentResultView::from_conclusion),
+            AgentLoopStatus::Completed | AgentLoopStatus::StoppedByHook { .. } => {
+                let structured_output = result.final_output_json().and_then(|output| {
+                    serde_json::from_str::<serde_json::Value>(output.json()).ok()
+                });
+                SubagentResultView::from_parts(result.final_output(), structured_output)
+            }
             AgentLoopStatus::Failed { .. }
             | AgentLoopStatus::Cancelled { .. }
             | AgentLoopStatus::Blocked { .. } => None,
@@ -72,10 +75,15 @@ pub(in crate::subagent) fn apply_loop_result(
     if let Some(session_usage) = result.session_usage() {
         agent.usage = Some(session_usage.total);
     }
-    if let Some(final_output) = result.final_output()
-        && agent.raw_output_bytes == 0
-    {
-        agent.raw_output_bytes = u64::try_from(final_output.len()).unwrap_or(u64::MAX);
+    if agent.raw_output_bytes == 0 {
+        let output_len = result
+            .final_output()
+            .filter(|text| !text.is_empty())
+            .map(str::len)
+            .or_else(|| result.final_output_json().map(|output| output.json().len()));
+        if let Some(len) = output_len {
+            agent.raw_output_bytes = u64::try_from(len).unwrap_or(u64::MAX);
+        }
     }
 
     match result.status() {
@@ -168,6 +176,21 @@ pub(in crate::subagent) fn apply_loop_result(
                         "subagent_interrupted",
                         format!(
                             "child was interrupted ({reason}) with its transcript intact. Call send_subagent_message(agent_id=\"{}\", message=...) to resume.",
+                            agent.agent_id.as_str()
+                        ),
+                    ));
+                }
+                AgentLoopBlockedReason::FinalOutputToolNotCalled => {
+                    agent.summary = format!(
+                        "child finished without calling `{}` for required structured output; resume with send_subagent_message(agent_id=\"{}\", message=...)",
+                        crate::FINAL_OUTPUT_TOOL_NAME,
+                        agent.agent_id.as_str()
+                    );
+                    agent.diagnostics = Some(error_info(
+                        "subagent_final_output_missing",
+                        format!(
+                            "child did not submit the required structured final output via `{}`. This is recoverable: call send_subagent_message(agent_id=\"{}\", message=...) to ask this subagent to submit its structured output.",
+                            crate::FINAL_OUTPUT_TOOL_NAME,
                             agent.agent_id.as_str()
                         ),
                     ));

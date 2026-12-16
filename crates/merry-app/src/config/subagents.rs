@@ -5,10 +5,7 @@ use super::{
 };
 use merry::coding::{DEFAULT_FOREGROUND_WAIT_BUDGET_SECS, SubagentConfig, SubagentLimitBehavior};
 use merry::events::ToolName;
-use merry::profiles::{
-    DEFAULT_CODING_SUBAGENT_MAX_MODEL_TURNS, MIN_CODING_SUBAGENT_MODEL_TURNS,
-    SubagentWorkspaceAccess,
-};
+use merry::profiles::{MIN_CODING_SUBAGENT_MODEL_TURNS, SubagentWorkspaceAccess};
 use merry::providers::ReasoningEffort;
 use serde::Deserialize;
 use std::{
@@ -152,10 +149,7 @@ pub struct SubagentsConfig {
 impl Default for SubagentsConfig {
     fn default() -> Self {
         let limits = SubagentConfig::default()
-            .with_model_turn_bounds(
-                MIN_CODING_SUBAGENT_MODEL_TURNS,
-                DEFAULT_CODING_SUBAGENT_MAX_MODEL_TURNS,
-            )
+            .with_model_turn_bounds(MIN_CODING_SUBAGENT_MODEL_TURNS, None)
             .expect("coding subagent default model-turn bounds are valid")
             .with_foreground_wait_budget_secs(DEFAULT_FOREGROUND_WAIT_BUDGET_SECS)
             .expect("default foreground budget is valid");
@@ -260,14 +254,16 @@ impl SubagentsConfig {
                 }
                 if let Some(turns) = role_override.max_model_turns {
                     entry.max_model_turns = Some(turns);
-                    highest_turns = highest_turns.max(turns);
+                    if let Some(current) = highest_turns {
+                        highest_turns = Some(current.max(turns));
+                    }
                 }
                 if let Some(timeout) = role_override.timeout_secs {
                     entry.timeout_secs = Some(timeout);
                 }
             }
         }
-        if highest_turns > self.limits.max_model_turns() {
+        if highest_turns != self.limits.max_model_turns() {
             self.limits = self
                 .limits
                 .with_model_turn_bounds(self.limits.min_model_turns(), highest_turns)
@@ -288,14 +284,12 @@ impl SubagentsToml {
             .unwrap_or_default();
 
         let mut roles = BTreeMap::new();
-        let mut highest_role_turns = default_cfg
-            .max_model_turns
-            .unwrap_or_else(|| defaults.max_model_turns());
+        let mut highest_role_turns = default_cfg.max_model_turns;
         for (name, role_toml) in &self.roles {
             validate_role_identifier(name)?;
             let role = role_toml.to_effective(name, Some(config))?;
-            if let Some(turns) = role.max_model_turns {
-                highest_role_turns = highest_role_turns.max(turns);
+            if let (Some(current), Some(turns)) = (highest_role_turns, role.max_model_turns) {
+                highest_role_turns = Some(current.max(turns));
             }
             roles.insert(name.clone(), role);
         }
@@ -547,10 +541,9 @@ mod tests {
             missing.limits().min_model_turns(),
             MIN_CODING_SUBAGENT_MODEL_TURNS
         );
-        assert_eq!(
-            missing.limits().max_model_turns(),
-            DEFAULT_CODING_SUBAGENT_MAX_MODEL_TURNS
-        );
+        assert_eq!(missing.limits().max_model_turns(), None);
+        assert_eq!(missing.limits().default_timeout_secs(), None);
+        assert_eq!(missing.limits().max_total_tokens(), None);
 
         // Tuning max_threads without specifying enabled MUST keep enabled = true.
         let tuned = MerryConfig::load_optional_from_text(
@@ -650,7 +643,7 @@ api_key_file = "managed/secrets/openai.key"
         assert!(subagents.is_enabled());
         assert_eq!(subagents.limits().max_threads(), 8);
         assert_eq!(subagents.limits().foreground_wait_budget_secs(), 90);
-        assert_eq!(subagents.limits().max_model_turns(), 100);
+        assert_eq!(subagents.limits().max_model_turns(), Some(100));
         assert_eq!(subagents.limits().default_timeout_secs(), Some(420));
         assert_eq!(subagents.limits().max_total_tokens(), Some(500_000));
         assert_eq!(subagents.toggle().get("review"), Some(&false));
@@ -686,5 +679,48 @@ instructions = "Focus on authz and sandbox boundaries."
             Some("Security auditor")
         );
         assert_eq!(discovered["security"].max_model_turns, Some(25));
+    }
+
+    #[test]
+    fn role_local_turn_cap_does_not_constrain_global_unbounded_limits_or_other_roles() {
+        let paths = XdgPaths::from_parts(home(), None, None);
+        let mut subagents = MerryConfig::load_optional_from_text(
+            Some(
+                r#"
+[subagents.roles.explore]
+max_model_turns = 2
+"#,
+            ),
+            &paths,
+        )
+        .expect("config parses")
+        .expect("config present")
+        .subagents_config()
+        .expect("subagents config validates");
+
+        assert_eq!(
+            subagents.limits().max_model_turns(),
+            None,
+            "setting [subagents.roles.explore].max_model_turns must keep global limits unbounded"
+        );
+        assert_eq!(subagents.roles()["explore"].max_model_turns, Some(2));
+
+        let mut tui_roles = BTreeMap::new();
+        tui_roles.insert(
+            "review".to_owned(),
+            crate::preferences::SubagentRolePreferenceOverride {
+                max_model_turns: Some(15),
+                ..Default::default()
+            },
+        );
+        subagents
+            .apply_tui_overrides(None, None, None, &tui_roles)
+            .expect("tui overrides apply");
+        assert_eq!(
+            subagents.limits().max_model_turns(),
+            None,
+            "role-level TUI max_model_turns override must keep global limits unbounded"
+        );
+        assert_eq!(subagents.roles()["review"].max_model_turns, Some(15));
     }
 }

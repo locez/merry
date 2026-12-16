@@ -74,8 +74,8 @@ pub struct SubagentRoleSpec {
     pub workspace_access: SubagentWorkspaceAccess,
     /// Optional allowlist of tools for this role; `None` inherits parent tools.
     pub default_allowed_tools: Option<Vec<ToolName>>,
-    /// Default model-turn budget when neither task nor `[subagents.default]` overrides it.
-    pub default_max_model_turns: u32,
+    /// Optional default model-turn budget when neither task nor `[subagents.default]` overrides it (`None` = unbounded).
+    pub default_max_model_turns: Option<u32>,
     /// Explicit role-level `max_model_turns` overlay (takes precedence over `[subagents.default]`).
     pub max_model_turns_override: Option<u32>,
     /// Default wall-clock timeout in seconds when omitted.
@@ -176,9 +176,9 @@ impl SubagentRoleCatalog {
                     "web_fetch",
                     "mcp_search",
                 ])),
-                default_max_model_turns: 30,
+                default_max_model_turns: None,
                 max_model_turns_override: None,
-                default_timeout_secs: Some(180),
+                default_timeout_secs: None,
                 max_total_tokens: None,
                 instructions: builtin_subagent_role_instructions("explore").map(str::to_owned),
                 model_override: None,
@@ -193,9 +193,9 @@ impl SubagentRoleCatalog {
                 enabled: true,
                 workspace_access: SubagentWorkspaceAccess::ReadWriteWorkspace,
                 default_allowed_tools: None,
-                default_max_model_turns: 80,
+                default_max_model_turns: None,
                 max_model_turns_override: None,
-                default_timeout_secs: Some(600),
+                default_timeout_secs: None,
                 max_total_tokens: None,
                 instructions: builtin_subagent_role_instructions("coder").map(str::to_owned),
                 model_override: None,
@@ -219,9 +219,9 @@ impl SubagentRoleCatalog {
                     "read_background_process",
                     "stop_background_process",
                 ])),
-                default_max_model_turns: 40,
+                default_max_model_turns: None,
                 max_model_turns_override: None,
-                default_timeout_secs: Some(300),
+                default_timeout_secs: None,
                 max_total_tokens: None,
                 instructions: builtin_subagent_role_instructions("review").map(str::to_owned),
                 model_override: None,
@@ -292,9 +292,9 @@ impl SubagentRoleCatalog {
                 enabled: true,
                 workspace_access: SubagentWorkspaceAccess::ReadWriteWorkspace,
                 default_allowed_tools: None,
-                default_max_model_turns: 80,
+                default_max_model_turns: None,
                 max_model_turns_override: None,
-                default_timeout_secs: Some(600),
+                default_timeout_secs: None,
                 max_total_tokens: None,
                 instructions: None,
                 model_override: None,
@@ -318,7 +318,7 @@ impl SubagentRoleCatalog {
             spec.reasoning_effort = Some(reasoning_effort);
         }
         if let Some(turns) = overlay.max_model_turns {
-            spec.default_max_model_turns = turns;
+            spec.default_max_model_turns = Some(turns);
             spec.max_model_turns_override = Some(turns);
         }
         if let Some(timeout) = overlay.timeout_secs {
@@ -391,8 +391,8 @@ pub struct SubagentResolutionInput<'a> {
     pub workspace_scope: &'a ChildWorkspaceScope,
     /// Maximum allowed delegation depth.
     pub max_depth: u8,
-    /// Maximum configured child model-turn cap.
-    pub max_model_turns_cap: u32,
+    /// Optional maximum configured child model-turn cap (`None` = unbounded).
+    pub max_model_turns_cap: Option<u32>,
 }
 
 /// Deterministic, fully resolved runtime specification for one child agent.
@@ -421,8 +421,8 @@ pub struct ResolvedSubagentRuntime {
     pub workspace_writable: bool,
     /// Effective allowed tools after capability intersection and orphan pruning.
     pub allowed_tools: Vec<ToolName>,
-    /// Effective model-turn budget.
-    pub max_model_turns: u32,
+    /// Effective optional model-turn budget (`None` = unbounded).
+    pub max_model_turns: Option<u32>,
     /// Effective wall-clock timeout in seconds.
     pub timeout_secs: Option<u64>,
     /// Effective cumulative per-child token circuit breaker.
@@ -546,14 +546,17 @@ pub fn resolve_subagent_runtime(
     }
 
     // 5. Effective turn budget, timeout, and token circuit breaker:
-    //    task explicit -> role explicit overlay -> [subagents.default] -> built-in role default.
-    let max_model_turns = if input.task.max_model_turns_is_explicit() {
-        input.task.max_model_turns()
+    //    task explicit -> role explicit overlay -> [subagents.default] -> built-in role default (default None).
+    let max_model_turns = if input.task.max_model_turns_is_explicit()
+        && let Some(turns) = input.task.max_model_turns()
+    {
+        Some(turns)
     } else {
-        role.max_model_turns_override
-            .or(catalog.default_override.max_model_turns)
-            .unwrap_or(role.default_max_model_turns)
-            .min(input.max_model_turns_cap.max(1))
+        resolve_role_default_max_model_turns(
+            catalog,
+            Some(role.name.as_str()),
+            input.max_model_turns_cap,
+        )
     };
     let timeout_secs = input
         .task
@@ -583,6 +586,26 @@ pub fn resolve_subagent_runtime(
         max_total_tokens,
         role_instructions: role.instructions.clone(),
     })
+}
+
+/// Resolves the default model-turn budget for a role from role override,
+/// `[subagents.default]`, built-in role default, and the optional global cap.
+pub(crate) fn resolve_role_default_max_model_turns(
+    catalog: &SubagentRoleCatalog,
+    role_name: Option<&str>,
+    max_model_turns_cap: Option<u32>,
+) -> Option<u32> {
+    let role = catalog.role(role_name.unwrap_or("coder"))?;
+    let resolved = role
+        .max_model_turns_override
+        .or(catalog.default_override.max_model_turns)
+        .or(role.default_max_model_turns);
+    match (resolved, max_model_turns_cap) {
+        (Some(turns), Some(cap)) => Some(turns.min(cap.max(1))),
+        (Some(turns), None) => Some(turns),
+        (None, Some(cap)) => Some(cap.max(1)),
+        (None, None) => None,
+    }
 }
 
 /// Removes control tools whose backing capability is absent from the child.

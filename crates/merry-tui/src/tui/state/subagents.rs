@@ -62,6 +62,12 @@ impl TuiState {
                 entry.phase = update.phase;
                 if update.phase.is_active() {
                     entry.closed = false;
+                    entry.conclusion = None;
+                    entry.diagnostic = None;
+                } else if update.phase != SubagentPhase::Completed {
+                    entry.conclusion = None;
+                } else {
+                    entry.diagnostic = None;
                 }
                 if !update.summary.trim().is_empty() {
                     entry.summary = update.summary.clone();

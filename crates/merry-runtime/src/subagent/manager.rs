@@ -187,7 +187,7 @@ impl SubagentManager {
                 enabled: AtomicBool::new(enabled),
                 max_threads: AtomicUsize::new(config.max_threads()),
                 min_model_turns: AtomicU32::new(config.min_model_turns()),
-                max_model_turns: AtomicU32::new(config.max_model_turns()),
+                max_model_turns: AtomicU32::new(config.max_model_turns().unwrap_or(0)),
                 default_timeout_secs: AtomicU64::new(config.default_timeout_secs().unwrap_or(0)),
                 foreground_wait_budget_secs: AtomicU64::new(config.foreground_wait_budget_secs()),
                 max_total_tokens: AtomicU64::new(config.max_total_tokens().unwrap_or(0)),
@@ -479,7 +479,7 @@ impl SubagentManager {
             .store(config.min_model_turns(), Ordering::Release);
         self.inner
             .max_model_turns
-            .store(config.max_model_turns(), Ordering::Release);
+            .store(config.max_model_turns().unwrap_or(0), Ordering::Release);
         self.inner.default_timeout_secs.store(
             config.default_timeout_secs().unwrap_or(0),
             Ordering::Release,
@@ -528,10 +528,13 @@ impl SubagentManager {
         self.inner.min_model_turns.load(Ordering::Acquire)
     }
 
-    /// Returns the configured maximum model-turn budget for explicit child task
-    /// inputs and the default for omitted budgets.
-    pub(crate) fn max_model_turns(&self) -> u32 {
-        self.inner.max_model_turns.load(Ordering::Acquire)
+    /// Returns the optional configured maximum model-turn budget for explicit
+    /// child task inputs and the fallback for omitted budgets (`None` = unbounded).
+    pub(crate) fn max_model_turns(&self) -> Option<u32> {
+        match self.inner.max_model_turns.load(Ordering::Acquire) {
+            0 => None,
+            limit => Some(limit),
+        }
     }
 
     /// Returns the notification primitive used to wake a parent continuation

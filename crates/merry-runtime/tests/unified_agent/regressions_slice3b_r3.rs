@@ -78,8 +78,8 @@ async fn assert_fast_turn_prebuffered_messages_all_delivered(label: &str) {
     let spawned = manager
         .spawn(
             vec![
-                SubagentTaskSpec::new("hold slot", 4).expect("spec 1"),
-                SubagentTaskSpec::new("fast pure text child", 8).expect("spec 2"),
+                SubagentTaskSpec::new("hold slot", Some(4)).expect("spec 1"),
+                SubagentTaskSpec::new("fast pure text child", Some(8)).expect("spec 2"),
             ],
             Some(1),
             CancellationToken::new(),
@@ -235,7 +235,7 @@ async fn r3_b2_s2_cascade_cancel_allows_immediate_hot_wake_and_acknowledges() {
     c_entered.as_mut().enable();
     let child_id = root_mgr
         .spawn(
-            vec![SubagentTaskSpec::new("middle child", 4).expect("spec")],
+            vec![SubagentTaskSpec::new("middle child", Some(4)).expect("spec")],
             None,
             CancellationToken::new(),
         )
@@ -258,7 +258,7 @@ async fn r3_b2_s2_cascade_cancel_allows_immediate_hot_wake_and_acknowledges() {
     gc_entered.as_mut().enable();
     let gc_id = grand_mgr
         .spawn(
-            vec![SubagentTaskSpec::new("grandchild", 4).expect("spec")],
+            vec![SubagentTaskSpec::new("grandchild", Some(4)).expect("spec")],
             None,
             CancellationToken::new(),
         )
@@ -381,7 +381,7 @@ async fn r3_s1_cold_wake_rollback_clears_buffer_and_wakes_concurrent_wait() {
     pre_cancel.cancel();
     let agent_id = manager
         .spawn(
-            vec![SubagentTaskSpec::new("pre-cancelled for cold wake", 4).expect("spec")],
+            vec![SubagentTaskSpec::new("pre-cancelled for cold wake", Some(4)).expect("spec")],
             None,
             pre_cancel,
         )
@@ -603,7 +603,7 @@ async fn r4_cascade_cancel_preserves_persisted_turns_tools_and_changed_paths() {
     c_entered.as_mut().enable();
     let child_id = root_mgr
         .spawn(
-            vec![SubagentTaskSpec::new("middle child", 4).expect("spec")],
+            vec![SubagentTaskSpec::new("middle child", Some(4)).expect("spec")],
             None,
             CancellationToken::new(),
         )
@@ -626,7 +626,7 @@ async fn r4_cascade_cancel_preserves_persisted_turns_tools_and_changed_paths() {
     gc_entered.as_mut().enable();
     let gc_id = grand_mgr
         .spawn(
-            vec![SubagentTaskSpec::new("patch then hold", 6).expect("spec")],
+            vec![SubagentTaskSpec::new("patch then hold", Some(6)).expect("spec")],
             None,
             CancellationToken::new(),
         )
@@ -754,7 +754,7 @@ async fn r4_cold_wake_rollback_starts_queued_sibling_and_segment2_wakes_immediat
     pre_cancel.cancel();
     let agent1 = mgr_a
         .spawn(
-            vec![SubagentTaskSpec::new("pre-cancelled agent1", 4).expect("spec")],
+            vec![SubagentTaskSpec::new("pre-cancelled agent1", Some(4)).expect("spec")],
             None,
             pre_cancel,
         )
@@ -786,7 +786,7 @@ async fn r4_cold_wake_rollback_starts_queued_sibling_and_segment2_wakes_immediat
     // Spawn sibling while agent1 holds the sole `max_threads = 1` slot -> stays Queued.
     let agent2 = mgr_a
         .spawn(
-            vec![SubagentTaskSpec::new("queued sibling", 4).expect("spec")],
+            vec![SubagentTaskSpec::new("queued sibling", Some(4)).expect("spec")],
             None,
             CancellationToken::new(),
         )
@@ -901,8 +901,8 @@ async fn r4_cold_wake_rollback_starts_queued_sibling_and_segment2_wakes_immediat
     let spawned = mgr_b
         .spawn(
             vec![
-                SubagentTaskSpec::new("hold slot", 4).expect("spec 1"),
-                SubagentTaskSpec::new("multi-segment child", 8).expect("spec 2"),
+                SubagentTaskSpec::new("hold slot", Some(4)).expect("spec 1"),
+                SubagentTaskSpec::new("multi-segment child", Some(8)).expect("spec 2"),
             ],
             Some(1),
             CancellationToken::new(),

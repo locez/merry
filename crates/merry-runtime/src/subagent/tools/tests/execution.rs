@@ -4,11 +4,10 @@ use super::{
 };
 use crate::subagent::tools::{SUBAGENT_INVALID_ARGUMENTS_CODE, SUBAGENT_SPAWN_REJECTED_CODE};
 use crate::{
-    Agent, ChildAgentFactory, ChildAgentInput, DEFAULT_MAX_MODEL_TURNS, RegisteredTool, Runtime,
-    RuntimeError, SendSubagentMessageOutcome, SendSubagentMessageToolOutput,
-    SpawnSubagentsToolOutput, SubagentConfig, SubagentManager, SubagentStatusLabel,
-    SubagentTaskSpec, ToolExecutionContext, ToolExecutionOutcome, ToolExecutor, WaitMode,
-    child_agent_config,
+    Agent, ChildAgentFactory, ChildAgentInput, RegisteredTool, Runtime, RuntimeError,
+    SendSubagentMessageOutcome, SendSubagentMessageToolOutput, SpawnSubagentsToolOutput,
+    SubagentConfig, SubagentManager, SubagentStatusLabel, SubagentTaskSpec, ToolExecutionContext,
+    ToolExecutionOutcome, ToolExecutor, WaitMode, child_agent_config,
     subagent::tools::{
         CancelSubagentsExecutor, SendSubagentMessageExecutor, SpawnSubagentsExecutor,
         WaitSubagentsExecutor,
@@ -74,7 +73,8 @@ async fn spawn_tool_returns_slim_output_and_preserves_task_input() {
     );
     assert_eq!(captured.len(), 1);
     assert_eq!(captured[0].task.display_name(), Some("Runtime review"));
-    assert_eq!(captured[0].task.max_model_turns(), DEFAULT_MAX_MODEL_TURNS);
+    assert_eq!(captured[0].task.max_model_turns(), None);
+    assert!(!captured[0].task.max_model_turns_is_explicit());
     assert_eq!(
         captured[0].task.working_dir(),
         Some(std::path::Path::new("crates/merry-runtime"))
@@ -139,14 +139,14 @@ async fn spawn_tool_returns_failed_outcome_when_all_tasks_are_rejected() {
 async fn spawn_tool_uses_manager_configured_default_max_model_turns() {
     let factory = Arc::new(CapturingChildFactory::default());
     let config = SubagentConfig::default()
-        .with_max_model_turns(2048)
+        .with_max_model_turns(Some(2048))
         .expect("positive child model-turn limit");
     let manager = SubagentManager::new(
         SessionId::new("configured-default").expect("valid session id"),
         config,
         factory.clone(),
     );
-    let executor = SpawnSubagentsExecutor::new(manager);
+    let executor = SpawnSubagentsExecutor::new(manager.clone());
     let call = pending_call(
         SPAWN_SUBAGENTS_TOOL_NAME,
         json!({
@@ -154,12 +154,26 @@ async fn spawn_tool_uses_manager_configured_default_max_model_turns() {
         }),
     );
 
-    executor
+    let outcome = executor
         .execute(call, ToolExecutionContext::default())
         .await
         .expect("spawn execution should succeed");
+    let output: SpawnSubagentsToolOutput =
+        serde_json::from_value(outcome_json(&outcome)).expect("spawn output parses");
+    let agent_id = output.spawned[0].agent_id.clone();
 
-    assert_eq!(factory.inputs()[0].task.max_model_turns(), 2048);
+    assert_eq!(factory.inputs()[0].task.max_model_turns(), None);
+    assert!(!factory.inputs()[0].task.max_model_turns_is_explicit());
+    let state = manager.inner.state.lock().await;
+    assert_eq!(
+        state
+            .agents
+            .get(&agent_id)
+            .expect("spawned agent")
+            .task
+            .max_model_turns(),
+        Some(2048)
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -532,7 +546,7 @@ async fn send_subagent_message_auto_renews_blocked_max_turns_child_without_extra
     let mgr = manager(Arc::new(BlockedChildFactory { steps }));
     let spawn = mgr
         .spawn(
-            vec![SubagentTaskSpec::new("Work with 1 turn budget.", 1).expect("valid task")],
+            vec![SubagentTaskSpec::new("Work with 1 turn budget.", Some(1)).expect("valid task")],
             None,
             CancellationToken::new(),
         )

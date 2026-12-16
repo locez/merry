@@ -75,9 +75,6 @@ pub const CODING_AGENT_DYNAMIC_CONTEXT_LAYOUT: &str =
 /// Minimum model-turn budget for a coding-profile child agent.
 pub const MIN_CODING_SUBAGENT_MODEL_TURNS: u32 = 1;
 
-/// Default coding-profile ceiling for one child agent.
-pub const DEFAULT_CODING_SUBAGENT_MAX_MODEL_TURNS: u32 = 80;
-
 /// Maximum model-turn ceiling for the coding-profile main agent.
 pub const DEFAULT_CODING_AGENT_MAX_MODEL_TURNS: usize = usize::MAX;
 

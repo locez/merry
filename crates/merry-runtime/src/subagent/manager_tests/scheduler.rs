@@ -8,11 +8,11 @@ async fn manager_rejects_overlapping_write_scopes_before_spawn() {
         SubagentConfig::default(),
         factory.clone(),
     );
-    let first = SubagentTaskSpec::new("Edit one.", 2)
+    let first = SubagentTaskSpec::new("Edit one.", Some(2))
         .expect("valid")
         .with_write_scope(["src/lib.rs"])
         .expect("valid scope");
-    let second = SubagentTaskSpec::new("Edit two.", 2)
+    let second = SubagentTaskSpec::new("Edit two.", Some(2))
         .expect("valid")
         .with_write_scope(["src"])
         .expect("valid scope");
@@ -36,8 +36,8 @@ async fn manager_starts_children_under_max_concurrency() {
         SubagentConfig::new(1, 1).expect("valid config"),
         factory.clone(),
     );
-    let first = SubagentTaskSpec::new("First task.", 2).expect("valid");
-    let second = SubagentTaskSpec::new("Second task.", 2).expect("valid");
+    let first = SubagentTaskSpec::new("First task.", Some(2)).expect("valid");
+    let second = SubagentTaskSpec::new("Second task.", Some(2)).expect("valid");
 
     let output = manager
         .spawn(vec![first, second], Some(2), CancellationToken::new())
@@ -65,7 +65,7 @@ async fn manager_counts_existing_open_children_against_global_thread_limit() {
 
     manager
         .spawn(
-            vec![SubagentTaskSpec::new("First open task.", 2).expect("valid")],
+            vec![SubagentTaskSpec::new("First open task.", Some(2)).expect("valid")],
             Some(1),
             CancellationToken::new(),
         )
@@ -73,7 +73,7 @@ async fn manager_counts_existing_open_children_against_global_thread_limit() {
         .expect("first spawn should succeed");
     let second = manager
         .spawn(
-            vec![SubagentTaskSpec::new("Second queued task.", 2).expect("valid")],
+            vec![SubagentTaskSpec::new("Second queued task.", Some(2)).expect("valid")],
             Some(1),
             CancellationToken::new(),
         )
@@ -95,7 +95,7 @@ async fn explicit_zero_concurrency_leaves_spawned_children_queued() {
 
     let output = manager
         .spawn(
-            vec![SubagentTaskSpec::new("Queued task.", 2).expect("valid")],
+            vec![SubagentTaskSpec::new("Queued task.", Some(2)).expect("valid")],
             Some(0),
             CancellationToken::new(),
         )
@@ -118,8 +118,8 @@ async fn queued_child_is_promoted_after_running_child_completes() {
     let output = manager
         .spawn(
             vec![
-                SubagentTaskSpec::new("Complete first.", 1).expect("valid"),
-                SubagentTaskSpec::new("Promote second.", 1).expect("valid"),
+                SubagentTaskSpec::new("Complete first.", Some(1)).expect("valid"),
+                SubagentTaskSpec::new("Promote second.", Some(1)).expect("valid"),
             ],
             Some(1),
             CancellationToken::new(),
@@ -154,9 +154,10 @@ async fn queued_promotion_respects_spawn_batch_max_concurrency() {
     let output = manager
         .spawn(
             vec![
-                SubagentTaskSpec::new("Run first until max steps.", 1).expect("valid"),
-                SubagentTaskSpec::new("Promote second and keep it pending.", 2).expect("valid"),
-                SubagentTaskSpec::new("Remain queued by batch cap.", 2).expect("valid"),
+                SubagentTaskSpec::new("Run first until max steps.", Some(1)).expect("valid"),
+                SubagentTaskSpec::new("Promote second and keep it pending.", Some(2))
+                    .expect("valid"),
+                SubagentTaskSpec::new("Remain queued by batch cap.", Some(2)).expect("valid"),
             ],
             Some(1),
             CancellationToken::new(),
@@ -196,7 +197,7 @@ async fn zero_concurrency_batch_is_not_promoted_by_unrelated_completion() {
     );
     let zero_batch = manager
         .spawn(
-            vec![SubagentTaskSpec::new("Stay queued.", 1).expect("valid")],
+            vec![SubagentTaskSpec::new("Stay queued.", Some(1)).expect("valid")],
             Some(0),
             CancellationToken::new(),
         )
@@ -205,7 +206,7 @@ async fn zero_concurrency_batch_is_not_promoted_by_unrelated_completion() {
     let queued_id = zero_batch.spawned[0].agent_id.clone();
     let running_batch = manager
         .spawn(
-            vec![SubagentTaskSpec::new("Complete unrelated.", 1).expect("valid")],
+            vec![SubagentTaskSpec::new("Complete unrelated.", Some(1)).expect("valid")],
             Some(1),
             CancellationToken::new(),
         )
@@ -246,8 +247,8 @@ async fn queued_child_is_promoted_after_running_child_is_cancelled() {
     let output = manager
         .spawn(
             vec![
-                SubagentTaskSpec::new("Cancel first.", 2).expect("valid"),
-                SubagentTaskSpec::new("Promote after cancel.", 1).expect("valid"),
+                SubagentTaskSpec::new("Cancel first.", Some(2)).expect("valid"),
+                SubagentTaskSpec::new("Promote after cancel.", Some(1)).expect("valid"),
             ],
             Some(1),
             CancellationToken::new(),
@@ -287,8 +288,8 @@ async fn queued_child_is_promoted_after_factory_failure() {
     let output = manager
         .spawn(
             vec![
-                SubagentTaskSpec::new("Fail factory.", 1).expect("valid"),
-                SubagentTaskSpec::new("Promote after failure.", 1).expect("valid"),
+                SubagentTaskSpec::new("Fail factory.", Some(1)).expect("valid"),
+                SubagentTaskSpec::new("Promote after failure.", Some(1)).expect("valid"),
             ],
             Some(1),
             CancellationToken::new(),
@@ -323,8 +324,8 @@ async fn max_length_parent_session_still_starts_random_child_session() {
     let output = manager
         .spawn(
             vec![
-                SubagentTaskSpec::new("Fail child id.", 1).expect("valid"),
-                SubagentTaskSpec::new("Promote after child id failure.", 1).expect("valid"),
+                SubagentTaskSpec::new("Fail child id.", Some(1)).expect("valid"),
+                SubagentTaskSpec::new("Promote after child id failure.", Some(1)).expect("valid"),
             ],
             Some(1),
             CancellationToken::new(),
