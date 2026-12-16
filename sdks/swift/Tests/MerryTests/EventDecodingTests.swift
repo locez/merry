@@ -67,6 +67,22 @@ struct EventDecodingTests {
                 }
             ),
             (
+                #"{"type":"subagent_completed","agent_id":"agent-1","task_id":"task-1","summary":"Audit complete","changed_paths":["src/lib.rs"],"usage":{"input_tokens":120,"cached_input_tokens":40,"output_tokens":30,"reasoning_output_tokens":null,"total_tokens":150},"source":{"session_id":"s-1","sequence":7}}"#,
+                { event in
+                    if case let .subagentCompleted(
+                        agentID, taskID, summary, changedPaths, usage, source
+                    ) = event {
+                        return agentID == "agent-1"
+                            && taskID == "task-1"
+                            && summary == "Audit complete"
+                            && changedPaths == ["src/lib.rs"]
+                            && usage?.totalTokens == 150
+                            && source == EventSource(sessionID: "s-1", sequence: 7)
+                    }
+                    return false
+                }
+            ),
+            (
                 #"{"type":"agent_run_state_changed","state":"waiting_for_input"}"#,
                 { event in
                     event == .agentRunStateChanged(state: .waitingForInput)

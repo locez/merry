@@ -681,23 +681,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_text_response_fixture_to_model_response() {
-        let fixture = include_str!("../tests/fixtures/responses_text.json");
-        let response =
-            crate::parse::parse_responses_response(fixture).expect("fixture should parse");
-
-        assert_eq!(response.finish_reason(), FinishReason::Stop);
-        assert_eq!(
-            response.usage(),
-            Some(Usage::with_details(12, None, 5, None, 17))
-        );
-        assert_eq!(
-            response.outputs(),
-            &[ModelOutput::text("Hello from the assistant.")]
-        );
-    }
-
-    #[test]
     fn streamed_incomplete_response_keeps_the_output_budget_reason() {
         let fixture =
             include_str!("../tests/fixtures/responses_stream_incomplete_max_output.jsonl");
@@ -732,78 +715,33 @@ mod tests {
     }
 
     #[test]
-    fn non_streaming_incomplete_response_keeps_the_output_budget_reason() {
-        let fixture = r#"{
-            "id": "resp_incomplete",
-            "status": "incomplete",
-            "output": [],
-            "incomplete_details": { "reason": "max_output_tokens" }
-        }"#;
-        let response = crate::parse::parse_responses_response(fixture)
-            .expect("incomplete response should parse");
-
-        assert_eq!(response.finish_reason(), FinishReason::Length);
-        assert_eq!(
-            response.finish_detail(),
-            Some(merry_llm::FinishDetail::MaxOutputTokens)
-        );
-    }
-
-    #[test]
     fn incomplete_response_with_unknown_reason_stays_a_plain_length_stop() {
-        let fixture = r#"{
-            "id": "resp_incomplete",
-            "status": "incomplete",
-            "output": [],
-            "incomplete_details": { "reason": "provider_new_reason" }
-        }"#;
-        let response = crate::parse::parse_responses_response(fixture)
+        let fixture = concat!(
+            "data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_incomplete\",\"status\":\"incomplete\",\"output\":[],\"incomplete_details\":{\"reason\":\"provider_new_reason\"}}}\n",
+            "data: [DONE]\n",
+        );
+        let events = crate::parse::parse_responses_stream_events(fixture)
             .expect("unknown incomplete reason must not fail the protocol");
+        let ModelEvent::Completed { response } = events.last().expect("terminal event") else {
+            panic!("expected a completed event for the incomplete terminal state");
+        };
 
         assert_eq!(response.finish_reason(), FinishReason::Length);
         assert_eq!(response.finish_detail(), None);
     }
 
     #[test]
-    fn parse_tool_call_response_fixture_to_model_response() {
-        let fixture = include_str!("../tests/fixtures/responses_tool_call.json");
-        let response =
-            crate::parse::parse_responses_response(fixture).expect("fixture should parse");
-
-        assert_eq!(response.finish_reason(), FinishReason::ToolCalls);
-        assert_eq!(
-            response.usage(),
-            Some(Usage::with_details(20, None, 8, None, 28))
-        );
-        assert_eq!(response.outputs().len(), 1);
-
-        match &response.outputs()[0] {
-            ModelOutput::ToolCall { call } => {
-                assert_eq!(call.id().as_str(), "call_abc123");
-                assert_eq!(call.name().as_str(), "lookup_weather");
-                assert_eq!(
-                    call.arguments().as_object().get("city"),
-                    Some(&Value::String("Shanghai".to_owned()))
-                );
-            }
-            output => panic!("expected tool call output, got {output:?}"),
-        }
-    }
-
-    #[test]
     fn responses_tool_arguments_recover_literal_controls_after_outer_json_decode() {
-        let response = crate::parse::parse_responses_response(
-            "{\n\
-                \"status\": \"completed\",\n\
-                \"output\": [{\n\
-                    \"type\": \"function_call\",\n\
-                    \"call_id\": \"call_control_chars\",\n\
-                    \"name\": \"run_process\",\n\
-                    \"arguments\": \"{\\\"command\\\":\\\"printf 'line one\\nline two\\tvalue'\\\"}\"\n\
-                }]\n\
-            }",
-        )
-        .expect("literal controls in nested arguments should recover");
+        let fixture = concat!(
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"call_control_chars\",\"name\":\"run_process\",\"arguments\":\"{\\\"command\\\":\\\"printf 'line one\\nline two\\tvalue'\\\"}\"}}\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n",
+            "data: [DONE]\n",
+        );
+        let events = crate::parse::parse_responses_stream_events(fixture)
+            .expect("literal controls in nested arguments should recover");
+        let ModelEvent::Completed { response } = events.last().expect("terminal event") else {
+            panic!("expected a completed event");
+        };
 
         let ModelOutput::ToolCall { call } = &response.outputs()[0] else {
             panic!("expected a tool call output");
@@ -818,41 +756,21 @@ mod tests {
 
     #[test]
     fn responses_usage_preserves_cached_reasoning_and_total_counts() {
-        let response = crate::parse::parse_responses_response(
-            r#"{
-                "status": "completed",
-                "output": [
-                    {
-                        "type": "message",
-                        "content": [
-                            { "type": "output_text", "text": "Done" }
-                        ]
-                    }
-                ],
-                "usage": {
-                    "input_tokens": 20,
-                    "input_tokens_details": { "cached_tokens": 12 },
-                    "output_tokens": 8,
-                    "output_tokens_details": { "reasoning_tokens": 3 },
-                    "total_tokens": 28
-                }
-            }"#,
-        )
-        .expect("response should parse");
+        let fixture = concat!(
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Done\"}\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":20,\"input_tokens_details\":{\"cached_tokens\":12},\"output_tokens\":8,\"output_tokens_details\":{\"reasoning_tokens\":3},\"total_tokens\":28}}}\n",
+            "data: [DONE]\n",
+        );
+        let events =
+            crate::parse::parse_responses_stream_events(fixture).expect("response should parse");
+        let ModelEvent::Completed { response } = events.last().expect("terminal event") else {
+            panic!("expected a completed event");
+        };
 
         assert_eq!(
             response.usage(),
             Some(Usage::with_details(20, Some(12), 8, Some(3), 28))
         );
-    }
-
-    #[test]
-    fn malformed_tool_arguments_fixture_returns_invalid_tool_call() {
-        let fixture = include_str!("../tests/fixtures/responses_bad_tool_args.json");
-        let error = crate::parse::parse_responses_response(fixture)
-            .expect_err("malformed tool arguments should fail");
-
-        assert_eq!(error.kind(), ProviderErrorKind::InvalidToolCall);
     }
 
     #[test]

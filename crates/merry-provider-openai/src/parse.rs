@@ -1,7 +1,5 @@
-//! Response and streaming event parsing into Merry-owned model types.
+//! Streaming event parsing into Merry-owned model types.
 
-#[cfg(test)]
-use crate::wire::{ResponsesOutputContent, ResponsesOutputItem};
 use crate::{
     OpenAiProviderError,
     siwc_error::{format_stream_error_message, openai_error_kind_from_metadata},
@@ -32,45 +30,6 @@ fn reasoning_delta_event(delta: String) -> Vec<ModelEvent> {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn parse_responses_response(
-    fixture: &str,
-) -> Result<ModelResponse, merry_llm::ModelError> {
-    parse_responses_response_inner(fixture).map_err(Into::into)
-}
-
-#[cfg(test)]
-fn parse_responses_response_inner(body: &str) -> Result<ModelResponse, OpenAiProviderError> {
-    let response: ResponsesResponse = serde_json::from_str(body).map_err(|error| {
-        OpenAiProviderError::protocol(format!("failed to parse Responses response: {error}"))
-    })?;
-
-    parse_response(response)
-}
-
-#[cfg(test)]
-pub(crate) fn parse_responses_stream_events(
-    jsonl: &str,
-) -> Result<Vec<ModelEvent>, merry_llm::ModelError> {
-    parse_responses_stream_events_inner(jsonl).map_err(Into::into)
-}
-
-#[cfg(test)]
-fn parse_responses_stream_events_inner(
-    jsonl: &str,
-) -> Result<Vec<ModelEvent>, OpenAiProviderError> {
-    let mut events = vec![ModelEvent::Started];
-    let mut parser = ResponsesStreamParser::new();
-
-    for raw_line in jsonl.lines() {
-        events.extend(parser.parse_sse_line(raw_line)?);
-    }
-
-    parser.finish()?;
-
-    Ok(events)
-}
-
 pub(crate) struct ResponsesStreamParser {
     aggregate_text: String,
     aggregate_reasoning: String,
@@ -94,14 +53,6 @@ impl ResponsesStreamParser {
             output: OutputProgressTracker::default(),
             saw_reasoning: false,
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn parse_sse_line(
-        &mut self,
-        raw_line: &str,
-    ) -> Result<Vec<ModelEvent>, OpenAiProviderError> {
-        self.parse_sse_line_at(raw_line, Instant::now())
     }
 
     pub(crate) fn output_progress(&self) -> Option<ModelOutputProgress> {
@@ -477,55 +428,6 @@ fn compact_stream_line(line: &str) -> String {
     format!("{compact:?}")
 }
 
-#[cfg(test)]
-fn parse_response(response: ResponsesResponse) -> Result<ModelResponse, OpenAiProviderError> {
-    let mut outputs = Vec::new();
-    for item in response.output {
-        match item {
-            ResponsesOutputItem::Message { content } => {
-                for content in content {
-                    if let ResponsesOutputContent::OutputText { text } = content
-                        && !text.is_empty()
-                    {
-                        outputs.push(ModelOutput::text(&text));
-                    }
-                }
-            }
-            ResponsesOutputItem::FunctionCall {
-                call_id,
-                name,
-                arguments,
-            } => {
-                outputs.push(ModelOutput::tool_call(parse_tool_call(
-                    call_id, name, arguments,
-                )?));
-            }
-            ResponsesOutputItem::Other => {}
-        }
-    }
-
-    let has_tool_call = outputs
-        .iter()
-        .any(|output| matches!(output, ModelOutput::ToolCall { .. }));
-    if has_tool_call {
-        return Ok(ModelResponse::new(
-            outputs,
-            FinishReason::ToolCalls,
-            response.usage.map(usage_from_wire).transpose()?,
-        ));
-    }
-    let (finish_reason, finish_detail) = parse_terminal_finish(
-        response.status.as_deref(),
-        response.incomplete_details.as_ref(),
-    )?;
-    Ok(ModelResponse::new(
-        outputs,
-        finish_reason,
-        response.usage.map(usage_from_wire).transpose()?,
-    )
-    .with_finish_detail(finish_detail))
-}
-
 /// Normalizes a terminal Responses status and its `incomplete_details`.
 ///
 /// The Responses API explains an `incomplete` terminal state through
@@ -692,5 +594,37 @@ fn merge_optional_field(
         }
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(crate) use test_helpers::parse_responses_stream_events;
+
+#[cfg(test)]
+mod test_helpers {
+    use super::*;
+
+    impl ResponsesStreamParser {
+        pub(crate) fn parse_sse_line(
+            &mut self,
+            raw_line: &str,
+        ) -> Result<Vec<ModelEvent>, OpenAiProviderError> {
+            self.parse_sse_line_at(raw_line, Instant::now())
+        }
+    }
+
+    pub(crate) fn parse_responses_stream_events(
+        jsonl: &str,
+    ) -> Result<Vec<ModelEvent>, merry_llm::ModelError> {
+        let mut events = vec![ModelEvent::Started];
+        let mut parser = ResponsesStreamParser::new();
+
+        for raw_line in jsonl.lines() {
+            events.extend(parser.parse_sse_line(raw_line)?);
+        }
+
+        parser.finish()?;
+
+        Ok(events)
     }
 }

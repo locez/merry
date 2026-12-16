@@ -2,7 +2,7 @@
 # Usage:
 #   irm https://github.com/locez/merry/releases/latest/download/install.ps1 | iex
 # Environment overrides:
-#   $env:MERRY_VERSION      Release tag to install (e.g. v0.1.0); defaults to latest
+#   $env:MERRY_VERSION      Release tag to install (e.g. v0.2.0); defaults to latest
 #   $env:MERRY_INSTALL_DIR  Destination directory; defaults to "$env:LOCALAPPDATA\merry\bin"
 
 $ErrorActionPreference = "Stop"

@@ -333,6 +333,10 @@ fn model_request_wire_infers_missing_boundaries_and_rejects_invalid_ones() {
     let mut mismatched_messages = serde_json::to_value(&request).expect("serialize");
     mismatched_messages["messages"] = json!([]);
     assert!(serde_json::from_value::<ModelRequest>(mismatched_messages).is_err());
+
+    let mut mismatched_continuations = serde_json::to_value(&request).expect("serialize");
+    mismatched_continuations["continuations"] = json!([test_tool_continuation()]);
+    assert!(serde_json::from_value::<ModelRequest>(mismatched_continuations).is_err());
 }
 
 #[test]

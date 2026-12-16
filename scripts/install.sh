@@ -3,7 +3,7 @@
 # Usage:
 #   curl -fsSL https://github.com/locez/merry/releases/latest/download/install.sh | sh
 # Environment overrides:
-#   MERRY_VERSION      Release tag to install (e.g. v0.1.0); defaults to latest
+#   MERRY_VERSION      Release tag to install (e.g. v0.2.0); defaults to latest
 #   MERRY_INSTALL_DIR  Destination directory; defaults to ${XDG_BIN_HOME:-$HOME/.local/bin}
 
 set -eu

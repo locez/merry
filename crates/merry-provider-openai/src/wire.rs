@@ -189,9 +189,6 @@ pub(crate) enum ResponsesTextFormat<'a> {
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct ResponsesResponse {
-    #[cfg(test)]
-    #[serde(default)]
-    pub(crate) output: Vec<ResponsesOutputItem>,
     pub(crate) status: Option<String>,
     pub(crate) usage: Option<ResponsesUsage>,
     pub(crate) incomplete_details: Option<ResponsesIncompleteDetails>,
@@ -213,34 +210,6 @@ pub(crate) struct ResponsesResponseError {
     pub(crate) code: Option<String>,
     #[serde(default)]
     pub(crate) message: Option<String>,
-}
-
-#[cfg(test)]
-#[derive(Debug, Deserialize)]
-#[serde(tag = "type")]
-pub(crate) enum ResponsesOutputItem {
-    #[serde(rename = "message")]
-    Message {
-        content: Vec<ResponsesOutputContent>,
-    },
-    #[serde(rename = "function_call")]
-    FunctionCall {
-        call_id: Option<String>,
-        name: Option<String>,
-        arguments: Option<String>,
-    },
-    #[serde(other)]
-    Other,
-}
-
-#[cfg(test)]
-#[derive(Debug, Deserialize)]
-#[serde(tag = "type")]
-pub(crate) enum ResponsesOutputContent {
-    #[serde(rename = "output_text")]
-    OutputText { text: String },
-    #[serde(other)]
-    Other,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
