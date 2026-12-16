@@ -141,7 +141,6 @@ pub(crate) struct SubagentEntry {
     pub(crate) activity_log: Vec<SubagentLogEntry>,
     pub(crate) conclusion: Option<String>,
     pub(crate) changed_paths: Vec<String>,
-    pub(crate) output_paths: Vec<String>,
     pub(crate) diagnostic: Option<String>,
     pub(crate) timeline_index: Option<usize>,
 }
@@ -164,7 +163,6 @@ impl SubagentEntry {
             activity_log: Vec::new(),
             conclusion: None,
             changed_paths: Vec::new(),
-            output_paths: Vec::new(),
             diagnostic: None,
             timeline_index: None,
         };
@@ -255,9 +253,6 @@ impl SubagentEntry {
             });
         if !view.changed_paths.is_empty() {
             self.changed_paths = view.changed_paths.clone();
-        }
-        if !view.output_paths.is_empty() {
-            self.output_paths = view.output_paths.clone();
         }
         self.diagnostic = view
             .diagnostics
@@ -559,12 +554,6 @@ fn append_fallback_summary(child: &mut TuiState, entry: &SubagentEntry) {
         child.push_timeline_item(TimelineItem::Muted {
             title: "Changed files".to_owned(),
             detail: entry.changed_paths.join(", "),
-        });
-    }
-    if !entry.output_paths.is_empty() {
-        child.push_timeline_item(TimelineItem::Muted {
-            title: "Output artifacts".to_owned(),
-            detail: entry.output_paths.join(", "),
         });
     }
 }

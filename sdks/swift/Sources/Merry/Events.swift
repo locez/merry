@@ -69,7 +69,6 @@ public enum RuntimeEvent: Sendable, Equatable, Codable {
         agentID: String,
         taskID: String,
         summary: String,
-        outputPaths: [String],
         changedPaths: [String],
         usage: ModelUsage?,
         source: EventSource
@@ -141,7 +140,6 @@ public enum RuntimeEvent: Sendable, Equatable, Codable {
         case role
         case status
         case summary
-        case outputPaths = "output_paths"
         case changedPaths = "changed_paths"
         case diagnostic
         case mode
@@ -286,7 +284,6 @@ public enum RuntimeEvent: Sendable, Equatable, Codable {
                 agentID: try container.decode(String.self, forKey: .agentID),
                 taskID: try container.decode(String.self, forKey: .taskID),
                 summary: try container.decode(String.self, forKey: .summary),
-                outputPaths: try container.decode([String].self, forKey: .outputPaths),
                 changedPaths: try container.decode([String].self, forKey: .changedPaths),
                 usage: try container.decodeIfPresent(ModelUsage.self, forKey: .usage),
                 source: try container.decode(EventSource.self, forKey: .source)
@@ -481,13 +478,12 @@ public enum RuntimeEvent: Sendable, Equatable, Codable {
             try container.encode(status, forKey: .status)
             try container.encode(source, forKey: .source)
         case let .subagentCompleted(
-            agentID, taskID, summary, outputPaths, changedPaths, usage, source
+            agentID, taskID, summary, changedPaths, usage, source
         ):
             try container.encode("subagent_completed", forKey: .type)
             try container.encode(agentID, forKey: .agentID)
             try container.encode(taskID, forKey: .taskID)
             try container.encode(summary, forKey: .summary)
-            try container.encode(outputPaths, forKey: .outputPaths)
             try container.encode(changedPaths, forKey: .changedPaths)
             try container.encodeIfPresent(usage, forKey: .usage)
             try container.encode(source, forKey: .source)

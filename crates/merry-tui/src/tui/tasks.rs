@@ -83,7 +83,6 @@ mod tests {
             merry::events::SubagentTaskId::new("task-1").expect("task"),
             "done",
             Vec::new(),
-            Vec::new(),
         )];
         assert_eq!(subagents[0].status, SubagentStatusLabel::Completed);
         let body = tasks_body(&[], Some(&subagents));

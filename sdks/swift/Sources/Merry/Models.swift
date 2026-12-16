@@ -491,7 +491,6 @@ public struct FinalOutputRecord: Sendable, Equatable, Hashable, Codable {
 /// Reason why a run stopped in a blocked state.
 public enum BlockedReason: Sendable, Equatable, Hashable, Codable {
     case maxModelTurnsReached(maxModelTurns: Int)
-    case multiplePendingToolCalls(pendingCount: Int)
     case stepCompletedWithPendingToolCall(pendingCount: Int)
     case stepEndedWithoutTerminalEvent
     case finalOutputToolNotCalled
@@ -523,10 +522,6 @@ public enum BlockedReason: Sendable, Equatable, Hashable, Codable {
         case "max_model_turns_reached":
             self = .maxModelTurnsReached(
                 maxModelTurns: try container.decode(Int.self, forKey: .maxModelTurns)
-            )
-        case "multiple_pending_tool_calls":
-            self = .multiplePendingToolCalls(
-                pendingCount: try container.decode(Int.self, forKey: .pendingCount)
             )
         case "step_completed_with_pending_tool_call":
             self = .stepCompletedWithPendingToolCall(
@@ -570,9 +565,6 @@ public enum BlockedReason: Sendable, Equatable, Hashable, Codable {
         case let .maxModelTurnsReached(maxModelTurns):
             try container.encode("max_model_turns_reached", forKey: .kind)
             try container.encode(maxModelTurns, forKey: .maxModelTurns)
-        case let .multiplePendingToolCalls(pendingCount):
-            try container.encode("multiple_pending_tool_calls", forKey: .kind)
-            try container.encode(pendingCount, forKey: .pendingCount)
         case let .stepCompletedWithPendingToolCall(pendingCount):
             try container.encode("step_completed_with_pending_tool_call", forKey: .kind)
             try container.encode(pendingCount, forKey: .pendingCount)

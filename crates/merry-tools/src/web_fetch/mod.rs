@@ -405,7 +405,7 @@ fn build_pinned_client(
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(config.timeout)
-        .user_agent("MerryWebFetch/0.1");
+        .user_agent(concat!("MerryWebFetch/", env!("CARGO_PKG_VERSION")));
 
     if let Some(host) = url.host_str()
         && !addrs.is_empty()

@@ -41,14 +41,26 @@ fn generation_parallel_tool_calls_resolve_against_provider_capabilities() {
 }
 
 #[test]
-fn generation_config_rejects_unknown_service_tier_field() {
-    let error = serde_json::from_value::<GenerationConfig>(json!({
-        "max_output_tokens": null,
-        "service_tier": "priority"
+fn generation_config_rejects_unknown_fields_and_zero_max_output_tokens() {
+    for invalid_field in ["service_tier", "allow_parallel_tool_calls"] {
+        let error = serde_json::from_value::<GenerationConfig>(json!({
+            "max_output_tokens": null,
+            invalid_field: false
+        }))
+        .expect_err("unknown or legacy field must be rejected");
+        assert!(
+            error.to_string().contains(invalid_field),
+            "unexpected error for {invalid_field}: {error}"
+        );
+    }
+
+    let zero_error = serde_json::from_value::<GenerationConfig>(json!({
+        "max_output_tokens": 0,
+        "parallel_tool_calls": "auto"
     }))
-    .expect_err("service_tier must be rejected as an unknown field");
+    .expect_err("max_output_tokens == 0 must be rejected on deserialization");
     assert!(
-        error.to_string().contains("service_tier"),
-        "unexpected error: {error}"
+        zero_error.to_string().contains("greater than zero"),
+        "unexpected error: {zero_error}"
     );
 }

@@ -267,7 +267,6 @@ def test_event_parser_supports_enriched_subagent_events_and_usage_rollup() -> No
             "agent_id": "subagent-1",
             "task_id": "task-1",
             "summary": "Audit complete",
-            "output_paths": [],
             "changed_paths": ["src/auth.rs"],
             "usage": {
                 "input_tokens": 120,

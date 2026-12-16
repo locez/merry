@@ -109,7 +109,6 @@
 //! ```
 
 mod agent;
-mod agent_loop;
 pub mod binding;
 pub mod coding;
 mod errors;
@@ -158,7 +157,6 @@ mod stream;
 pub mod tools;
 
 pub use agent::{Agent, AgentBuilder, RunResult};
-pub use agent_loop::{coding_agent_loop_config, generic_agent_loop_config};
 pub use errors::{AgentBuildError, AgentError, AgentProfileError};
 pub use merry_core::{
     ContextWindowSource, HttpProxyPolicy, ProxyUrl, ProxyUrlError, RuntimeEvent, SessionId,

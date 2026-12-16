@@ -2369,7 +2369,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2503,12 +2502,10 @@ version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "futures-core",
- "futures-executor",
  "futures-util",
  "jsonschema",
  "merry-core",
  "merry-llm",
- "merry-provider-openai",
  "merry-tools-macros",
  "rusqlite",
  "schemars",
@@ -2579,7 +2576,6 @@ dependencies = [
  "merry-web",
  "pulldown-cmark",
  "ratatui",
- "schemars",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -2601,7 +2597,6 @@ dependencies = [
  "axum",
  "merry",
  "merry-tui",
- "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",

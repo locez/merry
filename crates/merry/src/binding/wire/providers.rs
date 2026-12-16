@@ -151,7 +151,7 @@ pub fn parse_compaction_config(payload: &str) -> Result<CompactionConfig, String
 }
 
 /// Builds a validated [`CitationCompactionPolicy`] from optional overrides.
-pub fn build_compaction_policy(
+pub(crate) fn build_compaction_policy(
     retained_model_turns: Option<usize>,
     target_output_tokens: Option<u64>,
     max_accepted_output_bytes: Option<usize>,

@@ -755,8 +755,6 @@ pub struct SubagentStatusView {
     pub summary: String,
     /// Explicit child result reported by the child loop, when it reached one.
     pub result: Option<SubagentResultView>,
-    /// Shared-workspace output paths for exact follow-up reads.
-    pub output_paths: Vec<String>,
     /// Shared-workspace paths changed by the child.
     pub changed_paths: Vec<String>,
     /// Optional compact failure/cancellation diagnostics.
@@ -786,7 +784,6 @@ impl SubagentStatusView {
         agent_id: SubagentId,
         task_id: SubagentTaskId,
         summary: impl Into<String>,
-        output_paths: Vec<String>,
         changed_paths: Vec<String>,
     ) -> Self {
         Self {
@@ -797,7 +794,6 @@ impl SubagentStatusView {
             status: SubagentStatusLabel::Completed,
             summary: summary.into(),
             result: None,
-            output_paths,
             changed_paths,
             diagnostics: None,
             turns_used: 0,

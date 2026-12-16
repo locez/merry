@@ -1,4 +1,4 @@
-//! Validated provider-neutral generation settings and compatibility decoding.
+//! Validated provider-neutral generation settings.
 
 use crate::{ModelCapabilities, ModelError, tool::validate_provider_identifier};
 use schemars::JsonSchema;
@@ -117,9 +117,7 @@ impl GenerationConfig {
 struct GenerationConfigWire {
     max_output_tokens: Option<u64>,
     #[serde(default)]
-    parallel_tool_calls: Option<ParallelToolCalls>,
-    #[serde(default)]
-    allow_parallel_tool_calls: Option<bool>,
+    parallel_tool_calls: ParallelToolCalls,
     #[serde(default)]
     reasoning_effort: Option<ReasoningEffort>,
     #[serde(default)]
@@ -132,24 +130,9 @@ impl<'de> Deserialize<'de> for GenerationConfig {
         D: Deserializer<'de>,
     {
         let wire = GenerationConfigWire::deserialize(deserializer)?;
-        if wire.parallel_tool_calls.is_some() && wire.allow_parallel_tool_calls.is_some() {
-            return Err(de::Error::custom(
-                "GenerationConfig must not contain both parallel_tool_calls and allow_parallel_tool_calls",
-            ));
-        }
-        let parallel_tool_calls = wire.parallel_tool_calls.unwrap_or_else(|| {
-            wire.allow_parallel_tool_calls
-                .map_or(ParallelToolCalls::Auto, |enabled| {
-                    if enabled {
-                        ParallelToolCalls::Enabled
-                    } else {
-                        ParallelToolCalls::Disabled
-                    }
-                })
-        });
         Ok(Self::new(wire.max_output_tokens, false)
             .map_err(de::Error::custom)?
-            .with_parallel_tool_calls(parallel_tool_calls)
+            .with_parallel_tool_calls(wire.parallel_tool_calls)
             .with_reasoning_effort(wire.reasoning_effort)
             .with_tool_choice(wire.tool_choice))
     }

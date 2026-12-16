@@ -55,7 +55,6 @@ EVENT_FIELDS: dict[EventType, tuple[frozenset[str], frozenset[str]]] = {
         "agent_id",
         "task_id",
         "summary",
-        "output_paths",
         "changed_paths",
         "source",
         optional=("usage",),

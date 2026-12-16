@@ -211,7 +211,6 @@ fn wait_output_serializes_compact_status_and_paths() {
         SubagentId::new("agent-1").expect("valid id"),
         SubagentTaskId::new("task-1").expect("valid id"),
         "Done.",
-        vec!["shared/subagents/agent-1/result.md".to_owned()],
         vec![],
     )]);
 
@@ -224,7 +223,6 @@ fn wait_output_serializes_compact_status_and_paths() {
                 "status": "completed",
                 "summary": "Done.",
                 "result": null,
-                "output_paths": ["shared/subagents/agent-1/result.md"],
                 "changed_paths": [],
                 "diagnostics": null,
                 "turns_used": 0,

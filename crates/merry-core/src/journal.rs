@@ -157,7 +157,6 @@ pub enum RuntimeJournalPayload {
         agent_id: SubagentId,
         task_id: SubagentTaskId,
         summary: String,
-        output_paths: Vec<String>,
         changed_paths: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<crate::ModelUsage>,

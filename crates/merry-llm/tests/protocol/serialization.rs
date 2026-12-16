@@ -166,9 +166,9 @@ fn validation_rejects_invalid_protocol_values() {
     assert!(
         serde_json::from_value::<ModelRequest>(json!({
             "model": "model",
-            "messages": [],
+            "input": [],
             "tools": [],
-            "generation": { "max_output_tokens": null, "allow_parallel_tool_calls": false }
+            "generation": { "max_output_tokens": null, "parallel_tool_calls": "disabled" }
         }))
         .is_err()
     );
@@ -267,10 +267,9 @@ fn tagged_protocol_json_rejects_unknown_fields() {
     assert!(
         serde_json::from_value::<ModelRequest>(json!({
             "model": "model",
-            "messages": [{ "role": "user", "content": { "type": "text", "text": "hello" } }],
+            "input": [{ "kind": "message", "item": { "role": "user", "content": { "type": "text", "text": "hello" } } }],
             "tools": [],
-            "continuations": [],
-            "generation": { "max_output_tokens": null, "allow_parallel_tool_calls": false },
+            "generation": { "max_output_tokens": null, "parallel_tool_calls": "disabled" },
             "unexpected": true
         }))
         .is_err()

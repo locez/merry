@@ -189,6 +189,7 @@ pub(crate) enum ResponsesTextFormat<'a> {
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct ResponsesResponse {
+    #[cfg(test)]
     #[serde(default)]
     pub(crate) output: Vec<ResponsesOutputItem>,
     pub(crate) status: Option<String>,
@@ -214,6 +215,7 @@ pub(crate) struct ResponsesResponseError {
     pub(crate) message: Option<String>,
 }
 
+#[cfg(test)]
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type")]
 pub(crate) enum ResponsesOutputItem {
@@ -231,6 +233,7 @@ pub(crate) enum ResponsesOutputItem {
     Other,
 }
 
+#[cfg(test)]
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type")]
 pub(crate) enum ResponsesOutputContent {

@@ -23,10 +23,11 @@ mod tests {
     use super::*;
     use merry_core::{ToolCallResultStatus, ToolInputSchema, ToolName, ToolSpec};
     use merry_llm::{
-        FinishReason, GenerationConfig, ModelContent, ModelEvent, ModelMessage, ModelMessageRole,
-        ModelName, ModelOutput, ModelRequest, ModelResponseFormat, ModelStructuredOutputFormat,
-        ModelToolCall, ModelToolCallId, ModelToolContinuation, ModelToolResult,
-        ModelToolResultContent, ProviderErrorKind, ReasoningEffort, ToolArguments, Usage,
+        FinishReason, GenerationConfig, ModelContent, ModelEvent, ModelInputItem, ModelMessage,
+        ModelMessageRole, ModelName, ModelOutput, ModelRequest, ModelResponseFormat,
+        ModelStructuredOutputFormat, ModelToolCall, ModelToolCallId, ModelToolContinuation,
+        ModelToolResult, ModelToolResultContent, ProviderErrorKind, ReasoningEffort, ToolArguments,
+        Usage,
     };
     use serde_json::{Value, json};
 
@@ -105,11 +106,15 @@ mod tests {
                 .expect("valid structured output format"),
         );
 
-        ModelRequest::new_with_response_format(
+        ModelRequest::new_with_input_and_stable_prefix_and_response_format(
             ModelName::new("gpt-4.1-mini").expect("valid model name"),
-            vec![message(ModelMessageRole::User, "Hello")],
+            vec![ModelInputItem::Message(message(
+                ModelMessageRole::User,
+                "Hello",
+            ))],
             Vec::new(),
             GenerationConfig::default(),
+            0,
             Some(format),
         )
         .expect("valid model request")
@@ -148,34 +153,46 @@ mod tests {
     }
 
     fn request_with_tool_continuation() -> ModelRequest {
-        ModelRequest::new_with_continuations(
+        let continuation = tool_continuation_with_json_result();
+        ModelRequest::new_with_input_and_stable_prefix(
             ModelName::new("gpt-4.1-mini").expect("valid model name"),
             vec![
-                message(ModelMessageRole::System, "You are concise."),
-                message(ModelMessageRole::User, "Use the weather tool result."),
+                ModelInputItem::Message(message(ModelMessageRole::System, "You are concise.")),
+                ModelInputItem::Message(message(
+                    ModelMessageRole::User,
+                    "Use the weather tool result.",
+                )),
+                ModelInputItem::ToolCall(continuation.call().clone()),
+                ModelInputItem::ToolResult(continuation.result().clone()),
             ],
             vec![weather_tool()],
-            vec![tool_continuation_with_json_result()],
             GenerationConfig::new(Some(256), false).expect("valid generation config"),
+            0,
         )
         .expect("valid model request")
     }
 
     fn request_with_assistant_commentary_and_tool_continuation() -> ModelRequest {
-        ModelRequest::new_with_continuations(
+        let continuation = tool_continuation_with_json_result();
+        ModelRequest::new_with_input_and_stable_prefix(
             ModelName::new("gpt-4.1-mini").expect("valid model name"),
             vec![
-                message(ModelMessageRole::System, "You are concise."),
-                message(ModelMessageRole::User, "Weather in Shanghai?"),
-                message(
+                ModelInputItem::Message(message(ModelMessageRole::System, "You are concise.")),
+                ModelInputItem::Message(message(ModelMessageRole::User, "Weather in Shanghai?")),
+                ModelInputItem::Message(message(
                     ModelMessageRole::Assistant,
                     "I will check the weather tool.",
-                ),
-                message(ModelMessageRole::User, "Use the weather tool result."),
+                )),
+                ModelInputItem::Message(message(
+                    ModelMessageRole::User,
+                    "Use the weather tool result.",
+                )),
+                ModelInputItem::ToolCall(continuation.call().clone()),
+                ModelInputItem::ToolResult(continuation.result().clone()),
             ],
             vec![weather_tool()],
-            vec![tool_continuation_with_json_result()],
             GenerationConfig::new(Some(256), false).expect("valid generation config"),
+            0,
         )
         .expect("valid model request")
     }

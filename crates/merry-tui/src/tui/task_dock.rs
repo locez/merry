@@ -482,7 +482,6 @@ mod tests {
                 },
                 summary: format!("subagent summary {i:02}"),
                 changed_paths: None,
-                output_paths: None,
                 diagnostic: None,
             });
         }

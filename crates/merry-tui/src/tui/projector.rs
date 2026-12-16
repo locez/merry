@@ -375,7 +375,6 @@ impl TuiProjector {
                     phase: crate::tui::subagent_view::SubagentPhase::Starting,
                     summary: "spawned".to_owned(),
                     changed_paths: None,
-                    output_paths: None,
                     diagnostic: None,
                 });
             }
@@ -389,7 +388,6 @@ impl TuiProjector {
                     phase: crate::tui::subagent_view::SubagentPhase::Running,
                     summary: "running".to_owned(),
                     changed_paths: None,
-                    output_paths: None,
                     diagnostic: None,
                 });
             }
@@ -407,7 +405,6 @@ impl TuiProjector {
                     phase,
                     summary: phase.label().to_ascii_lowercase(),
                     changed_paths: None,
-                    output_paths: None,
                     diagnostic: None,
                 });
             }
@@ -415,7 +412,6 @@ impl TuiProjector {
                 agent_id,
                 task_id,
                 summary,
-                output_paths,
                 changed_paths,
                 ..
             } => {
@@ -426,7 +422,6 @@ impl TuiProjector {
                     phase: crate::tui::subagent_view::SubagentPhase::Completed,
                     summary,
                     changed_paths: Some(changed_paths),
-                    output_paths: Some(output_paths),
                     diagnostic: None,
                 });
             }
@@ -445,7 +440,6 @@ impl TuiProjector {
                     phase: crate::tui::subagent_view::SubagentPhase::Failed,
                     summary: detail.clone(),
                     changed_paths: None,
-                    output_paths: None,
                     diagnostic: Some(detail),
                 });
             }
@@ -464,7 +458,6 @@ impl TuiProjector {
                     phase: crate::tui::subagent_view::SubagentPhase::Cancelled,
                     summary: detail.clone(),
                     changed_paths: None,
-                    output_paths: None,
                     diagnostic: Some(detail),
                 });
             }

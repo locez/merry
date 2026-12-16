@@ -65,7 +65,6 @@ fn status_view(
         "status": status,
         "summary": summary,
         "result": result,
-        "output_paths": [],
         "changed_paths": [],
         "diagnostics": diagnostics
     }))
@@ -139,7 +138,6 @@ fn subagent_card_and_status_chip_open_fullscreen_takeover_and_switch_agents() {
             agent_id: SubagentId::new("agent-beta").expect("agent id"),
             task_id: SubagentTaskId::new("task-2").expect("task id"),
             summary: "Audit finished".to_owned(),
-            output_paths: vec!["report.md".to_owned()],
             changed_paths: vec!["src/lib.rs".to_owned()],
             usage: None,
             source: source(),
@@ -184,7 +182,6 @@ fn subagent_card_and_status_chip_open_fullscreen_takeover_and_switch_agents() {
     for expected in [
         "Subagent · agent-beta",
         "src/lib.rs",
-        "report.md",
         "Follow up with agent-beta",
     ] {
         assert!(beta_text.contains(expected), "{beta_text}");
@@ -491,7 +488,6 @@ fn subagent_view_clears_stale_result_and_diagnostic_across_transitions() {
             phase,
             summary: "live event".to_owned(),
             changed_paths: None,
-            output_paths: None,
             diagnostic: diag.map(str::to_owned),
         });
     };

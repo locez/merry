@@ -39,14 +39,12 @@ impl OpenAiProviderError {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn invalid_request(reason: impl Into<String>) -> Self {
         Self::InvalidRequest {
             reason: reason.into(),
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn protocol(reason: impl Into<String>) -> Self {
         Self::Protocol {
             reason: reason.into(),

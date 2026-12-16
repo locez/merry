@@ -75,9 +75,6 @@ fn format_blocked_reason(reason: &AgentLoopBlockedReason) -> String {
         AgentLoopBlockedReason::MaxModelTurnsReached { max_model_turns } => {
             format!("max model turns reached ({max_model_turns})")
         }
-        AgentLoopBlockedReason::MultiplePendingToolCalls { pending_count } => {
-            format!("multiple pending tool calls ({pending_count})")
-        }
         AgentLoopBlockedReason::StepCompletedWithPendingToolCall { pending_count } => {
             format!("step completed with pending tool calls ({pending_count})")
         }

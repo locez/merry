@@ -49,66 +49,44 @@ fn model_request_rejects_mismatched_tool_profile_hash() {
 #[test]
 fn model_request_stable_prefix_hash_tracks_base_instructions_and_tools() {
     let model = ModelName::new("vendor/model-family:2025-04-14").expect("valid model name");
-    let first = ModelRequest::new_with_continuations_and_stable_prefix(
-        model.clone(),
-        vec![
-            system_message("Base runtime instructions."),
-            user_message("Use tools for request one."),
-        ],
+    let build = |system: &str, user: &str, tools| {
+        ModelRequest::new_with_input_and_stable_prefix(
+            model.clone(),
+            vec![
+                ModelInputItem::Message(system_message(system)),
+                ModelInputItem::Message(user_message(user)),
+            ],
+            tools,
+            GenerationConfig::default(),
+            1,
+        )
+        .expect("valid request")
+    };
+    let first = build(
+        "Base runtime instructions.",
+        "Use tools for request one.",
         vec![named_tool("search_notes"), named_tool("read_file")],
-        Vec::new(),
-        GenerationConfig::default(),
-        1,
-    )
-    .expect("valid request");
-    let changed_dynamic = ModelRequest::new_with_continuations_and_stable_prefix(
-        model.clone(),
-        vec![
-            system_message("Base runtime instructions."),
-            user_message("Use tools for request two."),
-        ],
+    );
+    let changed_dynamic = build(
+        "Base runtime instructions.",
+        "Use tools for request two.",
         vec![named_tool("search_notes"), named_tool("read_file")],
-        Vec::new(),
-        GenerationConfig::default(),
-        1,
-    )
-    .expect("valid request");
-    let reordered_tools = ModelRequest::new_with_continuations_and_stable_prefix(
-        model.clone(),
-        vec![
-            system_message("Base runtime instructions."),
-            user_message("Use tools for request one."),
-        ],
+    );
+    let reordered_tools = build(
+        "Base runtime instructions.",
+        "Use tools for request one.",
         vec![named_tool("read_file"), named_tool("search_notes")],
-        Vec::new(),
-        GenerationConfig::default(),
-        1,
-    )
-    .expect("valid request");
-    let changed_base = ModelRequest::new_with_continuations_and_stable_prefix(
-        model.clone(),
-        vec![
-            system_message("Changed runtime instructions."),
-            user_message("Use tools for request one."),
-        ],
+    );
+    let changed_base = build(
+        "Changed runtime instructions.",
+        "Use tools for request one.",
         vec![named_tool("search_notes"), named_tool("read_file")],
-        Vec::new(),
-        GenerationConfig::default(),
-        1,
-    )
-    .expect("valid request");
-    let changed_tool_profile = ModelRequest::new_with_continuations_and_stable_prefix(
-        model,
-        vec![
-            system_message("Base runtime instructions."),
-            user_message("Use tools for request one."),
-        ],
+    );
+    let changed_tool_profile = build(
+        "Base runtime instructions.",
+        "Use tools for request one.",
         vec![named_tool("read_file")],
-        Vec::new(),
-        GenerationConfig::default(),
-        1,
-    )
-    .expect("valid request");
+    );
 
     assert_eq!(first.stable_prefix_message_count(), 1);
     assert_eq!(first.stable_prefix_messages().len(), 1);
@@ -178,7 +156,7 @@ fn model_request_preserves_ordered_input_items_and_hashes_dynamic_tail() {
     assert_eq!(request.dynamic_input().len(), 4);
     assert!(
         request
-            .dynamic_input_hash()
+            .dynamic_context_hash()
             .as_str()
             .starts_with("fnv1a64:")
     );
@@ -186,10 +164,11 @@ fn model_request_preserves_ordered_input_items_and_hashes_dynamic_tail() {
 
 #[test]
 fn model_request_rejects_non_system_stable_prefix_message() {
-    let err = ModelRequest::new_with_continuations_and_stable_prefix(
+    let err = ModelRequest::new_with_input_and_stable_prefix(
         ModelName::new("vendor/model-family:2025-04-14").expect("valid model name"),
-        vec![user_message("User text must not be stable prefix.")],
-        Vec::new(),
+        vec![ModelInputItem::Message(user_message(
+            "User text must not be stable prefix.",
+        ))],
         Vec::new(),
         GenerationConfig::default(),
         1,
@@ -201,14 +180,13 @@ fn model_request_rejects_non_system_stable_prefix_message() {
 
 #[test]
 fn model_request_rejects_mismatched_context_hashes() {
-    let request = ModelRequest::new_with_continuations_and_stable_prefix(
+    let request = ModelRequest::new_with_input_and_stable_prefix(
         ModelName::new("vendor/model-family:2025-04-14").expect("valid model name"),
         vec![
-            system_message("Base runtime instructions."),
-            user_message("Use tools."),
+            ModelInputItem::Message(system_message("Base runtime instructions.")),
+            ModelInputItem::Message(user_message("Use tools.")),
         ],
         vec![named_tool("read_file")],
-        Vec::new(),
         GenerationConfig::default(),
         1,
     )
@@ -238,11 +216,12 @@ fn model_request_can_carry_structured_output_contract() {
         ModelStructuredOutputFormat::new("answer_payload", schema.clone())
             .expect("valid structured output format"),
     );
-    let request = ModelRequest::new_with_response_format(
+    let request = ModelRequest::new_with_input_and_stable_prefix_and_response_format(
         ModelName::new("vendor/model-family:2025-04-14").expect("valid model name"),
-        vec![user_message("Answer as JSON.")],
+        vec![ModelInputItem::Message(user_message("Answer as JSON."))],
         Vec::new(),
         GenerationConfig::default(),
+        0,
         Some(format.clone()),
     )
     .expect("valid structured request");
@@ -264,12 +243,17 @@ fn model_request_can_carry_structured_output_contract() {
 
 #[test]
 fn model_request_json_has_no_provider_conversation_or_openai_tool_wrappers() {
-    let request = ModelRequest::new_with_continuations(
+    let continuation = test_tool_continuation();
+    let request = ModelRequest::new_with_input_and_stable_prefix(
         ModelName::new("vendor/model-family:2025-04-14").expect("valid model name"),
-        vec![user_message("Continue after checking the weather.")],
+        vec![
+            ModelInputItem::Message(user_message("Continue after checking the weather.")),
+            ModelInputItem::ToolCall(continuation.call().clone()),
+            ModelInputItem::ToolResult(continuation.result().clone()),
+        ],
         vec![weather_tool()],
-        vec![test_tool_continuation()],
         GenerationConfig::new(Some(128), false).expect("valid generation config"),
+        0,
     )
     .expect("valid request");
     let value = serde_json::to_value(request).expect("request should serialize");
@@ -328,7 +312,27 @@ fn model_request_wire_infers_missing_boundaries_and_rejects_invalid_ones() {
     // Invalid boundary order or out-of-bounds indices must fail.
     assert!(request.clone().with_segment_boundaries(3, 3).is_err());
     assert!(request.clone().with_segment_boundaries(2, 1).is_err());
-    assert!(request.with_segment_boundaries(2, 5).is_err());
+    assert!(request.clone().with_segment_boundaries(2, 5).is_err());
+
+    // Legacy `messages`-only payloads (without `input`) and `stable_prefix_item_count` alias must reject.
+    let mut missing_input = serde_json::to_value(&request).expect("serialize");
+    missing_input
+        .as_object_mut()
+        .expect("object")
+        .remove("input");
+    assert!(serde_json::from_value::<ModelRequest>(missing_input).is_err());
+
+    let mut legacy_alias = serde_json::to_value(&request).expect("serialize");
+    legacy_alias
+        .as_object_mut()
+        .expect("object")
+        .insert("stable_prefix_item_count".to_owned(), json!(1));
+    assert!(serde_json::from_value::<ModelRequest>(legacy_alias).is_err());
+
+    // Derived `messages` / `continuations` must match `input` when present.
+    let mut mismatched_messages = serde_json::to_value(&request).expect("serialize");
+    mismatched_messages["messages"] = json!([]);
+    assert!(serde_json::from_value::<ModelRequest>(mismatched_messages).is_err());
 }
 
 #[test]

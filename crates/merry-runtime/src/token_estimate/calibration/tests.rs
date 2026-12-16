@@ -4,7 +4,8 @@ use crate::token_estimate::{
 };
 use merry_core::{ProviderName, ToolInputSchema, ToolName, ToolSpec};
 use merry_llm::{
-    GenerationConfig, ModelContent, ModelMessage, ModelMessageRole, ModelName, ModelRequest,
+    GenerationConfig, ModelContent, ModelInputItem, ModelMessage, ModelMessageRole, ModelName,
+    ModelRequest,
 };
 use serde_json::json;
 
@@ -23,22 +24,25 @@ fn request(model: &str, instructions: &str, text: &str, tool_description: &str) 
         .expect("input schema"),
     )
     .expect("tool");
-    ModelRequest::new_with_continuations_and_stable_prefix(
+    ModelRequest::new_with_input_and_stable_prefix(
         ModelName::new(model).expect("model"),
         vec![
-            ModelMessage::new(
-                ModelMessageRole::System,
-                ModelContent::text(instructions).expect("text"),
-            )
-            .expect("instructions"),
-            ModelMessage::new(
-                ModelMessageRole::User,
-                ModelContent::text(text).expect("text"),
-            )
-            .expect("input"),
+            ModelInputItem::Message(
+                ModelMessage::new(
+                    ModelMessageRole::System,
+                    ModelContent::text(instructions).expect("text"),
+                )
+                .expect("instructions"),
+            ),
+            ModelInputItem::Message(
+                ModelMessage::new(
+                    ModelMessageRole::User,
+                    ModelContent::text(text).expect("text"),
+                )
+                .expect("input"),
+            ),
         ],
         vec![tool],
-        Vec::new(),
         GenerationConfig::default(),
         1,
     )

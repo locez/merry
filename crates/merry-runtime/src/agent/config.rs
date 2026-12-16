@@ -185,8 +185,6 @@ pub enum AgentLoopStatus {
 pub enum AgentLoopBlockedReason {
     /// The configured model-turn budget has been reached.
     MaxModelTurnsReached { max_model_turns: usize },
-    /// Legacy blocked status retained for compatibility with older loop results.
-    MultiplePendingToolCalls { pending_count: usize },
     /// A step emitted both completion and pending tool-call state.
     StepCompletedWithPendingToolCall { pending_count: usize },
     /// A step stream ended without a completion, failure, cancellation, or

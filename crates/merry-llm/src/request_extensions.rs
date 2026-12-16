@@ -352,12 +352,12 @@ mod tests {
 
         let mut base = vec![ResolvedHttpHeader {
             name: Cow::Borrowed("User-Agent"),
-            value: "merry/0.1.5".to_owned(),
+            value: "merry/0.2.0".to_owned(),
             sensitive: false,
         }];
         hdrs.apply_to(&mut base, None);
         assert_eq!(base.len(), 2);
-        assert_eq!(base[0].value, "merry/0.1.5");
+        assert_eq!(base[0].value, "merry/0.2.0");
         assert!(base[1].sensitive && !format!("{:?}", base[1]).contains("secret-val"));
 
         let sid = SessionId::new("sess-1").unwrap();

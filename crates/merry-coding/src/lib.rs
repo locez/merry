@@ -152,11 +152,6 @@ pub enum CodingAgentRunPolicyError {
     MaxModelTurnsMustBeNonZero,
 }
 
-/// Returns the shared default coding-agent loop configuration.
-pub fn coding_agent_loop_config() -> Result<AgentLoopConfig, merry_runtime::AgentLoopConfigError> {
-    CodingAgentRunPolicy::default().loop_config()
-}
-
 /// Creates the shared coding-agent composition builder with one workspace root.
 #[must_use]
 pub fn coding_agent(root: impl Into<PathBuf>) -> CodingAgentProfileBuilder {

@@ -2,7 +2,7 @@ use crate::{assert_schema_compiles, json_schema};
 use merry_core::{
     CompactionUsageWindow, ContextWindowSource, CoreError, ErrorInfo, ImageSummary,
     MerryErrorDomain, MerryErrorInfo, MerryRetryability, ModelUsage, PendingToolCall, ProviderName,
-    RuntimeEvent, RuntimeJournalEvent, RuntimeJournalPayload, SessionId, SessionUsage, SkillId,
+    RuntimeEvent, RuntimeJournalEvent, RuntimeJournalPayload, SessionId, SessionUsage,
     SubagentActivityPhase, SubagentActivitySnapshot, ToolCallArguments, ToolCallId, ToolCallResult,
     ToolCallResultStatus, ToolInputSchema, ToolName, ToolOutput, ToolOutputKind, ToolOutputPreview,
     ToolSpec, UsageContextWindow,
@@ -92,7 +92,6 @@ fn core_error_display_messages_include_actionable_context() {
 fn schemars_generation_compiles_for_public_protocol_types() {
     assert_schema_compiles::<SessionId>();
     assert_schema_compiles::<ToolName>();
-    assert_schema_compiles::<SkillId>();
     assert_schema_compiles::<ProviderName>();
     assert_schema_compiles::<ToolCallId>();
     assert_schema_compiles::<ToolCallArguments>();

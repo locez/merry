@@ -51,7 +51,6 @@ bindgen-cli = ["uniffi/cli", "uniffi/cargo-metadata"]
 [dependencies]
 merry = { path = "../merry", version = "0.2.0", default-features = false }
 merry-tui = { path = "../merry-tui", version = "0.2.0", default-features = false, optional = true }
-serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }

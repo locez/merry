@@ -403,21 +403,27 @@ mod tests {
 
     #[test]
     fn appends_tool_continuations_as_responses_input_items_in_order() {
-        let request = merry_llm::ModelRequest::new_with_continuations(
+        let continuation = continuation_with_result_content(
+            ModelToolResultContent::json(r#"{"temperature_c":22}"#)
+                .expect("valid JSON result content"),
+        );
+        let request = merry_llm::ModelRequest::new_with_input_and_stable_prefix(
             merry_llm::ModelName::new("debug-model").expect("valid model name"),
             vec![
-                merry_llm::ModelMessage::new(
-                    merry_llm::ModelMessageRole::User,
-                    merry_llm::ModelContent::text("Weather in Shanghai?").expect("valid content"),
-                )
-                .expect("valid message"),
+                merry_llm::ModelInputItem::Message(
+                    merry_llm::ModelMessage::new(
+                        merry_llm::ModelMessageRole::User,
+                        merry_llm::ModelContent::text("Weather in Shanghai?")
+                            .expect("valid content"),
+                    )
+                    .expect("valid message"),
+                ),
+                merry_llm::ModelInputItem::ToolCall(continuation.call().clone()),
+                merry_llm::ModelInputItem::ToolResult(continuation.result().clone()),
             ],
             Vec::new(),
-            vec![continuation_with_result_content(
-                ModelToolResultContent::json(r#"{"temperature_c":22}"#)
-                    .expect("valid JSON result content"),
-            )],
             merry_llm::GenerationConfig::default(),
+            0,
         )
         .expect("valid request");
 

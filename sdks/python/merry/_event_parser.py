@@ -216,7 +216,6 @@ def _parse_payload(
                 _required_string(data, "agent_id"),
                 _required_string(data, "task_id"),
                 _required_string(data, "summary"),
-                _required_strings(data["output_paths"], "output paths"),
                 _required_strings(data["changed_paths"], "changed paths"),
                 _source(data),
                 usage=usage,

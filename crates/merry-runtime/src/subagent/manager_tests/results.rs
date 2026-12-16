@@ -41,19 +41,6 @@ async fn manager_wait_returns_compact_statuses() {
         SubagentStatusLabel::Completed | SubagentStatusLabel::Failed | SubagentStatusLabel::Running
     ));
     assert!(wait.agents[0].summary.len() < 256);
-    assert!(wait.agents[0].output_paths.len() <= 1);
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn completed_child_has_no_output_paths_until_artifact_handoff_exists() {
-    let manager = default_manager();
-    let (_, status) = spawn_and_wait_one(
-        &manager,
-        SubagentTaskSpec::new("Complete without artifact.", Some(1)).expect("valid"),
-    )
-    .await;
-    assert_eq!(status.status, SubagentStatusLabel::Completed);
-    assert!(status.output_paths.is_empty());
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -89,7 +76,6 @@ async fn completed_child_reports_explicit_result_and_changed_paths() {
         Some("Patched subagent-output.txt to status: done.")
     );
     assert_eq!(status.changed_paths, vec!["subagent-output.txt".to_owned()]);
-    assert!(status.output_paths.is_empty());
 }
 
 #[tokio::test(flavor = "current_thread")]

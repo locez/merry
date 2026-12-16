@@ -17,7 +17,6 @@ async fn legacy_0_1_x_journal_record_with_worktree_hydrates_fail_closed() {
         "status": "completed",
         "summary": "Finished legacy run",
         "conclusion": "Done",
-        "output_paths": ["out.md"],
         "changed_paths": ["src/lib.rs"],
         "turns_used": 3,
         "tool_calls": 2,
@@ -91,7 +90,6 @@ async fn persisted_subagent_record_round_trips_all_contract_fields_and_reports_l
         SubagentStatusLabel::Completed,
         "Audited",
     );
-    managed.output_paths = vec!["report.md".to_owned()];
     managed.changed_paths = vec!["crates/merry-core/src/lib.rs".to_owned()];
     managed.completion_notification_acknowledged = true;
     managed.turns_used = 4;

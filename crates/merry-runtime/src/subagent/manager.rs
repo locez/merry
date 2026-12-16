@@ -135,7 +135,6 @@ pub(super) struct ManagedSubagent {
     pub(super) status: SubagentStatusLabel,
     pub(super) summary: String,
     pub(super) result: Option<SubagentResultView>,
-    pub(super) output_paths: Vec<String>,
     pub(super) changed_paths: Vec<String>,
     pub(super) diagnostics: Option<ErrorInfo>,
     pub(super) cancellation_token: CancellationToken,

@@ -245,7 +245,6 @@ class SubagentCompletedPayload(SourcedEventPayload):
     agent_id: str
     task_id: str
     summary: str
-    output_paths: tuple[str, ...]
     changed_paths: tuple[str, ...]
     source: EventSource
     usage: ModelUsage | None = None
@@ -259,7 +258,6 @@ class SubagentCompletedPayload(SourcedEventPayload):
             "summary",
             _sanitize_bounded_text("subagent summary", self.summary, 4096),
         )
-        _validate_strings("subagent output paths", self.output_paths, 4096)
         _validate_strings("subagent changed paths", self.changed_paths, 4096)
         if self.usage is not None and not isinstance(self.usage, ModelUsage):
             raise TypeError("subagent usage must be ModelUsage or None")

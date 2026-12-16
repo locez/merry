@@ -185,43 +185,53 @@ fn model_request_accepts_grouped_tool_calls_and_results() {
 }
 
 #[test]
-fn model_request_constructors_preserve_compatibility_and_continuations() {
+fn model_request_constructors_preserve_continuations_and_canonical_decoding() {
     let request = test_request();
     assert!(request.continuations().is_empty());
 
     let continuation = test_tool_continuation();
-    let request_with_continuations = ModelRequest::new_with_continuations(
+    let request_with_continuations = ModelRequest::new_with_input_and_stable_prefix(
         ModelName::new("vendor/model-family:2025-04-14").expect("valid model name"),
-        vec![user_message("Continue after checking the weather.")],
+        vec![
+            ModelInputItem::Message(user_message("Continue after checking the weather.")),
+            ModelInputItem::ToolCall(continuation.call().clone()),
+            ModelInputItem::ToolResult(continuation.result().clone()),
+        ],
         vec![weather_tool()],
-        vec![continuation.clone()],
         GenerationConfig::new(Some(128), false).expect("valid generation config"),
+        0,
     )
     .expect("valid request with continuations");
     assert_eq!(request_with_continuations.continuations(), &[continuation]);
 
     let decoded_without_continuations = serde_json::from_value::<ModelRequest>(json!({
         "model": "vendor/model-family:2025-04-14",
-        "messages": [{
-            "role": "user",
-            "content": { "type": "text", "text": "What is the weather in Shanghai?" }
+        "input": [{
+            "kind": "message",
+            "item": {
+                "role": "user",
+                "content": { "type": "text", "text": "What is the weather in Shanghai?" }
+            }
         }],
         "tools": [],
-        "generation": { "max_output_tokens": 128, "allow_parallel_tool_calls": false }
+        "generation": { "max_output_tokens": 128, "parallel_tool_calls": "disabled" }
     }))
-    .expect("old request JSON without continuations should deserialize");
+    .expect("canonical request JSON without continuations should deserialize");
     assert!(decoded_without_continuations.continuations().is_empty());
 
     let decoded_with_reasoning = serde_json::from_value::<ModelRequest>(json!({
         "model": "vendor/model-family:2025-04-14",
-        "messages": [{
-            "role": "user",
-            "content": { "type": "text", "text": "Think carefully." }
+        "input": [{
+            "kind": "message",
+            "item": {
+                "role": "user",
+                "content": { "type": "text", "text": "Think carefully." }
+            }
         }],
         "tools": [],
         "generation": {
             "max_output_tokens": 128,
-            "allow_parallel_tool_calls": false,
+            "parallel_tool_calls": "disabled",
             "reasoning_effort": "high"
         }
     }))

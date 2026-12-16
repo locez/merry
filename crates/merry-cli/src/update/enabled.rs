@@ -66,7 +66,7 @@ pub(super) enum UpdateError {
         source: io::Error,
     },
 
-    #[error("invalid version `{raw}` (expected semantic version such as `0.1.5` or `v0.1.5`)")]
+    #[error("invalid version `{raw}` (expected semantic version such as `0.2.0` or `v0.2.0`)")]
     InvalidVersion { raw: String },
 
     #[error("blocked disallowed release URL {url}: {reason}")]

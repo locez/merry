@@ -246,7 +246,7 @@ pub fn provider_config_error_info(message: &str) -> MerryErrorInfo {
 
 /// Diagnostic for workspace profile configuration errors.
 #[must_use]
-pub fn profile_error_info(message: &str) -> MerryErrorInfo {
+fn profile_error_info(message: &str) -> MerryErrorInfo {
     build_error_info(
         "profile.config",
         MerryErrorDomain::Config,
@@ -342,7 +342,7 @@ pub fn build_error_info(
 
 /// Strips control characters and truncates a diagnostic message to a safe bound.
 #[must_use]
-pub fn bounded_message(message: &str) -> String {
+fn bounded_message(message: &str) -> String {
     let mut bounded = String::new();
     for character in message.chars() {
         if character.is_control() {

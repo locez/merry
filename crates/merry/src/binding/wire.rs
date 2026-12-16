@@ -3,11 +3,11 @@
 
 mod providers;
 
+pub(crate) use providers::build_compaction_policy;
 pub use providers::{
     BindingProviderBuildError, build_anthropic_provider, build_chatgpt_plan_provider,
-    build_compaction_policy, build_openai_compatible_provider, parse_compaction_config,
-    parse_compaction_policy, parse_interactive_settings_update, parse_provider_extra_body_json,
-    parse_provider_headers_json,
+    build_openai_compatible_provider, parse_compaction_config, parse_compaction_policy,
+    parse_interactive_settings_update, parse_provider_extra_body_json, parse_provider_headers_json,
 };
 
 use crate::{
@@ -111,9 +111,6 @@ enum NativeBlockedReason {
     MaxModelTurnsReached {
         max_model_turns: usize,
     },
-    MultiplePendingToolCalls {
-        pending_count: usize,
-    },
     StepCompletedWithPendingToolCall {
         pending_count: usize,
     },
@@ -198,11 +195,6 @@ fn blocked_reason_to_wire(
         AgentLoopBlockedReason::MaxModelTurnsReached { max_model_turns } => {
             Ok(NativeBlockedReason::MaxModelTurnsReached {
                 max_model_turns: *max_model_turns,
-            })
-        }
-        AgentLoopBlockedReason::MultiplePendingToolCalls { pending_count } => {
-            Ok(NativeBlockedReason::MultiplePendingToolCalls {
-                pending_count: *pending_count,
             })
         }
         AgentLoopBlockedReason::StepCompletedWithPendingToolCall { pending_count } => {

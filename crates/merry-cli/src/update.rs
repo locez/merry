@@ -36,7 +36,7 @@ pub(crate) struct Args {
     #[arg(
         long,
         value_name = "VERSION",
-        help = "Install a specific release version (e.g. 0.1.5 or v0.1.5)"
+        help = "Install a specific release version (e.g. 0.2.0 or v0.2.0)"
     )]
     pub(crate) version: Option<String>,
 

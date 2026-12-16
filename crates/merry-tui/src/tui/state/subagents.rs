@@ -13,7 +13,6 @@ pub(crate) struct SubagentUpdate {
     pub(crate) phase: SubagentPhase,
     pub(crate) summary: String,
     pub(crate) changed_paths: Option<Vec<String>>,
-    pub(crate) output_paths: Option<Vec<String>>,
     pub(crate) diagnostic: Option<String>,
 }
 
@@ -76,9 +75,6 @@ impl TuiState {
                 if let Some(paths) = update.changed_paths {
                     entry.changed_paths = paths;
                 }
-                if let Some(paths) = update.output_paths {
-                    entry.output_paths = paths;
-                }
                 if let Some(diag) = update.diagnostic {
                     entry.diagnostic = Some(diag);
                 }
@@ -105,9 +101,6 @@ impl TuiState {
         entry.timeline_index = Some(timeline_index);
         if let Some(paths) = update.changed_paths {
             entry.changed_paths = paths;
-        }
-        if let Some(paths) = update.output_paths {
-            entry.output_paths = paths;
         }
         if let Some(diag) = update.diagnostic {
             entry.diagnostic = Some(diag);

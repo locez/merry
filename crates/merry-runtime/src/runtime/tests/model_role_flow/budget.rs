@@ -5,28 +5,32 @@ use crate::{
     },
 };
 use merry_llm::{
-    GenerationConfig, ModelCapabilities, ModelContent, ModelMessage, ModelMessageRole, ModelRequest,
+    GenerationConfig, ModelCapabilities, ModelContent, ModelInputItem, ModelMessage,
+    ModelMessageRole, ModelRequest,
 };
 
 #[test]
 fn request_context_budget_uses_the_dynamic_body_estimate() {
     let capabilities = ModelCapabilities::new(true, true, false, true, Some(100_000), Some(10_000))
         .expect("valid capabilities");
-    let request = ModelRequest::new_with_continuations_and_stable_prefix(
+    let request = ModelRequest::new_with_input_and_stable_prefix(
         named_model("fake/budget-test"),
         vec![
-            ModelMessage::new(
-                ModelMessageRole::System,
-                ModelContent::text("Base instructions.").expect("valid content"),
-            )
-            .expect("valid message"),
-            ModelMessage::new(
-                ModelMessageRole::User,
-                ModelContent::text(&"a".repeat(320_000)).expect("valid content"),
-            )
-            .expect("valid message"),
+            ModelInputItem::Message(
+                ModelMessage::new(
+                    ModelMessageRole::System,
+                    ModelContent::text("Base instructions.").expect("valid content"),
+                )
+                .expect("valid message"),
+            ),
+            ModelInputItem::Message(
+                ModelMessage::new(
+                    ModelMessageRole::User,
+                    ModelContent::text(&"a".repeat(320_000)).expect("valid content"),
+                )
+                .expect("valid message"),
+            ),
         ],
-        Vec::new(),
         Vec::new(),
         GenerationConfig::new(Some(10_000), false).expect("valid generation"),
         1,
@@ -59,21 +63,24 @@ fn calibrated_budget_counts_fixed_input_and_body_without_scaling_output_reserve(
     let capabilities = ModelCapabilities::new(true, true, false, true, Some(100_000), Some(10_000))
         .expect("capabilities");
     let provider = merry_core::ProviderName::new("calibrated-provider").expect("provider");
-    let request = ModelRequest::new_with_continuations_and_stable_prefix(
+    let request = ModelRequest::new_with_input_and_stable_prefix(
         named_model("calibrated-model"),
         vec![
-            ModelMessage::new(
-                ModelMessageRole::System,
-                ModelContent::text(&"rules ".repeat(8_000)).expect("text"),
-            )
-            .expect("message"),
-            ModelMessage::new(
-                ModelMessageRole::User,
-                ModelContent::text(&"body ".repeat(40_000)).expect("text"),
-            )
-            .expect("message"),
+            ModelInputItem::Message(
+                ModelMessage::new(
+                    ModelMessageRole::System,
+                    ModelContent::text(&"rules ".repeat(8_000)).expect("text"),
+                )
+                .expect("message"),
+            ),
+            ModelInputItem::Message(
+                ModelMessage::new(
+                    ModelMessageRole::User,
+                    ModelContent::text(&"body ".repeat(40_000)).expect("text"),
+                )
+                .expect("message"),
+            ),
         ],
-        Vec::new(),
         Vec::new(),
         GenerationConfig::default(),
         1,
@@ -135,7 +142,7 @@ fn calibrated_budget_counts_fixed_input_and_body_without_scaling_output_reserve(
 
 #[test]
 fn request_context_budget_derives_default_output_reserve_from_window() {
-    let request = ModelRequest::new_with_continuations_and_stable_prefix(
+    let request = ModelRequest::new(
         named_model("fake/default-output-reserve"),
         vec![
             ModelMessage::new(
@@ -145,9 +152,7 @@ fn request_context_budget_derives_default_output_reserve_from_window() {
             .expect("valid message"),
         ],
         Vec::new(),
-        Vec::new(),
         GenerationConfig::default(),
-        0,
     )
     .expect("valid request");
 
@@ -176,7 +181,7 @@ fn request_context_budget_derives_default_output_reserve_from_window() {
 fn request_context_budget_uses_codex_style_fallback_for_unknown_models() {
     let capabilities =
         ModelCapabilities::new(true, true, false, true, None, None).expect("valid capabilities");
-    let request = ModelRequest::new_with_continuations_and_stable_prefix(
+    let request = ModelRequest::new(
         named_model("unknown/model"),
         vec![
             ModelMessage::new(
@@ -186,9 +191,7 @@ fn request_context_budget_uses_codex_style_fallback_for_unknown_models() {
             .expect("valid message"),
         ],
         Vec::new(),
-        Vec::new(),
         GenerationConfig::default(),
-        0,
     )
     .expect("valid request");
 
@@ -204,7 +207,7 @@ fn request_context_budget_uses_codex_style_fallback_for_unknown_models() {
 fn request_context_budget_prefers_an_explicit_window_override() {
     let capabilities = ModelCapabilities::new(true, true, false, true, Some(64_000), None)
         .expect("valid capabilities");
-    let request = ModelRequest::new_with_continuations_and_stable_prefix(
+    let request = ModelRequest::new(
         named_model("configured/model"),
         vec![
             ModelMessage::new(
@@ -214,9 +217,7 @@ fn request_context_budget_prefers_an_explicit_window_override() {
             .expect("valid message"),
         ],
         Vec::new(),
-        Vec::new(),
         GenerationConfig::default(),
-        0,
     )
     .expect("valid request");
 

@@ -340,7 +340,6 @@ fn slim_projection_and_completion_notification_omit_noisy_fields_and_preserve_si
             conclusion: "Fixed parser bug in lib.rs.".to_owned(),
             structured_output: None,
         }),
-        output_paths: vec!["legacy/out.md".to_owned()],
         changed_paths: vec!["src/lib.rs".to_owned()],
         diagnostics: Some(ErrorInfo::new("ignored_on_completed", "should not leak").expect("v")),
         turns_used: 7,
@@ -357,7 +356,6 @@ fn slim_projection_and_completion_notification_omit_noisy_fields_and_preserve_si
         status: SubagentStatusLabel::Blocked,
         summary: "child blocked".to_owned(),
         result: None,
-        output_paths: Vec::new(),
         changed_paths: Vec::new(),
         diagnostics: Some(
             ErrorInfo::new(
@@ -408,7 +406,6 @@ fn slim_projection_and_completion_notification_omit_noisy_fields_and_preserve_si
         "raw_output_bytes=",
         "tokens_in=",
         "summary: child completed",
-        "output_paths",
         "task_id",
         "extra_model_turns",
         "ignored_on_completed",

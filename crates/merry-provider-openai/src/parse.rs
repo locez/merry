@@ -1,11 +1,13 @@
 //! Response and streaming event parsing into Merry-owned model types.
 
+#[cfg(test)]
+use crate::wire::{ResponsesOutputContent, ResponsesOutputItem};
 use crate::{
     OpenAiProviderError,
     siwc_error::{format_stream_error_message, openai_error_kind_from_metadata},
     wire::{
-        ResponsesIncompleteDetails, ResponsesOutputContent, ResponsesOutputItem, ResponsesResponse,
-        ResponsesStreamEvent, ResponsesStreamOutputItem, ResponsesUsage,
+        ResponsesIncompleteDetails, ResponsesResponse, ResponsesStreamEvent,
+        ResponsesStreamOutputItem, ResponsesUsage,
     },
 };
 use merry_core::ToolName;
@@ -30,13 +32,14 @@ fn reasoning_delta_event(delta: String) -> Vec<ModelEvent> {
     }
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn parse_responses_response(
     fixture: &str,
 ) -> Result<ModelResponse, merry_llm::ModelError> {
     parse_responses_response_inner(fixture).map_err(Into::into)
 }
 
+#[cfg(test)]
 fn parse_responses_response_inner(body: &str) -> Result<ModelResponse, OpenAiProviderError> {
     let response: ResponsesResponse = serde_json::from_str(body).map_err(|error| {
         OpenAiProviderError::protocol(format!("failed to parse Responses response: {error}"))
@@ -45,13 +48,14 @@ fn parse_responses_response_inner(body: &str) -> Result<ModelResponse, OpenAiPro
     parse_response(response)
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn parse_responses_stream_events(
     jsonl: &str,
 ) -> Result<Vec<ModelEvent>, merry_llm::ModelError> {
     parse_responses_stream_events_inner(jsonl).map_err(Into::into)
 }
 
+#[cfg(test)]
 fn parse_responses_stream_events_inner(
     jsonl: &str,
 ) -> Result<Vec<ModelEvent>, OpenAiProviderError> {
@@ -92,6 +96,7 @@ impl ResponsesStreamParser {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn parse_sse_line(
         &mut self,
         raw_line: &str,
@@ -472,6 +477,7 @@ fn compact_stream_line(line: &str) -> String {
     format!("{compact:?}")
 }
 
+#[cfg(test)]
 fn parse_response(response: ResponsesResponse) -> Result<ModelResponse, OpenAiProviderError> {
     let mut outputs = Vec::new();
     for item in response.output {

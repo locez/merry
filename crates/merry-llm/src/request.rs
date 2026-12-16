@@ -122,105 +122,8 @@ impl ModelRequest {
         tools: Vec<ToolSpec>,
         generation: GenerationConfig,
     ) -> Result<Self, ModelError> {
-        Self::new_with_continuations(model, messages, tools, Vec::new(), generation)
-    }
-
-    /// Creates a validated compiled model request snapshot with ordered tool continuations.
-    pub fn new_with_continuations(
-        model: ModelName,
-        messages: Vec<ModelMessage>,
-        tools: Vec<ToolSpec>,
-        continuations: Vec<ModelToolContinuation>,
-        generation: GenerationConfig,
-    ) -> Result<Self, ModelError> {
-        Self::new_with_continuations_and_stable_prefix(
-            model,
-            messages,
-            tools,
-            continuations,
-            generation,
-            0,
-        )
-    }
-
-    /// Creates a validated compiled model request snapshot with a response format contract.
-    pub fn new_with_response_format(
-        model: ModelName,
-        messages: Vec<ModelMessage>,
-        tools: Vec<ToolSpec>,
-        generation: GenerationConfig,
-        response_format: Option<ModelResponseFormat>,
-    ) -> Result<Self, ModelError> {
-        Self::new_with_continuations_and_stable_prefix_and_response_format(
-            model,
-            messages,
-            tools,
-            Vec::new(),
-            generation,
-            0,
-            response_format,
-        )
-    }
-
-    /// Creates a validated compiled model request snapshot with an explicit
-    /// stable prefix boundary.
-    ///
-    /// The stable prefix is the runtime-owned provider-neutral request prefix:
-    /// base/system instructions plus the model-visible tool profile. Dynamic
-    /// context, user input, and tool continuations are intentionally hashed
-    /// separately so callers can tell whether a request changed the cacheable
-    /// prefix or only late context.
-    pub fn new_with_continuations_and_stable_prefix(
-        model: ModelName,
-        messages: Vec<ModelMessage>,
-        tools: Vec<ToolSpec>,
-        continuations: Vec<ModelToolContinuation>,
-        generation: GenerationConfig,
-        stable_prefix_message_count: usize,
-    ) -> Result<Self, ModelError> {
-        Self::new_with_continuations_and_stable_prefix_and_response_format(
-            model,
-            messages,
-            tools,
-            continuations,
-            generation,
-            stable_prefix_message_count,
-            None,
-        )
-    }
-
-    /// Creates a validated compiled model request snapshot with an explicit
-    /// stable prefix boundary and response format contract.
-    pub fn new_with_continuations_and_stable_prefix_and_response_format(
-        model: ModelName,
-        messages: Vec<ModelMessage>,
-        tools: Vec<ToolSpec>,
-        continuations: Vec<ModelToolContinuation>,
-        generation: GenerationConfig,
-        stable_prefix_message_count: usize,
-        response_format: Option<ModelResponseFormat>,
-    ) -> Result<Self, ModelError> {
-        if messages.is_empty() {
-            return Err(ModelError::invalid_request(
-                "ModelRequest messages must not be empty",
-            ));
-        }
-
-        if stable_prefix_message_count > messages.len() {
-            return Err(ModelError::invalid_request(
-                "ModelRequest stable prefix message count must not exceed messages length",
-            ));
-        }
-
-        let input = input_from_messages_and_continuations(&messages, &continuations);
-        Self::new_with_input_and_stable_prefix_and_response_format(
-            model,
-            input,
-            tools,
-            generation,
-            stable_prefix_message_count,
-            response_format,
-        )
+        let input = messages.into_iter().map(ModelInputItem::Message).collect();
+        Self::new_with_input_and_stable_prefix(model, input, tools, generation, 0)
     }
 
     /// Creates a validated compiled model request snapshot from ordered input items.
@@ -468,32 +371,23 @@ impl ModelRequest {
     pub fn dynamic_context_hash(&self) -> &RequestContentHash {
         &self.dynamic_context_hash
     }
-
-    /// Stable hash of dynamic ordered input outside the cacheable prefix.
-    #[must_use]
-    pub fn dynamic_input_hash(&self) -> &RequestContentHash {
-        &self.dynamic_context_hash
-    }
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ModelRequestWire {
     model: ModelName,
-    #[serde(default)]
-    input: Option<Vec<ModelInputItem>>,
+    input: Vec<ModelInputItem>,
     #[serde(default)]
     messages: Option<Vec<ModelMessage>>,
     tools: Vec<ToolSpec>,
     #[serde(default)]
-    continuations: Vec<ModelToolContinuation>,
+    continuations: Option<Vec<ModelToolContinuation>>,
     #[serde(default)]
     response_format: Option<ModelResponseFormat>,
     generation: GenerationConfig,
     #[serde(default)]
     stable_prefix_message_count: usize,
-    #[serde(default)]
-    stable_prefix_item_count: Option<usize>,
     #[serde(default)]
     leading_system_item_count: Option<usize>,
     #[serde(default)]
@@ -512,36 +406,31 @@ impl<'de> Deserialize<'de> for ModelRequest {
         D: Deserializer<'de>,
     {
         let wire = ModelRequestWire::deserialize(deserializer)?;
-        let stable_prefix_item_count = wire
-            .stable_prefix_item_count
-            .unwrap_or(wire.stable_prefix_message_count);
-        let input = if let Some(input) = wire.input {
-            input
-        } else {
-            let messages = wire
-                .messages
-                .ok_or_else(|| de::Error::missing_field("messages"))?;
-            if messages.is_empty() {
-                return Err(de::Error::custom("ModelRequest messages must not be empty"));
-            }
-            if stable_prefix_item_count > messages.len() {
-                return Err(de::Error::custom(
-                    "ModelRequest stable prefix message count must not exceed messages length",
-                ));
-            }
-            input_from_messages_and_continuations(&messages, &wire.continuations)
-        };
         let request = Self::build_from_input(
             wire.model,
-            input,
+            wire.input,
             wire.tools,
             wire.generation,
-            stable_prefix_item_count,
+            wire.stable_prefix_message_count,
             Some((wire.leading_system_item_count, wire.turn_volatile_start)),
             wire.response_format,
         )
         .map_err(de::Error::custom)?;
 
+        if let Some(expected_messages) = wire.messages
+            && expected_messages != request.messages
+        {
+            return Err(de::Error::custom(
+                "ModelRequest messages did not match input",
+            ));
+        }
+        if let Some(expected_continuations) = wire.continuations
+            && expected_continuations != request.continuations
+        {
+            return Err(de::Error::custom(
+                "ModelRequest continuations did not match input",
+            ));
+        }
         if let Some(expected_hash) = wire.tool_profile_hash
             && expected_hash != request.tool_profile_hash
         {
@@ -623,19 +512,6 @@ fn validate_segment_boundaries(
         ));
     }
     Ok(())
-}
-
-fn input_from_messages_and_continuations(
-    messages: &[ModelMessage],
-    continuations: &[ModelToolContinuation],
-) -> Vec<ModelInputItem> {
-    let mut input = Vec::with_capacity(messages.len() + continuations.len().saturating_mul(2));
-    input.extend(messages.iter().cloned().map(ModelInputItem::Message));
-    for continuation in continuations {
-        input.push(ModelInputItem::ToolCall(continuation.call().clone()));
-        input.push(ModelInputItem::ToolResult(continuation.result().clone()));
-    }
-    input
 }
 
 fn messages_from_input(input: &[ModelInputItem]) -> Vec<ModelMessage> {

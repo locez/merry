@@ -206,7 +206,6 @@ fn subagent_terminal_events_do_not_embed_large_payloads() {
             agent_id: SubagentId::new("agent-1").expect("valid subagent id"),
             task_id: SubagentTaskId::new("task-1").expect("valid subagent task id"),
             summary: "Updated protocol tests and core event vocabulary.".to_owned(),
-            output_paths: vec!["artifacts/subagents/task-1/report.md".to_owned()],
             changed_paths: vec!["crates/merry-core/src/event.rs".to_owned()],
             usage: None,
         },
@@ -222,7 +221,6 @@ fn subagent_terminal_events_do_not_embed_large_payloads() {
                 "agent_id": "agent-1",
                 "task_id": "task-1",
                 "summary": "Updated protocol tests and core event vocabulary.",
-                "output_paths": ["artifacts/subagents/task-1/report.md"],
                 "changed_paths": ["crates/merry-core/src/event.rs"]
             }
         })

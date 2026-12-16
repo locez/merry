@@ -70,8 +70,6 @@ pub(crate) struct PersistedSubagentRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) structured_output: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) output_paths: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) changed_paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) diagnostic: Option<ErrorInfo>,
@@ -149,7 +147,6 @@ impl PersistedSubagentRecord {
             summary: view.summary,
             conclusion,
             structured_output,
-            output_paths: view.output_paths,
             changed_paths: view.changed_paths,
             diagnostic: view.diagnostics,
             turns_used: view.turns_used,
@@ -347,7 +344,6 @@ pub(crate) async fn emit_terminal_journal_event(
             agent_id: view.agent_id.clone(),
             task_id: view.task_id.clone(),
             summary: view.summary.clone(),
-            output_paths: view.output_paths.clone(),
             changed_paths: view.changed_paths.clone(),
             usage: view.usage,
         },
@@ -607,7 +603,6 @@ impl SubagentManager {
             );
             managed.summary = summary;
             managed.result = result;
-            managed.output_paths = record.output_paths;
             managed.changed_paths = record.changed_paths;
             managed.diagnostics = diagnostics;
             managed.completion_notification_acknowledged = true;

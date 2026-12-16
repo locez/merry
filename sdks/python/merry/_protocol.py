@@ -361,7 +361,6 @@ def _parse_diagnostic(status: JsonObject) -> EventDiagnostic | None:
 
 _BLOCKED_REASON_FIELDS: dict[str, frozenset[str]] = {
     "max_model_turns_reached": frozenset({"kind", "max_model_turns"}),
-    "multiple_pending_tool_calls": frozenset({"kind", "pending_count"}),
     "step_completed_with_pending_tool_call": frozenset({"kind", "pending_count"}),
     "step_ended_without_terminal_event": frozenset({"kind"}),
     "final_output_tool_not_called": frozenset({"kind"}),
