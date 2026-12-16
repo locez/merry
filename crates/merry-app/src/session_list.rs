@@ -1,3 +1,4 @@
+use crate::cli_error::{CliError, unexpected};
 use merry::events::SessionId;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -292,6 +293,39 @@ impl TuiSessionStore {
             .into_iter()
             .filter(|metadata| metadata.workspace_root == workspace_root)
             .collect())
+    }
+
+    /// Reads `meta.json` for `session_id` on Tokio's blocking pool.
+    pub async fn read_metadata_async(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<TuiSessionMetadata>, CliError> {
+        let store = self.clone();
+        let session_id = session_id.clone();
+        tokio::task::spawn_blocking(move || store.read_metadata(&session_id))
+            .await
+            .map_err(unexpected)?
+            .map_err(unexpected)
+    }
+
+    /// Atomically writes `meta.json` on Tokio's blocking pool and refreshes the
+    /// session search index labels for its topic.
+    pub async fn write_metadata_and_index_async(
+        &self,
+        metadata: &TuiSessionMetadata,
+    ) -> Result<(), CliError> {
+        let store = self.clone();
+        let recorded = metadata.clone();
+        let session_id = metadata.session_id.clone();
+        let topic = metadata.topic.clone();
+        tokio::task::spawn_blocking(move || store.write_metadata(&recorded))
+            .await
+            .map_err(unexpected)?
+            .map_err(unexpected)?;
+        self.session_state_store()
+            .update_session_search_labels(&session_id, topic.as_deref())
+            .await;
+        Ok(())
     }
 }
 

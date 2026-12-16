@@ -7,13 +7,13 @@ use crate::{
     tui::{
         clipboard::write_system_clipboard,
         controller::{
-            ArchiveSegmentCompletion, ClipboardImageCompletion, CommandOutputCompletion,
-            CompactionCompletion, ControllerEffect, ControllerExit, OpenUrlCompletion,
-            ProviderController, SessionPickerAsyncEvent,
+            ControllerCompletion, ControllerEffect, ControllerExit, SessionPickerAsyncEvent,
         },
+        controller_provider::{ProviderController, ProviderDispatchEnv, ProviderDispatchTarget},
         input_history_store::InputHistoryStore,
         links::{open_external_url, validate_external_url},
         preferences::{TuiPreferences, TuiPreferencesStore},
+        provider_overlay::ProviderOverlayAction,
         runtime::{ApplyPreferencesOutcome, TuiRuntimeSession},
         state::{TimelineItem, TuiState},
     },
@@ -31,14 +31,8 @@ pub(super) struct ControllerServices<'a> {
     pub(super) preferences_store: &'a TuiPreferencesStore,
     pub(super) input_history: InputHistoryController<'a>,
     pub(super) providers: ProviderController<'a>,
-    pub(super) clipboard_image_tx: &'a mpsc::Sender<ClipboardImageCompletion>,
-    pub(super) command_output_tx: &'a mpsc::Sender<CommandOutputCompletion>,
-    pub(super) archive_segment_tx: &'a mpsc::Sender<ArchiveSegmentCompletion>,
-    pub(super) compaction_tx: &'a mpsc::Sender<CompactionCompletion>,
-    pub(super) open_url_tx: &'a mpsc::Sender<OpenUrlCompletion>,
+    pub(super) completion_tx: &'a mpsc::Sender<ControllerCompletion>,
     pub(super) model_cards_sync: Option<&'a merry_app::model_cards::ModelCardsSyncService>,
-    pub(super) model_cards_refresh_tx:
-        &'a mpsc::Sender<crate::tui::controller_provider::model_cards::ModelCardsRefreshCompletion>,
     pub(super) session_picker_tx: &'a mpsc::Sender<SessionPickerAsyncEvent>,
     pub(super) session_picker_search_generation: &'a mut u64,
     pub(super) allow_cross_workspace_resume: bool,
@@ -62,13 +56,8 @@ pub(super) async fn dispatch_effect(
         preferences_store,
         input_history,
         providers,
-        clipboard_image_tx,
-        command_output_tx,
-        archive_segment_tx,
-        compaction_tx,
-        open_url_tx,
+        completion_tx,
         model_cards_sync,
-        model_cards_refresh_tx,
         session_picker_tx,
         session_picker_search_generation,
         allow_cross_workspace_resume,
@@ -78,59 +67,67 @@ pub(super) async fn dispatch_effect(
         background_tasks,
         subagent_live_stream,
     } = services;
-    if crate::tui::plan_controller::dispatch_effect(&effect, session, state).await {
-        return Ok(None);
-    }
-    if crate::tui::controller_provider::is_provider_effect(&effect) {
-        if matches!(effect, ControllerEffect::RefreshModels(_)) {
-            crate::tui::controller_provider::model_cards::start_conditional_model_cards_refresh(
-                model_cards_sync.cloned(),
-                background_tasks,
-            );
-        }
-        let should_quit = crate::tui::controller_provider::dispatch_provider_effect(
-            effect,
-            session,
-            state,
-            preferences_store,
-            providers,
-            background_tasks,
-        )
-        .await?;
-        return Ok(should_quit.then_some(ControllerExit::Quit));
-    }
     match effect {
         ControllerEffect::None => Ok(None),
+        ControllerEffect::Plan(plan_effect) => {
+            crate::tui::plan_controller::dispatch_effect(plan_effect, session, state).await;
+            Ok(None)
+        }
+        ControllerEffect::Provider(action) => {
+            if matches!(action, ProviderOverlayAction::RefreshModels(_)) {
+                crate::tui::controller_provider::model_cards::start_conditional_model_cards_refresh(
+                    model_cards_sync.cloned(),
+                    background_tasks,
+                );
+            }
+            crate::tui::controller_provider::dispatch_provider_action(
+                action,
+                ProviderDispatchTarget::Live(session),
+                state,
+                ProviderDispatchEnv {
+                    preferences_store,
+                    providers,
+                    terminal,
+                    background_tasks,
+                },
+            )
+            .await?;
+            Ok(None)
+        }
         ControllerEffect::RefreshModelCards => {
             crate::tui::controller_provider::model_cards::start_manual_model_cards_refresh(
                 model_cards_sync.cloned(),
-                model_cards_refresh_tx.clone(),
+                completion_tx.clone(),
                 background_tasks,
             );
             Ok(None)
         }
         ControllerEffect::LoadCommandOutput(call_id) => {
             let runtime = session.handle().clone();
-            let sender = command_output_tx.clone();
+            let sender = completion_tx.clone();
             let generation = state.command_details_generation();
             background_tasks.spawn(async move {
                 let result = crate::tui::command_details::load_output(&runtime, &call_id).await;
                 let _ = sender
-                    .send(CommandOutputCompletion::new(call_id, generation, result))
+                    .send(ControllerCompletion::CommandOutput {
+                        call_id,
+                        generation,
+                        result,
+                    })
                     .await;
             });
             Ok(None)
         }
         ControllerEffect::LoadArchiveSegment(segment) => {
             let runtime = session.handle().clone();
-            let sender = archive_segment_tx.clone();
+            let sender = completion_tx.clone();
             background_tasks.spawn(async move {
                 let result = runtime
                     .read_archived_segment_transcript(segment)
                     .await
                     .map_err(|error| error.to_string());
                 let _ = sender
-                    .send(ArchiveSegmentCompletion::new(segment, result))
+                    .send(ControllerCompletion::ArchiveSegment { segment, result })
                     .await;
             });
             Ok(None)
@@ -146,56 +143,6 @@ pub(super) async fn dispatch_effect(
             show_copy_feedback(state, feedback, failed);
             Ok(None)
         }
-        #[cfg(feature = "chatgpt-siwc")]
-        ControllerEffect::CopyChatGptAuthorizeUrl(url) => {
-            let system = write_system_clipboard(&url).await;
-            let terminal_result = terminal.copy_text(&url);
-            let notice = if system.is_ok() || terminal_result.is_ok() {
-                "✓ Authorization URL copied to clipboard".to_owned()
-            } else {
-                "✗ Copy failed: clipboard is unavailable".to_owned()
-            };
-            state.set_provider_form_notice(Some(notice));
-            Ok(None)
-        }
-        ControllerEffect::CopyProviderApiKey => {
-            let Some((original_alias, draft_api_key)) = state.provider_form_api_key_for_copy()
-            else {
-                return Ok(None);
-            };
-            let secret = if let Some(draft) = draft_api_key {
-                Ok(draft)
-            } else if let Some(alias) = original_alias {
-                match providers.management {
-                    Some(management) => crate::config::ProviderAlias::new(&alias)
-                        .map_err(|error| error.to_string())
-                        .and_then(|alias| {
-                            management
-                                .copy_retained_api_key(&alias)
-                                .map_err(|error| error.to_string())
-                        }),
-                    None => Err("Providers are managed by the host application".to_owned()),
-                }
-            } else {
-                Err("No API key to copy".to_owned())
-            };
-            match secret {
-                Ok(key) => {
-                    let system = write_system_clipboard(&key).await;
-                    let terminal_result = terminal.copy_text(&key);
-                    let notice = if system.is_ok() || terminal_result.is_ok() {
-                        "API key copied to clipboard".to_owned()
-                    } else {
-                        "Copy failed: clipboard is unavailable".to_owned()
-                    };
-                    state.set_provider_form_notice(Some(notice));
-                }
-                Err(message) => {
-                    state.set_provider_form_notice(Some(message));
-                }
-            }
-            Ok(None)
-        }
         ControllerEffect::CopyTextTooLarge => {
             show_copy_feedback(
                 state,
@@ -209,10 +156,12 @@ pub(super) async fn dispatch_effect(
                 state.show_clipboard_feedback(format!("Cannot open link: {error}"), true);
                 return Ok(None);
             }
-            let sender = open_url_tx.clone();
+            let sender = completion_tx.clone();
             background_tasks.spawn(async move {
                 let result = open_external_url(&url).await;
-                let _ = sender.send(OpenUrlCompletion::new(url, result)).await;
+                let _ = sender
+                    .send(ControllerCompletion::OpenUrl { url, result })
+                    .await;
             });
             Ok(None)
         }
@@ -292,7 +241,7 @@ pub(super) async fn dispatch_effect(
             Ok(None)
         }
         ControllerEffect::PasteImage => {
-            start_clipboard_image_read(clipboard_image_tx.clone(), background_tasks);
+            start_clipboard_image_read(completion_tx.clone(), background_tasks);
             Ok(None)
         }
         #[cfg(feature = "web")]
@@ -532,10 +481,10 @@ pub(super) async fn dispatch_effect(
         }
         ControllerEffect::CompactContext { focus } => {
             let control = session.control.clone();
-            let sender = compaction_tx.clone();
+            let sender = completion_tx.clone();
             background_tasks.spawn(async move {
                 let result = control.compact(focus, None).await;
-                let _ = sender.send(CompactionCompletion::new(result)).await;
+                let _ = sender.send(ControllerCompletion::Compaction(result)).await;
             });
             Ok(None)
         }
@@ -595,10 +544,6 @@ pub(super) async fn dispatch_effect(
             apply_provider_tier_effect(state, session, preferences_store, &alias, t, spec).await?;
             Ok(None)
         }
-        ControllerEffect::SetPlanMode { .. }
-        | ControllerEffect::ApprovePlan { .. }
-        | ControllerEffect::RequestPlanChanges { .. }
-        | ControllerEffect::AbandonPlan(_) => unreachable!("plan effect handled above"),
         ControllerEffect::NewSession => {
             close_session(session, state).await?;
             Ok(Some(ControllerExit::NewSession))
@@ -649,7 +594,6 @@ pub(super) async fn dispatch_effect(
             close_session(session, state).await?;
             Ok(Some(ControllerExit::Quit))
         }
-        _ => unreachable!("provider effect handled by the provider dispatcher"),
     }
 }
 
@@ -776,7 +720,7 @@ pub(crate) async fn apply_provider_tier_effect(
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub(super) fn start_clipboard_image_read(
-    sender: mpsc::Sender<ClipboardImageCompletion>,
+    sender: mpsc::Sender<ControllerCompletion>,
     background_tasks: &mut JoinSet<()>,
 ) {
     background_tasks.spawn(async move {
@@ -787,23 +731,23 @@ pub(super) fn start_clipboard_image_read(
         })
         .await
         .unwrap_or_else(|error| Err(format!("clipboard image task failed: {error}")));
-        let _ = sender.send(ClipboardImageCompletion { result }).await;
+        let _ = sender
+            .send(ControllerCompletion::ClipboardImage(result))
+            .await;
     });
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 pub(super) fn start_clipboard_image_read(
-    sender: mpsc::Sender<ClipboardImageCompletion>,
+    sender: mpsc::Sender<ControllerCompletion>,
     background_tasks: &mut JoinSet<()>,
 ) {
     background_tasks.spawn(async move {
         let _ = sender
-            .send(ClipboardImageCompletion {
-                result: Err(
-                    "clipboard image paste is currently supported only on Linux, macOS, and Windows"
-                        .to_owned(),
-                ),
-            })
+            .send(ControllerCompletion::ClipboardImage(Err(
+                "clipboard image paste is currently supported only on Linux, macOS, and Windows"
+                    .to_owned(),
+            )))
             .await;
     });
 }

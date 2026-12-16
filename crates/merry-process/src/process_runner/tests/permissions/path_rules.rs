@@ -80,7 +80,9 @@ fn permissioned_factory_preserves_trusted_path_rules() {
         .plan_for(request_process_intent(&request))
         .expect("trusted path launch");
 
-    let resolved_var_log = crate::resolve_host_path(std::path::Path::new("/var/log"));
+    let resolved_var_log = merry_core::host_paths::resolve_path_with_existing_ancestor(
+        std::path::Path::new("/var/log"),
+    );
     assert!(contains_path(
         launch.read_only(),
         resolved_var_log.to_str().expect("utf-8 path")
@@ -135,7 +137,9 @@ fn permissioned_factory_keeps_approved_paths_for_later_actions() {
     let after_once = base_runner
         .plan_for(request_process_intent(&later_request))
         .expect("later ordinary process plan after once should build");
-    let resolved_demo = crate::resolve_host_path(std::path::Path::new("/var/lib/merry-demo.txt"));
+    let resolved_demo = merry_core::host_paths::resolve_path_with_existing_ancestor(
+        std::path::Path::new("/var/lib/merry-demo.txt"),
+    );
     assert!(
         !contains_path(
             after_once.read_only(),
@@ -150,8 +154,11 @@ fn permissioned_factory_keeps_approved_paths_for_later_actions() {
         .plan_for(request_process_intent(&later_request))
         .expect("later ordinary process plan should build");
 
-    let resolved_tmp = crate::resolve_host_path(std::path::Path::new("/tmp"));
-    let resolved_var_tmp = crate::resolve_host_path(std::path::Path::new("/var/tmp"));
+    let resolved_tmp =
+        merry_core::host_paths::resolve_path_with_existing_ancestor(std::path::Path::new("/tmp"));
+    let resolved_var_tmp = merry_core::host_paths::resolve_path_with_existing_ancestor(
+        std::path::Path::new("/var/tmp"),
+    );
     assert!(contains_path(
         launch.read_only(),
         resolved_demo.to_str().expect("utf-8 path")
@@ -396,9 +403,10 @@ fn permissioned_factory_blocks_parent_bypasses_and_keeps_product_readonly_writes
             .request_capabilities_are_satisfied(&write_logs)
             .expect("subsequent write on ProductReadOnly must still require review")
     );
-    let resolved_state = crate::resolve_host_path(&state_dir);
+    let resolved_state = merry_core::host_paths::resolve_path_with_existing_ancestor(&state_dir);
     let resolved_state_str = resolved_state.to_str().expect("utf-8 state dir");
-    let resolved_logs = crate::resolve_host_path(&state_dir.join("logs"));
+    let resolved_logs =
+        merry_core::host_paths::resolve_path_with_existing_ancestor(&state_dir.join("logs"));
     let resolved_logs_str = resolved_logs.to_str().expect("utf-8 logs dir");
     let follow_up_launch = base_runner
         .plan_for(request_process_intent(&write_logs))
@@ -514,7 +522,7 @@ fn infer_missing_path_capabilities_handles_external_paths_and_filters_false_posi
     use std::path::Path;
 
     let temp = tempfile::tempdir_in(super::super::sandbox_execution::fixture_root()).unwrap();
-    let root = crate::resolve_host_path(temp.path());
+    let root = merry_core::host_paths::resolve_path_with_existing_ancestor(temp.path());
     let (ws, home) = (root.join("w"), root.join("h"));
     let (app, denied, priv_d) = (home.join(".c/a"), home.join(".deny"), home.join(".priv"));
     let (cfg, sib, deny_f, priv_f, cargo) = (
@@ -600,7 +608,7 @@ fn infer_missing_path_capabilities_handles_external_paths_and_filters_false_posi
 fn infer_missing_path_capabilities_uses_default_working_dir_for_relative_shell_paths() {
     let temp = tempfile::tempdir_in(super::super::sandbox_execution::fixture_root())
         .expect("fixture tempdir");
-    let root = crate::resolve_host_path(temp.path());
+    let root = merry_core::host_paths::resolve_path_with_existing_ancestor(temp.path());
     let (workspace, home) = (root.join("workspace"), root.join("home"));
     let foo_dir = workspace.join("crates/foo");
     let bar_dir = workspace.join("crates/bar");
@@ -658,7 +666,7 @@ fn infer_missing_path_capabilities_uses_default_working_dir_for_relative_shell_p
 fn read_only_workspace_rejects_workspace_git_and_ancestor_write_requests() {
     let temp = tempfile::tempdir_in(super::super::sandbox_execution::fixture_root())
         .expect("fixture tempdir");
-    let root = crate::resolve_host_path(temp.path());
+    let root = merry_core::host_paths::resolve_path_with_existing_ancestor(temp.path());
     let workspace = root.join("workspace");
     let git_dir = workspace.join(".git");
     let outside = root.join("outside");

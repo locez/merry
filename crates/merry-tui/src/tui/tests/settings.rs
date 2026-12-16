@@ -5,6 +5,7 @@ use crate::{
         keymap::Keymap,
         overlay::{Overlay, SettingItem},
         preferences::{CodeTheme, TuiPreferences, TuiSettingsDefaults},
+        provider_overlay::ProviderOverlayAction,
         render::{render_to_buffer_and_cursor, render_to_text},
         state::TuiState,
         tests::find_text_position,
@@ -149,7 +150,7 @@ fn settings_reasoning_picker_accepts_custom_provider_value_and_filters_presets()
 
     assert_eq!(
         effect,
-        ControllerEffect::ApplyProviderReasoning {
+        ControllerEffect::Provider(ProviderOverlayAction::SelectReasoning {
             alias: "compat".to_owned(),
             model: "gpt-5".to_owned(),
             reasoning_effort: Some(
@@ -157,7 +158,7 @@ fn settings_reasoning_picker_accepts_custom_provider_value_and_filters_presets()
                     .expect("custom effort should validate")
             ),
             target: ModelPickerTarget::SettingsReasoning(ReasoningBindingTarget::ActiveProvider),
-        }
+        })
     );
     assert!(state.restore_settings_after_picker());
     state.apply_reasoning_binding(
@@ -192,10 +193,15 @@ fn settings_reasoning_display_and_picker_follow_the_selected_provider() {
     let defaults = TuiSettingsDefaults {
         provider_aliases: vec!["compat".to_owned(), "alt".to_owned()],
         provider: Some("compat".to_owned()),
-        reasoning_efforts: BTreeMap::from([(
+        providers: BTreeMap::from([(
             "alt".to_owned(),
-            merry::providers::ReasoningEffort::new("max ultra")
-                .expect("custom effort should validate"),
+            merry_app::preferences::ProviderDefaults {
+                reasoning_effort: Some(
+                    merry::providers::ReasoningEffort::new("max ultra")
+                        .expect("custom effort should validate"),
+                ),
+                ..Default::default()
+            },
         )]),
         ..TuiSettingsDefaults::default()
     };
@@ -387,9 +393,12 @@ fn settings_context_window_displays_active_card_and_isolates_models() {
         model: Some("gpt-4o-mini".to_owned()),
         ..TuiSettingsDefaults::default()
     };
-    defaults.reasoning_efforts.insert(
+    defaults.providers.insert(
         "openai".to_owned(),
-        merry::providers::ReasoningEffort::new("high").unwrap(),
+        merry_app::preferences::ProviderDefaults {
+            reasoning_effort: Some(merry::providers::ReasoningEffort::new("high").unwrap()),
+            ..Default::default()
+        },
     );
     non_thinking_state.configure_preferences(TuiPreferences::default(), defaults);
     non_thinking_state.set_active_model_card(Some(ResolvedModelCard {
@@ -523,10 +532,10 @@ fn settings_active_model_opens_searchable_editable_picker_and_context_window_own
             KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
             &mut state,
         ),
-        ControllerEffect::OpenTargetedModelPicker {
+        ControllerEffect::Provider(ProviderOverlayAction::OpenModelPicker {
             alias: "compat".to_owned(),
             target: ModelPickerTarget::SettingsActiveModel,
-        }
+        })
     );
 
     // Searchable dropdown with API models + custom typed model even when partial match exists.
@@ -562,11 +571,11 @@ fn settings_active_model_opens_searchable_editable_picker_and_context_window_own
             KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
             &mut state,
         ),
-        ControllerEffect::ApplyProviderModel {
+        ControllerEffect::Provider(ProviderOverlayAction::SelectModel {
             alias: "compat".to_owned(),
             model: "gpt-5-custom".to_owned(),
             target: ModelPickerTarget::SettingsActiveModel,
-        }
+        })
     );
     // First Esc clears the filter query; second Esc returns cleanly to Settings.
     handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &mut state);

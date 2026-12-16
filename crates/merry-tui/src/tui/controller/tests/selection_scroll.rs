@@ -596,11 +596,11 @@ fn scrolling_to_top_triggers_archive_segment_load_and_prepends_without_jumping_o
     // Simulate a frame render while segment 2 is loading asynchronously.
     let _ = draw(&mut state, size);
 
-    // Apply the loaded archived segment via ArchiveSegmentCompletion and verify anchor stability.
+    // Apply the loaded archived segment via ControllerCompletion and verify anchor stability.
     let mut projector = crate::tui::projector::TuiProjector::default();
-    super::super::ArchiveSegmentCompletion::new(
-        2,
-        Ok(vec![
+    super::super::ControllerCompletion::ArchiveSegment {
+        segment: 2,
+        result: Ok(vec![
             merry::events::SessionTranscriptItem::UserMessage {
                 text: "Archived segment two question".into(),
                 images: Vec::new(),
@@ -609,7 +609,7 @@ fn scrolling_to_top_triggers_archive_segment_load_and_prepends_without_jumping_o
                 text: "Archived segment two answer".into(),
             },
         ]),
-    )
+    }
     .apply(&mut state, &mut projector);
 
     let after_prepend = draw(&mut state, size);

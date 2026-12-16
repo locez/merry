@@ -3,34 +3,18 @@ mod configured;
 #[path = "runtime_helpers.rs"]
 mod helpers;
 
-pub(crate) use configured::start_tui_runtime_session_with_config;
-#[cfg(test)]
-pub(crate) use helpers::configured_primary_provider_with_preferences;
-pub(crate) use helpers::tier_kind_for_param;
-use helpers::{
-    attach_live_role_models, generation_config_with_preferences, permission_review_view,
-    preference_model_override, preference_tier_override, runtime_role_overrides,
-    session_context_window_tokens, session_start, write_session_metadata,
-};
-
 use crate::cli_error::{CliError, unexpected, usage_error};
 use crate::coding::{
-    AutoFallback, CodingPermissionPolicy, CodingRuntimeError, HeadlessCodingRuntimeInput,
-    PermissionMode, SandboxMode, build_coding_session_builder, coding_agent_process_admission,
+    AutoFallback, CodingRuntimeError, ConfiguredWorkspaceRequest, PermissionMode,
+    PreparedWorkspaceInputs, SandboxMode, coding_agent_process_admission,
+    prepare_configured_workspace_inputs,
 };
 use crate::config::{EnvProviderConfig, MerryConfig};
-use crate::mcp_tools::discover_configured_mcp_tools;
-use crate::provider_config::{
-    CodingSubagentsBuildContext, RuntimePrimaryProviderConfig, RuntimeProviderBundle,
-    SiwcStorePool, build_coding_subagents_config,
-    runtime_provider_bundle_from_config_with_overrides,
-};
-use crate::runtime_config::{
-    host_path_policy_with_extra_denied, prepared_action_process_backend_options_with_overrides,
-};
+use crate::provider_config::{RuntimePrimaryProviderConfig, RuntimeProviderBundle, SiwcStorePool};
 use crate::runtime_selection::{
-    automatic_compaction_with_preferences, context_window_tokens_with_preferences,
-    max_parallel_tool_calls_with_preferences, subagents_with_preferences,
+    ResolvedConfigProviderSelection, automatic_compaction_with_preferences,
+    max_parallel_tool_calls_with_preferences, resolve_config_provider_selection_async,
+    subagents_with_preferences,
 };
 use crate::tui::config::{TuiFlagOverrides, TuiProviderConfig};
 use crate::tui::preferences::{TuiPermissionPreferences, TuiPreferences};
@@ -38,18 +22,21 @@ use crate::tui::session_list::{TuiSessionMetadata, TuiSessionStore, now_unix_ms}
 use crate::tui::session_picker::SessionPickerSelection;
 use crate::tui::state::SessionModel;
 use crate::workspace_permissions::{WorkspacePermissions, WorkspacePermissionsStore};
-use merry::AgentSettingsUpdate;
+pub(crate) use configured::start_tui_runtime_session_with_config;
+#[cfg(test)]
+pub(crate) use helpers::configured_primary_provider_with_preferences;
+pub(crate) use helpers::tier_kind_for_param;
+use helpers::{
+    MemoryRootMode, PreparedSessionStart, open_tui_runtime_session, permission_review_view,
+};
 use merry::coding::{
     AgentControl, AgentEventStream, AgentInput, CodingSession, CodingSessionHandle,
-    CodingSessionOpenError, CodingSessionOpenMode, CodingSessionResumeFailure, CodingSessionRun,
-    InputDelivery, RuntimeAgentError,
+    CodingSessionResumeFailure, InputDelivery, RuntimeAgentError,
 };
 use merry::events::{SessionId, SessionTranscriptItem, SkillMetadata};
 use merry::mcp::McpServerDiagnostic;
 use merry::observability::SubagentActivityReceiver;
-use merry::permissions::{
-    ChannelPermissionAdmissionSource, PermissionReviewChannel, PermissionReviewRequest,
-};
+use merry::permissions::{ChannelPermissionAdmissionSource, PermissionReviewRequest};
 use merry::process::LiveProcessBackend;
 use std::{collections::VecDeque, path::PathBuf, sync::Arc};
 use tokio::sync::mpsc;
@@ -222,86 +209,61 @@ pub(crate) async fn start_tui_runtime_session(
     })?;
     let xdg_paths = crate::config::XdgPaths::from_env().map_err(unexpected)?;
 
-    let role_overrides = runtime_role_overrides(merry_config, preferences);
-    let RuntimeProviderBundle {
-        primary,
-        context_compaction,
-        approval_review,
-        retry_policy,
-    } = runtime_provider_bundle_from_config_with_overrides(
-        merry_config,
-        preferences.provider.as_deref(),
-        preference_model_override(&owned_config, preferences)?,
-        preference_tier_override(&owned_config, preferences)?,
-        role_overrides,
-        &siwc_pool,
+    let ResolvedConfigProviderSelection {
+        provider_alias: active_provider_alias,
+        bundle:
+            RuntimeProviderBundle {
+                primary: RuntimePrimaryProviderConfig { provider, model },
+                context_compaction,
+                approval_review,
+                retry_policy,
+            },
+        generation,
+        context_window_tokens,
+        catalog_context_window,
+    } = resolve_config_provider_selection_async(
+        owned_config.clone(),
+        Some(preferences.clone()),
+        Some(Arc::clone(&model_cards)),
+        Some(xdg_paths.clone()),
+        siwc_pool.clone(),
         usage_error,
-    )?;
-    let RuntimePrimaryProviderConfig { provider, model } = primary;
-    let model_label = model.as_str().to_owned();
-    let active_provider_alias =
-        helpers::selected_provider_alias_from_config(merry_config, preferences)
-            .map_err(unexpected)?
-            .unwrap_or_else(|| provider.name().as_str().to_owned());
-    let resolved_card = helpers::resolve_card_for_config(
-        &model_cards,
-        Some(&xdg_paths),
-        Some(&owned_config),
-        &active_provider_alias,
-        model.as_str(),
     )
-    .await;
-    let catalog_hint = resolved_card
-        .as_ref()
-        .and_then(|resolved| resolved.catalog_window_hint());
-    let active_provider_capabilities = provider.capabilities().max_input_tokens();
-    let context_window_tokens = session_context_window_tokens(
-        provider.as_ref(),
-        &model,
-        &active_provider_alias,
-        preferences,
-        catalog_hint,
-    );
-    let generation = generation_config_with_preferences(
-        merry_config,
-        &model,
-        preferences,
-        resolved_card.as_ref(),
-    )
-    .map_err(unexpected)?;
-    let reasoning_effort_label = generation
-        .reasoning_effort()
-        .map(|effort| effort.as_str().to_owned());
-    let (session_id, mut metadata, should_resume) = session_start(selection, &workspace_root);
-    let state_store = session_store.session_state_store();
-    metadata.model = Some(model_label.clone());
-    metadata.reasoning_effort = reasoning_effort_label.clone();
+    .await?;
+
     // Desktop `workspace-trust.json` lives under `$XDG_DATA_HOME/merry/settings`,
     // distinct from `XdgPaths::state_dir()` (logs).
     let trust_store_dir = xdg_paths.settings_dir();
-    let home_dir = merry_config
-        .map(MerryConfig::home)
-        .unwrap_or_else(|| xdg_paths.home());
     let denied_secret_paths =
-        EnvProviderConfig::denied_secret_paths_from_env(home_dir, Some(&workspace_root));
-    let workspace_permissions_store = WorkspacePermissionsStore::from_xdg_paths(&xdg_paths);
-    let workspace_permissions = workspace_permissions_store
-        .load_for_workspace_async(workspace_root.clone())
-        .await?;
-    let resolved_host_path_policy =
-        host_path_policy_with_extra_denied(merry_config, &denied_secret_paths)
-            .map_err(unexpected)?;
-    let mut backend_options = prepared_action_process_backend_options_with_overrides(
-        merry_config,
-        sandbox_mode,
-        Some(&workspace_permissions),
-        &preferences.permissions,
-        &denied_secret_paths,
+        EnvProviderConfig::denied_secret_paths_from_env(owned_config.home(), Some(&workspace_root));
+    let subagents = subagents_with_preferences(Some(&owned_config), Some(preferences), true)?;
+    let PreparedWorkspaceInputs {
+        workspace_permissions_store,
+        workspace_permissions,
+        host_path_policy,
+        backend_options,
+        mcp_tools,
+        coding_subagents,
+        skill_roots,
+        permission_review_rules,
+    } = prepare_configured_workspace_inputs(
+        ConfiguredWorkspaceRequest {
+            merry_config: Some(&owned_config),
+            paths: &xdg_paths,
+            workspace_root: &workspace_root,
+            workspace_writable,
+            sandbox_mode,
+            permission_preferences: &preferences.permissions,
+            denied_secret_paths: &denied_secret_paths,
+            subagents: &subagents,
+            runtime_controlled_subagents: true,
+            preferences: Some(preferences),
+            model_cards: Some(model_cards.as_ref()),
+            siwc_pool: &siwc_pool,
+        },
+        usage_error,
     )
     .await?;
-    if !workspace_writable {
-        backend_options = backend_options.read_only_workspace();
-    }
     let live_process_backend = Arc::new(
         LiveProcessBackend::new(
             &workspace_root,
@@ -310,191 +272,67 @@ pub(crate) async fn start_tui_runtime_session(
         )
         .map_err(CodingRuntimeError::from)?,
     );
-    let backend = Arc::clone(&live_process_backend) as Arc<dyn merry::process::ProcessBackend>;
-    let (permission_source, permission_requests) = PermissionReviewChannel::new(8).into_parts();
-    let mcp = discover_configured_mcp_tools(merry_config).await?;
-    let startup_warnings = mcp.warnings().to_vec();
-    let subagents = subagents_with_preferences(merry_config, Some(preferences), true)?;
-    let coding_subagents = build_coding_subagents_config(
-        CodingSubagentsBuildContext {
-            merry_config,
-            subagents: &subagents,
-            workspace_root: &workspace_root,
-            workspace_writable,
-            runtime_controlled: true,
-            preferences: Some(preferences),
-            model_cards: Some(model_cards.as_ref()),
-            paths: Some(&xdg_paths),
-            siwc_pool: &siwc_pool,
-        },
-        usage_error,
-    )?;
+    let process_backend =
+        Arc::clone(&live_process_backend) as Arc<dyn merry::process::ProcessBackend>;
+    let automatic_compaction =
+        automatic_compaction_with_preferences(Some(&owned_config), Some(preferences))?;
     let history_retention =
-        crate::runtime_config::history_retention_config(merry_config).map_err(unexpected)?;
-    let runtime_input = HeadlessCodingRuntimeInput {
-        session_id: session_id.as_str(),
-        root: &workspace_root,
-        provider,
-        model,
-        process_backend: backend,
-        extra_tools: Vec::new(),
-        automatic_compaction: automatic_compaction_with_preferences(
-            merry_config,
-            Some(preferences),
-        )?,
-        history_retention,
-        retry_policy,
-        context_compaction,
-        approval_review,
-        context_window_tokens: context_window_tokens_with_preferences(
-            Some(preferences),
-            Some(&active_provider_alias),
-            Some(model_label.as_str()),
-        ),
-        catalog_context_window: catalog_hint,
-        skill_roots: merry_config
-            .map(MerryConfig::skill_roots)
-            .transpose()
-            .map_err(unexpected)?
-            .unwrap_or_default(),
-        host_path_policy: resolved_host_path_policy.clone(),
-        subagents: coding_subagents,
-        workspace_tool_limits: None,
-        workspace_writable,
-    };
-    let permission_policy = CodingPermissionPolicy::for_permission_mode(
-        permission_mode.coding_mode(),
-        auto_fallback.coding_fallback(),
-        Some(Arc::clone(&permission_source)
-            as Arc<dyn merry::permissions::PermissionAdmissionSource>),
-    )
-    .map_err(unexpected)?;
-    let permission_review_rules = merry_config
-        .map(MerryConfig::permission_review_rules)
-        .transpose()
-        .map_err(unexpected)?
-        .unwrap_or_default();
+        crate::runtime_config::history_retention_config(Some(&owned_config)).map_err(unexpected)?;
     let max_parallel_tool_calls =
-        max_parallel_tool_calls_with_preferences(merry_config, Some(preferences))?;
-    let open_mode = if should_resume {
-        CodingSessionOpenMode::Resume
-    } else {
-        CodingSessionOpenMode::New
-    };
-    let session = build_coding_session_builder(
-        runtime_input,
-        permission_policy,
-        permission_review_rules,
-        max_parallel_tool_calls,
-    )
-    .map_err(CliError::from)?
-    .with_workspace_review_notes(workspace_permissions.review_notes.clone())
-    .mcp_tools(mcp)
-    .open(state_store, open_mode)
-    .await
-    .map_err(|error| match error {
-        CodingSessionOpenError::ResumeUnavailable {
-            kind,
-            session_id,
-            session_dir,
-            message,
-        } => {
-            tracing::warn!(
-                session_id = %session_id,
-                error = %message,
-                "cannot resume historical session directly"
-            );
-            TuiSessionStartError::ResumeUnavailable {
-                kind,
-                session_id,
-                session_dir,
-            }
-        }
-        other => TuiSessionStartError::Fatal(unexpected(other)),
-    })?;
-    let CodingSessionRun {
-        stream,
-        input,
-        control,
-        subagent_activity,
-        skills,
-    } = session
-        .start_session(generation)
-        .await
-        .map_err(unexpected)?;
-    if preferences
-        .context_compaction_model
-        .as_ref()
-        .is_some_and(|b| b.reasoning_effort.is_some())
-        || preferences
-            .approval_review_model
-            .as_ref()
-            .is_some_and(|b| b.reasoning_effort.is_some())
-    {
-        let role_overrides = runtime_role_overrides(Some(&owned_config), preferences);
-        let bundle = runtime_provider_bundle_from_config_with_overrides(
-            Some(&owned_config),
-            preferences.provider.as_deref(),
-            preference_model_override(&owned_config, preferences)?,
-            preference_tier_override(&owned_config, preferences)?,
-            role_overrides,
-            &siwc_pool,
-            usage_error,
-        )?;
-        let startup_update =
-            attach_live_role_models(AgentSettingsUpdate::default(), &bundle, preferences);
-        control
-            .update_settings(startup_update)
-            .await
-            .map_err(unexpected)?;
-    }
+        max_parallel_tool_calls_with_preferences(Some(&owned_config), Some(preferences))?;
 
-    Ok(TuiRuntimeSession {
-        workspace_root,
-        workspace_writable,
-        state_dir: trust_store_dir,
-        denied_secret_paths,
-        skip_workspace_trust: false,
-        model_label,
-        reasoning_effort_label,
-        context_window_tokens,
-        metadata,
-        metadata_written: should_resume,
-        resumed: should_resume,
-        startup_warnings,
-        session,
+    open_tui_runtime_session(
+        PreparedSessionStart {
+            workspace_root,
+            workspace_writable,
+            state_dir: trust_store_dir,
+            denied_secret_paths,
+            skip_workspace_trust: false,
+            active_provider_alias,
+            provider,
+            model,
+            generation,
+            retry_policy,
+            context_compaction,
+            approval_review,
+            context_window_tokens,
+            catalog_context_window,
+            automatic_compaction,
+            history_retention,
+            max_parallel_tool_calls,
+            skill_roots,
+            host_path_policy,
+            coding_subagents,
+            permission_review_rules,
+            mcp_tools,
+            process_backend,
+            local_process: Some(LocalProcessController::CliConfig {
+                live_process_backend,
+                active_sandbox: ActiveSandboxSnapshot::from_effective(
+                    sandbox_mode,
+                    &preferences.permissions,
+                ),
+                sandbox_config_dirty: false,
+            }),
+            workspace_permissions_store,
+            workspace_permissions,
+            flag_overrides,
+            configured_sandbox_mode,
+            effective_permission_mode: permission_mode,
+            effective_auto_fallback: auto_fallback,
+            configured_permission_mode,
+            configured_auto_fallback,
+            provider_source: TuiProviderSource::CliConfig(Box::new(owned_config)),
+            siwc_pool,
+            model_cards,
+            xdg_paths: Some(xdg_paths),
+            memory_root: MemoryRootMode::FromEnv,
+        },
         session_store,
-        stream,
-        subagent_activity,
-        input,
-        control,
-        skills,
-        flag_overrides,
-        configured_sandbox_mode,
-        configured_permission_mode,
-        configured_auto_fallback,
-        provider_source: TuiProviderSource::CliConfig(Box::new(owned_config)),
-        local_process: Some(LocalProcessController::CliConfig {
-            live_process_backend,
-            active_sandbox: ActiveSandboxSnapshot::from_effective(
-                sandbox_mode,
-                &preferences.permissions,
-            ),
-            sandbox_config_dirty: false,
-        }),
-        host_path_policy: resolved_host_path_policy,
-        workspace_permissions_store,
-        workspace_permissions,
-        last_applied_preferences: preferences.clone(),
-        permission_source,
-        permission_requests,
-        pending_permission_reviews: VecDeque::new(),
-        siwc_pool,
-        model_cards,
-        xdg_paths: Some(xdg_paths),
-        active_provider_alias,
-        active_provider_capabilities,
-    })
+        selection,
+        preferences,
+    )
+    .await
 }
 
 impl TuiRuntimeSession {
@@ -813,7 +651,9 @@ impl TuiRuntimeSession {
         self.metadata.set_custom_topic(topic);
         if self.metadata_written || self.has_persistable_activity().await {
             self.metadata.mark_active(now_unix_ms());
-            write_session_metadata(&self.session_store, &self.metadata).await?;
+            self.session_store
+                .write_metadata_and_index_async(&self.metadata)
+                .await?;
             self.metadata_written = true;
         }
         Ok(self.metadata.topic.clone())
@@ -854,7 +694,11 @@ impl TuiRuntimeSession {
             return;
         }
         self.metadata.mark_active(now_unix_ms());
-        match write_session_metadata(&self.session_store, &self.metadata).await {
+        match self
+            .session_store
+            .write_metadata_and_index_async(&self.metadata)
+            .await
+        {
             Ok(()) => {
                 self.metadata_written = true;
             }
@@ -877,7 +721,11 @@ impl TuiRuntimeSession {
             self.metadata.set_topic_if_empty(fallback_topic);
         }
         self.metadata.mark_active(now_unix_ms());
-        match write_session_metadata(&self.session_store, &self.metadata).await {
+        match self
+            .session_store
+            .write_metadata_and_index_async(&self.metadata)
+            .await
+        {
             Ok(()) => {
                 self.metadata_written = true;
             }
@@ -899,7 +747,9 @@ impl TuiRuntimeSession {
             .save_session_to(self.session_store.session_state_store())
             .await
             .map_err(unexpected)?;
-        write_session_metadata(&self.session_store, &self.metadata).await?;
+        self.session_store
+            .write_metadata_and_index_async(&self.metadata)
+            .await?;
         self.metadata_written = true;
         let _ = self.session.as_agent().close().await;
         Ok(())
@@ -943,7 +793,9 @@ impl TuiRuntimeSession {
             .save_session_to(self.session_store.session_state_store())
             .await
             .map_err(unexpected)?;
-        write_session_metadata(&self.session_store, &self.metadata).await?;
+        self.session_store
+            .write_metadata_and_index_async(&self.metadata)
+            .await?;
         self.metadata_written = true;
         Ok(())
     }

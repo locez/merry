@@ -1,6 +1,6 @@
 use crate::config::ConfiguredProviderKind;
 use crate::tui::provider_overlay::{
-    ProviderListItem, ProviderManagerOverlay, ProviderOverlayAction,
+    ModelPickerTarget, ProviderListItem, ProviderManagerOverlay, ProviderOverlayAction,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use merry::providers::OpenAiProtocol;
@@ -85,7 +85,10 @@ fn provider_manager_enter_switches_the_resolved_model_and_e_edits() {
     );
     assert_eq!(
         model_manager.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE)),
-        ProviderOverlayAction::OpenModelPicker("opencode".to_owned())
+        ProviderOverlayAction::OpenModelPicker {
+            alias: "opencode".to_owned(),
+            target: ModelPickerTarget::ActiveProvider,
+        }
     );
 }
 
@@ -104,7 +107,10 @@ fn provider_manager_enter_opens_models_when_no_model_is_resolved() {
 
     assert_eq!(
         manager.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
-        ProviderOverlayAction::OpenModelPicker("opencode".to_owned())
+        ProviderOverlayAction::OpenModelPicker {
+            alias: "opencode".to_owned(),
+            target: ModelPickerTarget::ActiveProvider,
+        }
     );
 }
 

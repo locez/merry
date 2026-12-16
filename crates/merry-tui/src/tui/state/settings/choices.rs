@@ -7,7 +7,7 @@ use super::{
         AUTO_FALLBACKS, CAPABILITY_POLICIES, PERMISSION_MODES, SANDBOX_MODES, auto_fallback_label,
         capability_policy_label, permission_mode_label, sandbox_label,
     },
-    roles::{ROLE_MAX_TURNS, ROLE_TIMEOUTS},
+    roles::{ROLE_MAX_TURNS, ROLE_TIMEOUTS, RoleSlot},
 };
 use crate::{
     config::MAX_MOUSE_SCROLL_LINES,
@@ -59,6 +59,13 @@ const MAX_PARALLEL_CHOICES: [Option<usize>; 10] = [
 
 impl TuiState {
     pub(crate) fn settings_choices_for(&self, item: SettingItem) -> Option<Vec<SettingChoice>> {
+        if let Some(slot) = RoleSlot::from_provider_item(item) {
+            let current = self
+                .role_override(slot)
+                .and_then(|binding| binding.provider.as_deref());
+            let inherited = self.role_default(slot).0.unwrap_or("primary");
+            return Some(self.provider_override_choices(current, inherited));
+        }
         let choice = |label: String, current: bool| SettingChoice { label, current };
         match item {
             SettingItem::CodeTheme => Some(
@@ -159,34 +166,6 @@ impl TuiState {
                         .collect(),
                 )
             }
-            SettingItem::CompactionProvider => {
-                let current = self
-                    .preferences
-                    .context_compaction_model
-                    .as_ref()
-                    .and_then(|binding| binding.provider.as_deref());
-                let inherited = self
-                    .settings_defaults
-                    .context_compaction_model
-                    .as_ref()
-                    .map(|(provider, _)| provider.as_str())
-                    .unwrap_or("primary");
-                Some(self.provider_override_choices(current, inherited))
-            }
-            SettingItem::ApprovalReviewProvider => {
-                let current = self
-                    .preferences
-                    .approval_review_model
-                    .as_ref()
-                    .and_then(|binding| binding.provider.as_deref());
-                let inherited = self
-                    .settings_defaults
-                    .approval_review_model
-                    .as_ref()
-                    .map(|(provider, _)| provider.as_str())
-                    .unwrap_or("primary");
-                Some(self.provider_override_choices(current, inherited))
-            }
             SettingItem::ContextStrategy => Some(
                 COMPACTION_STRATEGIES
                     .into_iter()
@@ -258,20 +237,6 @@ impl TuiState {
                     })
                     .collect(),
             ),
-            SettingItem::SubagentDefaultProvider => {
-                let current = self
-                    .preferences
-                    .subagent_default_model
-                    .as_ref()
-                    .and_then(|binding| binding.provider.as_deref());
-                let inherited = self
-                    .settings_defaults
-                    .subagent_default_model
-                    .provider
-                    .as_deref()
-                    .unwrap_or("primary");
-                Some(self.provider_override_choices(current, inherited))
-            }
             SettingItem::SubagentRoleSelector => {
                 let selected = self.selected_settings_role();
                 Some(
@@ -430,6 +395,13 @@ impl TuiState {
 
     /// Applies option `index` of `item`'s list; out-of-range indexes are ignored.
     pub(super) fn apply_setting_choice(&mut self, item: SettingItem, index: usize) {
+        if let Some(slot) = RoleSlot::from_provider_item(item) {
+            let Some(next_provider) = self.resolve_provider_choice(index) else {
+                return;
+            };
+            self.set_role_slot_provider(slot, next_provider);
+            return;
+        }
         match item {
             SettingItem::CodeTheme => {
                 let Some(&theme) = CODE_THEMES.get(index) else {
@@ -490,22 +462,6 @@ impl TuiState {
                     .preferences
                     .set_tier_for_provider(&provider, kind, protocol, tier);
             }
-            SettingItem::CompactionProvider => {
-                let Some(next_provider) = self.resolve_provider_choice(index) else {
-                    return;
-                };
-                let mut slot = self.preferences.context_compaction_model.take();
-                self.set_role_override_provider(&mut slot, next_provider);
-                self.preferences.context_compaction_model = slot;
-            }
-            SettingItem::ApprovalReviewProvider => {
-                let Some(next_provider) = self.resolve_provider_choice(index) else {
-                    return;
-                };
-                let mut slot = self.preferences.approval_review_model.take();
-                self.set_role_override_provider(&mut slot, next_provider);
-                self.preferences.approval_review_model = slot;
-            }
             SettingItem::ContextStrategy => {
                 let Some(&strategy) = COMPACTION_STRATEGIES.get(index) else {
                     return;
@@ -538,14 +494,6 @@ impl TuiState {
                     return;
                 };
                 self.preferences.max_parallel_tool_calls = value;
-            }
-            SettingItem::SubagentDefaultProvider => {
-                let Some(next_provider) = self.resolve_provider_choice(index) else {
-                    return;
-                };
-                let mut slot = self.preferences.subagent_default_model.take();
-                self.set_role_override_provider(&mut slot, next_provider);
-                self.preferences.subagent_default_model = slot;
             }
             SettingItem::SubagentRoleSelector => {
                 let roles = self.subagent_role_names();

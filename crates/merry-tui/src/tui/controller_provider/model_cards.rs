@@ -1,6 +1,7 @@
 //! Model-card host wiring, picker enrichment, and manual/conditional sync helpers.
 
 use super::super::{
+    controller::ControllerCompletion,
     provider_overlay::ModelListItem,
     runtime::TuiRuntimeSession,
     state::{TimelineItem, TuiState},
@@ -21,29 +22,26 @@ pub struct ModelCardsHost {
     pub sync: Option<ModelCardsSyncService>,
 }
 
-pub(in crate::tui) struct ModelCardsRefreshCompletion {
-    pub(in crate::tui) result: Result<ModelCardsRefreshOutcome, String>,
-}
-
-impl ModelCardsRefreshCompletion {
-    pub(in crate::tui) fn apply(self, state: &mut TuiState) {
-        let (title, detail) = match self.result {
-            Ok(ModelCardsRefreshOutcome::Updated { model_count }) => (
-                "Model cards updated".to_owned(),
-                format!("Synced {model_count} model cards from registry."),
-            ),
-            Ok(ModelCardsRefreshOutcome::NotModified | ModelCardsRefreshOutcome::FreshCache) => (
-                "Model cards up to date".to_owned(),
-                "Local model-card cache is already current.".to_owned(),
-            ),
-            Ok(ModelCardsRefreshOutcome::Suppressed) => (
-                "Model cards sync disabled".to_owned(),
-                "Sync is suppressed by MERRY_NO_MODEL_CARDS_SYNC / CI.".to_owned(),
-            ),
-            Err(error) => ("Model cards refresh failed".to_owned(), error),
-        };
-        state.push_timeline_item(TimelineItem::Muted { title, detail });
-    }
+pub(in crate::tui) fn apply_model_cards_refresh_outcome(
+    result: Result<ModelCardsRefreshOutcome, String>,
+    state: &mut TuiState,
+) {
+    let (title, detail) = match result {
+        Ok(ModelCardsRefreshOutcome::Updated { model_count }) => (
+            "Model cards updated".to_owned(),
+            format!("Synced {model_count} model cards from registry."),
+        ),
+        Ok(ModelCardsRefreshOutcome::NotModified | ModelCardsRefreshOutcome::FreshCache) => (
+            "Model cards up to date".to_owned(),
+            "Local model-card cache is already current.".to_owned(),
+        ),
+        Ok(ModelCardsRefreshOutcome::Suppressed) => (
+            "Model cards sync disabled".to_owned(),
+            "Sync is suppressed by MERRY_NO_MODEL_CARDS_SYNC / CI.".to_owned(),
+        ),
+        Err(error) => ("Model cards refresh failed".to_owned(), error),
+    };
+    state.push_timeline_item(TimelineItem::Muted { title, detail });
 }
 
 /// Enriches model picker rows sharing one provider context with merged
@@ -190,13 +188,13 @@ pub(in crate::tui) async fn enrich_open_reasoning_picker(
 /// outcome back into the TUI timeline.
 pub(in crate::tui) fn start_manual_model_cards_refresh(
     sync: Option<ModelCardsSyncService>,
-    sender: mpsc::Sender<ModelCardsRefreshCompletion>,
+    sender: mpsc::Sender<ControllerCompletion>,
     background_tasks: &mut JoinSet<()>,
 ) {
     let Some(sync) = sync else {
-        let _ = sender.try_send(ModelCardsRefreshCompletion {
-            result: Ok(ModelCardsRefreshOutcome::Suppressed),
-        });
+        let _ = sender.try_send(ControllerCompletion::ModelCardsRefresh(Ok(
+            ModelCardsRefreshOutcome::Suppressed,
+        )));
         return;
     };
     background_tasks.spawn(async move {
@@ -204,7 +202,9 @@ pub(in crate::tui) fn start_manual_model_cards_refresh(
             .refresh_force(CancellationToken::new())
             .await
             .map_err(|error| error.to_string());
-        let _ = sender.send(ModelCardsRefreshCompletion { result }).await;
+        let _ = sender
+            .send(ControllerCompletion::ModelCardsRefresh(result))
+            .await;
     });
 }
 

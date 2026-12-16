@@ -88,7 +88,7 @@ fn relative_xdg_config_home_is_not_a_git_grant() {
 #[test]
 fn read_only_workspace_is_readable_and_tmp_stays_writable() {
     let launch = sample_launch(false, false);
-    let resolved_tmp = crate::resolve_host_path(Path::new("/tmp"));
+    let resolved_tmp = resolve_path_with_existing_ancestor(Path::new("/tmp"));
     assert!(contains_path(launch.read_only(), "/workspace/merry"));
     assert!(!contains_path(launch.read_write(), "/workspace/merry"));
     assert!(contains_path(
@@ -124,7 +124,7 @@ fn seatbelt_profile_writes_the_workspace_and_can_deny_network() {
 #[test]
 fn seatbelt_profile_keeps_a_read_only_workspace_readable() {
     let profile = super::seatbelt::profile(&sample_launch(false, false));
-    let resolved_tmp = crate::resolve_host_path(Path::new("/tmp"));
+    let resolved_tmp = resolve_path_with_existing_ancestor(Path::new("/tmp"));
     assert!(profile.contains("(allow file-read* (subpath \"/workspace/merry\"))"));
     assert!(!profile.contains("file-write* (subpath \"/workspace/merry\")"));
     assert!(profile.contains(&format!(
@@ -160,19 +160,19 @@ fn existing_git_user_files_are_readable_and_credentials_are_not() {
     )
     .expect("launch");
     for name in ["config", "ignore", "attributes"] {
-        let path = crate::resolve_host_path(&home_path.join(".config/git").join(name));
+        let path = resolve_path_with_existing_ancestor(&home_path.join(".config/git").join(name));
         assert!(
             contains_path(launch.read_only(), path.to_str().expect("utf-8")),
             "missing {path:?} in {:?}",
             launch.read_only()
         );
     }
-    let gitconfig = crate::resolve_host_path(&home_path.join(".gitconfig"));
+    let gitconfig = resolve_path_with_existing_ancestor(&home_path.join(".gitconfig"));
     assert!(contains_path(
         launch.read_only(),
         gitconfig.to_str().expect("utf-8")
     ));
-    let credentials = crate::resolve_host_path(&credentials);
+    let credentials = resolve_path_with_existing_ancestor(&credentials);
     assert!(!contains_path(
         launch.read_only(),
         credentials.to_str().expect("utf-8")
@@ -193,7 +193,7 @@ fn existing_git_user_files_are_readable_and_credentials_are_not() {
         true,
     )
     .expect("a denied ignore file outside other grants still launches");
-    let ignore = crate::resolve_host_path(&home_path.join(".config/git/ignore"));
+    let ignore = resolve_path_with_existing_ancestor(&home_path.join(".config/git/ignore"));
     assert!(!contains_path(
         blocked.read_only(),
         ignore.to_str().expect("utf-8")
@@ -234,7 +234,7 @@ fn contains_path(paths: &[String], expected: &str) -> bool {
 fn seatbelt_rule(verb: &str, op: &str, path: &Path) -> String {
     format!(
         "({verb} {op} (subpath \"{}\"))",
-        resolve_host_path(path).display()
+        resolve_path_with_existing_ancestor(path).display()
     )
 }
 
@@ -444,8 +444,10 @@ fn seatbelt_and_launch_keep_state_dir_readonly_while_honoring_deeper_memory_and_
     )
     .expect("read-only state_dir with nested memory and denied secrets should prepare cleanly");
 
-    let state_str = resolve_host_path(&state_dir).to_string_lossy().into_owned();
-    let memory_str = resolve_host_path(&nested_memory)
+    let state_str = resolve_path_with_existing_ancestor(&state_dir)
+        .to_string_lossy()
+        .into_owned();
+    let memory_str = resolve_path_with_existing_ancestor(&nested_memory)
         .to_string_lossy()
         .into_owned();
     assert!(launch.read_only().contains(&state_str));
@@ -605,13 +607,13 @@ fn gpg_agent_grants_only_validated_native_socket_never_auxiliary_sockets() {
     )
     .expect("launch with gpg_agent");
 
-    let resolved_native = resolve_host_path(&native);
+    let resolved_native = resolve_path_with_existing_ancestor(&native);
     assert!(contains_path(
         launch.read_write(),
         resolved_native.to_str().expect("utf-8 native socket")
     ));
     for aux in [ssh_aux, extra_aux, keyboxd_aux] {
-        let resolved_aux = resolve_host_path(&aux);
+        let resolved_aux = resolve_path_with_existing_ancestor(&aux);
         assert!(
             !contains_path(
                 launch.read_write(),
@@ -775,13 +777,13 @@ fn prepare_launch_never_creates_directories_and_skips_missing_baseline_paths() {
     )
     .expect("prepare_launch should succeed without mutating host fs");
 
-    let resolved_existing = resolve_host_path(&existing_cache);
+    let resolved_existing = resolve_path_with_existing_ancestor(&existing_cache);
     assert!(contains_path(
         launch.read_write(),
         resolved_existing.to_str().expect("utf-8 existing cache")
     ));
     for missing in [&missing_cache, &missing_cargo] {
-        let resolved = resolve_host_path(missing);
+        let resolved = resolve_path_with_existing_ancestor(missing);
         assert!(
             !contains_path(launch.read_write(), resolved.to_str().expect("utf-8")),
             "non-existent baseline path `{}` must not be mounted",
@@ -802,7 +804,7 @@ fn prepare_launch_never_creates_directories_and_skips_missing_baseline_paths() {
 #[test]
 fn read_only_workspace_filters_overlapping_write_grants_and_landlock_parent_suggestions() {
     let temp = tempfile::tempdir_in(fixture_root()).expect("fixture root");
-    let root = resolve_host_path(temp.path());
+    let root = resolve_path_with_existing_ancestor(temp.path());
     let home = root.join("home");
     let workspace = root.join("workspace");
     let git_dir = workspace.join(".git");

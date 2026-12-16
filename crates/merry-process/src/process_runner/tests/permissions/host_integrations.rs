@@ -5,8 +5,8 @@ use crate::process_runner::{
     ProcessSessionPermissions, WorkspaceProcessEnvironment, WorkspaceProcessRunner,
     WorkspaceProcessRunnerFactory,
 };
-use crate::resolve_host_path;
 use merry_core::ApprovalScope;
+use merry_core::host_paths::resolve_path_with_existing_ancestor;
 use merry_runtime::{HostIntegration, PermissionedProcessRunnerFactory};
 use serde_json::json;
 
@@ -19,10 +19,10 @@ fn permissioned_factory_preauthorizes_configured_host_integrations() {
     let _ssh_listener = std::os::unix::net::UnixListener::bind(&ssh).unwrap();
     let _bus_listener = std::os::unix::net::UnixListener::bind(&bus).unwrap();
     let ssh_path = ssh.to_str().unwrap().to_owned();
-    let ssh_grant = resolve_host_path(&ssh);
+    let ssh_grant = resolve_path_with_existing_ancestor(&ssh);
     let ssh_grant = ssh_grant.to_str().unwrap();
     let bus_path = bus.to_str().unwrap().to_owned();
-    let bus_grant = resolve_host_path(&bus);
+    let bus_grant = resolve_path_with_existing_ancestor(&bus);
     let bus_grant = bus_grant.to_str().unwrap();
     let mut environment =
         WorkspaceProcessEnvironment::new("/custom/bin:/usr/bin", "/home/alice", "/tmp")
@@ -116,7 +116,7 @@ fn permissioned_factory_keeps_approved_host_integrations_for_later_actions() {
     let socket = directory.path().join("agent.sock");
     let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     let socket_path = socket.to_str().unwrap().to_owned();
-    let socket_grant = resolve_host_path(&socket);
+    let socket_grant = resolve_path_with_existing_ancestor(&socket);
     let socket_grant = socket_grant.to_str().unwrap().to_owned();
     let mut environment =
         WorkspaceProcessEnvironment::new("/custom/bin:/usr/bin", "/home/alice", "/tmp")

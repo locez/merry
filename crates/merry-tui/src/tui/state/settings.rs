@@ -775,11 +775,14 @@ impl TuiState {
     }
 
     fn adjust_provider(&mut self, direction: SettingDirection) -> bool {
-        let Some(next) = self.cycle_provider_alias(self.preferences.provider.as_deref(), direction)
-        else {
+        let Some(next) = values::cycle_optional_slice(
+            self.preferences.provider.as_deref(),
+            &self.settings_defaults.provider_aliases,
+            direction,
+        ) else {
             return false;
         };
-        self.preferences.provider = next;
+        self.preferences.provider = next.map(str::to_owned);
         true
     }
 
@@ -812,19 +815,20 @@ impl TuiState {
                     .map(merry::providers::ReasoningEffort::as_str)
                     .collect()
             });
-        let reasoning_effort = match card_presets.as_deref() {
-            Some(presets) => values::cycle_reasoning_from_slice(
-                self.preferences
-                    .reasoning_label_for_model(&provider, &model),
-                presets,
-                direction,
-            ),
-            None => roles::cycle_reasoning_preset(
-                self.preferences
-                    .reasoning_label_for_model(&provider, &model),
-                direction,
-            ),
-        };
+        let presets = card_presets
+            .as_deref()
+            .unwrap_or(&crate::tui::preferences::REASONING_EFFORT_PRESETS);
+        let reasoning_effort = values::cycle_optional_slice(
+            self.preferences
+                .reasoning_label_for_model(&provider, &model),
+            presets,
+            direction,
+        )
+        .flatten()
+        .map(|preset| {
+            merry::providers::ReasoningEffort::new(preset)
+                .expect("preset reasoning effort should validate")
+        });
         let _ =
             self.preferences
                 .set_reasoning_effort_for_model(&provider, &model, reasoning_effort);

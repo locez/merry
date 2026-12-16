@@ -1,15 +1,12 @@
 //! Model catalog discovery, SWR caching, and connection-test helpers for provider effects.
 
-use super::{
-    super::{
-        controller::{ModelDiscoveryCompletion, ModelDiscoveryKind},
-        provider_overlay::{
-            ModelDiscoveryFailure, ModelListItem, ModelPickerOverlay, ModelPickerTarget,
-            ProviderFormValues,
-        },
-        state::TuiState,
+use super::super::{
+    controller::{ModelDiscoveryCompletion, ModelDiscoveryKind},
+    provider_overlay::{
+        ModelDiscoveryFailure, ModelListItem, ModelPickerOverlay, ModelPickerTarget,
+        ProviderFormValues,
     },
-    ManagedProviders,
+    state::TuiState,
 };
 use crate::{
     cli_error::{CliError, unexpected},
@@ -19,8 +16,56 @@ use crate::{
     },
 };
 use std::time::Duration;
-use tokio::task::JoinSet;
+use tokio::{sync::mpsc, task::JoinSet};
 use tokio_util::sync::CancellationToken;
+
+/// Owns active model-discovery cancellation and stale-result generation state,
+/// shared between the live TUI controller and the first-run Provider Setup modal.
+pub(in crate::tui) struct ModelDiscoveryController {
+    tx: mpsc::Sender<ModelDiscoveryCompletion>,
+    generation: u64,
+    token: Option<CancellationToken>,
+}
+
+impl ModelDiscoveryController {
+    pub(in crate::tui) fn new(tx: mpsc::Sender<ModelDiscoveryCompletion>) -> Self {
+        Self {
+            tx,
+            generation: 0,
+            token: None,
+        }
+    }
+
+    pub(in crate::tui) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub(in crate::tui) fn cancel(&mut self) {
+        if let Some(token) = self.token.take() {
+            token.cancel();
+        }
+    }
+
+    pub(in crate::tui) fn begin(
+        &mut self,
+    ) -> (
+        u64,
+        CancellationToken,
+        mpsc::Sender<ModelDiscoveryCompletion>,
+    ) {
+        self.cancel();
+        self.generation = self.generation.wrapping_add(1);
+        let token = CancellationToken::new();
+        self.token = Some(token.clone());
+        (self.generation, token, self.tx.clone())
+    }
+}
+
+impl Drop for ModelDiscoveryController {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
 
 /// Cached provider model catalogs younger than this open immediately without
 /// forcing a background network refresh (users can still press Ctrl+R / F5).
@@ -28,16 +73,15 @@ const MODEL_CACHE_TTL: Duration = Duration::from_secs(300);
 
 pub(super) async fn open_model_picker(
     alias: &str,
-    settings_target: Option<ModelPickerTarget>,
-    mut providers: ManagedProviders<'_>,
-    model_cards: &merry_app::model_cards::ModelCardRegistry,
+    target: ModelPickerTarget,
+    management: &ProviderManagementService,
+    discovery: &mut ModelDiscoveryController,
+    model_cards: Option<&merry_app::model_cards::ModelCardRegistry>,
     state: &mut TuiState,
     background_tasks: &mut JoinSet<()>,
 ) -> Result<(), CliError> {
-    let target = settings_target.unwrap_or(ModelPickerTarget::ActiveProvider);
     let alias_id = ProviderAlias::new(alias).map_err(unexpected)?;
-    let config = providers
-        .management
+    let config = management
         .config()
         .ok_or_else(|| unexpected("no provider config is loaded"))?;
     let profile = config
@@ -48,7 +92,7 @@ pub(super) async fn open_model_picker(
     // Multi-provider QuickSwitch: aggregate cached & seeded models across ALL
     // configured providers so users can fuzzy-jump across providers in one step.
     if matches!(target, ModelPickerTarget::QuickSwitch) {
-        let all_profiles = providers.management.profiles().map_err(unexpected)?;
+        let all_profiles = management.profiles().map_err(unexpected)?;
         if all_profiles.len() > 1 {
             let mut provider_tabs = Vec::with_capacity(all_profiles.len());
             let mut ordered_profiles = Vec::with_capacity(all_profiles.len());
@@ -71,8 +115,7 @@ pub(super) async fn open_model_picker(
                 let p_alias = p.alias().as_str();
                 let p_display = p.display_name();
                 provider_tabs.push((p_alias.to_owned(), p_display.to_owned()));
-                let entry = providers
-                    .management
+                let entry = management
                     .load_model_cache_entry(p.alias())
                     .await
                     .ok()
@@ -104,12 +147,14 @@ pub(super) async fn open_model_picker(
                     all_contexts.push((kind, base_url.clone()));
                 }
             }
-            super::model_cards::enrich_model_items_with_contexts(
-                &mut all_models,
-                &all_contexts,
-                model_cards,
-            )
-            .await;
+            if let Some(model_cards) = model_cards {
+                super::model_cards::enrich_model_items_with_contexts(
+                    &mut all_models,
+                    &all_contexts,
+                    model_cards,
+                )
+                .await;
+            }
             let active_model = state
                 .preferences()
                 .model_for_provider(alias_id.as_str())
@@ -126,14 +171,19 @@ pub(super) async fn open_model_picker(
             .with_active_selection(Some(alias_id.as_str()), active_model.as_deref());
             state.open_model_picker_overlay(picker);
             if !active_cache_fresh {
-                start_model_discovery(alias_id, is_anthropic, &mut providers, background_tasks);
+                start_model_discovery(
+                    alias_id,
+                    is_anthropic,
+                    management,
+                    discovery,
+                    background_tasks,
+                );
             }
             return Ok(());
         }
     }
 
-    let entry = providers
-        .management
+    let entry = management
         .load_model_cache_entry(&alias_id)
         .await
         .map_err(unexpected)?;
@@ -150,17 +200,19 @@ pub(super) async fn open_model_picker(
             profile.default_model().map(|model| model.as_str()),
         ],
     );
-    let base_url = config
-        .provider_by_alias(alias_id.as_str())
-        .ok()
-        .and_then(|eff| eff.base_url().map(str::to_owned));
-    super::model_cards::enrich_model_items(
-        &mut initial_models,
-        model_cards,
-        Some(profile.kind()),
-        base_url.as_deref(),
-    )
-    .await;
+    if let Some(model_cards) = model_cards {
+        let base_url = config
+            .provider_by_alias(alias_id.as_str())
+            .ok()
+            .and_then(|eff| eff.base_url().map(str::to_owned));
+        super::model_cards::enrich_model_items(
+            &mut initial_models,
+            model_cards,
+            Some(profile.kind()),
+            base_url.as_deref(),
+        )
+        .await;
+    }
     let active_model = state
         .preferences()
         .model_for_provider(alias_id.as_str())
@@ -176,7 +228,13 @@ pub(super) async fn open_model_picker(
     .with_active_selection(Some(alias_id.as_str()), active_model.as_deref());
     state.open_model_picker_overlay(picker);
     if !cache_fresh {
-        start_model_discovery(alias_id, is_anthropic, &mut providers, background_tasks);
+        start_model_discovery(
+            alias_id,
+            is_anthropic,
+            management,
+            discovery,
+            background_tasks,
+        );
     }
     Ok(())
 }
@@ -184,16 +242,12 @@ pub(super) async fn open_model_picker(
 pub(super) fn start_model_discovery(
     alias: ProviderAlias,
     is_anthropic: bool,
-    providers: &mut ManagedProviders<'_>,
+    management: &ProviderManagementService,
+    discovery: &mut ModelDiscoveryController,
     background_tasks: &mut JoinSet<()>,
 ) {
-    cancel_model_discovery(providers.discovery_token);
-    *providers.discovery_generation = providers.discovery_generation.wrapping_add(1);
-    let generation = *providers.discovery_generation;
-    let token = CancellationToken::new();
-    *providers.discovery_token = Some(token.clone());
-    let provider_management = providers.management.clone();
-    let model_discovery_tx = providers.discovery_tx.clone();
+    let (generation, token, model_discovery_tx) = discovery.begin();
+    let provider_management = management.clone();
     background_tasks.spawn(async move {
         let alias_text = alias.as_str().to_owned();
         let result = provider_management
@@ -215,7 +269,8 @@ pub(super) fn start_model_discovery(
 
 pub(super) fn start_saved_provider_connection_test(
     alias_str: &str,
-    providers: &mut ManagedProviders<'_>,
+    management: &ProviderManagementService,
+    discovery: &mut ModelDiscoveryController,
     state: &mut TuiState,
     background_tasks: &mut JoinSet<()>,
 ) {
@@ -226,18 +281,12 @@ pub(super) fn start_saved_provider_connection_test(
             return;
         }
     };
-    let is_anthropic = providers
-        .management
+    let is_anthropic = management
         .config()
         .and_then(|config| config.provider_profile(alias.as_str()).ok())
         .is_some_and(|profile| profile.kind() == ConfiguredProviderKind::Anthropic);
-    cancel_model_discovery(providers.discovery_token);
-    *providers.discovery_generation = providers.discovery_generation.wrapping_add(1);
-    let generation = *providers.discovery_generation;
-    let token = CancellationToken::new();
-    *providers.discovery_token = Some(token.clone());
-    let provider_management = providers.management.clone();
-    let tx = providers.discovery_tx.clone();
+    let (generation, token, tx) = discovery.begin();
+    let provider_management = management.clone();
     background_tasks.spawn(async move {
         let notice = format_connection_test_result(
             provider_management.discover_and_cache(&alias, token).await,
@@ -255,24 +304,20 @@ pub(super) fn start_saved_provider_connection_test(
 pub(super) fn start_provider_connection_test(
     original_alias: Option<&str>,
     values: &ProviderFormValues,
-    providers: &mut ManagedProviders<'_>,
+    management: &ProviderManagementService,
+    discovery: &mut ModelDiscoveryController,
     state: &mut TuiState,
     background_tasks: &mut JoinSet<()>,
 ) {
     let is_managed = original_alias
         .and_then(|a| ProviderAlias::new(a).ok())
-        .is_none_or(|a| providers.management.editable_provider(&a).is_ok());
+        .is_none_or(|a| management.editable_provider(&a).is_ok());
 
-    cancel_model_discovery(providers.discovery_token);
-    *providers.discovery_generation = providers.discovery_generation.wrapping_add(1);
-    let generation = *providers.discovery_generation;
-    let token = CancellationToken::new();
-    *providers.discovery_token = Some(token.clone());
-    let provider_management = providers.management.clone();
-    let tx = providers.discovery_tx.clone();
     let is_anthropic = values.kind == ConfiguredProviderKind::Anthropic;
 
     if !is_managed && let Some(alias) = original_alias.and_then(|a| ProviderAlias::new(a).ok()) {
+        let (generation, token, tx) = discovery.begin();
+        let provider_management = management.clone();
         background_tasks.spawn(async move {
             let notice = format_connection_test_result(
                 provider_management.discover_and_cache(&alias, token).await,
@@ -295,6 +340,8 @@ pub(super) fn start_provider_connection_test(
             return;
         }
     };
+    let (generation, token, tx) = discovery.begin();
+    let provider_management = management.clone();
     background_tasks.spawn(async move {
         let notice = format_connection_test_result(
             provider_management.discover_from_draft(draft, token).await,
@@ -352,16 +399,12 @@ pub(super) fn start_form_model_discovery(
     alias: String,
     is_anthropic: bool,
     draft: ProviderDiscoveryDraft,
-    providers: &mut ManagedProviders<'_>,
+    management: &ProviderManagementService,
+    discovery: &mut ModelDiscoveryController,
     background_tasks: &mut JoinSet<()>,
 ) {
-    cancel_model_discovery(providers.discovery_token);
-    *providers.discovery_generation = providers.discovery_generation.wrapping_add(1);
-    let generation = *providers.discovery_generation;
-    let token = CancellationToken::new();
-    *providers.discovery_token = Some(token.clone());
-    let provider_management = providers.management.clone();
-    let model_discovery_tx = providers.discovery_tx.clone();
+    let (generation, token, model_discovery_tx) = discovery.begin();
+    let provider_management = management.clone();
     background_tasks.spawn(async move {
         let result = provider_management
             .discover_from_draft(draft, token)
@@ -446,12 +489,6 @@ pub(in crate::tui) fn map_management_discovery_error(
             map_catalog_discovery_error(catalog, is_anthropic)
         }
         other => ModelDiscoveryFailure::Error(other.to_string()),
-    }
-}
-
-pub(super) fn cancel_model_discovery(token: &mut Option<CancellationToken>) {
-    if let Some(token) = token.take() {
-        token.cancel();
     }
 }
 

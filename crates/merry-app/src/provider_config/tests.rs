@@ -84,19 +84,10 @@ api_key_file = "secrets/opencode.key"
         &[("opencode.key", "sk-test\n")],
     );
 
-    let pool = SiwcStorePool::new();
-    let primary = super::runtime_primary_provider_from_config_with_override(
-        Some(&config),
-        Some("opencode"),
-        None,
-        None,
-        &pool,
-        crate::cli_error::usage_error,
-    )
-    .expect("profile default model should resolve");
+    let bundle = load_bundle(&config, Some("opencode"), None);
 
-    assert_eq!(primary.provider.name().as_str(), "opencode");
-    assert_eq!(primary.model.as_str(), "deepseek-v4-pro");
+    assert_eq!(bundle.primary.provider.name().as_str(), "opencode");
+    assert_eq!(bundle.primary.model.as_str(), "deepseek-v4-pro");
 }
 
 fn load_bundle(
@@ -105,17 +96,22 @@ fn load_bundle(
     model: Option<&str>,
 ) -> super::RuntimeProviderBundle {
     let pool = SiwcStorePool::new();
-    let roles = super::RuntimeRoleOverrides::default();
-    super::runtime_provider_bundle_from_config_with_overrides(
-        Some(config),
-        provider,
-        model,
+    let overrides = crate::runtime_selection::ConfigProviderOverrides {
+        cli_alias: provider,
+        model: model.map(|value| merry::providers::ModelName::new(value).expect("valid model")),
+        ..Default::default()
+    };
+    crate::runtime_selection::resolve_config_provider_selection(
+        config,
         None,
-        roles,
+        &overrides,
+        None,
+        None,
         &pool,
         crate::cli_error::usage_error,
     )
     .expect("runtime provider bundle should build")
+    .bundle
 }
 
 #[test]

@@ -251,11 +251,15 @@ fn settings_editor_open(state: &TuiState) -> bool {
 
 fn open_model_from_header(state: &TuiState) -> ControllerEffect {
     match state.active_or_first_provider_alias() {
-        Some(alias) => ControllerEffect::OpenTargetedModelPicker {
-            alias,
-            target: crate::tui::provider_selection::ModelPickerTarget::QuickSwitch,
-        },
-        None => ControllerEffect::OpenProviderManager,
+        Some(alias) => ControllerEffect::Provider(
+            crate::tui::provider_overlay::ProviderOverlayAction::OpenModelPicker {
+                alias,
+                target: crate::tui::provider_selection::ModelPickerTarget::QuickSwitch,
+            },
+        ),
+        None => ControllerEffect::Provider(
+            crate::tui::provider_overlay::ProviderOverlayAction::OpenProviderManager,
+        ),
     }
 }
 
@@ -287,7 +291,10 @@ fn plan_view_pointer_effect(
             let plan_id = view.selected_plan_id().clone();
             let note = view.take_combined_feedback();
             state.close_overlay();
-            ControllerEffect::ApprovePlan { plan_id, note }
+            ControllerEffect::Plan(crate::tui::plan_controller::PlanEffect::Approve {
+                plan_id,
+                note,
+            })
         }
         PlanViewPointer::RequestChanges => {
             let action = match state.overlay_mut() {
@@ -297,7 +304,12 @@ fn plan_view_pointer_effect(
             match action {
                 PlanViewAction::RequestChanges { plan_id, feedback } => {
                     state.close_overlay();
-                    ControllerEffect::RequestPlanChanges { plan_id, feedback }
+                    ControllerEffect::Plan(
+                        crate::tui::plan_controller::PlanEffect::RequestChanges {
+                            plan_id,
+                            feedback,
+                        },
+                    )
                 }
                 _ => ControllerEffect::None,
             }
@@ -308,7 +320,7 @@ fn plan_view_pointer_effect(
             };
             let plan_id = view.selected_plan_id().clone();
             state.close_overlay();
-            ControllerEffect::AbandonPlan(plan_id)
+            ControllerEffect::Plan(crate::tui::plan_controller::PlanEffect::Abandon(plan_id))
         }
         PlanViewPointer::ToggleComment => {
             if let Some(Overlay::PlanView(view)) = state.overlay_mut() {
@@ -351,10 +363,10 @@ fn status_click(action: StatusAction, state: &mut TuiState) -> ControllerEffect 
         return ControllerEffect::RefreshSubagents;
     }
     if action == StatusAction::PlanMode {
-        return ControllerEffect::SetPlanMode {
+        return ControllerEffect::Plan(crate::tui::plan_controller::PlanEffect::SetMode {
             enabled: !state.plan().is_plan_mode_on(),
             initial_prompt: None,
-        };
+        });
     }
     if action == StatusAction::Follow {
         state.follow_latest();

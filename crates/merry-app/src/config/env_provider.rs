@@ -7,12 +7,13 @@
 use super::{
     ConfigError,
     managed_provider::ProviderAlias,
-    paths::{normalize_path_lexically, resolve_user_path},
+    paths::resolve_user_path,
     provider::{
         ApiKeySource, ConfiguredProviderKind, EffectiveAnthropicProviderConfig,
         EffectiveOpenAiProviderConfig, EffectiveProviderConfig, SecretString, parse_provider_tier,
     },
 };
+use merry::paths::normalize_path_lexically;
 use merry::providers::{
     AnthropicProviderConfig, AnthropicSpeed, ModelName, OpenAiProtocol, OpenAiProviderConfig,
     OpenAiServiceTier, ProviderExtraBody, ProviderHeaders, ReasoningEffort,

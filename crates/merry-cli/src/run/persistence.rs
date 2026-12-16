@@ -140,7 +140,9 @@ pub(super) async fn persist_settled_session(
                 "run finished but session {session_id} could not be saved: {error}"
             ))
         })?;
-    write_headless_session_metadata(&session_store, metadata).await
+    TuiSessionStore::new(session_store.sessions_dir().to_path_buf())
+        .write_metadata_and_index_async(&metadata)
+        .await
 }
 
 pub(super) async fn headless_session_metadata(
@@ -149,15 +151,8 @@ pub(super) async fn headless_session_metadata(
     workspace_root: &std::path::Path,
 ) -> Result<TuiSessionMetadata, CliError> {
     let tui_store = TuiSessionStore::new(store.sessions_dir().to_path_buf());
-    let session_id = session.id().clone();
-    let existing = tokio::task::spawn_blocking({
-        let tui_store = tui_store.clone();
-        let session_id = session_id.clone();
-        move || tui_store.read_metadata(&session_id)
-    })
-    .await
-    .map_err(unexpected)?
-    .map_err(unexpected)?;
+    let session_id = session.id();
+    let existing = tui_store.read_metadata_async(session_id).await?;
     let mut metadata = existing.unwrap_or_else(|| {
         TuiSessionMetadata::new(
             session_id.clone(),
@@ -171,21 +166,4 @@ pub(super) async fn headless_session_metadata(
     }
     metadata.mark_active(now_unix_ms());
     Ok(metadata)
-}
-
-pub(super) async fn write_headless_session_metadata(
-    session_store: &FileSessionStore,
-    metadata: TuiSessionMetadata,
-) -> Result<(), CliError> {
-    let store = TuiSessionStore::new(session_store.sessions_dir().to_path_buf());
-    let session_id = metadata.session_id.clone();
-    let topic = metadata.topic.clone();
-    tokio::task::spawn_blocking(move || store.write_metadata(&metadata))
-        .await
-        .map_err(unexpected)?
-        .map_err(unexpected)?;
-    session_store
-        .update_session_search_labels(&session_id, topic.as_deref())
-        .await;
-    Ok(())
 }

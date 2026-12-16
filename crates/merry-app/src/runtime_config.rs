@@ -7,8 +7,7 @@ use merry::paths::{HostPathPolicy, user_home_dir};
 use merry::permissions::{CapabilityPolicy, HostIntegration};
 use merry::process::{GpgAgentSockets, ProcessEnvIsolation};
 #[cfg(test)]
-use merry::providers::GenerationConfig;
-use merry::providers::ReasoningEffort;
+use merry::providers::{GenerationConfig, ReasoningEffort};
 use merry::{CompactionConfig, HistoryRetention};
 use std::{env, ffi::OsString, path::PathBuf};
 
@@ -81,7 +80,8 @@ pub fn generation_config(
     Ok(GenerationConfig::default().with_reasoning_effort(reasoning_effort))
 }
 
-pub fn main_reasoning_effort(
+#[cfg(test)]
+fn main_reasoning_effort(
     config: Option<&MerryConfig>,
 ) -> Result<Option<ReasoningEffort>, config::ConfigError> {
     Ok(config

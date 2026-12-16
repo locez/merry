@@ -4,7 +4,7 @@ use crate::{
         controller::{ControllerEffect, handle_key_event, handle_paste_event},
         keymap::Keymap,
         overlay::Overlay,
-        provider_overlay::{ModelListItem, ProviderListItem},
+        provider_overlay::{ModelListItem, ProviderListItem, ProviderOverlayAction},
         render::{render_to_buffer_and_cursor, render_to_text},
         state::TuiState,
         tests::rendered_buffer_text,
@@ -639,11 +639,11 @@ fn model_selection_applies_in_one_step_without_forcing_reasoning_modal() {
             KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
             &mut state,
         ),
-        ControllerEffect::ApplyProviderModel {
+        ControllerEffect::Provider(ProviderOverlayAction::SelectModel {
             alias: "opencode".to_owned(),
             model: "model-a".to_owned(),
             target: crate::tui::provider_overlay::ModelPickerTarget::ActiveProvider,
-        }
+        })
     );
 
     assert!(state.open_reasoning_picker_with_initial(
@@ -659,14 +659,14 @@ fn model_selection_applies_in_one_step_without_forcing_reasoning_modal() {
             KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
             &mut state,
         ),
-        ControllerEffect::ApplyProviderReasoning {
+        ControllerEffect::Provider(ProviderOverlayAction::SelectReasoning {
             alias: "opencode".to_owned(),
             model: "model-a".to_owned(),
             reasoning_effort: Some(
                 merry::providers::ReasoningEffort::new("high").expect("preset is valid")
             ),
             target: crate::tui::provider_overlay::ModelPickerTarget::QuickReasoning,
-        }
+        })
     );
 }
 
@@ -783,11 +783,11 @@ fn provider_form_model_picker_returns_selection_to_the_form() {
             KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
             &mut state,
         ),
-        ControllerEffect::ApplyProviderModel {
+        ControllerEffect::Provider(ProviderOverlayAction::SelectModel {
             alias: "opencode".to_owned(),
             model: "model-b".to_owned(),
             target: crate::tui::provider_overlay::ModelPickerTarget::ProviderForm,
-        }
+        })
     );
     assert!(state.select_provider_form_model("model-b"));
 

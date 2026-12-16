@@ -455,8 +455,9 @@ fn inspection_toggle_and_submit_shortcuts_respect_configured_bindings() {
 
 #[test]
 fn reopening_the_same_command_rejects_older_load_completions() {
-    use crate::tui::controller::CommandOutputCompletion;
+    use crate::tui::controller::ControllerCompletion;
     let mut state = state();
+    let mut projector = TuiProjector::default();
     let call_id = completed_command(&mut state, "reopen", "pwd", 0, "");
     open(&mut state);
     let previous_generation = state.command_details_generation();
@@ -464,14 +465,18 @@ fn reopening_the_same_command_rejects_older_load_completions() {
     open(&mut state);
     key(&mut state, KeyCode::Char('y'));
     let generation = state.command_details_generation();
-    CommandOutputCompletion::new(
-        call_id.clone(),
+    ControllerCompletion::CommandOutput {
+        call_id: call_id.clone(),
         generation,
-        Ok(CapturedOutput::Text("latest capture".into())),
-    )
-    .apply(&mut state);
-    CommandOutputCompletion::new(call_id, previous_generation, Err("obsolete timeout".into()))
-        .apply(&mut state);
+        result: Ok(CapturedOutput::Text("latest capture".into())),
+    }
+    .apply(&mut state, &mut projector);
+    ControllerCompletion::CommandOutput {
+        call_id,
+        generation: previous_generation,
+        result: Err("obsolete timeout".into()),
+    }
+    .apply(&mut state, &mut projector);
     let rendered = draw(&mut state, 100, 24);
     assert!(rendered.contains("latest capture"));
     assert!(!rendered.contains("obsolete timeout"));
@@ -981,70 +986,4 @@ fn history_position_follows_commands_that_finish_while_the_viewer_is_open() {
     let _ = trailing;
 }
 
-#[test]
-fn wheel_outside_a_pane_keeps_the_focused_stream() {
-    let mut state = state();
-    let command = completed_command(&mut state, "split-wheel", "cargo test", 0, "");
-    assert_eq!(open(&mut state), command);
-    let stdout_text = (1..=20)
-        .map(|n| format!("stdout-line-{n:02}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let stderr_text = (1..=20)
-        .map(|n| format!("stderr-line-{n:02}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    apply_output(
-        &mut state,
-        &command,
-        Ok(CapturedOutput::from_tool_output(ToolOutput::json(
-            json!({
-                "kind": "process_action",
-                "stdout": {"text": stdout_text},
-                "stderr": {"text": stderr_text},
-            })
-            .to_string(),
-        ))),
-    );
-    let size = Size::new(100, 26);
-    key(&mut state, KeyCode::Char('2'));
-    let focused = draw(&mut state, size.width, size.height);
-    assert!(focused.contains("▸ stderr"), "{focused}");
-    let footer = find_label(&focused, "[Copy cmd]");
-    assert_eq!(
-        handle_mouse_scroll_down(footer, size, &mut state),
-        ControllerEffect::None
-    );
-    let after_footer = draw(&mut state, size.width, size.height);
-    assert!(after_footer.contains("▸ stderr"), "{after_footer}");
-    assert!(after_footer.contains("stdout-line-01"), "{after_footer}");
-    assert!(!after_footer.contains("stderr-line-01"), "{after_footer}");
-
-    assert_eq!(
-        handle_mouse_scroll_down(Position::new(0, 0), size, &mut state),
-        ControllerEffect::None
-    );
-    let outside = draw(&mut state, size.width, size.height);
-    assert!(outside.contains("stdout-line-01"), "{outside}");
-}
-
-#[test]
-fn single_buffer_ignores_the_stderr_focus_key() {
-    let mut state = state();
-    let command = completed_command(&mut state, "single-key", "echo lines", 0, "");
-    assert_eq!(open(&mut state), command);
-    let output = (1..=30)
-        .map(|n| format!("line-{n:02}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    apply_output(&mut state, &command, Ok(CapturedOutput::Text(output)));
-    draw(&mut state, 80, 20);
-    key(&mut state, KeyCode::Char('2'));
-    key(&mut state, KeyCode::Char('e'));
-    for _ in 0..8 {
-        key(&mut state, KeyCode::Char('s'));
-    }
-    let scrolled = draw(&mut state, 80, 20);
-    assert!(!scrolled.contains("line-01"), "{scrolled}");
-    assert!(scrolled.contains("line-12"), "{scrolled}");
-}
+mod scroll;

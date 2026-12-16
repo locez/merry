@@ -1,7 +1,12 @@
 //! TUI event-loop and background-task ownership; input translation and effects are separate.
 
-use super::controller_provider::model_cards;
-pub(super) use super::controller_provider::provider_discovery_draft;
+use super::{
+    controller_provider::{
+        ModelDiscoveryController, ProviderController, ProviderDispatchTarget, model_cards,
+    },
+    plan_controller::PlanEffect,
+    provider_overlay::ProviderOverlayAction,
+};
 #[cfg(feature = "web")]
 use crate::web::RuntimeWebService;
 use crate::{
@@ -16,7 +21,6 @@ use crate::{
         layout::{BottomPaneHeights, cockpit_layout},
         preferences::{TuiPreferences, TuiPreferencesStore},
         projector::TuiProjector,
-        provider_overlay::{ModelPickerTarget, ProviderFormValues},
         render,
         runtime::TuiRuntimeSession,
         state::{TuiState, TurnOutcome},
@@ -41,7 +45,6 @@ pub(crate) use scroll::{
 };
 use std::time::Duration;
 use tokio::{sync::mpsc, task::JoinSet, time};
-use tokio_util::sync::CancellationToken;
 
 mod coalesce;
 mod effects;
@@ -64,11 +67,12 @@ fn needs_pre_dispatch_render(effect: &ControllerEffect) -> bool {
             | ControllerEffect::Interrupt
             | ControllerEffect::LoadCommandOutput(_)
             | ControllerEffect::PasteImage
-            | ControllerEffect::OpenModelPicker(_)
-            | ControllerEffect::OpenTargetedModelPicker { .. }
-            | ControllerEffect::RefreshModels(_)
-            | ControllerEffect::RefreshFormModels
-            | ControllerEffect::DiscoverFormModels { .. }
+            | ControllerEffect::Provider(
+                ProviderOverlayAction::OpenModelPicker { .. }
+                    | ProviderOverlayAction::RefreshModels(_)
+                    | ProviderOverlayAction::RefreshFormModels
+                    | ProviderOverlayAction::DiscoverFormModels { .. }
+            )
     )
 }
 
@@ -88,26 +92,6 @@ pub(super) struct ModelDiscoveryCompletion {
     pub(super) kind: ModelDiscoveryKind,
 }
 
-struct ClipboardImageCompletion {
-    result: Result<DraftImage, String>,
-}
-
-pub(super) struct OpenUrlCompletion {
-    url: String,
-    result: Result<(), String>,
-}
-
-impl OpenUrlCompletion {
-    pub(super) fn new(url: String, result: Result<(), String>) -> Self {
-        Self { url, result }
-    }
-
-    pub(super) fn apply(self, state: &mut TuiState) {
-        let (message, failed) = crate::tui::links::open_url_feedback(&self.url, self.result);
-        state.show_clipboard_feedback(message, failed);
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ControllerExit {
     Quit,
@@ -116,106 +100,86 @@ pub(crate) enum ControllerExit {
     SwitchSession(merry_app::session_list::TuiSessionMetadata),
 }
 
-pub(super) struct CompactionCompletion {
-    result: Result<Option<merry::CompactionOutcome>, RuntimeAgentError>,
-}
-
-impl CompactionCompletion {
-    pub(super) fn new(result: Result<Option<merry::CompactionOutcome>, RuntimeAgentError>) -> Self {
-        Self { result }
-    }
-
-    pub(super) fn apply(self, state: &mut TuiState) {
-        match self.result {
-            Ok(Some(_)) => {}
-            Ok(None) => {
-                state.follow_latest();
-                state.push_timeline_item(crate::tui::state::TimelineItem::LocalCommand {
-                    title: "Nothing to compact".to_owned(),
-                    body: "Conversation history is already within the retained tail.".to_owned(),
-                });
-            }
-            Err(RuntimeAgentError::RequiresIdle) => {
-                state.follow_latest();
-                state.push_timeline_item(crate::tui::state::TimelineItem::LocalCommand {
-                    title: "Compaction unavailable".to_owned(),
-                    body: "Stop the active run before compacting context.".to_owned(),
-                });
-            }
-            Err(_) => {
-                // Runtime compaction failures and cancellations emit RunFailed /
-                // RunCancelled events that TuiProjector already renders.
-            }
-        }
-    }
-}
-
-pub(super) struct CommandOutputCompletion {
-    call_id: merry::events::ToolCallId,
-    generation: u64,
-    result: Result<super::command_details::CapturedOutput, String>,
-}
-
-impl CommandOutputCompletion {
-    pub(super) fn new(
+/// Unified one-shot background completion delivered back to the controller loop.
+pub(in crate::tui) enum ControllerCompletion {
+    ClipboardImage(Result<DraftImage, String>),
+    CommandOutput {
         call_id: merry::events::ToolCallId,
         generation: u64,
         result: Result<super::command_details::CapturedOutput, String>,
-    ) -> Self {
-        Self {
-            call_id,
-            generation,
-            result,
-        }
-    }
-
-    pub(super) fn apply(self, state: &mut TuiState) {
-        if self.generation == state.command_details_generation() {
-            super::command_details::apply_output(state, &self.call_id, self.result);
-        }
-    }
-}
-
-pub(super) struct ArchiveSegmentCompletion {
-    segment: u32,
-    result: Result<Vec<merry::events::SessionTranscriptItem>, String>,
-}
-
-impl ArchiveSegmentCompletion {
-    pub(super) fn new(
+    },
+    ArchiveSegment {
         segment: u32,
         result: Result<Vec<merry::events::SessionTranscriptItem>, String>,
-    ) -> Self {
-        Self { segment, result }
-    }
+    },
+    Compaction(Result<Option<merry::CompactionOutcome>, RuntimeAgentError>),
+    OpenUrl {
+        url: String,
+        result: Result<(), String>,
+    },
+    ModelCardsRefresh(Result<merry_app::model_cards::ModelCardsRefreshOutcome, String>),
+}
 
-    pub(super) fn apply(self, state: &mut TuiState, projector: &mut TuiProjector) {
-        match self.result {
-            Ok(transcript_items) => {
-                let items =
-                    TuiProjector::project_archived_transcript_items(transcript_items, state);
-                let shift = state.prepend_archived_segment_items(self.segment, items);
-                projector.shift_timeline_indices(shift);
+impl ControllerCompletion {
+    pub(in crate::tui) fn apply(self, state: &mut TuiState, projector: &mut TuiProjector) {
+        match self {
+            Self::ClipboardImage(result) => apply_clipboard_image_completion(result, state),
+            Self::CommandOutput {
+                call_id,
+                generation,
+                result,
+            } => {
+                if generation == state.command_details_generation() {
+                    super::command_details::apply_output(state, &call_id, result);
+                }
             }
-            Err(error) => {
-                tracing::warn!(
-                    segment = self.segment,
-                    error = %error,
-                    "failed to load archived session segment for TUI timeline"
-                );
-                state.fail_archive_segment_load(self.segment);
+            Self::ArchiveSegment { segment, result } => match result {
+                Ok(transcript_items) => {
+                    let items =
+                        TuiProjector::project_archived_transcript_items(transcript_items, state);
+                    let shift = state.prepend_archived_segment_items(segment, items);
+                    projector.shift_timeline_indices(shift);
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        segment,
+                        error = %error,
+                        "failed to load archived session segment for TUI timeline"
+                    );
+                    state.fail_archive_segment_load(segment);
+                }
+            },
+            Self::Compaction(result) => match result {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    state.follow_latest();
+                    state.push_timeline_item(crate::tui::state::TimelineItem::LocalCommand {
+                        title: "Nothing to compact".to_owned(),
+                        body: "Conversation history is already within the retained tail."
+                            .to_owned(),
+                    });
+                }
+                Err(RuntimeAgentError::RequiresIdle) => {
+                    state.follow_latest();
+                    state.push_timeline_item(crate::tui::state::TimelineItem::LocalCommand {
+                        title: "Compaction unavailable".to_owned(),
+                        body: "Stop the active run before compacting context.".to_owned(),
+                    });
+                }
+                Err(_) => {
+                    // Runtime compaction failures and cancellations emit RunFailed /
+                    // RunCancelled events that TuiProjector already renders.
+                }
+            },
+            Self::OpenUrl { url, result } => {
+                let (message, failed) = crate::tui::links::open_url_feedback(&url, result);
+                state.show_clipboard_feedback(message, failed);
+            }
+            Self::ModelCardsRefresh(result) => {
+                model_cards::apply_model_cards_refresh_outcome(result, state);
             }
         }
     }
-}
-
-pub(super) struct ProviderController<'a> {
-    pub(super) management: Option<&'a mut ProviderManagementService>,
-    pub(super) discovery_tx: &'a mpsc::Sender<ModelDiscoveryCompletion>,
-    pub(super) discovery_generation: &'a mut u64,
-    pub(super) discovery_token: &'a mut Option<CancellationToken>,
-    #[cfg(feature = "chatgpt-siwc")]
-    pub(super) siwc_flow: &'a mut super::controller_provider::chatgpt_siwc::ChatGptSiwcFlow,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -249,80 +213,9 @@ pub(crate) enum ControllerEffect {
     },
     #[cfg(feature = "web")]
     OpenSessionInBrowser,
-    OpenProviderManager,
-    OpenModelPicker(String),
-    OpenTargetedModelPicker {
-        alias: String,
-        target: ModelPickerTarget,
-    },
-    DiscoverFormModels {
-        original_alias: Option<String>,
-        values: ProviderFormValues,
-    },
-    TestProviderConnection {
-        original_alias: Option<String>,
-        values: ProviderFormValues,
-    },
-    TestSavedProvider(String),
-    UpdateChatGptSetting {
-        alias: String,
-        change: crate::config::ChatGptPlanSettingPatch,
-    },
-    #[cfg(feature = "chatgpt-siwc")]
-    StartChatGptLogin {
-        alias: String,
-        reauth: bool,
-    },
-    #[cfg(feature = "chatgpt-siwc")]
-    SubmitChatGptCallbackUrl(String),
-    #[cfg(feature = "chatgpt-siwc")]
-    CancelChatGptLogin,
-    #[cfg(feature = "chatgpt-siwc")]
-    CopyChatGptAuthorizeUrl(String),
-    #[cfg(feature = "chatgpt-siwc")]
-    SignOutChatGpt(String),
-    CopyProviderApiKey,
-    SaveProvider(ProviderFormValues),
-    UpdateProvider {
-        original_alias: String,
-        values: ProviderFormValues,
-    },
-    RefreshModels(String),
     RefreshModelCards,
-    RefreshFormModels,
-    DeleteProvider(String),
-    SelectProvider {
-        alias: String,
-    },
-    ApplyProviderModel {
-        alias: String,
-        model: String,
-        target: ModelPickerTarget,
-    },
-    ApplyProviderReasoning {
-        alias: String,
-        model: String,
-        reasoning_effort: Option<merry::providers::ReasoningEffort>,
-        target: ModelPickerTarget,
-    },
-    ApplyRoleModel {
-        alias: String,
-        model: String,
-        target: crate::tui::provider_selection::ModelBindingTarget,
-    },
-    SetPlanMode {
-        enabled: bool,
-        initial_prompt: Option<String>,
-    },
-    ApprovePlan {
-        plan_id: merry::events::PlanId,
-        note: Option<String>,
-    },
-    RequestPlanChanges {
-        plan_id: merry::events::PlanId,
-        feedback: String,
-    },
-    AbandonPlan(merry::events::PlanId),
+    Provider(ProviderOverlayAction),
+    Plan(PlanEffect),
     ResolvePermission {
         approval_id: String,
         action: crate::permission_prompt::PermissionOptionAction,
@@ -437,17 +330,11 @@ pub(crate) async fn run_controller(
     let mut projector = TuiProjector::default();
     let mut background_tasks = JoinSet::new();
     let (model_discovery_tx, mut model_discovery_rx) = mpsc::channel(4);
-    let (clipboard_image_tx, mut clipboard_image_rx) = mpsc::channel(4);
-    let (command_output_tx, mut command_output_rx) = mpsc::channel(4);
-    let (archive_segment_tx, mut archive_segment_rx) = mpsc::channel(4);
-    let (compaction_tx, mut compaction_rx) = mpsc::channel(2);
-    let (open_url_tx, mut open_url_rx) = mpsc::channel(4);
-    let (model_cards_refresh_tx, mut model_cards_refresh_rx) = mpsc::channel(4);
+    let mut model_discovery = ModelDiscoveryController::new(model_discovery_tx);
+    let (completion_tx, mut completion_rx) = mpsc::channel::<ControllerCompletion>(16);
     let (session_picker_tx, mut session_picker_rx) = mpsc::channel(16);
     let mut model_cards_epoch = session.model_cards().subscribe();
     let mut model_cards_epoch_open = true;
-    let mut model_discovery_generation = 0_u64;
-    let mut model_discovery_token: Option<CancellationToken> = None;
     let mut session_picker_search_generation = 0_u64;
     let mut subagent_activity_open = true;
     let mut permission_requests_open = true;
@@ -594,9 +481,7 @@ pub(crate) async fn run_controller(
                             }
                             let providers = ProviderController {
                                 management: provider_management.as_deref_mut(),
-                                discovery_tx: &model_discovery_tx,
-                                discovery_generation: &mut model_discovery_generation,
-                                discovery_token: &mut model_discovery_token,
+                                discovery: &mut model_discovery,
                                 #[cfg(feature = "chatgpt-siwc")]
                                 siwc_flow: &mut siwc_flow,
                             };
@@ -608,13 +493,8 @@ pub(crate) async fn run_controller(
                                 preferences_store,
                                 input_history,
                                 providers,
-                                clipboard_image_tx: &clipboard_image_tx,
-                                command_output_tx: &command_output_tx,
-                                archive_segment_tx: &archive_segment_tx,
-                                compaction_tx: &compaction_tx,
-                                open_url_tx: &open_url_tx,
+                                completion_tx: &completion_tx,
                                 model_cards_sync,
-                                model_cards_refresh_tx: &model_cards_refresh_tx,
                                 session_picker_tx: &session_picker_tx,
                                 session_picker_search_generation: &mut session_picker_search_generation,
                                 allow_cross_workspace_resume,
@@ -739,10 +619,6 @@ pub(crate) async fn run_controller(
                         model_cards_epoch_open = false;
                     }
                 }
-                Some(completion) = model_cards_refresh_rx.recv() => {
-                    completion.apply(&mut state);
-                    render_once(terminal, &mut state)?;
-                }
                 update_event = recv_update_notice(update_notice.as_deref_mut()), if update_notice.is_some() => {
                     match update_event {
                         Some(version) => {
@@ -785,7 +661,7 @@ pub(crate) async fn run_controller(
                     let Some(completion) = completion else {
                         continue;
                     };
-                    if completion.generation == model_discovery_generation {
+                    if completion.generation == model_discovery.generation() {
                         match completion.kind {
                             ModelDiscoveryKind::Catalog { alias, mut result } => {
                                 if let Ok(items) = result.as_mut() {
@@ -806,27 +682,8 @@ pub(crate) async fn run_controller(
                         render_once(terminal, &mut state)?;
                     }
                 }
-                completion = clipboard_image_rx.recv() => {
-                    let Some(completion) = completion else {
-                        continue;
-                    };
-                    apply_clipboard_image_completion(completion.result, &mut state);
-                    render_once(terminal, &mut state)?;
-                }
-                Some(completion) = command_output_rx.recv() => {
-                    completion.apply(&mut state);
-                    render_once(terminal, &mut state)?;
-                }
-                Some(completion) = archive_segment_rx.recv() => {
+                Some(completion) = completion_rx.recv() => {
                     completion.apply(&mut state, &mut projector);
-                    render_once(terminal, &mut state)?;
-                }
-                Some(completion) = compaction_rx.recv() => {
-                    completion.apply(&mut state);
-                    render_once(terminal, &mut state)?;
-                }
-                Some(completion) = open_url_rx.recv() => {
-                    completion.apply(&mut state);
                     render_once(terminal, &mut state)?;
                 }
                 Some(completion) = session_picker_rx.recv() => {
@@ -847,7 +704,7 @@ pub(crate) async fn run_controller(
                         siwc_event,
                         &mut siwc_flow,
                         provider_management.as_deref_mut(),
-                        super::controller_provider::chatgpt_siwc::SiwcEventTarget::Live(&mut session),
+                        ProviderDispatchTarget::Live(&mut session),
                         &mut state,
                         preferences_store,
                     )
@@ -862,16 +719,10 @@ pub(crate) async fn run_controller(
     }.await;
 
     session.stream.request_cancel();
-    if let Some(token) = model_discovery_token.take() {
-        token.cancel();
-    }
+    model_discovery.cancel();
     siwc_flow.shutdown().await;
     model_discovery_rx.close();
-    clipboard_image_rx.close();
-    command_output_rx.close();
-    archive_segment_rx.close();
-    compaction_rx.close();
-    open_url_rx.close();
+    completion_rx.close();
     session_picker_rx.close();
     let session_result = session.stream.wait_until_closed().await.map_err(unexpected);
     session.discard_if_empty().await;

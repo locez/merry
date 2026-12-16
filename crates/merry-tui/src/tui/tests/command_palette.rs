@@ -6,7 +6,7 @@ use crate::{
         },
         keymap::Keymap,
         overlay::{Overlay, PaletteCommand},
-        provider_overlay::ProviderListItem,
+        provider_overlay::{ProviderListItem, ProviderOverlayAction},
         render::{render_to_buffer, render_to_buffer_and_cursor, render_to_text},
         state::{TimelineItem, TuiState},
         tests::{find_cell_style, find_text_position, rendered_buffer_text},
@@ -403,10 +403,10 @@ fn command_palette_switch_model_opens_quick_model_picker_and_escape_closes() {
             KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
             &mut state,
         ),
-        ControllerEffect::OpenTargetedModelPicker {
+        ControllerEffect::Provider(ProviderOverlayAction::OpenModelPicker {
             alias: "compat".to_owned(),
             target: ModelPickerTarget::QuickSwitch,
-        }
+        })
     );
     state.open_targeted_model_picker(
         "compat".to_owned(),
@@ -461,9 +461,9 @@ fn alt_x_universal_search_jumps_directly_to_providers_reasoning_settings_and_ski
             KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
             &mut state
         ),
-        ControllerEffect::SelectProvider {
-            alias: "anthropic".to_owned(),
-        }
+        ControllerEffect::Provider(ProviderOverlayAction::SelectProvider(
+            "anthropic".to_owned()
+        ))
     );
     assert!(state.overlay().is_none());
 
@@ -477,17 +477,17 @@ fn alt_x_universal_search_jumps_directly_to_providers_reasoning_settings_and_ski
         KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
         &mut state,
     ) {
-        ControllerEffect::ApplyProviderReasoning {
+        ControllerEffect::Provider(ProviderOverlayAction::SelectReasoning {
             alias,
             reasoning_effort,
             target,
             ..
-        } => {
+        }) => {
             assert_eq!(alias, "openai");
             assert_eq!(reasoning_effort.as_ref().map(|e| e.as_str()), Some("xhigh"));
             assert_eq!(target, ModelPickerTarget::QuickReasoning);
         }
-        other => panic!("expected ApplyProviderReasoning, got {other:?}"),
+        other => panic!("expected SelectReasoning, got {other:?}"),
     }
 
     // 3. Search a nested Settings item and jump straight into Settings on that item.
@@ -608,12 +608,15 @@ fn tier_slash_command_and_settings_support_chatgpt_plan_and_enforce_provider_bou
         ..Default::default()
     };
     for &(a, k, p, _, _) in &cases {
-        defs.provider_kinds.insert(a.into(), k);
-        defs.provider_tier_specs
-            .insert(a.into(), provider_tier_spec(k, p));
-        if let Some(p) = p {
-            defs.provider_protocols.insert(a.into(), p);
-        }
+        defs.providers.insert(
+            a.into(),
+            merry_app::preferences::ProviderDefaults {
+                kind: Some(k),
+                protocol: p,
+                tier_spec: Some(provider_tier_spec(k, p)),
+                ..Default::default()
+            },
+        );
     }
     s.configure_preferences(TuiPreferences::default(), defs);
     let run = |s: &mut TuiState, cmd: &str| {

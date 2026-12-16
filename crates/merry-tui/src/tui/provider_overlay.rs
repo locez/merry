@@ -24,7 +24,10 @@ pub(crate) enum ProviderOverlayAction {
     Consumed,
     Back,
     OpenProviderManager,
-    OpenModelPicker(String),
+    OpenModelPicker {
+        alias: String,
+        target: ModelPickerTarget,
+    },
     DiscoverFormModels {
         original_alias: Option<String>,
         values: ProviderFormValues,

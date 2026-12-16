@@ -102,6 +102,7 @@ pub(crate) struct ModelPickerOverlay {
 }
 
 impl ModelPickerOverlay {
+    #[cfg(test)]
     pub(crate) fn new(
         alias: String,
         display_name: String,

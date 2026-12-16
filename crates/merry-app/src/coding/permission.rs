@@ -57,6 +57,14 @@ impl PermissionMode {
             Self::Deny => CodingPermissionMode::Deny,
         }
     }
+
+    #[must_use]
+    pub const fn review_mode(
+        self,
+        fallback: AutoFallback,
+    ) -> merry::permissions::PermissionReviewMode {
+        self.coding_mode().review_mode(fallback.coding_fallback())
+    }
 }
 
 impl AutoFallback {

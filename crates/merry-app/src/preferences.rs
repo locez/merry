@@ -2,7 +2,9 @@ mod defaults;
 #[cfg(test)]
 mod tests;
 
-pub use defaults::{BUILTIN_SUBAGENT_ROLES, SubagentRoleDefaults, TuiSettingsDefaults};
+pub use defaults::{
+    BUILTIN_SUBAGENT_ROLES, ProviderDefaults, SubagentRoleDefaults, TuiSettingsDefaults,
+};
 
 use crate::{
     coding::{AutoFallback, PermissionMode, SandboxMode, TuiFlagOverrides},

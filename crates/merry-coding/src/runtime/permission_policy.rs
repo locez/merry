@@ -33,6 +33,23 @@ pub enum CodingPermissionMode {
     Deny,
 }
 
+impl CodingPermissionMode {
+    /// Maps a product permission mode and `auto` fallback to the runtime
+    /// [`PermissionReviewMode`].
+    #[must_use]
+    pub const fn review_mode(self, fallback: CodingAutoFallback) -> PermissionReviewMode {
+        match self {
+            Self::AlwaysApprove => PermissionReviewMode::FullyTrusted,
+            Self::Deny => PermissionReviewMode::DenyAll,
+            Self::Ask => PermissionReviewMode::HostDecisionOnly,
+            Self::Auto => match fallback {
+                CodingAutoFallback::Ask => PermissionReviewMode::ModelThenHostFallback,
+                CodingAutoFallback::Deny => PermissionReviewMode::Required,
+            },
+        }
+    }
+}
+
 /// Failure to construct a permission policy for a permission mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum CodingPermissionPolicyError {

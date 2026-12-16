@@ -2,7 +2,7 @@ use crate::config::ConfiguredProviderKind;
 use crate::tui::{
     controller::{ControllerEffect, handle_key_event},
     keymap::Keymap,
-    provider_overlay::{ChatGptAccountSummary, ProviderListItem},
+    provider_overlay::{ChatGptAccountSummary, ProviderListItem, ProviderOverlayAction},
     render::render_to_text,
     state::TuiState,
     theme::TuiTheme,
@@ -13,7 +13,8 @@ use crate::tui::{
     overlay::Overlay,
     projector::TuiProjector,
     provider_overlay::{
-        ChatGptAuthBadge, ChatGptDetailField, ProviderListSelection, ProviderWorkbenchFocus,
+        ChatGptAuthBadge, ChatGptDetailField, ModelPickerTarget, ProviderListSelection,
+        ProviderWorkbenchFocus,
     },
     render::{render_to_buffer, render_to_buffer_and_cursor},
     state::TimelineItem,
@@ -70,10 +71,10 @@ fn empty_workbench_exposes_chatgpt_signin_via_keyboard_and_mouse() {
         "{text}"
     );
 
-    let expected = ControllerEffect::StartChatGptLogin {
+    let expected = ControllerEffect::Provider(ProviderOverlayAction::StartChatGptLogin {
         alias: "chatgpt".to_owned(),
         reauth: false,
-    };
+    });
     assert_eq!(
         handle_key_event(key(KeyCode::Char('c')), &mut state),
         expected
@@ -142,22 +143,27 @@ fn chatgpt_detail_pane_hides_api_key_fields_and_routes_actions() {
     for (chip, expected) in [
         (
             "[Test]",
-            ControllerEffect::TestSavedProvider("chatgpt".to_owned()),
+            ControllerEffect::Provider(ProviderOverlayAction::TestSavedProvider(
+                "chatgpt".to_owned(),
+            )),
         ),
         (
             "[Browse ▸]",
-            ControllerEffect::OpenModelPicker("chatgpt".to_owned()),
+            ControllerEffect::Provider(ProviderOverlayAction::OpenModelPicker {
+                alias: "chatgpt".to_owned(),
+                target: ModelPickerTarget::ActiveProvider,
+            }),
         ),
         (
             "[Re-authenticate]",
-            ControllerEffect::StartChatGptLogin {
+            ControllerEffect::Provider(ProviderOverlayAction::StartChatGptLogin {
                 alias: "chatgpt".to_owned(),
                 reauth: true,
-            },
+            }),
         ),
         (
             "[Sign out]",
-            ControllerEffect::SignOutChatGpt("chatgpt".to_owned()),
+            ControllerEffect::Provider(ProviderOverlayAction::SignOutChatGpt("chatgpt".to_owned())),
         ),
     ] {
         let (x, y) = find_text_position(&buffer, chip).unwrap_or_else(|| panic!("missing {chip}"));
@@ -174,20 +180,20 @@ fn chatgpt_detail_pane_hides_api_key_fields_and_routes_actions() {
     use crate::config::ChatGptPlanSettingPatch as Patch;
     use merry::providers::OpenAiServiceTier;
     assert!(
-        matches!(handle_key_event(key(KeyCode::Right), &mut state), ControllerEffect::UpdateChatGptSetting { ref alias, change: Patch::ReasoningEffort(Some(_)) } if alias == "chatgpt")
+        matches!(handle_key_event(key(KeyCode::Right), &mut state), ControllerEffect::Provider(ProviderOverlayAction::UpdateChatGptSetting { ref alias, change: Patch::ReasoningEffort(Some(_)) }) if alias == "chatgpt")
     );
     assert!(
-        matches!(handle_key_event(key(KeyCode::Backspace), &mut state), ControllerEffect::UpdateChatGptSetting { ref alias, change: Patch::ReasoningEffort(None) } if alias == "chatgpt")
+        matches!(handle_key_event(key(KeyCode::Backspace), &mut state), ControllerEffect::Provider(ProviderOverlayAction::UpdateChatGptSetting { ref alias, change: Patch::ReasoningEffort(None) }) if alias == "chatgpt")
     );
     assert_eq!(
         handle_key_event(key(KeyCode::Down), &mut state),
         ControllerEffect::None
     );
     assert!(
-        matches!(handle_key_event(key(KeyCode::Right), &mut state), ControllerEffect::UpdateChatGptSetting { ref alias, change: Patch::ServiceTier(Some(OpenAiServiceTier::Ultrafast)) } if alias == "chatgpt")
+        matches!(handle_key_event(key(KeyCode::Right), &mut state), ControllerEffect::Provider(ProviderOverlayAction::UpdateChatGptSetting { ref alias, change: Patch::ServiceTier(Some(OpenAiServiceTier::Ultrafast)) }) if alias == "chatgpt")
     );
     assert!(
-        matches!(handle_key_event(key(KeyCode::Backspace), &mut state), ControllerEffect::UpdateChatGptSetting { ref alias, change: Patch::ServiceTier(None) } if alias == "chatgpt")
+        matches!(handle_key_event(key(KeyCode::Backspace), &mut state), ControllerEffect::Provider(ProviderOverlayAction::UpdateChatGptSetting { ref alias, change: Patch::ServiceTier(None) }) if alias == "chatgpt")
     );
 }
 
@@ -212,13 +218,13 @@ fn chatgpt_login_waiting_view_supports_copy_url_ssh_paste_and_esc_cancel() {
     );
     assert_eq!(
         handle_key_event(key(KeyCode::Char('y')), &mut state),
-        ControllerEffect::CopyChatGptAuthorizeUrl(
+        ControllerEffect::Provider(ProviderOverlayAction::CopyChatGptAuthorizeUrl(
             "https://auth.openai.com/oauth/authorize?client_id=test".to_owned()
-        )
+        ))
     );
     assert_eq!(
         handle_key_event(key(KeyCode::Esc), &mut state),
-        ControllerEffect::CancelChatGptLogin
+        ControllerEffect::Provider(ProviderOverlayAction::CancelChatGptLogin)
     );
 
     let m = state.provider_manager_mut().unwrap();
@@ -237,9 +243,9 @@ fn chatgpt_login_waiting_view_supports_copy_url_ssh_paste_and_esc_cancel() {
             KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
             &mut state
         ),
-        ControllerEffect::CopyChatGptAuthorizeUrl(
+        ControllerEffect::Provider(ProviderOverlayAction::CopyChatGptAuthorizeUrl(
             "https://auth.openai.com/oauth/authorize?client_id=ssh".to_owned()
-        )
+        ))
     );
 
     handle_paste_event(
@@ -248,9 +254,9 @@ fn chatgpt_login_waiting_view_supports_copy_url_ssh_paste_and_esc_cancel() {
     );
     assert_eq!(
         handle_key_event(key(KeyCode::Enter), &mut state),
-        ControllerEffect::SubmitChatGptCallbackUrl(
+        ControllerEffect::Provider(ProviderOverlayAction::SubmitChatGptCallbackUrl(
             "http://127.0.0.1:1455/auth/callback?code=c123&state=s456".to_owned()
-        )
+        ))
     );
 }
 
@@ -345,7 +351,9 @@ fn feature_off_hides_chatgpt_login_ui_and_renders_fail_closed_detail() {
     );
     assert_eq!(
         handle_key_event(key(KeyCode::Char('t')), &mut state),
-        ControllerEffect::TestSavedProvider("chatgpt".to_owned())
+        ControllerEffect::Provider(ProviderOverlayAction::TestSavedProvider(
+            "chatgpt".to_owned()
+        ))
     );
 }
 
@@ -369,9 +377,7 @@ fn actions_highlight_matches_enter_and_navigation_steps_into_action_rows() {
     );
     assert_eq!(
         handle_key_event(key(KeyCode::Enter), &mut state),
-        ControllerEffect::SelectProvider {
-            alias: "chatgpt".to_owned()
-        }
+        ControllerEffect::Provider(ProviderOverlayAction::SelectProvider("chatgpt".to_owned()))
     );
 
     for (badge, chip, reauth) in [
@@ -390,10 +396,10 @@ fn actions_highlight_matches_enter_and_navigation_steps_into_action_rows() {
         );
         assert_eq!(
             handle_key_event(key(KeyCode::Enter), &mut s),
-            ControllerEffect::StartChatGptLogin {
+            ControllerEffect::Provider(ProviderOverlayAction::StartChatGptLogin {
                 alias: "chatgpt".to_owned(),
                 reauth
-            }
+            })
         );
     }
 
@@ -437,10 +443,10 @@ fn actions_highlight_matches_enter_and_navigation_steps_into_action_rows() {
     );
     assert_eq!(
         handle_key_event(key(KeyCode::Enter), &mut nav),
-        ControllerEffect::StartChatGptLogin {
+        ControllerEffect::Provider(ProviderOverlayAction::StartChatGptLogin {
             alias: "chatgpt".to_owned(),
             reauth: false
-        }
+        })
     );
 }
 

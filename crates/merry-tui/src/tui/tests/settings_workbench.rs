@@ -5,7 +5,7 @@ use crate::{
         keymap::{KeyAction, KeyBinding, Keymap},
         overlay::{Overlay, SettingItem},
         preferences::{SubagentLimitBehaviorPref, TuiPreferences, TuiSettingsDefaults},
-        provider_overlay::ModelListItem,
+        provider_overlay::{ModelListItem, ProviderOverlayAction},
         provider_selection::{ModelBindingTarget, ModelPickerTarget, ReasoningBindingTarget},
         render::{prepare_viewport, render_to_buffer, render_to_text},
         settings_overlay::{SettingsCategory, SettingsFocus},
@@ -371,10 +371,10 @@ fn settings_role_bindings_reuse_model_picker_and_configure_subagent_roles() {
             KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
             &mut state
         ),
-        ControllerEffect::OpenTargetedModelPicker {
+        ControllerEffect::Provider(ProviderOverlayAction::OpenModelPicker {
             alias: "compat".to_owned(),
             target: ModelPickerTarget::RoleBinding(ModelBindingTarget::ContextCompaction),
-        }
+        })
     );
     state.open_targeted_model_picker(
         "compat".to_owned(),
@@ -387,11 +387,11 @@ fn settings_role_bindings_reuse_model_picker_and_configure_subagent_roles() {
             KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
             &mut state
         ),
-        ControllerEffect::ApplyRoleModel {
+        ControllerEffect::Provider(ProviderOverlayAction::SelectModel {
             alias: "compat".to_owned(),
             model: "gpt-5-mini".to_owned(),
-            target: ModelBindingTarget::ContextCompaction,
-        }
+            target: ModelPickerTarget::RoleBinding(ModelBindingTarget::ContextCompaction),
+        })
     );
     assert!(state.restore_settings_after_picker());
     state.apply_role_model_binding(
@@ -422,7 +422,7 @@ fn settings_role_bindings_reuse_model_picker_and_configure_subagent_roles() {
             KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
             &mut state,
         ),
-        ControllerEffect::ApplyProviderReasoning {
+        ControllerEffect::Provider(ProviderOverlayAction::SelectReasoning {
             alias: "compat".to_owned(),
             model: "gpt-5-mini".to_owned(),
             reasoning_effort: Some(
@@ -430,7 +430,7 @@ fn settings_role_bindings_reuse_model_picker_and_configure_subagent_roles() {
                     .expect("preset effort should validate")
             ),
             target: ModelPickerTarget::SettingsReasoning(ReasoningBindingTarget::Compaction),
-        }
+        })
     );
     assert!(state.restore_settings_after_picker());
     state.apply_reasoning_binding(
@@ -480,12 +480,12 @@ fn settings_role_bindings_reuse_model_picker_and_configure_subagent_roles() {
             KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
             &mut state
         ),
-        ControllerEffect::OpenTargetedModelPicker {
+        ControllerEffect::Provider(ProviderOverlayAction::OpenModelPicker {
             alias: "anth".to_owned(),
             target: ModelPickerTarget::RoleBinding(ModelBindingTarget::SubagentRole(
                 "coder".to_owned()
             )),
-        }
+        })
     );
     state.open_targeted_model_picker(
         "anth".to_owned(),
@@ -498,11 +498,13 @@ fn settings_role_bindings_reuse_model_picker_and_configure_subagent_roles() {
             KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
             &mut state
         ),
-        ControllerEffect::ApplyRoleModel {
+        ControllerEffect::Provider(ProviderOverlayAction::SelectModel {
             alias: "anth".to_owned(),
             model: "claude-sonnet".to_owned(),
-            target: ModelBindingTarget::SubagentRole("coder".to_owned()),
-        }
+            target: ModelPickerTarget::RoleBinding(ModelBindingTarget::SubagentRole(
+                "coder".to_owned()
+            )),
+        })
     );
     // Esc in role model picker restores Settings cleanly.
     let _ = handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &mut state);

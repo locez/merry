@@ -5,6 +5,7 @@ use crate::tui::{
     },
     keymap::{KeyAction, Keymap},
     overlay::Overlay,
+    plan_controller::PlanEffect,
     projector::TuiProjector,
     render::{render_to_buffer, render_to_text},
     state::{TimelineItem, TuiState},
@@ -167,14 +168,14 @@ fn plan_view_renders_markdown_multi_plan_rail_and_inline_alt_c_comments() {
         &mut state,
     );
     match effect {
-        ControllerEffect::ApprovePlan { plan_id, note } => {
+        ControllerEffect::Plan(PlanEffect::Approve { plan_id, note }) => {
             assert_eq!(plan_id.as_str(), "plan-2");
             let note = note.expect("inline comment note should be attached");
             assert!(note.contains("Review comments:"), "{note}");
             assert!(note.contains("> Add index"), "{note}");
             assert!(note.contains("use concurrent index"), "{note}");
         }
-        other => panic!("expected ApprovePlan with note, got {other:?}"),
+        other => panic!("expected Approve with note, got {other:?}"),
     }
     assert!(state.overlay().is_none());
 }
@@ -187,19 +188,19 @@ fn shift_tab_and_slash_plan_toggle_plan_mode_and_status_chips() {
             KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT),
             &mut state
         ),
-        ControllerEffect::SetPlanMode {
+        ControllerEffect::Plan(PlanEffect::SetMode {
             enabled: true,
             initial_prompt: None,
-        }
+        })
     );
 
     state.insert_input_str("/plan build todo dock");
     assert_eq!(
         handle_key_action(KeyAction::Submit, &mut state),
-        ControllerEffect::SetPlanMode {
+        ControllerEffect::Plan(PlanEffect::SetMode {
             enabled: true,
             initial_prompt: Some("build todo dock".to_owned()),
-        }
+        })
     );
 
     state.plan_mut().set_mode(PlanModeState::Active);
@@ -332,10 +333,10 @@ fn plan_view_wraps_compact_footer_actions_and_hit_tests_on_mobile_narrow_screens
         size,
         &mut state,
     ) {
-        ControllerEffect::ApprovePlan { plan_id, .. } => {
+        ControllerEffect::Plan(PlanEffect::Approve { plan_id, .. }) => {
             assert_eq!(plan_id.as_str(), "plan-mobile");
         }
-        other => panic!("expected ApprovePlan from [Approve] chip, got {other:?}"),
+        other => panic!("expected Approve from [Approve] chip, got {other:?}"),
     }
 }
 

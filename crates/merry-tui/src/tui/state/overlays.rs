@@ -641,9 +641,9 @@ impl TuiState {
                 .model_for_provider(alias)
                 .or_else(|| {
                     self.settings_defaults
-                        .provider_models
+                        .providers
                         .get(alias)
-                        .map(String::as_str)
+                        .and_then(|defaults| defaults.default_model.as_deref())
                 })
                 .unwrap_or("");
             let is_active = current_provider == Some(alias.as_str());

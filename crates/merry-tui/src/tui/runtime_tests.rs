@@ -9,6 +9,7 @@ mod sandbox;
 mod steering_and_exit;
 
 use super::*;
+use crate::coding::HeadlessCodingRuntimeInput;
 use crate::config::XdgPaths;
 use crate::tui::{
     config::{TuiConfig, TuiProcessConfig, TuiProviderConfig},
@@ -16,6 +17,7 @@ use crate::tui::{
     session_list::TuiSessionStore,
     session_picker::SessionPickerSelection,
 };
+use merry::coding::{CodingPermissionPolicy, CodingSessionOpenMode, CodingSessionRun};
 use merry::providers::{
     FinishReason, GenerationConfig, ModelError, ModelEvent, ModelOutput, ModelProvider,
     ModelResponse,

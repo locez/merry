@@ -10,10 +10,8 @@ use crate::{
     ProcessSessionPermissionSnapshot, ProcessSessionPermissionView,
 };
 use merry_core::HostPathPolicy;
-use std::{
-    fs,
-    path::{Component, Path, PathBuf},
-};
+pub use merry_core::host_paths::{normalize_path_lexically, resolve_path_with_existing_ancestor};
+use std::path::{Component, Path, PathBuf};
 
 /// Three-state decision produced by [`WorkspaceAccessPolicy`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -749,53 +747,6 @@ fn path_within(target: &Path, root: &Path) -> bool {
 
 fn path_overlaps(left: &Path, right: &Path) -> bool {
     left == right || left.starts_with(right) || right.starts_with(left)
-}
-
-/// Canonicalizes `path`, or canonicalizes its deepest existing ancestor and
-/// appends the remaining lexical components, simplifying Windows verbatim prefixes.
-#[must_use]
-pub fn resolve_path_with_existing_ancestor(path: &Path) -> PathBuf {
-    let lexical = normalize_path_lexically(path);
-    if let Ok(canonical) = fs::canonicalize(&lexical) {
-        return merry_core::host_paths::simplify_verbatim_path(&canonical);
-    }
-    let mut suffix = Vec::new();
-    let mut current = lexical.as_path();
-    while let Some(parent) = current.parent() {
-        if let Some(name) = current.file_name() {
-            suffix.push(name.to_os_string());
-        }
-        if let Ok(canonical_parent) = fs::canonicalize(parent) {
-            let mut resolved = merry_core::host_paths::simplify_verbatim_path(&canonical_parent);
-            for part in suffix.into_iter().rev() {
-                resolved.push(part);
-            }
-            return resolved;
-        }
-        current = parent;
-    }
-    lexical
-}
-
-/// Lexically normalizes `.` and `..` components without touching the filesystem.
-#[must_use]
-pub fn normalize_path_lexically(path: &Path) -> PathBuf {
-    let mut normalized = PathBuf::new();
-    let is_absolute = path.is_absolute();
-    for component in path.components() {
-        match component {
-            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
-            Component::RootDir => normalized.push(component.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !normalized.pop() && !is_absolute {
-                    normalized.push("..");
-                }
-            }
-            Component::Normal(part) => normalized.push(part),
-        }
-    }
-    normalized
 }
 
 #[cfg(test)]

@@ -7,6 +7,23 @@ use super::{
     state::{TimelineItem, TuiState},
 };
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PlanEffect {
+    SetMode {
+        enabled: bool,
+        initial_prompt: Option<String>,
+    },
+    Approve {
+        plan_id: merry::events::PlanId,
+        note: Option<String>,
+    },
+    RequestChanges {
+        plan_id: merry::events::PlanId,
+        feedback: String,
+    },
+    Abandon(merry::events::PlanId),
+}
+
 pub(crate) fn palette_effect(
     command: PaletteCommand,
     state: &mut TuiState,
@@ -14,10 +31,10 @@ pub(crate) fn palette_effect(
     let effect = match command {
         PaletteCommand::TogglePlanMode => {
             state.close_overlay();
-            ControllerEffect::SetPlanMode {
+            ControllerEffect::Plan(PlanEffect::SetMode {
                 enabled: !state.plan().is_plan_mode_on(),
                 initial_prompt: None,
-            }
+            })
         }
         PaletteCommand::ViewPlans => {
             state.close_overlay();
@@ -39,72 +56,65 @@ pub(crate) fn palette_effect(
 }
 
 pub(crate) async fn dispatch_effect(
-    effect: &ControllerEffect,
+    effect: PlanEffect,
     session: &mut TuiRuntimeSession,
     state: &mut TuiState,
-) -> bool {
+) {
     match effect {
-        ControllerEffect::SetPlanMode {
+        PlanEffect::SetMode {
             enabled,
             initial_prompt,
         } => {
-            if let Err(error) = session.control.set_plan_mode(*enabled).await {
+            if let Err(error) = session.control.set_plan_mode(enabled).await {
                 state.show_error_dialog("Plan Mode failed", error.to_string());
-                return true;
+                return;
             }
             if let Some(prompt) = initial_prompt
-                && let Ok(message) = merry::events::UserMessageInput::text_only(prompt)
+                && let Ok(message) = merry::events::UserMessageInput::text_only(&prompt)
             {
-                if let Err(error) = session.submit_message(message, prompt).await {
+                if let Err(error) = session.submit_message(message, &prompt).await {
                     state.show_error_dialog("Plan prompt failed", error.to_string());
                 } else {
                     state.follow_latest_if_detached();
                     if !state.is_active_run() && !state.queue_preview().paused {
-                        state.push_local_user_echo(prompt.clone());
+                        state.push_local_user_echo(prompt);
                         state.project_local_run_start();
                     }
                 }
             }
         }
-        ControllerEffect::ApprovePlan { plan_id, note } => {
+        PlanEffect::Approve { plan_id, note } => {
             if let Err(error) = session
                 .control
                 .resolve_plan_review(
-                    plan_id.clone(),
-                    merry::events::PlanReviewDecision::Approved { note: note.clone() },
+                    plan_id,
+                    merry::events::PlanReviewDecision::Approved { note },
                 )
                 .await
             {
                 state.show_error_dialog("Plan approval failed", error.to_string());
             }
         }
-        ControllerEffect::RequestPlanChanges { plan_id, feedback } => {
+        PlanEffect::RequestChanges { plan_id, feedback } => {
             if let Err(error) = session
                 .control
                 .resolve_plan_review(
-                    plan_id.clone(),
-                    merry::events::PlanReviewDecision::ChangesRequested {
-                        feedback: feedback.clone(),
-                    },
+                    plan_id,
+                    merry::events::PlanReviewDecision::ChangesRequested { feedback },
                 )
                 .await
             {
                 state.show_error_dialog("Plan revision failed", error.to_string());
             }
         }
-        ControllerEffect::AbandonPlan(plan_id) => {
+        PlanEffect::Abandon(plan_id) => {
             if let Err(error) = session
                 .control
-                .resolve_plan_review(
-                    plan_id.clone(),
-                    merry::events::PlanReviewDecision::Abandoned,
-                )
+                .resolve_plan_review(plan_id, merry::events::PlanReviewDecision::Abandoned)
                 .await
             {
                 state.show_error_dialog("Plan abandon failed", error.to_string());
             }
         }
-        _ => return false,
     }
-    true
 }

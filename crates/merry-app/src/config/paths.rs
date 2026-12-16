@@ -1,7 +1,7 @@
 use super::ConfigError;
 use merry::paths::{
-    HostPathPolicy, platform_cache_base, platform_config_base, platform_data_base,
-    platform_state_base, strip_home_tilde_prefix, user_home_dir,
+    HostPathPolicy, normalize_path_lexically, platform_cache_base, platform_config_base,
+    platform_data_base, platform_state_base, strip_home_tilde_prefix, user_home_dir,
 };
 use std::{
     env,
@@ -265,23 +265,4 @@ pub(super) fn resolve_path_access_rule_path(
     }
     let path = resolve_config_relative_path(value, config_dir, home)?;
     Ok(normalize_path_lexically(&path))
-}
-
-pub(super) fn normalize_path_lexically(path: &Path) -> PathBuf {
-    let mut normalized = PathBuf::new();
-    let is_absolute = path.is_absolute();
-    for component in path.components() {
-        match component {
-            std::path::Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
-            std::path::Component::RootDir => normalized.push(component.as_os_str()),
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                if !normalized.pop() && !is_absolute {
-                    normalized.push("..");
-                }
-            }
-            std::path::Component::Normal(part) => normalized.push(part),
-        }
-    }
-    normalized
 }

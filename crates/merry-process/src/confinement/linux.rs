@@ -1,10 +1,10 @@
 use super::{SandboxLaunch, required_permission_review_paths};
 use crate::process_runner::WorkspaceProcessEnvironment;
-use crate::resolve_host_path;
 use landlock::{
     ABI, Access, AccessFs, CompatLevel, Compatible, Ruleset, RulesetAttr, RulesetCreatedAttr,
     RulesetStatus, Scope,
 };
+use merry_core::host_paths::resolve_path_with_existing_ancestor;
 use merry_runtime::{PathAccess, PathAccessRule, PathAccessRuleSource, ProcessRunnerError};
 use seccompiler::{
     SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter, SeccompRule,
@@ -30,7 +30,8 @@ pub(super) fn ensure_required_paths_exist(
             continue;
         }
         let requested_write = required_rules.iter().any(|rule| {
-            rule.access() == PathAccess::ReadWrite && resolve_host_path(rule.path()) == path
+            rule.access() == PathAccess::ReadWrite
+                && resolve_path_with_existing_ancestor(rule.path()) == path
         });
         let suggested_parent = safe_existing_parent_for_landlock(
             &path,
@@ -68,18 +69,18 @@ pub(crate) fn safe_existing_parent_for_landlock(
         .ancestors()
         .skip(1)
         .find(|ancestor| ancestor.is_dir())?;
-    let resolved_parent = resolve_host_path(existing_parent);
+    let resolved_parent = resolve_path_with_existing_ancestor(existing_parent);
     if is_overly_broad_landlock_parent(&resolved_parent, environment.home_path()) {
         return None;
     }
     if requested_write && !workspace_writable {
-        let resolved_workspace = resolve_host_path(cwd_root);
+        let resolved_workspace = resolve_path_with_existing_ancestor(cwd_root);
         if super::paths_overlap(&resolved_parent, &resolved_workspace) {
             return None;
         }
     }
     let conflicts_with_policy = path_rules.iter().any(|rule| {
-        let rule_path = resolve_host_path(rule.path());
+        let rule_path = resolve_path_with_existing_ancestor(rule.path());
         let is_protected = rule.access() == PathAccess::Deny
             || (requested_write
                 && rule.access() == PathAccess::ReadOnly
@@ -100,7 +101,7 @@ fn is_overly_broad_landlock_parent(candidate: &Path, home: &Path) -> bool {
     if candidate == Path::new("/") {
         return true;
     }
-    let resolved_home = resolve_host_path(home);
+    let resolved_home = resolve_path_with_existing_ancestor(home);
     let broad_roots = [
         resolved_home.clone(),
         resolved_home.join(".config"),
@@ -121,7 +122,7 @@ fn is_overly_broad_landlock_parent(candidate: &Path, home: &Path) -> bool {
         if let Some(value) = std::env::var_os(var)
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
-            && candidate == resolve_host_path(&value)
+            && candidate == resolve_path_with_existing_ancestor(&value)
         {
             return true;
         }

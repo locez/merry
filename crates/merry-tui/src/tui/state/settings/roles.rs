@@ -1,6 +1,6 @@
 //! Role model binding helpers for the Settings Workbench (Stage 2).
 
-use super::TuiState;
+use super::{TuiState, values::cycle_optional_slice};
 use crate::tui::{
     overlay::{Overlay, SettingDirection, SettingItem},
     preferences::{REASONING_EFFORT_PRESETS, RoleModelOverride, SubagentRolePreferenceOverride},
@@ -30,7 +30,176 @@ pub(super) const ROLE_TIMEOUTS: [Option<u64>; 7] = [
     Some(900),
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RoleSlot {
+    Compaction,
+    ApprovalReview,
+    SubagentDefault,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RoleSlotField {
+    Provider,
+    Model,
+    Reasoning,
+}
+
+impl RoleSlot {
+    pub(super) fn from_provider_item(item: SettingItem) -> Option<Self> {
+        match item {
+            SettingItem::CompactionProvider => Some(Self::Compaction),
+            SettingItem::ApprovalReviewProvider => Some(Self::ApprovalReview),
+            SettingItem::SubagentDefaultProvider => Some(Self::SubagentDefault),
+            _ => None,
+        }
+    }
+
+    fn from_model_item(item: SettingItem) -> Option<Self> {
+        match item {
+            SettingItem::CompactionModel => Some(Self::Compaction),
+            SettingItem::ApprovalReviewModel => Some(Self::ApprovalReview),
+            SettingItem::SubagentDefaultModel => Some(Self::SubagentDefault),
+            _ => None,
+        }
+    }
+
+    fn from_reasoning_item(item: SettingItem) -> Option<Self> {
+        match item {
+            SettingItem::CompactionReasoning => Some(Self::Compaction),
+            SettingItem::ApprovalReviewReasoning => Some(Self::ApprovalReview),
+            SettingItem::SubagentDefaultReasoning => Some(Self::SubagentDefault),
+            _ => None,
+        }
+    }
+
+    fn from_item(item: SettingItem) -> Option<(Self, RoleSlotField)> {
+        if let Some(slot) = Self::from_provider_item(item) {
+            Some((slot, RoleSlotField::Provider))
+        } else if let Some(slot) = Self::from_model_item(item) {
+            Some((slot, RoleSlotField::Model))
+        } else {
+            Self::from_reasoning_item(item).map(|slot| (slot, RoleSlotField::Reasoning))
+        }
+    }
+
+    fn from_model_target(target: &ModelBindingTarget) -> Option<Self> {
+        match target {
+            ModelBindingTarget::ContextCompaction => Some(Self::Compaction),
+            ModelBindingTarget::ApprovalReview => Some(Self::ApprovalReview),
+            ModelBindingTarget::SubagentDefault => Some(Self::SubagentDefault),
+            ModelBindingTarget::SubagentRole(_) => None,
+        }
+    }
+
+    fn from_reasoning_target(target: &ReasoningBindingTarget) -> Option<Self> {
+        match target {
+            ReasoningBindingTarget::Compaction => Some(Self::Compaction),
+            ReasoningBindingTarget::ApprovalReview => Some(Self::ApprovalReview),
+            ReasoningBindingTarget::SubagentDefault => Some(Self::SubagentDefault),
+            ReasoningBindingTarget::ActiveProvider | ReasoningBindingTarget::SubagentRole(_) => {
+                None
+            }
+        }
+    }
+
+    fn model_target(self) -> ModelBindingTarget {
+        match self {
+            Self::Compaction => ModelBindingTarget::ContextCompaction,
+            Self::ApprovalReview => ModelBindingTarget::ApprovalReview,
+            Self::SubagentDefault => ModelBindingTarget::SubagentDefault,
+        }
+    }
+
+    fn reasoning_target(self) -> ReasoningBindingTarget {
+        match self {
+            Self::Compaction => ReasoningBindingTarget::Compaction,
+            Self::ApprovalReview => ReasoningBindingTarget::ApprovalReview,
+            Self::SubagentDefault => ReasoningBindingTarget::SubagentDefault,
+        }
+    }
+
+    fn fallback_model_title(self) -> &'static str {
+        match self {
+            Self::Compaction => "Compaction",
+            Self::ApprovalReview => "Approval review",
+            Self::SubagentDefault => "Subagent default",
+        }
+    }
+
+    fn fallback_reasoning_label(self) -> Option<&'static str> {
+        match self {
+            Self::Compaction => Some("primary"),
+            Self::ApprovalReview => Some("low"),
+            Self::SubagentDefault => None,
+        }
+    }
+
+    fn applies_live(self) -> bool {
+        matches!(self, Self::Compaction | Self::ApprovalReview)
+    }
+}
+
 impl TuiState {
+    pub(super) fn role_override(&self, slot: RoleSlot) -> Option<&RoleModelOverride> {
+        match slot {
+            RoleSlot::Compaction => self.preferences.context_compaction_model.as_ref(),
+            RoleSlot::ApprovalReview => self.preferences.approval_review_model.as_ref(),
+            RoleSlot::SubagentDefault => self.preferences.subagent_default_model.as_ref(),
+        }
+    }
+
+    pub(super) fn role_override_mut(&mut self, slot: RoleSlot) -> &mut Option<RoleModelOverride> {
+        match slot {
+            RoleSlot::Compaction => &mut self.preferences.context_compaction_model,
+            RoleSlot::ApprovalReview => &mut self.preferences.approval_review_model,
+            RoleSlot::SubagentDefault => &mut self.preferences.subagent_default_model,
+        }
+    }
+
+    pub(super) fn role_default(
+        &self,
+        slot: RoleSlot,
+    ) -> (Option<&str>, Option<&str>, Option<&ReasoningEffort>) {
+        match slot {
+            RoleSlot::Compaction => (
+                self.settings_defaults
+                    .context_compaction_model
+                    .as_ref()
+                    .map(|(provider, _)| provider.as_str()),
+                self.settings_defaults
+                    .context_compaction_model
+                    .as_ref()
+                    .map(|(_, model)| model.as_str()),
+                None,
+            ),
+            RoleSlot::ApprovalReview => (
+                self.settings_defaults
+                    .approval_review_model
+                    .as_ref()
+                    .map(|(provider, _)| provider.as_str()),
+                self.settings_defaults
+                    .approval_review_model
+                    .as_ref()
+                    .map(|(_, model)| model.as_str()),
+                None,
+            ),
+            RoleSlot::SubagentDefault => (
+                self.settings_defaults
+                    .subagent_default_model
+                    .provider
+                    .as_deref(),
+                self.settings_defaults
+                    .subagent_default_model
+                    .model
+                    .as_deref(),
+                self.settings_defaults
+                    .subagent_default_model
+                    .reasoning_effort
+                    .as_ref(),
+            ),
+        }
+    }
+
     pub(crate) fn selected_settings_role(&self) -> &str {
         match self.overlay() {
             Some(Overlay::Settings(settings)) => settings.selected_role(),
@@ -57,176 +226,109 @@ impl TuiState {
             let provider = self.active_or_first_provider_alias()?;
             return Some((provider, ModelPickerTarget::SettingsActiveModel));
         }
-        let target = match item {
-            SettingItem::CompactionModel => ModelBindingTarget::ContextCompaction,
-            SettingItem::ApprovalReviewModel => ModelBindingTarget::ApprovalReview,
-            SettingItem::SubagentDefaultModel => ModelBindingTarget::SubagentDefault,
-            SettingItem::SubagentRoleModel => {
-                ModelBindingTarget::SubagentRole(self.selected_settings_role().to_owned())
-            }
-            _ => return None,
+        let target = if let Some(slot) = RoleSlot::from_model_item(item) {
+            slot.model_target()
+        } else if item == SettingItem::SubagentRoleModel {
+            ModelBindingTarget::SubagentRole(self.selected_settings_role().to_owned())
+        } else {
+            return None;
         };
         let provider = self.effective_provider_for_role_target(&target)?;
         Some((provider.to_owned(), ModelPickerTarget::RoleBinding(target)))
     }
 
     pub(crate) fn open_settings_reasoning_picker(&mut self, item: SettingItem) -> bool {
-        let (alias, model, initial, target) = match item {
-            SettingItem::ReasoningEffort => {
-                let Some(alias) = self.current_provider_alias().map(str::to_owned) else {
-                    return false;
-                };
-                let model = self
-                    .preferences
-                    .model_for_provider(&alias)
-                    .or_else(|| {
-                        self.settings_defaults
-                            .default_model_for_provider(Some(&alias))
-                    })
-                    .unwrap_or("Active model")
-                    .to_owned();
-                let initial = self
-                    .preferences
-                    .reasoning_label_for_model(&alias, &model)
-                    .or_else(|| {
-                        self.settings_defaults
-                            .reasoning_effort_for_provider(Some(&alias))
-                            .map(ReasoningEffort::as_str)
-                    })
-                    .map(str::to_owned);
-                (
-                    alias,
-                    model,
-                    initial,
-                    ReasoningBindingTarget::ActiveProvider,
-                )
-            }
-            SettingItem::SubagentDefaultReasoning => {
+        let (alias, model, initial, target) =
+            if let Some(slot) = RoleSlot::from_reasoning_item(item) {
                 let alias = self
-                    .effective_provider_for_role_target(&ModelBindingTarget::SubagentDefault)
+                    .effective_provider_for_role_target(&slot.model_target())
                     .unwrap_or("default")
                     .to_owned();
-                let model = self
-                    .preferences
-                    .subagent_default_model
-                    .as_ref()
-                    .and_then(|binding| binding.model.clone())
-                    .or_else(|| self.settings_defaults.subagent_default_model.model.clone())
-                    .unwrap_or_else(|| "Subagent default".to_owned());
-                let initial = self
-                    .preferences
-                    .subagent_default_model
-                    .as_ref()
+                let (_, default_model, default_effort) = self.role_default(slot);
+                let override_binding = self.role_override(slot);
+                let model = override_binding
+                    .and_then(|binding| binding.model.as_deref())
+                    .or(default_model)
+                    .unwrap_or_else(|| slot.fallback_model_title())
+                    .to_owned();
+                let initial = override_binding
                     .and_then(|binding| binding.reasoning_effort.as_ref())
-                    .or(self
-                        .settings_defaults
-                        .subagent_default_model
-                        .reasoning_effort
-                        .as_ref())
+                    .or(default_effort)
                     .map(|effort| effort.as_str().to_owned());
-                (
-                    alias,
-                    model,
-                    initial,
-                    ReasoningBindingTarget::SubagentDefault,
-                )
-            }
-            SettingItem::SubagentRoleReasoning => {
-                let role = self.selected_settings_role().to_owned();
-                let alias = self
-                    .effective_provider_for_role_target(&ModelBindingTarget::SubagentRole(
-                        role.clone(),
-                    ))
-                    .unwrap_or("default")
-                    .to_owned();
-                let model = self
-                    .preferences
-                    .subagent_roles
-                    .get(&role)
-                    .and_then(|cfg| cfg.model.clone())
-                    .or_else(|| {
-                        self.settings_defaults
+                (alias, model, initial, slot.reasoning_target())
+            } else {
+                match item {
+                    SettingItem::ReasoningEffort => {
+                        let Some(alias) = self.current_provider_alias().map(str::to_owned) else {
+                            return false;
+                        };
+                        let model = self
+                            .preferences
+                            .model_for_provider(&alias)
+                            .or_else(|| {
+                                self.settings_defaults
+                                    .default_model_for_provider(Some(&alias))
+                            })
+                            .unwrap_or("Active model")
+                            .to_owned();
+                        let initial = self
+                            .preferences
+                            .reasoning_label_for_model(&alias, &model)
+                            .or_else(|| {
+                                self.settings_defaults
+                                    .reasoning_effort_for_provider(Some(&alias))
+                                    .map(ReasoningEffort::as_str)
+                            })
+                            .map(str::to_owned);
+                        (
+                            alias,
+                            model,
+                            initial,
+                            ReasoningBindingTarget::ActiveProvider,
+                        )
+                    }
+                    SettingItem::SubagentRoleReasoning => {
+                        let role = self.selected_settings_role().to_owned();
+                        let alias = self
+                            .effective_provider_for_role_target(&ModelBindingTarget::SubagentRole(
+                                role.clone(),
+                            ))
+                            .unwrap_or("default")
+                            .to_owned();
+                        let model = self
+                            .preferences
                             .subagent_roles
                             .get(&role)
                             .and_then(|cfg| cfg.model.clone())
-                    })
-                    .unwrap_or_else(|| format!("Subagent role: {role}"));
-                let initial = self
-                    .preferences
-                    .subagent_roles
-                    .get(&role)
-                    .and_then(|cfg| cfg.reasoning_effort.as_ref())
-                    .or_else(|| {
-                        self.settings_defaults
+                            .or_else(|| {
+                                self.settings_defaults
+                                    .subagent_roles
+                                    .get(&role)
+                                    .and_then(|cfg| cfg.model.clone())
+                            })
+                            .unwrap_or_else(|| format!("Subagent role: {role}"));
+                        let initial = self
+                            .preferences
                             .subagent_roles
                             .get(&role)
                             .and_then(|cfg| cfg.reasoning_effort.as_ref())
-                    })
-                    .map(|effort| effort.as_str().to_owned());
-                (
-                    alias,
-                    model,
-                    initial,
-                    ReasoningBindingTarget::SubagentRole(role),
-                )
-            }
-            SettingItem::CompactionReasoning => {
-                let alias = self
-                    .effective_provider_for_role_target(&ModelBindingTarget::ContextCompaction)
-                    .unwrap_or("default")
-                    .to_owned();
-                let model = self
-                    .preferences
-                    .context_compaction_model
-                    .as_ref()
-                    .and_then(|binding| binding.model.clone())
-                    .or_else(|| {
-                        self.settings_defaults
-                            .context_compaction_model
-                            .as_ref()
-                            .map(|(_, model)| model.clone())
-                    })
-                    .unwrap_or_else(|| "Compaction".to_owned());
-                let initial = self
-                    .preferences
-                    .context_compaction_model
-                    .as_ref()
-                    .and_then(|binding| binding.reasoning_effort.as_ref())
-                    .map(|effort| effort.as_str().to_owned());
-                (alias, model, initial, ReasoningBindingTarget::Compaction)
-            }
-            SettingItem::ApprovalReviewReasoning => {
-                let alias = self
-                    .effective_provider_for_role_target(&ModelBindingTarget::ApprovalReview)
-                    .unwrap_or("default")
-                    .to_owned();
-                let model = self
-                    .preferences
-                    .approval_review_model
-                    .as_ref()
-                    .and_then(|binding| binding.model.clone())
-                    .or_else(|| {
-                        self.settings_defaults
-                            .approval_review_model
-                            .as_ref()
-                            .map(|(_, model)| model.clone())
-                    })
-                    .unwrap_or_else(|| "Approval review".to_owned());
-                let initial = self
-                    .preferences
-                    .approval_review_model
-                    .as_ref()
-                    .and_then(|binding| binding.reasoning_effort.as_ref())
-                    .map(|effort| effort.as_str().to_owned());
-                (
-                    alias,
-                    model,
-                    initial,
-                    ReasoningBindingTarget::ApprovalReview,
-                )
-            }
-            _ => return false,
-        };
+                            .or_else(|| {
+                                self.settings_defaults
+                                    .subagent_roles
+                                    .get(&role)
+                                    .and_then(|cfg| cfg.reasoning_effort.as_ref())
+                            })
+                            .map(|effort| effort.as_str().to_owned());
+                        (
+                            alias,
+                            model,
+                            initial,
+                            ReasoningBindingTarget::SubagentRole(role),
+                        )
+                    }
+                    _ => return false,
+                }
+            };
         let capability = matches!(target, ReasoningBindingTarget::ActiveProvider)
             .then(|| {
                 self.active_model_card
@@ -250,36 +352,20 @@ impl TuiState {
         model: &str,
         reasoning_effort: Option<ReasoningEffort>,
     ) {
+        if let Some(slot) = RoleSlot::from_reasoning_target(target) {
+            let entry = self
+                .role_override_mut(slot)
+                .get_or_insert_with(RoleModelOverride::default);
+            entry.reasoning_effort = reasoning_effort;
+            self.set_settings_notice(Some(role_notice(slot.applies_live()).to_owned()));
+            return;
+        }
         match target {
             ReasoningBindingTarget::ActiveProvider => {
                 let _ =
                     self.preferences
                         .set_reasoning_effort_for_model(alias, model, reasoning_effort);
                 self.set_settings_notice(Some("Applied".to_owned()));
-            }
-            ReasoningBindingTarget::Compaction => {
-                let entry = self
-                    .preferences
-                    .context_compaction_model
-                    .get_or_insert_with(RoleModelOverride::default);
-                entry.reasoning_effort = reasoning_effort;
-                self.set_settings_notice(Some("Applied".to_owned()));
-            }
-            ReasoningBindingTarget::ApprovalReview => {
-                let entry = self
-                    .preferences
-                    .approval_review_model
-                    .get_or_insert_with(RoleModelOverride::default);
-                entry.reasoning_effort = reasoning_effort;
-                self.set_settings_notice(Some("Applied".to_owned()));
-            }
-            ReasoningBindingTarget::SubagentDefault => {
-                let entry = self
-                    .preferences
-                    .subagent_default_model
-                    .get_or_insert_with(RoleModelOverride::default);
-                entry.reasoning_effort = reasoning_effort;
-                self.set_settings_notice(Some("Saved (applies on next session)".to_owned()));
             }
             ReasoningBindingTarget::SubagentRole(role) => {
                 let entry = self
@@ -290,6 +376,9 @@ impl TuiState {
                 entry.reasoning_effort = reasoning_effort;
                 self.set_settings_notice(Some("Saved (applies on next session)".to_owned()));
             }
+            ReasoningBindingTarget::Compaction
+            | ReasoningBindingTarget::ApprovalReview
+            | ReasoningBindingTarget::SubagentDefault => unreachable!(),
         }
     }
 
@@ -300,54 +389,25 @@ impl TuiState {
         model: &str,
         reasoning_effort: Option<ReasoningEffort>,
     ) {
-        let live = matches!(
-            target,
-            ModelBindingTarget::ContextCompaction | ModelBindingTarget::ApprovalReview
-        );
-        match target {
-            ModelBindingTarget::ContextCompaction => {
-                set_role_override_binding(
-                    &mut self.preferences.context_compaction_model,
-                    alias,
-                    model,
-                    reasoning_effort,
-                );
+        let live = if let Some(slot) = RoleSlot::from_model_target(target) {
+            set_role_override_binding(self.role_override_mut(slot), alias, model, reasoning_effort);
+            slot.applies_live()
+        } else if let ModelBindingTarget::SubagentRole(role) = target {
+            let entry = self
+                .preferences
+                .subagent_roles
+                .entry(role.clone())
+                .or_default();
+            entry.provider = Some(alias.to_owned());
+            entry.model = Some(model.to_owned());
+            if let Some(effort) = reasoning_effort {
+                entry.reasoning_effort = Some(effort);
             }
-            ModelBindingTarget::ApprovalReview => {
-                set_role_override_binding(
-                    &mut self.preferences.approval_review_model,
-                    alias,
-                    model,
-                    reasoning_effort,
-                );
-            }
-            ModelBindingTarget::SubagentDefault => {
-                set_role_override_binding(
-                    &mut self.preferences.subagent_default_model,
-                    alias,
-                    model,
-                    reasoning_effort,
-                );
-            }
-            ModelBindingTarget::SubagentRole(role) => {
-                let entry = self
-                    .preferences
-                    .subagent_roles
-                    .entry(role.clone())
-                    .or_default();
-                entry.provider = Some(alias.to_owned());
-                entry.model = Some(model.to_owned());
-                if let Some(effort) = reasoning_effort {
-                    entry.reasoning_effort = Some(effort);
-                }
-            }
-        }
-        let notice = if live {
-            "Applied"
+            false
         } else {
-            "Saved (applies on next session)"
+            return;
         };
-        self.set_settings_notice(Some(notice.to_owned()));
+        self.set_settings_notice(Some(role_notice(live).to_owned()));
     }
 
     pub(super) fn effective_provider_for_role_target(
@@ -360,41 +420,12 @@ impl TuiState {
                 .first()
                 .map(String::as_str)
         });
-        let specific = match target {
-            ModelBindingTarget::ContextCompaction => self
-                .preferences
-                .context_compaction_model
-                .as_ref()
+        let specific = if let Some(slot) = RoleSlot::from_model_target(target) {
+            self.role_override(slot)
                 .and_then(|binding| binding.provider.as_deref())
-                .or_else(|| {
-                    self.settings_defaults
-                        .context_compaction_model
-                        .as_ref()
-                        .map(|(provider, _)| provider.as_str())
-                }),
-            ModelBindingTarget::ApprovalReview => self
-                .preferences
-                .approval_review_model
-                .as_ref()
-                .and_then(|binding| binding.provider.as_deref())
-                .or_else(|| {
-                    self.settings_defaults
-                        .approval_review_model
-                        .as_ref()
-                        .map(|(provider, _)| provider.as_str())
-                }),
-            ModelBindingTarget::SubagentDefault => self
-                .preferences
-                .subagent_default_model
-                .as_ref()
-                .and_then(|binding| binding.provider.as_deref())
-                .or(self
-                    .settings_defaults
-                    .subagent_default_model
-                    .provider
-                    .as_deref()),
-            ModelBindingTarget::SubagentRole(role) => self
-                .preferences
+                .or(self.role_default(slot).0)
+        } else if let ModelBindingTarget::SubagentRole(role) = target {
+            self.preferences
                 .subagent_roles
                 .get(role)
                 .and_then(|cfg| cfg.provider.as_deref())
@@ -405,30 +436,23 @@ impl TuiState {
                         .and_then(|cfg| cfg.provider.as_deref())
                 })
                 .or_else(|| {
-                    self.preferences
-                        .subagent_default_model
-                        .as_ref()
+                    self.role_override(RoleSlot::SubagentDefault)
                         .and_then(|binding| binding.provider.as_deref())
                 })
-                .or(self
-                    .settings_defaults
-                    .subagent_default_model
-                    .provider
-                    .as_deref()),
+                .or(self.role_default(RoleSlot::SubagentDefault).0)
+        } else {
+            None
         };
         specific.or(fallback)
     }
 
-    pub(super) fn set_role_override_provider(
-        &self,
-        slot: &mut Option<RoleModelOverride>,
-        next_provider: Option<String>,
-    ) {
+    pub(super) fn set_role_slot_provider(&mut self, slot: RoleSlot, next_provider: Option<String>) {
         let model = next_provider
             .as_deref()
             .and_then(|provider| self.default_or_preferred_model(provider))
             .map(str::to_owned);
-        let entry = slot.get_or_insert_with(RoleModelOverride::default);
+        let binding = self.role_override_mut(slot);
+        let entry = binding.get_or_insert_with(RoleModelOverride::default);
         match next_provider {
             Some(provider) => {
                 entry.provider = Some(provider);
@@ -440,7 +464,7 @@ impl TuiState {
             }
         }
         if entry.is_empty() {
-            *slot = None;
+            *binding = None;
         }
     }
 
@@ -473,19 +497,17 @@ impl TuiState {
         }
     }
 
-    fn cycle_role_override_provider(
-        &mut self,
-        slot: &mut Option<RoleModelOverride>,
-        direction: SettingDirection,
-    ) -> bool {
-        let current = slot
-            .as_ref()
-            .and_then(|binding| binding.provider.as_deref())
-            .map(str::to_owned);
-        let Some(next_provider) = self.cycle_provider_alias(current.as_deref(), direction) else {
+    fn cycle_role_slot_provider(&mut self, slot: RoleSlot, direction: SettingDirection) -> bool {
+        let current = self
+            .role_override(slot)
+            .and_then(|binding| binding.provider.as_deref());
+        let Some(next_provider) =
+            cycle_optional_slice(current, &self.settings_defaults.provider_aliases, direction)
+        else {
             return false;
         };
-        self.set_role_override_provider(slot, next_provider);
+        let next_provider = next_provider.map(str::to_owned);
+        self.set_role_slot_provider(slot, next_provider);
         true
     }
 
@@ -494,46 +516,17 @@ impl TuiState {
         item: SettingItem,
         direction: SettingDirection,
     ) -> bool {
+        if let Some((slot, field)) = RoleSlot::from_item(item) {
+            return match field {
+                RoleSlotField::Provider => self.cycle_role_slot_provider(slot, direction),
+                RoleSlotField::Reasoning => {
+                    cycle_role_override_reasoning(self.role_override_mut(slot), direction);
+                    true
+                }
+                RoleSlotField::Model => false,
+            };
+        }
         match item {
-            SettingItem::CompactionProvider => {
-                let mut slot = self.preferences.context_compaction_model.take();
-                let changed = self.cycle_role_override_provider(&mut slot, direction);
-                self.preferences.context_compaction_model = slot;
-                changed
-            }
-            SettingItem::CompactionReasoning => {
-                cycle_role_override_reasoning(
-                    &mut self.preferences.context_compaction_model,
-                    direction,
-                );
-                true
-            }
-            SettingItem::ApprovalReviewProvider => {
-                let mut slot = self.preferences.approval_review_model.take();
-                let changed = self.cycle_role_override_provider(&mut slot, direction);
-                self.preferences.approval_review_model = slot;
-                changed
-            }
-            SettingItem::ApprovalReviewReasoning => {
-                cycle_role_override_reasoning(
-                    &mut self.preferences.approval_review_model,
-                    direction,
-                );
-                true
-            }
-            SettingItem::SubagentDefaultProvider => {
-                let mut slot = self.preferences.subagent_default_model.take();
-                let changed = self.cycle_role_override_provider(&mut slot, direction);
-                self.preferences.subagent_default_model = slot;
-                changed
-            }
-            SettingItem::SubagentDefaultReasoning => {
-                cycle_role_override_reasoning(
-                    &mut self.preferences.subagent_default_model,
-                    direction,
-                );
-                true
-            }
             SettingItem::SubagentRoleSelector => {
                 let roles = self.subagent_role_names();
                 if roles.is_empty() {
@@ -564,9 +557,14 @@ impl TuiState {
                     .subagent_roles
                     .get(&role)
                     .and_then(|cfg| cfg.provider.as_deref());
-                let Some(next_provider) = self.cycle_provider_alias(current, direction) else {
+                let Some(next_provider) = cycle_optional_slice(
+                    current,
+                    &self.settings_defaults.provider_aliases,
+                    direction,
+                ) else {
                     return false;
                 };
+                let next_provider = next_provider.map(str::to_owned);
                 let model = next_provider
                     .as_deref()
                     .and_then(|provider| self.default_or_preferred_model(provider))
@@ -607,31 +605,16 @@ impl TuiState {
     }
 
     pub(super) fn reset_role_setting(&mut self, item: SettingItem) -> bool {
+        if let Some((slot, field)) = RoleSlot::from_item(item) {
+            match field {
+                RoleSlotField::Provider | RoleSlotField::Model => {
+                    clear_role_provider_model(self.role_override_mut(slot));
+                }
+                RoleSlotField::Reasoning => clear_role_reasoning(self.role_override_mut(slot)),
+            }
+            return true;
+        }
         match item {
-            SettingItem::CompactionProvider | SettingItem::CompactionModel => {
-                clear_role_provider_model(&mut self.preferences.context_compaction_model);
-                true
-            }
-            SettingItem::CompactionReasoning => {
-                clear_role_reasoning(&mut self.preferences.context_compaction_model);
-                true
-            }
-            SettingItem::ApprovalReviewProvider | SettingItem::ApprovalReviewModel => {
-                clear_role_provider_model(&mut self.preferences.approval_review_model);
-                true
-            }
-            SettingItem::ApprovalReviewReasoning => {
-                clear_role_reasoning(&mut self.preferences.approval_review_model);
-                true
-            }
-            SettingItem::SubagentDefaultProvider | SettingItem::SubagentDefaultModel => {
-                clear_role_provider_model(&mut self.preferences.subagent_default_model);
-                true
-            }
-            SettingItem::SubagentDefaultReasoning => {
-                clear_role_reasoning(&mut self.preferences.subagent_default_model);
-                true
-            }
             SettingItem::SubagentRoleEnabled => {
                 self.clear_selected_subagent_role_field(|entry| entry.enabled = None);
                 true
@@ -660,54 +643,16 @@ impl TuiState {
     }
 
     pub(super) fn is_role_setting_overridden(&self, item: SettingItem) -> bool {
+        if let Some((slot, field)) = RoleSlot::from_item(item) {
+            return self.role_override(slot).is_some_and(|binding| match field {
+                RoleSlotField::Provider => binding.provider.is_some(),
+                RoleSlotField::Model => binding.model.is_some(),
+                RoleSlotField::Reasoning => binding.reasoning_effort.is_some(),
+            });
+        }
         let role = self.selected_settings_role();
         let role_pref = self.preferences.subagent_roles.get(role);
         match item {
-            SettingItem::CompactionProvider => self
-                .preferences
-                .context_compaction_model
-                .as_ref()
-                .is_some_and(|b| b.provider.is_some()),
-            SettingItem::CompactionModel => self
-                .preferences
-                .context_compaction_model
-                .as_ref()
-                .is_some_and(|b| b.model.is_some()),
-            SettingItem::CompactionReasoning => self
-                .preferences
-                .context_compaction_model
-                .as_ref()
-                .is_some_and(|b| b.reasoning_effort.is_some()),
-            SettingItem::ApprovalReviewProvider => self
-                .preferences
-                .approval_review_model
-                .as_ref()
-                .is_some_and(|b| b.provider.is_some()),
-            SettingItem::ApprovalReviewModel => self
-                .preferences
-                .approval_review_model
-                .as_ref()
-                .is_some_and(|b| b.model.is_some()),
-            SettingItem::ApprovalReviewReasoning => self
-                .preferences
-                .approval_review_model
-                .as_ref()
-                .is_some_and(|b| b.reasoning_effort.is_some()),
-            SettingItem::SubagentDefaultProvider => self
-                .preferences
-                .subagent_default_model
-                .as_ref()
-                .is_some_and(|b| b.provider.is_some()),
-            SettingItem::SubagentDefaultModel => self
-                .preferences
-                .subagent_default_model
-                .as_ref()
-                .is_some_and(|b| b.model.is_some()),
-            SettingItem::SubagentDefaultReasoning => self
-                .preferences
-                .subagent_default_model
-                .as_ref()
-                .is_some_and(|b| b.reasoning_effort.is_some()),
             SettingItem::SubagentRoleEnabled => role_pref.is_some_and(|r| r.enabled.is_some()),
             SettingItem::SubagentRoleProvider => role_pref.is_some_and(|r| r.provider.is_some()),
             SettingItem::SubagentRoleModel => role_pref.is_some_and(|r| r.model.is_some()),
@@ -723,110 +668,35 @@ impl TuiState {
     }
 
     pub(super) fn role_setting_value(&self, item: SettingItem) -> String {
+        if let Some((slot, field)) = RoleSlot::from_item(item) {
+            let override_binding = self.role_override(slot);
+            let (default_provider, default_model, default_effort) = self.role_default(slot);
+            return match field {
+                RoleSlotField::Provider => super::inherited_value(
+                    override_binding.and_then(|binding| binding.provider.as_deref()),
+                    default_provider.or(Some("primary")),
+                ),
+                RoleSlotField::Model => format_pickable_model(
+                    override_binding.and_then(|binding| binding.model.as_deref()),
+                    default_model,
+                ),
+                RoleSlotField::Reasoning => format!(
+                    "{} ▸",
+                    super::inherited_value(
+                        override_binding
+                            .and_then(|binding| binding.reasoning_effort.as_ref())
+                            .map(ReasoningEffort::as_str),
+                        default_effort
+                            .map(ReasoningEffort::as_str)
+                            .or_else(|| slot.fallback_reasoning_label()),
+                    )
+                ),
+            };
+        }
         let role = self.selected_settings_role();
         let role_pref = self.preferences.subagent_roles.get(role);
         let role_default = self.settings_defaults.subagent_roles.get(role);
         match item {
-            SettingItem::CompactionProvider => super::inherited_value(
-                self.preferences
-                    .context_compaction_model
-                    .as_ref()
-                    .and_then(|b| b.provider.as_deref()),
-                self.settings_defaults
-                    .context_compaction_model
-                    .as_ref()
-                    .map(|(provider, _)| provider.as_str())
-                    .or(Some("primary")),
-            ),
-            SettingItem::CompactionModel => format_pickable_model(
-                self.preferences
-                    .context_compaction_model
-                    .as_ref()
-                    .and_then(|b| b.model.as_deref()),
-                self.settings_defaults
-                    .context_compaction_model
-                    .as_ref()
-                    .map(|(_, model)| model.as_str()),
-            ),
-            SettingItem::CompactionReasoning => format!(
-                "{} ▸",
-                super::inherited_value(
-                    self.preferences
-                        .context_compaction_model
-                        .as_ref()
-                        .and_then(|b| b.reasoning_effort.as_ref())
-                        .map(ReasoningEffort::as_str),
-                    Some("primary"),
-                )
-            ),
-            SettingItem::ApprovalReviewProvider => super::inherited_value(
-                self.preferences
-                    .approval_review_model
-                    .as_ref()
-                    .and_then(|b| b.provider.as_deref()),
-                self.settings_defaults
-                    .approval_review_model
-                    .as_ref()
-                    .map(|(provider, _)| provider.as_str())
-                    .or(Some("primary")),
-            ),
-            SettingItem::ApprovalReviewModel => format_pickable_model(
-                self.preferences
-                    .approval_review_model
-                    .as_ref()
-                    .and_then(|b| b.model.as_deref()),
-                self.settings_defaults
-                    .approval_review_model
-                    .as_ref()
-                    .map(|(_, model)| model.as_str()),
-            ),
-            SettingItem::ApprovalReviewReasoning => format!(
-                "{} ▸",
-                super::inherited_value(
-                    self.preferences
-                        .approval_review_model
-                        .as_ref()
-                        .and_then(|b| b.reasoning_effort.as_ref())
-                        .map(ReasoningEffort::as_str),
-                    Some("low"),
-                )
-            ),
-            SettingItem::SubagentDefaultProvider => super::inherited_value(
-                self.preferences
-                    .subagent_default_model
-                    .as_ref()
-                    .and_then(|b| b.provider.as_deref()),
-                self.settings_defaults
-                    .subagent_default_model
-                    .provider
-                    .as_deref()
-                    .or(Some("primary")),
-            ),
-            SettingItem::SubagentDefaultModel => format_pickable_model(
-                self.preferences
-                    .subagent_default_model
-                    .as_ref()
-                    .and_then(|b| b.model.as_deref()),
-                self.settings_defaults
-                    .subagent_default_model
-                    .model
-                    .as_deref(),
-            ),
-            SettingItem::SubagentDefaultReasoning => format!(
-                "{} ▸",
-                super::inherited_value(
-                    self.preferences
-                        .subagent_default_model
-                        .as_ref()
-                        .and_then(|b| b.reasoning_effort.as_ref())
-                        .map(ReasoningEffort::as_str),
-                    self.settings_defaults
-                        .subagent_default_model
-                        .reasoning_effort
-                        .as_ref()
-                        .map(ReasoningEffort::as_str),
-                )
-            ),
             SettingItem::SubagentRoleSelector => format!("◂ {role} ▸"),
             SettingItem::SubagentRoleEnabled => super::opt_bool_value(
                 role_pref.and_then(|r| r.enabled),
@@ -885,32 +755,19 @@ impl TuiState {
         names
     }
 
-    pub(super) fn cycle_provider_alias(
-        &self,
-        current: Option<&str>,
-        direction: SettingDirection,
-    ) -> Option<Option<String>> {
-        let choices = &self.settings_defaults.provider_aliases;
-        if choices.is_empty() {
-            return None;
-        }
-        let current_idx = current
-            .and_then(|provider| choices.iter().position(|choice| choice == provider))
-            .map(|index| index + 1)
-            .unwrap_or(0);
-        let count = choices.len() + 1;
-        let next = match direction {
-            SettingDirection::Previous => (current_idx + count - 1) % count,
-            SettingDirection::Next => (current_idx + 1) % count,
-        };
-        Some((next > 0).then(|| choices[next - 1].clone()))
-    }
-
     pub(super) fn default_or_preferred_model(&self, provider: &str) -> Option<&str> {
         self.preferences.model_for_provider(provider).or_else(|| {
             self.settings_defaults
                 .default_model_for_provider(Some(provider))
         })
+    }
+}
+
+fn role_notice(applies_live: bool) -> &'static str {
+    if applies_live {
+        "Applied"
+    } else {
+        "Saved (applies on next session)"
     }
 }
 
@@ -963,11 +820,15 @@ fn cycle_role_override_reasoning(
     }
 }
 
-pub(super) fn cycle_reasoning_preset(
+fn cycle_reasoning_preset(
     current: Option<&str>,
     direction: SettingDirection,
 ) -> Option<ReasoningEffort> {
-    super::values::cycle_reasoning_from_slice(current, &REASONING_EFFORT_PRESETS, direction)
+    cycle_optional_slice(current, &REASONING_EFFORT_PRESETS, direction)
+        .flatten()
+        .map(|preset| {
+            ReasoningEffort::new(preset).expect("preset reasoning effort should validate")
+        })
 }
 
 fn format_pickable_model(override_model: Option<&str>, inherited: Option<&str>) -> String {

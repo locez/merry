@@ -296,24 +296,28 @@ fn format_reading_width(width: u16) -> String {
     }
 }
 
-pub(super) fn cycle_reasoning_from_slice(
+/// Cycles through `[None (Inherit), choices[0], choices[1], ...]`.
+///
+/// Returns `None` when `choices` is empty, `Some(None)` for Inherit, or
+/// `Some(Some(value))` for a concrete entry.
+pub(super) fn cycle_optional_slice<'a, T: AsRef<str>>(
     current: Option<&str>,
-    presets: &[&str],
+    choices: &'a [T],
     direction: crate::tui::overlay::SettingDirection,
-) -> Option<merry::providers::ReasoningEffort> {
+) -> Option<Option<&'a str>> {
+    if choices.is_empty() {
+        return None;
+    }
     let current_idx = current
-        .and_then(|effort| presets.iter().position(|value| *value == effort))
+        .and_then(|value| choices.iter().position(|choice| choice.as_ref() == value))
         .map(|index| index + 1)
         .unwrap_or(0);
-    let count = presets.len() + 1;
+    let count = choices.len() + 1;
     let next = match direction {
         crate::tui::overlay::SettingDirection::Previous => (current_idx + count - 1) % count,
         crate::tui::overlay::SettingDirection::Next => (current_idx + 1) % count,
     };
-    (next > 0).then(|| {
-        merry::providers::ReasoningEffort::new(presets[next - 1])
-            .expect("preset reasoning effort should validate")
-    })
+    Some((next > 0).then(|| choices[next - 1].as_ref()))
 }
 
 pub(super) fn parse_context_window_tokens(value: &str) -> Result<u64, String> {

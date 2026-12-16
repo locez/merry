@@ -16,7 +16,7 @@ fn browser_sandbox_profile_isolates_workspace_home_and_providers_in_launch_and_s
     let launch = profile
         .prepare_launch(&["--headless=new".to_owned(), "about:blank".to_owned()])
         .expect("browser sandbox launch prepares");
-    let resolved_profile = resolve_host_path(profile_dir.path());
+    let resolved_profile = resolve_path_with_existing_ancestor(profile_dir.path());
     let resolved_profile_str = resolved_profile.to_str().expect("utf-8 profile");
 
     assert!(
@@ -40,9 +40,9 @@ fn browser_sandbox_profile_isolates_workspace_home_and_providers_in_launch_and_s
             .iter()
             .any(|p| p == resolved_profile_str)
     );
-    let resolved_workspace = resolve_host_path(&workspace);
-    let resolved_home = resolve_host_path(&fake_home);
-    let resolved_providers = resolve_host_path(&providers);
+    let resolved_workspace = resolve_path_with_existing_ancestor(&workspace);
+    let resolved_home = resolve_path_with_existing_ancestor(&fake_home);
+    let resolved_providers = resolve_path_with_existing_ancestor(&providers);
     for forbidden in [&resolved_workspace, &resolved_home, &resolved_providers] {
         let forbidden = forbidden.to_str().expect("utf-8 path");
         assert!(
@@ -136,7 +136,7 @@ fn browser_sandbox_profile_hardens_tmp_workspace_home_profile_and_root_executabl
     let tmp_launch = tmp_profile
         .prepare_launch(&["about:blank".to_owned()])
         .expect("launch prepares");
-    let resolved_tmp = resolve_host_path(Path::new("/tmp"));
+    let resolved_tmp = resolve_path_with_existing_ancestor(Path::new("/tmp"));
     let resolved_tmp_str = resolved_tmp.to_str().expect("utf-8 /tmp");
     assert!(
         !tmp_launch
@@ -161,8 +161,8 @@ fn browser_sandbox_profile_hardens_tmp_workspace_home_profile_and_root_executabl
     let seatbelt = nested
         .seatbelt_profile_for_test(&["about:blank".to_owned()])
         .expect("seatbelt renders");
-    let resolved_bob = resolve_host_path(&fake_home);
-    let resolved_nested_profile = resolve_host_path(&nested_profile);
+    let resolved_bob = resolve_path_with_existing_ancestor(&fake_home);
+    let resolved_nested_profile = resolve_path_with_existing_ancestor(&nested_profile);
     let deny_pos = seatbelt
         .find(&format!(
             "(deny file-read* (subpath \"{}\"))",
@@ -204,7 +204,7 @@ mod linux_tests {
     }
 
     fn is_tmp_root(path: &Path) -> bool {
-        let resolved = resolve_host_path(path);
+        let resolved = resolve_path_with_existing_ancestor(path);
         [
             "/tmp",
             "/private/tmp",
@@ -214,7 +214,7 @@ mod linux_tests {
         ]
         .iter()
         .any(|prefix| {
-            let root = resolve_host_path(Path::new(prefix));
+            let root = resolve_path_with_existing_ancestor(Path::new(prefix));
             resolved == root || resolved.starts_with(&root)
         })
     }
@@ -300,7 +300,7 @@ mod linux_tests {
                 "Linux browser sandbox must permit Chromium unprivileged user-namespace uid_map writes under /proc; stderr={stderr}"
             );
         }
-        let resolved_profile = resolve_host_path(profile_dir.path());
+        let resolved_profile = resolve_path_with_existing_ancestor(profile_dir.path());
         assert!(
             stderr.contains(&format!("HOME={}", resolved_profile.display())),
             "browser HOME must be redirected to ephemeral profile_dir; stderr={stderr}"

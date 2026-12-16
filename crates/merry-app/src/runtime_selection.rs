@@ -23,7 +23,7 @@ use crate::{
     provider_config::{
         RuntimePrimaryProviderConfig, RuntimeProviderBundle, SiwcStorePool, model_provider,
     },
-    provider_management::load_cached_provider_model_card,
+    provider_management::{load_cached_provider_model_card, load_cached_provider_model_card_async},
     runtime_config::{automatic_compaction_config, history_retention_config, subagents_config},
 };
 use merry::coding::{CatalogContextWindowHint, RuntimeModelRole};
@@ -43,6 +43,27 @@ pub struct ProviderOverrideArgs {
     pub model: Option<String>,
     pub reasoning_effort: Option<String>,
     pub service_tier: Option<String>,
+}
+
+/// Explicit overrides layered above `config.toml` and persisted preferences
+/// when resolving a configured provider selection.
+#[derive(Debug, Clone, Default)]
+pub struct ConfigProviderOverrides<'a> {
+    pub env_alias: Option<&'a str>,
+    pub cli_alias: Option<&'a str>,
+    pub model: Option<ModelName>,
+    pub reasoning_effort: Option<ReasoningEffort>,
+    pub service_tier: Option<(&'a str, &'a str)>,
+}
+
+/// Resolved provider bundle, generation settings, and context-window metadata
+/// from `MerryConfig` and optional `TuiPreferences`, shared by CLI and TUI.
+pub struct ResolvedConfigProviderSelection {
+    pub provider_alias: String,
+    pub bundle: RuntimeProviderBundle,
+    pub generation: GenerationConfig,
+    pub context_window_tokens: Option<NonZeroU64>,
+    pub catalog_context_window: Option<CatalogContextWindowHint>,
 }
 
 /// Fully resolved runtime setup for a headless command invocation.
@@ -194,11 +215,77 @@ pub fn resolve_runtime_selection(
         )));
     };
 
+    let overrides = ConfigProviderOverrides {
+        env_alias,
+        cli_alias: cli_provider.as_ref().map(ProviderAlias::as_str),
+        model: cli_model.or_else(|| env_provider.model().cloned()),
+        reasoning_effort: cli_reasoning_effort.or_else(|| env_provider.reasoning_effort().cloned()),
+        service_tier: cli_service_tier
+            .map(|raw| ("--service-tier", raw))
+            .or_else(|| {
+                env_provider
+                    .service_tier()
+                    .map(|raw| (ENV_SERVICE_TIER, raw))
+            }),
+    };
+    let resolved = resolve_config_provider_selection(
+        config,
+        preferences,
+        &overrides,
+        model_cards,
+        paths,
+        &siwc_pool,
+        map_usage_error,
+    )?;
+
+    let context_window_tokens = env_provider
+        .context_window_tokens()
+        .or(resolved.context_window_tokens);
+    let automatic_compaction = automatic_compaction_with_preferences(Some(config), preferences)?;
+    let max_parallel_tool_calls =
+        max_parallel_tool_calls_with_preferences(Some(config), preferences)?;
+    let subagents = subagents_with_preferences(Some(config), preferences, true)?;
+
+    Ok(ResolvedRuntimeSelection {
+        bundle: resolved.bundle,
+        generation: resolved.generation,
+        context_window_tokens,
+        catalog_context_window: resolved.catalog_context_window,
+        automatic_compaction,
+        history_retention,
+        max_parallel_tool_calls,
+        subagents,
+        permission_preferences,
+        denied_secret_paths,
+        siwc_pool,
+    })
+}
+
+/// Resolves the active provider, primary and role models, generation config,
+/// retry policy, and model-card metadata from `config` and optional
+/// `preferences` as the single source of truth for both CLI and TUI.
+pub fn resolve_config_provider_selection(
+    config: &MerryConfig,
+    preferences: Option<&TuiPreferences>,
+    overrides: &ConfigProviderOverrides<'_>,
+    model_cards: Option<&ModelCardRegistry>,
+    paths: Option<&XdgPaths>,
+    siwc_pool: &SiwcStorePool,
+    map_usage_error: fn(String) -> CliError,
+) -> Result<ResolvedConfigProviderSelection, CliError> {
+    let configured_retry_policy = config
+        .provider_retry_policy()
+        .map_err(|error| map_usage_error(error.to_string()))?;
+    let retry_policy = Some(effective_retry_policy_with_preferences(
+        configured_retry_policy,
+        preferences,
+    ));
+
     let selected_alias = select_provider_alias(
         config,
         preferences,
-        env_alias,
-        cli_provider.as_ref().map(ProviderAlias::as_str),
+        overrides.env_alias,
+        overrides.cli_alias,
         map_usage_error,
     )?;
     let profile = config
@@ -211,10 +298,8 @@ pub fn resolve_runtime_selection(
     let configured_default = config
         .configured_default_provider()
         .map_err(|error| map_usage_error(error.to_string()))?;
-    let model = if let Some(model) = cli_model {
+    let model = if let Some(model) = overrides.model.clone() {
         model
-    } else if let Some(model) = env_provider.model() {
-        model.clone()
     } else if let Some(model) =
         preferences.and_then(|prefs| prefs.model_for_provider(&selected_alias))
     {
@@ -240,38 +325,23 @@ pub fn resolve_runtime_selection(
         model_cards,
         paths,
     );
-    let provider_card = window_meta.provider_card;
-    let resolved_card = window_meta.resolved_card;
-    let catalog_context_window = window_meta.catalog_context_window;
-    let model_disallows_reasoning = resolved_card
-        .as_ref()
-        .and_then(|resolved| resolved.card.reasoning.as_ref())
-        .or_else(|| {
-            provider_card
-                .as_ref()
-                .and_then(|card| card.reasoning.as_ref())
-        })
-        .is_some_and(|reasoning| !reasoning.supported);
+    let explicit_reasoning_effort = overrides.reasoning_effort.clone().or_else(|| {
+        preferences
+            .and_then(|prefs| prefs.reasoning_effort_for_model(&selected_alias, model.as_str()))
+            .cloned()
+    });
+    let fallback_reasoning_effort = config
+        .effective_provider_reasoning_effort(&selected_alias)
+        .map_err(|error| map_usage_error(error.to_string()))?;
+    let reasoning_effort = resolve_generation_reasoning_effort(
+        explicit_reasoning_effort,
+        fallback_reasoning_effort,
+        window_meta.resolved_card.as_ref(),
+        window_meta.provider_card.as_ref(),
+    );
 
-    let explicit_reasoning_effort = cli_reasoning_effort
-        .or_else(|| env_provider.reasoning_effort().cloned())
-        .or_else(|| {
-            preferences
-                .and_then(|prefs| prefs.reasoning_effort_for_model(&selected_alias, model.as_str()))
-                .cloned()
-        });
-    let reasoning_effort = match explicit_reasoning_effort {
-        Some(effort) => Some(effort),
-        None if model_disallows_reasoning => None,
-        None => config
-            .effective_provider_reasoning_effort(&selected_alias)
-            .map_err(|error| map_usage_error(error.to_string()))?,
-    };
-
-    let (tier_loc, effective_tier) = if let Some(raw) = cli_service_tier {
-        ("--service-tier", Some(raw))
-    } else if let Some(raw) = env_provider.service_tier() {
-        (ENV_SERVICE_TIER, Some(raw))
+    let (tier_loc, effective_tier) = if let Some((loc, raw)) = overrides.service_tier {
+        (loc, Some(raw))
     } else {
         let pref = preferences.and_then(|prefs| {
             prefs.tier_for_provider(&selected_alias, profile.kind(), profile.protocol())
@@ -285,18 +355,20 @@ pub fn resolve_runtime_selection(
     let effective_provider = effective_provider
         .with_tier(tier_loc, effective_tier)
         .map_err(|error| map_usage_error(error.to_string()))?;
-    let structured_output_override = resolved_card
+    let structured_output_override = window_meta
+        .resolved_card
         .as_ref()
         .and_then(|resolved| resolved.card.supports_structured_output)
         .or_else(|| {
-            provider_card
+            window_meta
+                .provider_card
                 .as_ref()
                 .and_then(|card| card.supports_structured_output)
         });
     let primary_provider = model_provider(
         effective_provider,
         structured_output_override,
-        &siwc_pool,
+        siwc_pool,
         map_usage_error,
     )?;
     let primary = RuntimePrimaryProviderConfig {
@@ -316,7 +388,7 @@ pub fn resolve_runtime_selection(
             .context_compaction
             .as_ref()
             .map(|m| (m.provider.as_str(), m.model.as_str())),
-        &siwc_pool,
+        siwc_pool,
         map_usage_error,
     )?;
     let approval_review = resolve_role_provider(
@@ -328,20 +400,13 @@ pub fn resolve_runtime_selection(
             .approval_review
             .as_ref()
             .map(|m| (m.provider.as_str(), m.model.as_str())),
-        &siwc_pool,
+        siwc_pool,
         map_usage_error,
     )?;
 
     let generation = GenerationConfig::default().with_reasoning_effort(reasoning_effort);
-    let context_window_tokens = env_provider
-        .context_window_tokens()
-        .or(window_meta.context_window_tokens);
-    let automatic_compaction = automatic_compaction_with_preferences(Some(config), preferences)?;
-    let max_parallel_tool_calls =
-        max_parallel_tool_calls_with_preferences(Some(config), preferences)?;
-    let subagents = subagents_with_preferences(Some(config), preferences, true)?;
-
-    Ok(ResolvedRuntimeSelection {
+    Ok(ResolvedConfigProviderSelection {
+        provider_alias: selected_alias,
         bundle: RuntimeProviderBundle {
             primary,
             context_compaction,
@@ -349,16 +414,91 @@ pub fn resolve_runtime_selection(
             retry_policy,
         },
         generation,
-        context_window_tokens,
-        catalog_context_window,
-        automatic_compaction,
-        history_retention,
-        max_parallel_tool_calls,
-        subagents,
-        permission_preferences,
-        denied_secret_paths,
-        siwc_pool,
+        context_window_tokens: window_meta.context_window_tokens,
+        catalog_context_window: window_meta.catalog_context_window,
     })
+}
+
+/// Async variant of [`resolve_config_provider_selection`] running disk-backed
+/// model-card and secret-file lookups on Tokio's blocking pool.
+pub async fn resolve_config_provider_selection_async(
+    config: MerryConfig,
+    preferences: Option<TuiPreferences>,
+    model_cards: Option<Arc<ModelCardRegistry>>,
+    paths: Option<XdgPaths>,
+    siwc_pool: SiwcStorePool,
+    map_usage_error: fn(String) -> CliError,
+) -> Result<ResolvedConfigProviderSelection, CliError> {
+    tokio::task::spawn_blocking(move || {
+        resolve_config_provider_selection(
+            &config,
+            preferences.as_ref(),
+            &ConfigProviderOverrides::default(),
+            model_cards.as_deref(),
+            paths.as_ref(),
+            &siwc_pool,
+            map_usage_error,
+        )
+    })
+    .await
+    .map_err(unexpected)?
+}
+
+/// Resolves the effective primary reasoning effort, honoring explicit
+/// overrides while suppressing inherited provider defaults for non-thinking
+/// models declared in model cards.
+#[must_use]
+pub fn resolve_generation_reasoning_effort(
+    explicit_reasoning_effort: Option<ReasoningEffort>,
+    fallback_reasoning_effort: Option<ReasoningEffort>,
+    resolved_card: Option<&crate::model_cards::ResolvedModelCard>,
+    provider_card: Option<&merry::providers::ModelCard>,
+) -> Option<ReasoningEffort> {
+    let model_disallows_reasoning = resolved_card
+        .and_then(|resolved| resolved.card.reasoning.as_ref())
+        .or_else(|| provider_card.and_then(|card| card.reasoning.as_ref()))
+        .is_some_and(|reasoning| !reasoning.supported);
+    match explicit_reasoning_effort {
+        Some(effort) => Some(effort),
+        None if model_disallows_reasoning => None,
+        None => fallback_reasoning_effort,
+    }
+}
+
+/// Asynchronously resolves the merged model card for `(alias, model)` under a
+/// configured [`MerryConfig`].
+pub async fn resolve_model_card_for_config_async(
+    registry: &ModelCardRegistry,
+    xdg_paths: Option<&XdgPaths>,
+    merry_config: &MerryConfig,
+    alias: &str,
+    model: &str,
+) -> Option<crate::model_cards::ResolvedModelCard> {
+    let provider_card = match xdg_paths {
+        Some(paths) => load_cached_provider_model_card_async(paths, alias, model).await,
+        None => None,
+    };
+    let effective = merry_config.provider_by_alias(alias).ok();
+    let (provider_kind, base_url) = match effective.as_ref() {
+        Some(eff) => (Some(eff.kind()), eff.base_url()),
+        None => (
+            merry_config
+                .provider_profile(alias)
+                .ok()
+                .map(|profile| profile.kind()),
+            None,
+        ),
+    };
+    registry
+        .resolve_async(
+            model,
+            ModelCardLookupContext {
+                provider_kind,
+                base_url,
+                provider_card: provider_card.as_ref(),
+            },
+        )
+        .await
 }
 
 /// Resolved model-card and preference context-window metadata for one
@@ -426,7 +566,9 @@ pub fn effective_retry_policy_with_preferences(
     }
 }
 
-fn select_provider_alias(
+/// Selects the active provider alias following the canonical precedence order:
+/// `CLI flag > MERRY_PROVIDER env > TUI preferences > [providers.default] > sole configured provider`.
+pub fn select_provider_alias(
     config: &MerryConfig,
     preferences: Option<&TuiPreferences>,
     env_alias: Option<&str>,

@@ -20,10 +20,11 @@
 
 use super::{
     HELPER_ENV, POLICY_ENV, SandboxLaunch, encode_policy, helper_env_name, helper_program,
-    path_to_string, policy_env_name, policy_stdin_sentinel, push_directory, push_if_exists,
-    push_path, strings_from_paths,
+    path_to_string, paths_overlap, policy_env_name, policy_stdin_sentinel, push_directory,
+    push_if_exists, push_path, strings_from_paths,
 };
-use crate::{ProcessEnvIsolation, resolve_host_path};
+use crate::ProcessEnvIsolation;
+use merry_core::host_paths::resolve_path_with_existing_ancestor;
 use merry_runtime::ProcessRunnerError;
 use std::{
     env,
@@ -130,7 +131,7 @@ impl BrowserSandboxProfile {
         &self,
         args: &[String],
     ) -> Result<SandboxLaunch, ProcessRunnerError> {
-        let resolved_profile = resolve_host_path(&self.profile_dir);
+        let resolved_profile = resolve_path_with_existing_ancestor(&self.profile_dir);
         if resolved_profile.as_os_str().is_empty() || !resolved_profile.is_absolute() {
             return Err(ProcessRunnerError::infrastructure(format!(
                 "browser sandbox profile_dir `{}` must be an absolute path",
@@ -140,7 +141,7 @@ impl BrowserSandboxProfile {
 
         let mut deny = Vec::new();
         for path in &self.denied_paths {
-            let resolved = resolve_host_path(path);
+            let resolved = resolve_path_with_existing_ancestor(path);
             if !resolved.as_os_str().is_empty() && resolved != resolved_profile {
                 push_path(&mut deny, &resolved);
             }
@@ -149,7 +150,7 @@ impl BrowserSandboxProfile {
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
         {
-            let resolved_home = resolve_host_path(&host_home);
+            let resolved_home = resolve_path_with_existing_ancestor(&host_home);
             if resolved_home != resolved_profile {
                 push_path(&mut deny, &resolved_home);
             }
@@ -175,7 +176,7 @@ impl BrowserSandboxProfile {
         // subdirectories from `/tmp`. `TMPDIR` already points to `profile_dir`.
         for path in BROWSER_TEMP_READ_WRITE_DIRECTORIES {
             let candidate = Path::new(path);
-            let resolved = resolve_host_path(candidate);
+            let resolved = resolve_path_with_existing_ancestor(candidate);
             if !overlaps_any(&resolved, &deny) && (candidate.exists() || !cfg!(target_os = "macos"))
             {
                 push_directory(&mut read_write, candidate);
@@ -200,7 +201,7 @@ impl BrowserSandboxProfile {
         // Darwin temp directory when it does not overlap any denied subtree.
         #[cfg(target_os = "macos")]
         if let Some(darwin_temp) = macos_darwin_user_temp_dir() {
-            let resolved = resolve_host_path(&darwin_temp);
+            let resolved = resolve_path_with_existing_ancestor(&darwin_temp);
             if !overlaps_any(&resolved, &deny) && resolved.is_dir() {
                 push_directory(&mut read_write, &resolved);
             }
@@ -218,7 +219,7 @@ impl BrowserSandboxProfile {
         // root when outside standard system directories), provided it does not
         // fall inside a denied tree such as `$HOME`, workspace, or `providers/`.
         for candidate in executable_read_only_grants(&self.executable) {
-            let resolved = resolve_host_path(&candidate);
+            let resolved = resolve_path_with_existing_ancestor(&candidate);
             if !is_covered_by_any(&resolved, &read_only)
                 && !is_covered_by_any(&resolved, &read_write)
                 && !overlaps_any(&resolved, &deny)
@@ -382,7 +383,10 @@ impl BrowserSandboxProfile {
 
 fn executable_read_only_grants(executable: &Path) -> Vec<PathBuf> {
     let mut grants = Vec::new();
-    for path in [executable.to_path_buf(), resolve_host_path(executable)] {
+    for path in [
+        executable.to_path_buf(),
+        resolve_path_with_existing_ancestor(executable),
+    ] {
         if let Some(app_bundle) = enclosing_macos_app_bundle(&path) {
             grants.push(app_bundle);
         } else if let Some(parent) = path.parent()
@@ -413,11 +417,7 @@ fn is_covered_by_any(target: &Path, grants: &[PathBuf]) -> bool {
 }
 
 fn overlaps_any(target: &Path, denied: &[PathBuf]) -> bool {
-    denied.iter().any(|entry| path_overlaps(target, entry))
-}
-
-fn path_overlaps(left: &Path, right: &Path) -> bool {
-    left == right || left.starts_with(right) || right.starts_with(left)
+    denied.iter().any(|entry| paths_overlap(target, entry))
 }
 
 fn browser_launch_args(args: &[String]) -> Vec<String> {
@@ -444,7 +444,7 @@ fn browser_launch_args(args: &[String]) -> Vec<String> {
 
 #[cfg(target_os = "macos")]
 fn macos_darwin_user_temp_dir() -> Option<PathBuf> {
-    let env_tmp = resolve_host_path(&env::temp_dir());
+    let env_tmp = resolve_path_with_existing_ancestor(&env::temp_dir());
     if is_darwin_user_temp_dir(&env_tmp) {
         return Some(env_tmp);
     }
@@ -460,7 +460,7 @@ fn macos_darwin_user_temp_dir() -> Option<PathBuf> {
     if trimmed.is_empty() {
         return None;
     }
-    let resolved = resolve_host_path(Path::new(trimmed));
+    let resolved = resolve_path_with_existing_ancestor(Path::new(trimmed));
     is_darwin_user_temp_dir(&resolved).then_some(resolved)
 }
 

@@ -485,7 +485,10 @@ impl ProviderManagerOverlay {
             return self
                 .selected_item()
                 .map_or(ProviderOverlayAction::Consumed, |item| {
-                    ProviderOverlayAction::OpenModelPicker(item.alias.clone())
+                    ProviderOverlayAction::OpenModelPicker {
+                        alias: item.alias.clone(),
+                        target: super::ModelPickerTarget::ActiveProvider,
+                    }
                 });
         }
         let Some(form) = self.detail_form.as_mut() else {
@@ -528,7 +531,10 @@ impl ProviderManagerOverlay {
         };
         self.focus = ProviderWorkbenchFocus::Detail;
         self.chatgpt_detail_field = ChatGptDetailField::Model;
-        ProviderOverlayAction::OpenModelPicker(alias)
+        ProviderOverlayAction::OpenModelPicker {
+            alias,
+            target: super::ModelPickerTarget::ActiveProvider,
+        }
     }
 
     fn patch_selected_chatgpt_setting(
@@ -779,17 +785,24 @@ impl ProviderManagerOverlay {
                 ProviderListSelection::Provider(idx) => match self.items.get(idx) {
                     Some(item) => match item.model() {
                         Some(_) => ProviderOverlayAction::SelectProvider(item.alias().to_owned()),
-                        None => ProviderOverlayAction::OpenModelPicker(item.alias().to_owned()),
+                        None => ProviderOverlayAction::OpenModelPicker {
+                            alias: item.alias().to_owned(),
+                            target: super::ModelPickerTarget::ActiveProvider,
+                        },
                     },
                     None => ProviderOverlayAction::Consumed,
                 },
             },
-            KeyCode::Char('m' | 'M') => self
-                .items
-                .get(self.selected)
-                .map_or(ProviderOverlayAction::Consumed, |item| {
-                    ProviderOverlayAction::OpenModelPicker(item.alias.clone())
-                }),
+            KeyCode::Char('m' | 'M') => {
+                self.items
+                    .get(self.selected)
+                    .map_or(ProviderOverlayAction::Consumed, |item| {
+                        ProviderOverlayAction::OpenModelPicker {
+                            alias: item.alias.clone(),
+                            target: super::ModelPickerTarget::ActiveProvider,
+                        }
+                    })
+            }
             KeyCode::Char('t' | 'T') => self.trigger_test_connection(),
             #[cfg(feature = "chatgpt-siwc")]
             KeyCode::Char('c' | 'C') => self.trigger_chatgpt_sign_in(),

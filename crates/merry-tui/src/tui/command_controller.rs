@@ -3,6 +3,8 @@ use super::{
     controller::{ControllerEffect, handle_key_action},
     input::TuiSubmission,
     keymap::KeyAction,
+    plan_controller::PlanEffect,
+    provider_overlay::ProviderOverlayAction,
     state::{TimelineItem, TuiState},
 };
 use merry::profiles::CodingWorkflowCommand;
@@ -19,10 +21,10 @@ pub(crate) fn slash_input_effect(state: &mut TuiState) -> Option<ControllerEffec
                 PaletteCommand::TogglePlanMode if owned_args.is_some() => {
                     state.close_overlay();
                     state.follow_latest_if_detached();
-                    Some(ControllerEffect::SetPlanMode {
+                    Some(ControllerEffect::Plan(PlanEffect::SetMode {
                         enabled: true,
                         initial_prompt: owned_args,
-                    })
+                    }))
                 }
                 PaletteCommand::CompactContext => Some(compact_effect(state, owned_args)),
                 PaletteCommand::RenameSession => Some(rename_session_effect(state, owned_args)),
@@ -100,12 +102,12 @@ pub(crate) fn run_palette_command(
         PaletteCommand::SwitchModel => {
             state.close_overlay();
             if let Some(alias) = state.active_or_first_provider_alias() {
-                ControllerEffect::OpenTargetedModelPicker {
+                ControllerEffect::Provider(ProviderOverlayAction::OpenModelPicker {
                     alias,
                     target: crate::tui::provider_selection::ModelPickerTarget::QuickSwitch,
-                }
+                })
             } else {
-                ControllerEffect::OpenProviderManager
+                ControllerEffect::Provider(ProviderOverlayAction::OpenProviderManager)
             }
         }
         PaletteCommand::SwitchReasoning => reasoning_command_effect(state, None),
@@ -125,7 +127,9 @@ pub(crate) fn run_palette_command(
             }
             ControllerEffect::None
         }
-        PaletteCommand::OpenProviders => ControllerEffect::OpenProviderManager,
+        PaletteCommand::OpenProviders => {
+            ControllerEffect::Provider(ProviderOverlayAction::OpenProviderManager)
+        }
         PaletteCommand::ShowShortcuts => {
             state.close_overlay();
             state.open_settings_category(crate::tui::settings_overlay::SettingsCategory::Shortcuts);
@@ -279,7 +283,7 @@ fn copy_last_response_effect(state: &mut TuiState) -> ControllerEffect {
 fn reasoning_command_effect(state: &mut TuiState, arg: Option<String>) -> ControllerEffect {
     let Some(alias) = state.active_or_first_provider_alias() else {
         state.close_overlay();
-        return ControllerEffect::OpenProviderManager;
+        return ControllerEffect::Provider(ProviderOverlayAction::OpenProviderManager);
     };
     let model = state
         .preferences()
@@ -304,12 +308,12 @@ fn reasoning_command_effect(state: &mut TuiState, arg: Option<String>) -> Contro
             }
         };
         state.close_overlay();
-        return ControllerEffect::ApplyProviderReasoning {
+        return ControllerEffect::Provider(ProviderOverlayAction::SelectReasoning {
             alias,
             model,
             reasoning_effort: effort,
             target: crate::tui::provider_selection::ModelPickerTarget::QuickReasoning,
-        };
+        });
     }
     let current = state
         .preferences()
@@ -342,7 +346,7 @@ fn service_tier_command_effect(state: &mut TuiState, arg: Option<String>) -> Con
     let Some(alias) = state.current_provider_alias().map(str::to_owned) else {
         if state.settings_defaults().provider_aliases.is_empty() {
             state.close_overlay();
-            return ControllerEffect::OpenProviderManager;
+            return ControllerEffect::Provider(ProviderOverlayAction::OpenProviderManager);
         }
         return muted(
             state,

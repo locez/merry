@@ -777,7 +777,7 @@ impl UnrestrictedPermissionedProcessRunnerFactory {
         self.cwd_root = Some(cwd_root);
         self.product_private_paths = paths
             .into_iter()
-            .map(|path| crate::resolve_host_path(&path))
+            .map(|path| merry_core::host_paths::resolve_path_with_existing_ancestor(&path))
             .collect();
         self
     }

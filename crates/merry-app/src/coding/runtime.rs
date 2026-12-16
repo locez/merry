@@ -1,6 +1,18 @@
 use super::CodingRuntimeError;
 use super::RuntimeRoleProviderConfig;
-use super::process::ActionProcessBackend;
+use super::process::{ActionProcessBackend, ActionProcessBackendOptions, SandboxMode};
+use crate::{
+    cli_error::{CliError, unexpected},
+    config::{MerryConfig, SubagentsConfig, XdgPaths},
+    mcp_tools::discover_configured_mcp_tools,
+    model_cards::ModelCardRegistry,
+    preferences::{TuiPermissionPreferences, TuiPreferences},
+    provider_config::{CodingSubagentsBuildContext, SiwcStorePool, build_coding_subagents_config},
+    runtime_config::{
+        host_path_policy_with_extra_denied, prepared_action_process_backend_options_with_overrides,
+    },
+    workspace_permissions::{WorkspacePermissions, WorkspacePermissionsStore},
+};
 #[cfg(any(test, feature = "test-utils"))]
 use merry::FileSessionStore;
 #[cfg(not(any(test, feature = "test-utils")))]
@@ -52,6 +64,111 @@ pub struct HeadlessCodingRuntimeInput<'a> {
     pub workspace_tool_limits: Option<merry::profiles::WorkspaceToolLimits>,
     /// When false, `AGENTS.md` stays unloaded and `apply_patch` cannot write.
     pub workspace_writable: bool,
+}
+
+/// Inputs for [`prepare_configured_workspace_inputs`], shared by CLI headless
+/// runs and desktop TUI sessions.
+pub struct ConfiguredWorkspaceRequest<'a> {
+    pub merry_config: Option<&'a MerryConfig>,
+    pub paths: &'a XdgPaths,
+    pub workspace_root: &'a Path,
+    pub workspace_writable: bool,
+    pub sandbox_mode: SandboxMode,
+    pub permission_preferences: &'a TuiPermissionPreferences,
+    pub denied_secret_paths: &'a [PathBuf],
+    pub subagents: &'a SubagentsConfig,
+    pub runtime_controlled_subagents: bool,
+    pub preferences: Option<&'a TuiPreferences>,
+    pub model_cards: Option<&'a ModelCardRegistry>,
+    pub siwc_pool: &'a SiwcStorePool,
+}
+
+/// Workspace permissions, host path policy, process backend options, MCP tools,
+/// subagents, skill roots, and permission review rules assembled from config
+/// and persisted workspace state.
+pub struct PreparedWorkspaceInputs {
+    pub workspace_permissions_store: WorkspacePermissionsStore,
+    pub workspace_permissions: WorkspacePermissions,
+    pub host_path_policy: merry::paths::HostPathPolicy,
+    pub backend_options: ActionProcessBackendOptions,
+    pub mcp_tools: merry::mcp::McpToolset,
+    pub coding_subagents: super::CodingSubagentsConfig,
+    pub skill_roots: Vec<PathBuf>,
+    pub permission_review_rules: PermissionReviewRules,
+}
+
+/// Prepares the shared workspace, sandbox, MCP, subagent, skill, and review
+/// inputs required to open a configured coding session.
+pub async fn prepare_configured_workspace_inputs(
+    request: ConfiguredWorkspaceRequest<'_>,
+    map_usage_error: fn(String) -> CliError,
+) -> Result<PreparedWorkspaceInputs, CliError> {
+    let ConfiguredWorkspaceRequest {
+        merry_config,
+        paths,
+        workspace_root,
+        workspace_writable,
+        sandbox_mode,
+        permission_preferences,
+        denied_secret_paths,
+        subagents,
+        runtime_controlled_subagents,
+        preferences,
+        model_cards,
+        siwc_pool,
+    } = request;
+    let workspace_permissions_store = WorkspacePermissionsStore::from_xdg_paths(paths);
+    let workspace_permissions = workspace_permissions_store
+        .load_for_workspace_async(workspace_root.to_path_buf())
+        .await?;
+    let host_path_policy = host_path_policy_with_extra_denied(merry_config, denied_secret_paths)
+        .map_err(unexpected)?;
+    let mut backend_options = prepared_action_process_backend_options_with_overrides(
+        merry_config,
+        sandbox_mode,
+        Some(&workspace_permissions),
+        permission_preferences,
+        denied_secret_paths,
+    )
+    .await?;
+    if !workspace_writable {
+        backend_options = backend_options.read_only_workspace();
+    }
+    let mcp_tools = discover_configured_mcp_tools(merry_config).await?;
+    let coding_subagents = build_coding_subagents_config(
+        CodingSubagentsBuildContext {
+            merry_config,
+            subagents,
+            workspace_root,
+            workspace_writable,
+            runtime_controlled: runtime_controlled_subagents,
+            preferences,
+            model_cards,
+            paths: Some(paths),
+            siwc_pool,
+        },
+        map_usage_error,
+    )?;
+    let skill_roots = merry_config
+        .map(MerryConfig::skill_roots)
+        .transpose()
+        .map_err(unexpected)?
+        .unwrap_or_default();
+    let permission_review_rules = merry_config
+        .map(MerryConfig::permission_review_rules)
+        .transpose()
+        .map_err(unexpected)?
+        .unwrap_or_default();
+    Ok(PreparedWorkspaceInputs {
+        workspace_permissions_store,
+        workspace_permissions,
+        host_path_policy,
+        backend_options,
+        mcp_tools,
+        coding_subagents,
+        skill_roots,
+        permission_review_rules,
+    })
 }
 
 pub fn build_coding_session_builder(

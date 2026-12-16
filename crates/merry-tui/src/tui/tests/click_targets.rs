@@ -4,7 +4,9 @@ use crate::{
         controller::{ControllerEffect, handle_mouse_input},
         keymap::Keymap,
         overlay::Overlay,
-        provider_overlay::{ModelListItem, ModelPickerTarget, ProviderListItem},
+        provider_overlay::{
+            ModelListItem, ModelPickerTarget, ProviderListItem, ProviderOverlayAction,
+        },
         render::{prepare_viewport, render_to_buffer, render_to_text},
         state::{TimelineItem, TuiState},
         tests::rendered_buffer_text,
@@ -105,10 +107,10 @@ fn header_model_click_opens_the_model_picker_for_the_active_provider() {
 
     assert_eq!(
         click(&mut state, size, point(&buffer, "click-model")),
-        ControllerEffect::OpenTargetedModelPicker {
+        ControllerEffect::Provider(ProviderOverlayAction::OpenModelPicker {
             alias: "opencode".to_owned(),
             target: ModelPickerTarget::QuickSwitch,
-        }
+        })
     );
 }
 
@@ -120,7 +122,7 @@ fn header_model_click_opens_providers_when_no_provider_is_selected() {
 
     assert_eq!(
         click(&mut state, size, point(&buffer, "click-model")),
-        ControllerEffect::OpenProviderManager
+        ControllerEffect::Provider(ProviderOverlayAction::OpenProviderManager)
     );
 }
 
@@ -275,9 +277,7 @@ fn provider_and_model_and_reasoning_rows_activate_on_click() {
     let updated = draw(&mut state, size);
     assert_eq!(
         click(&mut state, size, point(&updated, "[Set active]")),
-        ControllerEffect::SelectProvider {
-            alias: "beta".to_owned(),
-        }
+        ControllerEffect::Provider(ProviderOverlayAction::SelectProvider("beta".to_owned()))
     );
 
     state.open_model_picker(
@@ -291,11 +291,11 @@ fn provider_and_model_and_reasoning_rows_activate_on_click() {
     let buffer = draw(&mut state, size);
     assert_eq!(
         click(&mut state, size, point(&buffer, "model-two")),
-        ControllerEffect::ApplyProviderModel {
+        ControllerEffect::Provider(ProviderOverlayAction::SelectModel {
             alias: "alias".to_owned(),
             model: "model-two".to_owned(),
             target: ModelPickerTarget::ActiveProvider,
-        }
+        })
     );
 
     assert!(state.open_reasoning_picker_with_initial(
@@ -308,12 +308,12 @@ fn provider_and_model_and_reasoning_rows_activate_on_click() {
     let buffer = draw(&mut state, size);
     let effect = click(&mut state, size, point(&buffer, "medium"));
     match effect {
-        ControllerEffect::ApplyProviderReasoning {
+        ControllerEffect::Provider(ProviderOverlayAction::SelectReasoning {
             alias,
             model,
             reasoning_effort,
             target,
-        } => {
+        }) => {
             assert_eq!(alias, "alias");
             assert_eq!(model, "picked-model");
             assert_eq!(

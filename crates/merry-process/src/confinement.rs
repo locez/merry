@@ -24,7 +24,7 @@ use std::{
 };
 
 use crate::process_runner::{WorkspaceProcessEnvironment, process_current_dir};
-use crate::resolve_host_path;
+use merry_core::host_paths::resolve_path_with_existing_ancestor;
 
 mod browser;
 mod os_baseline;
@@ -195,8 +195,8 @@ pub(crate) fn prepare_launch(
         None => cwd_root.to_path_buf(),
     };
     let cwd = process_current_dir(Some(&default_cwd_base), intent);
-    let resolved_root = resolve_host_path(cwd_root);
-    let resolved_cwd = resolve_host_path(&cwd);
+    let resolved_root = resolve_path_with_existing_ancestor(cwd_root);
+    let resolved_cwd = resolve_path_with_existing_ancestor(&cwd);
     if resolved_cwd != resolved_root && !resolved_cwd.starts_with(&resolved_root) {
         return Err(ProcessRunnerError::infrastructure(format!(
             "process cwd `{}` resolves outside the workspace root `{}`",
@@ -475,7 +475,7 @@ fn filesystem_grants(
 ) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut read_write = Vec::new();
     let mut read_only = Vec::new();
-    let resolved_workspace = resolve_host_path(cwd_root);
+    let resolved_workspace = resolve_path_with_existing_ancestor(cwd_root);
     if workspace_writable {
         push_path(&mut read_write, &resolved_workspace);
     } else {
@@ -510,7 +510,7 @@ fn filesystem_grants(
         if rule.access() == PathAccess::Deny {
             continue;
         }
-        let path = resolve_host_path(rule.path());
+        let path = resolve_path_with_existing_ancestor(rule.path());
         if matches!(
             rule.source(),
             PathAccessRuleSource::DefaultDevelopmentBaseline
@@ -531,7 +531,7 @@ fn filesystem_grants(
         }
     }
     for path in environment.sandbox_socket_paths() {
-        let path = resolve_host_path(&path);
+        let path = resolve_path_with_existing_ancestor(&path);
         if !blocked_by_policy(&path, path_rules) {
             push_path(&mut read_write, &path);
         }
@@ -554,12 +554,12 @@ fn paths_overlap(left: &Path, right: &Path) -> bool {
 }
 
 fn blocked_by_policy(path: &Path, rules: &[PathAccessRule]) -> bool {
-    let path = resolve_host_path(path);
+    let path = resolve_path_with_existing_ancestor(path);
     rules.iter().any(|rule| {
         if rule.access() != PathAccess::Deny {
             return false;
         }
-        let rule_path = resolve_host_path(rule.path());
+        let rule_path = resolve_path_with_existing_ancestor(rule.path());
         path == rule_path || path.starts_with(&rule_path)
     })
 }
@@ -568,7 +568,10 @@ fn denied_paths(rules: &[PathAccessRule]) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     for rule in rules {
         if rule.access() == PathAccess::Deny {
-            push_path(&mut paths, &resolve_host_path(rule.path()));
+            push_path(
+                &mut paths,
+                &resolve_path_with_existing_ancestor(rule.path()),
+            );
         }
     }
     paths
@@ -580,7 +583,10 @@ fn product_read_only_paths(rules: &[PathAccessRule]) -> Vec<PathBuf> {
         if rule.access() == PathAccess::ReadOnly
             && rule.source() == PathAccessRuleSource::ProductReadOnly
         {
-            push_path(&mut paths, &resolve_host_path(rule.path()));
+            push_path(
+                &mut paths,
+                &resolve_path_with_existing_ancestor(rule.path()),
+            );
         }
     }
     paths
@@ -599,7 +605,7 @@ fn approved_product_private_paths(
             rule.access() == PathAccess::Deny
                 && rule.source() == PathAccessRuleSource::ProductPrivate
         })
-        .map(|rule| resolve_host_path(rule.path()))
+        .map(|rule| resolve_path_with_existing_ancestor(rule.path()))
         .collect::<Vec<_>>();
     if private_denies.is_empty() {
         return (ro, rw);
@@ -610,7 +616,7 @@ fn approved_product_private_paths(
             rule.access() == PathAccess::Deny
                 && rule.source() != PathAccessRuleSource::ProductPrivate
         })
-        .map(|rule| resolve_host_path(rule.path()))
+        .map(|rule| resolve_path_with_existing_ancestor(rule.path()))
         .collect::<Vec<_>>();
     for rule in rules {
         if rule.source() != PathAccessRuleSource::PermissionReview
@@ -618,7 +624,7 @@ fn approved_product_private_paths(
         {
             continue;
         }
-        let path = resolve_host_path(rule.path());
+        let path = resolve_path_with_existing_ancestor(rule.path());
         if user_denies
             .iter()
             .any(|denied| path == *denied || path.starts_with(denied))
@@ -656,7 +662,7 @@ fn ensure_exclusions_are_enforceable(
         if rule.access() != PathAccess::Deny {
             continue;
         }
-        let path = resolve_host_path(rule.path());
+        let path = resolve_path_with_existing_ancestor(rule.path());
         let covered = read_write
             .iter()
             .chain(read_only.iter())
@@ -724,7 +730,7 @@ fn allowed_directory_label(
     rules: &[PathAccessRule],
     workspace_writable: bool,
 ) -> String {
-    if grant == resolve_host_path(workspace) {
+    if grant == resolve_path_with_existing_ancestor(workspace) {
         return if workspace_writable {
             format!("the writable workspace `{}`", grant.display())
         } else {
@@ -733,17 +739,17 @@ fn allowed_directory_label(
     }
     if READ_WRITE_DIRECTORIES.iter().any(|directory| {
         let directory = Path::new(directory);
-        directory == grant || resolve_host_path(directory) == grant
+        directory == grant || resolve_path_with_existing_ancestor(directory) == grant
     }) {
         return format!(
             "`{}`, which every sandboxed command can write",
             grant.display()
         );
     }
-    if let Some(rule) = rules
-        .iter()
-        .find(|rule| rule.access() != PathAccess::Deny && resolve_host_path(rule.path()) == grant)
-    {
+    if let Some(rule) = rules.iter().find(|rule| {
+        rule.access() != PathAccess::Deny
+            && resolve_path_with_existing_ancestor(rule.path()) == grant
+    }) {
         return match (rule.source(), rule.access()) {
             (PathAccessRuleSource::TrustedGlobalConfig, PathAccess::ReadWrite) => {
                 format!("readwrite_paths entry `{}`", grant.display())
@@ -787,7 +793,7 @@ fn allowed_directory_label(
             _ => format!("allowed directory `{}`", grant.display()),
         };
     }
-    if grant == resolve_host_path(temporary_directory) {
+    if grant == resolve_path_with_existing_ancestor(temporary_directory) {
         return format!(
             "TMPDIR `{}`, which every sandboxed command can write",
             grant.display()
@@ -797,7 +803,7 @@ fn allowed_directory_label(
 }
 
 fn conflict_fix(path: &Path, grant: &Path, workspace: &Path, workspace_writable: bool) -> String {
-    if grant == resolve_host_path(workspace) {
+    if grant == resolve_path_with_existing_ancestor(workspace) {
         let reason = if workspace_writable {
             "The workspace stays writable, so a path inside it cannot be blocked."
         } else {
@@ -827,7 +833,7 @@ fn required_permission_review_paths(
         {
             continue;
         }
-        let path = resolve_host_path(rule.path());
+        let path = resolve_path_with_existing_ancestor(rule.path());
         let covered_by_strict_parent = match rule.access() {
             PathAccess::ReadWrite => read_write
                 .iter()
@@ -907,12 +913,12 @@ fn absolute_xdg_config_home(value: Option<&Path>) -> Option<&Path> {
 }
 
 fn push_directory(paths: &mut Vec<PathBuf>, path: &Path) {
-    push_path(paths, &resolve_host_path(path));
+    push_path(paths, &resolve_path_with_existing_ancestor(path));
 }
 
 fn push_if_exists(paths: &mut Vec<PathBuf>, path: &Path) {
     if path.exists() {
-        push_path(paths, &resolve_host_path(path));
+        push_path(paths, &resolve_path_with_existing_ancestor(path));
     }
 }
 

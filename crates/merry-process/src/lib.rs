@@ -16,7 +16,6 @@ mod confinement;
 #[path = "confinement/unsupported.rs"]
 mod confinement;
 mod gpg;
-mod host_path;
 mod host_resources;
 mod process_runner;
 
@@ -35,7 +34,6 @@ pub use callback_runner::{
 pub use confinement::BrowserSandboxProfile;
 pub use confinement::{probe_workspace_sandbox, sandbox_helper_main, sandbox_helper_requested};
 pub use gpg::GpgAgentSockets;
-pub use host_path::resolve_host_path;
 pub use host_resources::{HostPathKind, HostPathMetadata, ssh_known_hosts};
 
 pub use process_runner::{

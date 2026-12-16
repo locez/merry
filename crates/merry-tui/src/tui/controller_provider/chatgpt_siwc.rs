@@ -1,7 +1,7 @@
 //! Non-blocking ChatGPT SIWC sign-in / sign-out orchestration shared by the live
 //! TUI controller and the first-run Provider Setup wizard.
 
-use super::provider_list_items;
+use super::{ProviderDispatchTarget, provider_list_items};
 use crate::{
     cli_error::{CliError, unexpected},
     config::{ConfiguredProviderKind, EffectiveProviderConfig},
@@ -11,7 +11,6 @@ use crate::{
         preferences::{TuiPreferences, TuiPreferencesStore, TuiSettingsDefaults},
         provider_overlay::{ChatGptAccountSummary, ChatGptAuthBadge, ProviderListItem},
         provider_setup::has_runtime_selection,
-        runtime::TuiRuntimeSession,
         state::TuiState,
     },
 };
@@ -48,11 +47,6 @@ pub(in crate::tui) enum ChatGptSiwcFlowEvent {
         alias: String,
         result: Result<Option<String>, String>,
     },
-}
-
-pub(in crate::tui) enum SiwcEventTarget<'a> {
-    Live(&'a mut TuiRuntimeSession),
-    Setup(&'a mut TuiPreferences),
 }
 
 pub(in crate::tui) struct ChatGptSiwcFlow {
@@ -332,7 +326,7 @@ pub(in crate::tui) async fn handle_siwc_event(
     event: ChatGptSiwcFlowEvent,
     siwc_flow: &mut ChatGptSiwcFlow,
     management: Option<&mut ProviderManagementService>,
-    target: SiwcEventTarget<'_>,
+    target: ProviderDispatchTarget<'_>,
     state: &mut TuiState,
     preferences_store: &TuiPreferencesStore,
 ) -> Result<Option<TuiPreferences>, CliError> {
@@ -398,7 +392,7 @@ pub(in crate::tui) async fn handle_siwc_event(
                 return Ok(None);
             }
             match target {
-                SiwcEventTarget::Live(session) => {
+                ProviderDispatchTarget::Live(session) => {
                     let Some(config) = management.config().cloned() else {
                         if let Some(m) = state.provider_manager_mut() {
                             m.finish_chatgpt_login();
@@ -450,7 +444,7 @@ pub(in crate::tui) async fn handle_siwc_event(
                     );
                     state.set_provider_form_notice(Some(notice));
                 }
-                SiwcEventTarget::Setup(prefs) => {
+                ProviderDispatchTarget::Setup(prefs) => {
                     prefs.provider = Some(outcome.provider_alias.clone());
                     if let Some(model) = outcome.default_model.as_ref() {
                         prefs

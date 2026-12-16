@@ -52,10 +52,10 @@ pub(crate) fn handle_key_action(action: KeyAction, state: &mut TuiState) -> Cont
                 state.open_plan_view(None);
                 ControllerEffect::None
             } else {
-                ControllerEffect::SetPlanMode {
+                ControllerEffect::Plan(crate::tui::plan_controller::PlanEffect::SetMode {
                     enabled: !state.plan().is_plan_mode_on(),
                     initial_prompt: None,
-                }
+                })
             }
         }
         KeyAction::Interrupt => {
@@ -299,10 +299,10 @@ fn handle_key_event_inner(key: KeyEvent, state: &mut TuiState) -> ControllerEffe
         && !key.modifiers.contains(KeyModifiers::ALT)
         && !key.modifiers.contains(KeyModifiers::SUPER)
     {
-        return ControllerEffect::SetPlanMode {
+        return ControllerEffect::Plan(crate::tui::plan_controller::PlanEffect::SetMode {
             enabled: !state.plan().is_plan_mode_on(),
             initial_prompt: None,
-        };
+        });
     }
 
     if key.code == KeyCode::Backspace && key.modifiers.is_empty() && state.restore_last_comment() {
@@ -428,15 +428,21 @@ fn handle_plan_view_key(key: KeyEvent, state: &mut TuiState) -> ControllerEffect
         PlanViewAction::CopyText(text) => ControllerEffect::CopyText(text),
         PlanViewAction::Approve { plan_id, note } => {
             state.close_overlay();
-            ControllerEffect::ApprovePlan { plan_id, note }
+            ControllerEffect::Plan(crate::tui::plan_controller::PlanEffect::Approve {
+                plan_id,
+                note,
+            })
         }
         PlanViewAction::RequestChanges { plan_id, feedback } => {
             state.close_overlay();
-            ControllerEffect::RequestPlanChanges { plan_id, feedback }
+            ControllerEffect::Plan(crate::tui::plan_controller::PlanEffect::RequestChanges {
+                plan_id,
+                feedback,
+            })
         }
         PlanViewAction::Abandon(plan_id) => {
             state.close_overlay();
-            ControllerEffect::AbandonPlan(plan_id)
+            ControllerEffect::Plan(crate::tui::plan_controller::PlanEffect::Abandon(plan_id))
         }
     }
 }
@@ -464,7 +470,9 @@ fn overlay_key_effect(result: OverlayKeyResult, state: &mut TuiState) -> Control
         }
         OverlayKeyResult::SwitchProvider(alias) => {
             state.close_overlay();
-            ControllerEffect::SelectProvider { alias }
+            ControllerEffect::Provider(
+                crate::tui::provider_overlay::ProviderOverlayAction::SelectProvider(alias),
+            )
         }
         OverlayKeyResult::SetReasoning(effort) => {
             state.close_overlay();
@@ -477,14 +485,18 @@ fn overlay_key_effect(result: OverlayKeyResult, state: &mut TuiState) -> Control
                 let parsed = effort
                     .as_deref()
                     .and_then(|v| merry::providers::ReasoningEffort::new(v).ok());
-                ControllerEffect::ApplyProviderReasoning {
-                    alias,
-                    model,
-                    reasoning_effort: parsed,
-                    target: crate::tui::provider_selection::ModelPickerTarget::QuickReasoning,
-                }
+                ControllerEffect::Provider(
+                    crate::tui::provider_overlay::ProviderOverlayAction::SelectReasoning {
+                        alias,
+                        model,
+                        reasoning_effort: parsed,
+                        target: crate::tui::provider_selection::ModelPickerTarget::QuickReasoning,
+                    },
+                )
             } else {
-                ControllerEffect::OpenProviderManager
+                ControllerEffect::Provider(
+                    crate::tui::provider_overlay::ProviderOverlayAction::OpenProviderManager,
+                )
             }
         }
         OverlayKeyResult::OpenSetting(item) => {
@@ -529,7 +541,12 @@ fn overlay_key_effect(result: OverlayKeyResult, state: &mut TuiState) -> Control
         }
         OverlayKeyResult::PickSettingModel(item) => match state.settings_model_picker_request(item)
         {
-            Some((alias, target)) => ControllerEffect::OpenTargetedModelPicker { alias, target },
+            Some((alias, target)) => ControllerEffect::Provider(
+                crate::tui::provider_overlay::ProviderOverlayAction::OpenModelPicker {
+                    alias,
+                    target,
+                },
+            ),
             None => {
                 state.set_settings_notice(Some(
                     "Add or select a provider first before picking a model".to_owned(),
@@ -618,9 +635,11 @@ fn overlay_key_effect(result: OverlayKeyResult, state: &mut TuiState) -> Control
             ControllerEffect::None
         }
         OverlayKeyResult::SessionPicker(command) => session_picker_command_effect(command, state),
-        OverlayKeyResult::Provider(action) => {
-            crate::tui::controller_provider::provider_overlay_effect(action)
-        }
+        OverlayKeyResult::Provider(
+            crate::tui::provider_overlay::ProviderOverlayAction::Consumed
+            | crate::tui::provider_overlay::ProviderOverlayAction::Back,
+        ) => ControllerEffect::None,
+        OverlayKeyResult::Provider(action) => ControllerEffect::Provider(action),
         OverlayKeyResult::SubagentPrevious => {
             state.step_subagent_inspect(-1);
             ControllerEffect::RefreshSubagents

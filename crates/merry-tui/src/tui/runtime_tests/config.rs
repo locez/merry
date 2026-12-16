@@ -1,7 +1,12 @@
 use super::*;
 use crate::config::XdgPaths;
+use crate::runtime_selection::{ConfigProviderOverrides, resolve_config_provider_selection};
 
-fn load_provider_config(default_extra: &str, alt_extra: Option<&str>) -> MerryConfig {
+fn load_provider_config(
+    default_extra: &str,
+    alt_extra: Option<&str>,
+) -> (tempfile::TempDir, MerryConfig) {
+    let temp = tempfile::tempdir().expect("tempdir");
     let config_toml = format!(
         "[providers.default]\nprovider = \"compat\"\nmodel = \"gpt-test\"\n{default_extra}\n"
     );
@@ -13,10 +18,24 @@ fn load_provider_config(default_extra: &str, alt_extra: Option<&str>) -> MerryCo
             "\n[providers.alt]\ntype = \"openai-compatible\"\ndefault_model = \"alt-model\"\napi_key_file = \"secrets/alt.key\"\n{alt}\n"
         ));
     }
-    let paths = XdgPaths::from_parts(std::path::PathBuf::from("/home/alice"), None, None);
-    MerryConfig::load_with_managed_from_text(Some(&config_toml), Some(&managed_toml), &paths)
-        .expect("config should parse")
-        .expect("config should exist")
+    let paths = XdgPaths::from_parts(
+        std::path::PathBuf::from("/home/alice"),
+        Some(temp.path().join("config")),
+        Some(temp.path().join("state")),
+    )
+    .with_data_home(temp.path().join("data"));
+    std::fs::create_dir_all(paths.managed_secrets_dir()).expect("secrets dir");
+    std::fs::write(
+        paths.managed_secrets_dir().join("compat.key"),
+        "sk-compat\n",
+    )
+    .expect("compat key");
+    std::fs::write(paths.managed_secrets_dir().join("alt.key"), "sk-alt\n").expect("alt key");
+    let config =
+        MerryConfig::load_with_managed_from_text(Some(&config_toml), Some(&managed_toml), &paths)
+            .expect("config should parse")
+            .expect("config should exist");
+    (temp, config)
 }
 
 #[test]
@@ -34,9 +53,8 @@ fn default_tui_session_id_is_filesystem_safe() {
 
 #[test]
 fn tui_reasoning_preference_overrides_provider_default() {
-    let config = load_provider_config("reasoning_effort = \"low\"", None);
+    let (_temp, config) = load_provider_config("reasoning_effort = \"low\"", None);
     let mut preferences = TuiPreferences::default();
-    let model = merry::providers::ModelName::new("gpt-test").unwrap();
     preferences
         .set_reasoning_effort_for_model(
             "compat",
@@ -45,35 +63,55 @@ fn tui_reasoning_preference_overrides_provider_default() {
         )
         .expect("reasoning preference should be valid");
 
-    let generation = generation_config_with_preferences(Some(&config), &model, &preferences, None)
-        .expect("generation config should build");
+    let resolved = resolve_config_provider_selection(
+        &config,
+        Some(&preferences),
+        &ConfigProviderOverrides::default(),
+        None,
+        None,
+        &SiwcStorePool::new(),
+        usage_error,
+    )
+    .expect("provider selection should resolve");
 
     assert_eq!(
-        generation.reasoning_effort().map(|effort| effort.as_str()),
+        resolved
+            .generation
+            .reasoning_effort()
+            .map(|effort| effort.as_str()),
         Some("high")
     );
 }
 
 #[test]
 fn selected_provider_reasoning_effort_is_used_when_preference_is_inherited() {
-    let config = load_provider_config("", Some("reasoning_effort = \"high\""));
+    let (_temp, config) = load_provider_config("", Some("reasoning_effort = \"high\""));
     let mut preferences = TuiPreferences::default();
     preferences.provider = Some("alt".to_owned());
-    let alt_model = merry::providers::ModelName::new("alt-model").unwrap();
 
-    let generation =
-        generation_config_with_preferences(Some(&config), &alt_model, &preferences, None)
-            .expect("generation config should build");
+    let resolved = resolve_config_provider_selection(
+        &config,
+        Some(&preferences),
+        &ConfigProviderOverrides::default(),
+        None,
+        None,
+        &SiwcStorePool::new(),
+        usage_error,
+    )
+    .expect("provider selection should resolve");
 
     assert_eq!(
-        generation.reasoning_effort().map(|effort| effort.as_str()),
+        resolved
+            .generation
+            .reasoning_effort()
+            .map(|effort| effort.as_str()),
         Some("high")
     );
 }
 
 #[test]
 fn selected_provider_does_not_inherit_the_default_provider_service_tier() {
-    let config = load_provider_config("service_tier = \"priority\"", Some(""));
+    let (_temp, config) = load_provider_config("service_tier = \"priority\"", Some(""));
 
     assert_eq!(
         config

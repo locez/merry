@@ -50,28 +50,17 @@ pub(crate) fn settings_defaults_from_tui_config(
     let provider = config.provider();
     let provider_alias = provider.alias().to_owned();
     let model = provider.primary_model().as_str().to_owned();
-    let mut provider_kinds = BTreeMap::new();
-    if let Some(kind) = provider.provider_kind() {
-        provider_kinds.insert(provider_alias.clone(), kind);
-    }
-    let mut provider_protocols = BTreeMap::new();
-    if let Some(protocol) = provider.openai_protocol() {
-        provider_protocols.insert(provider_alias.clone(), protocol);
-    }
-    let mut provider_models = BTreeMap::new();
-    provider_models.insert(provider_alias.clone(), model.clone());
-    let mut reasoning_efforts = BTreeMap::new();
-    if let Some(effort) = provider.generation().reasoning_effort() {
-        reasoning_efforts.insert(provider_alias.clone(), effort.clone());
-    }
-    let mut provider_tier_specs = BTreeMap::new();
-    if let Some(spec) = provider.tier_spec() {
-        provider_tier_specs.insert(provider_alias.clone(), spec);
-    }
-    let mut provider_tiers = BTreeMap::new();
-    if let Some(tier) = provider.active_tier() {
-        provider_tiers.insert(provider_alias.clone(), tier);
-    }
+    let providers = BTreeMap::from([(
+        provider_alias.clone(),
+        merry_app::preferences::ProviderDefaults {
+            kind: provider.provider_kind(),
+            protocol: provider.openai_protocol(),
+            default_model: Some(model.clone()),
+            reasoning_effort: provider.generation().reasoning_effort().cloned(),
+            tier_spec: provider.tier_spec(),
+            tier: provider.active_tier(),
+        },
+    )]);
     let (network_policy, ssh_agent, gpg_agent, dbus) = match config.process() {
         TuiProcessConfig::Local { options, .. } => {
             let integration_policy = |target: merry::permissions::HostIntegration| {
@@ -109,14 +98,9 @@ pub(crate) fn settings_defaults_from_tui_config(
         show_successful_command_output: ui.show_successful_command_output,
         copy_button_position: ui.copy_button_position,
         provider_aliases: vec![provider_alias.clone()],
-        provider_kinds,
-        provider_protocols,
-        provider_models,
+        providers,
         provider: Some(provider_alias),
         model: Some(model),
-        reasoning_efforts,
-        provider_tier_specs,
-        provider_tiers,
         sandbox: config.process().default_sandbox_mode(),
         permission_mode: config.permission_mode(),
         auto_fallback: config.auto_fallback(),

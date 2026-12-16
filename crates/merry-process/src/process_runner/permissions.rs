@@ -1,6 +1,6 @@
 use super::{background::BackgroundSupervisor, environment::WorkspaceProcessEnvironment};
-use crate::resolve_host_path;
 use merry_core::CapabilityPolicy;
+use merry_core::host_paths::resolve_path_with_existing_ancestor;
 use merry_runtime::{
     HostIntegration, PathAccess, PathAccessDecision, PathAccessRule, PathAccessRuleSource,
     PathDenialReason, PermissionRequest, PermissionedProcessRunnerFactory,
@@ -368,7 +368,7 @@ impl WorkspaceProcessRunnerFactory {
                 };
                 ProcessPathGrant::new(
                     PathAccessRule::new(
-                        resolve_host_path(rule.path()),
+                        resolve_path_with_existing_ancestor(rule.path()),
                         rule.access(),
                         rule.source(),
                     ),
@@ -451,7 +451,7 @@ impl WorkspaceProcessRunnerFactory {
 
         let mut inferred: Vec<(PathBuf, PathAccess)> = Vec::new();
         for r in references {
-            let resolved = resolve_host_path(&r.path);
+            let resolved = resolve_path_with_existing_ancestor(&r.path);
             if !needs_review(&resolved, r.access) {
                 continue;
             }
@@ -643,7 +643,7 @@ fn effective_requested_path_access(
     requested_access: PathAccess,
     snapshot: &ProcessSessionPermissionSnapshot,
 ) -> Result<PathAccess, ProcessRunnerError> {
-    let resolved = resolve_host_path(requested_path);
+    let resolved = resolve_path_with_existing_ancestor(requested_path);
     let eval = policy.evaluate_directory_grant(&resolved, requested_access, Some(snapshot), &[]);
     match eval.denial_reason {
         Some(PathDenialReason::UserHardDeny) => {
@@ -685,7 +685,7 @@ fn effective_requested_path_access(
             Ok(PathAccess::ReadOnly)
         }
         Some(PathDenialReason::ReadOnlyWorkspace) => {
-            let workspace = resolve_host_path(policy.workspace_root());
+            let workspace = resolve_path_with_existing_ancestor(policy.workspace_root());
             let message = if workspace != resolved && workspace.starts_with(&resolved) {
                 format!(
                     "requested writable path `{}` covers read-only workspace `{}`; narrow the request so it excludes the workspace",
@@ -714,7 +714,7 @@ fn normalize_path_rules(rules: Vec<PathAccessRule>) -> Vec<PathAccessRule> {
         std::collections::BTreeMap::<PathBuf, (PathAccess, PathAccessRuleSource)>::new();
     for rule in rules {
         let access = rule.access();
-        let key = resolve_host_path(rule.path());
+        let key = resolve_path_with_existing_ancestor(rule.path());
         let entry = merged.entry(key).or_insert((access, rule.source()));
         (entry.0, entry.1) = merged_path_rule(entry.0, entry.1, access, rule.source());
     }

@@ -23,8 +23,9 @@ pub use runtime::{
     resume_headless_coding,
 };
 pub use runtime::{
-    HeadlessCodingRuntimeInput, build_coding_session_builder,
-    build_coding_session_builder_with_memory_root,
+    ConfiguredWorkspaceRequest, HeadlessCodingRuntimeInput, PreparedWorkspaceInputs,
+    build_coding_session_builder, build_coding_session_builder_with_memory_root,
+    prepare_configured_workspace_inputs,
 };
 pub use sandbox::coding_agent_process_admission;
 

@@ -1,9 +1,11 @@
 //! Pointer click translation for the Provider Workbench overlay.
 
-use super::provider_overlay_effect;
 use crate::tui::{
-    controller::ControllerEffect, overlay::Overlay, provider_overlay::ProviderOverlayAction,
-    provider_render::ProviderWorkbenchPointer, state::TuiState,
+    controller::ControllerEffect,
+    overlay::Overlay,
+    provider_overlay::{ModelPickerTarget, ProviderOverlayAction},
+    provider_render::ProviderWorkbenchPointer,
+    state::TuiState,
 };
 
 pub(in crate::tui) fn provider_workbench_pointer_action(
@@ -98,7 +100,10 @@ pub(in crate::tui) fn provider_workbench_pointer_action(
                     Some(item) if item.model().is_some() => {
                         ProviderOverlayAction::SelectProvider(item.alias().to_owned())
                     }
-                    Some(item) => ProviderOverlayAction::OpenModelPicker(item.alias().to_owned()),
+                    Some(item) => ProviderOverlayAction::OpenModelPicker {
+                        alias: item.alias().to_owned(),
+                        target: ModelPickerTarget::ActiveProvider,
+                    },
                     None => ProviderOverlayAction::Consumed,
                 }
             }
@@ -120,9 +125,12 @@ pub(in crate::tui) fn provider_workbench_pointer_effect(
     state: &mut TuiState,
 ) -> ControllerEffect {
     let action = provider_workbench_pointer_action(pointer, state);
-    if action == ProviderOverlayAction::Back {
-        state.back_overlay();
-        return ControllerEffect::None;
+    match action {
+        ProviderOverlayAction::Back => {
+            state.back_overlay();
+            ControllerEffect::None
+        }
+        ProviderOverlayAction::Consumed => ControllerEffect::None,
+        other => ControllerEffect::Provider(other),
     }
-    provider_overlay_effect(action)
 }

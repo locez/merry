@@ -1,7 +1,7 @@
 //! Single-source-of-truth OS baseline path tables shared between sandbox
 //! launch construction and pre-execution external-path preflight.
 
-use crate::resolve_host_path;
+use merry_core::host_paths::resolve_path_with_existing_ancestor;
 use merry_runtime::PathAccess;
 use std::path::Path;
 
@@ -54,8 +54,10 @@ pub(super) const MACOS_READ_ONLY_DIRECTORIES: &[&str] = &[
 ];
 
 fn matches_prefix(resolved: &Path, dirs: &[&str]) -> bool {
-    dirs.iter()
-        .any(|d| resolved.starts_with(d) || resolved.starts_with(resolve_host_path(Path::new(d))))
+    dirs.iter().any(|d| {
+        resolved.starts_with(d)
+            || resolved.starts_with(resolve_path_with_existing_ancestor(Path::new(d)))
+    })
 }
 
 /// Returns whether `resolved` is already covered at `access` by OS sandbox baselines.
@@ -63,7 +65,7 @@ pub(crate) fn is_os_baseline_path(resolved: &Path, access: PathAccess, tmp: &Pat
     if access == PathAccess::Deny {
         return false;
     }
-    if resolved.starts_with(resolve_host_path(tmp))
+    if resolved.starts_with(resolve_path_with_existing_ancestor(tmp))
         || matches_prefix(resolved, READ_WRITE_DIRECTORIES)
     {
         return true;
@@ -76,7 +78,8 @@ pub(crate) fn is_os_baseline_path(resolved: &Path, access: PathAccess, tmp: &Pat
         return true;
     }
     matches_prefix(resolved, READ_ONLY_DIRECTORIES)
-        || READ_ONLY_FILES
-            .iter()
-            .any(|f| resolved == Path::new(f) || resolved == resolve_host_path(Path::new(f)))
+        || READ_ONLY_FILES.iter().any(|f| {
+            resolved == Path::new(f)
+                || resolved == resolve_path_with_existing_ancestor(Path::new(f))
+        })
 }

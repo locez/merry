@@ -163,7 +163,10 @@ pub(super) fn handle_chatgpt_detail_key(
                 Some(item) if item.model().is_some() => {
                     ProviderOverlayAction::SelectProvider(item.alias().to_owned())
                 }
-                Some(item) => ProviderOverlayAction::OpenModelPicker(item.alias().to_owned()),
+                Some(item) => ProviderOverlayAction::OpenModelPicker {
+                    alias: item.alias().to_owned(),
+                    target: super::ModelPickerTarget::ActiveProvider,
+                },
                 None => ProviderOverlayAction::Consumed,
             }
         }

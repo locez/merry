@@ -4,32 +4,26 @@ use crate::{
     cli::{CliProviderOverrideArgs, ExplicitCliFlags},
     cli_error::{CliError, unexpected, usage_error},
     coding::{
-        AutoFallback, CodingPermissionPolicy, HeadlessCodingRuntimeInput, PermissionMode,
-        SandboxMode, action_process_runner_for_mode, build_coding_session_builder,
-        coding_agent_process_admission,
+        AutoFallback, CodingPermissionPolicy, ConfiguredWorkspaceRequest,
+        HeadlessCodingRuntimeInput, PermissionMode, PreparedWorkspaceInputs, SandboxMode,
+        action_process_runner_for_mode, build_coding_session_builder,
+        coding_agent_process_admission, prepare_configured_workspace_inputs,
     },
     config::{EnvProviderConfig, MerryConfig, XdgPaths},
     headless_review::{HeadlessPermissionReviewer, ReviewInputChannel},
-    mcp_tools::{discover_configured_mcp_tools, write_startup_warnings},
+    mcp_tools::write_startup_warnings,
     preferences::{
         TuiPreferences, resolve_effective_auto_fallback, resolve_effective_permission_mode,
         resolve_effective_sandbox,
     },
     program_status::{ProgramStatusHandle, ProgramStatusKind, ProgramStatusReport},
-    provider_config::{
-        CodingSubagentsBuildContext, RuntimePrimaryProviderConfig, RuntimeProviderBundle,
-        build_coding_subagents_config,
-    },
+    provider_config::{RuntimePrimaryProviderConfig, RuntimeProviderBundle},
     run::persistence::{
         HeadlessRunPersistence, headless_session_metadata, run_agent_loop_with_persistence,
-    },
-    runtime_config::{
-        host_path_policy_with_extra_denied, prepared_action_process_backend_options_with_overrides,
     },
     runtime_selection::{
         ResolvedRuntimeSelection, load_tui_preferences, resolve_runtime_selection,
     },
-    workspace_permissions::WorkspacePermissionsStore,
     workspace_trust::{self, TrustWorkspace},
 };
 use merry::coding::{AgentTurnResult, CodingSessionOpenError, CodingSessionOpenMode};
@@ -482,46 +476,40 @@ async fn run_with_status(
         .reasoning_effort()
         .map(|effort| effort.as_str().to_owned());
 
-    let workspace_permissions_store = WorkspacePermissionsStore::from_xdg_paths(&paths);
-    let workspace_permissions = workspace_permissions_store
-        .load_for_workspace_async(root.clone())
-        .await?;
-    let resolved_host_path_policy =
-        host_path_policy_with_extra_denied(merry_config, &denied_secret_paths)
-            .map_err(unexpected)?;
-    let mut backend_options = prepared_action_process_backend_options_with_overrides(
-        merry_config,
-        effective_sandbox,
-        Some(&workspace_permissions),
-        &permission_preferences,
-        &denied_secret_paths,
+    let PreparedWorkspaceInputs {
+        workspace_permissions_store,
+        workspace_permissions,
+        host_path_policy: resolved_host_path_policy,
+        backend_options,
+        mcp_tools: mcp,
+        coding_subagents,
+        skill_roots,
+        permission_review_rules,
+    } = prepare_configured_workspace_inputs(
+        ConfiguredWorkspaceRequest {
+            merry_config,
+            paths: &paths,
+            workspace_root: &root,
+            workspace_writable: workspace.writable,
+            sandbox_mode: effective_sandbox,
+            permission_preferences: &permission_preferences,
+            denied_secret_paths: &denied_secret_paths,
+            subagents: &subagents_cfg,
+            runtime_controlled_subagents: false,
+            preferences: (!args.no_preferences).then_some(&preferences),
+            model_cards: Some(&model_cards),
+            siwc_pool: &siwc_pool,
+        },
+        usage_error,
     )
     .await?;
-    if !workspace.writable {
-        backend_options = backend_options.read_only_workspace();
-    }
     let backend = action_process_runner_for_mode(&root, backend_options, effective_sandbox)?;
     let mut headless_metadata = headless_session_metadata(&session_store, &session, &root).await?;
     headless_metadata.model = Some(model_label);
     headless_metadata.reasoning_effort = reasoning_effort_label;
-    let mcp = discover_configured_mcp_tools(merry_config).await?;
     write_startup_warnings(&mut tokio::io::stderr(), mcp.warnings())
         .await
         .map_err(unexpected)?;
-    let coding_subagents = build_coding_subagents_config(
-        CodingSubagentsBuildContext {
-            merry_config,
-            subagents: &subagents_cfg,
-            workspace_root: &root,
-            workspace_writable: workspace.writable,
-            runtime_controlled: false,
-            preferences: (!args.no_preferences).then_some(&preferences),
-            model_cards: Some(&model_cards),
-            paths: Some(&paths),
-            siwc_pool: &siwc_pool,
-        },
-        usage_error,
-    )?;
     let runtime_input = HeadlessCodingRuntimeInput {
         session_id: session.id().as_str(),
         root: &root,
@@ -536,11 +524,7 @@ async fn run_with_status(
         approval_review,
         context_window_tokens,
         catalog_context_window,
-        skill_roots: merry_config
-            .map(MerryConfig::skill_roots)
-            .transpose()
-            .map_err(unexpected)?
-            .unwrap_or_default(),
+        skill_roots,
         host_path_policy: resolved_host_path_policy.clone(),
         subagents: coding_subagents,
         workspace_tool_limits: None,
@@ -571,11 +555,6 @@ async fn run_with_status(
         Some(headless_reviewer.source()),
     )
     .map_err(unexpected)?;
-    let permission_review_rules = merry_config
-        .map(MerryConfig::permission_review_rules)
-        .transpose()
-        .map_err(unexpected)?
-        .unwrap_or_default();
     let open_mode = match &session {
         RunSession::New(_) => CodingSessionOpenMode::New,
         RunSession::Resumed(_) => CodingSessionOpenMode::Resume,
