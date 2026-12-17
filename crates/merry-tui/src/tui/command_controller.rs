@@ -19,6 +19,15 @@ pub(crate) fn slash_input_effect(state: &mut TuiState) -> Option<ControllerEffec
             state.clear_input();
             match command.command {
                 PaletteCommand::TogglePlanMode if owned_args.is_some() => {
+                    if state.is_distilling_handoff() {
+                        prepare_timeline_feedback(state);
+                        state.push_timeline_item(TimelineItem::LocalCommand {
+                            title: "Handoff in progress".to_owned(),
+                            body: "Cancel handoff distillation before starting Plan Mode with a prompt."
+                                .to_owned(),
+                        });
+                        return Some(ControllerEffect::None);
+                    }
                     state.close_overlay();
                     state.follow_latest_if_detached();
                     Some(ControllerEffect::Plan(PlanEffect::SetMode {
@@ -27,6 +36,7 @@ pub(crate) fn slash_input_effect(state: &mut TuiState) -> Option<ControllerEffec
                     }))
                 }
                 PaletteCommand::CompactContext => Some(compact_effect(state, owned_args)),
+                PaletteCommand::Handoff => Some(handoff_effect(state, owned_args)),
                 PaletteCommand::RenameSession => Some(rename_session_effect(state, owned_args)),
                 PaletteCommand::SwitchReasoning => {
                     Some(reasoning_command_effect(state, owned_args))
@@ -34,6 +44,18 @@ pub(crate) fn slash_input_effect(state: &mut TuiState) -> Option<ControllerEffec
                 PaletteCommand::SwitchServiceTier => {
                     Some(service_tier_command_effect(state, owned_args))
                 }
+                PaletteCommand::Expand => Some(workflow_submit_effect(
+                    state,
+                    CodingWorkflowCommand::Expand,
+                    owned_args.as_deref(),
+                    raw_input.trim().to_owned(),
+                )),
+                PaletteCommand::Orchestrate => Some(workflow_submit_effect(
+                    state,
+                    CodingWorkflowCommand::Orchestrate,
+                    owned_args.as_deref(),
+                    raw_input.trim().to_owned(),
+                )),
                 PaletteCommand::CodeReview => Some(workflow_submit_effect(
                     state,
                     CodingWorkflowCommand::CodeReview,
@@ -183,6 +205,8 @@ pub(crate) fn run_palette_command(
             if state.can_interrupt_run() {
                 state.begin_stop_feedback();
                 ControllerEffect::Interrupt
+            } else if state.is_distilling_handoff() {
+                ControllerEffect::Interrupt
             } else if state.is_interrupting() {
                 state.repeat_stop_feedback();
                 ControllerEffect::None
@@ -194,30 +218,18 @@ pub(crate) fn run_palette_command(
                 ControllerEffect::None
             }
         }
-        PaletteCommand::NewSession => {
-            prepare_timeline_feedback(state);
-            if state.is_active_run() {
-                state.push_timeline_item(TimelineItem::LocalCommand {
-                    title: "New session unavailable".to_owned(),
-                    body: "Stop the active run before starting a new session.".to_owned(),
-                });
-                ControllerEffect::None
-            } else {
-                ControllerEffect::NewSession
-            }
-        }
-        PaletteCommand::ResumeSession => {
-            prepare_timeline_feedback(state);
-            if state.is_active_run() {
-                state.push_timeline_item(TimelineItem::LocalCommand {
-                    title: "Resume unavailable".to_owned(),
-                    body: "Stop the active run before switching sessions.".to_owned(),
-                });
-                ControllerEffect::None
-            } else {
-                ControllerEffect::ResumeSession
-            }
-        }
+        PaletteCommand::NewSession => require_idle_effect(
+            state,
+            "New session unavailable",
+            "starting a new session",
+            ControllerEffect::NewSession,
+        ),
+        PaletteCommand::ResumeSession => require_idle_effect(
+            state,
+            "Resume unavailable",
+            "switching sessions",
+            ControllerEffect::ResumeSession,
+        ),
         PaletteCommand::RenameSession => {
             state.close_overlay();
             state.clear_input();
@@ -226,19 +238,26 @@ pub(crate) fn run_palette_command(
             ControllerEffect::None
         }
         PaletteCommand::CompactContext => compact_effect(state, None),
+        PaletteCommand::Handoff => handoff_effect(state, None),
         PaletteCommand::CopyLastResponse => copy_last_response_effect(state),
-        PaletteCommand::SaveSession => {
-            prepare_timeline_feedback(state);
-            if state.is_active_run() {
-                state.push_timeline_item(TimelineItem::LocalCommand {
-                    title: "Save unavailable".to_owned(),
-                    body: "Stop the active run before saving the session.".to_owned(),
-                });
-                ControllerEffect::None
-            } else {
-                ControllerEffect::SaveSession
-            }
-        }
+        PaletteCommand::SaveSession => require_idle_effect(
+            state,
+            "Save unavailable",
+            "saving the session",
+            ControllerEffect::SaveSession,
+        ),
+        PaletteCommand::Expand => workflow_submit_effect(
+            state,
+            CodingWorkflowCommand::Expand,
+            None,
+            format!("/{}", CodingWorkflowCommand::Expand.name()),
+        ),
+        PaletteCommand::Orchestrate => workflow_submit_effect(
+            state,
+            CodingWorkflowCommand::Orchestrate,
+            None,
+            format!("/{}", CodingWorkflowCommand::Orchestrate.name()),
+        ),
         PaletteCommand::CodeReview => workflow_submit_effect(
             state,
             CodingWorkflowCommand::CodeReview,
@@ -397,17 +416,45 @@ fn rename_session_effect(state: &mut TuiState, title: Option<String>) -> Control
     ControllerEffect::None
 }
 
-fn compact_effect(state: &mut TuiState, focus: Option<String>) -> ControllerEffect {
+fn require_idle_effect(
+    state: &mut TuiState,
+    title: &str,
+    verb: &str,
+    effect: ControllerEffect,
+) -> ControllerEffect {
     prepare_timeline_feedback(state);
-    if state.is_active_run() {
+    if state.is_active_run() || state.is_distilling_handoff() {
+        let blocker = if state.is_distilling_handoff() {
+            "Cancel handoff distillation"
+        } else {
+            "Stop the active run"
+        };
         state.push_timeline_item(TimelineItem::LocalCommand {
-            title: "Compaction unavailable".to_owned(),
-            body: "Stop the active run before compacting context.".to_owned(),
+            title: title.to_owned(),
+            body: format!("{blocker} before {verb}."),
         });
         ControllerEffect::None
     } else {
-        ControllerEffect::CompactContext { focus }
+        effect
     }
+}
+
+fn compact_effect(state: &mut TuiState, focus: Option<String>) -> ControllerEffect {
+    require_idle_effect(
+        state,
+        "Compaction unavailable",
+        "compacting context",
+        ControllerEffect::CompactContext { focus },
+    )
+}
+
+fn handoff_effect(state: &mut TuiState, focus: Option<String>) -> ControllerEffect {
+    require_idle_effect(
+        state,
+        "Handoff unavailable",
+        "handing off this session",
+        ControllerEffect::StartHandoff { focus },
+    )
 }
 
 fn workflow_submit_effect(
@@ -417,6 +464,13 @@ fn workflow_submit_effect(
     history_text: String,
 ) -> ControllerEffect {
     prepare_timeline_feedback(state);
+    if state.is_distilling_handoff() {
+        state.push_timeline_item(TimelineItem::LocalCommand {
+            title: "Handoff in progress".to_owned(),
+            body: "Cancel handoff distillation before running a workflow command.".to_owned(),
+        });
+        return ControllerEffect::None;
+    }
     ControllerEffect::Submit(TuiSubmission {
         text: workflow.build_prompt(scope),
         history_text,

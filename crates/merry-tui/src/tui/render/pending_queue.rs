@@ -328,7 +328,9 @@ fn render_item_row(
                 row_style,
             );
             frame.render_widget(Paragraph::new(line).style(row_style), edit_rect);
-            set_input_cursor(frame, edit_rect, viewport.cursor_column, 0);
+            if state.overlay().is_none() {
+                set_input_cursor(frame, edit_rect, viewport.cursor_column, 0);
+            }
         }
         render_row_chips(frame, state, primary_chip, remove_chip, true, row_style);
         return;

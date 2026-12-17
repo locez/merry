@@ -66,6 +66,9 @@ pub(crate) fn render_overlay(frame: &mut Frame<'_>, state: &TuiState) {
             super::provider_render::render_reasoning_picker(frame, state, picker)
         }
         Overlay::PlanView(plan_view) => super::plan_view::render_plan_view(frame, state, plan_view),
+        Overlay::HandoffPreview(preview) => {
+            super::handoff_view::render_handoff_preview(frame, state, preview)
+        }
         Overlay::PermissionReview(review) => {
             super::permission_render::render_permission_review(frame, state, review)
         }
@@ -465,6 +468,10 @@ pub(crate) fn overlay_pointer(
         .map(OverlayPointer::SessionPicker),
         Overlay::PlanView(_) => {
             super::plan_view::plan_view_pointer(state, area, position).map(OverlayPointer::PlanView)
+        }
+        Overlay::HandoffPreview(_) => {
+            super::handoff_view::handoff_preview_pointer(state, area, position)
+                .map(OverlayPointer::HandoffPreview)
         }
         Overlay::PermissionReview(review) => {
             super::permission_render::permission_review_pointer(state, area, review, position)

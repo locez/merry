@@ -50,7 +50,7 @@ pub(crate) fn handle_key_action(action: KeyAction, state: &mut TuiState) -> Cont
                 ControllerEffect::None
             } else if state.plan().has_plans() {
                 state.open_plan_view(None);
-                ControllerEffect::None
+                ControllerEffect::Plan(crate::tui::plan_controller::PlanEffect::RefreshPlans)
             } else {
                 ControllerEffect::Plan(crate::tui::plan_controller::PlanEffect::SetMode {
                     enabled: !state.plan().is_plan_mode_on(),
@@ -59,7 +59,7 @@ pub(crate) fn handle_key_action(action: KeyAction, state: &mut TuiState) -> Cont
             }
         }
         KeyAction::Interrupt => {
-            if state.can_interrupt_run() {
+            if state.can_interrupt_run() || state.is_distilling_handoff() {
                 ControllerEffect::Interrupt
             } else if state.is_interrupting() {
                 state.follow_latest();
@@ -135,6 +135,14 @@ fn send_comments(
     state: &mut TuiState,
     submit: impl FnOnce(TuiSubmission) -> ControllerEffect,
 ) -> ControllerEffect {
+    if state.is_distilling_handoff() {
+        state.follow_latest_if_detached();
+        state.push_timeline_item(crate::tui::state::TimelineItem::Muted {
+            title: "Handoff".to_owned(),
+            detail: "distillation in progress (press Esc to cancel before sending)".to_owned(),
+        });
+        return ControllerEffect::None;
+    }
     let Some(submission) = state.take_comment_submission() else {
         return ControllerEffect::None;
     };
@@ -148,6 +156,14 @@ pub(super) fn submit_input(
 ) -> ControllerEffect {
     if let Some(effect) = crate::tui::command_controller::slash_input_effect(state) {
         return effect;
+    }
+    if state.is_distilling_handoff() {
+        state.follow_latest_if_detached();
+        state.push_timeline_item(crate::tui::state::TimelineItem::Muted {
+            title: "Handoff".to_owned(),
+            detail: "distillation in progress (press Esc to cancel before sending)".to_owned(),
+        });
+        return ControllerEffect::None;
     }
     state.follow_latest_if_detached();
     if let Some(submission) = state.take_input_for_submit() {
@@ -426,11 +442,18 @@ fn handle_plan_view_key(key: KeyEvent, state: &mut TuiState) -> ControllerEffect
             ControllerEffect::None
         }
         PlanViewAction::CopyText(text) => ControllerEffect::CopyText(text),
-        PlanViewAction::Approve { plan_id, note } => {
+        PlanViewAction::Approve {
+            plan_id,
+            note,
+            handoff,
+            launch_mode,
+        } => {
             state.close_overlay();
             ControllerEffect::Plan(crate::tui::plan_controller::PlanEffect::Approve {
                 plan_id,
                 note,
+                handoff,
+                launch_mode,
             })
         }
         PlanViewAction::RequestChanges { plan_id, feedback } => {
@@ -634,6 +657,10 @@ fn overlay_key_effect(result: OverlayKeyResult, state: &mut TuiState) -> Control
             state.insert_skill_token(&name);
             ControllerEffect::None
         }
+        OverlayKeyResult::ConfirmHandoff(spec) => {
+            state.close_overlay();
+            ControllerEffect::ConfirmHandoff(spec)
+        }
         OverlayKeyResult::SessionPicker(command) => session_picker_command_effect(command, state),
         OverlayKeyResult::Provider(
             crate::tui::provider_overlay::ProviderOverlayAction::Consumed
@@ -787,11 +814,13 @@ pub(in crate::tui) fn project_local_effect(effect: &ControllerEffect, state: &mu
         ControllerEffect::Submit(submission) => {
             state.follow_latest_if_detached();
             if !state.is_active_run() && !state.queue_preview().paused {
-                state.push_local_user_echo(submission.text.clone());
+                state.push_local_user_echo(crate::tui::handoff_launch::display_user_message_text(
+                    submission.text.clone(),
+                ));
                 state.project_local_run_start();
             }
         }
-        ControllerEffect::Interrupt => {
+        ControllerEffect::Interrupt if state.can_interrupt_run() => {
             state.follow_latest();
             state.begin_stop_feedback();
         }

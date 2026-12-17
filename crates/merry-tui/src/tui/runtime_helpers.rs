@@ -199,6 +199,7 @@ pub(super) async fn open_tui_runtime_session(
         CodingSessionOpenMode::New
     };
     let session = builder
+        .with_session_handoff_supported(true)
         .with_workspace_review_notes(workspace_permissions.review_notes.clone())
         .mcp_tools(mcp_tools)
         .open(state_store, open_mode)

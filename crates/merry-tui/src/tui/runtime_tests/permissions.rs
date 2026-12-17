@@ -318,6 +318,53 @@ async fn surgical_hot_reload_preserves_unrelated_grants_and_off_to_workspace_che
             "live policy must reflect read-only workspace"
         );
 
+        // 3b. While in Workspace (ro), RuntimeInner.workspace_writable is false (no .git/info/exclude
+        //     touch on Plan Mode); switching Workspace (ro) -> SandboxMode::Off must flip runtime
+        //     writability to true live even though trust remains false.
+        let git_dir = workspace.path().join(".git");
+        std::fs::create_dir_all(git_dir.join("objects")).expect("objects");
+        std::fs::create_dir_all(git_dir.join("info")).expect("info");
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+        session
+            .control
+            .set_plan_mode(true)
+            .await
+            .expect("enable plan mode while ro");
+        assert!(
+            !git_dir.join("info/exclude").exists(),
+            "Workspace (ro) must keep RuntimeInner.workspace_writable == false"
+        );
+
+        let mut back_to_off = to_workspace.clone();
+        back_to_off.permissions.sandbox = Some(SandboxMode::Off);
+        session
+            .apply_preferences(&back_to_off)
+            .await
+            .expect("switch workspace (ro) -> off");
+        session
+            .control
+            .set_plan_mode(false)
+            .await
+            .expect("disable plan mode");
+        session
+            .control
+            .set_plan_mode(true)
+            .await
+            .expect("enable plan mode while sandbox off");
+        assert!(
+            git_dir.join("info/exclude").exists(),
+            "Workspace (ro) -> Off must update RuntimeInner.workspace_writable to true live"
+        );
+        session
+            .control
+            .set_plan_mode(false)
+            .await
+            .expect("disable plan mode before trust promotion");
+        session
+            .apply_preferences(&to_workspace)
+            .await
+            .expect("switch off -> workspace (ro) before trust promotion");
+
         session
             .trust_workspace_read_write()
             .await

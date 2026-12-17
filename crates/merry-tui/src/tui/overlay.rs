@@ -32,11 +32,32 @@ pub(crate) enum Overlay {
     ModelPicker(ModelPickerOverlay),
     ReasoningPicker(ReasoningPickerOverlay),
     PlanView(super::plan_view::PlanViewOverlay),
+    HandoffPreview(super::handoff_view::HandoffPreviewOverlay),
     PermissionReview(PermissionReviewOverlay),
     Dialog(MessageDialogOverlay),
     CommandDetails(super::command_details::CommandDetails),
     SubagentInspect(super::subagent_view::SubagentTakeoverOverlay),
     BackgroundTaskInspect(super::task_dock::BackgroundTaskOverlay),
+}
+
+impl Overlay {
+    pub(crate) fn child_timeline_state(&self) -> Option<&super::state::TuiState> {
+        match self {
+            Self::PlanView(view) => Some(view.child_state()),
+            Self::HandoffPreview(view) => Some(view.child_state()),
+            Self::SubagentInspect(takeover) => Some(takeover.child_state()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn child_timeline_state_mut(&mut self) -> Option<&mut super::state::TuiState> {
+        match self {
+            Self::PlanView(view) => Some(view.child_state_mut()),
+            Self::HandoffPreview(view) => Some(view.child_state_mut()),
+            Self::SubagentInspect(takeover) => Some(takeover.child_state_mut()),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -354,6 +375,7 @@ pub(crate) enum OverlayKeyResult {
         note: Option<String>,
     },
     InsertSkill(String),
+    ConfirmHandoff(super::handoff_launch::HandoffLaunchSpec),
     SessionPicker(super::session_picker::SessionPickerCommand),
     Provider(ProviderOverlayAction),
     SubagentPrevious,
@@ -700,6 +722,13 @@ impl Overlay {
                 }),
             },
             Self::PlanView(_) => OverlayKeyResult::Consumed,
+            Self::HandoffPreview(preview) => match preview.handle_key(key) {
+                super::handoff_view::HandoffPreviewAction::Consumed => OverlayKeyResult::Consumed,
+                super::handoff_view::HandoffPreviewAction::Cancel => OverlayKeyResult::Close,
+                super::handoff_view::HandoffPreviewAction::Confirm(spec) => {
+                    OverlayKeyResult::ConfirmHandoff(spec)
+                }
+            },
             Self::PermissionReview(review) => review.handle_key(key),
             Self::Dialog(_) => match key.code {
                 KeyCode::Esc | KeyCode::Enter => OverlayKeyResult::Back,
@@ -760,7 +789,10 @@ impl Overlay {
             Self::SubagentInspect(takeover) => takeover.insert_paste(text),
             Self::PlanView(plan_view) => plan_view.insert_paste(text),
             Self::PermissionReview(review) => review.insert_paste(text),
-            Self::CommandDetails(_) | Self::BackgroundTaskInspect(_) | Self::Dialog(_) => {}
+            Self::CommandDetails(_)
+            | Self::BackgroundTaskInspect(_)
+            | Self::Dialog(_)
+            | Self::HandoffPreview(_) => {}
             Self::ReasoningPicker(picker) => picker.insert_paste(text),
         }
     }

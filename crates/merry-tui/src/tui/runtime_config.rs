@@ -525,7 +525,12 @@ impl TuiRuntimeSession {
                         options,
                         clear_policy,
                     )?;
-                    update = update.with_process_execution(exec_update);
+                    update = update
+                        .with_process_execution(exec_update)
+                        .with_workspace_writable(effective_runtime_workspace_writable(
+                            effective_sandbox,
+                            next_workspace_writable,
+                        ));
                     updated_sandbox = Some(next_sandbox);
                     Some(prepared)
                 } else {
@@ -702,7 +707,12 @@ impl TuiRuntimeSession {
                     backend_options,
                     clear_policy,
                 )?;
-                update = update.with_process_execution(exec_update);
+                update = update
+                    .with_process_execution(exec_update)
+                    .with_workspace_writable(effective_runtime_workspace_writable(
+                        active_sandbox.sandbox_mode,
+                        workspace_writable,
+                    ));
                 Some(prepared)
             }
             (
@@ -727,7 +737,12 @@ impl TuiRuntimeSession {
                     options,
                     clear_policy,
                 )?;
-                update = update.with_process_execution(exec_update);
+                update = update
+                    .with_process_execution(exec_update)
+                    .with_workspace_writable(effective_runtime_workspace_writable(
+                        active_sandbox.sandbox_mode,
+                        workspace_writable,
+                    ));
                 Some(prepared)
             }
             _ => None,
@@ -773,13 +788,19 @@ impl TuiRuntimeSession {
             )
             .await?;
         }
-        let _ = self
+        let updated = self
             .apply_local_process_update(
                 true,
                 &self.workspace_permissions,
                 SessionGrantClearPolicy::PreserveAll,
             )
             .await?;
+        if !updated && !self.workspace_writable {
+            self.control
+                .update_settings(AgentSettingsUpdate::default().with_workspace_writable(true))
+                .await
+                .map_err(unexpected)?;
+        }
         self.workspace_writable = true;
         Ok(())
     }
@@ -816,4 +837,11 @@ impl TuiRuntimeSession {
         self.metadata.model = Some(self.model_label.clone());
         self.metadata.reasoning_effort = self.reasoning_effort_label.clone();
     }
+}
+
+pub(super) const fn effective_runtime_workspace_writable(
+    sandbox_mode: SandboxMode,
+    workspace_writable: bool,
+) -> bool {
+    !sandbox_mode.uses_action_sandbox() || workspace_writable
 }

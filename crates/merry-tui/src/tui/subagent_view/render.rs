@@ -4,10 +4,12 @@
 
 use super::{SubagentEntry, SubagentTakeoverOverlay, SubagentTakeoverPointer};
 use crate::tui::{
-    click_target::{chip_hit, truncate_columns},
+    click_target::truncate_columns,
     modal_frame::{
-        ModalRects, modal_selection_style, modal_surface_style, render_divider,
-        render_modal_container, render_vertical_divider,
+        ChipSpec, EmbeddedComposerSpec, LaidOutChip, ModalRects, chip_pointer_at,
+        fullscreen_modal_rects, layout_chip_rows, modal_selection_style, modal_surface_style,
+        render_chip_rows, render_divider, render_embedded_composer, render_modal_container,
+        render_vertical_divider,
     },
     motion::{self, MotionClock},
     overlay_render::semantic_style,
@@ -18,7 +20,7 @@ use crate::tui::{
 use ratatui::{
     Frame,
     layout::{Alignment, Constraint, Direction, Layout, Position, Rect, Size},
-    style::{Modifier, Style},
+    style::Modifier,
     text::{Line, Span},
     widgets::{Block, BorderType, Borders, Paragraph},
 };
@@ -38,27 +40,8 @@ struct TakeoverLayout {
 }
 
 fn takeover_layout(area: Rect, subagent_count: usize) -> TakeoverLayout {
-    let margin_x = u16::from(area.width >= 48);
-    let region = Rect::new(
-        area.x.saturating_add(margin_x),
-        area.y,
-        area.width.saturating_sub(margin_x.saturating_mul(2)).max(1),
-        area.height.max(1),
-    );
-    let h_pad: u16 = if region.width >= 60 { 2 } else { 1 };
-    let inner = Rect::new(
-        region.x.saturating_add(h_pad),
-        region.y.saturating_add(1),
-        region.width.saturating_sub(h_pad.saturating_mul(2)),
-        region.height.saturating_sub(2),
-    );
-    let close_button = (region.width >= 16 && region.height >= 3)
-        .then(|| Rect::new(region.right().saturating_sub(5), region.y, 3, 1));
-    let modal = ModalRects {
-        region,
-        inner,
-        close_button,
-    };
+    let modal = fullscreen_modal_rects(area);
+    let inner = modal.inner;
 
     if inner.is_empty() {
         return TakeoverLayout {
@@ -263,14 +246,6 @@ fn render_subagent_composer(
     current: Option<&SubagentEntry>,
     area: Rect,
 ) {
-    if area.height < 3 || area.width < 6 {
-        return;
-    }
-    let border_style = semantic_style(parent, SemanticColor::Border);
-    let focus_style = semantic_style(parent, SemanticColor::Focus).add_modifier(Modifier::BOLD);
-    let surface_bg = parent.theme().bg_color(SemanticColor::SurfaceSubtle);
-    let band_style = surface_bg.map_or_else(Style::default, |bg| Style::default().bg(bg));
-
     let label = current.map_or_else(
         || "Subagent input".to_owned(),
         |entry| {
@@ -282,77 +257,23 @@ fn render_subagent_composer(
             }
         },
     );
-    let prefix = format!("── {label} ");
-    let prefix_w = UnicodeWidthStr::width(prefix.as_str());
-    let tail_len = usize::from(area.width).saturating_sub(prefix_w);
-    let top_line = Line::from(vec![
-        Span::styled("── ", border_style),
-        Span::styled(label, focus_style),
-        Span::styled(" ", border_style),
-        Span::styled("─".repeat(tail_len), border_style),
-    ]);
-    frame.render_widget(
-        Paragraph::new(top_line),
-        Rect::new(area.x, area.y, area.width, 1),
-    );
-
-    let input_row = Rect::new(area.x, area.y.saturating_add(1), area.width, 1);
-    frame.render_widget(Block::default().style(band_style), input_row);
-    let prompt_x = input_row.x.saturating_add(1);
-    if prompt_x < input_row.right() {
-        let prompt_cell = &mut frame.buffer_mut()[(prompt_x, input_row.y)];
-        prompt_cell.set_symbol("❯");
-        prompt_cell.set_style(focus_style.patch(band_style));
-    }
-
-    let text_x = input_row.x.saturating_add(3);
-    let text_w = input_row.width.saturating_sub(4).max(1);
-    let text_area = Rect::new(text_x, input_row.y, text_w, 1);
-    let child = takeover.child_state();
-    if child.plain_input_text().is_none_or(str::is_empty) {
-        let placeholder = if current.is_some_and(|e| e.phase.is_active()) {
-            "Type guidance for this subagent and press Enter…"
-        } else {
-            "Send a follow-up message to continue with this subagent…"
-        };
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                truncate_columns(placeholder, usize::from(text_w)),
-                semantic_style(parent, SemanticColor::Muted)
-                    .add_modifier(Modifier::DIM)
-                    .patch(band_style),
-            ))),
-            text_area,
-        );
-        frame.set_cursor_position(Position::new(text_area.x, text_area.y));
+    let placeholder = if current.is_some_and(|e| e.phase.is_active()) {
+        "Type guidance for this subagent and press Enter…"
     } else {
-        let vp = child.input_viewport_rows(usize::from(text_w), 1);
-        let input_lines = crate::tui::render::styled_input_lines(
-            parent,
-            &vp.text,
-            &vp.image_placeholders,
-            &vp.row_selections,
-            band_style,
-        );
-        frame.render_widget(
-            Paragraph::new(input_lines)
-                .style(semantic_style(parent, SemanticColor::Assistant).patch(band_style)),
-            text_area,
-        );
-        let cursor_x = text_area
-            .x
-            .saturating_add(u16::try_from(vp.cursor_column).unwrap_or(0))
-            .min(text_area.right().saturating_sub(1));
-        frame.set_cursor_position(Position::new(cursor_x, text_area.y));
-    }
-
-    let bottom_y = area.y.saturating_add(2);
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            "─".repeat(usize::from(area.width)),
-            border_style,
-        ))),
-        Rect::new(area.x, bottom_y, area.width, 1),
+        "Send a follow-up message to continue with this subagent…"
+    };
+    render_embedded_composer(
+        frame,
+        parent,
+        takeover.child_state(),
+        area,
+        EmbeddedComposerSpec {
+            label: &label,
+            placeholder,
+            border_style: semantic_style(parent, SemanticColor::Border),
+            header_style: semantic_style(parent, SemanticColor::Focus).add_modifier(Modifier::BOLD),
+            show_cursor: true,
+        },
     );
 }
 
@@ -431,6 +352,56 @@ fn render_subagent_rail(
     }
 }
 
+fn takeover_footer_rows(
+    has_multiple: bool,
+    is_active: bool,
+    can_close: bool,
+    avail_width: u16,
+) -> Vec<Vec<LaidOutChip<SubagentTakeoverPointer>>> {
+    let mut chips = vec![ChipSpec {
+        label: "← Back".to_owned(),
+        color: SemanticColor::Focus,
+        selected: false,
+        payload: SubagentTakeoverPointer::Back,
+    }];
+    if is_active {
+        chips.push(ChipSpec {
+            label: "Stop agent".to_owned(),
+            color: SemanticColor::Error,
+            selected: false,
+            payload: SubagentTakeoverPointer::Stop,
+        });
+    } else if can_close {
+        chips.push(ChipSpec {
+            label: "Close".to_owned(),
+            color: SemanticColor::Muted,
+            selected: false,
+            payload: SubagentTakeoverPointer::Close,
+        });
+    }
+    if has_multiple {
+        chips.push(ChipSpec {
+            label: "Prev".to_owned(),
+            color: SemanticColor::ToolKeyword,
+            selected: false,
+            payload: SubagentTakeoverPointer::Previous,
+        });
+        chips.push(ChipSpec {
+            label: "Next".to_owned(),
+            color: SemanticColor::ToolKeyword,
+            selected: false,
+            payload: SubagentTakeoverPointer::Next,
+        });
+    }
+    chips.push(ChipSpec {
+        label: "Refresh".to_owned(),
+        color: SemanticColor::Muted,
+        selected: false,
+        payload: SubagentTakeoverPointer::Refresh,
+    });
+    layout_chip_rows(chips, avail_width, 2)
+}
+
 fn render_takeover_footer(
     frame: &mut Frame<'_>,
     state: &TuiState,
@@ -439,50 +410,14 @@ fn render_takeover_footer(
     can_close: bool,
     area: Rect,
 ) {
-    if area.is_empty() {
-        return;
-    }
-    let surface = modal_surface_style(state);
-    let chip_bg = state.theme().bg_color(SemanticColor::ChipBackground);
-    let make_chip = |label: &str, color: SemanticColor| {
-        let mut st = semantic_style(state, color).add_modifier(Modifier::BOLD);
-        if let Some(bg) = chip_bg {
-            st = st.bg(bg);
-        }
-        Span::styled(format!("[{label}]"), st)
-    };
-    let mut spans = vec![make_chip("← Back", SemanticColor::Focus)];
-    if is_active {
-        spans.push(Span::styled("  ", surface));
-        spans.push(make_chip("Stop agent", SemanticColor::Error));
-    } else if can_close {
-        spans.push(Span::styled("  ", surface));
-        spans.push(make_chip("Close", SemanticColor::Muted));
-    }
-    if has_multiple {
-        spans.push(Span::styled("  ", surface));
-        spans.push(make_chip("Prev", SemanticColor::ToolKeyword));
-        spans.push(Span::styled("  ", surface));
-        spans.push(make_chip("Next", SemanticColor::ToolKeyword));
-    }
-    spans.push(Span::styled("  ", surface));
-    spans.push(make_chip("Refresh", SemanticColor::Muted));
-
-    let hint = "Enter Send · Esc Back · ↑↓ Scroll";
-    let chips_width: usize = spans
-        .iter()
-        .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
-        .sum();
-    let avail = usize::from(area.width);
-    if chips_width + 2 + UnicodeWidthStr::width(hint) <= avail {
-        let pad = avail.saturating_sub(chips_width + UnicodeWidthStr::width(hint));
-        spans.push(Span::styled(" ".repeat(pad), surface));
-        spans.push(Span::styled(
-            hint,
-            semantic_style(state, SemanticColor::Muted).patch(surface),
-        ));
-    }
-    frame.render_widget(Paragraph::new(Line::from(spans)).style(surface), area);
+    let rows = takeover_footer_rows(has_multiple, is_active, can_close, area.width);
+    render_chip_rows(
+        frame,
+        state,
+        &rows,
+        area,
+        Some("Enter Send · Esc Back · ↑↓ Scroll"),
+    );
 }
 
 pub(crate) fn prepare_viewport(state: &mut TuiState, area: Rect) {
@@ -573,26 +508,13 @@ pub(crate) fn subagent_takeover_pointer(
         let is_active = selected_entry.is_some_and(|entry| entry.phase.is_active());
         let can_close =
             selected_entry.is_some_and(|entry| !entry.phase.is_active() && !entry.closed);
-        let has_multiple = subagents.len() > 1;
-        let mut chips: Vec<(&str, SubagentTakeoverPointer)> =
-            vec![("← Back", SubagentTakeoverPointer::Back)];
-        if is_active {
-            chips.push(("Stop agent", SubagentTakeoverPointer::Stop));
-        } else if can_close {
-            chips.push(("Close", SubagentTakeoverPointer::Close));
-        }
-        if has_multiple {
-            chips.push(("Prev", SubagentTakeoverPointer::Previous));
-            chips.push(("Next", SubagentTakeoverPointer::Next));
-        }
-        chips.push(("Refresh", SubagentTakeoverPointer::Refresh));
-        let labels: Vec<&str> = chips.iter().map(|(label, _)| *label).collect();
-        return chip_hit(
-            Position::new(layout.footer.x, layout.footer.y),
-            &labels,
-            position,
-        )
-        .and_then(|idx| chips.get(idx).map(|(_, ptr)| ptr.clone()));
+        let rows = takeover_footer_rows(
+            subagents.len() > 1,
+            is_active,
+            can_close,
+            layout.footer.width,
+        );
+        return chip_pointer_at(&rows, layout.footer, position);
     }
     None
 }

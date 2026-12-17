@@ -13,8 +13,8 @@ use crate::tui::{
 };
 use merry::events::SessionTranscriptItem;
 use merry::events::{
-    PlanModeState, PlanReviewDecision, RuntimeEvent, TOOL_CANCELLED_BY_USER_CODE, ToolCallId,
-    ToolCallResultStatus, ToolName,
+    PlanDocumentStatus, PlanModeState, PlanReviewDecision, RuntimeEvent,
+    TOOL_CANCELLED_BY_USER_CODE, ToolCallId, ToolCallResultStatus, ToolName,
 };
 use merry::tools::{APPLY_PATCH_TOOL, READ_FILE_TOOL};
 use serde_json::Value;
@@ -88,7 +88,9 @@ impl TuiProjector {
     ) {
         match item {
             SessionTranscriptItem::UserMessage { text, .. } => {
-                state.confirm_or_push_user_input(text);
+                state.confirm_or_push_user_input(
+                    crate::tui::handoff_launch::display_user_message_text(text),
+                );
             }
             SessionTranscriptItem::AssistantText { text } => {
                 self.streaming_assistant_index = None;
@@ -205,7 +207,9 @@ impl TuiProjector {
             RuntimeEvent::QueuedInputAccepted { inputs } => {
                 state.confirm_local_run_start();
                 for input in inputs {
-                    state.confirm_or_push_user_input(input.text);
+                    state.confirm_or_push_user_input(
+                        crate::tui::handoff_launch::display_user_message_text(input.text),
+                    );
                 }
             }
             RuntimeEvent::CompactionStarted { .. } => {
@@ -466,14 +470,12 @@ impl TuiProjector {
                 state.plan_mut().set_mode(mode);
                 if previous != mode {
                     let detail = match mode {
-                        PlanModeState::Pending => {
-                            "Plan Mode armed (read-only exploration on next prompt)"
+                        PlanModeState::Pending => "armed (planning begins on next prompt)",
+                        PlanModeState::Active => {
+                            "active (source edits blocked; plans allowed under .merry/plans/)"
                         }
-                        PlanModeState::Active => "Plan Mode active (workspace writes blocked)",
-                        PlanModeState::ExitPending => {
-                            "Plan Mode will exit after the current turn completes"
-                        }
-                        PlanModeState::Inactive => "Plan Mode off (workspace writes enabled)",
+                        PlanModeState::ExitPending => "exiting after current turn completes",
+                        PlanModeState::Inactive => "off (workspace writes enabled)",
                     };
                     state.push_timeline_item(TimelineItem::Muted {
                         title: "Plan Mode".to_owned(),
@@ -482,13 +484,21 @@ impl TuiProjector {
                 }
             }
             RuntimeEvent::PlanSaved { plan, .. } => {
+                let reverted_from_approval_same_revision = state
+                    .plan()
+                    .plan_by_id(&plan.summary.id)
+                    .is_some_and(|existing| {
+                        existing.summary.status == PlanDocumentStatus::AwaitingApproval
+                            && plan.summary.status == PlanDocumentStatus::Draft
+                            && existing.summary.revision == plan.summary.revision
+                    });
                 let detail = format!(
                     "{} ({}, v{})",
                     plan.summary.title, plan.summary.file_name, plan.summary.revision
                 );
                 state.plan_mut().upsert_plan(plan.clone());
                 state.refresh_open_plan_view(&plan);
-                if !self.has_started_tool("write_plan") {
+                if !reverted_from_approval_same_revision {
                     state.push_timeline_item(TimelineItem::Muted {
                         title: "Plan saved".to_owned(),
                         detail,
@@ -515,8 +525,9 @@ impl TuiProjector {
             } => {
                 state.plan_mut().apply_review(&plan_id, &decision);
                 let title = match &decision {
-                    PlanReviewDecision::Approved { .. } => "Plan approved",
-                    PlanReviewDecision::ChangesRequested { .. } => "Plan changes requested",
+                    PlanReviewDecision::Approved { handoff: true, .. } => "Plan approved (handoff)",
+                    PlanReviewDecision::Approved { handoff: false, .. } => "Plan approved",
+                    PlanReviewDecision::ChangesRequested { .. } => "Plan feedback",
                     PlanReviewDecision::Abandoned => "Plan abandoned",
                 };
                 let detail = state

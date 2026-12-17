@@ -35,6 +35,8 @@ mod controller_provider;
 mod copy_controls;
 mod fuzzy;
 pub mod glyphs;
+mod handoff_launch;
+mod handoff_view;
 mod highlight;
 #[cfg(feature = "syntax-highlight")]
 mod highlight_syntect;
@@ -86,6 +88,8 @@ mod vt_input;
 
 #[cfg(test)]
 mod api_tests;
+#[cfg(test)]
+mod handoff_tests;
 #[cfg(test)]
 mod history_tests;
 #[cfg(test)]
@@ -454,6 +458,7 @@ async fn run_session_loop(
     let mut announce_new_session = false;
     let mut pending_resume_hint: Option<(runtime::ResumeFailureKind, String, std::path::PathBuf)> =
         None;
+    let mut pending_handoff: Option<handoff_launch::HandoffLaunchSpec> = None;
     loop {
         if matches!(selection, SessionPickerSelection::Quit) {
             terminal.clear_program_resume();
@@ -568,7 +573,7 @@ async fn run_session_loop(
             }
         };
 
-        let session = match start_result {
+        let mut session = match start_result {
             Ok(session) => session,
             Err(runtime::TuiSessionStartError::ResumeUnavailable {
                 kind,
@@ -609,13 +614,19 @@ async fn run_session_loop(
             preferences: &ctx.preferences,
             settings_defaults: &ctx.settings_defaults,
         };
-        let state = hydrate_tui_state(
+        let mut state = hydrate_tui_state(
             &session,
             &hydration,
             announce_new_session,
             &mut pending_resume_hint,
         )
         .await?;
+        if let Some(spec) = pending_handoff.take()
+            && let Err(error) =
+                handoff_launch::apply_handoff_to_new_session(&mut session, &mut state, spec).await
+        {
+            state.show_error_dialog("Handoff launch failed", error.to_string());
+        }
         let controller_host = match &mut host {
             SessionLoopHost::Direct { .. } => controller::ControllerHost {
                 preferences_store: &ctx.preferences_store,
@@ -674,6 +685,13 @@ async fn run_session_loop(
                 terminal.report_program_status(ProgramStatusReport::idle());
                 announce_new_session = false;
                 selection = SessionPickerSelection::Resume(metadata);
+            }
+            controller::ControllerExit::Handoff(spec) => {
+                terminal.clear_program_resume();
+                terminal.report_program_status(ProgramStatusReport::idle());
+                announce_new_session = false;
+                selection = SessionPickerSelection::New;
+                pending_handoff = Some(spec);
             }
         }
     }

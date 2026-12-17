@@ -220,9 +220,9 @@ fn slash_completion_renders_all_commands_at_compact_and_standard_sizes() {
             "/code-review",
             "/compact",
             "/exit",
+            "/handoff",
             "/help",
             "/model",
-            "/new",
         ] {
             assert!(
                 text.contains(command),
@@ -569,15 +569,15 @@ fn slash_completion_aligns_description_column_across_commands() {
     let review_col = col_of("Review recent changes");
     let compact_col = col_of("Compact conversation history");
     let quit_col = col_of("Quit Merry");
+    let handoff_col = col_of("Distill this session");
     let help_col = col_of("List slash commands");
     let model_col = col_of("Switch model or provider");
-    let new_col = col_of("Start a fresh session");
 
     assert_eq!(compact_col, review_col);
     assert_eq!(quit_col, review_col);
+    assert_eq!(handoff_col, review_col);
     assert_eq!(help_col, review_col);
     assert_eq!(model_col, review_col);
-    assert_eq!(new_col, review_col);
 }
 
 #[test]

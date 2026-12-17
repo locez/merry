@@ -48,6 +48,7 @@ fn sample_plan_document() -> merry::events::PlanDocument {
             id: merry::events::PlanId::new("plan-1").expect("plan id"),
             title: "Slash test plan".to_owned(),
             file_name: "001-slash-test-plan.md".to_owned(),
+            workspace_path: None,
             status: merry::events::PlanDocumentStatus::AwaitingApproval,
             revision: 1,
             created_at_ms: 1,
@@ -102,9 +103,12 @@ fn slash_completion_uses_the_shared_registry_only_at_the_input_start() {
         "/compact",
         "/copy",
         "/exit",
+        "/expand",
+        "/handoff",
         "/help",
         "/model",
         "/new",
+        "/orchestrate",
         "/plan",
         "/plans",
         "/resume",
@@ -315,6 +319,8 @@ fn help_and_status_render_complete_bodies_at_supported_terminal_sizes() {
             "/compact",
             "/copy",
             "/code-review",
+            "/expand",
+            "/orchestrate",
             "/security-review",
             "/model",
             "/resume",
@@ -379,7 +385,7 @@ fn status_reports_every_runtime_state_and_the_current_plan_phase() {
         assert!(matches!(
             state.timeline().last(),
             Some(TimelineItem::LocalCommand { body, .. })
-                if body.contains(expected) && body.contains("Plan: active (read-only)")
+                if body.contains(expected) && body.contains("Plan: active (planning)")
         ));
     }
 }
@@ -470,6 +476,9 @@ fn help_remains_complete_at_80_by_16() {
         "/compact",
         "/copy",
         "/code-review",
+        "/expand",
+        "/handoff",
+        "/orchestrate",
         "/security-review",
         "/model",
         "/settings",
@@ -652,6 +661,64 @@ fn stop_and_save_respect_the_current_run_state() {
         &running_save,
         &["Save unavailable", "Stop the active run", "before saving"],
     );
+}
+
+#[test]
+fn expand_and_orchestrate_slash_commands_complete_and_submit_workflow_prompts() {
+    let sources = CompletionSources::from_skill_names("/repo".into(), &[]);
+    let prompt_expand = sources
+        .menu_for_input("/prompt-exp", 11, None)
+        .expect("prompt-expand alias completion");
+    assert_eq!(prompt_expand.items()[0].value(), "/expand");
+    assert_eq!(
+        prompt_expand.replacement_text(),
+        Some("/expand ".to_owned())
+    );
+
+    let orch = sources
+        .menu_for_input("/orch", 5, None)
+        .expect("orchestrate completion");
+    assert_eq!(orch.items()[0].value(), "/orchestrate");
+    assert_eq!(orch.replacement_text(), Some("/orchestrate ".to_owned()));
+
+    for input in [
+        "/expand build cache metrics",
+        "/prompt-expand build cache metrics",
+    ] {
+        let mut s = state();
+        s.insert_input_str(input);
+        match handle_key_action(KeyAction::Submit, &mut s) {
+            ControllerEffect::Submit(submission) => {
+                assert_eq!(submission.history_text, input);
+                assert!(submission.text.contains("build cache metrics"));
+                assert!(submission.text.contains("L1 Direct"));
+                assert!(submission.text.contains("prompt-level read-only"));
+            }
+            other => panic!("expected workflow Submit for {input}, got {other:?}"),
+        }
+    }
+
+    let mut s = state();
+    s.insert_input_str("/orchestrate ship slice 1");
+    match handle_key_action(KeyAction::Submit, &mut s) {
+        ControllerEffect::Submit(submission) => {
+            assert_eq!(submission.history_text, "/orchestrate ship slice 1");
+            assert!(submission.text.contains("Tech Lead / Orchestrator"));
+            assert!(submission.text.contains("ship slice 1"));
+            assert!(submission.text.contains("Paired Parallel Review"));
+        }
+        other => panic!("expected workflow Submit for /orchestrate, got {other:?}"),
+    }
+
+    // Palette execution dispatches the same workflow submission cleanly.
+    let mut palette_state = state();
+    match run_palette_command(PaletteCommand::Orchestrate, &mut palette_state) {
+        ControllerEffect::Submit(submission) => {
+            assert_eq!(submission.history_text, "/orchestrate");
+            assert!(submission.text.contains("Tech Lead / Orchestrator"));
+        }
+        other => panic!("expected workflow Submit from palette, got {other:?}"),
+    }
 }
 
 mod commands;

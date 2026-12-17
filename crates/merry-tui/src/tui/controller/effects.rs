@@ -40,6 +40,7 @@ pub(super) struct ControllerServices<'a> {
     #[cfg(feature = "web")]
     pub(super) web_service: &'a mut RuntimeWebService,
     pub(super) background_tasks: &'a mut JoinSet<()>,
+    pub(super) handoff_cancel: &'a mut Option<tokio_util::sync::CancellationToken>,
     pub(super) subagent_live_stream: &'a mut Option<(
         String,
         tokio::sync::broadcast::Receiver<merry::events::RuntimeEvent>,
@@ -65,13 +66,18 @@ pub(super) async fn dispatch_effect(
         #[cfg(feature = "web")]
         web_service,
         background_tasks,
+        handoff_cancel,
         subagent_live_stream,
     } = services;
     match effect {
         ControllerEffect::None => Ok(None),
         ControllerEffect::Plan(plan_effect) => {
-            crate::tui::plan_controller::dispatch_effect(plan_effect, session, state).await;
-            Ok(None)
+            let exit =
+                crate::tui::plan_controller::dispatch_effect(plan_effect, session, state).await;
+            if exit.is_some() {
+                close_session(session, state).await?;
+            }
+            Ok(exit)
         }
         ControllerEffect::Provider(action) => {
             if matches!(action, ProviderOverlayAction::RefreshModels(_)) {
@@ -376,12 +382,18 @@ pub(super) async fn dispatch_effect(
             Ok(None)
         }
         ControllerEffect::Interrupt => {
-            let control = session.control.clone();
-            background_tasks.spawn(async move {
-                if let Err(error) = control.interrupt(InterruptReason::UserCancel, None).await {
-                    tracing::warn!(error = %error, "interactive interrupt request failed");
-                }
-            });
+            if let Some(cancel) = handoff_cancel.take() {
+                cancel.cancel();
+                state.cancel_handoff_distillation();
+            }
+            if state.can_interrupt_run() || state.is_interrupting() {
+                let control = session.control.clone();
+                background_tasks.spawn(async move {
+                    if let Err(error) = control.interrupt(InterruptReason::UserCancel, None).await {
+                        tracing::warn!(error = %error, "interactive interrupt request failed");
+                    }
+                });
+            }
             Ok(None)
         }
         ControllerEffect::ShowTasks => {
@@ -487,6 +499,35 @@ pub(super) async fn dispatch_effect(
                 let _ = sender.send(ControllerCompletion::Compaction(result)).await;
             });
             Ok(None)
+        }
+        ControllerEffect::StartHandoff { focus } => {
+            if handoff_cancel.is_some() {
+                state.push_timeline_item(TimelineItem::Muted {
+                    title: "Handoff".to_owned(),
+                    detail: "distillation already running (Esc to cancel)".to_owned(),
+                });
+                return Ok(None);
+            }
+            let token = tokio_util::sync::CancellationToken::new();
+            *handoff_cancel = Some(token.clone());
+            let generation = state.begin_handoff_distillation();
+            let handle = session.handle();
+            let sender = completion_tx.clone();
+            background_tasks.spawn(async move {
+                let result = match handle.distill_handoff(focus, token).await {
+                    Ok(outcome) => Ok(Some(outcome)),
+                    Err(merry::coding::RuntimeError::HandoffCancelled) => Ok(None),
+                    Err(error) => Err(error.to_string()),
+                };
+                let _ = sender
+                    .send(ControllerCompletion::HandoffDistilled { generation, result })
+                    .await;
+            });
+            Ok(None)
+        }
+        ControllerEffect::ConfirmHandoff(spec) => {
+            close_session(session, state).await?;
+            Ok(Some(ControllerExit::Handoff(spec)))
         }
         ControllerEffect::SaveSession => {
             session.set_topic_if_empty(state.first_user_input_topic());

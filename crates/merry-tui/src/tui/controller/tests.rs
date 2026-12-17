@@ -1,6 +1,7 @@
 use super::{
     CoalescedTerminalEvent, TUI_REFRESH_INTERVAL, coalesce_terminal_events,
-    derive_tui_program_status, drain_background_tasks, new_refresh_interval,
+    derive_tui_program_status, drain_background_tasks, needs_high_fps_refresh, needs_refresh,
+    new_refresh_interval,
 };
 use crate::permission_prompt::PermissionReviewView;
 use crate::program_status::{ProgramStatusKind, ProgramStatusReport};
@@ -227,6 +228,7 @@ fn derives_osc7501_program_status_across_run_lifecycle_and_acknowledgement() {
             id: plan_id,
             title: "OSC plan".to_owned(),
             file_name: "plan-osc.md".to_owned(),
+            workspace_path: None,
             status: PlanDocumentStatus::AwaitingApproval,
             created_at_ms: 1,
             updated_at_ms: 2,
@@ -237,5 +239,37 @@ fn derives_osc7501_program_status_across_run_lifecycle_and_acknowledgement() {
     assert_eq!(
         derive_tui_program_status(&state),
         ProgramStatusReport::blocked(ProgramStatusKind::Permission, "Plan ready for review")
+    );
+}
+
+#[test]
+fn handoff_distillation_drives_working_status_and_animation_refresh() {
+    let mut state = TuiState::new(
+        PathBuf::from("/repo"),
+        "gpt-test".to_owned(),
+        Keymap::default(),
+        TuiTheme::default(),
+    );
+    assert!(!needs_refresh(&state));
+    assert!(!needs_high_fps_refresh(&state));
+    assert_eq!(
+        derive_tui_program_status(&state),
+        ProgramStatusReport::idle()
+    );
+
+    state.begin_handoff_distillation();
+    assert!(needs_refresh(&state));
+    assert!(needs_high_fps_refresh(&state));
+    assert_eq!(
+        derive_tui_program_status(&state),
+        ProgramStatusReport::working()
+    );
+
+    state.cancel_handoff_distillation();
+    assert!(!needs_refresh(&state));
+    assert!(!needs_high_fps_refresh(&state));
+    assert_eq!(
+        derive_tui_program_status(&state),
+        ProgramStatusReport::idle()
     );
 }

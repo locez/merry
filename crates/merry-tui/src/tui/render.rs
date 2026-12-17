@@ -63,6 +63,7 @@ pub(crate) fn prepare_viewport(state: &mut TuiState, size: ratatui::layout::Size
     let area = Rect::new(0, 0, size.width, size.height);
     super::command_details::prepare_viewport(state, area);
     super::plan_view::prepare_viewport(state, area);
+    super::handoff_view::prepare_viewport(state, area);
     super::subagent_view::prepare_viewport(state, area);
     if let Some(super::overlay::Overlay::SessionPicker(picker)) = state.overlay_mut() {
         let (is_compact, max_scroll) = super::session_picker::session_picker_viewport_metrics(
@@ -78,6 +79,7 @@ pub(crate) fn prepare_viewport(state: &mut TuiState, size: ratatui::layout::Size
         BottomPaneHeights {
             queue: heights.queue,
             completion: heights.completion,
+            plan_banner: heights.plan_banner,
             input: heights.input,
             status: STATUS_HEIGHT,
         },
@@ -105,6 +107,7 @@ pub(crate) fn render(frame: &mut Frame<'_>, state: &TuiState) {
         BottomPaneHeights {
             queue: pane_heights.queue,
             completion: pane_heights.completion,
+            plan_banner: pane_heights.plan_banner,
             input: pane_heights.input,
             status: STATUS_HEIGHT,
         },
@@ -130,6 +133,9 @@ pub(crate) fn render(frame: &mut Frame<'_>, state: &TuiState) {
             Paragraph::new(completion_lines(state, rects.completion)),
             rects.completion,
         );
+    }
+    if let Some(banner_region) = rects.plan_banner {
+        super::plan_view::render_plan_approval_banner(frame, state, banner_region);
     }
     render_input(frame, state, rects.input, frame.area().height);
     render_status(frame, state, rects.status);
@@ -290,7 +296,9 @@ fn render_status(frame: &mut Frame<'_>, state: &TuiState, region: Rect) {
         if !left_pad.is_empty() {
             spans.push(Span::styled(left_pad, bg_style));
         }
-        if state.is_active_run() && state.history_search_status().is_none() {
+        if (state.is_active_run() || state.is_distilling_handoff())
+            && state.history_search_status().is_none()
+        {
             let now = Instant::now();
             let phase_label = state.active_phase_status_label_at(now);
             spans.extend(motion::brand_status_spans(

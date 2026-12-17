@@ -24,10 +24,11 @@ impl TuiState {
     /// Clears hover state on the main timeline and any embedded overlay timeline.
     pub(crate) fn clear_all_hovered_links(&mut self) {
         self.hovered_link = None;
-        if let Some(Overlay::PlanView(view)) = self.overlay_mut() {
-            view.child_state_mut().clear_hovered_link();
-        } else if let Some(Overlay::SubagentInspect(takeover)) = self.overlay_mut() {
-            takeover.child_state_mut().clear_hovered_link();
+        if let Some(child) = self
+            .overlay_mut()
+            .and_then(Overlay::child_timeline_state_mut)
+        {
+            child.clear_hovered_link();
         }
     }
 
@@ -124,6 +125,17 @@ impl TuiState {
 
     pub(crate) fn clear_text_selection(&mut self) -> bool {
         self.text_selection.take().is_some()
+    }
+
+    /// Clears text selection on the main timeline and any embedded overlay timeline.
+    pub(crate) fn clear_all_text_selections(&mut self) {
+        self.clear_text_selection();
+        if let Some(child) = self
+            .overlay_mut()
+            .and_then(Overlay::child_timeline_state_mut)
+        {
+            child.clear_text_selection();
+        }
     }
 
     pub(crate) fn validate_text_selection_area(&mut self, area: Rect) {

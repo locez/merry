@@ -72,6 +72,10 @@ fn handle_mouse_scroll_by_inner(
         let area = Rect::new(0, 0, terminal_size.width, terminal_size.height);
         return crate::tui::plan_view::handle_mouse_scroll(state, area, position, up, lines);
     }
+    if matches!(state.overlay(), Some(Overlay::HandoffPreview(_))) {
+        let area = Rect::new(0, 0, terminal_size.width, terminal_size.height);
+        return crate::tui::handoff_view::handle_mouse_scroll(state, area, up, lines);
+    }
     if let Some(Overlay::SessionPicker(picker)) = state.overlay_mut() {
         let area = Rect::new(0, 0, terminal_size.width, terminal_size.height);
         let (is_compact, max_scroll) = crate::tui::session_picker::session_picker_viewport_metrics(

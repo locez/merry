@@ -501,3 +501,127 @@ async fn configured_session_falls_back_on_invalid_persisted_model_and_applies_ro
     .expect("close must not hang")
     .expect("clean close");
 }
+
+#[tokio::test]
+async fn plan_view_refresh_effect_reloads_external_disk_edits_into_state_and_overlay() {
+    use crate::testing::ScriptedProvider;
+    use crate::tui::{
+        controller::{ControllerEffect, handle_key_action},
+        keymap::KeyAction,
+        overlay::{Overlay, PaletteCommand},
+        plan_controller::{self, PlanEffect},
+        projector::TuiProjector,
+        render::render_to_text,
+        state::TuiState,
+        theme::TuiTheme,
+    };
+    use merry::events::{AgentRunState, RuntimeEvent, ToolName, UserMessageInput};
+    use merry::providers::{ModelToolCall, ModelToolCallId, ToolArguments};
+
+    let workspace = tempfile::tempdir().expect("workspace tempdir");
+    let sessions = tempfile::tempdir().expect("sessions tempdir");
+    let rel_path = ".merry/plans/20261217-160000-tui-refresh.md";
+    let disk_path = workspace.path().join(rel_path);
+    std::fs::create_dir_all(disk_path.parent().expect("plans dir")).expect("create plans dir");
+    std::fs::write(&disk_path, "# TUI Refresh Plan\n\nOriginal body on disk.\n")
+        .expect("seed plan file");
+
+    let mut args = serde_json::Map::new();
+    args.insert("file_path".to_owned(), serde_json::json!(rel_path));
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![Ok(
+        ModelEvent::Completed {
+            response: ModelResponse::new(
+                vec![ModelOutput::tool_call(ModelToolCall::new(
+                    ModelToolCallId::new("call-exit-plan").expect("call id"),
+                    ToolName::new("exit_plan_mode").expect("tool name"),
+                    ToolArguments::new(args),
+                ))],
+                FinishReason::ToolCalls,
+                None,
+            ),
+        },
+    )]]));
+
+    let mut session = test_tui_runtime_session(
+        workspace.path(),
+        sessions.path(),
+        "tui-plan-refresh-disk",
+        provider,
+    )
+    .await;
+    let mut state = TuiState::new(
+        workspace.path().to_path_buf(),
+        "test/model".to_owned(),
+        crate::tui::keymap::Keymap::default(),
+        TuiTheme::default(),
+    );
+    let mut projector = TuiProjector::default();
+
+    // Drain initial WaitingForInput, then submit a turn that runs exit_plan_mode.
+    let timeout = std::time::Duration::from_secs(5);
+    let _ = tokio::time::timeout(timeout, session.stream.next_event())
+        .await
+        .expect("initial event timed out")
+        .expect("initial event");
+    session
+        .submit_message(
+            UserMessageInput::text_only("Submit plan").expect("msg"),
+            "Submit plan",
+        )
+        .await
+        .expect("submit");
+    let mut saw_approval = false;
+    tokio::time::timeout(timeout, async {
+        while let Some(event) = session.stream.next_event().await.expect("stream event") {
+            let is_waiting = matches!(
+                event,
+                RuntimeEvent::AgentRunStateChanged {
+                    state: AgentRunState::WaitingForInput
+                }
+            );
+            if matches!(event, RuntimeEvent::PlanApprovalRequested { .. }) {
+                saw_approval = true;
+            }
+            projector.apply(event, &mut state);
+            if saw_approval && is_waiting {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("plan approval turn timed out");
+    assert!(saw_approval);
+    assert!(matches!(state.overlay(), Some(Overlay::PlanView(_))));
+
+    // Close PlanView and externally edit the workspace plan file on disk.
+    state.close_overlay();
+    let updated_markdown = "# TUI Refresh Plan\n\nEdited externally on disk!\n";
+    std::fs::write(&disk_path, updated_markdown).expect("external disk edit");
+
+    // 1. `/plans` (PaletteCommand::ViewPlans) opens PlanView and emits RefreshPlans.
+    assert_eq!(
+        plan_controller::palette_effect(PaletteCommand::ViewPlans, &mut state),
+        Some(ControllerEffect::Plan(PlanEffect::RefreshPlans))
+    );
+    assert!(matches!(state.overlay(), Some(Overlay::PlanView(_))));
+
+    // 2. Closing and reopening via Alt+P (`KeyAction::TogglePlan`) also emits RefreshPlans.
+    state.close_overlay();
+    assert_eq!(
+        handle_key_action(KeyAction::TogglePlan, &mut state),
+        ControllerEffect::Plan(PlanEffect::RefreshPlans)
+    );
+    assert!(matches!(state.overlay(), Some(Overlay::PlanView(_))));
+
+    // 3. Dispatching RefreshPlans re-reads disk truth into both PlanUiState and PlanViewOverlay.
+    plan_controller::dispatch_effect(PlanEffect::RefreshPlans, &mut session, &mut state).await;
+    assert_eq!(state.plan().plans().len(), 1);
+    assert_eq!(state.plan().plans()[0].content, updated_markdown);
+    let rendered = render_to_text(&state, 100, 24);
+    assert!(
+        rendered.contains("Edited externally on disk!"),
+        "open PlanViewOverlay must render refreshed disk content:\n{rendered}"
+    );
+
+    session.control.close().await.expect("close session");
+}

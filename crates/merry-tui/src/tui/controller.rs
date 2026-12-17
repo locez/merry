@@ -16,7 +16,7 @@ use crate::{
     provider_management::ProviderManagementService,
     tui::{
         controller::effects::{ControllerServices, InputHistoryController, dispatch_effect},
-        input::{DraftImage, TuiSubmission},
+        input::TuiSubmission,
         input_history_store::InputHistoryStore,
         layout::{BottomPaneHeights, cockpit_layout},
         preferences::{TuiPreferences, TuiPreferencesStore},
@@ -27,6 +27,7 @@ use crate::{
         terminal::{TerminalEvent, TerminalSession},
     },
 };
+pub(in crate::tui) use completions::{ControllerCompletion, apply_controller_completion};
 pub(super) use effects::apply_preferences_and_sync_model;
 #[cfg(test)]
 use effects::drain_background_tasks;
@@ -36,7 +37,7 @@ pub(super) use input::project_local_effect;
 pub(crate) use input::{
     apply_clipboard_image_completion, handle_key_action, handle_key_event, handle_paste_event,
 };
-use merry::coding::{AgentRunMessage, RuntimeAgentError};
+use merry::coding::AgentRunMessage;
 pub(crate) use pointer::handle_mouse_input;
 use ratatui::layout::{Rect, Size};
 pub(crate) use scroll::{
@@ -47,6 +48,7 @@ use std::time::Duration;
 use tokio::{sync::mpsc, task::JoinSet, time};
 
 mod coalesce;
+mod completions;
 mod effects;
 mod input;
 mod pointer;
@@ -98,88 +100,7 @@ pub(crate) enum ControllerExit {
     TerminalClosed,
     NewSession,
     SwitchSession(merry_app::session_list::TuiSessionMetadata),
-}
-
-/// Unified one-shot background completion delivered back to the controller loop.
-pub(in crate::tui) enum ControllerCompletion {
-    ClipboardImage(Result<DraftImage, String>),
-    CommandOutput {
-        call_id: merry::events::ToolCallId,
-        generation: u64,
-        result: Result<super::command_details::CapturedOutput, String>,
-    },
-    ArchiveSegment {
-        segment: u32,
-        result: Result<Vec<merry::events::SessionTranscriptItem>, String>,
-    },
-    Compaction(Result<Option<merry::CompactionOutcome>, RuntimeAgentError>),
-    OpenUrl {
-        url: String,
-        result: Result<(), String>,
-    },
-    ModelCardsRefresh(Result<merry_app::model_cards::ModelCardsRefreshOutcome, String>),
-}
-
-impl ControllerCompletion {
-    pub(in crate::tui) fn apply(self, state: &mut TuiState, projector: &mut TuiProjector) {
-        match self {
-            Self::ClipboardImage(result) => apply_clipboard_image_completion(result, state),
-            Self::CommandOutput {
-                call_id,
-                generation,
-                result,
-            } => {
-                if generation == state.command_details_generation() {
-                    super::command_details::apply_output(state, &call_id, result);
-                }
-            }
-            Self::ArchiveSegment { segment, result } => match result {
-                Ok(transcript_items) => {
-                    let items =
-                        TuiProjector::project_archived_transcript_items(transcript_items, state);
-                    let shift = state.prepend_archived_segment_items(segment, items);
-                    projector.shift_timeline_indices(shift);
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        segment,
-                        error = %error,
-                        "failed to load archived session segment for TUI timeline"
-                    );
-                    state.fail_archive_segment_load(segment);
-                }
-            },
-            Self::Compaction(result) => match result {
-                Ok(Some(_)) => {}
-                Ok(None) => {
-                    state.follow_latest();
-                    state.push_timeline_item(crate::tui::state::TimelineItem::LocalCommand {
-                        title: "Nothing to compact".to_owned(),
-                        body: "Conversation history is already within the retained tail."
-                            .to_owned(),
-                    });
-                }
-                Err(RuntimeAgentError::RequiresIdle) => {
-                    state.follow_latest();
-                    state.push_timeline_item(crate::tui::state::TimelineItem::LocalCommand {
-                        title: "Compaction unavailable".to_owned(),
-                        body: "Stop the active run before compacting context.".to_owned(),
-                    });
-                }
-                Err(_) => {
-                    // Runtime compaction failures and cancellations emit RunFailed /
-                    // RunCancelled events that TuiProjector already renders.
-                }
-            },
-            Self::OpenUrl { url, result } => {
-                let (message, failed) = crate::tui::links::open_url_feedback(&url, result);
-                state.show_clipboard_feedback(message, failed);
-            }
-            Self::ModelCardsRefresh(result) => {
-                model_cards::apply_model_cards_refresh_outcome(result, state);
-            }
-        }
-    }
+    Handoff(super::handoff_launch::HandoffLaunchSpec),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -234,6 +155,10 @@ pub(crate) enum ControllerEffect {
     CompactContext {
         focus: Option<String>,
     },
+    StartHandoff {
+        focus: Option<String>,
+    },
+    ConfirmHandoff(super::handoff_launch::HandoffLaunchSpec),
     SaveSession,
     ShowTasks,
     RefreshSubagents,
@@ -255,6 +180,7 @@ fn cockpit_rects(terminal_size: Size, state: &TuiState) -> super::layout::Timeli
         BottomPaneHeights {
             queue: pane_heights.queue,
             completion: pane_heights.completion,
+            plan_banner: pane_heights.plan_banner,
             input: pane_heights.input,
             status: render::STATUS_HEIGHT,
         },
@@ -268,7 +194,7 @@ pub(crate) fn derive_tui_program_status(state: &TuiState) -> ProgramStatusReport
             &format_permission_blocked_message(&review.view().command),
         );
     }
-    if state.is_active_run() {
+    if state.is_active_run() || state.is_distilling_handoff() {
         return ProgramStatusReport::working();
     }
     if state.plan().is_awaiting_approval() {
@@ -343,6 +269,7 @@ pub(crate) async fn run_controller(
     let mut web_service = RuntimeWebService::new(session.trajectory_handle());
     let mut siwc_flow = super::controller_provider::chatgpt_siwc::ChatGptSiwcFlow::new();
     let mut bg_poll_ticks: u8 = 0;
+    let mut handoff_cancel: Option<tokio_util::sync::CancellationToken> = None;
     let mut subagent_live_stream: Option<(
         String,
         tokio::sync::broadcast::Receiver<merry::events::RuntimeEvent>,
@@ -466,7 +393,7 @@ pub(crate) async fn run_controller(
                                 (effect != ControllerEffect::None).then_some(effect)
                             }
                             CoalescedTerminalEvent::Event(TerminalEvent::Resize) => {
-                                state.clear_text_selection();
+                                state.clear_all_text_selections();
                                 state.clear_all_hovered_links();
                                 None
                             }
@@ -474,6 +401,50 @@ pub(crate) async fn run_controller(
                         if let Some(effect) = effect
                             && effect != ControllerEffect::None
                         {
+                            if matches!(
+                                effect,
+                                ControllerEffect::Submit(_) | ControllerEffect::FlushPendingInputs
+                            ) {
+                                // Drain any already-ready runtime stream messages first so a
+                                // just-emitted `WaitingForInput` + staged handoff beats a
+                                // racing submit event.
+                                loop {
+                                    let ready = tokio::select! {
+                                        biased;
+                                        message = session.stream.next_message() => Some(message),
+                                        () = std::future::ready(()) => None,
+                                    };
+                                    let Some(message) = ready else {
+                                        break;
+                                    };
+                                    let Some(message) = message.map_err(unexpected)? else {
+                                        pending_exit = Some(ControllerExit::TerminalClosed);
+                                        break;
+                                    };
+                                    if let Some(exit) = apply_agent_run_message(
+                                        message,
+                                        &mut session,
+                                        &mut state,
+                                        &mut projector,
+                                        terminal,
+                                    )
+                                    .await?
+                                    {
+                                        pending_exit = Some(exit);
+                                        break;
+                                    }
+                                }
+                                if pending_exit.is_some() {
+                                    break;
+                                }
+                                if !state.is_active_run()
+                                    && let Some(launch) = session.take_pending_session_handoff()
+                                {
+                                    effects::close_session(&mut session, &state).await?;
+                                    pending_exit = Some(ControllerExit::Handoff(launch));
+                                    break;
+                                }
+                            }
                             project_local_effect(&effect, &mut state);
                             if needs_pre_dispatch_render(&effect) {
                                 terminal.report_program_status(derive_tui_program_status(&state));
@@ -502,6 +473,7 @@ pub(crate) async fn run_controller(
                                 #[cfg(feature = "web")]
                                 web_service: &mut web_service,
                                 background_tasks: &mut background_tasks,
+                                handoff_cancel: &mut handoff_cancel,
                                 subagent_live_stream: &mut subagent_live_stream,
                             };
                             if let Some(exit) =
@@ -554,55 +526,17 @@ pub(crate) async fn run_controller(
                     let Some(message) = message.map_err(unexpected)? else {
                         break;
                     };
-                    match message {
-                        AgentRunMessage::Event(event) => {
-                            let was_active = state.is_active_run();
-                            let stream_progress = matches!(event,
-                                merry::events::RuntimeEvent::AssistantMessageDelta { .. }
-                                | merry::events::RuntimeEvent::ReasoningDelta { .. }
-                                | merry::events::RuntimeEvent::ToolCallOutputDelta { .. }
-                                | merry::events::RuntimeEvent::ModelOutputRateUpdated { .. });
-                            let tool_finished = matches!(
-                                event,
-                                merry::events::RuntimeEvent::ToolCallFinished { .. }
-                            );
-                            projector.apply(event, &mut state);
-                            if tool_finished {
-                                state.sync_background_processes(
-                                    session.handle().background_processes(),
-                                );
-                                state.sync_active_permission_grants(
-                                    session.active_permission_grants(),
-                                );
-                                if !session.is_metadata_written() {
-                                    session
-                                        .ensure_metadata_written(state.first_user_input_topic())
-                                        .await;
-                                    state.set_session_topic(session.metadata.topic.clone());
-                                }
-                            }
-                            if was_active && !state.is_active_run() {
-                                session
-                                    .sync_metadata_on_turn_settled(state.first_user_input_topic())
-                                    .await;
-                                state.set_session_topic(session.metadata.topic.clone());
-                            }
-                            sync_tui_status(terminal, &session, &state);
-                            if !stream_progress || !state.is_active_run() {
-                                render_once(terminal, &mut state)?;
-                            }
-                        }
-                        AgentRunMessage::ToolInvocations { batch } => {
-                            return Err(unexpected(format!(
-                                "Rust TUI received {} host tool invocations, but its coding profile requires runtime-owned tools",
-                                batch.calls().len()
-                            )));
-                        }
-                        _ => {
-                            return Err(unexpected(
-                                "Rust TUI received an unsupported interactive run message",
-                            ));
-                        }
+                    if let Some(exit) = apply_agent_run_message(
+                        message,
+                        &mut session,
+                        &mut state,
+                        &mut projector,
+                        terminal,
+                    )
+                    .await?
+                    {
+                        exit_reason = exit;
+                        break;
                     }
                 }
                 changed = model_cards_epoch.changed(), if model_cards_epoch_open => {
@@ -683,8 +617,15 @@ pub(crate) async fn run_controller(
                     }
                 }
                 Some(completion) = completion_rx.recv() => {
-                    completion.apply(&mut state, &mut projector);
-                    render_once(terminal, &mut state)?;
+                    if apply_controller_completion(
+                        completion,
+                        &mut state,
+                        &mut projector,
+                        &mut handoff_cancel,
+                    ) {
+                        sync_tui_status(terminal, &session, &state);
+                        render_once(terminal, &mut state)?;
+                    }
                 }
                 Some(completion) = session_picker_rx.recv() => {
                     if let Some(next_preview_id) =
@@ -719,6 +660,9 @@ pub(crate) async fn run_controller(
     }.await;
 
     session.stream.request_cancel();
+    if let Some(cancel) = handoff_cancel.take() {
+        cancel.cancel();
+    }
     model_discovery.cancel();
     siwc_flow.shutdown().await;
     model_discovery_rx.close();
@@ -746,15 +690,69 @@ pub(crate) async fn run_controller(
     }
 }
 
+async fn apply_agent_run_message(
+    message: AgentRunMessage,
+    session: &mut TuiRuntimeSession,
+    state: &mut TuiState,
+    projector: &mut TuiProjector,
+    terminal: &mut TerminalSession,
+) -> Result<Option<ControllerExit>, CliError> {
+    match message {
+        AgentRunMessage::Event(event) => {
+            let was_active = state.is_active_run();
+            let stream_progress = matches!(
+                event,
+                merry::events::RuntimeEvent::AssistantMessageDelta { .. }
+                    | merry::events::RuntimeEvent::ReasoningDelta { .. }
+                    | merry::events::RuntimeEvent::ToolCallOutputDelta { .. }
+                    | merry::events::RuntimeEvent::ModelOutputRateUpdated { .. }
+            );
+            let tool_finished =
+                matches!(event, merry::events::RuntimeEvent::ToolCallFinished { .. });
+            projector.apply(event, state);
+            if tool_finished {
+                state.sync_background_processes(session.handle().background_processes());
+                state.sync_active_permission_grants(session.active_permission_grants());
+                if !session.is_metadata_written() {
+                    session
+                        .ensure_metadata_written(state.first_user_input_topic())
+                        .await;
+                    state.set_session_topic(session.metadata.topic.clone());
+                }
+            }
+            if was_active && !state.is_active_run() {
+                session
+                    .sync_metadata_on_turn_settled(state.first_user_input_topic())
+                    .await;
+                state.set_session_topic(session.metadata.topic.clone());
+            }
+            if !state.is_active_run()
+                && let Some(launch) = session.take_pending_session_handoff()
+            {
+                effects::close_session(session, state).await?;
+                return Ok(Some(ControllerExit::Handoff(launch)));
+            }
+            sync_tui_status(terminal, session, state);
+            if !stream_progress || !state.is_active_run() {
+                render_once(terminal, state)?;
+            }
+            Ok(None)
+        }
+        AgentRunMessage::ToolInvocations { batch } => Err(unexpected(format!(
+            "Rust TUI received {} host tool invocations, but its coding profile requires runtime-owned tools",
+            batch.calls().len()
+        ))),
+        _ => Err(unexpected(
+            "Rust TUI received an unsupported interactive run message",
+        )),
+    }
+}
+
 fn active_hovered_link(state: &TuiState) -> Option<crate::tui::links::HoveredLink> {
     match state.overlay() {
-        Some(crate::tui::overlay::Overlay::PlanView(view)) => {
-            view.child_state().hovered_link().cloned()
-        }
-        Some(crate::tui::overlay::Overlay::SubagentInspect(takeover)) => {
-            takeover.child_state().hovered_link().cloned()
-        }
-        Some(_) => None,
+        Some(overlay) => overlay
+            .child_timeline_state()
+            .and_then(|child| child.hovered_link().cloned()),
         None => state.hovered_link().cloned(),
     }
 }
@@ -768,8 +766,8 @@ fn render_once(terminal: &mut TerminalSession, state: &mut TuiState) -> Result<(
 }
 
 fn needs_high_fps_refresh(state: &TuiState) -> bool {
-    let animated_work =
-        state.animations_enabled() && (state.is_active_run() || state.has_active_subagents());
+    let animated_work = state.animations_enabled()
+        && (state.is_active_run() || state.is_distilling_handoff() || state.has_active_subagents());
     animated_work
         || state.has_active_timeline_scroll_animation()
         || state.text_selection_is_autoscrolling()
@@ -777,6 +775,7 @@ fn needs_high_fps_refresh(state: &TuiState) -> bool {
 
 fn needs_refresh(state: &TuiState) -> bool {
     state.is_active_run()
+        || state.is_distilling_handoff()
         || state.has_active_subagents()
         || state.has_running_background_processes()
         || state.inspected_background_process_id().is_some()

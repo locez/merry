@@ -25,12 +25,15 @@ pub(crate) enum PaletteCommand {
     ResumeSession,
     RenameSession,
     CompactContext,
+    Handoff,
     CopyLastResponse,
     SaveSession,
     Quit,
     TogglePlanMode,
     ViewPlans,
     OpenSkills,
+    Expand,
+    Orchestrate,
     CodeReview,
     SecurityReview,
 }
@@ -281,6 +284,11 @@ const COMMANDS: &[CommandSpec] = &[
         "[focus]",
         "Compact conversation history into a checkpoint",
     ),
+    CommandSpec::new(PaletteCommand::Handoff, "Session", "Handoff session", None).with_slash_args(
+        "handoff",
+        "[focus]",
+        "Distill this session and continue in a fresh session",
+    ),
     CommandSpec::new(
         PaletteCommand::CopyLastResponse,
         "Session",
@@ -331,6 +339,25 @@ const COMMANDS: &[CommandSpec] = &[
     CommandSpec::new(PaletteCommand::OpenSkills, "Workflow", "Skills", None)
         .with_slash("skills", "Browse and insert a skill ($skill-name)")
         .with_slash_aliases(&["skill"]),
+    CommandSpec::new(PaletteCommand::Expand, "Workflow", "Expand prompt", None)
+        .with_slash_args(
+            CodingWorkflowCommand::Expand.name(),
+            CodingWorkflowCommand::Expand.argument_hint(),
+            CodingWorkflowCommand::Expand.description(),
+        )
+        .with_slash_aliases(CodingWorkflowCommand::Expand.aliases()),
+    CommandSpec::new(
+        PaletteCommand::Orchestrate,
+        "Workflow",
+        "Orchestrate task",
+        None,
+    )
+    .with_slash_args(
+        CodingWorkflowCommand::Orchestrate.name(),
+        CodingWorkflowCommand::Orchestrate.argument_hint(),
+        CodingWorkflowCommand::Orchestrate.description(),
+    )
+    .with_slash_aliases(CodingWorkflowCommand::Orchestrate.aliases()),
     CommandSpec::new(PaletteCommand::CodeReview, "Workflow", "Code review", None)
         .with_slash_args(
             CodingWorkflowCommand::CodeReview.name(),
@@ -460,7 +487,8 @@ pub(crate) fn slash_help_body(keymap: &Keymap) -> String {
     let mut lines = vec![
         "Session   /new (/clear) · /resume · /rename · /save · /stop · /exit (/quit)".to_owned(),
         "Context   /compact [focus] · /copy · /status · /tasks · /skills ($skill)".to_owned(),
-        "Workflow  /plan [prompt] · /plans · /code-review (/review) · /security-review".to_owned(),
+        "Workflow  /plan [prompt] · /plans · /handoff [focus] · /expand · /orchestrate".to_owned(),
+        "Review    /code-review (/review) · /security-review".to_owned(),
     ];
     #[cfg(feature = "web")]
     lines.push(
@@ -539,6 +567,18 @@ mod tests {
         assert_eq!(
             find_slash_exact("sec-review").map(|command| command.command),
             Some(PaletteCommand::SecurityReview)
+        );
+        assert_eq!(
+            find_slash_exact("expand").map(|command| command.command),
+            Some(PaletteCommand::Expand)
+        );
+        assert_eq!(
+            find_slash_exact("prompt-expand").map(|command| command.command),
+            Some(PaletteCommand::Expand)
+        );
+        assert_eq!(
+            find_slash_exact("orchestrate").map(|command| command.command),
+            Some(PaletteCommand::Orchestrate)
         );
         assert_eq!(
             find_slash_exact("model").map(|command| command.command),

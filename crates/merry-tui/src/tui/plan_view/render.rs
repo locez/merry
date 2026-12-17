@@ -2,12 +2,17 @@
 //! hit-tester (sharing `SubagentTakeoverOverlay` chrome + `render_timeline_pane`
 //! for full Markdown rendering and `Alt+C` inline comment highlights).
 
-use super::{PlanViewOverlay, PlanViewPointer, plan_status_glyph, plan_status_label};
+use super::{
+    PlanViewFocus, PlanViewOverlay, PlanViewPointer,
+    footer::{footer_pointer_at, layout_footer_rows, render_plan_footer},
+    plan_status_glyph, plan_status_label,
+};
 use crate::tui::{
     click_target::truncate_columns,
     modal_frame::{
-        ModalRects, modal_selection_style, modal_surface_style, render_divider,
-        render_modal_container, render_vertical_divider,
+        EmbeddedComposerSpec, ModalRects, fullscreen_modal_rects, modal_selection_style,
+        modal_surface_style, render_divider, render_embedded_composer, render_modal_container,
+        render_vertical_divider,
     },
     overlay_render::semantic_style,
     render::{TimelineMouseDown, render_timeline_pane, timeline_mouse_down},
@@ -18,26 +23,13 @@ use merry::events::{PlanDocument, PlanDocumentStatus};
 use ratatui::{
     Frame,
     layout::{Alignment, Constraint, Direction, Layout, Position, Rect, Size},
-    style::{Modifier, Style},
+    style::Modifier,
     text::{Line, Span},
     widgets::{Block, BorderType, Borders, Paragraph},
 };
 use unicode_width::UnicodeWidthStr;
 
 const PLAN_COMPOSER_HEIGHT: u16 = 3;
-const COMPACT_FOOTER_WIDTH: u16 = 84;
-const TIGHT_CHIP_GAP_WIDTH: u16 = 72;
-
-#[derive(Debug, Clone)]
-struct FooterChipItem {
-    label: String,
-    color: SemanticColor,
-    pointer: PlanViewPointer,
-    /// Horizontal offset relative to the footer left edge, in terminal columns.
-    x_offset: u16,
-    /// Rendered width including surrounding `[` and `]`, in terminal columns.
-    width: u16,
-}
 
 #[derive(Debug, Clone, Copy)]
 struct PlanViewLayout {
@@ -50,7 +42,7 @@ struct PlanViewLayout {
     footer: Rect,
 }
 
-fn can_review_plan(state: &TuiState, view: &PlanViewOverlay) -> bool {
+pub(crate) fn can_review_plan(state: &TuiState, view: &PlanViewOverlay) -> bool {
     state
         .plan()
         .plan_by_id(view.selected_plan_id())
@@ -68,27 +60,8 @@ fn plan_view_layout(
     view: Option<&PlanViewOverlay>,
     can_review: bool,
 ) -> PlanViewLayout {
-    let margin_x = u16::from(area.width >= 48);
-    let region = Rect::new(
-        area.x.saturating_add(margin_x),
-        area.y,
-        area.width.saturating_sub(margin_x.saturating_mul(2)).max(1),
-        area.height.max(1),
-    );
-    let h_pad: u16 = if region.width >= 60 { 2 } else { 1 };
-    let inner = Rect::new(
-        region.x.saturating_add(h_pad),
-        region.y.saturating_add(1),
-        region.width.saturating_sub(h_pad.saturating_mul(2)),
-        region.height.saturating_sub(2),
-    );
-    let close_button = (region.width >= 16 && region.height >= 3)
-        .then(|| Rect::new(region.right().saturating_sub(5), region.y, 3, 1));
-    let modal = ModalRects {
-        region,
-        inner,
-        close_button,
-    };
+    let modal = fullscreen_modal_rects(area);
+    let inner = modal.inner;
 
     if inner.is_empty() {
         return PlanViewLayout {
@@ -343,302 +316,85 @@ fn render_plan_composer(
     can_review: bool,
     area: Rect,
 ) {
-    if area.height < 3 || area.width < 6 {
-        return;
-    }
     let child = view.child_state();
-    let border_style = semantic_style(parent, SemanticColor::Border);
-    let focus_style = semantic_style(
+    let feedback_focused = can_review && view.focus() == PlanViewFocus::Feedback;
+    let border_style = semantic_style(
         parent,
-        if child.pending_comment_quote().is_some() {
-            SemanticColor::Warning
+        if feedback_focused {
+            SemanticColor::BorderFocus
         } else {
-            SemanticColor::Focus
+            SemanticColor::Border
         },
-    )
-    .add_modifier(Modifier::BOLD);
-    let surface_bg = parent.theme().bg_color(SemanticColor::SurfaceSubtle);
-    let band_style = surface_bg.map_or_else(Style::default, |bg| Style::default().bg(bg));
+    );
+    let header_style = if child.pending_comment_quote().is_some() {
+        semantic_style(parent, SemanticColor::Warning).add_modifier(Modifier::BOLD)
+    } else if feedback_focused {
+        semantic_style(parent, SemanticColor::Focus).add_modifier(Modifier::BOLD)
+    } else {
+        semantic_style(parent, SemanticColor::Muted)
+    };
 
     let raw_label = if let Some(hint) = view.hint() {
         hint.to_owned()
-    } else if child.is_commenting() {
+    } else if child.pending_comment_quote().is_some() {
         child
             .composer_title(area.width.saturating_sub(6))
             .trim()
             .to_owned()
-    } else if can_review {
-        if area.width >= 62 {
-            "Feedback / approval note (Alt+C to annotate selected text)".to_owned()
-        } else {
-            "Comment / feedback".to_owned()
-        }
-    } else {
+    } else if !can_review {
         "Plan archive (read-only)".to_owned()
-    };
-    let label = truncate_columns(&raw_label, usize::from(area.width).saturating_sub(5).max(8));
-    let prefix = format!("── {label} ");
-    let prefix_w = UnicodeWidthStr::width(prefix.as_str());
-    let tail_len = usize::from(area.width).saturating_sub(prefix_w);
-    let top_line = Line::from(vec![
-        Span::styled("── ", border_style),
-        Span::styled(label, focus_style),
-        Span::styled(" ", border_style),
-        Span::styled("─".repeat(tail_len), border_style),
-    ]);
-    frame.render_widget(
-        Paragraph::new(top_line),
-        Rect::new(area.x, area.y, area.width, 1),
-    );
-
-    let input_row = Rect::new(area.x, area.y.saturating_add(1), area.width, 1);
-    frame.render_widget(Block::default().style(band_style), input_row);
-    let prompt_x = input_row.x.saturating_add(1);
-    if prompt_x < input_row.right() {
-        let prompt_cell = &mut frame.buffer_mut()[(prompt_x, input_row.y)];
-        prompt_cell.set_symbol("❯");
-        prompt_cell.set_style(focus_style.patch(band_style));
-    }
-
-    let text_x = input_row.x.saturating_add(3);
-    let text_w = input_row.width.saturating_sub(4).max(1);
-    let text_area = Rect::new(text_x, input_row.y, text_w, 1);
-    if child.plain_input_text().is_none_or(str::is_empty) {
-        let placeholder = if child.pending_comment_quote().is_some() {
-            "Type your comment for the highlighted quote and press Enter…"
-        } else if child.comment_count() > 0 {
-            "Add an optional summary note, then press Enter (request changes) or Ctrl+A (approve)…"
-        } else if child.is_commenting() {
-            "Drag-select text above to add inline comments, or type revision feedback…"
+    } else if feedback_focused {
+        let count = child.comment_count();
+        if count > 0 && area.width >= 48 {
+            format!(
+                "Revision feedback ({count} inline comment{})",
+                if count == 1 { "" } else { "s" }
+            )
         } else {
-            "Type revision feedback or press Alt+C to comment on selected text…"
-        };
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                truncate_columns(placeholder, usize::from(text_w)),
-                semantic_style(parent, SemanticColor::Muted)
-                    .add_modifier(Modifier::DIM)
-                    .patch(band_style),
-            ))),
-            text_area,
-        );
-        frame.set_cursor_position(Position::new(text_area.x, text_area.y));
+            "Revision feedback".to_owned()
+        }
     } else {
-        let vp = child.input_viewport_rows(usize::from(text_w), 1);
-        let input_lines = crate::tui::render::styled_input_lines(
-            parent,
-            &vp.text,
-            &vp.image_placeholders,
-            &vp.row_selections,
-            band_style,
-        );
-        frame.render_widget(
-            Paragraph::new(input_lines)
-                .style(semantic_style(parent, SemanticColor::Assistant).patch(band_style)),
-            text_area,
-        );
-        let cursor_x = text_area
-            .x
-            .saturating_add(u16::try_from(vp.cursor_column).unwrap_or(0))
-            .min(text_area.right().saturating_sub(1));
-        frame.set_cursor_position(Position::new(cursor_x, text_area.y));
-    }
+        let count = child.comment_count();
+        if count > 0 {
+            format!(
+                "{count} inline comment{} · press r to add feedback",
+                if count == 1 { "" } else { "s" }
+            )
+        } else if area.width >= 60 {
+            "Revision feedback (press r to type · drag text to comment)".to_owned()
+        } else {
+            "Revision feedback (r)".to_owned()
+        }
+    };
+    let placeholder = if child.pending_comment_quote().is_some() {
+        "Type your comment for the highlighted quote and press Enter…"
+    } else if !can_review {
+        "Archived plan — read-only."
+    } else if feedback_focused {
+        if child.comment_count() > 0 {
+            "Add revision feedback, then Enter to send (Esc returns to actions)…"
+        } else {
+            "Type revision feedback and press Enter to send (Esc returns to actions)…"
+        }
+    } else if child.comment_count() > 0 {
+        "Press Enter/a to approve with comments, or r to type revision feedback…"
+    } else {
+        "Press Enter/a to approve, r for revision feedback, or drag text to comment…"
+    };
 
-    let bottom_y = area.y.saturating_add(2);
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            "─".repeat(usize::from(area.width)),
+    render_embedded_composer(
+        frame,
+        parent,
+        child,
+        area,
+        EmbeddedComposerSpec {
+            label: &raw_label,
+            placeholder,
             border_style,
-        ))),
-        Rect::new(area.x, bottom_y, area.width, 1),
+            header_style,
+            show_cursor: feedback_focused,
+        },
     );
-}
-
-fn footer_chips(
-    view: &PlanViewOverlay,
-    can_review: bool,
-    compact: bool,
-) -> Vec<(String, SemanticColor, PlanViewPointer)> {
-    let comment_count = view.child_state().comment_count();
-    let commenting = view.child_state().is_commenting();
-    let mut chips = Vec::new();
-    if can_review {
-        let approve_label = if compact {
-            if comment_count > 0 {
-                format!("Approve ({comment_count})")
-            } else {
-                "Approve".to_owned()
-            }
-        } else if comment_count > 0 {
-            format!("Approve w/ {comment_count} comments")
-        } else {
-            "Approve".to_owned()
-        };
-        chips.push((
-            approve_label,
-            SemanticColor::Success,
-            PlanViewPointer::Approve,
-        ));
-        chips.push((
-            if compact {
-                "Revise".to_owned()
-            } else {
-                "Request changes".to_owned()
-            },
-            SemanticColor::Warning,
-            PlanViewPointer::RequestChanges,
-        ));
-        chips.push((
-            "Abandon".to_owned(),
-            SemanticColor::Error,
-            PlanViewPointer::Abandon,
-        ));
-    }
-    let comment_label = if compact {
-        if comment_count > 0 {
-            format!("Comment ({comment_count})")
-        } else if commenting {
-            "Comment ●".to_owned()
-        } else {
-            "Comment".to_owned()
-        }
-    } else if comment_count > 0 {
-        format!("Alt+C Comment ({comment_count})")
-    } else if commenting {
-        "Alt+C Comment ●".to_owned()
-    } else {
-        "Alt+C Comment".to_owned()
-    };
-    chips.push((
-        comment_label,
-        if commenting {
-            SemanticColor::Focus
-        } else {
-            SemanticColor::Muted
-        },
-        PlanViewPointer::ToggleComment,
-    ));
-    chips.push((
-        "Copy".to_owned(),
-        SemanticColor::Muted,
-        PlanViewPointer::CopyPlan,
-    ));
-    chips.push((
-        if compact {
-            "Back".to_owned()
-        } else {
-            "← Back".to_owned()
-        },
-        SemanticColor::Muted,
-        PlanViewPointer::Close,
-    ));
-    chips
-}
-
-fn layout_footer_rows(
-    view: &PlanViewOverlay,
-    can_review: bool,
-    avail_width: u16,
-) -> Vec<Vec<FooterChipItem>> {
-    let compact = avail_width < COMPACT_FOOTER_WIDTH;
-    let gap: u16 = if avail_width < TIGHT_CHIP_GAP_WIDTH {
-        1
-    } else {
-        2
-    };
-    let chips = footer_chips(view, can_review, compact);
-    let mut rows: Vec<Vec<FooterChipItem>> = Vec::new();
-    let mut current_row: Vec<FooterChipItem> = Vec::new();
-    let mut cursor_x: u16 = 0;
-
-    for (label, color, pointer) in chips {
-        let chip_width = u16::try_from(UnicodeWidthStr::width(label.as_str()).saturating_add(2))
-            .unwrap_or(u16::MAX);
-        let needed = if current_row.is_empty() {
-            chip_width
-        } else {
-            gap.saturating_add(chip_width)
-        };
-        if !current_row.is_empty() && cursor_x.saturating_add(needed) > avail_width {
-            rows.push(current_row);
-            current_row = Vec::new();
-            cursor_x = 0;
-        }
-        let x_offset = if current_row.is_empty() {
-            0
-        } else {
-            cursor_x.saturating_add(gap)
-        };
-        current_row.push(FooterChipItem {
-            label,
-            color,
-            pointer,
-            x_offset,
-            width: chip_width,
-        });
-        cursor_x = x_offset.saturating_add(chip_width);
-    }
-    if !current_row.is_empty() {
-        rows.push(current_row);
-    }
-    rows
-}
-
-fn render_plan_footer(
-    frame: &mut Frame<'_>,
-    state: &TuiState,
-    view: &PlanViewOverlay,
-    can_review: bool,
-    area: Rect,
-) {
-    if area.is_empty() {
-        return;
-    }
-    let surface = modal_surface_style(state);
-    let chip_bg = state.theme().bg_color(SemanticColor::ChipBackground);
-    let rows = layout_footer_rows(view, can_review, area.width);
-    let single_row = rows.len() == 1;
-    let avail = usize::from(area.width);
-
-    let mut lines = Vec::with_capacity(rows.len().min(usize::from(area.height)));
-    for (row_index, row) in rows.iter().take(usize::from(area.height)).enumerate() {
-        let mut spans = Vec::new();
-        let mut cursor = 0u16;
-        for chip in row {
-            if chip.x_offset > cursor {
-                spans.push(Span::styled(
-                    " ".repeat(usize::from(chip.x_offset - cursor)),
-                    surface,
-                ));
-            }
-            let mut style = semantic_style(state, chip.color).add_modifier(Modifier::BOLD);
-            if let Some(bg) = chip_bg {
-                style = style.bg(bg);
-            }
-            spans.push(Span::styled(format!("[{}]", chip.label), style));
-            cursor = chip.x_offset.saturating_add(chip.width);
-        }
-
-        if single_row && row_index == 0 {
-            let hint = if can_review {
-                "a Approve · r Revise · q Abandon · Esc Back"
-            } else {
-                "y Copy · ↑↓ Scroll · Esc Back"
-            };
-            let chips_width = usize::from(cursor);
-            let hint_width = UnicodeWidthStr::width(hint);
-            if chips_width + 2 + hint_width <= avail {
-                let pad = avail.saturating_sub(chips_width + hint_width);
-                spans.push(Span::styled(" ".repeat(pad), surface));
-                spans.push(Span::styled(
-                    hint,
-                    semantic_style(state, SemanticColor::Muted).patch(surface),
-                ));
-            }
-        }
-        lines.push(Line::from(spans));
-    }
-    frame.render_widget(Paragraph::new(lines).style(surface), area);
 }
 
 pub(crate) fn plan_view_pointer(
@@ -673,7 +429,7 @@ pub(crate) fn plan_view_pointer(
             }
         }
     }
-    if layout.composer.contains(position) {
+    if can_review && layout.composer.contains(position) {
         return Some(PlanViewPointer::Composer);
     }
     if layout.timeline.contains(position)
@@ -693,17 +449,10 @@ pub(crate) fn plan_view_pointer(
             _ => None,
         };
     }
-    if layout.footer.contains(position)
-        && let Some(view) = view
+    if let Some(view) = view
+        && let Some(pointer) = footer_pointer_at(view, can_review, layout.footer, position)
     {
-        let row_index = usize::from(position.y.saturating_sub(layout.footer.y));
-        let col = position.x.saturating_sub(layout.footer.x);
-        let rows = layout_footer_rows(view, can_review, layout.footer.width);
-        return rows.get(row_index).and_then(|row| {
-            row.iter()
-                .find(|chip| col >= chip.x_offset && col < chip.x_offset.saturating_add(chip.width))
-                .map(|chip| chip.pointer.clone())
-        });
+        return Some(pointer);
     }
     None
 }

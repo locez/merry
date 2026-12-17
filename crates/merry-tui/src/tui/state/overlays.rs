@@ -489,6 +489,11 @@ impl TuiState {
         self.open_root_overlay(Overlay::PlanView(overlay));
     }
 
+    pub(crate) fn open_handoff_preview(&mut self, outcome: merry::HandoffDistillOutcome) {
+        let overlay = crate::tui::handoff_view::HandoffPreviewOverlay::new(outcome, self);
+        self.open_root_overlay(Overlay::HandoffPreview(overlay));
+    }
+
     pub(crate) fn select_plan_view(&mut self, plan_id: merry::events::PlanId) {
         let Some(plan) = self.plan.plan_by_id(&plan_id).cloned() else {
             return;

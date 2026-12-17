@@ -189,6 +189,7 @@ fn permission_options_note_fold_and_dialog_close_are_clickable() {
         actor_label: None,
         command: "line1\nline2\nline3\nline4\nline5".to_owned(),
         is_file_action: false,
+        is_session_handoff: false,
         cwd: ".".to_owned(),
         capabilities: vec![crate::permission_prompt::PermissionCapabilityBadge::Network],
         triggers: Vec::new(),

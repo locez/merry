@@ -172,7 +172,7 @@ pub(super) fn render_input(
                         ),
                         text_rect,
                     );
-                    if !state.is_editing_pending() {
+                    if state.overlay().is_none() && !state.is_editing_pending() {
                         set_input_cursor(
                             frame,
                             text_rect,
@@ -185,7 +185,7 @@ pub(super) fn render_input(
                 let hint = if state.is_commenting() {
                     "Add comment…"
                 } else if state.plan().is_plan_mode_on() {
-                    "Plan Mode (read-only) — describe what to plan…"
+                    "Plan Mode — describe what to plan…"
                 } else {
                     "Message Merry…"
                 };
@@ -206,7 +206,7 @@ pub(super) fn render_input(
                     ),
                     text_rect,
                 );
-                if !state.is_editing_pending() {
+                if state.overlay().is_none() && !state.is_editing_pending() {
                     set_input_cursor(
                         frame,
                         text_rect,
@@ -252,7 +252,7 @@ fn render_composer_placeholder(
         .style(surface_style),
         text_rect,
     );
-    if !state.is_editing_pending() {
+    if state.overlay().is_none() && !state.is_editing_pending() {
         set_input_cursor(frame, text_rect, 0, 0);
     }
 }
@@ -505,6 +505,7 @@ pub(super) fn set_input_cursor(
 pub(crate) struct PaneHeights {
     pub(crate) queue: u16,
     pub(crate) completion: u16,
+    pub(crate) plan_banner: u16,
     pub(crate) input: u16,
 }
 
@@ -515,12 +516,14 @@ pub(super) fn pane_heights(
 ) -> PaneHeights {
     let desired_queue = desired_queue_preview_height(state);
     let desired_completion = desired_completion_preview_height(state);
+    let desired_plan_banner = crate::tui::plan_view::desired_plan_banner_height(state);
     let inner_width = composer_inner_columns(terminal_width);
     let breathing = composer_uses_vertical_breathing(total_height);
     let desired_input =
         desired_input_region_height(state, MAX_INPUT_VISIBLE_ROWS, inner_width, breathing);
     let desired_bottom = desired_queue
         .saturating_add(desired_completion)
+        .saturating_add(desired_plan_banner)
         .saturating_add(desired_input)
         .saturating_add(STATUS_HEIGHT)
         .saturating_add(HEADER_HEIGHT);
@@ -529,6 +532,7 @@ pub(super) fn pane_heights(
         return PaneHeights {
             queue: desired_queue,
             completion: desired_completion,
+            plan_banner: desired_plan_banner,
             input: desired_input,
         };
     }
@@ -547,10 +551,14 @@ pub(super) fn pane_heights(
     let completion = desired_completion.min(remaining);
     remaining = remaining.saturating_sub(completion);
 
+    let plan_banner = desired_plan_banner.min(remaining);
+    remaining = remaining.saturating_sub(plan_banner);
+
     let queue = desired_queue.min(remaining);
     PaneHeights {
         queue,
         completion,
+        plan_banner,
         input,
     }
 }

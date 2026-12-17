@@ -79,6 +79,7 @@ pub(super) fn tui_tool_title(name: &str) -> &'static str {
         "read_background_process" => "Process",
         "stop_background_process" => "Stopped",
         "enter_plan_mode" | "write_plan" | "read_plan" | "exit_plan_mode" => "Plan",
+        "handoff_session" => "Handoff",
         "update_todos" => "Todos",
         APPLY_PATCH_TOOL => "Patch",
         _ => "Tool",
@@ -111,6 +112,7 @@ pub(super) fn tui_tool_detail(name: &str, arguments: &serde_json::Map<String, Va
             | "write_plan"
             | "read_plan"
             | "exit_plan_mode"
+            | "handoff_session"
             | "update_todos"
     ) {
         return detail
@@ -139,12 +141,15 @@ pub(super) fn completed_plan_or_todo_view(
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
             let body = if existing > 0 {
-                format!("Read-only Plan Mode active ({existing} existing plans in session)")
+                format!(
+                    "Plan Mode active ({existing} existing plans in session; source edits blocked, plans allowed under .merry/plans/)"
+                )
             } else {
-                "Read-only Plan Mode active (workspace file edits blocked)".to_owned()
+                "Plan Mode active (source edits blocked; plans allowed under .merry/plans/)"
+                    .to_owned()
             };
             Some(TimelineItem::Expanded {
-                title: "Plan entered read-only mode".to_owned(),
+                title: "Entered Plan Mode".to_owned(),
                 body,
                 expanded: false,
             })
@@ -216,10 +221,11 @@ pub(super) fn completed_plan_or_todo_view(
             })
         }
         "exit_plan_mode" => {
-            let title = value
-                .get("title")
+            let action = value
+                .get("action")
                 .and_then(Value::as_str)
-                .unwrap_or("Untitled Plan");
+                .unwrap_or("request_review");
+            let title = value.get("title").and_then(Value::as_str);
             let file_name = value
                 .get("file_name")
                 .and_then(Value::as_str)
@@ -229,9 +235,46 @@ pub(super) fn completed_plan_or_todo_view(
                 .get("message")
                 .and_then(Value::as_str)
                 .unwrap_or("Ready for user review.");
+            let heading = match (action, title) {
+                ("approve", Some(title)) => {
+                    format!("Plan approved \"{title}\" ({file_name}, v{revision})")
+                }
+                ("approve", None) => "Plan approved".to_owned(),
+                ("approve_and_handoff", Some(title)) => {
+                    format!("Plan handoff \"{title}\" ({file_name}, v{revision})")
+                }
+                ("approve_and_handoff", None) => "Plan handoff approved".to_owned(),
+                ("abandon", Some(title)) => {
+                    format!("Plan abandoned \"{title}\" ({file_name}, v{revision})")
+                }
+                ("abandon", None) => "Exited Plan Mode".to_owned(),
+                (_, Some(title)) => {
+                    format!("Plan review \"{title}\" ({file_name}, v{revision})")
+                }
+                (_, None) => format!("Plan review \"Untitled Plan\" ({file_name}, v{revision})"),
+            };
             Some(TimelineItem::Expanded {
-                title: format!("Plan review \"{title}\" ({file_name}, v{revision})"),
+                title: heading,
                 body: message.to_owned(),
+                expanded: false,
+            })
+        }
+        "handoff_session" => {
+            let title = value
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("Session handoff");
+            let mode = value
+                .get("launch_mode")
+                .and_then(Value::as_str)
+                .unwrap_or("orchestrate");
+            let file_path = value
+                .get("file_path")
+                .and_then(Value::as_str)
+                .unwrap_or(".merry/handoffs/");
+            Some(TimelineItem::Expanded {
+                title: format!("Session handoff \"{title}\" ({mode})"),
+                body: file_path.to_owned(),
                 expanded: false,
             })
         }
@@ -625,4 +668,48 @@ pub(super) fn parse_hunk_start(value: &str, prefix: char) -> Option<usize> {
     let value = value.strip_prefix(prefix)?;
     let start = value.split_once(',').map_or(value, |(start, _)| start);
     start.parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{completed_plan_or_todo_view, started_tool_title_and_detail};
+    use crate::tui::{projector::StartedToolView, state::TimelineItem};
+    use merry::events::ToolName;
+    use serde_json::json;
+
+    #[test]
+    fn handoff_session_tool_output_projects_compact_summary() {
+        let args = json!({ "launch_mode": "orchestrate", "focus": "cache" });
+        let (title, detail) =
+            started_tool_title_and_detail("handoff_session", args.as_object().unwrap());
+        assert_eq!(title, "Handoff");
+        assert_eq!(detail, "distill (orchestrate) · cache");
+
+        let tool = StartedToolView {
+            name: ToolName::new("handoff_session").expect("tool name"),
+            timeline_index: 0,
+            title,
+            detail,
+            patch_argument: None,
+            mcp_search: None,
+            command: String::new(),
+            cwd: String::new(),
+            started_at: None,
+        };
+        let output = json!({
+            "ok": true,
+            "title": "Autonomous Cache",
+            "launch_mode": "orchestrate",
+            "file_path": ".merry/handoffs/20261217-160000-autonomous-cache.md"
+        })
+        .to_string();
+        assert_eq!(
+            completed_plan_or_todo_view(&tool, &output),
+            Some(TimelineItem::Expanded {
+                title: "Session handoff \"Autonomous Cache\" (orchestrate)".to_owned(),
+                body: ".merry/handoffs/20261217-160000-autonomous-cache.md".to_owned(),
+                expanded: false,
+            })
+        );
+    }
 }

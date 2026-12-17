@@ -42,6 +42,7 @@ pub(crate) enum OverlayPointer {
     SessionPicker(crate::tui::session_picker::SessionPickerPointer),
     Settings(crate::tui::settings_render::SettingsPointer),
     PlanView(crate::tui::plan_view::PlanViewPointer),
+    HandoffPreview(crate::tui::handoff_view::HandoffPreviewPointer),
     Permission(crate::tui::permission_render::PermissionReviewPointer),
     DialogClose,
     ProviderWorkbench(crate::tui::provider_render::ProviderWorkbenchPointer),
@@ -69,6 +70,7 @@ pub(crate) enum PointerTarget {
     Reasoning,
     Status(StatusAction),
     Composer,
+    PlanBanner,
     PendingQueue(crate::tui::render::PendingQueuePointer),
     Completion(usize),
     Overlay(OverlayPointer),
@@ -107,6 +109,11 @@ pub(crate) fn pointer_target(state: &TuiState, size: Size, position: Position) -
             .map(PointerTarget::Completion)
             .unwrap_or(PointerTarget::Consumed);
     }
+    if let Some(banner) = rects.plan_banner
+        && banner.contains(position)
+    {
+        return PointerTarget::PlanBanner;
+    }
     if rects.input.contains(position) {
         return PointerTarget::Composer;
     }
@@ -121,6 +128,7 @@ fn cockpit_rects(size: Size, state: &TuiState) -> TimelineRects {
         BottomPaneHeights {
             queue: pane_heights.queue,
             completion: pane_heights.completion,
+            plan_banner: pane_heights.plan_banner,
             input: pane_heights.input,
             status: STATUS_HEIGHT,
         },
@@ -147,7 +155,7 @@ pub(crate) fn status_actions(state: &TuiState) -> Vec<StatusAction> {
     if state.is_timeline_detached() {
         actions.push(StatusAction::Follow);
     }
-    if state.can_interrupt_run() {
+    if state.can_interrupt_run() || state.is_distilling_handoff() {
         actions.push(StatusAction::Stop);
     }
     if state.can_send_comments() {

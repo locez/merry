@@ -125,6 +125,7 @@ fn overlay_pointer_effect(pointer: OverlayPointer, state: &mut TuiState) -> Cont
             }
         }
         OverlayPointer::PlanView(pointer) => plan_view_pointer_effect(pointer, state),
+        OverlayPointer::HandoffPreview(pointer) => handoff_preview_pointer_effect(pointer, state),
         OverlayPointer::ProviderWorkbench(action) => {
             crate::tui::controller_provider::provider_workbench_pointer_effect(action, state)
         }
@@ -284,16 +285,20 @@ fn plan_view_pointer_effect(
             state.select_plan_view(plan_id);
             ControllerEffect::None
         }
-        PlanViewPointer::Approve => {
+        PlanViewPointer::ApproveHandoff | PlanViewPointer::Approve => {
+            let handoff = matches!(pointer, PlanViewPointer::ApproveHandoff);
             let Some(Overlay::PlanView(view)) = state.overlay_mut() else {
                 return ControllerEffect::None;
             };
             let plan_id = view.selected_plan_id().clone();
+            let launch_mode = view.handoff_mode();
             let note = view.take_combined_feedback();
             state.close_overlay();
             ControllerEffect::Plan(crate::tui::plan_controller::PlanEffect::Approve {
                 plan_id,
                 note,
+                handoff,
+                launch_mode,
             })
         }
         PlanViewPointer::RequestChanges => {
@@ -340,11 +345,52 @@ fn plan_view_pointer_effect(
                 .map(ControllerEffect::CopyText)
                 .unwrap_or(ControllerEffect::None)
         }
-        PlanViewPointer::Composer => ControllerEffect::None,
+        PlanViewPointer::Composer => {
+            if let Some(Overlay::PlanView(view)) = state.overlay_mut() {
+                view.focus_feedback();
+            }
+            ControllerEffect::None
+        }
         PlanViewPointer::TimelineCopy(text) => ControllerEffect::CopyText(text),
         PlanViewPointer::TimelineCopyTooLarge => ControllerEffect::CopyTextTooLarge,
         PlanViewPointer::TimelineSelect(selection) => {
             if let Some(Overlay::PlanView(view)) = state.overlay_mut() {
+                view.child_state_mut().begin_text_selection(selection);
+            }
+            ControllerEffect::None
+        }
+    }
+}
+
+fn handoff_preview_pointer_effect(
+    pointer: crate::tui::handoff_view::HandoffPreviewPointer,
+    state: &mut TuiState,
+) -> ControllerEffect {
+    use crate::tui::handoff_view::HandoffPreviewPointer;
+    match pointer {
+        HandoffPreviewPointer::Close | HandoffPreviewPointer::Cancel => {
+            state.close_overlay();
+            ControllerEffect::None
+        }
+        HandoffPreviewPointer::SelectMode(mode) => {
+            if let Some(Overlay::HandoffPreview(view)) = state.overlay_mut() {
+                view.set_launch_mode(mode);
+            }
+            ControllerEffect::None
+        }
+        HandoffPreviewPointer::Confirm => {
+            let spec = match state.overlay() {
+                Some(Overlay::HandoffPreview(view)) => Some(view.to_launch_spec()),
+                _ => None,
+            };
+            state.close_overlay();
+            spec.map(ControllerEffect::ConfirmHandoff)
+                .unwrap_or(ControllerEffect::None)
+        }
+        HandoffPreviewPointer::TimelineCopy(text) => ControllerEffect::CopyText(text),
+        HandoffPreviewPointer::TimelineCopyTooLarge => ControllerEffect::CopyTextTooLarge,
+        HandoffPreviewPointer::TimelineSelect(selection) => {
+            if let Some(Overlay::HandoffPreview(view)) = state.overlay_mut() {
                 view.child_state_mut().begin_text_selection(selection);
             }
             ControllerEffect::None
@@ -434,6 +480,9 @@ fn apply_pending_queue_pointer(
         }
         PendingQueuePointer::SaveEdit => commit_pending_edit_effect(state, true),
         PendingQueuePointer::SendAll => {
+            if state.is_distilling_handoff() {
+                return ControllerEffect::None;
+            }
             state.follow_latest_if_detached();
             ControllerEffect::FlushPendingInputs
         }
@@ -463,36 +512,36 @@ fn accept_completion_at(
     }
 }
 
+fn overlay_timeline_rect(state: &TuiState, area: Rect) -> Option<Rect> {
+    match state.overlay() {
+        Some(Overlay::PlanView(_)) => {
+            Some(crate::tui::plan_view::plan_view_timeline_rect(state, area))
+        }
+        Some(Overlay::HandoffPreview(_)) => Some(
+            crate::tui::handoff_view::handoff_preview_timeline_rect(state, area),
+        ),
+        Some(Overlay::SubagentInspect(_)) => Some(
+            crate::tui::subagent_view::subagent_view_timeline_rect(state, area),
+        ),
+        _ => None,
+    }
+}
+
 fn handle_mouse_move(position: Position, terminal_size: Size, state: &mut TuiState) {
     if state.overlay().is_some() {
         state.clear_hovered_link();
         let area = Rect::new(0, 0, terminal_size.width, terminal_size.height);
-        match state.overlay() {
-            Some(Overlay::PlanView(_)) => {
-                let timeline_rect = crate::tui::plan_view::plan_view_timeline_rect(state, area);
-                if let Some(Overlay::PlanView(view)) = state.overlay_mut() {
-                    let child = view.child_state_mut();
-                    let hovered = child
-                        .text_selection()
-                        .is_none()
-                        .then(|| {
-                            crate::tui::render::timeline_link_at(child, timeline_rect, position)
-                        })
-                        .flatten();
-                    child.set_hovered_link(hovered);
-                }
-            }
-            Some(Overlay::SubagentInspect(_)) => {
-                let timeline_rect =
-                    crate::tui::subagent_view::subagent_view_timeline_rect(state, area);
-                if let Some(Overlay::SubagentInspect(takeover)) = state.overlay_mut() {
-                    let child = takeover.child_state_mut();
-                    let hovered =
-                        crate::tui::render::timeline_link_at(child, timeline_rect, position);
-                    child.set_hovered_link(hovered);
-                }
-            }
-            _ => {}
+        if let Some(timeline_rect) = overlay_timeline_rect(state, area)
+            && let Some(child) = state
+                .overlay_mut()
+                .and_then(Overlay::child_timeline_state_mut)
+        {
+            let hovered = child
+                .text_selection()
+                .is_none()
+                .then(|| crate::tui::render::timeline_link_at(child, timeline_rect, position))
+                .flatten();
+            child.set_hovered_link(hovered);
         }
         return;
     }
@@ -539,8 +588,11 @@ fn handle_mouse_input_inner(
         return match mouse {
             MouseInput::Move(_) => unreachable!("handled above"),
             MouseInput::Down(position) => {
-                if let Some(Overlay::PlanView(view)) = state.overlay_mut() {
-                    view.child_state_mut().clear_text_selection();
+                if let Some(child) = state
+                    .overlay_mut()
+                    .and_then(Overlay::child_timeline_state_mut)
+                {
+                    child.clear_text_selection();
                 }
                 state.clear_all_hovered_links();
                 match pointer_target(state, terminal_size, position) {
@@ -549,55 +601,72 @@ fn handle_mouse_input_inner(
                 }
             }
             MouseInput::Drag(position) => {
-                if let Some(Overlay::PlanView(view)) = state.overlay_mut() {
-                    view.child_state_mut().clear_hovered_link();
-                    view.child_state_mut().drag_text_selection(position);
+                if let Some(child) = state
+                    .overlay_mut()
+                    .and_then(Overlay::child_timeline_state_mut)
+                {
+                    child.clear_hovered_link();
+                    child.drag_text_selection(position);
                 }
                 ControllerEffect::None
             }
             MouseInput::Up(position) => {
                 let area = Rect::new(0, 0, terminal_size.width, terminal_size.height);
-                let timeline_rect = crate::tui::plan_view::plan_view_timeline_rect(state, area);
-                if let Some(Overlay::PlanView(view)) = state.overlay_mut() {
-                    let child = view.child_state_mut();
-                    let had_selection = child.text_selection().is_some();
-                    match child.finish_text_selection(position) {
-                        Ok(Some(captured)) if child.is_commenting() => {
-                            let occurrence = crate::tui::render::quote_occurrence(
-                                child,
-                                timeline_rect,
-                                captured.item_index,
-                                &captured.text,
-                                captured.visual_row,
-                                captured.column,
-                            );
-                            child.capture_comment_selection(
-                                captured.text,
-                                captured.item_index,
-                                occurrence,
-                            );
-                            return ControllerEffect::None;
+                let Some(timeline_rect) = overlay_timeline_rect(state, area) else {
+                    return ControllerEffect::None;
+                };
+                let can_review = matches!(
+                    state.overlay(),
+                    Some(Overlay::PlanView(view))
+                        if crate::tui::plan_view::can_review_plan(state, view)
+                );
+                let Some(overlay) = state.overlay_mut() else {
+                    return ControllerEffect::None;
+                };
+                let Some(child) = overlay.child_timeline_state_mut() else {
+                    return ControllerEffect::None;
+                };
+                let had_selection = child.text_selection().is_some();
+                match child.finish_text_selection(position) {
+                    Ok(Some(captured)) if can_review && child.is_commenting() => {
+                        let occurrence = crate::tui::render::quote_occurrence(
+                            child,
+                            timeline_rect,
+                            captured.item_index,
+                            &captured.text,
+                            captured.visual_row,
+                            captured.column,
+                        );
+                        child.capture_comment_selection(
+                            captured.text,
+                            captured.item_index,
+                            occurrence,
+                        );
+                        if let Overlay::PlanView(view) = overlay {
+                            view.focus_feedback();
                         }
-                        Ok(Some(captured)) => return ControllerEffect::CopyText(captured.text),
-                        Ok(None) => {
-                            if let Some(hit) =
+                        return ControllerEffect::None;
+                    }
+                    Ok(Some(captured)) => return ControllerEffect::CopyText(captured.text),
+                    Ok(None) => {
+                        if can_review
+                            && let Some(hit) =
                                 crate::tui::render::comment_mark_at(child, timeline_rect, position)
-                                && (had_selection || hit.in_sticky_header)
-                            {
-                                child.edit_comment(hit.index);
-                            } else if had_selection
-                                && let Some(link) = crate::tui::render::timeline_link_at(
-                                    child,
-                                    timeline_rect,
-                                    position,
-                                )
-                            {
-                                return ControllerEffect::OpenUrl(link.url);
+                            && (had_selection || hit.in_sticky_header)
+                        {
+                            child.edit_comment(hit.index);
+                            if let Overlay::PlanView(view) = overlay {
+                                view.focus_feedback();
                             }
+                        } else if had_selection
+                            && let Some(link) =
+                                crate::tui::render::timeline_link_at(child, timeline_rect, position)
+                        {
+                            return ControllerEffect::OpenUrl(link.url);
                         }
-                        Err(CopyTextError::TooLarge) => {
-                            return ControllerEffect::CopyTextTooLarge;
-                        }
+                    }
+                    Err(CopyTextError::TooLarge) => {
+                        return ControllerEffect::CopyTextTooLarge;
                     }
                 }
                 ControllerEffect::None
@@ -644,6 +713,9 @@ fn handle_mouse_input_inner(
                 PointerTarget::Model => return open_model_from_header(state),
                 PointerTarget::Reasoning => return open_reasoning_from_header(state),
                 PointerTarget::Status(action) => return status_click(action, state),
+                PointerTarget::PlanBanner => {
+                    return handle_key_action(KeyAction::TogglePlan, state);
+                }
                 PointerTarget::Composer => {
                     let effect = if state.is_editing_pending() {
                         commit_pending_edit_effect(state, true)

@@ -546,7 +546,21 @@ impl Ctx<'_, '_, '_> {
         if area.height > 9 && !sub.is_empty() {
             hdr.push(p.ln(trunc(&sub, w), p.muted));
         }
-        if cross && (area.height > 9 || area.height >= 6) {
+        if let Some(source_id) = &entry.metadata.handed_off_from
+            && area.height >= 6
+        {
+            hdr.push(Line::from(vec![
+                p.sp("↳ ", p.status),
+                p.sp(
+                    trunc(
+                        &format!("Handed off from {}", short_id(source_id)),
+                        w.saturating_sub(2).max(8),
+                    ),
+                    p.muted,
+                ),
+            ]));
+        }
+        if cross && area.height >= 6 {
             hdr.push(Line::from(vec![
                 p.sp("Dir  ", p.muted),
                 p.sp(
@@ -688,18 +702,34 @@ fn card_lines(
     ]);
 
     let mut l2 = vec![Span::styled("  ", bg)];
+    let mut l2_used = 2usize;
     let mut push = |txt: String, c: Color, bold: bool| {
-        if l2.len() > 1 {
+        let sep = if l2.len() > 1 { 3 } else { 0 };
+        let avail = w.saturating_sub(l2_used + sep);
+        if avail == 0 {
+            return;
+        }
+        let fitted = trunc(&txt, avail);
+        if sep > 0 {
             l2.push(Span::styled(" · ", st(p.muted, false, bg)));
         }
-        l2.push(Span::styled(txt, st(c, bold, bg)));
+        l2_used += sep + sw(&fitted);
+        l2.push(Span::styled(fitted, st(c, bold, bg)));
     };
     if let Some(model) = m.model.as_deref().filter(|s| !s.is_empty()) {
         let lbl = match m.reasoning_effort.as_deref().filter(|s| !s.is_empty()) {
             Some(e) => format!("{model} · {e}"),
             None => model.into(),
         };
-        push(trunc(&lbl, w.saturating_sub(14).max(8)), p.accent, false);
+        let reserve = if m.handed_off_from.is_some() { 24 } else { 14 };
+        push(
+            trunc(&lbl, w.saturating_sub(reserve).max(8)),
+            p.accent,
+            false,
+        );
+    }
+    if m.handed_off_from.is_some() {
+        push("↳ handoff".into(), p.status, false);
     }
     if m.headless {
         push("CLI".into(), p.muted, false);
@@ -826,14 +856,15 @@ fn preview_lines(
                 if i > 0 {
                     out.push(Line::from(""));
                 }
-                let (spk, col) = match m.role {
-                    SessionPreviewRole::User => ("You: ", p.accent),
-                    SessionPreviewRole::Assistant => ("Merry: ", p.status),
+                let (spk, col, excerpt) = match m.role {
+                    SessionPreviewRole::User => (
+                        "You: ",
+                        p.accent,
+                        crate::tui::handoff_launch::display_preview_message_text(m.excerpt.clone()),
+                    ),
+                    SessionPreviewRole::Assistant => ("Merry: ", p.status, m.excerpt.clone()),
                 };
-                out.push(Line::from(vec![
-                    p.sb(spk, col),
-                    p.sp(m.excerpt.clone(), p.text),
-                ]));
+                out.push(Line::from(vec![p.sb(spk, col), p.sp(excerpt, p.text)]));
             }
             out
         }

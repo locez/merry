@@ -12,6 +12,8 @@ mod time;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+pub(crate) use model::SessionPickerEntry;
 pub(crate) use model::{
     SessionPickerCommand, SessionPickerNotice, SessionPickerPointer, SessionPickerSelection,
 };

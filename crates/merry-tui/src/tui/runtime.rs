@@ -425,6 +425,10 @@ impl TuiRuntimeSession {
         self.session.handle().revoke_review_guidance(id)
     }
 
+    pub(crate) fn take_pending_session_handoff(&self) -> Option<merry::PendingSessionHandoff> {
+        self.session.handle().take_pending_session_handoff()
+    }
+
     pub(crate) async fn remove_saved_workspace_extra_path(
         &mut self,
         path: &std::path::Path,

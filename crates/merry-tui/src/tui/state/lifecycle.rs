@@ -14,6 +14,22 @@ pub(super) enum StopFeedbackState {
     Completed,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct HandoffDistillProgress {
+    active: bool,
+    generation: u64,
+    started_at: Option<Instant>,
+    timeline_index: Option<usize>,
+}
+
+impl HandoffDistillProgress {
+    pub(super) fn shift_timeline_index(&mut self, shift: usize) {
+        if let Some(index) = &mut self.timeline_index {
+            *index = index.saturating_add(shift);
+        }
+    }
+}
+
 impl TuiState {
     pub(crate) fn begin_stop_feedback(&mut self) {
         self.set_run_state(AgentRunState::Interrupting);
@@ -97,6 +113,66 @@ impl TuiState {
 
     pub(crate) fn confirm_local_run_start(&mut self) {
         self.pending_local_run_start = false;
+    }
+
+    pub(crate) fn is_distilling_handoff(&self) -> bool {
+        self.handoff_distill.active
+    }
+
+    pub(crate) fn handoff_generation(&self) -> u64 {
+        self.handoff_distill.generation
+    }
+
+    pub(crate) fn handoff_distill_started_at(&self) -> Option<Instant> {
+        self.handoff_distill
+            .active
+            .then_some(self.handoff_distill.started_at)
+            .flatten()
+    }
+
+    pub(crate) fn begin_handoff_distillation(&mut self) -> u64 {
+        self.handoff_distill.generation = self.handoff_distill.generation.wrapping_add(1);
+        self.handoff_distill.active = true;
+        self.handoff_distill.started_at = Some(Instant::now());
+        let index = self.timeline.len();
+        self.push_timeline_item(TimelineItem::Muted {
+            title: "Handoff".to_owned(),
+            detail: "distilling session… (Esc to cancel)".to_owned(),
+        });
+        self.handoff_distill.timeline_index = Some(index);
+        self.handoff_distill.generation
+    }
+
+    pub(crate) fn cancel_handoff_distillation(&mut self) -> u64 {
+        self.handoff_distill.generation = self.handoff_distill.generation.wrapping_add(1);
+        self.handoff_distill.active = false;
+        self.handoff_distill.started_at = None;
+        self.replace_or_push_handoff_status("cancelled");
+        self.handoff_distill.generation
+    }
+
+    pub(crate) fn finish_handoff_distillation(&mut self, generation: u64, detail: String) -> bool {
+        if generation != self.handoff_distill.generation {
+            return false;
+        }
+        self.handoff_distill.active = false;
+        self.handoff_distill.started_at = None;
+        self.replace_or_push_handoff_status(detail);
+        true
+    }
+
+    fn replace_or_push_handoff_status(&mut self, detail: impl Into<String>) {
+        let item = TimelineItem::Muted {
+            title: "Handoff".to_owned(),
+            detail: detail.into(),
+        };
+        if let Some(index) = self.handoff_distill.timeline_index.take()
+            && index < self.timeline.len()
+        {
+            self.replace_timeline_item(index, item);
+        } else {
+            self.push_timeline_item(item);
+        }
     }
 
     pub(crate) fn apply_runtime_run_state(&mut self, state: AgentRunState) {

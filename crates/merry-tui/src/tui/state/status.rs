@@ -35,12 +35,16 @@ impl TuiState {
     pub(crate) fn command_status_body(&self) -> String {
         let [workspace, model, usage] = self.status_parts();
         let plan = self.plan.status_summary();
-        let run = match self.run_state {
-            AgentRunState::WaitingForInput => "ready",
-            AgentRunState::RunningModel => "running model",
-            AgentRunState::RunningTool => "running tool",
-            AgentRunState::Interrupting => "interrupting",
-            AgentRunState::Closed => "closed",
+        let run = if !self.is_active_run() && self.is_distilling_handoff() {
+            "distilling handoff"
+        } else {
+            match self.run_state {
+                AgentRunState::WaitingForInput => "ready",
+                AgentRunState::RunningModel => "running model",
+                AgentRunState::RunningTool => "running tool",
+                AgentRunState::Interrupting => "interrupting",
+                AgentRunState::Closed => "closed",
+            }
         };
         let tier_line = self
             .active_tier_spec()
@@ -72,9 +76,15 @@ impl TuiState {
             return status;
         }
         match self.run_state {
-            AgentRunState::WaitingForInput => self
-                .comment_status_text()
-                .unwrap_or_else(|| self.ready_status_text()),
+            AgentRunState::WaitingForInput => {
+                if self.is_distilling_handoff() {
+                    let label = self.active_phase_status_label_at(now);
+                    self.active_status_text(&label, now)
+                } else {
+                    self.comment_status_text()
+                        .unwrap_or_else(|| self.ready_status_text())
+                }
+            }
             AgentRunState::RunningModel
             | AgentRunState::RunningTool
             | AgentRunState::Interrupting => {
@@ -167,6 +177,9 @@ impl TuiState {
     /// Context-aware human label for the current active phase (replaces robotic
     /// "Running model" with natural stage cues).
     pub(crate) fn active_phase_label(&self) -> &'static str {
+        if !self.is_active_run() && self.is_distilling_handoff() {
+            return "Distilling handoff…";
+        }
         match self.run_state {
             AgentRunState::RunningModel => match self.timeline.last() {
                 Some(TimelineItem::Thinking { elapsed: None, .. }) => "Thinking…",
@@ -180,12 +193,20 @@ impl TuiState {
         }
     }
 
+    fn active_started_at(&self) -> Option<Instant> {
+        if self.is_active_run() {
+            self.active_run_started_at
+        } else {
+            self.handoff_distill_started_at()
+        }
+    }
+
     pub(crate) fn active_run_elapsed_label(&self, now: Instant) -> Option<String> {
-        if !self.is_active_run() {
+        if !self.is_active_run() && !self.is_distilling_handoff() {
             return None;
         }
         let elapsed = self
-            .active_run_started_at
+            .active_started_at()
             .map(|started_at| now.saturating_duration_since(started_at))
             .unwrap_or_default();
         Some(format_elapsed(elapsed))
@@ -199,7 +220,7 @@ impl TuiState {
 
     fn active_status_text(&self, label: &str, now: Instant) -> String {
         let elapsed = self
-            .active_run_started_at
+            .active_started_at()
             .map(|started_at| now.saturating_duration_since(started_at))
             .unwrap_or_default();
         format!("{label} · {}", format_elapsed(elapsed))

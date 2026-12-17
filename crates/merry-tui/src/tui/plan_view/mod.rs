@@ -1,16 +1,22 @@
 //! Multi-plan Markdown UI state and fullscreen Plan Review Modal with native
 //! `Alt+C` mouse-selection inline commenting.
 
+mod banner;
+mod footer;
 mod render;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use banner::{desired_plan_banner_height, render_plan_approval_banner};
 pub(crate) use render::{
-    handle_mouse_scroll, plan_view_pointer, plan_view_timeline_rect, prepare_viewport,
-    render_plan_view,
+    can_review_plan, handle_mouse_scroll, plan_view_pointer, plan_view_timeline_rect,
+    prepare_viewport, render_plan_view,
 };
 
-use super::state::{TimelineItem, TuiState};
+use super::{
+    handoff_launch::HandoffLaunchMode, modal_frame::fresh_markdown_preview_child_state,
+    state::TuiState,
+};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use merry::events::{
     PlanDocument, PlanDocumentStatus, PlanId, PlanModeState, PlanReviewDecision,
@@ -61,11 +67,7 @@ impl PlanUiState {
     pub(crate) fn hydrate(&mut self, snapshot: PlanSessionSnapshot, plans: Vec<PlanDocument>) {
         self.mode = snapshot.mode;
         self.active_plan_id = snapshot.active_plan_id;
-        self.awaiting_approval_plan_id = plans
-            .iter()
-            .rev()
-            .find(|doc| doc.summary.status == PlanDocumentStatus::AwaitingApproval)
-            .map(|doc| doc.summary.id.clone());
+        self.awaiting_approval_plan_id = snapshot.awaiting_approval_plan_id;
         self.plans = plans;
     }
 
@@ -125,7 +127,7 @@ impl PlanUiState {
         let mode_label = match self.mode {
             PlanModeState::Inactive => "inactive",
             PlanModeState::Pending => "pending",
-            PlanModeState::Active => "active (read-only)",
+            PlanModeState::Active => "active (planning)",
             PlanModeState::ExitPending => "exiting after turn",
         };
         if self.plans.is_empty() {
@@ -151,6 +153,8 @@ pub(crate) enum PlanViewAction {
     Approve {
         plan_id: PlanId,
         note: Option<String>,
+        handoff: bool,
+        launch_mode: HandoffLaunchMode,
     },
     RequestChanges {
         plan_id: PlanId,
@@ -164,6 +168,7 @@ pub(crate) enum PlanViewAction {
 pub(crate) enum PlanViewPointer {
     Close,
     SelectPlan(PlanId),
+    ApproveHandoff,
     Approve,
     RequestChanges,
     Abandon,
@@ -173,6 +178,44 @@ pub(crate) enum PlanViewPointer {
     TimelineCopy(String),
     TimelineCopyTooLarge,
     TimelineSelect(super::text_interaction::TextSelection),
+}
+
+/// Explicit keyboard focus inside [`PlanViewOverlay`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlanViewFocus {
+    /// Action bar & document reading focus (default on open / plan switch).
+    Actions,
+    /// Revision feedback / inline comment composer focus.
+    Feedback,
+}
+
+/// Review actions selectable in the PlanView action bar when a plan is reviewable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlanReviewAction {
+    ApproveHandoff,
+    ApproveInPlace,
+    Revise,
+    Abandon,
+}
+
+impl PlanReviewAction {
+    pub(crate) const fn next(self) -> Self {
+        match self {
+            Self::ApproveHandoff => Self::ApproveInPlace,
+            Self::ApproveInPlace => Self::Revise,
+            Self::Revise => Self::Abandon,
+            Self::Abandon => Self::ApproveHandoff,
+        }
+    }
+
+    pub(crate) const fn prev(self) -> Self {
+        match self {
+            Self::ApproveHandoff => Self::Abandon,
+            Self::ApproveInPlace => Self::ApproveHandoff,
+            Self::Revise => Self::ApproveInPlace,
+            Self::Abandon => Self::Revise,
+        }
+    }
 }
 
 /// Fullscreen rounded Plan Review & History overlay.
@@ -185,13 +228,16 @@ pub(crate) enum PlanViewPointer {
 pub(crate) struct PlanViewOverlay {
     selected_plan_id: PlanId,
     child_state: Box<TuiState>,
+    focus: PlanViewFocus,
+    selected_action: PlanReviewAction,
+    handoff_mode: HandoffLaunchMode,
     hint: Option<String>,
     rail_scroll: usize,
 }
 
 impl PlanViewOverlay {
     pub(crate) fn new(plan: &PlanDocument, parent: &TuiState) -> Self {
-        let mut child_state = fresh_plan_child_state(parent, plan);
+        let mut child_state = fresh_markdown_preview_child_state(parent, &plan.content);
         // Enable inline comment mode by default when reviewing a plan so users
         // can immediately drag-select any text in the plan to attach a comment.
         if !child_state.is_commenting() {
@@ -200,6 +246,9 @@ impl PlanViewOverlay {
         Self {
             selected_plan_id: plan.summary.id.clone(),
             child_state: Box::new(child_state),
+            focus: PlanViewFocus::Actions,
+            selected_action: PlanReviewAction::ApproveHandoff,
+            handoff_mode: HandoffLaunchMode::Orchestrate,
             hint: None,
             rail_scroll: 0,
         }
@@ -207,6 +256,23 @@ impl PlanViewOverlay {
 
     pub(crate) fn selected_plan_id(&self) -> &PlanId {
         &self.selected_plan_id
+    }
+
+    pub(crate) fn focus(&self) -> PlanViewFocus {
+        self.focus
+    }
+
+    pub(crate) fn selected_action(&self) -> PlanReviewAction {
+        self.selected_action
+    }
+
+    pub(crate) const fn handoff_mode(&self) -> HandoffLaunchMode {
+        self.handoff_mode
+    }
+
+    pub(crate) fn focus_feedback(&mut self) {
+        self.focus = PlanViewFocus::Feedback;
+        self.hint = None;
     }
 
     pub(crate) fn child_state(&self) -> &TuiState {
@@ -258,11 +324,13 @@ impl PlanViewOverlay {
     pub(crate) fn select_plan(&mut self, plan: &PlanDocument, parent: &TuiState) {
         let was_commenting = self.child_state.is_commenting();
         self.selected_plan_id = plan.summary.id.clone();
-        let mut fresh = fresh_plan_child_state(parent, plan);
+        let mut fresh = fresh_markdown_preview_child_state(parent, &plan.content);
         if was_commenting && !fresh.is_commenting() {
             fresh.toggle_comment_mode();
         }
         *self.child_state = fresh;
+        self.focus = PlanViewFocus::Actions;
+        self.selected_action = PlanReviewAction::ApproveHandoff;
         self.hint = None;
     }
 
@@ -281,8 +349,10 @@ impl PlanViewOverlay {
     }
 
     pub(crate) fn insert_paste(&mut self, text: &str) {
-        self.hint = None;
-        self.child_state.insert_input_paste(text);
+        if self.focus == PlanViewFocus::Feedback {
+            self.hint = None;
+            self.child_state.insert_input_paste(text);
+        }
     }
 
     pub(crate) fn toggle_comment_mode(&mut self) {
@@ -330,12 +400,157 @@ impl PlanViewOverlay {
                 .is_empty()
     }
 
+    fn approve_action(&mut self, handoff: bool) -> PlanViewAction {
+        PlanViewAction::Approve {
+            plan_id: self.selected_plan_id.clone(),
+            note: self.take_combined_feedback(),
+            handoff,
+            launch_mode: self.handoff_mode,
+        }
+    }
+
     pub(crate) fn handle_key(
         &mut self,
         key: KeyEvent,
         can_review: bool,
         plan_content: Option<&str>,
     ) -> PlanViewAction {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let super_key = key.modifiers.contains(KeyModifiers::SUPER);
+
+        // Alt+C toggles inline comment capture mode anywhere inside PlanView.
+        if matches!(key.code, KeyCode::Char('c' | 'C')) && alt && !ctrl && !super_key {
+            self.toggle_comment_mode();
+            return PlanViewAction::Consumed;
+        }
+
+        // Ctrl+A approves in-place immediately even if the user typed a note or comments.
+        if matches!(key.code, KeyCode::Char('a' | 'A')) && ctrl && !alt && !super_key && can_review
+        {
+            return self.approve_action(false);
+        }
+
+        // Ctrl+R requests changes immediately with comments / composer text.
+        if matches!(key.code, KeyCode::Char('r' | 'R')) && ctrl && !alt && !super_key && can_review
+        {
+            return self.try_request_changes();
+        }
+
+        match self.focus {
+            PlanViewFocus::Actions => self.handle_actions_key(key, can_review, plan_content),
+            PlanViewFocus::Feedback => self.handle_feedback_key(key, can_review),
+        }
+    }
+
+    fn handle_actions_key(
+        &mut self,
+        key: KeyEvent,
+        can_review: bool,
+        plan_content: Option<&str>,
+    ) -> PlanViewAction {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let super_key = key.modifiers.contains(KeyModifiers::SUPER);
+        let unmodified = !ctrl && !alt && !super_key;
+
+        match key.code {
+            KeyCode::Esc => {
+                if self.child_state.clear_text_selection()
+                    || self.child_state.clear_input_selection()
+                {
+                    PlanViewAction::Consumed
+                } else {
+                    PlanViewAction::Close
+                }
+            }
+            KeyCode::Char('c' | 'C') if ctrl && !alt && !super_key => PlanViewAction::Close,
+            KeyCode::Left if unmodified && !shift => {
+                if can_review {
+                    self.selected_action = self.selected_action.prev();
+                }
+                PlanViewAction::Consumed
+            }
+            KeyCode::BackTab if unmodified => {
+                if can_review {
+                    self.selected_action = self.selected_action.prev();
+                }
+                PlanViewAction::Consumed
+            }
+            KeyCode::Right | KeyCode::Tab if unmodified && !shift => {
+                if can_review {
+                    self.selected_action = self.selected_action.next();
+                }
+                PlanViewAction::Consumed
+            }
+            KeyCode::Char('[') if unmodified => PlanViewAction::StepPlan(-1),
+            KeyCode::Char(']') if unmodified => PlanViewAction::StepPlan(1),
+            KeyCode::Up if unmodified && !shift => {
+                self.scroll_up(2);
+                PlanViewAction::Consumed
+            }
+            KeyCode::Down if unmodified && !shift => {
+                self.scroll_down(2);
+                PlanViewAction::Consumed
+            }
+            KeyCode::Char('k') if unmodified => {
+                self.scroll_up(2);
+                PlanViewAction::Consumed
+            }
+            KeyCode::Char('j') if unmodified => {
+                self.scroll_down(2);
+                PlanViewAction::Consumed
+            }
+            KeyCode::PageUp => {
+                self.scroll_up(10);
+                PlanViewAction::Consumed
+            }
+            KeyCode::PageDown => {
+                self.scroll_down(10);
+                PlanViewAction::Consumed
+            }
+            KeyCode::Enter if unmodified && !shift => {
+                if !can_review {
+                    return PlanViewAction::Consumed;
+                }
+                match self.selected_action {
+                    PlanReviewAction::ApproveHandoff => self.approve_action(true),
+                    PlanReviewAction::ApproveInPlace => self.approve_action(false),
+                    PlanReviewAction::Revise => {
+                        if self.has_draft_feedback() {
+                            self.try_request_changes()
+                        } else {
+                            self.focus_feedback();
+                            PlanViewAction::Consumed
+                        }
+                    }
+                    PlanReviewAction::Abandon => {
+                        PlanViewAction::Abandon(self.selected_plan_id.clone())
+                    }
+                }
+            }
+            KeyCode::Char('m') if unmodified && can_review => {
+                self.handoff_mode = self.handoff_mode.toggle();
+                PlanViewAction::Consumed
+            }
+            KeyCode::Char('h') if unmodified && can_review => self.approve_action(true),
+            KeyCode::Char('a') if unmodified && can_review => self.approve_action(false),
+            KeyCode::Char('r') if unmodified && can_review => {
+                self.focus_feedback();
+                PlanViewAction::Consumed
+            }
+            KeyCode::Char('q') if unmodified && can_review => {
+                PlanViewAction::Abandon(self.selected_plan_id.clone())
+            }
+            KeyCode::Char('y') if unmodified => plan_content
+                .map(|text| PlanViewAction::CopyText(text.to_owned()))
+                .unwrap_or(PlanViewAction::Consumed),
+            _ => PlanViewAction::Consumed,
+        }
+    }
+
+    fn handle_feedback_key(&mut self, key: KeyEvent, can_review: bool) -> PlanViewAction {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
@@ -346,39 +561,19 @@ impl PlanViewOverlay {
             .is_none_or(|t| t.is_empty());
         let has_pending_quote = self.child_state.pending_comment_quote().is_some();
 
-        // Alt+C toggles inline comment capture mode anywhere inside PlanView.
-        if matches!(key.code, KeyCode::Char('c' | 'C')) && alt && !ctrl && !super_key {
-            self.toggle_comment_mode();
-            return PlanViewAction::Consumed;
-        }
-
-        // Ctrl+A approves immediately even if the user typed a note or comments.
-        if matches!(key.code, KeyCode::Char('a' | 'A')) && ctrl && !alt && !super_key && can_review
-        {
-            let note = self.take_combined_feedback();
-            return PlanViewAction::Approve {
-                plan_id: self.selected_plan_id.clone(),
-                note,
-            };
-        }
-
-        // Ctrl+R requests changes immediately with comments / composer text.
-        if matches!(key.code, KeyCode::Char('r' | 'R')) && ctrl && !alt && !super_key && can_review
-        {
-            return self.try_request_changes();
-        }
-
         match key.code {
             KeyCode::Esc => {
                 if self.child_state.clear_text_selection()
                     || self.child_state.clear_input_selection()
                 {
                     PlanViewAction::Consumed
-                } else if has_pending_quote {
-                    self.child_state.escape_comment_mode();
-                    PlanViewAction::Consumed
                 } else {
-                    PlanViewAction::Close
+                    if has_pending_quote {
+                        self.child_state.escape_comment_mode();
+                    }
+                    self.focus = PlanViewFocus::Actions;
+                    self.hint = None;
+                    PlanViewAction::Consumed
                 }
             }
             KeyCode::Char('c' | 'C') if (ctrl || super_key) && !alt => {
@@ -390,7 +585,12 @@ impl PlanViewOverlay {
                     self.child_state.clear_input();
                     PlanViewAction::Consumed
                 } else {
-                    PlanViewAction::Close
+                    if has_pending_quote {
+                        self.child_state.escape_comment_mode();
+                    }
+                    self.focus = PlanViewFocus::Actions;
+                    self.hint = None;
+                    PlanViewAction::Consumed
                 }
             }
             KeyCode::Char('x' | 'X') if (ctrl || super_key) && !alt => {
@@ -408,9 +608,10 @@ impl PlanViewOverlay {
                 if has_pending_quote {
                     if self.child_state.pin_pending_comment() {
                         self.hint = None;
+                        self.focus = PlanViewFocus::Actions;
                     }
                     PlanViewAction::Consumed
-                } else if can_review && self.has_draft_feedback() {
+                } else if can_review {
                     self.try_request_changes()
                 } else {
                     PlanViewAction::Consumed
@@ -420,84 +621,6 @@ impl PlanViewOverlay {
                 if self.child_state.restore_last_comment() {
                     self.hint = None;
                 }
-                PlanViewAction::Consumed
-            }
-            // Quick review & navigation keys when composer is empty and no quote is pending
-            KeyCode::Char('a')
-                if input_empty
-                    && !has_pending_quote
-                    && !ctrl
-                    && !alt
-                    && !super_key
-                    && can_review =>
-            {
-                let note = self.take_combined_feedback();
-                PlanViewAction::Approve {
-                    plan_id: self.selected_plan_id.clone(),
-                    note,
-                }
-            }
-            KeyCode::Char('r')
-                if input_empty
-                    && !has_pending_quote
-                    && !ctrl
-                    && !alt
-                    && !super_key
-                    && can_review =>
-            {
-                self.try_request_changes()
-            }
-            KeyCode::Char('q')
-                if input_empty
-                    && !has_pending_quote
-                    && !ctrl
-                    && !alt
-                    && !super_key
-                    && can_review =>
-            {
-                PlanViewAction::Abandon(self.selected_plan_id.clone())
-            }
-            KeyCode::Char('y')
-                if input_empty && !has_pending_quote && !ctrl && !alt && !super_key =>
-            {
-                plan_content
-                    .map(|text| PlanViewAction::CopyText(text.to_owned()))
-                    .unwrap_or(PlanViewAction::Consumed)
-            }
-            KeyCode::Char('[')
-                if input_empty && !has_pending_quote && !ctrl && !alt && !super_key =>
-            {
-                PlanViewAction::StepPlan(-1)
-            }
-            KeyCode::Char(']')
-                if input_empty && !has_pending_quote && !ctrl && !alt && !super_key =>
-            {
-                PlanViewAction::StepPlan(1)
-            }
-            KeyCode::Left if input_empty && !shift && !ctrl && !alt && !super_key => {
-                PlanViewAction::StepPlan(-1)
-            }
-            KeyCode::Right if input_empty && !shift && !ctrl && !alt && !super_key => {
-                PlanViewAction::StepPlan(1)
-            }
-            KeyCode::Up if input_empty && !shift && !ctrl && !alt && !super_key => {
-                self.scroll_up(2);
-                PlanViewAction::Consumed
-            }
-            KeyCode::Down if input_empty && !shift && !ctrl && !alt && !super_key => {
-                self.scroll_down(2);
-                PlanViewAction::Consumed
-            }
-            KeyCode::Char('k')
-                if input_empty && !has_pending_quote && !ctrl && !alt && !super_key =>
-            {
-                self.scroll_up(2);
-                PlanViewAction::Consumed
-            }
-            KeyCode::Char('j')
-                if input_empty && !has_pending_quote && !ctrl && !alt && !super_key =>
-            {
-                self.scroll_down(2);
                 PlanViewAction::Consumed
             }
             KeyCode::PageUp => {
@@ -523,32 +646,13 @@ impl PlanViewOverlay {
                 feedback,
             }
         } else {
+            self.focus = PlanViewFocus::Feedback;
             self.set_hint(
-                "Drag-select text in the plan to comment, or type feedback below and press Enter.",
+                "Type revision feedback below and press Enter (or drag-select text to comment).",
             );
             PlanViewAction::Consumed
         }
     }
-}
-
-fn fresh_plan_child_state(parent: &TuiState, plan: &PlanDocument) -> TuiState {
-    let mut child = TuiState::new(
-        parent.workspace_root().to_path_buf(),
-        parent.model_display_label(),
-        parent.keymap().clone(),
-        parent.theme().clone(),
-    )
-    .with_successful_command_output(parent.show_successful_command_output())
-    .with_copy_button_position(parent.copy_button_position())
-    .with_brand_mark(parent.brand_mark())
-    .with_animations(parent.animations_enabled())
-    .with_max_reading_width(parent.max_reading_width());
-    child.push_timeline_item(TimelineItem::Assistant {
-        text: plan.content.clone(),
-    });
-    // Start reading from the top of the plan document rather than the bottom.
-    child.scroll_timeline_up_by(usize::MAX / 2);
-    child
 }
 
 pub(crate) fn plan_status_glyph(status: PlanDocumentStatus) -> &'static str {
