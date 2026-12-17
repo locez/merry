@@ -290,4 +290,59 @@ struct EventDecodingTests {
             #expect(roundTripped == .agentRunStateChanged(state: state))
         }
     }
+
+    @Test func planSummaryWorkspacePathAndReviewDecisionHandoffCodable() throws {
+        let decoder = JSONDecoder()
+        let encoder = JSONEncoder()
+
+        let workspaceSummaryJSON = """
+        {
+          "id": "plan-1",
+          "title": "Auth Refactor",
+          "file_name": "20261217-120000-auth.md",
+          "workspace_path": ".merry/plans/20261217-120000-auth.md",
+          "status": "awaiting_approval",
+          "revision": 2,
+          "created_at_ms": 1000,
+          "updated_at_ms": 2000
+        }
+        """
+        let wsSummary = try decoder.decode(PlanDocumentSummary.self, from: Data(workspaceSummaryJSON.utf8))
+        #expect(wsSummary.workspacePath == ".merry/plans/20261217-120000-auth.md")
+        let wsEncoded = String(decoding: try encoder.encode(wsSummary), as: UTF8.self)
+        #expect(wsEncoded.contains(#""workspace_path":".merry\/plans\/20261217-120000-auth.md""#) || wsEncoded.contains(#""workspace_path":".merry/plans/20261217-120000-auth.md""#))
+
+        let legacySummaryJSON = """
+        {
+          "id": "plan-0",
+          "title": "Legacy Plan",
+          "file_name": "001-legacy.md",
+          "status": "draft",
+          "revision": 1,
+          "created_at_ms": 100,
+          "updated_at_ms": 100
+        }
+        """
+        let legacySummary = try decoder.decode(PlanDocumentSummary.self, from: Data(legacySummaryJSON.utf8))
+        #expect(legacySummary.workspacePath == nil)
+        let legacyEncoded = String(decoding: try encoder.encode(legacySummary), as: UTF8.self)
+        #expect(!legacyEncoded.contains("workspace_path"))
+
+        let legacyApproved = try decoder.decode(
+            PlanReviewDecision.self,
+            from: Data(#"{"type":"approved","note":"lgtm"}"#.utf8)
+        )
+        #expect(legacyApproved == .approved(note: "lgtm", handoff: false))
+        let legacyApprovedEncoded = String(decoding: try encoder.encode(legacyApproved), as: UTF8.self)
+        #expect(!legacyApprovedEncoded.contains("handoff"))
+
+        let handoffApproved = try decoder.decode(
+            PlanReviewDecision.self,
+            from: Data(#"{"type":"approved","note":"ship","handoff":true}"#.utf8)
+        )
+        #expect(handoffApproved == .approved(note: "ship", handoff: true))
+        let handoffEncoded = try encoder.encode(handoffApproved)
+        #expect(String(decoding: handoffEncoded, as: UTF8.self).contains(#""handoff":true"#))
+        #expect(try decoder.decode(PlanReviewDecision.self, from: handoffEncoded) == handoffApproved)
+    }
 }

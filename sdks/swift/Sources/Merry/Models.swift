@@ -269,15 +269,37 @@ public struct PlanDocumentSummary: Sendable, Equatable, Hashable, Codable {
     public let id: String
     public let title: String
     public let fileName: String
+    public let workspacePath: String?
     public let status: PlanDocumentStatus
     public let revision: UInt32
     public let createdAtMs: UInt64
     public let updatedAtMs: UInt64
 
+    public init(
+        id: String,
+        title: String,
+        fileName: String,
+        workspacePath: String? = nil,
+        status: PlanDocumentStatus,
+        revision: UInt32,
+        createdAtMs: UInt64,
+        updatedAtMs: UInt64
+    ) {
+        self.id = id
+        self.title = title
+        self.fileName = fileName
+        self.workspacePath = workspacePath
+        self.status = status
+        self.revision = revision
+        self.createdAtMs = createdAtMs
+        self.updatedAtMs = updatedAtMs
+    }
+
     private enum CodingKeys: String, CodingKey {
         case id
         case title
         case fileName = "file_name"
+        case workspacePath = "workspace_path"
         case status
         case revision
         case createdAtMs = "created_at_ms"
@@ -293,13 +315,14 @@ public struct PlanDocument: Sendable, Equatable, Hashable, Codable {
 
 /// User decision submitted from a Plan review boundary.
 public enum PlanReviewDecision: Sendable, Equatable, Hashable, Codable {
-    case approved(note: String?)
+    case approved(note: String?, handoff: Bool = false)
     case changesRequested(feedback: String)
     case abandoned
 
     private enum CodingKeys: String, CodingKey {
         case type
         case note
+        case handoff
         case feedback
     }
 
@@ -308,7 +331,10 @@ public enum PlanReviewDecision: Sendable, Equatable, Hashable, Codable {
         let type = try container.decode(String.self, forKey: .type)
         switch type {
         case "approved":
-            self = .approved(note: try container.decodeIfPresent(String.self, forKey: .note))
+            self = .approved(
+                note: try container.decodeIfPresent(String.self, forKey: .note),
+                handoff: try container.decodeIfPresent(Bool.self, forKey: .handoff) ?? false
+            )
         case "changes_requested":
             self = .changesRequested(feedback: try container.decode(String.self, forKey: .feedback))
         case "abandoned":
@@ -325,9 +351,12 @@ public enum PlanReviewDecision: Sendable, Equatable, Hashable, Codable {
     public func encode(to encoder: any Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         switch self {
-        case let .approved(note):
+        case let .approved(note, handoff):
             try container.encode("approved", forKey: .type)
             try container.encodeIfPresent(note, forKey: .note)
+            if handoff {
+                try container.encode(true, forKey: .handoff)
+            }
         case let .changesRequested(feedback):
             try container.encode("changes_requested", forKey: .type)
             try container.encode(feedback, forKey: .feedback)
