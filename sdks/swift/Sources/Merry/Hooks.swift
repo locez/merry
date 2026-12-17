@@ -79,6 +79,21 @@ public struct BeforeModelStepContext: Sendable, Equatable, Hashable, Codable {
         case sessionUsage = "session_usage"
         case generationConfig = "generation_config"
     }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.sessionID = try container.decode(String.self, forKey: .sessionID)
+        self.modelTurn = try container.decode(Int.self, forKey: .modelTurn)
+        // Rust uses `usize::MAX` when a session turn budget has no finite turn cap,
+        // which exceeds signed `Int.max` on 64-bit Apple platforms.
+        let rawMaxTurns = try container.decode(UInt64.self, forKey: .maxModelTurns)
+        self.maxModelTurns = Int(clamping: rawMaxTurns)
+        self.sessionUsage = try container.decodeIfPresent(SessionUsage.self, forKey: .sessionUsage)
+        self.generationConfig = try container.decode(
+            GenerationConfig.self,
+            forKey: .generationConfig
+        )
+    }
 }
 
 /// Decision returned by a `before_model_step` hook.
@@ -111,6 +126,18 @@ public struct AfterModelStepContext: Sendable, Equatable, Hashable, Codable {
         case pendingToolNames = "pending_tool_names"
         case isFinalTurn = "is_final_turn"
         case sessionUsage = "session_usage"
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.sessionID = try container.decode(String.self, forKey: .sessionID)
+        self.modelTurn = try container.decode(Int.self, forKey: .modelTurn)
+        let rawMaxTurns = try container.decode(UInt64.self, forKey: .maxModelTurns)
+        self.maxModelTurns = Int(clamping: rawMaxTurns)
+        self.assistantText = try container.decodeIfPresent(String.self, forKey: .assistantText)
+        self.pendingToolNames = try container.decode([String].self, forKey: .pendingToolNames)
+        self.isFinalTurn = try container.decode(Bool.self, forKey: .isFinalTurn)
+        self.sessionUsage = try container.decodeIfPresent(SessionUsage.self, forKey: .sessionUsage)
     }
 }
 

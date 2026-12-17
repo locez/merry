@@ -88,6 +88,28 @@ private final class OutputWaiter: Sendable {
     }
 }
 
+private actor AsyncSignal {
+    private var signaled = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func signal() {
+        guard !signaled else { return }
+        signaled = true
+        let pending = waiters
+        waiters.removeAll()
+        for waiter in pending {
+            waiter.resume()
+        }
+    }
+
+    func wait() async {
+        if signaled { return }
+        await withCheckedContinuation { continuation in
+            waiters.append(continuation)
+        }
+    }
+}
+
 @Suite("Rust FFI Runtime & TUI Integration")
 struct RuntimeIntegrationTests {
     @Test func versionReturnsNonEmptySemver() {
@@ -164,6 +186,8 @@ struct RuntimeIntegrationTests {
     }
 
     @Test func startSessionReturnsUnifiedAgentRunWithQueueAndClose() async throws {
+        let hookEntered = AsyncSignal()
+        let hookRelease = AsyncSignal()
         try await Agent.withSession(
             sessionID: "swift-unified-session-run",
             provider: .openAICompatible(
@@ -171,9 +195,26 @@ struct RuntimeIntegrationTests {
                 model: "gpt-4.1-mini",
                 baseURL: "http://127.0.0.1:1/v1",
                 protocol: .chatCompletions
+            ),
+            hooks: Hooks(
+                beforeModelStep: { _ in
+                    await hookEntered.signal()
+                    await hookRelease.wait()
+                    return .stopTurn(reason: "queue check done", finalOutput: nil)
+                }
             )
         ) { agent in
             let session: AgentRun = try agent.startSession()
+            let eventStream = session.events
+            let eventPump = Task {
+                defer { Task { await hookEntered.signal() } }
+                for try await _ in eventStream {}
+            }
+            defer {
+                Task { await hookRelease.signal() }
+                eventPump.cancel()
+            }
+
             do {
                 _ = try await session.result()
                 Issue.record("Expected session.result() to fail fast")
@@ -188,14 +229,27 @@ struct RuntimeIntegrationTests {
                 #expect(info.code == "runtime.session_run_unsupported_operation")
                 #expect(info.domain == .runtime)
             }
-            try await session.setPaused(true)
+
+            // Hold an active turn open at the beforeModelStep hook boundary so queued follow-up
+            // inputs remain pending while exercising pause/snapshot/remove semantics.
+            try await session.send("active turn")
+            await hookEntered.wait()
+
             let item = try await session.queue("queued message")
             #expect(item.text == "queued message")
+            try await session.setPaused(true)
             let snapshot = try await session.queueSnapshot()
             #expect(snapshot.paused)
             #expect(snapshot.items.count == 1)
+            #expect(snapshot.items.first?.text == "queued message")
             try await session.removeInput(id: item.id)
+            let afterRemove = try await session.queueSnapshot()
+            #expect(!afterRemove.paused)
+            #expect(afterRemove.items.isEmpty)
+
+            await hookRelease.signal()
             try await session.close()
+            _ = try? await eventPump.value
         }
     }
 
