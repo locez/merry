@@ -790,7 +790,7 @@ impl PlanSessionState {
                     "\nNote: this workspace is currently read-only (untrusted). The user must trust the workspace before saving files under `.merry/plans/`; until then, explore read-only and present your plan directly in chat."
                 };
                 let followup_hint = if self.can_model_approve_plan() {
-                    "\nIf the user has clearly approved the plan in text, call `exit_plan_mode` with `action: \"approve\"` (implement in place) or `action: \"approve_and_handoff\"` (clean-context session handoff via Merry's active permission policy) without editing the plan; if they asked to drop planning, call `exit_plan_mode` with `action: \"abandon\"`; if they asked a question, answer directly."
+                    "\nIf the user has clearly approved the plan in text, finalize without editing the plan: default to `exit_plan_mode` with `action: \"approve\"` (implement in place) for small/focused edits, verification/smoke tasks, or when context is still light; use `action: \"approve_and_handoff\"` only when the user asked to hand off/orchestrate or when heavy planning context precedes substantial multi-file work (`handoff_mode: \"orchestrate\"` default for multi-file coding, `\"direct\"` for a focused/lightweight handoff); if they asked to drop planning, call `exit_plan_mode` with `action: \"abandon\"`; if they asked a question, answer directly."
                 } else if self.can_model_abandon_plan() {
                     "\nIf the user asked to drop or skip planning, call `exit_plan_mode` with `action: \"abandon\"`."
                 } else {
@@ -825,7 +825,7 @@ impl PlanSessionState {
                 Some(format!(
                     "<plan_mode>\nPlan Mode is active. `apply_patch` is allowed only for workspace-relative Markdown docs under `.merry/plans/<YYYYMMDD-HHMMSS>-<slug>.md`; source, test, config, and instruction edits are blocked until the user approves your plan. Normal sandbox and permission rules apply to `run_process` — do not mutate workspace source files via shell during planning.\n\
                      {plan_status}\n\
-                     Explore with `read_file` and `run_process`, draft a clear Markdown plan (Context, Recommended Approach, Key Files, Verification) with `apply_patch`, and finish your planning turn by calling `exit_plan_mode` (optionally passing `file_path`) or asking clarifying questions.{followup_hint}{readonly_hint}\n\
+                     Explore with `read_file` and `run_process`, then draft a concise, self-contained Markdown plan with `apply_patch` covering: Plan File (its exact `.merry/plans/...` path), Context, Recommended Approach (naming existing functions/utilities to reuse with paths), Handoff Artifacts & Key Files (exact workspace-relative paths of any docs, scripts, or target files — never vague references), and Verification. Finish your planning turn by calling `exit_plan_mode` (optionally passing `file_path`) or asking clarifying questions.{followup_hint}{readonly_hint}\n\
                      </plan_mode>"
                 ))
             }

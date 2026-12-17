@@ -83,10 +83,10 @@ impl CodingWorkflowCommand {
 /// Shared 3-step Tech Lead / Orchestrator launch template for `/orchestrate` and `/handoff`.
 #[must_use]
 pub fn orchestrate_launch_instructions() -> &'static str {
-    "Operate as Tech Lead / Orchestrator (overriding default \"edit directly first\" restraint for substantive work; keep tiny glue/tail fixes inline with `apply_patch`):\n\
+    "Operate as Tech Lead / Orchestrator for substantive implementation work (overriding default \"edit directly first\" restraint; for read-only/verification tasks, tiny single-file/glue edits, or when `spawn_subagents` is unavailable, execute directly without spawning `coder`/`review`):\n\
 1. **Ground & Slice**: run bounded read-only recon if verified `path:line` & `AGENTS.md` anchors are missing; follow merge-first slicing (default 1 cohesive vertical `coder` slice, normally <= 3).\n\
 2. **Brief Compile -> `coder`**: compile each `spawn_subagents(role: \"coder\")` task with (a) objective + verified `path:line` anchors (`context_files`), (b) `write_scope`, non-goals, and internal signatures/helpers to update directly instead of wrapping, (c) 2-4 task-specific anti-slop guardrails, (d) exact verification commands and stop uncommitted.\n\
-3. **Paired Parallel Review**: after each `coder_i` settles, trigger 1:1 paired `review_i` (async blind review) in parallel with read-only architectural audit (no `cargo` builds during audit), join, merge findings, and converge within the 2-round rework cap before delivering."
+3. **Paired Parallel Review**: after each `coder_i` settles, trigger 1:1 paired `review_i` (async blind review) in parallel with read-only architectural audit (no build/test runs during audit), join, merge findings, and converge within the 2-round rework cap before delivering."
 }
 
 fn build_code_review_prompt(scope: Option<&str>) -> String {

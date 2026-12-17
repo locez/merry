@@ -53,7 +53,7 @@ impl ExitPlanModeAction {
 #[merry_tools_macros::tool(
     crate = "crate",
     name = "exit_plan_mode",
-    description = "Submit your workspace Markdown plan for user review (`action: \"request_review\"`, default), or finalize Plan Mode: use `action: \"approve\"` after the user explicitly approves in text to unlock source edits in place, `action: \"approve_and_handoff\"` to switch to a clean-context session (evaluated through Merry's active permission policy — call `request_review` first unless the user already asked to hand off directly), or `action: \"abandon\"` if the user wants to cancel/skip planning."
+    description = "Submit your workspace Markdown plan for user review (`action: \"request_review\"`, default), or finalize Plan Mode: after the user approves in text, prefer `action: \"approve\"` (in-place) for small/focused edits, verification/smoke tasks, or light context; use `action: \"approve_and_handoff\"` only when the user asked to hand off/orchestrate or when heavy planning context precedes substantial multi-file implementation (call `request_review` first unless the user already asked to hand off directly); use `action: \"abandon\"` if the user wants to cancel/skip planning."
 )]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -61,7 +61,7 @@ pub(crate) struct ExitPlanModeInput {
     /// Lifecycle action: `request_review` (default), `approve`, `approve_and_handoff`, or `abandon`.
     #[serde(default)]
     #[schemars(
-        description = "Lifecycle action. Defaults to `request_review` (present plan and pause for user review). Use `approve` to exit Plan Mode in place once the user has explicitly approved in text. Use `approve_and_handoff` to switch to a clean-context session (evaluated through Merry's active permission policy: automatic under `always_approve` or `auto` when aligned with user direction, or confirmed via `ask`). Use `abandon` if the user asks to cancel/skip planning."
+        description = "Lifecycle action. Defaults to `request_review` (present plan and pause for user review). Use `approve` (preferred default once the user approves in text) to implement in place for small/focused/verification tasks or when context is still light. Use `approve_and_handoff` only when the user asks to hand off/orchestrate or when heavy planning context precedes substantial multi-file work (evaluated via Merry's active permission policy). Use `abandon` if the user asks to cancel/skip planning."
     )]
     pub(crate) action: ExitPlanModeAction,
     /// Optional workspace-relative path to the Markdown plan file under `.merry/plans/`.
@@ -79,13 +79,13 @@ pub(crate) struct ExitPlanModeInput {
     /// Target launch mode when `action` is `approve_and_handoff` (`orchestrate` default, or `direct`).
     #[serde(default)]
     #[schemars(
-        description = "Target launch mode for the new session when `action` is `approve_and_handoff`: `orchestrate` (default, Tech Lead mode) or `direct`."
+        description = "Target launch mode for the new session when `action` is `approve_and_handoff`: `orchestrate` (default, Tech Lead mode for substantial multi-file/multi-slice coding) or `direct` (single focused task, lightweight check, or narrow edit)."
     )]
     pub(crate) handoff_mode: Option<crate::SessionHandoffMode>,
-    /// Optional brief rationale shown to permission review during `approve_and_handoff`.
+    /// Brief rationale shown to permission review during `approve_and_handoff`.
     #[serde(default)]
     #[schemars(
-        description = "Optional brief rationale explaining why handing off now (shown to permission review when `action` is `approve_and_handoff`)."
+        description = "Brief rationale shown to permission review when `action` is `approve_and_handoff`. Always provide this when requesting handoff to explain why a fresh session and the chosen `handoff_mode` are warranted now (ignored for other actions)."
     )]
     pub(crate) reason: Option<String>,
 }
@@ -95,7 +95,7 @@ pub(crate) struct ExitPlanModeInput {
 #[merry_tools_macros::tool(
     crate = "crate",
     name = "handoff_session",
-    description = "Outside Plan Mode, distill the current session into `.merry/handoffs/<YYYYMMDD-HHMMSS>-<slug>.md` and hand off to a fresh clean-context session (evaluated through Merry's active permission policy). Use when the user asks to hand off / switch to an orchestrated execution session, or when wrapping up a long exploration/phase cleanly into a fresh session. While Plan Mode is active, use `exit_plan_mode` with `action: \"approve_and_handoff\"` instead."
+    description = "Outside Plan Mode, distill the current session into `.merry/handoffs/<YYYYMMDD-HHMMSS>-<slug>.md` and hand off to a fresh clean-context session (evaluated through Merry's active permission policy). Use only when the user asks to hand off / switch sessions, or when wrapping up a heavy exploration/phase before substantial multi-file work — do not request handoff for short or trivial tasks. While Plan Mode is active, use `exit_plan_mode` (`approve` in-place, or `approve_and_handoff` when a fresh session is warranted) instead."
 )]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -109,13 +109,13 @@ pub(crate) struct HandoffSessionInput {
     /// Target launch mode for the fresh session (`orchestrate` default, or `direct`).
     #[serde(default)]
     #[schemars(
-        description = "Target launch mode for the new session: `orchestrate` (default, Tech Lead mode) or `direct`."
+        description = "Target launch mode for the new session: `orchestrate` (default, Tech Lead mode for substantial multi-file/multi-slice coding) or `direct` (single focused task, lightweight check, or narrow edit)."
     )]
     pub(crate) launch_mode: Option<crate::SessionHandoffMode>,
-    /// Optional brief rationale shown to permission review.
+    /// Brief rationale shown to permission review.
     #[serde(default)]
     #[schemars(
-        description = "Optional brief rationale explaining why handing off to a fresh session now (evaluated by Merry's active permission policy)."
+        description = "Brief rationale shown to permission review. Always provide this to explain why handing off to a fresh session and the chosen `launch_mode` are warranted now."
     )]
     pub(crate) reason: Option<String>,
 }

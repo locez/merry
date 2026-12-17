@@ -47,6 +47,7 @@ include YAML frontmatter — frontmatter is added automatically).
 Use exactly these sections in order:
 # Handoff: <Concise Title>
 ## Objective & Non-Goals
+## Handoff Artifacts & Files
 ## Settled Decisions (Why)
 ## Verified Anchors (`path:line`)
 ## Current State & Already Completed
@@ -55,8 +56,14 @@ Use exactly these sections in order:
 ## Suggested Slices (Merge-First)
 
 Rules:
-- Preserve exact verified file paths, line numbers, symbol names, commands, error messages, \
-and constraints observed in the session. Do not invent paths or claim unverified checks passed.
+- Under `## Handoff Artifacts & Files`, explicitly list: (1) `Plan file`: exact path from \
+`Active/Latest Plan File` in the digest (or `None`); (2) every real file created, modified, \
+or produced for the next session (source files, docs, scripts, worktrees/branches) with its \
+exact workspace-relative path and current status/purpose (or `None`). Never use vague \
+references like \"the existing template\" or \"earlier files\".
+- Preserve exact verified file paths, line numbers, symbol names (including existing helpers \
+to reuse), commands, error messages, and constraints observed in the session. Do not invent \
+paths or claim unverified checks passed.
 - Keep prose tight, high-signal, and actionable; omit chatter and redundant tool output.
 - If a user handoff focus is supplied, prioritize and scope the handoff around that focus.";
 

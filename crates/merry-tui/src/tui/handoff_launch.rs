@@ -30,10 +30,23 @@ pub(crate) fn build_handoff_user_message(spec: &HandoffLaunchSpec, live_content:
 The previous session handed off this task so you can execute from a clean context.\n"
     );
     if spec.source_is_workspace_file {
-        message.push_str(&format!(
-            "Disk file `{source_file}` is the single source of truth (re-read if modified externally).\n"
-        ));
+        if source_file.starts_with(".merry/plans/") {
+            message.push_str(&format!(
+                "Approved plan file `{source_file}` is handed off directly as the single source of truth (no separate file under `.merry/handoffs/` was created; re-read `{source_file}` if modified externally).\n"
+            ));
+        } else if source_file.starts_with(".merry/handoffs/") {
+            message.push_str(&format!(
+                "Distilled handoff file `{source_file}` is the single source of truth (re-read if modified externally).\n"
+            ));
+        } else {
+            message.push_str(&format!(
+                "Disk file `{source_file}` is the single source of truth (re-read if modified externally).\n"
+            ));
+        }
     }
+    message.push_str(
+        "The full primary document is inlined below; read only paths explicitly referenced in it and do not scan unrelated historical files under `.merry/plans/` or `.merry/handoffs/` unless the user asks.\n",
+    );
     message.push_str("\n<handoff_document>\n");
     message.push_str(doc_body);
     message.push_str("\n</handoff_document>");
@@ -330,21 +343,42 @@ mod tests {
     }
 
     #[test]
-    fn legacy_non_workspace_plan_omits_workspace_disk_file_claim() {
+    fn handoff_message_distinguishes_plan_distilled_other_workspace_and_legacy_sources() {
         let legacy_spec = sample_spec("20261217-legacy-plan.md", false);
         let legacy_msg = build_handoff_user_message(&legacy_spec, "# Legacy Plan");
         assert!(
-            !legacy_msg.contains("is the single source of truth"),
+            !legacy_msg.contains("is the single source of truth")
+                && !legacy_msg.contains("handed off directly as the single source of truth"),
             "legacy session-store-only plan must not claim a workspace disk file:\n{legacy_msg}"
         );
-
-        let ws_spec = sample_spec(".merry/plans/20261217-ws-plan.md", true);
-        let ws_msg = build_handoff_user_message(&ws_spec, "# Workspace Plan");
         assert!(
-            ws_msg.contains(
-                "Disk file `.merry/plans/20261217-ws-plan.md` is the single source of truth"
+            legacy_msg.contains("do not scan unrelated historical files"),
+            "{legacy_msg}"
+        );
+
+        let plan_spec = sample_spec(".merry/plans/20261217-ws-plan.md", true);
+        let plan_msg = build_handoff_user_message(&plan_spec, "# Workspace Plan");
+        assert!(
+            plan_msg.contains(
+                "Approved plan file `.merry/plans/20261217-ws-plan.md` is handed off directly as the single source of truth"
+            ) && plan_msg.contains("no separate file under `.merry/handoffs/` was created"),
+            "{plan_msg}"
+        );
+
+        let distilled_spec = sample_spec(".merry/handoffs/20261217-distilled.md", true);
+        let distilled_msg = build_handoff_user_message(&distilled_spec, "# Handoff: Auth");
+        assert!(
+            distilled_msg.contains(
+                "Distilled handoff file `.merry/handoffs/20261217-distilled.md` is the single source of truth"
             ),
-            "{ws_msg}"
+            "{distilled_msg}"
+        );
+
+        let other_spec = sample_spec("docs/design.md", true);
+        let other_msg = build_handoff_user_message(&other_spec, "# Design");
+        assert!(
+            other_msg.contains("Disk file `docs/design.md` is the single source of truth"),
+            "{other_msg}"
         );
     }
 }
