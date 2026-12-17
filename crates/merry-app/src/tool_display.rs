@@ -14,10 +14,11 @@ pub fn format_tool_call_detail(name: &str, arguments: &Map<String, Value>) -> Op
     match name {
         "apply_patch" => format_apply_patch_call_detail(arguments),
         "run_process" => format_process_call_detail(arguments),
-        "enter_plan_mode" => Some("enter read-only mode".to_owned()),
+        "enter_plan_mode" => Some("enter Plan Mode".to_owned()),
         "write_plan" => format_write_plan_call_detail(arguments),
         "read_plan" => format_read_plan_call_detail(arguments),
         "exit_plan_mode" => format_exit_plan_call_detail(arguments),
+        "handoff_session" => format_handoff_session_call_detail(arguments),
         "update_todos" => format_update_todos_call_detail(arguments),
         merry::mcp::MCP_CALL_TOOL => format_mcp_call_detail(arguments),
         merry::mcp::MCP_SEARCH_TOOL => format_mcp_search_detail(arguments),
@@ -133,14 +134,43 @@ fn format_read_plan_call_detail(arguments: &Map<String, Value>) -> Option<String
 }
 
 fn format_exit_plan_call_detail(arguments: &Map<String, Value>) -> Option<String> {
-    match arguments
-        .get("plan_id")
+    let action = arguments
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("request_review");
+    let target = arguments
+        .get("file_path")
+        .or_else(|| arguments.get("plan_id"))
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|id| !id.is_empty())
-    {
-        Some(plan_id) => Some(format!("submit {} for review", compact_inline(plan_id, 40))),
-        None => Some("submit for review".to_owned()),
+        .filter(|id| !id.is_empty());
+    let detail = match (action, target) {
+        ("approve", Some(target)) => format!("approve {}", compact_inline(target, 40)),
+        ("approve", None) => "approve plan".to_owned(),
+        ("approve_and_handoff", Some(target)) => {
+            format!("request handoff ({})", compact_inline(target, 40))
+        }
+        ("approve_and_handoff", None) => "request session handoff".to_owned(),
+        ("abandon", _) => "exit Plan Mode".to_owned(),
+        (_, Some(target)) => format!("submit {} for review", compact_inline(target, 40)),
+        (_, None) => "submit for review".to_owned(),
+    };
+    Some(detail)
+}
+
+fn format_handoff_session_call_detail(arguments: &Map<String, Value>) -> Option<String> {
+    let mode = arguments
+        .get("launch_mode")
+        .and_then(Value::as_str)
+        .unwrap_or("orchestrate");
+    let focus = arguments
+        .get("focus")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    match focus {
+        Some(focus) => Some(format!("distill ({mode}) · {}", compact_inline(focus, 40))),
+        None => Some(format!("distill ({mode})")),
     }
 }
 
@@ -402,5 +432,51 @@ mod tests {
             format!("printf '{}'  && echo done (src)", "x".repeat(150))
         );
         assert!(!detail.chars().any(char::is_control));
+    }
+
+    #[test]
+    fn plan_tool_call_details_reflect_planning_and_exit_actions() {
+        let empty = json!({});
+        assert_eq!(
+            format_tool_call_detail("enter_plan_mode", empty.as_object().unwrap()).as_deref(),
+            Some("enter Plan Mode")
+        );
+        assert_eq!(
+            format_tool_call_detail("exit_plan_mode", empty.as_object().unwrap()).as_deref(),
+            Some("submit for review")
+        );
+        let review_path = json!({ "file_path": ".merry/plans/a.md" });
+        assert_eq!(
+            format_tool_call_detail("exit_plan_mode", review_path.as_object().unwrap()).as_deref(),
+            Some("submit .merry/plans/a.md for review")
+        );
+        let approve = json!({ "action": "approve" });
+        assert_eq!(
+            format_tool_call_detail("exit_plan_mode", approve.as_object().unwrap()).as_deref(),
+            Some("approve plan")
+        );
+        let handoff = json!({
+            "action": "approve_and_handoff",
+            "file_path": ".merry/plans/a.md"
+        });
+        assert_eq!(
+            format_tool_call_detail("exit_plan_mode", handoff.as_object().unwrap()).as_deref(),
+            Some("request handoff (.merry/plans/a.md)")
+        );
+        let abandon = json!({ "action": "abandon" });
+        assert_eq!(
+            format_tool_call_detail("exit_plan_mode", abandon.as_object().unwrap()).as_deref(),
+            Some("exit Plan Mode")
+        );
+        let ho_default = json!({});
+        assert_eq!(
+            format_tool_call_detail("handoff_session", ho_default.as_object().unwrap()).as_deref(),
+            Some("distill (orchestrate)")
+        );
+        let ho_focus = json!({ "launch_mode": "direct", "focus": "cache layer" });
+        assert_eq!(
+            format_tool_call_detail("handoff_session", ho_focus.as_object().unwrap()).as_deref(),
+            Some("distill (direct) · cache layer")
+        );
     }
 }

@@ -12,7 +12,7 @@ pub use merry_runtime::{
     PermissionReviewResponse, PermissionReviewResponseError, PermissionReviewRisk,
     PermissionReviewRules, PermissionUserAuthorization, PermissionedAction, RequestedCapability,
     ReviewGuidanceDecision, ReviewGuidanceEntry, ReviewGuidanceId, SessionGrantId,
-    SessionPermissionGrant, SessionPermissionGrantKind, SessionReviewGuidance,
+    SessionHandoffMode, SessionPermissionGrant, SessionPermissionGrantKind, SessionReviewGuidance,
     WorkspaceAccessPolicy, WorkspaceReviewNotes, extract_product_private_paths,
     is_explicit_local_network_host, is_git_metadata_path, is_protected_host_path_for_persistence,
     is_protected_in_unrestricted_mode, normalize_network_domain, normalize_path_lexically,

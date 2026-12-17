@@ -97,6 +97,7 @@ pub(crate) struct ResolvedAgentSpec {
     pub(crate) permission_actor: PermissionActor,
     pub(crate) full_coding: bool,
     pub(crate) coordinator_plan_tools: bool,
+    pub(crate) session_handoff_supported: bool,
     pub(crate) allowed_tools: Option<Vec<ToolName>>,
     pub(crate) deny_trusted_external: bool,
     pub(crate) prompt_profile_override: Option<PromptProfile>,
@@ -275,6 +276,7 @@ impl ResolvedAgentSpec {
             permission_actor,
             full_coding: true,
             coordinator_plan_tools: false,
+            session_handoff_supported: false,
             deny_trusted_external: !child_workspace_writable || effective_write_scope.is_empty(),
             allowed_tools: Some(resolved.allowed_tools),
             prompt_profile_override: Some(prompt_profile),
@@ -309,6 +311,8 @@ pub(crate) fn assemble_coding_runtime(
         .model_provider(Arc::clone(&spec.provider), spec.model.clone())
         .session_lock(spec.session_lock)
         .permission_actor(spec.permission_actor)
+        .workspace_root(spec.workspace_root.clone())
+        .workspace_writable(spec.workspace_writable)
         .subagent_workspace_root(spec.workspace_root.clone());
 
     if let Some(cache_key) = spec.prompt_cache_key {
@@ -328,6 +332,9 @@ pub(crate) fn assemble_coding_runtime(
     }
     if spec.coordinator_plan_tools {
         builder = builder.coordinator_plan_tools();
+    }
+    if spec.session_handoff_supported {
+        builder = builder.session_handoff_supported(true);
     }
     if let Some(hooks) = spec.native_hooks {
         builder = builder.hooks(hooks);

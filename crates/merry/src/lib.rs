@@ -176,12 +176,13 @@ pub use merry_runtime::{
     BeforeModelDecision, BeforeModelStepContext, BeforeToolCallContext, BeforeToolDecision,
     BridgePolicy, CitationCompactionPolicy, CompactionConfig, CompactionError, CompactionOutcome,
     CompactionPrompt, EphemeralContextScope, EphemeralTurnContext, FINAL_OUTPUT_TOOL_NAME,
-    FileSessionStore, FinalOutput, HistoryRetention, HookDecision, HookError, HookFuture,
-    HookInvocation, HookInvocationId, HookPoint, HookRegistry, HookRequest, HookSubscriptions,
-    InputDelivery, InterruptReason, PromptBlock, PromptError, PromptProfile, QueuedInputId,
-    ReasoningVisibility, RuntimeHookHandler, RuntimeModelRole, SessionPreview,
-    SessionPreviewMessage, SessionPreviewRole, StructuredOutputConfig, StructuredOutputMode,
-    StructuredOutputRetryPolicy, ToolFailurePolicy, ToolHookFilter, TurnBudget, TurnRequest,
+    FileSessionStore, FinalOutput, HandoffDistillOutcome, HistoryRetention, HookDecision,
+    HookError, HookFuture, HookInvocation, HookInvocationId, HookPoint, HookRegistry, HookRequest,
+    HookSubscriptions, InputDelivery, InterruptReason, PendingSessionHandoff, PromptBlock,
+    PromptError, PromptProfile, QueuedInputId, ReasoningVisibility, RuntimeHookHandler,
+    RuntimeModelRole, SessionPreview, SessionPreviewMessage, SessionPreviewRole,
+    StructuredOutputConfig, StructuredOutputMode, StructuredOutputRetryPolicy, ToolFailurePolicy,
+    ToolHookFilter, TurnBudget, TurnRequest,
 };
 pub use profile::{AgentProfile, AgentProfileContext};
 pub use stream::{AgentEventStream, StructuredAgentEventStream, StructuredRunResult};

@@ -23,7 +23,7 @@ pub(crate) mod surface {
         SubagentModelOverride, SubagentResolutionInput, SubagentRoleCatalog, SubagentRoleError,
         SubagentRoleOverlay, SubagentRoleSpec, SubagentWorkspaceAccess, WorkspaceToolLimits,
         coding_agent, load_root_project_rules, load_workspace_prompt_file,
-        resolve_subagent_runtime,
+        orchestrate_launch_instructions, resolve_subagent_runtime,
     };
 }
 use merry_core::{
@@ -41,11 +41,11 @@ pub use merry_runtime::{
     BackgroundProcessLookupError, BackgroundProcessOutput, BackgroundProcessStop,
     BackgroundProcessSummary, CatalogContextWindowHint, CitationCompactionPolicy,
     DEFAULT_CONTEXT_WINDOW_FALLBACK_TOKENS, DEFAULT_FOREGROUND_WAIT_BUDGET_SECS, DurableMemory,
-    FileSessionStore, InputDelivery, InterruptReason, MemoryLayout, RuntimeError, RuntimeModelRole,
-    SessionStoreError, SessionTranscriptItem, SkillMetadata, SubagentActivityReceiver,
-    SubagentConfig, SubagentInspectSession, SubagentLimitBehavior, SubagentStatusView, TurnBudget,
-    TurnRequest, WaitSubagentsOutput, resolve_effective_context_window,
-    resolve_effective_context_window_with_hint,
+    FileSessionStore, HandoffDistillOutcome, InputDelivery, InterruptReason, MemoryLayout,
+    RuntimeError, RuntimeModelRole, SessionStoreError, SessionTranscriptItem, SkillMetadata,
+    SubagentActivityReceiver, SubagentConfig, SubagentInspectSession, SubagentLimitBehavior,
+    SubagentStatusView, TurnBudget, TurnRequest, WaitSubagentsOutput,
+    resolve_effective_context_window, resolve_effective_context_window_with_hint,
 };
 use std::path::{Path, PathBuf};
 pub use surface::*;
@@ -240,6 +240,14 @@ impl CodingSessionBuilder {
     #[must_use]
     pub fn with_workspace_review_notes(mut self, notes: Vec<String>) -> Self {
         self.input = self.input.with_workspace_review_notes(notes);
+        self
+    }
+
+    /// Declares whether the host supports launching a fresh session from
+    /// [`CodingSessionHandle::take_pending_session_handoff`].
+    #[must_use]
+    pub fn with_session_handoff_supported(mut self, enabled: bool) -> Self {
+        self.input = self.input.with_session_handoff_supported(enabled);
         self
     }
 
@@ -560,6 +568,31 @@ impl CodingSessionHandle {
     /// Returns all Markdown plan documents authored in this session.
     pub async fn plan_documents(&self) -> Vec<PlanDocument> {
         self.runtime.plan_documents().await
+    }
+
+    /// Distills the current session into a workspace-local handoff Markdown
+    /// document under `.merry/handoffs/` without mutating the source session.
+    pub async fn distill_handoff(
+        &self,
+        focus: Option<String>,
+        token: tokio_util::sync::CancellationToken,
+    ) -> Result<HandoffDistillOutcome, RuntimeError> {
+        self.runtime.distill_handoff(focus, token).await
+    }
+
+    /// Consumes any staged model-initiated session handoff payload committed by
+    /// the runtime so the host can launch Session B.
+    #[must_use]
+    pub fn take_pending_session_handoff(&self) -> Option<merry_runtime::PendingSessionHandoff> {
+        self.runtime.take_pending_session_handoff()
+    }
+
+    /// Safely reads the latest Markdown content of a workspace plan or handoff
+    /// document (`.merry/plans/` or `.merry/handoffs/`).
+    pub async fn read_workspace_handoff_document(&self, relative_path: &str) -> Option<String> {
+        self.runtime
+            .read_workspace_handoff_document(relative_path)
+            .await
     }
 
     /// Returns the current session todo items.

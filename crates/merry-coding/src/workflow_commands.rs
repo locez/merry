@@ -11,6 +11,10 @@ pub enum CodingWorkflowCommand {
     CodeReview,
     /// High-confidence security audit with explicit false-positive filtering.
     SecurityReview,
+    /// Compiles a brief intent into a grounded executable prompt without editing files.
+    Expand,
+    /// Operates as Tech Lead / Orchestrator using merge-first slicing and paired review.
+    Orchestrate,
 }
 
 impl CodingWorkflowCommand {
@@ -20,6 +24,8 @@ impl CodingWorkflowCommand {
         match self {
             Self::CodeReview => "code-review",
             Self::SecurityReview => "security-review",
+            Self::Expand => "expand",
+            Self::Orchestrate => "orchestrate",
         }
     }
 
@@ -29,6 +35,8 @@ impl CodingWorkflowCommand {
         match self {
             Self::CodeReview => &["review"],
             Self::SecurityReview => &["sec-review"],
+            Self::Expand => &["prompt-expand"],
+            Self::Orchestrate => &[],
         }
     }
 
@@ -38,20 +46,26 @@ impl CodingWorkflowCommand {
         match self {
             Self::CodeReview => "Review recent changes or a specified target",
             Self::SecurityReview => "Audit recent changes or a target for security risks",
+            Self::Expand => "Compile a rough idea into a grounded executable prompt",
+            Self::Orchestrate => "Coordinate coding & paired review slices as Tech Lead",
         }
     }
 
     /// Human-readable optional argument hint.
     #[must_use]
     pub const fn argument_hint(self) -> &'static str {
-        "[scope or focus]"
+        match self {
+            Self::CodeReview | Self::SecurityReview => "[scope or focus]",
+            Self::Expand => "[idea or task]",
+            Self::Orchestrate => "[task or goal]",
+        }
     }
 
     /// Renders the user-turn prompt for this workflow command.
     ///
     /// Keeps the stable system prefix and tool definitions unchanged while
-    /// structuring multi-angle analysis, skeptical verification, and
-    /// context-aware delegation to Merry's built-in `review` subagent.
+    /// structuring multi-angle analysis, skeptical verification, prompt
+    /// compilation, or Tech Lead orchestration.
     #[must_use]
     pub fn build_prompt(self, scope_or_focus: Option<&str>) -> String {
         let scope = scope_or_focus
@@ -60,8 +74,19 @@ impl CodingWorkflowCommand {
         match self {
             Self::CodeReview => build_code_review_prompt(scope),
             Self::SecurityReview => build_security_review_prompt(scope),
+            Self::Expand => build_expand_prompt(scope),
+            Self::Orchestrate => build_orchestrate_prompt(scope),
         }
     }
+}
+
+/// Shared 3-step Tech Lead / Orchestrator launch template for `/orchestrate` and `/handoff`.
+#[must_use]
+pub fn orchestrate_launch_instructions() -> &'static str {
+    "Operate as Tech Lead / Orchestrator (overriding default \"edit directly first\" restraint for substantive work; keep tiny glue/tail fixes inline with `apply_patch`):\n\
+1. **Ground & Slice**: run bounded read-only recon if verified `path:line` & `AGENTS.md` anchors are missing; follow merge-first slicing (default 1 cohesive vertical `coder` slice, normally <= 3).\n\
+2. **Brief Compile -> `coder`**: compile each `spawn_subagents(role: \"coder\")` task with (a) objective + verified `path:line` anchors (`context_files`), (b) `write_scope`, non-goals, and internal signatures/helpers to update directly instead of wrapping, (c) 2-4 task-specific anti-slop guardrails, (d) exact verification commands and stop uncommitted.\n\
+3. **Paired Parallel Review**: after each `coder_i` settles, trigger 1:1 paired `review_i` (async blind review) in parallel with read-only architectural audit (no `cargo` builds during audit), join, merge findings, and converge within the 2-round rework cap before delivering."
 }
 
 fn build_code_review_prompt(scope: Option<&str>) -> String {
@@ -164,6 +189,48 @@ Score every surviving finding from 1 to 10 for exploitability confidence:\n\
     )
 }
 
+fn build_expand_prompt(idea: Option<&str>) -> String {
+    let target_section = match idea {
+        Some(raw) => format!(
+            "## User intent to compile\n\
+{raw}"
+        ),
+        None => "## User intent to compile\n\
+Compile the most recent unresolved rough idea or task from this conversation. If none exists yet, ask the user for the idea or task in one concise question."
+            .to_owned(),
+    };
+
+    format!(
+        "Compile the user's rough intent into a high-signal, context-grounded executable prompt.\n\n\
+{target_section}\n\n\
+## Constraints (prompt-level read-only)\n\
+- Read-only prompt compilation: do NOT edit files, mutate workspace state, apply patches, or commit changes.\n\
+- Run 0-3 bounded read-only reconnaissance rounds (skip recon if the task has no local workspace context) to verify applicable `AGENTS.md` / project rules, exact `path:line` anchors, existing helpers/patterns to reuse or tighten, and real verification commands.\n\
+- Auto-classify execution complexity into exactly one tier:\n\
+  - **L1 Direct**: narrow single-focus task ready for direct execution.\n\
+  - **L2 Plan-First**: multi-file or behavior-shaping design that benefits from explicit plan approval before coding.\n\
+  - **L3 Controller**: substantial multi-slice or high-risk effort suited for Tech Lead orchestration (`/orchestrate`).\n\
+- Ask 1-2 crisp, targeted choice questions ONLY when a genuine unresolved architectural or product fork would materially change the prompt; otherwise resolve concrete details from the codebase directly.\n\n\
+## Output format\n\
+1. **Summary** (2-4 concise lines): complexity tier (`L1 Direct` / `L2 Plan-First` / `L3 Controller`), key grounded anchors, and any genuine open fork (if applicable).\n\
+2. **Executable Prompt**: a ready-to-send, dense, self-contained prompt containing the objective, verified `path:line` anchors, scope & non-goals, subtraction/reuse guidance, and exact verification commands."
+    )
+}
+
+fn build_orchestrate_prompt(goal: Option<&str>) -> String {
+    let goal_section = match goal {
+        Some(task) => format!(
+            "## Goal\n\
+{task}"
+        ),
+        None => "## Goal\n\
+Execute and verify the current agreed task or plan from this conversation."
+            .to_owned(),
+    };
+
+    format!("{}\n\n{goal_section}", orchestrate_launch_instructions())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,5 +274,26 @@ mod tests {
             .build_prompt(Some("crates/merry-tools/src/ssrf.rs"));
         assert!(scoped_security.contains("crates/merry-tools/src/ssrf.rs"));
         assert!(scoped_security.contains("role: \"review\""));
+
+        assert_eq!(CodingWorkflowCommand::Expand.name(), "expand");
+        assert_eq!(CodingWorkflowCommand::Expand.aliases(), &["prompt-expand"]);
+        assert_eq!(
+            CodingWorkflowCommand::Expand.argument_hint(),
+            "[idea or task]"
+        );
+        let expand_prompt = CodingWorkflowCommand::Expand.build_prompt(Some("fix plan modal"));
+        assert!(expand_prompt.contains("fix plan modal"));
+
+        assert_eq!(CodingWorkflowCommand::Orchestrate.name(), "orchestrate");
+        assert!(CodingWorkflowCommand::Orchestrate.aliases().is_empty());
+        assert_eq!(
+            CodingWorkflowCommand::Orchestrate.argument_hint(),
+            "[task or goal]"
+        );
+        let launch = orchestrate_launch_instructions();
+        assert!(!launch.trim().is_empty());
+        let orch_prompt = CodingWorkflowCommand::Orchestrate.build_prompt(Some("ship slice 1"));
+        assert!(orch_prompt.contains(launch));
+        assert!(orch_prompt.contains("ship slice 1"));
     }
 }

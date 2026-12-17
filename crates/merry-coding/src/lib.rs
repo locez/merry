@@ -39,7 +39,7 @@ pub use subagent_roles::{
     SubagentRoleOverlay, SubagentRoleSpec, SubagentWorkspaceAccess, load_workspace_prompt_file,
     resolve_subagent_runtime,
 };
-pub use workflow_commands::CodingWorkflowCommand;
+pub use workflow_commands::{CodingWorkflowCommand, orchestrate_launch_instructions};
 
 use merry_core::{CoreError, HostPathPolicy, ToolName};
 use merry_llm::ModelRetryPolicy;

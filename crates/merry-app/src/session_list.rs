@@ -54,6 +54,9 @@ pub struct TuiSessionMetadata {
     pub reasoning_effort: Option<String>,
     #[serde(default)]
     pub headless: bool,
+    /// Source session ID when this session was created via `/handoff` or Plan Approve & Handoff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handed_off_from: Option<SessionId>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -72,6 +75,7 @@ impl TuiSessionMetadata {
             model: None,
             reasoning_effort: None,
             headless: false,
+            handed_off_from: None,
         }
     }
 
@@ -549,5 +553,27 @@ mod tests {
             .map(|m| m.session_id.as_str().to_owned())
             .collect();
         assert_eq!(ids, vec!["future-meta", "ws-b", "ws-a"]);
+    }
+
+    #[test]
+    fn handed_off_from_round_trips_omits_none_and_deserializes_legacy_json() {
+        let legacy: TuiSessionMetadata = serde_json::from_str(
+            r#"{"session_id":"legacy-handoff","workspace_root":"/repo","created_at_unix_ms":10,"last_active_at_unix_ms":20,"model":null,"reasoning_effort":null,"headless":false}"#,
+        )
+        .expect("legacy metadata without handed_off_from deserializes");
+        assert_eq!(legacy.handed_off_from, None);
+        let serialized_none = serde_json::to_value(&legacy).expect("none serializes");
+        assert!(
+            serialized_none.get("handed_off_from").is_none(),
+            "handed_off_from: None must be omitted: {serialized_none}"
+        );
+
+        let mut handed = TuiSessionMetadata::new(session_id("child-ses"), "/repo".into(), 30);
+        handed.handed_off_from = Some(session_id("parent-ses"));
+        let serialized_some = serde_json::to_value(&handed).expect("some serializes");
+        assert_eq!(serialized_some["handed_off_from"], "parent-ses");
+        let decoded: TuiSessionMetadata =
+            serde_json::from_value(serialized_some).expect("round-trips");
+        assert_eq!(decoded.handed_off_from, Some(session_id("parent-ses")));
     }
 }

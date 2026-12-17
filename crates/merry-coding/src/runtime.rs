@@ -206,6 +206,7 @@ pub struct CodingRuntimeInput {
     /// When false, the workspace is read-only: `AGENTS.md` stays unloaded and
     /// `apply_patch` cannot write.
     workspace_writable: bool,
+    session_handoff_supported: bool,
     durable_memory: Option<Arc<DurableMemory>>,
     browser_process_launcher: Option<Arc<dyn BrowserProcessLauncher>>,
     permission_review_rules: PermissionReviewRules,
@@ -242,6 +243,7 @@ impl CodingRuntimeInput {
             subagents: CodingSubagentsConfig::default(),
             workspace_tool_limits: WorkspaceToolLimits::default(),
             workspace_writable: true,
+            session_handoff_supported: false,
             durable_memory: None,
             browser_process_launcher: None,
             permission_review_rules: PermissionReviewRules::default(),
@@ -258,6 +260,14 @@ impl CodingRuntimeInput {
     #[must_use]
     pub fn read_only_workspace(mut self) -> Self {
         self.workspace_writable = false;
+        self
+    }
+
+    /// Sets whether the host supports launching fresh sessions from staged
+    /// model-initiated handoffs (`false` by default for headless hosts).
+    #[must_use]
+    pub fn with_session_handoff_supported(mut self, enabled: bool) -> Self {
+        self.session_handoff_supported = enabled;
         self
     }
 
@@ -297,6 +307,7 @@ impl CodingRuntimeInput {
             subagents: CodingSubagentsConfig::default(),
             workspace_tool_limits: WorkspaceToolLimits::default(),
             workspace_writable: true,
+            session_handoff_supported: false,
             durable_memory: None,
             browser_process_launcher: None,
             permission_review_rules: PermissionReviewRules::default(),
@@ -609,6 +620,7 @@ impl CodingRuntimeBuilder {
             subagents,
             workspace_tool_limits,
             workspace_writable,
+            session_handoff_supported,
             durable_memory,
             browser_process_launcher,
             permission_review_rules,
@@ -734,6 +746,7 @@ impl CodingRuntimeBuilder {
             permission_actor: merry_runtime::PermissionActor::MainAgent,
             full_coding,
             coordinator_plan_tools: full_coding,
+            session_handoff_supported: full_coding && session_handoff_supported,
             allowed_tools: None,
             deny_trusted_external: false,
             prompt_profile_override: None,

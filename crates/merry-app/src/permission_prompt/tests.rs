@@ -343,3 +343,100 @@ fn network_domain_review_view_uses_domain_labels_target_section_and_four_options
     );
     assert!(!lines.contains("Cwd:"), "{lines}");
 }
+
+#[test]
+fn session_handoff_view_defaults_to_allow_once_and_flips_to_deny_on_ai_fallback() {
+    let call = PendingToolCall::new(
+        ToolCallId::new("call-handoff-perm").expect("valid id"),
+        ToolName::new("exit_plan_mode").expect("valid name"),
+        ToolCallArguments::try_from(serde_json::json!({ "action": "approve_and_handoff" }))
+            .expect("valid args"),
+    );
+    let req = merry::permissions::PermissionRequest::for_session_handoff(
+        &call,
+        "Auth Refactor".to_owned(),
+        ".merry/plans/20261217-150000-auth.md".to_owned(),
+        true,
+        merry::permissions::SessionHandoffMode::Orchestrate,
+        true,
+        Some("Clean context for multi-slice execution".to_owned()),
+    )
+    .expect("session handoff request");
+    let (source, mut rx) = ChannelPermissionAdmissionSource::channel(2);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("rt");
+    let pending = rt.block_on(async {
+        let mut fut = std::pin::pin!(source.review(
+            req.clone(),
+            PermissionAdmissionContext::new(CancellationToken::new()),
+        ));
+        tokio::select! {
+            _ = &mut fut => panic!("should wait for host response"),
+            pending = rx.recv() => pending.expect("request arrived"),
+        }
+    });
+
+    let presentation = PermissionReviewPresentation::new(
+        Some(PermissionSandboxSummary::from_mode(
+            SandboxMode::Workspace,
+            true,
+        )),
+        true,
+    )
+    .with_workspace_persistence(true);
+    let view = PermissionReviewView::from_request_with_presentation(&pending, 1, presentation);
+    assert_eq!(view.title, "Session handoff approval");
+    assert!(!view.is_high_risk);
+    assert!(view.is_file_action);
+    assert!(view.is_session_handoff);
+    assert!(!view.allows_session_scope);
+    assert!(!view.allows_workspace_persistence);
+    assert_eq!(
+        view.note_placeholder(PermissionOptionAction::AllowOnce),
+        "(optional) add a note for the new session"
+    );
+    assert_eq!(
+        view.command,
+        "handoff (orchestrate) .merry/plans/20261217-150000-auth.md — Auth Refactor"
+    );
+    assert_eq!(
+        view.agent_reason.as_deref(),
+        Some("Clean context for multi-slice execution")
+    );
+    let actions: Vec<PermissionOptionAction> = view.options.iter().map(|o| o.action).collect();
+    assert_eq!(
+        actions,
+        vec![
+            PermissionOptionAction::AllowOnce,
+            PermissionOptionAction::Deny
+        ]
+    );
+    assert_eq!(
+        view.options[view.default_option_index()].action,
+        PermissionOptionAction::AllowOnce
+    );
+
+    // When escalated from AI ApprovalReview (`ModelDenied`), default flips safely to Deny.
+    let escalated = rt.block_on(async {
+        let denied_review =
+            match PermissionAdmissionDecision::denied("User only asked for a draft plan first.") {
+                PermissionAdmissionDecision::Denied(review) => review,
+                PermissionAdmissionDecision::Approved(_) => unreachable!(),
+            };
+        let ctx = PermissionAdmissionContext::new(CancellationToken::new())
+            .with_host_fallback_reason(HostFallbackReason::ModelDenied(denied_review));
+        let mut fut = std::pin::pin!(source.review(req, ctx));
+        tokio::select! {
+            _ = &mut fut => panic!("should wait for host response"),
+            pending = rx.recv() => pending.expect("escalated request arrived"),
+        }
+    });
+    let escalated_view =
+        PermissionReviewView::from_request_with_presentation(&escalated, 1, presentation);
+    assert!(escalated_view.fallback.is_some());
+    assert_eq!(
+        escalated_view.options[escalated_view.default_option_index()].action,
+        PermissionOptionAction::Deny
+    );
+}

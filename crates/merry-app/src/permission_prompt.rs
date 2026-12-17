@@ -219,6 +219,7 @@ pub struct PermissionReviewView {
     pub actor_label: Option<String>,
     pub command: String,
     pub is_file_action: bool,
+    pub is_session_handoff: bool,
     pub cwd: String,
     pub capabilities: Vec<PermissionCapabilityBadge>,
     pub triggers: Vec<ActionReviewTrigger>,
@@ -254,6 +255,10 @@ impl PermissionReviewView {
         presentation: PermissionReviewPresentation,
     ) -> Self {
         let permission_request = request.request();
+        let is_session_handoff = matches!(
+            permission_request.action(),
+            PermissionedAction::SessionHandoff { .. }
+        );
         let (command, cwd, is_file_action) = match permission_request.action() {
             PermissionedAction::Process(intent) => (
                 shell_command_for_argv(intent.argv()),
@@ -270,6 +275,9 @@ impl PermissionReviewView {
             ),
             PermissionedAction::NetworkUrl { tool, url, .. } => {
                 (format!("{tool} {url}"), ".".to_owned(), true)
+            }
+            PermissionedAction::SessionHandoff { .. } => {
+                (permission_request.action().summary(), ".".to_owned(), true)
             }
         };
         let capabilities: Vec<PermissionCapabilityBadge> = permission_request
@@ -339,6 +347,7 @@ impl PermissionReviewView {
             actor_label,
             command,
             is_file_action,
+            is_session_handoff,
             cwd,
             capabilities,
             triggers,
@@ -397,7 +406,9 @@ impl PermissionReviewView {
                 }
             }
             PermissionOptionAction::AllowOnce | PermissionOptionAction::AllowSession => {
-                if self.ai_reviewer_active {
+                if self.is_session_handoff {
+                    "(optional) add a note for the new session"
+                } else if self.ai_reviewer_active {
                     "(optional) add guidance for the AI reviewer in this session"
                 } else {
                     "(optional) add a note"
@@ -415,6 +426,7 @@ impl PermissionReviewView {
             actor_label: None,
             command: String::new(),
             is_file_action: false,
+            is_session_handoff: false,
             cwd: ".".to_owned(),
             capabilities: Vec::new(),
             triggers: Vec::new(),
@@ -595,6 +607,9 @@ fn dynamic_title(
         PermissionedAction::FileWrite { .. } => return "External file write".to_owned(),
         PermissionedAction::NetworkUrl { host, .. } => {
             return format!("Network domain: {host}");
+        }
+        PermissionedAction::SessionHandoff { .. } => {
+            return "Session handoff approval".to_owned();
         }
         PermissionedAction::Process(_) => {}
     }
