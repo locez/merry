@@ -418,15 +418,25 @@ impl AgentActor {
         decision: PlanReviewDecision,
         ack_sender: oneshot::Sender<Result<(), AgentError>>,
     ) -> Result<CommandAction, AgentError> {
+        let handoff_approved =
+            matches!(decision, PlanReviewDecision::Approved { handoff: true, .. });
         let outcome = match decision {
-            PlanReviewDecision::Approved { note } => self
+            PlanReviewDecision::Approved { note, handoff } => self
                 .runtime
-                .approve_plan(plan_id, note.clone())
+                .approve_plan(plan_id, note.clone(), handoff)
                 .await
                 .map(|(doc, events)| {
+                    if handoff {
+                        return (events, None);
+                    }
+                    let plan_ref = doc
+                        .summary
+                        .workspace_path
+                        .as_deref()
+                        .unwrap_or(&doc.summary.file_name);
                     let mut message = format!(
                         "The user approved plan \"{}\" (`{}`). Plan Mode is now off and workspace edits are enabled. Proceed with implementing the approved plan.",
-                        doc.summary.title, doc.summary.file_name
+                        doc.summary.title, plan_ref
                     );
                     if let Some(note) = note.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
                         message.push_str("\n\nUser notes attached to approval:\n");
@@ -439,10 +449,15 @@ impl AgentActor {
                 .request_plan_changes(plan_id, feedback.clone())
                 .await
                 .map(|(doc, events)| {
+                    let plan_ref = doc
+                        .summary
+                        .workspace_path
+                        .as_deref()
+                        .unwrap_or(&doc.summary.file_name);
                     let message = format!(
-                        "The user requested changes to plan \"{}\" (`{}`) and kept Plan Mode active. Revise the plan with `write_plan` and call `exit_plan_mode` when ready for review again.\n\nUser feedback:\n{}",
+                        "The user replied to plan \"{}\" (`{}`) from the plan review dialog while Plan Mode is still active:\n\n{}\n\nDecide the appropriate action from the user's message:\n- If they ask for revisions or raise issues, update the plan with `apply_patch` (read with `read_file` if needed) and call `exit_plan_mode` (`action: \"request_review\"`) when ready to review again.\n- If they are asking a question or discussing trade-offs, answer directly without modifying the plan.\n- If they clearly approve the plan and want to proceed, do NOT edit the plan just to re-submit review — call `exit_plan_mode` with `action: \"approve\"` (implement in place) or `action: \"approve_and_handoff\"` (clean-context session handoff evaluated via Merry's active permission policy).\n- If they want to drop or skip planning, call `exit_plan_mode` with `action: \"abandon\"`.",
                         doc.summary.title,
-                        doc.summary.file_name,
+                        plan_ref,
                         feedback.trim()
                     );
                     (events, Some(message))
@@ -456,7 +471,16 @@ impl AgentActor {
 
         match outcome {
             Ok((events, follow_up)) => {
+                let queue_paused = if handoff_approved {
+                    self.handoff_parked = true;
+                    self.queue.set_paused(true)
+                } else {
+                    false
+                };
                 let _ = ack_sender.send(Ok(()));
+                if queue_paused {
+                    self.send_queue_changed().await?;
+                }
                 self.send_journal_events(events).await?;
                 Ok(match follow_up {
                     Some(message) => {

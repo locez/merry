@@ -118,10 +118,20 @@ pub(crate) async fn run_model_step_phase(
     mut input: StepInput,
     clock: &mut ActiveBudgetClock,
 ) -> Result<ModelPhaseOutcome, AgentError> {
-    if !input.user_messages_for_history().is_empty()
-        && let Some(event) = actor.runtime.activate_pending_plan_mode_for_prompt().await
-    {
-        actor.project_and_send_event(event).await?;
+    if !input.user_messages_for_history().is_empty() {
+        if let Some(event) = actor
+            .runtime
+            .activate_pending_plan_mode_for_prompt()
+            .await?
+        {
+            actor.project_and_send_event(event).await?;
+        } else if let Some(event) = actor
+            .runtime
+            .handle_user_message_in_active_plan_mode()
+            .await?
+        {
+            actor.project_and_send_event(event).await?;
+        }
     }
     actor.turn_ephemeral.prepare_step_input(&mut input);
     let phase_token = actor.loop_token.child_token();

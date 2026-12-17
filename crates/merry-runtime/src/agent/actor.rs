@@ -139,6 +139,7 @@ pub(crate) struct AgentActor {
     pub(crate) active_interrupt: Option<InterruptRequest>,
     pub(crate) cancel_requested: bool,
     pub(crate) close_requested: bool,
+    pub(crate) handoff_parked: bool,
     pub(crate) budget_trip: Option<BudgetTrip>,
     pub(crate) active_budget: TurnBudget,
     pub(crate) effective_max_model_turns: Option<usize>,
@@ -185,6 +186,7 @@ impl AgentActor {
             active_interrupt: None,
             cancel_requested: false,
             close_requested: false,
+            handoff_parked: false,
             budget_trip: None,
             active_budget: default_budget,
             effective_max_model_turns,
@@ -239,14 +241,14 @@ impl AgentActor {
     pub(crate) async fn run_session_turn(&mut self, input: StepInput) -> Result<(), AgentError> {
         let budget = self.config.default_budget.clone();
         let turn_result = Box::pin(self.run_turn_loop(input, budget)).await?;
-        if !matches!(turn_result.status(), AgentLoopStatus::Completed)
+        if (self.handoff_parked || !matches!(turn_result.status(), AgentLoopStatus::Completed))
             && !self.loop_token.is_cancelled()
             && !self.close_requested
             && self.queue.set_paused(true)
         {
             self.send_queue_changed().await?;
         }
-        if !self.queue.can_auto_dispatch() {
+        if self.handoff_parked || !self.queue.can_auto_dispatch() {
             self.send_waiting_if_open().await?;
         }
         Ok(())
@@ -256,7 +258,8 @@ impl AgentActor {
         self.send_waiting_if_open().await?;
         while !self.loop_token.is_cancelled() && !self.close_requested {
             self.drain_stale_handoff_commands();
-            if self.queue.can_auto_dispatch()
+            if !self.handoff_parked
+                && self.queue.can_auto_dispatch()
                 && let Some(input) = self.accept_pending_queue_all().await?
             {
                 self.run_session_turn(input).await?;
@@ -268,7 +271,8 @@ impl AgentActor {
             if let Some(fut) = subagent_notified.as_mut() {
                 fut.as_mut().enable();
             }
-            if self.runtime.has_subagent_completion_notifications().await
+            if !self.handoff_parked
+                && self.runtime.has_subagent_completion_notifications().await
                 && let Some(input) = take_subagent_notification_input(&self.runtime).await
             {
                 self.run_session_turn(input).await?;
@@ -283,7 +287,7 @@ impl AgentActor {
                     self.background.subagent_events_open = self.forward_subagent_event(subagent_event).await?;
                     continue;
                 }
-                () = wait_notified_opt(&mut subagent_notified), if subagent_notified.is_some() => {
+                () = wait_notified_opt(&mut subagent_notified), if !self.handoff_parked && subagent_notified.is_some() => {
                     continue;
                 }
             };
@@ -294,11 +298,17 @@ impl AgentActor {
                 CommandAction::Continue => {}
                 CommandAction::Close => break,
                 CommandAction::RunPending => {
+                    if std::mem::take(&mut self.handoff_parked) {
+                        self.runtime.clear_pending_session_handoff();
+                    }
                     if let Some(input) = self.accept_pending_queue_all().await? {
                         self.run_session_turn(input).await?;
                     }
                 }
                 CommandAction::RunDirect(input) => {
+                    if std::mem::take(&mut self.handoff_parked) {
+                        self.runtime.clear_pending_session_handoff();
+                    }
                     self.run_session_turn(input).await?;
                 }
                 CommandAction::RunCompaction {
@@ -355,6 +365,7 @@ impl AgentActor {
             "runtime loop finish"
         );
         if result.is_err() {
+            self.runtime.clear_pending_session_handoff();
             if let Some(token) = self.phase_token.take() {
                 token.cancel();
             }

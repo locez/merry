@@ -74,6 +74,21 @@ pub(crate) fn permissioned_action_json(action: &PermissionedAction) -> Value {
             "host": host,
             "summary": action.summary(),
         }),
+        PermissionedAction::SessionHandoff {
+            title,
+            source_file,
+            source_is_workspace_file,
+            launch_mode,
+            plan_previously_reviewed,
+        } => json!({
+            "kind": "session_handoff",
+            "title": title,
+            "source_file": source_file,
+            "source_is_workspace_file": source_is_workspace_file,
+            "launch_mode": launch_mode.as_str(),
+            "plan_previously_reviewed": plan_previously_reviewed,
+            "summary": action.summary(),
+        }),
     }
 }
 

@@ -97,7 +97,7 @@ pub(super) async fn execute_tool_call_with_active_permit(
     };
 
     if let Some(RuntimeIntrinsicTool::Plan(intrinsic)) = registered_tool.runtime_intrinsic() {
-        return execute_plan_or_todo_tool_call(inner, intrinsic, &pending).await;
+        return execute_plan_or_todo_tool_call(inner, intrinsic, &pending, &context).await;
     }
 
     if let Some(Err(error)) = inner.tools.registry.validate_tool_input(&pending) {
@@ -129,24 +129,18 @@ pub(super) async fn execute_tool_call_with_active_permit(
         return Ok(events);
     }
 
-    let plan_mode_active = if registered_tool.runtime_intrinsic()
-        == Some(RuntimeIntrinsicTool::RequestPermissions)
-        || matches!(
-            registered_tool.action_kind(),
-            crate::ToolActionKind::WorkspaceWrite
-                | crate::ToolActionKind::CommandExec
-                | crate::ToolActionKind::RuntimeControl
-        ) {
+    if registered_tool.runtime_intrinsic() == Some(RuntimeIntrinsicTool::RequestPermissions) {
+        return execute_permission_request_tool_call(inner, &pending, context, false).await;
+    }
+
+    let plan_mode_active = if matches!(
+        registered_tool.action_kind(),
+        crate::ToolActionKind::WorkspaceWrite | crate::ToolActionKind::RuntimeControl
+    ) {
         inner.session.lock().await.plan_state().is_active()
     } else {
         false
     };
-    if registered_tool.runtime_intrinsic() == Some(RuntimeIntrinsicTool::RequestPermissions) {
-        if plan_mode_active {
-            return resolve_plan_mode_read_only_denial(inner, &pending).await;
-        }
-        return execute_permission_request_tool_call(inner, &pending, context, false).await;
-    }
 
     let fully_trusted = inner
         .permissions
@@ -162,7 +156,6 @@ pub(super) async fn execute_tool_call_with_active_permit(
     let proposal = if requires_action_preflight(
         registered_tool.action_kind(),
         registered_tool.proposals_enabled(),
-        plan_mode_active,
         fully_trusted,
     ) {
         if context.cancellation_token().is_cancelled() {
@@ -185,6 +178,11 @@ pub(super) async fn execute_tool_call_with_active_permit(
         };
 
         if let Err(ToolExecutionError::PermissionRequired(requirement)) = proposed {
+            if plan_mode_active
+                && registered_tool.action_kind() == crate::ToolActionKind::WorkspaceWrite
+            {
+                return resolve_plan_mode_read_only_denial(inner, &pending).await;
+            }
             let empty_fingerprints = std::collections::BTreeSet::new();
             match review_tool_permission_requirement(
                 inner,
@@ -332,7 +330,6 @@ pub(super) async fn execute_tool_call_with_active_permit(
                 &pending,
                 &proposal,
                 context.clone(),
-                plan_mode_active,
             )
             .await?
             {
@@ -372,6 +369,12 @@ pub(super) async fn execute_tool_call_with_active_permit(
             });
         }
         return Err(error);
+    }
+
+    if registered_tool.action_kind() == crate::ToolActionKind::WorkspaceWrite
+        && proposal_targets_merry_plans(allowed_proposal.as_ref())
+    {
+        inner.ensure_merry_git_excludes().await;
     }
 
     let mut execution_context =
@@ -469,6 +472,23 @@ pub(super) async fn execute_tool_call_with_active_permit(
     };
 
     let (status, content, diagnostic, execution_evidence) = outcome.into_parts();
+    let plan_patch_updates: Vec<(String, bool)> = if registered_tool.action_kind()
+        == crate::ToolActionKind::WorkspaceWrite
+        && status == ToolCallResultStatus::Succeeded
+        && let Some(ActionExecutionEvidence::WorkspacePatch(patch)) = execution_evidence.as_ref()
+    {
+        patch
+            .changes()
+            .iter()
+            .filter_map(|change| {
+                crate::plan::validate_plan_mode_doc_path(change.relative_path())
+                    .ok()
+                    .map(|path| (path, change.file_bytes_after() > 0))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let events = if let Some(proposal) = allowed_proposal {
         if status == ToolCallResultStatus::Succeeded && execution_evidence.is_none() {
             return Err(RuntimeError::MissingActionExecutionEvidence {
@@ -500,7 +520,9 @@ pub(super) async fn execute_tool_call_with_active_permit(
         }
         let mut session = inner.session.lock().await;
         let result = ToolCallResult::new(proposal.tool_call_id().clone(), status, diagnostic)?;
-        session.submit_tool_result(result, content)?
+        let events = session.submit_tool_result(result, content)?;
+        apply_plan_patch_updates(session.plan_state_mut(), plan_patch_updates);
+        events
     } else {
         let mut session = inner.session.lock().await;
         if context.cancellation_token().is_cancelled() && !preserves_control_state {
@@ -509,15 +531,41 @@ pub(super) async fn execute_tool_call_with_active_permit(
                 call_id: call_id.clone(),
             });
         }
-        session.submit_tool_execution_outcome(
+        let events = session.submit_tool_execution_outcome(
             call_id,
             status,
             content,
             diagnostic,
             execution_evidence,
-        )?
+        )?;
+        apply_plan_patch_updates(session.plan_state_mut(), plan_patch_updates);
+        events
     };
     Ok(events)
+}
+
+fn apply_plan_patch_updates(
+    plan_state: &mut crate::plan::PlanSessionState,
+    updates: Vec<(String, bool)>,
+) {
+    for (path, has_content) in updates {
+        if has_content {
+            plan_state.record_workspace_plan_written(path);
+        } else {
+            plan_state.clear_workspace_plan_written_if_matching(&path);
+        }
+    }
+}
+
+fn proposal_targets_merry_plans(proposal: Option<&ActionProposal>) -> bool {
+    matches!(
+        proposal.map(ActionProposal::evidence),
+        Some(ActionProposalEvidence::WorkspacePatch(patch))
+            if patch
+                .changes()
+                .iter()
+                .any(|change| crate::plan::is_merry_plans_path(change.relative_path()))
+    )
 }
 
 async fn resolve_tool_admission_denial(
@@ -628,7 +676,7 @@ pub(super) async fn resolve_plan_mode_read_only_denial(
     inner: &RuntimeInner,
     pending: &PendingToolCall,
 ) -> Result<Vec<RuntimeJournalEvent>, RuntimeError> {
-    let message = "Rejected: workspace file edits are blocked while Plan Mode is active. Use `write_plan` to author or revise your Markdown plan, or call `exit_plan_mode` when ready for user approval.";
+    let message = "Rejected: Plan Mode only allows `apply_patch` on workspace-relative Markdown docs under `.merry/plans/**/*.md`. Draft or revise your plan under `.merry/plans/<YYYYMMDD-HHMMSS>-<slug>.md` and call `exit_plan_mode` when ready for user approval.";
     let diagnostic = diagnostic_from_text("plan_mode_read_only", message);
     let content = ToolOutput::json(
         serde_json::json!({

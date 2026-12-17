@@ -23,6 +23,7 @@ pub(crate) use self::archive::{
     read_archived_tool_output,
 };
 pub(crate) use self::images::{JournalImageFile, images_dir, is_image_id};
+pub(crate) use self::markdown_archive::civil_utc_from_epoch_secs;
 pub(crate) use self::replay::{
     ReplayedJournal, extract_search_snapshot, extract_session_preview, journal_file_has_header,
     session_from_journal,

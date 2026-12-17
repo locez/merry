@@ -64,17 +64,26 @@ pub(super) enum ToolAdmissionOutcome {
 pub(super) fn requires_action_preflight(
     action_kind: ToolActionKind,
     proposals_enabled: bool,
-    plan_mode_active: bool,
     fully_trusted: bool,
 ) -> bool {
-    if action_kind == ToolActionKind::WorkspaceWrite && plan_mode_active {
-        return false;
-    }
     if !action_kind.is_mutating() || !proposals_enabled {
         return false;
     }
     let default_allowed = DefaultActionPolicy.decide(action_kind).is_allowed();
     !default_allowed || (fully_trusted && action_kind != ToolActionKind::Network)
+}
+
+/// Returns whether a workspace patch proposal modifies ONLY workspace-relative
+/// Markdown planning documents allowed during Plan Mode.
+pub(super) fn is_plan_mode_allowed_doc_patch(proposal: &ActionProposal) -> bool {
+    let ActionProposalEvidence::WorkspacePatch(patch) = proposal.evidence() else {
+        return false;
+    };
+    !patch.changes().is_empty()
+        && patch
+            .changes()
+            .iter()
+            .all(|change| crate::plan::is_plan_mode_allowed_doc_path(change.relative_path()))
 }
 
 /// Evaluates hard policy, Plan Mode edit gating, and configured execution lanes.
@@ -89,9 +98,15 @@ pub(super) fn evaluate_tool_admission(
         return ToolAdmissionOutcome::DenyReadOnlyTrustedExternal;
     }
 
-    // Plan Mode read-only edit gate: block workspace file mutations even under
-    // fully-trusted permission mode so design remains separate from coding.
-    if input.action_kind == ToolActionKind::WorkspaceWrite && input.plan_mode_active {
+    // Plan Mode edit gate: allow `apply_patch` ONLY on workspace-relative
+    // Markdown docs under `.merry/plans/`, and block all other workspace
+    // mutations even under fully-trusted mode.
+    if input.action_kind == ToolActionKind::WorkspaceWrite
+        && input.plan_mode_active
+        && !proposal
+            .as_ref()
+            .is_some_and(is_plan_mode_allowed_doc_patch)
+    {
         return ToolAdmissionOutcome::DenyPlanModeReadOnly;
     }
 
@@ -127,9 +142,6 @@ pub(super) fn evaluate_tool_admission(
     }
 
     let Some(proposal) = proposal else {
-        if input.plan_mode_active && input.action_kind == ToolActionKind::CommandExec {
-            return ToolAdmissionOutcome::DenyPlanModeReadOnly;
-        }
         return if input.fully_trusted {
             ToolAdmissionOutcome::ExecuteGeneric {
                 decision: ActionPolicyDecision::allow_fully_trusted_action(input.action_kind),
@@ -143,9 +155,6 @@ pub(super) fn evaluate_tool_admission(
     if let ActionProposalEvidence::ProcessAction(intent) = proposal.evidence()
         && process_call_requests_permission(input.pending)
     {
-        if input.plan_mode_active {
-            return ToolAdmissionOutcome::DenyPlanModeReadOnly;
-        }
         return ToolAdmissionOutcome::RequireProcessPermissionRequest {
             intent: intent.clone(),
         };
@@ -189,13 +198,6 @@ pub(super) fn evaluate_tool_admission(
             ),
             review_triggers: Vec::new(),
         };
-    }
-
-    // Plan Mode read-only gate for shell commands: read-only inspection
-    // commands admitted above may proceed, while mutating or unclassified
-    // commands stay blocked even under fully-trusted permission mode.
-    if input.plan_mode_active && input.action_kind == ToolActionKind::CommandExec {
-        return ToolAdmissionOutcome::DenyPlanModeReadOnly;
     }
 
     if let Some(accepted) = input.process_lanes.accepted_local_workspace_runner.as_ref()
@@ -266,11 +268,15 @@ pub(super) fn evaluate_tool_admission(
 
 #[cfg(test)]
 mod tests {
-    use super::{ToolAdmissionInput, ToolAdmissionOutcome, evaluate_tool_admission};
+    use super::{
+        ToolAdmissionInput, ToolAdmissionOutcome, evaluate_tool_admission,
+        requires_action_preflight,
+    };
     use crate::{
         AcceptedLocalWorkspaceProcessAdmission, ActionProposal, ActionProposalEvidence,
         ProcessActionIntent, ProcessEnvPolicy, ProcessRunner, ProcessRunnerContext,
-        ProcessRunnerError, ProcessRunnerFuture, ToolActionKind, WorkspacePatchProposal,
+        ProcessRunnerError, ProcessRunnerFuture, ToolActionKind, WorkspacePatchChangeEvidence,
+        WorkspacePatchProposal,
         runtime::state::{AcceptedLocalWorkspaceProcessRunner, ProcessExecutionLanes},
     };
     use merry_core::{PendingToolCall, ToolCallArguments, ToolCallId, ToolName};
@@ -297,26 +303,70 @@ mod tests {
         )
     }
 
-    fn patch_proposal(pending: &PendingToolCall) -> ActionProposal {
-        let patch = WorkspacePatchProposal::new(
-            "src/lib.rs",
-            1,
-            1,
-            10,
-            10,
-            "fnv1a64:0000000000000001",
-            "fnv1a64:0000000000000002",
-        )
-        .expect("patch proposal");
+    fn patch_proposal_for_paths(pending: &PendingToolCall, paths: &[&str]) -> ActionProposal {
+        let changes = paths
+            .iter()
+            .map(|path| {
+                WorkspacePatchChangeEvidence::new(
+                    *path,
+                    1,
+                    1,
+                    10,
+                    10,
+                    "fnv1a64:0000000000000001",
+                    "fnv1a64:0000000000000002",
+                )
+                .expect("patch change")
+            })
+            .collect();
+        let patch = WorkspacePatchProposal::from_changes(changes).expect("patch proposal");
         ActionProposal::new(
             pending,
             ToolActionKind::WorkspaceWrite,
             "workspace patch",
-            "src/lib.rs",
-            "Edit src/lib.rs",
+            paths[0],
+            format!("Edit {}", paths[0]),
             ActionProposalEvidence::WorkspacePatch(patch),
         )
         .expect("action proposal")
+    }
+
+    fn plan_mode_write_input<'a>(
+        pending: &'a PendingToolCall,
+        lanes: &'a ProcessExecutionLanes,
+        fully_trusted: bool,
+    ) -> ToolAdmissionInput<'a> {
+        ToolAdmissionInput {
+            pending,
+            action_kind: ToolActionKind::WorkspaceWrite,
+            low_risk_workspace_patch_lane: true,
+            allow_low_risk_workspace_patches: true,
+            permissioned_network_lane: false,
+            allow_permissioned_network_tools: false,
+            plan_mode_active: true,
+            deny_trusted_external: false,
+            fully_trusted,
+            process_lanes: lanes,
+        }
+    }
+
+    fn plan_mode_command_input<'a>(
+        pending: &'a PendingToolCall,
+        lanes: &'a ProcessExecutionLanes,
+        fully_trusted: bool,
+    ) -> ToolAdmissionInput<'a> {
+        ToolAdmissionInput {
+            pending,
+            action_kind: ToolActionKind::CommandExec,
+            low_risk_workspace_patch_lane: false,
+            allow_low_risk_workspace_patches: false,
+            permissioned_network_lane: false,
+            allow_permissioned_network_tools: false,
+            plan_mode_active: true,
+            deny_trusted_external: false,
+            fully_trusted,
+            process_lanes: lanes,
+        }
     }
 
     fn process_proposal(pending: &PendingToolCall, argv: &[&str]) -> ActionProposal {
@@ -341,28 +391,85 @@ mod tests {
     }
 
     #[test]
-    fn plan_mode_blocks_workspace_write_even_when_fully_trusted() {
+    fn plan_mode_enforces_strict_doc_path_allowlist_even_when_fully_trusted() {
+        assert!(requires_action_preflight(
+            ToolActionKind::WorkspaceWrite,
+            true,
+            true
+        ));
         let pending = call("apply_patch", json!({ "patch": "*** Begin Patch" }));
         let lanes = ProcessExecutionLanes::default();
-        let outcome = evaluate_tool_admission(
-            &ToolAdmissionInput {
-                pending: &pending,
-                action_kind: ToolActionKind::WorkspaceWrite,
-                low_risk_workspace_patch_lane: true,
-                allow_low_risk_workspace_patches: true,
-                permissioned_network_lane: false,
-                allow_permissioned_network_tools: false,
-                plan_mode_active: true,
-                deny_trusted_external: false,
-                fully_trusted: true,
-                process_lanes: &lanes,
-            },
-            Some(patch_proposal(&pending)),
+
+        // Allowed workspace-relative planning Markdown docs (`.merry/plans/**` only).
+        for allowed_path in [
+            ".merry/plans/20261217-120000-foo.md",
+            ".merry/plans/nested/sub-plan.md",
+        ] {
+            for fully_trusted in [false, true] {
+                let outcome = evaluate_tool_admission(
+                    &plan_mode_write_input(&pending, &lanes, fully_trusted),
+                    Some(patch_proposal_for_paths(&pending, &[allowed_path])),
+                );
+                assert!(
+                    matches!(outcome, ToolAdmissionOutcome::ExecuteGeneric { .. }),
+                    "expected {allowed_path} (fully_trusted={fully_trusted}) to be allowed in Plan Mode"
+                );
+            }
+        }
+
+        // Denied paths (outside-workspace absolute `.md`, repo/local docs, sensitive files, code, scripts).
+        for denied_path in [
+            "/tmp/outside.md",
+            "docs/design.md",
+            "local_docs/note.md",
+            "AGENTS.md",
+            ".merry/roles/x.toml",
+            ".merry/prompts/x.md",
+            ".merry/config.toml",
+            "src/lib.rs",
+            ".merry/plans/run.sh",
+            ".env",
+        ] {
+            let outcome = evaluate_tool_admission(
+                &plan_mode_write_input(&pending, &lanes, true),
+                Some(patch_proposal_for_paths(&pending, &[denied_path])),
+            );
+            assert!(
+                matches!(outcome, ToolAdmissionOutcome::DenyPlanModeReadOnly),
+                "expected {denied_path} to be denied in Plan Mode even when fully_trusted"
+            );
+        }
+
+        // Mixed multi-file patch (allowed plan + disallowed source) must be rejected.
+        let mixed = evaluate_tool_admission(
+            &plan_mode_write_input(&pending, &lanes, true),
+            Some(patch_proposal_for_paths(
+                &pending,
+                &[".merry/plans/a.md", "src/lib.rs"],
+            )),
         );
+        assert!(matches!(mixed, ToolAdmissionOutcome::DenyPlanModeReadOnly));
+
+        // Proposal-less workspace write in Plan Mode must fail closed.
+        let no_proposal =
+            evaluate_tool_admission(&plan_mode_write_input(&pending, &lanes, true), None);
         assert!(matches!(
-            outcome,
+            no_proposal,
             ToolAdmissionOutcome::DenyPlanModeReadOnly
         ));
+
+        // Direct validator rejects traversal, backslashes, and control chars.
+        for traversal in [
+            ".merry/plans/../../src/lib.rs",
+            ".merry/plans/..\\evil.md",
+            "/tmp/outside.md",
+            ".merry/plans/bad\0name.md",
+        ] {
+            assert!(
+                !crate::plan::is_plan_mode_allowed_doc_path(traversal),
+                "expected {traversal:?} to be rejected by shared doc validator"
+            );
+        }
     }
 
     #[test]
@@ -456,7 +563,7 @@ mod tests {
     }
 
     #[test]
-    fn plan_mode_blocks_mutating_and_permissioned_commands_but_allows_read_only() {
+    fn plan_mode_routes_commands_and_permissions_through_normal_process_lanes() {
         let runner: Arc<dyn ProcessRunner> = Arc::new(NoopRunner);
         let lanes = ProcessExecutionLanes {
             low_risk_runner: Some(Arc::clone(&runner)),
@@ -470,18 +577,7 @@ mod tests {
 
         let direct_read_only = call("run_process", json!({ "command": "git status" }));
         let direct_read_outcome = evaluate_tool_admission(
-            &ToolAdmissionInput {
-                pending: &direct_read_only,
-                action_kind: ToolActionKind::CommandExec,
-                low_risk_workspace_patch_lane: false,
-                allow_low_risk_workspace_patches: false,
-                permissioned_network_lane: false,
-                allow_permissioned_network_tools: false,
-                plan_mode_active: true,
-                deny_trusted_external: false,
-                fully_trusted: true,
-                process_lanes: &lanes,
-            },
+            &plan_mode_command_input(&direct_read_only, &lanes, false),
             Some(process_proposal(&direct_read_only, &["git", "status"])),
         );
         assert!(matches!(
@@ -489,74 +585,28 @@ mod tests {
             ToolAdmissionOutcome::ExecuteProcess { .. }
         ));
 
-        let shell_read_only = call("run_process", json!({ "command": "git status" }));
-        let shell_read_outcome = evaluate_tool_admission(
-            &ToolAdmissionInput {
-                pending: &shell_read_only,
-                action_kind: ToolActionKind::CommandExec,
-                low_risk_workspace_patch_lane: false,
-                allow_low_risk_workspace_patches: false,
-                permissioned_network_lane: false,
-                allow_permissioned_network_tools: false,
-                plan_mode_active: true,
-                deny_trusted_external: false,
-                fully_trusted: true,
-                process_lanes: &lanes,
-            },
+        // Unclassified / modern inspection shell commands (`fd`, `jq`, pipelines)
+        // flow through normal accepted local workspace lanes without a Plan Mode hard block.
+        let unclassified_shell = call("run_process", json!({ "command": "fd -e rs | jq -R ." }));
+        let unclassified_outcome = evaluate_tool_admission(
+            &plan_mode_command_input(&unclassified_shell, &lanes, false),
             Some(process_proposal(
-                &shell_read_only,
-                &["sh", "-c", "git status"],
+                &unclassified_shell,
+                &["sh", "-c", "fd -e rs | jq -R ."],
             )),
         );
-        #[cfg(feature = "bash-ast")]
         assert!(matches!(
-            shell_read_outcome,
+            unclassified_outcome,
             ToolAdmissionOutcome::ExecuteProcess { .. }
         ));
-        #[cfg(not(feature = "bash-ast"))]
-        assert!(matches!(
-            shell_read_outcome,
-            ToolAdmissionOutcome::DenyPlanModeReadOnly
-        ));
 
-        let mutating = call("run_process", json!({ "command": "rm -rf target" }));
-        let mutating_outcome = evaluate_tool_admission(
-            &ToolAdmissionInput {
-                pending: &mutating,
-                action_kind: ToolActionKind::CommandExec,
-                low_risk_workspace_patch_lane: false,
-                allow_low_risk_workspace_patches: false,
-                permissioned_network_lane: false,
-                allow_permissioned_network_tools: false,
-                plan_mode_active: true,
-                deny_trusted_external: false,
-                fully_trusted: true,
-                process_lanes: &lanes,
-            },
-            Some(process_proposal(&mutating, &["sh", "-c", "rm -rf target"])),
-        );
-        assert!(matches!(
-            mutating_outcome,
-            ToolAdmissionOutcome::DenyPlanModeReadOnly
-        ));
-
+        // Permissioned commands route to normal permission review instead of Plan Mode denial.
         let permissioned = call(
             "run_process",
             json!({ "command": "curl https://example.com", "permissions": { "network": true } }),
         );
         let perm_outcome = evaluate_tool_admission(
-            &ToolAdmissionInput {
-                pending: &permissioned,
-                action_kind: ToolActionKind::CommandExec,
-                low_risk_workspace_patch_lane: false,
-                allow_low_risk_workspace_patches: false,
-                permissioned_network_lane: false,
-                allow_permissioned_network_tools: false,
-                plan_mode_active: true,
-                deny_trusted_external: false,
-                fully_trusted: true,
-                process_lanes: &lanes,
-            },
+            &plan_mode_command_input(&permissioned, &lanes, false),
             Some(process_proposal(
                 &permissioned,
                 &["sh", "-c", "curl https://example.com"],
@@ -564,7 +614,7 @@ mod tests {
         );
         assert!(matches!(
             perm_outcome,
-            ToolAdmissionOutcome::DenyPlanModeReadOnly
+            ToolAdmissionOutcome::RequireProcessPermissionRequest { .. }
         ));
     }
 

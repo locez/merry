@@ -7,6 +7,8 @@
 
 use crate::{ActionReviewTrigger, PathAccess, ProcessActionIntent};
 use merry_core::{PendingToolCall, ToolName};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 
 const REQUEST_PERMISSIONS_TOOL_NAME: &str = "request_permissions";
 const MAX_PERMISSION_REASON_BYTES: usize = 2048;
@@ -365,6 +367,46 @@ impl RequestedPathCapability {
     }
 }
 
+/// Execution mode requested when handing off to a fresh clean-context session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionHandoffMode {
+    /// Tech Lead / Orchestrator mode in the new session.
+    #[default]
+    Orchestrate,
+    /// Direct execution mode in the new session.
+    Direct,
+}
+
+impl SessionHandoffMode {
+    /// Returns the stable lowercase wire/attribute representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Orchestrate => "orchestrate",
+            Self::Direct => "direct",
+        }
+    }
+
+    /// Returns the human-facing display label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Orchestrate => "Orchestrate",
+            Self::Direct => "Direct",
+        }
+    }
+
+    /// Toggles between `Orchestrate` and `Direct`.
+    #[must_use]
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::Orchestrate => Self::Direct,
+            Self::Direct => Self::Orchestrate,
+        }
+    }
+}
+
 /// Exact action covered by a permission request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PermissionedAction {
@@ -383,6 +425,19 @@ pub enum PermissionedAction {
         /// Normalized exact destination hostname.
         host: String,
     },
+    /// Hand off execution into a fresh clean-context session using a plan or handoff document.
+    SessionHandoff {
+        /// Human-readable title for the handed-off plan or document.
+        title: String,
+        /// Workspace-relative file path (or session plan file name) handed off to the new session.
+        source_file: String,
+        /// Whether `source_file` is backed by a workspace file on disk.
+        source_is_workspace_file: bool,
+        /// Target execution mode for the new session.
+        launch_mode: SessionHandoffMode,
+        /// Whether this plan was already presented for user review and followed by a user turn.
+        plan_previously_reviewed: bool,
+    },
 }
 
 impl PermissionedAction {
@@ -393,6 +448,7 @@ impl PermissionedAction {
             Self::FileRead { .. } => "file_read",
             Self::FileWrite { .. } => "file_write",
             Self::NetworkUrl { .. } => "network_url",
+            Self::SessionHandoff { .. } => "session_handoff",
         }
     }
 
@@ -403,6 +459,12 @@ impl PermissionedAction {
             Self::FileRead { path } => format!("read {path}"),
             Self::FileWrite { paths } => format!("write {}", paths.join(", ")),
             Self::NetworkUrl { tool, url, .. } => format!("{tool} {url}"),
+            Self::SessionHandoff {
+                title,
+                source_file,
+                launch_mode,
+                ..
+            } => format!("handoff ({}) {source_file} — {title}", launch_mode.as_str()),
         }
     }
 }
@@ -446,7 +508,8 @@ impl PermissionRequest {
             }
             PermissionedAction::FileRead { .. }
             | PermissionedAction::FileWrite { .. }
-            | PermissionedAction::NetworkUrl { .. } => Vec::new(),
+            | PermissionedAction::NetworkUrl { .. }
+            | PermissionedAction::SessionHandoff { .. } => Vec::new(),
         };
 
         Ok(Self {
@@ -491,6 +554,50 @@ impl PermissionRequest {
     pub(crate) const fn with_protected_target(mut self) -> Self {
         self.protected_target = true;
         self
+    }
+
+    /// Attaches retained runtime context so AI approval review can verify user
+    /// intent and boundaries when evaluating this request.
+    #[must_use]
+    pub(crate) fn with_review_context(
+        mut self,
+        review_context: Vec<PermissionReviewContextEntry>,
+    ) -> Self {
+        self.review_context = review_context;
+        self
+    }
+
+    /// Creates a once-only review request for handing off execution to a fresh
+    /// clean-context session under Merry's unified permission policy.
+    pub fn for_session_handoff(
+        call: &PendingToolCall,
+        title: String,
+        source_file: String,
+        source_is_workspace_file: bool,
+        launch_mode: SessionHandoffMode,
+        plan_previously_reviewed: bool,
+        reason: Option<String>,
+    ) -> Result<Self, PermissionAdmissionError> {
+        if let Some(reason) = reason.as_deref() {
+            validate_optional_reason(reason)?;
+        }
+        Ok(Self {
+            tool_call_id: call.id().clone(),
+            tool_name: call.name().clone(),
+            reason,
+            requested: Vec::new(),
+            action: PermissionedAction::SessionHandoff {
+                title,
+                source_file,
+                source_is_workspace_file,
+                launch_mode,
+                plan_previously_reviewed,
+            },
+            review_context: Vec::new(),
+            review_only: true,
+            protected_target: false,
+            triggers: Vec::new(),
+        })
     }
 
     /// Creates a review-only request for a high-risk action with structured triggers.

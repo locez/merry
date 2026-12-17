@@ -61,6 +61,7 @@ fn plan_and_todo_events_round_trip() {
         plan_id: plan.summary.id.clone(),
         decision: PlanReviewDecision::Approved {
             note: Some("Looks good, proceed.".to_owned()),
+            handoff: false,
         },
         source: source.clone(),
     };
@@ -106,4 +107,64 @@ fn plan_and_todo_events_round_trip() {
         plans: vec![plan.summary],
     };
     assert_json_round_trip(&session_snapshot);
+}
+
+#[test]
+fn plan_document_summary_deserializes_legacy_json_without_workspace_path() {
+    let legacy = json!({
+        "id": "plan-1",
+        "title": "Legacy Plan",
+        "file_name": "001-legacy-plan.md",
+        "status": "approved",
+        "revision": 1,
+        "created_at_ms": 1_700_000_000_000_u64,
+        "updated_at_ms": 1_700_000_001_000_u64
+    });
+    let decoded: merry_core::PlanDocumentSummary =
+        serde_json::from_value(legacy).expect("legacy summary without workspace_path deserializes");
+    assert_eq!(decoded.workspace_path, None);
+    let reencoded = serde_json::to_value(&decoded).expect("summary re-encodes");
+    assert!(
+        reencoded.get("workspace_path").is_none(),
+        "None workspace_path must be omitted from JSON"
+    );
+}
+
+#[test]
+fn plan_review_decision_approved_handoff_round_trips_and_deserializes_legacy_json() {
+    let legacy = json!({
+        "type": "approved",
+        "note": "Ship it"
+    });
+    let decoded_legacy: PlanReviewDecision =
+        serde_json::from_value(legacy).expect("legacy approved JSON without handoff deserializes");
+    assert_eq!(
+        decoded_legacy,
+        PlanReviewDecision::Approved {
+            note: Some("Ship it".to_owned()),
+            handoff: false,
+        }
+    );
+
+    let reencoded_false = serde_json::to_value(&decoded_legacy).expect("approved false encodes");
+    assert!(
+        reencoded_false.get("handoff").is_none(),
+        "handoff: false must be omitted when serializing: {reencoded_false}"
+    );
+
+    let handoff_decision = PlanReviewDecision::Approved {
+        note: Some("Continue in clean session".to_owned()),
+        handoff: true,
+    };
+    let encoded_true = serde_json::to_value(&handoff_decision).expect("approved true encodes");
+    assert_eq!(encoded_true["handoff"], json!(true));
+    assert_json_round_trip(&handoff_decision);
+
+    // `deny_unknown_fields` must remain enforced.
+    let unknown_field = json!({
+        "type": "approved",
+        "handoff": true,
+        "unexpected": 1
+    });
+    assert!(serde_json::from_value::<PlanReviewDecision>(unknown_field).is_err());
 }

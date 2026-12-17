@@ -4,7 +4,10 @@ local_docs/
 merry-raw-docs/
 
 # Local runtime/test state and credentials. Never commit API keys.
-.merry/
+.merry/*
+!.merry/roles/
+!.merry/prompts/
+!.merry/config.toml
 .env.merry.local
 
 # Local agent/tool metadata.

@@ -403,12 +403,12 @@ async fn run_process_preflight_escalates_merges_and_respects_plan_and_trust_boun
         |c| matches!(c, CapPath(x) if std::path::Path::new(x.path()) == std::path::Path::new(p))
     ));
 
-    let (plan_rt, _, _, plan_adm) = mk(&[(p, A::ReadWrite)], M::HostDecisionOnly, None);
+    let (plan_rt, _, plan_fac, plan_adm) = mk(&[(p, A::ReadWrite)], M::HostDecisionOnly, None);
     plan_rt.set_plan_mode(true, true).await.unwrap();
     let r3 = exec_proc(&plan_rt, "c3", &format!("cat {p}"), false).await;
     assert_eq!(
-        (r3.diagnostic().unwrap().code(), plan_adm.call_count()),
-        ("plan_mode_read_only", 0)
+        (r3.status(), plan_fac.call_count(), plan_adm.call_count()),
+        (S::Succeeded, 1, 1)
     );
 
     let (tr_rt, tr_base, tr_fac, _) = mk(

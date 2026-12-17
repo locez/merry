@@ -1,5 +1,8 @@
 //! Pure Plan Mode state machine, multi-plan registry, and dynamic reminders.
 
+use super::path::{
+    plan_file_name_from_workspace_path, resolve_plan_title, validate_plan_file_name,
+};
 use merry_core::{
     PlanDocument, PlanDocumentStatus, PlanDocumentSummary, PlanId, PlanModeState,
     PlanReviewDecision, PlanSessionSnapshot,
@@ -8,10 +11,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use thiserror::Error;
 
-const MAX_PLAN_TITLE_BYTES: usize = 200;
-const MAX_PLAN_CONTENT_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_PLAN_CONTENT_BYTES: usize = 256 * 1024;
 const MAX_PLANS_PER_SESSION: usize = 64;
-const MAX_SLUG_LEN: usize = 48;
 
 /// Typed errors returned by Plan Mode state transitions and document authoring.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -40,13 +41,22 @@ pub enum PlanError {
     /// Sanitized plan file name failed safety validation.
     #[error("plan file name {file_name:?} is invalid")]
     InvalidFileName { file_name: String },
+    /// Attempted to approve a workspace plan file that has not been submitted for review.
+    #[error("plan file `{workspace_path}` has not been presented for user review yet")]
+    PlanNotSubmitted { workspace_path: String },
+    /// Workspace-backed plan file could not be safely read from disk.
+    #[error("{message}")]
+    WorkspaceFileUnavailable {
+        workspace_path: String,
+        message: String,
+    },
 }
 
 /// Durable Plan Mode state persisted in `journal.jsonl`.
 ///
-/// Markdown bodies live in `<session_dir>/plans/<file_name>` on disk when a
-/// `FileSessionStore` is attached, and are cached in memory on
-/// [`PlanSessionState`].
+/// For workspace-backed plans, `<workspace_root>/<workspace_path>` is the
+/// single source of truth on disk; `<session_dir>/plans/<file_name>` retains
+/// historical fallback snapshots for archived or cross-machine replay.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PersistedPlanModeState {
@@ -61,10 +71,18 @@ pub(crate) struct PersistedPlanModeState {
     pub(crate) active_plan_id: Option<PlanId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) awaiting_approval_plan_id: Option<PlanId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) last_written_plan_path: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) received_followup_user_turn_while_active: bool,
     #[serde(default = "default_next_plan_sequence")]
     pub(crate) next_plan_sequence: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) plans: Vec<PlanDocumentSummary>,
+}
+
+const fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 const fn default_next_plan_sequence() -> u32 {
@@ -80,6 +98,8 @@ impl Default for PersistedPlanModeState {
             pending_exit_reminder: false,
             active_plan_id: None,
             awaiting_approval_plan_id: None,
+            last_written_plan_path: None,
+            received_followup_user_turn_while_active: false,
             next_plan_sequence: 1,
             plans: Vec::new(),
         }
@@ -96,6 +116,8 @@ impl PersistedPlanModeState {
             && !self.pending_exit_reminder
             && self.active_plan_id.is_none()
             && self.awaiting_approval_plan_id.is_none()
+            && self.last_written_plan_path.is_none()
+            && !self.received_followup_user_turn_while_active
             && self.plans.is_empty()
     }
 }
@@ -108,7 +130,7 @@ pub(crate) struct PlanSessionState {
 }
 
 impl PlanSessionState {
-    /// Reconstructs Plan Mode state from persisted journal data and on-disk plan bodies.
+    /// Reconstructs Plan Mode state from persisted journal data and fallback plan bodies.
     ///
     /// Transient states (`Pending`, `ExitPending`) collapse cleanly on restart:
     /// `Pending -> Inactive`, `ExitPending -> Inactive` with a one-shot exit reminder.
@@ -142,6 +164,45 @@ impl PlanSessionState {
         self.contents = contents;
     }
 
+    /// Updates cached Markdown content for an existing plan after a fresh disk read.
+    pub(crate) fn update_cached_content(&mut self, plan_id: &PlanId, content: String) {
+        if self.persisted.plans.iter().any(|plan| &plan.id == plan_id) {
+            self.contents.insert(plan_id.clone(), content);
+        }
+    }
+
+    /// Records the most recent workspace-relative `.merry/plans/**/*.md` file
+    /// written via `apply_patch` in this session.
+    pub(crate) fn record_workspace_plan_written(&mut self, workspace_path: String) {
+        self.persisted.last_written_plan_path = Some(workspace_path);
+    }
+
+    /// Clears `last_written_plan_path` when a patch deletes or empties that file.
+    pub(crate) fn clear_workspace_plan_written_if_matching(&mut self, workspace_path: &str) {
+        if self.persisted.last_written_plan_path.as_deref() == Some(workspace_path) {
+            self.persisted.last_written_plan_path = None;
+        }
+    }
+
+    /// Resolves the session-scoped default plan file path when `exit_plan_mode`
+    /// omits `file_path` (never scans global `.merry/plans/`).
+    #[must_use]
+    pub(crate) fn resolve_default_submission_path(&self) -> Option<&str> {
+        if let Some(path) = self.persisted.last_written_plan_path.as_deref() {
+            return Some(path);
+        }
+        self.persisted
+            .active_plan_id
+            .as_ref()
+            .and_then(|active_id| {
+                self.persisted
+                    .plans
+                    .iter()
+                    .find(|plan| &plan.id == active_id)
+            })
+            .and_then(|summary| summary.workspace_path.as_deref())
+    }
+
     /// Returns the serializable persistence snapshot for `journal.jsonl`.
     #[must_use]
     pub(crate) fn persisted(&self) -> Option<PersistedPlanModeState> {
@@ -154,7 +215,7 @@ impl PlanSessionState {
         self.persisted.mode
     }
 
-    /// Returns whether Plan Mode's read-only edit gate is currently active.
+    /// Returns whether Plan Mode's edit gate is currently active.
     #[must_use]
     pub(crate) const fn is_active(&self) -> bool {
         self.persisted.mode.is_active()
@@ -164,6 +225,36 @@ impl PlanSessionState {
     #[must_use]
     pub(crate) fn awaiting_approval_plan_id(&self) -> Option<&PlanId> {
         self.persisted.awaiting_approval_plan_id.as_ref()
+    }
+
+    /// Returns the active plan id being drafted or reviewed, if any.
+    #[must_use]
+    pub(crate) fn active_plan_id(&self) -> Option<&PlanId> {
+        self.persisted.active_plan_id.as_ref()
+    }
+
+    /// Returns whether the model has received a follow-up user turn since
+    /// entering Plan Mode, allowing autonomous `abandon`.
+    #[must_use]
+    pub(crate) const fn can_model_abandon_plan(&self) -> bool {
+        matches!(self.persisted.mode, PlanModeState::Active)
+            && self.persisted.received_followup_user_turn_while_active
+    }
+
+    /// Returns whether the model has both presented a plan in this cycle and
+    /// received a follow-up user turn since presenting it, allowing autonomous
+    /// `approve` or `approve_and_handoff`.
+    #[must_use]
+    pub(crate) const fn can_model_approve_plan(&self) -> bool {
+        self.can_model_abandon_plan() && self.persisted.active_plan_id.is_some()
+    }
+
+    /// Returns whether `workspace_path` matches an editable plan already
+    /// submitted in this session.
+    #[must_use]
+    pub(crate) fn has_submitted_editable_plan_at(&self, workspace_path: &str) -> bool {
+        self.editable_plan_index_for_workspace_path(workspace_path)
+            .is_some()
     }
 
     /// Returns a compact session snapshot for API/TUI projection.
@@ -183,6 +274,40 @@ impl PlanSessionState {
         &self.persisted.plans
     }
 
+    /// Looks up one plan summary by id.
+    #[must_use]
+    pub(crate) fn plan_summary(&self, plan_id: &PlanId) -> Option<&PlanDocumentSummary> {
+        self.persisted.plans.iter().find(|plan| &plan.id == plan_id)
+    }
+
+    /// Validates that `plan_id` exists and is still editable (`Draft` or `AwaitingApproval`).
+    pub(crate) fn ensure_plan_editable(
+        &self,
+        plan_id: &PlanId,
+    ) -> Result<&PlanDocumentSummary, PlanError> {
+        let summary = self
+            .plan_summary(plan_id)
+            .ok_or_else(|| PlanError::UnknownPlan {
+                plan_id: plan_id.clone(),
+            })?;
+        if !matches!(
+            summary.status,
+            PlanDocumentStatus::Draft | PlanDocumentStatus::AwaitingApproval
+        ) {
+            return Err(PlanError::PlanNotEditable {
+                plan_id: plan_id.clone(),
+                status: summary.status,
+            });
+        }
+        Ok(summary)
+    }
+
+    /// Looks up the cached Markdown body for one plan id.
+    #[must_use]
+    pub(crate) fn plan_content(&self, plan_id: &PlanId) -> Option<&str> {
+        self.contents.get(plan_id).map(String::as_str)
+    }
+
     /// Returns all plan documents with their cached Markdown bodies.
     #[must_use]
     pub(crate) fn documents(&self) -> Vec<PlanDocument> {
@@ -194,33 +319,6 @@ impl PlanSessionState {
                 content: self.contents.get(&summary.id).cloned().unwrap_or_default(),
             })
             .collect()
-    }
-
-    /// Looks up one complete plan document by id.
-    #[must_use]
-    pub(crate) fn document(&self, plan_id: &PlanId) -> Option<PlanDocument> {
-        self.persisted
-            .plans
-            .iter()
-            .find(|plan| &plan.id == plan_id)
-            .map(|summary| PlanDocument {
-                summary: summary.clone(),
-                content: self.contents.get(&summary.id).cloned().unwrap_or_default(),
-            })
-    }
-
-    /// Returns the active plan or the most recently created plan.
-    #[must_use]
-    pub(crate) fn active_or_latest_document(&self) -> Option<PlanDocument> {
-        if let Some(id) = self.persisted.active_plan_id.as_ref()
-            && let Some(doc) = self.document(id)
-        {
-            return Some(doc);
-        }
-        self.persisted
-            .plans
-            .last()
-            .and_then(|summary| self.document(&summary.id))
     }
 
     /// User-initiated toggle of Plan Mode. Returns `Some(new_mode)` when the state changed.
@@ -263,19 +361,22 @@ impl PlanSessionState {
             }
         };
         self.persisted.mode = next;
+        self.persisted.received_followup_user_turn_while_active = false;
         Some(next)
     }
 
-    /// Activates Plan Mode when the first user prompt arrives in `Pending` state.
-    pub(crate) fn activate_on_user_prompt(&mut self) -> Option<PlanModeState> {
-        if self.persisted.mode != PlanModeState::Pending {
-            return None;
-        }
+    fn enter_active_mode(&mut self) -> PlanModeState {
         self.persisted.mode = PlanModeState::Active;
         self.persisted.was_previously_active = true;
         self.persisted.reminder_count = 0;
         self.persisted.pending_exit_reminder = false;
-        Some(PlanModeState::Active)
+        self.persisted.received_followup_user_turn_while_active = false;
+        PlanModeState::Active
+    }
+
+    /// Activates Plan Mode when the first user prompt arrives in `Pending` state.
+    pub(crate) fn activate_on_user_prompt(&mut self) -> Option<PlanModeState> {
+        (self.persisted.mode == PlanModeState::Pending).then(|| self.enter_active_mode())
     }
 
     /// Completes a deferred `ExitPending -> Inactive` transition when the turn settles.
@@ -290,14 +391,7 @@ impl PlanSessionState {
 
     /// Agent-initiated entry via `enter_plan_mode`. Returns `Some(Active)` if state changed.
     pub(crate) fn activate_from_tool(&mut self) -> Option<PlanModeState> {
-        if self.persisted.mode == PlanModeState::Active {
-            return None;
-        }
-        self.persisted.mode = PlanModeState::Active;
-        self.persisted.was_previously_active = true;
-        self.persisted.reminder_count = 0;
-        self.persisted.pending_exit_reminder = false;
-        Some(PlanModeState::Active)
+        (self.persisted.mode != PlanModeState::Active).then(|| self.enter_active_mode())
     }
 
     /// Resets reminder alternation after compaction so the model receives the full reminder.
@@ -318,150 +412,287 @@ impl PlanSessionState {
         }
     }
 
-    /// Creates a new numbered plan or updates an existing editable plan.
-    pub(crate) fn save_plan(
-        &mut self,
-        title: &str,
+    fn editable_plan_index_for_workspace_path(&self, workspace_path: &str) -> Option<usize> {
+        self.persisted.plans.iter().position(|plan| {
+            plan.workspace_path.as_deref() == Some(workspace_path)
+                && matches!(
+                    plan.status,
+                    PlanDocumentStatus::Draft | PlanDocumentStatus::AwaitingApproval
+                )
+        })
+    }
+
+    fn has_file_name(&self, file_name: &str) -> bool {
+        self.persisted
+            .plans
+            .iter()
+            .any(|plan| plan.file_name == file_name)
+    }
+
+    /// Validates session capacity and resolves the unique `<session_dir>/plans/`
+    /// fallback file name for `workspace_path`.
+    ///
+    /// Reuses an existing editable plan's `file_name` when revising in place,
+    /// and disambiguates with `{seq:03}-` when a new plan's basename collides
+    /// with an existing plan in the same session.
+    pub(crate) fn resolve_fallback_file_name(
+        &self,
+        workspace_path: &str,
+    ) -> Result<String, PlanError> {
+        if let Some(index) = self.editable_plan_index_for_workspace_path(workspace_path) {
+            return Ok(self.persisted.plans[index].file_name.clone());
+        }
+        if self.persisted.plans.len() >= MAX_PLANS_PER_SESSION {
+            return Err(PlanError::TooManyPlans {
+                maximum: MAX_PLANS_PER_SESSION,
+            });
+        }
+        let raw_file_name =
+            plan_file_name_from_workspace_path(workspace_path).ok_or_else(|| {
+                PlanError::InvalidFileName {
+                    file_name: workspace_path.to_owned(),
+                }
+            })?;
+        validate_plan_file_name(raw_file_name)?;
+        if !self.has_file_name(raw_file_name) {
+            return Ok(raw_file_name.to_owned());
+        }
+        for offset in 0..=MAX_PLANS_PER_SESSION as u32 {
+            let seq = self.persisted.next_plan_sequence.wrapping_add(offset);
+            let candidate = format!("{seq:03}-{raw_file_name}");
+            if !self.has_file_name(&candidate) {
+                validate_plan_file_name(&candidate)?;
+                return Ok(candidate);
+            }
+        }
+        Err(PlanError::TooManyPlans {
+            maximum: MAX_PLANS_PER_SESSION,
+        })
+    }
+
+    fn validate_workspace_plan_input(
+        workspace_path: &str,
+        explicit_title: Option<&str>,
         content: &str,
-        requested_plan_id: Option<&PlanId>,
-        create_new: bool,
-        now_ms: u64,
-    ) -> Result<PlanDocument, PlanError> {
-        let title = validate_title(title)?;
+    ) -> Result<String, PlanError> {
         if content.len() > MAX_PLAN_CONTENT_BYTES {
             return Err(PlanError::ContentTooLarge {
                 actual: content.len(),
                 maximum: MAX_PLAN_CONTENT_BYTES,
             });
         }
+        let raw_file_name =
+            plan_file_name_from_workspace_path(workspace_path).ok_or_else(|| {
+                PlanError::InvalidFileName {
+                    file_name: workspace_path.to_owned(),
+                }
+            })?;
+        validate_plan_file_name(raw_file_name)?;
+        resolve_plan_title(explicit_title, content, raw_file_name)
+    }
 
-        let target_index = if create_new {
-            None
-        } else if let Some(plan_id) = requested_plan_id {
-            let (idx, existing) = self
-                .persisted
-                .plans
-                .iter()
-                .enumerate()
-                .find(|(_, plan)| &plan.id == plan_id)
-                .ok_or_else(|| PlanError::UnknownPlan {
-                    plan_id: plan_id.clone(),
-                })?;
-            if !matches!(
-                existing.status,
-                PlanDocumentStatus::Draft | PlanDocumentStatus::AwaitingApproval
-            ) {
-                return Err(PlanError::PlanNotEditable {
-                    plan_id: existing.id.clone(),
-                    status: existing.status,
-                });
-            }
-            Some(idx)
-        } else {
-            self.persisted
-                .active_plan_id
-                .as_ref()
-                .and_then(|active_id| {
-                    self.persisted.plans.iter().position(|plan| {
-                        &plan.id == active_id
-                            && matches!(
-                                plan.status,
-                                PlanDocumentStatus::Draft | PlanDocumentStatus::AwaitingApproval
-                            )
-                    })
-                })
-        };
-
-        if let Some(summary) = target_index.and_then(|index| self.persisted.plans.get_mut(index)) {
-            summary.title = title;
-            summary.status = PlanDocumentStatus::Draft;
-            summary.revision = summary.revision.saturating_add(1);
-            summary.updated_at_ms = now_ms;
-            let plan_id = summary.id.clone();
-            let summary_clone = summary.clone();
-            self.persisted.active_plan_id = Some(plan_id.clone());
-            self.contents.insert(plan_id, content.to_owned());
-            return Ok(PlanDocument {
-                summary: summary_clone,
-                content: content.to_owned(),
-            });
-        }
-
-        if self.persisted.plans.len() >= MAX_PLANS_PER_SESSION {
-            return Err(PlanError::TooManyPlans {
-                maximum: MAX_PLANS_PER_SESSION,
-            });
-        }
+    fn insert_new_workspace_plan(
+        &mut self,
+        workspace_path: String,
+        title: String,
+        content: String,
+        status: PlanDocumentStatus,
+        now_ms: u64,
+    ) -> Result<PlanDocumentSummary, PlanError> {
+        let file_name = self.resolve_fallback_file_name(&workspace_path)?;
         let seq = self.persisted.next_plan_sequence;
         self.persisted.next_plan_sequence = seq.saturating_add(1);
-        // `plan-{u32}` is guaranteed non-blank, ASCII, and within identifier length bounds.
         let plan_id = PlanId::new(&format!("plan-{seq}")).expect("generated plan id is valid");
-        let file_name = format!("{seq:03}-{}.md", slugify_title(&title));
-        validate_plan_file_name(&file_name)?;
         let summary = PlanDocumentSummary {
             id: plan_id.clone(),
             title,
             file_name,
-            status: PlanDocumentStatus::Draft,
+            workspace_path: Some(workspace_path.clone()),
+            status,
             revision: 1,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
         };
         self.persisted.plans.push(summary.clone());
         self.persisted.active_plan_id = Some(plan_id.clone());
-        self.contents.insert(plan_id, content.to_owned());
-        Ok(PlanDocument {
-            summary,
-            content: content.to_owned(),
-        })
+        self.persisted.last_written_plan_path = Some(workspace_path);
+        self.contents.insert(plan_id, content);
+        Ok(summary)
     }
 
-    /// Marks the active or requested plan as awaiting user approval.
-    ///
-    /// If no plan has been authored yet in this cycle, seeds an empty untitled
-    /// plan document so the review UI still opens cleanly with an empty-state notice.
-    pub(crate) fn request_approval(
+    fn reset_inactive_plan_state(&mut self) {
+        self.persisted.mode = PlanModeState::Inactive;
+        self.persisted.reminder_count = 0;
+        self.persisted.pending_exit_reminder = false;
+        self.persisted.awaiting_approval_plan_id = None;
+        self.persisted.active_plan_id = None;
+        self.persisted.last_written_plan_path = None;
+        self.persisted.received_followup_user_turn_while_active = false;
+    }
+
+    /// Upserts a workspace-backed plan from freshly read disk content and marks
+    /// it `AwaitingApproval`.
+    pub(crate) fn submit_workspace_plan_for_approval(
         &mut self,
-        requested_plan_id: Option<&PlanId>,
+        workspace_path: String,
+        explicit_title: Option<&str>,
+        content: String,
         now_ms: u64,
     ) -> Result<PlanDocument, PlanError> {
-        let target_id = if let Some(plan_id) = requested_plan_id {
-            plan_id.clone()
-        } else if let Some(active_id) = self.persisted.active_plan_id.clone() {
-            active_id
-        } else {
-            let seeded = self.save_plan("Untitled Plan", "", None, true, now_ms)?;
-            seeded.summary.id
-        };
+        let title = Self::validate_workspace_plan_input(&workspace_path, explicit_title, &content)?;
 
+        if let Some(index) = self.editable_plan_index_for_workspace_path(&workspace_path) {
+            let summary = &mut self.persisted.plans[index];
+            summary.title = title;
+            summary.workspace_path = Some(workspace_path.clone());
+            summary.status = PlanDocumentStatus::AwaitingApproval;
+            summary.revision = summary.revision.saturating_add(1);
+            summary.updated_at_ms = now_ms;
+            let plan_id = summary.id.clone();
+            let summary_clone = summary.clone();
+            self.persisted.active_plan_id = Some(plan_id.clone());
+            self.persisted.awaiting_approval_plan_id = Some(plan_id.clone());
+            self.persisted.last_written_plan_path = Some(workspace_path);
+            self.persisted.received_followup_user_turn_while_active = false;
+            self.contents.insert(plan_id, content.clone());
+            return Ok(PlanDocument {
+                summary: summary_clone,
+                content,
+            });
+        }
+
+        let summary = self.insert_new_workspace_plan(
+            workspace_path,
+            title,
+            content.clone(),
+            PlanDocumentStatus::AwaitingApproval,
+            now_ms,
+        )?;
+        self.persisted.awaiting_approval_plan_id = Some(summary.id.clone());
+        self.persisted.received_followup_user_turn_while_active = false;
+        Ok(PlanDocument { summary, content })
+    }
+
+    /// Records a follow-up user message while Plan Mode is already `Active`,
+    /// unlocking model-initiated exit/approval and clearing any pending
+    /// approval pause so subsequent tool waves are not stalled.
+    pub(crate) fn handle_user_message_while_active(
+        &mut self,
+        now_ms: u64,
+    ) -> (bool, Option<PlanDocument>) {
+        if self.persisted.mode != PlanModeState::Active {
+            return (false, None);
+        }
+        let flag_changed = !self.persisted.received_followup_user_turn_while_active;
+        self.persisted.received_followup_user_turn_while_active = true;
+        let cleared = self.clear_awaiting_approval_for_user_message(now_ms);
+        (flag_changed || cleared.is_some(), cleared)
+    }
+
+    /// Clears a pending approval pause when the user sends a normal chat message,
+    /// returning the plan to `Draft` so subsequent tool waves are not stalled.
+    pub(crate) fn clear_awaiting_approval_for_user_message(
+        &mut self,
+        now_ms: u64,
+    ) -> Option<PlanDocument> {
+        let plan_id = self.persisted.awaiting_approval_plan_id.take()?;
         let summary = self
             .persisted
             .plans
             .iter_mut()
-            .find(|plan| plan.id == target_id)
-            .ok_or_else(|| PlanError::UnknownPlan {
-                plan_id: target_id.clone(),
-            })?;
-        summary.status = PlanDocumentStatus::AwaitingApproval;
+            .find(|plan| plan.id == plan_id)?;
+        summary.status = PlanDocumentStatus::Draft;
         summary.updated_at_ms = now_ms;
         let summary_clone = summary.clone();
-        self.persisted.active_plan_id = Some(target_id.clone());
-        self.persisted.awaiting_approval_plan_id = Some(target_id.clone());
-        let content = self.contents.get(&target_id).cloned().unwrap_or_default();
-        Ok(PlanDocument {
+        self.persisted.active_plan_id = Some(plan_id.clone());
+        let content = self.contents.get(&plan_id).cloned().unwrap_or_default();
+        Some(PlanDocument {
             summary: summary_clone,
             content,
         })
     }
 
-    /// Approves a plan, exits Plan Mode, and clears `active_plan_id` so the next
-    /// planning session starts a fresh numbered plan.
-    pub(crate) fn approve_plan(
+    /// Upserts (without redundant revision bump when unchanged) and approves a
+    /// workspace-backed plan from `exit_plan_mode`, exiting Plan Mode.
+    ///
+    /// Returns `(approved_doc, decision, saved_doc)` where `saved_doc` is the
+    /// pre-approval snapshot (still `Draft` or `AwaitingApproval`) when the
+    /// plan was newly inserted or its title/content changed, so callers emit
+    /// `PlanSaved` before `PlanReviewed` with accurate pre-approval status.
+    pub(crate) fn approve_workspace_plan_from_tool(
+        &mut self,
+        workspace_path: String,
+        explicit_title: Option<&str>,
+        content: String,
+        note: Option<String>,
+        handoff: bool,
+        now_ms: u64,
+    ) -> Result<(PlanDocument, PlanReviewDecision, Option<PlanDocument>), PlanError> {
+        let title = Self::validate_workspace_plan_input(&workspace_path, explicit_title, &content)?;
+
+        let (plan_id, saved_doc) =
+            if let Some(index) = self.editable_plan_index_for_workspace_path(&workspace_path) {
+                let summary = &mut self.persisted.plans[index];
+                let plan_id = summary.id.clone();
+                let content_changed =
+                    self.contents.get(&plan_id).map(String::as_str) != Some(content.as_str());
+                let title_changed = summary.title != title;
+                summary.title = title;
+                summary.workspace_path = Some(workspace_path);
+                let saved_doc = if content_changed || title_changed {
+                    summary.revision = summary.revision.saturating_add(1);
+                    summary.updated_at_ms = now_ms;
+                    if content_changed {
+                        self.contents.insert(plan_id.clone(), content.clone());
+                    }
+                    Some(PlanDocument {
+                        summary: summary.clone(),
+                        content,
+                    })
+                } else {
+                    None
+                };
+                (plan_id, saved_doc)
+            } else if handoff {
+                let summary = self.insert_new_workspace_plan(
+                    workspace_path,
+                    title,
+                    content.clone(),
+                    PlanDocumentStatus::Draft,
+                    now_ms,
+                )?;
+                let plan_id = summary.id.clone();
+                let saved_doc = Some(PlanDocument { summary, content });
+                (plan_id, saved_doc)
+            } else {
+                return Err(PlanError::PlanNotSubmitted { workspace_path });
+            };
+
+        let (doc, decision) = self.approve_plan(&plan_id, note, handoff, now_ms)?;
+        Ok((doc, decision, saved_doc))
+    }
+
+    /// Abandons the active plan (if any) and exits Plan Mode from `exit_plan_mode`.
+    pub(crate) fn abandon_from_tool(
+        &mut self,
+        now_ms: u64,
+    ) -> Option<(PlanDocument, PlanReviewDecision)> {
+        if let Some(active_id) = self.persisted.active_plan_id.clone()
+            && let Ok(result) = self.abandon_plan(&active_id, now_ms)
+        {
+            return Some(result);
+        }
+        self.reset_inactive_plan_state();
+        None
+    }
+
+    fn finish_plan(
         &mut self,
         plan_id: &PlanId,
-        note: Option<String>,
+        status: PlanDocumentStatus,
         now_ms: u64,
-    ) -> Result<(PlanDocument, PlanReviewDecision), PlanError> {
+    ) -> Result<PlanDocument, PlanError> {
+        let _ = self.ensure_plan_editable(plan_id)?;
         let summary = self
             .persisted
             .plans
@@ -470,26 +701,32 @@ impl PlanSessionState {
             .ok_or_else(|| PlanError::UnknownPlan {
                 plan_id: plan_id.clone(),
             })?;
-        summary.status = PlanDocumentStatus::Approved;
+        summary.status = status;
         summary.updated_at_ms = now_ms;
         let summary_clone = summary.clone();
-        self.persisted.mode = PlanModeState::Inactive;
-        self.persisted.reminder_count = 0;
-        self.persisted.pending_exit_reminder = false;
-        self.persisted.awaiting_approval_plan_id = None;
-        self.persisted.active_plan_id = None;
+        self.reset_inactive_plan_state();
         let content = self.contents.get(plan_id).cloned().unwrap_or_default();
+        Ok(PlanDocument {
+            summary: summary_clone,
+            content,
+        })
+    }
+
+    /// Approves a plan, exits Plan Mode, and clears `active_plan_id` and
+    /// `last_written_plan_path` so the next planning cycle starts fresh.
+    pub(crate) fn approve_plan(
+        &mut self,
+        plan_id: &PlanId,
+        note: Option<String>,
+        handoff: bool,
+        now_ms: u64,
+    ) -> Result<(PlanDocument, PlanReviewDecision), PlanError> {
+        let doc = self.finish_plan(plan_id, PlanDocumentStatus::Approved, now_ms)?;
         let note = note.and_then(|value| {
             let trimmed = value.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_owned())
         });
-        Ok((
-            PlanDocument {
-                summary: summary_clone,
-                content,
-            },
-            PlanReviewDecision::Approved { note },
-        ))
+        Ok((doc, PlanReviewDecision::Approved { note, handoff }))
     }
 
     /// Returns a plan to `Draft`, keeps Plan Mode active, and clears the awaiting gate.
@@ -503,6 +740,7 @@ impl PlanSessionState {
         if feedback.is_empty() {
             return Err(PlanError::EmptyFeedback);
         }
+        let _ = self.ensure_plan_editable(plan_id)?;
         let summary = self
             .persisted
             .plans
@@ -514,12 +752,10 @@ impl PlanSessionState {
         summary.status = PlanDocumentStatus::Draft;
         summary.updated_at_ms = now_ms;
         let summary_clone = summary.clone();
-        self.persisted.mode = PlanModeState::Active;
-        self.persisted.was_previously_active = true;
-        self.persisted.reminder_count = 0;
-        self.persisted.pending_exit_reminder = false;
+        self.enter_active_mode();
         self.persisted.active_plan_id = Some(plan_id.clone());
         self.persisted.awaiting_approval_plan_id = None;
+        self.persisted.received_followup_user_turn_while_active = true;
         let content = self.contents.get(plan_id).cloned().unwrap_or_default();
         Ok((
             PlanDocument {
@@ -536,30 +772,8 @@ impl PlanSessionState {
         plan_id: &PlanId,
         now_ms: u64,
     ) -> Result<(PlanDocument, PlanReviewDecision), PlanError> {
-        let summary = self
-            .persisted
-            .plans
-            .iter_mut()
-            .find(|plan| &plan.id == plan_id)
-            .ok_or_else(|| PlanError::UnknownPlan {
-                plan_id: plan_id.clone(),
-            })?;
-        summary.status = PlanDocumentStatus::Abandoned;
-        summary.updated_at_ms = now_ms;
-        let summary_clone = summary.clone();
-        self.persisted.mode = PlanModeState::Inactive;
-        self.persisted.reminder_count = 0;
-        self.persisted.pending_exit_reminder = false;
-        self.persisted.awaiting_approval_plan_id = None;
-        self.persisted.active_plan_id = None;
-        let content = self.contents.get(plan_id).cloned().unwrap_or_default();
-        Ok((
-            PlanDocument {
-                summary: summary_clone,
-                content,
-            },
-            PlanReviewDecision::Abandoned,
-        ))
+        let doc = self.finish_plan(plan_id, PlanDocumentStatus::Abandoned, now_ms)?;
+        Ok((doc, PlanReviewDecision::Abandoned))
     }
 
     /// Renders a compact dynamic reminder for provider requests.
@@ -567,32 +781,51 @@ impl PlanSessionState {
     /// Returns `None` during normal inactive operation so non-plan turns incur
     /// zero extra tokens and preserve prompt/KV cache stability.
     #[must_use]
-    pub(crate) fn dynamic_prompt_reminder(&self) -> Option<String> {
+    pub(crate) fn dynamic_prompt_reminder(&self, workspace_writable: bool) -> Option<String> {
         match self.persisted.mode {
             PlanModeState::Active => {
+                let readonly_hint = if workspace_writable {
+                    ""
+                } else {
+                    "\nNote: this workspace is currently read-only (untrusted). The user must trust the workspace before saving files under `.merry/plans/`; until then, explore read-only and present your plan directly in chat."
+                };
+                let followup_hint = if self.can_model_approve_plan() {
+                    "\nIf the user has clearly approved the plan in text, call `exit_plan_mode` with `action: \"approve\"` (implement in place) or `action: \"approve_and_handoff\"` (clean-context session handoff via Merry's active permission policy) without editing the plan; if they asked to drop planning, call `exit_plan_mode` with `action: \"abandon\"`; if they asked a question, answer directly."
+                } else if self.can_model_abandon_plan() {
+                    "\nIf the user asked to drop or skip planning, call `exit_plan_mode` with `action: \"abandon\"`."
+                } else {
+                    ""
+                };
                 let full = self.persisted.reminder_count.is_multiple_of(2);
                 if !full {
-                    return Some(
-                        "<plan_mode>\nPlan Mode is still active. Workspace file edits remain blocked; update the plan with `write_plan` and call `exit_plan_mode` when ready for user review.\n</plan_mode>"
-                            .to_owned(),
-                    );
+                    return Some(format!(
+                        "<plan_mode>\nPlan Mode is still active. `apply_patch` is restricted to `.merry/plans/**/*.md`; update your plan with `apply_patch` and call `exit_plan_mode` when ready for user review.{followup_hint}{readonly_hint}\n</plan_mode>"
+                    ));
                 }
                 let plan_status = match self.persisted.active_plan_id.as_ref().and_then(|id| {
                     self.persisted.plans.iter().find(|plan| &plan.id == id)
                 }) {
-                    Some(summary) => format!(
-                        "Active draft: `{}` (\"{}\", file `{}`, r{}). Update it in place with `write_plan`.",
-                        summary.id, summary.title, summary.file_name, summary.revision
-                    ),
-                    None => {
-                        "No draft written for this cycle yet. Author your Markdown plan with `write_plan`."
-                            .to_owned()
+                    Some(summary) => {
+                        let path = summary
+                            .workspace_path
+                            .as_deref()
+                            .unwrap_or(&summary.file_name);
+                        format!(
+                            "Active draft: `{}` (\"{}\", path `{}`, r{}). Inspect with `read_file` and revise in place with `apply_patch`.",
+                            summary.id, summary.title, path, summary.revision
+                        )
                     }
+                    None => match self.persisted.last_written_plan_path.as_deref() {
+                        Some(path) => format!(
+                            "Draft file written in this session: `{path}`. Revise with `apply_patch` or submit with `exit_plan_mode`."
+                        ),
+                        None => "No plan file written in this session yet. Write your Markdown plan to `.merry/plans/<YYYYMMDD-HHMMSS>-<slug>.md` with `apply_patch`.".to_owned(),
+                    },
                 };
                 Some(format!(
-                    "<plan_mode>\nPlan Mode is active (read-only). Do not modify workspace source files; `WorkspaceWrite` tools are blocked until the user approves your plan.\n\
+                    "<plan_mode>\nPlan Mode is active. `apply_patch` is allowed only for workspace-relative Markdown docs under `.merry/plans/<YYYYMMDD-HHMMSS>-<slug>.md`; source, test, config, and instruction edits are blocked until the user approves your plan. Normal sandbox and permission rules apply to `run_process` — do not mutate workspace source files via shell during planning.\n\
                      {plan_status}\n\
-                     Explore the repository read-only, write a clear Markdown plan (Context, Recommended Approach, Key Files, Verification) with `write_plan`, and finish your planning turn by calling `exit_plan_mode` (or asking the user clarifying questions).\n\
+                     Explore with `read_file` and `run_process`, draft a clear Markdown plan (Context, Recommended Approach, Key Files, Verification) with `apply_patch`, and finish your planning turn by calling `exit_plan_mode` (optionally passing `file_path`) or asking clarifying questions.{followup_hint}{readonly_hint}\n\
                      </plan_mode>"
                 ))
             }
@@ -605,167 +838,6 @@ impl PlanSessionState {
     }
 }
 
-fn validate_title(title: &str) -> Result<String, PlanError> {
-    let trimmed = title.trim();
-    if trimmed.is_empty() {
-        return Err(PlanError::InvalidTitle {
-            reason: "must not be blank",
-        });
-    }
-    if trimmed.len() > MAX_PLAN_TITLE_BYTES {
-        return Err(PlanError::InvalidTitle {
-            reason: "exceeds maximum length of 200 UTF-8 bytes",
-        });
-    }
-    if trimmed.chars().any(char::is_control) {
-        return Err(PlanError::InvalidTitle {
-            reason: "must not contain control characters",
-        });
-    }
-    Ok(trimmed.to_owned())
-}
-
-/// Validates a plan file name stored directly under `<session_dir>/plans/`.
-pub(crate) fn validate_plan_file_name(file_name: &str) -> Result<(), PlanError> {
-    if file_name.is_empty()
-        || !file_name.ends_with(".md")
-        || file_name.contains('/')
-        || file_name.contains('\\')
-        || file_name.contains("..")
-        || file_name.chars().any(char::is_control)
-    {
-        return Err(PlanError::InvalidFileName {
-            file_name: file_name.to_owned(),
-        });
-    }
-    Ok(())
-}
-
-/// Produces a safe ASCII kebab-case slug from a human-readable plan title.
-fn slugify_title(title: &str) -> String {
-    let mut slug = String::new();
-    let mut prev_dash = false;
-    for ch in title.chars() {
-        if ch.is_ascii_alphanumeric() {
-            slug.push(ch.to_ascii_lowercase());
-            prev_dash = false;
-        } else if !slug.is_empty() && !prev_dash {
-            slug.push('-');
-            prev_dash = true;
-        }
-        if slug.len() >= MAX_SLUG_LEN {
-            break;
-        }
-    }
-    while slug.ends_with('-') {
-        slug.pop();
-    }
-    if slug.is_empty() {
-        "plan".to_owned()
-    } else {
-        slug
-    }
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn user_toggle_and_prompt_lifecycle() {
-        let mut state = PlanSessionState::default();
-        assert_eq!(state.mode(), PlanModeState::Inactive);
-        assert_eq!(state.dynamic_prompt_reminder(), None);
-
-        assert_eq!(
-            state.set_mode_from_user(true, false),
-            Some(PlanModeState::Pending)
-        );
-        assert!(!state.is_active());
-        assert_eq!(state.activate_on_user_prompt(), Some(PlanModeState::Active));
-        assert!(state.is_active());
-        assert!(
-            state
-                .dynamic_prompt_reminder()
-                .expect("full reminder")
-                .contains("write_plan")
-        );
-
-        state.record_prompt_delivered();
-        assert!(
-            state
-                .dynamic_prompt_reminder()
-                .expect("sparse reminder")
-                .contains("still active")
-        );
-
-        assert_eq!(
-            state.set_mode_from_user(false, true),
-            Some(PlanModeState::ExitPending)
-        );
-        assert_eq!(
-            state.complete_deferred_exit(),
-            Some(PlanModeState::Inactive)
-        );
-        assert!(
-            state
-                .dynamic_prompt_reminder()
-                .expect("exit reminder")
-                .contains("exited Plan Mode")
-        );
-        state.record_prompt_delivered();
-        assert_eq!(state.dynamic_prompt_reminder(), None);
-    }
-
-    #[test]
-    fn multiple_named_plans_preserve_history_and_slugs() {
-        let mut state = PlanSessionState::default();
-        state.activate_from_tool();
-
-        let p1 = state
-            .save_plan("Auth Architecture!", "# Plan 1\n", None, false, 100)
-            .expect("plan 1");
-        assert_eq!(p1.summary.id.as_str(), "plan-1");
-        assert_eq!(p1.summary.file_name, "001-auth-architecture.md");
-        assert_eq!(p1.summary.revision, 1);
-
-        let p1_v2 = state
-            .save_plan("Auth Architecture v2", "# Plan 1 v2\n", None, false, 200)
-            .expect("plan 1 update");
-        assert_eq!(p1_v2.summary.id, p1.summary.id);
-        assert_eq!(p1_v2.summary.revision, 2);
-        assert_eq!(p1_v2.summary.file_name, "001-auth-architecture.md");
-
-        let pending = state.request_approval(None, 250).expect("approval");
-        assert_eq!(pending.summary.status, PlanDocumentStatus::AwaitingApproval);
-        let (approved, decision) = state
-            .approve_plan(&p1.summary.id, Some("ship it".to_owned()), 300)
-            .expect("approve");
-        assert_eq!(approved.summary.status, PlanDocumentStatus::Approved);
-        assert!(matches!(
-            decision,
-            PlanReviewDecision::Approved { note: Some(_) }
-        ));
-        assert_eq!(state.mode(), PlanModeState::Inactive);
-
-        // Second plan in the same session gets a fresh numbered file name.
-        state.activate_from_tool();
-        let p2 = state
-            .save_plan("重构计划面板", "# Plan 2\n", None, false, 400)
-            .expect("plan 2");
-        assert_eq!(p2.summary.id.as_str(), "plan-2");
-        assert_eq!(p2.summary.file_name, "002-plan.md");
-        assert_eq!(state.summaries().len(), 2);
-    }
-
-    #[test]
-    fn reload_collapses_transient_states() {
-        let persisted = PersistedPlanModeState {
-            mode: PlanModeState::ExitPending,
-            ..Default::default()
-        };
-        let restored = PlanSessionState::from_persisted(persisted, BTreeMap::new());
-        assert_eq!(restored.mode(), PlanModeState::Inactive);
-        assert!(restored.dynamic_prompt_reminder().is_some());
-    }
-}
+#[path = "tracker_tests.rs"]
+mod tests;

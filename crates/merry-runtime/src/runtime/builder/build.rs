@@ -176,6 +176,7 @@ impl RuntimeBuilder {
         };
         let subagent_workspace_root = self
             .subagent_workspace_root
+            .or_else(|| self.workspace_root.clone())
             .or_else(|| self.permission_review_workspace_root.clone());
 
         let inner = Arc::new(RuntimeInner {
@@ -187,6 +188,9 @@ impl RuntimeBuilder {
             closed: AtomicBool::new(false),
             event_buffer_size: self.event_buffer_size,
             capabilities: self.capabilities,
+            workspace_root: self.workspace_root,
+            workspace_writable: AtomicBool::new(self.workspace_writable),
+            session_handoff_supported: self.session_handoff_supported,
             trajectory,
             persistence: SessionPersistenceState {
                 store: self.session_store,
@@ -247,6 +251,9 @@ impl RuntimeBuilder {
                 activity_hub: self.activity_hub,
                 event_sink: subagent_event_sink,
             },
+            pending_handoff: std::sync::Mutex::new(
+                super::super::state::PendingHandoffLatch::default(),
+            ),
             wait_tracker: Arc::new(crate::runtime::ExternalWaitTracker::new()),
         });
 

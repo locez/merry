@@ -430,6 +430,24 @@ pub enum RuntimeError {
         /// Hook point that was cancelled.
         hook_point: crate::HookPoint,
     },
+
+    /// Handoff distillation was cancelled cooperatively.
+    #[error("handoff distillation was cancelled")]
+    HandoffCancelled,
+
+    /// Handoff distillation could not run due to workspace or session preconditions.
+    #[error("handoff unavailable: {message}")]
+    HandoffUnavailable {
+        /// Actionable precondition or filesystem detail.
+        message: String,
+    },
+
+    /// Handoff distillation model call failed or returned unusable output.
+    #[error("handoff distillation failed: {message}")]
+    HandoffModelFailed {
+        /// Actionable model failure detail.
+        message: String,
+    },
 }
 
 impl RuntimeError {
@@ -493,6 +511,9 @@ impl RuntimeError {
             Self::HookInvocationIdMismatch { .. } => "hook_invocation_id_mismatch",
             Self::HookFailed { .. } => "hook_failed",
             Self::HookCancelled { .. } => "hook_cancelled",
+            Self::HandoffCancelled => "handoff_cancelled",
+            Self::HandoffUnavailable { .. } => "handoff_unavailable",
+            Self::HandoffModelFailed { .. } => "handoff_model_failed",
         }
     }
 

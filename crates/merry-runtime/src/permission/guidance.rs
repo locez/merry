@@ -97,6 +97,7 @@ fn action_command_summary(action: &PermissionedAction) -> String {
         PermissionedAction::FileRead { path } => format!("read_file {path}"),
         PermissionedAction::FileWrite { paths } => format!("apply_patch {}", paths.join(", ")),
         PermissionedAction::NetworkUrl { tool, url, .. } => format!("{tool} {url}"),
+        PermissionedAction::SessionHandoff { .. } => action.summary(),
     }
 }
 
@@ -274,6 +275,11 @@ impl SessionReviewGuidance {
         request: &PermissionRequest,
         decision: &PermissionAdmissionDecision,
     ) {
+        if matches!(request.action(), PermissionedAction::SessionHandoff { .. })
+            && decision.is_approved()
+        {
+            return;
+        }
         if decision.review().source() != PermissionAdmissionReviewSource::Host {
             return;
         }

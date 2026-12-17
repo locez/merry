@@ -1,6 +1,5 @@
 use super::RuntimeInner;
 use super::process_execution::{ProcessExecutionAdmission, execute_admitted_process_action};
-use super::tool_execution::resolve_plan_mode_read_only_denial;
 use crate::{
     ActionProposal, ActionReviewTrigger, PathAccessRule, PathAccessRuleSource, ProcessActionIntent,
     ProcessPathGrant, ProcessPathGrantConstraint, ProcessPermissionProfileId, RequestedCapability,
@@ -121,7 +120,6 @@ pub(super) async fn try_execute_inferred_external_path_request(
     pending: &PendingToolCall,
     proposal: &ActionProposal,
     context: ToolExecutionContext,
-    plan_mode_active: bool,
 ) -> Result<Option<Vec<RuntimeJournalEvent>>, RuntimeError> {
     let ActionProposalEvidence::ProcessAction(intent) = proposal.evidence() else {
         return Ok(None);
@@ -129,15 +127,6 @@ pub(super) async fn try_execute_inferred_external_path_request(
     let inferred = infer_missing_paths_for_review(inner, intent).await;
     if inferred.is_empty() {
         return Ok(None);
-    }
-    if plan_mode_active
-        && inferred
-            .iter()
-            .any(|p| p.access() == crate::PathAccess::ReadWrite)
-    {
-        return resolve_plan_mode_read_only_denial(inner, pending)
-            .await
-            .map(Some);
     }
     let review_context = inner
         .session
@@ -244,7 +233,8 @@ async fn execute_permissioned_process_request(
         }
         PermissionedAction::FileRead { .. }
         | PermissionedAction::FileWrite { .. }
-        | PermissionedAction::NetworkUrl { .. } => false,
+        | PermissionedAction::NetworkUrl { .. }
+        | PermissionedAction::SessionHandoff { .. } => false,
     };
     let review_mode = inner.permissions.governance.effective_review_mode();
     let may_reuse_existing_grant = capabilities_are_satisfied
@@ -715,6 +705,9 @@ pub(super) async fn review_permission_request(
                         .await
                     {
                         Ok(decision) => Ok(decision),
+                        Err(fallback_error @ crate::PermissionAdmissionError::Cancelled) => {
+                            Err(fallback_error)
+                        }
                         Err(fallback_error) => Err(crate::PermissionAdmissionError::ReviewFailed {
                             message: format!(
                                 "AI approval review failed: {error}; human fallback failed: {fallback_error}"

@@ -24,7 +24,7 @@ pub(super) async fn manual_compaction_budget(
     let (inputs, history_ids) = {
         let session = inner.session.lock().await;
         (
-            step_request_inputs_from_session(&session)?
+            step_request_inputs_from_session(&session, inner.workspace_writable())?
                 .with_memory_context(inner.memory.frozen_context.clone()),
             session.provider_transcript_history_ids(),
         )

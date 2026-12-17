@@ -131,8 +131,17 @@ impl AgentActor {
         final_output_json: Option<FinalOutput>,
     ) -> AgentTurnResult {
         self.turn_ephemeral.clear();
-        if let Some(event) = self.runtime.complete_deferred_plan_mode_exit().await {
-            self.send_journal_events_best_effort(vec![event]).await;
+        match self.runtime.complete_deferred_plan_mode_exit().await {
+            Ok(Some(event)) => {
+                self.send_journal_events_best_effort(vec![event]).await;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    "could not durably persist deferred plan mode exit; suppressing unpersisted event"
+                );
+            }
         }
         let session_usage = self.runtime.usage().await;
         AgentTurnResult::new(
@@ -235,7 +244,7 @@ impl AgentActor {
     pub(crate) async fn send_waiting_if_open(&self) -> Result<(), AgentError> {
         if !self.loop_token.is_cancelled()
             && !self.close_requested
-            && !self.runtime.has_subagent_completion_notifications().await
+            && (self.handoff_parked || !self.runtime.has_subagent_completion_notifications().await)
         {
             self.send_state(AgentRunState::WaitingForInput).await?;
         }

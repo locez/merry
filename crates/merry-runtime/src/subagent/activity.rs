@@ -340,6 +340,7 @@ mod tests {
                             id: merry_core::PlanId::new("plan-1").expect("valid plan id"),
                             title: "Refactor auth".to_owned(),
                             file_name: "001-refactor-auth.md".to_owned(),
+                            workspace_path: None,
                             status: merry_core::PlanDocumentStatus::Draft,
                             revision: 1,
                             created_at_ms: 10,

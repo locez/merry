@@ -4,132 +4,139 @@ use crate::{
     RegisteredTool,
     tool::{PlanIntrinsicTool, RuntimeIntrinsicTool},
 };
-use merry_core::{CoreError, PlanId, ToolSpec};
+use merry_core::{CoreError, ToolSpec};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-const ENTER_PLAN_MODE_TOOL_NAME: &str = "enter_plan_mode";
-const WRITE_PLAN_TOOL_NAME: &str = "write_plan";
-const READ_PLAN_TOOL_NAME: &str = "read_plan";
-const EXIT_PLAN_MODE_TOOL_NAME: &str = "exit_plan_mode";
-
 #[cfg(test)]
-pub(crate) const COORDINATOR_PLAN_TOOL_NAMES: [&str; 4] = [
-    ENTER_PLAN_MODE_TOOL_NAME,
-    WRITE_PLAN_TOOL_NAME,
-    READ_PLAN_TOOL_NAME,
-    EXIT_PLAN_MODE_TOOL_NAME,
-];
+pub(crate) const COORDINATOR_PLAN_TOOL_NAMES: [&str; 3] =
+    ["enter_plan_mode", "exit_plan_mode", "handoff_session"];
 
 /// Input for `enter_plan_mode`: no parameters required.
 #[merry_tools_macros::tool(
     crate = "crate",
     name = "enter_plan_mode",
-    description = "Enter read-only Plan Mode to explore the codebase and design an implementation plan before editing workspace files."
+    description = "Enter Plan Mode when a task has genuine architectural ambiguity or when the user asks for a plan first. While active, `apply_patch` is restricted to `.merry/plans/<YYYYMMDD-HHMMSS>-<slug>.md`, while source edits remain blocked. Explore with `read_file` and `run_process` (normal sandbox and permission rules apply; do not mutate workspace source files via shell during planning), write your Markdown plan with `apply_patch`, and call `exit_plan_mode` for user review. Skip Plan Mode for straightforward changes."
 )]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct EnterPlanModeInput {}
 
-/// Input for `write_plan`: creates or updates a named Markdown plan document in the session.
-#[merry_tools_macros::tool(
-    crate = "crate",
-    name = "write_plan",
-    description = "Write or update a Markdown implementation plan stored in the session plans directory."
-)]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct WritePlanInput {
-    /// Short, descriptive title for the plan (used for the file slug and UI header).
-    #[schemars(description = "Short, descriptive title for the plan (max 200 UTF-8 bytes).")]
-    pub(crate) title: String,
-    /// Full Markdown body of the plan (Context, Recommended Approach, Key Files, Verification).
-    #[schemars(
-        description = "Complete Markdown content for the plan. Include Context, Approach, Key Files, and Verification."
-    )]
-    pub(crate) content: String,
-    /// Optional existing draft plan id to update explicitly. Omit to update the active draft or create a new plan.
-    #[serde(default)]
-    #[schemars(
-        description = "Optional existing draft plan id to update. Omit to update the current draft or create a new plan."
-    )]
-    pub(crate) plan_id: Option<PlanId>,
-    /// Set to true to force creating a separate numbered plan instead of updating the current draft.
-    #[serde(default)]
-    #[schemars(
-        description = "Optional. Set true to create a brand-new numbered plan file instead of updating the active draft."
-    )]
-    pub(crate) create_new: bool,
+/// Action performed by `exit_plan_mode`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ExitPlanModeAction {
+    /// Submit your workspace Markdown plan for user review and pause until the user responds (default).
+    #[default]
+    RequestReview,
+    /// Mark the plan approved and exit Plan Mode in place once the user has explicitly approved in text.
+    Approve,
+    /// Mark the plan approved and request a clean-context session handoff (evaluated via Merry's unified permission policy).
+    ApproveAndHandoff,
+    /// Abandon the current plan (if any) and exit Plan Mode back to normal mode once the user asks to drop/skip planning.
+    Abandon,
 }
 
-/// Input for `read_plan`: lists session plans and reads the requested or active plan body.
-#[merry_tools_macros::tool(
-    crate = "crate",
-    name = "read_plan",
-    description = "List plans saved in this session and read the Markdown content of the active or specified plan."
-)]
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct ReadPlanInput {
-    /// Optional plan id to read. Omit to read the active or most recent plan.
-    #[serde(default)]
-    #[schemars(description = "Optional plan id to read. Omit to read the active or latest plan.")]
-    pub(crate) plan_id: Option<PlanId>,
+impl ExitPlanModeAction {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::RequestReview => "request_review",
+            Self::Approve => "approve",
+            Self::ApproveAndHandoff => "approve_and_handoff",
+            Self::Abandon => "abandon",
+        }
+    }
 }
 
-/// Input for `exit_plan_mode`: submits the plan for user review and pauses execution until decided.
+/// Input for `exit_plan_mode`: submits a workspace Markdown plan for review or
+/// finalizes Plan Mode after an explicit user response.
 #[merry_tools_macros::tool(
     crate = "crate",
     name = "exit_plan_mode",
-    description = "Submit your Markdown plan for user review and exit Plan Mode upon approval."
+    description = "Submit your workspace Markdown plan for user review (`action: \"request_review\"`, default), or finalize Plan Mode: use `action: \"approve\"` after the user explicitly approves in text to unlock source edits in place, `action: \"approve_and_handoff\"` to switch to a clean-context session (evaluated through Merry's active permission policy — call `request_review` first unless the user already asked to hand off directly), or `action: \"abandon\"` if the user wants to cancel/skip planning."
 )]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ExitPlanModeInput {
-    /// Optional plan id to submit. Omit to submit the active draft plan.
+    /// Lifecycle action: `request_review` (default), `approve`, `approve_and_handoff`, or `abandon`.
     #[serde(default)]
-    #[schemars(description = "Optional plan id to submit. Omit to submit the active draft plan.")]
-    pub(crate) plan_id: Option<PlanId>,
+    #[schemars(
+        description = "Lifecycle action. Defaults to `request_review` (present plan and pause for user review). Use `approve` to exit Plan Mode in place once the user has explicitly approved in text. Use `approve_and_handoff` to switch to a clean-context session (evaluated through Merry's active permission policy: automatic under `always_approve` or `auto` when aligned with user direction, or confirmed via `ask`). Use `abandon` if the user asks to cancel/skip planning."
+    )]
+    pub(crate) action: ExitPlanModeAction,
+    /// Optional workspace-relative path to the Markdown plan file under `.merry/plans/`.
+    #[serde(default)]
+    #[schemars(
+        description = "Optional workspace-relative path to the Markdown plan file under `.merry/plans/`. Omit to use the `.merry/plans/*.md` file written in this session. Ignored for `abandon`."
+    )]
+    pub(crate) file_path: Option<String>,
+    /// Optional human-readable display title overriding the plan's first `# ` heading.
+    #[serde(default)]
+    #[schemars(
+        description = "Optional human-readable title for the plan (max 200 UTF-8 bytes). Omit to derive the title from the first `# ` heading or file name."
+    )]
+    pub(crate) title: Option<String>,
+    /// Target launch mode when `action` is `approve_and_handoff` (`orchestrate` default, or `direct`).
+    #[serde(default)]
+    #[schemars(
+        description = "Target launch mode for the new session when `action` is `approve_and_handoff`: `orchestrate` (default, Tech Lead mode) or `direct`."
+    )]
+    pub(crate) handoff_mode: Option<crate::SessionHandoffMode>,
+    /// Optional brief rationale shown to permission review during `approve_and_handoff`.
+    #[serde(default)]
+    #[schemars(
+        description = "Optional brief rationale explaining why handing off now (shown to permission review when `action` is `approve_and_handoff`)."
+    )]
+    pub(crate) reason: Option<String>,
+}
+
+/// Input for `handoff_session`: distills the current non-Plan-Mode session into
+/// `.merry/handoffs/<ts>-<slug>.md` and switches to a clean-context session.
+#[merry_tools_macros::tool(
+    crate = "crate",
+    name = "handoff_session",
+    description = "Outside Plan Mode, distill the current session into `.merry/handoffs/<YYYYMMDD-HHMMSS>-<slug>.md` and hand off to a fresh clean-context session (evaluated through Merry's active permission policy). Use when the user asks to hand off / switch to an orchestrated execution session, or when wrapping up a long exploration/phase cleanly into a fresh session. While Plan Mode is active, use `exit_plan_mode` with `action: \"approve_and_handoff\"` instead."
+)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct HandoffSessionInput {
+    /// Optional focus or scope steering what the distilled handoff document prioritizes.
+    #[serde(default)]
+    #[schemars(
+        description = "Optional focus or scope for the distilled handoff document (e.g. remaining slices, verified anchors, or specific next task)."
+    )]
+    pub(crate) focus: Option<String>,
+    /// Target launch mode for the fresh session (`orchestrate` default, or `direct`).
+    #[serde(default)]
+    #[schemars(
+        description = "Target launch mode for the new session: `orchestrate` (default, Tech Lead mode) or `direct`."
+    )]
+    pub(crate) launch_mode: Option<crate::SessionHandoffMode>,
+    /// Optional brief rationale shown to permission review.
+    #[serde(default)]
+    #[schemars(
+        description = "Optional brief rationale explaining why handing off to a fresh session now (evaluated by Merry's active permission policy)."
+    )]
+    pub(crate) reason: Option<String>,
 }
 
 pub(crate) fn coordinator_plan_registered_tools() -> Result<Vec<RegisteredTool>, CoreError> {
-    let definitions = [
+    Ok(vec![
         intrinsic_tool(
-            plan_tool_spec(EnterPlanModeInput::tool_spec_with(
-                ENTER_PLAN_MODE_TOOL_NAME,
-                "Enter read-only Plan Mode when a task has genuine architectural ambiguity or when the user asks for a plan first. While active, workspace file edits are blocked; explore read-only, author your plan with `write_plan`, and call `exit_plan_mode` for user review. Skip Plan Mode for straightforward changes.",
-            ))?,
+            EnterPlanModeInput::tool_spec()?,
             PlanIntrinsicTool::EnterPlanMode,
         ),
         intrinsic_tool(
-            plan_tool_spec(WritePlanInput::tool_spec_with(
-                WRITE_PLAN_TOOL_NAME,
-                "Create or update a Markdown implementation plan in the session's `plans/` directory. Each distinct plan receives a numbered file name (`001-<slug>.md`, `002-<slug>.md`, ...). Updating during the same planning cycle updates the active draft in place unless `create_new: true` is set.",
-            ))?,
-            PlanIntrinsicTool::WritePlan,
-        ),
-        intrinsic_tool(
-            plan_tool_spec(ReadPlanInput::tool_spec_with(
-                READ_PLAN_TOOL_NAME,
-                "List all Markdown plans saved in this session (with ids, titles, statuses, and file names) and return the full Markdown content of the active or requested plan.",
-            ))?,
-            PlanIntrinsicTool::ReadPlan,
-        ),
-        intrinsic_tool(
-            plan_tool_spec(ExitPlanModeInput::tool_spec_with(
-                EXIT_PLAN_MODE_TOOL_NAME,
-                "Finish planning and present the active Markdown plan to the user for approval. The interactive session pauses so the user can approve, attach review comments and request changes, or abandon the plan.",
-            ))?,
+            ExitPlanModeInput::tool_spec()?,
             PlanIntrinsicTool::ExitPlanMode,
         ),
-    ];
-    Ok(definitions.into_iter().collect())
+        intrinsic_tool(
+            HandoffSessionInput::tool_spec()?,
+            PlanIntrinsicTool::HandoffSession,
+        ),
+    ])
 }
 
 fn intrinsic_tool(spec: ToolSpec, intrinsic: PlanIntrinsicTool) -> RegisteredTool {
     RegisteredTool::intrinsic(spec, RuntimeIntrinsicTool::Plan(intrinsic))
-}
-
-fn plan_tool_spec(result: Result<ToolSpec, crate::ToolBuildError>) -> Result<ToolSpec, CoreError> {
-    result.map_err(CoreError::from)
 }

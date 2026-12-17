@@ -105,13 +105,14 @@ impl StepRequestInputs {
     pub(super) fn from_session(
         session: &SessionState,
         transcript: Vec<TranscriptItemSnapshot>,
+        workspace_writable: bool,
     ) -> Self {
         Self {
             snapshot: session.context_snapshot(),
             skill_catalog: session.skill_catalog(),
             project_rules: session.project_rules(),
             task_anchor: session.task_anchor(),
-            plan_control: session.dynamic_plan_and_todo_context(),
+            plan_control: session.dynamic_plan_and_todo_context(workspace_writable),
             transcript,
             memory_context: None,
         }
@@ -162,9 +163,14 @@ pub(super) enum StepRequestCompileError {
 
 pub(super) fn step_request_inputs_from_session(
     session: &SessionState,
+    workspace_writable: bool,
 ) -> Result<StepRequestInputs, RuntimeError> {
     let transcript = session.provider_transcript_snapshot();
-    Ok(StepRequestInputs::from_session(session, transcript))
+    Ok(StepRequestInputs::from_session(
+        session,
+        transcript,
+        workspace_writable,
+    ))
 }
 
 pub(super) fn compile_step_request_from_inputs(
@@ -401,7 +407,7 @@ mod tests {
         let input = StepInput::user_text("current input").expect("valid step input");
         let model = ModelName::new("test/model").expect("valid model name");
 
-        let without_checkpoint = StepRequestInputs::from_session(&session, Vec::new());
+        let without_checkpoint = StepRequestInputs::from_session(&session, Vec::new(), true);
         let baseline = estimate_compaction_fixed_dynamic_tokens(
             &input,
             &model,
@@ -417,7 +423,7 @@ mod tests {
         session.set_compacted_checkpoint(
             CompactedCheckpoint::new("checkpoint body ".repeat(200)).expect("valid checkpoint"),
         );
-        let with_checkpoint = StepRequestInputs::from_session(&session, Vec::new());
+        let with_checkpoint = StepRequestInputs::from_session(&session, Vec::new(), true);
         let checkpoint_estimates = estimate_compaction_fixed_dynamic_tokens(
             &input,
             &model,
@@ -439,7 +445,7 @@ mod tests {
             .close_model_response(turn_id, false)
             .expect("history turn completes");
         let with_history =
-            StepRequestInputs::from_session(&session, session.provider_transcript_snapshot());
+            StepRequestInputs::from_session(&session, session.provider_transcript_snapshot(), true);
         let history_estimates = estimate_compaction_fixed_dynamic_tokens(
             &input,
             &model,
@@ -459,7 +465,7 @@ mod tests {
             SessionState::new(SessionId::new("memory-context-estimate").expect("valid session id"));
         let input = StepInput::user_text("current input").expect("valid step input");
         let model = ModelName::new("test/model").expect("valid model name");
-        let without = StepRequestInputs::from_session(&session, Vec::new());
+        let without = StepRequestInputs::from_session(&session, Vec::new(), true);
         let baseline = estimate_compaction_fixed_dynamic_tokens(
             &input,
             &model,

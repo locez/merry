@@ -6,9 +6,10 @@ use serde::{Deserialize, Serialize};
 
 /// Session-scoped lifecycle state of Plan Mode.
 ///
-/// While [`PlanModeState::Active`], runtime tool admission blocks workspace
-/// file mutations (`ToolActionKind::WorkspaceWrite`) so exploration and design
-/// remain read-only except for session plan documents authored via `write_plan`.
+/// While [`PlanModeState::Active`], runtime tool admission restricts workspace
+/// file mutations (`ToolActionKind::WorkspaceWrite`) to workspace-relative
+/// Markdown planning documents under `.merry/plans/` so exploration and design
+/// stay isolated from source edits.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PlanModeState {
@@ -46,7 +47,7 @@ pub enum PlanDocumentStatus {
     Abandoned,
 }
 
-/// Bounded metadata for one Markdown plan document in `<session_dir>/plans/`.
+/// Bounded metadata for one Markdown plan document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PlanDocumentSummary {
@@ -54,8 +55,12 @@ pub struct PlanDocumentSummary {
     pub id: PlanId,
     /// Human-readable title displayed in UI rails and headers.
     pub title: String,
-    /// Sanitized file name under `<session_dir>/plans/` (e.g., `001-auth-refactor.md`).
+    /// Sanitized file name (e.g., `20261217-120000-auth-refactor.md` or legacy `001-auth-refactor.md`).
     pub file_name: String,
+    /// Workspace-relative Markdown file path (e.g., `.merry/plans/20261217-120000-auth-refactor.md`)
+    /// when this plan is backed by a workspace file as its single source of truth.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_path: Option<String>,
     /// Current lifecycle status of this plan document.
     pub status: PlanDocumentStatus,
     /// Monotonic revision count incremented each time this document is saved.
@@ -76,15 +81,24 @@ pub struct PlanDocument {
     pub content: String,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// User decision submitted from a Plan review boundary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PlanReviewDecision {
-    /// Approve the plan, exit Plan Mode, and proceed to implementation.
+    /// Approve the plan, exit Plan Mode, and proceed to implementation
+    /// (or park Session A without running when `handoff` is `true`).
     Approved {
         /// Optional user note or inline comments attached alongside approval.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
+        /// When `true`, Session A persists approval and stays parked so the host
+        /// can immediately hand off execution to a fresh session without racing.
+        #[serde(default, skip_serializing_if = "is_false")]
+        handoff: bool,
     },
     /// Keep Plan Mode active and return structured feedback for plan revision.
     ChangesRequested {

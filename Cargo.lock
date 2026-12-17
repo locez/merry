@@ -2504,6 +2504,7 @@ dependencies = [
  "futures-core",
  "futures-util",
  "jsonschema",
+ "libc",
  "merry-core",
  "merry-llm",
  "merry-tools-macros",

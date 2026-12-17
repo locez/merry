@@ -40,7 +40,8 @@ fn sample_plan_document() -> PlanDocument {
         summary: PlanDocumentSummary {
             id: PlanId::new("plan-1").expect("valid plan id"),
             title: "Plan Mode Redesign".to_owned(),
-            file_name: "001-plan-mode-redesign.md".to_owned(),
+            file_name: "20261217-120000-plan-mode-redesign.md".to_owned(),
+            workspace_path: Some(".merry/plans/20261217-120000-plan-mode-redesign.md".to_owned()),
             status: PlanDocumentStatus::AwaitingApproval,
             revision: 2,
             created_at_ms: 1_700_000_000_000,

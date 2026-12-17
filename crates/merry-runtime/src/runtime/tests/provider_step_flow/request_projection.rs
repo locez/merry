@@ -123,7 +123,10 @@ async fn coordinator_request_omits_plan_context_when_plan_mode_is_inactive() {
         .set_plan_mode(true, false)
         .await
         .expect("plan mode enables");
-    runtime.activate_pending_plan_mode_for_prompt().await;
+    runtime
+        .activate_pending_plan_mode_for_prompt()
+        .await
+        .expect("plan mode activates");
     collect_step(
         &runtime,
         "Now plan the migration.",
@@ -142,7 +145,8 @@ async fn coordinator_request_omits_plan_context_when_plan_mode_is_inactive() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(active_text.contains("<plan_mode>"));
-    assert!(active_text.contains("write_plan"));
+    assert!(active_text.contains(".merry/plans/"));
+    assert!(active_text.contains("apply_patch"));
     assert!(active_text.contains("exit_plan_mode"));
 }
 

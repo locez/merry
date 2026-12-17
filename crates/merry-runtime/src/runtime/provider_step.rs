@@ -185,21 +185,22 @@ pub(super) async fn run_provider_step(
             .projection_epoch
             .fetch_add(1, Ordering::AcqRel)
             .wrapping_add(1);
-        let request_inputs = match step_request_inputs_from_session(&session) {
-            Ok(inputs) => inputs,
-            Err(error) => {
-                session.replace_activated_memories(Vec::new());
-                inner.memory.projection_epoch.fetch_add(1, Ordering::AcqRel);
-                let diagnostic = diagnostic_from_text(
-                    "transcript_artifact",
-                    format!("transcript artifact could not be read: {error}"),
-                );
-                drop(session);
-                trace_provider_step_failed(&diagnostic);
-                let _ = send_failed_event(inner, sender, token, diagnostic).await;
-                return;
-            }
-        };
+        let request_inputs =
+            match step_request_inputs_from_session(&session, inner.workspace_writable()) {
+                Ok(inputs) => inputs,
+                Err(error) => {
+                    session.replace_activated_memories(Vec::new());
+                    inner.memory.projection_epoch.fetch_add(1, Ordering::AcqRel);
+                    let diagnostic = diagnostic_from_text(
+                        "transcript_artifact",
+                        format!("transcript artifact could not be read: {error}"),
+                    );
+                    drop(session);
+                    trace_provider_step_failed(&diagnostic);
+                    let _ = send_failed_event(inner, sender, token, diagnostic).await;
+                    return;
+                }
+            };
         session.plan_state_mut().record_prompt_delivered();
         (request_inputs, activation_epoch)
     };
@@ -384,7 +385,7 @@ pub(super) async fn run_provider_step(
                 if installed_replacement {
                     session.plan_state_mut().reset_after_compaction();
                 }
-                step_request_inputs_from_session(&session)
+                step_request_inputs_from_session(&session, inner.workspace_writable())
             };
             request_inputs = match refreshed {
                 Ok(inputs) => inputs.with_memory_context(inner.memory.frozen_context.clone()),

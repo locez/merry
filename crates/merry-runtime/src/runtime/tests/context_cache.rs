@@ -275,7 +275,10 @@ async fn coordinator_tool_specs_and_stable_prefix_stay_fixed_across_plan_activat
         .set_plan_mode(true, false)
         .await
         .expect("plan mode enables");
-    runtime.activate_pending_plan_mode_for_prompt().await;
+    runtime
+        .activate_pending_plan_mode_for_prompt()
+        .await
+        .expect("plan mode activates");
     collect_step(&runtime, "request during planning", StepContext::default()).await;
 
     let requests = provider.recorded_requests();
@@ -569,7 +572,10 @@ async fn transcript_prefix_stays_byte_identical_when_plan_control_and_activated_
         .set_plan_mode(true, false)
         .await
         .expect("plan mode enables");
-    runtime.activate_pending_plan_mode_for_prompt().await;
+    runtime
+        .activate_pending_plan_mode_for_prompt()
+        .await
+        .expect("plan mode activates");
     collect_step(
         &runtime,
         "Second turn with plan and memory v1.",

@@ -25,6 +25,7 @@ mod auto_compaction;
 mod builder;
 mod config;
 mod diagnostics;
+mod handoff_tool_execution;
 mod interactive_settings;
 mod journal_emission;
 mod journal_persistence;
@@ -34,6 +35,8 @@ mod model_output;
 mod model_turn_lifecycle;
 mod output_rate;
 mod permission_execution;
+mod plan_api;
+mod plan_approval_execution;
 mod plan_tool_execution;
 mod process_execution;
 mod provider_request;
@@ -45,6 +48,7 @@ pub(crate) use self::session_topic::TopicTask;
 mod state;
 mod step;
 mod subagent_access;
+mod todo_tool_execution;
 mod tool_batch;
 mod tool_execution;
 mod wait_tracker;
@@ -82,7 +86,7 @@ use self::tool_execution::admit_action_to_generic_executor;
 /// [`Runtime::execute_tool_call`] acquire the active-step permit.
 #[derive(Clone)]
 pub struct Runtime {
-    inner: Arc<RuntimeInner>,
+    pub(crate) inner: Arc<RuntimeInner>,
 }
 
 impl Runtime {
@@ -445,160 +449,14 @@ impl Runtime {
         }
     }
 
-    /// Returns the current Plan Mode and session plan list snapshot.
-    pub async fn plan_session_snapshot(&self) -> merry_core::PlanSessionSnapshot {
-        self.inner.session.lock().await.plan_state().snapshot()
-    }
-
-    /// Returns all Markdown plan documents authored in this session.
-    pub async fn plan_documents(&self) -> Vec<merry_core::PlanDocument> {
-        self.inner.session.lock().await.plan_state().documents()
-    }
-
     /// Returns the current checklist items for this session.
     pub async fn todo_items(&self) -> Vec<merry_core::TodoItem> {
         self.inner.session.lock().await.todo_list().items().to_vec()
     }
 
-    /// Returns whether a submitted plan is currently awaiting user review.
-    pub async fn awaiting_plan_approval(&self) -> bool {
-        self.inner
-            .session
-            .lock()
-            .await
-            .plan_state()
-            .awaiting_approval_plan_id()
-            .is_some()
-    }
-
-    /// Toggles Plan Mode from an explicit user control.
-    ///
-    /// Returns any durable journal event emitted if the mode changed.
-    pub async fn set_plan_mode(
+    pub(super) async fn persist_resume_safe_snapshot_if_store_attached(
         &self,
-        enabled: bool,
-        turn_in_flight: bool,
-    ) -> Result<Option<RuntimeJournalEvent>, RuntimeError> {
-        let event = {
-            let mut session = self.inner.session.lock().await;
-            session
-                .plan_state_mut()
-                .set_mode_from_user(enabled, turn_in_flight)
-                .map(|mode| {
-                    session
-                        .record_event(merry_core::RuntimeJournalPayload::PlanModeChanged { mode })
-                })
-        };
-        if event.is_some() {
-            self.persist_resume_safe_snapshot_if_store_attached()
-                .await?;
-        }
-        Ok(event)
-    }
-
-    /// Activates `Pending` Plan Mode when a user prompt begins.
-    pub(crate) async fn activate_pending_plan_mode_for_prompt(
-        &self,
-    ) -> Option<RuntimeJournalEvent> {
-        let mut session = self.inner.session.lock().await;
-        session
-            .plan_state_mut()
-            .activate_on_user_prompt()
-            .map(|mode| {
-                session.record_event(merry_core::RuntimeJournalPayload::PlanModeChanged { mode })
-            })
-    }
-
-    /// Finalizes `ExitPending -> Inactive` when an in-flight turn completes.
-    pub(crate) async fn complete_deferred_plan_mode_exit(&self) -> Option<RuntimeJournalEvent> {
-        let mut session = self.inner.session.lock().await;
-        session
-            .plan_state_mut()
-            .complete_deferred_exit()
-            .map(|mode| {
-                session.record_event(merry_core::RuntimeJournalPayload::PlanModeChanged { mode })
-            })
-    }
-
-    /// Approves a submitted plan, exits Plan Mode, and persists the updated state.
-    pub async fn approve_plan(
-        &self,
-        plan_id: merry_core::PlanId,
-        note: Option<String>,
-    ) -> Result<(merry_core::PlanDocument, Vec<RuntimeJournalEvent>), RuntimeError> {
-        let now_ms = crate::plan::unix_time_ms();
-        let (doc, events) = {
-            let mut session = self.inner.session.lock().await;
-            let (doc, decision) = session
-                .plan_state_mut()
-                .approve_plan(&plan_id, note, now_ms)?;
-            let reviewed = session.record_event(merry_core::RuntimeJournalPayload::PlanReviewed {
-                plan_id: doc.summary.id.clone(),
-                decision,
-            });
-            let mode_changed =
-                session.record_event(merry_core::RuntimeJournalPayload::PlanModeChanged {
-                    mode: merry_core::PlanModeState::Inactive,
-                });
-            (doc, vec![reviewed, mode_changed])
-        };
-        self.persist_resume_safe_snapshot_if_store_attached()
-            .await?;
-        Ok((doc, events))
-    }
-
-    /// Requests changes on a submitted plan, keeps Plan Mode active, and persists state.
-    pub async fn request_plan_changes(
-        &self,
-        plan_id: merry_core::PlanId,
-        feedback: String,
-    ) -> Result<(merry_core::PlanDocument, Vec<RuntimeJournalEvent>), RuntimeError> {
-        let now_ms = crate::plan::unix_time_ms();
-        let (doc, events) = {
-            let mut session = self.inner.session.lock().await;
-            let (doc, decision) = session
-                .plan_state_mut()
-                .request_changes(&plan_id, feedback, now_ms)?;
-            let reviewed = session.record_event(merry_core::RuntimeJournalPayload::PlanReviewed {
-                plan_id: doc.summary.id.clone(),
-                decision,
-            });
-            let mode_changed =
-                session.record_event(merry_core::RuntimeJournalPayload::PlanModeChanged {
-                    mode: merry_core::PlanModeState::Active,
-                });
-            (doc, vec![reviewed, mode_changed])
-        };
-        self.persist_resume_safe_snapshot_if_store_attached()
-            .await?;
-        Ok((doc, events))
-    }
-
-    /// Abandons a submitted plan and exits Plan Mode without starting implementation.
-    pub async fn abandon_plan(
-        &self,
-        plan_id: merry_core::PlanId,
-    ) -> Result<(merry_core::PlanDocument, Vec<RuntimeJournalEvent>), RuntimeError> {
-        let now_ms = crate::plan::unix_time_ms();
-        let (doc, events) = {
-            let mut session = self.inner.session.lock().await;
-            let (doc, decision) = session.plan_state_mut().abandon_plan(&plan_id, now_ms)?;
-            let reviewed = session.record_event(merry_core::RuntimeJournalPayload::PlanReviewed {
-                plan_id: doc.summary.id.clone(),
-                decision,
-            });
-            let mode_changed =
-                session.record_event(merry_core::RuntimeJournalPayload::PlanModeChanged {
-                    mode: merry_core::PlanModeState::Inactive,
-                });
-            (doc, vec![reviewed, mode_changed])
-        };
-        self.persist_resume_safe_snapshot_if_store_attached()
-            .await?;
-        Ok((doc, events))
-    }
-
-    async fn persist_resume_safe_snapshot_if_store_attached(&self) -> Result<(), RuntimeError> {
+    ) -> Result<(), RuntimeError> {
         let Some(store) = self.inner.persistence.store.as_ref() else {
             return Ok(());
         };

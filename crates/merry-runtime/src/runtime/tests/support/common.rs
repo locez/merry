@@ -135,6 +135,9 @@ pub(in crate::runtime::tests) fn runtime_inner_with(
         closed: AtomicBool::new(false),
         event_buffer_size,
         capabilities: crate::RuntimeCapabilities::default(),
+        workspace_root: None,
+        workspace_writable: AtomicBool::new(false),
+        session_handoff_supported: false,
         trajectory,
         persistence: SessionPersistenceState {
             store: None,
@@ -192,6 +195,9 @@ pub(in crate::runtime::tests) fn runtime_inner_with(
             activity_hub: Arc::new(crate::SubagentActivityHub::new()),
             event_sink: subagent_event_sink,
         },
+        pending_handoff: std::sync::Mutex::new(
+            crate::runtime::state::PendingHandoffLatch::default(),
+        ),
         wait_tracker: Arc::new(crate::runtime::ExternalWaitTracker::new()),
     }
 }

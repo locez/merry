@@ -67,6 +67,12 @@ impl Runtime {
             .store(limit.get(), std::sync::atomic::Ordering::Release);
     }
 
+    pub(crate) fn update_interactive_workspace_writable(&self, writable: bool) {
+        self.inner
+            .workspace_writable
+            .store(writable, std::sync::atomic::Ordering::Release);
+    }
+
     pub(crate) async fn update_interactive_permission_review_mode(
         &self,
         mode: crate::PermissionReviewMode,

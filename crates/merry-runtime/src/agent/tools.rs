@@ -60,6 +60,14 @@ pub(crate) async fn execute_pending_tool_calls(
                 .await?;
             return Ok(ToolWaveStatus::Continue);
         }
+        if actor.runtime.has_plan_turn_pause().await {
+            actor
+                .settle_all_pending_tool_calls(PendingSettlementKind::Abandoned(
+                    "skipped because the session paused for plan review or session handoff",
+                ))
+                .await?;
+            return Ok(ToolWaveStatus::Continue);
+        }
     }
     Ok(ToolWaveStatus::Continue)
 }

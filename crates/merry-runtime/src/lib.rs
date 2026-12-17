@@ -32,6 +32,7 @@ mod durable_memory;
 mod error;
 mod events;
 mod final_output;
+mod handoff;
 mod hooks;
 mod live_policy;
 mod memory;
@@ -65,6 +66,7 @@ mod tool_input;
 mod tool_input_validation;
 mod trajectory;
 mod user_input;
+pub(crate) mod workspace_exclude;
 mod workspace_scope;
 
 pub use access_policy::{
@@ -105,6 +107,7 @@ pub use final_output::{
     FINAL_OUTPUT_TOOL_NAME, FinalOutput, FinalOutputContract, FinalOutputContractError,
     StructuredOutputConfig, StructuredOutputMode,
 };
+pub use handoff::{HandoffDistillOutcome, PendingSessionHandoff};
 pub use hooks::{
     AfterModelDecision, AfterModelStepContext, AfterToolCallContext, AfterToolDecision,
     BeforeModelDecision, BeforeModelStepContext, BeforeToolCallContext, BeforeToolDecision,
@@ -131,7 +134,7 @@ pub use permission::{
     PermissionReviewResponseError, PermissionReviewRisk, PermissionReviewRules,
     PermissionUserAuthorization, PermissionedAction, RequestedCapability, RequestedPathCapability,
     ReviewGuidanceDecision, ReviewGuidanceEntry, ReviewGuidanceId, RuntimeTrustLevel,
-    SessionReviewGuidance, WorkspaceReviewNotes, parse_permission_request,
+    SessionHandoffMode, SessionReviewGuidance, WorkspaceReviewNotes, parse_permission_request,
     request_permissions_tool, validate_permission_user_note,
 };
 pub use plan::PlanError;

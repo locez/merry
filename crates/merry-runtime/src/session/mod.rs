@@ -29,8 +29,9 @@ mod usage;
 pub(crate) use self::checkpoint_window::PreparedCompactionInstall;
 pub(crate) use self::journal::{
     JournalCursor, JournalImageFile, PreparedJournalRotation, PrunedCompactionSegment,
-    commit_journal_rotation, extract_search_snapshot, extract_session_preview, is_image_id,
-    list_archived_segment_numbers, read_archived_segment_transcript, read_archived_tool_output,
+    civil_utc_from_epoch_secs, commit_journal_rotation, extract_search_snapshot,
+    extract_session_preview, is_image_id, list_archived_segment_numbers,
+    read_archived_segment_transcript, read_archived_tool_output,
 };
 pub use self::journal::{SessionPreview, SessionPreviewMessage, SessionPreviewRole};
 pub(crate) use self::{
@@ -241,9 +242,9 @@ impl SessionState {
     ///
     /// Returns `None` during normal inactive turns with no open todos so prompt
     /// and KV cache stability incur zero overhead.
-    pub(crate) fn dynamic_plan_and_todo_context(&self) -> Option<String> {
+    pub(crate) fn dynamic_plan_and_todo_context(&self, workspace_writable: bool) -> Option<String> {
         let mut sections = Vec::new();
-        if let Some(plan) = self.plan_state.dynamic_prompt_reminder() {
+        if let Some(plan) = self.plan_state.dynamic_prompt_reminder(workspace_writable) {
             sections.push(plan);
         }
         if let Some(todos) = self.todo_list.dynamic_prompt_context() {

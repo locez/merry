@@ -110,6 +110,7 @@ pub struct AgentSettingsUpdate {
     permission_review_mode: Option<PermissionReviewMode>,
     permission_admission_source: Option<Arc<dyn PermissionAdmissionSource>>,
     process_execution: Option<AgentProcessExecutionUpdate>,
+    workspace_writable: Option<bool>,
 }
 
 impl AgentSettingsUpdate {
@@ -203,6 +204,14 @@ impl AgentSettingsUpdate {
         self.process_execution = Some(process_execution);
         self
     }
+
+    /// Updates whether the workspace is currently writable for runtime features
+    /// such as Plan Mode guidance and `.git/info/exclude` management.
+    #[must_use]
+    pub fn with_workspace_writable(mut self, workspace_writable: bool) -> Self {
+        self.workspace_writable = Some(workspace_writable);
+        self
+    }
 }
 
 pub(crate) async fn apply_settings_to_runtime(
@@ -261,6 +270,9 @@ pub(crate) async fn apply_settings_to_runtime(
         runtime
             .update_interactive_process_execution(process_execution)
             .await;
+    }
+    if let Some(workspace_writable) = update.workspace_writable {
+        runtime.update_interactive_workspace_writable(workspace_writable);
     }
     Ok(())
 }

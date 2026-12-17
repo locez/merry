@@ -31,9 +31,8 @@ pub enum ToolConcurrency {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PlanIntrinsicTool {
     EnterPlanMode,
-    WritePlan,
-    ReadPlan,
     ExitPlanMode,
+    HandoffSession,
     UpdateTodos,
 }
 

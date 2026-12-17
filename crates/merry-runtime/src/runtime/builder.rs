@@ -50,11 +50,14 @@ pub struct RuntimeBuilder {
     history_retention: HistoryRetention,
     context_window_tokens: Option<NonZeroU64>,
     capabilities: RuntimeCapabilities,
+    workspace_root: Option<PathBuf>,
+    workspace_writable: bool,
     prompt_profile: PromptProfile,
     progress_commentary: bool,
     registered_tools: Vec<RegisteredTool>,
     tool_admission: Option<ToolAdmission>,
     coordinator_plan_tools: bool,
+    session_handoff_supported: bool,
     initial_context_summaries: BTreeMap<String, String>,
     skill_catalog: Option<SkillCatalog>,
     project_rules: Option<ProjectRules>,
@@ -109,11 +112,14 @@ impl RuntimeBuilder {
             history_retention: HistoryRetention::default(),
             context_window_tokens: None,
             capabilities: RuntimeCapabilities::default(),
+            workspace_root: None,
+            workspace_writable: false,
             prompt_profile: PromptProfile::default(),
             progress_commentary: false,
             registered_tools: Vec::new(),
             tool_admission: None,
             coordinator_plan_tools: false,
+            session_handoff_supported: false,
             initial_context_summaries: BTreeMap::new(),
             skill_catalog: None,
             project_rules: None,
@@ -151,6 +157,20 @@ impl RuntimeBuilder {
             hook_handler: None,
             bridge_hook_subscriptions: crate::HookSubscriptions::none(),
         }
+    }
+
+    /// Sets the workspace root directory owned by this runtime.
+    #[must_use]
+    pub fn workspace_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.workspace_root = Some(root.into());
+        self
+    }
+
+    /// Sets whether this runtime is currently authorized to write inside the workspace.
+    #[must_use]
+    pub fn workspace_writable(mut self, writable: bool) -> Self {
+        self.workspace_writable = writable;
+        self
     }
 
     /// Sets the actor identity attached to outgoing host permission review requests.
@@ -382,6 +402,15 @@ impl RuntimeBuilder {
     #[must_use]
     pub fn coordinator_plan_tools(mut self) -> Self {
         self.coordinator_plan_tools = true;
+        self
+    }
+
+    /// Declares whether the host embedding this runtime supports launching a
+    /// fresh session from [`Runtime::take_pending_session_handoff`] (fail-closed
+    /// `false` by default for headless CLI and foreign SDK hosts).
+    #[must_use]
+    pub fn session_handoff_supported(mut self, enabled: bool) -> Self {
+        self.session_handoff_supported = enabled;
         self
     }
 

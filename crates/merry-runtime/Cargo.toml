@@ -41,6 +41,9 @@ tracing.workspace = true
 tree-sitter = { workspace = true, optional = true }
 tree-sitter-bash = { workspace = true, optional = true }
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 futures-util.workspace = true
 merry-llm = { path = "../merry-llm", version = "0.2.0", features = ["test-utils"] }

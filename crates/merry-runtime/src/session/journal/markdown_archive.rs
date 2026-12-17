@@ -344,8 +344,8 @@ fn format_time_range_utc(start_secs: u64, end_secs: u64) -> String {
     } else {
         (end_secs, start_secs)
     };
-    let (sy, sm, sd, sh, smin) = civil_utc_from_epoch_secs(lo);
-    let (ey, em, ed, eh, emin) = civil_utc_from_epoch_secs(hi);
+    let (sy, sm, sd, sh, smin, _) = civil_utc_from_epoch_secs(lo);
+    let (ey, em, ed, eh, emin, _) = civil_utc_from_epoch_secs(hi);
     if (sy, sm, sd, sh, smin) == (ey, em, ed, eh, emin) {
         format!("{sy:04}-{sm:02}-{sd:02} {sh:02}:{smin:02} UTC")
     } else if (sy, sm, sd) == (ey, em, ed) {
@@ -357,13 +357,14 @@ fn format_time_range_utc(start_secs: u64, end_secs: u64) -> String {
     }
 }
 
-/// Converts Unix epoch seconds to `(year, month, day, hour, minute)` in UTC
+/// Converts Unix epoch seconds to `(year, month, day, hour, minute, second)` in UTC
 /// using Howard Hinnant's civil-from-days algorithm.
-fn civil_utc_from_epoch_secs(epoch_secs: u64) -> (i64, u32, u32, u32, u32) {
+pub(crate) fn civil_utc_from_epoch_secs(epoch_secs: u64) -> (i64, u32, u32, u32, u32, u32) {
     let days = (epoch_secs / 86_400) as i64;
     let rem = (epoch_secs % 86_400) as u32;
     let hour = rem / 3600;
     let minute = (rem % 3600) / 60;
+    let second = rem % 60;
 
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
@@ -377,7 +378,7 @@ fn civil_utc_from_epoch_secs(epoch_secs: u64) -> (i64, u32, u32, u32, u32) {
     if month <= 2 {
         year += 1;
     }
-    (year, month, day, hour, minute)
+    (year, month, day, hour, minute, second)
 }
 
 /// Splits one pipe-delimited Markdown table row into trimmed cells without
@@ -488,11 +489,11 @@ mod tests {
 
     #[test]
     fn civil_utc_and_time_range_formatting_match_known_dates() {
-        assert_eq!(civil_utc_from_epoch_secs(0), (1970, 1, 1, 0, 0));
+        assert_eq!(civil_utc_from_epoch_secs(0), (1970, 1, 1, 0, 0, 0));
         // 2024-02-29 23:59:00 UTC (leap day).
         assert_eq!(
             civil_utc_from_epoch_secs(1_709_251_140),
-            (2024, 2, 29, 23, 59)
+            (2024, 2, 29, 23, 59, 0)
         );
         // Same-day range collapses the end date.
         assert_eq!(

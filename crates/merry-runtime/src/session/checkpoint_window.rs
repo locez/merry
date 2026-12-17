@@ -139,6 +139,10 @@ impl SessionState {
         self.compacted_checkpoint = Some(checkpoint);
     }
 
+    pub(crate) fn compacted_checkpoint(&self) -> Option<&CompactedCheckpoint> {
+        self.compacted_checkpoint.as_ref()
+    }
+
     pub(crate) fn compacted_checkpoint_summary(&self) -> Option<CompactedCheckpointSummary> {
         self.compacted_checkpoint
             .as_ref()

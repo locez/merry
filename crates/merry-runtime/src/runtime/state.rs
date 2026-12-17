@@ -194,6 +194,13 @@ impl PermissionGovernanceState {
         request: &PermissionRequest,
         decision: &PermissionAdmissionDecision,
     ) {
+        if matches!(
+            request.action(),
+            crate::PermissionedAction::SessionHandoff { .. }
+        ) && decision.is_approved()
+        {
+            return;
+        }
         self.governance
             .review_guidance()
             .record_decision(request, decision);
@@ -207,6 +214,67 @@ impl PermissionGovernanceState {
     }
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct PendingHandoffLatch {
+    stop_turn: bool,
+    launch: Option<crate::PendingSessionHandoff>,
+}
+
+impl RuntimeInner {
+    pub(super) async fn has_plan_turn_pause(&self) -> bool {
+        if self.has_pending_session_handoff_stop() {
+            return true;
+        }
+        self.session
+            .lock()
+            .await
+            .plan_state()
+            .awaiting_approval_plan_id()
+            .is_some()
+    }
+
+    pub(crate) fn stage_pending_session_handoff(&self, launch: crate::PendingSessionHandoff) {
+        let mut latch = self
+            .pending_handoff
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        latch.stop_turn = true;
+        latch.launch = Some(launch);
+    }
+
+    pub(crate) fn has_pending_session_handoff_stop(&self) -> bool {
+        self.pending_handoff
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .stop_turn
+    }
+
+    pub(crate) fn take_pending_session_handoff_stop(&self) -> bool {
+        let mut latch = self
+            .pending_handoff
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::mem::take(&mut latch.stop_turn)
+    }
+
+    pub(crate) fn take_pending_session_handoff(&self) -> Option<crate::PendingSessionHandoff> {
+        self.pending_handoff
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .launch
+            .take()
+    }
+
+    pub(crate) fn clear_pending_session_handoff(&self) {
+        let mut latch = self
+            .pending_handoff
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        latch.stop_turn = false;
+        latch.launch = None;
+    }
+}
+
 /// Managed subagent orchestration handles and event/activity projections.
 pub(super) struct SubagentState {
     pub(super) manager: Option<SubagentManager>,
@@ -215,14 +283,17 @@ pub(super) struct SubagentState {
 }
 
 pub(crate) struct RuntimeInner {
-    pub(super) session_id: SessionId,
-    pub(super) session: Arc<Mutex<SessionState>>,
+    pub(crate) session_id: SessionId,
+    pub(crate) session: Arc<Mutex<SessionState>>,
     pub(super) active_step: Arc<AtomicBool>,
     #[cfg(test)]
     pub(super) active_step_released: Arc<tokio::sync::Notify>,
-    pub(super) closed: AtomicBool,
+    pub(crate) closed: AtomicBool,
     pub(super) event_buffer_size: NonZeroUsize,
     pub(super) capabilities: RuntimeCapabilities,
+    pub(super) workspace_root: Option<PathBuf>,
+    pub(super) workspace_writable: AtomicBool,
+    pub(crate) session_handoff_supported: bool,
     pub(super) trajectory: Arc<RuntimeObservability>,
     pub(super) persistence: SessionPersistenceState,
     pub(super) models: ModelContextState,
@@ -232,19 +303,46 @@ pub(crate) struct RuntimeInner {
     pub(super) background_control: Option<Arc<dyn BackgroundProcessControl>>,
     pub(super) permissions: PermissionGovernanceState,
     pub(super) subagents: SubagentState,
+    pub(crate) pending_handoff: std::sync::Mutex<PendingHandoffLatch>,
     pub(crate) wait_tracker: Arc<super::wait_tracker::ExternalWaitTracker>,
 }
 
 impl RuntimeInner {
+    pub(crate) fn workspace_root(&self) -> Option<&std::path::Path> {
+        self.workspace_root.as_deref()
+    }
+
+    pub(crate) fn workspace_writable(&self) -> bool {
+        self.workspace_writable.load(Ordering::Acquire)
+    }
+
+    pub(crate) async fn ensure_merry_git_excludes(&self) {
+        if !self.workspace_writable() {
+            return;
+        }
+        let Some(root) = self.workspace_root.clone() else {
+            return;
+        };
+        crate::workspace_exclude::ensure_workspace_merry_git_excludes_async(root, true).await;
+    }
+
     pub(super) async fn model_config(&self, role: RuntimeModelRole) -> Option<ModelProviderConfig> {
         self.models.config(role).await
     }
 
-    pub(super) async fn model_config_with_primary_fallback(
+    pub(crate) async fn model_config_with_primary_fallback(
         &self,
         role: RuntimeModelRole,
     ) -> Option<ModelProviderConfig> {
         self.models.config_with_primary_fallback(role).await
+    }
+
+    pub(crate) async fn context_window_override_tokens(&self) -> Option<u64> {
+        self.models
+            .context_window_tokens
+            .read()
+            .await
+            .map(NonZeroU64::get)
     }
 
     pub(super) fn visible_tool_specs(&self) -> Vec<merry_core::ToolSpec> {
@@ -282,6 +380,7 @@ impl RuntimeInner {
         workspace_scope: crate::ChildWorkspaceScope,
     ) -> Option<crate::LiveAgentEnv> {
         let workspace_root = workspace_root
+            .or_else(|| self.workspace_root.clone())
             .or_else(|| self.permissions.review_workspace_root.clone())
             .unwrap_or_else(|| PathBuf::from("."));
 

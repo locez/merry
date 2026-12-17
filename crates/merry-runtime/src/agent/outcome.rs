@@ -91,7 +91,9 @@ impl AgentActor {
     }
 
     pub(crate) async fn reset_turn_state(&mut self, budget: TurnBudget) {
+        self.handoff_parked = false;
         self.drain_stale_handoff_commands();
+        self.runtime.clear_pending_session_handoff();
         self.turn_ephemeral.clear();
         self.active_interrupt = None;
         self.budget_trip = None;
@@ -115,6 +117,7 @@ impl AgentActor {
             return Ok(control);
         }
         if let Some(trip) = self.budget_trip.take() {
+            self.runtime.clear_pending_session_handoff();
             return Ok(PhaseControl::finish(
                 self.block_after_settling(
                     "agent turn timed out before tool call resolved",
@@ -147,6 +150,7 @@ impl AgentActor {
         // Terminal cancel / close always takes precedence over a queued interrupt or redirect.
         if self.cancel_requested || self.close_requested || self.loop_token.is_cancelled() {
             self.active_interrupt = None;
+            self.runtime.clear_pending_session_handoff();
             self.settle_all_pending_tool_calls(PendingSettlementKind::UserInterrupted)
                 .await?;
             return Ok(PhaseControl::finish(
@@ -157,6 +161,7 @@ impl AgentActor {
             ));
         }
         if let Some(interrupt) = self.active_interrupt.take() {
+            self.runtime.clear_pending_session_handoff();
             self.settle_all_pending_tool_calls(PendingSettlementKind::for_interrupt(
                 interrupt.reason,
             ))
@@ -281,6 +286,7 @@ impl AgentActor {
                 status,
                 final_output,
             } => {
+                self.runtime.clear_pending_session_handoff();
                 if self.has_stop_signal() {
                     let control = self.resolve_post_phase_stop().await?;
                     if !matches!(control, PhaseControl::Proceed) {
@@ -301,7 +307,11 @@ impl AgentActor {
     }
 
     async fn pick_post_tool_input(&mut self) -> Result<PhaseControl, AgentError> {
-        if self.runtime.awaiting_plan_approval().await {
+        let handoff_stop = self.runtime.take_pending_session_handoff_stop();
+        if handoff_stop {
+            self.handoff_parked = true;
+        }
+        if self.runtime.awaiting_plan_approval().await || handoff_stop {
             return Ok(PhaseControl::finish(
                 self.finish_status(AgentLoopStatus::Completed).await,
             ));
@@ -526,7 +536,14 @@ impl AgentActor {
             self.run_session_turn(input).await?;
             return Ok(());
         }
-        if !self.queue.can_auto_dispatch() {
+        if self.handoff_parked
+            && !self.loop_token.is_cancelled()
+            && !self.close_requested
+            && self.queue.set_paused(true)
+        {
+            self.send_queue_changed().await?;
+        }
+        if self.handoff_parked || !self.queue.can_auto_dispatch() {
             self.send_waiting_if_open().await?;
         }
         Ok(())

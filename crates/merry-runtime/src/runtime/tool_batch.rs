@@ -75,6 +75,9 @@ pub(super) async fn execute_tool_call_batch_streaming_with_active_permit(
                         .project_journal_events_with_tool_outputs(&call_events)
                         .await;
                     let _ = event_tx.send(call_events).await;
+                    if cursor < calls.len() && inner.has_plan_turn_pause().await {
+                        break;
+                    }
                 }
                 Err(error) => return Some(error),
             }
