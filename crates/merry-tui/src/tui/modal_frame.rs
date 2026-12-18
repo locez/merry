@@ -149,8 +149,9 @@ pub(crate) fn fresh_markdown_preview_child_state(parent: &TuiState, markdown: &s
     .with_copy_button_position(parent.copy_button_position())
     .with_brand_mark(parent.brand_mark())
     .with_animations(parent.animations_enabled())
-    .with_max_reading_width(parent.max_reading_width())
+    .with_max_reading_width(0)
     .with_reply_chrome(false);
+    child.sync_viewport_size(parent.viewport_size());
     child.push_timeline_item(TimelineItem::Assistant {
         text: markdown.to_owned(),
     });

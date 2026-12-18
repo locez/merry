@@ -113,9 +113,7 @@ fn handle_mouse_scroll_by_inner(
         return ControllerEffect::None;
     }
     let dock_delta = if up { -1 } else { 1 };
-    if scroll_task_dock_at(position, terminal_size, state, dock_delta)
-        || scroll_todo_dock_at(position, terminal_size, state, dock_delta)
-    {
+    if scroll_activity_dock_at(position, terminal_size, state, dock_delta) {
         return ControllerEffect::None;
     }
     if up {
@@ -184,47 +182,36 @@ fn scroll_active_overlay(state: &mut TuiState, up: bool, lines: usize) -> bool {
     }
 }
 
-fn scroll_task_dock_at(
+fn scroll_activity_dock_at(
     position: Position,
     terminal_size: Size,
     state: &mut TuiState,
     delta: isize,
 ) -> bool {
-    if !state.task_dock().is_expanded() {
+    if !state.task_dock().is_expanded() && !state.todo_dock().is_expanded() {
         return false;
     }
     let rects = cockpit_rects(terminal_size, state);
-    let dock_rect =
-        crate::tui::render::timeline_task_dock_rect(state, rects.timeline, rects.profile);
-    if !dock_rect.contains(position) {
-        return false;
+    if state.task_dock().is_expanded() {
+        let dock_rect =
+            crate::tui::render::timeline_task_dock_rect(state, rects.timeline, rects.profile);
+        if dock_rect.height > 1 && dock_rect.contains(position) {
+            let visible = usize::from(dock_rect.height.saturating_sub(2))
+                .clamp(1, crate::tui::task_dock::MAX_DOCK_VISIBLE_ROWS);
+            let total = state.task_dock().entries(state.subagents()).len();
+            state.task_dock_mut().scroll_by(delta, total, visible);
+            return true;
+        }
     }
-    let visible_rows = usize::from(dock_rect.height.saturating_sub(2))
-        .clamp(1, crate::tui::task_dock::MAX_DOCK_VISIBLE_ROWS);
-    let total_items = state.task_dock().entries(state.subagents()).len();
-    state
-        .task_dock_mut()
-        .scroll_by(delta, total_items, visible_rows);
-    true
-}
-
-fn scroll_todo_dock_at(
-    position: Position,
-    terminal_size: Size,
-    state: &mut TuiState,
-    delta: isize,
-) -> bool {
-    if !state.todo_dock().is_expanded() {
-        return false;
+    if state.todo_dock().is_expanded() {
+        let dock_rect =
+            crate::tui::render::timeline_todo_dock_rect(state, rects.timeline, rects.profile);
+        if dock_rect.height > 1 && dock_rect.contains(position) {
+            let visible = usize::from(dock_rect.height.saturating_sub(2))
+                .clamp(1, crate::tui::todo_dock::MAX_TODO_VISIBLE_ROWS);
+            state.todo_dock_mut().scroll_by(delta, visible);
+            return true;
+        }
     }
-    let rects = cockpit_rects(terminal_size, state);
-    let dock_rect =
-        crate::tui::render::timeline_todo_dock_rect(state, rects.timeline, rects.profile);
-    if !dock_rect.contains(position) {
-        return false;
-    }
-    let visible_rows = usize::from(dock_rect.height.saturating_sub(2))
-        .clamp(1, crate::tui::todo_dock::MAX_TODO_VISIBLE_ROWS);
-    state.todo_dock_mut().scroll_by(delta, visible_rows);
-    true
+    false
 }

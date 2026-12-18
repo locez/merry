@@ -79,27 +79,36 @@ pub(crate) fn split_back_bar(area: Rect) -> (Rect, Rect) {
     )
 }
 
-/// Renders the shared compact `[← Back] · <title>` bar with an optional divider.
-pub(crate) fn render_back_bar(frame: &mut Frame<'_>, state: &TuiState, title: &str, area: Rect) {
+/// Renders a compact back-navigation bar (`prefix` + `title`) with optional divider.
+pub(crate) fn render_back_header(
+    frame: &mut Frame<'_>,
+    state: &TuiState,
+    prefix: &str,
+    separator: &str,
+    title: &str,
+    draw_divider: bool,
+    area: Rect,
+) {
     if area.is_empty() {
         return;
     }
     let surface = modal_surface_style(state);
-    let back_style = semantic_style(state, SemanticColor::Focus)
-        .add_modifier(Modifier::BOLD)
-        .patch(surface);
-    let title_budget = usize::from(area.width).saturating_sub(COMPACT_BACK_LABEL.width() + 3);
-    let mut spans = vec![Span::styled(COMPACT_BACK_LABEL, back_style)];
+    let style = |color| semantic_style(state, color).patch(surface);
+    let title_budget = usize::from(area.width).saturating_sub(prefix.width() + separator.width());
+    let mut spans = vec![Span::styled(
+        prefix.to_owned(),
+        style(SemanticColor::Focus).add_modifier(Modifier::BOLD),
+    )];
     if title_budget > 0 && !title.is_empty() {
-        spans.push(Span::styled(
-            " · ",
-            semantic_style(state, SemanticColor::Muted).patch(surface),
-        ));
+        if !separator.is_empty() {
+            spans.push(Span::styled(
+                separator.to_owned(),
+                style(SemanticColor::Muted),
+            ));
+        }
         spans.push(Span::styled(
             truncate_columns(title, title_budget),
-            semantic_style(state, SemanticColor::Heading)
-                .add_modifier(Modifier::BOLD)
-                .patch(surface),
+            style(SemanticColor::Heading).add_modifier(Modifier::BOLD),
         ));
     }
     frame.render_widget(
@@ -107,8 +116,21 @@ pub(crate) fn render_back_bar(frame: &mut Frame<'_>, state: &TuiState, title: &s
         Rect::new(area.x, area.y, area.width, 1),
     );
     if area.height >= 2 {
-        render_divider(frame, state, Rect::new(area.x, area.y + 1, area.width, 1));
+        let row2 = Rect::new(area.x, area.y + 1, area.width, 1);
+        if draw_divider {
+            render_divider(frame, state, row2);
+        } else {
+            frame.render_widget(
+                Paragraph::new(Line::styled("", surface)).style(surface),
+                row2,
+            );
+        }
     }
+}
+
+/// Renders the shared compact `[← Back] · <title>` bar with an optional divider.
+pub(crate) fn render_back_bar(frame: &mut Frame<'_>, state: &TuiState, title: &str, area: Rect) {
+    render_back_header(frame, state, COMPACT_BACK_LABEL, " · ", title, true, area);
 }
 
 pub(crate) fn back_bar_hit(bar: Rect, position: Position) -> bool {

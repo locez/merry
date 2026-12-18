@@ -126,7 +126,7 @@ fn render_right_detail_pane(
             frame,
             state,
             form,
-            manager.focus() == ProviderWorkbenchFocus::Detail,
+            manager.focus() == ProviderWorkbenchFocus::Detail && is_managed,
             !manager.is_adding(),
             is_active,
             is_managed,
@@ -187,6 +187,14 @@ fn workbench_footer_actions(
             ];
             #[cfg(not(feature = "chatgpt-siwc"))]
             return &[("M", "Models"), ("T", "Test"), ("Esc", "List")];
+        }
+        if !is_managed {
+            return &[
+                ("Enter", "Switch"),
+                ("M", "Models"),
+                ("T", "Test"),
+                ("Esc", "List"),
+            ];
         }
         return match manager
             .detail_form()
@@ -479,6 +487,47 @@ fn render_provider_list_column(
     }
 }
 
+pub(super) struct CompactListGeometry {
+    pub(super) visible_height: usize,
+    pub(super) offset: usize,
+    pub(super) shown: usize,
+    pub(super) add_row: Option<u16>,
+    #[cfg(feature = "chatgpt-siwc")]
+    pub(super) chatgpt_row: Option<u16>,
+}
+
+pub(super) fn compact_list_geometry(
+    area: Rect,
+    manager: &ProviderManagerOverlay,
+) -> CompactListGeometry {
+    let show_chatgpt = manager.show_chatgpt_signin_entry();
+    let visible_height = usize::from(area.height)
+        .saturating_sub(3 + usize::from(show_chatgpt))
+        .max(1);
+    let offset = manager.scroll_offset(visible_height);
+    let shown = manager
+        .items()
+        .len()
+        .saturating_sub(offset)
+        .min(visible_height);
+    let add_row = (usize::from(area.height) >= 4)
+        .then(|| area.y + 2 + u16::try_from(shown.max(1)).unwrap_or(u16::MAX))
+        .filter(|&row| row < area.bottom());
+    #[cfg(feature = "chatgpt-siwc")]
+    let chatgpt_row = add_row
+        .filter(|_| show_chatgpt)
+        .map(|r| r + 1)
+        .filter(|&r| r < area.bottom());
+    CompactListGeometry {
+        visible_height,
+        offset,
+        shown,
+        add_row,
+        #[cfg(feature = "chatgpt-siwc")]
+        chatgpt_row,
+    }
+}
+
 fn render_compact_manager_list(
     frame: &mut Frame<'_>,
     state: &TuiState,
@@ -507,12 +556,8 @@ fn render_compact_manager_list(
         ),
     ])];
     let show_chatgpt_signin = manager.show_chatgpt_signin_entry();
-    let action_footer_rows = 2 + usize::from(show_chatgpt_signin);
-    let visible_height = usize::from(area.height)
-        .saturating_sub(1 + action_footer_rows)
-        .max(1);
-    let offset = manager.scroll_offset(visible_height);
-    let has_scrollbar = manager.items().len() > visible_height;
+    let geom = compact_list_geometry(area, manager);
+    let has_scrollbar = manager.items().len() > geom.visible_height;
     let content_width = area.width.saturating_sub(u16::from(has_scrollbar));
     let selection = manager.list_selection();
 
@@ -520,8 +565,8 @@ fn render_compact_manager_list(
         .items()
         .iter()
         .enumerate()
-        .skip(offset)
-        .take(visible_height)
+        .skip(geom.offset)
+        .take(geom.visible_height)
     {
         let selected = selection == ProviderListSelection::Provider(index);
         let base = modal_selection_style(state, selected);
@@ -602,8 +647,8 @@ fn render_compact_manager_list(
             state,
             bar_area,
             manager.items().len(),
-            visible_height,
-            offset,
+            geom.visible_height,
+            geom.offset,
             true,
         );
     }

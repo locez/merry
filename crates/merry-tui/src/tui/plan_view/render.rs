@@ -512,6 +512,7 @@ pub(crate) fn prepare_viewport(state: &mut TuiState, area: Rect) {
         let visible_rows = usize::from(rail.height.saturating_sub(1));
         view.sync_rail_scroll(selected_index, plan_count, visible_rows);
     }
+    view.child_state_mut().sync_viewport_size(area.as_size());
     if !layout.composer.is_empty() {
         view.child_state_mut()
             .set_composer_columns(usize::from(layout.composer.width.saturating_sub(4).max(1)));

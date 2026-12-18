@@ -51,44 +51,36 @@ pub(crate) fn timeline_mouse_down(
         Rect::new(0, 0, terminal_size.width, terminal_size.height),
         state.max_reading_width(),
     );
-    let Some((timeline, split, after_header, docks)) =
-        resolve_timeline_docks(state, region, profile)
-    else {
+    let Some(resolved) = resolve_timeline_docks(state, region, profile) else {
         return TimelineMouseDown::None;
     };
+    let (timeline, docks, body_scroll) = (resolved.timeline, resolved.docks, resolved.body_scroll);
     if docks.merged {
-        if let Some(pointer) = merged_dock_mouse_down(state, docks.task_rect, position) {
-            return TimelineMouseDown::TaskDock(pointer);
-        }
         if docks.task_rect.contains(position) {
-            return TimelineMouseDown::None;
+            return merged_dock_mouse_down(state, docks.task_rect, profile, position)
+                .map_or(TimelineMouseDown::None, TimelineMouseDown::TaskDock);
         }
     } else {
-        if let Some(pointer) = dock_mouse_down(state, docks.task_rect, position) {
-            return TimelineMouseDown::TaskDock(pointer);
-        }
+        let cramped = matches!(profile.height, crate::tui::layout::HeightClass::Cramped);
         if docks.task_rect.contains(position) {
-            return TimelineMouseDown::None;
-        }
-        if let Some(pointer) =
-            crate::tui::todo_dock::todo_dock_mouse_down(state, docks.todo_rect, position)
-        {
-            return TimelineMouseDown::TodoDock(pointer);
+            return (!cramped)
+                .then(|| dock_mouse_down(state, docks.task_rect, position))
+                .flatten()
+                .map_or(TimelineMouseDown::None, TimelineMouseDown::TaskDock);
         }
         if docks.todo_rect.contains(position) {
-            return TimelineMouseDown::None;
+            return (!cramped)
+                .then(|| {
+                    crate::tui::todo_dock::todo_dock_mouse_down(state, docks.todo_rect, position)
+                })
+                .flatten()
+                .map_or(TimelineMouseDown::None, TimelineMouseDown::TodoDock);
         }
     }
     let body = docks.body;
     if timeline.total_rows() == 0 {
         return TimelineMouseDown::None;
     }
-    let body_scroll = adjust_body_scroll(
-        split.body_scroll,
-        after_header.height,
-        body.height,
-        timeline.total_rows(),
-    );
     if let Some(index) = thinking_fold_hit(state, body, &timeline, body_scroll, position) {
         return TimelineMouseDown::ToggleThinking(index);
     }
@@ -133,16 +125,19 @@ pub(crate) fn timeline_expanded_command_header_at(
     expanded_command_header_at(state, body, &timeline, body_scroll, position)
 }
 
-fn resolve_timeline_docks(
+pub(super) struct ResolvedTimelineDocks {
+    pub(super) timeline: TimelineLayoutSnapshot,
+    pub(super) header: Rect,
+    pub(super) split: TimelineScrollSplit,
+    pub(super) docks: ActivityDockLayout,
+    pub(super) body_scroll: usize,
+}
+
+pub(super) fn resolve_timeline_docks(
     state: &TuiState,
     region: Rect,
     profile: ViewportProfile,
-) -> Option<(
-    TimelineLayoutSnapshot,
-    TimelineScrollSplit,
-    Rect,
-    ActivityDockLayout,
-)> {
+) -> Option<ResolvedTimelineDocks> {
     let content = timeline_content_region(region);
     if content.is_empty() {
         return None;
@@ -150,15 +145,27 @@ fn resolve_timeline_docks(
     let timeline = timeline_layout(state, content);
     let scroll = timeline_scroll_start(state, &timeline, content);
     let split = timeline_scroll_split(state, &timeline, content.height, scroll, profile);
-    let (_, after_header) = split_timeline_content(content, split.header_rows);
+    let (header, after_header) = split_timeline_content(content, split.header_rows);
     let docks = split_activity_docks(state, after_header, profile);
-    Some((timeline, split, after_header, docks))
+    let body_scroll = adjust_body_scroll(
+        split.body_scroll,
+        after_header.height,
+        docks.body.height,
+        timeline.total_rows(),
+    );
+    Some(ResolvedTimelineDocks {
+        timeline,
+        header,
+        split,
+        docks,
+        body_scroll,
+    })
 }
 
 /// Timeline body that text selection uses. A pinned user message and optional
 /// task dock sit above it.
 pub(crate) fn timeline_text_area(state: &TuiState, region: Rect, profile: ViewportProfile) -> Rect {
-    resolve_timeline_docks(state, region, profile).map_or_else(Rect::default, |(_, _, _, d)| d.body)
+    resolve_timeline_docks(state, region, profile).map_or_else(Rect::default, |r| r.docks.body)
 }
 
 fn active_dock_rect(
@@ -167,17 +174,12 @@ fn active_dock_rect(
     profile: ViewportProfile,
     tab: ActivityDockTab,
 ) -> Rect {
-    resolve_timeline_docks(state, region, profile).map_or_else(Rect::default, |(_, _, _, docks)| {
-        if docks.merged {
-            if merged_active_tab(state) == tab {
-                docks.task_rect
-            } else {
-                Rect::default()
-            }
-        } else if tab == ActivityDockTab::Tasks {
-            docks.task_rect
-        } else {
-            docks.todo_rect
+    resolve_timeline_docks(state, region, profile).map_or_else(Rect::default, |r| {
+        match (r.docks.merged, tab) {
+            (true, t) if merged_active_tab(state) == t => r.docks.task_rect,
+            (true, _) => Rect::default(),
+            (false, ActivityDockTab::Tasks) => r.docks.task_rect,
+            (false, ActivityDockTab::Todos) => r.docks.todo_rect,
         }
     })
 }
@@ -266,20 +268,14 @@ fn resolve_timeline_body(
     if !region.contains(position) {
         return None;
     }
-    let (timeline, split, after_header, docks) = resolve_timeline_docks(state, region, profile)?;
-    if docks.task_rect.contains(position)
-        || docks.todo_rect.contains(position)
-        || !docks.body.contains(position)
+    let resolved = resolve_timeline_docks(state, region, profile)?;
+    if resolved.docks.task_rect.contains(position)
+        || resolved.docks.todo_rect.contains(position)
+        || !resolved.docks.body.contains(position)
     {
         return None;
     }
-    let body_scroll = adjust_body_scroll(
-        split.body_scroll,
-        after_header.height,
-        docks.body.height,
-        timeline.total_rows(),
-    );
-    Some((timeline, docks.body, body_scroll))
+    Some((resolved.timeline, resolved.docks.body, resolved.body_scroll))
 }
 
 /// Validates that `hovered` still corresponds to a visible link in `body` at

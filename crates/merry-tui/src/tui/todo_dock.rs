@@ -102,14 +102,6 @@ pub(crate) fn split_todo_dock_region(state: &TuiState, available: Rect) -> (Rect
     )
 }
 
-fn todo_dock_visible_rows(state: &TuiState, available_height: u16) -> usize {
-    if !state.todo_dock().is_expanded() || available_height <= 3 {
-        return 0;
-    }
-    let budget = usize::from(available_height.saturating_sub(4)).clamp(1, MAX_TODO_VISIBLE_ROWS);
-    state.todo_dock().items().len().max(1).min(budget)
-}
-
 fn todo_dock_height(state: &TuiState, available_height: u16) -> u16 {
     if state.todo_dock().is_empty() || available_height < 2 {
         return 0;
@@ -117,10 +109,11 @@ fn todo_dock_height(state: &TuiState, available_height: u16) -> u16 {
     if !state.todo_dock().is_expanded() {
         return 1;
     }
-    let rows = todo_dock_visible_rows(state, available_height);
-    u16::try_from(rows.saturating_add(2))
-        .unwrap_or(u16::MAX)
-        .min(available_height.saturating_sub(1).max(1))
+    crate::tui::render::activity_strip::drawer_height(
+        state.todo_dock().items().len(),
+        MAX_TODO_VISIBLE_ROWS,
+        available_height,
+    )
 }
 
 pub(crate) fn render_todo_dock(frame: &mut Frame<'_>, state: &TuiState, area: Rect) {

@@ -4,6 +4,10 @@ use super::{TimelineItem, TimelineReviewTarget, TuiState};
 use crate::tui::{layout::ViewportProfile, overlay::Overlay};
 
 impl TuiState {
+    pub(crate) fn viewport_size(&self) -> ratatui::layout::Size {
+        self.viewport_size
+    }
+
     pub(crate) fn viewport_profile(&self) -> ViewportProfile {
         ViewportProfile::for_area(
             ratatui::layout::Rect::new(0, 0, self.viewport_size.width, self.viewport_size.height),
@@ -11,33 +15,50 @@ impl TuiState {
         )
     }
 
+    pub(crate) fn effective_viewport_profile(
+        &self,
+        fallback: ratatui::layout::Rect,
+    ) -> ViewportProfile {
+        if self.viewport_size.width == 0 || self.viewport_size.height == 0 {
+            ViewportProfile::for_area(fallback, self.max_reading_width)
+        } else {
+            self.viewport_profile()
+        }
+    }
+
     pub(crate) fn sync_viewport_size(&mut self, size: ratatui::layout::Size) {
         self.viewport_size = size;
         let area = ratatui::layout::Rect::new(0, 0, size.width, size.height);
         let settings_compact = crate::tui::settings_render::settings_uses_compact_layout(area);
+        let provider_compact =
+            crate::tui::provider_render::provider_workbench_uses_compact_layout(area);
         let width_compact = matches!(
             self.viewport_profile().width,
             crate::tui::layout::WidthClass::Compact
         );
-        let command_count = self
-            .timeline
-            .iter()
-            .filter(|item| {
-                matches!(
-                    item,
-                    TimelineItem::Command {
-                        view: crate::tui::state::CommandView::Finished { .. }
-                    }
-                )
-            })
-            .count();
+        let has_multiple_commands = self
+            .overlays_mut()
+            .any(|overlay| matches!(overlay, Overlay::CommandDetails(_)))
+            && self
+                .timeline
+                .iter()
+                .filter(|item| {
+                    matches!(
+                        item,
+                        TimelineItem::Command {
+                            view: crate::tui::state::CommandView::Finished { .. }
+                        }
+                    )
+                })
+                .nth(1)
+                .is_some();
         for overlay in self.overlays_mut() {
             match overlay {
                 Overlay::Settings(settings) => settings.set_compact(settings_compact),
                 Overlay::Skills(picker) => picker.set_compact(width_compact),
-                Overlay::ProviderManager(manager) => manager.set_compact(width_compact),
+                Overlay::ProviderManager(manager) => manager.set_compact(provider_compact),
                 Overlay::CommandDetails(details) => {
-                    details.set_compact(width_compact, command_count > 1)
+                    details.set_compact(width_compact, has_multiple_commands)
                 }
                 _ => {}
             }

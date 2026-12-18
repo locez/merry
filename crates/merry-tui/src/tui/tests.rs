@@ -204,6 +204,7 @@ mod patch_projection;
 mod process_projection;
 
 mod read_output;
+mod responsive_regressions;
 mod responsive_spine;
 
 mod provider_interactions;

@@ -425,25 +425,26 @@ fn render_takeover_footer(
     );
 }
 
+fn active_takeover(state: &TuiState) -> Option<&SubagentTakeoverOverlay> {
+    match state.overlay() {
+        Some(crate::tui::overlay::Overlay::SubagentInspect(view)) => Some(view),
+        _ => None,
+    }
+}
+
 pub(crate) fn prepare_viewport(state: &mut TuiState, area: Rect) {
-    let subagent_count = state.subagents().len();
-    let layout = match state.overlay() {
-        Some(crate::tui::overlay::Overlay::SubagentInspect(takeover)) => {
-            takeover_layout(area, subagent_count, Some(takeover))
-        }
-        _ => return,
+    let Some(takeover) = active_takeover(state) else {
+        return;
     };
+    let layout = takeover_layout(area, state.subagents().len(), Some(takeover));
     if let Some(crate::tui::overlay::Overlay::SubagentInspect(takeover)) = state.overlay_mut() {
+        let child = takeover.child_state_mut();
+        child.sync_viewport_size(area.as_size());
         if !layout.composer.is_empty() {
-            takeover
-                .child_state_mut()
-                .set_composer_columns(usize::from(layout.composer.width.saturating_sub(4).max(1)));
+            child.set_composer_columns(usize::from(layout.composer.width.saturating_sub(4).max(1)));
         }
         if !layout.timeline.is_empty() {
-            crate::tui::render::timeline_layout::prepare_timeline_viewport(
-                takeover.child_state_mut(),
-                layout.timeline,
-            );
+            crate::tui::render::timeline_layout::prepare_timeline_viewport(child, layout.timeline);
         }
     }
 }
@@ -456,11 +457,7 @@ fn subagent_rail_offset(selected_index: usize, total: usize, visible: usize) -> 
 }
 
 pub(crate) fn subagent_view_timeline_rect(state: &TuiState, area: Rect) -> Rect {
-    let takeover = match state.overlay() {
-        Some(crate::tui::overlay::Overlay::SubagentInspect(view)) => Some(view),
-        _ => None,
-    };
-    takeover_layout(area, state.subagents().len(), takeover).timeline
+    takeover_layout(area, state.subagents().len(), active_takeover(state)).timeline
 }
 
 pub(crate) fn subagent_takeover_pointer(
@@ -469,11 +466,7 @@ pub(crate) fn subagent_takeover_pointer(
     position: Position,
 ) -> Option<SubagentTakeoverPointer> {
     let subagents = state.subagents();
-    let takeover = match state.overlay() {
-        Some(crate::tui::overlay::Overlay::SubagentInspect(view)) => Some(view),
-        _ => None,
-    };
-    let layout = takeover_layout(area, subagents.len(), takeover);
+    let layout = takeover_layout(area, subagents.len(), active_takeover(state));
     if layout.modal.close_hit(position) {
         return Some(SubagentTakeoverPointer::Back);
     }

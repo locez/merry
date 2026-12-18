@@ -26,7 +26,7 @@ use merry::events::SkillMetadata;
 use ratatui::{
     Frame,
     layout::{Constraint, Direction, Layout, Position, Rect},
-    style::{Modifier, Style},
+    style::Modifier,
     text::{Line, Span},
     widgets::{Paragraph, Wrap},
 };
@@ -549,22 +549,20 @@ pub(crate) fn skills_overlay_pointer(
         return None;
     }
     if is_compact && picker.is_detail_open() && visible.get(picker.selected()).is_some() {
-        let (back_bar, body) = split_back_bar(inner);
+        let (back_bar, _, footer) = compact_detail_layout(inner);
         if back_bar_hit(back_bar, position) {
             return Some(SkillsPointer::Back);
         }
-        if body.height >= 2 {
-            let action_row = body.bottom().saturating_sub(2);
-            if position.y == action_row
-                && chip_hit(
-                    Position::new(body.x, action_row),
-                    &["Insert $skill"],
-                    position,
-                )
-                .is_some()
-            {
-                return Some(SkillsPointer::InsertSelected);
-            }
+        if !footer.is_empty()
+            && position.y == footer.y
+            && chip_hit(
+                Position::new(footer.x, footer.y),
+                &["Insert $skill"],
+                position,
+            )
+            .is_some()
+        {
+            return Some(SkillsPointer::InsertSelected);
         }
         return None;
     }
@@ -578,6 +576,15 @@ pub(crate) fn skills_overlay_pointer(
     (index < visible.len()).then_some(SkillsPointer::Row(index))
 }
 
+fn compact_detail_layout(inner: Rect) -> (Rect, Rect, Rect) {
+    let (back_bar, body) = split_back_bar(inner);
+    let footer_h = u16::from(body.height >= 3) * 2;
+    let content_h = body.height.saturating_sub(footer_h);
+    let content = Rect::new(body.x, body.y, body.width, content_h);
+    let footer = Rect::new(body.x, body.y + content_h, body.width, footer_h);
+    (back_bar, content, footer)
+}
+
 fn render_compact_skill_detail(
     frame: &mut Frame<'_>,
     state: &TuiState,
@@ -585,66 +592,45 @@ fn render_compact_skill_detail(
     inner: Rect,
 ) {
     let surface = modal_surface_style(state);
-    let (back_bar, body) = split_back_bar(inner);
+    let style = |color| semantic_style(state, color).patch(surface);
+    let (back_bar, content, footer) = compact_detail_layout(inner);
     render_back_bar(frame, state, &format!("${}", item.name), back_bar);
-    if body.is_empty() {
-        return;
-    }
-    let footer_h = u16::from(body.height >= 3) * 2;
-    let content_h = body.height.saturating_sub(footer_h);
-    if content_h > 0 {
-        let heading = semantic_style(state, SemanticColor::Heading)
-            .add_modifier(Modifier::BOLD)
-            .patch(surface);
+    if !content.is_empty() {
         let lines = vec![
-            Line::from(Span::styled(format!("${}", item.name), heading)),
+            Line::from(Span::styled(
+                format!("${}", item.name),
+                style(SemanticColor::Heading).add_modifier(Modifier::BOLD),
+            )),
             Line::from(""),
             Line::from(Span::styled(
                 item.description.clone(),
-                semantic_style(state, SemanticColor::Assistant).patch(surface),
+                style(SemanticColor::Assistant),
             )),
             Line::from(""),
             Line::from(Span::styled(
                 format!("Source: {}", item.skill_md_path),
-                semantic_style(state, SemanticColor::Muted).patch(surface),
+                style(SemanticColor::Muted),
             )),
         ];
         frame.render_widget(
             Paragraph::new(lines)
                 .wrap(Wrap { trim: false })
                 .style(surface),
-            Rect::new(body.x, body.y, body.width, content_h),
+            content,
         );
     }
-    if footer_h > 0 {
-        let hint = truncate_columns("Enter Insert · Esc Back", usize::from(body.width));
-        let dim = semantic_style(state, SemanticColor::Muted)
-            .add_modifier(Modifier::DIM)
-            .patch(surface);
+    if !footer.is_empty() {
+        let hint = truncate_columns("Enter Insert · Esc Back", usize::from(footer.width));
         frame.render_widget(
             Paragraph::new(vec![
                 chip_line(state, &["Insert $skill"]),
-                Line::from(Span::styled(hint, dim)),
+                Line::from(Span::styled(
+                    hint,
+                    style(SemanticColor::Muted).add_modifier(Modifier::DIM),
+                )),
             ])
             .style(surface),
-            Rect::new(body.x, body.bottom().saturating_sub(2), body.width, 2),
+            footer,
         );
     }
-}
-
-/// Renders `text` as spans where character indices listed in `positions`
-/// receive `highlight_style` and remaining characters receive `base_style`.
-pub(crate) fn push_position_highlighted_spans(
-    spans: &mut Vec<Span<'static>>,
-    text: &str,
-    positions: &[usize],
-    base_style: Style,
-    highlight_style: Style,
-) {
-    spans.extend(fuzzy_highlight_spans(
-        text,
-        positions,
-        base_style,
-        highlight_style,
-    ));
 }

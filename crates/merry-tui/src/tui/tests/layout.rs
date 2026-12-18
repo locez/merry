@@ -654,3 +654,81 @@ fn pending_queue_click_to_edit_pauses_auto_send_and_enter_saves_and_resumes() {
     );
     assert_eq!(flush_effect, ControllerEffect::FlushPendingInputs);
 }
+
+fn layout_bottom() -> crate::tui::layout::BottomPaneHeights {
+    crate::tui::layout::BottomPaneHeights {
+        queue: 0,
+        completion: 0,
+        plan_banner: 0,
+        input: 3,
+        status: 1,
+    }
+}
+
+#[test]
+fn width_and_height_class_thresholds_are_exact() {
+    use crate::tui::layout::{HeightClass, WidthClass};
+    assert_eq!(WidthClass::from_width(48), WidthClass::Compact);
+    assert_eq!(WidthClass::from_width(63), WidthClass::Compact);
+    assert_eq!(WidthClass::from_width(64), WidthClass::Medium);
+    assert_eq!(WidthClass::from_width(109), WidthClass::Medium);
+    assert_eq!(WidthClass::from_width(110), WidthClass::Expanded);
+    assert_eq!(WidthClass::from_width(143), WidthClass::Expanded);
+    assert_eq!(WidthClass::from_width(144), WidthClass::UltraWide);
+
+    assert_eq!(HeightClass::from_height(19), HeightClass::Cramped);
+    assert_eq!(HeightClass::from_height(21), HeightClass::Cramped);
+    assert_eq!(HeightClass::from_height(22), HeightClass::Regular);
+    assert_eq!(HeightClass::from_height(36), HeightClass::Regular);
+    assert_eq!(HeightClass::from_height(37), HeightClass::Tall);
+}
+
+#[test]
+fn cockpit_centers_spine_on_wide_screens_while_header_and_status_stay_full_width() {
+    use crate::tui::layout::{HeightClass, WidthClass, timeline_layout};
+    use ratatui::layout::Rect;
+    for area in [Rect::new(0, 0, 48, 38), Rect::new(0, 0, 96, 32)] {
+        let rects = timeline_layout(area, layout_bottom());
+        assert_eq!(rects.timeline.width, area.width);
+        assert_eq!(rects.timeline.x, 0);
+        assert_eq!(rects.input.width, area.width);
+        assert_eq!(rects.header.width, area.width);
+        assert_eq!(rects.status.width, area.width);
+    }
+
+    let wide = Rect::new(0, 0, 156, 42);
+    let rects = timeline_layout(wide, layout_bottom());
+    assert_eq!(rects.profile.width, WidthClass::UltraWide);
+    assert_eq!(rects.profile.height, HeightClass::Tall);
+    assert_eq!(rects.header.width, 156);
+    assert_eq!(rects.status.width, 156);
+    assert_eq!(rects.timeline.width, 104);
+    assert_eq!(rects.timeline.x, 26);
+    assert_eq!(rects.input.x, 26);
+    assert_eq!(rects.input.width, 104);
+    assert_eq!(rects.completion.x, 26);
+    assert_eq!(rects.completion.width, 104);
+}
+
+#[test]
+fn queue_gets_no_rectangle_when_empty() {
+    use crate::tui::layout::timeline_layout;
+    use ratatui::layout::Rect;
+    let rects = timeline_layout(Rect::new(0, 0, 80, 24), layout_bottom());
+    assert!(rects.queue.is_none());
+    assert!(rects.plan_banner.is_none());
+}
+
+#[test]
+fn plan_banner_reserves_one_row_directly_above_input_aligned_to_spine() {
+    use crate::tui::layout::timeline_layout;
+    use ratatui::layout::Rect;
+    let mut heights = layout_bottom();
+    heights.plan_banner = 1;
+    let rects = timeline_layout(Rect::new(0, 0, 140, 32), heights);
+    let banner = rects.plan_banner.expect("banner rect");
+    assert_eq!(banner.height, 1);
+    assert_eq!(banner.bottom(), rects.input.y);
+    assert_eq!(banner.x, rects.input.x);
+    assert_eq!(banner.width, rects.input.width);
+}

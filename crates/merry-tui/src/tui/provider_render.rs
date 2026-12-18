@@ -83,6 +83,10 @@ pub(super) struct WorkbenchLayout {
     pub(super) footer: Rect,
 }
 
+pub(crate) fn provider_workbench_uses_compact_layout(area: Rect) -> bool {
+    !workbench_layout(area).two_column
+}
+
 pub(super) fn workbench_layout(area: Rect) -> WorkbenchLayout {
     let modal = modal_rects(area, WORKBENCH_WIDTH, WORKBENCH_HEIGHT);
     let inner = modal.inner;

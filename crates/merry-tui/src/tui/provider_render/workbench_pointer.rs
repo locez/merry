@@ -3,8 +3,10 @@
 #[cfg(feature = "chatgpt-siwc")]
 use super::chatgpt_detail::chatgpt_login_pointer;
 use super::{
-    ProviderWorkbenchPointer, chatgpt_detail::chatgpt_detail_pointer,
-    workbench::left_column_action_rows, workbench_layout,
+    ProviderWorkbenchPointer,
+    chatgpt_detail::chatgpt_detail_pointer,
+    workbench::{compact_list_geometry, left_column_action_rows},
+    workbench_layout,
 };
 use crate::tui::{
     click_target::chip_hit,
@@ -59,19 +61,20 @@ pub(crate) fn provider_manager_pointer(
     if !layout.left_pane.contains(position) {
         return None;
     }
-    let visible_height = usize::from(layout.left_pane.height.saturating_sub(1)).max(1);
-    let offset = manager.scroll_offset(visible_height);
-    let shown = manager
-        .items()
-        .len()
-        .saturating_sub(offset)
-        .min(visible_height);
+    let geom = compact_list_geometry(layout.left_pane, manager);
+    if geom.add_row == Some(position.y) {
+        return Some(ProviderWorkbenchPointer::AddProvider);
+    }
+    #[cfg(feature = "chatgpt-siwc")]
+    if geom.chatgpt_row == Some(position.y) {
+        return Some(ProviderWorkbenchPointer::SignInChatGpt);
+    }
     let local = usize::from(position.y.saturating_sub(layout.left_pane.y));
-    if local == 0 || local > shown {
+    if local == 0 || local > geom.shown {
         return None;
     }
     Some(ProviderWorkbenchPointer::OpenCompactProvider(
-        offset + local - 1,
+        geom.offset + local - 1,
     ))
 }
 

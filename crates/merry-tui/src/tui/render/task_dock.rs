@@ -66,16 +66,6 @@ pub(crate) fn adjust_body_scroll(
     base_body_scroll.saturating_add(reserved.min(overflow))
 }
 
-pub(crate) fn dock_visible_rows(state: &TuiState, available_height: u16) -> usize {
-    if !state.task_dock().is_expanded() || available_height <= 3 {
-        return 0;
-    }
-    let entries = state.task_dock().entries(state.subagents());
-    // Reserve room for the dock header row, bottom divider, and timeline body.
-    let budget = usize::from(available_height.saturating_sub(4)).clamp(1, MAX_DOCK_VISIBLE_ROWS);
-    entries.len().max(1).min(budget)
-}
-
 fn dock_height(state: &TuiState, available_height: u16) -> u16 {
     let counts = state.task_dock().counts(state.subagents());
     if counts.total == 0 || available_height < 2 {
@@ -84,11 +74,11 @@ fn dock_height(state: &TuiState, available_height: u16) -> u16 {
     if !state.task_dock().is_expanded() {
         return 1;
     }
-    let rows = dock_visible_rows(state, available_height);
-    // 1 header row + visible rows (capped at 5) + 1 subtle bottom divider.
-    u16::try_from(rows.saturating_add(2))
-        .unwrap_or(u16::MAX)
-        .min(available_height.saturating_sub(1).max(1))
+    super::activity_strip::drawer_height(
+        state.task_dock().entries(state.subagents()).len(),
+        MAX_DOCK_VISIBLE_ROWS,
+        available_height,
+    )
 }
 
 /// Paints the persistent 1-row collapsed strip or bounded 5-row expanded drawer.
@@ -204,16 +194,17 @@ pub(crate) fn dock_mouse_down(
     if position.y == area.bottom().saturating_sub(1) {
         return None;
     }
-    task_entry_mouse_down(state, area, position)
+    let entries = state.task_dock().entries(state.subagents());
+    task_entry_mouse_down(state, &entries, area, position)
 }
 
 pub(super) fn task_entry_mouse_down(
     state: &TuiState,
+    entries: &[TaskDockEntry],
     area: Rect,
     position: Position,
 ) -> Option<TaskDockPointer> {
     let row_index = usize::from(position.y.saturating_sub(area.y.saturating_add(1)));
-    let entries = state.task_dock().entries(state.subagents());
     let list_rows = usize::from(area.height.saturating_sub(2)).min(MAX_DOCK_VISIBLE_ROWS);
     let scroll = state
         .task_dock()

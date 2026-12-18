@@ -122,7 +122,7 @@ pub(crate) fn comment_mark_at(
         &timeline,
         content.height,
         scroll,
-        state.viewport_profile(),
+        state.effective_viewport_profile(content),
     );
     let (header, body) = split_timeline_content(content, split.header_rows);
     let (visual_row, column, in_sticky_header) = document_cell(&split, header, body, position)?;

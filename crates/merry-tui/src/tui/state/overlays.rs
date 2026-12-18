@@ -250,10 +250,11 @@ impl TuiState {
         } else {
             ProviderManagerOverlay::new(items, current.as_deref())
         };
-        manager.set_compact(matches!(
-            self.viewport_profile().width,
-            crate::tui::layout::WidthClass::Compact
-        ));
+        let viewport_area =
+            ratatui::layout::Rect::new(0, 0, self.viewport_size.width, self.viewport_size.height);
+        manager.set_compact(
+            crate::tui::provider_render::provider_workbench_uses_compact_layout(viewport_area),
+        );
         while matches!(
             self.overlays.stack.last(),
             Some(

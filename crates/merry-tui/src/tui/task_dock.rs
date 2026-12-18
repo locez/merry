@@ -168,6 +168,15 @@ impl TaskDockState {
 
     /// Returns filtered entries with active/running tasks prioritized first.
     pub(crate) fn entries(&self, subagents: &[SubagentEntry]) -> Vec<TaskDockEntry> {
+        self.entries_for_filter(subagents, self.filter)
+    }
+
+    /// Returns entries filtered by an explicit [`TaskDockFilter`].
+    pub(crate) fn entries_for_filter(
+        &self,
+        subagents: &[SubagentEntry],
+        filter: TaskDockFilter,
+    ) -> Vec<TaskDockEntry> {
         let mut all = Vec::with_capacity(self.background_processes.len() + subagents.len());
         for process in &self.background_processes {
             all.push(TaskDockEntry::Background(process.clone()));
@@ -181,7 +190,7 @@ impl TaskDockState {
                 summary: subagent.summary.clone(),
             });
         }
-        all.retain(|entry| match self.filter {
+        all.retain(|entry| match filter {
             TaskDockFilter::All => true,
             TaskDockFilter::Running => entry.is_running(),
             TaskDockFilter::Background => entry.is_background(),

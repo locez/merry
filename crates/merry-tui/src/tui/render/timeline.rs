@@ -8,8 +8,8 @@ pub(super) use super::command_rows::{
 use super::command_rows::{command_fold_marks, paint_command_folds};
 use super::comment_marks::{comment_overlay, paint_comment_overlay};
 use super::mcp_style::mcp_title_line;
-use super::sticky::{paint_sticky_header, split_timeline_content, timeline_scroll_split};
-use super::task_dock::{adjust_body_scroll, render_activity_docks, split_activity_docks};
+use super::sticky::paint_sticky_header;
+use super::task_dock::render_activity_docks;
 pub(super) use super::tool_editorial::TOOL_PREFIX_COLS;
 use super::tool_editorial::{
     EditorialLine, command_title_line, editorial_path_tool_line, editorial_tool_line,
@@ -41,7 +41,7 @@ use ratatui::{
 };
 
 pub(crate) use super::timeline_layout::prepare_timeline_viewport;
-use super::timeline_layout::{timeline_layout, timeline_padding, timeline_scroll_start};
+use super::timeline_layout::timeline_padding;
 
 pub(crate) fn render_timeline_pane(
     frame: &mut Frame<'_>,
@@ -58,20 +58,20 @@ pub(crate) fn render_timeline_pane(
         return;
     }
     let profile = ViewportProfile::for_area(frame.area(), state.max_reading_width());
-    let timeline = timeline_layout(state, content_region);
-    let scroll = timeline_scroll_start(state, &timeline, content_region);
-    let split = timeline_scroll_split(state, &timeline, content_region.height, scroll, profile);
-    let (header, after_header) = split_timeline_content(content_region, split.header_rows);
+    let Some(resolved) = super::timeline_pointer::resolve_timeline_docks(state, region, profile)
+    else {
+        return;
+    };
+    let (timeline, header, split, docks, body_scroll) = (
+        resolved.timeline,
+        resolved.header,
+        resolved.split,
+        resolved.docks,
+        resolved.body_scroll,
+    );
     paint_sticky_header(frame, header, &split);
-    let docks = split_activity_docks(state, after_header, profile);
     render_activity_docks(frame, state, docks);
     let body = docks.body;
-    let body_scroll = adjust_body_scroll(
-        split.body_scroll,
-        after_header.height,
-        body.height,
-        timeline.total_rows(),
-    );
     if body.is_empty() {
         let comments = comment_overlay(state, &timeline, content_region.width);
         paint_comment_overlay(frame, state, &comments, &split, body_scroll, header, body);
@@ -123,7 +123,11 @@ pub(crate) fn render_timeline_pane(
         && let Some(screen_y) =
             super::timeline_pointer::hovered_link_screen_y(&timeline, body, body_scroll, hovered)
     {
-        let tooltip_bounds = if show_welcome { frame.area() } else { region };
+        let tooltip_bounds = if show_welcome {
+            Rect::new(frame.area().x, region.y, frame.area().width, region.height)
+        } else {
+            region
+        };
         render_link_tooltip(frame, state, tooltip_bounds, body, hovered, screen_y);
     }
 }

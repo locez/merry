@@ -136,13 +136,12 @@ pub(super) fn completion_lines(state: &TuiState, region: Rect) -> Vec<Line<'stat
             let trailing = " ".repeat(usize::from(region.width).saturating_sub(used));
 
             let mut spans = vec![Span::styled(label_text, highlight_style)];
-            crate::tui::skills_overlay::push_position_highlighted_spans(
-                &mut spans,
+            spans.extend(crate::tui::modal_frame::fuzzy_highlight_spans(
                 &value_text,
                 item.match_positions(),
                 base_style,
                 highlight_style,
-            );
+            ));
             if !suffix_text.is_empty() {
                 spans.push(Span::styled(suffix_text, suffix_style));
             }

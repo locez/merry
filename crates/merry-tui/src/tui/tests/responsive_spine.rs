@@ -38,7 +38,7 @@ use ratatui::layout::{Position, Rect, Size};
 use serde_json::json;
 use std::path::PathBuf;
 
-fn base_state() -> TuiState {
+pub(super) fn base_state() -> TuiState {
     TuiState::new(
         PathBuf::from("/repo"),
         "gpt-test".to_owned(),
@@ -48,11 +48,11 @@ fn base_state() -> TuiState {
     .with_animations(false)
 }
 
-fn key(state: &mut TuiState, code: KeyCode) -> ControllerEffect {
+pub(super) fn key(state: &mut TuiState, code: KeyCode) -> ControllerEffect {
     handle_key_event(KeyEvent::new(code, KeyModifiers::NONE), state)
 }
 
-fn draw(state: &mut TuiState, size: Size) -> ratatui::buffer::Buffer {
+pub(super) fn draw(state: &mut TuiState, size: Size) -> ratatui::buffer::Buffer {
     prepare_viewport(state, size);
     render_to_buffer(state, size.width, size.height)
 }
@@ -80,7 +80,12 @@ fn seed_plan(state: &mut TuiState, markdown: &str) {
     );
 }
 
-fn seed_finished_command(state: &mut TuiState, id: &str, cmd: &str, stdout: &str) -> ToolCallId {
+pub(super) fn seed_finished_command(
+    state: &mut TuiState,
+    id: &str,
+    cmd: &str,
+    stdout: &str,
+) -> ToolCallId {
     let call_id = ToolCallId::new(id).unwrap();
     let mut projector = TuiProjector::default();
     projector.apply(
@@ -109,7 +114,7 @@ fn seed_finished_command(state: &mut TuiState, id: &str, cmd: &str, stdout: &str
     call_id
 }
 
-fn seed_tasks_and_todos(state: &mut TuiState) {
+pub(super) fn seed_tasks_and_todos(state: &mut TuiState) {
     state.sync_background_processes(vec![
         BackgroundProcessSummary::new(
             BackgroundProcessId::new("bg-dev").unwrap(),
@@ -302,8 +307,9 @@ async fn virtual_terminal_sgr_mouse_click_and_scroll_hit_centered_spine() {
             .join("\n"),
     });
     state.insert_input_str("hello centered composer");
-    let buf = draw(&mut state, size);
+    let _ = draw(&mut state, size);
     let rects = cockpit_rects(size, &state);
+    let (_, cursor_at_end) = render_to_buffer_and_cursor(&state, size.width, size.height);
 
     // 1. SGR left-click in left outer margin (1-based col=3, row=5) -> ignored.
     // 2. SGR click inside centered spine composer -> positions cursor inside spine.
@@ -352,6 +358,12 @@ async fn virtual_terminal_sgr_mouse_click_and_scroll_hit_centered_spine() {
         }
     }
 
+    let (_, cursor_after_click) = render_to_buffer_and_cursor(&state, size.width, size.height);
+    assert_eq!(
+        cursor_after_click.x, comp_x,
+        "SGR click inside centered spine composer must move cursor to clicked column (was {}, clicked {comp_x})",
+        cursor_at_end.x
+    );
     assert!(
         state.timeline_scroll_offset() > 0,
         "SGR wheel up over centered spine must scroll timeline"
@@ -377,7 +389,6 @@ async fn virtual_terminal_sgr_mouse_click_and_scroll_hit_centered_spine() {
         ControllerEffect::CopyText(copied) => assert!(copied.contains("vt-spine-line-00")),
         other => panic!("expected CopyText from centered spine SGR click, got {other:?}"),
     }
-    let _ = buf;
     handle.shutdown();
 }
 
@@ -779,13 +790,37 @@ fn compact_push_navigation_command_details_shortcuts_and_dialog_backdrop() {
     key(&mut state, KeyCode::Esc);
     assert!(matches!(state.overlay(), Some(Overlay::SessionPicker(_))));
 
-    // 5. Overlay::Dialog backdrop click dismisses cleanly.
+    // 5. Overlay::Dialog: inner blank stays open, [×] closes, backdrop dismisses cleanly.
+    let dialog_size = Size::new(96, 32);
     let mut state = base_state();
     state.show_info_dialog("Notice", "Backdrop click should close me.".to_owned());
-    let _ = draw(&mut state, Size::new(96, 32));
+    let dialog_buf = draw(&mut state, dialog_size);
+    let (body_x, body_y) = find_text_position(&dialog_buf, "Backdrop click").expect("dialog body");
+    handle_mouse_input(
+        MouseInput::Down(Position::new(body_x, body_y)),
+        dialog_size,
+        &mut state,
+    );
+    assert!(
+        matches!(state.overlay(), Some(Overlay::Dialog(_))),
+        "clicking inside Overlay::Dialog body must keep the dialog open"
+    );
+    let (close_x, close_y) = find_text_position(&dialog_buf, "[×]").expect("dialog close chip");
+    handle_mouse_input(
+        MouseInput::Down(Position::new(close_x + 1, close_y)),
+        dialog_size,
+        &mut state,
+    );
+    assert!(
+        state.overlay().is_none(),
+        "clicking [×] must close Overlay::Dialog"
+    );
+
+    state.show_info_dialog("Notice", "Backdrop click should close me.".to_owned());
+    let _ = draw(&mut state, dialog_size);
     handle_mouse_input(
         MouseInput::Down(Position::new(0, 0)),
-        Size::new(96, 32),
+        dialog_size,
         &mut state,
     );
     assert!(

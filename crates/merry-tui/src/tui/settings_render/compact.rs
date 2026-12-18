@@ -2,7 +2,7 @@
 
 use crate::tui::{
     click_target::truncate_columns,
-    modal_frame::{modal_selection_style, modal_surface_style},
+    modal_frame::{master_detail::render_back_header, modal_selection_style, modal_surface_style},
     overlay_render::semantic_style,
     settings_overlay::{SettingsCategory, SettingsChoiceMenu, SettingsOverlay},
     state::TuiState,
@@ -10,7 +10,7 @@ use crate::tui::{
 };
 use ratatui::{
     Frame,
-    layout::{Constraint, Direction, Layout, Rect},
+    layout::Rect,
     style::Modifier,
     text::{Line, Span},
     widgets::Paragraph,
@@ -22,11 +22,15 @@ pub(super) fn split_compact_back_header(area: Rect) -> (Rect, Rect) {
         return (Rect::default(), area);
     }
     let header_height = if area.height >= 6 { 2 } else { 1 };
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(header_height), Constraint::Min(1)])
-        .split(area);
-    (chunks[0], chunks[1])
+    (
+        Rect::new(area.x, area.y, area.width, header_height),
+        Rect::new(
+            area.x,
+            area.y + header_height,
+            area.width,
+            area.height - header_height,
+        ),
+    )
 }
 
 pub(super) fn render_compact_back_bar(
@@ -36,33 +40,15 @@ pub(super) fn render_compact_back_bar(
     current: &str,
     area: Rect,
 ) {
-    if area.is_empty() {
-        return;
-    }
-    let surface = modal_surface_style(state);
-    let max_width = usize::from(area.width);
-    let back_prefix = format!("◂ {parent} / ");
-    let remaining = max_width
-        .saturating_sub(UnicodeWidthStr::width(back_prefix.as_str()))
-        .max(1);
-    let mut lines = vec![Line::from(vec![
-        Span::styled(
-            back_prefix,
-            semantic_style(state, SemanticColor::Focus)
-                .add_modifier(Modifier::BOLD)
-                .patch(surface),
-        ),
-        Span::styled(
-            truncate_columns(current, remaining),
-            semantic_style(state, SemanticColor::Heading)
-                .add_modifier(Modifier::BOLD)
-                .patch(surface),
-        ),
-    ])];
-    if area.height >= 2 {
-        lines.push(Line::styled("", surface));
-    }
-    frame.render_widget(Paragraph::new(lines).style(surface), area);
+    render_back_header(
+        frame,
+        state,
+        &format!("◂ {parent} / "),
+        "",
+        current,
+        false,
+        area,
+    );
 }
 
 pub(super) fn render_compact_categories(

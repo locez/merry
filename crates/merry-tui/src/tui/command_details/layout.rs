@@ -418,6 +418,9 @@ pub(crate) fn prepare_viewport(state: &mut TuiState, area: Rect) {
         return;
     };
     let layout_regions = regions(area, state, details);
+    if layout_regions.detail_area.is_empty() {
+        return;
+    }
     let code_theme = state.code_theme();
     let rebuilt = details
         .layout
@@ -486,6 +489,7 @@ pub(crate) fn handle_mouse_scroll(
     let layout_regions = regions(area, state, details);
     if layout_regions
         .history_rail
+        .or(layout_regions.compact_list)
         .is_some_and(|rail| rail.contains(position))
     {
         let direction = if scroll_up {

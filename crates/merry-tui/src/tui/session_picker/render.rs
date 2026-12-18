@@ -105,9 +105,12 @@ fn run_pass(
     now_ms: u128,
 ) -> PassOut {
     let p = Pal::from(theme);
+    let profile = crate::tui::layout::ViewportProfile::for_area(area, 0);
     let mode = if area.width >= 92 {
         LayoutMode::Wide
-    } else if area.width >= 64 && area.height >= 24 {
+    } else if !matches!(profile.width, crate::tui::layout::WidthClass::Compact)
+        && !matches!(profile.height, crate::tui::layout::HeightClass::Cramped)
+    {
         LayoutMode::Stacked
     } else {
         LayoutMode::Compact

@@ -19,7 +19,7 @@ use crate::tui::{
 use ratatui::{
     Frame,
     layout::Rect,
-    style::{Modifier, Style},
+    style::Modifier,
     text::{Line, Span},
     widgets::{Paragraph, Wrap},
 };
@@ -46,17 +46,7 @@ pub(crate) fn render_details(frame: &mut Frame<'_>, state: &TuiState, details: &
 
     if let Some(list_area) = layout_regions.compact_list {
         render_history_rail(frame, state, place, list_area);
-        if let Some(divider) = layout_regions.footer_divider {
-            render_divider(frame, state, divider);
-        }
-        frame.render_widget(
-            layout_regions.hints.style(modal_surface_style(state)),
-            layout_regions.hints_rect,
-        );
-        return;
-    }
-
-    if let Some(rail) = layout_regions.history_rail {
+    } else if let Some(rail) = layout_regions.history_rail {
         render_history_rail(frame, state, place, rail);
     }
     if let Some(divider) = layout_regions.rail_divider {
@@ -385,30 +375,27 @@ fn history_row_line(
         }
     }
 
-    let selected_bg = state.theme().bg_color(SemanticColor::SelectionBackground);
-    let apply_bg = |style: Style| match (selected, selected_bg) {
-        (true, Some(bg)) => style.bg(bg),
-        _ => style,
+    let (mut marker_s, mut text_s) = if selected {
+        (
+            semantic_style(state, SemanticColor::Focus).add_modifier(Modifier::BOLD),
+            semantic_style(state, SemanticColor::Assistant).add_modifier(Modifier::BOLD),
+        )
+    } else {
+        let muted = semantic_style(state, SemanticColor::Muted);
+        (muted, muted)
     };
-
-    let marker_style = apply_bg(if selected {
-        semantic_style(state, SemanticColor::Focus).add_modifier(Modifier::BOLD)
-    } else {
-        semantic_style(state, SemanticColor::Muted)
-    });
-    let num_style = apply_bg(semantic_style(state, SemanticColor::Muted));
-    let icon_style = apply_bg(semantic_style(state, icon_color).add_modifier(Modifier::BOLD));
-    let text_style = apply_bg(if selected {
-        semantic_style(state, SemanticColor::Assistant).add_modifier(Modifier::BOLD)
-    } else {
-        semantic_style(state, SemanticColor::Muted)
-    });
-
+    let mut num_s = semantic_style(state, SemanticColor::Muted);
+    let mut icon_s = semantic_style(state, icon_color).add_modifier(Modifier::BOLD);
+    if selected && let Some(bg) = state.theme().bg_color(SemanticColor::SelectionBackground) {
+        for style in [&mut marker_s, &mut num_s, &mut icon_s, &mut text_s] {
+            *style = style.bg(bg);
+        }
+    }
     Line::from(vec![
-        Span::styled(marker, marker_style),
-        Span::styled(num, num_style),
-        Span::styled(format!("{icon} "), icon_style),
-        Span::styled(truncated, text_style),
+        Span::styled(marker, marker_s),
+        Span::styled(num, num_s),
+        Span::styled(format!("{icon} "), icon_s),
+        Span::styled(truncated, text_s),
     ])
 }
 
@@ -425,36 +412,21 @@ fn render_footer_chips(
         if index > 0 {
             spans.push(Span::raw("  "));
         }
-        let style = match action {
-            FooterChipAction::Previous => {
-                if place.has_previous() {
-                    semantic_style(state, SemanticColor::Focus).add_modifier(Modifier::BOLD)
-                } else {
-                    semantic_style(state, SemanticColor::Muted).add_modifier(Modifier::DIM)
-                }
+        let (color, dim) = match action {
+            FooterChipAction::Previous if place.has_previous() => (SemanticColor::Focus, false),
+            FooterChipAction::Next if place.has_next() => (SemanticColor::Focus, false),
+            FooterChipAction::CopyCommand => (SemanticColor::ToolKeyword, false),
+            FooterChipAction::CopyOutput if matches!(details.output, DetailsOutput::Ready(_)) => {
+                (SemanticColor::ToolKeyword, false)
             }
-            FooterChipAction::Next => {
-                if place.has_next() {
-                    semantic_style(state, SemanticColor::Focus).add_modifier(Modifier::BOLD)
-                } else {
-                    semantic_style(state, SemanticColor::Muted).add_modifier(Modifier::DIM)
-                }
-            }
-            FooterChipAction::CopyCommand => {
-                semantic_style(state, SemanticColor::ToolKeyword).add_modifier(Modifier::BOLD)
-            }
-            FooterChipAction::CopyOutput => {
-                if matches!(details.output, DetailsOutput::Ready(_)) {
-                    semantic_style(state, SemanticColor::ToolKeyword).add_modifier(Modifier::BOLD)
-                } else {
-                    semantic_style(state, SemanticColor::Muted).add_modifier(Modifier::DIM)
-                }
-            }
-            FooterChipAction::Close => {
-                semantic_style(state, SemanticColor::Muted).add_modifier(Modifier::BOLD)
-            }
+            FooterChipAction::Close => (SemanticColor::Muted, false),
+            _ => (SemanticColor::Muted, true),
         };
-        spans.push(Span::styled(format!("[{}]", action.label()), style));
+        let modifier = if dim { Modifier::DIM } else { Modifier::BOLD };
+        spans.push(Span::styled(
+            format!("[{}]", action.label()),
+            semantic_style(state, color).add_modifier(modifier),
+        ));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), chips_rect);
 }

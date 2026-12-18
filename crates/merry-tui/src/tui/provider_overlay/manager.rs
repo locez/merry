@@ -726,6 +726,26 @@ impl ProviderManagerOverlay {
         self.notice.as_deref()
     }
 
+    fn open_selected_model_picker(&self) -> ProviderOverlayAction {
+        self.selected_item()
+            .map_or(ProviderOverlayAction::Consumed, |item| {
+                ProviderOverlayAction::OpenModelPicker {
+                    alias: item.alias().to_owned(),
+                    target: super::ModelPickerTarget::ActiveProvider,
+                }
+            })
+    }
+
+    fn activate_provider_at(&self, index: usize) -> ProviderOverlayAction {
+        match self.items.get(index) {
+            Some(item) if item.model().is_some() => {
+                ProviderOverlayAction::SelectProvider(item.alias().to_owned())
+            }
+            Some(_) => self.open_selected_model_picker(),
+            None => ProviderOverlayAction::Consumed,
+        }
+    }
+
     pub(crate) fn handle_key(&mut self, key: KeyEvent) -> ProviderOverlayAction {
         #[cfg(feature = "chatgpt-siwc")]
         if let Some(login) = self.chatgpt_login.as_mut() {
@@ -736,9 +756,7 @@ impl ProviderManagerOverlay {
             return handle_chatgpt_detail_key(self, key);
         }
 
-        if self.focus == ProviderWorkbenchFocus::Detail
-            && let Some(form) = self.detail_form.as_mut()
-        {
+        if self.focus == ProviderWorkbenchFocus::Detail && self.detail_form.is_some() {
             if key.code == KeyCode::Esc {
                 if self.items.is_empty() && !self.show_chatgpt_signin_entry() {
                     return ProviderOverlayAction::Back;
@@ -746,7 +764,21 @@ impl ProviderManagerOverlay {
                 self.focus_list();
                 return ProviderOverlayAction::Consumed;
             }
-            return form.handle_key(key);
+            if !self.selected_is_managed() {
+                return match key.code {
+                    KeyCode::Left => {
+                        self.focus_list();
+                        ProviderOverlayAction::Consumed
+                    }
+                    KeyCode::Enter => self.activate_provider_at(self.selected),
+                    KeyCode::Char('m' | 'M') => self.open_selected_model_picker(),
+                    KeyCode::Char('t' | 'T') => self.trigger_test_connection(),
+                    _ => ProviderOverlayAction::Consumed,
+                };
+            }
+            if let Some(form) = self.detail_form.as_mut() {
+                return form.handle_key(key);
+            }
         }
 
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -806,31 +838,11 @@ impl ProviderManagerOverlay {
                         self.open_compact_detail();
                         ProviderOverlayAction::Consumed
                     } else {
-                        match self.items.get(idx) {
-                            Some(item) => match item.model() {
-                                Some(_) => {
-                                    ProviderOverlayAction::SelectProvider(item.alias().to_owned())
-                                }
-                                None => ProviderOverlayAction::OpenModelPicker {
-                                    alias: item.alias().to_owned(),
-                                    target: super::ModelPickerTarget::ActiveProvider,
-                                },
-                            },
-                            None => ProviderOverlayAction::Consumed,
-                        }
+                        self.activate_provider_at(idx)
                     }
                 }
             },
-            KeyCode::Char('m' | 'M') => {
-                self.items
-                    .get(self.selected)
-                    .map_or(ProviderOverlayAction::Consumed, |item| {
-                        ProviderOverlayAction::OpenModelPicker {
-                            alias: item.alias.clone(),
-                            target: super::ModelPickerTarget::ActiveProvider,
-                        }
-                    })
-            }
+            KeyCode::Char('m' | 'M') => self.open_selected_model_picker(),
             KeyCode::Char('t' | 'T') => self.trigger_test_connection(),
             #[cfg(feature = "chatgpt-siwc")]
             KeyCode::Char('c' | 'C') => self.trigger_chatgpt_sign_in(),

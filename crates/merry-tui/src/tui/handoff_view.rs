@@ -250,11 +250,11 @@ pub(crate) fn prepare_viewport(state: &mut TuiState, area: Rect) {
         Some(Overlay::HandoffPreview(view)) => preview_layout(area, view).body,
         _ => return,
     };
-    if let Some(Overlay::HandoffPreview(view)) = state.overlay_mut()
-        && !body.is_empty()
-        && view.child_state().text_selection().is_none()
-    {
-        prepare_timeline_viewport(view.child_state_mut(), body);
+    if let Some(Overlay::HandoffPreview(view)) = state.overlay_mut() {
+        view.child_state_mut().sync_viewport_size(area.as_size());
+        if !body.is_empty() && view.child_state().text_selection().is_none() {
+            prepare_timeline_viewport(view.child_state_mut(), body);
+        }
     }
 }
 

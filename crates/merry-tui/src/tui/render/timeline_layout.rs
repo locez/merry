@@ -522,7 +522,7 @@ fn body_scroll_for(
     content: Rect,
     scroll: usize,
 ) -> usize {
-    let profile = state.viewport_profile();
+    let profile = state.effective_viewport_profile(content);
     let split = timeline_scroll_split(state, timeline, content.height, scroll, profile);
     let (_, after_header) = split_timeline_content(content, split.header_rows);
     let body = split_activity_docks(state, after_header, profile).body;
