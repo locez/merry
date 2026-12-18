@@ -141,6 +141,14 @@ impl TextSelection {
         self.area
     }
 
+    pub(crate) fn snapshot(&self) -> &TimelineLayoutSnapshot {
+        &self.snapshot.0
+    }
+
+    pub(crate) fn scroll(&self) -> usize {
+        self.scroll
+    }
+
     pub(crate) fn snapshot_mut(&mut self) -> &mut TimelineLayoutSnapshot {
         &mut self.snapshot.0
     }
@@ -296,9 +304,12 @@ impl TextSelection {
         }
     }
 
-    pub(crate) fn render(&self, buffer: &mut Buffer) {
+    pub(crate) fn render_rows(&self, buffer: &mut Buffer) {
         self.snapshot
             .render_rows_into(self.scroll, self.area, buffer);
+    }
+
+    pub(crate) fn render_highlight(&self, buffer: &mut Buffer) {
         if self.anchor == self.cursor {
             return;
         }

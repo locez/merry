@@ -1,7 +1,7 @@
-//! Live thinking blocks and their animated vertical gutter rail.
+//! Live thinking blocks and their animated vertical left rail.
 //!
 //! Independent single-line commands use horizontal shimmer instead of a
-//! vertical gutter bar; only multi-line Thinking blocks paint a left rail.
+//! vertical bar; only multi-line Thinking blocks paint a left rail.
 
 use super::timeline_cache::TimelineLayoutSnapshot;
 use crate::tui::{
@@ -55,28 +55,28 @@ pub(super) fn paint_activity(
     timeline: &TimelineLayoutSnapshot,
     scroll: usize,
 ) {
-    if content.x == 0 || content.height == 0 {
+    if content.width == 0 || content.height == 0 {
         return;
     }
     let clock = MotionClock::now();
-    for rail in activity_rails(state, content, timeline, scroll) {
+    for rail in activity_rails(content, timeline, scroll) {
         let y = content.y.saturating_add(rail.local_y);
         let (symbol, style) =
             rail_cell(state, clock, rail.phase_row, rail.total_rows, rail.animated);
-        let cell = &mut frame.buffer_mut()[(content.x - 1, y)];
+        let cell = &mut frame.buffer_mut()[(content.x, y)];
         cell.set_symbol(symbol);
         cell.set_style(style);
     }
     let fold_style = semantic_style(state, SemanticColor::Focus).add_modifier(Modifier::BOLD);
-    for fold in thinking_folds(state, content, timeline, scroll) {
+    for fold in thinking_folds(content, timeline, scroll) {
         let y = content.y.saturating_add(fold.local_y);
-        let cell = &mut frame.buffer_mut()[(content.x - 1, y)];
+        let cell = &mut frame.buffer_mut()[(content.x, y)];
         cell.set_symbol(if fold.open { "▾" } else { "▸" });
         cell.set_style(fold_style);
     }
 }
 
-/// Opens a finished thinking header. A running block stays open, so it is not a hit.
+/// Toggles a finished thinking header. A running block stays open, so it is not a hit.
 pub(super) fn thinking_fold_hit(
     state: &TuiState,
     content: Rect,
@@ -84,19 +84,14 @@ pub(super) fn thinking_fold_hit(
     scroll: usize,
     position: Position,
 ) -> Option<usize> {
-    if content.height == 0 || position.y < content.y || position.y >= content.bottom() {
-        return None;
-    }
-    let in_gutter = content.x > 0 && position.x + 1 == content.x;
-    let in_content = content.contains(position);
-    if !in_gutter && !in_content {
+    if !content.contains(position) {
         return None;
     }
     let visual = scroll.saturating_add(usize::from(position.y - content.y));
     let index = timeline.item_at_visual(visual)?;
-    let open = thinking_open(state.timeline().get(index)?)?;
+    thinking_open(state.timeline().get(index)?)?;
     let first_visual = timeline.item_visual_starts.get(index).copied()?;
-    if visual != first_visual || (open && !in_gutter) {
+    if visual != first_visual {
         return None;
     }
     Some(index)
@@ -113,6 +108,7 @@ fn thinking_header(
     let line = if let Some(elapsed) = elapsed {
         let time = format_thought_duration(elapsed);
         Line::from(vec![
+            Span::raw("  "),
             Span::styled("Thought".to_owned(), label),
             Span::styled(format!(" for {time}"), detail),
         ])
@@ -120,13 +116,14 @@ fn thinking_header(
         let running_elapsed = started_at.elapsed();
         let clock = MotionClock::now();
         let spinner = motion::spinner_glyph(running_elapsed);
-        let mut spans = motion::shimmer_text(
+        let mut spans = vec![Span::raw("  ")];
+        spans.extend(motion::shimmer_text(
             &format!("{spinner} Thinking…"),
             label,
             motion::SHIMMER_HIGHLIGHT,
             clock,
             state.animations_enabled(),
-        );
+        ));
         if running_elapsed >= Duration::from_millis(100) {
             spans.push(Span::styled(
                 format!("  {}", format_thought_duration(running_elapsed)),
@@ -272,26 +269,22 @@ struct FoldMark {
     open: bool,
 }
 
-fn activity_rails(
-    state: &TuiState,
-    content: Rect,
-    timeline: &TimelineLayoutSnapshot,
-    scroll: usize,
-) -> Vec<RailRow> {
+fn activity_rails(content: Rect, timeline: &TimelineLayoutSnapshot, scroll: usize) -> Vec<RailRow> {
     let mut rails = Vec::new();
     let range_end = scroll.saturating_add(usize::from(content.height));
     let first_item = timeline
         .item_visual_starts
         .partition_point(|start| *start <= scroll)
         .saturating_sub(1);
-    for (index, item) in state.timeline().iter().enumerate().skip(first_item) {
-        let Some(&item_start) = timeline.item_visual_starts.get(index) else {
-            break;
-        };
+    for index in first_item..timeline.items.len() {
+        let item_start = timeline.item_visual_starts[index];
         if item_start >= range_end {
             break;
         }
-        let Some(animated) = rail_animation(item) else {
+        let Some(animated) = timeline
+            .item_layout(index)
+            .and_then(|layout| layout.chrome.thinking_rail)
+        else {
             continue;
         };
         let Some((visual_start, visual_end)) = timeline.item_content_visual_range(index) else {
@@ -320,7 +313,6 @@ fn activity_rails(
 }
 
 fn thinking_folds(
-    state: &TuiState,
     content: Rect,
     timeline: &TimelineLayoutSnapshot,
     scroll: usize,
@@ -331,17 +323,18 @@ fn thinking_folds(
         .item_visual_starts
         .partition_point(|start| *start <= scroll)
         .saturating_sub(1);
-    for (index, item) in state.timeline().iter().enumerate().skip(first_item) {
-        let Some(&visual) = timeline.item_visual_starts.get(index) else {
-            break;
-        };
+    for index in first_item..timeline.items.len() {
+        let visual = timeline.item_visual_starts[index];
         if visual >= range_end {
             break;
         }
         if visual < scroll {
             continue;
         }
-        let Some(open) = thinking_open(item) else {
+        let Some(open) = timeline
+            .item_layout(index)
+            .and_then(|layout| layout.chrome.thinking_fold)
+        else {
             continue;
         };
         let Ok(local_y) = u16::try_from(visual - scroll) else {
@@ -354,7 +347,7 @@ fn thinking_folds(
 
 /// `Some(true)` animates. `Some(false)` is a static rail on an opened thought.
 /// Independent commands do not use a vertical rail (they use horizontal shimmer).
-fn rail_animation(item: &TimelineItem) -> Option<bool> {
+pub(super) fn rail_animation(item: &TimelineItem) -> Option<bool> {
     match item {
         TimelineItem::Thinking { elapsed: None, .. } => Some(true),
         TimelineItem::Thinking {
@@ -367,7 +360,7 @@ fn rail_animation(item: &TimelineItem) -> Option<bool> {
 }
 
 /// `Some(true)` is an open finished thought. Running thoughts are not foldable.
-fn thinking_open(item: &TimelineItem) -> Option<bool> {
+pub(super) fn thinking_open(item: &TimelineItem) -> Option<bool> {
     match item {
         TimelineItem::Thinking {
             elapsed: Some(_),

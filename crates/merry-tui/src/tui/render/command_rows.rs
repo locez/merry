@@ -295,7 +295,7 @@ fn command_title_wraps(title: &Line<'_>, region_width: u16) -> bool {
 
 /// `Some(true)` is an open fold, `Some(false)` is a closed one.
 /// Unified across commands, active tools, `Read`, and generic tool outputs.
-fn tool_fold(state: &TuiState, item: &TimelineItem, region_width: u16) -> Option<bool> {
+pub(super) fn tool_fold(state: &TuiState, item: &TimelineItem, region_width: u16) -> Option<bool> {
     match item {
         TimelineItem::Command { view } => command_fold(state, view, region_width),
         TimelineItem::ToolRunning {
@@ -478,7 +478,6 @@ pub(super) struct CommandFoldMark {
 }
 
 pub(super) fn command_fold_marks(
-    state: &TuiState,
     timeline: &TimelineLayoutSnapshot,
     content: Rect,
     scroll: usize,
@@ -492,17 +491,18 @@ pub(super) fn command_fold_marks(
         .item_visual_starts
         .partition_point(|start| *start <= scroll)
         .saturating_sub(1);
-    for (index, item) in state.timeline().iter().enumerate().skip(first_item) {
-        let Some(&visual) = timeline.item_visual_starts.get(index) else {
-            break;
-        };
+    for index in first_item..timeline.items.len() {
+        let visual = timeline.item_visual_starts[index];
         if visual >= range_end {
             break;
         }
         if visual < scroll {
             continue;
         }
-        let Some(open) = tool_fold(state, item, content.width) else {
+        let Some(open) = timeline
+            .item_layout(index)
+            .and_then(|layout| layout.chrome.command_fold)
+        else {
             continue;
         };
         let Ok(local_y) = u16::try_from(visual - scroll) else {

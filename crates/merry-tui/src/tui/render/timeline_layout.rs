@@ -1,7 +1,8 @@
 //! Builds the cached transcript layout shared by drawing, hit testing, and selection.
 
 use super::{
-    activity::thinking_lines,
+    activity::{rail_animation, thinking_lines, thinking_open},
+    command_rows::tool_fold,
     sticky::{pinned_user_index_for_scroll, split_timeline_content, timeline_scroll_split},
     task_dock::{adjust_body_scroll, split_dock_region},
     timeline::{
@@ -9,7 +10,7 @@ use super::{
         muted_lines, patch_lines, read_tool_lines, subagent_lines, tool_running_lines, user_lines,
     },
     timeline_cache::{
-        CachedItemLayout, NextItemKind, TimelineCacheContext, TimelineItemMeta,
+        CachedItemLayout, NextItemKind, TimelineCacheContext, TimelineItemChrome, TimelineItemMeta,
         TimelineLayoutProvider, TimelineLayoutSnapshot, UserPromptDescriptor,
         ViewportResolveRequest, WidthProfile,
     },
@@ -285,7 +286,7 @@ fn compute_item_layout(state: &TuiState, index: usize, width: u16) -> CachedItem
             expanded,
         } => thinking_lines(state, text, *started_at, *elapsed, *expanded, width)
             .into_iter()
-            .map(|line| TranscriptRow::new(line, SelectionPolicy::Keep))
+            .map(|line| TranscriptRow::new(line, SelectionPolicy::StripPrefix(2)))
             .collect(),
         TimelineItem::Muted { title, detail } => muted_lines(state, title, detail)
             .into_iter()
@@ -412,7 +413,12 @@ fn compute_item_layout(state: &TuiState, index: usize, width: u16) -> CachedItem
         link_targets.sort_by_key(|target| (target.line_index, target.column));
     }
 
-    CachedItemLayout::new(rows, local_row_starts, copy_targets, link_targets)
+    let chrome = TimelineItemChrome {
+        thinking_rail: rail_animation(item),
+        thinking_fold: thinking_open(item),
+        command_fold: tool_fold(state, item, width),
+    };
+    CachedItemLayout::new(rows, local_row_starts, copy_targets, link_targets, chrome)
 }
 
 fn max_timeline_scroll_from_starts(

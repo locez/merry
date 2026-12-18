@@ -106,6 +106,20 @@ pub(crate) struct UserPromptDescriptor {
     pub(crate) content_height: usize,
 }
 
+/// Cached per-item rail and fold decorations computed alongside the item's rows
+/// so overlay painting always matches the rendered [`TimelineLayoutSnapshot`]
+/// (including frozen [`crate::tui::text_interaction::TextSelection`] snapshots
+/// during live streaming).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct TimelineItemChrome {
+    /// `Some(true)` paints an animated thinking rail; `Some(false)` paints a static rail.
+    pub(crate) thinking_rail: Option<bool>,
+    /// `Some(true)` paints `▾` at `content.x`; `Some(false)` paints `▸`.
+    pub(crate) thinking_fold: Option<bool>,
+    /// `Some(true)` paints `▾` at `content.x - 1`; `Some(false)` paints `▸`.
+    pub(crate) command_fold: Option<bool>,
+}
+
 /// Pre-measured layout for a single `TimelineItem` at a fixed width and theme.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CachedItemLayout {
@@ -120,6 +134,8 @@ pub(crate) struct CachedItemLayout {
     pub(crate) copy_targets: Vec<CopyTarget>,
     /// Hyperlink hit spans with `line_index` relative to `self.rows`.
     pub(crate) link_targets: Vec<LinkTarget>,
+    /// Rail and fold chrome aligned with this cached layout.
+    pub(crate) chrome: TimelineItemChrome,
 }
 
 impl CachedItemLayout {
@@ -128,6 +144,7 @@ impl CachedItemLayout {
         local_row_starts: Vec<usize>,
         copy_targets: Vec<CopyTarget>,
         link_targets: Vec<LinkTarget>,
+        chrome: TimelineItemChrome,
     ) -> Self {
         debug_assert_eq!(local_row_starts.len(), rows.len().saturating_add(1));
         let mut content_end = rows.len();
@@ -145,6 +162,7 @@ impl CachedItemLayout {
             content_visual_height,
             copy_targets,
             link_targets,
+            chrome,
         }
     }
 

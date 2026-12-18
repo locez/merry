@@ -83,6 +83,7 @@ pub(super) fn paint_comment_overlay(
     state: &TuiState,
     overlay: &CommentOverlay,
     split: &TimelineScrollSplit,
+    body_scroll: usize,
     header: Rect,
     body: Rect,
 ) {
@@ -93,12 +94,12 @@ pub(super) fn paint_comment_overlay(
     for mark in &overlay.marks {
         let style = mark_style(state, mark.pending);
         for cell in &mark.cells {
-            paint_span(buffer, body, split.body_scroll, cell, style);
+            paint_span(buffer, body, body_scroll, cell, style);
             if let Some(origin) = split.pinned_origin {
                 paint_span(buffer, sticky_rect(header, split), origin, cell, style);
             }
         }
-        paint_badge(buffer, state, body, split.body_scroll, mark);
+        paint_badge(buffer, state, body, body_scroll, mark);
         if let Some(origin) = split.pinned_origin {
             paint_badge(buffer, state, sticky_rect(header, split), origin, mark);
         }

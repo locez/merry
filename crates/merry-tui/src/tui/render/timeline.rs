@@ -67,7 +67,7 @@ pub(crate) fn render_timeline_pane(
     );
     if body.is_empty() {
         let comments = comment_overlay(state, &timeline, content_region.width);
-        paint_comment_overlay(frame, state, &comments, &split, header, body);
+        paint_comment_overlay(frame, state, &comments, &split, body_scroll, header, body);
         return;
     }
     if show_welcome && state.timeline().is_empty() && dock_rect.is_empty() && todo_rect.is_empty() {
@@ -77,11 +77,27 @@ pub(crate) fn render_timeline_pane(
     if let Some(selection) = state.text_selection()
         && selection.area() == body
     {
-        selection.render(frame.buffer_mut());
+        let selection_timeline = selection.snapshot();
+        let selection_scroll = selection.scroll();
+        let comments = comment_overlay(state, selection_timeline, content_region.width);
+        let folds = command_fold_marks(selection_timeline, body, selection_scroll);
+        selection.render_rows(frame.buffer_mut());
+        paint_activity(frame, state, body, selection_timeline, selection_scroll);
+        paint_command_folds(frame, state, body, &folds);
+        paint_comment_overlay(
+            frame,
+            state,
+            &comments,
+            &split,
+            selection_scroll,
+            header,
+            body,
+        );
+        selection.render_highlight(frame.buffer_mut());
         return;
     }
     let comments = comment_overlay(state, &timeline, content_region.width);
-    let folds = command_fold_marks(state, &timeline, body, body_scroll);
+    let folds = command_fold_marks(&timeline, body, body_scroll);
     let viewport = timeline.viewport_slice(body_scroll, body.height);
     frame.render_widget(
         Paragraph::new(viewport.lines)
@@ -91,7 +107,7 @@ pub(crate) fn render_timeline_pane(
     );
     paint_activity(frame, state, body, &timeline, body_scroll);
     paint_command_folds(frame, state, body, &folds);
-    paint_comment_overlay(frame, state, &comments, &split, header, body);
+    paint_comment_overlay(frame, state, &comments, &split, body_scroll, header, body);
     if let Some(hovered) = state.hovered_link()
         && let Some(screen_y) =
             super::timeline_pointer::hovered_link_screen_y(&timeline, body, body_scroll, hovered)
