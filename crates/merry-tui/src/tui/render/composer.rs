@@ -17,8 +17,7 @@ use ratatui::{
 use unicode_width::UnicodeWidthStr;
 
 use super::composer_popups::desired_completion_preview_height;
-
-pub(super) const MAX_INPUT_VISIBLE_ROWS: usize = 5;
+use crate::tui::layout::ViewportProfile;
 
 pub(super) const MIN_TIMELINE_HEIGHT: u16 = 3;
 
@@ -71,7 +70,8 @@ pub(crate) fn composer_inner_columns(total_width: u16) -> usize {
 }
 
 pub(crate) fn pane_heights_for_area(state: &TuiState, area: Rect) -> PaneHeights {
-    pane_heights(state, area.height, area.width)
+    let profile = ViewportProfile::for_area(area, state.max_reading_width());
+    pane_heights(state, area.height, profile)
 }
 
 pub(super) fn render_input(frame: &mut Frame<'_>, state: &TuiState, region: Rect) {
@@ -487,13 +487,14 @@ pub(crate) struct PaneHeights {
 pub(super) fn pane_heights(
     state: &TuiState,
     total_height: u16,
-    terminal_width: u16,
+    profile: ViewportProfile,
 ) -> PaneHeights {
     let desired_queue = desired_queue_preview_height(state);
     let desired_completion = desired_completion_preview_height(state);
     let desired_plan_banner = crate::tui::plan_view::desired_plan_banner_height(state);
-    let inner_width = composer_inner_columns(terminal_width);
-    let desired_input = desired_input_region_height(state, MAX_INPUT_VISIBLE_ROWS, inner_width);
+    let inner_width = composer_inner_columns(profile.spine.width);
+    let max_input_rows = profile.max_composer_visible_rows();
+    let desired_input = desired_input_region_height(state, max_input_rows, inner_width);
     let desired_bottom = desired_queue
         .saturating_add(desired_completion)
         .saturating_add(desired_plan_banner)
@@ -514,7 +515,7 @@ pub(super) fn pane_heights(
         .saturating_add(STATUS_HEIGHT)
         .saturating_add(MIN_TIMELINE_HEIGHT);
     let mut remaining = total_height.saturating_sub(reserved);
-    let compact_desired = desired_input_region_height(state, MAX_INPUT_VISIBLE_ROWS, inner_width);
+    let compact_desired = desired_input_region_height(state, max_input_rows, inner_width);
     let input = compact_desired
         .min(remaining)
         .max(MIN_INPUT_HEIGHT.min(remaining));

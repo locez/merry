@@ -28,11 +28,27 @@ pub(super) fn overlay_pointer_effect(
             }
             ControllerEffect::None
         }
-        OverlayPointer::Skill(index) => {
-            if let Some(Overlay::Skills(picker)) = state.overlay_mut() {
-                picker.select(index);
+        OverlayPointer::Skill(pointer) => {
+            use crate::tui::skills_overlay::SkillsPointer;
+            match pointer {
+                SkillsPointer::Close => {
+                    state.back_overlay();
+                    ControllerEffect::None
+                }
+                SkillsPointer::Back => {
+                    if let Some(Overlay::Skills(picker)) = state.overlay_mut() {
+                        picker.close_detail();
+                    }
+                    ControllerEffect::None
+                }
+                SkillsPointer::InsertSelected => press_overlay(state, KeyCode::Enter),
+                SkillsPointer::Row(index) => {
+                    if let Some(Overlay::Skills(picker)) = state.overlay_mut() {
+                        picker.select(index);
+                    }
+                    press_overlay(state, KeyCode::Enter)
+                }
             }
-            press_overlay(state, KeyCode::Enter)
         }
         OverlayPointer::SessionPicker(pointer) => {
             let command = if let Some(Overlay::SessionPicker(picker)) = state.overlay_mut() {
@@ -171,7 +187,16 @@ pub(super) fn overlay_pointer_effect(
         }
         OverlayPointer::CommandCopyCommand => press_overlay(state, KeyCode::Char('c')),
         OverlayPointer::CommandCopyOutput => press_overlay(state, KeyCode::Char('y')),
-        OverlayPointer::CommandClose => press_overlay(state, KeyCode::Esc),
+        OverlayPointer::CommandClose => {
+            state.close_overlay();
+            ControllerEffect::None
+        }
+        OverlayPointer::CommandBackToList => {
+            if let Some(Overlay::CommandDetails(details)) = state.overlay_mut() {
+                details.open_compact_list();
+            }
+            ControllerEffect::None
+        }
         OverlayPointer::Subagent(pointer) => {
             use crate::tui::subagent_view::SubagentTakeoverPointer;
             match pointer {

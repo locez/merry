@@ -40,7 +40,7 @@ fn syntect_json_and_diff_outputs_render_with_rgb_highlighting() {
     );
 
     assert_eq!(
-        key(&mut state, KeyCode::Char('a')),
+        key(&mut state, KeyCode::Left),
         ControllerEffect::LoadCommandOutput(diff_cmd.clone())
     );
     apply_output(
@@ -118,7 +118,7 @@ fn syntect_log_and_source_grammars_highlight_stdout_and_stderr_without_special_c
     );
 
     assert_eq!(
-        key(&mut state, KeyCode::Char('a')),
+        key(&mut state, KeyCode::Left),
         ControllerEffect::LoadCommandOutput(wrapped_src.clone())
     );
     apply_output(

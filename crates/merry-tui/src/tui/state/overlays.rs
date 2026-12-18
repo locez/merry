@@ -86,9 +86,12 @@ impl TuiState {
         if skills.is_empty() {
             return false;
         }
-        self.open_root_overlay(Overlay::Skills(
-            crate::tui::skills_overlay::SkillsOverlay::new(skills),
+        let mut picker = crate::tui::skills_overlay::SkillsOverlay::new(skills);
+        picker.set_compact(matches!(
+            self.viewport_profile().width,
+            crate::tui::layout::WidthClass::Compact
         ));
+        self.open_root_overlay(Overlay::Skills(picker));
         true
     }
 
@@ -242,11 +245,15 @@ impl TuiState {
 
     fn open_provider_manager_inner(&mut self, items: Vec<ProviderListItem>, adding: bool) {
         let current = self.current_provider_alias().map(str::to_owned);
-        let manager = if adding {
+        let mut manager = if adding {
             ProviderManagerOverlay::new_adding(items, current.as_deref())
         } else {
             ProviderManagerOverlay::new(items, current.as_deref())
         };
+        manager.set_compact(matches!(
+            self.viewport_profile().width,
+            crate::tui::layout::WidthClass::Compact
+        ));
         while matches!(
             self.overlays.stack.last(),
             Some(

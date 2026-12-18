@@ -61,6 +61,7 @@ pub(crate) struct TimelineCacheContext {
     pub(crate) show_successful_command_output: bool,
     pub(crate) brand_mark: BrandMarkMode,
     pub(crate) copy_button_position: CopyButtonPosition,
+    pub(crate) reply_chrome: bool,
     pub(crate) theme: TuiTheme,
 }
 

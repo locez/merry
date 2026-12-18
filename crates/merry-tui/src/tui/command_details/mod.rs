@@ -92,6 +92,9 @@ pub(crate) struct CommandDetails {
     active_pane: StreamPane,
     feedback: Option<String>,
     layout: Option<layout::DetailsLayout>,
+    compact: bool,
+    has_multiple: bool,
+    compact_list_open: bool,
 }
 
 impl CommandDetails {
@@ -105,7 +108,28 @@ impl CommandDetails {
             active_pane: StreamPane::Stdout,
             feedback: None,
             layout: None,
+            compact: false,
+            has_multiple: false,
+            compact_list_open: false,
         }
+    }
+
+    pub(crate) fn set_compact(&mut self, compact: bool, has_multiple: bool) {
+        self.compact = compact;
+        self.has_multiple = has_multiple;
+        if !compact || !has_multiple {
+            self.compact_list_open = false;
+        }
+    }
+
+    pub(crate) fn open_compact_list(&mut self) {
+        if self.compact && self.has_multiple {
+            self.compact_list_open = true;
+        }
+    }
+
+    pub(crate) const fn is_compact_list_open(&self) -> bool {
+        self.compact && self.has_multiple && self.compact_list_open
     }
 
     pub(crate) fn call_id(&self) -> Option<&ToolCallId> {
@@ -154,17 +178,38 @@ impl CommandDetails {
         {
             return OverlayKeyResult::Consumed;
         }
+        if self.is_compact_list_open() {
+            return match key.code {
+                KeyCode::Esc => OverlayKeyResult::Close,
+                KeyCode::Up | KeyCode::Char('k' | 'K') => OverlayKeyResult::PreviousCommand,
+                KeyCode::Down | KeyCode::Char('j' | 'J') => OverlayKeyResult::NextCommand,
+                KeyCode::Enter | KeyCode::Right => {
+                    self.compact_list_open = false;
+                    OverlayKeyResult::Consumed
+                }
+                _ => OverlayKeyResult::Consumed,
+            };
+        }
         match key.code {
-            KeyCode::Esc | KeyCode::Char('q' | 'Q') => OverlayKeyResult::Close,
-            KeyCode::Left | KeyCode::Char('[' | 'a' | 'A' | 'h' | 'H') | KeyCode::BackTab => {
-                OverlayKeyResult::PreviousCommand
+            KeyCode::Esc => {
+                if self.compact && self.has_multiple {
+                    self.compact_list_open = true;
+                    OverlayKeyResult::Consumed
+                } else {
+                    OverlayKeyResult::Close
+                }
             }
-            KeyCode::Right | KeyCode::Char(']' | 'd' | 'D' | 'l' | 'L') | KeyCode::Tab => {
-                OverlayKeyResult::NextCommand
-            }
-            KeyCode::Char('e' | 'E') => {
-                self.toggle_pane();
-                OverlayKeyResult::Consumed
+            KeyCode::Left | KeyCode::Char('[') => OverlayKeyResult::PreviousCommand,
+            KeyCode::Right | KeyCode::Char(']') => OverlayKeyResult::NextCommand,
+            KeyCode::Tab | KeyCode::BackTab => {
+                if self.has_split_streams() {
+                    self.toggle_pane();
+                    OverlayKeyResult::Consumed
+                } else if key.code == KeyCode::BackTab {
+                    OverlayKeyResult::PreviousCommand
+                } else {
+                    OverlayKeyResult::NextCommand
+                }
             }
             KeyCode::Char('1') => {
                 if pane_shown(&self.output, StreamPane::Stdout) {
@@ -192,12 +237,12 @@ impl CommandDetails {
                     OverlayKeyResult::Consumed
                 }
             },
-            KeyCode::Up | KeyCode::Char('w' | 'W' | 'k' | 'K') => {
+            KeyCode::Up | KeyCode::Char('k' | 'K') => {
                 let scroll = self.active_scroll_mut();
                 *scroll = scroll.saturating_sub(1);
                 OverlayKeyResult::Consumed
             }
-            KeyCode::Down | KeyCode::Char('s' | 'S' | 'j' | 'J') => {
+            KeyCode::Down | KeyCode::Char('j' | 'J') => {
                 let scroll = self.active_scroll_mut();
                 *scroll = scroll.saturating_add(1);
                 OverlayKeyResult::Consumed
@@ -291,11 +336,18 @@ pub(crate) fn inspect_command(
         );
         return ControllerEffect::None;
     }
-    let current = match state.overlay() {
-        Some(Overlay::CommandDetails(details)) => indices
-            .iter()
-            .position(|index| *index == details.timeline_index),
-        _ => None,
+    let (current, preserve_compact_list) = match state.overlay() {
+        Some(Overlay::CommandDetails(details)) => (
+            indices
+                .iter()
+                .position(|index| *index == details.timeline_index),
+            details.is_compact_list_open()
+                && matches!(
+                    direction,
+                    CommandNavigation::Previous | CommandNavigation::Next
+                ),
+        ),
+        _ => (None, false),
     };
     let position = match (current, direction) {
         (_, CommandNavigation::Index(target)) => target.min(indices.len() - 1),
@@ -306,13 +358,26 @@ pub(crate) fn inspect_command(
         _ => indices.len() - 1,
     };
     if current == Some(position) {
+        if matches!(direction, CommandNavigation::Index(_))
+            && let Some(Overlay::CommandDetails(details)) = state.overlay_mut()
+        {
+            details.compact_list_open = false;
+        }
         return ControllerEffect::None;
     }
     let index = indices[position];
     let TimelineItem::Command { view } = &state.timeline()[index] else {
         return ControllerEffect::None;
     };
-    let details = CommandDetails::new(index, view.clone());
+    let mut details = CommandDetails::new(index, view.clone());
+    details.set_compact(
+        matches!(
+            state.viewport_profile().width,
+            crate::tui::layout::WidthClass::Compact
+        ),
+        indices.len() > 1,
+    );
+    details.compact_list_open = preserve_compact_list;
     let Some(call_id) = details.call_id().cloned() else {
         return ControllerEffect::None;
     };

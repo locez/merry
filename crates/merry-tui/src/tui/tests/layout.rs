@@ -171,13 +171,13 @@ fn renderer_places_terminal_cursor_on_multiline_input_row() {
     state.insert_input_newline();
     state.insert_input_str("second");
 
-    let (buffer, cursor) = render_to_buffer_and_cursor(&state, 80, 16);
+    let (buffer, cursor) = render_to_buffer_and_cursor(&state, 80, 24);
 
     assert!(rendered_buffer_text(&buffer).contains("first"));
     assert!(rendered_buffer_text(&buffer).contains("second"));
     // Col 4 text start + "second" (6 cols) = 10.
     assert_eq!(cursor.x, 10);
-    assert_eq!(cursor.y, 13);
+    assert_eq!(cursor.y, 21);
 }
 
 #[test]

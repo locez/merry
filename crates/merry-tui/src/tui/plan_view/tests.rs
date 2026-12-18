@@ -306,13 +306,13 @@ fn plan_view_wraps_compact_footer_actions_and_hit_tests_on_mobile_narrow_screens
     let buf = render_to_buffer(&state, size.width, size.height);
     let text = render_to_text(&state, size.width, size.height);
     for expected in [
+        "[⧉]",
+        "[×]",
         "[Handoff]",
         "[Approve]",
         "[Revise]",
         "[Abandon]",
         "[Comment ●]",
-        "[Copy]",
-        "[Back]",
     ] {
         assert!(
             text.contains(expected),
@@ -320,12 +320,15 @@ fn plan_view_wraps_compact_footer_actions_and_hit_tests_on_mobile_narrow_screens
         );
     }
 
-    // Verify wrapped second-row chip hit-testing works accurately: click [Copy] on row 2.
-    let (copy_x, copy_y) = find_text_position(&buf, "[Copy]").expect("Copy chip on wrapped row");
+    // Verify hoisted header [⧉] copies the plan and wrapped row-2 [Comment ●] hit-tests cleanly.
+    let (copy_x, copy_y) = find_text_position(&buf, "[⧉]").expect("header Copy chip");
+    assert_eq!(copy_y, 0, "copy badge should sit in modal top header");
     let (approve_x, approve_y) = find_text_position(&buf, "[Approve]").expect("Approve chip");
+    let (comment_x, comment_y) =
+        find_text_position(&buf, "[Comment ●]").expect("Comment chip on wrapped row");
     assert!(
-        copy_y > approve_y,
-        "secondary actions should wrap onto a lower footer row at 40 cols (approve_y={approve_y}, copy_y={copy_y})"
+        comment_y > approve_y,
+        "secondary actions should wrap onto a lower footer row at 40 cols (approve_y={approve_y}, comment_y={comment_y})"
     );
     match handle_mouse_input(
         MouseInput::Down(Position::new(copy_x + 1, copy_y)),
@@ -335,8 +338,17 @@ fn plan_view_wraps_compact_footer_actions_and_hit_tests_on_mobile_narrow_screens
         ControllerEffect::CopyText(copied) => {
             assert!(copied.contains("# Mobile Plan"), "{copied}");
         }
-        other => panic!("expected CopyText from wrapped [Copy] chip, got {other:?}"),
+        other => panic!("expected CopyText from header [⧉] chip, got {other:?}"),
     }
+    let _ = handle_mouse_input(
+        MouseInput::Down(Position::new(comment_x + 1, comment_y)),
+        size,
+        &mut state,
+    );
+    assert!(
+        matches!(state.overlay(), Some(Overlay::PlanView(v)) if !v.child_state().is_commenting()),
+        "clicking wrapped row-2 [Comment ●] chip should toggle comment mode off"
+    );
 
     // Click [Approve] on row 1 -> approves in-place (handoff: false).
     match handle_mouse_input(

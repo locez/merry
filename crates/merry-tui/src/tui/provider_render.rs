@@ -13,7 +13,8 @@ pub(super) use workbench::render_provider_manager;
 pub(crate) use workbench_pointer::provider_manager_pointer;
 
 use super::{
-    modal_frame::{ModalRects, modal_rects},
+    layout::ViewportProfile,
+    modal_frame::{ModalRects, master_detail::split_master_detail, modal_rects},
     overlay_render::semantic_style,
     provider_overlay::ProviderFormField,
     state::TuiState,
@@ -44,7 +45,9 @@ pub(crate) enum ModelPointer {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProviderWorkbenchPointer {
     Close,
+    BackToList,
     SelectProvider(usize),
+    OpenCompactProvider(usize),
     AddProvider,
     #[cfg(feature = "chatgpt-siwc")]
     SignInChatGpt,
@@ -118,36 +121,16 @@ pub(super) fn workbench_layout(area: Rect) -> WorkbenchLayout {
     let footer_divider = v_chunks[1];
     let footer = v_chunks[2];
 
-    if main.width >= TWO_COLUMN_MIN_INNER {
-        let left_width = (main.width / 3).clamp(22, 30);
-        let cols = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([
-                Constraint::Length(left_width),
-                Constraint::Length(3),
-                Constraint::Min(1),
-            ])
-            .split(main);
-        let divider = Rect::new(cols[1].x + 1, cols[1].y, 1, cols[1].height);
-        WorkbenchLayout {
-            modal,
-            two_column: true,
-            left_pane: cols[0],
-            divider,
-            right_pane: cols[2],
-            footer_divider,
-            footer,
-        }
-    } else {
-        WorkbenchLayout {
-            modal,
-            two_column: false,
-            left_pane: main,
-            divider: Rect::default(),
-            right_pane: main,
-            footer_divider,
-            footer,
-        }
+    let profile = ViewportProfile::for_area(area, crate::config::DEFAULT_MAX_READING_WIDTH);
+    let split = split_master_detail(main, profile, TWO_COLUMN_MIN_INNER, 22, 30, 3);
+    WorkbenchLayout {
+        modal,
+        two_column: split.two_column,
+        left_pane: split.master,
+        divider: split.divider.unwrap_or_default(),
+        right_pane: split.detail,
+        footer_divider,
+        footer,
     }
 }
 

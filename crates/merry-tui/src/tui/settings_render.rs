@@ -10,9 +10,10 @@ use compact::{
 use super::{
     click_target::truncate_columns,
     keymap::alt_modifier_name,
+    layout::ViewportProfile,
     modal_frame::{
-        ModalRects, modal_rects, modal_selection_style, modal_surface_style, render_divider,
-        render_modal_frame, render_vertical_divider,
+        ModalRects, master_detail::split_master_detail, modal_rects, modal_selection_style,
+        modal_surface_style, render_divider, render_modal_frame, render_vertical_divider,
     },
     overlay_render::semantic_style,
     settings_overlay::{SettingItem, SettingsCategory, SettingsFocus, SettingsOverlay},
@@ -90,36 +91,16 @@ fn settings_layout(area: Rect) -> SettingsLayout {
     let footer_divider = v_chunks[1];
     let footer = v_chunks[2];
 
-    if main.width >= TWO_COLUMN_MIN_INNER {
-        let left_width = (main.width / 4).clamp(18, 24);
-        let cols = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([
-                Constraint::Length(left_width),
-                Constraint::Length(3),
-                Constraint::Min(1),
-            ])
-            .split(main);
-        let divider = Rect::new(cols[1].x + 1, cols[1].y, 1, cols[1].height);
-        SettingsLayout {
-            modal,
-            two_column: true,
-            categories_pane: cols[0],
-            divider,
-            items_pane: cols[2],
-            footer_divider,
-            footer,
-        }
-    } else {
-        SettingsLayout {
-            modal,
-            two_column: false,
-            categories_pane: main,
-            divider: Rect::default(),
-            items_pane: main,
-            footer_divider,
-            footer,
-        }
+    let profile = ViewportProfile::for_area(area, crate::config::DEFAULT_MAX_READING_WIDTH);
+    let split = split_master_detail(main, profile, TWO_COLUMN_MIN_INNER, 18, 24, 4);
+    SettingsLayout {
+        modal,
+        two_column: split.two_column,
+        categories_pane: split.master,
+        divider: split.divider.unwrap_or_default(),
+        items_pane: split.detail,
+        footer_divider,
+        footer,
     }
 }
 

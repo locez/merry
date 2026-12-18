@@ -6,7 +6,11 @@
 //! stays put.
 
 use super::timeline_cache::{TimelineLayoutSnapshot, UserPromptDescriptor};
-use crate::tui::{state::TuiState, transcript::TranscriptRow};
+use crate::tui::{
+    layout::{HeightClass, ViewportProfile, WidthClass},
+    state::TuiState,
+    transcript::TranscriptRow,
+};
 use ratatui::{
     Frame,
     layout::Rect,
@@ -14,15 +18,18 @@ use ratatui::{
     widgets::{Paragraph, Wrap},
 };
 
-const MAX_STICKY_USER_LINES: usize = 5;
-
-fn max_sticky_rows(viewport_height: u16) -> usize {
-    if viewport_height >= 12 {
-        MAX_STICKY_USER_LINES
-    } else if viewport_height >= 8 {
-        3
+fn max_sticky_rows(profile: ViewportProfile, viewport_height: u16) -> usize {
+    if matches!(profile.height, HeightClass::Cramped) {
+        return 1;
+    }
+    let width_cap = match profile.width {
+        WidthClass::Compact => 2,
+        WidthClass::Medium | WidthClass::Expanded | WidthClass::UltraWide => 3,
+    };
+    if viewport_height >= 8 {
+        width_cap
     } else {
-        2
+        width_cap.min(2)
     }
 }
 
@@ -42,8 +49,9 @@ pub(super) fn timeline_scroll_split(
     timeline: &TimelineLayoutSnapshot,
     viewport_height: u16,
     scroll_start: usize,
+    profile: ViewportProfile,
 ) -> TimelineScrollSplit {
-    let Some(pin) = pin_user(state, timeline, viewport_height, scroll_start) else {
+    let Some(pin) = pin_user(state, timeline, viewport_height, scroll_start, profile) else {
         return TimelineScrollSplit {
             header_rows: 0,
             content_rows: 0,
@@ -137,6 +145,7 @@ fn pin_user(
     timeline: &TimelineLayoutSnapshot,
     viewport_height: u16,
     scroll_start: usize,
+    profile: ViewportProfile,
 ) -> Option<PinnedUser> {
     if viewport_height <= 1 {
         return None;
@@ -164,7 +173,7 @@ fn pin_user(
     let section_height = section.content_height;
 
     let show = section_height
-        .min(max_sticky_rows(viewport_height))
+        .min(max_sticky_rows(profile, viewport_height))
         .min(budget);
     let gap = usize::from(show < budget);
     if lines.len() > show {
@@ -285,7 +294,7 @@ mod tests {
             ],
             &[0],
         );
-        let split = timeline_scroll_split(&state, &timeline, 10, 0);
+        let split = timeline_scroll_split(&state, &timeline, 10, 0, state.viewport_profile());
         assert_eq!(split.header_rows, 0);
         assert_eq!(split.body_scroll, 0);
         assert_eq!(split.pinned_origin, None);
@@ -303,7 +312,7 @@ mod tests {
             ],
             &[0, 1],
         );
-        let split = timeline_scroll_split(&state, &timeline, 10, 4);
+        let split = timeline_scroll_split(&state, &timeline, 10, 4, state.viewport_profile());
         assert_eq!(split.content_rows, 1);
         assert_eq!(split.header_rows, 2);
         assert_eq!(split.pinned_origin, Some(2));
@@ -321,7 +330,7 @@ mod tests {
             ],
             &[0, 1],
         );
-        let split = timeline_scroll_split(&state, &timeline, 10, 2);
+        let split = timeline_scroll_split(&state, &timeline, 10, 2, state.viewport_profile());
         assert_eq!(split.header_rows, 0);
         assert_eq!(split.body_scroll, 2);
     }
@@ -358,14 +367,15 @@ mod tests {
         );
         // user-1 is at y = 6. Scrolling from 2..=6 must glide user-0 off the top
         // edge continuously without ever popping hidden reply rows behind it.
-        let at_2 = timeline_scroll_split(&state, &timeline, 12, 2);
+        let profile = state.viewport_profile();
+        let at_2 = timeline_scroll_split(&state, &timeline, 12, 2, profile);
         assert_eq!(
             (at_2.header_rows, at_2.content_rows, at_2.body_scroll),
             (4, 3, 6)
         );
         assert_eq!(at_2.lines.len(), 3);
 
-        let at_3 = timeline_scroll_split(&state, &timeline, 12, 3);
+        let at_3 = timeline_scroll_split(&state, &timeline, 12, 3, profile);
         assert_eq!(
             (at_3.header_rows, at_3.content_rows, at_3.body_scroll),
             (3, 2, 6)
@@ -373,21 +383,21 @@ mod tests {
         assert_eq!(at_3.lines[0].to_string(), "user-0");
         assert_eq!(at_3.lines[1].to_string(), "bottom-rule");
 
-        let at_4 = timeline_scroll_split(&state, &timeline, 12, 4);
+        let at_4 = timeline_scroll_split(&state, &timeline, 12, 4, profile);
         assert_eq!(
             (at_4.header_rows, at_4.content_rows, at_4.body_scroll),
             (2, 1, 6)
         );
         assert_eq!(at_4.lines[0].to_string(), "bottom-rule");
 
-        let at_5 = timeline_scroll_split(&state, &timeline, 12, 5);
+        let at_5 = timeline_scroll_split(&state, &timeline, 12, 5, profile);
         assert_eq!(
             (at_5.header_rows, at_5.content_rows, at_5.body_scroll),
             (1, 0, 6)
         );
         assert!(at_5.lines.is_empty());
 
-        let at_6 = timeline_scroll_split(&state, &timeline, 12, 6);
+        let at_6 = timeline_scroll_split(&state, &timeline, 12, 6, profile);
         assert_eq!(
             (at_6.header_rows, at_6.content_rows, at_6.body_scroll),
             (0, 0, 6)

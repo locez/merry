@@ -89,30 +89,16 @@ fn footer_chips(
     } else {
         comment_prefix.to_owned()
     };
-    chips.extend([
-        ChipSpec {
-            label: comment_label,
-            color: if commenting {
-                SemanticColor::Focus
-            } else {
-                SemanticColor::Muted
-            },
-            selected: false,
-            payload: PlanViewPointer::ToggleComment,
+    chips.push(ChipSpec {
+        label: comment_label,
+        color: if commenting {
+            SemanticColor::Focus
+        } else {
+            SemanticColor::Muted
         },
-        ChipSpec {
-            label: "Copy".to_owned(),
-            color: SemanticColor::Muted,
-            selected: false,
-            payload: PlanViewPointer::CopyPlan,
-        },
-        ChipSpec {
-            label: if compact { "Back" } else { "← Back" }.to_owned(),
-            color: SemanticColor::Muted,
-            selected: false,
-            payload: PlanViewPointer::Close,
-        },
-    ]);
+        selected: false,
+        payload: PlanViewPointer::ToggleComment,
+    });
     chips
 }
 
@@ -121,13 +107,26 @@ pub(super) fn layout_footer_rows(
     can_review: bool,
     avail_width: u16,
 ) -> Vec<Vec<LaidOutChip<PlanViewPointer>>> {
-    let chips = footer_chips(view, can_review, avail_width < COMPACT_FOOTER_WIDTH);
     let preferred_gap = if avail_width < TIGHT_CHIP_GAP_WIDTH {
         1
     } else {
         2
     };
-    layout_chip_rows(chips, avail_width, preferred_gap)
+    if avail_width >= COMPACT_FOOTER_WIDTH {
+        let verbose = layout_chip_rows(
+            footer_chips(view, can_review, false),
+            avail_width,
+            preferred_gap,
+        );
+        if verbose.len() <= 1 {
+            return verbose;
+        }
+    }
+    layout_chip_rows(
+        footer_chips(view, can_review, true),
+        avail_width,
+        preferred_gap,
+    )
 }
 
 fn footer_hint(view: &PlanViewOverlay, can_review: bool) -> &'static str {

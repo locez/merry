@@ -22,9 +22,28 @@ pub(in crate::tui) fn provider_workbench_pointer_action(
             }
             ProviderOverlayAction::Back
         }
+        ProviderWorkbenchPointer::BackToList => {
+            #[cfg(feature = "chatgpt-siwc")]
+            if let Some(Overlay::ProviderManager(manager)) = state.overlay()
+                && manager.is_chatgpt_login_active()
+            {
+                return ProviderOverlayAction::CancelChatGptLogin;
+            }
+            if let Some(Overlay::ProviderManager(manager)) = state.overlay_mut() {
+                manager.focus_list();
+            }
+            ProviderOverlayAction::Consumed
+        }
         ProviderWorkbenchPointer::SelectProvider(index) => {
             if let Some(Overlay::ProviderManager(manager)) = state.overlay_mut() {
                 manager.select(index);
+            }
+            ProviderOverlayAction::Consumed
+        }
+        ProviderWorkbenchPointer::OpenCompactProvider(index) => {
+            if let Some(Overlay::ProviderManager(manager)) = state.overlay_mut() {
+                manager.select(index);
+                manager.open_compact_detail();
             }
             ProviderOverlayAction::Consumed
         }

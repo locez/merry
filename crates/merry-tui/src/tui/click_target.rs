@@ -5,9 +5,8 @@
 
 use crate::tui::{
     keymap::KeyAction,
-    layout::{BottomPaneHeights, TimelineRects, cockpit_layout},
     overlay_render::overlay_pointer,
-    render::{self, STATUS_HEIGHT},
+    render::{self, cockpit_rects},
     state::TuiState,
 };
 use ratatui::{
@@ -39,7 +38,7 @@ pub(crate) enum OverlayPointer {
     CloseModal,
     Palette(usize),
     PaletteClearQuery,
-    Skill(usize),
+    Skill(crate::tui::skills_overlay::SkillsPointer),
     SessionPicker(crate::tui::session_picker::SessionPickerPointer),
     Settings(crate::tui::settings_render::SettingsPointer),
     PlanView(crate::tui::plan_view::PlanViewPointer),
@@ -57,6 +56,7 @@ pub(crate) enum OverlayPointer {
     CommandCopyCommand,
     CommandCopyOutput,
     CommandClose,
+    CommandBackToList,
     CommandSelect(usize),
     CommandFocusPane(crate::tui::command_details::StreamPane),
     Subagent(crate::tui::subagent_view::SubagentTakeoverPointer),
@@ -119,21 +119,6 @@ pub(crate) fn pointer_target(state: &TuiState, size: Size, position: Position) -
         return PointerTarget::Composer;
     }
     PointerTarget::Passthrough
-}
-
-fn cockpit_rects(size: Size, state: &TuiState) -> TimelineRects {
-    let area = Rect::new(0, 0, size.width, size.height);
-    let pane_heights = render::pane_heights_for_area(state, area);
-    cockpit_layout(
-        area,
-        BottomPaneHeights {
-            queue: pane_heights.queue,
-            completion: pane_heights.completion,
-            plan_banner: pane_heights.plan_banner,
-            input: pane_heights.input,
-            status: STATUS_HEIGHT,
-        },
-    )
 }
 
 pub(crate) fn status_actions(state: &TuiState) -> Vec<StatusAction> {

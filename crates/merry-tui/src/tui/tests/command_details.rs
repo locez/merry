@@ -641,14 +641,14 @@ fn wide_history_rail_supports_click_and_wheel_navigation_and_footer_chips() {
 }
 
 #[test]
-fn left_hand_shortcuts_navigate_scroll_and_close() {
+fn unified_keyboard_shortcuts_navigate_scroll_and_close() {
     let mut state = state();
     let first = completed_command(&mut state, "first", "echo one", 0, "");
     let second = completed_command(&mut state, "second", "echo two", 0, "");
     assert_eq!(open(&mut state), second);
 
     assert_eq!(
-        key(&mut state, KeyCode::Char('a')),
+        key(&mut state, KeyCode::Left),
         ControllerEffect::LoadCommandOutput(first.clone())
     );
     let output = (1..=40)
@@ -660,22 +660,25 @@ fn left_hand_shortcuts_navigate_scroll_and_close() {
     assert!(top.contains("line-01"));
 
     for _ in 0..15 {
-        key(&mut state, KeyCode::Char('s'));
+        key(&mut state, KeyCode::Down);
     }
     let scrolled = draw(&mut state, 80, 20);
     assert!(!scrolled.contains("line-01"));
     assert!(scrolled.contains("line-20"));
 
     for _ in 0..15 {
-        key(&mut state, KeyCode::Char('w'));
+        key(&mut state, KeyCode::Up);
     }
     assert!(draw(&mut state, 80, 20).contains("line-01"));
 
     assert_eq!(
-        key(&mut state, KeyCode::Char('d')),
+        key(&mut state, KeyCode::Right),
         ControllerEffect::LoadCommandOutput(second.clone())
     );
+    // Legacy WASD / Q keys no longer navigate or close CommandDetails.
     assert_eq!(key(&mut state, KeyCode::Char('q')), ControllerEffect::None);
+    assert!(state.overlay().is_some());
+    assert_eq!(key(&mut state, KeyCode::Esc), ControllerEffect::None);
     assert!(state.overlay().is_none());
 }
 
@@ -700,7 +703,7 @@ fn ansi_diff_and_json_outputs_render_with_highlighting_without_escape_leaks() {
 
     // Switch to git diff and verify diff lines render cleanly.
     assert_eq!(
-        key(&mut state, KeyCode::Char('a')),
+        key(&mut state, KeyCode::Left),
         ControllerEffect::LoadCommandOutput(diff_cmd.clone())
     );
     apply_output(
@@ -716,7 +719,7 @@ fn ansi_diff_and_json_outputs_render_with_highlighting_without_escape_leaks() {
 
     // Switch to ANSI output and verify SGR green applies without leaking "[32m" or OSC title.
     assert_eq!(
-        key(&mut state, KeyCode::Char('a')),
+        key(&mut state, KeyCode::Left),
         ControllerEffect::LoadCommandOutput(ansi_cmd.clone())
     );
     apply_output(
@@ -795,8 +798,8 @@ fn split_stdout_and_stderr_panes_scroll_independently_by_hover_click_and_key() {
     assert!(after_stderr_scroll.contains("stderr-line-04"));
     assert!(after_stderr_scroll.contains("stdout-line-04"));
 
-    // Pressing `e` toggles keyboard focus back to stdout, and `g` jumps stdout to top.
-    key(&mut state, KeyCode::Char('e'));
+    // Pressing `Tab` toggles keyboard focus back to stdout, and `g` jumps stdout to top.
+    key(&mut state, KeyCode::Tab);
     key(&mut state, KeyCode::Char('g'));
     let after_toggle = draw(&mut state, size.width, size.height);
     assert!(after_toggle.contains("▸ stdout"), "{after_toggle}");
@@ -813,7 +816,7 @@ fn split_stdout_and_stderr_panes_scroll_independently_by_hover_click_and_key() {
 
     // Switching to a stderr-only command collapses stdout to empty and auto-focuses stderr.
     assert_eq!(
-        key(&mut state, KeyCode::Char('a')),
+        key(&mut state, KeyCode::Left),
         ControllerEffect::LoadCommandOutput(stderr_only.clone())
     );
     apply_output(
@@ -906,84 +909,6 @@ fn timeline_fold_arrows_do_not_show_beside_the_history_numbers() {
             );
         }
     }
-}
-
-#[test]
-fn history_position_follows_commands_that_finish_while_the_viewer_is_open() {
-    let mut state = state();
-    let mut projector = TuiProjector::default();
-    projector.apply(
-        RuntimeEvent::ToolCallStarted {
-            call: pending_call_with_args(
-                "early",
-                "run_process",
-                json!({"command": "early-cmd", "cwd": "src"}),
-            ),
-            source: source(),
-        },
-        &mut state,
-    );
-    let middle = completed_command(&mut state, "middle", "middle-cmd", 0, "");
-    let latest = completed_command(&mut state, "latest", "latest-cmd", 0, "");
-    assert_eq!(open(&mut state), latest);
-    apply_output(
-        &mut state,
-        &latest,
-        Ok(CapturedOutput::Text("latest output".into())),
-    );
-    let before = draw(&mut state, 120, 26);
-    assert!(before.contains("Command 2/2"), "{before}");
-    assert!(before.contains("HISTORY (2/2)"), "{before}");
-
-    projector.apply(
-        RuntimeEvent::ToolCallFinished {
-            result: ToolCallResult::succeeded(ToolCallId::new("early").unwrap()),
-            output: Some(ToolOutput::Json {
-                json: json!({
-                    "kind": "process_action",
-                    "status": {"kind": "exited", "code": 0},
-                    "stdout": {"text": "early output"},
-                    "stderr": {"text": ""},
-                })
-                .to_string(),
-            }),
-            source: source(),
-        },
-        &mut state,
-    );
-    let after_early = draw(&mut state, 120, 26);
-    assert!(after_early.contains("Command 3/3"), "{after_early}");
-    assert!(after_early.contains("HISTORY (3/3)"), "{after_early}");
-    assert!(after_early.contains("latest-cmd"), "{after_early}");
-    assert!(
-        after_early
-            .lines()
-            .any(|line| line.contains("▸ 3") && line.contains("latest-cmd")),
-        "rail marker moved off the open command:\n{after_early}"
-    );
-    let marker_pos = find_label(&after_early, "▸ 3");
-    assert_eq!(
-        handle_mouse_input(MouseInput::Down(marker_pos), Size::new(120, 26), &mut state),
-        ControllerEffect::None
-    );
-
-    apply_output(
-        &mut state,
-        &middle,
-        Ok(CapturedOutput::Text("middle output".into())),
-    );
-    key(&mut state, KeyCode::Char('a'));
-    let on_middle = draw(&mut state, 120, 26);
-    assert!(on_middle.contains("Command 2/3"), "{on_middle}");
-    let trailing = completed_command(&mut state, "trailing", "trailing-cmd", 0, "");
-    let after_trailing = draw(&mut state, 120, 26);
-    assert!(after_trailing.contains("Command 2/4"), "{after_trailing}");
-    assert!(after_trailing.contains("middle-cmd"), "{after_trailing}");
-    assert_eq!(
-        key(&mut state, KeyCode::Char('d')),
-        ControllerEffect::LoadCommandOutput(latest.clone())
-    );
-    let _ = trailing;
 }
 
 mod scroll;

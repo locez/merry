@@ -117,7 +117,13 @@ pub(crate) fn comment_mark_at(
     }
     let timeline = timeline_layout(state, content);
     let scroll = timeline_scroll_start(state, &timeline, content);
-    let split = timeline_scroll_split(state, &timeline, content.height, scroll);
+    let split = timeline_scroll_split(
+        state,
+        &timeline,
+        content.height,
+        scroll,
+        state.viewport_profile(),
+    );
     let (header, body) = split_timeline_content(content, split.header_rows);
     let (visual_row, column, in_sticky_header) = document_cell(&split, header, body, position)?;
     let marks = placed_marks(state, &timeline, content.width);

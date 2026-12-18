@@ -1,6 +1,8 @@
 //! Shared modal chrome, responsive sizing tiers, consistent padding, dividers,
 //! and clickable top-right `[×]` close hit-testing across all TUI overlays.
 
+pub(crate) mod master_detail;
+
 use super::{
     state::{TimelineItem, TuiState},
     text_wrap::semantic_style,
@@ -147,7 +149,8 @@ pub(crate) fn fresh_markdown_preview_child_state(parent: &TuiState, markdown: &s
     .with_copy_button_position(parent.copy_button_position())
     .with_brand_mark(parent.brand_mark())
     .with_animations(parent.animations_enabled())
-    .with_max_reading_width(parent.max_reading_width());
+    .with_max_reading_width(parent.max_reading_width())
+    .with_reply_chrome(false);
     child.push_timeline_item(TimelineItem::Assistant {
         text: markdown.to_owned(),
     });
@@ -583,7 +586,33 @@ pub(crate) fn render_search_bar(
     frame.set_cursor_position(Position::new(cursor_x, area.y));
 }
 
-/// Visual parameters for a 3-row embedded modal composer (`── label ──`, `❯ text`, `────`).
+/// Maximum visible editable input lines inside an embedded modal composer.
+pub(crate) const MAX_EMBEDDED_COMPOSER_VISIBLE_ROWS: usize = 4;
+
+/// Computes the total height (2 hairlines + `1..=4` wrapped input rows) for an
+/// embedded modal composer, returning `0` when the available space is too small.
+pub(crate) fn embedded_composer_height(child: &TuiState, width: u16, max_height: u16) -> u16 {
+    if width < 6 || max_height < 3 {
+        return 0;
+    }
+    let text_w = usize::from(width.saturating_sub(4).max(1));
+    let max_visible =
+        usize::from(max_height.saturating_sub(2)).clamp(1, MAX_EMBEDDED_COMPOSER_VISIBLE_ROWS);
+    let visible_rows = if child.plain_input_text().is_none_or(str::is_empty) {
+        1
+    } else {
+        child
+            .input_viewport_rows(text_w, max_visible)
+            .visible_rows
+            .clamp(1, max_visible)
+    };
+    u16::try_from(visible_rows)
+        .unwrap_or(1)
+        .saturating_add(2)
+        .min(max_height)
+}
+
+/// Visual parameters for an auto-growing embedded modal composer (`── label ──`, `❯ text`, `────`).
 pub(crate) struct EmbeddedComposerSpec<'a> {
     pub(crate) label: &'a str,
     pub(crate) placeholder: &'a str,
@@ -592,8 +621,8 @@ pub(crate) struct EmbeddedComposerSpec<'a> {
     pub(crate) show_cursor: bool,
 }
 
-/// Renders the shared 3-row embedded composer used by fullscreen modal views
-/// (`PlanViewOverlay` and `SubagentTakeoverOverlay`).
+/// Renders the shared auto-growing (`1–4` visible input lines) embedded composer
+/// used by fullscreen modal views (`PlanViewOverlay` and `SubagentTakeoverOverlay`).
 pub(crate) fn render_embedded_composer(
     frame: &mut Frame<'_>,
     parent: &TuiState,
@@ -624,18 +653,19 @@ pub(crate) fn render_embedded_composer(
         Rect::new(area.x, area.y, area.width, 1),
     );
 
-    let input_row = Rect::new(area.x, area.y.saturating_add(1), area.width, 1);
-    frame.render_widget(Block::default().style(band_style), input_row);
-    let prompt_x = input_row.x.saturating_add(1);
-    if prompt_x < input_row.right() {
-        let prompt_cell = &mut frame.buffer_mut()[(prompt_x, input_row.y)];
+    let band_h = area.height.saturating_sub(2).max(1);
+    let input_band = Rect::new(area.x, area.y.saturating_add(1), area.width, band_h);
+    frame.render_widget(Block::default().style(band_style), input_band);
+    let prompt_x = input_band.x.saturating_add(1);
+    if prompt_x < input_band.right() {
+        let prompt_cell = &mut frame.buffer_mut()[(prompt_x, input_band.y)];
         prompt_cell.set_symbol("❯");
         prompt_cell.set_style(spec.header_style.patch(band_style));
     }
 
-    let text_x = input_row.x.saturating_add(3);
-    let text_w = input_row.width.saturating_sub(4).max(1);
-    let text_area = Rect::new(text_x, input_row.y, text_w, 1);
+    let text_x = input_band.x.saturating_add(3);
+    let text_w = input_band.width.saturating_sub(4).max(1);
+    let text_area = Rect::new(text_x, input_band.y, text_w, band_h);
     if child.plain_input_text().is_none_or(str::is_empty) {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
@@ -650,7 +680,7 @@ pub(crate) fn render_embedded_composer(
             frame.set_cursor_position(Position::new(text_area.x, text_area.y));
         }
     } else {
-        let vp = child.input_viewport_rows(usize::from(text_w), 1);
+        let vp = child.input_viewport_rows(usize::from(text_w), usize::from(band_h));
         let input_lines = crate::tui::render::styled_input_lines(
             parent,
             &vp.text,
@@ -668,11 +698,15 @@ pub(crate) fn render_embedded_composer(
                 .x
                 .saturating_add(u16::try_from(vp.cursor_column).unwrap_or(0))
                 .min(text_area.right().saturating_sub(1));
-            frame.set_cursor_position(Position::new(cursor_x, text_area.y));
+            let cursor_y = text_area
+                .y
+                .saturating_add(u16::try_from(vp.cursor_row).unwrap_or(0))
+                .min(text_area.bottom().saturating_sub(1));
+            frame.set_cursor_position(Position::new(cursor_x, cursor_y));
         }
     }
 
-    let bottom_y = area.y.saturating_add(2);
+    let bottom_y = area.bottom().saturating_sub(1);
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
             "─".repeat(usize::from(area.width)),

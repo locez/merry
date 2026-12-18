@@ -7,9 +7,9 @@ use crate::tui::{
     click_target::truncate_columns,
     modal_frame::{
         ChipSpec, EmbeddedComposerSpec, LaidOutChip, ModalRects, chip_pointer_at,
-        fullscreen_modal_rects, layout_chip_rows, modal_selection_style, modal_surface_style,
-        render_chip_rows, render_divider, render_embedded_composer, render_modal_container,
-        render_vertical_divider,
+        embedded_composer_height, fullscreen_modal_rects, layout_chip_rows, modal_selection_style,
+        modal_surface_style, render_chip_rows, render_divider, render_embedded_composer,
+        render_modal_container, render_vertical_divider,
     },
     motion::{self, MotionClock},
     overlay_render::semantic_style,
@@ -26,8 +26,6 @@ use ratatui::{
 };
 use unicode_width::UnicodeWidthStr;
 
-const SUBAGENT_COMPOSER_HEIGHT: u16 = 3;
-
 #[derive(Debug, Clone, Copy)]
 struct TakeoverLayout {
     modal: ModalRects,
@@ -39,7 +37,11 @@ struct TakeoverLayout {
     footer: Rect,
 }
 
-fn takeover_layout(area: Rect, subagent_count: usize) -> TakeoverLayout {
+fn takeover_layout(
+    area: Rect,
+    subagent_count: usize,
+    takeover: Option<&SubagentTakeoverOverlay>,
+) -> TakeoverLayout {
     let modal = fullscreen_modal_rects(area);
     let inner = modal.inner;
 
@@ -91,7 +93,13 @@ fn takeover_layout(area: Rect, subagent_count: usize) -> TakeoverLayout {
     };
 
     let composer_h = if content.height >= 6 {
-        SUBAGENT_COMPOSER_HEIGHT
+        takeover.map_or(3, |view| {
+            embedded_composer_height(
+                view.child_state(),
+                content.width,
+                content.height.saturating_sub(3),
+            )
+        })
     } else {
         0
     };
@@ -117,7 +125,7 @@ pub(crate) fn render_subagent_takeover(
     takeover: &SubagentTakeoverOverlay,
 ) {
     let subagents = state.subagents();
-    let layout = takeover_layout(frame.area(), subagents.len());
+    let layout = takeover_layout(frame.area(), subagents.len(), Some(takeover));
     let selected_index = subagents
         .iter()
         .position(|entry| entry.agent_id == takeover.selected_agent_id())
@@ -419,14 +427,24 @@ fn render_takeover_footer(
 
 pub(crate) fn prepare_viewport(state: &mut TuiState, area: Rect) {
     let subagent_count = state.subagents().len();
-    let layout = takeover_layout(area, subagent_count);
-    if let Some(crate::tui::overlay::Overlay::SubagentInspect(takeover)) = state.overlay_mut()
-        && !layout.timeline.is_empty()
-    {
-        crate::tui::render::timeline_layout::prepare_timeline_viewport(
-            takeover.child_state_mut(),
-            layout.timeline,
-        );
+    let layout = match state.overlay() {
+        Some(crate::tui::overlay::Overlay::SubagentInspect(takeover)) => {
+            takeover_layout(area, subagent_count, Some(takeover))
+        }
+        _ => return,
+    };
+    if let Some(crate::tui::overlay::Overlay::SubagentInspect(takeover)) = state.overlay_mut() {
+        if !layout.composer.is_empty() {
+            takeover
+                .child_state_mut()
+                .set_composer_columns(usize::from(layout.composer.width.saturating_sub(4).max(1)));
+        }
+        if !layout.timeline.is_empty() {
+            crate::tui::render::timeline_layout::prepare_timeline_viewport(
+                takeover.child_state_mut(),
+                layout.timeline,
+            );
+        }
     }
 }
 
@@ -438,7 +456,11 @@ fn subagent_rail_offset(selected_index: usize, total: usize, visible: usize) -> 
 }
 
 pub(crate) fn subagent_view_timeline_rect(state: &TuiState, area: Rect) -> Rect {
-    takeover_layout(area, state.subagents().len()).timeline
+    let takeover = match state.overlay() {
+        Some(crate::tui::overlay::Overlay::SubagentInspect(view)) => Some(view),
+        _ => None,
+    };
+    takeover_layout(area, state.subagents().len(), takeover).timeline
 }
 
 pub(crate) fn subagent_takeover_pointer(
@@ -447,7 +469,11 @@ pub(crate) fn subagent_takeover_pointer(
     position: Position,
 ) -> Option<SubagentTakeoverPointer> {
     let subagents = state.subagents();
-    let layout = takeover_layout(area, subagents.len());
+    let takeover = match state.overlay() {
+        Some(crate::tui::overlay::Overlay::SubagentInspect(view)) => Some(view),
+        _ => None,
+    };
+    let layout = takeover_layout(area, subagents.len(), takeover);
     if layout.modal.close_hit(position) {
         return Some(SubagentTakeoverPointer::Back);
     }
@@ -490,8 +516,13 @@ pub(crate) fn subagent_takeover_pointer(
             }
             TimelineMouseDown::Copy(text) => Some(SubagentTakeoverPointer::TimelineCopy(text)),
             TimelineMouseDown::CopyTooLarge => Some(SubagentTakeoverPointer::TimelineCopyTooLarge),
-            _ => timeline_link_at(takeover.child_state(), layout.timeline, position)
-                .map(|link| SubagentTakeoverPointer::TimelineOpenUrl(link.url)),
+            _ => {
+                let child = takeover.child_state();
+                let profile =
+                    crate::tui::layout::ViewportProfile::for_area(area, child.max_reading_width());
+                timeline_link_at(child, layout.timeline, profile, position)
+                    .map(|link| SubagentTakeoverPointer::TimelineOpenUrl(link.url))
+            }
         };
     }
     if layout.footer.contains(position) {

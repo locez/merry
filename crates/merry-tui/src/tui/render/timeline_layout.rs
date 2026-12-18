@@ -4,7 +4,7 @@ use super::{
     activity::{rail_animation, thinking_lines, thinking_open},
     command_rows::tool_fold,
     sticky::{pinned_user_index_for_scroll, split_timeline_content, timeline_scroll_split},
-    task_dock::{adjust_body_scroll, split_dock_region},
+    task_dock::{adjust_body_scroll, split_activity_docks},
     timeline::{
         USER_PREFIX_COLS, assistant_lines, command_lines, diagnostic_lines, expanded_tool_lines,
         local_command_lines, muted_lines, patch_lines, read_tool_lines, subagent_lines,
@@ -17,6 +17,7 @@ use super::{
     },
 };
 use crate::tui::{
+    layout::WidthClass,
     state::{CommandView, TimelineItem, TimelineReviewTarget, TuiState},
     transcript::{SelectionPolicy, TranscriptRow},
 };
@@ -39,6 +40,7 @@ fn timeline_cache_context(state: &TuiState, width: u16) -> TimelineCacheContext 
         show_successful_command_output: state.show_successful_command_output(),
         brand_mark: state.brand_mark(),
         copy_button_position: state.copy_button_position(),
+        reply_chrome: state.reply_chrome_enabled(),
         theme: state.theme().clone(),
     }
 }
@@ -81,7 +83,9 @@ fn build_item_width_profile(state: &TuiState, index: usize) -> WidthProfile {
         TimelineItem::User { text } => {
             WidthProfile::from_text(text, 0, USER_PREFIX_COLS as u16, false)
         }
-        TimelineItem::Assistant { text } => WidthProfile::from_text(text, 1, 0, true),
+        TimelineItem::Assistant { text } => {
+            WidthProfile::from_text(text, usize::from(state.reply_chrome_enabled()), 0, true)
+        }
         TimelineItem::Thinking {
             text,
             elapsed,
@@ -518,10 +522,10 @@ fn body_scroll_for(
     content: Rect,
     scroll: usize,
 ) -> usize {
-    let split = timeline_scroll_split(state, timeline, content.height, scroll);
+    let profile = state.viewport_profile();
+    let split = timeline_scroll_split(state, timeline, content.height, scroll, profile);
     let (_, after_header) = split_timeline_content(content, split.header_rows);
-    let (_, after_task_dock) = split_dock_region(state, after_header);
-    let (_, body) = crate::tui::todo_dock::split_todo_dock_region(state, after_task_dock);
+    let body = split_activity_docks(state, after_header, profile).body;
     adjust_body_scroll(
         split.body_scroll,
         after_header.height,
@@ -589,12 +593,12 @@ pub(crate) fn prepare_timeline_viewport(state: &mut TuiState, region: Rect) {
 pub(super) fn timeline_padding(region: Rect) -> Padding {
     let top = u16::from(region.height >= 6);
     let bottom = u16::from(region.height >= 12);
-    if region.width >= 80 {
-        Padding::new(2, 2, top, bottom)
-    } else if region.width >= 50 {
-        Padding::new(1, 1, top, bottom)
-    } else {
-        Padding::new(1, 0, top, bottom)
+    match WidthClass::from_width(region.width) {
+        WidthClass::Compact if region.width >= 48 => Padding::new(1, 1, top, bottom),
+        WidthClass::Compact => Padding::new(1, 0, top, bottom),
+        WidthClass::Medium | WidthClass::Expanded | WidthClass::UltraWide => {
+            Padding::new(2, 2, top, bottom)
+        }
     }
 }
 

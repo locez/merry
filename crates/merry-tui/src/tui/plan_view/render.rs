@@ -10,9 +10,9 @@ use super::{
 use crate::tui::{
     click_target::truncate_columns,
     modal_frame::{
-        EmbeddedComposerSpec, ModalRects, fullscreen_modal_rects, modal_selection_style,
-        modal_surface_style, render_divider, render_embedded_composer, render_modal_container,
-        render_vertical_divider,
+        EmbeddedComposerSpec, ModalRects, embedded_composer_height, fullscreen_modal_rects,
+        modal_selection_style, modal_surface_style, render_divider, render_embedded_composer,
+        render_modal_container, render_vertical_divider,
     },
     overlay_render::semantic_style,
     render::{TimelineMouseDown, render_timeline_pane, timeline_mouse_down},
@@ -29,11 +29,10 @@ use ratatui::{
 };
 use unicode_width::UnicodeWidthStr;
 
-const PLAN_COMPOSER_HEIGHT: u16 = 3;
-
 #[derive(Debug, Clone, Copy)]
 struct PlanViewLayout {
     modal: ModalRects,
+    copy_button: Option<Rect>,
     rail: Option<Rect>,
     divider: Option<Rect>,
     timeline: Rect,
@@ -61,11 +60,19 @@ fn plan_view_layout(
     can_review: bool,
 ) -> PlanViewLayout {
     let modal = fullscreen_modal_rects(area);
+    let copy_button = (plan_count > 0 && modal.region.width >= 20)
+        .then(|| {
+            modal
+                .close_button
+                .map(|close| Rect::new(close.x.saturating_sub(4), close.y, 3, 1))
+        })
+        .flatten();
     let inner = modal.inner;
 
     if inner.is_empty() {
         return PlanViewLayout {
             modal,
+            copy_button,
             rail: None,
             divider: None,
             timeline: Rect::default(),
@@ -118,7 +125,13 @@ fn plan_view_layout(
     };
 
     let composer_h = if content.height >= 6 {
-        PLAN_COMPOSER_HEIGHT
+        view.map_or(3, |overlay| {
+            embedded_composer_height(
+                overlay.child_state(),
+                content.width,
+                content.height.saturating_sub(3),
+            )
+        })
     } else {
         0
     };
@@ -129,6 +142,7 @@ fn plan_view_layout(
 
     PlanViewLayout {
         modal,
+        copy_button,
         rail,
         divider,
         timeline: right_chunks[0],
@@ -178,6 +192,13 @@ pub(crate) fn render_plan_view(frame: &mut Frame<'_>, state: &TuiState, view: &P
         } else {
             " "
         }));
+    }
+    if layout.copy_button.is_some() {
+        right_spans.push(Span::styled(
+            "[⧉]",
+            semantic_style(state, SemanticColor::Focus).add_modifier(Modifier::BOLD),
+        ));
+        right_spans.push(Span::raw(" "));
     }
     right_spans.push(Span::styled(
         "[×]",
@@ -412,6 +433,12 @@ pub(crate) fn plan_view_pointer(
     if layout.modal.close_hit(position) {
         return Some(PlanViewPointer::Close);
     }
+    if layout
+        .copy_button
+        .is_some_and(|button| button.contains(position))
+    {
+        return Some(PlanViewPointer::CopyPlan);
+    }
     if let Some(rail) = layout.rail
         && rail.contains(position)
         && let Some(view) = view
@@ -484,6 +511,10 @@ pub(crate) fn prepare_viewport(state: &mut TuiState, area: Rect) {
     if let Some(rail) = layout.rail {
         let visible_rows = usize::from(rail.height.saturating_sub(1));
         view.sync_rail_scroll(selected_index, plan_count, visible_rows);
+    }
+    if !layout.composer.is_empty() {
+        view.child_state_mut()
+            .set_composer_columns(usize::from(layout.composer.width.saturating_sub(4).max(1)));
     }
     if !layout.timeline.is_empty() && view.child_state().text_selection().is_none() {
         crate::tui::render::prepare_timeline_viewport(view.child_state_mut(), layout.timeline);

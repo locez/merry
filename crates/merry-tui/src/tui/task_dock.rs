@@ -106,11 +106,15 @@ impl TaskDockState {
         self.expanded
     }
 
-    pub(crate) fn toggle_expanded(&mut self) {
-        self.expanded = !self.expanded;
+    pub(crate) fn set_expanded(&mut self, expanded: bool) {
+        self.expanded = expanded;
         if !self.expanded {
             self.scroll = 0;
         }
+    }
+
+    pub(crate) fn toggle_expanded(&mut self) {
+        self.set_expanded(!self.expanded);
     }
 
     pub(crate) fn filter(&self) -> TaskDockFilter {

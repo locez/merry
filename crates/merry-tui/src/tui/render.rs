@@ -2,10 +2,10 @@
 
 use crate::tui::{
     click_target::{status_actions, status_chip_line, status_chips},
-    layout::{BottomPaneHeights, cockpit_layout},
+    layout::{BottomPaneHeights, TimelineRects, ViewportProfile, cockpit_layout},
     motion::{self, MotionClock},
     overlay_render,
-    render::composer::{composer_inner_columns, pane_heights, render_input},
+    render::composer::{composer_inner_columns, render_input},
     render::composer_popups::completion_lines,
     state::TuiState,
     status::{HeaderSegment, build_header_layout_for_state},
@@ -35,6 +35,7 @@ pub(crate) use timeline_pointer::{
 };
 
 mod activity;
+pub(crate) mod activity_strip;
 mod command_rows;
 mod command_style;
 mod comment_marks;
@@ -59,11 +60,31 @@ pub(crate) const STATUS_HEIGHT: u16 = 1;
 
 const HEADER_HEIGHT: u16 = 1;
 
+/// Single source of truth for main cockpit geometry shared by rendering,
+/// pointer hit-testing, scrolling, and viewport preparation.
+pub(crate) fn cockpit_rects(size: ratatui::layout::Size, state: &TuiState) -> TimelineRects {
+    let area = Rect::new(0, 0, size.width, size.height);
+    let profile = ViewportProfile::for_area(area, state.max_reading_width());
+    let heights = pane_heights_for_area(state, area);
+    cockpit_layout(
+        area,
+        profile,
+        BottomPaneHeights {
+            queue: heights.queue,
+            completion: heights.completion,
+            plan_banner: heights.plan_banner,
+            input: heights.input,
+            status: STATUS_HEIGHT,
+        },
+    )
+}
+
 /// Captures the visible timeline anchor before drawing or processing subsequent updates.
 pub(crate) fn prepare_viewport(state: &mut TuiState, size: ratatui::layout::Size) {
-    state.set_composer_columns(composer_inner_columns(size.width));
-    state.sync_viewport_size(size);
     let area = Rect::new(0, 0, size.width, size.height);
+    let profile = ViewportProfile::for_area(area, state.max_reading_width());
+    state.set_composer_columns(composer_inner_columns(profile.spine.width));
+    state.sync_viewport_size(size);
     super::command_details::prepare_viewport(state, area);
     super::plan_view::prepare_viewport(state, area);
     super::handoff_view::prepare_viewport(state, area);
@@ -76,17 +97,7 @@ pub(crate) fn prepare_viewport(state: &mut TuiState, size: ratatui::layout::Size
         );
         picker.sync_viewport(is_compact, max_scroll);
     }
-    let heights = pane_heights_for_area(state, area);
-    let rects = cockpit_layout(
-        area,
-        BottomPaneHeights {
-            queue: heights.queue,
-            completion: heights.completion,
-            plan_banner: heights.plan_banner,
-            input: heights.input,
-            status: STATUS_HEIGHT,
-        },
-    );
+    let rects = cockpit_rects(size, state);
     let selection_needs_validation = state.text_selection().is_some()
         && !(state.overlay().is_none()
             && state
@@ -96,6 +107,7 @@ pub(crate) fn prepare_viewport(state: &mut TuiState, size: ratatui::layout::Size
         state.validate_text_selection_area(timeline_pointer::timeline_text_area(
             state,
             rects.timeline,
+            rects.profile,
         ));
     }
     if state.text_selection().is_none() {
@@ -104,17 +116,7 @@ pub(crate) fn prepare_viewport(state: &mut TuiState, size: ratatui::layout::Size
 }
 
 pub(crate) fn render(frame: &mut Frame<'_>, state: &TuiState) {
-    let pane_heights = pane_heights(state, frame.area().height, frame.area().width);
-    let rects = cockpit_layout(
-        frame.area(),
-        BottomPaneHeights {
-            queue: pane_heights.queue,
-            completion: pane_heights.completion,
-            plan_banner: pane_heights.plan_banner,
-            input: pane_heights.input,
-            status: STATUS_HEIGHT,
-        },
-    );
+    let rects = cockpit_rects(frame.area().as_size(), state);
 
     if let Some(bg) = state.theme().bg_color(SemanticColor::Background) {
         frame.render_widget(
@@ -131,7 +133,7 @@ pub(crate) fn render(frame: &mut Frame<'_>, state: &TuiState) {
     if let Some(queue_region) = rects.queue {
         pending_queue::render_pending_queue(frame, state, queue_region);
     }
-    if pane_heights.completion > 0 {
+    if rects.completion.height > 0 {
         frame.render_widget(
             Paragraph::new(completion_lines(state, rects.completion)),
             rects.completion,

@@ -49,11 +49,15 @@ impl TodoDockState {
         self.expanded
     }
 
-    pub(crate) fn toggle_expanded(&mut self) {
-        self.expanded = !self.expanded;
+    pub(crate) fn set_expanded(&mut self, expanded: bool) {
+        self.expanded = expanded;
         if !self.expanded {
             self.scroll = 0;
         }
+    }
+
+    pub(crate) fn toggle_expanded(&mut self) {
+        self.set_expanded(!self.expanded);
     }
 
     pub(crate) fn scroll(&self) -> usize {
@@ -72,7 +76,7 @@ impl TodoDockState {
         }
     }
 
-    fn completed_count(&self) -> usize {
+    pub(crate) fn completed_count(&self) -> usize {
         self.items
             .iter()
             .filter(|item| item.status == TodoStatus::Completed)
@@ -92,25 +96,10 @@ pub(crate) enum TodoDockPointer {
 }
 
 pub(crate) fn split_todo_dock_region(state: &TuiState, available: Rect) -> (Rect, Rect) {
-    let height = todo_dock_height(state, available.height);
-    if height == 0 || available.width == 0 {
-        return (Rect::default(), available);
-    }
-    let gap = u16::from(available.height > height + 1);
-    let dock = Rect {
-        x: available.x,
-        y: available.y,
-        width: available.width,
-        height,
-    };
-    let reserved = height.saturating_add(gap).min(available.height);
-    let body = Rect {
-        x: available.x,
-        y: available.y.saturating_add(reserved),
-        width: available.width,
-        height: available.height.saturating_sub(reserved),
-    };
-    (dock, body)
+    crate::tui::render::activity_strip::carve_top_dock(
+        available,
+        todo_dock_height(state, available.height),
+    )
 }
 
 fn todo_dock_visible_rows(state: &TuiState, available_height: u16) -> usize {
@@ -143,7 +132,7 @@ pub(crate) fn render_todo_dock(frame: &mut Frame<'_>, state: &TuiState, area: Re
     let total = dock.items().len();
     let done = dock.completed_count();
 
-    if !dock.is_expanded() {
+    if !dock.is_expanded() || area.height == 1 {
         let line = collapsed_todo_line(state, done, total, area.width);
         frame.render_widget(Paragraph::new(line), header_area);
         return;
@@ -154,8 +143,25 @@ pub(crate) fn render_todo_dock(frame: &mut Frame<'_>, state: &TuiState, area: Re
     let header_line = expanded_todo_header_line(state, done, total, scroll, list_rows, area.width);
     frame.render_widget(Paragraph::new(header_line), header_area);
 
+    render_todo_drawer_body(frame, state, scroll, list_rows, area);
+}
+
+pub(crate) fn render_todo_drawer_body(
+    frame: &mut Frame<'_>,
+    state: &TuiState,
+    scroll: usize,
+    list_rows: usize,
+    area: Rect,
+) {
     let list_y = area.y.saturating_add(1);
-    for (offset, item) in dock.items().iter().skip(scroll).take(list_rows).enumerate() {
+    for (offset, item) in state
+        .todo_dock()
+        .items()
+        .iter()
+        .skip(scroll)
+        .take(list_rows)
+        .enumerate()
+    {
         let row_y = list_y.saturating_add(u16::try_from(offset).unwrap_or(0));
         if row_y >= area.bottom().saturating_sub(1) {
             break;

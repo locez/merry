@@ -99,6 +99,7 @@ pub(crate) struct TuiState {
     timeline_cache: crate::tui::render::timeline_cache::TimelineRenderCache,
     show_successful_command_output: bool,
     copy_button_position: crate::config::CopyButtonPosition,
+    reply_chrome: bool,
     mouse_scroll_lines: usize,
     animations: bool,
     max_reading_width: u16,
@@ -214,6 +215,7 @@ impl TuiState {
             timeline_cache: crate::tui::render::timeline_cache::TimelineRenderCache::default(),
             show_successful_command_output: true,
             copy_button_position: crate::config::CopyButtonPosition::default(),
+            reply_chrome: true,
             mouse_scroll_lines: crate::config::DEFAULT_MOUSE_SCROLL_LINES,
             animations: true,
             max_reading_width: crate::config::DEFAULT_MAX_READING_WIDTH,
@@ -385,6 +387,18 @@ impl TuiState {
 
     pub(crate) fn copy_button_position(&self) -> crate::config::CopyButtonPosition {
         self.copy_button_position
+    }
+
+    /// Construction-time toggle for assistant reply chrome (`🎀 Merry` header and
+    /// reply copy hotspot). Must be configured before pushing timeline items so
+    /// cached width profiles stay exact.
+    pub(crate) fn with_reply_chrome(mut self, enabled: bool) -> Self {
+        self.reply_chrome = enabled;
+        self
+    }
+
+    pub(crate) const fn reply_chrome_enabled(&self) -> bool {
+        self.reply_chrome
     }
 
     pub(crate) fn task_dock(&self) -> &crate::tui::task_dock::TaskDockState {

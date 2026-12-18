@@ -18,10 +18,9 @@ use crate::{
         controller::effects::{ControllerServices, InputHistoryController, dispatch_effect},
         input::TuiSubmission,
         input_history_store::InputHistoryStore,
-        layout::{BottomPaneHeights, cockpit_layout},
         preferences::{TuiPreferences, TuiPreferencesStore},
         projector::TuiProjector,
-        render,
+        render::{self, cockpit_rects},
         runtime::TuiRuntimeSession,
         state::{TuiState, TurnOutcome},
         terminal::{TerminalEvent, TerminalSession},
@@ -39,7 +38,7 @@ pub(crate) use input::{
 };
 use merry::coding::AgentRunMessage;
 pub(crate) use pointer::handle_mouse_input;
-use ratatui::layout::{Rect, Size};
+use ratatui::layout::Size;
 pub(crate) use scroll::{
     handle_mouse_scroll_down, handle_mouse_scroll_down_by, handle_mouse_scroll_up,
     handle_mouse_scroll_up_by,
@@ -173,21 +172,6 @@ pub(crate) enum ControllerEffect {
     InspectBackgroundProcess(String),
     StopBackgroundProcess(String),
     Quit,
-}
-
-fn cockpit_rects(terminal_size: Size, state: &TuiState) -> super::layout::TimelineRects {
-    let area = Rect::new(0, 0, terminal_size.width, terminal_size.height);
-    let pane_heights = render::pane_heights_for_area(state, area);
-    cockpit_layout(
-        area,
-        BottomPaneHeights {
-            queue: pane_heights.queue,
-            completion: pane_heights.completion,
-            plan_banner: pane_heights.plan_banner,
-            input: pane_heights.input,
-            status: render::STATUS_HEIGHT,
-        },
-    )
 }
 
 pub(crate) fn derive_tui_program_status(state: &TuiState) -> ProgramStatusReport {
@@ -883,7 +867,11 @@ fn refresh_interactions(state: &mut TuiState, size: Size) {
     state.expire_clipboard_feedback();
     if state.text_selection().is_some() {
         let rects = cockpit_rects(size, state);
-        state.validate_text_selection_area(render::timeline_text_area(state, rects.timeline));
+        state.validate_text_selection_area(render::timeline_text_area(
+            state,
+            rects.timeline,
+            rects.profile,
+        ));
         state.autoscroll_text_selection();
     }
     state.expire_idle_timeline_review();

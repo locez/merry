@@ -1,8 +1,9 @@
 //! Mouse-wheel scrolling translation for overlays, docks, and timeline.
 
 use crate::tui::{
-    controller::{ControllerEffect, cockpit_rects},
+    controller::ControllerEffect,
     overlay::{Overlay, OverlayKeyResult},
+    render::cockpit_rects,
     state::TuiState,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -193,7 +194,8 @@ fn scroll_task_dock_at(
         return false;
     }
     let rects = cockpit_rects(terminal_size, state);
-    let dock_rect = crate::tui::render::timeline_task_dock_rect(state, rects.timeline);
+    let dock_rect =
+        crate::tui::render::timeline_task_dock_rect(state, rects.timeline, rects.profile);
     if !dock_rect.contains(position) {
         return false;
     }
@@ -216,7 +218,8 @@ fn scroll_todo_dock_at(
         return false;
     }
     let rects = cockpit_rects(terminal_size, state);
-    let dock_rect = crate::tui::render::timeline_todo_dock_rect(state, rects.timeline);
+    let dock_rect =
+        crate::tui::render::timeline_todo_dock_rect(state, rects.timeline, rects.profile);
     if !dock_rect.contains(position) {
         return false;
     }

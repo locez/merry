@@ -114,11 +114,7 @@ fn rendered_preview(
 }
 
 fn command_row_text(row: &str) -> &str {
-    let row = row.trim_end();
-    let row = row
-        .strip_prefix("  ")
-        .or_else(|| row.strip_prefix(' '))
-        .unwrap_or(row);
+    let row = row.trim();
     let row = without_activity_gutter(row);
     row.strip_prefix(' ').unwrap_or(row)
 }
@@ -308,9 +304,10 @@ fn successful_commands_show_output_by_default_and_stay_compact_when_hidden() {
     }
     let rendered = render_to_text(&state, 120, 24);
     let rows = rendered.lines().map(str::trim_end).collect::<Vec<_>>();
+    // Width 120 centers the 104-col spine at x=8; +2 timeline padding +2 tool prefix = 12 cols.
     assert!(
         rows.windows(2)
-            .any(|rows| rows == ["    Run     cmd1", "    Run     cmd2"]),
+            .any(|rows| rows == ["            Run     cmd1", "            Run     cmd2"]),
         "{rendered}"
     );
     assert!(!rendered.contains("hidden-stdout"));

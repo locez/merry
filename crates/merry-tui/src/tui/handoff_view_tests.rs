@@ -311,7 +311,8 @@ fn handoff_preview_supports_code_block_copy_and_link_click() {
     prepare_viewport(&mut state, size);
     let buf = render_to_buffer(&state, size.width, size.height);
 
-    let (copy_x, copy_y) = find_text_position(&buf, "Copy").expect("Copy control");
+    let (copy_x, copy_y) =
+        find_text_position(&buf, "Copy").expect("fenced code block Copy control");
     let effect = handle_mouse_input(
         MouseInput::Down(Position::new(copy_x, copy_y)),
         size,
@@ -319,8 +320,8 @@ fn handoff_preview_supports_code_block_copy_and_link_click() {
     );
     assert_eq!(
         effect,
-        ControllerEffect::CopyText(content.to_owned()),
-        "clicking Copy in HandoffPreviewOverlay must copy the rendered document"
+        ControllerEffect::CopyText("cargo test --workspace\n".to_owned()),
+        "clicking code-block Copy in HandoffPreviewOverlay must copy the fenced snippet without leaked reply chrome"
     );
 
     let (link_x, link_y) = find_text_position(&buf, "DocsGuide").expect("markdown link");

@@ -5,12 +5,17 @@
 //! lazy disk-read skill contract.
 
 use super::{
+    click_target::{chip_hit, chip_line},
     fuzzy,
     input::{TextInput, TextInputViewport},
+    layout::WidthClass,
     modal_frame::{
-        fuzzy_highlight_spans, modal_rects, modal_selection_style, modal_surface_style,
-        pad_spans_to_width, render_divider, render_modal_frame, render_scrollbar,
-        render_search_bar,
+        fuzzy_highlight_spans,
+        master_detail::{
+            SELECTION_ACCENT, SELECTION_INACTIVE, back_bar_hit, render_back_bar, split_back_bar,
+        },
+        modal_rects, modal_selection_style, modal_surface_style, pad_spans_to_width,
+        render_divider, render_modal_frame, render_scrollbar, render_search_bar,
     },
     state::TuiState,
     text_wrap::{semantic_style, truncate_columns},
@@ -23,7 +28,7 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Position, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::Paragraph,
+    widgets::{Paragraph, Wrap},
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -66,6 +71,8 @@ pub(crate) struct SkillsOverlay {
     skills: Vec<SkillPickerItem>,
     selected: usize,
     scroll_offset: usize,
+    compact: bool,
+    detail_open: bool,
 }
 
 impl SkillsOverlay {
@@ -77,7 +84,30 @@ impl SkillsOverlay {
             skills: items,
             selected: 0,
             scroll_offset: 0,
+            compact: false,
+            detail_open: false,
         }
+    }
+
+    pub(crate) fn set_compact(&mut self, compact: bool) {
+        self.compact = compact;
+        if !compact {
+            self.detail_open = false;
+        }
+    }
+
+    pub(crate) const fn is_detail_open(&self) -> bool {
+        self.detail_open
+    }
+
+    pub(crate) fn open_detail(&mut self) {
+        if !self.visible_skills().is_empty() {
+            self.detail_open = true;
+        }
+    }
+
+    pub(crate) fn close_detail(&mut self) {
+        self.detail_open = false;
     }
 
     pub(crate) fn query(&self) -> &str {
@@ -182,6 +212,21 @@ impl SkillsOverlay {
 
     pub(crate) fn handle_key(&mut self, key: KeyEvent) -> SkillsOverlayAction {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if self.compact && self.detail_open {
+            return match key.code {
+                KeyCode::Esc | KeyCode::Left => {
+                    self.detail_open = false;
+                    SkillsOverlayAction::Consumed
+                }
+                KeyCode::Enter => self
+                    .visible_skills()
+                    .get(self.selected)
+                    .map_or(SkillsOverlayAction::Consumed, |matched| {
+                        SkillsOverlayAction::Select(matched.item.name.clone())
+                    }),
+                _ => SkillsOverlayAction::Consumed,
+            };
+        }
         match key.code {
             KeyCode::Esc => {
                 if !self.query.text().is_empty() {
@@ -190,6 +235,10 @@ impl SkillsOverlay {
                 } else {
                     SkillsOverlayAction::Close
                 }
+            }
+            KeyCode::Right | KeyCode::Enter if self.compact => {
+                self.open_detail();
+                SkillsOverlayAction::Consumed
             }
             KeyCode::Enter => self
                 .visible_skills()
@@ -248,9 +297,42 @@ impl SkillsOverlay {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SkillsPointer {
     Close,
     Row(usize),
+    Back,
+    InsertSelected,
+}
+
+fn skills_modal_rects(
+    area: Rect,
+    visible_len: usize,
+) -> (bool, crate::tui::modal_frame::ModalRects) {
+    let is_compact = matches!(WidthClass::from_width(area.width), WidthClass::Compact);
+    let height = if is_compact {
+        area.height.saturating_sub(2).max(10)
+    } else {
+        (visible_len as u16 + 8).clamp(10, 22)
+    };
+    (
+        is_compact,
+        modal_rects(area, MAX_SKILLS_OVERLAY_WIDTH, height),
+    )
+}
+
+fn skills_inner_rows(inner: Rect) -> std::rc::Rc<[Rect]> {
+    let footer_height = u16::from(inner.height >= 6) * 2;
+    let divider_height = u16::from(footer_height > 0);
+    Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Min(1),
+            Constraint::Length(divider_height),
+            Constraint::Length(footer_height),
+        ])
+        .split(inner)
 }
 
 pub(crate) fn render_skills_overlay(
@@ -259,8 +341,7 @@ pub(crate) fn render_skills_overlay(
     picker: &SkillsOverlay,
 ) {
     let visible = picker.visible_skills();
-    let height = (visible.len() as u16 + 8).clamp(10, 22);
-    let modal = modal_rects(frame.area(), MAX_SKILLS_OVERLAY_WIDTH, height);
+    let (is_compact, modal) = skills_modal_rects(frame.area(), visible.len());
     render_modal_frame(
         frame,
         state,
@@ -275,17 +356,17 @@ pub(crate) fn render_skills_overlay(
     }
     let surface = modal_surface_style(state);
 
-    let footer_height = u16::from(inner.height >= 6) * 2;
-    let divider_height = u16::from(footer_height > 0);
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(2),
-            Constraint::Min(1),
-            Constraint::Length(divider_height),
-            Constraint::Length(footer_height),
-        ])
-        .split(inner);
+    if is_compact
+        && picker.is_detail_open()
+        && let Some(matched) = visible.get(picker.selected())
+    {
+        render_compact_skill_detail(frame, state, matched.item, inner);
+        return;
+    }
+
+    let rows = skills_inner_rows(inner);
+    let divider_height = rows[2].height;
+    let footer_height = rows[3].height;
 
     let count_label = format!("{}/{}", visible.len(), picker.total_skills());
     let search_row = Rect::new(rows[0].x, rows[0].y, rows[0].width, 1);
@@ -348,12 +429,31 @@ pub(crate) fn render_skills_overlay(
                     semantic_style(state, SemanticColor::Muted).patch(base_style)
                 };
 
-                let marker = if selected { "▌ " } else { "  " };
+                let marker = if selected {
+                    SELECTION_ACCENT
+                } else {
+                    SELECTION_INACTIVE
+                };
                 let token = format!("${}", matched.item.name);
-                let token_shown = truncate_columns(&token, name_col);
+                let token_shown = truncate_columns(
+                    &token,
+                    if is_compact {
+                        list_width.saturating_sub(2)
+                    } else {
+                        name_col
+                    },
+                );
                 let token_width = UnicodeWidthStr::width(token_shown.as_str());
-                let pad_after_name = name_col.saturating_sub(token_width) + 2;
-                let desc_budget = list_width.saturating_sub(2 + token_width + pad_after_name);
+                let pad_after_name = if is_compact {
+                    0
+                } else {
+                    name_col.saturating_sub(token_width) + 2
+                };
+                let desc_budget = if is_compact {
+                    0
+                } else {
+                    list_width.saturating_sub(2 + token_width + pad_after_name)
+                };
                 let desc_shown = if desc_budget > 0 {
                     truncate_columns(&matched.item.description, desc_budget)
                 } else {
@@ -411,7 +511,11 @@ pub(crate) fn render_skills_overlay(
             })
             .unwrap_or_default();
         let hint_line = truncate_columns(
-            "Enter Insert $skill   Ctrl+N/P Select   Esc Close",
+            if is_compact {
+                "Enter Detail · Esc Close"
+            } else {
+                "Enter Insert $skill   Ctrl+N/P Select   Esc Close"
+            },
             usize::from(rows[3].width),
         );
         let footer = vec![
@@ -436,8 +540,7 @@ pub(crate) fn skills_overlay_pointer(
     position: Position,
 ) -> Option<SkillsPointer> {
     let visible = picker.visible_skills();
-    let height = (visible.len() as u16 + 8).clamp(10, 22);
-    let modal = modal_rects(area, MAX_SKILLS_OVERLAY_WIDTH, height);
+    let (is_compact, modal) = skills_modal_rects(area, visible.len());
     if modal.close_hit(position) || modal.backdrop_hit(position) {
         return Some(SkillsPointer::Close);
     }
@@ -445,17 +548,27 @@ pub(crate) fn skills_overlay_pointer(
     if inner.width == 0 || inner.height == 0 {
         return None;
     }
-    let footer_height = u16::from(inner.height >= 6) * 2;
-    let divider_height = u16::from(footer_height > 0);
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(2),
-            Constraint::Min(1),
-            Constraint::Length(divider_height),
-            Constraint::Length(footer_height),
-        ])
-        .split(inner);
+    if is_compact && picker.is_detail_open() && visible.get(picker.selected()).is_some() {
+        let (back_bar, body) = split_back_bar(inner);
+        if back_bar_hit(back_bar, position) {
+            return Some(SkillsPointer::Back);
+        }
+        if body.height >= 2 {
+            let action_row = body.bottom().saturating_sub(2);
+            if position.y == action_row
+                && chip_hit(
+                    Position::new(body.x, action_row),
+                    &["Insert $skill"],
+                    position,
+                )
+                .is_some()
+            {
+                return Some(SkillsPointer::InsertSelected);
+            }
+        }
+        return None;
+    }
+    let rows = skills_inner_rows(inner);
     if !rows[1].contains(position) || visible.is_empty() {
         return None;
     }
@@ -463,6 +576,60 @@ pub(crate) fn skills_overlay_pointer(
     let scroll_offset = picker.scroll_offset(visible.len(), visible_height);
     let index = scroll_offset + usize::from(position.y.saturating_sub(rows[1].y));
     (index < visible.len()).then_some(SkillsPointer::Row(index))
+}
+
+fn render_compact_skill_detail(
+    frame: &mut Frame<'_>,
+    state: &TuiState,
+    item: &SkillPickerItem,
+    inner: Rect,
+) {
+    let surface = modal_surface_style(state);
+    let (back_bar, body) = split_back_bar(inner);
+    render_back_bar(frame, state, &format!("${}", item.name), back_bar);
+    if body.is_empty() {
+        return;
+    }
+    let footer_h = u16::from(body.height >= 3) * 2;
+    let content_h = body.height.saturating_sub(footer_h);
+    if content_h > 0 {
+        let heading = semantic_style(state, SemanticColor::Heading)
+            .add_modifier(Modifier::BOLD)
+            .patch(surface);
+        let lines = vec![
+            Line::from(Span::styled(format!("${}", item.name), heading)),
+            Line::from(""),
+            Line::from(Span::styled(
+                item.description.clone(),
+                semantic_style(state, SemanticColor::Assistant).patch(surface),
+            )),
+            Line::from(""),
+            Line::from(Span::styled(
+                format!("Source: {}", item.skill_md_path),
+                semantic_style(state, SemanticColor::Muted).patch(surface),
+            )),
+        ];
+        frame.render_widget(
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: false })
+                .style(surface),
+            Rect::new(body.x, body.y, body.width, content_h),
+        );
+    }
+    if footer_h > 0 {
+        let hint = truncate_columns("Enter Insert · Esc Back", usize::from(body.width));
+        let dim = semantic_style(state, SemanticColor::Muted)
+            .add_modifier(Modifier::DIM)
+            .patch(surface);
+        frame.render_widget(
+            Paragraph::new(vec![
+                chip_line(state, &["Insert $skill"]),
+                Line::from(Span::styled(hint, dim)),
+            ])
+            .style(surface),
+            Rect::new(body.x, body.bottom().saturating_sub(2), body.width, 2),
+        );
+    }
 }
 
 /// Renders `text` as spans where character indices listed in `positions`

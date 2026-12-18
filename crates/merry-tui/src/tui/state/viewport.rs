@@ -1,17 +1,45 @@
 //! Viewport sizing, reading-width configuration, and timeline scroll/jump helpers for [`TuiState`].
 
 use super::{TimelineItem, TimelineReviewTarget, TuiState};
-use crate::tui::overlay::Overlay;
+use crate::tui::{layout::ViewportProfile, overlay::Overlay};
 
 impl TuiState {
+    pub(crate) fn viewport_profile(&self) -> ViewportProfile {
+        ViewportProfile::for_area(
+            ratatui::layout::Rect::new(0, 0, self.viewport_size.width, self.viewport_size.height),
+            self.max_reading_width,
+        )
+    }
+
     pub(crate) fn sync_viewport_size(&mut self, size: ratatui::layout::Size) {
         self.viewport_size = size;
-        let compact = crate::tui::settings_render::settings_uses_compact_layout(
-            ratatui::layout::Rect::new(0, 0, size.width, size.height),
+        let area = ratatui::layout::Rect::new(0, 0, size.width, size.height);
+        let settings_compact = crate::tui::settings_render::settings_uses_compact_layout(area);
+        let width_compact = matches!(
+            self.viewport_profile().width,
+            crate::tui::layout::WidthClass::Compact
         );
+        let command_count = self
+            .timeline
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item,
+                    TimelineItem::Command {
+                        view: crate::tui::state::CommandView::Finished { .. }
+                    }
+                )
+            })
+            .count();
         for overlay in self.overlays_mut() {
-            if let Overlay::Settings(settings) = overlay {
-                settings.set_compact(compact);
+            match overlay {
+                Overlay::Settings(settings) => settings.set_compact(settings_compact),
+                Overlay::Skills(picker) => picker.set_compact(width_compact),
+                Overlay::ProviderManager(manager) => manager.set_compact(width_compact),
+                Overlay::CommandDetails(details) => {
+                    details.set_compact(width_compact, command_count > 1)
+                }
+                _ => {}
             }
         }
     }

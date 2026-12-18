@@ -12,6 +12,7 @@ use super::{
 use crate::tui::{
     click_target::truncate_columns,
     modal_frame::{
+        master_detail::{render_back_bar, split_back_bar},
         modal_selection_style, modal_surface_style, pad_spans_to_width, render_divider,
         render_modal_frame, render_scrollbar, render_vertical_divider,
     },
@@ -69,14 +70,17 @@ pub(in crate::tui) fn render_provider_manager(
             layout.right_pane,
         );
     } else if chatgpt_login_active || manager.focus() == ProviderWorkbenchFocus::Detail {
-        render_right_detail_pane(
-            frame,
-            state,
-            manager,
-            is_active,
-            is_managed,
-            layout.right_pane,
-        );
+        let (back_bar, detail_body) = split_back_bar(layout.right_pane);
+        let detail_title = if manager.is_adding() {
+            "New Provider"
+        } else {
+            manager
+                .selected_item()
+                .map(ProviderListItem::alias)
+                .unwrap_or("Provider")
+        };
+        render_back_bar(frame, state, detail_title, back_bar);
+        render_right_detail_pane(frame, state, manager, is_active, is_managed, detail_body);
     } else {
         render_compact_manager_list(frame, state, manager, layout.left_pane);
     }

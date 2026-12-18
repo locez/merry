@@ -1,6 +1,10 @@
 //! Rendering and pointer hit-testing for the persistent Background Tasks &
 //! Subagents dock (anchored directly below the top/sticky user box).
 
+pub(crate) use super::activity_strip::{
+    ActivityDockTab, merged_active_tab, merged_dock_mouse_down, render_activity_docks,
+    split_activity_docks,
+};
 pub(crate) use super::background_task_modal::{
     background_task_overlay_pointer, render_background_task_overlay,
 };
@@ -22,7 +26,8 @@ use ratatui::{
 use std::time::Duration;
 use unicode_width::UnicodeWidthStr;
 
-/// Pointer action resolved from a click inside the inline Tasks & Subagents dock.
+/// Pointer action resolved from a click inside the inline Tasks & Subagents dock
+/// or the compact merged Activity Strip.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TaskDockPointer {
     ToggleExpanded,
@@ -31,6 +36,8 @@ pub(crate) enum TaskDockPointer {
     StopBackgroundProcess(String),
     InspectSubagent(String),
     CloseSubagent(String),
+    OpenActivityTab(ActivityDockTab),
+    CollapseActivity,
 }
 
 /// Splits the timeline area beneath any sticky user box into `(dock, body)`.
@@ -38,25 +45,7 @@ pub(crate) enum TaskDockPointer {
 /// Returns an empty `dock` rectangle whenever there are no background processes
 /// or subagents so normal sessions incur zero visual overhead.
 pub(crate) fn split_dock_region(state: &TuiState, available: Rect) -> (Rect, Rect) {
-    let height = dock_height(state, available.height);
-    if height == 0 || available.width == 0 {
-        return (Rect::default(), available);
-    }
-    let gap = u16::from(available.height > height + 1);
-    let dock = Rect {
-        x: available.x,
-        y: available.y,
-        width: available.width,
-        height,
-    };
-    let reserved = height.saturating_add(gap).min(available.height);
-    let body = Rect {
-        x: available.x,
-        y: available.y.saturating_add(reserved),
-        width: available.width,
-        height: available.height.saturating_sub(reserved),
-    };
-    (dock, body)
+    super::activity_strip::carve_top_dock(available, dock_height(state, available.height))
 }
 
 /// Advances the timeline body scroll by the rows consumed by the inline dock
@@ -114,7 +103,7 @@ pub(crate) fn render_task_dock(frame: &mut Frame<'_>, state: &TuiState, area: Re
     let clock = MotionClock::now();
     let header_area = Rect::new(area.x, area.y, area.width, 1);
 
-    if !state.task_dock().is_expanded() {
+    if !state.task_dock().is_expanded() || area.height == 1 {
         let line = collapsed_dock_line(state, counts, clock, area.width);
         frame.render_widget(Paragraph::new(line), header_area);
         return;
@@ -137,6 +126,18 @@ pub(crate) fn render_task_dock(frame: &mut Frame<'_>, state: &TuiState, area: Re
     );
     frame.render_widget(Paragraph::new(header_line), header_area);
 
+    render_task_drawer_body(frame, state, &entries, scroll, list_rows, clock, area);
+}
+
+pub(super) fn render_task_drawer_body(
+    frame: &mut Frame<'_>,
+    state: &TuiState,
+    entries: &[TaskDockEntry],
+    scroll: usize,
+    list_rows: usize,
+    clock: MotionClock,
+    area: Rect,
+) {
     let list_y = area.y.saturating_add(1);
     if entries.is_empty() && list_rows > 0 {
         let empty_line = Line::from(Span::styled(
@@ -187,7 +188,7 @@ pub(crate) fn dock_mouse_down(
     if counts.total == 0 {
         return None;
     }
-    if !state.task_dock().is_expanded() {
+    if !state.task_dock().is_expanded() || area.height == 1 {
         return Some(TaskDockPointer::ToggleExpanded);
     }
     if position.y == area.y {
@@ -203,6 +204,14 @@ pub(crate) fn dock_mouse_down(
     if position.y == area.bottom().saturating_sub(1) {
         return None;
     }
+    task_entry_mouse_down(state, area, position)
+}
+
+pub(super) fn task_entry_mouse_down(
+    state: &TuiState,
+    area: Rect,
+    position: Position,
+) -> Option<TaskDockPointer> {
     let row_index = usize::from(position.y.saturating_sub(area.y.saturating_add(1)));
     let entries = state.task_dock().entries(state.subagents());
     let list_rows = usize::from(area.height.saturating_sub(2)).min(MAX_DOCK_VISIBLE_ROWS);

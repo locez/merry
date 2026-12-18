@@ -196,6 +196,9 @@ fn push_trailing_rule(
 /// Renders the brand anchor header (`🎀 Merry ┄┄┄`) and clickable copy button
 /// for an assistant reply according to the active [`CopyButtonPosition`].
 pub(crate) fn reply_chrome(state: &TuiState, width: u16) -> BlockChrome {
+    if !state.reply_chrome_enabled() {
+        return BlockChrome::empty();
+    }
     let position = state.copy_button_position();
     let total = usize::from(width);
     let copy_columns = UnicodeWidthStr::width(COPY_LABEL);

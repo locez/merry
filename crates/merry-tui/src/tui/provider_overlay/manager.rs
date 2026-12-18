@@ -212,6 +212,7 @@ pub(crate) struct ProviderManagerOverlay {
     notice: Option<String>,
     pending_delete_alias: Option<String>,
     focus: ProviderWorkbenchFocus,
+    compact: bool,
     adding_new: bool,
     detail_form: Option<ProviderFormOverlay>,
     chatgpt_detail_field: ChatGptDetailField,
@@ -232,6 +233,7 @@ impl ProviderManagerOverlay {
             notice: None,
             pending_delete_alias: None,
             focus: ProviderWorkbenchFocus::List,
+            compact: false,
             adding_new: false,
             detail_form: None,
             chatgpt_detail_field: ChatGptDetailField::Model,
@@ -320,6 +322,19 @@ impl ProviderManagerOverlay {
 
     pub(crate) fn focus(&self) -> ProviderWorkbenchFocus {
         self.focus
+    }
+
+    pub(crate) fn set_compact(&mut self, compact: bool) {
+        self.compact = compact;
+    }
+
+    /// Pushes into the compact Detail view for any selected provider (including
+    /// read-only providers defined in `config.toml`/env).
+    pub(crate) fn open_compact_detail(&mut self) {
+        if self.selected_item().is_some() {
+            self.focus = ProviderWorkbenchFocus::Detail;
+            self.notice = None;
+        }
     }
 
     pub(crate) fn is_adding(&self) -> bool {
@@ -764,7 +779,11 @@ impl ProviderManagerOverlay {
             KeyCode::Tab | KeyCode::Right | KeyCode::Char('e' | 'E') => {
                 match self.list_selection() {
                     ProviderListSelection::Provider(_) => {
-                        let _ = self.focus_detail();
+                        if self.compact {
+                            self.open_compact_detail();
+                        } else {
+                            let _ = self.focus_detail();
+                        }
                         ProviderOverlayAction::Consumed
                     }
                     ProviderListSelection::AddProvider => {
@@ -782,16 +801,25 @@ impl ProviderManagerOverlay {
                 }
                 #[cfg(feature = "chatgpt-siwc")]
                 ProviderListSelection::SignInChatGpt => self.trigger_chatgpt_sign_in(),
-                ProviderListSelection::Provider(idx) => match self.items.get(idx) {
-                    Some(item) => match item.model() {
-                        Some(_) => ProviderOverlayAction::SelectProvider(item.alias().to_owned()),
-                        None => ProviderOverlayAction::OpenModelPicker {
-                            alias: item.alias().to_owned(),
-                            target: super::ModelPickerTarget::ActiveProvider,
-                        },
-                    },
-                    None => ProviderOverlayAction::Consumed,
-                },
+                ProviderListSelection::Provider(idx) => {
+                    if self.compact {
+                        self.open_compact_detail();
+                        ProviderOverlayAction::Consumed
+                    } else {
+                        match self.items.get(idx) {
+                            Some(item) => match item.model() {
+                                Some(_) => {
+                                    ProviderOverlayAction::SelectProvider(item.alias().to_owned())
+                                }
+                                None => ProviderOverlayAction::OpenModelPicker {
+                                    alias: item.alias().to_owned(),
+                                    target: super::ModelPickerTarget::ActiveProvider,
+                                },
+                            },
+                            None => ProviderOverlayAction::Consumed,
+                        }
+                    }
+                }
             },
             KeyCode::Char('m' | 'M') => {
                 self.items

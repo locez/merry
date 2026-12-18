@@ -8,6 +8,7 @@ use super::{
 };
 use crate::tui::{
     click_target::chip_hit,
+    modal_frame::master_detail::{back_bar_hit, split_back_bar},
     provider_overlay::{
         ProviderFormField, ProviderFormOverlay, ProviderListItem, ProviderManagerOverlay,
         ProviderWorkbenchFocus,
@@ -46,8 +47,12 @@ pub(crate) fn provider_manager_pointer(
     }
 
     if chatgpt_login_active || manager.focus() == ProviderWorkbenchFocus::Detail {
-        if layout.right_pane.contains(position) {
-            return right_pane_pointer(layout.right_pane, manager, is_active, is_managed, position);
+        let (back_bar, detail_body) = split_back_bar(layout.right_pane);
+        if back_bar_hit(back_bar, position) {
+            return Some(ProviderWorkbenchPointer::BackToList);
+        }
+        if detail_body.contains(position) {
+            return right_pane_pointer(detail_body, manager, is_active, is_managed, position);
         }
         return None;
     }
@@ -65,7 +70,9 @@ pub(crate) fn provider_manager_pointer(
     if local == 0 || local > shown {
         return None;
     }
-    Some(ProviderWorkbenchPointer::SelectProvider(offset + local - 1))
+    Some(ProviderWorkbenchPointer::OpenCompactProvider(
+        offset + local - 1,
+    ))
 }
 
 fn right_pane_pointer(

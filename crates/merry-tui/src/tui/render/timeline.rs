@@ -9,7 +9,7 @@ use super::command_rows::{command_fold_marks, paint_command_folds};
 use super::comment_marks::{comment_overlay, paint_comment_overlay};
 use super::mcp_style::mcp_title_line;
 use super::sticky::{paint_sticky_header, split_timeline_content, timeline_scroll_split};
-use super::task_dock::{adjust_body_scroll, render_task_dock, split_dock_region};
+use super::task_dock::{adjust_body_scroll, render_activity_docks, split_activity_docks};
 pub(super) use super::tool_editorial::TOOL_PREFIX_COLS;
 use super::tool_editorial::{
     EditorialLine, command_title_line, editorial_path_tool_line, editorial_tool_line,
@@ -17,6 +17,7 @@ use super::tool_editorial::{
 };
 use crate::tui::{
     copy_controls::{ChromeCopyEdge, CopyContent, CopyTarget, reply_chrome},
+    layout::ViewportProfile,
     links::{LinkTarget, push_text_with_bare_urls, render_link_tooltip},
     markdown::{RenderedMarkdown, markdown_lines},
     motion::{self, MotionClock},
@@ -56,15 +57,15 @@ pub(crate) fn render_timeline_pane(
     if content_region.is_empty() {
         return;
     }
+    let profile = ViewportProfile::for_area(frame.area(), state.max_reading_width());
     let timeline = timeline_layout(state, content_region);
     let scroll = timeline_scroll_start(state, &timeline, content_region);
-    let split = timeline_scroll_split(state, &timeline, content_region.height, scroll);
+    let split = timeline_scroll_split(state, &timeline, content_region.height, scroll, profile);
     let (header, after_header) = split_timeline_content(content_region, split.header_rows);
     paint_sticky_header(frame, header, &split);
-    let (dock_rect, after_task_dock) = split_dock_region(state, after_header);
-    render_task_dock(frame, state, dock_rect);
-    let (todo_rect, body) = crate::tui::todo_dock::split_todo_dock_region(state, after_task_dock);
-    crate::tui::todo_dock::render_todo_dock(frame, state, todo_rect);
+    let docks = split_activity_docks(state, after_header, profile);
+    render_activity_docks(frame, state, docks);
+    let body = docks.body;
     let body_scroll = adjust_body_scroll(
         split.body_scroll,
         after_header.height,
@@ -76,7 +77,11 @@ pub(crate) fn render_timeline_pane(
         paint_comment_overlay(frame, state, &comments, &split, body_scroll, header, body);
         return;
     }
-    if show_welcome && state.timeline().is_empty() && dock_rect.is_empty() && todo_rect.is_empty() {
+    if show_welcome
+        && state.timeline().is_empty()
+        && docks.task_rect.is_empty()
+        && docks.todo_rect.is_empty()
+    {
         super::welcome::render_welcome_banner(frame, state, body);
         return;
     }
@@ -118,7 +123,8 @@ pub(crate) fn render_timeline_pane(
         && let Some(screen_y) =
             super::timeline_pointer::hovered_link_screen_y(&timeline, body, body_scroll, hovered)
     {
-        render_link_tooltip(frame, state, region, body, hovered, screen_y);
+        let tooltip_bounds = if show_welcome { frame.area() } else { region };
+        render_link_tooltip(frame, state, tooltip_bounds, body, hovered, screen_y);
     }
 }
 

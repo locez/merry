@@ -1,10 +1,10 @@
 use super::super::{
-    ControllerEffect, TUI_REFRESH_INTERVAL, cockpit_rects, handle_key_event, handle_mouse_input,
+    ControllerEffect, TUI_REFRESH_INTERVAL, handle_key_event, handle_mouse_input,
     handle_mouse_scroll_up, needs_refresh, refresh_interactions, refresh_interval_for,
 };
 use crate::tui::{
     keymap::Keymap,
-    render::{prepare_viewport, render, timeline_content_region},
+    render::{cockpit_rects, prepare_viewport, render, timeline_content_region},
     state::{TimelineItem, TuiState},
     text_interaction::MouseInput,
     theme::TuiTheme,

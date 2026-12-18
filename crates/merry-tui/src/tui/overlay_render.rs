@@ -449,15 +449,8 @@ pub(crate) fn overlay_pointer(
                 .map(OverlayPointer::Settings)
         }
         Overlay::Skills(picker) => {
-            match super::skills_overlay::skills_overlay_pointer(area, picker, position) {
-                Some(super::skills_overlay::SkillsPointer::Close) => {
-                    Some(OverlayPointer::CloseModal)
-                }
-                Some(super::skills_overlay::SkillsPointer::Row(index)) => {
-                    Some(OverlayPointer::Skill(index))
-                }
-                None => None,
-            }
+            super::skills_overlay::skills_overlay_pointer(area, picker, position)
+                .map(OverlayPointer::Skill)
         }
         Overlay::SessionPicker(picker) => super::session_picker::session_picker_pointer(
             area,
@@ -478,7 +471,7 @@ pub(crate) fn overlay_pointer(
         }
         Overlay::Dialog(dialog) => {
             let split = dialog_split(area, dialog.message());
-            if split.modal.close_hit(position) {
+            if split.modal.close_hit(position) || split.modal.backdrop_hit(position) {
                 return Some(OverlayPointer::DialogClose);
             }
             chip_hit(

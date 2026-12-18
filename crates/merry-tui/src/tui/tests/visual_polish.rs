@@ -433,7 +433,8 @@ fn user_rail_uses_uniform_four_cols_strips_prefix_on_copy_and_sticky_never_dupli
                 .join("\n"),
         });
 
-        let size = Size::new(60, 18);
+        // Regular height (24) shows 2 sticky rows on Compact width 60; Cramped (18) collapses to 1.
+        let size = Size::new(60, 24);
         let text = render_to_text(&state, size.width, size.height);
         assert!(text.contains("┃ ❯ line-1"), "{text}");
         assert!(text.contains("┃   line-2"), "{text}");

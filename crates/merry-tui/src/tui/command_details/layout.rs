@@ -11,6 +11,12 @@ use super::{
 use crate::tui::{
     click_target::{OverlayPointer, chip_hit},
     controller::ControllerEffect,
+    layout::{ViewportProfile, WidthClass},
+    modal_frame::{
+        ModalRects,
+        master_detail::{back_bar_hit, split_back_bar, split_master_detail},
+        modal_rects,
+    },
     overlay::Overlay,
     preferences::CodeTheme,
     process_output::CapturedStream,
@@ -19,15 +25,14 @@ use crate::tui::{
     theme::SemanticColor,
 };
 use ratatui::{
-    layout::{Margin, Position, Rect},
+    layout::{Position, Rect},
     text::Line,
     widgets::Paragraph,
 };
 
 const MAX_DETAILS_WIDTH: u16 = 140;
-const HISTORY_RAIL_MIN_INNER_WIDTH: u16 = 76;
+const HISTORY_RAIL_MIN_INNER_WIDTH: u16 = 66;
 const HISTORY_RAIL_COMPACT_WIDTH: u16 = 22;
-const HISTORY_RAIL_WIDE_THRESHOLD: u16 = 92;
 const HISTORY_RAIL_WIDE_WIDTH: u16 = 28;
 const CHIPS_MIN_INNER_WIDTH: u16 = 52;
 const WHEEL_SCROLL_STEP: usize = 3;
@@ -73,9 +78,11 @@ impl FooterChipAction {
 }
 
 pub(super) struct DetailsRegions {
-    pub(super) region: Rect,
+    pub(super) modal: ModalRects,
     pub(super) history_rail: Option<Rect>,
     pub(super) rail_divider: Option<Rect>,
+    pub(super) compact_back_bar: Option<Rect>,
+    pub(super) compact_list: Option<Rect>,
     pub(super) detail_area: Rect,
     pub(super) footer_divider: Option<Rect>,
     pub(super) chips_row: Option<Rect>,
@@ -138,22 +145,17 @@ pub(super) fn history_scroll_offset(current: usize, total: usize, visible: usize
 }
 
 pub(super) fn regions(area: Rect, state: &TuiState, details: &CommandDetails) -> DetailsRegions {
-    let width = area.width.saturating_sub(2).min(MAX_DETAILS_WIDTH);
-    let height = area.height.saturating_sub(2);
-    let region = Rect::new(
-        area.x + area.width.saturating_sub(width) / 2,
-        area.y + area.height.saturating_sub(height) / 2,
-        width,
-        height,
-    );
-    let inner = region.inner(Margin::new(1, 1));
+    let profile = ViewportProfile::for_area(area, state.max_reading_width());
+    let modal = modal_rects(area, MAX_DETAILS_WIDTH, area.height.saturating_sub(2));
+    let inner = modal.inner;
     let hints = footer_hints(state, details, inner.width);
     let hints_height = u16::try_from(hints.line_count(inner.width))
         .unwrap_or(u16::MAX)
         .min(inner.height.saturating_sub(1));
 
-    let show_chips =
-        inner.width >= CHIPS_MIN_INNER_WIDTH && inner.height >= hints_height.saturating_add(4);
+    let show_chips = !details.is_compact_list_open()
+        && inner.width >= CHIPS_MIN_INNER_WIDTH
+        && inner.height >= hints_height.saturating_add(4);
     let chips_height: u16 = if show_chips { 1 } else { 0 };
     let show_divider = inner.height >= hints_height.saturating_add(chips_height).saturating_add(4);
     let divider_height: u16 = if show_divider { 1 } else { 0 };
@@ -165,21 +167,31 @@ pub(super) fn regions(area: Rect, state: &TuiState, details: &CommandDetails) ->
     let main_area = Rect::new(inner.x, inner.y, inner.width, main_height);
 
     let show_history = HistoryPlace::resolve(state, details.timeline_index).show_navigation();
-    let (history_rail, rail_divider, detail_area) =
-        if show_history && main_area.width >= HISTORY_RAIL_MIN_INNER_WIDTH {
-            let rail_width = if main_area.width > HISTORY_RAIL_WIDE_THRESHOLD {
-                HISTORY_RAIL_WIDE_WIDTH
+    let is_compact = matches!(profile.width, WidthClass::Compact);
+    let (history_rail, rail_divider, compact_back_bar, compact_list, detail_area) =
+        if show_history && is_compact {
+            if details.is_compact_list_open() {
+                (None, None, None, Some(main_area), Rect::default())
             } else {
-                HISTORY_RAIL_COMPACT_WIDTH
-            };
-            let rail = Rect::new(main_area.x, main_area.y, rail_width, main_area.height);
-            let divider = Rect::new(rail.right(), main_area.y, 1, main_area.height);
-            let body_x = divider.right().saturating_add(1);
-            let body_w = main_area.right().saturating_sub(body_x);
-            let detail = Rect::new(body_x, main_area.y, body_w, main_area.height);
-            (Some(rail), Some(divider), detail)
+                let (back_bar, body) = split_back_bar(main_area);
+                (None, None, Some(back_bar), None, body)
+            }
+        } else if show_history {
+            let split = split_master_detail(
+                main_area,
+                profile,
+                HISTORY_RAIL_MIN_INNER_WIDTH,
+                HISTORY_RAIL_COMPACT_WIDTH,
+                HISTORY_RAIL_WIDE_WIDTH,
+                4,
+            );
+            if split.two_column {
+                (Some(split.master), split.divider, None, None, split.detail)
+            } else {
+                (None, None, None, None, main_area)
+            }
         } else {
-            (None, None, main_area)
+            (None, None, None, None, main_area)
         };
 
     let mut cursor_y = main_area.bottom();
@@ -196,9 +208,11 @@ pub(super) fn regions(area: Rect, state: &TuiState, details: &CommandDetails) ->
     let hints_rect = Rect::new(inner.x, cursor_y, inner.width, hints_height);
 
     DetailsRegions {
-        region,
+        modal,
         history_rail,
         rail_divider,
+        compact_back_bar,
+        compact_list,
         detail_area,
         footer_divider,
         chips_row,
@@ -491,7 +505,7 @@ pub(crate) fn handle_mouse_scroll(
         let Some(layout) = &details.layout else {
             return ControllerEffect::None;
         };
-        if !layout_regions.region.contains(position) {
+        if !layout_regions.modal.region.contains(position) {
             return ControllerEffect::None;
         }
         let split = split_detail_area(
@@ -560,7 +574,15 @@ pub(crate) fn details_pointer(
     position: Position,
 ) -> Option<OverlayPointer> {
     let layout_regions = regions(area, state, details);
-    if let Some(rail) = layout_regions.history_rail
+    if layout_regions.modal.close_hit(position) || layout_regions.modal.backdrop_hit(position) {
+        return Some(OverlayPointer::CommandClose);
+    }
+    if let Some(back_bar) = layout_regions.compact_back_bar
+        && back_bar_hit(back_bar, position)
+    {
+        return Some(OverlayPointer::CommandBackToList);
+    }
+    if let Some(rail) = layout_regions.history_rail.or(layout_regions.compact_list)
         && rail.contains(position)
         && position.y > rail.y
     {

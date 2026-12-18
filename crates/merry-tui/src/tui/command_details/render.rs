@@ -1,114 +1,60 @@
 //! Widget rendering for the command details modal, history rail, and split stream panes.
 
-use super::{
-    CommandDetails, DetailsOutput, HistoryPlace, StreamPane, finished_command_indices,
-    layout::{
-        FooterChipAction, OutputPanes, PaneRects, build_layout, footer_actions,
-        history_scroll_offset, regions, split_detail_area,
-    },
-    shown_pane,
+use super::layout::{
+    FooterChipAction, OutputPanes, PaneRects, build_layout, footer_actions, history_scroll_offset,
+    regions, split_detail_area,
 };
+use super::{CommandDetails, DetailsOutput, HistoryPlace, StreamPane, finished_command_indices};
 use crate::tui::{
     click_target::truncate_columns,
     keymap::KeyAction,
-    modal_frame::render_modal_container,
+    modal_frame::{
+        master_detail::{SELECTION_ACCENT, SELECTION_INACTIVE, render_back_bar},
+        modal_surface_style, render_divider, render_modal_frame, render_vertical_divider,
+    },
     state::{CommandFailure, CommandView, TimelineItem, TuiState},
     text_wrap::semantic_style,
     theme::SemanticColor,
 };
 use ratatui::{
     Frame,
-    layout::{Alignment, Rect},
+    layout::Rect,
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap},
+    widgets::{Paragraph, Wrap},
 };
 use std::borrow::Cow;
 use unicode_width::UnicodeWidthStr;
 
 pub(crate) fn render_details(frame: &mut Frame<'_>, state: &TuiState, details: &CommandDetails) {
     let layout_regions = regions(frame.area(), state, details);
-    if layout_regions.detail_area.is_empty() {
+    if layout_regions.modal.inner.is_empty() {
         return;
     }
 
-    let code_theme = state.code_theme();
-    let layout = details
-        .layout
-        .as_ref()
-        .filter(|layout| {
-            layout.width == layout_regions.detail_area.width && layout.code_theme == code_theme
-        })
-        .map_or_else(
-            || {
-                Cow::Owned(build_layout(
-                    state,
-                    details,
-                    layout_regions.detail_area.width,
-                ))
-            },
-            Cow::Borrowed,
-        );
-
-    let split = split_detail_area(
-        layout_regions.detail_area,
-        layout.header_lines.len(),
-        &details.output,
+    let place = HistoryPlace::resolve(state, details.timeline_index);
+    let border_slot = border_color_for_view(&details.view);
+    let modal_title = details_modal_title(&details.view, place);
+    render_modal_frame(
+        frame,
+        state,
+        layout_regions.modal,
+        &modal_title,
+        border_slot,
+        true,
     );
 
-    let place = HistoryPlace::resolve(state, details.timeline_index);
-    let active = shown_pane(&details.output, details.active_pane);
-    let (title_scroll, title_max) = match split.output {
-        OutputPanes::Single { body, .. } => {
-            let max = layout
-                .stdout_lines
-                .len()
-                .saturating_sub(usize::from(body.height));
-            (details.stdout_scroll.min(max), max)
+    if let Some(list_area) = layout_regions.compact_list {
+        render_history_rail(frame, state, place, list_area);
+        if let Some(divider) = layout_regions.footer_divider {
+            render_divider(frame, state, divider);
         }
-        OutputPanes::Process { stdout, stderr, .. } => match active {
-            StreamPane::Stdout => {
-                let max = layout
-                    .stdout_lines
-                    .len()
-                    .saturating_sub(usize::from(stdout.body.height));
-                (details.stdout_scroll.min(max), max)
-            }
-            StreamPane::Stderr => {
-                let max = layout
-                    .stderr_lines
-                    .len()
-                    .saturating_sub(usize::from(stderr.body.height));
-                (details.stderr_scroll.min(max), max)
-            }
-        },
-    };
-
-    // The dialog is inset by at least one column. Timeline fold markers are
-    // painted in that gutter, so they would sit outside the border next to
-    // every history row.
-    cover_dialog_margins(frame, state, layout_regions.region);
-
-    let border_slot = border_color_for_view(&details.view);
-    let mut block = Block::default()
-        .title(Line::from(vec![
-            Span::styled(
-                state.primary_brand_badge(),
-                semantic_style(state, SemanticColor::Status).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!(" Command {} ", place.label()),
-                semantic_style(state, border_slot).add_modifier(Modifier::BOLD),
-            ),
-        ]))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(semantic_style(state, border_slot).add_modifier(Modifier::BOLD));
-
-    if let Some(right_title) = title_badges_line(state, &details.view, title_scroll, title_max) {
-        block = block.title(right_title.alignment(Alignment::Right));
+        frame.render_widget(
+            layout_regions.hints.style(modal_surface_style(state)),
+            layout_regions.hints_rect,
+        );
+        return;
     }
-    render_modal_container(frame, state.theme(), layout_regions.region, block);
 
     if let Some(rail) = layout_regions.history_rail {
         render_history_rail(frame, state, place, rail);
@@ -116,79 +62,109 @@ pub(crate) fn render_details(frame: &mut Frame<'_>, state: &TuiState, details: &
     if let Some(divider) = layout_regions.rail_divider {
         render_vertical_divider(frame, state, divider);
     }
-
-    if !split.header.is_empty() {
-        let header_visible = layout
-            .header_lines
-            .iter()
-            .take(usize::from(split.header.height))
-            .cloned()
-            .collect::<Vec<_>>();
-        frame.render_widget(Paragraph::new(header_visible), split.header);
+    if let Some(back_bar) = layout_regions.compact_back_bar {
+        render_back_bar(
+            frame,
+            state,
+            &format!("Command {}", place.label()),
+            back_bar,
+        );
     }
 
-    match split.output {
-        OutputPanes::Single { divider, body } => {
-            if let Some(div) = divider {
-                frame.render_widget(
-                    Paragraph::new(section_rule(
+    if !layout_regions.detail_area.is_empty() {
+        let code_theme = state.code_theme();
+        let layout = details
+            .layout
+            .as_ref()
+            .filter(|layout| {
+                layout.width == layout_regions.detail_area.width && layout.code_theme == code_theme
+            })
+            .map_or_else(
+                || {
+                    Cow::Owned(build_layout(
                         state,
-                        None,
-                        None,
-                        SemanticColor::Muted,
-                        div.width,
-                    )),
-                    div,
+                        details,
+                        layout_regions.detail_area.width,
+                    ))
+                },
+                Cow::Borrowed,
+            );
+
+        let split = split_detail_area(
+            layout_regions.detail_area,
+            layout.header_lines.len(),
+            &details.output,
+        );
+
+        if !split.header.is_empty() {
+            let header_visible = layout
+                .header_lines
+                .iter()
+                .take(usize::from(split.header.height))
+                .cloned()
+                .collect::<Vec<_>>();
+            frame.render_widget(Paragraph::new(header_visible), split.header);
+        }
+
+        match split.output {
+            OutputPanes::Single { divider, body } => {
+                if let Some(div) = divider {
+                    frame.render_widget(
+                        Paragraph::new(section_rule(
+                            state,
+                            None,
+                            None,
+                            SemanticColor::Muted,
+                            div.width,
+                        )),
+                        div,
+                    );
+                }
+                render_scrollable_lines(frame, &layout.stdout_lines, details.stdout_scroll, body);
+            }
+            OutputPanes::Process {
+                stdout,
+                stderr,
+                stdout_has_body,
+                stderr_has_body,
+            } => {
+                let split_active = stdout_has_body && stderr_has_body;
+                render_stream_pane(
+                    frame,
+                    state,
+                    "stdout",
+                    SemanticColor::ToolKeyword,
+                    stdout,
+                    stdout_has_body,
+                    split_active && details.active_pane == StreamPane::Stdout,
+                    &layout.stdout_lines,
+                    details.stdout_scroll,
+                );
+                render_stream_pane(
+                    frame,
+                    state,
+                    "stderr",
+                    SemanticColor::Error,
+                    stderr,
+                    stderr_has_body,
+                    split_active && details.active_pane == StreamPane::Stderr,
+                    &layout.stderr_lines,
+                    details.stderr_scroll,
                 );
             }
-            render_scrollable_lines(frame, &layout.stdout_lines, details.stdout_scroll, body);
-        }
-        OutputPanes::Process {
-            stdout,
-            stderr,
-            stdout_has_body,
-            stderr_has_body,
-        } => {
-            let split_active = stdout_has_body && stderr_has_body;
-            render_stream_pane(
-                frame,
-                state,
-                "stdout",
-                SemanticColor::ToolKeyword,
-                stdout,
-                stdout_has_body,
-                split_active && details.active_pane == StreamPane::Stdout,
-                &layout.stdout_lines,
-                details.stdout_scroll,
-            );
-            render_stream_pane(
-                frame,
-                state,
-                "stderr",
-                SemanticColor::Error,
-                stderr,
-                stderr_has_body,
-                split_active && details.active_pane == StreamPane::Stderr,
-                &layout.stderr_lines,
-                details.stderr_scroll,
-            );
         }
     }
 
     if let Some(divider) = layout_regions.footer_divider {
-        let rule = "─".repeat(usize::from(divider.width));
-        frame.render_widget(
-            Paragraph::new(Line::styled(
-                rule,
-                semantic_style(state, SemanticColor::Muted).add_modifier(Modifier::DIM),
-            )),
-            divider,
-        );
+        render_divider(frame, state, divider);
     }
     if let Some(chips_rect) = layout_regions.chips_row {
         render_footer_chips(frame, state, details, place, chips_rect);
     }
-    frame.render_widget(layout_regions.hints, layout_regions.hints_rect);
+    frame.render_widget(
+        layout_regions.hints.style(modal_surface_style(state)),
+        layout_regions.hints_rect,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -289,12 +265,8 @@ fn border_color_for_view(view: &CommandView) -> SemanticColor {
     }
 }
 
-fn title_badges_line(
-    state: &TuiState,
-    view: &CommandView,
-    scroll: usize,
-    max_scroll: usize,
-) -> Option<Line<'static>> {
+fn details_modal_title(view: &CommandView, place: HistoryPlace) -> String {
+    let base = format!("Command {}", place.label());
     let CommandView::Finished {
         exit_code,
         failure,
@@ -302,73 +274,23 @@ fn title_badges_line(
         ..
     } = view
     else {
-        return None;
+        return base;
     };
-
-    let mut spans = vec![Span::raw(" ")];
-    let (badge_label, badge_color) = match failure {
-        Some(CommandFailure::Cancelled) => ("CANCELLED".to_owned(), SemanticColor::Warning),
-        Some(CommandFailure::Failed) => (
-            exit_code.map_or_else(|| "FAILED".to_owned(), |code| format!("EXIT {code}")),
-            SemanticColor::Error,
-        ),
+    let badge = match failure {
+        Some(CommandFailure::Cancelled) => "CANCELLED".to_owned(),
+        Some(CommandFailure::Failed) => {
+            exit_code.map_or_else(|| "FAILED".to_owned(), |code| format!("EXIT {code}"))
+        }
         None => match exit_code {
-            Some(0) => ("EXIT 0".to_owned(), SemanticColor::Success),
-            Some(code) => (format!("EXIT {code}"), SemanticColor::Error),
-            None => ("DONE".to_owned(), SemanticColor::Muted),
+            Some(0) => "EXIT 0".to_owned(),
+            Some(code) => format!("EXIT {code}"),
+            None => "DONE".to_owned(),
         },
     };
-    spans.push(Span::styled(
-        format!("[{badge_label}]"),
-        semantic_style(state, badge_color).add_modifier(Modifier::BOLD),
-    ));
-
     if let Some(elapsed) = elapsed {
-        spans.push(Span::styled(
-            format!("  {:.1}s", elapsed.as_secs_f64()),
-            semantic_style(state, SemanticColor::Muted),
-        ));
-    }
-
-    if let Some(pct) = scroll.saturating_mul(100).checked_div(max_scroll) {
-        let progress = if scroll == 0 {
-            "Top".to_owned()
-        } else if scroll >= max_scroll {
-            "End".to_owned()
-        } else {
-            format!("{pct}%")
-        };
-        spans.push(Span::styled(
-            format!("  {progress}"),
-            semantic_style(state, SemanticColor::Muted),
-        ));
-    }
-
-    spans.push(Span::raw(" "));
-    Some(Line::from(spans))
-}
-
-fn cover_dialog_margins(frame: &mut Frame<'_>, state: &TuiState, dialog: Rect) {
-    let area = frame.area();
-    let backdrop = state.theme().bg_style(SemanticColor::Background);
-    for margin in [
-        Rect::new(
-            area.x,
-            dialog.y,
-            dialog.x.saturating_sub(area.x),
-            dialog.height,
-        ),
-        Rect::new(
-            dialog.right(),
-            dialog.y,
-            area.right().saturating_sub(dialog.right()),
-            dialog.height,
-        ),
-    ] {
-        if !margin.is_empty() {
-            frame.render_widget(Clear, margin);
-            frame.render_widget(Block::default().style(backdrop), margin);
-        }
+        format!("{base} · [{badge}] · {:.1}s", elapsed.as_secs_f64())
+    } else {
+        format!("{base} · [{badge}]")
     }
 }
 
@@ -447,7 +369,11 @@ fn history_row_line(
         CommandView::Running { detail, .. } => (detail.clone(), "…", SemanticColor::Muted),
     };
 
-    let marker = if selected { "▸" } else { " " };
+    let marker = if selected {
+        SELECTION_ACCENT
+    } else {
+        SELECTION_INACTIVE
+    };
     let num = format!("{ordinal} ");
     let prefix_width = 2 + num.len() + 2;
     let cmd_max = row_width.saturating_sub(prefix_width);
@@ -479,19 +405,11 @@ fn history_row_line(
     });
 
     Line::from(vec![
-        Span::styled(format!("{marker} "), marker_style),
+        Span::styled(marker, marker_style),
         Span::styled(num, num_style),
         Span::styled(format!("{icon} "), icon_style),
         Span::styled(truncated, text_style),
     ])
-}
-
-fn render_vertical_divider(frame: &mut Frame<'_>, state: &TuiState, divider: Rect) {
-    let style = semantic_style(state, SemanticColor::Muted).add_modifier(Modifier::DIM);
-    let lines = (0..divider.height)
-        .map(|_| Line::styled("│", style))
-        .collect::<Vec<_>>();
-    frame.render_widget(Paragraph::new(lines), divider);
 }
 
 fn render_footer_chips(
@@ -555,20 +473,22 @@ pub(super) fn footer_hints(
         );
 
     let muted = semantic_style(state, SemanticColor::Muted);
-    let mut hints = if width < 48 {
+    let mut hints = if details.is_compact_list_open() {
+        vec![Line::styled("↑/↓ select · Enter open · Esc close", muted)]
+    } else if width < 48 {
         vec![
-            Line::styled("A/D ←/→ cmd · ↑/↓ scroll", muted),
+            Line::styled("←/→ cmd · Tab pane · ↑/↓ scroll", muted),
             Line::styled(format!("{close} · C/Y copy"), muted),
         ]
     } else if width < 82 {
         vec![
-            Line::styled("A/D ←/→ switch · E pane · W/S ↑/↓/wheel · C/Y copy", muted),
-            Line::styled(format!("{close} · Q quit"), muted),
+            Line::styled("←/→ switch · Tab pane · ↑/↓/wheel · C/Y copy", muted),
+            Line::styled(close, muted),
         ]
     } else {
         vec![Line::styled(
             format!(
-                "A/D ←/→ switch · E pane · W/S ↑/↓ or wheel scroll · C copy command · Y copy output · {close}"
+                "←/→ switch · Tab pane · ↑/↓ or wheel scroll · C copy command · Y copy output · {close}"
             ),
             muted,
         )]

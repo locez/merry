@@ -6,10 +6,12 @@ use super::{
 };
 use crate::tui::{
     click_target::{PointerTarget, StatusAction, pointer_target},
-    controller::{ControllerEffect, cockpit_rects},
+    controller::ControllerEffect,
     copy_controls::CopyTextError,
     keymap::KeyAction,
+    layout::ViewportProfile,
     overlay::Overlay,
+    render::cockpit_rects,
     state::TuiState,
     text_interaction::MouseInput,
 };
@@ -174,10 +176,18 @@ fn handle_mouse_move(position: Position, terminal_size: Size, state: &mut TuiSta
                 .overlay_mut()
                 .and_then(Overlay::child_timeline_state_mut)
         {
+            let child_profile = ViewportProfile::for_area(area, child.max_reading_width());
             let hovered = child
                 .text_selection()
                 .is_none()
-                .then(|| crate::tui::render::timeline_link_at(child, timeline_rect, position))
+                .then(|| {
+                    crate::tui::render::timeline_link_at(
+                        child,
+                        timeline_rect,
+                        child_profile,
+                        position,
+                    )
+                })
                 .flatten();
             child.set_hovered_link(hovered);
         }
@@ -193,7 +203,7 @@ fn handle_mouse_move(position: Position, terminal_size: Size, state: &mut TuiSta
         pointer_target(state, terminal_size, position),
         PointerTarget::Passthrough
     ) {
-        crate::tui::render::timeline_link_at(state, rects.timeline, position)
+        crate::tui::render::timeline_link_at(state, rects.timeline, rects.profile, position)
     } else {
         None
     };
@@ -298,14 +308,19 @@ fn handle_mouse_input_inner(
                                 view.focus_feedback();
                             }
                         } else if had_selection
-                            && let Some(link) =
-                                crate::tui::render::timeline_link_at(child, timeline_rect, position)
+                            && let Some(link) = crate::tui::render::timeline_link_at(
+                                child,
+                                timeline_rect,
+                                ViewportProfile::for_area(area, child.max_reading_width()),
+                                position,
+                            )
                         {
                             return ControllerEffect::OpenUrl(link.url);
                         } else if had_selection {
                             try_collapse_expanded_command(
                                 child,
                                 timeline_rect,
+                                ViewportProfile::for_area(area, child.max_reading_width()),
                                 position,
                                 fold_origin,
                             );
@@ -345,6 +360,7 @@ fn handle_mouse_input_inner(
         state.validate_text_selection_area(crate::tui::render::timeline_text_area(
             state,
             rects.timeline,
+            rects.profile,
         ));
     }
     match mouse {
@@ -435,6 +451,21 @@ fn handle_mouse_input_inner(
                             state.close_subagent_from_dock(&agent_id);
                             return ControllerEffect::None;
                         }
+                        TaskDockPointer::OpenActivityTab(tab) => {
+                            use crate::tui::render::task_dock::ActivityDockTab;
+                            state
+                                .task_dock_mut()
+                                .set_expanded(tab == ActivityDockTab::Tasks);
+                            state
+                                .todo_dock_mut()
+                                .set_expanded(tab == ActivityDockTab::Todos);
+                            return ControllerEffect::None;
+                        }
+                        TaskDockPointer::CollapseActivity => {
+                            state.task_dock_mut().set_expanded(false);
+                            state.todo_dock_mut().set_expanded(false);
+                            return ControllerEffect::None;
+                        }
                     }
                 }
                 crate::tui::render::TimelineMouseDown::TodoDock(todo_pointer) => {
@@ -481,8 +512,12 @@ fn handle_mouse_input_inner(
                         state.edit_comment(hit.index);
                         ControllerEffect::None
                     } else if had_selection
-                        && let Some(link) =
-                            crate::tui::render::timeline_link_at(state, rects.timeline, position)
+                        && let Some(link) = crate::tui::render::timeline_link_at(
+                            state,
+                            rects.timeline,
+                            rects.profile,
+                            position,
+                        )
                     {
                         ControllerEffect::OpenUrl(link.url)
                     } else {
@@ -490,6 +525,7 @@ fn handle_mouse_input_inner(
                             try_collapse_expanded_command(
                                 state,
                                 rects.timeline,
+                                rects.profile,
                                 position,
                                 fold_origin,
                             );
@@ -513,12 +549,17 @@ fn zero_drag_command_fold_origin(state: &TuiState, position: Position) -> Option
 fn try_collapse_expanded_command(
     state: &mut TuiState,
     timeline_rect: Rect,
+    profile: ViewportProfile,
     position: Position,
     origin: Option<(usize, bool)>,
 ) {
     if let Some((index, true)) = origin
-        && crate::tui::render::timeline_expanded_command_header_at(state, timeline_rect, position)
-            == Some((index, true))
+        && crate::tui::render::timeline_expanded_command_header_at(
+            state,
+            timeline_rect,
+            profile,
+            position,
+        ) == Some((index, true))
     {
         state.toggle_command_expanded(index);
     }
