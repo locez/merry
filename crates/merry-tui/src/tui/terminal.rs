@@ -373,6 +373,10 @@ impl TerminalSession {
         }
     }
 
+    pub(crate) fn is_virtual(&self) -> bool {
+        matches!(self.transport, TerminalTransport::Virtual(_))
+    }
+
     pub(crate) fn size(&self) -> io::Result<Size> {
         match &self.transport {
             TerminalTransport::Stdio(stdio) => stdio.terminal.size(),

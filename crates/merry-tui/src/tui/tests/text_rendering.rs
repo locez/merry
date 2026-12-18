@@ -97,7 +97,7 @@ fn renderer_applies_configured_semantic_theme_colors() {
     assert_eq!(find_cell_color(&buffer, "/repo"), Some(Color::LightBlue));
     assert_eq!(find_cell_color(&buffer, "gpt-test"), Some(Color::Cyan));
     assert_eq!(find_cell_color(&buffer, "tool"), Some(Color::Blue));
-    assert_eq!(find_cell_color(&buffer, "Ran"), Some(Color::Cyan));
+    assert_eq!(find_cell_color(&buffer, "Run"), Some(Color::Cyan));
     assert_eq!(find_cell_color(&buffer, "cargo"), Some(Color::LightBlue));
     assert_eq!(find_cell_color(&buffer, "--package"), Some(Color::Magenta));
     assert_eq!(
@@ -106,7 +106,8 @@ fn renderer_applies_configured_semantic_theme_colors() {
     );
     assert_eq!(find_cell_color(&buffer, "&&"), Some(Color::Cyan));
     assert_eq!(find_cell_color(&buffer, "$HOME"), Some(Color::Green));
-    assert_eq!(find_cell_color(&buffer, "patch"), Some(Color::Magenta));
+    assert_eq!(find_cell_color(&buffer, "Patch"), Some(Color::Cyan));
+    assert_eq!(find_cell_color(&buffer, "patch"), Some(Color::White));
     assert_eq!(find_cell_color(&buffer, "Pending"), Some(Color::Magenta));
     assert!(find_cell_color(&buffer, "queued").is_some());
 }

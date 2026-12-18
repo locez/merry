@@ -10,29 +10,28 @@ use ratatui::{
     text::{Line, Span},
 };
 
-/// Styles an `MCP` activity title with the same visual hierarchy as `Ran` rows:
-/// bold `ToolKeyword` prefix, `server/tool` accent (`Command + BOLD` on the
-/// tool name), muted argument keys, and preserved trailing `(summary)` /
-/// elapsed spans so collapsed rows truncate cleanly in the middle.
-pub(super) fn mcp_title_line(state: &TuiState, detail: &str) -> Line<'static> {
-    let mut spans = vec![Span::styled(
-        "MCP".to_owned(),
-        semantic_style(state, SemanticColor::ToolKeyword).add_modifier(Modifier::BOLD),
-    )];
-    if detail.is_empty() {
-        return Line::from(spans);
-    }
-    spans.push(Span::styled(
-        " ".to_owned(),
-        semantic_style(state, SemanticColor::Muted),
-    ));
-
-    let (body, tail_spans) = split_mcp_tail_spans(state, detail);
-    if !body.is_empty() {
-        append_mcp_body_spans(state, body, &mut spans);
-    }
-    spans.extend(tail_spans);
-    Line::from(spans)
+/// Styles an `MCP` activity title using the 4-slot editorial layout:
+/// 2-col inline prefix, aligned `MCP` verb, `server · tool` (or legacy
+/// `server/tool`) target, and muted trailing summary / elapsed metadata.
+pub(super) fn mcp_title_line(state: &TuiState, detail: &str, region_width: u16) -> Line<'static> {
+    let (target_spans, tail_spans) = if detail.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        let (body, tail) = split_mcp_tail_spans(state, detail);
+        let mut target = Vec::new();
+        if !body.is_empty() {
+            append_mcp_body_spans(state, body, &mut target);
+        }
+        (target, tail)
+    };
+    crate::tui::render::command_rows::editorial_tool_line(
+        state,
+        "MCP",
+        SemanticColor::ToolKeyword,
+        target_spans,
+        tail_spans,
+        region_width,
+    )
 }
 
 fn split_mcp_tail_spans<'a>(state: &TuiState, detail: &'a str) -> (&'a str, Vec<Span<'static>>) {
@@ -95,16 +94,30 @@ fn split_elapsed_tail(text: &str) -> Option<(&str, &str)> {
 
 fn append_mcp_body_spans(state: &TuiState, body: &str, spans: &mut Vec<Span<'static>>) {
     let (first, rest) = body.split_once(' ').unwrap_or((body, ""));
-    if let Some((server, tool)) = first.split_once('/')
+    let parsed = if let Some((server, after)) = body.split_once(" · ")
         && !server.is_empty()
-        && !tool.is_empty()
+        && !server.contains(' ')
+        && !after.is_empty()
     {
+        let (tool, args) = after
+            .split_once("  ")
+            .or_else(|| after.split_once(' '))
+            .unwrap_or((after, ""));
+        Some((server, " · ", tool, "  ", args))
+    } else {
+        first
+            .split_once('/')
+            .filter(|(s, t)| !s.is_empty() && !t.is_empty())
+            .map(|(server, tool)| (server, "/", tool, " ", rest))
+    };
+
+    if let Some((server, sep, tool, arg_sep, rest)) = parsed {
         spans.push(Span::styled(
             server.to_owned(),
             semantic_style(state, SemanticColor::TextSecondary),
         ));
         spans.push(Span::styled(
-            "/".to_owned(),
+            sep,
             semantic_style(state, SemanticColor::Muted),
         ));
         spans.push(Span::styled(
@@ -113,10 +126,17 @@ fn append_mcp_body_spans(state: &TuiState, body: &str, spans: &mut Vec<Span<'sta
         ));
         if !rest.is_empty() {
             spans.push(Span::styled(
-                " ".to_owned(),
+                arg_sep,
                 semantic_style(state, SemanticColor::Muted),
             ));
-            append_mcp_arg_spans(state, rest, spans);
+            if rest.starts_with('"') {
+                spans.push(Span::styled(
+                    rest.to_owned(),
+                    semantic_style(state, SemanticColor::Assistant),
+                ));
+            } else {
+                append_mcp_arg_spans(state, rest, spans);
+            }
         }
         return;
     }

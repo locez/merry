@@ -3,7 +3,7 @@
 use super::activity::thinking_fold_hit;
 use super::sticky::{split_timeline_content, timeline_scroll_split};
 use super::task_dock::{TaskDockPointer, adjust_body_scroll, dock_mouse_down, split_dock_region};
-use super::timeline::command_fold_hit;
+use super::timeline::{command_fold_hit, expanded_command_header_at};
 use super::timeline_cache::TimelineLayoutSnapshot;
 use super::timeline_layout::{timeline_content_region, timeline_layout, timeline_scroll_start};
 use crate::tui::{
@@ -91,14 +91,26 @@ pub(crate) fn timeline_mouse_down(
     if position.y < body.y || position.y >= body.bottom() {
         return TimelineMouseDown::None;
     }
+    let origin = expanded_command_header_at(state, body, &timeline, body_scroll, position);
     let position = Position::new(
         position.x.clamp(body.x, body.right().saturating_sub(1)),
         position.y,
     );
     match TextSelection::new(timeline, body, terminal_size, body_scroll, position) {
-        Some(selection) => TimelineMouseDown::Select(selection),
+        Some(selection) => TimelineMouseDown::Select(selection.with_command_fold_origin(origin)),
         None => TimelineMouseDown::None,
     }
+}
+
+/// Resolves `(timeline_index, is_header_row)` when `position` lands on an
+/// expanded foldable tool item in the current live timeline layout.
+pub(crate) fn timeline_expanded_command_header_at(
+    state: &TuiState,
+    region: Rect,
+    position: Position,
+) -> Option<(usize, bool)> {
+    let (timeline, body, body_scroll) = resolve_timeline_body(state, region, position)?;
+    expanded_command_header_at(state, body, &timeline, body_scroll, position)
 }
 
 /// Timeline body that text selection uses. A pinned user message and optional
@@ -188,6 +200,15 @@ pub(crate) fn timeline_link_at(
     region: Rect,
     position: Position,
 ) -> Option<HoveredLink> {
+    let (timeline, body, body_scroll) = resolve_timeline_body(state, region, position)?;
+    link_target_at(&timeline, body, body_scroll, position)
+}
+
+fn resolve_timeline_body(
+    state: &TuiState,
+    region: Rect,
+    position: Position,
+) -> Option<(TimelineLayoutSnapshot, Rect, usize)> {
     let content = timeline_content_region(region);
     if !region.contains(position) || content.is_empty() {
         return None;
@@ -210,7 +231,7 @@ pub(crate) fn timeline_link_at(
         body.height,
         timeline.total_rows(),
     );
-    link_target_at(&timeline, body, body_scroll, position)
+    Some((timeline, body, body_scroll))
 }
 
 /// Validates that `hovered` still corresponds to a visible link in `body` at

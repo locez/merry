@@ -2,9 +2,13 @@
 
 use super::activity::paint_activity;
 pub(super) use super::command_rows::{
-    command_fold_hit, command_lines, expanded_tool_lines, read_tool_lines, tool_running_lines,
+    TOOL_PREFIX_COLS, command_fold_hit, command_lines, expanded_command_header_at,
+    expanded_tool_lines, read_tool_lines, tool_running_lines,
 };
-use super::command_rows::{command_fold_marks, command_title_line, paint_command_folds};
+use super::command_rows::{
+    command_fold_marks, command_title_line, editorial_path_tool_line, editorial_tool_line,
+    paint_command_folds, split_double_space_meta,
+};
 use super::comment_marks::{comment_overlay, paint_comment_overlay};
 use super::mcp_style::mcp_title_line;
 use super::sticky::{paint_sticky_header, split_timeline_content, timeline_scroll_split};
@@ -20,7 +24,7 @@ use crate::tui::{
     },
     text_wrap::{
         StyledTextPart, WrappedLine, inline_code_and_url_parts, inline_code_spans, semantic_style,
-        truncate_chars, wrap_styled_parts_with_links,
+        truncate_columns, wrap_styled_parts_with_links,
     },
     theme::SemanticColor,
     transcript::{SelectionPolicy, TranscriptRow},
@@ -173,9 +177,17 @@ pub(super) fn assistant_lines(
     rendered
 }
 
-pub(super) fn muted_lines(state: &TuiState, title: &str, detail: &str) -> Vec<Line<'static>> {
-    if let Some(line) = tool_title_line_from_parts(state, title, detail) {
-        return vec![line];
+pub(super) fn muted_lines(
+    state: &TuiState,
+    title: &str,
+    detail: &str,
+    region_width: u16,
+) -> Vec<TranscriptRow> {
+    if let Some(line) = tool_title_line_from_parts(state, title, detail, region_width) {
+        return vec![TranscriptRow::new(
+            line,
+            SelectionPolicy::StripPrefix(TOOL_PREFIX_COLS as u16),
+        )];
     }
 
     if let Some(label) = title.strip_prefix("⊘ ") {
@@ -192,7 +204,7 @@ pub(super) fn muted_lines(state: &TuiState, title: &str, detail: &str) -> Vec<Li
                 semantic_style(state, SemanticColor::Muted),
             ));
         }
-        return vec![Line::from(spans)];
+        return vec![TranscriptRow::new(Line::from(spans), SelectionPolicy::Keep)];
     }
 
     let mut spans = vec![Span::styled(
@@ -200,7 +212,7 @@ pub(super) fn muted_lines(state: &TuiState, title: &str, detail: &str) -> Vec<Li
         semantic_style(state, SemanticColor::Muted),
     )];
     if detail.is_empty() {
-        return vec![Line::from(spans)];
+        return vec![TranscriptRow::new(Line::from(spans), SelectionPolicy::Keep)];
     }
     spans.push(Span::styled(
         " ",
@@ -211,7 +223,7 @@ pub(super) fn muted_lines(state: &TuiState, title: &str, detail: &str) -> Vec<Li
         detail,
         semantic_style(state, SemanticColor::Muted),
     ));
-    vec![Line::from(spans)]
+    vec![TranscriptRow::new(Line::from(spans), SelectionPolicy::Keep)]
 }
 
 pub(super) fn patch_lines(
@@ -219,61 +231,64 @@ pub(super) fn patch_lines(
     changes: &[PatchChangeView],
     expanded: bool,
     region_width: u16,
-) -> Vec<Line<'static>> {
-    let mut lines = Vec::new();
+) -> Vec<TranscriptRow> {
+    let mut rows = Vec::new();
     for change in changes {
-        let title = patch_change_title_line(state, change);
+        let title = patch_change_title_line(state, change, region_width);
+        rows.push(TranscriptRow::new(
+            title,
+            SelectionPolicy::StripPrefix(TOOL_PREFIX_COLS as u16),
+        ));
         if !expanded {
-            lines.push(title);
             continue;
         }
-        lines.push(title);
-        lines.push(Line::from(Span::styled(
-            patch_change_detail(change),
-            semantic_style(state, SemanticColor::Muted),
-        )));
-        lines.extend(patch_diff_lines(
+        rows.push(TranscriptRow::new(
+            Line::from(Span::styled(
+                patch_change_detail(change),
+                semantic_style(state, SemanticColor::Muted),
+            )),
+            SelectionPolicy::StripPrefix(TOOL_PREFIX_COLS as u16),
+        ));
+        rows.extend(patch_diff_lines(
             state,
             &change.lines,
             change.omitted_lines,
             region_width,
         ));
     }
-    lines
+    rows
 }
 
-/// Titles a patch change with the verb that matches its file operation and
-/// soft-luminance green/red line-count stats.
-fn patch_change_title_line(state: &TuiState, change: &PatchChangeView) -> Line<'static> {
-    let header_style = semantic_style(state, SemanticColor::Focus).add_modifier(Modifier::BOLD);
-    let muted_style = semantic_style(state, SemanticColor::Muted);
-    let add_style = semantic_style(state, SemanticColor::DiffAdd).add_modifier(Modifier::BOLD);
-    let del_style = semantic_style(state, SemanticColor::DiffDelete).add_modifier(Modifier::BOLD);
-
-    let verb = match change.operation {
-        PatchOperationView::Add => "Created",
-        PatchOperationView::Update => "Edited",
-        PatchOperationView::Delete => "Deleted",
+fn patch_change_title_line(
+    state: &TuiState,
+    change: &PatchChangeView,
+    region_width: u16,
+) -> Line<'static> {
+    let add = Span::styled(
+        format!("+{}", change.added),
+        semantic_style(state, SemanticColor::DiffAdd).add_modifier(Modifier::BOLD),
+    );
+    let del = Span::styled(
+        format!("-{}", change.removed),
+        semantic_style(state, SemanticColor::DiffDelete).add_modifier(Modifier::BOLD),
+    );
+    let meta = match change.operation {
+        PatchOperationView::Add => vec![add],
+        PatchOperationView::Update => vec![
+            add,
+            Span::styled(" ", semantic_style(state, SemanticColor::Muted)),
+            del,
+        ],
+        PatchOperationView::Delete => vec![del],
     };
-    let mut spans = vec![
-        Span::styled(format!("{verb} {} ", change.path), header_style),
-        Span::styled("(", muted_style),
-    ];
-    match change.operation {
-        PatchOperationView::Add => {
-            spans.push(Span::styled(format!("+{}", change.added), add_style));
-        }
-        PatchOperationView::Update => {
-            spans.push(Span::styled(format!("+{}", change.added), add_style));
-            spans.push(Span::styled(" ", muted_style));
-            spans.push(Span::styled(format!("-{}", change.removed), del_style));
-        }
-        PatchOperationView::Delete => {
-            spans.push(Span::styled(format!("-{}", change.removed), del_style));
-        }
-    }
-    spans.push(Span::styled(")", muted_style));
-    Line::from(spans)
+    editorial_path_tool_line(
+        state,
+        "Patch",
+        SemanticColor::ToolKeyword,
+        &change.path,
+        meta,
+        region_width,
+    )
 }
 
 fn patch_diff_lines(
@@ -281,13 +296,13 @@ fn patch_diff_lines(
     diff_lines: &[PatchLineView],
     omitted_lines: usize,
     region_width: u16,
-) -> Vec<Line<'static>> {
+) -> Vec<TranscriptRow> {
     if diff_lines.is_empty() && omitted_lines == 0 {
         return Vec::new();
     }
     let max_line_no = diff_lines
         .iter()
-        .filter_map(|line| line.new_line.or(line.old_line))
+        .filter_map(|l| l.new_line.or(l.old_line))
         .max()
         .unwrap_or(0);
     let num_width = if max_line_no == 0 {
@@ -297,88 +312,108 @@ fn patch_diff_lines(
     };
     let rail_style = semantic_style(state, SemanticColor::Border);
     let muted_style = semantic_style(state, SemanticColor::Muted);
-    let context_style = semantic_style(state, SemanticColor::TextSecondary);
-    let add_style = semantic_style(state, SemanticColor::DiffAdd);
-    let del_style = semantic_style(state, SemanticColor::DiffDelete);
-
-    // Prefix columns: "  │ " (4) + optional "{num:>w} " + "+ " (2).
-    let prefix_cols = 4 + if num_width > 0 { num_width + 1 } else { 0 } + 2;
+    let add_bg = state.theme().bg_color(SemanticColor::DiffAddBackground);
+    let del_bg = state.theme().bg_color(SemanticColor::DiffDeleteBackground);
+    let prefix_cols = 6 + if num_width > 0 { num_width + 1 } else { 0 };
     let code_width = usize::from(region_width).saturating_sub(prefix_cols).max(8);
 
     let shown_count = diff_lines.len().min(MAX_EXPANDED_PATCH_LINES);
-    let mut out = Vec::with_capacity(shown_count.saturating_add(1));
+    let mut out = Vec::with_capacity(shown_count + 1);
     for entry in &diff_lines[..shown_count] {
-        let mut spans = vec![Span::raw("  "), Span::styled("│ ", rail_style)];
+        let (row_bg, sign, fg_color, bold_sign) = match entry.kind {
+            PatchLineKind::Add => (add_bg, "+ ", SemanticColor::DiffAdd, true),
+            PatchLineKind::Remove => (del_bg, "- ", SemanticColor::DiffDelete, true),
+            PatchLineKind::Context => (None, "  ", SemanticColor::TextSecondary, false),
+        };
+        let bg_style = row_bg.map_or_else(Style::default, |bg| Style::default().bg(bg));
+        let mut spans = vec![
+            Span::styled("  ", bg_style),
+            Span::styled("│ ", rail_style.patch(bg_style)),
+        ];
         if num_width > 0 {
-            let num_text = match entry.kind {
+            let line_no = match entry.kind {
                 PatchLineKind::Remove => entry.old_line,
                 PatchLineKind::Add | PatchLineKind::Context => entry.new_line.or(entry.old_line),
-            }
-            .map_or_else(|| " ".repeat(num_width), |n| format!("{n:>num_width$}"));
-            spans.push(Span::styled(format!("{num_text} "), muted_style));
+            };
+            let num_text =
+                line_no.map_or_else(|| " ".repeat(num_width), |n| format!("{n:>num_width$}"));
+            spans.push(Span::styled(
+                format!("{num_text} "),
+                muted_style.patch(bg_style),
+            ));
         }
+        let body_style = semantic_style(state, fg_color).patch(bg_style);
+        let sign_style = if bold_sign {
+            body_style.add_modifier(Modifier::BOLD)
+        } else {
+            muted_style
+        };
         let clean = crate::text::without_control_chars(&entry.text);
-        let text = truncate_chars(&clean, code_width);
-        match entry.kind {
-            PatchLineKind::Add => {
-                spans.push(Span::styled("+ ", add_style.add_modifier(Modifier::BOLD)));
-                spans.push(Span::styled(text, add_style));
-            }
-            PatchLineKind::Remove => {
-                spans.push(Span::styled("- ", del_style.add_modifier(Modifier::BOLD)));
-                spans.push(Span::styled(text, del_style));
-            }
-            PatchLineKind::Context => {
-                spans.push(Span::styled("  ", muted_style));
-                spans.push(Span::styled(text, context_style));
-            }
+        spans.push(Span::styled(sign, sign_style));
+        spans.push(Span::styled(
+            truncate_columns(&clean, code_width),
+            body_style,
+        ));
+        let mut line = Line::from(spans);
+        if let Some(bg) = row_bg {
+            line.style.bg = Some(bg);
+            pad_row_bg(&mut line, region_width, bg_style);
         }
-        out.push(Line::from(spans));
+        out.push(TranscriptRow::new(
+            line,
+            SelectionPolicy::StripPrefix(TOOL_PREFIX_COLS as u16),
+        ));
     }
     let omitted = diff_lines
         .len()
         .saturating_sub(shown_count)
         .saturating_add(omitted_lines);
     if omitted > 0 {
-        out.push(Line::from(vec![
-            Span::raw("  "),
-            Span::styled("│ ", rail_style),
-            Span::styled(format!("… (+{omitted} more lines)"), muted_style),
-        ]));
+        out.push(TranscriptRow::new(
+            Line::from(vec![
+                Span::raw("  "),
+                Span::styled("│ ", rail_style),
+                Span::styled(format!("… (+{omitted} more lines)"), muted_style),
+            ]),
+            SelectionPolicy::StripPrefix(TOOL_PREFIX_COLS as u16),
+        ));
     }
     out
 }
 
-/// Summarizes a patch change by line counts first, then byte counts.
-///
-/// Reviewers reason about a change in lines, while byte counts describe the
-/// file-size effect that a line count cannot express, so lines lead and both
-/// stay visible. The hunk count only describes an update's hunks.
 fn patch_change_detail(change: &PatchChangeView) -> String {
-    let mut segments = Vec::new();
-    if change.operation == PatchOperationView::Update {
-        segments.push(format!("{} hunk(s)", change.hunks));
-    }
-    segments.push(format!(
-        "{} -> {} lines",
-        change.lines_before, change.lines_after
-    ));
-    segments.push(format!(
-        "{} -> {} bytes",
-        change.bytes_before, change.bytes_after
-    ));
-    format!("  {}", segments.join(", "))
+    let op = match change.operation {
+        PatchOperationView::Add => "Created",
+        PatchOperationView::Update => "Edited",
+        PatchOperationView::Delete => "Deleted",
+    };
+    let hunks = if change.operation == PatchOperationView::Update {
+        format!("{} hunk(s), ", change.hunks)
+    } else {
+        String::new()
+    };
+    format!(
+        "  {op} · {hunks}{} -> {} lines, {} -> {} bytes",
+        change.lines_before, change.lines_after, change.bytes_before, change.bytes_after
+    )
 }
 
-pub(super) fn expanded_title_line(state: &TuiState, title: &str) -> Line<'static> {
-    if let Some(line) = tool_title_line(state, title) {
+pub(super) fn expanded_title_line(
+    state: &TuiState,
+    title: &str,
+    region_width: u16,
+) -> Line<'static> {
+    if let Some(line) = tool_title_line(state, title, region_width) {
         return line;
     }
 
-    Line::from(Span::styled(
-        title.to_owned(),
-        semantic_style(state, SemanticColor::Focus),
-    ))
+    Line::from(vec![
+        Span::raw("  "),
+        Span::styled(
+            title.to_owned(),
+            semantic_style(state, SemanticColor::Focus),
+        ),
+    ])
 }
 
 pub(super) fn local_command_lines(
@@ -463,35 +498,47 @@ pub(super) fn tool_title_line_from_parts(
     state: &TuiState,
     title: &str,
     detail: &str,
+    region_width: u16,
 ) -> Option<Line<'static>> {
     if detail.is_empty() {
-        return tool_title_line(state, title);
+        return tool_title_line(state, title, region_width);
     }
 
-    if title == "Ran" {
-        return Some(command_title_line(state, "Ran", detail));
+    if title == "Ran" || title == "Run" {
+        return Some(command_title_line(state, detail, region_width));
     }
     if title == "MCP" {
-        return Some(mcp_title_line(state, detail));
+        return Some(mcp_title_line(state, detail, region_width));
     }
-    tool_title_keyword(title).map(|keyword| tool_keyword_title_line(state, keyword, detail))
+    tool_title_keyword(title)
+        .map(|keyword| tool_keyword_title_line(state, keyword, detail, region_width))
 }
 
-pub(super) fn tool_title_line(state: &TuiState, title: &str) -> Option<Line<'static>> {
+pub(super) fn tool_title_line(
+    state: &TuiState,
+    title: &str,
+    region_width: u16,
+) -> Option<Line<'static>> {
     if let Some(command) = title
-        .strip_prefix("Ran ")
+        .strip_prefix("Run ")
+        .or_else(|| title.strip_prefix("Ran "))
         .or_else(|| title.strip_prefix("Ran: "))
     {
-        return Some(command_title_line(state, "Ran", command));
+        return Some(command_title_line(state, command, region_width));
     }
 
     if let Some(detail) = strip_tool_title_detail(title, "MCP") {
-        return Some(mcp_title_line(state, detail));
+        return Some(mcp_title_line(state, detail, region_width));
     }
 
     for keyword in TOOL_TITLE_KEYWORDS {
         if let Some(detail) = strip_tool_title_detail(title, keyword) {
-            return Some(tool_keyword_title_line(state, keyword, detail));
+            return Some(tool_keyword_title_line(
+                state,
+                keyword,
+                detail,
+                region_width,
+            ));
         }
     }
 
@@ -511,6 +558,7 @@ pub(super) const TOOL_TITLE_KEYWORDS: &[&str] = &[
     "Permission",
     "Patch",
     "Plan",
+    "Handoff",
     "Todos",
     "Delegated",
     "Waited",
@@ -531,39 +579,51 @@ pub(super) fn tool_keyword_title_line(
     state: &TuiState,
     keyword: &str,
     detail: &str,
+    region_width: u16,
 ) -> Line<'static> {
-    let mut spans = vec![Span::styled(
-        keyword.to_owned(),
-        semantic_style(state, SemanticColor::ToolKeyword).add_modifier(Modifier::BOLD),
-    )];
-    if !detail.is_empty() {
-        spans.push(Span::styled(
-            " ".to_owned(),
-            semantic_style(state, SemanticColor::Muted),
-        ));
-        spans.extend(inline_code_spans(
+    let (target, meta) = split_double_space_meta(detail);
+    let target_spans = if target.is_empty() {
+        Vec::new()
+    } else {
+        inline_code_spans(
             state,
-            detail,
+            target,
             semantic_style(state, SemanticColor::Assistant),
-        ));
-    }
-    Line::from(spans)
+        )
+    };
+    let meta_spans = meta
+        .map(|text| {
+            vec![Span::styled(
+                text.to_owned(),
+                semantic_style(state, SemanticColor::Muted),
+            )]
+        })
+        .unwrap_or_default();
+    editorial_tool_line(
+        state,
+        keyword,
+        SemanticColor::ToolKeyword,
+        target_spans,
+        meta_spans,
+        region_width,
+    )
 }
 
-const USER_LEFT_PAD: &str = " ";
+/// Shared 4-column prefix width (`"┃ ❯ "` / `"┃   "`) across every theme,
+/// driving `user_lines`, `WidthProfile`, `shift_links`, and `StripPrefix`.
+pub(super) const USER_PREFIX_COLS: usize = 4;
+const USER_RAIL: &str = "┃ ";
 const USER_PROMPT_MARK: &str = "\u{276F} ";
-const USER_PROMPT_INDENT: &str = "  ";
+const USER_PROMPT_CONT: &str = "  ";
 
-/// User-turn anchor band framed with two subtle gray hairlines (matching the
-/// composer without the `🎀` badge), soft `UserBackground`, and clean `❯`
-/// prompt mark.
+/// User-turn anchor band with a crisp 4-column `┃ ❯ ` left rail (continuations
+/// `┃   `) and soft `UserBackground` tint across opaque, transparent, and
+/// `Terminal` themes.
 pub(super) fn user_lines(
     state: &TuiState,
     text: &str,
     width: u16,
 ) -> (Vec<TranscriptRow>, Vec<LinkTarget>) {
-    let border_style = semantic_style(state, SemanticColor::Border);
-    let hairline = Line::from(Span::styled("─".repeat(usize::from(width)), border_style));
     let band = state.theme().bg_color(SemanticColor::UserBackground);
     let bg_style = band.map_or_else(Style::default, |color| Style::default().bg(color));
     let mark_style = semantic_style(state, SemanticColor::Focus)
@@ -579,12 +639,9 @@ pub(super) fn user_lines(
         text.split('\n').collect()
     };
 
-    let content_width = width.saturating_sub(3).max(1);
-    let mut rows = Vec::with_capacity(segments.len() + 2);
+    let content_width = width.saturating_sub(USER_PREFIX_COLS as u16).max(1);
+    let mut rows = Vec::with_capacity(segments.len());
     let mut link_targets = Vec::new();
-    if width > 0 {
-        rows.push(TranscriptRow::new(hairline.clone(), SelectionPolicy::Skip));
-    }
     let mut is_first_visual_row = true;
     for segment in segments {
         let wrapped = if segment.is_empty() {
@@ -598,11 +655,11 @@ pub(super) fn user_lines(
                 is_first_visual_row = false;
                 USER_PROMPT_MARK
             } else {
-                USER_PROMPT_INDENT
+                USER_PROMPT_CONT
             };
-            wrapped_line.shift_links(3);
+            wrapped_line.shift_links(USER_PREFIX_COLS);
             let mut spans = Vec::with_capacity(wrapped_line.line.spans.len() + 2);
-            spans.push(Span::styled(USER_LEFT_PAD.to_owned(), bg_style));
+            spans.push(Span::styled(USER_RAIL.to_owned(), mark_style));
             spans.push(Span::styled(prompt.to_owned(), mark_style));
             spans.extend(wrapped_line.line.spans);
             let line_index = rows.len();
@@ -618,17 +675,17 @@ pub(super) fn user_lines(
             if let Some(color) = band {
                 line.style.bg = Some(color);
             }
-            pad_user_line(&mut line, width, bg_style);
-            rows.push(TranscriptRow::new(line, SelectionPolicy::StripPrefix(3)));
+            pad_row_bg(&mut line, width, bg_style);
+            rows.push(TranscriptRow::new(
+                line,
+                SelectionPolicy::StripPrefix(USER_PREFIX_COLS as u16),
+            ));
         }
-    }
-    if width > 0 {
-        rows.push(TranscriptRow::new(hairline, SelectionPolicy::Skip));
     }
     (rows, link_targets)
 }
 
-fn pad_user_line(line: &mut Line<'static>, width: u16, bg_style: Style) {
+fn pad_row_bg(line: &mut Line<'static>, width: u16, bg_style: Style) {
     let columns = usize::from(width);
     let current = line.width();
     if columns > current {
@@ -687,17 +744,14 @@ pub(super) fn subagent_lines(
         )
         .max(4);
     left_spans.push(Span::styled(
-        truncate_chars(summary, summary_budget),
+        truncate_columns(summary, summary_budget),
         semantic_style(state, SemanticColor::TextSecondary),
     ));
 
     if phase.is_active() {
-        left_spans = motion::flow_gradient_spans(
+        left_spans = motion::flow_running_spans(
             left_spans,
-            motion::RUNNING_FLOW_STOPS,
-            motion::RUNNING_FLOW_WAVELENGTH,
-            motion::RUNNING_FLOW_CHARS_PER_SEC,
-            0,
+            state.theme(),
             state.theme().color(SemanticColor::Muted),
             clock,
             state.animations_enabled(),

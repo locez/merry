@@ -5,7 +5,20 @@ use ratatui::style::{Color, Style};
 mod motion_palette;
 mod presets;
 
-pub(crate) use motion_palette::{blend_color, dim_color, quantize_for_256};
+pub(crate) use motion_palette::{
+    DARK_MERRY_IDLE_STOPS, DARK_MERRY_PRISM_STOPS, DARK_RUNNING_FLOW_STOPS,
+    DARK_SHIMMER_DIM_TARGET, DARK_SHIMMER_HIGHLIGHT, LIGHT_MERRY_IDLE_STOPS,
+    LIGHT_MERRY_PRISM_STOPS, LIGHT_RUNNING_FLOW_STOPS, LIGHT_SHIMMER_DIM_TARGET,
+    LIGHT_SHIMMER_HIGHLIGHT, blend_color, dim_color, quantize_for_256,
+};
+
+/// In-memory motion color strategy paired with each theme preset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ThemeMotionMode {
+    DarkRgb,
+    LightRgb,
+    AnsiSafe,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum SemanticColor {
@@ -47,6 +60,8 @@ pub(crate) enum SemanticColor {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TuiTheme {
     colors: Vec<(SemanticColor, Color)>,
+    motion_mode: ThemeMotionMode,
+    is_transparent: bool,
 }
 
 impl Default for TuiTheme {
@@ -68,14 +83,35 @@ impl TuiTheme {
         }
     }
 
-    /// Clears the canvas, status bar, and modal surface backgrounds to inherit terminal transparency.
+    /// Clears all canvas, header, status, card, code, user, and diff surface
+    /// backgrounds to inherit terminal transparency cleanly.
     pub(crate) fn with_transparent_background(mut self, transparent: bool) -> Self {
         if transparent {
-            self.set_color(SemanticColor::Background, Color::Reset);
-            self.set_color(SemanticColor::StatusBackground, Color::Reset);
-            self.set_color(SemanticColor::Surface, Color::Reset);
+            self.is_transparent = true;
+            for slot in [
+                SemanticColor::Background,
+                SemanticColor::StatusBackground,
+                SemanticColor::Surface,
+                SemanticColor::SurfaceSubtle,
+                SemanticColor::HeaderBackground,
+                SemanticColor::UserBackground,
+                SemanticColor::CodeBackground,
+                SemanticColor::InlineCodeBackground,
+                SemanticColor::DiffAddBackground,
+                SemanticColor::DiffDeleteBackground,
+            ] {
+                self.set_color(slot, Color::Reset);
+            }
         }
         self
+    }
+
+    pub(crate) fn motion_mode(&self) -> ThemeMotionMode {
+        self.motion_mode
+    }
+
+    pub(crate) fn is_transparent(&self) -> bool {
+        self.is_transparent
     }
 
     #[cfg(test)]
@@ -404,22 +440,17 @@ mod tests {
         })
         .expect("sakura preset with transparent and overrides should parse");
 
+        assert!(theme.is_transparent());
         assert_eq!(theme.bg_color(SemanticColor::Background), None);
         assert_eq!(theme.bg_color(SemanticColor::StatusBackground), None);
         assert_eq!(theme.bg_color(SemanticColor::Surface), None);
-        assert_eq!(
-            theme.bg_color(SemanticColor::SurfaceSubtle),
-            TuiTheme::from_preset(ThemePreset::Sakura).bg_color(SemanticColor::SurfaceSubtle)
-        );
-        assert_eq!(
-            theme.bg_color(SemanticColor::HeaderBackground),
-            Some(Color::Rgb(0x11, 0x11, 0x11))
-        );
-        assert_eq!(
-            theme.bg_color(SemanticColor::UserBackground),
-            Some(Color::Rgb(0x22, 0x22, 0x22))
-        );
-        // Unoverridden slots retain Sakura preset colors.
+        assert_eq!(theme.bg_color(SemanticColor::SurfaceSubtle), None);
+        assert_eq!(theme.bg_color(SemanticColor::HeaderBackground), None);
+        assert_eq!(theme.bg_color(SemanticColor::UserBackground), None);
+        assert_eq!(theme.bg_color(SemanticColor::CodeBackground), None);
+        assert_eq!(theme.bg_color(SemanticColor::DiffAddBackground), None);
+        assert_eq!(theme.bg_color(SemanticColor::DiffDeleteBackground), None);
+        // Unoverridden foreground slots retain Sakura preset colors.
         assert_eq!(
             theme.color(SemanticColor::Status),
             TuiTheme::from_preset(ThemePreset::Sakura).color(SemanticColor::Status)

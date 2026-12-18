@@ -1,0 +1,734 @@
+use super::{
+    find_cell_style, find_text_position, pending_call_with_args, rendered_buffer_text, source,
+};
+use crate::tui::{
+    click_target::{StatusAction, status_actions, status_chips},
+    controller::{ControllerEffect, handle_key_event, handle_mouse_input},
+    keymap::Keymap,
+    motion::{self, MotionClock},
+    projector::TuiProjector,
+    render::{prepare_viewport, render_timeline_pane, render_to_buffer, render_to_text},
+    state::{PatchChangeView, PatchLineView, PatchOperationView, TimelineItem, TuiState},
+    terminal::TerminalSession,
+    text_interaction::MouseInput,
+    text_wrap::{
+        StyledTextPart, truncate_columns, truncate_path_left, truncate_styled_spans,
+        wrap_styled_parts,
+    },
+    theme::{SemanticColor, ThemeMotionMode, ThemePreset, TuiTheme},
+    virtual_terminal::{VirtualOutputSink, VirtualTerminalConfig},
+};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use merry::events::{RuntimeEvent, ToolCallId, ToolCallResult, ToolOutput};
+use ratatui::{
+    buffer::Buffer,
+    layout::{Position, Rect, Size},
+    style::{Color, Modifier, Style},
+    text::Span,
+};
+use serde_json::json;
+use unicode_width::UnicodeWidthStr;
+
+fn state_with_theme(theme: TuiTheme) -> TuiState {
+    TuiState::new(
+        "/repo".into(),
+        "gpt-test".to_owned(),
+        Keymap::default(),
+        theme,
+    )
+}
+
+fn draw(state: &mut TuiState, size: Size) -> Buffer {
+    prepare_viewport(state, size);
+    render_to_buffer(state, size.width, size.height)
+}
+
+fn point(buffer: &Buffer, needle: &str) -> Position {
+    let (x, y) = find_text_position(buffer, needle)
+        .unwrap_or_else(|| panic!("missing {needle:?} in:\n{}", rendered_buffer_text(buffer)));
+    Position::new(x, y)
+}
+
+fn click(state: &mut TuiState, size: Size, pos: Position) -> ControllerEffect {
+    let down = handle_mouse_input(MouseInput::Down(pos), size, state);
+    if down != ControllerEffect::None {
+        return down;
+    }
+    handle_mouse_input(MouseInput::Up(pos), size, state)
+}
+
+fn drag(state: &mut TuiState, size: Size, start: Position, end: Position) -> ControllerEffect {
+    assert_eq!(
+        handle_mouse_input(MouseInput::Down(start), size, state),
+        ControllerEffect::None
+    );
+    assert_eq!(
+        handle_mouse_input(MouseInput::Drag(end), size, state),
+        ControllerEffect::None
+    );
+    handle_mouse_input(MouseInput::Up(end), size, state)
+}
+
+fn project_finished_command(
+    state: &mut TuiState,
+    id: &str,
+    command: &str,
+    cwd: &str,
+    stdout: &str,
+) {
+    let mut projector = TuiProjector::default();
+    projector.apply(
+        RuntimeEvent::ToolCallStarted {
+            call: pending_call_with_args(
+                id,
+                "run_process",
+                json!({"command": command, "cwd": cwd}),
+            ),
+            source: source(),
+        },
+        state,
+    );
+    projector.apply(
+        RuntimeEvent::ToolCallFinished {
+            result: ToolCallResult::succeeded(ToolCallId::new(id).unwrap()),
+            output: Some(ToolOutput::Json {
+                json: json!({
+                    "kind": "process_action",
+                    "status": {"kind": "exited", "code": 0},
+                    "stdout": {"text": stdout, "bytes": stdout.len(), "truncated": false},
+                    "stderr": {"text": "", "bytes": 0, "truncated": false},
+                })
+                .to_string(),
+            }),
+            source: source(),
+        },
+        state,
+    );
+}
+
+#[test]
+fn cjk_truncation_path_left_and_wrapping_never_overflow_display_width() {
+    for max_width in 0..=14 {
+        let trimmed = truncate_columns("中文排版测试ABC世界", max_width);
+        assert!(
+            UnicodeWidthStr::width(trimmed.as_str()) <= max_width,
+            "truncate_columns({max_width}) overflowed: {trimmed:?}"
+        );
+    }
+    assert_eq!(truncate_columns("你好世界", 5), "你好…");
+
+    assert_eq!(
+        truncate_path_left("crates/merry-tui/src/tui/render.rs", 18),
+        "…/tui/render.rs"
+    );
+    assert_eq!(
+        truncate_path_left("文档/长目录/子目录/测试文件.md", 16),
+        "…/测试文件.md"
+    );
+    for max_width in 0..=20 {
+        let trimmed = truncate_path_left("a/b/测试中文路径文件名称.rs", max_width);
+        assert!(
+            UnicodeWidthStr::width(trimmed.as_str()) <= max_width,
+            "truncate_path_left({max_width}) overflowed: {trimmed:?}"
+        );
+    }
+
+    let wrapped = wrap_styled_parts(
+        vec![StyledTextPart::new(
+            "Hello 世界你好中文换行测试 end".to_owned(),
+            Style::default(),
+            false,
+        )],
+        12,
+    );
+    assert!(wrapped.len() >= 3);
+    // "Hello 世" (8 cols) or "Hello 世界" (10 cols) should stay on line 0 instead of
+    // leaving a blank tail after "Hello " like whitespace-only wrapping did.
+    let first_line: String = wrapped[0]
+        .spans
+        .iter()
+        .map(|s| s.content.as_ref())
+        .collect();
+    assert!(
+        first_line.contains('世'),
+        "mixed Latin+CJK should wrap on CJK boundaries: {first_line:?}"
+    );
+    for line in &wrapped {
+        assert!(
+            line.width() <= 12,
+            "wrapped CJK line overflowed 12 cols: {line:?}"
+        );
+    }
+
+    let spans = truncate_styled_spans(
+        vec![
+            Span::styled("Merry ", Style::default().fg(Color::Magenta)),
+            Span::styled("正在处理长文本", Style::default().fg(Color::White)),
+        ],
+        11,
+    );
+    let total: usize = spans.iter().map(Span::width).sum();
+    assert!(total <= 11, "truncate_styled_spans overflowed: {spans:?}");
+    assert_eq!(spans.last().map(|s| s.content.as_ref()), Some("正在…"));
+}
+
+#[test]
+fn status_bar_chip_eviction_protects_left_status_and_essential_controls() {
+    let mut state = state_with_theme(TuiTheme::default());
+    state.set_run_state(merry::events::AgentRunState::RunningModel);
+    state.push_timeline_item(TimelineItem::User {
+        text: "hello".to_owned(),
+    });
+    state.push_timeline_item(TimelineItem::Assistant {
+        text: "reply".to_owned(),
+    });
+    state.set_latest_response_above_viewport(true);
+    state.scroll_timeline_up_by(2);
+
+    let actions = status_actions(&state);
+    let narrow = Rect::new(0, 0, 42, 1);
+    let shown = status_chips(&state, narrow, &actions);
+    let shown_actions: Vec<StatusAction> = shown.iter().map(|(a, _)| *a).collect();
+    assert!(
+        shown_actions.contains(&StatusAction::Stop),
+        "essential [stop] must survive narrowing: {shown_actions:?}"
+    );
+    assert!(
+        shown_actions.contains(&StatusAction::Commands),
+        "essential [commands] must survive secondary chips: {shown_actions:?}"
+    );
+    assert!(
+        !shown_actions.contains(&StatusAction::ReplyTop),
+        "secondary [reply] chip should evict first: {shown_actions:?}"
+    );
+    let first_x = shown.first().map_or(narrow.width, |(_, rect)| rect.x);
+    assert!(
+        first_x >= 16,
+        "left status text must keep >= 16 cols on 42-col bar, got {first_x}"
+    );
+}
+
+#[test]
+fn terminal_paper_light_sakura_and_transparent_themes_honor_motion_and_contrast_contracts() {
+    let terminal = TuiTheme::from_preset(ThemePreset::Terminal);
+    assert_eq!(terminal.motion_mode(), ThemeMotionMode::AnsiSafe);
+    assert_eq!(terminal.color(SemanticColor::Assistant), Some(Color::Reset));
+    for surface in [
+        SemanticColor::Background,
+        SemanticColor::Surface,
+        SemanticColor::SurfaceSubtle,
+        SemanticColor::HeaderBackground,
+        SemanticColor::StatusBackground,
+        SemanticColor::UserBackground,
+        SemanticColor::CodeBackground,
+        SemanticColor::InlineCodeBackground,
+        SemanticColor::SelectionBackground,
+        SemanticColor::DiffAddBackground,
+        SemanticColor::DiffDeleteBackground,
+    ] {
+        assert_eq!(
+            terminal.bg_color(surface),
+            None,
+            "Terminal surface {surface:?} must be Color::Reset"
+        );
+    }
+    for slot in [
+        SemanticColor::Border,
+        SemanticColor::TextSecondary,
+        SemanticColor::DiffAdd,
+        SemanticColor::DiffDelete,
+        SemanticColor::Assistant,
+    ] {
+        let color = terminal.color(slot).unwrap();
+        assert!(
+            !matches!(color, Color::Rgb(..) | Color::White),
+            "Terminal slot {slot:?} must not use RGB or White: {color:?}"
+        );
+    }
+
+    // AnsiSafe motion must never emit Color::Rgb.
+    let clock = MotionClock::from_millis(240);
+    for span in motion::brand_status_spans("Working…", &terminal, clock, true) {
+        assert!(
+            !matches!(span.style.fg, Some(Color::Rgb(..))),
+            "AnsiSafe brand wave leaked RGB: {span:?}"
+        );
+    }
+    for span in motion::shimmer_text(
+        "Thinking…",
+        Style::default().fg(Color::LightCyan),
+        ThemeMotionMode::AnsiSafe,
+        clock,
+        true,
+    ) {
+        assert!(
+            !matches!(span.style.fg, Some(Color::Rgb(..))),
+            "AnsiSafe shimmer leaked RGB: {span:?}"
+        );
+    }
+    let (_, rail_style) = motion::flow_rail_cell(
+        1,
+        4,
+        (Color::DarkGray, Color::LightMagenta, Color::LightCyan),
+        ThemeMotionMode::AnsiSafe,
+        clock,
+        true,
+    );
+    assert!(!matches!(rail_style.fg, Some(Color::Rgb(..))));
+
+    // PaperLight uses LightRgb Ink-Bloom Jewel palette (no near-white foreground stops).
+    let light = TuiTheme::from_preset(ThemePreset::PaperLight);
+    assert_eq!(light.motion_mode(), ThemeMotionMode::LightRgb);
+    let light_brand = motion::brand_status_spans("Working…", &light, clock, true);
+    for span in &light_brand {
+        if let Some(Color::Rgb(r, g, b)) = span.style.fg {
+            let luma = (u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114) / 1000;
+            assert!(
+                luma < 170,
+                "PaperLight brand stop should keep high contrast on paper: rgb({r},{g},{b}) luma={luma}"
+            );
+        }
+    }
+
+    // Sakura Risk is distinct crimson-coral #FF647F, separate from Focus #FF7AC8.
+    let sakura = TuiTheme::from_preset(ThemePreset::Sakura);
+    assert_eq!(
+        sakura.color(SemanticColor::Risk),
+        Some(Color::Rgb(255, 100, 127))
+    );
+    assert_ne!(
+        sakura.color(SemanticColor::Risk),
+        sakura.color(SemanticColor::Focus)
+    );
+
+    // Comment marks fall back to REVERSED | UNDERLINED when SelectionBackground is None (Terminal).
+    let mut term_state = state_with_theme(terminal.clone());
+    term_state.push_timeline_item(TimelineItem::Assistant {
+        text: "alpha beta".to_owned(),
+    });
+    term_state.push_timeline_item(TimelineItem::Assistant {
+        text: "```rust\nlet x = 1;\n```".to_owned(),
+    });
+    term_state.toggle_comment_mode();
+    let size = Size::new(60, 20);
+    let buf = draw(&mut term_state, size);
+    let start = point(&buf, "alpha");
+    assert_eq!(
+        drag(
+            &mut term_state,
+            size,
+            start,
+            Position::new(start.x + 4, start.y)
+        ),
+        ControllerEffect::None
+    );
+    term_state.insert_input_str("note");
+    assert_eq!(
+        handle_key_event(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut term_state
+        ),
+        ControllerEffect::None
+    );
+    let buf = draw(&mut term_state, size);
+    let style = find_cell_style(&buf, "alpha").expect("commented word");
+    assert!(style.add_modifier.contains(Modifier::REVERSED));
+    assert!(style.add_modifier.contains(Modifier::UNDERLINED));
+    // Markdown code block must not paint an opaque background when CodeBackground is Reset.
+    let code_style = find_cell_style(&buf, "let x = 1;").expect("code line");
+    assert_eq!(code_style.bg, Some(Color::Reset));
+}
+
+#[test]
+fn diff_backgrounds_tint_full_row_on_opaque_themes_and_stay_clear_when_transparent() {
+    let patch_item = TimelineItem::Patch {
+        changes: vec![PatchChangeView {
+            path: "crates/merry-tui/src/tui/theme.rs".to_owned(),
+            operation: PatchOperationView::Update,
+            added: 1,
+            removed: 1,
+            hunks: 1,
+            lines_before: 10,
+            lines_after: 10,
+            bytes_before: 100,
+            bytes_after: 112,
+            lines: vec![
+                PatchLineView::remove("old_line()", Some(4)),
+                PatchLineView::add("new_line()", Some(4)),
+            ],
+            omitted_lines: 0,
+        }],
+        expanded: true,
+    };
+
+    let sakura = TuiTheme::from_preset(ThemePreset::Sakura);
+    let mut opaque = state_with_theme(sakura.clone());
+    opaque.push_timeline_item(patch_item.clone());
+    let buf = render_to_buffer(&opaque, 80, 16);
+    let (del_x, del_y) = find_text_position(&buf, "old_line()").expect("removed row");
+    let (add_x, add_y) = find_text_position(&buf, "new_line()").expect("added row");
+    assert_eq!(
+        buf[(del_x, del_y)].bg,
+        sakura
+            .bg_color(SemanticColor::DiffDeleteBackground)
+            .unwrap()
+    );
+    assert_eq!(
+        buf[(75, del_y)].bg,
+        sakura
+            .bg_color(SemanticColor::DiffDeleteBackground)
+            .unwrap(),
+        "DiffDeleteBackground should span the full row width"
+    );
+    assert_eq!(
+        buf[(add_x, add_y)].bg,
+        sakura.bg_color(SemanticColor::DiffAddBackground).unwrap()
+    );
+    assert_eq!(
+        buf[(75, add_y)].bg,
+        sakura.bg_color(SemanticColor::DiffAddBackground).unwrap(),
+        "DiffAddBackground should span the full row width"
+    );
+
+    let transparent_theme = sakura.with_transparent_background(true);
+    let mut transparent = state_with_theme(transparent_theme);
+    transparent.push_timeline_item(patch_item);
+    let buf = render_to_buffer(&transparent, 80, 16);
+    let (add_x, add_y) = find_text_position(&buf, "new_line()").expect("added row");
+    assert_eq!(buf[(add_x, add_y)].bg, Color::Reset);
+}
+
+#[test]
+fn running_command_sheen_preserves_syntax_hues_and_ansi_safe_uses_modifiers() {
+    let sakura = TuiTheme::from_preset(ThemePreset::Sakura);
+    let mut state = state_with_theme(sakura);
+    let mut projector = TuiProjector::default();
+    projector.apply(
+        RuntimeEvent::ToolCallStarted {
+            call: pending_call_with_args(
+                "sheen-cmd",
+                "run_process",
+                json!({"command": "cargo test --locked $HOME", "cwd": "."}),
+            ),
+            source: source(),
+        },
+        &mut state,
+    );
+    let buf = render_to_buffer(&state, 100, 16);
+    let cmd_fg = find_cell_style(&buf, "cargo").and_then(|s| s.fg);
+    let flag_fg = find_cell_style(&buf, "--locked").and_then(|s| s.fg);
+    let var_fg = find_cell_style(&buf, "$HOME").and_then(|s| s.fg);
+    assert!(cmd_fg.is_some() && flag_fg.is_some() && var_fg.is_some());
+    assert_ne!(
+        cmd_fg, var_fg,
+        "sheen blend must preserve distinct command_style syntax hues"
+    );
+
+    let mut term_state = state_with_theme(TuiTheme::from_preset(ThemePreset::Terminal));
+    let mut projector = TuiProjector::default();
+    projector.apply(
+        RuntimeEvent::ToolCallStarted {
+            call: pending_call_with_args(
+                "sheen-ansi",
+                "run_process",
+                json!({"command": "cargo test --locked", "cwd": "."}),
+            ),
+            source: source(),
+        },
+        &mut term_state,
+    );
+    let buf = render_to_buffer(&term_state, 100, 16);
+    let ansi_fg = find_cell_style(&buf, "cargo").and_then(|s| s.fg);
+    assert!(
+        !matches!(ansi_fg, Some(Color::Rgb(..))),
+        "AnsiSafe running command must never emit RGB: {ansi_fg:?}"
+    );
+}
+
+#[test]
+fn user_rail_uses_uniform_four_cols_strips_prefix_on_copy_and_sticky_never_duplicates_last_line() {
+    for theme in [
+        TuiTheme::from_preset(ThemePreset::Sakura),
+        TuiTheme::from_preset(ThemePreset::Sakura).with_transparent_background(true),
+        TuiTheme::from_preset(ThemePreset::Terminal),
+    ] {
+        let mut state = state_with_theme(theme);
+        state.push_timeline_item(TimelineItem::User {
+            text: "line-1\nline-2\nline-3\nline-4\nline-5\nline-6".to_owned(),
+        });
+        state.push_timeline_item(TimelineItem::Assistant {
+            text: (0..40)
+                .map(|i| format!("reply-{i:02}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        });
+
+        let size = Size::new(60, 18);
+        let text = render_to_text(&state, size.width, size.height);
+        assert!(text.contains("┃ ❯ line-1"), "{text}");
+        assert!(text.contains("┃   line-2"), "{text}");
+        // Clipped sticky header must NOT duplicate the last body line (`line-6`).
+        assert!(
+            !text.contains("line-6"),
+            "sticky truncation must drop trailing lines cleanly instead of duplicating last line:\n{text}"
+        );
+
+        // Scroll to top and drag-copy the first two user lines; 4-col `┃ ❯ ` / `┃   ` must strip cleanly.
+        state.scroll_timeline_up_by(usize::MAX);
+        let buf = draw(&mut state, size);
+        let start = point(&buf, "line-1");
+        let end_pos = point(&buf, "line-2");
+        let copied = drag(
+            &mut state,
+            size,
+            Position::new(start.x.saturating_sub(4), start.y),
+            Position::new(end_pos.x + 5, end_pos.y),
+        );
+        assert_eq!(
+            copied,
+            ControllerEffect::CopyText("line-1\nline-2".to_owned())
+        );
+    }
+}
+
+#[test]
+fn inline_command_fold_handles_zero_x_ignores_outer_padding_and_supports_safe_mouse_up_collapse() {
+    let mut state = state_with_theme(TuiTheme::default());
+    project_finished_command(
+        &mut state,
+        "fold-cmd",
+        "echo https://example.com/docs",
+        ".",
+        "out-line-1\nout-line-2\n",
+    );
+    state.push_timeline_item(TimelineItem::Assistant {
+        text: (0..30)
+            .map(|i| format!("filler-{i:02}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    });
+    state.scroll_timeline_up_by(usize::MAX);
+
+    // 1. Verify inline chevron paints even when content.x == 0 (direct render_timeline_pane).
+    let backend = ratatui::backend::TestBackend::new(30, 8);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    terminal
+        .draw(|frame| {
+            let area = Rect::new(0, 0, 30, 5);
+            render_timeline_pane(frame, &state, area, false);
+        })
+        .unwrap();
+    let direct_buf = terminal.backend().buffer().clone();
+    let (verb_x, verb_y) = find_text_position(&direct_buf, "Run").expect("direct Run row");
+    assert_eq!(direct_buf[(verb_x - 2, verb_y)].symbol(), "▸");
+
+    // 2. On standard 80x20 cockpit (content.x == 2):
+    //    - outer padding at content.x - 1 (col 1) is NOT a fold hit target.
+    //    - inline chevron at content.x..content.x+2 toggles immediately on MouseDown.
+    let size = Size::new(80, 20);
+    let buf = draw(&mut state, size);
+    let (chev_x, chev_y) = find_text_position(&buf, "▸").expect("inline chevron");
+    assert_eq!(chev_x, 2, "width 80 has content.x == 2");
+    assert_eq!(
+        handle_mouse_input(
+            MouseInput::Down(Position::new(chev_x - 1, chev_y)),
+            size,
+            &mut state
+        ),
+        ControllerEffect::None
+    );
+    handle_mouse_input(
+        MouseInput::Up(Position::new(chev_x - 1, chev_y)),
+        size,
+        &mut state,
+    );
+    assert!(
+        !render_to_text(&state, size.width, size.height).contains("out-line-1"),
+        "clicking outer padding content.x - 1 must not toggle fold"
+    );
+
+    // Clicking inline chevron opens immediately on MouseDown.
+    assert_eq!(
+        handle_mouse_input(
+            MouseInput::Down(Position::new(chev_x, chev_y)),
+            size,
+            &mut state
+        ),
+        ControllerEffect::None
+    );
+    assert!(
+        render_to_text(&state, size.width, size.height).contains("out-line-1"),
+        "MouseDown on inline chevron must open command immediately"
+    );
+
+    // 3. Expanded title body: clicking a hyperlink opens the URL instead of collapsing.
+    let open_buf = draw(&mut state, size);
+    let url_pos = point(&open_buf, "https://example.com/docs");
+    assert_eq!(
+        click(&mut state, size, url_pos),
+        ControllerEffect::OpenUrl("https://example.com/docs".to_owned())
+    );
+    assert!(
+        render_to_text(&state, size.width, size.height).contains("out-line-1"),
+        "link click on expanded title must not collapse command"
+    );
+
+    // 4. Expanded title body: drag-selecting copies text (stripping 2-col prefix) without collapsing.
+    let open_buf = draw(&mut state, size);
+    let run_pos = point(&open_buf, "Run");
+    let echo_pos = point(&open_buf, "echo");
+    let copied = drag(
+        &mut state,
+        size,
+        Position::new(chev_x + 2, run_pos.y),
+        Position::new(echo_pos.x + 3, run_pos.y),
+    );
+    assert_eq!(
+        copied,
+        ControllerEffect::CopyText("Run     echo".to_owned())
+    );
+    assert!(
+        render_to_text(&state, size.width, size.height).contains("out-line-1"),
+        "drag-copy on expanded title must not collapse command"
+    );
+
+    // 5. Expanded title body: scrolling mid-press prevents MouseUp mis-toggle.
+    let open_buf = draw(&mut state, size);
+    let title_pos = point(&open_buf, "echo");
+    handle_mouse_input(MouseInput::Down(title_pos), size, &mut state);
+    state.scroll_timeline_down_by(2);
+    handle_mouse_input(MouseInput::Up(title_pos), size, &mut state);
+    state.scroll_timeline_up_by(2);
+    assert!(
+        render_to_text(&state, size.width, size.height).contains("out-line-1"),
+        "mid-press scroll before MouseUp must not collapse command"
+    );
+
+    // 6. Expanded title body: zero-drag click on non-link text clears 1x1 selection and collapses.
+    let open_buf = draw(&mut state, size);
+    let title_pos = point(&open_buf, "echo");
+    assert_eq!(click(&mut state, size, title_pos), ControllerEffect::None);
+    assert!(state.text_selection().is_none());
+    assert!(
+        !render_to_text(&state, size.width, size.height).contains("out-line-1"),
+        "zero-drag MouseUp on expanded command title must collapse it"
+    );
+}
+
+#[test]
+fn editorial_tool_rows_left_truncate_narrow_paths_and_strip_prefix_per_row_on_copy() {
+    let mut state = state_with_theme(TuiTheme::default());
+    let mut projector = TuiProjector::default();
+    projector.apply(
+        RuntimeEvent::ToolCallStarted {
+            call: pending_call_with_args(
+                "read-long",
+                "read_file",
+                json!({"path": "crates/merry-tui/src/tui/render.rs"}),
+            ),
+            source: source(),
+        },
+        &mut state,
+    );
+    projector.apply(
+        RuntimeEvent::ToolCallFinished {
+            result: ToolCallResult::succeeded(ToolCallId::new("read-long").unwrap()),
+            output: Some(ToolOutput::Json {
+                json: json!({
+                    "ok": true,
+                    "tool": "read_file",
+                    "path": "crates/merry-tui/src/tui/render.rs",
+                    "start_line": 1,
+                    "end_line": 120,
+                    "lines": 120,
+                    "content": "fn render() {}\nfn helper() {}",
+                    "truncated": false,
+                })
+                .to_string(),
+            }),
+            source: source(),
+        },
+        &mut state,
+    );
+    // Generic custom tool completion must drop debug `-> succeeded`.
+    projector.apply(
+        RuntimeEvent::ToolCallStarted {
+            call: pending_call_with_args("custom-1", "custom_tool", json!({"target": "docs"})),
+            source: source(),
+        },
+        &mut state,
+    );
+    projector.apply(
+        RuntimeEvent::ToolCallFinished {
+            result: ToolCallResult::succeeded(ToolCallId::new("custom-1").unwrap()),
+            output: Some(ToolOutput::Text {
+                text: "body-row".to_owned(),
+            }),
+            source: source(),
+        },
+        &mut state,
+    );
+
+    let narrow = render_to_text(&state, 46, 16);
+    assert!(
+        narrow.contains("…/tui/render.rs"),
+        "narrow Read row should left-truncate path: \n{narrow}"
+    );
+    assert!(narrow.contains("L1–120 · 120 lines"), "{narrow}");
+    assert!(!narrow.contains("-> succeeded"), "{narrow}");
+
+    // Expand Read row and drag-copy title + body; both rows strip their 2-col indent cleanly.
+    state.toggle_command_expanded(0);
+    let size = Size::new(80, 18);
+    let buf = draw(&mut state, size);
+    let title_pos = point(&buf, "Read");
+    let body_pos = point(&buf, "fn render() {}");
+    let copied = drag(
+        &mut state,
+        size,
+        Position::new(title_pos.x, title_pos.y),
+        Position::new(body_pos.x + 13, body_pos.y),
+    );
+    let ControllerEffect::CopyText(text) = copied else {
+        panic!("expected copied text, got {copied:?}");
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(lines.len() >= 2, "expected title + body lines: {text:?}");
+    assert!(
+        lines[0].starts_with("Read"),
+        "title row should strip 2-col fold prefix: {:?}",
+        lines[0]
+    );
+    assert_eq!(
+        lines[1], "fn render() {}",
+        "expanded body row should strip 2-col indent: {:?}",
+        lines[1]
+    );
+
+    // Non-foldable tool row also strips 2-col prefix on copy.
+    state.push_timeline_item(TimelineItem::Muted {
+        title: "Tool".to_owned(),
+        detail: "ping".to_owned(),
+    });
+    let buf = draw(&mut state, size);
+    let tool_pos = point(&buf, "ping");
+    let copied = drag(
+        &mut state,
+        size,
+        Position::new(2, tool_pos.y),
+        Position::new(tool_pos.x + 3, tool_pos.y),
+    );
+    assert_eq!(
+        copied,
+        ControllerEffect::CopyText("Tool    ping".to_owned())
+    );
+}
+
+#[test]
+fn virtual_terminal_session_reports_is_virtual() {
+    let sink = VirtualOutputSink::from_callback(|_bytes: Vec<u8>| {});
+    let (session, _handle) =
+        TerminalSession::enter_virtual(VirtualTerminalConfig::new(80, 24), sink)
+            .expect("virtual terminal should enter");
+    assert!(session.is_virtual());
+}

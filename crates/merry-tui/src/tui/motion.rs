@@ -6,7 +6,12 @@
 //! All animations derive from a single injectable [`MotionClock`] so frame
 //! rendering stays deterministic under unit tests and honors `[tui] animations`.
 
-use crate::tui::theme::{SemanticColor, TuiTheme, blend_color};
+use crate::tui::theme::{
+    DARK_MERRY_IDLE_STOPS, DARK_MERRY_PRISM_STOPS, DARK_RUNNING_FLOW_STOPS,
+    DARK_SHIMMER_DIM_TARGET, DARK_SHIMMER_HIGHLIGHT, LIGHT_MERRY_IDLE_STOPS,
+    LIGHT_MERRY_PRISM_STOPS, LIGHT_RUNNING_FLOW_STOPS, LIGHT_SHIMMER_DIM_TARGET,
+    LIGHT_SHIMMER_HIGHLIGHT, SemanticColor, ThemeMotionMode, TuiTheme, blend_color,
+};
 use ratatui::{
     style::{Color, Modifier, Style},
     text::{Line, Span},
@@ -19,49 +24,19 @@ use std::{
 /// Active-run refresh period (~30 fps) paired with DECSET 2026 sync updates.
 pub(crate) const ACTIVE_MOTION_INTERVAL: Duration = Duration::from_millis(33);
 
-/// Luminous pure-white spotlight crest shared by horizontal shimmer waves.
-pub(crate) const SHIMMER_HIGHLIGHT: Color = Color::Rgb(255, 255, 255);
-
-/// Gentle pastel lavender ↔ soft Merry rose-pink ↔ warm pearl-white ribbon for
-/// active `Running` commands — calm enough to watch during long builds without
-/// visual fatigue.
-pub(crate) const RUNNING_FLOW_STOPS: &[Color] = &[
-    Color::Rgb(180, 158, 232), // soft pastel lavender (#B49EE8)
-    Color::Rgb(208, 152, 226), // dusty lilac-rose (#D098E2)
-    Color::Rgb(238, 146, 198), // soft Merry rose-pink (#EE92C6)
-    Color::Rgb(242, 234, 246), // gentle pearl-white sheen (#F2EAF6)
-    Color::Rgb(238, 146, 198), // soft Merry rose-pink (#EE92C6)
-    Color::Rgb(196, 156, 230), // calm lavender return (#C49CE6)
-];
-
 /// Relaxed horizontal drift speed and wide silk wavelength for `Running` commands.
 pub(crate) const RUNNING_FLOW_CHARS_PER_SEC: f32 = 22.0;
 pub(crate) const RUNNING_FLOW_WAVELENGTH: f32 = 48.0;
-
-/// Signature Merry brand prism: Blue → Purple → Pink → White → Pink → Purple.
-pub(crate) const MERRY_PRISM_STOPS: &[Color] = &[
-    Color::Rgb(96, 180, 255),  // sky blue (#60B4FF)
-    Color::Rgb(156, 114, 255), // violet-purple (#9C72FF)
-    Color::Rgb(255, 118, 206), // Merry pink (#FF76CE)
-    Color::Rgb(255, 255, 255), // pure white crest (#FFFFFF)
-    Color::Rgb(255, 118, 206), // Merry pink (#FF76CE)
-    Color::Rgb(156, 114, 255), // violet-purple (#9C72FF)
-];
-
-/// Static left-to-right Blue → Purple → Pink → White stops for idle `Merry`.
-const MERRY_IDLE_STOPS: &[Color] = &[
-    Color::Rgb(96, 180, 255),
-    Color::Rgb(156, 114, 255),
-    Color::Rgb(255, 118, 206),
-    Color::Rgb(255, 255, 255),
-];
 
 /// Horizontal shimmer velocity (chars/sec) for `Merry Working…` and `Thinking…`.
 const SHIMMER_CHARS_PER_SEC: f32 = 46.0;
 const SHIMMER_BAND_WIDTH: f32 = 6.5;
 const SHIMMER_REST_CHARS: f32 = 4.0;
-const SHIMMER_DIM_TARGET: Color = Color::Rgb(110, 106, 122);
 const BRAND_FLOW_WAVELENGTH: f32 = 24.0;
+
+/// Running command sheen blend bounds over `command_style` syntax colors.
+const SHEEN_TROUGH_ALPHA: f32 = 0.15;
+const SHEEN_CREST_DELTA: f32 = 0.35;
 
 /// Downward vertical pulse speed (rows/sec) for multi-row live Thinking rails.
 /// Fast enough (~12.5 rows/sec) that 30fps luminance interpolation feels fluid
@@ -111,11 +86,11 @@ pub(crate) fn spinner_glyph(elapsed: Duration) -> &'static str {
 }
 
 /// Applies a crisp horizontal flowing spotlight across plain text at the shared
-/// constant character velocity.
+/// constant character velocity, honoring the active theme's [`ThemeMotionMode`].
 pub(crate) fn shimmer_text(
     text: &str,
     base_style: Style,
-    highlight: Color,
+    mode: ThemeMotionMode,
     clock: MotionClock,
     enabled: bool,
 ) -> Vec<Span<'static>> {
@@ -124,18 +99,18 @@ pub(crate) fn shimmer_text(
     }
     shimmer_styled_spans(
         vec![Span::styled(text.to_owned(), base_style)],
-        highlight,
+        mode,
         clock,
         enabled,
     )
 }
 
 /// Sweeps a smooth horizontal spotlight across pre-styled spans at a constant
-/// character velocity (`SHIMMER_CHARS_PER_SEC`), preserving each span's syntax
-/// hue while lifting the traveling crest into luminous white.
+/// character velocity (`SHIMMER_CHARS_PER_SEC`). Under [`ThemeMotionMode::AnsiSafe`],
+/// modulates `BOLD`/`DIM` without ever calling `blend_color`.
 pub(crate) fn shimmer_styled_spans(
     spans: Vec<Span<'static>>,
-    highlight: Color,
+    mode: ThemeMotionMode,
     clock: MotionClock,
     enabled: bool,
 ) -> Vec<Span<'static>> {
@@ -156,22 +131,33 @@ pub(crate) fn shimmer_styled_spans(
 
     let mut out = Vec::with_capacity(total_chars.min(128));
     let mut char_index: usize = 0;
+    let (highlight, dim_target) = match mode {
+        ThemeMotionMode::LightRgb => (LIGHT_SHIMMER_HIGHLIGHT, LIGHT_SHIMMER_DIM_TARGET),
+        ThemeMotionMode::DarkRgb | ThemeMotionMode::AnsiSafe => {
+            (DARK_SHIMMER_HIGHLIGHT, DARK_SHIMMER_DIM_TARGET)
+        }
+    };
 
     for span in spans {
-        let base_fg = span.style.fg.unwrap_or(Color::White);
-        let resting_fg = blend_color(base_fg, SHIMMER_DIM_TARGET, 0.24);
+        let resting_fg = (mode != ThemeMotionMode::AnsiSafe)
+            .then(|| blend_color(span.style.fg.unwrap_or(highlight), dim_target, 0.24));
         for ch in span.content.chars() {
             let intensity = shimmer_intensity(char_index as f32, center);
-            let style = if intensity > 0.04 {
-                let mut lifted =
-                    span.style
-                        .fg(blend_color(resting_fg, highlight, intensity * 0.92));
-                if intensity > 0.45 {
-                    lifted = lifted.add_modifier(Modifier::BOLD);
+            let style = match resting_fg {
+                None if intensity > 0.45 => span.style.add_modifier(Modifier::BOLD),
+                None if intensity <= 0.04 => span.style.add_modifier(Modifier::DIM),
+                None => span.style,
+                Some(rest) if intensity > 0.04 => {
+                    let lifted = span
+                        .style
+                        .fg(blend_color(rest, highlight, intensity * 0.92));
+                    if intensity > 0.45 {
+                        lifted.add_modifier(Modifier::BOLD)
+                    } else {
+                        lifted
+                    }
                 }
-                lifted
-            } else {
-                span.style.fg(resting_fg)
+                Some(rest) => span.style.fg(rest),
             };
             out.push(Span::styled(ch.to_string(), style));
             char_index += 1;
@@ -181,35 +167,39 @@ pub(crate) fn shimmer_styled_spans(
     merge_adjacent_spans(out)
 }
 
-/// Flows a repeating multi-stop color gradient smoothly left-to-right across
-/// wrapped lines at `chars_per_sec`, maintaining continuous phase across line
-/// breaks so long commands never stall or speed up abruptly.
-pub(crate) fn flow_gradient_lines(
+/// Flows a luminous running-command sheen across wrapped lines, preserving each
+/// token's `command_style` hue (`alpha` ~0.15 in trough, ~0.50 at crest) on RGB
+/// themes and using `BOLD`/`DIM` waves on [`ThemeMotionMode::AnsiSafe`].
+pub(crate) fn flow_running_lines(
     lines: Vec<Line<'static>>,
-    stops: &[Color],
-    wavelength: f32,
-    chars_per_sec: f32,
-    dim_muted: Option<Color>,
+    theme: &TuiTheme,
     clock: MotionClock,
     enabled: bool,
 ) -> Vec<Line<'static>> {
-    if !enabled || stops.is_empty() {
+    if !enabled {
         return lines;
     }
     let mut offset = 0usize;
+    let dim_muted = theme.color(SemanticColor::Muted);
+    let fallback_fg = theme
+        .color(SemanticColor::Assistant)
+        .unwrap_or(Color::Reset);
     lines
         .into_iter()
         .map(|line| {
             let line_chars: usize = line.spans.iter().map(|s| s.content.chars().count()).sum();
-            let spans = flow_gradient_spans(
+            let spans = flow_wave_spans(
                 line.spans,
-                stops,
-                wavelength,
-                chars_per_sec,
-                offset,
-                dim_muted,
+                WaveSpec {
+                    mode: theme.motion_mode(),
+                    stops: running_flow_stops(theme.motion_mode()),
+                    wavelength: RUNNING_FLOW_WAVELENGTH,
+                    chars_per_sec: RUNNING_FLOW_CHARS_PER_SEC,
+                    start_col: offset,
+                    dim_muted,
+                    sheen_fallback_fg: Some(fallback_fg),
+                },
                 clock,
-                true,
             );
             offset = offset.saturating_add(line_chars);
             Line::from(spans)
@@ -217,44 +207,93 @@ pub(crate) fn flow_gradient_lines(
         .collect()
 }
 
-/// Applies a continuous repeating multi-stop horizontal wave to a slice of
-/// spans starting at character offset `start_col`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn flow_gradient_spans(
+/// Flows a running-activity ribbon across a single row of spans (subagent cards,
+/// task dock rows), honoring the active theme's [`ThemeMotionMode`].
+pub(crate) fn flow_running_spans(
     spans: Vec<Span<'static>>,
-    stops: &[Color],
-    wavelength: f32,
-    chars_per_sec: f32,
-    start_col: usize,
+    theme: &TuiTheme,
     dim_muted: Option<Color>,
     clock: MotionClock,
     enabled: bool,
 ) -> Vec<Span<'static>> {
-    if !enabled || stops.is_empty() {
+    if !enabled {
         return spans;
     }
-    let wave = wavelength.max(1.0);
-    let speed = chars_per_sec.max(1.0);
+    flow_wave_spans(
+        spans,
+        WaveSpec {
+            mode: theme.motion_mode(),
+            stops: running_flow_stops(theme.motion_mode()),
+            wavelength: RUNNING_FLOW_WAVELENGTH,
+            chars_per_sec: RUNNING_FLOW_CHARS_PER_SEC,
+            start_col: 0,
+            dim_muted,
+            sheen_fallback_fg: None,
+        },
+        clock,
+    )
+}
+
+struct WaveSpec {
+    mode: ThemeMotionMode,
+    stops: &'static [Color],
+    wavelength: f32,
+    chars_per_sec: f32,
+    start_col: usize,
+    dim_muted: Option<Color>,
+    sheen_fallback_fg: Option<Color>,
+}
+
+fn running_flow_stops(mode: ThemeMotionMode) -> &'static [Color] {
+    match mode {
+        ThemeMotionMode::LightRgb => LIGHT_RUNNING_FLOW_STOPS,
+        ThemeMotionMode::DarkRgb | ThemeMotionMode::AnsiSafe => DARK_RUNNING_FLOW_STOPS,
+    }
+}
+
+fn flow_wave_spans(
+    spans: Vec<Span<'static>>,
+    spec: WaveSpec,
+    clock: MotionClock,
+) -> Vec<Span<'static>> {
+    let wave = spec.wavelength.max(1.0);
+    let speed = spec.chars_per_sec.max(1.0);
     let period_ms = ((wave / speed) * 1_000.0).round().max(1.0) as u64;
     let shift = clock.phase(period_ms);
 
+    if spec.mode != ThemeMotionMode::AnsiSafe && spec.stops.is_empty() {
+        return spans;
+    }
+
     let total_chars: usize = spans.iter().map(|s| s.content.chars().count()).sum();
     let mut out = Vec::with_capacity(total_chars.min(128));
-    let mut col = start_col;
+    let mut col = spec.start_col;
 
     for span in spans {
-        let is_muted = dim_muted.is_some() && span.style.fg == dim_muted;
+        let is_muted = spec.dim_muted.is_some() && span.style.fg == spec.dim_muted;
         for ch in span.content.chars() {
-            let phase = (col as f32 / wave) - shift;
-            let wave_color = sample_cyclic_gradient(stops, phase);
-            let fg = if let Some(muted) = dim_muted.filter(|_| is_muted) {
-                blend_color(muted, wave_color, 0.25)
-            } else {
-                wave_color
-            };
+            let phase = ((col as f32 / wave) - shift).rem_euclid(1.0);
+            let crest = 0.5 - 0.5 * (phase * std::f32::consts::TAU).cos();
             let style = if ch.is_whitespace() {
                 span.style
+            } else if spec.mode == ThemeMotionMode::AnsiSafe {
+                if crest >= 0.65 {
+                    span.style.add_modifier(Modifier::BOLD)
+                } else if crest <= 0.20 {
+                    span.style.add_modifier(Modifier::DIM)
+                } else {
+                    span.style
+                }
             } else {
+                let wave_color = sample_cyclic_gradient(spec.stops, phase);
+                let fg = if let Some(muted) = spec.dim_muted.filter(|_| is_muted) {
+                    blend_color(muted, wave_color, 0.25)
+                } else if let Some(fallback_fg) = spec.sheen_fallback_fg {
+                    let alpha = SHEEN_TROUGH_ALPHA + SHEEN_CREST_DELTA * crest;
+                    blend_color(span.style.fg.unwrap_or(fallback_fg), wave_color, alpha)
+                } else {
+                    wave_color
+                };
                 span.style.fg(fg)
             };
             out.push(Span::styled(ch.to_string(), style));
@@ -268,15 +307,13 @@ pub(crate) fn flow_gradient_spans(
 /// Computes the glyph and color for one cell of a downward-flowing vertical
 /// Thinking rail.
 ///
-/// Keeps a uniform thin hairline (`│`) across every row and animates purely
-/// through color luminance (`base` → `ToolKeyword` sky-blue → `Focus` pink →
-/// luminous white crest).
+/// Keeps a uniform thin hairline (`│`) across every row and animates through
+/// color luminance on RGB themes or `BOLD`/`DIM` waves on [`ThemeMotionMode::AnsiSafe`].
 pub(crate) fn flow_rail_cell(
     row: u16,
     total_rows: u16,
-    base: Color,
-    accent: Color,
-    trail: Color,
+    (base, accent, trail): (Color, Color, Color),
+    mode: ThemeMotionMode,
     clock: MotionClock,
     enabled: bool,
 ) -> (&'static str, Style) {
@@ -308,9 +345,25 @@ pub(crate) fn flow_rail_cell(
         0.0
     };
 
+    if mode == ThemeMotionMode::AnsiSafe {
+        let style = if intensity >= 0.72 {
+            Style::default().fg(accent).add_modifier(Modifier::BOLD)
+        } else if intensity >= 0.25 {
+            Style::default().fg(trail)
+        } else {
+            Style::default().fg(base).add_modifier(Modifier::DIM)
+        };
+        return ("│", style);
+    }
+
+    let highlight = match mode {
+        ThemeMotionMode::LightRgb => LIGHT_SHIMMER_HIGHLIGHT,
+        ThemeMotionMode::DarkRgb | ThemeMotionMode::AnsiSafe => DARK_SHIMMER_HIGHLIGHT,
+    };
+
     let color = if intensity >= 0.72 {
         let t = (intensity - 0.72) / 0.28;
-        blend_color(accent, SHIMMER_HIGHLIGHT, 0.35 + t * 0.65)
+        blend_color(accent, highlight, 0.35 + t * 0.65)
     } else if intensity >= 0.25 {
         let t = (intensity - 0.25) / 0.47;
         blend_color(trail, accent, t)
@@ -323,23 +376,17 @@ pub(crate) fn flow_rail_cell(
     ("│", Style::default().fg(color))
 }
 
-/// Renders Merry's idle brand mark (`Merry  `) with its signature left-to-right
-/// Blue → Purple → Pink → White prism gradient.
+/// Renders Merry's idle brand mark (`Merry  `) with its theme-calibrated prism
+/// gradient (or bold ANSI accent under [`ThemeMotionMode::AnsiSafe`]).
 pub(crate) fn brand_idle_spans(theme: &TuiTheme) -> Vec<Span<'static>> {
-    let bg = theme.bg_color(SemanticColor::StatusBackground);
-    let with_bg = |style: Style| bg.map_or(style, |color| style.bg(color));
-    let mut spans = static_gradient_text(
-        "Merry",
-        MERRY_IDLE_STOPS,
-        with_bg(Style::default().add_modifier(Modifier::BOLD)),
-    );
-    spans.push(Span::styled("  ", with_bg(Style::default())));
+    let mut spans = static_brand_word(theme);
+    spans.push(Span::styled("  ", status_bg_style(theme)));
     spans
 }
 
 /// Renders the unified active brand + phase phrase (`Merry Working…`,
-/// `Merry Thinking…`, `Merry Responding…`) with a continuous Blue → Purple →
-/// Pink → White prism wave gliding left-to-right at the shared horizontal speed.
+/// `Merry Thinking…`, `Merry Responding…`) with a continuous theme-calibrated
+/// prism wave (or `BOLD`/`DIM` pulse under [`ThemeMotionMode::AnsiSafe`]).
 pub(crate) fn brand_status_spans(
     phase: &str,
     theme: &TuiTheme,
@@ -349,43 +396,75 @@ pub(crate) fn brand_status_spans(
     let focus = theme
         .color(SemanticColor::Focus)
         .unwrap_or(Color::LightMagenta);
-    let bg = theme.bg_color(SemanticColor::StatusBackground);
-    let with_bg = |style: Style| bg.map_or(style, |color| style.bg(color));
+    let bg = status_bg_style(theme);
 
     if !enabled {
-        let mut spans = static_gradient_text(
-            "Merry",
-            MERRY_IDLE_STOPS,
-            with_bg(Style::default().add_modifier(Modifier::BOLD)),
-        );
-        spans.push(Span::styled(" ", with_bg(Style::default())));
+        let mut spans = static_brand_word(theme);
+        spans.push(Span::styled(" ", bg));
         spans.push(Span::styled(
             phase.to_owned(),
-            with_bg(Style::default().fg(focus).add_modifier(Modifier::BOLD)),
+            bg.fg(focus).add_modifier(Modifier::BOLD),
         ));
         return spans;
     }
 
-    let spans = vec![
-        Span::styled(
-            "Merry ".to_owned(),
-            with_bg(Style::default().add_modifier(Modifier::BOLD)),
-        ),
-        Span::styled(
-            phase.to_owned(),
-            with_bg(Style::default().add_modifier(Modifier::BOLD)),
-        ),
-    ];
-    flow_gradient_spans(
-        spans,
-        MERRY_PRISM_STOPS,
-        BRAND_FLOW_WAVELENGTH,
-        SHIMMER_CHARS_PER_SEC,
-        0,
-        None,
+    let base_style = if theme.motion_mode() == ThemeMotionMode::AnsiSafe {
+        bg.fg(focus)
+    } else {
+        bg.add_modifier(Modifier::BOLD)
+    };
+    let stops = match theme.motion_mode() {
+        ThemeMotionMode::LightRgb => LIGHT_MERRY_PRISM_STOPS,
+        ThemeMotionMode::DarkRgb | ThemeMotionMode::AnsiSafe => DARK_MERRY_PRISM_STOPS,
+    };
+    flow_wave_spans(
+        vec![
+            Span::styled("Merry ".to_owned(), base_style),
+            Span::styled(phase.to_owned(), base_style),
+        ],
+        WaveSpec {
+            mode: theme.motion_mode(),
+            stops,
+            wavelength: BRAND_FLOW_WAVELENGTH,
+            chars_per_sec: SHIMMER_CHARS_PER_SEC,
+            start_col: 0,
+            dim_muted: None,
+            sheen_fallback_fg: None,
+        },
         clock,
-        true,
     )
+}
+
+fn status_bg_style(theme: &TuiTheme) -> Style {
+    theme
+        .bg_color(SemanticColor::StatusBackground)
+        .map_or_else(Style::default, |color| Style::default().bg(color))
+}
+
+fn static_brand_word(theme: &TuiTheme) -> Vec<Span<'static>> {
+    let bg = status_bg_style(theme);
+    match theme.motion_mode() {
+        ThemeMotionMode::AnsiSafe => {
+            let accent = theme
+                .color(SemanticColor::Status)
+                .or_else(|| theme.color(SemanticColor::Focus))
+                .unwrap_or(Color::LightMagenta);
+            vec![Span::styled(
+                "Merry",
+                bg.fg(accent).add_modifier(Modifier::BOLD),
+            )]
+        }
+        ThemeMotionMode::LightRgb => static_gradient_text(
+            "Merry",
+            LIGHT_MERRY_IDLE_STOPS,
+            bg.add_modifier(Modifier::BOLD),
+        ),
+        ThemeMotionMode::DarkRgb => static_gradient_text(
+            "Merry",
+            DARK_MERRY_IDLE_STOPS,
+            bg.add_modifier(Modifier::BOLD),
+        ),
+    }
 }
 
 fn static_gradient_text(text: &str, stops: &[Color], base_style: Style) -> Vec<Span<'static>> {
@@ -471,14 +550,14 @@ mod tests {
         let a = shimmer_text(
             "cargo test --workspace",
             base,
-            SHIMMER_HIGHLIGHT,
+            ThemeMotionMode::DarkRgb,
             MotionClock::from_millis(120),
             true,
         );
         let b = shimmer_text(
             "cargo test --workspace",
             base,
-            SHIMMER_HIGHLIGHT,
+            ThemeMotionMode::DarkRgb,
             MotionClock::from_millis(450),
             true,
         );
@@ -498,7 +577,7 @@ mod tests {
                 shimmer_text(
                     "Running sleep 60",
                     Style::default().fg(Color::LightCyan),
-                    SHIMMER_HIGHLIGHT,
+                    ThemeMotionMode::DarkRgb,
                     MotionClock::from_millis(epoch_ms + step * 120),
                     true,
                 )
@@ -516,9 +595,8 @@ mod tests {
                 flow_rail_cell(
                     1,
                     4,
-                    Color::DarkGray,
-                    Color::LightMagenta,
-                    Color::LightCyan,
+                    (Color::DarkGray, Color::LightMagenta, Color::LightCyan),
+                    ThemeMotionMode::DarkRgb,
                     MotionClock::from_millis(epoch_ms + step * 120),
                     true,
                 )
@@ -555,7 +633,7 @@ mod tests {
         let spans = shimmer_text(
             "Thinking…",
             base,
-            SHIMMER_HIGHLIGHT,
+            ThemeMotionMode::DarkRgb,
             MotionClock::from_millis(400),
             false,
         );
@@ -571,13 +649,13 @@ mod tests {
         assert_eq!(idle_text, "Merry  ");
         assert_eq!(
             idle.first().and_then(|s| s.style.fg),
-            Some(MERRY_IDLE_STOPS[0])
+            Some(DARK_MERRY_IDLE_STOPS[0])
         );
         assert_eq!(
             idle.iter()
                 .find(|s| s.content.as_ref() == "y")
                 .and_then(|s| s.style.fg),
-            Some(*MERRY_IDLE_STOPS.last().unwrap())
+            Some(*DARK_MERRY_IDLE_STOPS.last().unwrap())
         );
 
         let active_a = brand_status_spans("Working…", &theme, MotionClock::from_millis(120), true);
@@ -589,35 +667,29 @@ mod tests {
 
     #[test]
     fn running_gradient_flow_advances_across_wrapped_lines() {
+        let theme = TuiTheme::default();
         let lines = vec![
             Line::from(vec![
                 Span::styled("⠋ Running ", Style::default().add_modifier(Modifier::BOLD)),
-                Span::raw("echo long-command-part-one"),
+                Span::styled(
+                    "echo",
+                    Style::default()
+                        .fg(Color::Rgb(216, 180, 255))
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(" long-command-part-one"),
             ]),
             Line::from(vec![
                 Span::raw("          "),
                 Span::raw("part-two"),
-                Span::styled("  12.0s", Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    "  12.0s",
+                    Style::default().fg(theme.color(SemanticColor::Muted).unwrap()),
+                ),
             ]),
         ];
-        let a = flow_gradient_lines(
-            lines.clone(),
-            RUNNING_FLOW_STOPS,
-            RUNNING_FLOW_WAVELENGTH,
-            RUNNING_FLOW_CHARS_PER_SEC,
-            Some(Color::DarkGray),
-            MotionClock::from_millis(100),
-            true,
-        );
-        let b = flow_gradient_lines(
-            lines,
-            RUNNING_FLOW_STOPS,
-            RUNNING_FLOW_WAVELENGTH,
-            RUNNING_FLOW_CHARS_PER_SEC,
-            Some(Color::DarkGray),
-            MotionClock::from_millis(260),
-            true,
-        );
+        let a = flow_running_lines(lines.clone(), &theme, MotionClock::from_millis(100), true);
+        let b = flow_running_lines(lines, &theme, MotionClock::from_millis(260), true);
         assert_ne!(a, b);
         let text_a: String = a
             .iter()

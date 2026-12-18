@@ -57,7 +57,7 @@ fn projector_keeps_successful_non_patch_tool_compact_and_expands_patch_tool() {
 
     assert_eq!(state.timeline().len(), 2);
     let collapsed = render_to_text(&state, 120, 24);
-    assert!(collapsed.contains("Read read_file"));
+    assert!(collapsed.contains("Read    read_file"), "{collapsed}");
     assert!(collapsed.contains('▸'), "{collapsed}");
     assert!(!collapsed.contains("file contents"), "{collapsed}");
     state.toggle_command_expanded(0);
@@ -323,12 +323,16 @@ fn projector_expands_tool_batches_in_model_order() {
     assert_eq!(state.timeline().len(), 2);
     let rendered = render_to_text(&state, 120, 24);
     let read_position = rendered
-        .find("Read read_file path=first.rs")
+        .find("Read")
+        .filter(|_| rendered.contains("first.rs"))
         .expect("read call is visible");
     let process_position = rendered.find("Running ").expect("process call is running");
     assert!(read_position < process_position);
-    assert!(rendered.contains("rg --files (src)"));
-    assert!(!rendered.contains("Ran "));
+    assert!(
+        rendered.contains("rg --files") && rendered.contains("in src"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("Run "));
 }
 
 #[test]
@@ -413,7 +417,7 @@ fn projector_renders_mcp_tools_with_server_and_tool_label() {
     assert_eq!(title, "MCP");
     assert_eq!(
         detail,
-        "openaiDeveloperDocs/search_openai_docs query=\"Responses API streaming\""
+        "openaiDeveloperDocs · search_openai_docs  \"Responses API streaming\""
     );
     assert!(!expanded);
 }
@@ -468,7 +472,7 @@ fn projector_renders_dynamic_mcp_meta_tools_with_target_details() {
     assert_eq!(title, "MCP");
     assert_eq!(
         detail,
-        "openaiDeveloperDocs/search_openai_docs query=\"Responses API streaming\""
+        "openaiDeveloperDocs · search_openai_docs  \"Responses API streaming\""
     );
 
     // Finish both MCP calls and verify clean single-line folding, no `-> succeeded`,
@@ -529,12 +533,15 @@ fn projector_renders_dynamic_mcp_meta_tools_with_target_details() {
 
     let collapsed = render_to_text(&state, 120, 24);
     assert!(
-        collapsed.contains("MCP refreshed docs · \"responses api\" (1 tool, 1 offline)"),
+        collapsed.lines().any(
+            |line| line.contains("MCP     refreshed docs · \"responses api\"")
+                && line.contains("(1 tool, 1 offline)")
+        ),
         "{collapsed}"
     );
     assert!(
         collapsed.contains(
-            "MCP openaiDeveloperDocs/search_openai_docs query=\"Responses API streaming\""
+            "MCP     openaiDeveloperDocs · search_openai_docs  \"Responses API streaming\""
         ),
         "{collapsed}"
     );
@@ -556,8 +563,12 @@ fn projector_renders_dynamic_mcp_meta_tools_with_target_details() {
         theme.color(crate::tui::theme::SemanticColor::Command)
     );
     assert_eq!(
-        find_cell_color(&buffer, "query="),
+        find_cell_color(&buffer, " · "),
         theme.color(crate::tui::theme::SemanticColor::Muted)
+    );
+    assert_eq!(
+        find_cell_color(&buffer, "\"Responses API streaming\""),
+        theme.color(crate::tui::theme::SemanticColor::Assistant)
     );
 
     // Expanding shows clean structured lines instead of raw minified JSON.
@@ -700,13 +711,16 @@ fn renderer_colors_ran_title_and_shows_process_preview() {
     });
 
     let text = render_to_text(&state, 79, 16);
-    assert!(text.contains("Ran python3 hello_world.py (.)"));
+    assert!(
+        text.contains("Run     python3 hello_world.py") && !text.contains("(.)"),
+        "{text}"
+    );
     assert!(text.contains("hello world"));
 
     let buffer = render_to_buffer(&state, 79, 16);
     let theme = TuiTheme::default();
     assert_eq!(
-        find_cell_color(&buffer, "Ran"),
+        find_cell_color(&buffer, "Run"),
         theme.color(crate::tui::theme::SemanticColor::ToolKeyword)
     );
     assert_eq!(
@@ -747,10 +761,7 @@ fn renderer_highlights_shell_syntax_in_ran_titles() {
         Some(operator),
         theme.color(crate::tui::theme::SemanticColor::ToolKeyword)
     );
-    assert_eq!(
-        find_cell_color(&buffer, "."),
-        theme.color(crate::tui::theme::SemanticColor::Muted)
-    );
+    assert!(!render_to_text(&state, 120, 16).contains("(.)"));
 }
 
 #[test]
@@ -779,7 +790,7 @@ fn renderer_colors_common_tool_title_keywords() {
         theme.color(crate::tui::theme::SemanticColor::ToolKeyword)
     );
     assert_eq!(
-        find_cell_color(&buffer, "Ran"),
+        find_cell_color(&buffer, "Run"),
         theme.color(crate::tui::theme::SemanticColor::ToolKeyword)
     );
     assert_eq!(

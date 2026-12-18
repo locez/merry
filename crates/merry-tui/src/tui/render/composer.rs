@@ -4,7 +4,7 @@ use crate::tui::{
     keymap::KeyAction,
     render::{HEADER_HEIGHT, STATUS_HEIGHT},
     state::{CommandView, TimelineItem, TuiState},
-    text_wrap::{semantic_style, truncate_chars},
+    text_wrap::{semantic_style, truncate_columns},
     theme::SemanticColor,
 };
 use ratatui::{
@@ -40,37 +40,18 @@ fn composer_horizontal_insets(width: u16) -> (u16, u16, u16) {
     }
 }
 
-/// Keep the composer compact (top hairline + editable rows + bottom hairline)
-/// so it never forms a hollow 5-row cavern above the status bar.
-fn composer_uses_vertical_breathing(_total_height: u16) -> bool {
-    false
-}
-
 /// Single source of truth for the editable text viewport inside `region`.
-pub(crate) fn composer_text_rect_for_region(region: Rect, total_height: u16) -> Rect {
-    composer_text_rect(region, composer_uses_vertical_breathing(total_height))
-}
-
-pub(crate) fn composer_text_rect(region: Rect, vertical_breathing: bool) -> Rect {
+pub(crate) fn composer_text_rect(region: Rect) -> Rect {
     if region.width == 0 || region.height < 3 {
         return Rect::default();
     }
     let (left_margin, prefix_width, right_pad) = composer_horizontal_insets(region.width);
     let left = left_margin.saturating_add(prefix_width);
     let inner_width = region.width.saturating_sub(left.saturating_add(right_pad));
-    let v_pad = if vertical_breathing && region.height >= 5 {
-        1
-    } else {
-        0
-    };
-    let top_offset = 1u16.saturating_add(v_pad);
-    let bottom_reserved = 1u16.saturating_add(v_pad);
-    let inner_height = region
-        .height
-        .saturating_sub(top_offset.saturating_add(bottom_reserved));
+    let inner_height = region.height.saturating_sub(2);
     Rect {
         x: region.x.saturating_add(left),
-        y: region.y.saturating_add(top_offset),
+        y: region.y.saturating_add(1),
         width: inner_width,
         height: inner_height,
     }
@@ -93,17 +74,11 @@ pub(crate) fn pane_heights_for_area(state: &TuiState, area: Rect) -> PaneHeights
     pane_heights(state, area.height, area.width)
 }
 
-pub(super) fn render_input(
-    frame: &mut Frame<'_>,
-    state: &TuiState,
-    region: Rect,
-    total_height: u16,
-) {
+pub(super) fn render_input(frame: &mut Frame<'_>, state: &TuiState, region: Rect) {
     if region.width == 0 || region.height == 0 {
         return;
     }
-    let breathing = composer_uses_vertical_breathing(total_height);
-    let text_rect = composer_text_rect(region, breathing);
+    let text_rect = composer_text_rect(region);
     let surface_bg = state.theme().bg_color(SemanticColor::SurfaceSubtle);
     let surface_style = surface_bg.map_or_else(Style::default, |bg| Style::default().bg(bg));
     let border_style = semantic_style(state, SemanticColor::Border);
@@ -241,7 +216,7 @@ fn render_composer_placeholder(
     text: &str,
     surface_style: Style,
 ) {
-    let placeholder = truncate_chars(text, usize::from(text_rect.width));
+    let placeholder = truncate_columns(text, usize::from(text_rect.width));
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
             placeholder,
@@ -518,9 +493,7 @@ pub(super) fn pane_heights(
     let desired_completion = desired_completion_preview_height(state);
     let desired_plan_banner = crate::tui::plan_view::desired_plan_banner_height(state);
     let inner_width = composer_inner_columns(terminal_width);
-    let breathing = composer_uses_vertical_breathing(total_height);
-    let desired_input =
-        desired_input_region_height(state, MAX_INPUT_VISIBLE_ROWS, inner_width, breathing);
+    let desired_input = desired_input_region_height(state, MAX_INPUT_VISIBLE_ROWS, inner_width);
     let desired_bottom = desired_queue
         .saturating_add(desired_completion)
         .saturating_add(desired_plan_banner)
@@ -541,8 +514,7 @@ pub(super) fn pane_heights(
         .saturating_add(STATUS_HEIGHT)
         .saturating_add(MIN_TIMELINE_HEIGHT);
     let mut remaining = total_height.saturating_sub(reserved);
-    let compact_desired =
-        desired_input_region_height(state, MAX_INPUT_VISIBLE_ROWS, inner_width, false);
+    let compact_desired = desired_input_region_height(state, MAX_INPUT_VISIBLE_ROWS, inner_width);
     let input = compact_desired
         .min(remaining)
         .max(MIN_INPUT_HEIGHT.min(remaining));
@@ -587,7 +559,6 @@ pub(super) fn desired_input_region_height(
     state: &TuiState,
     max_rows: usize,
     inner_width: usize,
-    vertical_breathing: bool,
 ) -> u16 {
     let visible_rows = if let Some(search) = state.history_search() {
         search
@@ -599,10 +570,9 @@ pub(super) fn desired_input_region_height(
             .input_viewport_rows(inner_width, max_rows)
             .visible_rows
     };
-    let chrome = if vertical_breathing { 4 } else { 2 };
     u16::try_from(visible_rows)
         .unwrap_or(u16::MAX)
-        .saturating_add(chrome)
+        .saturating_add(2)
 }
 
 pub(super) fn completion_lines(state: &TuiState, region: Rect) -> Vec<Line<'static>> {
@@ -673,13 +643,13 @@ pub(super) fn completion_lines(state: &TuiState, region: Rect) -> Vec<Line<'stat
             } else {
                 row_content_width
             };
-            let value_text = truncate_chars(item.value(), col1_budget);
+            let value_text = truncate_columns(item.value(), col1_budget);
             let value_width = UnicodeWidthStr::width(value_text.as_str());
             let suffix_budget = col1_budget.saturating_sub(value_width);
             let suffix_text = item
                 .suffix()
                 .filter(|suffix| !suffix.is_empty() && suffix_budget > 0)
-                .map(|suffix| truncate_chars(suffix, suffix_budget))
+                .map(|suffix| truncate_columns(suffix, suffix_budget))
                 .unwrap_or_default();
             let col1_used = value_width + UnicodeWidthStr::width(suffix_text.as_str());
 
@@ -699,7 +669,7 @@ pub(super) fn completion_lines(state: &TuiState, region: Rect) -> Vec<Line<'stat
                     format!(
                         "{}{}",
                         " ".repeat(detail_pad),
-                        truncate_chars(detail, detail_budget)
+                        truncate_columns(detail, detail_budget)
                     )
                 })
                 .unwrap_or_default();
@@ -749,7 +719,7 @@ fn history_search_lines(state: &TuiState, region: Rect) -> Vec<Line<'static>> {
                     .bg(bg)
             },
         );
-        let text = truncate_chars(&format!("{pad}  No matching history entries"), total_width);
+        let text = truncate_columns(&format!("{pad}  No matching history entries"), total_width);
         let trailing =
             " ".repeat(total_width.saturating_sub(UnicodeWidthStr::width(text.as_str())));
         return vec![Line::from(vec![
@@ -789,7 +759,7 @@ fn history_search_lines(state: &TuiState, region: Rect) -> Vec<Line<'static>> {
                 .map(String::as_str)
                 .unwrap_or("");
             let collapsed = raw.replace('\n', " ↵ ");
-            let shown = truncate_chars(&collapsed, content_width);
+            let shown = truncate_columns(&collapsed, content_width);
             let used =
                 UnicodeWidthStr::width(prefix.as_str()) + UnicodeWidthStr::width(shown.as_str());
             let trailing = " ".repeat(total_width.saturating_sub(used));

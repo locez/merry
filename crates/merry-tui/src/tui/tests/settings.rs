@@ -703,10 +703,14 @@ fn ui_theme_and_transparent_bg_update_active_theme_live_and_reset() {
     assert_eq!(state.theme().bg_color(SemanticColor::Surface), None);
     assert_eq!(
         state.theme().bg_color(SemanticColor::HeaderBackground),
-        Some(Color::Rgb(0x12, 0x34, 0x56))
+        None
     );
+    assert_eq!(state.theme().bg_color(SemanticColor::SurfaceSubtle), None);
+    assert_eq!(state.theme().bg_color(SemanticColor::UserBackground), None);
+    assert_eq!(state.theme().bg_color(SemanticColor::CodeBackground), None);
+    assert!(state.theme().is_transparent());
 
-    // Toggling right again sets explicit Off, restoring Sakura's opaque background and modal surface.
+    // Toggling right again sets explicit Off, restoring Sakura's opaque background, modal surface, and custom header_bg.
     let opaque_effect = handle_key_event(
         KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
         &mut state,
@@ -721,4 +725,9 @@ fn ui_theme_and_transparent_bg_update_active_theme_live_and_reset() {
         Some(Color::Rgb(35, 38, 39))
     );
     assert!(state.theme().bg_color(SemanticColor::Surface).is_some());
+    assert_eq!(
+        state.theme().bg_color(SemanticColor::HeaderBackground),
+        Some(Color::Rgb(0x12, 0x34, 0x56))
+    );
+    assert!(!state.theme().is_transparent());
 }

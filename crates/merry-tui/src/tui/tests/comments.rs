@@ -251,7 +251,7 @@ fn saved_quote_stays_highlighted_and_a_click_edits_the_note() {
     );
     assert_eq!(
         style.bg,
-        TuiTheme::default().color(crate::tui::theme::SemanticColor::Selection)
+        TuiTheme::default().bg_color(crate::tui::theme::SemanticColor::SelectionBackground)
     );
 
     assert_eq!(

@@ -768,7 +768,7 @@ fn code_block_visual_lines(
         .map(|span| StyledTextPart::new(span.content.into_owned(), span.style, false))
         .collect();
     let rail_style = semantic_style(state, SemanticColor::Status).add_modifier(Modifier::BOLD);
-    let background = state.theme().color(SemanticColor::CodeBackground);
+    let background = state.theme().bg_color(SemanticColor::CodeBackground);
     wrap_styled_parts_preserving_leading_whitespace(parts, content_width)
         .into_iter()
         .map(|mut line| {

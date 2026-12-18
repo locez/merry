@@ -3,7 +3,6 @@
 //! interactive Background Process Output inspector modal.
 
 use crate::tui::{
-    click_target::truncate_columns,
     modal_frame::{modal_rects, modal_surface_style, render_modal_frame},
     motion::{self, MotionClock},
     state::TuiState,
@@ -11,7 +10,7 @@ use crate::tui::{
         BackgroundTaskOverlay, BackgroundTaskPointer, MAX_DOCK_VISIBLE_ROWS, TaskDockEntry,
         TaskDockFilter,
     },
-    text_wrap::{semantic_style, truncate_chars},
+    text_wrap::{semantic_style, truncate_columns},
     theme::SemanticColor,
 };
 use merry::process::BackgroundProcessState;
@@ -289,16 +288,13 @@ fn collapsed_dock_line(
             let preview = compact_entry_preview(first, counts.total);
             spans.push(Span::styled(" · ".to_owned(), muted));
             spans.push(Span::styled(
-                truncate_chars(&preview, preview_budget),
+                truncate_columns(&preview, preview_budget),
                 secondary,
             ));
         }
-        motion::flow_gradient_spans(
+        motion::flow_running_spans(
             spans,
-            motion::RUNNING_FLOW_STOPS,
-            motion::RUNNING_FLOW_WAVELENGTH,
-            motion::RUNNING_FLOW_CHARS_PER_SEC,
-            0,
+            state.theme(),
             state.theme().color(SemanticColor::Muted),
             clock,
             state.animations_enabled(),
@@ -328,7 +324,7 @@ fn collapsed_dock_line(
                 semantic_style(state, SemanticColor::Success).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                truncate_chars(&summary, max_width.saturating_sub(badge_w + 6).max(8)),
+                truncate_columns(&summary, max_width.saturating_sub(badge_w + 6).max(8)),
                 secondary,
             ),
         ]
@@ -522,15 +518,12 @@ fn dock_entry_line(
                     .split_whitespace()
                     .collect::<Vec<_>>()
                     .join(" ");
-                spans.push(Span::styled(truncate_chars(&cmd, cmd_budget), secondary));
+                spans.push(Span::styled(truncate_columns(&cmd, cmd_budget), secondary));
             }
             if running {
-                spans = motion::flow_gradient_spans(
+                spans = motion::flow_running_spans(
                     spans,
-                    motion::RUNNING_FLOW_STOPS,
-                    motion::RUNNING_FLOW_WAVELENGTH,
-                    motion::RUNNING_FLOW_CHARS_PER_SEC,
-                    0,
+                    state.theme(),
                     state.theme().color(SemanticColor::Muted),
                     clock,
                     state.animations_enabled(),
@@ -600,17 +593,14 @@ fn dock_entry_line(
             let summary_budget = max_width.saturating_sub(used).saturating_sub(action_w + 3);
             if summary_budget >= 6 && !summary.trim().is_empty() {
                 spans.push(Span::styled(
-                    truncate_chars(summary.trim(), summary_budget),
+                    truncate_columns(summary.trim(), summary_budget),
                     secondary,
                 ));
             }
             if phase.is_active() {
-                spans = motion::flow_gradient_spans(
+                spans = motion::flow_running_spans(
                     spans,
-                    motion::RUNNING_FLOW_STOPS,
-                    motion::RUNNING_FLOW_WAVELENGTH,
-                    motion::RUNNING_FLOW_CHARS_PER_SEC,
-                    0,
+                    state.theme(),
                     state.theme().color(SemanticColor::Muted),
                     clock,
                     state.animations_enabled(),
@@ -820,7 +810,7 @@ fn build_background_overlay_lines(
             .join(" ");
         meta.push(Line::from(vec![
             Span::styled("Command: ".to_owned(), muted),
-            Span::styled(truncate_chars(&cmd, max_w.saturating_sub(9)), assistant),
+            Span::styled(truncate_columns(&cmd, max_w.saturating_sub(9)), assistant),
         ]));
     } else if let Some(err) = overlay.error() {
         meta.push(Line::from(Span::styled(err.to_owned(), error)));

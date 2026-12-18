@@ -626,6 +626,7 @@ fn handle_mouse_input_inner(
                 let Some(child) = overlay.child_timeline_state_mut() else {
                     return ControllerEffect::None;
                 };
+                let fold_origin = zero_drag_command_fold_origin(child, position);
                 let had_selection = child.text_selection().is_some();
                 match child.finish_text_selection(position) {
                     Ok(Some(captured)) if can_review && child.is_commenting() => {
@@ -663,6 +664,13 @@ fn handle_mouse_input_inner(
                                 crate::tui::render::timeline_link_at(child, timeline_rect, position)
                         {
                             return ControllerEffect::OpenUrl(link.url);
+                        } else if had_selection {
+                            try_collapse_expanded_command(
+                                child,
+                                timeline_rect,
+                                position,
+                                fold_origin,
+                            );
                         }
                     }
                     Err(CopyTextError::TooLarge) => {
@@ -677,7 +685,7 @@ fn handle_mouse_input_inner(
         && state.is_composer_mouse_selecting()
     {
         let rects = cockpit_rects(terminal_size, state);
-        position_composer_cursor(state, rects.input, terminal_size.height, position, true);
+        position_composer_cursor(state, rects.input, position, true);
         return ControllerEffect::None;
     }
     if let MouseInput::Up(_) = mouse
@@ -722,13 +730,7 @@ fn handle_mouse_input_inner(
                     } else {
                         ControllerEffect::None
                     };
-                    if position_composer_cursor(
-                        state,
-                        rects.input,
-                        terminal_size.height,
-                        position,
-                        false,
-                    ) {
+                    if position_composer_cursor(state, rects.input, position, false) {
                         state.set_composer_mouse_selecting(true);
                     }
                     return effect;
@@ -817,6 +819,7 @@ fn handle_mouse_input_inner(
             ControllerEffect::None
         }
         MouseInput::Up(position) => {
+            let fold_origin = zero_drag_command_fold_origin(state, position);
             let had_selection = state.text_selection().is_some();
             match state.finish_text_selection(position) {
                 Ok(Some(captured)) if state.is_commenting() => {
@@ -845,6 +848,14 @@ fn handle_mouse_input_inner(
                     {
                         ControllerEffect::OpenUrl(link.url)
                     } else {
+                        if had_selection {
+                            try_collapse_expanded_command(
+                                state,
+                                rects.timeline,
+                                position,
+                                fold_origin,
+                            );
+                        }
                         ControllerEffect::None
                     }
                 }
@@ -854,15 +865,35 @@ fn handle_mouse_input_inner(
     }
 }
 
+fn zero_drag_command_fold_origin(state: &TuiState, position: Position) -> Option<(usize, bool)> {
+    state
+        .text_selection()
+        .filter(|selection| selection.is_zero_drag(position))
+        .and_then(|selection| selection.command_fold_origin())
+}
+
+fn try_collapse_expanded_command(
+    state: &mut TuiState,
+    timeline_rect: Rect,
+    position: Position,
+    origin: Option<(usize, bool)>,
+) {
+    if let Some((index, true)) = origin
+        && crate::tui::render::timeline_expanded_command_header_at(state, timeline_rect, position)
+            == Some((index, true))
+    {
+        state.clear_text_selection();
+        state.toggle_command_expanded(index);
+    }
+}
+
 fn position_composer_cursor(
     state: &mut TuiState,
     input_region: Rect,
-    terminal_height: u16,
     position: Position,
     extend_selection: bool,
 ) -> bool {
-    let text_rect =
-        crate::tui::render::composer_text_rect_for_region(input_region, terminal_height);
+    let text_rect = crate::tui::render::composer_text_rect(input_region);
     if text_rect.is_empty() {
         return false;
     }

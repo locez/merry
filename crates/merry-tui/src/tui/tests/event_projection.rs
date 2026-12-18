@@ -93,7 +93,8 @@ fn projector_rebuilds_resume_transcript_history() {
         TimelineItem::Assistant { text } if text == "我先读一下文件。"
     ));
     let collapsed = render_to_text(&state, 120, 24);
-    assert!(collapsed.contains("Read read_file path=hello_world.py"));
+    assert!(collapsed.contains("Read    hello_world.py"), "{collapsed}");
+    assert!(!collapsed.contains("read_file path="), "{collapsed}");
     assert!(collapsed.contains('▸'), "{collapsed}");
     assert!(!collapsed.contains("print('hi')"), "{collapsed}");
     state.toggle_command_expanded(2);

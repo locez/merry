@@ -4,7 +4,7 @@
 
 use crate::tui::{
     state::TuiState,
-    text_wrap::{semantic_style, truncate_chars},
+    text_wrap::{semantic_style, truncate_columns},
     theme::SemanticColor,
 };
 use merry::events::{TodoItem, TodoStatus};
@@ -206,7 +206,7 @@ fn collapsed_todo_line(state: &TuiState, done: usize, total: usize, width: u16) 
         vec![
             Span::styled("▸ ", focus),
             Span::styled("◆ ", focus),
-            Span::styled(truncate_chars(&active.content, budget), secondary),
+            Span::styled(truncate_columns(&active.content, budget), secondary),
         ]
     } else if done == total {
         vec![
@@ -299,6 +299,6 @@ fn todo_item_line(state: &TuiState, item: &TodoItem, width: u16) -> Line<'static
             format!("{glyph} "),
             semantic_style(state, glyph_color).add_modifier(Modifier::BOLD),
         ),
-        Span::styled(truncate_chars(&item.content, budget), text_style),
+        Span::styled(truncate_columns(&item.content, budget), text_style),
     ])
 }

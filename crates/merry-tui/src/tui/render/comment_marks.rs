@@ -505,12 +505,16 @@ fn mark_style(state: &TuiState, pending: bool) -> Style {
         semantic_style(state, SemanticColor::Focus)
             .add_modifier(Modifier::UNDERLINED)
             .add_modifier(Modifier::BOLD)
-    } else if let Some(color) = state.theme().color(SemanticColor::Selection) {
-        Style::default()
-            .bg(color)
+    } else if !state.theme().is_transparent()
+        && let Some(bg) = state.theme().bg_color(SemanticColor::SelectionBackground)
+    {
+        semantic_style(state, SemanticColor::Assistant)
+            .bg(bg)
             .add_modifier(Modifier::UNDERLINED)
     } else {
-        Style::default().add_modifier(Modifier::UNDERLINED)
+        Style::default()
+            .add_modifier(Modifier::REVERSED)
+            .add_modifier(Modifier::UNDERLINED)
     }
 }
 

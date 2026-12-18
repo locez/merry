@@ -43,10 +43,8 @@ fn successful_read_output_follows_display_policy_live_and_on_resume() {
                 );
 
                 let collapsed = render_to_text(&state, 120, 24);
-                assert!(collapsed.contains("Read read_file"));
-                assert!(collapsed.contains("path=notes.txt"));
-                assert!(collapsed.contains("start_line=2"));
-                assert!(collapsed.contains("max_lines=3"));
+                assert!(collapsed.contains("Read    notes.txt"), "{collapsed}");
+                assert!(!collapsed.contains("read_file path="), "{collapsed}");
                 assert!(
                     !collapsed.contains("read-output-marker"),
                     "read output stays folded until clicked open: replay={replay}"
@@ -97,7 +95,8 @@ fn failed_read_output_stays_visible_live_and_on_resume() {
 
             let rendered = render_to_text(&state, 120, 24);
             let normalized = rendered.split_whitespace().collect::<Vec<_>>().join(" ");
-            assert!(normalized.contains("path=notes.txt"), "{rendered}");
+            assert!(normalized.contains("Read notes.txt"), "{rendered}");
+            assert!(normalized.contains("L2–4"), "{rendered}");
             assert!(normalized.contains("failed"), "{rendered}");
             assert!(
                 normalized.contains("workspace file was not found"),
@@ -183,8 +182,9 @@ fn successful_read_shows_decoded_content_and_arguments_without_completion_noise(
         assert!(!collapsed.contains("large raw content"), "{collapsed}");
         state.toggle_command_expanded(0);
         let rendered = render_to_text(&state, 120, 24);
-        assert!(rendered.contains("Read read_file"));
-        assert_eq!(rendered.contains("path=AGENTS.md"), has_path);
+        assert!(rendered.contains("Read    AGENTS.md"), "{rendered}");
+        assert!(!rendered.contains("read_file path="), "{rendered}");
+        let _ = has_path;
         assert!(rendered.contains("large raw content"));
         assert!(!rendered.contains("AGENTS.md:1"));
         assert!(!rendered.contains("completed"));
@@ -269,8 +269,12 @@ fn successful_read_file_image_and_pdf_outputs_project_summaries_live_and_on_resu
         );
 
         let collapsed = render_to_text(&state, 120, 24);
-        assert!(collapsed.contains("Read read_file path=assets/mockup.webp"));
-        assert!(!collapsed.contains("640x480"));
+        assert!(
+            collapsed.contains("Read    assets/mockup.webp"),
+            "{collapsed}"
+        );
+        assert!(collapsed.contains("640×480 webp"), "{collapsed}");
+        assert!(!collapsed.contains("PNG attached"), "{collapsed}");
         state.toggle_command_expanded(0);
         let expanded = render_to_text(&state, 120, 24);
         assert!(expanded.contains("assets/mockup.webp (640x480, webp, 23456 bytes PNG attached)"));

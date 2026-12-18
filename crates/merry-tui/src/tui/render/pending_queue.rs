@@ -8,7 +8,7 @@
 use crate::tui::{
     render::composer::{set_input_cursor, styled_input_line},
     state::TuiState,
-    text_wrap::{semantic_style, truncate_chars},
+    text_wrap::{semantic_style, truncate_columns},
     theme::SemanticColor,
 };
 use ratatui::{
@@ -94,7 +94,7 @@ pub(crate) fn render_pending_queue(frame: &mut Frame<'_>, state: &TuiState, regi
             let text = format!("{pad}… +{hidden} more pending");
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(
-                    truncate_chars(&text, usize::from(region.width)),
+                    truncate_columns(&text, usize::from(region.width)),
                     semantic_style(state, SemanticColor::Muted)
                         .add_modifier(Modifier::DIM)
                         .patch(surface_style),
@@ -213,12 +213,12 @@ fn render_header_row(frame: &mut Frame<'_>, state: &TuiState, row: Rect, surface
     let mut spans = Vec::new();
     let mut used = 0usize;
 
-    let shown_title = truncate_chars(&title, total_width);
+    let shown_title = truncate_columns(&title, total_width);
     used += UnicodeWidthStr::width(shown_title.as_str());
     spans.push(Span::styled(shown_title, title_style));
 
     if left_limit > title_w {
-        let shown_status = truncate_chars(&status_text, left_limit.saturating_sub(used));
+        let shown_status = truncate_columns(&status_text, left_limit.saturating_sub(used));
         used += UnicodeWidthStr::width(shown_status.as_str());
         spans.push(Span::styled(shown_status, status_style));
     }
@@ -337,7 +337,7 @@ fn render_item_row(
     }
 
     let collapsed = item_text.replace('\n', " ↵ ");
-    let shown_text = truncate_chars(&collapsed, content_width);
+    let shown_text = truncate_columns(&collapsed, content_width);
     let text_style = semantic_style(state, SemanticColor::TextSecondary).patch(row_style);
 
     let line = Line::from(vec![

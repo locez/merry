@@ -13,7 +13,7 @@ use super::{
         render_search_bar,
     },
     state::TuiState,
-    text_wrap::{semantic_style, truncate_chars},
+    text_wrap::{semantic_style, truncate_columns},
     theme::SemanticColor,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -350,12 +350,12 @@ pub(crate) fn render_skills_overlay(
 
                 let marker = if selected { "▌ " } else { "  " };
                 let token = format!("${}", matched.item.name);
-                let token_shown = truncate_chars(&token, name_col);
+                let token_shown = truncate_columns(&token, name_col);
                 let token_width = UnicodeWidthStr::width(token_shown.as_str());
                 let pad_after_name = name_col.saturating_sub(token_width) + 2;
                 let desc_budget = list_width.saturating_sub(2 + token_width + pad_after_name);
                 let desc_shown = if desc_budget > 0 {
-                    truncate_chars(&matched.item.description, desc_budget)
+                    truncate_columns(&matched.item.description, desc_budget)
                 } else {
                     String::new()
                 };
@@ -404,13 +404,13 @@ pub(crate) fn render_skills_overlay(
         let path_line = visible
             .get(picker.selected())
             .map(|matched| {
-                truncate_chars(
+                truncate_columns(
                     &format!("Source: {}", matched.item.skill_md_path),
                     usize::from(rows[3].width),
                 )
             })
             .unwrap_or_default();
-        let hint_line = truncate_chars(
+        let hint_line = truncate_columns(
             "Enter Insert $skill   Ctrl+N/P Select   Esc Close",
             usize::from(rows[3].width),
         );

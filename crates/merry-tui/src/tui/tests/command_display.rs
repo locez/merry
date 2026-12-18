@@ -90,23 +90,35 @@ fn finish_command(
     );
 }
 
-fn rendered_preview(state: &TuiState, title: &str) -> Vec<String> {
+fn rendered_preview(
+    state: &TuiState,
+    verb: &str,
+    command: &str,
+    status: Option<&str>,
+) -> Vec<String> {
     let rendered = render_to_text(state, 120, 24);
     let rows = rendered.lines().map(command_row_text).collect::<Vec<_>>();
     let title_index = rows
         .iter()
-        .position(|row| *row == title)
+        .position(|row| {
+            row.contains(verb)
+                && row.contains(command)
+                && status.is_none_or(|expected| row.contains(expected))
+        })
         .expect("command title should render");
     rows[title_index + 1..]
         .iter()
-        .take_while(|row| row.starts_with("  "))
+        .take_while(|row| !row.trim().is_empty() && !row.trim_start().starts_with("Run "))
         .map(|row| row.trim().to_owned())
         .collect()
 }
 
 fn command_row_text(row: &str) -> &str {
     let row = row.trim_end();
-    let row = row.strip_prefix(' ').unwrap_or(row);
+    let row = row
+        .strip_prefix("  ")
+        .or_else(|| row.strip_prefix(' '))
+        .unwrap_or(row);
     let row = without_activity_gutter(row);
     row.strip_prefix(' ').unwrap_or(row)
 }
@@ -120,7 +132,12 @@ async fn slow_command_duration_is_visible_and_stops_after_completion() {
     tokio::time::advance(Duration::from_secs(13)).await;
     let running = render_to_text(&state, 120, 24);
     assert!(running.contains("Running"));
-    assert!(running.contains("cargo test (.)  13.0s"));
+    assert!(
+        running.lines().any(|line| line.contains("cargo test")
+            && line.contains("13.0s")
+            && !line.contains("(.)")),
+        "{running}"
+    );
     tokio::time::advance(Duration::from_secs(2)).await;
     finish_command(
         &mut projector,
@@ -130,7 +147,15 @@ async fn slow_command_duration_is_visible_and_stops_after_completion() {
         process_output(128, "failure", "", false, false),
     );
     let finished = render_to_text(&state, 120, 24);
-    assert!(finished.contains("Ran cargo test (.) -> 128  15.0s"));
+    assert!(
+        finished
+            .lines()
+            .any(|line| line.contains("Run     cargo test")
+                && line.contains("-> 128")
+                && line.contains("15.0s")
+                && !line.contains("(.)")),
+        "{finished}"
+    );
     let buffer = render_to_buffer(&state, 120, 24);
     let theme = TuiTheme::default();
     assert_eq!(
@@ -138,7 +163,7 @@ async fn slow_command_duration_is_visible_and_stops_after_completion() {
         theme.color(crate::tui::theme::SemanticColor::Error)
     );
     assert_eq!(
-        find_cell_color(&buffer, "Ran"),
+        find_cell_color(&buffer, "Run"),
         theme.color(crate::tui::theme::SemanticColor::ToolKeyword)
     );
     tokio::time::advance(Duration::from_secs(30)).await;
@@ -189,9 +214,7 @@ fn wrapped_command_continuations_align_with_the_command_body() {
         }
         assert_eq!(
             joined.split_whitespace().collect::<String>(),
-            format!("{command} (.)")
-                .split_whitespace()
-                .collect::<String>()
+            command.split_whitespace().collect::<String>()
         );
         assert!(!joined.contains("..."));
     }
@@ -205,8 +228,11 @@ async fn running_command_animates_and_completion_stops_the_animation() {
 
     let first = render_to_text(&state, 120, 24);
     assert!(first.contains("Running "));
-    assert!(first.contains("git status (.)"));
-    assert!(!first.contains("Ran "));
+    assert!(
+        first.contains("git status") && !first.contains("(.)"),
+        "{first}"
+    );
+    assert!(!first.contains("Run "));
     let static_state = state.clone().with_animations(false);
     let buffer = render_to_buffer(&static_state, 120, 24);
     let theme = TuiTheme::default();
@@ -233,7 +259,10 @@ async fn running_command_animates_and_completion_stops_the_animation() {
     );
     assert_eq!(state.timeline().len(), 1);
     let completed = render_to_text(&state, 120, 24);
-    assert!(completed.contains("Ran git status (.)"));
+    assert!(
+        completed.contains("Run     git status") && !completed.contains("(.)"),
+        "{completed}"
+    );
     assert!(!completed.contains("Running "));
     tokio::time::advance(Duration::from_millis(100)).await;
     assert_eq!(completed, render_to_text(&state, 120, 24));
@@ -260,7 +289,7 @@ fn successful_commands_show_output_by_default_and_stay_compact_when_hidden() {
     );
     shown.toggle_command_expanded(0);
     assert_eq!(
-        rendered_preview(&shown, "Ran cmd (.)"),
+        rendered_preview(&shown, "Run", "cmd", None),
         ["visible-stdout".to_owned()]
     );
 
@@ -275,13 +304,14 @@ fn successful_commands_show_output_by_default_and_stay_compact_when_hidden() {
             0,
             process_output(0, "hidden-stdout", "hidden-stderr", true, true),
         );
-        assert!(rendered_preview(&state, &format!("Ran {id} (.)")).is_empty());
+        assert!(rendered_preview(&state, "Run", id, None).is_empty());
     }
     let rendered = render_to_text(&state, 120, 24);
     let rows = rendered.lines().map(str::trim_end).collect::<Vec<_>>();
     assert!(
         rows.windows(2)
-            .any(|rows| rows == ["  Ran cmd1 (.)", "  Ran cmd2 (.)"])
+            .any(|rows| rows == ["    Run     cmd1", "    Run     cmd2"]),
+        "{rendered}"
     );
     assert!(!rendered.contains("hidden-stdout"));
     assert!(!rendered.contains("hidden-stderr"));
@@ -306,16 +336,20 @@ fn timeline_gutter_insets_commands_outputs_and_assistant_text() {
     state.toggle_command_expanded(0);
     let buffer = render_to_buffer(&state, 60, 20);
     let (command_column, command_row) =
-        find_text_position(&buffer, "Ran printf value").expect("command should be visible");
+        find_text_position(&buffer, "Run     printf value").expect("command should be visible");
     let (assistant_column, assistant_row) =
         find_text_position(&buffer, "assistant message").expect("assistant should be visible");
-    assert_eq!(command_column, 1);
+    // Width 60 has 1-col timeline left padding (content.x == 1):
+    // inline chevron sits at content.x (col 1), verb & outputs sit at content.x + 2 (col 3),
+    // and outer padding col 0 stays blank.
+    assert_eq!(command_column, 3);
     assert_eq!(assistant_column, 1);
     for output in ["first", "second"] {
         let (column, _) = find_text_position(&buffer, output).expect("output should be visible");
         assert_eq!(column, 3);
     }
-    assert_eq!(buffer[(0, command_row)].symbol(), "▾");
+    assert_eq!(buffer[(0, command_row)].symbol(), " ");
+    assert_eq!(buffer[(1, command_row)].symbol(), "▾");
     for row in command_row + 1..=assistant_row {
         assert_eq!(buffer[(0, row)].symbol(), " ");
     }
@@ -334,14 +368,15 @@ fn timeline_gutter_stays_empty_on_wrapped_command_rows() {
     let (_, last_row) =
         find_text_position(&buffer, "command-tail").expect("command tail should be visible");
     assert!(last_row > first_row);
-    // Expanded long running commands show the open chevron on row 0 and keep
-    // continuation gutters empty (no vertical rail).
-    assert_eq!(buffer[(0, first_row)].symbol(), "▾");
+    // Expanded long running commands show the inline open chevron at content.x (col 1)
+    // on row 0 and keep continuation columns empty (no vertical rail).
+    assert_eq!(buffer[(0, first_row)].symbol(), " ");
+    assert_eq!(buffer[(1, first_row)].symbol(), "▾");
     for row in first_row + 1..=last_row {
         assert_eq!(
-            buffer[(0, row)].symbol(),
+            buffer[(1, row)].symbol(),
             " ",
-            "wrapped row {row} should keep gutter empty for independent commands"
+            "wrapped row {row} should keep inline fold column empty for independent commands"
         );
     }
 }
@@ -432,18 +467,14 @@ fn command_previews_respect_the_output_toggle_and_both_truncation_boundaries() {
                 );
 
                 state.toggle_command_expanded(0);
-                let title = if exit_code == 0 {
-                    "Ran cmd (.)"
-                } else {
-                    "Ran cmd (.) -> 128"
-                };
+                let status = (exit_code != 0).then_some("-> 128");
                 let expected = if exit_code == 0 && !show_output {
                     &[][..]
                 } else {
                     expected
                 };
                 assert_eq!(
-                    rendered_preview(&state, title),
+                    rendered_preview(&state, "Run", "cmd", status),
                     expected,
                     "exit={exit_code}, show={show_output}, stdout={stdout:?}, stderr={stderr:?}"
                 );
@@ -473,7 +504,7 @@ fn long_commands_wrap_without_losing_arguments_or_the_working_directory() {
         &mut state,
     );
 
-    let expected = format!("{command} ({cwd})")
+    let expected = format!("{command} in {cwd}")
         .chars()
         .filter(|character| !character.is_whitespace())
         .collect::<String>();
@@ -522,7 +553,14 @@ async fn cancelled_commands_stop_animating_without_showing_a_successful_result()
     );
 
     let rendered = render_to_text(&state, 120, 24);
-    assert!(rendered.contains("Ran sleep 30 (.) -> cancelled"));
+    assert!(
+        rendered
+            .lines()
+            .any(|line| line.contains("Run     sleep 30")
+                && line.contains("-> cancelled")
+                && !line.contains("(.)")),
+        "{rendered}"
+    );
     assert!(!rendered.contains("Running "));
     tokio::time::advance(Duration::from_millis(100)).await;
     assert_eq!(rendered, render_to_text(&state, 120, 24));
@@ -559,7 +597,14 @@ fn terminal_run_events_stop_pending_command_animations() {
         start_command(&mut projector, &mut state, "pending", "sleep 30");
         projector.apply(event, &mut state);
         let rendered = render_to_text(&state, 120, 24);
-        assert!(rendered.contains(&format!("Ran sleep 30 (.) -> {status}")));
+        assert!(
+            rendered
+                .lines()
+                .any(|line| line.contains("Run     sleep 30")
+                    && line.contains(&format!("-> {status}"))
+                    && !line.contains("(.)")),
+            "{rendered}"
+        );
         assert!(!rendered.contains("Running "));
     }
 }
@@ -590,9 +635,12 @@ fn resumed_commands_use_the_same_completion_and_output_policy() {
 
         state.toggle_command_expanded(0);
         if exit_code == 0 {
-            assert_eq!(rendered_preview(&state, "Ran cmd (.)"), ["output"]);
+            assert_eq!(rendered_preview(&state, "Run", "cmd", None), ["output"]);
         } else {
-            assert_eq!(rendered_preview(&state, "Ran cmd (.) -> 128"), ["output"]);
+            assert_eq!(
+                rendered_preview(&state, "Run", "cmd", Some("-> 128")),
+                ["output"]
+            );
         }
         assert!(!render_to_text(&state, 120, 24).contains("Running "));
     }
@@ -638,7 +686,7 @@ fn finished_long_commands_collapse_until_clicked_open() {
         "{collapsed_text}"
     );
 
-    click(&mut state, size, point(&collapsed, "Ran"));
+    click(&mut state, size, point(&collapsed, "Run"));
     let opened = render_to_buffer(&state, size.width, size.height);
     let opened_text = buffer_text(&opened);
     assert!(opened_text.contains("TAIL_TOKEN"), "{opened_text}");

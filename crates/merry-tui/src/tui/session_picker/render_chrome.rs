@@ -6,6 +6,7 @@ use super::{
 };
 use crate::tui::{
     modal_frame::render_modal_container,
+    text_wrap::{truncate_columns, truncate_path_left},
     theme::{SemanticColor as Sc, TuiTheme},
 };
 use merry::{coding::CodingSessionResumeFailure, events::SessionId};
@@ -17,7 +18,7 @@ use ratatui::{
     widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap},
 };
 use std::{borrow::Cow, path::Path};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
 pub(super) type Hit = (Rect, P);
 pub(super) type Chip<'a> = (&'a str, P, Style);
@@ -121,7 +122,11 @@ pub(super) fn draw_container(
             && usize::from(region.width) >= 24
         {
             s.push(sp(
-                format!(" · {}", trunc(&c, usize::from(region.width) - 20)).into(),
+                format!(
+                    " · {}",
+                    truncate_columns(&c, usize::from(region.width) - 20)
+                )
+                .into(),
                 p.muted,
             ));
         }
@@ -204,7 +209,7 @@ pub(super) fn render_dialog(
     let kv = |k: &str, v: &str, c: Color| {
         Line::from(vec![
             p.sp(format!("{k:<9} "), p.muted),
-            p.sp(trunc(v, vw), c),
+            p.sp(truncate_columns(v, vw), c),
         ])
     };
     let (title, border, max_w, max_h, body, btns, gap) = match &picker.mode {
@@ -467,7 +472,7 @@ pub(super) fn dir_name(path: &Path) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 pub(super) fn path_s(path: &Path, max_w: usize) -> String {
-    trunc_path(&path.display().to_string(), max_w)
+    truncate_path_left(&path.display().to_string(), max_w)
 }
 pub(super) fn short_id(id: &SessionId) -> String {
     let raw = id.as_str();
@@ -476,50 +481,4 @@ pub(super) fn short_id(id: &SessionId) -> String {
         format!("#{raw}"),
         format!("#{}…", raw.chars().take(10).collect::<String>()),
     )
-}
-pub(super) fn trunc(text: &str, max_w: usize) -> String {
-    if max_w == 0 || sw(text) <= max_w {
-        return pick(max_w == 0, String::new(), text.to_owned());
-    }
-    let (mut out, mut used, target) = (String::new(), 0, max_w.saturating_sub(1));
-    for ch in text.chars() {
-        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if used + w > target {
-            break;
-        }
-        out.push(ch);
-        used += w;
-    }
-    out.push('…');
-    out
-}
-pub(super) fn trunc_path(path: &str, max_w: usize) -> String {
-    if max_w == 0 || sw(path) <= max_w {
-        return pick(max_w == 0, String::new(), path.to_owned());
-    }
-    let sep = pick(path.contains('\\') && !path.contains('/'), '\\', '/');
-    let (mut kept, mut used) = (Vec::new(), 2);
-    for seg in path.split(sep).filter(|s| !s.is_empty()).rev() {
-        let add = sw(seg) + usize::from(!kept.is_empty());
-        if used + add > max_w {
-            break;
-        }
-        kept.push(seg);
-        used += add;
-    }
-    if !kept.is_empty() {
-        kept.reverse();
-        return format!("…{sep}{}", kept.join(&sep.to_string()));
-    }
-    let (mut tail, mut used, target) = (Vec::new(), 0, max_w.saturating_sub(1));
-    for ch in path.chars().rev() {
-        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if used + w > target {
-            break;
-        }
-        tail.push(ch);
-        used += w;
-    }
-    tail.reverse();
-    format!("…{}", tail.into_iter().collect::<String>())
 }

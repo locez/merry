@@ -158,15 +158,25 @@ fn projector_reads_delete_and_line_counts_from_the_envelope() {
 
     let collapsed = render_to_text(&state, 180, 32);
     assert!(
-        collapsed.contains("▸Deleted notes/old.md (-4)")
-            || collapsed.contains("Deleted notes/old.md (-4)")
+        collapsed.lines().any(|line| line.contains("Patch")
+            && line.contains("notes/old.md")
+            && line.contains("-4")),
+        "{collapsed}"
     );
     assert!(!collapsed.contains("4 -> 0 lines, 30 -> 0 bytes"));
 
     state.toggle_command_expanded(0);
     let text = render_to_text(&state, 180, 32);
-    assert!(text.contains("Deleted notes/old.md (-4)"));
-    assert!(text.contains("4 -> 0 lines, 30 -> 0 bytes"));
+    assert!(
+        text.lines().any(|line| line.contains("Patch")
+            && line.contains("notes/old.md")
+            && line.contains("-4")),
+        "{text}"
+    );
+    assert!(
+        text.contains("Deleted · 4 -> 0 lines, 30 -> 0 bytes"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -286,7 +296,7 @@ fn projector_replaces_failed_patch_row_without_leaving_stale_pending_row() {
     let TimelineItem::Diagnostic { title, body } = &state.timeline()[0] else {
         panic!("failed patch tool should replace the pending row with a diagnostic");
     };
-    assert!(title.starts_with("Patch apply_patch"));
+    assert!(title.starts_with("Patch "));
     assert!(title.contains("crates/merry-cli/src/tui/render.rs"));
     assert!(title.ends_with("-> failed"));
     assert!(body.contains("apply_patch_preimage_mismatch"));
@@ -328,15 +338,22 @@ fn renderer_shows_apply_patch_as_edited_block() {
     });
     let collapsed = render_to_text(&state, 180, 16);
 
-    assert!(collapsed.contains("Edited crates/merry-cli/src/tui/render.rs (+1 -1)"));
+    assert!(
+        collapsed.lines().any(
+            |line| line.contains("Patch   crates/merry-cli/src/tui/render.rs")
+                && line.contains("+1 -1")
+        ),
+        "{collapsed}"
+    );
     assert!(collapsed.contains('▸'), "{collapsed}");
     assert!(!collapsed.contains("lines.push(old);"));
+    assert!(!collapsed.contains("120 -> 121 bytes"));
     assert!(!collapsed.contains("\"changes\""));
 
     state.toggle_command_expanded(0);
     let expanded = render_to_text(&state, 180, 16);
     assert!(expanded.contains('▾'), "{expanded}");
-    assert!(expanded.contains("1 hunk(s), 810 -> 911 lines, 120 -> 121 bytes"));
+    assert!(expanded.contains("Edited · 1 hunk(s), 810 -> 911 lines, 120 -> 121 bytes"));
     assert!(expanded.contains("-     lines.push(old);"));
     assert!(expanded.contains("+     lines.push(new);"));
 }
@@ -405,7 +422,7 @@ fn projector_keeps_diff_like_non_patch_output_as_a_read_preview() {
     assert_eq!(state.timeline().len(), 1);
     assert!(!matches!(state.timeline()[0], TimelineItem::Patch { .. }));
     let collapsed = render_to_text(&state, 120, 24);
-    assert!(collapsed.contains("Read read_file"));
+    assert!(collapsed.contains("Read    read_file"), "{collapsed}");
     assert!(collapsed.contains('▸'), "{collapsed}");
     assert!(!collapsed.contains("+not a patch result"));
     state.toggle_command_expanded(0);
@@ -443,14 +460,19 @@ fn renderer_shows_patch_summary_and_colored_diff_when_expanded() {
         expanded: false,
     });
     let collapsed = render_to_text(&state, 180, 32);
-    assert!(collapsed.contains("Edited hello_world.py (+1 -1)"));
+    assert!(
+        collapsed
+            .lines()
+            .any(|line| line.contains("Patch   hello_world.py") && line.contains("+1 -1")),
+        "{collapsed}"
+    );
     assert!(collapsed.contains('▸'), "{collapsed}");
     assert!(!collapsed.contains("print('old')"));
 
     state.toggle_command_expanded(0);
     let buffer = render_to_buffer(&state, 180, 32);
     let text = render_to_text(&state, 180, 32);
-    assert!(text.contains("1 hunk(s), 6 -> 6 lines, 20 -> 21 bytes"));
+    assert!(text.contains("Edited · 1 hunk(s), 6 -> 6 lines, 20 -> 21 bytes"));
     assert!(text.contains("- print('old')"));
     assert!(text.contains("+ print('new')"));
 
@@ -459,8 +481,14 @@ fn renderer_shows_patch_summary_and_colored_diff_when_expanded() {
     let theme = TuiTheme::default();
     assert_eq!(del_style.fg, theme.color(SemanticColor::DiffDelete));
     assert_eq!(add_style.fg, theme.color(SemanticColor::DiffAdd));
-    assert_eq!(del_style.bg, theme.color(SemanticColor::Background));
-    assert_eq!(add_style.bg, theme.color(SemanticColor::Background));
+    assert_eq!(
+        del_style.bg,
+        theme.bg_color(SemanticColor::DiffDeleteBackground)
+    );
+    assert_eq!(
+        add_style.bg,
+        theme.bg_color(SemanticColor::DiffAddBackground)
+    );
 }
 
 #[test]
@@ -504,10 +532,24 @@ fn renderer_names_created_and_deleted_files_instead_of_edits() {
     });
     let text = render_to_text(&state, 180, 32);
 
-    assert!(text.contains("Created notes/new.md (+3)"));
-    assert!(text.contains("0 -> 3 lines, 0 -> 24 bytes"));
-    assert!(text.contains("Deleted notes/old.md (-4)"));
-    assert!(text.contains("4 -> 0 lines, 30 -> 0 bytes"));
+    assert!(
+        text.lines()
+            .any(|line| line.contains("Patch   notes/new.md") && line.contains("+3")),
+        "{text}"
+    );
+    assert!(
+        text.contains("Created · 0 -> 3 lines, 0 -> 24 bytes"),
+        "{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|line| line.contains("Patch   notes/old.md") && line.contains("-4")),
+        "{text}"
+    );
+    assert!(
+        text.contains("Deleted · 4 -> 0 lines, 30 -> 0 bytes"),
+        "{text}"
+    );
     assert!(
         !text.contains("hunk(s)"),
         "add and delete changes have no hunks to count: {text}"
@@ -568,6 +610,15 @@ fn projector_truncates_large_patch_lines_while_preserving_counts_and_omitted_foo
 
     state.toggle_command_expanded(0);
     let rendered = render_to_text(&state, 120, 80);
-    assert!(rendered.contains("Created big.txt (+120)"));
+    assert!(
+        rendered
+            .lines()
+            .any(|line| line.contains("Patch   big.txt") && line.contains("+120")),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("Created · 0 -> 120 lines, 0 -> 960 bytes"),
+        "{rendered}"
+    );
     assert!(rendered.contains("… (+60 more lines)"));
 }

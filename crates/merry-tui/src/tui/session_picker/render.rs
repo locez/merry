@@ -7,12 +7,15 @@ use super::{
     },
     render_chrome::{
         Hit, Pal, center, dir_name, draw_container, draw_rule, draw_scrollbar, path_s, pick,
-        place_chips, push_at, put, put_wrap, r, render_dialog, short_id, split, st, sw, trunc,
+        place_chips, push_at, put, put_wrap, r, render_dialog, short_id, split, st, sw,
     },
     state::{ListDisplayRow, PickerMode, SessionPickerOverlay, VisibleSession},
     time::{detail_timestamp_label, relative_time_label},
 };
-use crate::tui::theme::{SemanticColor, TuiTheme};
+use crate::tui::{
+    text_wrap::truncate_columns,
+    theme::{SemanticColor, TuiTheme},
+};
 use merry::{SessionPreviewRole, events::SessionId};
 use ratatui::{
     Frame,
@@ -306,7 +309,7 @@ impl Ctx<'_, '_, '_> {
 
         let mut spans = vec![p.sb("❯ ", p.accent)];
         if picker.query().is_empty() {
-            let ph = trunc(pick(two_row, "Search…", "Search sessions…"), vp_w);
+            let ph = truncate_columns(pick(two_row, "Search…", "Search sessions…"), vp_w);
             spans.push(Span::styled(ph, p.fg(p.muted).add_modifier(Modifier::DIM)));
         } else {
             spans.push(p.sp(vp.text, p.text));
@@ -519,14 +522,14 @@ impl Ctx<'_, '_, '_> {
             None
         };
         let right_tag = if area.height <= 9 {
-            (!sub.is_empty() && w >= 36).then(|| trunc(&sub, w / 2))
+            (!sub.is_empty() && w >= 36).then(|| truncate_columns(&sub, w / 2))
         } else {
             show_id.then(|| short_id(&entry.metadata.session_id))
         };
         let s_w = status.map_or(0, |(s, _)| s.len() + 2);
         let r_w = right_tag.as_deref().map_or(0, |t| sw(t) + 2);
         let show_tag = right_tag.is_some() && w >= s_w + r_w + 12;
-        let t_txt = trunc(
+        let t_txt = truncate_columns(
             session_display_title(&entry.metadata),
             w.saturating_sub(s_w + pick(show_tag, r_w, 0)).max(8),
         );
@@ -544,7 +547,7 @@ impl Ctx<'_, '_, '_> {
         }
         let mut hdr = vec![Line::from(l0)];
         if area.height > 9 && !sub.is_empty() {
-            hdr.push(p.ln(trunc(&sub, w), p.muted));
+            hdr.push(p.ln(truncate_columns(&sub, w), p.muted));
         }
         if let Some(source_id) = &entry.metadata.handed_off_from
             && area.height >= 6
@@ -552,7 +555,7 @@ impl Ctx<'_, '_, '_> {
             hdr.push(Line::from(vec![
                 p.sp("↳ ", p.status),
                 p.sp(
-                    trunc(
+                    truncate_columns(
                         &format!("Handed off from {}", short_id(source_id)),
                         w.saturating_sub(2).max(8),
                     ),
@@ -655,13 +658,13 @@ impl Ctx<'_, '_, '_> {
             let col = pick(fb.is_error, p.error, p.status);
             if rem >= (sw(&fb.message) as u16).min(18) + 2 {
                 hits.extend(chip_hits);
-                let txt = trunc(&fb.message, usize::from(rem - 2));
+                let txt = truncate_columns(&fb.message, usize::from(rem - 2));
                 spans.extend([
                     p.gap(usize::from(rem).saturating_sub(sw(&txt)).max(2)),
                     p.sb(txt, col),
                 ]);
             } else {
-                spans = vec![p.sb(trunc(&fb.message, usize::from(area.width)), col)];
+                spans = vec![p.sb(truncate_columns(&fb.message, usize::from(area.width)), col)];
             }
         } else {
             hits.extend(chip_hits);
@@ -709,7 +712,7 @@ fn card_lines(
         if avail == 0 {
             return;
         }
-        let fitted = trunc(&txt, avail);
+        let fitted = truncate_columns(&txt, avail);
         if sep > 0 {
             l2.push(Span::styled(" · ", st(p.muted, false, bg)));
         }
@@ -723,7 +726,7 @@ fn card_lines(
         };
         let reserve = if m.handed_off_from.is_some() { 24 } else { 14 };
         push(
-            trunc(&lbl, w.saturating_sub(reserve).max(8)),
+            truncate_columns(&lbl, w.saturating_sub(reserve).max(8)),
             p.accent,
             false,
         );
@@ -742,7 +745,7 @@ fn card_lines(
     if item.matched_in_messages {
         push("in messages".into(), p.focus, false);
     } else if show_dir && let Some(d) = dir_name(&m.workspace_root) {
-        push(trunc(&d, 16), p.muted, false);
+        push(truncate_columns(&d, 16), p.muted, false);
     }
     vec![Line::from(l1), Line::from(l2)]
 }
@@ -760,7 +763,7 @@ fn hl_spans(
         return pick(
             max_w == 0,
             Vec::new(),
-            vec![Span::styled(trunc(title, max_w), base)],
+            vec![Span::styled(truncate_columns(title, max_w), base)],
         );
     }
     let hl = st(p.focus, true, bg).add_modifier(Modifier::UNDERLINED);

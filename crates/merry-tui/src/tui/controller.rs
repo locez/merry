@@ -60,6 +60,8 @@ use coalesce::{CoalescedTerminalEvent, coalesce_terminal_events};
 use session_picker::apply_overlay_picker_event;
 
 const TUI_REFRESH_INTERVAL: Duration = crate::tui::motion::ACTIVE_MOTION_INTERVAL;
+/// Virtual terminal motion cadence (~20 fps) to reduce byte churn over remote/embedded VT pipes.
+const VIRTUAL_REFRESH_INTERVAL: Duration = Duration::from_millis(50);
 const MAX_DRAINED_TERMINAL_EVENTS: usize = 64;
 
 fn needs_pre_dispatch_render(effect: &ControllerEffect) -> bool {
@@ -269,6 +271,7 @@ pub(crate) async fn run_controller(
     let mut web_service = RuntimeWebService::new(session.trajectory_handle());
     let mut siwc_flow = super::controller_provider::chatgpt_siwc::ChatGptSiwcFlow::new();
     let mut bg_poll_ticks: u8 = 0;
+    let mut stream_dirty = false;
     let mut handoff_cancel: Option<tokio_util::sync::CancellationToken> = None;
     let mut subagent_live_stream: Option<(
         String,
@@ -286,7 +289,7 @@ pub(crate) async fn run_controller(
             state.set_available_update(rx.borrow_and_update().clone());
         }
         state.warm_completion_paths_in_background(&mut background_tasks);
-        let mut refresh_interval = new_refresh_interval();
+        let mut refresh_interval = refresh_interval_for(terminal.is_virtual());
         refresh_interval.tick().await;
         render_once(terminal, &mut state)?;
         sync_tui_status(terminal, &session, &state);
@@ -297,11 +300,12 @@ pub(crate) async fn run_controller(
                 Some(result) = background_tasks.join_next(), if !background_tasks.is_empty() => {
                     result.map_err(unexpected)?;
                 }
-                _ = refresh_interval.tick(), if needs_refresh(&state) => {
+                _ = refresh_interval.tick(), if needs_refresh_with_stream(&state, stream_dirty) => {
                     bg_poll_ticks = bg_poll_ticks.wrapping_add(1);
-                    let high_fps = needs_high_fps_refresh(&state);
+                    let is_virtual = terminal.is_virtual();
+                    let bg_poll_period = if is_virtual { 20 } else { 30 };
                     let mut state_changed = false;
-                    if bg_poll_ticks.is_multiple_of(30)
+                    if bg_poll_ticks.is_multiple_of(bg_poll_period)
                         && (state.has_running_background_processes()
                             || state.inspected_background_process_id().is_some())
                     {
@@ -331,9 +335,11 @@ pub(crate) async fn run_controller(
                     if had_feedback && state.clipboard_feedback().is_none() {
                         state_changed = true;
                     }
-                    // Only redraw at 30fps when true animations / autoscroll are active;
-                    // static elapsed clocks and status timers redraw ~4Hz or on state change.
-                    if high_fps || state_changed || bg_poll_ticks.is_multiple_of(8) {
+                    // Redraw at motion cadence when animations/autoscroll are active,
+                    // flush dirty stream deltas at ~15-20Hz even with animations off,
+                    // and redraw static clocks ~4Hz or on state change.
+                    if should_redraw_on_tick(&state, stream_dirty, bg_poll_ticks, state_changed, is_virtual) {
+                        stream_dirty = false;
                         render_once(terminal, &mut state)?;
                     }
                 }
@@ -427,6 +433,7 @@ pub(crate) async fn run_controller(
                                         &mut state,
                                         &mut projector,
                                         terminal,
+                                        &mut stream_dirty,
                                     )
                                     .await?
                                     {
@@ -499,26 +506,28 @@ pub(crate) async fn run_controller(
                     }
                     sync_tui_status(terminal, &session, &state);
                     if !only_mouse_moves || active_hovered_link(&state) != hover_before {
+                        stream_dirty = false;
                         render_once(terminal, &mut state)?;
                     }
                 }
                 subagent_event = recv_subagent_live_event(&mut subagent_live_stream), if subagent_live_stream.is_some() => {
                     match subagent_event {
                         Some((agent_id, event)) => {
-                            let stream_progress = matches!(
-                                event,
-                                merry::events::RuntimeEvent::AssistantMessageDelta { .. }
-                                    | merry::events::RuntimeEvent::ReasoningDelta { .. }
-                                    | merry::events::RuntimeEvent::ToolCallOutputDelta { .. }
-                                    | merry::events::RuntimeEvent::ModelOutputRateUpdated { .. }
-                            );
+                            let stream_progress = is_stream_progress_event(&event);
                             state.apply_subagent_live_event(&agent_id, event);
                             if !stream_progress || !needs_refresh(&state) {
+                                stream_dirty = false;
                                 render_once(terminal, &mut state)?;
+                            } else {
+                                stream_dirty = true;
                             }
                         }
                         None => {
                             subagent_live_stream = None;
+                            if stream_dirty {
+                                stream_dirty = false;
+                                render_once(terminal, &mut state)?;
+                            }
                         }
                     }
                 }
@@ -532,6 +541,7 @@ pub(crate) async fn run_controller(
                         &mut state,
                         &mut projector,
                         terminal,
+                        &mut stream_dirty,
                     )
                     .await?
                     {
@@ -696,17 +706,12 @@ async fn apply_agent_run_message(
     state: &mut TuiState,
     projector: &mut TuiProjector,
     terminal: &mut TerminalSession,
+    stream_dirty: &mut bool,
 ) -> Result<Option<ControllerExit>, CliError> {
     match message {
         AgentRunMessage::Event(event) => {
             let was_active = state.is_active_run();
-            let stream_progress = matches!(
-                event,
-                merry::events::RuntimeEvent::AssistantMessageDelta { .. }
-                    | merry::events::RuntimeEvent::ReasoningDelta { .. }
-                    | merry::events::RuntimeEvent::ToolCallOutputDelta { .. }
-                    | merry::events::RuntimeEvent::ModelOutputRateUpdated { .. }
-            );
+            let stream_progress = is_stream_progress_event(&event);
             let tool_finished =
                 matches!(event, merry::events::RuntimeEvent::ToolCallFinished { .. });
             projector.apply(event, state);
@@ -734,7 +739,10 @@ async fn apply_agent_run_message(
             }
             sync_tui_status(terminal, session, state);
             if !stream_progress || !state.is_active_run() {
+                *stream_dirty = false;
                 render_once(terminal, state)?;
+            } else {
+                *stream_dirty = true;
             }
             Ok(None)
         }
@@ -765,8 +773,32 @@ fn render_once(terminal: &mut TerminalSession, state: &mut TuiState) -> Result<(
     Ok(())
 }
 
+fn is_stream_progress_event(event: &merry::events::RuntimeEvent) -> bool {
+    matches!(
+        event,
+        merry::events::RuntimeEvent::AssistantMessageDelta { .. }
+            | merry::events::RuntimeEvent::ReasoningDelta { .. }
+            | merry::events::RuntimeEvent::ToolCallOutputDelta { .. }
+            | merry::events::RuntimeEvent::ModelOutputRateUpdated { .. }
+    )
+}
+
+/// Static fullscreen document modals completely cover the parent timeline, so
+/// background decorative animations can pause; `Overlay::SubagentInspect` owns
+/// live child animations and is deliberately excluded.
+fn is_opaque_static_fullscreen_modal(state: &TuiState) -> bool {
+    matches!(
+        state.overlay(),
+        Some(
+            crate::tui::overlay::Overlay::PlanView(_)
+                | crate::tui::overlay::Overlay::HandoffPreview(_)
+        )
+    )
+}
+
 fn needs_high_fps_refresh(state: &TuiState) -> bool {
     let animated_work = state.animations_enabled()
+        && !is_opaque_static_fullscreen_modal(state)
         && (state.is_active_run() || state.is_distilling_handoff() || state.has_active_subagents());
     animated_work
         || state.has_active_timeline_scroll_animation()
@@ -782,6 +814,23 @@ fn needs_refresh(state: &TuiState) -> bool {
         || state.has_active_timeline_scroll_animation()
         || state.clipboard_feedback().is_some()
         || state.text_selection_is_autoscrolling()
+}
+
+fn needs_refresh_with_stream(state: &TuiState, stream_dirty: bool) -> bool {
+    stream_dirty || needs_refresh(state)
+}
+
+fn should_redraw_on_tick(
+    state: &TuiState,
+    stream_dirty: bool,
+    bg_poll_ticks: u8,
+    state_changed: bool,
+    is_virtual: bool,
+) -> bool {
+    let high_fps = needs_high_fps_refresh(state);
+    let stream_flush = stream_dirty && (is_virtual || bg_poll_ticks.is_multiple_of(2));
+    let slow_tick = bg_poll_ticks.is_multiple_of(if is_virtual { 5 } else { 8 });
+    high_fps || state_changed || stream_flush || slow_tick
 }
 
 async fn recv_update_notice(
@@ -829,10 +878,20 @@ fn refresh_interactions(state: &mut TuiState, size: Size) {
     state.expire_idle_timeline_review();
 }
 
-fn new_refresh_interval() -> time::Interval {
-    let mut interval = time::interval(TUI_REFRESH_INTERVAL);
+fn refresh_interval_for(is_virtual: bool) -> time::Interval {
+    let period = if is_virtual {
+        VIRTUAL_REFRESH_INTERVAL
+    } else {
+        TUI_REFRESH_INTERVAL
+    };
+    let mut interval = time::interval(period);
     interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     interval
+}
+
+#[cfg(test)]
+fn new_refresh_interval() -> time::Interval {
+    refresh_interval_for(false)
 }
 
 #[cfg(test)]

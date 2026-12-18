@@ -1,20 +1,18 @@
 //! Coordinates focused renderers over the single TUI state snapshot.
 
 use crate::tui::{
-    click_target::{status_actions, status_chip_line, status_chips, truncate_columns},
+    click_target::{status_actions, status_chip_line, status_chips},
     layout::{BottomPaneHeights, cockpit_layout},
     motion::{self, MotionClock},
     overlay_render,
     render::composer::{completion_lines, composer_inner_columns, pane_heights, render_input},
     state::TuiState,
     status::{HeaderSegment, build_header_layout_for_state},
-    text_wrap::semantic_style,
+    text_wrap::{semantic_style, truncate_columns, truncate_styled_spans},
     theme::SemanticColor,
 };
 pub(crate) use comment_marks::{comment_mark_at, quote_occurrence};
-pub(crate) use composer::{
-    composer_text_rect_for_region, pane_heights_for_area, styled_input_lines,
-};
+pub(crate) use composer::{composer_text_rect, pane_heights_for_area, styled_input_lines};
 #[cfg(test)]
 use ratatui::layout::Position;
 use ratatui::{
@@ -29,10 +27,9 @@ pub(crate) use timeline::{prepare_timeline_viewport, render_timeline_pane};
 #[cfg(test)]
 pub(crate) use timeline_layout::timeline_content_region;
 pub(crate) use timeline_pointer::{
-    TimelineMouseDown, timeline_link_at, timeline_mouse_down, timeline_task_dock_rect,
-    timeline_text_area, timeline_todo_dock_rect,
+    TimelineMouseDown, timeline_expanded_command_header_at, timeline_link_at, timeline_mouse_down,
+    timeline_task_dock_rect, timeline_text_area, timeline_todo_dock_rect,
 };
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 mod activity;
 mod command_rows;
@@ -137,7 +134,7 @@ pub(crate) fn render(frame: &mut Frame<'_>, state: &TuiState) {
     if let Some(banner_region) = rects.plan_banner {
         super::plan_view::render_plan_approval_banner(frame, state, banner_region);
     }
-    render_input(frame, state, rects.input, frame.area().height);
+    render_input(frame, state, rects.input);
     render_status(frame, state, rects.status);
     overlay_render::render_overlay(frame, state);
 }
@@ -337,7 +334,7 @@ fn render_status(frame: &mut Frame<'_>, state: &TuiState, region: Rect) {
                 ));
             }
         }
-        let fitted = truncate_status_spans(spans, usize::from(text_width));
+        let fitted = truncate_styled_spans(spans, usize::from(text_width));
         frame.render_widget(
             Paragraph::new(Line::from(fitted)).style(bg_style),
             Rect {
@@ -358,37 +355,4 @@ fn render_status(frame: &mut Frame<'_>, state: &TuiState, region: Rect) {
             },
         );
     }
-}
-
-fn truncate_status_spans(spans: Vec<Span<'static>>, max_width: usize) -> Vec<Span<'static>> {
-    let mut kept = Vec::new();
-    let mut used = 0usize;
-    for span in spans {
-        let width = UnicodeWidthStr::width(span.content.as_ref());
-        if used.saturating_add(width) <= max_width {
-            used = used.saturating_add(width);
-            kept.push(span);
-            continue;
-        }
-        let room = max_width.saturating_sub(used);
-        if room > 0 {
-            let mut out = String::new();
-            let mut w = 0usize;
-            let limit = room.saturating_sub(1);
-            for ch in span.content.chars() {
-                let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
-                if w + cw > limit {
-                    break;
-                }
-                w += cw;
-                out.push(ch);
-            }
-            if room >= 1 {
-                out.push('…');
-            }
-            kept.push(Span::styled(out, span.style));
-        }
-        break;
-    }
-    kept
 }

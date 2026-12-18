@@ -116,7 +116,7 @@ pub(crate) struct TimelineItemChrome {
     pub(crate) thinking_rail: Option<bool>,
     /// `Some(true)` paints `▾` at `content.x`; `Some(false)` paints `▸`.
     pub(crate) thinking_fold: Option<bool>,
-    /// `Some(true)` paints `▾` at `content.x - 1`; `Some(false)` paints `▸`.
+    /// `Some(true)` paints `▾` at `content.x`; `Some(false)` paints `▸`.
     pub(crate) command_fold: Option<bool>,
 }
 

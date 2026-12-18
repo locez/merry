@@ -7,7 +7,7 @@ use super::timeline_cache::TimelineLayoutSnapshot;
 use crate::tui::{
     motion::{self, MotionClock},
     state::{TimelineItem, TuiState},
-    text_wrap::{StyledTextPart, semantic_style, wrap_styled_parts},
+    text_wrap::{StyledTextPart, prefix_by_width, semantic_style, wrap_styled_parts},
     theme::SemanticColor,
 };
 use ratatui::{
@@ -17,7 +17,7 @@ use ratatui::{
     text::{Line, Span},
 };
 use std::time::Duration;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
 const THINKING_PREVIEW_LINES: usize = 3;
 
@@ -120,7 +120,7 @@ fn thinking_header(
         spans.extend(motion::shimmer_text(
             &format!("{spinner} Thinking…"),
             label,
-            motion::SHIMMER_HIGHLIGHT,
+            state.theme().motion_mode(),
             clock,
             state.animations_enabled(),
         ));
@@ -226,28 +226,13 @@ fn truncate_line(line: Line<'static>, width: u16) -> Line<'static> {
             kept.push(span);
             continue;
         }
-        let room = max_width.saturating_sub(used);
-        let text = truncate_to_width(span.content.as_ref(), room);
+        let text = prefix_by_width(span.content.as_ref(), max_width.saturating_sub(used));
         if !text.is_empty() {
-            kept.push(Span::styled(text, span.style));
+            kept.push(Span::styled(text.to_owned(), span.style));
         }
         break;
     }
     Line::from(kept)
-}
-
-fn truncate_to_width(text: &str, max_width: usize) -> String {
-    let mut width = 0_usize;
-    let mut end = 0_usize;
-    for (index, character) in text.char_indices() {
-        let character_width = UnicodeWidthChar::width(character).unwrap_or(0);
-        if width.saturating_add(character_width) > max_width {
-            break;
-        }
-        width = width.saturating_add(character_width);
-        end = index.saturating_add(character.len_utf8());
-    }
-    text[..end].to_owned()
 }
 
 fn line_width(line: &Line<'_>) -> usize {
@@ -396,9 +381,8 @@ fn rail_cell(
     motion::flow_rail_cell(
         row,
         total_rows,
-        base,
-        accent,
-        trail,
+        (base, accent, trail),
+        state.theme().motion_mode(),
         clock,
         state.animations_enabled(),
     )

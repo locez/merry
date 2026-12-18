@@ -101,6 +101,8 @@ pub(crate) struct TextSelection {
     cursor: SelectionPoint,
     pointer: Position,
     scroll_direction: Option<ScrollDirection>,
+    has_dragged: bool,
+    command_fold_origin: Option<(usize, bool)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,7 +136,22 @@ impl TextSelection {
             cursor: anchor,
             pointer,
             scroll_direction: None,
+            has_dragged: false,
+            command_fold_origin: None,
         })
+    }
+
+    pub(crate) fn with_command_fold_origin(mut self, origin: Option<(usize, bool)>) -> Self {
+        self.command_fold_origin = origin;
+        self
+    }
+
+    pub(crate) fn command_fold_origin(&self) -> Option<(usize, bool)> {
+        self.command_fold_origin
+    }
+
+    pub(crate) fn is_zero_drag(&self, release_position: Position) -> bool {
+        !self.has_dragged && self.document_position(release_position) == self.anchor
     }
 
     pub(crate) fn area(&self) -> Rect {
@@ -194,6 +211,9 @@ impl TextSelection {
     pub(crate) fn drag_to(&mut self, position: Position) {
         self.pointer = position;
         self.cursor = self.document_position(position);
+        if self.cursor != self.anchor {
+            self.has_dragged = true;
+        }
         self.scroll_direction = if position.y <= self.area.y {
             Some(ScrollDirection::Up)
         } else if position.y >= self.area.bottom().saturating_sub(1) {

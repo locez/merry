@@ -110,7 +110,10 @@ fn renderer_renders_timeline_and_pending_queue_across_terminal_widths() {
         let text = render_to_text(&state, width, height);
         assert!(text.contains(crate::tui::glyphs::BRAND_PAW));
         assert!(text.contains("make the TUI distinct"));
-        assert!(text.contains("Read hello_world.py"));
+        assert!(
+            text.contains("Read") && text.contains("hello_world.py"),
+            "{text}"
+        );
         assert!(text.contains("Pending (2)"));
         assert!(text.contains("queued first item"));
     }
@@ -383,7 +386,7 @@ fn renderer_ellipsizes_queue_items_to_region_width() {
 
     assert!(
         text.lines()
-            .any(|line| line.contains("1. ") && line.contains("...")),
+            .any(|line| line.contains("1. ") && line.contains('…')),
         "{text}"
     );
     assert!(!text.contains("abcdefghijklmnopqrstuvwxyz"));

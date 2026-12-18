@@ -346,6 +346,7 @@ fn macos_option_letter(glyph: char) -> Option<char> {
         #[cfg(feature = "web")]
         '©' => 'g',
         'π' => 'p',
+        '®' => 'r',
         '†' => 't',
         '≈' => 'x',
         _ => return None,
@@ -479,6 +480,12 @@ mod tests {
                 .expect("option+t on the ABC layout");
         assert_eq!(details.code, KeyCode::Char('t'));
         assert!(details.modifiers.contains(KeyModifiers::ALT));
+
+        let option_r =
+            command_key_from_option_glyph(KeyEvent::new(KeyCode::Char('®'), KeyModifiers::NONE))
+                .expect("option+r on the ABC layout");
+        assert_eq!(option_r.code, KeyCode::Char('r'));
+        assert!(option_r.modifiers.contains(KeyModifiers::ALT));
 
         assert!(
             command_key_from_option_glyph(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE))

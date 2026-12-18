@@ -1,48 +1,48 @@
 //! Built-in color presets for [`TuiTheme`].
 
-use super::{SemanticColor, TuiTheme, dim_color};
+use super::{SemanticColor, ThemeMotionMode, TuiTheme};
 use ratatui::style::Color;
 
 impl TuiTheme {
     pub(super) fn terminal() -> Self {
         Self {
             colors: vec![
-                // Surfaces & borders (neutral dark charcoal surfaces, letting terminal ANSI accents breathe)
+                // Surfaces & borders: ANSI-safe, zero 24-bit RGB and zero opaque dark boxes
+                // so Terminal works identically on both light and dark terminal emulators.
                 (SemanticColor::Background, Color::Reset),
-                (SemanticColor::Surface, Color::Rgb(34, 34, 40)),
-                (SemanticColor::SurfaceSubtle, Color::Rgb(30, 30, 35)),
-                (
-                    SemanticColor::HeaderBackground,
-                    dim_color(Color::LightMagenta),
-                ),
+                (SemanticColor::Surface, Color::Reset),
+                (SemanticColor::SurfaceSubtle, Color::Reset),
+                (SemanticColor::HeaderBackground, Color::Reset),
                 (SemanticColor::StatusBackground, Color::Reset),
-                (SemanticColor::UserBackground, Color::Rgb(42, 34, 48)),
-                (SemanticColor::CodeBackground, Color::Rgb(32, 32, 38)),
+                (SemanticColor::UserBackground, Color::Reset),
+                (SemanticColor::CodeBackground, Color::Reset),
                 (SemanticColor::InlineCodeBackground, Color::Reset),
-                (SemanticColor::SelectionBackground, Color::Rgb(54, 40, 62)),
+                (SemanticColor::SelectionBackground, Color::Reset),
                 (SemanticColor::ChipBackground, Color::Reset),
-                (SemanticColor::Border, Color::Rgb(70, 68, 78)),
+                (SemanticColor::Border, Color::DarkGray),
                 (SemanticColor::BorderFocus, Color::LightMagenta),
-                (SemanticColor::DiffAddBackground, Color::Rgb(24, 43, 34)),
-                (SemanticColor::DiffDeleteBackground, Color::Rgb(48, 25, 32)),
-                // Typography & accents (terminal ANSI 16-color palette)
+                (SemanticColor::DiffAddBackground, Color::Reset),
+                (SemanticColor::DiffDeleteBackground, Color::Reset),
+                // Typography & accents (strict ANSI 16-color palette + default foreground Reset)
                 (SemanticColor::Status, Color::LightMagenta),
                 (SemanticColor::Muted, Color::DarkGray),
-                (SemanticColor::TextSecondary, Color::Rgb(168, 160, 178)),
+                (SemanticColor::TextSecondary, Color::DarkGray),
                 (SemanticColor::Focus, Color::LightMagenta),
-                (SemanticColor::Assistant, Color::White),
+                (SemanticColor::Assistant, Color::Reset),
                 (SemanticColor::Heading, Color::LightMagenta),
                 (SemanticColor::Link, Color::LightBlue),
                 (SemanticColor::Selection, Color::Magenta),
                 (SemanticColor::ToolKeyword, Color::LightCyan),
                 (SemanticColor::Command, Color::LightBlue),
-                (SemanticColor::DiffAdd, Color::Rgb(142, 210, 166)),
-                (SemanticColor::DiffDelete, Color::Rgb(228, 134, 150)),
+                (SemanticColor::DiffAdd, Color::Green),
+                (SemanticColor::DiffDelete, Color::Red),
                 (SemanticColor::Warning, Color::LightYellow),
                 (SemanticColor::Error, Color::LightRed),
                 (SemanticColor::Risk, Color::Magenta),
                 (SemanticColor::Success, Color::LightGreen),
             ],
+            motion_mode: ThemeMotionMode::AnsiSafe,
+            is_transparent: false,
         }
     }
 
@@ -77,9 +77,11 @@ impl TuiTheme {
                 (SemanticColor::DiffDelete, Color::Rgb(255, 138, 158)),
                 (SemanticColor::Warning, Color::Rgb(255, 220, 122)),
                 (SemanticColor::Error, Color::Rgb(255, 138, 158)),
-                (SemanticColor::Risk, Color::Rgb(255, 122, 200)),
+                (SemanticColor::Risk, Color::Rgb(255, 100, 127)),
                 (SemanticColor::Success, Color::Rgb(199, 255, 240)),
             ],
+            motion_mode: ThemeMotionMode::DarkRgb,
+            is_transparent: false,
         }
     }
 
@@ -117,6 +119,8 @@ impl TuiTheme {
                 (SemanticColor::Risk, Color::Rgb(255, 158, 100)),
                 (SemanticColor::Success, Color::Rgb(158, 206, 106)),
             ],
+            motion_mode: ThemeMotionMode::DarkRgb,
+            is_transparent: false,
         }
     }
 
@@ -154,6 +158,8 @@ impl TuiTheme {
                 (SemanticColor::Risk, Color::Rgb(250, 179, 135)),
                 (SemanticColor::Success, Color::Rgb(166, 227, 161)),
             ],
+            motion_mode: ThemeMotionMode::DarkRgb,
+            is_transparent: false,
         }
     }
 
@@ -191,6 +197,8 @@ impl TuiTheme {
                 (SemanticColor::Risk, Color::Rgb(208, 135, 112)),
                 (SemanticColor::Success, Color::Rgb(163, 190, 140)),
             ],
+            motion_mode: ThemeMotionMode::DarkRgb,
+            is_transparent: false,
         }
     }
 
@@ -237,6 +245,8 @@ impl TuiTheme {
                 (SemanticColor::Risk, Color::Rgb(188, 76, 0)),
                 (SemanticColor::Success, Color::Rgb(26, 127, 55)),
             ],
+            motion_mode: ThemeMotionMode::LightRgb,
+            is_transparent: false,
         }
     }
 
@@ -274,6 +284,8 @@ impl TuiTheme {
                 (SemanticColor::Risk, Color::Rgb(230, 152, 117)),
                 (SemanticColor::Success, Color::Rgb(167, 192, 128)),
             ],
+            motion_mode: ThemeMotionMode::DarkRgb,
+            is_transparent: false,
         }
     }
 }

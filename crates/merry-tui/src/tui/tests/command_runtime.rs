@@ -195,19 +195,26 @@ async fn runtime_process_stays_running_and_animates_until_the_backend_completes(
         assert!(active_before_completion);
         assert!(
             first.lines().any(|line| line.contains("Running ")
-                && line.contains("pwd (.)")
+                && line.contains("pwd")
+                && !line.contains("(.)")
                 && !line.contains('┃')),
             "{first}"
         );
-        assert!(!first.contains(" Ran pwd"));
+        assert!(!first.contains(" Run "));
         assert_ne!(first, second);
         assert!(
             second.lines().any(|line| line.contains("Running ")
-                && line.contains("pwd (.)")
+                && line.contains("pwd")
+                && !line.contains("(.)")
                 && !line.contains('┃')),
             "{second}"
         );
-        assert!(finished.contains("Ran pwd (.)"), "{finished}");
+        assert!(
+            finished
+                .lines()
+                .any(|line| line.contains("Run") && line.contains("pwd") && !line.contains("(.)")),
+            "{finished}"
+        );
         assert!(finished.contains('▸'), "{finished}");
         assert!(!finished.lines().any(|line| line.contains("Running pwd")));
     })

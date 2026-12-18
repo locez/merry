@@ -1,7 +1,8 @@
 use super::{
     CoalescedTerminalEvent, TUI_REFRESH_INTERVAL, coalesce_terminal_events,
-    derive_tui_program_status, drain_background_tasks, needs_high_fps_refresh, needs_refresh,
-    new_refresh_interval,
+    derive_tui_program_status, drain_background_tasks, is_stream_progress_event,
+    needs_high_fps_refresh, needs_refresh, needs_refresh_with_stream, new_refresh_interval,
+    should_redraw_on_tick,
 };
 use crate::permission_prompt::PermissionReviewView;
 use crate::program_status::{ProgramStatusKind, ProgramStatusReport};
@@ -271,5 +272,102 @@ fn handoff_distillation_drives_working_status_and_animation_refresh() {
     assert_eq!(
         derive_tui_program_status(&state),
         ProgramStatusReport::idle()
+    );
+}
+
+#[test]
+fn stream_dirty_flushes_deltas_without_animations_and_fullscreen_modals_never_freeze_subagent_inspect()
+ {
+    let mut state = TuiState::new(
+        PathBuf::from("/repo"),
+        "gpt-test".to_owned(),
+        Keymap::default(),
+        TuiTheme::default(),
+    )
+    .with_animations(false);
+    state.set_run_state(merry::events::AgentRunState::RunningModel);
+
+    // Without animations, high-fps is false, yet stream_dirty forces ~15-20Hz tick redraws.
+    assert!(!needs_high_fps_refresh(&state));
+    assert!(needs_refresh(&state));
+    assert!(needs_refresh_with_stream(&state, true));
+    assert!(
+        !should_redraw_on_tick(&state, false, 2, false, false),
+        "idle tick without stream_dirty should stay on ~4Hz cadence"
+    );
+    assert!(
+        should_redraw_on_tick(&state, true, 2, false, false),
+        "stream_dirty should flush every 2nd stdio tick (~15Hz) even with animations disabled"
+    );
+    assert!(
+        should_redraw_on_tick(&state, true, 1, false, true),
+        "stream_dirty should flush on 20fps virtual terminal ticks"
+    );
+    assert!(is_stream_progress_event(
+        &merry::events::RuntimeEvent::AssistantMessageDelta {
+            delta: "hi".to_owned(),
+            source: merry::events::RuntimeEventSource::new(
+                merry::events::SessionId::new("stream-test").unwrap(),
+                1,
+            ),
+        }
+    ));
+    assert!(!is_stream_progress_event(
+        &merry::events::RuntimeEvent::Closed
+    ));
+
+    // Re-enable animations and verify fullscreen modal gating.
+    let mut state = state.with_animations(true);
+    assert!(needs_high_fps_refresh(&state));
+
+    // PlanView pauses parent background high-fps animation.
+    state.plan_mut().upsert_plan(PlanDocument {
+        summary: PlanDocumentSummary {
+            id: PlanId::new("plan-anim").unwrap(),
+            title: "Plan".to_owned(),
+            file_name: "plan-anim.md".to_owned(),
+            workspace_path: None,
+            status: PlanDocumentStatus::Draft,
+            created_at_ms: 1,
+            updated_at_ms: 2,
+            revision: 1,
+        },
+        content: "# Plan".to_owned(),
+    });
+    state.open_plan_view(Some(PlanId::new("plan-anim").unwrap()));
+    assert!(
+        !needs_high_fps_refresh(&state),
+        "static PlanView should pause parent background high-fps animations"
+    );
+    state.close_overlay();
+    assert!(needs_high_fps_refresh(&state));
+
+    // HandoffPreview pauses parent background high-fps animation.
+    state.open_handoff_preview(merry::HandoffDistillOutcome {
+        source_session_id: merry::events::SessionId::new("session-parent-12345678").unwrap(),
+        relative_path: ".merry/handoffs/test.md".to_owned(),
+        title: "Handoff".to_owned(),
+        content: "# Handoff".to_owned(),
+    });
+    assert!(
+        !needs_high_fps_refresh(&state),
+        "static HandoffPreview should pause parent background high-fps animations"
+    );
+    state.close_overlay();
+
+    // SubagentInspect MUST NEVER freeze high-fps animation.
+    state.upsert_subagent(crate::tui::state::SubagentUpdate {
+        agent_id: "child-1".to_owned(),
+        task_id: "task-1".to_owned(),
+        display_name: Some("explorer".to_owned()),
+        phase: crate::tui::subagent_view::SubagentPhase::Running,
+        summary: "reading".to_owned(),
+        changed_paths: None,
+        diagnostic: None,
+    });
+    state.open_subagent_inspect(Some("child-1"));
+    assert!(
+        needs_high_fps_refresh(&state),
+        "Overlay::SubagentInspect must never freeze live child animations"
     );
 }

@@ -72,14 +72,103 @@ impl WrappedLine {
     }
 }
 
-pub(super) fn truncate_chars(text: &str, max_chars: usize) -> String {
-    if max_chars <= 3 {
-        return ".".repeat(max_chars);
+/// Returns the longest prefix of `text` fitting within `max_width` display columns.
+pub(crate) fn prefix_by_width(text: &str, max_width: usize) -> &str {
+    let mut width = 0;
+    let mut end = 0;
+    for (index, character) in text.char_indices() {
+        let character_width = UnicodeWidthChar::width(character).unwrap_or(0);
+        if width + character_width > max_width {
+            break;
+        }
+        width += character_width;
+        end = index + character.len_utf8();
     }
-    if text.chars().count() <= max_chars {
+    &text[..end]
+}
+
+/// Truncates `text` to at most `max_width` display columns, appending `…` when trimmed.
+pub(crate) fn truncate_columns(text: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    if UnicodeWidthStr::width(text) <= max_width {
         return text.to_owned();
     }
-    text.chars().take(max_chars - 3).collect::<String>() + "..."
+    format!("{}…", prefix_by_width(text, max_width.saturating_sub(1)))
+}
+
+/// Truncates a file path from the left so the trailing directory/filename stays
+/// visible within `max_width` display columns (e.g., `…/tui/render.rs`).
+pub(crate) fn truncate_path_left(path: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    if UnicodeWidthStr::width(path) <= max_width {
+        return path.to_owned();
+    }
+    let sep = if path.contains('\\') && !path.contains('/') {
+        '\\'
+    } else {
+        '/'
+    };
+    let mut kept = Vec::new();
+    let mut used = 2usize; // "…" + sep
+    for segment in path.split(sep).filter(|segment| !segment.is_empty()).rev() {
+        let add = UnicodeWidthStr::width(segment) + usize::from(!kept.is_empty());
+        if used + add > max_width {
+            break;
+        }
+        kept.push(segment);
+        used += add;
+    }
+    if !kept.is_empty() {
+        kept.reverse();
+        return format!("…{sep}{}", kept.join(&sep.to_string()));
+    }
+    let target = max_width.saturating_sub(1);
+    let mut tail = Vec::new();
+    let mut width = 0usize;
+    for character in path.chars().rev() {
+        let character_width = UnicodeWidthChar::width(character).unwrap_or(0);
+        if width + character_width > target {
+            break;
+        }
+        tail.push(character);
+        width += character_width;
+    }
+    tail.reverse();
+    format!("…{}", tail.into_iter().collect::<String>())
+}
+
+/// Truncates styled spans to at most `max_width` display columns, preserving styles
+/// and appending `…` in the final truncated span's style when trimmed.
+pub(crate) fn truncate_styled_spans(
+    spans: Vec<Span<'static>>,
+    max_width: usize,
+) -> Vec<Span<'static>> {
+    if max_width == 0 {
+        return Vec::new();
+    }
+    let mut kept = Vec::new();
+    let mut used = 0usize;
+    for span in spans {
+        let width = UnicodeWidthStr::width(span.content.as_ref());
+        if used.saturating_add(width) <= max_width {
+            used = used.saturating_add(width);
+            kept.push(span);
+            continue;
+        }
+        let room = max_width.saturating_sub(used);
+        if room > 0 {
+            kept.push(Span::styled(
+                truncate_columns(span.content.as_ref(), room),
+                span.style,
+            ));
+        }
+        break;
+    }
+    kept
 }
 
 pub(super) fn inline_code_spans(
@@ -304,18 +393,42 @@ fn wrap_tokens(text: &str) -> Vec<&str> {
         return Vec::new();
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum TokenKind {
+        Whitespace,
+        Word,
+        Wide,
+    }
+
     let mut tokens = Vec::new();
     let mut token_start = 0;
-    let mut previous_was_whitespace: Option<bool> = None;
+    let mut previous: Option<TokenKind> = None;
+    let mut join_next = false;
+
     for (index, character) in text.char_indices() {
-        let is_whitespace = character.is_whitespace();
-        if let Some(previous) = previous_was_whitespace
-            && previous != is_whitespace
+        if character == '\u{200D}' {
+            join_next = true;
+            continue;
+        }
+        let char_width = UnicodeWidthChar::width(character).unwrap_or(0);
+        if join_next || (char_width == 0 && previous.is_some()) {
+            join_next = false;
+            continue;
+        }
+        let kind = if character.is_whitespace() {
+            TokenKind::Whitespace
+        } else if char_width >= 2 {
+            TokenKind::Wide
+        } else {
+            TokenKind::Word
+        };
+        if let Some(prev) = previous
+            && (prev != kind || kind == TokenKind::Wide)
         {
             tokens.push(&text[token_start..index]);
             token_start = index;
         }
-        previous_was_whitespace = Some(is_whitespace);
+        previous = Some(kind);
     }
     tokens.push(&text[token_start..]);
     tokens

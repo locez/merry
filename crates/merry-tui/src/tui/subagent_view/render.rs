@@ -318,12 +318,9 @@ fn render_subagent_rail(
             Span::styled(label, base.add_modifier(Modifier::BOLD)),
         ];
         if entry.phase.is_active() {
-            row_spans = motion::flow_gradient_spans(
+            row_spans = motion::flow_running_spans(
                 row_spans,
-                motion::RUNNING_FLOW_STOPS,
-                motion::RUNNING_FLOW_WAVELENGTH,
-                motion::RUNNING_FLOW_CHARS_PER_SEC,
-                0,
+                state.theme(),
                 None,
                 clock,
                 state.animations_enabled(),

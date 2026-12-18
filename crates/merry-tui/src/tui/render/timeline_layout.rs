@@ -6,8 +6,9 @@ use super::{
     sticky::{pinned_user_index_for_scroll, split_timeline_content, timeline_scroll_split},
     task_dock::{adjust_body_scroll, split_dock_region},
     timeline::{
-        assistant_lines, command_lines, diagnostic_lines, expanded_tool_lines, local_command_lines,
-        muted_lines, patch_lines, read_tool_lines, subagent_lines, tool_running_lines, user_lines,
+        USER_PREFIX_COLS, assistant_lines, command_lines, diagnostic_lines, expanded_tool_lines,
+        local_command_lines, muted_lines, patch_lines, read_tool_lines, subagent_lines,
+        tool_running_lines, user_lines,
     },
     timeline_cache::{
         CachedItemLayout, NextItemKind, TimelineCacheContext, TimelineItemChrome, TimelineItemMeta,
@@ -77,7 +78,9 @@ fn timeline_item_meta(state: &TuiState, index: usize) -> TimelineItemMeta {
 
 fn build_item_width_profile(state: &TuiState, index: usize) -> WidthProfile {
     match &state.timeline()[index] {
-        TimelineItem::User { text } => WidthProfile::from_text(text, 2, 3, false),
+        TimelineItem::User { text } => {
+            WidthProfile::from_text(text, 0, USER_PREFIX_COLS as u16, false)
+        }
         TimelineItem::Assistant { text } => WidthProfile::from_text(text, 1, 0, true),
         TimelineItem::Thinking {
             text,
@@ -288,31 +291,19 @@ fn compute_item_layout(state: &TuiState, index: usize, width: u16) -> CachedItem
             .into_iter()
             .map(|line| TranscriptRow::new(line, SelectionPolicy::StripPrefix(2)))
             .collect(),
-        TimelineItem::Muted { title, detail } => muted_lines(state, title, detail)
-            .into_iter()
-            .map(|line| TranscriptRow::new(line, SelectionPolicy::Keep))
-            .collect(),
-        TimelineItem::Command { view } => command_lines(state, view, width)
-            .into_iter()
-            .map(|line| TranscriptRow::new(line, SelectionPolicy::Keep))
-            .collect(),
+        TimelineItem::Muted { title, detail } => muted_lines(state, title, detail, width),
+        TimelineItem::Command { view } => command_lines(state, view, width),
         TimelineItem::ToolRunning {
             title,
             detail,
             started_at,
             expanded,
-        } => tool_running_lines(state, title, detail, *started_at, *expanded, width)
-            .into_iter()
-            .map(|line| TranscriptRow::new(line, SelectionPolicy::Keep))
-            .collect(),
+        } => tool_running_lines(state, title, detail, *started_at, *expanded, width),
         TimelineItem::Read {
             title,
             preview,
             expanded,
-        } => read_tool_lines(state, title, preview, *expanded, width)
-            .into_iter()
-            .map(|line| TranscriptRow::new(line, SelectionPolicy::Keep))
-            .collect(),
+        } => read_tool_lines(state, title, preview, *expanded, width),
         TimelineItem::LocalCommand { title, body } => {
             let rendered = local_command_lines(state, title, body, width);
             item_targets = rendered.copy_targets;
@@ -323,10 +314,7 @@ fn compute_item_layout(state: &TuiState, index: usize, width: u16) -> CachedItem
             title,
             body,
             expanded,
-        } => expanded_tool_lines(state, title, body, *expanded, width)
-            .into_iter()
-            .map(|line| TranscriptRow::new(line, SelectionPolicy::Keep))
-            .collect(),
+        } => expanded_tool_lines(state, title, body, *expanded, width),
         TimelineItem::Diagnostic { title, body } => {
             let (lines, links) = diagnostic_lines(state, title, body, width);
             item_link_targets = links;
@@ -335,10 +323,7 @@ fn compute_item_layout(state: &TuiState, index: usize, width: u16) -> CachedItem
                 .map(|line| TranscriptRow::new(line, SelectionPolicy::Keep))
                 .collect()
         }
-        TimelineItem::Patch { changes, expanded } => patch_lines(state, changes, *expanded, width)
-            .into_iter()
-            .map(|line| TranscriptRow::new(line, SelectionPolicy::Keep))
-            .collect(),
+        TimelineItem::Patch { changes, expanded } => patch_lines(state, changes, *expanded, width),
         TimelineItem::Subagent { agent_id, task_id } => {
             subagent_lines(state, agent_id, task_id, width)
                 .into_iter()

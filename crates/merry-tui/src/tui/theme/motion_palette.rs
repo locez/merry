@@ -1,6 +1,72 @@
-//! Color blending, dimming, and quantization utilities backing theme motion palettes.
+//! Theme-aware motion color palettes, blending, dimming, and 256-color quantization.
 
 use ratatui::style::Color;
+
+/// Luminous pure-white spotlight crest for dark RGB themes.
+pub(crate) const DARK_SHIMMER_HIGHLIGHT: Color = Color::Rgb(255, 255, 255);
+pub(crate) const DARK_SHIMMER_DIM_TARGET: Color = Color::Rgb(110, 106, 122);
+
+/// Gentle pastel lavender ↔ soft Merry rose-pink ↔ warm pearl-white ribbon for
+/// active `Running` commands on dark RGB themes.
+pub(crate) const DARK_RUNNING_FLOW_STOPS: &[Color] = &[
+    Color::Rgb(180, 158, 232), // soft pastel lavender (#B49EE8)
+    Color::Rgb(208, 152, 226), // dusty lilac-rose (#D098E2)
+    Color::Rgb(238, 146, 198), // soft Merry rose-pink (#EE92C6)
+    Color::Rgb(242, 234, 246), // gentle pearl-white sheen (#F2EAF6)
+    Color::Rgb(238, 146, 198), // soft Merry rose-pink (#EE92C6)
+    Color::Rgb(196, 156, 230), // calm lavender return (#C49CE6)
+];
+
+/// Signature Merry brand prism on dark RGB themes: Blue → Purple → Pink → White.
+pub(crate) const DARK_MERRY_PRISM_STOPS: &[Color] = &[
+    Color::Rgb(96, 180, 255),  // sky blue (#60B4FF)
+    Color::Rgb(156, 114, 255), // violet-purple (#9C72FF)
+    Color::Rgb(255, 118, 206), // Merry pink (#FF76CE)
+    Color::Rgb(255, 255, 255), // pure white crest (#FFFFFF)
+    Color::Rgb(255, 118, 206), // Merry pink (#FF76CE)
+    Color::Rgb(156, 114, 255), // violet-purple (#9C72FF)
+];
+
+/// Static left-to-right Blue → Purple → Pink → White stops for idle `Merry` on dark themes.
+pub(crate) const DARK_MERRY_IDLE_STOPS: &[Color] = &[
+    Color::Rgb(96, 180, 255),
+    Color::Rgb(156, 114, 255),
+    Color::Rgb(255, 118, 206),
+    Color::Rgb(255, 255, 255),
+];
+
+/// Ink-Bloom Jewel spotlight crest for `PaperLight` (`Background: #F7F6F2`).
+pub(crate) const LIGHT_SHIMMER_HIGHLIGHT: Color = Color::Rgb(200, 40, 124); // deep sakura (#C8287C)
+pub(crate) const LIGHT_SHIMMER_DIM_TARGET: Color = Color::Rgb(91, 75, 138); // slate-violet (#5B4B8A)
+
+/// Ink-Bloom Jewel ribbon for `PaperLight` running commands: slate-violet →
+/// iris → deep sakura → cobalt → deep sakura → iris.
+pub(crate) const LIGHT_RUNNING_FLOW_STOPS: &[Color] = &[
+    Color::Rgb(91, 75, 138),  // slate-violet (#5B4B8A)
+    Color::Rgb(124, 58, 237), // iris (#7C3AED)
+    Color::Rgb(200, 40, 124), // deep sakura (#C8287C)
+    Color::Rgb(37, 99, 235),  // cobalt (#2563EB)
+    Color::Rgb(200, 40, 124), // deep sakura (#C8287C)
+    Color::Rgb(124, 58, 237), // iris (#7C3AED)
+];
+
+/// Ink-Bloom Jewel brand prism for `PaperLight`: cobalt → iris → deep sakura → jewel plum.
+pub(crate) const LIGHT_MERRY_PRISM_STOPS: &[Color] = &[
+    Color::Rgb(37, 99, 235),  // cobalt (#2563EB)
+    Color::Rgb(124, 58, 237), // iris (#7C3AED)
+    Color::Rgb(200, 40, 124), // deep sakura (#C8287C)
+    Color::Rgb(76, 29, 149),  // jewel plum (#4C1D95)
+    Color::Rgb(200, 40, 124), // deep sakura (#C8287C)
+    Color::Rgb(124, 58, 237), // iris (#7C3AED)
+];
+
+/// Static Ink-Bloom Jewel stops for idle `Merry` on `PaperLight`.
+pub(crate) const LIGHT_MERRY_IDLE_STOPS: &[Color] = &[
+    Color::Rgb(37, 99, 235),
+    Color::Rgb(124, 58, 237),
+    Color::Rgb(200, 40, 124),
+    Color::Rgb(76, 29, 149),
+];
 
 pub(crate) fn dim_color(color: Color) -> Color {
     match color {

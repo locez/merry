@@ -436,6 +436,12 @@ fn single_wrapped_line_beyond_u16_scroll_limit_keeps_its_tail_visible() {
     state.push_timeline_item(TimelineItem::User { text });
 
     let rendered = render::render_to_text(&state, 20, 12);
-    let visible_characters = rendered.lines().map(str::trim).collect::<String>();
+    let visible_characters = rendered
+        .lines()
+        .map(|line| {
+            line.trim_start_matches(|ch: char| ch.is_whitespace() || ch == '┃')
+                .trim_end()
+        })
+        .collect::<String>();
     assert!(visible_characters.contains("TAIL_SENTINEL"), "{rendered}");
 }

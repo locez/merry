@@ -167,15 +167,7 @@ fn pin_user(
         .min(max_sticky_rows(viewport_height))
         .min(budget);
     let gap = usize::from(show < budget);
-    // Preserve the symmetric bottom hairline when a long multi-line user prompt
-    // is clipped to fit the sticky header budget.
-    if section_height > show
-        && show >= 3
-        && let Some(bottom_rule) = lines.last().cloned()
-    {
-        lines.truncate(show - 1);
-        lines.push(bottom_rule);
-    } else if lines.len() > show {
+    if lines.len() > show {
         lines.truncate(show);
     }
 

@@ -15,8 +15,9 @@ use ratatui::{
     style::Modifier,
     text::{Line, Span},
 };
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
+pub(crate) use super::text_wrap::truncate_columns;
 use super::{text_wrap::semantic_style, theme::SemanticColor};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -236,11 +237,29 @@ pub(crate) fn status_chips(
     }
     let right_pad: u16 = if region.width >= 40 { 1 } else { 0 };
     let usable_width = region.width.saturating_sub(right_pad);
+    // Protect left status text from being crushed by secondary chips on narrow viewports.
+    let min_left_status: u16 = if region.width >= 28 {
+        16
+    } else if region.width >= 18 {
+        10
+    } else {
+        0
+    };
+    let chip_budget = if min_left_status > 0 {
+        usable_width.saturating_sub(min_left_status.saturating_add(1))
+    } else {
+        usable_width
+    };
     let mut shown = actions.to_vec();
     while !shown.is_empty()
-        && chip_row_width(&chip_labels(state, &shown)) > usize::from(usable_width)
+        && chip_row_width(&chip_labels(state, &shown)) > usize::from(chip_budget)
     {
-        shown.remove(0);
+        let evict_index = shown
+            .iter()
+            .enumerate()
+            .min_by_key(|(idx, action)| (status_action_eviction_rank(state, **action), *idx))
+            .map_or(0, |(idx, _)| idx);
+        shown.remove(evict_index);
     }
     let labels = chip_labels(state, &shown);
     let width = chip_row_width(&labels);
@@ -252,6 +271,29 @@ pub(crate) fn status_chips(
         .zip(shown)
         .map(|(rect, action)| (action, rect))
         .collect()
+}
+
+/// Lower rank is evicted first when the status bar narrows, keeping essential
+/// `[stop]` and `[commands]` controls visible ahead of secondary shortcuts.
+fn status_action_eviction_rank(state: &TuiState, action: StatusAction) -> u8 {
+    match action {
+        StatusAction::ReplyTop => 0,
+        StatusAction::Comment => 1,
+        StatusAction::PlanMode => 2,
+        StatusAction::Agents => 3,
+        StatusAction::Plan => {
+            if state.plan().is_awaiting_approval() {
+                7
+            } else {
+                4
+            }
+        }
+        StatusAction::Follow => 5,
+        StatusAction::SendComments => 6,
+        StatusAction::Permissions => 8,
+        StatusAction::Commands => 9,
+        StatusAction::Stop => 10,
+    }
 }
 
 pub(crate) fn status_action_at(
@@ -346,29 +388,6 @@ pub(crate) fn chip_hit(
     chip_rects(origin.x, origin.y, labels)
         .into_iter()
         .position(|rect| rect.contains(position))
-}
-
-pub(crate) fn truncate_columns(value: &str, max_width: usize) -> String {
-    if UnicodeWidthStr::width(value) <= max_width {
-        return value.to_owned();
-    }
-    if max_width == 0 {
-        return String::new();
-    }
-    let limit = max_width.saturating_sub(1);
-    let mut width = 0;
-    let mut end = 0;
-    for (index, character) in value.char_indices() {
-        let character_width = UnicodeWidthChar::width(character).unwrap_or(0);
-        if width + character_width > limit {
-            break;
-        }
-        width += character_width;
-        end = index + character.len_utf8();
-    }
-    let mut truncated = value[..end].to_owned();
-    truncated.push('…');
-    truncated
 }
 
 fn chip_labels(state: &TuiState, actions: &[StatusAction]) -> Vec<String> {

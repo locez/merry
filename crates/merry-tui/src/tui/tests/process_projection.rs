@@ -65,7 +65,11 @@ fn projector_renders_process_calls_as_ran_with_preview() {
     assert_eq!(state.timeline().len(), 1);
     state.toggle_command_expanded(0);
     let rendered = render_to_text(&state, 120, 24);
-    assert!(rendered.contains("Ran python3 hello_world.py (.)"));
+    assert!(
+        rendered.contains("Run     python3 hello_world.py"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("(.)"), "{rendered}");
     assert!(rendered.contains("  hello world"));
     assert!(!rendered.contains("process_action"));
 }
@@ -109,7 +113,14 @@ fn projector_renders_nonzero_process_exit_as_command_result() {
     assert_eq!(state.timeline().len(), 1);
     state.toggle_command_expanded(0);
     let rendered = render_to_text(&state, 120, 24);
-    assert!(rendered.contains("Ran cargo test -p merry-cli (.) -> 101"));
+    assert!(
+        rendered
+            .lines()
+            .any(|line| line.contains("Run     cargo test -p merry-cli")
+                && line.contains("-> 101")
+                && !line.contains("(.)")),
+        "{rendered}"
+    );
     assert!(rendered.contains("  error: test failed"));
     assert!(rendered.contains("  rerun with --exact"));
     assert!(!rendered.contains("process_action_failed"));
@@ -153,7 +164,14 @@ fn projector_keeps_process_start_failure_as_diagnostic() {
 
     state.toggle_command_expanded(0);
     let rendered = render_to_text(&state, 120, 24);
-    assert!(rendered.contains("Ran missing-command (.) -> failed"));
+    assert!(
+        rendered
+            .lines()
+            .any(|line| line.contains("Run     missing-command")
+                && line.contains("-> failed")
+                && !line.contains("(.)")),
+        "{rendered}"
+    );
     assert!(rendered.contains("process_action_failed"));
     assert!(rendered.contains("failed to start process"));
     assert!(matches!(

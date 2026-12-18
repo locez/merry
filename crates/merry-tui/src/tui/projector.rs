@@ -4,12 +4,12 @@ use crate::tui::{
         mcp_output::{McpSearchDisplay, completed_mcp_view, parse_mcp_search_display},
         tool_output::{
             compact_tool_output, completed_plan_or_todo_view, completed_process_view,
-            completed_tool_title, expanded_tool_title, failed_tool_body, parse_apply_patch_view,
-            permission_output_bodies, read_file_output_preview, started_tool_title_and_detail,
+            completed_read_item, completed_tool_title, expanded_tool_title, failed_tool_body,
+            parse_apply_patch_view, permission_output_bodies, started_tool_title_and_detail,
             tool_output_text,
         },
     },
-    state::{CommandView, TimelineItem, ToolOutputPreview, TuiState},
+    state::{CommandView, TimelineItem, TuiState},
 };
 use merry::events::SessionTranscriptItem;
 use merry::events::{
@@ -328,12 +328,7 @@ impl TuiProjector {
                 {
                     state.replace_timeline_item(
                         tool.timeline_index,
-                        TimelineItem::Read {
-                            title: expanded_tool_title(tool),
-                            preview: read_file_output_preview(&text)
-                                .unwrap_or_else(|| ToolOutputPreview::new(text.lines(), false)),
-                            expanded: false,
-                        },
+                        completed_read_item(tool, &text),
                     );
                 } else if let Some(tool) = tool.as_ref()
                     && tool.name.as_str() == "request_permissions"
@@ -359,7 +354,7 @@ impl TuiProjector {
                     state.replace_timeline_item(
                         tool.timeline_index,
                         TimelineItem::Expanded {
-                            title: completed_tool_title(tool, "succeeded"),
+                            title: expanded_tool_title(tool),
                             body: compact_tool_output(&text),
                             expanded: false,
                         },
