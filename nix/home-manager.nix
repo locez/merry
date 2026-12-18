@@ -97,7 +97,12 @@ let
       };
 
       speed = mkOption {
-        type = types.nullOr (types.enum [ "fast" "standard" ]);
+        type = types.nullOr (
+          types.enum [
+            "fast"
+            "standard"
+          ]
+        );
         default = null;
         description = "Anthropic Messages API speed mode (`fast` or `standard`).";
       };
@@ -116,7 +121,7 @@ let
       };
 
       headers = mkOption {
-        type = types.attrsOf types.str;
+        type = types.attrsOf types.nonEmptyStr;
         default = { };
         description = ''
           Optional custom HTTP headers sent with inference and model-catalog
@@ -128,7 +133,7 @@ let
       };
 
       extraBody = mkOption {
-        type = tomlFormat.type;
+        inherit (tomlFormat) type;
         default = { };
         description = ''
           Optional static JSON object recursively merged into inference request
@@ -149,9 +154,7 @@ let
         default_model = provider.defaultModel;
         reasoning_effort = provider.reasoningEffort;
         service_tier = provider.serviceTier;
-        speed = provider.speed;
-        type = provider.type;
-        protocol = provider.protocol;
+        inherit (provider) speed type protocol;
         base_url = provider.baseUrl;
         api_version = provider.apiVersion;
         default_max_output_tokens = provider.defaultMaxOutputTokens;
@@ -188,7 +191,12 @@ let
         message = "programs.merry.providers.${alias}.protocol is only valid for openai-compatible providers.";
       }
       {
-        assertion = provider.serviceTier == null || builtins.elem provider.type [ "openai-compatible" "chatgpt-plan" ];
+        assertion =
+          provider.serviceTier == null
+          || builtins.elem provider.type [
+            "openai-compatible"
+            "chatgpt-plan"
+          ];
         message = "programs.merry.providers.${alias}.serviceTier is only valid for openai-compatible and chatgpt-plan providers.";
       }
       {
@@ -196,7 +204,14 @@ let
         message = "programs.merry.providers.${alias}.speed is only valid for anthropic providers.";
       }
       {
-        assertion = provider.type != "chatgpt-plan" || provider.serviceTier == null || builtins.elem provider.serviceTier [ "ultrafast" "priority" "default" ];
+        assertion =
+          provider.type != "chatgpt-plan"
+          || provider.serviceTier == null
+          || builtins.elem provider.serviceTier [
+            "ultrafast"
+            "priority"
+            "default"
+          ];
         message = "programs.merry.providers.${alias}.serviceTier for chatgpt-plan must be one of: ultrafast, priority, default.";
       }
       {
@@ -231,6 +246,10 @@ let
         assertion = !(builtins.hasAttr "stream" provider.extraBody);
         message = "programs.merry.providers.${alias}.extraBody cannot set top-level \"stream\".";
       }
+      {
+        assertion = !(builtins.hasAttr "" provider.extraBody);
+        message = "programs.merry.providers.${alias}.extraBody cannot contain an empty top-level key.";
+      }
     ]) cfg.providers
   );
 in
@@ -246,7 +265,7 @@ in
     };
 
     settings = mkOption {
-      type = tomlFormat.type;
+      inherit (tomlFormat) type;
       default = { };
       description = ''
         Contents of `$XDG_CONFIG_HOME/merry/config.toml`. See

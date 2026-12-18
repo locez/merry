@@ -20,17 +20,25 @@
       forEachSystem =
         function: nixpkgs.lib.genAttrs systems (system: function nixpkgs.legacyPackages.${system});
 
-      homeManagerModule =
-        { lib, pkgs, ... }:
-        let
-          inherit (pkgs.stdenv.hostPlatform) system;
-        in
-        {
-          imports = [ ./nix/home-manager.nix ];
-          programs.merry.package = lib.mkIf (self.packages ? ${system}) (
-            lib.mkDefault self.packages.${system}.merry
-          );
-        };
+      homeManagerModule = {
+        _file = ./flake.nix;
+        key = "merry-home-manager";
+        imports = [
+          ./nix/home-manager.nix
+          (
+            { lib, pkgs, ... }:
+            let
+              inherit (pkgs.stdenv.hostPlatform) system;
+            in
+            {
+              _file = ./flake.nix;
+              programs.merry.package = lib.mkIf (!(pkgs ? merry) && self.packages ? ${system}) (
+                lib.mkDefault self.packages.${system}.merry
+              );
+            }
+          )
+        ];
+      };
     in
     {
       overlays.default = final: _prev: {
@@ -54,6 +62,8 @@
       };
 
       formatter = forEachSystem (pkgs: pkgs.nixfmt-rs);
+
+      checks = forEachSystem (pkgs: import ./nix/checks.nix { inherit self pkgs; });
 
       devShells = forEachSystem (pkgs: {
         default = pkgs.mkShell {
