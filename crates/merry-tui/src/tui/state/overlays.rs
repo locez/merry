@@ -56,18 +56,6 @@ impl TuiState {
         self.open_root_overlay(palette);
     }
 
-    pub(crate) fn sync_viewport_size(&mut self, size: ratatui::layout::Size) {
-        self.viewport_size = size;
-        let compact = crate::tui::settings_render::settings_uses_compact_layout(
-            ratatui::layout::Rect::new(0, 0, size.width, size.height),
-        );
-        for overlay in &mut self.overlays.stack {
-            if let Overlay::Settings(settings) = overlay {
-                settings.set_compact(compact);
-            }
-        }
-    }
-
     pub(crate) fn open_settings(&mut self) {
         let compact = crate::tui::settings_render::settings_uses_compact_layout(
             ratatui::layout::Rect::new(0, 0, self.viewport_size.width, self.viewport_size.height),

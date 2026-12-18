@@ -5,7 +5,8 @@ use crate::tui::{
     layout::{BottomPaneHeights, cockpit_layout},
     motion::{self, MotionClock},
     overlay_render,
-    render::composer::{completion_lines, composer_inner_columns, pane_heights, render_input},
+    render::composer::{composer_inner_columns, pane_heights, render_input},
+    render::composer_popups::completion_lines,
     state::TuiState,
     status::{HeaderSegment, build_header_layout_for_state},
     text_wrap::{semantic_style, truncate_columns, truncate_styled_spans},
@@ -44,7 +45,9 @@ mod sticky;
 pub(crate) mod task_dock;
 mod tool_editorial;
 
+pub(crate) mod background_task_modal;
 mod composer;
+mod composer_popups;
 
 mod timeline;
 pub(crate) mod timeline_cache;

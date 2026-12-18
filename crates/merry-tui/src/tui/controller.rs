@@ -52,6 +52,7 @@ mod completions;
 mod effects;
 mod input;
 mod pointer;
+mod pointer_overlay;
 mod scroll;
 mod session_picker;
 
