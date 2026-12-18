@@ -241,7 +241,7 @@ mod tests {
     use super::*;
     use crate::tui::{
         keymap::Keymap,
-        render::timeline_cache::CachedItemLayout,
+        render::timeline_cache::{CachedItemLayout, TimelineItemChrome},
         state::{TimelineItem, TuiState},
         theme::TuiTheme,
         transcript::{SelectionPolicy, TranscriptRow},
@@ -271,6 +271,7 @@ mod tests {
             local_row_starts,
             Vec::new(),
             Vec::new(),
+            TimelineItemChrome::default(),
         ))
     }
 

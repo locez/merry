@@ -22,8 +22,8 @@
 mod snapshot;
 
 pub(crate) use snapshot::{
-    CachedItemLayout, NextItemKind, TimelineItemMeta, TimelineLayoutSnapshot, UserPromptDescriptor,
-    WidthProfile, shift_usize,
+    CachedItemLayout, NextItemKind, TimelineItemChrome, TimelineItemMeta, TimelineLayoutSnapshot,
+    UserPromptDescriptor, WidthProfile, shift_usize,
 };
 use snapshot::{item_at_visual_in_starts, prefix_sum_starts};
 
