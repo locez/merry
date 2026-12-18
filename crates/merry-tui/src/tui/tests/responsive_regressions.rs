@@ -24,6 +24,7 @@ use crate::tui::{
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use merry::{
     events::{RuntimeEvent, SkillMetadata, SubagentId, SubagentTaskId},
+    process::{BackgroundProcessId, BackgroundProcessState, BackgroundProcessSummary},
     providers::OpenAiProtocol,
 };
 use ratatui::layout::{Position, Rect, Size};
@@ -167,23 +168,46 @@ fn cramped_dock_wheel_and_filtered_merged_strip_behave_safely() {
     let cramped = Size::new(48, 19);
     let mut state = base_state();
     seed_tasks_and_todos(&mut state);
+    state.sync_background_processes(
+        (0..7)
+            .map(|i| {
+                BackgroundProcessSummary::new(
+                    BackgroundProcessId::new(format!("bg-{i}")).unwrap(),
+                    format!("cargo run --bin worker-{i}"),
+                    None,
+                    BackgroundProcessState::Running { pid: 100 + i },
+                )
+                .with_display_name(Some(if i == 0 {
+                    "watcher".to_owned()
+                } else {
+                    format!("worker-{i}")
+                }))
+            })
+            .collect(),
+    );
     state.push_timeline_item(TimelineItem::Assistant {
         text: (0..40)
             .map(|i| format!("row-{i:02}"))
             .collect::<Vec<_>>()
             .join("\n"),
     });
-    // Set an active filter that hides the background process in wide mode.
+    // Set an active filter that hides all background processes in wide mode.
     state.task_dock_mut().set_filter(TaskDockFilter::Subagents);
     state.task_dock_mut().set_expanded(true);
 
-    // 1. In Compact merged strip, Tasks tab still displays the background process (not stuck empty)
-    //    and clicking [×] collapses the drawer.
+    // 1. In Compact merged strip, Tasks tab shows unfiltered tasks, scrolls past the 5-row cap
+    //    even while wide TaskDockFilter::Subagents yields 0 items, and [×] collapses the drawer.
     let buf = draw(&mut state, compact);
     let text = rendered_buffer_text(&buf);
     assert!(
         text.contains("watcher"),
         "merged Tasks drawer must show all tasks even when wide filter hides them:\n{text}"
+    );
+    let (row_x, row_y) = find_text_position(&buf, "watcher").expect("merged task row");
+    handle_mouse_scroll_down(Position::new(row_x, row_y), compact, &mut state);
+    assert!(
+        state.task_dock().scroll() > 0,
+        "wheel down on merged Tasks drawer must use unfiltered total count"
     );
     let (x_col, x_row) = find_text_position(&buf, "[×]").expect("merged drawer close chip");
     handle_mouse_input(

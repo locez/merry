@@ -198,7 +198,12 @@ fn scroll_activity_dock_at(
         if dock_rect.height > 1 && dock_rect.contains(position) {
             let visible = usize::from(dock_rect.height.saturating_sub(2))
                 .clamp(1, crate::tui::task_dock::MAX_DOCK_VISIBLE_ROWS);
-            let total = state.task_dock().entries(state.subagents()).len();
+            let total =
+                if rects.profile.uses_compact_activity_strip() && !state.todo_dock().is_empty() {
+                    state.task_dock().counts(state.subagents()).total
+                } else {
+                    state.task_dock().entries(state.subagents()).len()
+                };
             state.task_dock_mut().scroll_by(delta, total, visible);
             return true;
         }
