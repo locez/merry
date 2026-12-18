@@ -2,14 +2,15 @@ use crate::tui::{
     controller::{ControllerEffect, handle_key_action, handle_key_event, handle_mouse_input},
     input::TuiSubmission,
     keymap::{KeyAction, Keymap},
-    render::{prepare_viewport, render_to_buffer},
     state::{TimelineItem, TuiState},
-    tests::{find_text_position, rendered_buffer_text},
+    tests::{
+        drag_mouse as drag, draw_buffer as draw, point_in_buffer as point, rendered_buffer_text,
+    },
     text_interaction::MouseInput,
     theme::TuiTheme,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::{buffer::Buffer, layout::Position, layout::Size, style::Modifier};
+use ratatui::{layout::Position, layout::Size, style::Modifier};
 
 fn state(markdown: &str) -> TuiState {
     let mut state = TuiState::new(
@@ -22,29 +23,6 @@ fn state(markdown: &str) -> TuiState {
         text: markdown.into(),
     });
     state
-}
-
-fn draw(state: &mut TuiState, size: Size) -> Buffer {
-    prepare_viewport(state, size);
-    render_to_buffer(state, size.width, size.height)
-}
-
-fn point(buffer: &Buffer, text: &str) -> Position {
-    let (column, row) = find_text_position(buffer, text)
-        .unwrap_or_else(|| panic!("missing {text}:\n{}", rendered_buffer_text(buffer)));
-    Position::new(column, row)
-}
-
-fn drag(state: &mut TuiState, size: Size, start: Position, end: Position) -> ControllerEffect {
-    assert_eq!(
-        handle_mouse_input(MouseInput::Down(start), size, state),
-        ControllerEffect::None
-    );
-    assert_eq!(
-        handle_mouse_input(MouseInput::Drag(end), size, state),
-        ControllerEffect::None
-    );
-    handle_mouse_input(MouseInput::Up(end), size, state)
 }
 
 fn enter() -> KeyEvent {

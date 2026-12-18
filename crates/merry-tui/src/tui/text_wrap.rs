@@ -141,8 +141,28 @@ pub(crate) fn truncate_path_left(path: &str, max_width: usize) -> String {
     format!("…{}", tail.into_iter().collect::<String>())
 }
 
+/// Returns the longest styled prefix of `spans` fitting within `max_width` display columns.
+pub(crate) fn prefix_styled_spans(spans: &[Span<'static>], max_width: usize) -> Vec<Span<'static>> {
+    let mut kept = Vec::new();
+    let mut used = 0usize;
+    for span in spans {
+        let width = UnicodeWidthStr::width(span.content.as_ref());
+        if used.saturating_add(width) <= max_width {
+            used = used.saturating_add(width);
+            kept.push(span.clone());
+            continue;
+        }
+        let text = prefix_by_width(span.content.as_ref(), max_width.saturating_sub(used));
+        if !text.is_empty() {
+            kept.push(Span::styled(text.to_owned(), span.style));
+        }
+        break;
+    }
+    kept
+}
+
 /// Truncates styled spans to at most `max_width` display columns, preserving styles
-/// and appending `…` in the final truncated span's style when trimmed.
+/// and appending `…` when any trailing span overflows `max_width`.
 pub(crate) fn truncate_styled_spans(
     spans: Vec<Span<'static>>,
     max_width: usize,
@@ -150,23 +170,20 @@ pub(crate) fn truncate_styled_spans(
     if max_width == 0 {
         return Vec::new();
     }
-    let mut kept = Vec::new();
-    let mut used = 0usize;
-    for span in spans {
-        let width = UnicodeWidthStr::width(span.content.as_ref());
-        if used.saturating_add(width) <= max_width {
-            used = used.saturating_add(width);
-            kept.push(span);
-            continue;
-        }
-        let room = max_width.saturating_sub(used);
-        if room > 0 {
-            kept.push(Span::styled(
-                truncate_columns(span.content.as_ref(), room),
-                span.style,
-            ));
-        }
-        break;
+    let total: usize = spans
+        .iter()
+        .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
+        .sum();
+    if total <= max_width {
+        return spans;
+    }
+    let mut kept = prefix_styled_spans(&spans, max_width.saturating_sub(1));
+    if let Some(last) = kept.last_mut() {
+        let mut text = last.content.clone().into_owned();
+        text.push('…');
+        last.content = text.into();
+    } else if let Some(first) = spans.first() {
+        kept.push(Span::styled("…", first.style));
     }
     kept
 }

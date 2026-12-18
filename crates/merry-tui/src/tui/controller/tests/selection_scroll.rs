@@ -1,6 +1,6 @@
 use super::super::{
     ControllerEffect, TUI_REFRESH_INTERVAL, cockpit_rects, handle_key_event, handle_mouse_input,
-    handle_mouse_scroll_up, needs_refresh, new_refresh_interval, refresh_interactions,
+    handle_mouse_scroll_up, needs_refresh, refresh_interactions, refresh_interval_for,
 };
 use crate::tui::{
     keymap::Keymap,
@@ -127,7 +127,7 @@ async fn stationary_edges_scroll_idle_transcripts_and_copy_every_offscreen_row()
         assert!(!state.is_active_run());
         assert!(state.clipboard_feedback().is_none());
         assert!(needs_refresh(&state));
-        let mut interval = new_refresh_interval();
+        let mut interval = refresh_interval_for(false);
         interval.tick().await;
         let mut previous = visible_text(&buffer, area);
         for _ in 0..8 {

@@ -85,9 +85,11 @@ impl TuiTheme {
 
     /// Clears all canvas, header, status, card, code, user, and diff surface
     /// backgrounds to inherit terminal transparency cleanly.
+    ///
+    /// Expects an opaque base theme when called with `transparent == false`.
     pub(crate) fn with_transparent_background(mut self, transparent: bool) -> Self {
+        self.is_transparent = transparent;
         if transparent {
-            self.is_transparent = true;
             for slot in [
                 SemanticColor::Background,
                 SemanticColor::StatusBackground,
@@ -112,6 +114,11 @@ impl TuiTheme {
 
     pub(crate) fn is_transparent(&self) -> bool {
         self.is_transparent
+    }
+
+    #[cfg(test)]
+    pub(crate) fn all_slots(&self) -> &[(SemanticColor, Color)] {
+        &self.colors
     }
 
     #[cfg(test)]
@@ -434,6 +441,7 @@ mod tests {
         let theme = TuiTheme::from_config(&crate::config::TuiThemeToml {
             preset: Some(ThemePreset::Sakura),
             transparent: Some(true),
+            focus: Some("#44AAFF".to_owned()),
             header_bg: Some("#111111".to_owned()),
             user_bg: Some("#222222".to_owned()),
             ..crate::config::TuiThemeToml::default()
@@ -450,7 +458,11 @@ mod tests {
         assert_eq!(theme.bg_color(SemanticColor::CodeBackground), None);
         assert_eq!(theme.bg_color(SemanticColor::DiffAddBackground), None);
         assert_eq!(theme.bg_color(SemanticColor::DiffDeleteBackground), None);
-        // Unoverridden foreground slots retain Sakura preset colors.
+        // Explicit foreground overrides survive transparency while unoverridden slots keep preset colors.
+        assert_eq!(
+            theme.color(SemanticColor::Focus),
+            Some(Color::Rgb(0x44, 0xAA, 0xFF))
+        );
         assert_eq!(
             theme.color(SemanticColor::Status),
             TuiTheme::from_preset(ThemePreset::Sakura).color(SemanticColor::Status)

@@ -3,7 +3,7 @@
 use crate::tui::{state::TuiState, text_wrap::semantic_style, theme::SemanticColor};
 use ratatui::{style::Modifier, text::Span};
 
-pub(super) fn command_spans(state: &TuiState, command: &str) -> Vec<Span<'static>> {
+pub(crate) fn command_spans(state: &TuiState, command: &str) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     let mut offset = 0;
     let mut expects_command = true;

@@ -882,7 +882,6 @@ fn try_collapse_expanded_command(
         && crate::tui::render::timeline_expanded_command_header_at(state, timeline_rect, position)
             == Some((index, true))
     {
-        state.clear_text_selection();
         state.toggle_command_expanded(index);
     }
 }

@@ -44,6 +44,7 @@ fn successful_read_output_follows_display_policy_live_and_on_resume() {
 
                 let collapsed = render_to_text(&state, 120, 24);
                 assert!(collapsed.contains("Read    notes.txt"), "{collapsed}");
+                assert!(collapsed.contains("L2–4"), "{collapsed}");
                 assert!(!collapsed.contains("read_file path="), "{collapsed}");
                 assert!(
                     !collapsed.contains("read-output-marker"),
@@ -160,7 +161,6 @@ fn read_preview_preserves_truncation_and_follows_render_time_settings() {
 #[test]
 fn successful_read_shows_decoded_content_and_arguments_without_completion_noise() {
     for arguments in [json!({}), json!({"path": "AGENTS.md"})] {
-        let has_path = arguments.get("path").is_some();
         let mut state = read_state(true);
         let result = successful_read_result();
         let output = ToolOutput::Json {
@@ -184,7 +184,6 @@ fn successful_read_shows_decoded_content_and_arguments_without_completion_noise(
         let rendered = render_to_text(&state, 120, 24);
         assert!(rendered.contains("Read    AGENTS.md"), "{rendered}");
         assert!(!rendered.contains("read_file path="), "{rendered}");
-        let _ = has_path;
         assert!(rendered.contains("large raw content"));
         assert!(!rendered.contains("AGENTS.md:1"));
         assert!(!rendered.contains("completed"));

@@ -11,6 +11,8 @@ use crate::tui::{
     text_wrap::{semantic_style, truncate_columns, truncate_styled_spans},
     theme::SemanticColor,
 };
+#[cfg(test)]
+pub(crate) use command_style::command_spans;
 pub(crate) use comment_marks::{comment_mark_at, quote_occurrence};
 pub(crate) use composer::{composer_text_rect, pane_heights_for_area, styled_input_lines};
 #[cfg(test)]
@@ -40,6 +42,7 @@ pub(crate) use pending_queue::{PendingQueuePointer, pending_queue_pointer_at};
 mod pending_queue;
 mod sticky;
 pub(crate) mod task_dock;
+mod tool_editorial;
 
 mod composer;
 

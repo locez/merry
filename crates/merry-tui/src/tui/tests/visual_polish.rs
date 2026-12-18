@@ -1,5 +1,7 @@
 use super::{
-    find_cell_style, find_text_position, pending_call_with_args, rendered_buffer_text, source,
+    click_mouse as click, drag_mouse as drag, draw_buffer as draw, find_cell_style,
+    find_text_position, pending_call_with_args, point_in_buffer as point, project_finished_command,
+    source,
 };
 use crate::tui::{
     click_target::{StatusAction, status_actions, status_chips},
@@ -7,8 +9,11 @@ use crate::tui::{
     keymap::Keymap,
     motion::{self, MotionClock},
     projector::TuiProjector,
-    render::{prepare_viewport, render_timeline_pane, render_to_buffer, render_to_text},
-    state::{PatchChangeView, PatchLineView, PatchOperationView, TimelineItem, TuiState},
+    render::{command_spans, render_timeline_pane, render_to_buffer, render_to_text},
+    state::{
+        CommandView, PatchChangeView, PatchLineView, PatchOperationView, TimelineItem,
+        ToolOutputPreview, TuiState,
+    },
     terminal::TerminalSession,
     text_interaction::MouseInput,
     text_wrap::{
@@ -21,12 +26,12 @@ use crate::tui::{
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use merry::events::{RuntimeEvent, ToolCallId, ToolCallResult, ToolOutput};
 use ratatui::{
-    buffer::Buffer,
     layout::{Position, Rect, Size},
     style::{Color, Modifier, Style},
-    text::Span,
+    text::{Line, Span},
 };
 use serde_json::json;
+use std::time::Duration;
 use unicode_width::UnicodeWidthStr;
 
 fn state_with_theme(theme: TuiTheme) -> TuiState {
@@ -36,74 +41,6 @@ fn state_with_theme(theme: TuiTheme) -> TuiState {
         Keymap::default(),
         theme,
     )
-}
-
-fn draw(state: &mut TuiState, size: Size) -> Buffer {
-    prepare_viewport(state, size);
-    render_to_buffer(state, size.width, size.height)
-}
-
-fn point(buffer: &Buffer, needle: &str) -> Position {
-    let (x, y) = find_text_position(buffer, needle)
-        .unwrap_or_else(|| panic!("missing {needle:?} in:\n{}", rendered_buffer_text(buffer)));
-    Position::new(x, y)
-}
-
-fn click(state: &mut TuiState, size: Size, pos: Position) -> ControllerEffect {
-    let down = handle_mouse_input(MouseInput::Down(pos), size, state);
-    if down != ControllerEffect::None {
-        return down;
-    }
-    handle_mouse_input(MouseInput::Up(pos), size, state)
-}
-
-fn drag(state: &mut TuiState, size: Size, start: Position, end: Position) -> ControllerEffect {
-    assert_eq!(
-        handle_mouse_input(MouseInput::Down(start), size, state),
-        ControllerEffect::None
-    );
-    assert_eq!(
-        handle_mouse_input(MouseInput::Drag(end), size, state),
-        ControllerEffect::None
-    );
-    handle_mouse_input(MouseInput::Up(end), size, state)
-}
-
-fn project_finished_command(
-    state: &mut TuiState,
-    id: &str,
-    command: &str,
-    cwd: &str,
-    stdout: &str,
-) {
-    let mut projector = TuiProjector::default();
-    projector.apply(
-        RuntimeEvent::ToolCallStarted {
-            call: pending_call_with_args(
-                id,
-                "run_process",
-                json!({"command": command, "cwd": cwd}),
-            ),
-            source: source(),
-        },
-        state,
-    );
-    projector.apply(
-        RuntimeEvent::ToolCallFinished {
-            result: ToolCallResult::succeeded(ToolCallId::new(id).unwrap()),
-            output: Some(ToolOutput::Json {
-                json: json!({
-                    "kind": "process_action",
-                    "status": {"kind": "exited", "code": 0},
-                    "stdout": {"text": stdout, "bytes": stdout.len(), "truncated": false},
-                    "stderr": {"text": "", "bytes": 0, "truncated": false},
-                })
-                .to_string(),
-            }),
-            source: source(),
-        },
-        state,
-    );
 }
 
 #[test]
@@ -132,6 +69,16 @@ fn cjk_truncation_path_left_and_wrapping_never_overflow_display_width() {
             "truncate_path_left({max_width}) overflowed: {trimmed:?}"
         );
     }
+
+    let boundary_trimmed = truncate_styled_spans(vec![Span::raw("abcd"), Span::raw("ef")], 4);
+    let boundary_text: String = boundary_trimmed
+        .iter()
+        .map(|s| s.content.as_ref())
+        .collect();
+    assert_eq!(
+        boundary_text, "abc…",
+        "exact span boundary overflow must still show ellipsis"
+    );
 
     let wrapped = wrap_styled_parts(
         vec![StyledTextPart::new(
@@ -232,14 +179,8 @@ fn terminal_paper_light_sakura_and_transparent_themes_honor_motion_and_contrast_
             "Terminal surface {surface:?} must be Color::Reset"
         );
     }
-    for slot in [
-        SemanticColor::Border,
-        SemanticColor::TextSecondary,
-        SemanticColor::DiffAdd,
-        SemanticColor::DiffDelete,
-        SemanticColor::Assistant,
-    ] {
-        let color = terminal.color(slot).unwrap();
+    assert_eq!(terminal.all_slots().len(), 30);
+    for &(slot, color) in terminal.all_slots() {
         assert!(
             !matches!(color, Color::Rgb(..) | Color::White),
             "Terminal slot {slot:?} must not use RGB or White: {color:?}"
@@ -301,42 +242,57 @@ fn terminal_paper_light_sakura_and_transparent_themes_honor_motion_and_contrast_
         sakura.color(SemanticColor::Focus)
     );
 
-    // Comment marks fall back to REVERSED | UNDERLINED when SelectionBackground is None (Terminal).
-    let mut term_state = state_with_theme(terminal.clone());
-    term_state.push_timeline_item(TimelineItem::Assistant {
-        text: "alpha beta".to_owned(),
-    });
-    term_state.push_timeline_item(TimelineItem::Assistant {
-        text: "```rust\nlet x = 1;\n```".to_owned(),
-    });
-    term_state.toggle_comment_mode();
-    let size = Size::new(60, 20);
-    let buf = draw(&mut term_state, size);
-    let start = point(&buf, "alpha");
-    assert_eq!(
-        drag(
-            &mut term_state,
-            size,
-            start,
-            Position::new(start.x + 4, start.y)
+    // Comment marks fall back to REVERSED | UNDERLINED both when SelectionBackground
+    // is Reset (Terminal) AND when is_transparent() is true (Sakura + transparent).
+    for (label, theme) in [
+        ("Terminal", terminal.clone()),
+        (
+            "Sakura transparent",
+            sakura.clone().with_transparent_background(true),
         ),
-        ControllerEffect::None
-    );
-    term_state.insert_input_str("note");
-    assert_eq!(
-        handle_key_event(
-            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-            &mut term_state
-        ),
-        ControllerEffect::None
-    );
-    let buf = draw(&mut term_state, size);
-    let style = find_cell_style(&buf, "alpha").expect("commented word");
-    assert!(style.add_modifier.contains(Modifier::REVERSED));
-    assert!(style.add_modifier.contains(Modifier::UNDERLINED));
-    // Markdown code block must not paint an opaque background when CodeBackground is Reset.
-    let code_style = find_cell_style(&buf, "let x = 1;").expect("code line");
-    assert_eq!(code_style.bg, Some(Color::Reset));
+    ] {
+        let mut marked_state = state_with_theme(theme);
+        marked_state.push_timeline_item(TimelineItem::Assistant {
+            text: "alpha beta".to_owned(),
+        });
+        marked_state.push_timeline_item(TimelineItem::Assistant {
+            text: "```rust\nlet x = 1;\n```".to_owned(),
+        });
+        marked_state.toggle_comment_mode();
+        let size = Size::new(60, 20);
+        let buf = draw(&mut marked_state, size);
+        let start = point(&buf, "alpha");
+        assert_eq!(
+            drag(
+                &mut marked_state,
+                size,
+                start,
+                Position::new(start.x + 4, start.y)
+            ),
+            ControllerEffect::None
+        );
+        marked_state.insert_input_str("note");
+        assert_eq!(
+            handle_key_event(
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                &mut marked_state
+            ),
+            ControllerEffect::None
+        );
+        let buf = draw(&mut marked_state, size);
+        let style = find_cell_style(&buf, "alpha").expect("commented word");
+        assert!(
+            style.add_modifier.contains(Modifier::REVERSED)
+                && style.add_modifier.contains(Modifier::UNDERLINED),
+            "{label}: expected REVERSED | UNDERLINED fallback, got {style:?}"
+        );
+        let code_style = find_cell_style(&buf, "let x = 1;").expect("code line");
+        assert_eq!(
+            code_style.bg,
+            Some(Color::Reset),
+            "{label}: markdown code block must not paint opaque bg"
+        );
+    }
 }
 
 #[test]
@@ -400,48 +356,62 @@ fn diff_backgrounds_tint_full_row_on_opaque_themes_and_stay_clear_when_transpare
 
 #[test]
 fn running_command_sheen_preserves_syntax_hues_and_ansi_safe_uses_modifiers() {
+    let clock = MotionClock::from_millis(320);
+    let cmd = "cargo test --locked --workspace --all-targets $HOME && echo finished";
+
     let sakura = TuiTheme::from_preset(ThemePreset::Sakura);
-    let mut state = state_with_theme(sakura);
-    let mut projector = TuiProjector::default();
-    projector.apply(
-        RuntimeEvent::ToolCallStarted {
-            call: pending_call_with_args(
-                "sheen-cmd",
-                "run_process",
-                json!({"command": "cargo test --locked $HOME", "cwd": "."}),
-            ),
-            source: source(),
-        },
-        &mut state,
-    );
-    let buf = render_to_buffer(&state, 100, 16);
-    let cmd_fg = find_cell_style(&buf, "cargo").and_then(|s| s.fg);
-    let flag_fg = find_cell_style(&buf, "--locked").and_then(|s| s.fg);
-    let var_fg = find_cell_style(&buf, "$HOME").and_then(|s| s.fg);
-    assert!(cmd_fg.is_some() && flag_fg.is_some() && var_fg.is_some());
+    let state = state_with_theme(sakura.clone());
+    let static_spans = command_spans(&state, cmd);
+    let static_cargo_fg = static_spans.first().and_then(|s| s.style.fg);
+    let static_var_fg = static_spans
+        .iter()
+        .find(|s| s.content.contains("$HOME"))
+        .and_then(|s| s.style.fg);
+    assert_ne!(static_cargo_fg, static_var_fg);
+
+    let flowed = motion::flow_running_lines(vec![Line::from(static_spans)], &sakura, clock, true);
+    let flowed_spans = &flowed[0].spans;
+    let sheen_cargo_fg = flowed_spans
+        .iter()
+        .find(|s| s.content.contains('c'))
+        .and_then(|s| s.style.fg);
+    let sheen_var_fg = flowed_spans
+        .iter()
+        .find(|s| s.content.contains('$'))
+        .and_then(|s| s.style.fg);
     assert_ne!(
-        cmd_fg, var_fg,
+        sheen_cargo_fg, static_cargo_fg,
+        "RGB sheen must actually blend running command tokens toward flow stops"
+    );
+    assert_ne!(
+        sheen_cargo_fg, sheen_var_fg,
         "sheen blend must preserve distinct command_style syntax hues"
     );
 
-    let mut term_state = state_with_theme(TuiTheme::from_preset(ThemePreset::Terminal));
-    let mut projector = TuiProjector::default();
-    projector.apply(
-        RuntimeEvent::ToolCallStarted {
-            call: pending_call_with_args(
-                "sheen-ansi",
-                "run_process",
-                json!({"command": "cargo test --locked", "cwd": "."}),
-            ),
-            source: source(),
-        },
-        &mut term_state,
-    );
-    let buf = render_to_buffer(&term_state, 100, 16);
-    let ansi_fg = find_cell_style(&buf, "cargo").and_then(|s| s.fg);
+    // AnsiSafe must produce zero Color::Rgb across the whole line and modulate BOLD/DIM.
+    let terminal = TuiTheme::from_preset(ThemePreset::Terminal);
+    let term_state = state_with_theme(terminal.clone());
+    let ansi_static = command_spans(&term_state, cmd);
+    let ansi_flowed =
+        motion::flow_running_lines(vec![Line::from(ansi_static)], &terminal, clock, true);
+    let mut saw_bold = false;
+    let mut saw_dim = false;
+    for span in &ansi_flowed[0].spans {
+        assert!(
+            !matches!(span.style.fg, Some(Color::Rgb(..))),
+            "AnsiSafe running command leaked RGB: {span:?}"
+        );
+        if span.style.add_modifier.contains(Modifier::BOLD) {
+            saw_bold = true;
+        }
+        if span.style.add_modifier.contains(Modifier::DIM) {
+            saw_dim = true;
+        }
+    }
     assert!(
-        !matches!(ansi_fg, Some(Color::Rgb(..))),
-        "AnsiSafe running command must never emit RGB: {ansi_fg:?}"
+        saw_bold && saw_dim,
+        "AnsiSafe running sheen must modulate both BOLD and DIM: {:?}",
+        ansi_flowed[0].spans
     );
 }
 
@@ -492,7 +462,7 @@ fn user_rail_uses_uniform_four_cols_strips_prefix_on_copy_and_sticky_never_dupli
 }
 
 #[test]
-fn inline_command_fold_handles_zero_x_ignores_outer_padding_and_supports_safe_mouse_up_collapse() {
+fn inline_command_fold_ignores_outer_padding_and_supports_safe_mouse_up_collapse() {
     let mut state = state_with_theme(TuiTheme::default());
     project_finished_command(
         &mut state,
@@ -509,7 +479,9 @@ fn inline_command_fold_handles_zero_x_ignores_outer_padding_and_supports_safe_mo
     });
     state.scroll_timeline_up_by(usize::MAX);
 
-    // 1. Verify inline chevron paints even when content.x == 0 (direct render_timeline_pane).
+    // 1. On narrow width 30 (`timeline_padding` left = 1, content.x = 1), inline chevron
+    //    paints at content.x == 1 and verb aligns at content.x + 2 == 3.
+    //    (Direct content.x == 0 painting & hit-testing is verified in render::command_rows::tests.)
     let backend = ratatui::backend::TestBackend::new(30, 8);
     let mut terminal = ratatui::Terminal::new(backend).unwrap();
     terminal
@@ -520,11 +492,12 @@ fn inline_command_fold_handles_zero_x_ignores_outer_padding_and_supports_safe_mo
         .unwrap();
     let direct_buf = terminal.backend().buffer().clone();
     let (verb_x, verb_y) = find_text_position(&direct_buf, "Run").expect("direct Run row");
+    assert_eq!(verb_x, 3);
     assert_eq!(direct_buf[(verb_x - 2, verb_y)].symbol(), "▸");
 
     // 2. On standard 80x20 cockpit (content.x == 2):
     //    - outer padding at content.x - 1 (col 1) is NOT a fold hit target.
-    //    - inline chevron at content.x..content.x+2 toggles immediately on MouseDown.
+    //    - both columns of inline chevron (content.x and content.x + 1) toggle immediately on MouseDown.
     let size = Size::new(80, 20);
     let buf = draw(&mut state, size);
     let (chev_x, chev_y) = find_text_position(&buf, "▸").expect("inline chevron");
@@ -547,10 +520,11 @@ fn inline_command_fold_handles_zero_x_ignores_outer_padding_and_supports_safe_mo
         "clicking outer padding content.x - 1 must not toggle fold"
     );
 
-    // Clicking inline chevron opens immediately on MouseDown.
+    // Second column of inline chevron (chev_x + 1) opens immediately on MouseDown,
+    // and clicking `▾` at chev_x collapses immediately on MouseDown.
     assert_eq!(
         handle_mouse_input(
-            MouseInput::Down(Position::new(chev_x, chev_y)),
+            MouseInput::Down(Position::new(chev_x + 1, chev_y)),
             size,
             &mut state
         ),
@@ -558,8 +532,31 @@ fn inline_command_fold_handles_zero_x_ignores_outer_padding_and_supports_safe_mo
     );
     assert!(
         render_to_text(&state, size.width, size.height).contains("out-line-1"),
-        "MouseDown on inline chevron must open command immediately"
+        "MouseDown on content.x + 1 inline chevron slot must open immediately"
     );
+    let open_buf = draw(&mut state, size);
+    let (open_x, open_y) = find_text_position(&open_buf, "▾").expect("expanded chevron");
+    assert_eq!(open_x, chev_x);
+    assert_eq!(
+        handle_mouse_input(
+            MouseInput::Down(Position::new(open_x, open_y)),
+            size,
+            &mut state
+        ),
+        ControllerEffect::None
+    );
+    assert!(
+        !render_to_text(&state, size.width, size.height).contains("out-line-1"),
+        "MouseDown on expanded ▾ must collapse immediately"
+    );
+
+    // Re-open via chev_x to test expanded title body interactions.
+    handle_mouse_input(
+        MouseInput::Down(Position::new(chev_x, chev_y)),
+        size,
+        &mut state,
+    );
+    assert!(render_to_text(&state, size.width, size.height).contains("out-line-1"));
 
     // 3. Expanded title body: clicking a hyperlink opens the URL instead of collapsing.
     let open_buf = draw(&mut state, size);
@@ -722,6 +719,175 @@ fn editorial_tool_rows_left_truncate_narrow_paths_and_strip_prefix_per_row_on_co
         copied,
         ControllerEffect::CopyText("Tool    ping".to_owned())
     );
+}
+
+#[test]
+fn narrow_collapsed_tool_rows_preserve_status_metadata_and_ellipsis() {
+    let mut state = state_with_theme(TuiTheme::default());
+    // 1. Failed command with cwd + exit code + elapsed (`in src · -> 101 · 15.0s`).
+    state.push_timeline_item(TimelineItem::Command {
+        view: CommandView::Finished {
+            detail: "cargo test --workspace --all-targets --locked  in src".to_owned(),
+            exit_code: Some(101),
+            failure: None,
+            preview: ToolOutputPreview::new(["failed"].into_iter(), false),
+            command: "cargo test --workspace --all-targets --locked".to_owned(),
+            cwd: "src".to_owned(),
+            call_id: ToolCallId::new("narrow-fail").unwrap(),
+            elapsed: Some(Duration::from_secs(15)),
+            expanded: false,
+        },
+    });
+    // 2. Successful command with non-default cwd only (`in subdir`).
+    state.push_timeline_item(TimelineItem::Command {
+        view: CommandView::Finished {
+            detail: "cargo check --locked --all-targets  in subdir".to_owned(),
+            exit_code: Some(0),
+            failure: None,
+            preview: ToolOutputPreview::new(["ok"].into_iter(), false),
+            command: "cargo check --locked --all-targets".to_owned(),
+            cwd: "subdir".to_owned(),
+            call_id: ToolCallId::new("narrow-cwd").unwrap(),
+            elapsed: None,
+            expanded: false,
+        },
+    });
+    // 3. MCP row with summary count and elapsed (`(1 tool, 1 offline)  1.2s`).
+    state.push_timeline_item(TimelineItem::Expanded {
+        title: "MCP github · list_repository_pull_requests (1 tool, 1 offline)  1.2s".to_owned(),
+        body: "details".to_owned(),
+        expanded: false,
+    });
+    // 4. Non-keyword Expanded title (`Session handoff "..." (orchestrate)`).
+    state.push_timeline_item(TimelineItem::Expanded {
+        title: "Session handoff \"Autonomous Cache Refactor\" (orchestrate)".to_owned(),
+        body: ".merry/handoffs/cache.md".to_owned(),
+        expanded: false,
+    });
+
+    // 5. Ultra-narrow Read row with long metadata drops metadata cleanly instead of doubling `…`.
+    state.push_timeline_item(TimelineItem::Read {
+        title: "Read crates/merry-tui/src/tui/render.rs  L1–120 · 120 lines".to_owned(),
+        preview: ToolOutputPreview::new(["fn render() {}"].into_iter(), false),
+        expanded: false,
+    });
+
+    // At width 48: all rows collapse cleanly with metadata & 2-col gap preserved.
+    let mid = render_to_text(&state, 48, 20);
+    assert!(
+        mid.contains("…  -> 101 · 15.0s") || mid.contains("…  in src · -> 101 · 15.0s"),
+        "failed command must keep exit code + 2-col gap after ellipsis:\n{mid}"
+    );
+    assert!(
+        !mid.contains("…15.0s"),
+        "elapsed must never glue onto ellipsis:\n{mid}"
+    );
+    assert!(
+        mid.contains("…  in subdir"),
+        "cwd metadata must survive narrow collapse:\n{mid}"
+    );
+    assert!(
+        mid.contains("(1 tool, 1 offline)"),
+        "MCP summary count must survive narrow collapse:\n{mid}"
+    );
+    assert!(
+        mid.contains("Session handoff")
+            && mid
+                .lines()
+                .any(|l| l.contains("Session handoff") && l.contains('…')),
+        "non-keyword Expanded title must show ellipsis on narrow collapse:\n{mid}"
+    );
+
+    // At very narrow width 28: failure status `-> 101` still survives ahead of `in src` and `15.0s`,
+    // and Read reclaims full path width without producing a double ellipsis (`….rs…`).
+    let tight = render_to_text(&state, 28, 20);
+    assert!(
+        tight.contains("…  -> 101"),
+        "failure exit code must stay visible even on 28-col viewport:\n{tight}"
+    );
+    let read_line = tight
+        .lines()
+        .find(|line| line.contains("Read"))
+        .expect("ultra-narrow Read line");
+    assert!(
+        read_line.contains("…/tui/render.rs") && read_line.matches('…').count() == 1,
+        "ultra-narrow Read row must keep single left ellipsis without doubling: {read_line:?}"
+    );
+}
+
+#[test]
+fn handoff_session_and_blank_mcp_call_args_project_cleanly() {
+    let mut state = state_with_theme(TuiTheme::default());
+    let mut projector = TuiProjector::default();
+
+    projector.apply(
+        RuntimeEvent::ToolCallStarted {
+            call: pending_call_with_args(
+                "call-handoff",
+                "handoff_session",
+                json!({ "launch_mode": "orchestrate", "focus": "cache" }),
+            ),
+            source: source(),
+        },
+        &mut state,
+    );
+    match state.timeline().last() {
+        Some(TimelineItem::ToolRunning { title, detail, .. }) => {
+            assert_eq!(title, "Handoff");
+            assert_eq!(detail, "distill (orchestrate) · cache");
+        }
+        other => panic!("expected running Handoff row, got {other:?}"),
+    }
+
+    projector.apply(
+        RuntimeEvent::ToolCallFinished {
+            result: ToolCallResult::succeeded(
+                ToolCallId::new("call-handoff").expect("valid call id"),
+            ),
+            output: Some(ToolOutput::Json {
+                json: json!({
+                    "ok": true,
+                    "title": "Autonomous Cache",
+                    "launch_mode": "orchestrate",
+                    "file_path": ".merry/handoffs/20261217-160000-autonomous-cache.md"
+                })
+                .to_string(),
+            }),
+            source: source(),
+        },
+        &mut state,
+    );
+    assert_eq!(
+        state.timeline().last(),
+        Some(&TimelineItem::Expanded {
+            title: "Session handoff \"Autonomous Cache\" (orchestrate)".to_owned(),
+            body: ".merry/handoffs/20261217-160000-autonomous-cache.md".to_owned(),
+            expanded: false,
+        })
+    );
+
+    // Blank/control-only MCP_CALL_TOOL server/tool must not emit a ghost " · " title.
+    projector.apply(
+        RuntimeEvent::ToolCallStarted {
+            call: pending_call_with_args(
+                "call-blank-mcp",
+                merry::mcp::MCP_CALL_TOOL,
+                json!({ "server": "   ", "tool": "\u{0007}\t" }),
+            ),
+            source: source(),
+        },
+        &mut state,
+    );
+    match state.timeline().last() {
+        Some(TimelineItem::ToolRunning { title, detail, .. }) => {
+            assert_eq!(title, "MCP");
+            assert!(
+                !detail.contains(" · "),
+                "unexpected ghost separator: {detail:?}"
+            );
+        }
+        other => panic!("expected running MCP row, got {other:?}"),
+    }
 }
 
 #[test]

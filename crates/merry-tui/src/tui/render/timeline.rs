@@ -2,17 +2,19 @@
 
 use super::activity::paint_activity;
 pub(super) use super::command_rows::{
-    TOOL_PREFIX_COLS, command_fold_hit, command_lines, expanded_command_header_at,
-    expanded_tool_lines, read_tool_lines, tool_running_lines,
+    command_fold_hit, command_lines, expanded_command_header_at, expanded_tool_lines,
+    read_tool_lines, tool_running_lines,
 };
-use super::command_rows::{
-    command_fold_marks, command_title_line, editorial_path_tool_line, editorial_tool_line,
-    paint_command_folds, split_double_space_meta,
-};
+use super::command_rows::{command_fold_marks, paint_command_folds};
 use super::comment_marks::{comment_overlay, paint_comment_overlay};
 use super::mcp_style::mcp_title_line;
 use super::sticky::{paint_sticky_header, split_timeline_content, timeline_scroll_split};
 use super::task_dock::{adjust_body_scroll, render_task_dock, split_dock_region};
+pub(super) use super::tool_editorial::TOOL_PREFIX_COLS;
+use super::tool_editorial::{
+    EditorialLine, command_title_line, editorial_path_tool_line, editorial_tool_line,
+    push_meta_sep, split_double_space_meta,
+};
 use crate::tui::{
     copy_controls::{ChromeCopyEdge, CopyContent, CopyTarget, reply_chrome},
     links::{LinkTarget, push_text_with_bare_urls, render_link_tooltip},
@@ -183,9 +185,9 @@ pub(super) fn muted_lines(
     detail: &str,
     region_width: u16,
 ) -> Vec<TranscriptRow> {
-    if let Some(line) = tool_title_line_from_parts(state, title, detail, region_width) {
+    if let Some(editorial) = tool_title_line_from_parts(state, title, detail, region_width) {
         return vec![TranscriptRow::new(
-            line,
+            editorial.line,
             SelectionPolicy::StripPrefix(TOOL_PREFIX_COLS as u16),
         )];
     }
@@ -289,6 +291,7 @@ fn patch_change_title_line(
         meta,
         region_width,
     )
+    .line
 }
 
 fn patch_diff_lines(
@@ -402,18 +405,21 @@ pub(super) fn expanded_title_line(
     state: &TuiState,
     title: &str,
     region_width: u16,
-) -> Line<'static> {
+) -> EditorialLine {
     if let Some(line) = tool_title_line(state, title, region_width) {
         return line;
     }
 
-    Line::from(vec![
-        Span::raw("  "),
-        Span::styled(
-            title.to_owned(),
-            semantic_style(state, SemanticColor::Focus),
-        ),
-    ])
+    EditorialLine::plain(
+        Line::from(vec![
+            Span::raw("  "),
+            Span::styled(
+                title.to_owned(),
+                semantic_style(state, SemanticColor::Focus),
+            ),
+        ]),
+        1,
+    )
 }
 
 pub(super) fn local_command_lines(
@@ -499,7 +505,7 @@ pub(super) fn tool_title_line_from_parts(
     title: &str,
     detail: &str,
     region_width: u16,
-) -> Option<Line<'static>> {
+) -> Option<EditorialLine> {
     if detail.is_empty() {
         return tool_title_line(state, title, region_width);
     }
@@ -518,7 +524,7 @@ pub(super) fn tool_title_line(
     state: &TuiState,
     title: &str,
     region_width: u16,
-) -> Option<Line<'static>> {
+) -> Option<EditorialLine> {
     if let Some(command) = title
         .strip_prefix("Run ")
         .or_else(|| title.strip_prefix("Ran "))
@@ -580,8 +586,15 @@ pub(super) fn tool_keyword_title_line(
     keyword: &str,
     detail: &str,
     region_width: u16,
-) -> Line<'static> {
-    let (target, meta) = split_double_space_meta(detail);
+) -> EditorialLine {
+    let (body, status) = if let Some(head) = detail.strip_suffix(" -> failed") {
+        (head, Some(("-> failed", SemanticColor::Error)))
+    } else if let Some(head) = detail.strip_suffix(" -> cancelled") {
+        (head, Some(("-> cancelled", SemanticColor::Warning)))
+    } else {
+        (detail, None)
+    };
+    let (target, meta) = split_double_space_meta(body);
     let target_spans = if target.is_empty() {
         Vec::new()
     } else {
@@ -591,14 +604,17 @@ pub(super) fn tool_keyword_title_line(
             semantic_style(state, SemanticColor::Assistant),
         )
     };
-    let meta_spans = meta
-        .map(|text| {
-            vec![Span::styled(
-                text.to_owned(),
-                semantic_style(state, SemanticColor::Muted),
-            )]
-        })
-        .unwrap_or_default();
+    let mut meta_spans: Vec<_> = meta
+        .map(|text| Span::styled(text.to_owned(), semantic_style(state, SemanticColor::Muted)))
+        .into_iter()
+        .collect();
+    if let Some((label, color)) = status {
+        push_meta_sep(state, &mut meta_spans);
+        meta_spans.push(Span::styled(
+            label,
+            semantic_style(state, color).add_modifier(Modifier::BOLD),
+        ));
+    }
     editorial_tool_line(
         state,
         keyword,
@@ -674,8 +690,8 @@ pub(super) fn user_lines(
             let mut line = Line::from(spans);
             if let Some(color) = band {
                 line.style.bg = Some(color);
+                pad_row_bg(&mut line, width, bg_style);
             }
-            pad_row_bg(&mut line, width, bg_style);
             rows.push(TranscriptRow::new(
                 line,
                 SelectionPolicy::StripPrefix(USER_PREFIX_COLS as u16),

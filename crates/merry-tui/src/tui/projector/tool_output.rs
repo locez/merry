@@ -1,39 +1,34 @@
 //! Decodes tool output into bounded presentation values; never owns runtime state.
 
 use crate::{
-    apply_patch_argument::{PatchArgumentSectionKind, section_header},
+    apply_patch_argument::section_header,
     tool_display::format_tool_call_detail,
     tui::{
         process_output::process_output_preview,
         projector::{StartedToolView, mcp_output::parse_mcp_tool_name},
-        state::{
-            CommandFailure, CommandView, MAX_EXPANDED_PATCH_LINES, PatchChangeView, PatchLineKind,
-            PatchLineView, PatchOperationView, TimelineItem, ToolOutputPreview,
-        },
+        state::{CommandFailure, CommandView, TimelineItem, ToolOutputPreview},
         tool_error::compact_failed_tool_body,
     },
 };
 use merry::events::ToolOutput;
 use merry::process::ProcessOutputEnvelope;
 use merry::tools::{
-    APPLY_PATCH_TOOL, READ_FILE_TOOL, WorkspacePatchOperationKind, WorkspacePatchSuccess,
-    WorkspacePatchSuccessLineKind, WorkspaceReadImageSuccess, WorkspaceReadPdfPagesSuccess,
+    APPLY_PATCH_TOOL, READ_FILE_TOOL, WorkspaceReadImageSuccess, WorkspaceReadPdfPagesSuccess,
 };
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::HashMap;
 
 /// Structured TUI-only display specification for a tool row, keeping
 /// `merry-app::tool_display` untouched for headless `merry run` CLI output.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ToolDisplaySpec {
-    pub(crate) verb: String,
-    pub(crate) target: String,
-    pub(crate) metadata: Option<String>,
+struct ToolDisplaySpec {
+    verb: String,
+    target: String,
+    metadata: Option<String>,
 }
 
 impl ToolDisplaySpec {
-    pub(crate) fn new(verb: &str, target: impl Into<String>, metadata: Option<String>) -> Self {
+    fn new(verb: &str, target: impl Into<String>, metadata: Option<String>) -> Self {
         Self {
             verb: verb.to_owned(),
             target: target.into(),
@@ -41,7 +36,7 @@ impl ToolDisplaySpec {
         }
     }
 
-    pub(crate) fn format_detail(&self) -> String {
+    fn format_detail(&self) -> String {
         match &self.metadata {
             Some(meta) if !self.target.is_empty() => format!("{}  {meta}", self.target),
             Some(meta) => meta.clone(),
@@ -49,7 +44,7 @@ impl ToolDisplaySpec {
         }
     }
 
-    pub(crate) fn format_title(&self) -> String {
+    fn format_title(&self) -> String {
         let detail = self.format_detail();
         if detail.is_empty() {
             self.verb.clone()
@@ -120,10 +115,23 @@ fn mcp_spec(
     ToolDisplaySpec::new("MCP", target, None)
 }
 
-pub(crate) fn tool_display_spec(
-    name: &str,
-    arguments: &serde_json::Map<String, Value>,
-) -> ToolDisplaySpec {
+fn tool_display_spec(name: &str, arguments: &serde_json::Map<String, Value>) -> ToolDisplaySpec {
+    if name == merry::mcp::MCP_CALL_TOOL
+        && let (Some(server), Some(tool)) = (
+            clean_arg_str(arguments, "server"),
+            clean_arg_str(arguments, "tool"),
+        )
+    {
+        return mcp_spec(
+            &server,
+            &tool,
+            arguments.get("arguments").and_then(Value::as_object),
+        );
+    }
+    if let Some((server, tool)) = parse_mcp_tool_name(name) {
+        return mcp_spec(server, tool, Some(arguments));
+    }
+
     match name {
         "run_process" => {
             let cmd = arguments
@@ -180,20 +188,6 @@ pub(crate) fn tool_display_spec(
                 })
                 .unwrap_or_else(|| name.to_owned());
             ToolDisplaySpec::new("Patch", target, None)
-        }
-        merry::mcp::MCP_CALL_TOOL
-            if arguments.get("server").and_then(Value::as_str).is_some()
-                && arguments.get("tool").and_then(Value::as_str).is_some() =>
-        {
-            mcp_spec(
-                &clean_arg_str(arguments, "server").unwrap_or_default(),
-                &clean_arg_str(arguments, "tool").unwrap_or_default(),
-                arguments.get("arguments").and_then(Value::as_object),
-            )
-        }
-        _ if parse_mcp_tool_name(name).is_some() => {
-            let (server, tool) = parse_mcp_tool_name(name).unwrap_or(("", ""));
-            mcp_spec(server, tool, Some(arguments))
         }
         merry::mcp::MCP_SEARCH_TOOL
         | "enter_plan_mode"
@@ -439,10 +433,12 @@ pub(super) fn permission_output_bodies(output: &str) -> Option<String> {
 }
 
 pub(super) fn completed_read_item(tool: &StartedToolView, output: &str) -> TimelineItem {
-    let fallback = tool
+    let (fallback, fallback_meta) = tool
         .detail
         .split_once("  ")
-        .map_or(tool.detail.as_str(), |(head, _)| head);
+        .map_or((tool.detail.as_str(), None), |(head, meta)| {
+            (head, Some(meta.to_owned()))
+        });
     let pick_target = |output_path: &str| {
         let raw = if !fallback.is_empty() && fallback != READ_FILE_TOOL {
             fallback
@@ -541,7 +537,7 @@ pub(super) fn completed_read_item(tool: &StartedToolView, output: &str) -> Timel
         )
     } else {
         (
-            ToolDisplaySpec::new("Read", pick_target(""), None),
+            ToolDisplaySpec::new("Read", pick_target(""), fallback_meta),
             ToolOutputPreview::new(output.lines(), false),
         )
     };
@@ -623,279 +619,4 @@ pub(super) fn compact_tool_output(output: &str) -> String {
         compact.push_str("...");
     }
     compact
-}
-
-pub(super) fn parse_apply_patch_view(
-    output: &str,
-    patch_argument: Option<&str>,
-) -> Option<TimelineItem> {
-    // The envelope type is owned by the tool crate, so a field cannot drift
-    // between the writer and this reader.
-    let output = serde_json::from_str::<WorkspacePatchSuccess>(output).ok()?;
-    if !output.ok || output.tool != APPLY_PATCH_TOOL {
-        return None;
-    }
-    let parsed_patch = patch_argument.map(parse_apply_patch_argument);
-    let changes = output
-        .changes
-        .into_iter()
-        .map(|change| {
-            let operation = match change.op {
-                WorkspacePatchOperationKind::Add => PatchOperationView::Add,
-                WorkspacePatchOperationKind::Update => PatchOperationView::Update,
-                WorkspacePatchOperationKind::Delete => PatchOperationView::Delete,
-                // An operation recorded by a newer build still describes a
-                // change to a file, so it renders as the historical default
-                // instead of falling back to the raw result.
-                WorkspacePatchOperationKind::Unknown => PatchOperationView::Update,
-            };
-            let patch_lines = change
-                .lines
-                .iter()
-                .filter_map(envelope_line_view)
-                .collect::<Vec<_>>();
-            // Envelopes recorded before the tool echoed hunk lines fall back to
-            // the lines of the pending call's own patch argument.
-            let mut patch_lines = if patch_lines.is_empty() {
-                parsed_patch
-                    .as_ref()
-                    .and_then(|parsed| parsed.change_lines(&change.path))
-                    .cloned()
-                    .unwrap_or_default()
-            } else {
-                patch_lines
-            };
-            let hunk_added = patch_lines
-                .iter()
-                .filter(|line| line.kind == PatchLineKind::Add)
-                .count();
-            let hunk_removed = patch_lines
-                .iter()
-                .filter(|line| line.kind == PatchLineKind::Remove)
-                .count();
-            // A delete reports no hunk lines because the whole file leaves at
-            // once, so the file's own line count is the honest removal count.
-            let (added, removed) = if operation == PatchOperationView::Delete {
-                (0, change.lines_before)
-            } else {
-                (hunk_added, hunk_removed)
-            };
-            let omitted_lines = patch_lines.len().saturating_sub(MAX_EXPANDED_PATCH_LINES);
-            patch_lines.truncate(MAX_EXPANDED_PATCH_LINES);
-            PatchChangeView {
-                path: change.path,
-                operation,
-                added,
-                removed,
-                hunks: change.hunks,
-                lines_before: change.lines_before,
-                lines_after: change.lines_after,
-                bytes_before: change.bytes_before,
-                bytes_after: change.bytes_after,
-                lines: patch_lines,
-                omitted_lines,
-            }
-        })
-        .collect::<Vec<_>>();
-    Some(TimelineItem::Patch {
-        changes,
-        expanded: false,
-    })
-}
-
-/// Maps one envelope line onto the timeline's line view.
-fn envelope_line_view(line: &merry::tools::WorkspacePatchSuccessLine) -> Option<PatchLineView> {
-    let kind = match line.kind {
-        WorkspacePatchSuccessLineKind::Context => PatchLineKind::Context,
-        WorkspacePatchSuccessLineKind::Remove => PatchLineKind::Remove,
-        WorkspacePatchSuccessLineKind::Add => PatchLineKind::Add,
-        // A line kind this build does not know is left out of the preview
-        // instead of hiding the rest of the change.
-        WorkspacePatchSuccessLineKind::Unknown => return None,
-    };
-    Some(PatchLineView {
-        kind,
-        old_line: line.old_line,
-        new_line: line.new_line,
-        text: line.text.clone(),
-    })
-}
-
-#[derive(Debug, Default, Clone)]
-pub(super) struct ParsedPatchArgument {
-    pub(super) changes: HashMap<String, Vec<PatchLineView>>,
-}
-
-impl ParsedPatchArgument {
-    pub(super) fn change_lines(&self, path: &str) -> Option<&Vec<PatchLineView>> {
-        self.changes.get(path)
-    }
-}
-
-pub(super) fn parse_apply_patch_argument(patch: &str) -> ParsedPatchArgument {
-    let mut parsed = ParsedPatchArgument::default();
-    let mut current_path: Option<String> = None;
-    let mut current_lines = Vec::new();
-    let mut line_numbers = PatchLineNumbers::default();
-
-    for line in patch.lines() {
-        if let Some((kind, path)) = section_header(line) {
-            flush_patch_change(&mut parsed, &mut current_path, &mut current_lines);
-            current_path = Some(path.to_owned());
-            line_numbers = match kind {
-                // A created file is numbered from its first line, while an
-                // updated or deleted file starts from the hunk headers.
-                PatchArgumentSectionKind::Add => PatchLineNumbers {
-                    old_next: None,
-                    new_next: Some(1),
-                },
-                PatchArgumentSectionKind::Update | PatchArgumentSectionKind::Delete => {
-                    PatchLineNumbers::default()
-                }
-            };
-            continue;
-        }
-        if line.starts_with("*** ") {
-            continue;
-        }
-        if line.starts_with("@@") {
-            if let Some(parsed_numbers) = parse_unified_hunk_header(line) {
-                line_numbers = parsed_numbers;
-            }
-            continue;
-        }
-        let Some((prefix, text)) = line.split_at_checked(1) else {
-            continue;
-        };
-        match prefix {
-            " " => current_lines.push(line_numbers.context(text.to_owned())),
-            "+" => current_lines.push(line_numbers.add(text.to_owned())),
-            "-" => current_lines.push(line_numbers.remove(text.to_owned())),
-            _ => {}
-        }
-    }
-
-    flush_patch_change(&mut parsed, &mut current_path, &mut current_lines);
-    parsed
-}
-
-pub(super) fn flush_patch_change(
-    parsed: &mut ParsedPatchArgument,
-    current_path: &mut Option<String>,
-    current_lines: &mut Vec<PatchLineView>,
-) {
-    let Some(path) = current_path.take() else {
-        current_lines.clear();
-        return;
-    };
-    let lines = std::mem::take(current_lines);
-    parsed.changes.insert(path, lines);
-}
-
-#[derive(Debug, Default, Clone, Copy)]
-pub(super) struct PatchLineNumbers {
-    pub(super) old_next: Option<usize>,
-    pub(super) new_next: Option<usize>,
-}
-
-impl PatchLineNumbers {
-    pub(super) fn context(&mut self, text: String) -> PatchLineView {
-        let old_line = self.old_next;
-        let new_line = self.new_next;
-        self.advance_old();
-        self.advance_new();
-        PatchLineView {
-            kind: PatchLineKind::Context,
-            old_line,
-            new_line,
-            text,
-        }
-    }
-
-    pub(super) fn add(&mut self, text: String) -> PatchLineView {
-        let new_line = self.new_next;
-        self.advance_new();
-        PatchLineView::add(text, new_line)
-    }
-
-    pub(super) fn remove(&mut self, text: String) -> PatchLineView {
-        let old_line = self.old_next;
-        self.advance_old();
-        PatchLineView::remove(text, old_line)
-    }
-
-    pub(super) fn advance_old(&mut self) {
-        if let Some(line) = self.old_next.as_mut() {
-            *line += 1;
-        }
-    }
-
-    pub(super) fn advance_new(&mut self) {
-        if let Some(line) = self.new_next.as_mut() {
-            *line += 1;
-        }
-    }
-}
-
-pub(super) fn parse_unified_hunk_header(line: &str) -> Option<PatchLineNumbers> {
-    let mut parts = line.split_whitespace();
-    if parts.next()? != "@@" {
-        return None;
-    }
-    let old_next = parse_hunk_start(parts.next()?, '-')?;
-    let new_next = parse_hunk_start(parts.next()?, '+')?;
-    Some(PatchLineNumbers {
-        old_next: Some(old_next),
-        new_next: Some(new_next),
-    })
-}
-
-pub(super) fn parse_hunk_start(value: &str, prefix: char) -> Option<usize> {
-    let value = value.strip_prefix(prefix)?;
-    let start = value.split_once(',').map_or(value, |(start, _)| start);
-    start.parse().ok()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{completed_plan_or_todo_view, started_tool_title_and_detail};
-    use crate::tui::{projector::StartedToolView, state::TimelineItem};
-    use merry::events::ToolName;
-    use serde_json::json;
-
-    #[test]
-    fn handoff_session_tool_output_projects_compact_summary() {
-        let args = json!({ "launch_mode": "orchestrate", "focus": "cache" });
-        let (title, detail) =
-            started_tool_title_and_detail("handoff_session", args.as_object().unwrap());
-        assert_eq!(title, "Handoff");
-        assert_eq!(detail, "distill (orchestrate) · cache");
-
-        let tool = StartedToolView {
-            name: ToolName::new("handoff_session").expect("tool name"),
-            timeline_index: 0,
-            title,
-            detail,
-            patch_argument: None,
-            mcp_search: None,
-            command: String::new(),
-            cwd: String::new(),
-            started_at: None,
-        };
-        let output = json!({
-            "ok": true,
-            "title": "Autonomous Cache",
-            "launch_mode": "orchestrate",
-            "file_path": ".merry/handoffs/20261217-160000-autonomous-cache.md"
-        })
-        .to_string();
-        assert_eq!(
-            completed_plan_or_todo_view(&tool, &output),
-            Some(TimelineItem::Expanded {
-                title: "Session handoff \"Autonomous Cache\" (orchestrate)".to_owned(),
-                body: ".merry/handoffs/20261217-160000-autonomous-cache.md".to_owned(),
-                expanded: false,
-            })
-        );
-    }
 }

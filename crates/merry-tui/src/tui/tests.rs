@@ -1,9 +1,21 @@
-use crate::tui::input::{DraftImage, TuiSubmission};
-use merry::events::{
-    PendingToolCall, PendingToolCallBatch, RuntimeEventSource, SessionId, ToolCallArguments,
-    ToolCallBatchId, ToolCallId, ToolName,
+use crate::tui::{
+    controller::{ControllerEffect, handle_mouse_input},
+    input::{DraftImage, TuiSubmission},
+    projector::TuiProjector,
+    render::{prepare_viewport, render_to_buffer},
+    state::TuiState,
+    text_interaction::MouseInput,
 };
-use ratatui::style::Color;
+use merry::events::{
+    PendingToolCall, PendingToolCallBatch, RuntimeEvent, RuntimeEventSource, SessionId,
+    ToolCallArguments, ToolCallBatchId, ToolCallId, ToolCallResult, ToolName, ToolOutput,
+};
+use ratatui::{
+    buffer::Buffer,
+    layout::{Position, Size},
+    style::Color,
+};
+use serde_json::json;
 
 fn text_submission(text: &str) -> TuiSubmission {
     TuiSubmission {
@@ -89,6 +101,79 @@ pub(in crate::tui) fn find_text_position(
 fn find_cell_style(buffer: &ratatui::buffer::Buffer, text: &str) -> Option<ratatui::style::Style> {
     let (x, y) = find_text_position(buffer, text)?;
     Some(buffer[(x, y)].style())
+}
+
+fn draw_buffer(state: &mut TuiState, size: Size) -> Buffer {
+    prepare_viewport(state, size);
+    render_to_buffer(state, size.width, size.height)
+}
+
+fn point_in_buffer(buffer: &Buffer, needle: &str) -> Position {
+    let (x, y) = find_text_position(buffer, needle)
+        .unwrap_or_else(|| panic!("missing {needle:?} in:\n{}", rendered_buffer_text(buffer)));
+    Position::new(x, y)
+}
+
+fn click_mouse(state: &mut TuiState, size: Size, pos: Position) -> ControllerEffect {
+    let down = handle_mouse_input(MouseInput::Down(pos), size, state);
+    if down != ControllerEffect::None {
+        return down;
+    }
+    handle_mouse_input(MouseInput::Up(pos), size, state)
+}
+
+fn drag_mouse(
+    state: &mut TuiState,
+    size: Size,
+    start: Position,
+    end: Position,
+) -> ControllerEffect {
+    assert_eq!(
+        handle_mouse_input(MouseInput::Down(start), size, state),
+        ControllerEffect::None
+    );
+    assert_eq!(
+        handle_mouse_input(MouseInput::Drag(end), size, state),
+        ControllerEffect::None
+    );
+    handle_mouse_input(MouseInput::Up(end), size, state)
+}
+
+fn project_finished_command(
+    state: &mut TuiState,
+    id: &str,
+    command: &str,
+    cwd: &str,
+    stdout: &str,
+) {
+    let mut projector = TuiProjector::default();
+    projector.apply(
+        RuntimeEvent::ToolCallStarted {
+            call: pending_call_with_args(
+                id,
+                "run_process",
+                json!({"command": command, "cwd": cwd}),
+            ),
+            source: source(),
+        },
+        state,
+    );
+    projector.apply(
+        RuntimeEvent::ToolCallFinished {
+            result: ToolCallResult::succeeded(ToolCallId::new(id).unwrap()),
+            output: Some(ToolOutput::Json {
+                json: json!({
+                    "kind": "process_action",
+                    "status": {"kind": "exited", "code": 0},
+                    "stdout": {"text": stdout, "bytes": stdout.len(), "truncated": false},
+                    "stderr": {"text": "", "bytes": 0, "truncated": false},
+                })
+                .to_string(),
+            }),
+            source: source(),
+        },
+        state,
+    );
 }
 
 mod click_targets;

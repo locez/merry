@@ -1,8 +1,8 @@
 use super::{
-    CoalescedTerminalEvent, TUI_REFRESH_INTERVAL, coalesce_terminal_events,
-    derive_tui_program_status, drain_background_tasks, is_stream_progress_event,
-    needs_high_fps_refresh, needs_refresh, needs_refresh_with_stream, new_refresh_interval,
-    should_redraw_on_tick,
+    CoalescedTerminalEvent, TUI_REFRESH_INTERVAL, VIRTUAL_REFRESH_INTERVAL,
+    coalesce_terminal_events, derive_tui_program_status, drain_background_tasks,
+    is_stream_progress_event, needs_high_fps_refresh, needs_refresh, needs_refresh_with_stream,
+    refresh_interval_for, settle_stream_event, should_redraw_on_tick,
 };
 use crate::permission_prompt::PermissionReviewView;
 use crate::program_status::{ProgramStatusKind, ProgramStatusReport};
@@ -92,7 +92,7 @@ fn coalesces_consecutive_mouse_moves_drags_and_resizes_while_preserving_barriers
 
 #[tokio::test(start_paused = true)]
 async fn refresh_interval_is_not_reset_by_unrelated_work() {
-    let mut refresh_interval = new_refresh_interval();
+    let mut refresh_interval = refresh_interval_for(false);
     let first_tick = refresh_interval.tick().await;
     for _ in 0..8 {
         time::advance(TUI_REFRESH_INTERVAL / 5).await;
@@ -100,6 +100,14 @@ async fn refresh_interval_is_not_reset_by_unrelated_work() {
     assert_eq!(
         refresh_interval.tick().await,
         first_tick + TUI_REFRESH_INTERVAL
+    );
+    assert_eq!(
+        refresh_interval_for(true).period(),
+        VIRTUAL_REFRESH_INTERVAL
+    );
+    assert_eq!(
+        refresh_interval_for(true).period(),
+        std::time::Duration::from_millis(50)
     );
 }
 
@@ -303,18 +311,30 @@ fn stream_dirty_flushes_deltas_without_animations_and_fullscreen_modals_never_fr
         should_redraw_on_tick(&state, true, 1, false, true),
         "stream_dirty should flush on 20fps virtual terminal ticks"
     );
-    assert!(is_stream_progress_event(
-        &merry::events::RuntimeEvent::AssistantMessageDelta {
-            delta: "hi".to_owned(),
-            source: merry::events::RuntimeEventSource::new(
-                merry::events::SessionId::new("stream-test").unwrap(),
-                1,
-            ),
-        }
+    // Delta marks stream_dirty while active; terminal event flushes immediately and clears it.
+    let mut stream_dirty = false;
+    let delta_event = merry::events::RuntimeEvent::AssistantMessageDelta {
+        delta: "hi".to_owned(),
+        source: merry::events::RuntimeEventSource::new(
+            merry::events::SessionId::new("stream-test").unwrap(),
+            1,
+        ),
+    };
+    assert!(!settle_stream_event(
+        &mut stream_dirty,
+        is_stream_progress_event(&delta_event),
+        state.is_active_run(),
     ));
-    assert!(!is_stream_progress_event(
-        &merry::events::RuntimeEvent::Closed
+    assert!(stream_dirty);
+    assert!(settle_stream_event(
+        &mut stream_dirty,
+        is_stream_progress_event(&merry::events::RuntimeEvent::Closed),
+        state.is_active_run(),
     ));
+    assert!(
+        !stream_dirty,
+        "terminal event must flush immediately and clear stream_dirty"
+    );
 
     // Re-enable animations and verify fullscreen modal gating.
     let mut state = state.with_animations(true);
@@ -355,7 +375,10 @@ fn stream_dirty_flushes_deltas_without_animations_and_fullscreen_modals_never_fr
     );
     state.close_overlay();
 
-    // SubagentInspect MUST NEVER freeze high-fps animation.
+    // SubagentInspect MUST NEVER freeze high-fps animation — even when the
+    // parent run is Idle and only the inspected subagent is active.
+    state.set_run_state(merry::events::AgentRunState::WaitingForInput);
+    assert!(!state.is_active_run());
     state.upsert_subagent(crate::tui::state::SubagentUpdate {
         agent_id: "child-1".to_owned(),
         task_id: "task-1".to_owned(),
@@ -368,6 +391,6 @@ fn stream_dirty_flushes_deltas_without_animations_and_fullscreen_modals_never_fr
     state.open_subagent_inspect(Some("child-1"));
     assert!(
         needs_high_fps_refresh(&state),
-        "Overlay::SubagentInspect must never freeze live child animations"
+        "Overlay::SubagentInspect must never freeze live child animations when parent is Idle"
     );
 }

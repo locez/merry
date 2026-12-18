@@ -515,11 +515,8 @@ pub(crate) async fn run_controller(
                         Some((agent_id, event)) => {
                             let stream_progress = is_stream_progress_event(&event);
                             state.apply_subagent_live_event(&agent_id, event);
-                            if !stream_progress || !needs_refresh(&state) {
-                                stream_dirty = false;
+                            if settle_stream_event(&mut stream_dirty, stream_progress, needs_refresh(&state)) {
                                 render_once(terminal, &mut state)?;
-                            } else {
-                                stream_dirty = true;
                             }
                         }
                         None => {
@@ -738,11 +735,8 @@ async fn apply_agent_run_message(
                 return Ok(Some(ControllerExit::Handoff(launch)));
             }
             sync_tui_status(terminal, session, state);
-            if !stream_progress || !state.is_active_run() {
-                *stream_dirty = false;
+            if settle_stream_event(stream_dirty, stream_progress, state.is_active_run()) {
                 render_once(terminal, state)?;
-            } else {
-                *stream_dirty = true;
             }
             Ok(None)
         }
@@ -771,6 +765,22 @@ fn render_once(terminal: &mut TerminalSession, state: &mut TuiState) -> Result<(
         .draw(|frame| render::render(frame, state))
         .map_err(unexpected)?;
     Ok(())
+}
+
+/// Updates `stream_dirty` for an incoming runtime event and returns `true`
+/// when the caller should flush immediately with `render_once`.
+fn settle_stream_event(
+    stream_dirty: &mut bool,
+    stream_progress: bool,
+    keep_coalescing: bool,
+) -> bool {
+    if !stream_progress || !keep_coalescing {
+        *stream_dirty = false;
+        true
+    } else {
+        *stream_dirty = true;
+        false
+    }
 }
 
 fn is_stream_progress_event(event: &merry::events::RuntimeEvent) -> bool {
@@ -887,11 +897,6 @@ fn refresh_interval_for(is_virtual: bool) -> time::Interval {
     let mut interval = time::interval(period);
     interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     interval
-}
-
-#[cfg(test)]
-fn new_refresh_interval() -> time::Interval {
-    refresh_interval_for(false)
 }
 
 #[cfg(test)]

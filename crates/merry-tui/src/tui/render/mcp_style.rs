@@ -1,19 +1,17 @@
 //! Display-only MCP activity row styling; mirrors `command_style` for shell rows.
 
+use super::tool_editorial::{EditorialLine, editorial_tool_line, push_meta_sep};
 use crate::tui::{
     state::TuiState,
     text_wrap::{inline_code_spans, semantic_style},
     theme::SemanticColor,
 };
-use ratatui::{
-    style::Modifier,
-    text::{Line, Span},
-};
+use ratatui::{style::Modifier, text::Span};
 
 /// Styles an `MCP` activity title using the 4-slot editorial layout:
 /// 2-col inline prefix, aligned `MCP` verb, `server · tool` (or legacy
 /// `server/tool`) target, and muted trailing summary / elapsed metadata.
-pub(super) fn mcp_title_line(state: &TuiState, detail: &str, region_width: u16) -> Line<'static> {
+pub(super) fn mcp_title_line(state: &TuiState, detail: &str, region_width: u16) -> EditorialLine {
     let (target_spans, tail_spans) = if detail.is_empty() {
         (Vec::new(), Vec::new())
     } else {
@@ -24,7 +22,7 @@ pub(super) fn mcp_title_line(state: &TuiState, detail: &str, region_width: u16) 
         }
         (target, tail)
     };
-    crate::tui::render::command_rows::editorial_tool_line(
+    editorial_tool_line(
         state,
         "MCP",
         SemanticColor::ToolKeyword,
@@ -36,10 +34,10 @@ pub(super) fn mcp_title_line(state: &TuiState, detail: &str, region_width: u16) 
 
 fn split_mcp_tail_spans<'a>(state: &TuiState, detail: &'a str) -> (&'a str, Vec<Span<'static>>) {
     let mut rest = detail;
-    let mut tail_rev = Vec::new();
+    let mut parts_rev: Vec<Span<'static>> = Vec::new();
 
     if let Some((head, elapsed)) = split_elapsed_tail(rest) {
-        tail_rev.push(Span::styled(
+        parts_rev.push(Span::styled(
             elapsed.to_owned(),
             semantic_style(state, SemanticColor::Muted),
         ));
@@ -47,14 +45,14 @@ fn split_mcp_tail_spans<'a>(state: &TuiState, detail: &'a str) -> (&'a str, Vec<
     }
 
     if let Some(head) = rest.strip_suffix(" -> failed") {
-        tail_rev.push(Span::styled(
-            " -> failed".to_owned(),
+        parts_rev.push(Span::styled(
+            "-> failed".to_owned(),
             semantic_style(state, SemanticColor::Error).add_modifier(Modifier::BOLD),
         ));
         rest = head;
     } else if let Some(head) = rest.strip_suffix(" -> cancelled") {
-        tail_rev.push(Span::styled(
-            " -> cancelled".to_owned(),
+        parts_rev.push(Span::styled(
+            "-> cancelled".to_owned(),
             semantic_style(state, SemanticColor::Warning).add_modifier(Modifier::BOLD),
         ));
         rest = head;
@@ -65,28 +63,33 @@ fn split_mcp_tail_spans<'a>(state: &TuiState, detail: &'a str) -> (&'a str, Vec<
         && !rest[index..].contains('"')
         && !rest[index..].contains('=')
     {
-        tail_rev.push(Span::styled(
-            rest[index..].to_owned(),
+        parts_rev.push(Span::styled(
+            rest[index + 1..].to_owned(),
             semantic_style(state, SemanticColor::Muted),
         ));
         rest = &rest[..index];
     }
 
-    tail_rev.reverse();
-    (rest, tail_rev)
+    parts_rev.reverse();
+    let mut meta_spans = Vec::new();
+    for span in parts_rev {
+        push_meta_sep(state, &mut meta_spans);
+        meta_spans.push(span);
+    }
+    (rest, meta_spans)
 }
 
 fn split_elapsed_tail(text: &str) -> Option<(&str, &str)> {
     let index = text.rfind("  ")?;
-    let suffix = &text[index..];
-    let body = suffix.strip_prefix("  ")?.strip_suffix('s')?;
+    let trimmed = text[index..].strip_prefix("  ")?;
+    let body = trimmed.strip_suffix('s')?;
     let (secs, tenths) = body.split_once('.')?;
     if !secs.is_empty()
         && secs.bytes().all(|byte| byte.is_ascii_digit())
         && tenths.len() == 1
         && tenths.bytes().all(|byte| byte.is_ascii_digit())
     {
-        Some((&text[..index], suffix))
+        Some((&text[..index], trimmed))
     } else {
         None
     }

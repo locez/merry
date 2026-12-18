@@ -7,7 +7,7 @@ use super::timeline_cache::TimelineLayoutSnapshot;
 use crate::tui::{
     motion::{self, MotionClock},
     state::{TimelineItem, TuiState},
-    text_wrap::{StyledTextPart, prefix_by_width, semantic_style, wrap_styled_parts},
+    text_wrap::{StyledTextPart, prefix_styled_spans, semantic_style, wrap_styled_parts},
     theme::SemanticColor,
 };
 use ratatui::{
@@ -17,7 +17,6 @@ use ratatui::{
     text::{Line, Span},
 };
 use std::time::Duration;
-use unicode_width::UnicodeWidthStr;
 
 const THINKING_PREVIEW_LINES: usize = 3;
 
@@ -214,32 +213,10 @@ fn truncate_line(line: Line<'static>, width: u16) -> Line<'static> {
     if max_width == 0 {
         return Line::from("");
     }
-    if line_width(&line) <= max_width {
+    if line.width() <= max_width {
         return line;
     }
-    let mut kept = Vec::new();
-    let mut used = 0_usize;
-    for span in line.spans {
-        let span_width = UnicodeWidthStr::width(span.content.as_ref());
-        if used.saturating_add(span_width) <= max_width {
-            used = used.saturating_add(span_width);
-            kept.push(span);
-            continue;
-        }
-        let text = prefix_by_width(span.content.as_ref(), max_width.saturating_sub(used));
-        if !text.is_empty() {
-            kept.push(Span::styled(text.to_owned(), span.style));
-        }
-        break;
-    }
-    Line::from(kept)
-}
-
-fn line_width(line: &Line<'_>) -> usize {
-    line.spans
-        .iter()
-        .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
-        .sum()
+    Line::from(prefix_styled_spans(&line.spans, max_width))
 }
 
 struct RailRow {
