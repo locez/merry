@@ -57,7 +57,7 @@ pub(crate) fn render_timeline_pane(
     if content_region.is_empty() {
         return;
     }
-    let profile = ViewportProfile::for_area(frame.area(), state.max_reading_width());
+    let profile = ViewportProfile::for_area(frame.area());
     let Some(resolved) = super::timeline_pointer::resolve_timeline_docks(state, region, profile)
     else {
         return;
@@ -635,16 +635,15 @@ pub(super) fn tool_keyword_title_line(
     )
 }
 
-/// Shared 4-column prefix width (`"┃ ❯ "` / `"┃   "`) across every theme,
+/// Shared 3-column prefix width (`" ❯ "` / `"   "`) across every theme,
 /// driving `user_lines`, `WidthProfile`, `shift_links`, and `StripPrefix`.
-pub(super) const USER_PREFIX_COLS: usize = 4;
-const USER_RAIL: &str = "┃ ";
+pub(super) const USER_PREFIX_COLS: usize = 3;
+const USER_LEFT_PAD: &str = " ";
 const USER_PROMPT_MARK: &str = "\u{276F} ";
 const USER_PROMPT_CONT: &str = "  ";
 
-/// User-turn anchor band with a crisp 4-column `┃ ❯ ` left rail (continuations
-/// `┃   `) and soft `UserBackground` tint across opaque, transparent, and
-/// `Terminal` themes.
+/// Compact user-turn anchor band with a clean 3-column ` ❯ ` prefix
+/// (continuations `   `) and full-width `UserBackground` tint.
 pub(super) fn user_lines(
     state: &TuiState,
     text: &str,
@@ -685,7 +684,7 @@ pub(super) fn user_lines(
             };
             wrapped_line.shift_links(USER_PREFIX_COLS);
             let mut spans = Vec::with_capacity(wrapped_line.line.spans.len() + 2);
-            spans.push(Span::styled(USER_RAIL.to_owned(), mark_style));
+            spans.push(Span::styled(USER_LEFT_PAD.to_owned(), bg_style));
             spans.push(Span::styled(prompt.to_owned(), mark_style));
             spans.extend(wrapped_line.line.spans);
             let line_index = rows.len();
@@ -734,10 +733,10 @@ pub(super) fn subagent_lines(
     let phase = entry.map_or(crate::tui::subagent_view::SubagentPhase::Starting, |e| {
         e.phase
     });
-    let summary = entry
-        .map(|e| e.summary.as_str())
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or(task_id);
+    let formatted_summary = entry
+        .map(|e| super::format_subagent_activity_summary(&e.summary))
+        .filter(|value| !value.trim().is_empty());
+    let summary = formatted_summary.as_deref().unwrap_or(task_id);
     let glyph = phase.glyph(clock);
     let inspect_label = "[Inspect ▸]";
     let inspect_width = unicode_width::UnicodeWidthStr::width(inspect_label);

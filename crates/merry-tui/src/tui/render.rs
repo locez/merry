@@ -67,7 +67,7 @@ const HEADER_HEIGHT: u16 = 1;
 /// pointer hit-testing, scrolling, and viewport preparation.
 pub(crate) fn cockpit_rects(size: ratatui::layout::Size, state: &TuiState) -> TimelineRects {
     let area = Rect::new(0, 0, size.width, size.height);
-    let profile = ViewportProfile::for_area(area, state.max_reading_width());
+    let profile = ViewportProfile::for_area(area);
     let heights = pane_heights_for_area(state, area);
     cockpit_layout(
         area,
@@ -86,7 +86,7 @@ pub(crate) fn cockpit_rects(size: ratatui::layout::Size, state: &TuiState) -> Ti
 /// Captures the visible timeline anchor before drawing or processing subsequent updates.
 pub(crate) fn prepare_viewport(state: &mut TuiState, size: ratatui::layout::Size) {
     let area = Rect::new(0, 0, size.width, size.height);
-    let profile = ViewportProfile::for_area(area, state.max_reading_width());
+    let profile = ViewportProfile::for_area(area);
     state.set_composer_columns(composer_inner_columns(profile.spine.width));
     state.sync_viewport_size(size);
     super::command_details::prepare_viewport(state, area);

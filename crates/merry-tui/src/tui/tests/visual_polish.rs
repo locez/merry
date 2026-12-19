@@ -287,16 +287,20 @@ fn terminal_paper_light_sakura_and_transparent_themes_honor_motion_and_contrast_
             "{label}: expected REVERSED | UNDERLINED fallback, got {style:?}"
         );
         let code_style = find_cell_style(&buf, "let x = 1;").expect("code line");
+        let expected_code_bg = if label == "Terminal" {
+            Some(Color::Reset)
+        } else {
+            sakura.bg_color(SemanticColor::CodeBackground)
+        };
         assert_eq!(
-            code_style.bg,
-            Some(Color::Reset),
-            "{label}: markdown code block must not paint opaque bg"
+            code_style.bg, expected_code_bg,
+            "{label}: unexpected markdown code block bg"
         );
     }
 }
 
 #[test]
-fn diff_backgrounds_tint_full_row_on_opaque_themes_and_stay_clear_when_transparent() {
+fn diff_backgrounds_tint_full_row_on_sakura_and_stay_clear_on_terminal() {
     let patch_item = TimelineItem::Patch {
         changes: vec![PatchChangeView {
             path: "crates/merry-tui/src/tui/theme.rs".to_owned(),
@@ -318,38 +322,42 @@ fn diff_backgrounds_tint_full_row_on_opaque_themes_and_stay_clear_when_transpare
     };
 
     let sakura = TuiTheme::from_preset(ThemePreset::Sakura);
-    let mut opaque = state_with_theme(sakura.clone());
-    opaque.push_timeline_item(patch_item.clone());
-    let buf = render_to_buffer(&opaque, 80, 16);
-    let (del_x, del_y) = find_text_position(&buf, "old_line()").expect("removed row");
-    let (add_x, add_y) = find_text_position(&buf, "new_line()").expect("added row");
-    assert_eq!(
-        buf[(del_x, del_y)].bg,
-        sakura
-            .bg_color(SemanticColor::DiffDeleteBackground)
-            .unwrap()
-    );
-    assert_eq!(
-        buf[(75, del_y)].bg,
-        sakura
-            .bg_color(SemanticColor::DiffDeleteBackground)
-            .unwrap(),
-        "DiffDeleteBackground should span the full row width"
-    );
-    assert_eq!(
-        buf[(add_x, add_y)].bg,
-        sakura.bg_color(SemanticColor::DiffAddBackground).unwrap()
-    );
-    assert_eq!(
-        buf[(75, add_y)].bg,
-        sakura.bg_color(SemanticColor::DiffAddBackground).unwrap(),
-        "DiffAddBackground should span the full row width"
-    );
+    for theme in [
+        sakura.clone(),
+        sakura.clone().with_transparent_background(true),
+    ] {
+        let mut themed = state_with_theme(theme);
+        themed.push_timeline_item(patch_item.clone());
+        let buf = render_to_buffer(&themed, 80, 16);
+        let (del_x, del_y) = find_text_position(&buf, "old_line()").expect("removed row");
+        let (add_x, add_y) = find_text_position(&buf, "new_line()").expect("added row");
+        assert_eq!(
+            buf[(del_x, del_y)].bg,
+            sakura
+                .bg_color(SemanticColor::DiffDeleteBackground)
+                .unwrap()
+        );
+        assert_eq!(
+            buf[(75, del_y)].bg,
+            sakura
+                .bg_color(SemanticColor::DiffDeleteBackground)
+                .unwrap(),
+            "DiffDeleteBackground should span the full row width"
+        );
+        assert_eq!(
+            buf[(add_x, add_y)].bg,
+            sakura.bg_color(SemanticColor::DiffAddBackground).unwrap()
+        );
+        assert_eq!(
+            buf[(75, add_y)].bg,
+            sakura.bg_color(SemanticColor::DiffAddBackground).unwrap(),
+            "DiffAddBackground should span the full row width"
+        );
+    }
 
-    let transparent_theme = sakura.with_transparent_background(true);
-    let mut transparent = state_with_theme(transparent_theme);
-    transparent.push_timeline_item(patch_item);
-    let buf = render_to_buffer(&transparent, 80, 16);
+    let mut terminal = state_with_theme(TuiTheme::from_preset(ThemePreset::Terminal));
+    terminal.push_timeline_item(patch_item);
+    let buf = render_to_buffer(&terminal, 80, 16);
     let (add_x, add_y) = find_text_position(&buf, "new_line()").expect("added row");
     assert_eq!(buf[(add_x, add_y)].bg, Color::Reset);
 }
@@ -416,11 +424,14 @@ fn running_command_sheen_preserves_syntax_hues_and_ansi_safe_uses_modifiers() {
 }
 
 #[test]
-fn user_rail_uses_uniform_four_cols_strips_prefix_on_copy_and_sticky_never_duplicates_last_line() {
-    for theme in [
-        TuiTheme::from_preset(ThemePreset::Sakura),
-        TuiTheme::from_preset(ThemePreset::Sakura).with_transparent_background(true),
-        TuiTheme::from_preset(ThemePreset::Terminal),
+fn user_prompt_uses_three_cols_without_rail_strips_prefix_on_copy_and_sticky_never_duplicates() {
+    for (expect_user_bg, theme) in [
+        (true, TuiTheme::from_preset(ThemePreset::Sakura)),
+        (
+            true,
+            TuiTheme::from_preset(ThemePreset::Sakura).with_transparent_background(true),
+        ),
+        (false, TuiTheme::from_preset(ThemePreset::Terminal)),
     ] {
         let mut state = state_with_theme(theme);
         state.push_timeline_item(TimelineItem::User {
@@ -436,23 +447,30 @@ fn user_rail_uses_uniform_four_cols_strips_prefix_on_copy_and_sticky_never_dupli
         // Regular height (24) shows 2 sticky rows on Compact width 60; Cramped (18) collapses to 1.
         let size = Size::new(60, 24);
         let text = render_to_text(&state, size.width, size.height);
-        assert!(text.contains("┃ ❯ line-1"), "{text}");
-        assert!(text.contains("┃   line-2"), "{text}");
+        assert!(text.contains(" ❯ line-1"), "{text}");
+        assert!(text.contains("   line-2"), "{text}");
+        assert!(!text.contains("┃ ❯"), "{text}");
+        assert!(!text.contains("┃   "), "{text}");
         // Clipped sticky header must NOT duplicate the last body line (`line-6`).
         assert!(
             !text.contains("line-6"),
             "sticky truncation must drop trailing lines cleanly instead of duplicating last line:\n{text}"
         );
 
-        // Scroll to top and drag-copy the first two user lines; 4-col `┃ ❯ ` / `┃   ` must strip cleanly.
+        // Scroll to top and drag-copy the first two user lines; 3-col ` ❯ ` / `   ` must strip cleanly.
         state.scroll_timeline_up_by(usize::MAX);
         let buf = draw(&mut state, size);
         let start = point(&buf, "line-1");
         let end_pos = point(&buf, "line-2");
+        assert_eq!(
+            buf[(start.x, start.y)].bg != Color::Reset,
+            expect_user_bg,
+            "UserBackground band should be preserved on Sakura opaque/transparent and Reset on Terminal"
+        );
         let copied = drag(
             &mut state,
             size,
-            Position::new(start.x.saturating_sub(4), start.y),
+            Position::new(start.x.saturating_sub(3), start.y),
             Position::new(end_pos.x + 5, end_pos.y),
         );
         assert_eq!(

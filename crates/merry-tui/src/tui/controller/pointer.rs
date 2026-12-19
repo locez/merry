@@ -187,7 +187,7 @@ fn handle_mouse_move(position: Position, terminal_size: Size, state: &mut TuiSta
                 .overlay_mut()
                 .and_then(Overlay::child_timeline_state_mut)
         {
-            let child_profile = ViewportProfile::for_area(area, child.max_reading_width());
+            let child_profile = ViewportProfile::for_area(area);
             let hovered = child
                 .text_selection()
                 .is_none()
@@ -322,7 +322,7 @@ fn handle_mouse_input_inner(
                             && let Some(link) = crate::tui::render::timeline_link_at(
                                 child,
                                 timeline_rect,
-                                ViewportProfile::for_area(area, child.max_reading_width()),
+                                ViewportProfile::for_area(area),
                                 position,
                             )
                         {
@@ -331,7 +331,7 @@ fn handle_mouse_input_inner(
                             try_collapse_expanded_command(
                                 child,
                                 timeline_rect,
-                                ViewportProfile::for_area(area, child.max_reading_width()),
+                                ViewportProfile::for_area(area),
                                 position,
                                 fold_origin,
                             );

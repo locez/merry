@@ -479,3 +479,54 @@ async fn send_subagent_message_auto_renews_blocked_max_turns_child_without_extra
         Some("recovered with auto-renewed turns")
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn subagent_snapshot_captures_measurable_output_rate_without_leaking_to_tool_output() {
+    use merry_llm::{
+        FinishReason, ModelEvent, ModelOutput, ModelOutputProgress, ModelResponse, Usage,
+    };
+
+    let provider = Arc::new(FakeModelProvider::new_turns(vec![vec![
+        Ok(ModelEvent::OutputProgress {
+            progress: Some(ModelOutputProgress::new(1_600, Duration::from_secs(8))),
+        }),
+        Ok(ModelEvent::Completed {
+            response: ModelResponse::new(
+                vec![ModelOutput::text("measured throughput")],
+                FinishReason::Stop,
+                Some(Usage::new(100, 400)),
+            ),
+        }),
+    ]]));
+    let mgr = manager(Arc::new(ProviderChildFactory::new(provider)));
+    let agent_id = mgr
+        .spawn(
+            vec![SubagentTaskSpec::new("Measure rate.", Some(2)).expect("valid")],
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("spawn")
+        .spawned[0]
+        .agent_id
+        .clone();
+
+    let wait_outcome = WaitSubagentsExecutor::new(mgr.clone())
+        .execute(
+            pending_call(
+                WAIT_SUBAGENTS_TOOL_NAME,
+                json!({ "agent_ids": [agent_id.as_str()], "mode": "all" }),
+            ),
+            ToolExecutionContext::default(),
+        )
+        .await
+        .expect("wait succeeds");
+    assert_no_noisy_keys(&outcome_json(&wait_outcome));
+
+    let snapshot = mgr.snapshot().await;
+    assert_eq!(snapshot.len(), 1);
+    let rate = snapshot[0]
+        .last_output_rate
+        .expect("snapshot must retain child's measurable output rate");
+    assert_eq!(rate.tokens_per_second(), Some(50.0));
+}

@@ -187,7 +187,7 @@ impl TaskDockState {
                 display_name: subagent.display_name.clone(),
                 task_id: subagent.task_id.clone(),
                 phase: subagent.phase,
-                summary: subagent.summary.clone(),
+                summary: crate::tui::render::format_subagent_activity_summary(&subagent.summary),
             });
         }
         all.retain(|entry| match filter {

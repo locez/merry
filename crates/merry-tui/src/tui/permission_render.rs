@@ -11,7 +11,9 @@ use super::{
     text_wrap::truncate_columns,
     theme::SemanticColor,
 };
-use crate::permission_prompt::PermissionOptionAction;
+use crate::permission_prompt::{
+    PermissionFallbackNotice, PermissionOptionAction, PermissionReviewView,
+};
 use content::{
     build_command_lines, build_cramped_meta_line, build_meta_lines, build_queue_pills_spans,
     count_command_lines, count_meta_lines,
@@ -127,10 +129,10 @@ pub(crate) fn render_permission_dock(
         render_minimized_peek(frame, state, dock, area);
         return;
     }
-    let profile = ViewportProfile::for_area(frame.area(), state.max_reading_width());
+    let profile = ViewportProfile::for_area(frame.area());
     let geo = dock_geometry(dock, area, profile);
     let view = dock.view();
-    let slot = risk_slot(view.is_critical() || view.is_high_risk);
+    let slot = risk_slot(is_elevated_risk(view));
     let bg = modal_surface_style(state);
 
     frame.render_widget(Clear, area);
@@ -239,11 +241,7 @@ fn render_minimized_peek(
     } else {
         format!("{badge} ▲ Permission{count} · Enter to review")
     };
-    let style = bold_style(
-        state,
-        risk_slot(view.is_critical() || view.is_high_risk),
-        bg,
-    );
+    let style = bold_style(state, risk_slot(is_elevated_risk(view)), bg);
     render_span(
         frame,
         area,
@@ -715,10 +713,19 @@ fn chip_bg(state: &TuiState, fallback: Style) -> Style {
         .map_or(fallback, |bg| Style::default().bg(bg))
 }
 
+const fn is_elevated_risk(view: &PermissionReviewView) -> bool {
+    view.is_critical()
+        || view.is_high_risk
+        || matches!(
+            view.fallback,
+            Some(PermissionFallbackNotice::ModelDenied { .. })
+        )
+}
+
 const fn risk_slot(high_risk: bool) -> SemanticColor {
     if high_risk {
-        SemanticColor::Error
+        SemanticColor::Risk
     } else {
-        SemanticColor::Warning
+        SemanticColor::BorderFocus
     }
 }

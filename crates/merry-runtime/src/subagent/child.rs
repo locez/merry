@@ -589,15 +589,27 @@ fn spawn_child_loop(
                                     )
                                     .await;
                                 }
+                                let measurable_rate = match &event {
+                                    merry_core::RuntimeEvent::ModelOutputRateUpdated {
+                                        rate: Some(rate),
+                                        ..
+                                    } if rate.tokens_per_second().is_some() => Some(*rate),
+                                    _ => None,
+                                };
                                 let delta_bytes = observed_event_output_bytes(&event);
-                                if delta_bytes > 0 {
+                                if delta_bytes > 0 || measurable_rate.is_some() {
                                     let mut guard = manager.inner.state.lock().await;
                                     if let Some(agent) = guard.agents.get_mut(&launch.agent_id)
                                         && agent.run_epoch == launch.run_epoch
                                         && !agent.status.is_terminal()
                                     {
-                                        agent.raw_output_bytes =
-                                            agent.raw_output_bytes.saturating_add(delta_bytes);
+                                        if delta_bytes > 0 {
+                                            agent.raw_output_bytes =
+                                                agent.raw_output_bytes.saturating_add(delta_bytes);
+                                        }
+                                        if let Some(rate) = measurable_rate {
+                                            agent.last_output_rate = Some(rate);
+                                        }
                                     }
                                 }
                                 let _ = launch.event_tx.send(event.clone());

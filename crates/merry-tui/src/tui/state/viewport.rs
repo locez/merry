@@ -9,10 +9,12 @@ impl TuiState {
     }
 
     pub(crate) fn viewport_profile(&self) -> ViewportProfile {
-        ViewportProfile::for_area(
-            ratatui::layout::Rect::new(0, 0, self.viewport_size.width, self.viewport_size.height),
-            self.max_reading_width,
-        )
+        ViewportProfile::for_area(ratatui::layout::Rect::new(
+            0,
+            0,
+            self.viewport_size.width,
+            self.viewport_size.height,
+        ))
     }
 
     pub(crate) fn effective_viewport_profile(
@@ -20,7 +22,7 @@ impl TuiState {
         fallback: ratatui::layout::Rect,
     ) -> ViewportProfile {
         if self.viewport_size.width == 0 || self.viewport_size.height == 0 {
-            ViewportProfile::for_area(fallback, self.max_reading_width)
+            ViewportProfile::for_area(fallback)
         } else {
             self.viewport_profile()
         }

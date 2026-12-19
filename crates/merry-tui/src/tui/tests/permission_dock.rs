@@ -692,3 +692,94 @@ async fn virtual_terminal_sgr_timeline_scroll_portrait_48x38_and_cramped_48x19_b
         })
     );
 }
+
+#[test]
+fn approval_dock_uses_border_focus_for_normal_and_risk_for_high_risk_across_themes() {
+    use crate::tui::theme::{SemanticColor, ThemePreset};
+    use merry::permissions::ActionReviewTrigger;
+
+    let size = Size::new(96, 28);
+    let fg_at = |buf: &Buffer, p: Position| Some(buf[(p.x, p.y)].fg);
+    for theme in [
+        TuiTheme::from_preset(ThemePreset::Sakura),
+        TuiTheme::from_preset(ThemePreset::Sakura).with_transparent_background(true),
+        TuiTheme::from_preset(ThemePreset::PaperLight),
+        TuiTheme::from_preset(ThemePreset::Terminal),
+    ] {
+        let mut state = TuiState::new(
+            "/repo".into(),
+            "gpt-test".to_owned(),
+            Keymap::default(),
+            theme.clone(),
+        );
+
+        let mut normal = sample_view(
+            "req-normal",
+            "curl https://docs.rs",
+            false,
+            true,
+            false,
+            vec![("curl", false)],
+        );
+        normal.triggers = vec![ActionReviewTrigger::GitReview {
+            subcommand: "commit".to_owned(),
+        }];
+        state.open_permission_review_view(normal.clone());
+        let dock_rect = cockpit_rects(size, &state).permission_dock.expect("dock");
+        let buf = draw(&mut state, size);
+        let border_fg = Some(buf[(dock_rect.x, dock_rect.y)].fg);
+        assert_eq!(border_fg, theme.color(SemanticColor::BorderFocus));
+        assert_ne!(border_fg, theme.color(SemanticColor::Warning));
+        assert_eq!(
+            fg_at(&buf, point(&buf, "Network access")),
+            theme.color(SemanticColor::BorderFocus)
+        );
+        assert_eq!(
+            fg_at(&buf, point(&buf, "Network")),
+            theme.color(SemanticColor::Status)
+        );
+        assert_eq!(
+            fg_at(&buf, point(&buf, "! Git")),
+            theme.color(SemanticColor::Status)
+        );
+
+        // AI HOLD (ModelDenied with Medium risk, is_high_risk == false) upgrades border/title to Risk.
+        let mut ai_hold = normal;
+        ai_hold.approval_id = "req-ai-hold".to_owned();
+        ai_hold.fallback = Some(PermissionFallbackNotice::ModelDenied {
+            risk: PermissionReviewRisk::Medium,
+            user_authorization: PermissionUserAuthorization::Unknown,
+            rationale: "Needs user sign-off.".to_owned(),
+        });
+        state.open_permission_review_view(ai_hold);
+        let hold_rect = cockpit_rects(size, &state).permission_dock.expect("dock");
+        let hold_buf = draw(&mut state, size);
+        assert_eq!(
+            Some(hold_buf[(hold_rect.x, hold_rect.y)].fg),
+            theme.color(SemanticColor::Risk)
+        );
+        assert_eq!(
+            fg_at(&hold_buf, point(&hold_buf, "Network access")),
+            theme.color(SemanticColor::Risk)
+        );
+
+        state.open_permission_review_view(sample_view(
+            "req-risk",
+            "rm -rf ../tmp-cache",
+            true,
+            false,
+            false,
+            vec![("rm", true)],
+        ));
+        let high_rect = cockpit_rects(size, &state).permission_dock.expect("dock");
+        let high_buf = draw(&mut state, size);
+        assert_eq!(
+            Some(high_buf[(high_rect.x, high_rect.y)].fg),
+            theme.color(SemanticColor::Risk)
+        );
+        assert_eq!(
+            fg_at(&high_buf, point(&high_buf, "Destructive action")),
+            theme.color(SemanticColor::Risk)
+        );
+    }
+}

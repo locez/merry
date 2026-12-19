@@ -83,8 +83,9 @@ impl TuiTheme {
         }
     }
 
-    /// Clears all canvas, header, status, card, code, user, and diff surface
-    /// backgrounds to inherit terminal transparency cleanly.
+    /// Clears canvas, status bar, and modal surface backgrounds to inherit
+    /// terminal transparency while preserving layered card tints (`SurfaceSubtle`,
+    /// `UserBackground`, `HeaderBackground`, code, and diff surfaces).
     ///
     /// Expects an opaque base theme when called with `transparent == false`.
     pub(crate) fn with_transparent_background(mut self, transparent: bool) -> Self {
@@ -94,13 +95,6 @@ impl TuiTheme {
                 SemanticColor::Background,
                 SemanticColor::StatusBackground,
                 SemanticColor::Surface,
-                SemanticColor::SurfaceSubtle,
-                SemanticColor::HeaderBackground,
-                SemanticColor::UserBackground,
-                SemanticColor::CodeBackground,
-                SemanticColor::InlineCodeBackground,
-                SemanticColor::DiffAddBackground,
-                SemanticColor::DiffDeleteBackground,
             ] {
                 self.set_color(slot, Color::Reset);
             }
@@ -448,16 +442,31 @@ mod tests {
         })
         .expect("sakura preset with transparent and overrides should parse");
 
+        let sakura = TuiTheme::from_preset(ThemePreset::Sakura);
         assert!(theme.is_transparent());
-        assert_eq!(theme.bg_color(SemanticColor::Background), None);
-        assert_eq!(theme.bg_color(SemanticColor::StatusBackground), None);
-        assert_eq!(theme.bg_color(SemanticColor::Surface), None);
-        assert_eq!(theme.bg_color(SemanticColor::SurfaceSubtle), None);
-        assert_eq!(theme.bg_color(SemanticColor::HeaderBackground), None);
-        assert_eq!(theme.bg_color(SemanticColor::UserBackground), None);
-        assert_eq!(theme.bg_color(SemanticColor::CodeBackground), None);
-        assert_eq!(theme.bg_color(SemanticColor::DiffAddBackground), None);
-        assert_eq!(theme.bg_color(SemanticColor::DiffDeleteBackground), None);
+        for cleared in [
+            SemanticColor::Background,
+            SemanticColor::StatusBackground,
+            SemanticColor::Surface,
+        ] {
+            assert_eq!(theme.bg_color(cleared), None, "{cleared:?}");
+        }
+        assert_eq!(
+            theme.bg_color(SemanticColor::HeaderBackground),
+            Some(Color::Rgb(0x11, 0x11, 0x11))
+        );
+        assert_eq!(
+            theme.bg_color(SemanticColor::UserBackground),
+            Some(Color::Rgb(0x22, 0x22, 0x22))
+        );
+        for kept in [
+            SemanticColor::SurfaceSubtle,
+            SemanticColor::CodeBackground,
+            SemanticColor::DiffAddBackground,
+            SemanticColor::DiffDeleteBackground,
+        ] {
+            assert_eq!(theme.bg_color(kept), sakura.bg_color(kept), "{kept:?}");
+        }
         // Explicit foreground overrides survive transparency while unoverridden slots keep preset colors.
         assert_eq!(
             theme.color(SemanticColor::Focus),
@@ -465,7 +474,7 @@ mod tests {
         );
         assert_eq!(
             theme.color(SemanticColor::Status),
-            TuiTheme::from_preset(ThemePreset::Sakura).color(SemanticColor::Status)
+            sakura.color(SemanticColor::Status)
         );
     }
 }

@@ -78,6 +78,10 @@ fn handle_mouse_scroll_by_inner(
         let area = Rect::new(0, 0, terminal_size.width, terminal_size.height);
         return crate::tui::handoff_view::handle_mouse_scroll(state, area, up, lines);
     }
+    if matches!(state.overlay(), Some(Overlay::SubagentInspect(_))) {
+        let area = Rect::new(0, 0, terminal_size.width, terminal_size.height);
+        return crate::tui::subagent_view::handle_mouse_scroll(state, area, position, up, lines);
+    }
     if let Some(Overlay::SessionPicker(picker)) = state.overlay_mut() {
         let area = Rect::new(0, 0, terminal_size.width, terminal_size.height);
         let (is_compact, max_scroll) = crate::tui::session_picker::session_picker_viewport_metrics(
@@ -163,15 +167,6 @@ fn scroll_active_overlay(state: &mut TuiState, up: bool, lines: usize) -> bool {
         return false;
     };
     match overlay {
-        Overlay::SubagentInspect(takeover) => {
-            let step = lines.max(1);
-            if up {
-                takeover.scroll_up(step);
-            } else {
-                takeover.scroll_down(step);
-            }
-            true
-        }
         Overlay::BackgroundTaskInspect(inspector) => {
             let step = lines.max(1);
             if up {

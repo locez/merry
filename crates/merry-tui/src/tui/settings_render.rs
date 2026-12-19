@@ -91,7 +91,7 @@ fn settings_layout(area: Rect) -> SettingsLayout {
     let footer_divider = v_chunks[1];
     let footer = v_chunks[2];
 
-    let profile = ViewportProfile::for_area(area, crate::config::DEFAULT_MAX_READING_WIDTH);
+    let profile = ViewportProfile::for_area(area);
     let split = split_master_detail(main, profile, TWO_COLUMN_MIN_INNER, 18, 24, 4);
     SettingsLayout {
         modal,

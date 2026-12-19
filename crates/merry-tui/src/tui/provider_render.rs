@@ -125,7 +125,7 @@ pub(super) fn workbench_layout(area: Rect) -> WorkbenchLayout {
     let footer_divider = v_chunks[1];
     let footer = v_chunks[2];
 
-    let profile = ViewportProfile::for_area(area, crate::config::DEFAULT_MAX_READING_WIDTH);
+    let profile = ViewportProfile::for_area(area);
     let split = split_master_detail(main, profile, TWO_COLUMN_MIN_INNER, 22, 30, 3);
     WorkbenchLayout {
         modal,

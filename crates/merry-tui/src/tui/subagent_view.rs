@@ -10,12 +10,13 @@ mod render;
 mod tests;
 
 pub(crate) use render::{
-    prepare_viewport, render_subagent_takeover, subagent_takeover_pointer,
+    handle_mouse_scroll, prepare_viewport, render_subagent_takeover, subagent_takeover_pointer,
     subagent_view_timeline_rect,
 };
 
 use super::{
     motion::{self, MotionClock},
+    output_rate::OutputRate,
     projector::TuiProjector,
     state::{TimelineItem, TuiState},
     theme::SemanticColor,
@@ -142,6 +143,7 @@ pub(crate) struct SubagentEntry {
     pub(crate) tool_calls: u32,
     pub(crate) elapsed_ms: u64,
     pub(crate) usage: Option<merry::events::ModelUsage>,
+    pub(crate) output_rate: OutputRate,
     pub(crate) run_epoch: u64,
     pub(crate) phase: SubagentPhase,
     pub(crate) closed: bool,
@@ -172,6 +174,7 @@ impl SubagentEntry {
             tool_calls: 0,
             elapsed_ms: 0,
             usage: None,
+            output_rate: OutputRate::default(),
             run_epoch: 0,
             phase,
             closed: false,
@@ -265,13 +268,18 @@ impl SubagentEntry {
         self.tool_calls = view.tool_calls;
         self.elapsed_ms = view.elapsed_ms;
         self.usage = view.usage.or(self.usage);
+        if let Some(rate) = view.last_output_rate {
+            self.output_rate.observe_sample(rate);
+        }
+        let was_active = self.phase.is_active();
         self.phase = view.status.clone().into();
         if self.phase.is_active() {
             self.closed = false;
         }
-        let keep_rich_live_summary = self.phase.is_active()
+        let keep_rich_live_summary = was_active
+            && self.phase.is_active()
             && !self.summary.trim().is_empty()
-            && matches!(view.summary.trim(), "" | "running" | "queued" | "working");
+            && is_placeholder_active_summary(&view.summary);
         if !view.summary.trim().is_empty() && !keep_rich_live_summary {
             self.summary = view.summary.clone();
             self.record_log(self.phase, view.summary.clone());
@@ -563,11 +571,31 @@ fn seed_fallback_timeline(child: &mut TuiState, entry: &SubagentEntry) {
     append_fallback_summary(child, entry);
 }
 
+fn is_placeholder_active_summary(summary: &str) -> bool {
+    let trimmed = summary.trim();
+    matches!(
+        trimmed,
+        "" | "running"
+            | "queued"
+            | "starting"
+            | "waiting"
+            | "working"
+            | "child running"
+            | "child queued"
+            | "child starting"
+            | "child waiting"
+            | "handling follow-up"
+            | "waking persisted subagent"
+    ) || trimmed.starts_with("child running:")
+        || trimmed.starts_with("child queued:")
+}
+
 fn append_fallback_summary(child: &mut TuiState, entry: &SubagentEntry) {
-    if !entry.summary.trim().is_empty() {
+    let summary = crate::tui::render::format_subagent_activity_summary(&entry.summary);
+    if !summary.is_empty() {
         child.push_timeline_item(TimelineItem::Muted {
             title: entry.phase.label().to_owned(),
-            detail: entry.summary.clone(),
+            detail: summary,
         });
     }
     if let Some(conclusion) = &entry.conclusion

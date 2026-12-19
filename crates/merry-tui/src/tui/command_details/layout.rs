@@ -145,7 +145,7 @@ pub(super) fn history_scroll_offset(current: usize, total: usize, visible: usize
 }
 
 pub(super) fn regions(area: Rect, state: &TuiState, details: &CommandDetails) -> DetailsRegions {
-    let profile = ViewportProfile::for_area(area, state.max_reading_width());
+    let profile = ViewportProfile::for_area(area);
     let modal = modal_rects(area, MAX_DETAILS_WIDTH, area.height.saturating_sub(2));
     let inner = modal.inner;
     let hints = footer_hints(state, details, inner.width);

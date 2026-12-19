@@ -13,9 +13,10 @@ use crate::tui::{
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use merry::events::{
-    ContextWindowSource, ModelUsage, RuntimeEvent, SessionTranscriptItem, SessionUsage,
-    SubagentActivityPhase, SubagentActivitySnapshot, SubagentId, SubagentStatusView,
-    SubagentTaskId, ToolCallId, ToolCallResult, ToolOutput, UsageContextWindow,
+    ContextWindowSource, ModelOutputRate, ModelUsage, OutputTokenSource, RuntimeEvent,
+    SessionTranscriptItem, SessionUsage, SubagentActivityPhase, SubagentActivitySnapshot,
+    SubagentId, SubagentStatusView, SubagentTaskId, ToolCallId, ToolCallResult, ToolOutput,
+    UsageContextWindow,
 };
 use ratatui::layout::{Position, Size};
 use serde_json::{Value, json};
@@ -32,6 +33,7 @@ struct AgentSpec<'a> {
     tools: u32,
     elapsed_ms: u64,
     input_tokens: u64,
+    output_rate: Option<ModelOutputRate>,
 }
 
 impl<'a> AgentSpec<'a> {
@@ -48,7 +50,17 @@ impl<'a> AgentSpec<'a> {
             tools: 3,
             elapsed_ms: 5_000,
             input_tokens: 5_000,
+            output_rate: None,
         }
+    }
+
+    fn output_rate(mut self, output_tokens: u64, elapsed_ms: u64) -> Self {
+        self.output_rate = Some(ModelOutputRate::new(
+            output_tokens,
+            std::time::Duration::from_millis(elapsed_ms),
+            OutputTokenSource::ProviderUsage,
+        ));
+        self
     }
 
     fn model(mut self, model: &'a str, effort: Option<&'a str>, window: Option<u64>) -> Self {
@@ -98,6 +110,9 @@ impl<'a> AgentSpec<'a> {
         }
         if let Some(w) = self.window {
             payload["context_window_tokens"] = json!(w);
+        }
+        if let Some(rate) = self.output_rate {
+            payload["last_output_rate"] = serde_json::to_value(rate).expect("rate json");
         }
         serde_json::from_value(payload).expect("valid status view")
     }
@@ -583,10 +598,12 @@ fn tabbed_takeover_renders_accurate_context_usage_and_switches_tabs() {
             .model("gpt-5-mini", None, None)
             .stats(2, 6, 12_000, 9_500)
             .build(),
-        // Multi-turn agent with window -> cumulative entry.usage must NOT fabricate 100%.
+        // Multi-turn completed background agent with persisted last_output_rate (100.0 tok/s)
+        // must surface tok/s even if Takeover was never opened while running.
         AgentSpec::new("agent-3", "tests-3", "coder", "completed")
             .model("claude-sonnet-4.5", Some("high"), Some(200_000))
             .stats(5, 14, 24_000, 259_500)
+            .output_rate(250, 2_500)
             .build(),
     ]);
     state.update_subagent_activity(&[activity(
@@ -596,11 +613,13 @@ fn tabbed_takeover_renders_accurate_context_usage_and_switches_tabs() {
     )]);
     state.open_subagent_inspect(Some("agent-1"));
 
-    // 1. Desktop 120x38: single-turn input usage = 14.2k / 200k (7%), no AGENTS rail or [Close].
+    // 1. Desktop 120x38: wide two-pane AGENTS rail + vertical divider + single-turn input usage.
     let desktop = Size::new(120, 38);
     let desktop_buf = render_to_buffer(&state, desktop.width, desktop.height);
     let desktop_text = render_to_text(&state, desktop.width, desktop.height);
     for expected in [
+        "AGENTS",
+        "│",
         "explorer-1",
         "reviewer-2",
         "tests-3",
@@ -611,8 +630,39 @@ fn tabbed_takeover_renders_accurate_context_usage_and_switches_tabs() {
     ] {
         assert!(desktop_text.contains(expected), "{desktop_text}");
     }
-    assert!(!desktop_text.contains("AGENTS"), "{desktop_text}");
     assert!(!desktop_text.contains("[Close]"), "{desktop_text}");
+
+    // Live ModelOutputRateUpdated updates tok/s immediately; fresher 1Hz snapshot overrides stale
+    // child_state rate (lag/reconnect safety) and persists across agent switches & reopen.
+    state.apply_subagent_live_event(
+        "agent-1",
+        RuntimeEvent::ModelOutputRateUpdated {
+            rate: Some(ModelOutputRate::new(
+                180,
+                std::time::Duration::from_secs(3),
+                OutputTokenSource::ProviderUsage,
+            )),
+            source: source(),
+        },
+    );
+    assert!(
+        render_to_text(&state, desktop.width, desktop.height).contains("60.0 tok/s"),
+        "live subagent output rate must render in telemetry header"
+    );
+    state.apply_subagent_status_views(&[AgentSpec::new(
+        "agent-1",
+        "explorer-1",
+        "explore",
+        "running",
+    )
+    .model("claude-haiku-4.5", Some("medium"), Some(200_000))
+    .stats(1, 3, 18_400, 14_200)
+    .output_rate(360, 3_000)
+    .build()]);
+    assert!(
+        render_to_text(&state, desktop.width, desktop.height).contains("120.0 tok/s"),
+        "fresher entry.output_rate must override stale child.output_rate after stream lag"
+    );
 
     // 2. Live multi-turn child.usage() MUST use `last.input_tokens()` (50k / 200k = 25%),
     // never cumulative `total.total_tokens()` (260k -> bogus 100%).
@@ -651,16 +701,28 @@ fn tabbed_takeover_renders_accurate_context_usage_and_switches_tabs() {
     assert!(agent2_text.contains("gpt-5-mini"), "{agent2_text}");
     assert!(agent2_text.contains("total 10k"), "{agent2_text}");
 
-    // 4. Compact 48x38: with agent-2 selected, `‹` overflows left (click -> agent-1);
-    // then with agent-1 selected, `›` overflows right (click -> agent-2); then select agent-3.
+    // 4. Compact 48x38: automatically degrades to top horizontal tab bar without AGENTS rail;
+    // with agent-2 selected, `‹` overflows left (-> agent-1), then `›` overflows right (-> agent-2).
     let compact = Size::new(48, 38);
     let compact_buf = render_to_buffer(&state, compact.width, compact.height);
+    let compact_text = render_to_text(&state, compact.width, compact.height);
+    assert!(!compact_text.contains("AGENTS"), "{compact_text}");
     let (lx, ly) = find_text_position(&compact_buf, "‹").expect("prev overflow arrow ‹");
     assert_eq!(
         handle_mouse_input(MouseInput::Down(Position::new(lx, ly)), compact, &mut state),
         ControllerEffect::RefreshSubagents
     );
     assert_eq!(state.inspected_subagent_id().as_deref(), Some("agent-1"));
+    assert!(
+        render_to_text(&state, desktop.width, desktop.height).contains("120.0 tok/s"),
+        "switching back to agent-1 must preserve persisted tok/s"
+    );
+    state.close_overlay();
+    state.open_subagent_inspect(Some("agent-1"));
+    assert!(
+        render_to_text(&state, desktop.width, desktop.height).contains("120.0 tok/s"),
+        "reopening Takeover on agent-1 must preserve persisted tok/s"
+    );
 
     let compact_buf_1 = render_to_buffer(&state, compact.width, compact.height);
     let (rx, ry) = find_text_position(&compact_buf_1, "›").expect("next overflow arrow ›");
@@ -670,8 +732,8 @@ fn tabbed_takeover_renders_accurate_context_usage_and_switches_tabs() {
     );
     assert_eq!(state.inspected_subagent_id().as_deref(), Some("agent-2"));
 
-    // Click tab 3 on desktop to inspect multi-turn entry.usage fallback without live child.usage().
-    let (tab3_x, tab3_y) = find_text_position(&desktop_buf, "tests-3").expect("tab 3");
+    // Click rail row 3 on desktop to inspect completed background agent's tok/s & cumulative fallback.
+    let (tab3_x, tab3_y) = find_text_position(&desktop_buf, "tests-3").expect("rail row 3");
     assert_eq!(
         handle_mouse_input(
             MouseInput::Down(Position::new(tab3_x, tab3_y)),
@@ -683,12 +745,58 @@ fn tabbed_takeover_renders_accurate_context_usage_and_switches_tabs() {
     assert_eq!(state.inspected_subagent_id().as_deref(), Some("agent-3"));
     let agent3_text = render_to_text(&state, desktop.width, desktop.height);
     assert!(
+        agent3_text.contains("100.0 tok/s"),
+        "completed background subagent must render tok/s from SubagentStatusView.last_output_rate:\n{agent3_text}"
+    );
+    assert!(
         agent3_text.contains("total 260k · ctx 200k"),
         "{agent3_text}"
     );
     assert!(!agent3_text.contains("(100%)"), "{agent3_text}");
 
-    // 5. Esc returns to main timeline.
+    // 5. Long display names at 80 & 120 cols never clip title badges or footer shortcuts,
+    // including the tightest running footer with 3 chips ([← Back], [Stop agent], [Refresh]).
+    state.apply_subagent_status_views(&[
+        AgentSpec::new(
+            "agent-1",
+            "Very long active subagent display name that must truncate before title badges",
+            "explore",
+            "running",
+        )
+        .build(),
+        AgentSpec::new(
+            "agent-3",
+            "Very long completed subagent display name that would otherwise push right badges",
+            "coder",
+            "completed",
+        )
+        .build(),
+    ]);
+    for (agent_id, badge, counter, expect_stop) in [
+        ("agent-1", "[RUNNING]", "1/3", true),
+        ("agent-3", "[COMPLETED]", "3/3", false),
+    ] {
+        state.select_subagent_inspect(agent_id.to_owned());
+        for width in [80u16, 120u16] {
+            let sz = Size::new(width, 28);
+            let buf = render_to_buffer(&state, sz.width, sz.height);
+            let text = render_to_text(&state, sz.width, sz.height);
+            assert!(
+                text.contains(badge) && text.contains(counter) && text.contains("[×]"),
+                "right title badges must never clip ({agent_id} @ {width}):\n{text}"
+            );
+            assert_eq!(text.contains("[Stop agent]"), expect_stop, "{text}");
+            assert!(
+                text.contains("←→ Switch · Enter Send · Esc Back"),
+                "footer shortcut hint must fit without clipping ({agent_id} @ {width}):\n{text}"
+            );
+            let (x, y) = find_text_position(&buf, "[×]").expect("close badge");
+            assert!(x + 2 < width, "close badge overflowed width {width}");
+            assert_eq!(y, 0);
+        }
+    }
+
+    // 6. Esc returns to main timeline.
     assert!(matches!(state.overlay(), Some(Overlay::SubagentInspect(_))));
     assert_eq!(
         handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &mut state),

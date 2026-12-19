@@ -163,6 +163,7 @@ impl ManagedSubagent {
             tool_calls: 0,
             elapsed_ms: 0,
             usage: None,
+            last_output_rate: None,
             raw_output_bytes: 0,
             run_epoch: 1,
         }
@@ -222,6 +223,7 @@ impl ManagedSubagent {
             tool_calls: self.tool_calls,
             elapsed_ms,
             usage: self.usage,
+            last_output_rate: self.last_output_rate,
             raw_output_bytes: self.raw_output_bytes,
         }
     }

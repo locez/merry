@@ -304,10 +304,10 @@ fn successful_commands_show_output_by_default_and_stay_compact_when_hidden() {
     }
     let rendered = render_to_text(&state, 120, 24);
     let rows = rendered.lines().map(str::trim_end).collect::<Vec<_>>();
-    // Width 120 centers the 104-col spine at x=8; +2 timeline padding +2 tool prefix = 12 cols.
+    // Full-width cockpit starts at x=0; +2 timeline padding +2 tool prefix = 4 cols.
     assert!(
         rows.windows(2)
-            .any(|rows| rows == ["            Run     cmd1", "            Run     cmd2"]),
+            .any(|rows| rows == ["    Run     cmd1", "    Run     cmd2"]),
         "{rendered}"
     );
     assert!(!rendered.contains("hidden-stdout"));

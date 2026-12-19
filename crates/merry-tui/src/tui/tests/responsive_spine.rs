@@ -166,8 +166,8 @@ fn four_viewport_matrix_syncs_spine_composer_margins_sticky_and_tooltip() {
             Size::new(156, 42),
             WidthClass::UltraWide,
             HeightClass::Tall,
-            26u16,
-            104u16,
+            0u16,
+            156u16,
         ),
     ];
 
@@ -232,46 +232,48 @@ fn four_viewport_matrix_syncs_spine_composer_margins_sticky_and_tooltip() {
         }
     }
 
-    // UltraWide (156x42): verify outer margin clicks are ignored, composer width & cursor align
-    // to spine, and hovered link tooltip anchors to spine-offset columns clamped to full frame.
+    // UltraWide (156x42): verify full-width spine aligns edge-to-edge with header/status,
+    // composer wraps against full width, Markdown prose still honors max_reading_width,
+    // and hovered link tooltip renders cleanly within full frame.
     let size = Size::new(156, 42);
     let mut state = base_state();
+    let long_prose = "proseword ".repeat(18);
     state.push_timeline_item(TimelineItem::Assistant {
-        text: "Check [WideGuide](https://example.com/wide-spine-tooltip-check) here.".to_owned(),
+        text: format!(
+            "{long_prose}\nCheck [WideGuide](https://example.com/wide-spine-tooltip-check) here."
+        ),
     });
-    state.insert_input_str(&"word ".repeat(30));
+    state.insert_input_str(&"word ".repeat(40));
     prepare_viewport(&mut state, size);
     let rects = cockpit_rects(size, &state);
+    assert_eq!(
+        rects.profile.spine,
+        Rect::new(0, 0, size.width, size.height)
+    );
     assert!(
         rects.input.height >= 4,
-        "long draft must wrap against 104-col spine, not 156 cols"
+        "long draft must wrap cleanly across full-width composer"
     );
     let (_, cursor_before) = render_to_buffer_and_cursor(&state, size.width, size.height);
     assert!(cursor_before.x >= rects.input.x && cursor_before.x < rects.input.right());
     assert!(
         state.move_input_line(false),
-        "Up must move across spine-wrapped composer lines"
+        "Up must move across full-width wrapped composer lines"
     );
 
     let buf = draw(&mut state, size);
-    for margin_x in [2u16, 152u16] {
-        let click = Position::new(margin_x, rects.timeline.y + 3);
-        assert_eq!(
-            handle_mouse_input(MouseInput::Down(click), size, &mut state),
-            ControllerEffect::None
-        );
-        assert!(
-            state.text_selection().is_none(),
-            "clicking spine outer margin x={margin_x} must not start text selection"
-        );
-    }
-
-    let (link_x, link_y) = find_text_position(&buf, "WideGuide").expect("link inside spine");
+    let prose_row = rendered_buffer_text(&buf)
+        .lines()
+        .find(|line| line.contains("proseword"))
+        .expect("prose row")
+        .trim()
+        .to_owned();
     assert!(
-        link_x >= rects.timeline.x,
-        "link must render inside centered spine (x={link_x}, spine.x={})",
-        rects.timeline.x
+        prose_row.len() <= usize::from(state.max_reading_width()),
+        "prose should still wrap within max_reading_width on full-width cockpit: {prose_row:?}"
     );
+
+    let (link_x, link_y) = find_text_position(&buf, "WideGuide").expect("link inside timeline");
     handle_mouse_input(
         MouseInput::Move(Position::new(link_x, link_y)),
         size,
@@ -285,13 +287,13 @@ fn four_viewport_matrix_syncs_spine_composer_margins_sticky_and_tooltip() {
     let (tip_x, _) = find_text_position(&with_tooltip, "example.com/wide-spine-tooltip-check")
         .expect("hover tooltip should render");
     assert!(
-        tip_x >= rects.timeline.x && tip_x < size.width,
-        "tooltip should anchor at spine-offset link column and clamp within full frame (tip_x={tip_x})"
+        tip_x < size.width,
+        "tooltip should clamp within full frame (tip_x={tip_x})"
     );
 }
 
 #[tokio::test]
-async fn virtual_terminal_sgr_mouse_click_and_scroll_hit_centered_spine() {
+async fn virtual_terminal_sgr_mouse_click_and_scroll_hit_full_width_cockpit() {
     let size = Size::new(156, 42);
     let (mut session, handle) = TerminalSession::enter_virtual(
         VirtualTerminalConfig::new(size.width, size.height),
@@ -306,18 +308,17 @@ async fn virtual_terminal_sgr_mouse_click_and_scroll_hit_centered_spine() {
             .collect::<Vec<_>>()
             .join("\n"),
     });
-    state.insert_input_str("hello centered composer");
+    state.insert_input_str("hello full-width composer");
     let _ = draw(&mut state, size);
     let rects = cockpit_rects(size, &state);
     let (_, cursor_at_end) = render_to_buffer_and_cursor(&state, size.width, size.height);
 
-    // 1. SGR left-click in left outer margin (1-based col=3, row=5) -> ignored.
-    // 2. SGR click inside centered spine composer -> positions cursor inside spine.
-    // 3. SGR wheel up over centered spine -> scrolls timeline up.
+    // 1. SGR click inside full-width composer -> positions cursor at clicked column.
+    // 2. SGR wheel up over full-width timeline -> scrolls timeline up.
     let comp_x = rects.input.x + 8; // 0-based
     let comp_y = rects.input.y + 1;
     let sgr_bytes = format!(
-        "\x1b[<0;3;5M\x1b[<0;3;5m\x1b[<0;{};{}M\x1b[<0;{};{}m\x1b[<64;{};{}M",
+        "\x1b[<0;{};{}M\x1b[<0;{};{}m\x1b[<64;{};{}M",
         comp_x + 1,
         comp_y + 1,
         comp_x + 1,
@@ -330,7 +331,7 @@ async fn virtual_terminal_sgr_mouse_click_and_scroll_hit_centered_spine() {
         .expect("send SGR mouse bytes");
 
     let mut events = Vec::new();
-    while events.len() < 5 {
+    while events.len() < 3 {
         let ev = session
             .next_event()
             .await
@@ -339,17 +340,11 @@ async fn virtual_terminal_sgr_mouse_click_and_scroll_hit_centered_spine() {
         events.push(ev);
     }
 
-    for (idx, ev) in events.into_iter().enumerate() {
+    for ev in events {
         match ev {
             TerminalEvent::Mouse(mouse) => {
                 let eff = handle_mouse_input(mouse, size, &mut state);
                 assert_eq!(eff, ControllerEffect::None);
-                if idx == 0 {
-                    assert!(
-                        state.text_selection().is_none(),
-                        "SGR click in outer spine margin must not start selection"
-                    );
-                }
             }
             TerminalEvent::MouseScrollUp(position) => {
                 handle_mouse_scroll_up(position, size, &mut state);
@@ -361,18 +356,17 @@ async fn virtual_terminal_sgr_mouse_click_and_scroll_hit_centered_spine() {
     let (_, cursor_after_click) = render_to_buffer_and_cursor(&state, size.width, size.height);
     assert_eq!(
         cursor_after_click.x, comp_x,
-        "SGR click inside centered spine composer must move cursor to clicked column (was {}, clicked {comp_x})",
+        "SGR click inside full-width composer must move cursor to clicked column (was {}, clicked {comp_x})",
         cursor_at_end.x
     );
     assert!(
         state.timeline_scroll_offset() > 0,
-        "SGR wheel up over centered spine must scroll timeline"
+        "SGR wheel up over full-width timeline must scroll timeline"
     );
-    // Clicking centered spine's `⧉ Copy` control via SGR press copies the assistant reply.
+    // Clicking `⧉ Copy` via SGR press copies the assistant reply.
     state.scroll_timeline_up_by(usize::MAX);
     let top_buf = draw(&mut state, size);
     let (copy_x, copy_y) = find_text_position(&top_buf, "⧉ Copy").expect("reply copy chip");
-    assert!(copy_x >= rects.timeline.x);
     let copy_sgr = format!("\x1b[<0;{};{}M", copy_x + 1, copy_y + 1);
     handle
         .send_input(copy_sgr.into_bytes())
@@ -387,7 +381,7 @@ async fn virtual_terminal_sgr_mouse_click_and_scroll_hit_centered_spine() {
     };
     match handle_mouse_input(copy_mouse, size, &mut state) {
         ControllerEffect::CopyText(copied) => assert!(copied.contains("vt-spine-line-00")),
-        other => panic!("expected CopyText from centered spine SGR click, got {other:?}"),
+        other => panic!("expected CopyText from full-width SGR click, got {other:?}"),
     }
     handle.shutdown();
 }

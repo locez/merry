@@ -154,6 +154,7 @@ pub(super) struct ManagedSubagent {
     pub(super) tool_calls: u32,
     pub(super) elapsed_ms: u64,
     pub(super) usage: Option<merry_core::ModelUsage>,
+    pub(super) last_output_rate: Option<merry_core::ModelOutputRate>,
     pub(super) raw_output_bytes: u64,
     pub(super) run_epoch: u64,
 }

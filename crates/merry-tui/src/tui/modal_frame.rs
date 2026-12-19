@@ -54,7 +54,7 @@ impl Eq for ScrollLimit {}
 
 /// Responsive sizing and inner-padding geometry shared by rendering and mouse
 /// hit-testing for any centered modal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ModalRects {
     pub(crate) region: Rect,
     pub(crate) inner: Rect,

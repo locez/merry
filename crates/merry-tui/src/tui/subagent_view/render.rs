@@ -1,14 +1,16 @@
-//! Fullscreen framed Subagent Takeover View with Top Horizontal Tab Bar (`‹`/`›` overflow)
+//! Fullscreen framed Subagent Takeover View with responsive desktop two-pane
+//! `AGENTS` rail (`inner.width >= 76`), narrow top horizontal tab bar (`‹`/`›`),
 //! and 2-line read-only telemetry header sharing `status/telemetry.rs` formatters.
 
 use super::{SubagentEntry, SubagentTakeoverOverlay, SubagentTakeoverPointer};
 use crate::tui::{
     click_target::truncate_columns,
+    controller::ControllerEffect,
     modal_frame::{
         ChipSpec, EmbeddedComposerSpec, LaidOutChip, ModalRects, chip_pointer_at,
         embedded_composer_height, fullscreen_modal_rects, layout_chip_rows, modal_selection_style,
         modal_surface_style, render_chip_rows, render_divider, render_embedded_composer,
-        render_modal_container,
+        render_modal_container, render_vertical_divider,
     },
     motion::{self, MotionClock},
     overlay_render::semantic_style,
@@ -31,9 +33,11 @@ use ratatui::{
 };
 use unicode_width::UnicodeWidthStr;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 struct TakeoverLayout {
     modal: ModalRects,
+    rail: Option<Rect>,
+    divider: Option<Rect>,
     tabs: Rect,
     tabs_divider: Rect,
     telemetry: Rect,
@@ -51,53 +55,93 @@ fn takeover_layout(
 ) -> TakeoverLayout {
     let modal = fullscreen_modal_rects(area);
     let inner = modal.inner;
-    let c = if inner.is_empty() {
-        [Rect::default(); 8]
-    } else {
-        let has_tabs = subagent_count > 0 && inner.height >= 7;
-        let has_tabs_div = has_tabs && inner.height >= 10;
-        let telemetry_h = match (subagent_count, inner.height) {
-            (0, _) | (_, 0..=5) => 0,
-            (_, 6..=8) => 1,
-            _ => 2,
+    if inner.is_empty() {
+        return TakeoverLayout {
+            modal,
+            ..TakeoverLayout::default()
         };
-        let has_tel_div = telemetry_h > 0 && inner.height >= 11;
-        let overhead = u16::from(has_tabs)
-            + u16::from(has_tabs_div)
-            + telemetry_h
-            + u16::from(has_tel_div)
-            + 1;
-        let body_rem = inner.height.saturating_sub(overhead);
-        let composer_h = if body_rem >= 6 {
-            takeover.map_or(3, |v| {
-                embedded_composer_height(v.child_state(), inner.width, body_rem.saturating_sub(3))
-            })
-        } else {
-            0
-        };
-        let has_footer_div = composer_h == 0 && inner.height >= 6;
-        Layout::vertical([
-            Constraint::Length(u16::from(has_tabs)),
-            Constraint::Length(u16::from(has_tabs_div)),
-            Constraint::Length(telemetry_h),
-            Constraint::Length(u16::from(has_tel_div)),
+    }
+
+    let use_rail = subagent_count > 1 && inner.width >= 76;
+    let has_tabs = !use_rail && subagent_count > 1 && inner.height >= 7;
+    let has_tabs_div = has_tabs && inner.height >= 10;
+    let [tabs, tabs_divider, main, footer] = Layout::vertical([
+        Constraint::Length(u16::from(has_tabs)),
+        Constraint::Length(u16::from(has_tabs_div)),
+        Constraint::Min(1),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+    let (mut rail, mut divider, content) = if use_rail {
+        let [r, gap, c] = Layout::horizontal([
+            Constraint::Length((main.width / 4).clamp(20, 28)),
+            Constraint::Length(3),
             Constraint::Min(1),
-            Constraint::Length(composer_h),
-            Constraint::Length(u16::from(has_footer_div)),
-            Constraint::Length(1),
         ])
-        .areas(inner)
+        .areas(main);
+        (Some(r), Some(Rect::new(gap.x + 1, gap.y, 1, gap.height)), c)
+    } else {
+        (None, None, main)
+    };
+    let telemetry_h = match (subagent_count, content.height) {
+        (0, _) | (_, 0..=4) => 0,
+        (_, 5..=7) => 1,
+        _ => 2,
+    };
+    let has_tel_div = telemetry_h > 0 && content.height >= 9;
+    let body_rem = content
+        .height
+        .saturating_sub(telemetry_h + u16::from(has_tel_div));
+    let composer_h = if body_rem >= 6 {
+        takeover.map_or(3, |v| {
+            embedded_composer_height(v.child_state(), content.width, body_rem.saturating_sub(3))
+        })
+    } else {
+        0
+    };
+    let full_fdiv = composer_h == 0 && inner.height >= 6;
+    let [
+        telemetry,
+        telemetry_divider,
+        timeline,
+        composer,
+        content_fdiv,
+    ] = Layout::vertical([
+        Constraint::Length(telemetry_h),
+        Constraint::Length(u16::from(has_tel_div)),
+        Constraint::Min(1),
+        Constraint::Length(composer_h),
+        Constraint::Length(u16::from(full_fdiv)),
+    ])
+    .areas(content);
+    let footer_divider = if use_rail && main.height > 1 && (composer_h > 0 || full_fdiv) {
+        if let Some(r) = rail.as_mut() {
+            r.height = r.height.saturating_sub(1);
+        }
+        if let Some(d) = divider.as_mut() {
+            d.height = d.height.saturating_sub(1);
+        }
+        let width = if full_fdiv {
+            main.width
+        } else {
+            content.x.saturating_sub(main.x)
+        };
+        Rect::new(main.x, main.bottom().saturating_sub(1), width, 1)
+    } else {
+        content_fdiv
     };
     TakeoverLayout {
         modal,
-        tabs: c[0],
-        tabs_divider: c[1],
-        telemetry: c[2],
-        telemetry_divider: c[3],
-        timeline: c[4],
-        composer: c[5],
-        footer_divider: c[6],
-        footer: c[7],
+        rail,
+        divider,
+        tabs,
+        tabs_divider,
+        telemetry,
+        telemetry_divider,
+        timeline,
+        composer,
+        footer_divider,
+        footer,
     }
 }
 
@@ -213,21 +257,8 @@ pub(crate) fn render_subagent_takeover(
     let surface = modal_surface_style(state);
     let clock = MotionClock::now();
 
-    let title_text = current.map_or_else(
-        || "Subagents".to_owned(),
-        |e| {
-            let g = e.phase.glyph(clock);
-            let name = e
-                .display_name
-                .as_deref()
-                .map(str::trim)
-                .filter(|v| !v.is_empty());
-            match name {
-                Some(n) => format!("{g} Subagent · {n} ({})", e.agent_id),
-                None => format!("{g} Subagent · {} ({})", e.agent_id, e.task_id),
-            }
-        },
-    );
+    let compact_title = layout.modal.region.width < 60;
+    let sep = if compact_title { " " } else { "  " };
     let mut right = vec![Span::raw(" ")];
     if let Some(entry) = current {
         right.push(Span::styled(
@@ -236,16 +267,42 @@ pub(crate) fn render_subagent_takeover(
         ));
         if subagents.len() > 1 {
             right.push(Span::styled(
-                format!("  {}/{}", selected_index + 1, subagents.len()),
+                format!("{sep}{}/{}", selected_index + 1, subagents.len()),
                 semantic_style(state, SemanticColor::Muted),
             ));
         }
-        right.push(Span::raw("  "));
+        right.push(Span::raw(sep));
     }
     right.push(Span::styled(
         "[×] ",
         semantic_style(state, SemanticColor::Muted).add_modifier(Modifier::BOLD),
     ));
+    let right_width: usize = right
+        .iter()
+        .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
+        .sum();
+    let badge_width = UnicodeWidthStr::width(crate::tui::glyphs::BRAND_PAW_BADGE);
+    let max_title_width = usize::from(layout.modal.region.width)
+        .saturating_sub(right_width + badge_width + 4)
+        .max(4);
+    let raw_title = current.map_or_else(
+        || "Subagents".to_owned(),
+        |e| {
+            let g = e.phase.glyph(clock);
+            let name = e
+                .display_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty());
+            match (name, compact_title) {
+                (Some(n), true) => format!("{g} {n}"),
+                (Some(n), false) => format!("{g} Subagent · {n} ({})", e.agent_id),
+                (None, true) => format!("{g} {}", e.agent_id),
+                (None, false) => format!("{g} Subagent · {} ({})", e.agent_id, e.task_id),
+            }
+        },
+    );
+    let title_text = truncate_columns(&raw_title, max_title_width);
     let border_color = current.map_or(SemanticColor::BorderFocus, |e| e.phase.color());
     let block = Block::default()
         .title(Line::from(vec![
@@ -267,6 +324,12 @@ pub(crate) fn render_subagent_takeover(
         return;
     }
 
+    if let Some(rail) = layout.rail {
+        render_subagent_rail(frame, state, subagents, selected_index, clock, rail);
+    }
+    if let Some(divider) = layout.divider {
+        render_vertical_divider(frame, state, divider);
+    }
     if !layout.tabs.is_empty() {
         render_subagent_tab_bar(frame, state, subagents, selected_index, clock, layout.tabs);
     }
@@ -300,12 +363,105 @@ pub(crate) fn render_subagent_takeover(
         current.is_some_and(|e| e.phase.is_active()),
         layout.footer.width,
     );
-    let hint = if subagents.len() > 1 {
-        "←→ Switch tab · Enter Send · Esc Back"
+    let hint = fitting_footer_hint(&rows, layout.footer.width, subagents.len() > 1);
+    render_chip_rows(frame, state, &rows, layout.footer, hint);
+}
+
+fn fitting_footer_hint(
+    rows: &[Vec<LaidOutChip<SubagentTakeoverPointer>>],
+    footer_width: u16,
+    has_multiple: bool,
+) -> Option<&'static str> {
+    let [row] = rows else {
+        return None;
+    };
+    let chips_w = row.last().map_or(0, |c| usize::from(c.x_offset + c.width));
+    let primary = if has_multiple {
+        "←→ Switch · Enter Send · Esc Back"
     } else {
         "Enter Send · Esc Back · ↑↓ Scroll"
     };
-    render_chip_rows(frame, state, &rows, layout.footer, Some(hint));
+    [primary, "Enter Send · Esc Back"]
+        .into_iter()
+        .find(|h| chips_w + 2 + UnicodeWidthStr::width(*h) <= usize::from(footer_width))
+}
+
+fn subagent_rail_offset(selected_index: usize, total: usize, visible: usize) -> usize {
+    let visible = visible.max(1);
+    selected_index
+        .saturating_sub(visible - 1)
+        .min(total.saturating_sub(visible))
+}
+
+fn render_subagent_rail(
+    frame: &mut Frame<'_>,
+    state: &TuiState,
+    subagents: &[SubagentEntry],
+    selected_index: usize,
+    clock: MotionClock,
+    area: Rect,
+) {
+    if area.is_empty() {
+        return;
+    }
+    let surface = modal_surface_style(state);
+    let visible = usize::from(area.height.saturating_sub(1)).max(1);
+    let offset = subagent_rail_offset(selected_index, subagents.len(), visible);
+    let has_bar = subagents.len() > visible && area.width >= 4;
+    let width = usize::from(area.width.saturating_sub(u16::from(has_bar)));
+    let header_style = semantic_style(state, SemanticColor::Focus)
+        .add_modifier(Modifier::BOLD)
+        .patch(surface);
+    let mut lines = vec![Line::from(Span::styled("AGENTS", header_style))];
+    for (index, entry) in subagents.iter().enumerate().skip(offset).take(visible) {
+        let base = modal_selection_style(state, index == selected_index);
+        let label = truncate_columns(entry.display_label(), width.saturating_sub(5).max(1));
+        let pad = width.saturating_sub(4 + label.width());
+        let glyph_style = semantic_style(state, entry.phase.color())
+            .add_modifier(Modifier::BOLD)
+            .patch(base);
+        let mut spans = vec![
+            Span::styled(
+                if index == selected_index {
+                    "▌ "
+                } else {
+                    "  "
+                },
+                base,
+            ),
+            Span::styled(format!("{} ", entry.phase.glyph(clock)), glyph_style),
+            Span::styled(label, base.add_modifier(Modifier::BOLD)),
+        ];
+        if entry.phase.is_active() {
+            spans = motion::flow_running_spans(
+                spans,
+                state.theme(),
+                None,
+                clock,
+                state.animations_enabled(),
+            );
+        }
+        spans.push(Span::styled(" ".repeat(pad), base));
+        lines.push(Line::from(spans));
+    }
+    frame.render_widget(Paragraph::new(lines).style(surface), area);
+    if has_bar {
+        let bar = Rect::new(
+            area.x,
+            area.y.saturating_add(1),
+            area.width,
+            area.height.saturating_sub(1),
+        );
+        crate::tui::modal_frame::render_scrollbar(
+            frame,
+            state,
+            bar,
+            subagents.len(),
+            visible,
+            offset,
+            true,
+        );
+    }
 }
 
 fn render_subagent_tab_bar(
@@ -402,7 +558,10 @@ fn render_telemetry_header(
                     .as_deref()
                     .map(|e| format!("reasoning: {e}"))
             }),
-        child.output_rate().measured_label(),
+        entry
+            .output_rate
+            .measured_label()
+            .or_else(|| child.output_rate().measured_label()),
         context_label,
         (entry.elapsed_ms > 0).then(|| format_elapsed_ms(entry.elapsed_ms, true)),
     ]
@@ -548,6 +707,48 @@ pub(crate) fn subagent_view_timeline_rect(state: &TuiState, area: Rect) -> Rect 
     takeover_layout(area, state.subagents().len(), active_takeover(state)).timeline
 }
 
+/// Handles mouse wheel scrolling inside [`SubagentTakeoverOverlay`]:
+/// - Hovering the desktop `AGENTS` rail (or narrow top tab bar) switches agents.
+/// - Hovering the right pane scrolls the child timeline.
+pub(crate) fn handle_mouse_scroll(
+    state: &mut TuiState,
+    area: Rect,
+    position: Position,
+    up: bool,
+    lines: usize,
+) -> ControllerEffect {
+    let subagent_count = state.subagents().len();
+    let layout = takeover_layout(area, subagent_count, active_takeover(state));
+    let over_switcher =
+        layout.rail.is_some_and(|rail| rail.contains(position)) || layout.tabs.contains(position);
+    if over_switcher {
+        if subagent_count > 1 {
+            let sel = selected_subagent_index(state.subagents(), active_takeover(state));
+            let next = if up {
+                sel.saturating_sub(1)
+            } else {
+                sel.saturating_add(1).min(subagent_count - 1)
+            };
+            if next != sel
+                && let Some(next_id) = state.subagents().get(next).map(|e| e.agent_id.clone())
+            {
+                state.select_subagent_inspect(next_id);
+                return ControllerEffect::RefreshSubagents;
+            }
+        }
+        return ControllerEffect::None;
+    }
+    if let Some(crate::tui::overlay::Overlay::SubagentInspect(takeover)) = state.overlay_mut() {
+        let step = lines.max(1);
+        if up {
+            takeover.scroll_up(step);
+        } else {
+            takeover.scroll_down(step);
+        }
+    }
+    ControllerEffect::None
+}
+
 pub(crate) fn subagent_takeover_pointer(
     state: &TuiState,
     area: Rect,
@@ -558,6 +759,20 @@ pub(crate) fn subagent_takeover_pointer(
     let layout = takeover_layout(area, subagents.len(), takeover);
     if layout.modal.close_hit(position) {
         return Some(SubagentTakeoverPointer::Back);
+    }
+    if let Some(rail) = layout.rail
+        && rail.contains(position)
+    {
+        let sel = selected_subagent_index(subagents, takeover);
+        let rail_visible = usize::from(rail.height.saturating_sub(1)).max(1);
+        let rail_offset = subagent_rail_offset(sel, subagents.len(), rail_visible);
+        let local_y = usize::from(position.y.saturating_sub(rail.y));
+        if local_y >= 1
+            && let Some(entry) = subagents.get(rail_offset + local_y - 1)
+        {
+            return Some(SubagentTakeoverPointer::SelectAgent(entry.agent_id.clone()));
+        }
+        return None;
     }
     if layout.tabs.contains(position) {
         let sel = selected_subagent_index(subagents, takeover);
@@ -593,8 +808,7 @@ pub(crate) fn subagent_takeover_pointer(
             TimelineMouseDown::Copy(t) => Some(SubagentTakeoverPointer::TimelineCopy(t)),
             TimelineMouseDown::CopyTooLarge => Some(SubagentTakeoverPointer::TimelineCopyTooLarge),
             _ => {
-                let p =
-                    crate::tui::layout::ViewportProfile::for_area(area, child.max_reading_width());
+                let p = crate::tui::layout::ViewportProfile::for_area(area);
                 timeline_link_at(child, layout.timeline, p, position)
                     .map(|l| SubagentTakeoverPointer::TimelineOpenUrl(l.url))
             }

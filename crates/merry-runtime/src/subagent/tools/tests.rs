@@ -72,7 +72,7 @@ fn pending_call(name: &str, arguments: Value) -> PendingToolCall {
     )
 }
 
-const NOISY_STATUS_KEYS: [&str; 13] = [
+const NOISY_STATUS_KEYS: [&str; 14] = [
     "display_name",
     "task_id",
     "task_anchor",
@@ -83,6 +83,7 @@ const NOISY_STATUS_KEYS: [&str; 13] = [
     "elapsed_ms",
     "raw_output_bytes",
     "usage",
+    "last_output_rate",
     "model",
     "reasoning_effort",
     "context_window_tokens",

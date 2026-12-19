@@ -139,7 +139,7 @@ pub(super) fn build_meta_lines(
     };
     if let Some(sb) = &view.sandbox_badge {
         let slot = if sb.contains("off") {
-            SemanticColor::Warning
+            SemanticColor::Risk
         } else {
             SemanticColor::Muted
         };
@@ -148,14 +148,14 @@ pub(super) fn build_meta_lines(
     if let Some(PermissionFallbackNotice::ModelDenied { risk, .. }) = &view.fallback {
         let (label, slot) = match risk {
             PermissionReviewRisk::Low => ("LOW RISK", SemanticColor::Success),
-            PermissionReviewRisk::Medium => ("MEDIUM RISK", SemanticColor::Warning),
-            PermissionReviewRisk::High => ("HIGH RISK", SemanticColor::Error),
+            PermissionReviewRisk::Medium => ("MEDIUM RISK", SemanticColor::Status),
+            PermissionReviewRisk::High => ("HIGH RISK", SemanticColor::Risk),
             PermissionReviewRisk::Critical => ("CRITICAL", SemanticColor::Error),
             PermissionReviewRisk::Unknown => ("UNKNOWN RISK", SemanticColor::Muted),
         };
         push_badge(format!("[{label}]"), slot);
     } else if view.is_high_risk {
-        push_badge("[HIGH RISK]".to_owned(), SemanticColor::Error);
+        push_badge("[HIGH RISK]".to_owned(), SemanticColor::Risk);
     }
     if let Some(actor) = &view.actor_label {
         push_badge(actor.clone(), SemanticColor::ToolKeyword);
@@ -304,7 +304,7 @@ fn trigger_slot(trigger: &ActionReviewTrigger) -> SemanticColor {
     if trigger.is_high_risk() {
         SemanticColor::Error
     } else {
-        SemanticColor::Warning
+        SemanticColor::Status
     }
 }
 
@@ -314,8 +314,8 @@ fn fallback_label_and_slot(fb: &PermissionFallbackNotice) -> (&'static str, Sema
             risk: PermissionReviewRisk::Critical | PermissionReviewRisk::High,
             ..
         } => ("AI HOLD", SemanticColor::Error),
-        PermissionFallbackNotice::ModelDenied { .. } => ("AI HOLD", SemanticColor::Warning),
-        _ => ("AI REVIEWER", SemanticColor::Warning),
+        PermissionFallbackNotice::ModelDenied { .. } => ("AI HOLD", SemanticColor::Risk),
+        _ => ("AI REVIEWER", SemanticColor::Focus),
     }
 }
 
@@ -326,7 +326,7 @@ fn capability_slot(cap: &PermissionCapabilityBadge) -> SemanticColor {
             ..
         } => SemanticColor::ToolKeyword,
         PermissionCapabilityBadge::HostIntegration(_) => SemanticColor::Risk,
-        _ => SemanticColor::Warning,
+        _ => SemanticColor::Status,
     }
 }
 

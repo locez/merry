@@ -1,6 +1,6 @@
 mod tolerant;
 
-use merry_core::{ErrorInfo, ModelUsage, SubagentId, SubagentTaskId};
+use merry_core::{ErrorInfo, ModelOutputRate, ModelUsage, SubagentId, SubagentTaskId};
 use merry_llm::ReasoningEffort;
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -781,6 +781,9 @@ pub struct SubagentStatusView {
     /// Cumulative model token usage reported by this child, when available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<ModelUsage>,
+    /// Latest measurable output throughput sample reported by this child, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_output_rate: Option<ModelOutputRate>,
     /// Monotonic count of raw assistant and tool output bytes observed so far
     /// (progress signature for polling loops).
     #[serde(default)]
@@ -813,6 +816,7 @@ impl SubagentStatusView {
             tool_calls: 0,
             elapsed_ms: 0,
             usage: None,
+            last_output_rate: None,
             raw_output_bytes: 0,
         }
     }

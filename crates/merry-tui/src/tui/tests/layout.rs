@@ -685,30 +685,44 @@ fn width_and_height_class_thresholds_are_exact() {
 }
 
 #[test]
-fn cockpit_centers_spine_on_wide_screens_while_header_and_status_stay_full_width() {
+fn cockpit_keeps_full_width_spine_aligned_with_header_and_status() {
     use crate::tui::layout::{HeightClass, WidthClass, timeline_layout};
     use ratatui::layout::Rect;
-    for area in [Rect::new(0, 0, 48, 38), Rect::new(0, 0, 96, 32)] {
+    for (area, expected_w, expected_h) in [
+        (
+            Rect::new(0, 0, 48, 38),
+            WidthClass::Compact,
+            HeightClass::Tall,
+        ),
+        (
+            Rect::new(0, 0, 96, 32),
+            WidthClass::Medium,
+            HeightClass::Regular,
+        ),
+        (
+            Rect::new(0, 0, 128, 32),
+            WidthClass::Expanded,
+            HeightClass::Regular,
+        ),
+        (
+            Rect::new(0, 0, 156, 42),
+            WidthClass::UltraWide,
+            HeightClass::Tall,
+        ),
+    ] {
         let rects = timeline_layout(area, layout_bottom());
-        assert_eq!(rects.timeline.width, area.width);
-        assert_eq!(rects.timeline.x, 0);
-        assert_eq!(rects.input.width, area.width);
-        assert_eq!(rects.header.width, area.width);
-        assert_eq!(rects.status.width, area.width);
+        assert_eq!(rects.profile.width, expected_w);
+        assert_eq!(rects.profile.height, expected_h);
+        assert_eq!(rects.profile.spine, area);
+        assert_eq!(rects.header, Rect::new(0, 0, area.width, 1));
+        assert_eq!(rects.status, Rect::new(0, area.height - 1, area.width, 1));
+        assert_eq!((rects.timeline.x, rects.timeline.width), (0, area.width));
+        assert_eq!((rects.input.x, rects.input.width), (0, area.width));
+        assert_eq!(
+            (rects.completion.x, rects.completion.width),
+            (0, area.width)
+        );
     }
-
-    let wide = Rect::new(0, 0, 156, 42);
-    let rects = timeline_layout(wide, layout_bottom());
-    assert_eq!(rects.profile.width, WidthClass::UltraWide);
-    assert_eq!(rects.profile.height, HeightClass::Tall);
-    assert_eq!(rects.header.width, 156);
-    assert_eq!(rects.status.width, 156);
-    assert_eq!(rects.timeline.width, 104);
-    assert_eq!(rects.timeline.x, 26);
-    assert_eq!(rects.input.x, 26);
-    assert_eq!(rects.input.width, 104);
-    assert_eq!(rects.completion.x, 26);
-    assert_eq!(rects.completion.width, 104);
 }
 
 #[test]

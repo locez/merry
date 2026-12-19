@@ -14,8 +14,12 @@ impl OutputRate {
         else {
             return;
         };
+        self.observe_sample(*rate);
+    }
+
+    pub(crate) fn observe_sample(&mut self, rate: ModelOutputRate) {
         if rate.tokens_per_second().is_some() || self.last_measurable_sample.is_none() {
-            self.last_measurable_sample = Some(*rate);
+            self.last_measurable_sample = Some(rate);
         }
     }
 

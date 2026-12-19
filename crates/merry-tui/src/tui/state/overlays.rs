@@ -181,6 +181,13 @@ impl TuiState {
         agent_id: &str,
         event: merry::events::RuntimeEvent,
     ) {
+        if let Some(entry) = self
+            .subagents
+            .iter_mut()
+            .find(|entry| entry.agent_id == agent_id)
+        {
+            entry.output_rate.observe(&event);
+        }
         if let Some(Overlay::SubagentInspect(view)) = self.overlays.stack.last_mut()
             && view.selected_agent_id() == agent_id
         {

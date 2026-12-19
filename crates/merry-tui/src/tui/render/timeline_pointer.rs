@@ -48,10 +48,8 @@ pub(crate) fn timeline_mouse_down(
     if !region.contains(position) {
         return TimelineMouseDown::None;
     }
-    let profile = ViewportProfile::for_area(
-        Rect::new(0, 0, terminal_size.width, terminal_size.height),
-        state.max_reading_width(),
-    );
+    let profile =
+        ViewportProfile::for_area(Rect::new(0, 0, terminal_size.width, terminal_size.height));
     let Some(resolved) = resolve_timeline_docks(state, region, profile) else {
         return TimelineMouseDown::None;
     };

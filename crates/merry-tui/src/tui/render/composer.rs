@@ -70,7 +70,7 @@ pub(crate) fn composer_inner_columns(total_width: u16) -> usize {
 }
 
 pub(crate) fn pane_heights_for_area(state: &TuiState, area: Rect) -> PaneHeights {
-    let profile = ViewportProfile::for_area(area, state.max_reading_width());
+    let profile = ViewportProfile::for_area(area);
     pane_heights(state, area.height, profile)
 }
 

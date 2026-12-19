@@ -50,32 +50,16 @@ impl HeightClass {
 pub(crate) struct ViewportProfile {
     pub(crate) width: WidthClass,
     pub(crate) height: HeightClass,
-    /// Centered reading column on `Expanded`/`UltraWide` viewports, or full area width otherwise.
+    /// Full-width main cockpit span aligned edge-to-edge with header and status bar.
     pub(crate) spine: Rect,
 }
 
 impl ViewportProfile {
-    pub(crate) fn for_area(area: Rect, max_reading_width: u16) -> Self {
-        let width = WidthClass::from_width(area.width);
-        let height = HeightClass::from_height(area.height);
-        let spine = match width {
-            WidthClass::Compact | WidthClass::Medium => area,
-            WidthClass::Expanded | WidthClass::UltraWide => {
-                if max_reading_width == 0 {
-                    area
-                } else {
-                    let spine_width = area.width.saturating_sub(4).min(max_reading_width).max(1);
-                    let x = area
-                        .x
-                        .saturating_add(area.width.saturating_sub(spine_width) / 2);
-                    Rect::new(x, area.y, spine_width, area.height)
-                }
-            }
-        };
+    pub(crate) const fn for_area(area: Rect) -> Self {
         Self {
-            width,
-            height,
-            spine,
+            width: WidthClass::from_width(area.width),
+            height: HeightClass::from_height(area.height),
+            spine: area,
         }
     }
 
@@ -121,14 +105,9 @@ pub(crate) struct TimelineRects {
     pub(crate) status: Rect,
 }
 
-fn constrain_to_spine(row: Rect, spine: Rect) -> Rect {
-    Rect::new(spine.x, row.y, spine.width, row.height)
-}
-
 #[cfg(test)]
 pub(crate) fn timeline_layout(area: Rect, bottom: BottomPaneHeights) -> TimelineRects {
-    let profile = ViewportProfile::for_area(area, crate::config::DEFAULT_MAX_READING_WIDTH);
-    cockpit_layout(area, profile, bottom)
+    cockpit_layout(area, ViewportProfile::for_area(area), bottom)
 }
 
 pub(crate) fn cockpit_layout(
@@ -157,16 +136,15 @@ pub(crate) fn cockpit_layout(
         ])
         .split(area);
 
-    let spine = profile.spine;
     TimelineRects {
         profile,
         header: rows[0],
-        timeline: constrain_to_spine(rows[1], spine),
-        queue: (bottom.queue > 0).then(|| constrain_to_spine(rows[2], spine)),
-        completion: constrain_to_spine(rows[3], spine),
-        plan_banner: (bottom.plan_banner > 0).then(|| constrain_to_spine(rows[4], spine)),
-        permission_dock: (bottom.permission_dock > 0).then(|| constrain_to_spine(rows[5], spine)),
-        input: constrain_to_spine(rows[6], spine),
+        timeline: rows[1],
+        queue: (bottom.queue > 0).then_some(rows[2]),
+        completion: rows[3],
+        plan_banner: (bottom.plan_banner > 0).then_some(rows[4]),
+        permission_dock: (bottom.permission_dock > 0).then_some(rows[5]),
+        input: rows[6],
         status: rows[7],
     }
 }

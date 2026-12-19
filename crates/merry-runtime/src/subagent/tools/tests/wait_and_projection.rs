@@ -349,6 +349,11 @@ fn slim_projection_and_completion_notification_omit_noisy_fields_and_preserve_si
         tool_calls: 12,
         elapsed_ms: 4321,
         usage: Some(ModelUsage::new(1000, 250)),
+        last_output_rate: Some(merry_core::ModelOutputRate::new(
+            250,
+            std::time::Duration::from_millis(2_500),
+            merry_core::OutputTokenSource::ProviderUsage,
+        )),
         raw_output_bytes: 9876,
     };
     let blocked = SubagentStatusView {
@@ -374,6 +379,7 @@ fn slim_projection_and_completion_notification_omit_noisy_fields_and_preserve_si
         tool_calls: 15,
         elapsed_ms: 8888,
         usage: Some(ModelUsage::new(2000, 400)),
+        last_output_rate: None,
         raw_output_bytes: 5432,
     };
 
@@ -411,6 +417,8 @@ fn slim_projection_and_completion_notification_omit_noisy_fields_and_preserve_si
         "elapsed_ms=",
         "raw_output_bytes=",
         "tokens_in=",
+        "last_output_rate",
+        "tok/s",
         "summary: child completed",
         "task_id",
         "extra_model_turns",

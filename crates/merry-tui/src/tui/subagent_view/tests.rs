@@ -3,6 +3,7 @@
 use crate::tui::{
     controller::{
         ControllerEffect, handle_key_event, handle_mouse_input, handle_mouse_scroll_down,
+        handle_mouse_scroll_up,
     },
     keymap::Keymap,
     overlay::Overlay,
@@ -163,7 +164,9 @@ fn subagent_card_and_status_chip_open_fullscreen_takeover_and_switch_agents() {
     for expected in [
         "Subagent · agent-alpha",
         "Inspecting layout engine",
-        "[▌ ",
+        "AGENTS",
+        "│",
+        "▌ ",
         "agent-beta",
         "Guide agent-alpha",
         "[Stop agent]",
@@ -171,13 +174,14 @@ fn subagent_card_and_status_chip_open_fullscreen_takeover_and_switch_agents() {
         assert!(takeover_text.contains(expected), "{takeover_text}");
     }
     assert!(
-        !takeover_text.contains("AGENTS"),
-        "legacy left AGENTS rail must be replaced by top horizontal tab bar:\n{takeover_text}"
-    );
-    assert!(
         !takeover_text.contains("[Close]"),
         "redundant Close button must be removed:\n{takeover_text}"
     );
+
+    // Narrow viewport (< 76 inner cols) automatically degrades to top horizontal tabs.
+    let narrow_text = render_to_text(&state, 60, 26);
+    assert!(!narrow_text.contains("AGENTS"), "{narrow_text}");
+    assert!(narrow_text.contains("[▌ "), "{narrow_text}");
 
     assert_eq!(
         click_text(&takeover, "[Stop agent]", 1, size, &mut state),
@@ -195,6 +199,60 @@ fn subagent_card_and_status_chip_open_fullscreen_takeover_and_switch_agents() {
     ] {
         assert!(beta_text.contains(expected), "{beta_text}");
     }
+
+    // Mouse wheel over the left AGENTS rail switches agents; right pane scrolls timeline.
+    let (rail_x, rail_y) = find_text_position(&takeover, "agent-beta").expect("rail row");
+    assert_eq!(
+        handle_mouse_scroll_up(Position::new(rail_x, rail_y), size, &mut state),
+        ControllerEffect::RefreshSubagents
+    );
+    assert_eq!(
+        state.inspected_subagent_id().as_deref(),
+        Some("agent-alpha")
+    );
+    assert_eq!(
+        handle_mouse_scroll_down(Position::new(rail_x, rail_y), size, &mut state),
+        ControllerEffect::RefreshSubagents
+    );
+    assert_eq!(state.inspected_subagent_id().as_deref(), Some("agent-beta"));
+
+    if let Some(Overlay::SubagentInspect(view)) = state.overlay_mut() {
+        view.child_state_mut()
+            .push_timeline_item(super::TimelineItem::Assistant {
+                text: (0..30)
+                    .map(|i| format!("child-line-{i:02}"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            });
+    }
+    let tl_rect = super::subagent_view_timeline_rect(
+        &state,
+        ratatui::layout::Rect::new(0, 0, size.width, size.height),
+    );
+    let tl_pos = Position::new(tl_rect.x + 4, tl_rect.y + 2);
+    let _ = render_to_buffer(&state, size.width, size.height);
+    assert_eq!(
+        handle_mouse_scroll_up(tl_pos, size, &mut state),
+        ControllerEffect::None
+    );
+    assert_eq!(state.inspected_subagent_id().as_deref(), Some("agent-beta"));
+    let scrolled_up = match state.overlay() {
+        Some(Overlay::SubagentInspect(v)) => v.child_state().timeline_scroll_offset(),
+        _ => 0,
+    };
+    assert!(
+        scrolled_up > 0,
+        "wheel over right pane must scroll child timeline"
+    );
+    assert_eq!(
+        handle_mouse_scroll_down(tl_pos, size, &mut state),
+        ControllerEffect::None
+    );
+    let scrolled_down = match state.overlay() {
+        Some(Overlay::SubagentInspect(v)) => v.child_state().timeline_scroll_offset(),
+        _ => usize::MAX,
+    };
+    assert!(scrolled_down < scrolled_up);
 
     // Type a follow-up message directly inside the takeover composer and submit.
     for ch in "check tests too".chars() {
@@ -234,6 +292,29 @@ fn subagent_card_and_status_chip_open_fullscreen_takeover_and_switch_agents() {
         ControllerEffect::RefreshSubagents
     );
     assert!(matches!(state.overlay(), Some(Overlay::SubagentInspect(_))));
+
+    // Scrolled AGENTS rail (subagents.len() > visible, rail_offset > 0): click resolves offset row.
+    for i in 0..8 {
+        state.apply_subagent_status_views(&[status_view(
+            &format!("agent-extra-{i}"),
+            &format!("task-extra-{i}"),
+            "completed",
+            "done",
+            Value::Null,
+            Value::Null,
+        )]);
+    }
+    state.select_subagent_inspect("agent-extra-7".to_owned());
+    let short = Size::new(100, 12);
+    let scrolled_rail = render_to_buffer(&state, short.width, short.height);
+    assert_eq!(
+        click_text(&scrolled_rail, "agent-extra-6", 0, short, &mut state),
+        ControllerEffect::RefreshSubagents
+    );
+    assert_eq!(
+        state.inspected_subagent_id().as_deref(),
+        Some("agent-extra-6")
+    );
 }
 
 #[test]
@@ -529,4 +610,101 @@ fn subagent_view_clears_stale_result_and_diagnostic_across_transitions() {
 
     upsert(&mut state, super::SubagentPhase::Running, None);
     assert_eq!(pair(&state), (None, None));
+}
+
+#[test]
+fn polling_placeholder_child_running_never_clobbers_live_activity_and_task_dock_formats_summary() {
+    let mut state = test_tui_state();
+    state.update_subagent_activity(&[activity_snapshot(
+        "agent-poll",
+        "task-poll",
+        1,
+        SubagentActivityPhase::Running,
+        "tool: run_process sleep 120 && echo done",
+        100,
+    )]);
+
+    // 1Hz snapshot polling sends placeholder summaries; none may overwrite active tool activity.
+    for placeholder in [
+        "child running",
+        "child queued",
+        "child starting",
+        "child waiting",
+        "child running: worker",
+        "handling follow-up",
+        "waking persisted subagent",
+        "running",
+        "starting",
+        "waiting",
+        "working",
+    ] {
+        state.apply_subagent_status_views(&[status_view(
+            "agent-poll",
+            "task-poll",
+            "running",
+            placeholder,
+            Value::Null,
+            Value::Null,
+        )]);
+        assert_eq!(
+            state.subagent_by_id("agent-poll").unwrap().summary,
+            "tool: run_process sleep 120 && echo done",
+            "placeholder {placeholder:?} must not overwrite live activity"
+        );
+    }
+
+    // Push filler so TaskDock activates and verify formatted activity in both collapsed & expanded views.
+    state.push_timeline_item(super::TimelineItem::Assistant {
+        text: (0..35)
+            .map(|i| format!("filler-{i:02}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    });
+    let collapsed = render_to_text(&state, 110, 24);
+    assert!(
+        collapsed.contains("Running sleep 120 && echo done"),
+        "collapsed TaskDock must show formatted activity:\n{collapsed}"
+    );
+    assert!(!collapsed.contains("child running"), "{collapsed}");
+    assert!(!collapsed.contains("tool: run_process"), "{collapsed}");
+
+    state.task_dock_mut().toggle_expanded();
+    let expanded = render_to_text(&state, 110, 24);
+    assert!(
+        expanded.contains("Running sleep 120 && echo done"),
+        "expanded TaskDock must show formatted activity:\n{expanded}"
+    );
+
+    // Terminal status view updates summary cleanly once no longer active, and waking back
+    // to Running refreshes the stale terminal summary instead of retaining "child completed".
+    for (wake_status, wake_summary) in [
+        ("running", "handling follow-up"),
+        ("running", "child running"),
+    ] {
+        state.apply_subagent_status_views(&[status_view(
+            "agent-poll",
+            "task-poll",
+            "completed",
+            "child completed",
+            Value::Null,
+            Value::Null,
+        )]);
+        assert_eq!(
+            state.subagent_by_id("agent-poll").unwrap().summary,
+            "child completed"
+        );
+        state.apply_subagent_status_views(&[status_view(
+            "agent-poll",
+            "task-poll",
+            wake_status,
+            wake_summary,
+            Value::Null,
+            Value::Null,
+        )]);
+        assert_eq!(
+            state.subagent_by_id("agent-poll").unwrap().summary,
+            wake_summary,
+            "terminal->active wake must replace stale terminal summary"
+        );
+    }
 }

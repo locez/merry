@@ -460,6 +460,7 @@ pub(super) fn test_managed_subagent(
         tool_calls: 0,
         elapsed_ms: 0,
         usage: None,
+        last_output_rate: None,
         raw_output_bytes: 0,
         run_epoch: 1,
     }

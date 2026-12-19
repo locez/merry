@@ -703,11 +703,15 @@ fn ui_theme_and_transparent_bg_update_active_theme_live_and_reset() {
     assert_eq!(state.theme().bg_color(SemanticColor::Surface), None);
     assert_eq!(
         state.theme().bg_color(SemanticColor::HeaderBackground),
-        None
+        Some(Color::Rgb(0x12, 0x34, 0x56))
     );
-    assert_eq!(state.theme().bg_color(SemanticColor::SurfaceSubtle), None);
-    assert_eq!(state.theme().bg_color(SemanticColor::UserBackground), None);
-    assert_eq!(state.theme().bg_color(SemanticColor::CodeBackground), None);
+    for slot in [
+        SemanticColor::SurfaceSubtle,
+        SemanticColor::UserBackground,
+        SemanticColor::CodeBackground,
+    ] {
+        assert!(state.theme().bg_color(slot).is_some(), "{slot:?}");
+    }
     assert!(state.theme().is_transparent());
 
     // Toggling right again sets explicit Off, restoring Sakura's opaque background, modal surface, and custom header_bg.
