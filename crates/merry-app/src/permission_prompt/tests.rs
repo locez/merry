@@ -467,4 +467,39 @@ fn queue_summary_extracts_compact_labels_and_high_risk_flags() {
     // `with_queue_previews` synchronizes `queue_total` downward when the queue shrinks.
     let view = PermissionReviewView::from_request(&rm_req, 3).with_queue_previews(vec![s1]);
     assert_eq!(view.queue_total, 1);
+
+    // Windows shell wrappers (`pwsh`, `powershell.exe`, `cmd.exe`, Git `bash.exe`) unwrap
+    // to the inner command token rather than reporting the shell executable name.
+    for (argv, expected) in [
+        (
+            vec![
+                "pwsh",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "FOO=1 /usr/bin/rm -rf ../tmp-cache",
+            ],
+            "rm",
+        ),
+        (
+            vec![
+                r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                "-NoProfile",
+                "-Command",
+                "curl https://example.com",
+            ],
+            "curl",
+        ),
+        (
+            vec![r"C:\Windows\System32\cmd.exe", "/C", "cargo test"],
+            "cargo",
+        ),
+        (
+            vec![r"C:\Program Files\Git\bin\bash.exe", "-lc", "git status"],
+            "git",
+        ),
+    ] {
+        let argv: Vec<String> = argv.into_iter().map(str::to_owned).collect();
+        assert_eq!(compact_process_label(&argv), expected, "argv={argv:?}");
+    }
 }

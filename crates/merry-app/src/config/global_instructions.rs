@@ -98,6 +98,17 @@ fn load_global_instructions_file(
         )));
     }
 
+    let non_regular_err = || {
+        ConfigError::Invalid(format!(
+            "global instructions path {} must be a regular file",
+            path.display()
+        ))
+    };
+    let target_meta = fs::metadata(&canonical_target).map_err(read_err)?;
+    if !target_meta.is_file() {
+        return Err(non_regular_err());
+    }
+
     let mut open = fs::OpenOptions::new();
     open.read(true);
     #[cfg(unix)]
@@ -108,10 +119,7 @@ fn load_global_instructions_file(
     let file = open.open(&canonical_target).map_err(read_err)?;
     let meta = file.metadata().map_err(read_err)?;
     if !meta.is_file() {
-        return Err(ConfigError::Invalid(format!(
-            "global instructions path {} must be a regular file",
-            path.display()
-        )));
+        return Err(non_regular_err());
     }
 
     let max_bytes = MAX_GLOBAL_INSTRUCTIONS_BYTES as u64;

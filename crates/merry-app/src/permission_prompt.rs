@@ -876,13 +876,24 @@ fn compact_process_label(argv: &[String]) -> &str {
     let Some(base) = argv.first().and_then(|s| s.rsplit(['/', '\\']).next()) else {
         return "cmd";
     };
-    let shell = matches!(base, "sh" | "bash" | "zsh" | "dash" | "fish" | "ksh");
-    let script = shell.then(|| {
-        argv.iter()
+    let lower = base.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(lower.as_str());
+    let script = match stem {
+        "sh" | "bash" | "zsh" | "dash" | "fish" | "ksh" => argv
+            .iter()
             .position(|a| matches!(a.as_str(), "-c" | "-lc" | "-cl"))
-            .and_then(|i| argv.get(i + 1))
-    });
-    let tok = script.flatten().and_then(|s| {
+            .and_then(|i| argv.get(i + 1)),
+        "pwsh" | "powershell" => argv
+            .iter()
+            .position(|a| a.eq_ignore_ascii_case("-Command") || a.eq_ignore_ascii_case("-c"))
+            .and_then(|i| argv.get(i + 1)),
+        "cmd" => argv
+            .iter()
+            .position(|a| a.eq_ignore_ascii_case("/c") || a.eq_ignore_ascii_case("/k"))
+            .and_then(|i| argv.get(i + 1)),
+        _ => None,
+    };
+    let tok = script.and_then(|s| {
         s.split_whitespace()
             .map(|t| t.trim_matches(|c| matches!(c, '"' | '\'' | '(' | ';')))
             .find(|t| {
