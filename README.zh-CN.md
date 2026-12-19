@@ -49,7 +49,7 @@ https://github.com/user-attachments/assets/f7272d03-d4b8-4ae4-9ba7-547e3bc726f2
   <tr>
     <td width="50%" valign="top">
       <h3>极致轻量的原生内核</h3>
-      单个静态 Rust 二进制，无 JS 运行时、无后台守护进程，完整交互式 TUI 冷启动空闲内存仅 <strong>20.7 MiB RSS</strong>（<a href="#内存占用">横向对比</a>）。面向 Prompt Cache 设计的上下文编译、保留完整轮次的自动压缩与懒加载归档，以及跨进程会话锁。
+      单个静态 Rust 二进制，无 JS 运行时、无后台守护进程，完整交互式 TUI 冷启动空闲内存仅 <strong>26.8 MiB RSS</strong>（<a href="#内存占用">横向对比</a>）。面向 Prompt Cache 设计的上下文编译、保留完整轮次的自动压缩与懒加载归档，以及跨进程会话锁。
     </td>
     <td width="50%" valign="top">
       <h3>打磨细致的流式 TUI</h3>
@@ -95,15 +95,15 @@ https://github.com/user-attachments/assets/f7272d03-d4b8-4ae4-9ba7-547e3bc726f2
 
 | Agent | 版本 | 空闲 RSS | 峰值 RSS (`VmHWM`) | 相对 Merry |
 | --- | --- | ---: | ---: | ---: |
-| **Merry** | `0.2.0` | **20.7 MiB** | **20.7 MiB** | **1.0×** |
-| Pi | `1.10.0` | 113.6 MiB | 116.7 MiB | 5.5× |
-| Grok CLI | `1.0.89` | 114.1 MiB | 114.1 MiB | 5.5× |
-| Codex CLI | `0.171.0` | 125.9 MiB | 125.9 MiB | 6.1× |
-| Claude Code | `2.1.330` | 126.5 MiB | 137.2 MiB | 6.1× |
-| Antigravity CLI (`agy`) | `1.5.13` | 224.9 MiB | 224.9 MiB | 10.9× |
-| DeepSeek Harness（仅服务端） | `0.2.2-rc.5` | 416.5 MiB | 416.5 MiB | 20.1× |
-| OpenCode CLI | `2.6.4` | 503.5 MiB | 740.7 MiB | 24.3× |
-| DeepSeek Harness（服务端 + Chrome） | `0.2.2-rc.5` | 789.9 MiB* | — | 38.2× |
+| **Merry** | `0.2.0` | **26.8 MiB** | **26.8 MiB** | **1.0×** |
+| Pi | `1.10.0` | 113.6 MiB | 116.7 MiB | 4.2× |
+| Grok CLI | `1.0.89` | 114.1 MiB | 114.1 MiB | 4.3× |
+| Codex CLI | `0.171.0` | 125.9 MiB | 125.9 MiB | 4.7× |
+| Claude Code | `2.1.330` | 126.5 MiB | 137.2 MiB | 4.7× |
+| Antigravity CLI (`agy`) | `1.5.13` | 224.9 MiB | 224.9 MiB | 8.4× |
+| DeepSeek Harness（仅服务端） | `0.2.2-rc.5` | 416.5 MiB | 416.5 MiB | 15.5× |
+| OpenCode CLI | `2.6.4` | 503.5 MiB | 740.7 MiB | 18.8× |
+| DeepSeek Harness（服务端 + Chrome） | `0.2.2-rc.5` | 789.9 MiB* | — | 29.5× |
 
 <sub>测试环境为 Linux `x86_64`：在同一仓库目录、120×40 PTY 中冷启动各 Agent 且不发送任何提示词，静置 8 秒后从 `/proc` 统计整个进程树的 `VmRSS` / `VmHWM`。实际数值会随操作系统、版本、插件与活跃会话而变化。Claude Code 测得于初始工作区信任界面；Pi 使用 `--approve` 跳过首次目录信任提示以进入完整交互式 TUI；OpenCode CLI 使用 `--standalone` 启动以便将私有服务端一并计入进程树。DeepSeek Harness（`dsh web`）排除了 `npx` 包装进程；`*` 为连接中的 `dsh` 服务端（455.9 MiB `VmRSS`）加上无头 Chrome 去重后的 `PSS`（浏览器全部进程共 334.0 MiB，其中渲染进程 178.3 MiB `PSS`），避免重复计算共享内存页。</sub>
 

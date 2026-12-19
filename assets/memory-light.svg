@@ -32,69 +32,69 @@
   <!-- Highlight row for Merry -->
   <rect x="20" y="61" width="920" height="32" rx="8" fill="#FCEBF4" stroke="#E06BA8" stroke-opacity="0.5" stroke-width="1"/>
 
-  <!-- 1. Merry: 20.7 MiB -->
+  <!-- 1. Merry: 26.8 MiB -->
   <text x="34" y="81.5" fill="#2A1B27" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700">Merry</text>
   <text x="302" y="81.5" text-anchor="end" fill="#B82D75" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5">0.2.0</text>
-  <rect x="316" y="68" width="12" height="18" rx="4" fill="url(#bar-merry-l)"/>
-  <text x="338" y="81.5" fill="#0B7A5E" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" font-weight="700">20.7 MiB</text>
-  <rect x="413" y="67.5" width="92" height="19" rx="9.5" fill="#E6F7F2" stroke="#0F9D7A" stroke-opacity="0.45" stroke-width="0.9"/>
-  <text x="459" y="80.5" text-anchor="middle" fill="#0B7A5E" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700">1.0× baseline</text>
+  <rect x="316" y="68" width="15" height="18" rx="4" fill="url(#bar-merry-l)"/>
+  <text x="341" y="81.5" fill="#0B7A5E" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" font-weight="700">26.8 MiB</text>
+  <rect x="416" y="67.5" width="92" height="19" rx="9.5" fill="#E6F7F2" stroke="#0F9D7A" stroke-opacity="0.45" stroke-width="0.9"/>
+  <text x="462" y="80.5" text-anchor="middle" fill="#0B7A5E" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700">1.0× baseline</text>
 
   <!-- 2. Pi: 113.6 MiB -->
   <text x="34" y="115.5" fill="#3B2E39" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="13">Pi</text>
   <text x="302" y="115.5" text-anchor="end" fill="#8A7887" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">1.10.0</text>
   <rect x="316" y="102" width="63.6" height="18" rx="4" fill="url(#bar-other-l)"/>
   <text x="389.6" y="115.5" fill="#443742" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12">113.6 MiB</text>
-  <text x="468.6" y="115.5" fill="#816E7E" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5">5.5×</text>
+  <text x="468.6" y="115.5" fill="#816E7E" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5">4.2×</text>
 
   <!-- 3. Grok CLI: 114.1 MiB -->
   <text x="34" y="149.5" fill="#3B2E39" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="13">Grok CLI</text>
   <text x="302" y="149.5" text-anchor="end" fill="#8A7887" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">1.0.89</text>
   <rect x="316" y="136" width="64" height="18" rx="4" fill="url(#bar-other-l)"/>
   <text x="390" y="149.5" fill="#443742" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12">114.1 MiB</text>
-  <text x="469" y="149.5" fill="#816E7E" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5">5.5×</text>
+  <text x="469" y="149.5" fill="#816E7E" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5">4.3×</text>
 
   <!-- 4. Codex CLI: 125.9 MiB -->
   <text x="34" y="183.5" fill="#3B2E39" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="13">Codex CLI</text>
   <text x="302" y="183.5" text-anchor="end" fill="#8A7887" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">0.171.0</text>
   <rect x="316" y="170" width="70.5" height="18" rx="4" fill="url(#bar-other-l)"/>
   <text x="396.5" y="183.5" fill="#443742" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12">125.9 MiB</text>
-  <text x="475.5" y="183.5" fill="#816E7E" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5">6.1×</text>
+  <text x="475.5" y="183.5" fill="#816E7E" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5">4.7×</text>
 
   <!-- 5. Claude Code: 126.5 MiB -->
   <text x="34" y="217.5" fill="#3B2E39" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="13">Claude Code</text>
   <text x="302" y="217.5" text-anchor="end" fill="#8A7887" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">2.1.330</text>
   <rect x="316" y="204" width="70.8" height="18" rx="4" fill="url(#bar-other-l)"/>
   <text x="396.8" y="217.5" fill="#443742" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12">126.5 MiB</text>
-  <text x="475.8" y="217.5" fill="#816E7E" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5">6.1×</text>
+  <text x="475.8" y="217.5" fill="#816E7E" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5">4.7×</text>
 
   <!-- 6. Antigravity CLI: 224.9 MiB -->
   <text x="34" y="251.5" fill="#3B2E39" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="13">Antigravity CLI (agy)</text>
   <text x="302" y="251.5" text-anchor="end" fill="#8A7887" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">1.5.13</text>
   <rect x="316" y="238" width="126" height="18" rx="4" fill="url(#bar-other-l)"/>
   <text x="452" y="251.5" fill="#443742" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12">224.9 MiB</text>
-  <text x="531" y="251.5" fill="#816E7E" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5">10.9×</text>
+  <text x="531" y="251.5" fill="#816E7E" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5">8.4×</text>
 
   <!-- 7. DeepSeek Harness (server): 416.5 MiB -->
   <text x="34" y="285.5" fill="#3B2E39" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="13">DeepSeek Harness (server)</text>
   <text x="302" y="285.5" text-anchor="end" fill="#8A7887" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">0.2.2-rc.5</text>
   <rect x="316" y="272" width="233.2" height="18" rx="4" fill="url(#bar-other-l)"/>
   <text x="559.2" y="285.5" fill="#443742" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12">416.5 MiB</text>
-  <text x="638.2" y="285.5" fill="#816E7E" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5">20.1×</text>
+  <text x="638.2" y="285.5" fill="#816E7E" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5">15.5×</text>
 
   <!-- 8. OpenCode CLI: 503.5 MiB -->
   <text x="34" y="319.5" fill="#3B2E39" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="13">OpenCode CLI</text>
   <text x="302" y="319.5" text-anchor="end" fill="#8A7887" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">2.6.4</text>
   <rect x="316" y="306" width="282" height="18" rx="4" fill="url(#bar-other-l)"/>
   <text x="608" y="319.5" fill="#443742" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12">503.5 MiB</text>
-  <text x="687" y="319.5" fill="#816E7E" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5">24.3×</text>
+  <text x="687" y="319.5" fill="#816E7E" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5">18.8×</text>
 
   <!-- 9. DeepSeek Harness (server + Chrome): 789.9 MiB* -->
   <text x="34" y="353.5" fill="#3B2E39" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="13">DeepSeek Harness (+ Chrome)</text>
   <text x="302" y="353.5" text-anchor="end" fill="#8A7887" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">0.2.2-rc.5</text>
   <rect x="316" y="340" width="442.3" height="18" rx="4" fill="url(#bar-other-l)"/>
   <text x="768.3" y="353.5" fill="#443742" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12">789.9 MiB*</text>
-  <text x="854" y="353.5" fill="#C42B5E" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600">38.2×</text>
+  <text x="854" y="353.5" fill="#C42B5E" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600">29.5×</text>
 
   <!-- X-axis tick labels -->
   <g fill="#847382" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" text-anchor="middle">

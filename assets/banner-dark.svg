@@ -80,7 +80,7 @@
     <!-- Chip 1: Highlighted RSS -->
     <rect x="192" y="176" width="158" height="34" rx="17" fill="#341F32" stroke="#FF7AC8" stroke-opacity="0.72" stroke-width="1.2"/>
     <circle cx="211" cy="193" r="4" fill="#9BF0DC"/>
-    <text x="223" y="197.5" fill="#FFF3F9">20.7 MiB Idle RSS</text>
+    <text x="223" y="197.5" fill="#FFF3F9">26.8 MiB Idle RSS</text>
 
     <!-- Chip 2 -->
     <rect x="362" y="176" width="166" height="34" rx="17" fill="#27262E" stroke="#4F4455" stroke-width="1.1"/>

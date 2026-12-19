@@ -49,7 +49,7 @@ What started as a personal terminal agent grew into a **runtime-first Rust archi
   <tr>
     <td width="50%" valign="top">
       <h3>Featherweight Native Core</h3>
-      Single static Rust binary with no JS runtime or background daemon, idling at <strong>20.7 MiB RSS</strong> in the full interactive TUI (<a href="#memory-footprint">benchmarks</a>). Prompt-cache-first context compilation, turn-preserving auto-compaction with lazy-loaded history archives, and cross-process session locks.
+      Single static Rust binary with no JS runtime or background daemon, idling at <strong>26.8 MiB RSS</strong> in the full interactive TUI (<a href="#memory-footprint">benchmarks</a>). Prompt-cache-first context compilation, turn-preserving auto-compaction with lazy-loaded history archives, and cross-process session locks.
     </td>
     <td width="50%" valign="top">
       <h3>Craft-Grade Streaming TUI</h3>
@@ -95,15 +95,15 @@ What started as a personal terminal agent grew into a **runtime-first Rust archi
 
 | Agent | Version | Idle RSS | Peak RSS (`VmHWM`) | vs. Merry |
 | --- | --- | ---: | ---: | ---: |
-| **Merry** | `0.2.0` | **20.7 MiB** | **20.7 MiB** | **1.0×** |
-| Pi | `1.10.0` | 113.6 MiB | 116.7 MiB | 5.5× |
-| Grok CLI | `1.0.89` | 114.1 MiB | 114.1 MiB | 5.5× |
-| Codex CLI | `0.171.0` | 125.9 MiB | 125.9 MiB | 6.1× |
-| Claude Code | `2.1.330` | 126.5 MiB | 137.2 MiB | 6.1× |
-| Antigravity CLI (`agy`) | `1.5.13` | 224.9 MiB | 224.9 MiB | 10.9× |
-| DeepSeek Harness (server only) | `0.2.2-rc.5` | 416.5 MiB | 416.5 MiB | 20.1× |
-| OpenCode CLI | `2.6.4` | 503.5 MiB | 740.7 MiB | 24.3× |
-| DeepSeek Harness (server + Chrome) | `0.2.2-rc.5` | 789.9 MiB* | — | 38.2× |
+| **Merry** | `0.2.0` | **26.8 MiB** | **26.8 MiB** | **1.0×** |
+| Pi | `1.10.0` | 113.6 MiB | 116.7 MiB | 4.2× |
+| Grok CLI | `1.0.89` | 114.1 MiB | 114.1 MiB | 4.3× |
+| Codex CLI | `0.171.0` | 125.9 MiB | 125.9 MiB | 4.7× |
+| Claude Code | `2.1.330` | 126.5 MiB | 137.2 MiB | 4.7× |
+| Antigravity CLI (`agy`) | `1.5.13` | 224.9 MiB | 224.9 MiB | 8.4× |
+| DeepSeek Harness (server only) | `0.2.2-rc.5` | 416.5 MiB | 416.5 MiB | 15.5× |
+| OpenCode CLI | `2.6.4` | 503.5 MiB | 740.7 MiB | 18.8× |
+| DeepSeek Harness (server + Chrome) | `0.2.2-rc.5` | 789.9 MiB* | — | 29.5× |
 
 <sub>Measured on Linux `x86_64` by cold-starting each agent in a 120×40 PTY inside the same repository directory with zero prompts sent, reading total process-tree `VmRSS` / `VmHWM` from `/proc` after settling (8s). Numbers vary with OS, version, plugins, and active sessions. Claude Code was measured at its initial workspace trust screen; Pi was launched with `--approve` to enter the full interactive TUI past its initial folder-trust prompt; OpenCode CLI was launched with `--standalone` so its private server is included in the process tree. DeepSeek Harness (`dsh web`) excludes the `npx` wrapper; `*` adds headless Chrome's deduplicated `PSS` (334.0 MiB across all browser processes; renderer processes alone: 178.3 MiB `PSS`) to the connected `dsh` server (455.9 MiB `VmRSS`) to avoid double-counting shared browser pages.</sub>
 
