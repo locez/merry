@@ -334,7 +334,9 @@ impl ChildWorkspaceScope {
             (Some(parent_dir), Some(req)) if req == parent_dir || req.starts_with(parent_dir) => {
                 Some(req.to_path_buf())
             }
-            (Some(parent_dir), Some(req)) => Some(parent_dir.join(req)),
+            (Some(parent_dir), Some(req)) => Some(crate::workspace_scope::join_workspace_scope(
+                parent_dir, req,
+            )),
         }
     }
 
