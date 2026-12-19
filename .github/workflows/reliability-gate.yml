@@ -128,7 +128,7 @@ jobs:
           shared-key: "reliability-gate-windows"
 
       - name: Run Windows cross-platform unit tests
-        run: cargo test --locked --workspace --exclude merry-py --features merry-cli/web --lib --bins
+        run: cargo test --locked --no-fail-fast --workspace --exclude merry-py --features merry-cli/web --lib --bins
 
       - name: Run Windows lint gate
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
