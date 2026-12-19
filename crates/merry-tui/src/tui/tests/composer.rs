@@ -535,10 +535,10 @@ fn renderer_shows_completion_candidates_above_input() {
 
     let text = render_to_text(&state, 80, 12);
 
-    assert!(text.contains("> Cargo.toml"));
-    assert!(!text.contains("> @ Cargo.toml"));
+    assert!(text.contains("❯ Cargo.toml"));
+    assert!(!text.contains("❯ @ Cargo.toml"));
     assert!(
-        text.find("> Cargo.toml").unwrap() < text.find(crate::tui::glyphs::BRAND_RIBBON).unwrap()
+        text.find("❯ Cargo.toml").unwrap() < text.find(crate::tui::glyphs::BRAND_RIBBON).unwrap()
     );
 }
 
@@ -562,7 +562,7 @@ fn renderer_shows_skill_completion_descriptions() {
 
     let text = render_to_text(&state, 100, 12);
 
-    assert!(text.contains("> brainstorming"));
+    assert!(text.contains("❯ brainstorming"));
     assert!(text.contains("Use for collaborative"));
 }
 
