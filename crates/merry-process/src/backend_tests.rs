@@ -245,8 +245,13 @@ async fn default_working_dir_anchors_cwd_without_narrowing_workspace_root_and_re
         .new_session_with(ProcessSessionRequest::new().with_default_working_dir("crates/foo"))
         .expect("valid default_working_dir session");
 
+    #[cfg(windows)]
+    let pwd_argv = vec!["cmd.exe".to_owned(), "/C".to_owned(), "cd".to_owned()];
+    #[cfg(not(windows))]
+    let pwd_argv = vec!["sh".to_owned(), "-c".to_owned(), "pwd".to_owned()];
+
     let intent = merry_runtime::ProcessActionIntent::new(
-        vec!["sh".to_owned(), "-c".to_owned(), "pwd".to_owned()],
+        pwd_argv,
         None,
         merry_runtime::ProcessEnvPolicy::empty(),
         None,
