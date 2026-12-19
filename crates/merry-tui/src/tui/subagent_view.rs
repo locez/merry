@@ -134,6 +134,14 @@ pub(crate) struct SubagentEntry {
     pub(crate) agent_id: String,
     pub(crate) task_id: String,
     pub(crate) display_name: Option<String>,
+    pub(crate) role: Option<String>,
+    pub(crate) model: Option<String>,
+    pub(crate) reasoning_effort: Option<String>,
+    pub(crate) context_window_tokens: Option<u64>,
+    pub(crate) turns_used: u32,
+    pub(crate) tool_calls: u32,
+    pub(crate) elapsed_ms: u64,
+    pub(crate) usage: Option<merry::events::ModelUsage>,
     pub(crate) run_epoch: u64,
     pub(crate) phase: SubagentPhase,
     pub(crate) closed: bool,
@@ -156,6 +164,14 @@ impl SubagentEntry {
             agent_id,
             task_id,
             display_name: None,
+            role: None,
+            model: None,
+            reasoning_effort: None,
+            context_window_tokens: None,
+            turns_used: 0,
+            tool_calls: 0,
+            elapsed_ms: 0,
+            usage: None,
             run_epoch: 0,
             phase,
             closed: false,
@@ -234,11 +250,29 @@ impl SubagentEntry {
 
     pub(crate) fn apply_status_view(&mut self, view: &SubagentStatusView) {
         self.set_display_name(view.display_name.clone());
+        let set_trimmed = |slot: &mut Option<String>, src: Option<&str>| {
+            if let Some(v) = src.map(str::trim).filter(|s| !s.is_empty()) {
+                *slot = Some(v.to_owned());
+            }
+        };
+        set_trimmed(&mut self.role, view.role.as_deref());
+        set_trimmed(&mut self.model, view.model.as_deref());
+        if let Some(effort) = view.reasoning_effort.as_ref() {
+            self.reasoning_effort = Some(effort.as_str().to_owned());
+        }
+        self.context_window_tokens = view.context_window_tokens.or(self.context_window_tokens);
+        self.turns_used = view.turns_used;
+        self.tool_calls = view.tool_calls;
+        self.elapsed_ms = view.elapsed_ms;
+        self.usage = view.usage.or(self.usage);
         self.phase = view.status.clone().into();
         if self.phase.is_active() {
             self.closed = false;
         }
-        if !view.summary.trim().is_empty() {
+        let keep_rich_live_summary = self.phase.is_active()
+            && !self.summary.trim().is_empty()
+            && matches!(view.summary.trim(), "" | "running" | "queued" | "working");
+        if !view.summary.trim().is_empty() && !keep_rich_live_summary {
             self.summary = view.summary.clone();
             self.record_log(self.phase, view.summary.clone());
         }
@@ -291,7 +325,6 @@ pub(crate) enum SubagentTakeoverAction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SubagentTakeoverPointer {
     Back,
-    Close,
     Previous,
     Next,
     Refresh,

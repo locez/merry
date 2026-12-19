@@ -117,12 +117,14 @@ pub(crate) fn comment_mark_at(
     }
     let timeline = timeline_layout(state, content);
     let scroll = timeline_scroll_start(state, &timeline, content);
+    let has_task_dock =
+        super::task_dock::should_show_task_dock(state, &timeline, scroll, content.height);
     let split = timeline_scroll_split(
-        state,
         &timeline,
         content.height,
         scroll,
         state.effective_viewport_profile(content),
+        has_task_dock,
     );
     let (header, body) = split_timeline_content(content, split.header_rows);
     let (visual_row, column, in_sticky_header) = document_cell(&split, header, body, position)?;

@@ -131,6 +131,19 @@ pub struct LiveAgentEnv {
     pub settings_epoch: u64,
 }
 
+impl LiveAgentEnv {
+    /// Resolves the parent primary model's effective context window in tokens.
+    pub(crate) fn effective_primary_context_window(&self) -> Option<u64> {
+        crate::resolve_effective_context_window_with_hint(
+            self.primary_context_window.map(NonZeroU64::get),
+            self.primary_provider.capabilities().max_input_tokens(),
+            self.primary_catalog_context_window,
+            self.primary_model.as_str(),
+        )
+        .ok()
+    }
+}
+
 /// Runtime-owned input passed to [`ChildAgentFactory`] when starting one child.
 #[derive(Clone)]
 pub struct ChildAgentInput {
@@ -180,6 +193,10 @@ pub struct BuiltChildAgent {
     pub max_total_tokens: Option<u64>,
     /// Optional resolved effective role label reported in status views.
     pub resolved_role: Option<String>,
+    /// Optional resolved model name used by this child for read-only display telemetry.
+    pub resolved_model: Option<ModelName>,
+    /// Optional resolved effective context window in tokens for read-only display telemetry.
+    pub context_window_tokens: Option<u64>,
     /// Whether this child inherited the parent's primary model (as opposed to
     /// hitting a `[subagents.default]` or role-level model override).
     pub inherits_parent_primary_model: bool,
@@ -199,6 +216,8 @@ impl BuiltChildAgent {
             timeout_secs: None,
             max_total_tokens: None,
             resolved_role: None,
+            resolved_model: None,
+            context_window_tokens: None,
             inherits_parent_primary_model: true,
             pinned_reasoning_effort: None,
         }

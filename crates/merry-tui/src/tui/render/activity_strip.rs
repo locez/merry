@@ -82,8 +82,13 @@ pub(crate) fn split_activity_docks(
     state: &TuiState,
     available: Rect,
     profile: ViewportProfile,
+    show_task_dock: bool,
 ) -> ActivityDockLayout {
-    let task_total = state.task_dock().counts(state.subagents()).total;
+    let task_total = if show_task_dock {
+        state.task_dock().counts(state.subagents()).total
+    } else {
+        0
+    };
     let (has_tasks, has_todos) = (task_total > 0, !state.todo_dock().is_empty());
     let cramped = matches!(profile.height, HeightClass::Cramped);
     let merged = profile.uses_compact_activity_strip() && has_tasks && has_todos;
@@ -118,7 +123,7 @@ pub(crate) fn split_activity_docks(
             body,
         };
     }
-    let (task_rect, after_task) = split_dock_region(state, available);
+    let (task_rect, after_task) = split_dock_region(state, available, show_task_dock);
     let (todo_rect, body) = split_todo_dock_region(state, after_task);
     ActivityDockLayout {
         merged: false,

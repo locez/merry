@@ -328,6 +328,7 @@ impl SubagentManager {
                     synced_epoch,
                 ) => {
                     let mut synced_epoch_update = None;
+                    let mut synced_model_update = None;
                     if let Some(live_env) = self.live_env().await
                         && live_env.settings_epoch != synced_epoch
                         && sync_hot_child_live_settings(
@@ -339,11 +340,18 @@ impl SubagentManager {
                         .await
                     {
                         synced_epoch_update = Some(live_env.settings_epoch);
+                        if inherits_primary {
+                            synced_model_update = Some((
+                                live_env.primary_model.clone(),
+                                live_env.effective_primary_context_window(),
+                            ));
+                        }
                     }
                     let spawned = self
                         .commit_and_spawn_child(ChildSpawnPayload::HotResume {
                             launch,
                             synced_epoch_update,
+                            synced_model_update,
                         })
                         .await;
                     return Ok(self.wake_outcome(

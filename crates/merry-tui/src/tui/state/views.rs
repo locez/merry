@@ -298,4 +298,107 @@ pub(crate) enum TimelineItem {
         agent_id: String,
         task_id: String,
     },
+    /// Semantic batch of parallel tool calls (or contiguous historical read-only exploration).
+    ToolBatch(ToolBatchView),
+    /// Cohesive Main Crew Card absorbing `spawn_subagents` and spawned children.
+    SubagentCrew(SubagentCrewView),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToolBatchChildKind {
+    Read,
+    Search,
+    ReadOnlyMcp,
+    Patch,
+    Run,
+    Other,
+}
+
+impl ToolBatchChildKind {
+    pub(crate) fn is_read_only_exploration(self) -> bool {
+        matches!(self, Self::Read | Self::Search | Self::ReadOnlyMcp)
+    }
+    pub(crate) fn is_mutation_or_exec(self) -> bool {
+        matches!(self, Self::Patch | Self::Run)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToolBatchChildStatus {
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+    Interrupted,
+}
+
+impl ToolBatchChildStatus {
+    pub(crate) fn is_finished(self) -> bool {
+        !matches!(self, Self::Running)
+    }
+    pub(crate) fn is_problem(self) -> bool {
+        matches!(self, Self::Failed | Self::Cancelled | Self::Interrupted)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ToolBatchChild {
+    pub(crate) kind: ToolBatchChildKind,
+    pub(crate) target: String,
+    pub(crate) status: ToolBatchChildStatus,
+    pub(crate) item: TimelineItem,
+    pub(crate) diagnostic_summary: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ToolBatchView {
+    pub(crate) children: Vec<ToolBatchChild>,
+    pub(crate) started_at: Option<Instant>,
+    pub(crate) elapsed: Option<Duration>,
+    pub(crate) collapsed: bool,
+    pub(crate) auto_collapse_disabled: bool,
+}
+
+impl ToolBatchView {
+    pub(crate) fn has_running(&self) -> bool {
+        self.children.iter().any(|c| !c.status.is_finished())
+    }
+    pub(crate) fn has_problem(&self) -> bool {
+        self.children.iter().any(|c| c.status.is_problem())
+    }
+    pub(crate) fn is_pure_exploration(&self) -> bool {
+        !self.children.is_empty()
+            && self
+                .children
+                .iter()
+                .all(|c| c.kind.is_read_only_exploration())
+    }
+    pub(crate) fn has_mutation_or_exec(&self) -> bool {
+        self.children.iter().any(|c| c.kind.is_mutation_or_exec())
+    }
+    pub(crate) fn apply_semantic_fold_on_completion(&mut self) {
+        if self.has_running() {
+            return;
+        }
+        if self.elapsed.is_none() {
+            self.elapsed = self.started_at.map(|s| s.elapsed());
+        }
+        if self.auto_collapse_disabled || self.has_problem() {
+            self.collapsed = false;
+            return;
+        }
+        let has_explore = self
+            .children
+            .iter()
+            .any(|c| c.kind.is_read_only_exploration());
+        self.collapsed = self.is_pure_exploration() || (self.has_mutation_or_exec() && has_explore);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SubagentCrewView {
+    pub(crate) agent_ids: Vec<String>,
+    pub(crate) pending_labels: Vec<String>,
+    pub(crate) notice: Option<String>,
+    pub(crate) collapsed: bool,
 }

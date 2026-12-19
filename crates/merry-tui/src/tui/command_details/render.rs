@@ -12,7 +12,7 @@ use crate::tui::{
         master_detail::{SELECTION_ACCENT, SELECTION_INACTIVE, render_back_bar},
         modal_surface_style, render_divider, render_modal_frame, render_vertical_divider,
     },
-    state::{CommandFailure, CommandView, TimelineItem, TuiState},
+    state::{CommandFailure, CommandView, TuiState},
     text_wrap::semantic_style,
     theme::SemanticColor,
 };
@@ -308,10 +308,10 @@ fn render_history_rail(frame: &mut Frame<'_>, state: &TuiState, place: HistoryPl
         });
         let row_width = usize::from(rail.width);
 
-        for (offset, timeline_index) in indices.iter().skip(scroll).take(visible_rows).enumerate() {
+        for (offset, location) in indices.iter().skip(scroll).take(visible_rows).enumerate() {
             let pos = scroll + offset;
             let selected = place.rail_index() == Some(pos);
-            let Some(TimelineItem::Command { view }) = state.timeline().get(*timeline_index) else {
+            let Some(view) = state.command_view_at(*location) else {
                 continue;
             };
             lines.push(history_row_line(state, pos + 1, view, selected, row_width));

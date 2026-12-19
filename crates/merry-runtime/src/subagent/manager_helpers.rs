@@ -151,6 +151,8 @@ impl ManagedSubagent {
             agent: None,
             run_state: ChildRunState::PendingStart,
             generation_config: None,
+            resolved_model: None,
+            context_window_tokens: None,
             inherits_parent_primary_model: true,
             pinned_reasoning_effort: None,
             synced_parent_settings_epoch: 0,
@@ -196,11 +198,21 @@ impl ManagedSubagent {
             self.current_elapsed_ms()
         };
 
+        let reasoning_effort = self
+            .generation_config
+            .as_ref()
+            .and_then(|cfg| cfg.reasoning_effort().cloned())
+            .or_else(|| self.pinned_reasoning_effort.clone())
+            .or_else(|| self.task.reasoning_effort().cloned());
+
         SubagentStatusView {
             agent_id: self.agent_id.clone(),
             task_id: self.task_id.clone(),
             display_name: self.task.display_name().map(str::to_owned),
             role: self.task.role().map(str::to_owned),
+            model: self.resolved_model.as_ref().map(|m| m.as_str().to_owned()),
+            reasoning_effort,
+            context_window_tokens: self.context_window_tokens,
             status: self.status.clone(),
             summary,
             result: self.result.clone(),

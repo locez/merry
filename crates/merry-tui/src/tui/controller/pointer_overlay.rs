@@ -204,13 +204,6 @@ pub(super) fn overlay_pointer_effect(
                     state.close_overlay();
                     ControllerEffect::None
                 }
-                SubagentTakeoverPointer::Close => {
-                    if let Some(agent_id) = state.inspected_subagent_id() {
-                        state.close_subagent_from_dock(&agent_id);
-                    }
-                    state.close_overlay();
-                    ControllerEffect::None
-                }
                 SubagentTakeoverPointer::Previous => {
                     state.step_subagent_inspect(-1);
                     ControllerEffect::RefreshSubagents

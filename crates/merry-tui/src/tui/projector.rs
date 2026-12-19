@@ -1,33 +1,40 @@
 use crate::tui::{
-    process_output::process_exit_code,
     projector::{
-        mcp_output::{McpSearchDisplay, completed_mcp_view, parse_mcp_search_display},
-        patch_output::parse_apply_patch_view,
-        tool_output::{
-            compact_tool_output, completed_plan_or_todo_view, completed_process_view,
-            completed_read_item, completed_tool_title, expanded_tool_title, failed_tool_body,
-            permission_output_bodies, started_tool_title_and_detail, tool_output_text,
+        mcp_output::McpSearchDisplay,
+        subagent_crew::{
+            SubagentOrchestrationCall, attach_agent_to_crew, finish_spawn_subagents,
+            finish_wait_subagents, start_spawn_subagents,
         },
+        tool_batch::{
+            ReplayExploreAnchor, ToolLocation, build_finished_tool_item, build_started_tool,
+            finalize_batch_child, finish_pending_batch_child, is_subagent_orchestration_tool,
+            push_tool_batch, try_merge_replay_explore,
+        },
+        tool_output::{completed_tool_title, failed_tool_body, tool_output_text},
     },
-    state::{CommandView, TimelineItem, TuiState},
+    state::{TimelineItem, ToolBatchChildKind, ToolBatchChildStatus, TuiState},
 };
 use merry::events::SessionTranscriptItem;
 use merry::events::{
-    PlanDocumentStatus, PlanModeState, PlanReviewDecision, RuntimeEvent,
+    PendingToolCall, PlanDocumentStatus, PlanModeState, PlanReviewDecision, RuntimeEvent,
     TOOL_CANCELLED_BY_USER_CODE, ToolCallId, ToolCallResultStatus, ToolName,
 };
-use merry::tools::{APPLY_PATCH_TOOL, READ_FILE_TOOL};
-use serde_json::Value;
 use std::collections::HashMap;
 use tokio::time::Instant;
 
 mod mcp_output;
 mod patch_output;
+mod subagent_crew;
+mod tool_batch;
 mod tool_output;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct TuiProjector {
     started_tools: HashMap<ToolCallId, StartedToolView>,
+    subagent_calls: HashMap<ToolCallId, SubagentOrchestrationCall>,
+    active_crew_index: Option<usize>,
+    replay_explore_run: Option<ReplayExploreAnchor>,
+    in_transcript_replay: bool,
     streaming_assistant_index: Option<usize>,
     compaction_timeline_index: Option<usize>,
 }
@@ -35,7 +42,9 @@ pub(crate) struct TuiProjector {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StartedToolView {
     name: ToolName,
-    timeline_index: usize,
+    location: ToolLocation,
+    kind: ToolBatchChildKind,
+    target: String,
     title: String,
     detail: String,
     patch_argument: Option<String>,
@@ -46,20 +55,46 @@ struct StartedToolView {
 }
 
 impl TuiProjector {
+    fn adjust_timeline_indices(&mut self, mut map: impl FnMut(&mut usize)) {
+        for tool in self.started_tools.values_mut() {
+            map(tool.location.index_mut());
+        }
+        for index in self
+            .subagent_calls
+            .values_mut()
+            .filter_map(SubagentOrchestrationCall::index_mut)
+        {
+            map(index);
+        }
+        for index in [
+            &mut self.active_crew_index,
+            &mut self.streaming_assistant_index,
+            &mut self.compaction_timeline_index,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            map(index);
+        }
+    }
+
     /// Shifts live timeline indices when older archived segments are prepended.
     pub(crate) fn shift_timeline_indices(&mut self, shift: usize) {
         if shift == 0 {
             return;
         }
-        for tool in self.started_tools.values_mut() {
-            tool.timeline_index = tool.timeline_index.saturating_add(shift);
+        self.adjust_timeline_indices(|idx| *idx = idx.saturating_add(shift));
+        if let Some(anchor) = &mut self.replay_explore_run {
+            anchor.timeline_index = anchor.timeline_index.saturating_add(shift);
         }
-        if let Some(index) = &mut self.streaming_assistant_index {
-            *index = index.saturating_add(shift);
-        }
-        if let Some(index) = &mut self.compaction_timeline_index {
-            *index = index.saturating_add(shift);
-        }
+    }
+
+    fn adjust_indices_after_remove(&mut self, removed: usize) {
+        self.adjust_timeline_indices(|idx| {
+            if *idx > removed {
+                *idx -= 1;
+            }
+        });
     }
 
     /// Projects archived transcript items into standalone `TimelineItem`s using
@@ -89,20 +124,24 @@ impl TuiProjector {
     ) {
         match item {
             SessionTranscriptItem::UserMessage { text, .. } => {
+                self.replay_explore_run = None;
                 state.confirm_or_push_user_input(
                     crate::tui::handoff_launch::display_user_message_text(text),
                 );
             }
             SessionTranscriptItem::AssistantText { text } => {
+                self.replay_explore_run = None;
                 self.streaming_assistant_index = None;
                 state.push_timeline_item(TimelineItem::Assistant { text });
             }
             SessionTranscriptItem::AssistantReasoning { text } => {
+                self.replay_explore_run = None;
                 state.append_reasoning_delta(&text);
                 state.finish_reasoning();
             }
             SessionTranscriptItem::ToolCall { call } => {
                 let call_id = call.id().clone();
+                self.in_transcript_replay = true;
                 self.apply(
                     RuntimeEvent::ToolCallStarted {
                         call,
@@ -110,11 +149,13 @@ impl TuiProjector {
                     },
                     state,
                 );
+                self.in_transcript_replay = false;
                 if let Some(tool) = self.started_tools.get_mut(&call_id) {
                     tool.started_at = None;
                 }
             }
             SessionTranscriptItem::ToolResult { result, output, .. } => {
+                self.in_transcript_replay = true;
                 self.apply(
                     RuntimeEvent::ToolCallFinished {
                         result,
@@ -123,6 +164,7 @@ impl TuiProjector {
                     },
                     state,
                 );
+                self.in_transcript_replay = false;
             }
         }
     }
@@ -244,152 +286,176 @@ impl TuiProjector {
             RuntimeEvent::ToolCallStarted { call, .. } => {
                 state.clear_model_retry();
                 state.finish_reasoning();
-                self.start_tool(call, state);
+                if is_subagent_orchestration_tool(call.name().as_str()) {
+                    self.replay_explore_run = None;
+                    self.start_subagent_orchestration_call(call, state);
+                } else {
+                    self.start_tool(call, state);
+                }
             }
             RuntimeEvent::ToolCallBatchStarted { batch, .. } => {
                 state.clear_model_retry();
                 state.finish_reasoning();
-                for call in batch.calls() {
-                    self.start_tool(call.clone(), state);
+                self.replay_explore_run = None;
+                let (sub_calls, mut reg_calls): (Vec<_>, Vec<_>) = batch
+                    .calls()
+                    .iter()
+                    .cloned()
+                    .partition(|call| is_subagent_orchestration_tool(call.name().as_str()));
+                for call in sub_calls {
+                    self.start_subagent_orchestration_call(call, state);
+                }
+                match reg_calls.len() {
+                    0 => {}
+                    1 => self.start_tool(reg_calls.remove(0), state),
+                    _ => {
+                        self.discard_blank_streaming_assistant(state);
+                        push_tool_batch(reg_calls, &mut self.started_tools, state);
+                    }
                 }
             }
             RuntimeEvent::ToolCallOutputDelta { call_id, delta, .. } if !delta.is_empty() => {
                 if let Some(tool) = self.started_tools.get(&call_id)
                     && tool.name.as_str() == "run_process"
                 {
-                    state.append_running_command_output(tool.timeline_index, &delta);
+                    let (idx, child) = match tool.location {
+                        ToolLocation::Standalone(idx) => (idx, None),
+                        ToolLocation::BatchChild {
+                            batch_timeline_index,
+                            child_index,
+                        } => (batch_timeline_index, Some(child_index)),
+                    };
+                    state.append_running_command_output(idx, child, &delta);
                 }
             }
             RuntimeEvent::ToolCallFinished { result, output, .. } => {
                 let text = tool_output_text(output);
-                let tool = self.started_tools.remove(result.call_id());
                 let cancelled_by_user = result
                     .diagnostic()
                     .is_some_and(|diagnostic| diagnostic.code() == TOOL_CANCELLED_BY_USER_CODE);
                 let failed = result.status() == ToolCallResultStatus::Failed;
-                let process_exit_code = tool
-                    .as_ref()
-                    .filter(|tool| tool.name.as_str() == "run_process")
-                    .and_then(|_| process_exit_code(&text));
-                if let Some(tool) = tool.as_ref()
-                    && tool.name.as_str() == "run_process"
-                {
-                    state.replace_timeline_item(
-                        tool.timeline_index,
-                        completed_process_view(tool, &text, process_exit_code, &result),
-                    );
-                } else if cancelled_by_user {
-                    let item = TimelineItem::Muted {
-                        title: tool.as_ref().map_or_else(
-                            || "Tool -> cancelled".to_owned(),
-                            |tool| completed_tool_title(tool, "cancelled"),
+
+                if let Some(subagent_call) = self.subagent_calls.remove(result.call_id()) {
+                    self.replay_explore_run = None;
+                    let diag_body = failed.then(|| failed_tool_body(result.diagnostic(), &text));
+                    match subagent_call {
+                        SubagentOrchestrationCall::Spawn {
+                            crew_timeline_index,
+                        } => finish_spawn_subagents(
+                            state,
+                            crew_timeline_index,
+                            &text,
+                            failed,
+                            cancelled_by_user,
+                            diag_body,
                         ),
-                        detail: "cancelled by user".to_owned(),
-                    };
-                    if let Some(tool) = tool.as_ref() {
-                        state.replace_timeline_item(tool.timeline_index, item);
-                    } else {
-                        state.push_timeline_item(item);
-                    }
-                } else if failed {
-                    let body = failed_tool_body(result.diagnostic(), &text);
-                    let item = TimelineItem::Diagnostic {
-                        title: tool.as_ref().map_or_else(
-                            || "tool failed".to_owned(),
-                            |tool| completed_tool_title(tool, "failed"),
+                        SubagentOrchestrationCall::Wait {
+                            crew_timeline_index,
+                        } => finish_wait_subagents(
+                            state,
+                            crew_timeline_index,
+                            &text,
+                            failed,
+                            cancelled_by_user,
+                            diag_body,
                         ),
-                        body,
-                    };
-                    if let Some(tool) = tool.as_ref() {
-                        state.replace_timeline_item(tool.timeline_index, item);
-                    } else {
-                        state.push_timeline_item(item);
                     }
-                } else if tool
-                    .as_ref()
-                    .is_some_and(|tool| tool.name.as_str() == APPLY_PATCH_TOOL)
-                {
-                    let patch_item = parse_apply_patch_view(
-                        &text,
-                        tool.as_ref()
-                            .and_then(|tool| tool.patch_argument.as_deref()),
-                    )
-                    .unwrap_or_else(|| TimelineItem::Expanded {
-                        title: "patch".to_owned(),
-                        body: compact_tool_output(&text),
-                        expanded: false,
-                    });
-                    if let Some(tool) = tool.as_ref() {
-                        state.replace_timeline_item(tool.timeline_index, patch_item);
-                    } else {
-                        state.push_timeline_item(patch_item);
+                    return;
+                }
+
+                let tool = self.started_tools.remove(result.call_id());
+                let (item, child_status, diagnostic_summary) = build_finished_tool_item(
+                    tool.as_ref(),
+                    &result,
+                    &text,
+                    failed,
+                    cancelled_by_user,
+                );
+
+                match tool {
+                    Some(tool) => match tool.location {
+                        ToolLocation::BatchChild {
+                            batch_timeline_index,
+                            child_index,
+                        } => finalize_batch_child(
+                            state,
+                            batch_timeline_index,
+                            child_index,
+                            item,
+                            child_status,
+                            diagnostic_summary,
+                        ),
+                        ToolLocation::Standalone(timeline_index) => {
+                            state.replace_timeline_item(timeline_index, item);
+                            if self.in_transcript_replay {
+                                if child_status == ToolBatchChildStatus::Succeeded
+                                    && tool.kind.is_read_only_exploration()
+                                {
+                                    if let Some(removed) = try_merge_replay_explore(
+                                        &mut self.replay_explore_run,
+                                        state,
+                                        tool.kind,
+                                        tool.target,
+                                        timeline_index,
+                                    ) {
+                                        self.adjust_indices_after_remove(removed);
+                                    }
+                                } else {
+                                    // Flush immediately on any failure/denial/cancel or non-read tool.
+                                    self.replay_explore_run = None;
+                                }
+                            }
+                        }
+                    },
+                    None => {
+                        if self.in_transcript_replay {
+                            self.replay_explore_run = None;
+                        }
+                        if cancelled_by_user
+                            || failed
+                            || !matches!(item, TimelineItem::Muted { .. })
+                        {
+                            state.push_timeline_item(item);
+                        }
                     }
-                } else if let Some(tool) = tool.as_ref()
-                    && tool.name.as_str() == READ_FILE_TOOL
-                {
-                    state.replace_timeline_item(
-                        tool.timeline_index,
-                        completed_read_item(tool, &text),
-                    );
-                } else if let Some(tool) = tool.as_ref()
-                    && tool.name.as_str() == "request_permissions"
-                    && let Some(preview) = permission_output_bodies(&text)
-                {
-                    state.replace_timeline_item(
-                        tool.timeline_index,
-                        TimelineItem::Expanded {
-                            title: expanded_tool_title(tool),
-                            body: preview,
-                            expanded: false,
-                        },
-                    );
-                } else if let Some(tool) = tool.as_ref()
-                    && let Some(item) = completed_plan_or_todo_view(tool, &text)
-                {
-                    state.replace_timeline_item(tool.timeline_index, item);
-                } else if let Some(tool) = tool.as_ref()
-                    && let Some(item) = completed_mcp_view(tool, &text)
-                {
-                    state.replace_timeline_item(tool.timeline_index, item);
-                } else if let Some(tool) = tool.as_ref() {
-                    state.replace_timeline_item(
-                        tool.timeline_index,
-                        TimelineItem::Expanded {
-                            title: expanded_tool_title(tool),
-                            body: compact_tool_output(&text),
-                            expanded: false,
-                        },
-                    );
                 }
             }
             RuntimeEvent::SubagentSpawned {
                 agent_id,
                 task_id,
                 display_name,
+                role,
                 ..
             } => {
-                state.upsert_subagent(crate::tui::state::SubagentUpdate {
-                    agent_id: agent_id.as_str().to_owned(),
-                    task_id: task_id.as_str().to_owned(),
-                    display_name,
-                    phase: crate::tui::subagent_view::SubagentPhase::Starting,
-                    summary: "spawned".to_owned(),
-                    changed_paths: None,
-                    diagnostic: None,
+                let crew = self.active_crew_index.filter(|&idx| {
+                    matches!(
+                        state.timeline().get(idx),
+                        Some(TimelineItem::SubagentCrew(_))
+                    )
                 });
+                if let Some(crew_index) = crew {
+                    attach_agent_to_crew(state, crew_index, agent_id.as_str());
+                }
+                let mut u = crate::tui::state::SubagentUpdate::new(
+                    agent_id.as_str(),
+                    task_id.as_str(),
+                    crate::tui::subagent_view::SubagentPhase::Starting,
+                    "spawned",
+                );
+                u.display_name = display_name;
+                u.role = role;
+                u.crew_timeline_index = crew;
+                state.upsert_subagent(u);
             }
             RuntimeEvent::SubagentStarted {
                 agent_id, task_id, ..
             } => {
-                state.upsert_subagent(crate::tui::state::SubagentUpdate {
-                    agent_id: agent_id.as_str().to_owned(),
-                    task_id: task_id.as_str().to_owned(),
-                    display_name: None,
-                    phase: crate::tui::subagent_view::SubagentPhase::Running,
-                    summary: "running".to_owned(),
-                    changed_paths: None,
-                    diagnostic: None,
-                });
+                state.upsert_subagent(crate::tui::state::SubagentUpdate::new(
+                    agent_id.as_str(),
+                    task_id.as_str(),
+                    crate::tui::subagent_view::SubagentPhase::Running,
+                    "running",
+                ));
             }
             RuntimeEvent::SubagentStatusChanged {
                 agent_id,
@@ -398,15 +464,12 @@ impl TuiProjector {
                 ..
             } => {
                 let phase: crate::tui::subagent_view::SubagentPhase = status.into();
-                state.upsert_subagent(crate::tui::state::SubagentUpdate {
-                    agent_id: agent_id.as_str().to_owned(),
-                    task_id: task_id.as_str().to_owned(),
-                    display_name: None,
+                state.upsert_subagent(crate::tui::state::SubagentUpdate::new(
+                    agent_id.as_str(),
+                    task_id.as_str(),
                     phase,
-                    summary: phase.label().to_ascii_lowercase(),
-                    changed_paths: None,
-                    diagnostic: None,
-                });
+                    phase.label().to_ascii_lowercase(),
+                ));
             }
             RuntimeEvent::SubagentCompleted {
                 agent_id,
@@ -415,52 +478,39 @@ impl TuiProjector {
                 changed_paths,
                 ..
             } => {
-                state.upsert_subagent(crate::tui::state::SubagentUpdate {
-                    agent_id: agent_id.as_str().to_owned(),
-                    task_id: task_id.as_str().to_owned(),
-                    display_name: None,
-                    phase: crate::tui::subagent_view::SubagentPhase::Completed,
+                let mut u = crate::tui::state::SubagentUpdate::new(
+                    agent_id.as_str(),
+                    task_id.as_str(),
+                    crate::tui::subagent_view::SubagentPhase::Completed,
                     summary,
-                    changed_paths: Some(changed_paths),
-                    diagnostic: None,
-                });
+                );
+                u.changed_paths = Some(changed_paths);
+                state.upsert_subagent(u);
             }
             RuntimeEvent::SubagentFailed {
                 agent_id,
                 task_id,
                 diagnostic,
                 ..
-            } => {
-                self.streaming_assistant_index = None;
-                let detail = format!("{}: {}", diagnostic.code(), diagnostic.message());
-                state.upsert_subagent(crate::tui::state::SubagentUpdate {
-                    agent_id: agent_id.as_str().to_owned(),
-                    task_id: task_id.as_str().to_owned(),
-                    display_name: None,
-                    phase: crate::tui::subagent_view::SubagentPhase::Failed,
-                    summary: detail.clone(),
-                    changed_paths: None,
-                    diagnostic: Some(detail),
-                });
-            }
+            } => self.finish_subagent_error(
+                state,
+                agent_id.as_str(),
+                task_id.as_str(),
+                crate::tui::subagent_view::SubagentPhase::Failed,
+                &diagnostic,
+            ),
             RuntimeEvent::SubagentCancelled {
                 agent_id,
                 task_id,
                 diagnostic,
                 ..
-            } => {
-                self.streaming_assistant_index = None;
-                let detail = format!("{}: {}", diagnostic.code(), diagnostic.message());
-                state.upsert_subagent(crate::tui::state::SubagentUpdate {
-                    agent_id: agent_id.as_str().to_owned(),
-                    task_id: task_id.as_str().to_owned(),
-                    display_name: None,
-                    phase: crate::tui::subagent_view::SubagentPhase::Cancelled,
-                    summary: detail.clone(),
-                    changed_paths: None,
-                    diagnostic: Some(detail),
-                });
-            }
+            } => self.finish_subagent_error(
+                state,
+                agent_id.as_str(),
+                task_id.as_str(),
+                crate::tui::subagent_view::SubagentPhase::Cancelled,
+                &diagnostic,
+            ),
             RuntimeEvent::PlanModeChanged { mode, .. } => {
                 let previous = state.plan().mode();
                 state.plan_mut().set_mode(mode);
@@ -623,13 +673,46 @@ impl TuiProjector {
     /// Stops running-tool animations when the run ends before individual results arrive.
     fn finish_pending_commands(&mut self, state: &mut TuiState, status: &str) {
         for (_, tool) in self.started_tools.drain() {
-            state.replace_timeline_item(
-                tool.timeline_index,
-                TimelineItem::Muted {
-                    title: completed_tool_title(&tool, status),
-                    detail: String::new(),
-                },
-            );
+            match tool.location {
+                ToolLocation::Standalone(timeline_index) => {
+                    state.replace_timeline_item(
+                        timeline_index,
+                        TimelineItem::Muted {
+                            title: completed_tool_title(&tool, status),
+                            detail: String::new(),
+                        },
+                    );
+                }
+                ToolLocation::BatchChild {
+                    batch_timeline_index,
+                    child_index,
+                } => {
+                    finish_pending_batch_child(
+                        state,
+                        batch_timeline_index,
+                        child_index,
+                        &tool,
+                        status,
+                    );
+                }
+            }
+        }
+        for (_, call) in self.subagent_calls.drain() {
+            if let SubagentOrchestrationCall::Spawn {
+                crew_timeline_index,
+            } = call
+            {
+                state.mutate_timeline_item(crew_timeline_index, |slot| {
+                    let TimelineItem::SubagentCrew(crew) = slot else {
+                        return false;
+                    };
+                    crew.pending_labels.clear();
+                    if crew.agent_ids.is_empty() && crew.notice.is_none() {
+                        crew.notice = Some(status.to_owned());
+                    }
+                    true
+                });
+            }
         }
     }
 
@@ -644,64 +727,56 @@ impl TuiProjector {
         }
     }
 
-    fn start_tool(&mut self, call: merry::events::PendingToolCall, state: &mut TuiState) {
+    fn start_subagent_orchestration_call(&mut self, call: PendingToolCall, state: &mut TuiState) {
         self.discard_blank_streaming_assistant(state);
         let call_id = call.id().clone();
-        let tool_name = call.name().clone();
-        let (title, detail) =
-            started_tool_title_and_detail(tool_name.as_str(), call.arguments().as_object());
+        match call.name().as_str() {
+            "spawn_subagents" => {
+                let crew_index = start_spawn_subagents(call.arguments().as_object(), state);
+                self.active_crew_index = Some(crew_index);
+                self.subagent_calls.insert(
+                    call_id,
+                    SubagentOrchestrationCall::Spawn {
+                        crew_timeline_index: crew_index,
+                    },
+                );
+            }
+            "wait_subagents" => {
+                self.subagent_calls.insert(
+                    call_id,
+                    SubagentOrchestrationCall::Wait {
+                        crew_timeline_index: self.active_crew_index,
+                    },
+                );
+            }
+            _ => self.start_tool(call, state),
+        }
+    }
+
+    fn finish_subagent_error(
+        &mut self,
+        state: &mut TuiState,
+        agent_id: &str,
+        task_id: &str,
+        phase: crate::tui::subagent_view::SubagentPhase,
+        diagnostic: &merry::events::ErrorInfo,
+    ) {
+        self.streaming_assistant_index = None;
+        let detail = format!("{}: {}", diagnostic.code(), diagnostic.message());
+        let mut u =
+            crate::tui::state::SubagentUpdate::new(agent_id, task_id, phase, detail.clone());
+        u.diagnostic = Some(detail);
+        state.upsert_subagent(u);
+    }
+
+    fn start_tool(&mut self, call: PendingToolCall, state: &mut TuiState) {
+        self.discard_blank_streaming_assistant(state);
         let timeline_index = state.timeline().len();
         let started_at = Instant::now();
-        let item = if tool_name.as_str() == "run_process" {
-            TimelineItem::Command {
-                view: CommandView::Running {
-                    detail: detail.clone(),
-                    started_at,
-                    live_preview: crate::tui::state::LiveCommandOutput::default(),
-                    expanded: false,
-                },
-            }
-        } else {
-            TimelineItem::ToolRunning {
-                title: title.clone(),
-                detail: detail.clone(),
-                started_at,
-                expanded: false,
-            }
-        };
+        let (call_id, item, started) =
+            build_started_tool(call, ToolLocation::Standalone(timeline_index), started_at);
         state.push_timeline_item(item);
-        self.started_tools.insert(
-            call_id,
-            StartedToolView {
-                mcp_search: (tool_name.as_str() == merry::mcp::MCP_SEARCH_TOOL)
-                    .then(|| parse_mcp_search_display(call.arguments().as_object())),
-                name: tool_name,
-                timeline_index,
-                title,
-                detail,
-                started_at: Some(started_at),
-                command: call
-                    .arguments()
-                    .as_object()
-                    .get("command")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
-                cwd: call
-                    .arguments()
-                    .as_object()
-                    .get("cwd")
-                    .and_then(Value::as_str)
-                    .unwrap_or(".")
-                    .to_owned(),
-                patch_argument: call
-                    .arguments()
-                    .as_object()
-                    .get("patch")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-            },
-        );
+        self.started_tools.insert(call_id, started);
     }
 }
 

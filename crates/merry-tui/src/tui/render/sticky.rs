@@ -8,7 +8,6 @@
 use super::timeline_cache::{TimelineLayoutSnapshot, UserPromptDescriptor};
 use crate::tui::{
     layout::{HeightClass, ViewportProfile, WidthClass},
-    state::TuiState,
     transcript::TranscriptRow,
 };
 use ratatui::{
@@ -45,13 +44,19 @@ pub(super) struct TimelineScrollSplit {
 }
 
 pub(super) fn timeline_scroll_split(
-    state: &TuiState,
     timeline: &TimelineLayoutSnapshot,
     viewport_height: u16,
     scroll_start: usize,
     profile: ViewportProfile,
+    has_task_dock: bool,
 ) -> TimelineScrollSplit {
-    let Some(pin) = pin_user(state, timeline, viewport_height, scroll_start, profile) else {
+    let Some(pin) = pin_user(
+        timeline,
+        viewport_height,
+        scroll_start,
+        profile,
+        has_task_dock,
+    ) else {
         return TimelineScrollSplit {
             header_rows: 0,
             content_rows: 0,
@@ -141,16 +146,15 @@ fn pinned_user_position(
 }
 
 fn pin_user(
-    state: &TuiState,
     timeline: &TimelineLayoutSnapshot,
     viewport_height: u16,
     scroll_start: usize,
     profile: ViewportProfile,
+    has_task_dock: bool,
 ) -> Option<PinnedUser> {
     if viewport_height <= 1 {
         return None;
     }
-    let has_task_dock = state.task_dock().counts(state.subagents()).total > 0;
     let prompts = &timeline.user_prompts;
     let position = pinned_user_position(prompts, scroll_start, has_task_dock)?;
     let section = prompts.get(position)?;
@@ -294,7 +298,7 @@ mod tests {
             ],
             &[0],
         );
-        let split = timeline_scroll_split(&state, &timeline, 10, 0, state.viewport_profile());
+        let split = timeline_scroll_split(&timeline, 10, 0, state.viewport_profile(), false);
         assert_eq!(split.header_rows, 0);
         assert_eq!(split.body_scroll, 0);
         assert_eq!(split.pinned_origin, None);
@@ -312,7 +316,7 @@ mod tests {
             ],
             &[0, 1],
         );
-        let split = timeline_scroll_split(&state, &timeline, 10, 4, state.viewport_profile());
+        let split = timeline_scroll_split(&timeline, 10, 4, state.viewport_profile(), false);
         assert_eq!(split.content_rows, 1);
         assert_eq!(split.header_rows, 2);
         assert_eq!(split.pinned_origin, Some(2));
@@ -330,7 +334,7 @@ mod tests {
             ],
             &[0, 1],
         );
-        let split = timeline_scroll_split(&state, &timeline, 10, 2, state.viewport_profile());
+        let split = timeline_scroll_split(&timeline, 10, 2, state.viewport_profile(), false);
         assert_eq!(split.header_rows, 0);
         assert_eq!(split.body_scroll, 2);
     }
@@ -368,14 +372,14 @@ mod tests {
         // user-1 is at y = 6. Scrolling from 2..=6 must glide user-0 off the top
         // edge continuously without ever popping hidden reply rows behind it.
         let profile = state.viewport_profile();
-        let at_2 = timeline_scroll_split(&state, &timeline, 12, 2, profile);
+        let at_2 = timeline_scroll_split(&timeline, 12, 2, profile, false);
         assert_eq!(
             (at_2.header_rows, at_2.content_rows, at_2.body_scroll),
             (4, 3, 6)
         );
         assert_eq!(at_2.lines.len(), 3);
 
-        let at_3 = timeline_scroll_split(&state, &timeline, 12, 3, profile);
+        let at_3 = timeline_scroll_split(&timeline, 12, 3, profile, false);
         assert_eq!(
             (at_3.header_rows, at_3.content_rows, at_3.body_scroll),
             (3, 2, 6)
@@ -383,21 +387,21 @@ mod tests {
         assert_eq!(at_3.lines[0].to_string(), "user-0");
         assert_eq!(at_3.lines[1].to_string(), "bottom-rule");
 
-        let at_4 = timeline_scroll_split(&state, &timeline, 12, 4, profile);
+        let at_4 = timeline_scroll_split(&timeline, 12, 4, profile, false);
         assert_eq!(
             (at_4.header_rows, at_4.content_rows, at_4.body_scroll),
             (2, 1, 6)
         );
         assert_eq!(at_4.lines[0].to_string(), "bottom-rule");
 
-        let at_5 = timeline_scroll_split(&state, &timeline, 12, 5, profile);
+        let at_5 = timeline_scroll_split(&timeline, 12, 5, profile, false);
         assert_eq!(
             (at_5.header_rows, at_5.content_rows, at_5.body_scroll),
             (1, 0, 6)
         );
         assert!(at_5.lines.is_empty());
 
-        let at_6 = timeline_scroll_split(&state, &timeline, 12, 6, profile);
+        let at_6 = timeline_scroll_split(&timeline, 12, 6, profile, false);
         assert_eq!(
             (at_6.header_rows, at_6.content_rows, at_6.body_scroll),
             (0, 0, 6)

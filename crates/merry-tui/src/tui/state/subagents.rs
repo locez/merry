@@ -10,10 +10,33 @@ pub(crate) struct SubagentUpdate {
     pub(crate) agent_id: String,
     pub(crate) task_id: String,
     pub(crate) display_name: Option<String>,
+    pub(crate) role: Option<String>,
+    pub(crate) crew_timeline_index: Option<usize>,
     pub(crate) phase: SubagentPhase,
     pub(crate) summary: String,
     pub(crate) changed_paths: Option<Vec<String>>,
     pub(crate) diagnostic: Option<String>,
+}
+
+impl SubagentUpdate {
+    pub(crate) fn new(
+        agent_id: impl Into<String>,
+        task_id: impl Into<String>,
+        phase: SubagentPhase,
+        summary: impl Into<String>,
+    ) -> Self {
+        Self {
+            agent_id: agent_id.into(),
+            task_id: task_id.into(),
+            display_name: None,
+            role: None,
+            crew_timeline_index: None,
+            phase,
+            summary: summary.into(),
+            changed_paths: None,
+            diagnostic: None,
+        }
+    }
 }
 
 impl TuiState {
@@ -46,9 +69,45 @@ impl TuiState {
         }
     }
 
-    /// Inserts or updates a projected subagent card and bumps its timeline
-    /// version so the cached layout refreshes cleanly without rebuilding history.
+    /// Binds an already-tracked subagent to a `SubagentCrew` card (filling missing
+    /// metadata without clobbering live/terminal phase, conclusion, or diagnostic),
+    /// or inserts a new crew-bound entry during session resume replay when absent.
+    pub(crate) fn bind_or_insert_crew_subagent(
+        &mut self,
+        crew_timeline_index: usize,
+        update: SubagentUpdate,
+    ) {
+        if let Some(entry) = self
+            .subagents
+            .iter_mut()
+            .find(|e| e.agent_id == update.agent_id)
+        {
+            let prev = entry.timeline_index.replace(crew_timeline_index);
+            if entry.task_id.is_empty() && !update.task_id.is_empty() {
+                entry.task_id = update.task_id;
+            }
+            if entry.display_name.is_none() {
+                entry.set_display_name(update.display_name);
+            }
+            if entry.role.is_none() {
+                entry.role = update.role.filter(|r| !r.trim().is_empty());
+            }
+            if let Some(prev) = prev.filter(|&p| p != crew_timeline_index) {
+                self.bump_timeline_version(prev);
+            }
+            self.bump_timeline_version(crew_timeline_index);
+            return;
+        }
+        self.upsert_subagent(SubagentUpdate {
+            crew_timeline_index: Some(crew_timeline_index),
+            ..update
+        });
+    }
+
+    /// Inserts or updates a projected subagent card and bumps its timeline version.
     pub(crate) fn upsert_subagent(&mut self, update: SubagentUpdate) {
+        let role = update.role.filter(|r| !r.trim().is_empty());
+        let crew_timeline_index = update.crew_timeline_index;
         if let Some(pos) = self
             .subagents
             .iter()
@@ -56,8 +115,13 @@ impl TuiState {
         {
             let timeline_index = {
                 let entry = &mut self.subagents[pos];
-                entry.task_id = update.task_id;
+                if !update.task_id.is_empty() {
+                    entry.task_id = update.task_id;
+                }
                 entry.set_display_name(update.display_name);
+                if let Some(role) = role {
+                    entry.role = Some(role);
+                }
                 entry.phase = update.phase;
                 if update.phase.is_active() {
                     entry.closed = false;
@@ -78,6 +142,9 @@ impl TuiState {
                 if let Some(diag) = update.diagnostic {
                     entry.diagnostic = Some(diag);
                 }
+                if let Some(index) = crew_timeline_index {
+                    entry.timeline_index = Some(index);
+                }
                 entry.timeline_index
             };
             if let Some(index) = timeline_index {
@@ -86,11 +153,20 @@ impl TuiState {
             return;
         }
 
-        let timeline_index = self.timeline.len();
-        self.push_timeline_item(TimelineItem::Subagent {
-            agent_id: update.agent_id.clone(),
-            task_id: update.task_id.clone(),
-        });
+        let timeline_index = match crew_timeline_index {
+            Some(index) => {
+                self.bump_timeline_version(index);
+                index
+            }
+            None => {
+                let index = self.timeline.len();
+                self.push_timeline_item(TimelineItem::Subagent {
+                    agent_id: update.agent_id.clone(),
+                    task_id: update.task_id.clone(),
+                });
+                index
+            }
+        };
         let mut entry = SubagentEntry::new(
             update.agent_id,
             update.task_id,
@@ -98,6 +174,7 @@ impl TuiState {
             update.summary,
         );
         entry.set_display_name(update.display_name);
+        entry.role = role;
         entry.timeline_index = Some(timeline_index);
         if let Some(paths) = update.changed_paths {
             entry.changed_paths = paths;

@@ -1,8 +1,15 @@
+pub(crate) mod telemetry;
+
 use crate::config::HeaderItemKind;
 use crate::tui::theme::SemanticColor;
-use merry::events::{ContextWindowSource, SessionUsage};
+use merry::events::SessionUsage;
 use std::ffi::OsStr;
 use std::path::{Component, Path};
+pub(crate) use telemetry::format_session_usage_full;
+use telemetry::{
+    context_pressure_color, format_cache_ratio_with_percent, format_context_pressure,
+    format_context_window, format_token_count,
+};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub(crate) const HEADER_BRAND_MARK: &str = crate::tui::glyphs::BRAND_PAW;
@@ -480,152 +487,12 @@ fn context_segment(
     }
 }
 
-fn context_pressure_color(usage: &SessionUsage) -> SemanticColor {
-    let Some(context) = usage.context else {
-        return SemanticColor::TextSecondary;
-    };
-    if context.effective_window_tokens == 0 {
-        return SemanticColor::TextSecondary;
-    }
-    let percent =
-        u128::from(usage.last.input_tokens()) * 100 / u128::from(context.effective_window_tokens);
-    if percent >= 90 {
-        SemanticColor::Error
-    } else if percent >= 70 {
-        SemanticColor::Warning
-    } else {
-        SemanticColor::TextSecondary
-    }
-}
-
 fn telemetry_display_width(segments: &[HeaderSegment]) -> usize {
     if segments.is_empty() {
         return 0;
     }
     let text_sum: usize = segments.iter().map(|seg| display_width(&seg.text)).sum();
     text_sum + segments.len().saturating_sub(1) * 3 // " · "
-}
-
-/// Formats the usage line of the `/status` body: the same context window and
-/// throughput the header shows before usage exists, then the full breakdown.
-/// `"unknown"` when nothing about the session's usage or window is known yet.
-pub(crate) fn format_session_usage_full(
-    usage: Option<&SessionUsage>,
-    context_window_tokens: Option<u64>,
-    rate: Option<&str>,
-) -> String {
-    // Before the first provider response only the resolved context window and
-    // any measured throughput are known; empty placeholders carry no information.
-    let Some(usage) = usage else {
-        let mut parts = Vec::with_capacity(2);
-        if let Some(window) = context_window_tokens {
-            parts.push(format_context_window(window));
-        }
-        if let Some(rate) = rate {
-            parts.push(rate.to_owned());
-        }
-        return if parts.is_empty() {
-            "unknown".to_owned()
-        } else {
-            parts.join(" · ")
-        };
-    };
-    format_session_usage(usage, context_window_tokens, rate)
-}
-
-fn format_session_usage(
-    usage: &SessionUsage,
-    context_window_tokens: Option<u64>,
-    rate: Option<&str>,
-) -> String {
-    let minimal = format_context_pressure(usage, context_window_tokens);
-    let cache = format_cache_ratio(usage.last.input_tokens(), usage.last.cached_input_tokens());
-
-    let mut context_parts = Vec::new();
-    if !minimal.is_empty() {
-        context_parts.push(minimal);
-    }
-    if let Some(context) = usage.context {
-        context_parts.push(format!(
-            "win {} {}",
-            format_token_count(context.resolved_model_window_tokens),
-            context_window_source_label(context.source)
-        ));
-    }
-    if let Some(cache) = cache {
-        context_parts.push(cache);
-    }
-
-    let mut sections = Vec::with_capacity(3);
-    if !context_parts.is_empty() {
-        sections.push(context_parts.join(" · "));
-    }
-    sections.push(format!(
-        "last in {} out {} | total {} tok",
-        format_token_count(usage.last.input_tokens()),
-        format_token_count(usage.last.output_tokens()),
-        format_token_count(usage.total.total_tokens())
-    ));
-    if let Some(rate) = rate {
-        sections.push(rate.to_owned());
-    }
-    sections.join(" | ")
-}
-
-fn format_context_pressure(usage: &SessionUsage, context_window_tokens: Option<u64>) -> String {
-    let mut context = match (usage.context, context_window_tokens) {
-        (Some(context), _) => {
-            format!(
-                "ctx {}/{}",
-                format_token_count(usage.last.input_tokens()),
-                format_token_count(context.effective_window_tokens)
-            )
-        }
-        // Usage without its own window snapshot (for example subagent-only
-        // usage) still has the window the session resolved for the model.
-        (None, Some(window)) => format_context_window(window),
-        // Nothing is known: leave the part empty rather than inventing a
-        // placeholder; callers join only non-empty parts.
-        (None, None) => String::new(),
-    };
-    if usage
-        .compaction
-        .is_some_and(|compaction| !compaction.auto_compaction_enabled)
-    {
-        if context.is_empty() {
-            context.push_str("compact off");
-        } else {
-            context.push_str(" · compact off");
-        }
-    }
-    context
-}
-
-fn format_cache_ratio(input_tokens: u64, cached_input_tokens: Option<u64>) -> Option<String> {
-    format_cache_ratio_with_percent(input_tokens, cached_input_tokens).map(|(text, _)| text)
-}
-
-fn format_cache_ratio_with_percent(
-    input_tokens: u64,
-    cached_input_tokens: Option<u64>,
-) -> Option<(String, u128)> {
-    let cached_input_tokens = cached_input_tokens?;
-    if input_tokens == 0 {
-        return None;
-    }
-    let percent = ((u128::from(cached_input_tokens) * 100 + u128::from(input_tokens / 2))
-        / u128::from(input_tokens))
-    .min(100);
-    Some((format!("cache {percent}%"), percent))
-}
-
-fn context_window_source_label(source: ContextWindowSource) -> &'static str {
-    match source {
-        ContextWindowSource::ExplicitConfig => "config",
-        ContextWindowSource::ProviderCapabilities => "provider",
-        ContextWindowSource::BundledCatalog => "catalog",
-        ContextWindowSource::Fallback => "fallback",
-    }
 }
 
 /// Formats `workspace` to fit `budget`: home-collapsed full path (`~/...`)
@@ -782,23 +649,4 @@ fn take_suffix_to_width(value: &str, max_width: usize) -> String {
 
 fn display_width(value: &str) -> usize {
     UnicodeWidthStr::width(value)
-}
-
-fn format_context_window(window_tokens: u64) -> String {
-    format!("ctx {}", format_token_count(window_tokens))
-}
-
-fn format_token_count(tokens: u64) -> String {
-    if tokens < 1_000 {
-        return tokens.to_string();
-    }
-
-    let rounded_tenths = tokens.saturating_add(50) / 100;
-    let whole = rounded_tenths / 10;
-    let decimal = rounded_tenths % 10;
-    if decimal == 0 {
-        format!("{whole}k")
-    } else {
-        format!("{whole}.{decimal}k")
-    }
 }

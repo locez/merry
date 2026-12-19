@@ -29,6 +29,15 @@ fn draft_image(marker: u8) -> DraftImage {
     DraftImage::new([137, 80, 78, 71, 13, 10, 26, 10, marker], 2, 3).expect("valid draft image")
 }
 
+fn test_state() -> TuiState {
+    TuiState::new(
+        "/repo".into(),
+        "gpt-test".to_owned(),
+        crate::tui::keymap::Keymap::default(),
+        crate::tui::theme::TuiTheme::default(),
+    )
+}
+
 fn source() -> RuntimeEventSource {
     RuntimeEventSource::new(SessionId::new("tui-test").unwrap(), 1)
 }
@@ -217,6 +226,7 @@ mod settings_workbench;
 mod status_usage;
 mod sticky_user;
 
+mod subagent_overhaul;
 mod submission;
 #[cfg(feature = "syntax-highlight")]
 mod syntax_highlight;
@@ -228,6 +238,7 @@ mod thinking_display;
 mod reading_position;
 mod timeline_navigation;
 
+mod tool_batch;
 mod tool_projection;
 mod visual_polish;
 mod welcome_banner;

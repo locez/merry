@@ -63,6 +63,10 @@ pub(crate) struct PersistedSubagentRecord {
     pub(crate) display_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) context_window_tokens: Option<u64>,
     pub(crate) status: SubagentStatusLabel,
     pub(crate) summary: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -143,6 +147,8 @@ impl PersistedSubagentRecord {
             task: t.task().to_owned(),
             display_name: view.display_name,
             role: view.role,
+            model: view.model,
+            context_window_tokens: view.context_window_tokens,
             status: view.status,
             summary: view.summary,
             conclusion,
@@ -170,6 +176,8 @@ impl PersistedSubagentRecord {
             working_dir: t.working_dir().map(Path::to_path_buf),
             timeout_secs: t.timeout_secs(),
             max_total_tokens: t.max_total_tokens(),
+            // Persist only explicit per-task reasoning effort so cold-wake resumes
+            // still inherit live parent/role settings rather than pinning stale values.
             reasoning_effort: t.reasoning_effort().cloned(),
             persistence: Some(t.persistence()),
             final_output_contract,
@@ -610,6 +618,10 @@ impl SubagentManager {
             managed.tool_calls = record.tool_calls;
             managed.elapsed_ms = record.elapsed_ms;
             managed.usage = record.usage;
+            managed.resolved_model = record
+                .model
+                .and_then(|value| merry_llm::ModelName::new(&value).ok());
+            managed.context_window_tokens = record.context_window_tokens;
             hydrated.push(managed);
         }
         for managed in hydrated {

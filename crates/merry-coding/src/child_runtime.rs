@@ -586,6 +586,14 @@ impl ChildAgentFactory for CodingChildAgentFactory {
         let timeout_secs = spec.timeout_secs;
         let max_total_tokens = spec.max_total_tokens;
         let resolved_role = spec.resolved_role.clone();
+        let resolved_model = Some(spec.model.clone());
+        let context_window_tokens = merry_runtime::resolve_effective_context_window_with_hint(
+            spec.context_window_tokens.map(NonZeroU64::get),
+            spec.provider.capabilities().max_input_tokens(),
+            spec.catalog_context_window,
+            spec.model.as_str(),
+        )
+        .ok();
         let inherits_parent_primary_model = spec.inherits_parent_primary_model;
         let pinned_reasoning_effort = spec.pinned_reasoning_effort.clone();
         let (agent, _profile) =
@@ -601,6 +609,8 @@ impl ChildAgentFactory for CodingChildAgentFactory {
             timeout_secs,
             max_total_tokens,
             resolved_role,
+            resolved_model,
+            context_window_tokens,
             inherits_parent_primary_model,
             pinned_reasoning_effort,
         })

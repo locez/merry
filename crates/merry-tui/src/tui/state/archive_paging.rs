@@ -77,6 +77,11 @@ impl TuiState {
         if let StopFeedbackState::Pending(index) = &mut self.stop_feedback {
             *index = index.saturating_add(shift);
         }
+        for subagent in &mut self.subagents {
+            if let Some(index) = &mut subagent.timeline_index {
+                *index = index.saturating_add(shift);
+            }
+        }
         self.handoff_distill.shift_timeline_index(shift);
         self.text_selection = None;
         self.hovered_link = None;

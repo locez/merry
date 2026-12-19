@@ -462,3 +462,75 @@ async fn shutdown_during_start_child_leaks_zero_handles() {
     );
     assert!(child_provider.recorded_requests().is_empty());
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn subagent_status_view_and_persisted_record_roundtrip_model_effort_and_context_window() {
+    let task = SubagentTaskSpec::new("Inspect telemetry plumbing", Some(4))
+        .expect("task")
+        .with_reasoning_effort(Some(ReasoningEffort::new("medium").expect("effort")));
+    let agent_id = SubagentId::new("agent-telemetry").expect("id");
+    let mut managed = test_managed_subagent(
+        agent_id.clone(),
+        SubagentTaskId::new("task-telemetry").expect("task id"),
+        task,
+        SubagentStatusLabel::Completed,
+        "Done",
+    );
+    managed.resolved_model = Some(ModelName::new("claude-haiku-4.5").expect("model"));
+    managed.context_window_tokens = Some(200_000);
+
+    let view = managed.status_view();
+    assert_eq!(view.model.as_deref(), Some("claude-haiku-4.5"));
+    assert_eq!(
+        view.reasoning_effort.as_ref().map(ReasoningEffort::as_str),
+        Some("medium")
+    );
+    assert_eq!(view.context_window_tokens, Some(200_000));
+
+    let view_json = serde_json::to_string(&view).expect("serialize status view");
+    let decoded_view: crate::SubagentStatusView =
+        serde_json::from_str(&view_json).expect("deserialize status view");
+    assert_eq!(decoded_view, view);
+
+    let persisted = PersistedSubagentRecord::from_managed(&managed);
+    assert_eq!(persisted.model.as_deref(), Some("claude-haiku-4.5"));
+    assert_eq!(persisted.context_window_tokens, Some(200_000));
+    let decoded_record: PersistedSubagentRecord =
+        serde_json::from_str(&serde_json::to_string(&persisted).expect("ser")).expect("de");
+    assert_eq!(decoded_record, persisted);
+
+    // Legacy persisted records without `model` or `context_window_tokens` must
+    // still deserialize cleanly under `#[serde(deny_unknown_fields)]`.
+    let mut legacy_value = serde_json::to_value(&persisted).expect("to_value");
+    let obj = legacy_value.as_object_mut().expect("object");
+    obj.remove("model");
+    obj.remove("context_window_tokens");
+    let legacy_record: PersistedSubagentRecord =
+        serde_json::from_value(legacy_value).expect("legacy record deserializes");
+    assert_eq!(legacy_record.model, None);
+    assert_eq!(legacy_record.context_window_tokens, None);
+
+    let manager = SubagentManager::new(
+        SessionId::new("telemetry-hydrate-parent").expect("session"),
+        SubagentConfig::new(2, 1).expect("cfg"),
+        Arc::new(CountingChildFactory::new()),
+    );
+    manager
+        .hydrate_persisted(vec![decoded_record])
+        .expect("hydrate");
+    let restored = manager
+        .snapshot()
+        .await
+        .into_iter()
+        .find(|s| s.agent_id == agent_id)
+        .expect("restored view");
+    assert_eq!(restored.model.as_deref(), Some("claude-haiku-4.5"));
+    assert_eq!(restored.context_window_tokens, Some(200_000));
+    assert_eq!(
+        restored
+            .reasoning_effort
+            .as_ref()
+            .map(ReasoningEffort::as_str),
+        Some("medium")
+    );
+}

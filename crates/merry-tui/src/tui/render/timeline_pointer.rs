@@ -3,9 +3,10 @@
 use super::activity::thinking_fold_hit;
 use super::activity_strip::ActivityDockLayout;
 use super::sticky::{TimelineScrollSplit, split_timeline_content, timeline_scroll_split};
+use super::subagent_crew::{SubagentCrewHit, subagent_crew_hit};
 use super::task_dock::{
     ActivityDockTab, TaskDockPointer, adjust_body_scroll, dock_mouse_down, merged_active_tab,
-    merged_dock_mouse_down, split_activity_docks,
+    merged_dock_mouse_down, should_show_task_dock, split_activity_docks,
 };
 use super::timeline::{command_fold_hit, expanded_command_header_at};
 use super::timeline_cache::TimelineLayoutSnapshot;
@@ -88,6 +89,14 @@ pub(crate) fn timeline_mouse_down(
         return TimelineMouseDown::ToggleCommand(index);
     }
     if body.contains(position)
+        && let Some(hit) = subagent_crew_hit(state, body, &timeline, body_scroll, position)
+    {
+        return match hit {
+            SubagentCrewHit::ToggleFold(index) => TimelineMouseDown::ToggleCommand(index),
+            SubagentCrewHit::InspectAgent(agent_id) => TimelineMouseDown::InspectSubagent(agent_id),
+        };
+    }
+    if body.contains(position)
         && let Some(agent_id) = subagent_card_hit(state, body, &timeline, body_scroll, position)
     {
         return TimelineMouseDown::InspectSubagent(agent_id);
@@ -133,6 +142,37 @@ pub(super) struct ResolvedTimelineDocks {
     pub(super) body_scroll: usize,
 }
 
+/// Single-pass acyclic resolution of sticky header, baseline `TaskDock`, and
+/// final `body_scroll` shared by rendering, `prepare_timeline_viewport`, and all
+/// 5 timeline pointer hit-test paths.
+pub(super) fn resolve_split_and_docks(
+    state: &TuiState,
+    timeline: &TimelineLayoutSnapshot,
+    content: Rect,
+    scroll: usize,
+    profile: ViewportProfile,
+) -> (Rect, TimelineScrollSplit, ActivityDockLayout, usize) {
+    let sticky_predicts_task_dock = should_show_task_dock(state, timeline, scroll, content.height);
+    let split = timeline_scroll_split(
+        timeline,
+        content.height,
+        scroll,
+        profile,
+        sticky_predicts_task_dock,
+    );
+    let (header, after_header) = split_timeline_content(content, split.header_rows);
+    let show_task_dock =
+        should_show_task_dock(state, timeline, split.body_scroll, after_header.height);
+    let docks = split_activity_docks(state, after_header, profile, show_task_dock);
+    let body_scroll = adjust_body_scroll(
+        split.body_scroll,
+        after_header.height,
+        docks.body.height,
+        timeline.total_rows(),
+    );
+    (header, split, docks, body_scroll)
+}
+
 pub(super) fn resolve_timeline_docks(
     state: &TuiState,
     region: Rect,
@@ -144,15 +184,8 @@ pub(super) fn resolve_timeline_docks(
     }
     let timeline = timeline_layout(state, content);
     let scroll = timeline_scroll_start(state, &timeline, content);
-    let split = timeline_scroll_split(state, &timeline, content.height, scroll, profile);
-    let (header, after_header) = split_timeline_content(content, split.header_rows);
-    let docks = split_activity_docks(state, after_header, profile);
-    let body_scroll = adjust_body_scroll(
-        split.body_scroll,
-        after_header.height,
-        docks.body.height,
-        timeline.total_rows(),
-    );
+    let (header, split, docks, body_scroll) =
+        resolve_split_and_docks(state, &timeline, content, scroll, profile);
     Some(ResolvedTimelineDocks {
         timeline,
         header,

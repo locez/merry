@@ -1,6 +1,7 @@
 mod tolerant;
 
 use merry_core::{ErrorInfo, ModelUsage, SubagentId, SubagentTaskId};
+use merry_llm::ReasoningEffort;
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
@@ -749,6 +750,15 @@ pub struct SubagentStatusView {
     /// Optional specialist role name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
+    /// Resolved model name used by this child, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Resolved reasoning effort used by this child, when configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
+    /// Resolved effective context window in tokens for this child, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window_tokens: Option<u64>,
     /// Compact lifecycle status.
     pub status: SubagentStatusLabel,
     /// Compact result or progress summary.
@@ -791,6 +801,9 @@ impl SubagentStatusView {
             task_id,
             display_name: None,
             role: None,
+            model: None,
+            reasoning_effort: None,
+            context_window_tokens: None,
             status: SubagentStatusLabel::Completed,
             summary: summary.into(),
             result: None,

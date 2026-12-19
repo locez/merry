@@ -4,7 +4,6 @@ use super::{
     controller_provider::{
         ModelDiscoveryController, ProviderController, ProviderDispatchTarget, model_cards,
     },
-    plan_controller::PlanEffect,
     provider_overlay::ProviderOverlayAction,
 };
 #[cfg(feature = "web")]
@@ -16,9 +15,8 @@ use crate::{
     provider_management::ProviderManagementService,
     tui::{
         controller::effects::{ControllerServices, InputHistoryController, dispatch_effect},
-        input::TuiSubmission,
         input_history_store::InputHistoryStore,
-        preferences::{TuiPreferences, TuiPreferencesStore},
+        preferences::TuiPreferencesStore,
         projector::TuiProjector,
         render::{self, cockpit_rects},
         runtime::TuiRuntimeSession,
@@ -27,6 +25,7 @@ use crate::{
     },
 };
 pub(in crate::tui) use completions::{ControllerCompletion, apply_controller_completion};
+pub(crate) use effect_types::{ControllerEffect, ControllerExit};
 pub(super) use effects::apply_preferences_and_sync_model;
 #[cfg(test)]
 use effects::drain_background_tasks;
@@ -48,6 +47,7 @@ use tokio::{sync::mpsc, task::JoinSet, time};
 
 mod coalesce;
 mod completions;
+mod effect_types;
 mod effects;
 mod input;
 mod pointer;
@@ -94,84 +94,6 @@ pub(super) enum ModelDiscoveryKind {
 pub(super) struct ModelDiscoveryCompletion {
     pub(super) generation: u64,
     pub(super) kind: ModelDiscoveryKind,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ControllerExit {
-    Quit,
-    TerminalClosed,
-    NewSession,
-    SwitchSession(merry_app::session_list::TuiSessionMetadata),
-    Handoff(super::handoff_launch::HandoffLaunchSpec),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ControllerEffect {
-    None,
-    Submit(TuiSubmission),
-    SetPendingPaused(bool),
-    UpdatePendingInput {
-        id: u64,
-        text: String,
-        resume: bool,
-    },
-    RemovePendingInput {
-        id: u64,
-        resume: Option<bool>,
-    },
-    FlushPendingInputs,
-    PasteImage,
-    LoadCommandOutput(merry::events::ToolCallId),
-    LoadArchiveSegment(u32),
-    CopyText(String),
-    CopyTextTooLarge,
-    OpenUrl(String),
-    Interrupt,
-    PersistPreferences(TuiPreferences),
-    ApplyRuntimePreferences(TuiPreferences),
-    ApplyProviderTier {
-        alias: String,
-        tier: Option<String>,
-        spec: merry::providers::ProviderTierSpec,
-    },
-    #[cfg(feature = "web")]
-    OpenSessionInBrowser,
-    RefreshModelCards,
-    Provider(ProviderOverlayAction),
-    Plan(PlanEffect),
-    ResolvePermission {
-        approval_id: String,
-        action: crate::permission_prompt::PermissionOptionAction,
-        note: Option<String>,
-    },
-    RefreshPermissions,
-    TrustWorkspaceReadWrite,
-    RevokeSessionGrant(merry::permissions::SessionGrantId),
-    ClearSessionGrants,
-    RevokeReviewGuidance(merry::permissions::ReviewGuidanceId),
-    DeleteSavedWorkspacePermission(crate::tui::settings_permissions::SavedWorkspacePermissionItem),
-    NewSession,
-    ResumeSession,
-    RenameSession(String),
-    SessionPickerAction(crate::tui::session_picker::SessionPickerCommand),
-    CompactContext {
-        focus: Option<String>,
-    },
-    StartHandoff {
-        focus: Option<String>,
-    },
-    ConfirmHandoff(super::handoff_launch::HandoffLaunchSpec),
-    SaveSession,
-    ShowTasks,
-    RefreshSubagents,
-    SendSubagentMessage {
-        agent_id: String,
-        message: String,
-    },
-    CancelSubagent(String),
-    InspectBackgroundProcess(String),
-    StopBackgroundProcess(String),
-    Quit,
 }
 
 pub(crate) fn derive_tui_program_status(state: &TuiState) -> ProgramStatusReport {
@@ -290,21 +212,28 @@ pub(crate) async fn run_controller(
                     let is_virtual = terminal.is_virtual();
                     let bg_poll_period = if is_virtual { 20 } else { 30 };
                     let mut state_changed = false;
-                    if bg_poll_ticks.is_multiple_of(bg_poll_period)
-                        && (state.has_running_background_processes()
-                            || state.inspected_background_process_id().is_some())
-                    {
-                        state.sync_background_processes(session.handle().background_processes());
-                        state_changed = true;
-                        if let Some(process_id) = state.inspected_background_process_id()
-                            && let Ok(id) = merry::process::BackgroundProcessId::new(process_id.clone())
+                    if bg_poll_ticks.is_multiple_of(bg_poll_period) {
+                        if state.has_running_background_processes()
+                            || state.inspected_background_process_id().is_some()
                         {
-                            match session.handle().read_background_process(&id) {
-                                Ok(output) => state.update_background_task_output(output),
-                                Err(err) => {
-                                    state.update_background_task_error(&process_id, err.message())
+                            state.sync_background_processes(session.handle().background_processes());
+                            state_changed = true;
+                            if let Some(process_id) = state.inspected_background_process_id()
+                                && let Ok(id) =
+                                    merry::process::BackgroundProcessId::new(process_id.clone())
+                            {
+                                match session.handle().read_background_process(&id) {
+                                    Ok(output) => state.update_background_task_output(output),
+                                    Err(err) => state
+                                        .update_background_task_error(&process_id, err.message()),
                                 }
                             }
+                        }
+                        if !state.subagents().is_empty()
+                            && let Some(views) = session.handle().subagent_snapshot().await
+                        {
+                            state.apply_subagent_status_views(&views);
+                            state_changed = true;
                         }
                     }
                     if let Some(next) = session.prune_cancelled_permission_reviews() {
@@ -696,7 +625,17 @@ async fn apply_agent_run_message(
             let stream_progress = is_stream_progress_event(&event);
             let tool_finished =
                 matches!(event, merry::events::RuntimeEvent::ToolCallFinished { .. });
+            let subagent_lifecycle = matches!(
+                event,
+                merry::events::RuntimeEvent::SubagentSpawned { .. }
+                    | merry::events::RuntimeEvent::SubagentCompleted { .. }
+                    | merry::events::RuntimeEvent::SubagentFailed { .. }
+                    | merry::events::RuntimeEvent::SubagentCancelled { .. }
+            );
             projector.apply(event, state);
+            if subagent_lifecycle && let Some(views) = session.handle().subagent_snapshot().await {
+                state.apply_subagent_status_views(&views);
+            }
             if tool_finished {
                 state.sync_background_processes(session.handle().background_processes());
                 state.sync_active_permission_grants(session.active_permission_grants());

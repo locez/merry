@@ -40,11 +40,58 @@ pub(crate) enum TaskDockPointer {
     CollapseActivity,
 }
 
+/// Single-pass, acyclic baseline predicate for `TaskDock` visibility (evaluated
+/// strictly before `split_dock_region` and `adjust_body_scroll`).
+pub(crate) fn should_show_task_dock(
+    state: &TuiState,
+    timeline: &super::timeline_cache::TimelineLayoutSnapshot,
+    baseline_scroll: usize,
+    baseline_height: u16,
+) -> bool {
+    if state.task_dock().has_running_background_processes() {
+        return true;
+    }
+    let viewport_end = baseline_scroll.saturating_add(usize::from(baseline_height));
+    let mut found_active_card = false;
+    for (index, item) in state.timeline().iter().enumerate() {
+        let active = match item {
+            crate::tui::state::TimelineItem::SubagentCrew(crew) => {
+                super::subagent_crew::subagent_crew_has_active(state, crew)
+            }
+            crate::tui::state::TimelineItem::Subagent { agent_id, .. } => state
+                .subagent_by_id(agent_id)
+                .is_some_and(|e| e.phase.is_active()),
+            _ => false,
+        };
+        if !active {
+            continue;
+        }
+        found_active_card = true;
+        let (start, end) = timeline
+            .item_content_visual_range(index)
+            .unwrap_or_else(|| {
+                let s = timeline.item_visual_starts.get(index).copied().unwrap_or(0);
+                (s, s.saturating_add(timeline.item_height(index)))
+            });
+        if end <= baseline_scroll || start >= viewport_end {
+            return true;
+        }
+    }
+    !found_active_card && state.has_active_subagents()
+}
+
 /// Splits the timeline area beneath any sticky user box into `(dock, body)`.
 ///
-/// Returns an empty `dock` rectangle whenever there are no background processes
-/// or subagents so normal sessions incur zero visual overhead.
-pub(crate) fn split_dock_region(state: &TuiState, available: Rect) -> (Rect, Rect) {
+/// Returns an empty `dock` rectangle whenever `show_task_dock` is false or there
+/// are no dockable tasks so normal sessions incur zero visual overhead.
+pub(crate) fn split_dock_region(
+    state: &TuiState,
+    available: Rect,
+    show_task_dock: bool,
+) -> (Rect, Rect) {
+    if !show_task_dock {
+        return (Rect::default(), available);
+    }
     super::activity_strip::carve_top_dock(available, dock_height(state, available.height))
 }
 

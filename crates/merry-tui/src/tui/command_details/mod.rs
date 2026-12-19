@@ -1,7 +1,7 @@
 use crate::tui::{
     controller::ControllerEffect,
     overlay::{Overlay, OverlayKeyResult},
-    state::{CommandView, TimelineItem, TuiState},
+    state::{CommandView, TuiState},
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use merry::events::ToolCallId;
@@ -44,16 +44,18 @@ pub(super) struct HistoryPlace {
     total: usize,
 }
 
+pub(super) type CommandLocation = (usize, Option<usize>);
+
 impl HistoryPlace {
-    pub(super) fn from_indices(indices: &[usize], timeline_index: usize) -> Self {
+    pub(super) fn from_indices(indices: &[CommandLocation], location: CommandLocation) -> Self {
         Self {
-            index: indices.iter().position(|index| *index == timeline_index),
+            index: indices.iter().position(|entry| *entry == location),
             total: indices.len(),
         }
     }
 
-    pub(super) fn resolve(state: &TuiState, timeline_index: usize) -> Self {
-        Self::from_indices(&finished_command_indices(state), timeline_index)
+    pub(super) fn resolve(state: &TuiState, location: CommandLocation) -> Self {
+        Self::from_indices(&finished_command_indices(state), location)
     }
 
     pub(super) fn show_navigation(self) -> bool {
@@ -84,7 +86,7 @@ impl HistoryPlace {
 /// An on-demand view of one completed command, backed by its runtime tool output.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CommandDetails {
-    timeline_index: usize,
+    timeline_index: CommandLocation,
     view: CommandView,
     output: DetailsOutput,
     stdout_scroll: usize,
@@ -98,7 +100,7 @@ pub(crate) struct CommandDetails {
 }
 
 impl CommandDetails {
-    fn new(timeline_index: usize, view: CommandView) -> Self {
+    fn new(timeline_index: CommandLocation, view: CommandView) -> Self {
         Self {
             timeline_index,
             view,
@@ -305,21 +307,8 @@ fn pane_shown(output: &DetailsOutput, pane: StreamPane) -> bool {
     }
 }
 
-pub(super) fn finished_command_indices(state: &TuiState) -> Vec<usize> {
-    state
-        .timeline()
-        .iter()
-        .enumerate()
-        .filter_map(|(index, item)| {
-            matches!(
-                item,
-                TimelineItem::Command {
-                    view: CommandView::Finished { .. }
-                }
-            )
-            .then_some(index)
-        })
-        .collect()
+pub(super) fn finished_command_indices(state: &TuiState) -> Vec<CommandLocation> {
+    state.finished_command_locations()
 }
 
 /// Selects a completed command without changing the draft, runtime, or timeline viewport.
@@ -365,11 +354,11 @@ pub(crate) fn inspect_command(
         }
         return ControllerEffect::None;
     }
-    let index = indices[position];
-    let TimelineItem::Command { view } = &state.timeline()[index] else {
+    let location = indices[position];
+    let Some(view) = state.command_view_at(location) else {
         return ControllerEffect::None;
     };
-    let mut details = CommandDetails::new(index, view.clone());
+    let mut details = CommandDetails::new(location, view.clone());
     details.set_compact(
         matches!(
             state.viewport_profile().width,

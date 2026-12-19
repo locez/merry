@@ -101,6 +101,11 @@ async fn role_default_tools_enforced_through_manager_spawn_and_cold_wake() {
     )
     .await;
     assert_eq!(rev_status.status, SubagentStatusLabel::Completed);
+    assert_eq!(rev_status.model.as_deref(), Some("test-model"));
+    assert!(
+        rev_status.context_window_tokens.is_some_and(|w| w > 0),
+        "coding child factory should populate effective context_window_tokens: {rev_status:?}"
+    );
     assert_eq!(
         std::fs::read_to_string(workspace.join("target.txt")).expect("r"),
         "original\n"

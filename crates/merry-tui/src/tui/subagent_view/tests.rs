@@ -163,12 +163,21 @@ fn subagent_card_and_status_chip_open_fullscreen_takeover_and_switch_agents() {
     for expected in [
         "Subagent · agent-alpha",
         "Inspecting layout engine",
-        "AGENTS",
+        "[▌ ",
+        "agent-beta",
         "Guide agent-alpha",
         "[Stop agent]",
     ] {
         assert!(takeover_text.contains(expected), "{takeover_text}");
     }
+    assert!(
+        !takeover_text.contains("AGENTS"),
+        "legacy left AGENTS rail must be replaced by top horizontal tab bar:\n{takeover_text}"
+    );
+    assert!(
+        !takeover_text.contains("[Close]"),
+        "redundant Close button must be removed:\n{takeover_text}"
+    );
 
     assert_eq!(
         click_text(&takeover, "[Stop agent]", 1, size, &mut state),
@@ -255,10 +264,22 @@ fn subagent_display_name_renders_across_task_dock_timeline_and_takeover_while_ro
     );
 
     let size = Size::new(110, 26);
-    // Collapsed dock preview + timeline card show display_name instead of raw agent-1.
+    // While the active subagent card is visible inside the viewport, TaskDock stays
+    // hidden (no duplication); the timeline card renders display_name directly.
+    let visible = render_to_text(&state, size.width, size.height);
+    assert!(visible.contains("Subagent Layout Audit"), "{visible}");
+    assert!(!visible.contains("[Tasks "), "{visible}");
+
+    // Push enough output below so the active subagent card scrolls out of viewport,
+    // triggering the sticky TaskDock with display_name and ID-based click routing.
+    let filler = (0..40)
+        .map(|idx| format!("progress-line-{idx:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    state.push_timeline_item(super::TimelineItem::Assistant { text: filler });
+
     let collapsed = render_to_text(&state, size.width, size.height);
     assert!(collapsed.contains("Layout Audit: running"), "{collapsed}");
-    assert!(collapsed.contains("Subagent Layout Audit"), "{collapsed}");
 
     // Expanded Tasks dock shows display_name and routes clicks by agent_id.
     state.task_dock_mut().toggle_expanded();
@@ -485,6 +506,8 @@ fn subagent_view_clears_stale_result_and_diagnostic_across_transitions() {
             agent_id: "agent-json".to_owned(),
             task_id: "task-json".to_owned(),
             display_name: None,
+            role: None,
+            crew_timeline_index: None,
             phase,
             summary: "live event".to_owned(),
             changed_paths: None,

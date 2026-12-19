@@ -387,6 +387,7 @@ pub(super) fn tool_fold(state: &TuiState, item: &TimelineItem, region_width: u16
             (wraps || has_preview).then_some(*expanded)
         }
         TimelineItem::Patch { changes, expanded } => (!changes.is_empty()).then_some(*expanded),
+        TimelineItem::ToolBatch(batch) => super::tool_batch::tool_batch_fold(batch),
         _ => None,
     }
 }

@@ -39,19 +39,7 @@ impl TuiState {
         let has_multiple_commands = self
             .overlays_mut()
             .any(|overlay| matches!(overlay, Overlay::CommandDetails(_)))
-            && self
-                .timeline
-                .iter()
-                .filter(|item| {
-                    matches!(
-                        item,
-                        TimelineItem::Command {
-                            view: crate::tui::state::CommandView::Finished { .. }
-                        }
-                    )
-                })
-                .nth(1)
-                .is_some();
+            && self.finished_command_locations().len() > 1;
         for overlay in self.overlays_mut() {
             match overlay {
                 Overlay::Settings(settings) => settings.set_compact(settings_compact),

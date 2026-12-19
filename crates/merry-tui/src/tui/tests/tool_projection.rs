@@ -176,35 +176,30 @@ fn projector_describes_runtime_control_tools() {
         &mut state,
     );
 
-    let summary: Vec<(&str, &str)> = state
-        .timeline()
-        .iter()
-        .map(|item| match item {
-            TimelineItem::ToolRunning {
-                title,
-                detail,
-                expanded,
-                ..
-            } => {
-                assert!(!expanded, "active tools start collapsed");
-                (title.as_str(), detail.as_str())
-            }
-            other => panic!("expected ToolRunning, got {other:?}"),
-        })
-        .collect();
+    assert_eq!(state.timeline().len(), 2);
+    let TimelineItem::SubagentCrew(crew) = &state.timeline()[0] else {
+        panic!(
+            "spawn_subagents should project into SubagentCrew, got {:?}",
+            state.timeline()[0]
+        );
+    };
+    assert_eq!(crew.pending_labels.len(), 2);
+    let TimelineItem::ToolRunning {
+        title,
+        detail,
+        expanded,
+        ..
+    } = &state.timeline()[1]
+    else {
+        panic!(
+            "cancel_subagents should remain ToolRunning while wait_subagents is silently absorbed, got {:?}",
+            state.timeline()[1]
+        );
+    };
+    assert!(!expanded, "active tools start collapsed");
     assert_eq!(
-        summary,
-        vec![
-            (
-                "Delegated",
-                "spawn_subagents tasks=[{\"task\":\"inspect runtime\"},{\"task\":\"inspect TUI\"}] wait=all"
-            ),
-            (
-                "Waited",
-                "wait_subagents agent_ids=[\"a1\",\"a2\"] mode=all timeout_secs=30"
-            ),
-            ("Cancelled", "cancel_subagents agent_ids=[\"a1\",\"a2\"]"),
-        ]
+        (title.as_str(), detail.as_str()),
+        ("Cancelled", "cancel_subagents agent_ids=[\"a1\",\"a2\"]")
     );
 }
 
@@ -320,14 +315,17 @@ fn projector_expands_tool_batches_in_model_order() {
         &mut state,
     );
 
-    assert_eq!(state.timeline().len(), 2);
+    assert_eq!(state.timeline().len(), 1);
+    let TimelineItem::ToolBatch(batch) = &state.timeline()[0] else {
+        panic!("2-call batch should project into TimelineItem::ToolBatch");
+    };
+    assert_eq!(batch.children.len(), 2);
     let rendered = render_to_text(&state, 120, 24);
-    let read_position = rendered
-        .find("Read")
-        .filter(|_| rendered.contains("first.rs"))
-        .expect("read call is visible");
-    let process_position = rendered.find("Running ").expect("process call is running");
-    assert!(read_position < process_position);
+    let read_position = rendered.find("first.rs").expect("read call is visible");
+    let process_position = rendered
+        .find("rg --files")
+        .expect("process call is visible");
+    assert!(read_position < process_position, "{rendered}");
     assert!(
         rendered.contains("rg --files") && rendered.contains("in src"),
         "{rendered}"

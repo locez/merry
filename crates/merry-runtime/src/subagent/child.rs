@@ -12,7 +12,7 @@ use crate::{
     },
 };
 use merry_core::{SubagentId, SubagentTaskId};
-use merry_llm::{GenerationConfig, ReasoningEffort};
+use merry_llm::{GenerationConfig, ModelName, ReasoningEffort};
 pub(super) use projection::{ChildLoopProjection, apply_loop_result};
 #[cfg(test)]
 pub(super) use settle::finish_child_with_status;
@@ -42,6 +42,8 @@ pub(super) struct PreparedChildBuild {
     pub(super) task: SubagentTaskSpec,
     pub(super) agent: Agent,
     pub(super) generation_config: GenerationConfig,
+    pub(super) resolved_model: Option<ModelName>,
+    pub(super) context_window_tokens: Option<u64>,
     pub(super) inherits_parent_primary_model: bool,
     pub(super) pinned_reasoning_effort: Option<ReasoningEffort>,
     pub(super) synced_parent_settings_epoch: u64,
@@ -73,6 +75,7 @@ pub(super) enum ChildSpawnPayload {
     HotResume {
         launch: Box<ChildLoopLaunch>,
         synced_epoch_update: Option<u64>,
+        synced_model_update: Option<(ModelName, Option<u64>)>,
     },
 }
 
@@ -87,6 +90,10 @@ impl SubagentManager {
     ) -> Result<PreparedChildBuild, crate::RuntimeError> {
         let child_session_id = super::events::child_session_id_for_agent(agent_id);
         let live_env = self.live_env().await;
+        let inherited_model = live_env.as_ref().map(|env| env.primary_model.clone());
+        let inherited_context_window = live_env
+            .as_ref()
+            .and_then(super::LiveAgentEnv::effective_primary_context_window);
         let synced_parent_settings_epoch = live_env.as_ref().map_or(0, |env| env.settings_epoch);
         let parent_generation_config = live_env
             .as_ref()
@@ -129,10 +136,24 @@ impl SubagentManager {
             self.max_total_tokens(),
         );
         let generation_config = built.generation_config.unwrap_or(default_generation_config);
+        let resolved_model = built.resolved_model.or_else(|| {
+            built
+                .inherits_parent_primary_model
+                .then_some(inherited_model)
+                .flatten()
+        });
+        let context_window_tokens = built.context_window_tokens.or_else(|| {
+            built
+                .inherits_parent_primary_model
+                .then_some(inherited_context_window)
+                .flatten()
+        });
         Ok(PreparedChildBuild {
             task,
             agent: built.agent,
             generation_config,
+            resolved_model,
+            context_window_tokens,
             inherits_parent_primary_model: built.inherits_parent_primary_model,
             pinned_reasoning_effort: built.pinned_reasoning_effort,
             synced_parent_settings_epoch,
@@ -218,6 +239,8 @@ impl SubagentManager {
                 agent.task = prepared.task.clone();
                 agent.agent = Some(prepared.agent.clone());
                 agent.generation_config = Some(prepared.generation_config.clone());
+                agent.resolved_model = prepared.resolved_model;
+                agent.context_window_tokens = prepared.context_window_tokens;
                 agent.inherits_parent_primary_model = prepared.inherits_parent_primary_model;
                 agent.pinned_reasoning_effort = prepared.pinned_reasoning_effort;
                 agent.synced_parent_settings_epoch = prepared.synced_parent_settings_epoch;
@@ -237,12 +260,17 @@ impl SubagentManager {
             ChildSpawnPayload::HotResume {
                 launch,
                 synced_epoch_update,
+                synced_model_update,
             } => {
                 agent.task = launch.task.clone();
                 agent.started_at = Some(tokio::time::Instant::now());
                 if let Some(synced_epoch) = synced_epoch_update {
                     agent.synced_parent_settings_epoch = synced_epoch;
                     agent.generation_config = Some(launch.generation_config.clone());
+                }
+                if let Some((model, context_window)) = synced_model_update {
+                    agent.resolved_model = Some(model);
+                    agent.context_window_tokens = context_window;
                 }
                 *launch
             }

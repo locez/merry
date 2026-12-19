@@ -1,6 +1,5 @@
-//! Fullscreen framed interactive Subagent Takeover View renderer and pointer
-//! hit-tester (reusing the parent timeline renderer + embedded follow-up
-//! composer, matching Section 4.2 of the TUI redesign spec).
+//! Fullscreen framed Subagent Takeover View with Top Horizontal Tab Bar (`‹`/`›` overflow)
+//! and 2-line read-only telemetry header sharing `status/telemetry.rs` formatters.
 
 use super::{SubagentEntry, SubagentTakeoverOverlay, SubagentTakeoverPointer};
 use crate::tui::{
@@ -9,17 +8,23 @@ use crate::tui::{
         ChipSpec, EmbeddedComposerSpec, LaidOutChip, ModalRects, chip_pointer_at,
         embedded_composer_height, fullscreen_modal_rects, layout_chip_rows, modal_selection_style,
         modal_surface_style, render_chip_rows, render_divider, render_embedded_composer,
-        render_modal_container, render_vertical_divider,
+        render_modal_container,
     },
     motion::{self, MotionClock},
     overlay_render::semantic_style,
-    render::{TimelineMouseDown, render_timeline_pane, timeline_link_at, timeline_mouse_down},
+    render::{
+        TimelineMouseDown, format_subagent_activity_summary, render_timeline_pane,
+        timeline_link_at, timeline_mouse_down,
+    },
     state::TuiState,
+    status::telemetry::{
+        format_context_usage, format_elapsed_ms, format_model_with_reasoning, format_token_count,
+    },
     theme::SemanticColor,
 };
 use ratatui::{
     Frame,
-    layout::{Alignment, Constraint, Direction, Layout, Position, Rect, Size},
+    layout::{Alignment, Constraint, Layout, Position, Rect, Size},
     style::Modifier,
     text::{Line, Span},
     widgets::{Block, BorderType, Borders, Paragraph},
@@ -29,8 +34,10 @@ use unicode_width::UnicodeWidthStr;
 #[derive(Debug, Clone, Copy)]
 struct TakeoverLayout {
     modal: ModalRects,
-    rail: Option<Rect>,
-    divider: Option<Rect>,
+    tabs: Rect,
+    tabs_divider: Rect,
+    telemetry: Rect,
+    telemetry_divider: Rect,
     timeline: Rect,
     composer: Rect,
     footer_divider: Rect,
@@ -44,79 +51,154 @@ fn takeover_layout(
 ) -> TakeoverLayout {
     let modal = fullscreen_modal_rects(area);
     let inner = modal.inner;
-
-    if inner.is_empty() {
-        return TakeoverLayout {
-            modal,
-            rail: None,
-            divider: None,
-            timeline: Rect::default(),
-            composer: Rect::default(),
-            footer_divider: Rect::default(),
-            footer: Rect::default(),
+    let c = if inner.is_empty() {
+        [Rect::default(); 8]
+    } else {
+        let has_tabs = subagent_count > 0 && inner.height >= 7;
+        let has_tabs_div = has_tabs && inner.height >= 10;
+        let telemetry_h = match (subagent_count, inner.height) {
+            (0, _) | (_, 0..=5) => 0,
+            (_, 6..=8) => 1,
+            _ => 2,
         };
-    }
-
-    let has_footer_divider = inner.height >= 6;
-    let v_chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
+        let has_tel_div = telemetry_h > 0 && inner.height >= 11;
+        let overhead = u16::from(has_tabs)
+            + u16::from(has_tabs_div)
+            + telemetry_h
+            + u16::from(has_tel_div)
+            + 1;
+        let body_rem = inner.height.saturating_sub(overhead);
+        let composer_h = if body_rem >= 6 {
+            takeover.map_or(3, |v| {
+                embedded_composer_height(v.child_state(), inner.width, body_rem.saturating_sub(3))
+            })
+        } else {
+            0
+        };
+        let has_footer_div = composer_h == 0 && inner.height >= 6;
+        Layout::vertical([
+            Constraint::Length(u16::from(has_tabs)),
+            Constraint::Length(u16::from(has_tabs_div)),
+            Constraint::Length(telemetry_h),
+            Constraint::Length(u16::from(has_tel_div)),
             Constraint::Min(1),
-            Constraint::Length(u16::from(has_footer_divider)),
+            Constraint::Length(composer_h),
+            Constraint::Length(u16::from(has_footer_div)),
             Constraint::Length(1),
         ])
-        .split(inner);
-
-    let main = v_chunks[0];
-    let (rail, divider, content) = if subagent_count > 1 && main.width >= 76 {
-        let rail_w = (main.width / 4).clamp(20, 28);
-        let h_chunks = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([
-                Constraint::Length(rail_w),
-                Constraint::Length(3),
-                Constraint::Min(1),
-            ])
-            .split(main);
-        (
-            Some(h_chunks[0]),
-            Some(Rect::new(
-                h_chunks[1].x + 1,
-                h_chunks[1].y,
-                1,
-                h_chunks[1].height,
-            )),
-            h_chunks[2],
-        )
-    } else {
-        (None, None, main)
+        .areas(inner)
     };
-
-    let composer_h = if content.height >= 6 {
-        takeover.map_or(3, |view| {
-            embedded_composer_height(
-                view.child_state(),
-                content.width,
-                content.height.saturating_sub(3),
-            )
-        })
-    } else {
-        0
-    };
-    let right_chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(1), Constraint::Length(composer_h)])
-        .split(content);
-
     TakeoverLayout {
         modal,
-        rail,
-        divider,
-        timeline: right_chunks[0],
-        composer: right_chunks[1],
-        footer_divider: v_chunks[1],
-        footer: v_chunks[2],
+        tabs: c[0],
+        tabs_divider: c[1],
+        telemetry: c[2],
+        telemetry_divider: c[3],
+        timeline: c[4],
+        composer: c[5],
+        footer_divider: c[6],
+        footer: c[7],
     }
+}
+
+struct LaidOutTab {
+    index: usize,
+    label: String,
+    start_x: usize,
+    end_x: usize,
+}
+
+struct TabBarLayout {
+    show_prev: bool,
+    show_next: bool,
+    tabs: Vec<LaidOutTab>,
+}
+
+fn layout_tab_bar(
+    subagents: &[SubagentEntry],
+    selected_index: usize,
+    clock: MotionClock,
+    width: u16,
+) -> TabBarLayout {
+    let total_w = usize::from(width);
+    if subagents.is_empty() || total_w == 0 {
+        return TabBarLayout {
+            show_prev: false,
+            show_next: false,
+            tabs: Vec::new(),
+        };
+    }
+    let sel = selected_index.min(subagents.len() - 1);
+    let name_cap = if total_w < 60 { 14 } else { 20 };
+    let labels: Vec<String> = subagents
+        .iter()
+        .enumerate()
+        .map(|(i, e)| {
+            let g = e.phase.glyph(clock);
+            let name = truncate_columns(e.display_label(), name_cap);
+            let el = if e.elapsed_ms > 0 {
+                format!(" {}", format_elapsed_ms(e.elapsed_ms, false))
+            } else {
+                String::new()
+            };
+            let mark = if i == sel { "▌ " } else { "" };
+            format!("[{mark}{g} {name}{el}]")
+        })
+        .collect();
+
+    let (mut start, mut end) = (sel, sel + 1);
+    let fits = |s: usize, e: usize| {
+        let arrows = (usize::from(s > 0) + usize::from(e < subagents.len())) * 2;
+        let tabs_w: usize = labels[s..e].iter().map(|l| l.width()).sum::<usize>()
+            + e.saturating_sub(s).saturating_sub(1) * 2;
+        arrows + tabs_w <= total_w
+    };
+    while (end < subagents.len() && fits(start, end + 1)) || (start > 0 && fits(start - 1, end)) {
+        if end < subagents.len() && fits(start, end + 1) {
+            end += 1;
+        }
+        if start > 0 && fits(start - 1, end) {
+            start -= 1;
+        }
+    }
+
+    let (show_prev, show_next) = (start > 0, end < subagents.len());
+    let mut cursor = usize::from(show_prev) * 2;
+    let max_end = total_w.saturating_sub(usize::from(show_next) * 2);
+    let mut tabs = Vec::with_capacity(end - start);
+    for (idx, raw) in labels.iter().enumerate().take(end).skip(start) {
+        let avail = max_end.saturating_sub(cursor);
+        if avail == 0 {
+            break;
+        }
+        let label = truncate_columns(raw, avail);
+        let w = label.width();
+        tabs.push(LaidOutTab {
+            index: idx,
+            label,
+            start_x: cursor,
+            end_x: cursor + w,
+        });
+        cursor = cursor.saturating_add(w + 2);
+    }
+    TabBarLayout {
+        show_prev,
+        show_next,
+        tabs,
+    }
+}
+
+fn selected_subagent_index(
+    subagents: &[SubagentEntry],
+    takeover: Option<&SubagentTakeoverOverlay>,
+) -> usize {
+    takeover
+        .and_then(|v| {
+            subagents
+                .iter()
+                .position(|e| e.agent_id == v.selected_agent_id())
+        })
+        .unwrap_or(0)
 }
 
 pub(crate) fn render_subagent_takeover(
@@ -126,41 +208,46 @@ pub(crate) fn render_subagent_takeover(
 ) {
     let subagents = state.subagents();
     let layout = takeover_layout(frame.area(), subagents.len(), Some(takeover));
-    let selected_index = subagents
-        .iter()
-        .position(|entry| entry.agent_id == takeover.selected_agent_id())
-        .unwrap_or(0);
+    let selected_index = selected_subagent_index(subagents, Some(takeover));
     let current = subagents.get(selected_index);
-    let border_slot = current.map_or(SemanticColor::BorderFocus, |entry| entry.phase.color());
     let surface = modal_surface_style(state);
     let clock = MotionClock::now();
 
-    let title_text = match current {
-        Some(entry) => {
-            if let Some(display_name) = entry
+    let title_text = current.map_or_else(
+        || "Subagents".to_owned(),
+        |e| {
+            let g = e.phase.glyph(clock);
+            let name = e
                 .display_name
                 .as_deref()
                 .map(str::trim)
-                .filter(|value| !value.is_empty())
-            {
-                format!(
-                    "{} Subagent · {} ({})",
-                    entry.phase.glyph(clock),
-                    display_name,
-                    entry.agent_id
-                )
-            } else {
-                format!(
-                    "{} Subagent · {} ({})",
-                    entry.phase.glyph(clock),
-                    entry.agent_id,
-                    entry.task_id
-                )
+                .filter(|v| !v.is_empty());
+            match name {
+                Some(n) => format!("{g} Subagent · {n} ({})", e.agent_id),
+                None => format!("{g} Subagent · {} ({})", e.agent_id, e.task_id),
             }
+        },
+    );
+    let mut right = vec![Span::raw(" ")];
+    if let Some(entry) = current {
+        right.push(Span::styled(
+            format!("[{}]", entry.phase.label()),
+            semantic_style(state, entry.phase.color()).add_modifier(Modifier::BOLD),
+        ));
+        if subagents.len() > 1 {
+            right.push(Span::styled(
+                format!("  {}/{}", selected_index + 1, subagents.len()),
+                semantic_style(state, SemanticColor::Muted),
+            ));
         }
-        None => "Subagents".to_owned(),
-    };
-    let mut block = Block::default()
+        right.push(Span::raw("  "));
+    }
+    right.push(Span::styled(
+        "[×] ",
+        semantic_style(state, SemanticColor::Muted).add_modifier(Modifier::BOLD),
+    ));
+    let border_color = current.map_or(SemanticColor::BorderFocus, |e| e.phase.color());
+    let block = Block::default()
         .title(Line::from(vec![
             Span::styled(
                 crate::tui::glyphs::BRAND_PAW_BADGE,
@@ -171,80 +258,201 @@ pub(crate) fn render_subagent_takeover(
                 semantic_style(state, SemanticColor::Heading).add_modifier(Modifier::BOLD),
             ),
         ]))
+        .title(Line::from(right).alignment(Alignment::Right))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(semantic_style(state, border_slot).add_modifier(Modifier::BOLD));
-
-    let mut right_spans = vec![Span::raw(" ")];
-    if let Some(entry) = current {
-        right_spans.push(Span::styled(
-            format!("[{}]", entry.phase.label()),
-            semantic_style(state, entry.phase.color()).add_modifier(Modifier::BOLD),
-        ));
-        if subagents.len() > 1 {
-            right_spans.push(Span::styled(
-                format!("  {}/{}", selected_index + 1, subagents.len()),
-                semantic_style(state, SemanticColor::Muted),
-            ));
-        }
-        right_spans.push(Span::raw("  "));
-    }
-    right_spans.push(Span::styled(
-        "[×]",
-        semantic_style(state, SemanticColor::Muted).add_modifier(Modifier::BOLD),
-    ));
-    right_spans.push(Span::raw(" "));
-    block = block.title(Line::from(right_spans).alignment(Alignment::Right));
+        .border_style(semantic_style(state, border_color).add_modifier(Modifier::BOLD));
     render_modal_container(frame, state.theme(), layout.modal.region, block);
-
     if layout.modal.inner.is_empty() {
         return;
     }
 
-    if let Some(rail) = layout.rail {
-        render_subagent_rail(frame, state, subagents, selected_index, clock, rail);
+    if !layout.tabs.is_empty() {
+        render_subagent_tab_bar(frame, state, subagents, selected_index, clock, layout.tabs);
     }
-    if let Some(divider) = layout.divider {
-        render_vertical_divider(frame, state, divider);
+    render_divider(frame, state, layout.tabs_divider);
+    if !layout.telemetry.is_empty()
+        && let Some(entry) = current
+    {
+        render_telemetry_header(frame, state, takeover, entry, layout.telemetry);
     }
-
-    // Reuse the main virtualized timeline renderer for full Markdown, Thinking
-    // rails, running shimmer, and collapsible tool outputs!
+    render_divider(frame, state, layout.telemetry_divider);
     if !layout.timeline.is_empty() {
         if takeover.child_state().timeline().is_empty() {
-            let empty_msg = current.map_or(
+            let msg = current.map_or(
                 "No subagents have been launched in this session.",
                 |_| "Waiting for subagent transcript…",
             );
+            let style = semantic_style(state, SemanticColor::Muted).patch(surface);
             frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    empty_msg,
-                    semantic_style(state, SemanticColor::Muted).patch(surface),
-                )))
-                .style(surface),
+                Paragraph::new(Line::from(Span::styled(msg, style))).style(surface),
                 layout.timeline,
             );
         } else {
             render_timeline_pane(frame, takeover.child_state(), layout.timeline, false);
         }
     }
-
-    // Interactive composer directly below the subagent timeline.
     if !layout.composer.is_empty() {
         render_subagent_composer(frame, state, takeover, current, layout.composer);
     }
-
     render_divider(frame, state, layout.footer_divider);
-    let is_active = current.is_some_and(|entry| entry.phase.is_active());
-    let can_close = current.is_some_and(|entry| !entry.phase.is_active() && !entry.closed);
-    render_takeover_footer(
-        frame,
-        state,
-        subagents.len() > 1,
-        is_active,
-        can_close,
-        layout.footer,
+    let rows = takeover_footer_rows(
+        current.is_some_and(|e| e.phase.is_active()),
+        layout.footer.width,
     );
+    let hint = if subagents.len() > 1 {
+        "←→ Switch tab · Enter Send · Esc Back"
+    } else {
+        "Enter Send · Esc Back · ↑↓ Scroll"
+    };
+    render_chip_rows(frame, state, &rows, layout.footer, Some(hint));
+}
+
+fn render_subagent_tab_bar(
+    frame: &mut Frame<'_>,
+    state: &TuiState,
+    subagents: &[SubagentEntry],
+    selected_index: usize,
+    clock: MotionClock,
+    area: Rect,
+) {
+    let surface = modal_surface_style(state);
+    let bar = layout_tab_bar(subagents, selected_index, clock, area.width);
+    let arrow = semantic_style(state, SemanticColor::Focus)
+        .add_modifier(Modifier::BOLD)
+        .patch(surface);
+    let mut spans = Vec::new();
+    let mut cursor = 0usize;
+    if bar.show_prev {
+        spans.push(Span::styled("‹ ", arrow));
+        cursor = 2;
+    }
+    for (idx, tab) in bar.tabs.iter().enumerate() {
+        if idx > 0 {
+            spans.push(Span::styled("  ", surface));
+        }
+        let selected = tab.index == selected_index;
+        let phase = subagents[tab.index].phase;
+        let base = if selected {
+            modal_selection_style(state, true).add_modifier(Modifier::BOLD)
+        } else {
+            semantic_style(state, phase.color()).patch(surface)
+        };
+        let mut t_spans = vec![Span::styled(tab.label.clone(), base)];
+        if phase.is_active() && !selected {
+            t_spans = motion::flow_running_spans(
+                t_spans,
+                state.theme(),
+                None,
+                clock,
+                state.animations_enabled(),
+            );
+        }
+        cursor = tab.end_x;
+        spans.extend(t_spans);
+    }
+    if bar.show_next {
+        let gap = usize::from(area.width).saturating_sub(cursor + 2);
+        if gap > 0 {
+            spans.push(Span::styled(" ".repeat(gap), surface));
+        }
+        spans.push(Span::styled(" ›", arrow));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)).style(surface), area);
+}
+
+fn render_telemetry_header(
+    frame: &mut Frame<'_>,
+    state: &TuiState,
+    takeover: &SubagentTakeoverOverlay,
+    entry: &SubagentEntry,
+    area: Rect,
+) {
+    let surface = modal_surface_style(state);
+    let width = usize::from(area.width);
+    let child = takeover.child_state();
+
+    let context_label = if let Some(u) = child.usage() {
+        let window = u
+            .context
+            .map(|c| c.effective_window_tokens)
+            .or(entry.context_window_tokens);
+        format_context_usage(Some(u.last.input_tokens()), window)
+    } else if let Some(u) = entry.usage {
+        if entry.turns_used <= 1 {
+            format_context_usage(Some(u.input_tokens), entry.context_window_tokens)
+        } else {
+            let total = format!("total {}", format_token_count(u.total_tokens));
+            Some(match entry.context_window_tokens.filter(|&w| w > 0) {
+                Some(w) => format!("{total} · ctx {}", format_token_count(w)),
+                None => total,
+            })
+        }
+    } else {
+        format_context_usage(None, entry.context_window_tokens)
+    };
+    let mut line1: Vec<String> = [
+        entry
+            .model
+            .as_deref()
+            .map(|m| format_model_with_reasoning(m, entry.reasoning_effort.as_deref()))
+            .or_else(|| {
+                entry
+                    .reasoning_effort
+                    .as_deref()
+                    .map(|e| format!("reasoning: {e}"))
+            }),
+        child.output_rate().measured_label(),
+        context_label,
+        (entry.elapsed_ms > 0).then(|| format_elapsed_ms(entry.elapsed_ms, true)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if line1.is_empty() {
+        line1.push(format!("{} · {}", entry.agent_id, entry.phase.label()));
+    }
+    let activity = format_subagent_activity_summary(&entry.summary);
+    let line2: Vec<String> = [
+        entry.role.as_deref().map(|r| format!("role: {r}")),
+        (entry.turns_used > 0 || entry.role.is_some()).then(|| {
+            format!(
+                "{} turn{}",
+                entry.turns_used,
+                if entry.turns_used == 1 { "" } else { "s" }
+            )
+        }),
+        (entry.tool_calls > 0 || entry.role.is_some()).then(|| {
+            format!(
+                "{} tool{}",
+                entry.tool_calls,
+                if entry.tool_calls == 1 { "" } else { "s" }
+            )
+        }),
+        (!activity.is_empty()).then(|| {
+            format!(
+                "{}{activity}",
+                if entry.phase.is_active() { "Now: " } else { "" }
+            )
+        }),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+
+    let mut lines = vec![Line::from(Span::styled(
+        truncate_columns(&line1.join(" · "), width),
+        semantic_style(state, SemanticColor::ToolKeyword)
+            .add_modifier(Modifier::BOLD)
+            .patch(surface),
+    ))];
+    if area.height >= 2 {
+        lines.push(Line::from(Span::styled(
+            truncate_columns(&line2.join(" · "), width),
+            semantic_style(state, SemanticColor::TextSecondary).patch(surface),
+        )));
+    }
+    frame.render_widget(Paragraph::new(lines).style(surface), area);
 }
 
 fn render_subagent_composer(
@@ -254,22 +462,19 @@ fn render_subagent_composer(
     current: Option<&SubagentEntry>,
     area: Rect,
 ) {
+    let active = current.is_some_and(|e| e.phase.is_active());
+    let (verb, placeholder) = if active {
+        ("Guide", "Type guidance for this subagent and press Enter…")
+    } else {
+        (
+            "Follow up with",
+            "Send a follow-up message to continue with this subagent…",
+        )
+    };
     let label = current.map_or_else(
         || "Subagent input".to_owned(),
-        |entry| {
-            let name = entry.display_label();
-            if entry.phase.is_active() {
-                format!("Guide {name}")
-            } else {
-                format!("Follow up with {name}")
-            }
-        },
+        |e| format!("{verb} {}", e.display_label()),
     );
-    let placeholder = if current.is_some_and(|e| e.phase.is_active()) {
-        "Type guidance for this subagent and press Enter…"
-    } else {
-        "Send a follow-up message to continue with this subagent…"
-    };
     render_embedded_composer(
         frame,
         parent,
@@ -285,144 +490,34 @@ fn render_subagent_composer(
     );
 }
 
-fn render_subagent_rail(
-    frame: &mut Frame<'_>,
-    state: &TuiState,
-    subagents: &[SubagentEntry],
-    selected_index: usize,
-    clock: MotionClock,
-    area: Rect,
-) {
-    let surface = modal_surface_style(state);
-    let mut lines = vec![Line::from(Span::styled(
-        "AGENTS",
-        semantic_style(state, SemanticColor::Focus)
-            .add_modifier(Modifier::BOLD)
-            .patch(surface),
-    ))];
-    let rail_visible = usize::from(area.height.saturating_sub(1)).max(1);
-    let rail_offset = subagent_rail_offset(selected_index, subagents.len(), rail_visible);
-    let has_scrollbar = subagents.len() > rail_visible && area.width >= 4;
-    let width = usize::from(area.width.saturating_sub(u16::from(has_scrollbar)));
-    for (index, entry) in subagents
-        .iter()
-        .enumerate()
-        .skip(rail_offset)
-        .take(rail_visible)
-    {
-        let selected = index == selected_index;
-        let base = modal_selection_style(state, selected);
-        let glyph = entry.phase.glyph(clock);
-        let label = truncate_columns(entry.display_label(), width.saturating_sub(5).max(1));
-        let pad = width.saturating_sub(4 + UnicodeWidthStr::width(label.as_str()));
-        let mut row_spans = vec![
-            Span::styled(if selected { "▌ " } else { "  " }, base),
-            Span::styled(
-                format!("{glyph} "),
-                semantic_style(state, entry.phase.color())
-                    .add_modifier(Modifier::BOLD)
-                    .patch(base),
-            ),
-            Span::styled(label, base.add_modifier(Modifier::BOLD)),
-        ];
-        if entry.phase.is_active() {
-            row_spans = motion::flow_running_spans(
-                row_spans,
-                state.theme(),
-                None,
-                clock,
-                state.animations_enabled(),
-            );
-        }
-        row_spans.push(Span::styled(" ".repeat(pad), base));
-        lines.push(Line::from(row_spans));
-    }
-    frame.render_widget(Paragraph::new(lines).style(surface), area);
-    if has_scrollbar {
-        let bar_area = Rect::new(
-            area.x,
-            area.y.saturating_add(1),
-            area.width,
-            area.height.saturating_sub(1),
-        );
-        crate::tui::modal_frame::render_scrollbar(
-            frame,
-            state,
-            bar_area,
-            subagents.len(),
-            rail_visible,
-            rail_offset,
-            true,
-        );
-    }
-}
-
 fn takeover_footer_rows(
-    has_multiple: bool,
     is_active: bool,
-    can_close: bool,
     avail_width: u16,
 ) -> Vec<Vec<LaidOutChip<SubagentTakeoverPointer>>> {
-    let mut chips = vec![ChipSpec {
-        label: "← Back".to_owned(),
-        color: SemanticColor::Focus,
+    let chip = |label: &str, color, payload| ChipSpec {
+        label: label.to_owned(),
+        color,
         selected: false,
-        payload: SubagentTakeoverPointer::Back,
-    }];
+        payload,
+    };
+    let mut chips = vec![chip(
+        "← Back",
+        SemanticColor::Focus,
+        SubagentTakeoverPointer::Back,
+    )];
     if is_active {
-        chips.push(ChipSpec {
-            label: "Stop agent".to_owned(),
-            color: SemanticColor::Error,
-            selected: false,
-            payload: SubagentTakeoverPointer::Stop,
-        });
-    } else if can_close {
-        chips.push(ChipSpec {
-            label: "Close".to_owned(),
-            color: SemanticColor::Muted,
-            selected: false,
-            payload: SubagentTakeoverPointer::Close,
-        });
+        chips.push(chip(
+            "Stop agent",
+            SemanticColor::Error,
+            SubagentTakeoverPointer::Stop,
+        ));
     }
-    if has_multiple {
-        chips.push(ChipSpec {
-            label: "Prev".to_owned(),
-            color: SemanticColor::ToolKeyword,
-            selected: false,
-            payload: SubagentTakeoverPointer::Previous,
-        });
-        chips.push(ChipSpec {
-            label: "Next".to_owned(),
-            color: SemanticColor::ToolKeyword,
-            selected: false,
-            payload: SubagentTakeoverPointer::Next,
-        });
-    }
-    chips.push(ChipSpec {
-        label: "Refresh".to_owned(),
-        color: SemanticColor::Muted,
-        selected: false,
-        payload: SubagentTakeoverPointer::Refresh,
-    });
+    chips.push(chip(
+        "Refresh",
+        SemanticColor::Muted,
+        SubagentTakeoverPointer::Refresh,
+    ));
     layout_chip_rows(chips, avail_width, 2)
-}
-
-fn render_takeover_footer(
-    frame: &mut Frame<'_>,
-    state: &TuiState,
-    has_multiple: bool,
-    is_active: bool,
-    can_close: bool,
-    area: Rect,
-) {
-    let rows = takeover_footer_rows(has_multiple, is_active, can_close, area.width);
-    render_chip_rows(
-        frame,
-        state,
-        &rows,
-        area,
-        Some("Enter Send · Esc Back · ↑↓ Scroll"),
-    );
 }
 
 fn active_takeover(state: &TuiState) -> Option<&SubagentTakeoverOverlay> {
@@ -449,13 +544,6 @@ pub(crate) fn prepare_viewport(state: &mut TuiState, area: Rect) {
     }
 }
 
-fn subagent_rail_offset(selected_index: usize, total: usize, visible: usize) -> usize {
-    let visible = visible.max(1);
-    selected_index
-        .saturating_sub(visible.saturating_sub(1))
-        .min(total.saturating_sub(visible))
-}
-
 pub(crate) fn subagent_view_timeline_rect(state: &TuiState, area: Rect) -> Rect {
     takeover_layout(area, state.subagents().len(), active_takeover(state)).timeline
 }
@@ -466,76 +554,61 @@ pub(crate) fn subagent_takeover_pointer(
     position: Position,
 ) -> Option<SubagentTakeoverPointer> {
     let subagents = state.subagents();
-    let layout = takeover_layout(area, subagents.len(), active_takeover(state));
+    let takeover = active_takeover(state);
+    let layout = takeover_layout(area, subagents.len(), takeover);
     if layout.modal.close_hit(position) {
         return Some(SubagentTakeoverPointer::Back);
     }
-    if let Some(rail) = layout.rail
-        && rail.contains(position)
-    {
-        let selected_index = match state.overlay() {
-            Some(crate::tui::overlay::Overlay::SubagentInspect(takeover)) => subagents
-                .iter()
-                .position(|entry| entry.agent_id == takeover.selected_agent_id())
-                .unwrap_or(0),
-            _ => 0,
-        };
-        let rail_visible = usize::from(rail.height.saturating_sub(1)).max(1);
-        let rail_offset = subagent_rail_offset(selected_index, subagents.len(), rail_visible);
-        let local_y = usize::from(position.y.saturating_sub(rail.y));
-        if local_y >= 1
-            && let Some(entry) = subagents.get(rail_offset + local_y - 1)
-        {
-            return Some(SubagentTakeoverPointer::SelectAgent(entry.agent_id.clone()));
+    if layout.tabs.contains(position) {
+        let sel = selected_subagent_index(subagents, takeover);
+        let bar = layout_tab_bar(subagents, sel, MotionClock::now(), layout.tabs.width);
+        let rel_x = usize::from(position.x.saturating_sub(layout.tabs.x));
+        if bar.show_prev && rel_x < 2 {
+            return Some(SubagentTakeoverPointer::Previous);
         }
+        if bar.show_next && rel_x >= usize::from(layout.tabs.width).saturating_sub(2) {
+            return Some(SubagentTakeoverPointer::Next);
+        }
+        return bar
+            .tabs
+            .into_iter()
+            .find(|t| (t.start_x..t.end_x).contains(&rel_x))
+            .map(|t| SubagentTakeoverPointer::SelectAgent(subagents[t.index].agent_id.clone()));
     }
     if layout.composer.contains(position) {
         return Some(SubagentTakeoverPointer::Composer);
     }
     if layout.timeline.contains(position)
-        && let Some(crate::tui::overlay::Overlay::SubagentInspect(takeover)) = state.overlay()
+        && let Some(takeover) = takeover
     {
-        return match timeline_mouse_down(
-            takeover.child_state(),
-            layout.timeline,
-            Size::new(area.width, area.height),
-            position,
-        ) {
-            TimelineMouseDown::ToggleCommand(index) => {
-                Some(SubagentTakeoverPointer::TimelineToggleCommand(index))
+        let child = takeover.child_state();
+        let size = Size::new(area.width, area.height);
+        return match timeline_mouse_down(child, layout.timeline, size, position) {
+            TimelineMouseDown::ToggleCommand(i) => {
+                Some(SubagentTakeoverPointer::TimelineToggleCommand(i))
             }
-            TimelineMouseDown::ToggleThinking(index) => {
-                Some(SubagentTakeoverPointer::TimelineToggleThinking(index))
+            TimelineMouseDown::ToggleThinking(i) => {
+                Some(SubagentTakeoverPointer::TimelineToggleThinking(i))
             }
-            TimelineMouseDown::Copy(text) => Some(SubagentTakeoverPointer::TimelineCopy(text)),
+            TimelineMouseDown::Copy(t) => Some(SubagentTakeoverPointer::TimelineCopy(t)),
             TimelineMouseDown::CopyTooLarge => Some(SubagentTakeoverPointer::TimelineCopyTooLarge),
             _ => {
-                let child = takeover.child_state();
-                let profile =
+                let p =
                     crate::tui::layout::ViewportProfile::for_area(area, child.max_reading_width());
-                timeline_link_at(child, layout.timeline, profile, position)
-                    .map(|link| SubagentTakeoverPointer::TimelineOpenUrl(link.url))
+                timeline_link_at(child, layout.timeline, p, position)
+                    .map(|l| SubagentTakeoverPointer::TimelineOpenUrl(l.url))
             }
         };
     }
     if layout.footer.contains(position) {
-        let selected_id = match state.overlay() {
-            Some(crate::tui::overlay::Overlay::SubagentInspect(takeover)) => {
-                takeover.selected_agent_id()
-            }
-            _ => "",
-        };
-        let selected_entry = state.subagent_by_id(selected_id);
-        let is_active = selected_entry.is_some_and(|entry| entry.phase.is_active());
-        let can_close =
-            selected_entry.is_some_and(|entry| !entry.phase.is_active() && !entry.closed);
-        let rows = takeover_footer_rows(
-            subagents.len() > 1,
-            is_active,
-            can_close,
-            layout.footer.width,
+        let active = takeover
+            .and_then(|v| state.subagent_by_id(v.selected_agent_id()))
+            .is_some_and(|e| e.phase.is_active());
+        return chip_pointer_at(
+            &takeover_footer_rows(active, layout.footer.width),
+            layout.footer,
+            position,
         );
-        return chip_pointer_at(&rows, layout.footer, position);
     }
     None
 }

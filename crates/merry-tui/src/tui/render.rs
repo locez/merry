@@ -43,7 +43,10 @@ mod mcp_style;
 pub(crate) use pending_queue::{PendingQueuePointer, pending_queue_pointer_at};
 mod pending_queue;
 mod sticky;
+mod subagent_crew;
+pub(crate) use subagent_crew::format_subagent_activity_summary;
 pub(crate) mod task_dock;
+mod tool_batch;
 mod tool_editorial;
 
 pub(crate) mod background_task_modal;

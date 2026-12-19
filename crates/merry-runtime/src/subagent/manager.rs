@@ -142,6 +142,8 @@ pub(super) struct ManagedSubagent {
     pub(super) agent: Option<Agent>,
     pub(super) run_state: ChildRunState,
     pub(super) generation_config: Option<merry_llm::GenerationConfig>,
+    pub(super) resolved_model: Option<merry_llm::ModelName>,
+    pub(super) context_window_tokens: Option<u64>,
     pub(super) inherits_parent_primary_model: bool,
     pub(super) pinned_reasoning_effort: Option<merry_llm::ReasoningEffort>,
     pub(super) synced_parent_settings_epoch: u64,

@@ -448,6 +448,8 @@ pub(super) fn test_managed_subagent(
         agent: None,
         run_state: super::manager::ChildRunState::PendingStart,
         generation_config: None,
+        resolved_model: None,
+        context_window_tokens: None,
         inherits_parent_primary_model: true,
         pinned_reasoning_effort: None,
         synced_parent_settings_epoch: 0,

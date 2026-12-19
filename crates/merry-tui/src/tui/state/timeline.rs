@@ -1,4 +1,4 @@
-use super::TuiState;
+use super::{CommandView, TimelineItem, TuiState};
 use std::time::{Duration, Instant};
 
 const TURN_SCROLL_ANIMATION_DURATION: Duration = Duration::from_millis(220);
@@ -193,6 +193,274 @@ impl TuiState {
     pub(super) fn note_timeline_update(&mut self) {
         if self.is_timeline_detached() {
             self.timeline_has_updates = true;
+        }
+    }
+
+    pub(crate) fn push_timeline_item(&mut self, item: TimelineItem) {
+        self.note_timeline_update();
+        let version = self.alloc_timeline_version();
+        self.timeline.push(item);
+        self.timeline_versions.push(version);
+    }
+
+    pub(crate) fn append_assistant_delta(&mut self, index: Option<usize>, delta: &str) -> usize {
+        self.note_timeline_update();
+        if let Some(index) = index
+            && let Some(TimelineItem::Assistant { text }) = self.timeline.get_mut(index)
+        {
+            text.push_str(delta);
+            self.bump_timeline_version(index);
+            index
+        } else {
+            let version = self.alloc_timeline_version();
+            self.timeline.push(TimelineItem::Assistant {
+                text: delta.to_owned(),
+            });
+            self.timeline_versions.push(version);
+            self.timeline.len().saturating_sub(1)
+        }
+    }
+
+    pub(crate) fn push_user_timeline_item(&mut self, text: String) {
+        if self.animations && !self.is_timeline_detached() && self.timeline_last_scroll.is_some() {
+            self.pending_turn_scroll_animation = true;
+        }
+        self.push_timeline_item(TimelineItem::User { text });
+    }
+
+    pub(crate) fn push_local_user_echo(&mut self, text: String) {
+        self.pending_local_echoes.push(text.clone());
+        self.push_user_timeline_item(text);
+    }
+
+    pub(crate) fn confirm_or_push_user_input(&mut self, text: String) {
+        if let Some(index) = self
+            .pending_local_echoes
+            .iter()
+            .position(|echo| echo == &text)
+        {
+            let _ = self.pending_local_echoes.remove(index);
+            return;
+        }
+        self.push_user_timeline_item(text);
+    }
+
+    pub(crate) fn replace_timeline_item(&mut self, index: usize, item: TimelineItem) {
+        self.note_timeline_update();
+        if let Some(slot) = self.timeline.get_mut(index) {
+            *slot = item;
+            self.bump_timeline_version(index);
+        }
+    }
+
+    /// Mutates one timeline item in place, bumping its cache version when changed.
+    pub(crate) fn mutate_timeline_item(
+        &mut self,
+        index: usize,
+        mutate: impl FnOnce(&mut TimelineItem) -> bool,
+    ) {
+        if self.timeline.get_mut(index).is_some_and(mutate) {
+            self.note_timeline_update();
+            self.bump_timeline_version(index);
+        }
+    }
+
+    /// Removes a timeline item at `index` while keeping anchors and subagent indices aligned.
+    pub(crate) fn remove_timeline_item(&mut self, index: usize) -> Option<TimelineItem> {
+        if index >= self.timeline.len() {
+            return None;
+        }
+        self.note_timeline_update();
+        let removed = self.timeline.remove(index);
+        self.timeline_versions.remove(index);
+        if let Some(anchor) = &mut self.timeline_anchor {
+            if anchor.item_index == index {
+                self.timeline_anchor = None;
+            } else if anchor.item_index > index {
+                anchor.item_index -= 1;
+            }
+        }
+        self.timeline_review_target = self
+            .timeline_review_target
+            .and_then(|target| target.adjust_after_remove(index));
+        for subagent in &mut self.subagents {
+            if let Some(sub_index) = subagent.timeline_index {
+                if sub_index == index {
+                    subagent.timeline_index = None;
+                } else if sub_index > index {
+                    subagent.timeline_index = Some(sub_index - 1);
+                }
+            }
+        }
+        if !self.is_timeline_detached() {
+            self.timeline_review_last_activity = None;
+        }
+        Some(removed)
+    }
+
+    /// Removes an uncommitted streaming assistant item discarded for a model retry.
+    pub(crate) fn discard_streaming_assistant(&mut self, index: usize) {
+        if matches!(
+            self.timeline.get(index),
+            Some(TimelineItem::Assistant { .. })
+        ) {
+            let _ = self.remove_timeline_item(index);
+        }
+    }
+
+    /// Appends reasoning text to the open thinking block, or starts one.
+    pub(crate) fn append_reasoning_delta(&mut self, delta: &str) {
+        if delta.is_empty() {
+            return;
+        }
+        self.note_timeline_update();
+        if let Some(TimelineItem::Thinking {
+            text,
+            elapsed: None,
+            ..
+        }) = self.timeline.last_mut()
+        {
+            text.push_str(delta);
+            let last_index = self.timeline.len().saturating_sub(1);
+            self.bump_timeline_version(last_index);
+            return;
+        }
+        let version = self.alloc_timeline_version();
+        self.timeline.push(TimelineItem::Thinking {
+            text: delta.to_owned(),
+            started_at: tokio::time::Instant::now(),
+            elapsed: None,
+            expanded: false,
+        });
+        self.timeline_versions.push(version);
+    }
+
+    /// Closes every open thinking block so timers and animations stop cleanly.
+    pub(crate) fn finish_reasoning(&mut self) {
+        let mut closed_any = false;
+        for index in 0..self.timeline.len() {
+            if let Some(TimelineItem::Thinking {
+                started_at,
+                elapsed,
+                ..
+            }) = self.timeline.get_mut(index)
+                && elapsed.is_none()
+            {
+                *elapsed = Some(started_at.elapsed());
+                self.bump_timeline_version(index);
+                closed_any = true;
+            }
+        }
+        if closed_any {
+            self.note_timeline_update();
+        }
+    }
+
+    /// Opens or closes a finished thinking block.
+    pub(crate) fn toggle_thinking_expanded(&mut self, index: usize) {
+        if let Some(TimelineItem::Thinking {
+            expanded, elapsed, ..
+        }) = self.timeline.get_mut(index)
+            && elapsed.is_some()
+        {
+            *expanded = !*expanded;
+            self.bump_timeline_version(index);
+        }
+    }
+
+    /// Opens or closes a command/tool/batch/crew fold.
+    pub(crate) fn toggle_command_expanded(&mut self, index: usize) {
+        match self.timeline.get_mut(index) {
+            Some(TimelineItem::Command {
+                view: CommandView::Finished { expanded, .. } | CommandView::Running { expanded, .. },
+            })
+            | Some(TimelineItem::ToolRunning { expanded, .. })
+            | Some(TimelineItem::Read { expanded, .. })
+            | Some(TimelineItem::Expanded { expanded, .. })
+            | Some(TimelineItem::Patch { expanded, .. }) => {
+                *expanded = !*expanded;
+                self.bump_timeline_version(index);
+            }
+            Some(TimelineItem::ToolBatch(batch)) if !batch.has_running() => {
+                batch.collapsed = !batch.collapsed;
+                batch.auto_collapse_disabled = true;
+                self.bump_timeline_version(index);
+            }
+            Some(TimelineItem::SubagentCrew(crew)) => {
+                crew.collapsed = !crew.collapsed;
+                self.bump_timeline_version(index);
+            }
+            _ => {}
+        }
+    }
+
+    /// Appends live stdout/stderr to a running command (standalone or inside a `ToolBatch`).
+    pub(crate) fn append_running_command_output(
+        &mut self,
+        index: usize,
+        child_index: Option<usize>,
+        delta: &str,
+    ) {
+        if delta.is_empty() {
+            return;
+        }
+        let target = match (self.timeline.get_mut(index), child_index) {
+            (Some(TimelineItem::ToolBatch(batch)), Some(ci)) => {
+                batch.children.get_mut(ci).map(|c| &mut c.item)
+            }
+            (slot, None) => slot,
+            _ => None,
+        };
+        if let Some(TimelineItem::Command {
+            view: CommandView::Running { live_preview, .. },
+        }) = target
+        {
+            live_preview.append(delta);
+            self.bump_timeline_version(index);
+        }
+    }
+
+    /// Returns `(timeline_index, child_index)` for every finished command,
+    /// including `run_process` calls nested inside `TimelineItem::ToolBatch`.
+    pub(crate) fn finished_command_locations(&self) -> Vec<(usize, Option<usize>)> {
+        let is_done = |item: &TimelineItem| {
+            matches!(
+                item,
+                TimelineItem::Command {
+                    view: CommandView::Finished { .. }
+                }
+            )
+        };
+        let mut out = Vec::new();
+        for (index, item) in self.timeline.iter().enumerate() {
+            if is_done(item) {
+                out.push((index, None));
+            } else if let TimelineItem::ToolBatch(batch) = item {
+                out.extend(
+                    batch
+                        .children
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(ci, c)| is_done(&c.item).then_some((index, Some(ci)))),
+                );
+            }
+        }
+        out
+    }
+
+    /// Resolves a `CommandView` from a `(timeline_index, child_index)` location.
+    pub(crate) fn command_view_at(
+        &self,
+        (index, child): (usize, Option<usize>),
+    ) -> Option<&CommandView> {
+        let item = match (self.timeline.get(index), child) {
+            (Some(TimelineItem::ToolBatch(b)), Some(ci)) => b.children.get(ci).map(|c| &c.item),
+            (slot, None) => slot,
+            _ => None,
+        };
+        match item {
+            Some(TimelineItem::Command { view }) => Some(view),
+            _ => None,
         }
     }
 }

@@ -383,6 +383,8 @@ fn stream_dirty_flushes_deltas_without_animations_and_fullscreen_modals_never_fr
         agent_id: "child-1".to_owned(),
         task_id: "task-1".to_owned(),
         display_name: Some("explorer".to_owned()),
+        role: None,
+        crew_timeline_index: None,
         phase: crate::tui::subagent_view::SubagentPhase::Running,
         summary: "reading".to_owned(),
         changed_paths: None,

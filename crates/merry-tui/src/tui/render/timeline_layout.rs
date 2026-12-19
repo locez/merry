@@ -3,8 +3,8 @@
 use super::{
     activity::{rail_animation, thinking_lines, thinking_open},
     command_rows::tool_fold,
-    sticky::{pinned_user_index_for_scroll, split_timeline_content, timeline_scroll_split},
-    task_dock::{adjust_body_scroll, split_activity_docks},
+    sticky::pinned_user_index_for_scroll,
+    subagent_crew::{subagent_crew_has_active, subagent_crew_lines, subagent_crew_width_profile},
     timeline::{
         USER_PREFIX_COLS, assistant_lines, command_lines, diagnostic_lines, expanded_tool_lines,
         local_command_lines, muted_lines, patch_lines, read_tool_lines, subagent_lines,
@@ -15,6 +15,8 @@ use super::{
         TimelineLayoutProvider, TimelineLayoutSnapshot, UserPromptDescriptor,
         ViewportResolveRequest, WidthProfile,
     },
+    timeline_pointer::resolve_split_and_docks,
+    tool_batch::{tool_batch_lines, tool_batch_width_profile},
 };
 use crate::tui::{
     layout::WidthClass,
@@ -67,7 +69,9 @@ fn timeline_item_meta(state: &TuiState, index: usize) -> TimelineItemMeta {
                 if state
                     .subagent_by_id(agent_id)
                     .is_some_and(|entry| entry.phase.is_active())
-        );
+        )
+        || matches!(item, TimelineItem::ToolBatch(batch) if batch.has_running())
+        || matches!(item, TimelineItem::SubagentCrew(crew) if subagent_crew_has_active(state, crew));
     let compact_pair = is_compact_activity_item(item) && next_kind == NextItemKind::Command;
     TimelineItemMeta {
         version: state.timeline_item_version(index),
@@ -152,6 +156,8 @@ fn build_item_width_profile(state: &TuiState, index: usize) -> WidthProfile {
                 WidthProfile::fixed(changes.len().max(1))
             }
         }
+        TimelineItem::ToolBatch(batch) => tool_batch_width_profile(batch),
+        TimelineItem::SubagentCrew(crew) => subagent_crew_width_profile(crew),
     }
 }
 
@@ -206,7 +212,8 @@ pub(super) fn timeline_layout(state: &TuiState, region: Rect) -> TimelineLayoutS
         latest_user_index: timeline
             .iter()
             .rposition(|item| matches!(item, TimelineItem::User { .. })),
-        has_task_dock: state.task_dock().counts(state.subagents()).total > 0,
+        has_task_dock: state.task_dock().has_running_background_processes()
+            || state.has_active_subagents(),
     };
     let extra_required = state
         .comment_highlights()
@@ -269,32 +276,12 @@ pub(crate) fn materialize_snapshot_rows(
     }
 }
 
-fn compute_item_layout(state: &TuiState, index: usize, width: u16) -> CachedItemLayout {
-    let timeline = state.timeline();
-    let item = &timeline[index];
-    let mut item_targets = Vec::new();
-    let mut item_link_targets = Vec::new();
-    let item_rows = match item {
-        TimelineItem::User { text } => {
-            let (rows, links) = user_lines(state, text, width);
-            item_link_targets = links;
-            rows
-        }
-        TimelineItem::Assistant { text } => {
-            let rendered = assistant_lines(state, text, index, width);
-            item_targets = rendered.copy_targets;
-            item_link_targets = rendered.link_targets;
-            rendered.rows
-        }
-        TimelineItem::Thinking {
-            text,
-            started_at,
-            elapsed,
-            expanded,
-        } => thinking_lines(state, text, *started_at, *elapsed, *expanded, width)
-            .into_iter()
-            .map(|line| TranscriptRow::new(line, SelectionPolicy::StripPrefix(2)))
-            .collect(),
+pub(super) fn simple_tool_item_rows(
+    state: &TuiState,
+    item: &TimelineItem,
+    width: u16,
+) -> Option<Vec<TranscriptRow>> {
+    Some(match item {
         TimelineItem::Muted { title, detail } => muted_lines(state, title, detail, width),
         TimelineItem::Command { view } => command_lines(state, view, width),
         TimelineItem::ToolRunning {
@@ -308,31 +295,68 @@ fn compute_item_layout(state: &TuiState, index: usize, width: u16) -> CachedItem
             preview,
             expanded,
         } => read_tool_lines(state, title, preview, *expanded, width),
-        TimelineItem::LocalCommand { title, body } => {
-            let rendered = local_command_lines(state, title, body, width);
-            item_targets = rendered.copy_targets;
-            item_link_targets = rendered.link_targets;
-            rendered.rows
-        }
         TimelineItem::Expanded {
             title,
             body,
             expanded,
         } => expanded_tool_lines(state, title, body, *expanded, width),
-        TimelineItem::Diagnostic { title, body } => {
-            let (lines, links) = diagnostic_lines(state, title, body, width);
-            item_link_targets = links;
-            lines
-                .into_iter()
-                .map(|line| TranscriptRow::new(line, SelectionPolicy::Keep))
-                .collect()
-        }
         TimelineItem::Patch { changes, expanded } => patch_lines(state, changes, *expanded, width),
-        TimelineItem::Subagent { agent_id, task_id } => {
-            subagent_lines(state, agent_id, task_id, width)
+        _ => return None,
+    })
+}
+
+fn compute_item_layout(state: &TuiState, index: usize, width: u16) -> CachedItemLayout {
+    let timeline = state.timeline();
+    let item = &timeline[index];
+    let mut item_targets = Vec::new();
+    let mut item_link_targets = Vec::new();
+    let item_rows = if let Some(rows) = simple_tool_item_rows(state, item, width) {
+        rows
+    } else {
+        match item {
+            TimelineItem::User { text } => {
+                let (rows, links) = user_lines(state, text, width);
+                item_link_targets = links;
+                rows
+            }
+            TimelineItem::Assistant { text } => {
+                let rendered = assistant_lines(state, text, index, width);
+                item_targets = rendered.copy_targets;
+                item_link_targets = rendered.link_targets;
+                rendered.rows
+            }
+            TimelineItem::Thinking {
+                text,
+                started_at,
+                elapsed,
+                expanded,
+            } => thinking_lines(state, text, *started_at, *elapsed, *expanded, width)
                 .into_iter()
-                .map(|line| TranscriptRow::new(line, SelectionPolicy::Keep))
-                .collect()
+                .map(|line| TranscriptRow::new(line, SelectionPolicy::StripPrefix(2)))
+                .collect(),
+            TimelineItem::LocalCommand { title, body } => {
+                let rendered = local_command_lines(state, title, body, width);
+                item_targets = rendered.copy_targets;
+                item_link_targets = rendered.link_targets;
+                rendered.rows
+            }
+            TimelineItem::Diagnostic { title, body } => {
+                let (lines, links) = diagnostic_lines(state, title, body, width);
+                item_link_targets = links;
+                lines
+                    .into_iter()
+                    .map(|line| TranscriptRow::new(line, SelectionPolicy::Keep))
+                    .collect()
+            }
+            TimelineItem::Subagent { agent_id, task_id } => {
+                subagent_lines(state, agent_id, task_id, width)
+                    .into_iter()
+                    .map(|line| TranscriptRow::new(line, SelectionPolicy::Keep))
+                    .collect()
+            }
+            TimelineItem::ToolBatch(batch) => tool_batch_lines(state, batch, width),
+            TimelineItem::SubagentCrew(crew) => subagent_crew_lines(state, crew, width),
+            _ => Vec::new(),
         }
     };
 
@@ -523,15 +547,8 @@ fn body_scroll_for(
     scroll: usize,
 ) -> usize {
     let profile = state.effective_viewport_profile(content);
-    let split = timeline_scroll_split(state, timeline, content.height, scroll, profile);
-    let (_, after_header) = split_timeline_content(content, split.header_rows);
-    let body = split_activity_docks(state, after_header, profile).body;
-    adjust_body_scroll(
-        split.body_scroll,
-        after_header.height,
-        body.height,
-        timeline.total_rows(),
-    )
+    let (_, _, _, body_scroll) = resolve_split_and_docks(state, timeline, content, scroll, profile);
+    body_scroll
 }
 
 fn scroll_start_to_reveal_row(
@@ -620,6 +637,10 @@ fn is_compact_activity_item(item: &TimelineItem) -> bool {
                 expanded: false,
                 ..
             }
+            | TimelineItem::ToolBatch(crate::tui::state::ToolBatchView {
+                collapsed: true,
+                ..
+            })
             | TimelineItem::Muted { .. }
             | TimelineItem::Thinking {
                 elapsed: Some(_),

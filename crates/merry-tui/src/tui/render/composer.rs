@@ -3,7 +3,7 @@
 use crate::tui::{
     keymap::KeyAction,
     render::{HEADER_HEIGHT, STATUS_HEIGHT},
-    state::{CommandView, TimelineItem, TuiState},
+    state::TuiState,
     text_wrap::{semantic_style, truncate_columns},
     theme::SemanticColor,
 };
@@ -259,22 +259,14 @@ fn render_top_hairline(frame: &mut Frame<'_>, state: &TuiState, area: Rect, bord
     } else {
         None
     };
-    let output_hint = (state.overlay().is_none()
-        && state.timeline().iter().rev().any(|item| {
-            matches!(
-                item,
-                TimelineItem::Command {
-                    view: CommandView::Finished { .. }
-                }
-            )
-        }))
-    .then(|| {
-        state
-            .keymap()
-            .binding_label_for(KeyAction::OpenCommandDetails)
-            .map(|key| format!("{key} output"))
-    })
-    .flatten();
+    let output_hint = (state.overlay().is_none() && !state.finished_command_locations().is_empty())
+        .then(|| {
+            state
+                .keymap()
+                .binding_label_for(KeyAction::OpenCommandDetails)
+                .map(|key| format!("{key} output"))
+        })
+        .flatten();
 
     let mut spans = Vec::new();
     let mut used = 0usize;

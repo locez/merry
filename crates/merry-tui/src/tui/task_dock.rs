@@ -488,6 +488,8 @@ mod tests {
                 agent_id: format!("agent-{i:02}"),
                 task_id: format!("task-{i:02}"),
                 display_name: None,
+                role: None,
+                crew_timeline_index: None,
                 phase: if i < 5 {
                     SubagentPhase::Running
                 } else {
