@@ -29,8 +29,17 @@ pub(super) const COMPOSER_SELECTED_MARKER: &str = "\u{276F} ";
 /// (completion/history popups, pending queue, and plan banner).
 /// At standard widths (`>= 16`), markers align at col 1 and text starts at col 3 —
 /// vertically aligned with `🎀` on the top hairline (`── 🎀 ───`).
-pub(crate) const fn composer_side_padding(width: u16) -> u16 {
+pub(super) const fn composer_side_padding(width: u16) -> u16 {
     if width >= 16 { 1 } else { 0 }
+}
+
+/// Static horizontal side-padding slice matching [`composer_side_padding`].
+pub(crate) const fn composer_side_pad_str(width: u16) -> &'static str {
+    if composer_side_padding(width) > 0 {
+        " "
+    } else {
+        ""
+    }
 }
 
 /// Left indent + prompt (`❯ `) prefix width + right padding.

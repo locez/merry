@@ -7,7 +7,8 @@
 
 use crate::tui::{
     render::composer::{
-        COMPOSER_SELECTED_MARKER, composer_side_padding, set_input_cursor, styled_input_line,
+        COMPOSER_SELECTED_MARKER, composer_side_pad_str, composer_side_padding, set_input_cursor,
+        styled_input_line,
     },
     state::TuiState,
     text_wrap::{semantic_style, truncate_columns},
@@ -92,7 +93,7 @@ pub(crate) fn render_pending_queue(frame: &mut Frame<'_>, state: &TuiState, regi
     if hidden > 0 {
         let overflow_y = region.y.saturating_add(1 + shown_count as u16);
         if overflow_y < region.bottom() {
-            let pad = side_pad_str(region.width);
+            let pad = composer_side_pad_str(region.width);
             let text = format!("{pad}… +{hidden} more pending");
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(
@@ -156,7 +157,7 @@ pub(crate) fn pending_queue_pointer_at(
 fn render_header_row(frame: &mut Frame<'_>, state: &TuiState, row: Rect, surface_style: Style) {
     let queue = state.queue_preview();
     let count = queue.items.len();
-    let pad = side_pad_str(row.width);
+    let pad = composer_side_pad_str(row.width);
     let editing_position = state.editing_pending_id().and_then(|id| {
         queue
             .items
@@ -264,7 +265,7 @@ fn render_item_row(
     surface_style: Style,
 ) {
     let is_editing = state.editing_pending_id() == Some(item_id);
-    let pad = side_pad_str(row.width);
+    let pad = composer_side_pad_str(row.width);
     let (primary_chip, remove_chip) = row_action_rects(row);
     let right_edge = primary_chip
         .or(remove_chip)
@@ -419,8 +420,4 @@ fn visible_item_count(total: usize, region_height: u16) -> usize {
     } else {
         total.min(max_item_rows)
     }
-}
-
-fn side_pad_str(width: u16) -> String {
-    " ".repeat(usize::from(composer_side_padding(width)))
 }

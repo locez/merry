@@ -12,8 +12,10 @@ use super::{
     keymap::alt_modifier_name,
     layout::ViewportProfile,
     modal_frame::{
-        ModalRects, master_detail::split_master_detail, modal_rects, modal_selection_style,
-        modal_surface_style, render_divider, render_modal_frame, render_vertical_divider,
+        ModalRects,
+        master_detail::{MasterDetailSplit, split_master_detail},
+        modal_rects, modal_selection_style, modal_surface_style, render_divider,
+        render_modal_frame, render_vertical_divider,
     },
     overlay_render::semantic_style,
     settings_overlay::{SettingItem, SettingsCategory, SettingsFocus, SettingsOverlay},
@@ -46,17 +48,20 @@ pub(crate) enum SettingsPointer {
     RevokeSelectedPermission,
 }
 
-pub(crate) fn settings_uses_compact_layout(area: Rect) -> bool {
-    let inner = modal_rects(area, WORKBENCH_WIDTH, WORKBENCH_HEIGHT).inner;
-    !split_master_detail(
-        inner,
+fn split_settings_columns(area: Rect, rect: Rect) -> MasterDetailSplit {
+    split_master_detail(
+        rect,
         ViewportProfile::for_area(area),
         TWO_COLUMN_MIN_INNER,
         18,
         24,
         4,
     )
-    .two_column
+}
+
+pub(crate) fn settings_uses_compact_layout(area: Rect) -> bool {
+    let inner = modal_rects(area, WORKBENCH_WIDTH, WORKBENCH_HEIGHT).inner;
+    !split_settings_columns(area, inner).two_column
 }
 
 fn shows_compact_category_summary(settings: &SettingsOverlay, width: u16) -> bool {
@@ -128,8 +133,7 @@ fn settings_layout(area: Rect, settings: &SettingsOverlay) -> SettingsLayout {
     let footer_divider = v_chunks[2];
     let footer = v_chunks[3];
 
-    let profile = ViewportProfile::for_area(area);
-    let split = split_master_detail(main, profile, TWO_COLUMN_MIN_INNER, 18, 24, 4);
+    let split = split_settings_columns(area, main);
     SettingsLayout {
         modal,
         two_column: split.two_column,

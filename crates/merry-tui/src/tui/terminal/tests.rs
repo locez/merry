@@ -253,6 +253,17 @@ fn ansi256_backend_quantizes_rgb_cells_and_never_emits_truecolor_sgr() {
         frame2.contains("hello"),
         "expected updated text in diff frame"
     );
+
+    // Identical third Ansi256 frame (empty cell diff) emits zero bytes and zero flushes.
+    draw_synchronized(&mut terminal, |frame| {
+        frame.render_widget(Paragraph::new("hello").style(style2), frame.area());
+    })
+    .expect("third noop ansi256 draw");
+    let (frame3, frame3_writes, frame3_flushes) = shared.take_trace();
+    assert!(
+        frame3.is_empty() && frame3_writes == 0 && frame3_flushes.is_empty(),
+        "no-op Ansi256 frame must emit zero bytes: {frame3:?}"
+    );
 }
 
 #[test]
@@ -521,5 +532,73 @@ fn panic_during_synchronized_draw_aborts_staging_and_clears_partial_frame() {
     assert!(
         recovered.contains("\x1b[?25h") && recovered.contains("\x1b[1;3H"),
         "recovery frame after panic abort must re-emit cursor visibility and position: {recovered:?}"
+    );
+}
+
+#[test]
+fn failed_synchronized_commit_invalidates_cursor_cache() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    #[derive(Clone)]
+    struct FailOnceWriter {
+        inner: SharedBuf,
+        fail_next_write: Arc<AtomicBool>,
+    }
+
+    impl std::io::Write for FailOnceWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.fail_next_write.swap(false, Ordering::SeqCst) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "injected commit failure",
+                ));
+            }
+            self.inner.write(buf)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    let shared = SharedBuf::default();
+    let fail_next_write = Arc::new(AtomicBool::new(false));
+    let writer = FailOnceWriter {
+        inner: shared.clone(),
+        fail_next_write: Arc::clone(&fail_next_write),
+    };
+    let backend = TerminalBackend::new(writer, ColorSupport::TrueColor);
+    let options = ratatui::TerminalOptions {
+        viewport: ratatui::Viewport::Fixed(Rect::new(0, 0, 20, 4)),
+    };
+    let mut terminal = Terminal::with_options(backend, options).expect("terminal");
+
+    draw_synchronized(&mut terminal, |frame| {
+        frame.render_widget(Paragraph::new("ok"), frame.area());
+        frame.set_cursor_position(Position::new(2, 0));
+    })
+    .expect("initial draw");
+    let _ = shared.take_trace();
+
+    // Fail commit while hiding the cursor; error propagates and cursor cache invalidates.
+    fail_next_write.store(true, Ordering::SeqCst);
+    let err = draw_synchronized(&mut terminal, |frame| {
+        frame.render_widget(Paragraph::new("overlay"), frame.area());
+    })
+    .expect_err("commit error must propagate");
+    assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+
+    // Subsequent draw with the same hidden-cursor state must re-emit DECTCEM Hide.
+    draw_synchronized(&mut terminal, |frame| {
+        frame.render_widget(Paragraph::new("overlay"), frame.area());
+    })
+    .expect("subsequent draw");
+    let out = shared.take_utf8();
+    assert!(
+        out.contains("\x1b[?25l"),
+        "frame after failed commit must re-emit cursor visibility: {out:?}"
     );
 }

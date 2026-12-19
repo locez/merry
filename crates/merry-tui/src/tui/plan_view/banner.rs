@@ -2,7 +2,7 @@
 //! composer when a plan awaits review and no modal overlay is open.
 
 use crate::tui::{
-    click_target::truncate_columns, keymap::KeyAction, render::composer_side_padding,
+    click_target::truncate_columns, keymap::KeyAction, render::composer_side_pad_str,
     state::TuiState, text_wrap::semantic_style, theme::SemanticColor,
 };
 use ratatui::{
@@ -35,7 +35,7 @@ pub(crate) fn render_plan_approval_banner(frame: &mut Frame<'_>, state: &TuiStat
         .keymap()
         .binding_label_for(KeyAction::TogglePlan)
         .unwrap_or_else(|| "Alt+P".to_owned());
-    let pad = " ".repeat(usize::from(composer_side_padding(region.width)));
+    let pad = composer_side_pad_str(region.width);
     let text =
         format!("{pad}● Plan ready for review · {key} Open plan · or type below to discuss/revise");
     let truncated = truncate_columns(&text, usize::from(region.width));

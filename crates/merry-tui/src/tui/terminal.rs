@@ -333,7 +333,9 @@ impl<W: Write> Backend for TerminalBackend<W> {
 
     fn get_cursor_position(&mut self) -> io::Result<Position> {
         match &self.size_source {
-            TerminalSizeSource::System => CrosstermBackend::new(io::sink()).get_cursor_position(),
+            TerminalSizeSource::System => crossterm::cursor::position()
+                .map(|(x, y)| Position { x, y })
+                .map_err(io::Error::other),
             TerminalSizeSource::Virtual { cursor, .. } => Ok(*cursor),
         }
     }
@@ -366,14 +368,31 @@ impl<W: Write> Backend for TerminalBackend<W> {
 
     fn size(&self) -> io::Result<Size> {
         match &self.size_source {
-            TerminalSizeSource::System => CrosstermBackend::new(io::sink()).size(),
+            TerminalSizeSource::System => {
+                let (width, height) = crossterm::terminal::size()?;
+                Ok(Size { width, height })
+            }
             TerminalSizeSource::Virtual { size, .. } => Ok(size.get()),
         }
     }
 
     fn window_size(&mut self) -> io::Result<WindowSize> {
         match &self.size_source {
-            TerminalSizeSource::System => CrosstermBackend::new(io::sink()).window_size(),
+            TerminalSizeSource::System => {
+                let crossterm::terminal::WindowSize {
+                    columns,
+                    rows,
+                    width,
+                    height,
+                } = crossterm::terminal::window_size()?;
+                Ok(WindowSize {
+                    columns_rows: Size {
+                        width: columns,
+                        height: rows,
+                    },
+                    pixels: Size { width, height },
+                })
+            }
             TerminalSizeSource::Virtual { size, .. } => Ok(WindowSize {
                 columns_rows: size.get(),
                 pixels: Size::new(0, 0),
@@ -702,7 +721,7 @@ pub(crate) fn write_leave_sequences(
 
 /// RAII guard ensuring synchronized frame staging is always aborted, cursor
 /// tracking invalidated, and any half-rendered front buffer cleared if
-/// `terminal.draw` or the commit writer returns an error or unwinds.
+/// `terminal.draw` returns an error or unwinds (or commit unwinds).
 struct SyncFrameGuard<'a, W: Write> {
     terminal: &'a mut Terminal<TerminalBackend<W>>,
     active: bool,
