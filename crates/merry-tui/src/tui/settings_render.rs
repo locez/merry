@@ -30,7 +30,7 @@ use ratatui::{
 use unicode_width::UnicodeWidthStr;
 
 const WORKBENCH_WIDTH: u16 = 104;
-const WORKBENCH_HEIGHT: u16 = 24;
+const WORKBENCH_HEIGHT: u16 = 26;
 const TWO_COLUMN_MIN_INNER: u16 = 64;
 const STACKED_ITEM_MAX_WIDTH: u16 = 52;
 
@@ -47,7 +47,14 @@ pub(crate) enum SettingsPointer {
 }
 
 pub(crate) fn settings_uses_compact_layout(area: Rect) -> bool {
-    !settings_layout(area).two_column
+    !settings_layout(area, false).two_column
+}
+
+fn footer_has_info(settings: &SettingsOverlay) -> bool {
+    settings.is_capturing_shortcut()
+        || settings.notice().is_some()
+        || settings.choice_menu().is_some()
+        || settings.focus() == SettingsFocus::Items
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -61,7 +68,7 @@ struct SettingsLayout {
     footer: Rect,
 }
 
-fn settings_layout(area: Rect) -> SettingsLayout {
+fn settings_layout(area: Rect, show_footer_info: bool) -> SettingsLayout {
     let modal = modal_rects(area, WORKBENCH_WIDTH, WORKBENCH_HEIGHT);
     let inner = modal.inner;
     if inner.width == 0 || inner.height == 0 {
@@ -76,20 +83,34 @@ fn settings_layout(area: Rect) -> SettingsLayout {
         };
     }
 
-    let has_footer_divider = inner.height >= 8;
-    let footer_height: u16 = if inner.height >= 7 { 2 } else { 1 };
+    let v_pad = u16::from(inner.height >= 12);
+    let padded = Rect::new(
+        inner.x,
+        inner.y.saturating_add(v_pad),
+        inner.width,
+        inner.height.saturating_sub(v_pad.saturating_mul(2)).max(1),
+    );
+
+    let has_footer_divider = padded.height >= 8;
+    let footer_height: u16 = if show_footer_info && padded.height >= 7 {
+        2
+    } else {
+        1
+    };
+    let footer_gap = u16::from(has_footer_divider && padded.height >= 11);
     let v_chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Min(1),
+            Constraint::Length(footer_gap),
             Constraint::Length(u16::from(has_footer_divider)),
             Constraint::Length(footer_height),
         ])
-        .split(inner);
+        .split(padded);
 
     let main = v_chunks[0];
-    let footer_divider = v_chunks[1];
-    let footer = v_chunks[2];
+    let footer_divider = v_chunks[2];
+    let footer = v_chunks[3];
 
     let profile = ViewportProfile::for_area(area);
     let split = split_master_detail(main, profile, TWO_COLUMN_MIN_INNER, 18, 24, 4);
@@ -105,7 +126,7 @@ fn settings_layout(area: Rect) -> SettingsLayout {
 }
 
 pub(super) fn render_settings(frame: &mut Frame<'_>, state: &TuiState, settings: &SettingsOverlay) {
-    let layout = settings_layout(frame.area());
+    let layout = settings_layout(frame.area(), footer_has_info(settings));
     render_modal_frame(
         frame,
         state,
@@ -251,33 +272,42 @@ fn render_items_pane(
 
     let mut lines = Vec::with_capacity(usize::from(area.height));
     if has_header {
-        if settings.category() == SettingsCategory::Shortcuts {
-            let title = "Keyboard shortcuts";
-            let subtitle_budget =
-                usize::from(area.width).saturating_sub(UnicodeWidthStr::width(title) + 3);
-            let mut header_spans = vec![Span::styled(
+        const HEADER_INDENT: &str = "  ";
+        let (title, subtitle) = if settings.category() == SettingsCategory::Shortcuts {
+            (
+                "Keyboard shortcuts",
+                format!("Command palette: {}+X fixed", alt_modifier_name()),
+            )
+        } else {
+            (
+                settings.category().label(),
+                settings.category().summary().to_owned(),
+            )
+        };
+        let sep = " · ";
+        let used =
+            HEADER_INDENT.len() + UnicodeWidthStr::width(title) + UnicodeWidthStr::width(sep);
+        let subtitle_budget = usize::from(area.width).saturating_sub(used);
+        let mut header_spans = vec![
+            Span::styled(HEADER_INDENT, surface),
+            Span::styled(
                 title,
                 semantic_style(state, SemanticColor::Heading)
                     .add_modifier(Modifier::BOLD)
                     .patch(surface),
-            )];
-            if subtitle_budget >= 12 {
-                let subtitle = format!("(Command palette: {}+X fixed)", alt_modifier_name());
-                header_spans.push(Span::styled("   ", surface));
-                header_spans.push(Span::styled(
-                    truncate_columns(&subtitle, subtitle_budget),
-                    semantic_style(state, SemanticColor::Muted).patch(surface),
-                ));
-            }
-            lines.push(Line::from(header_spans));
-        } else {
-            lines.push(Line::from(Span::styled(
-                settings.category().label(),
-                semantic_style(state, SemanticColor::Heading)
-                    .add_modifier(Modifier::BOLD)
-                    .patch(surface),
-            )));
+            ),
+        ];
+        if subtitle_budget >= 8 && !subtitle.is_empty() {
+            header_spans.push(Span::styled(
+                sep,
+                semantic_style(state, SemanticColor::Border).patch(surface),
+            ));
+            header_spans.push(Span::styled(
+                truncate_columns(&subtitle, subtitle_budget),
+                semantic_style(state, SemanticColor::Muted).patch(surface),
+            ));
         }
+        lines.push(Line::from(header_spans));
         lines.push(Line::styled("", surface));
     }
 
@@ -553,11 +583,6 @@ fn render_footer(
                 truncate_columns(notice, usize::from(area.width)),
                 semantic_style(state, SemanticColor::Status).patch(surface),
             ))
-        } else if settings.focus() == SettingsFocus::Categories {
-            Line::from(Span::styled(
-                truncate_columns(settings.category().summary(), usize::from(area.width)),
-                semantic_style(state, SemanticColor::Muted).patch(surface),
-            ))
         } else if let Some(menu) = settings.choice_menu() {
             Line::from(Span::styled(
                 truncate_columns(menu.item().description(), usize::from(area.width)),
@@ -661,7 +686,7 @@ pub(crate) fn settings_pointer(
     area: Rect,
     position: Position,
 ) -> Option<SettingsPointer> {
-    let layout = settings_layout(area);
+    let layout = settings_layout(area, footer_has_info(settings));
     if layout.modal.close_hit(position) || layout.modal.backdrop_hit(position) {
         return Some(SettingsPointer::Close);
     }

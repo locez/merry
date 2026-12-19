@@ -605,3 +605,45 @@ fn narrow_mobile_settings_uses_three_level_drill_down_menu_with_touch_targets() 
     handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &mut state);
     assert!(state.overlay().is_none());
 }
+
+#[test]
+fn wide_settings_places_category_summary_in_detail_header_with_symmetric_padding() {
+    let mut state = TuiState::new(
+        "/repo".into(),
+        "gpt-test".to_owned(),
+        Keymap::default(),
+        TuiTheme::default(),
+    );
+    let size = Size::new(112, 30);
+    prepare_viewport(&mut state, size);
+    state.open_settings();
+    for _ in 0..4 {
+        handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &mut state);
+    }
+
+    let buf = render_to_buffer(&state, size.width, size.height);
+    let (top_border_x, top_border_y) =
+        find_text_position(&buf, "╭").expect("top border should render");
+    let (_, bottom_border_y) = find_text_position(&buf, "╰").expect("bottom border should render");
+    let (cats_x, cats_y) =
+        find_text_position(&buf, "CATEGORIES").expect("CATEGORIES header should render");
+    let (summary_x, summary_y) = find_text_position(&buf, "Subagents & parallel tools")
+        .expect("category summary should render in detail header");
+    let (subagents_x, subagents_y) =
+        find_text_position(&buf, "Subagents  ").expect("Subagents item should render");
+    let (_, footer_y) = find_text_position(&buf, "Esc Close").expect("footer hints should render");
+
+    assert_eq!(cats_y, top_border_y + 2);
+    assert_eq!(summary_y, cats_y);
+    assert_eq!(subagents_y, cats_y + 2);
+    assert_eq!(
+        find_text_position(&buf, "Agents ·")
+            .expect("Agents heading")
+            .0,
+        subagents_x
+    );
+    assert!(summary_x > subagents_x);
+    assert_eq!(footer_y + 2, bottom_border_y);
+    assert_eq!(buf[(cats_x, top_border_y + 1)].symbol(), " ");
+    assert_eq!(buf[(top_border_x + 3, bottom_border_y - 1)].symbol(), " ");
+}
