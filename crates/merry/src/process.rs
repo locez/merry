@@ -17,6 +17,7 @@ pub use merry_runtime::{
     ProcessOutputChunk, ProcessOutputEnvelope, ProcessOutputSink, ProcessOutputStream,
     ProcessRunner, ProcessRunnerContext, ProcessRunnerError, ProcessRunnerFuture,
     ProcessRunnerOutput, StaticPermissionedProcessRunnerFactory, shell_command_for_argv,
+    shell_command_from_argv,
 };
 
 /// Runs the internal sandbox helper and exits if the current process was

@@ -77,47 +77,44 @@ pub(crate) fn shell_command_argv(command: &str) -> Vec<String> {
 }
 
 /// Returns the command script represented by a platform shell argv wrapper.
-pub(crate) fn shell_command_from_argv(argv: &[String]) -> Option<&str> {
-    #[cfg(windows)]
-    {
-        match argv {
-            [shell, no_profile, non_interactive, flag, command]
-                if matches!(executable_name(shell).as_str(), "powershell" | "pwsh")
-                    && no_profile.eq_ignore_ascii_case("-NoProfile")
+#[must_use]
+pub fn shell_command_from_argv(argv: &[String]) -> Option<&str> {
+    let shell = argv.first()?;
+    match executable_name(shell).as_str() {
+        "sh" | "bash" | "zsh" | "dash" | "fish" | "ksh" => match argv {
+            [_, flag, command] if matches!(flag.as_str(), "-c" | "-lc" | "-cl") => Some(command),
+            _ => None,
+        },
+        "powershell" | "pwsh" => match argv {
+            [_, no_profile, non_interactive, flag, command]
+                if no_profile.eq_ignore_ascii_case("-NoProfile")
                     && non_interactive.eq_ignore_ascii_case("-NonInteractive")
                     && flag.eq_ignore_ascii_case("-Command") =>
             {
                 Some(command)
             }
-            [shell, no_profile, flag, command]
-                if matches!(executable_name(shell).as_str(), "powershell" | "pwsh")
-                    && no_profile.eq_ignore_ascii_case("-NoProfile")
+            [_, no_profile, flag, command]
+                if no_profile.eq_ignore_ascii_case("-NoProfile")
                     && flag.eq_ignore_ascii_case("-Command") =>
             {
                 Some(command)
             }
-            [shell, flag, command]
-                if executable_name(shell) == "bash" && matches!(flag.as_str(), "-c" | "-lc") =>
-            {
-                Some(command)
-            }
-            [shell, flag, command]
-                if executable_name(shell) == "cmd" && flag.eq_ignore_ascii_case("/C") =>
+            [_, flag, command]
+                if flag.eq_ignore_ascii_case("-Command") || flag.eq_ignore_ascii_case("-c") =>
             {
                 Some(command)
             }
             _ => None,
-        }
-    }
-
-    #[cfg(not(windows))]
-    {
-        match argv {
-            [shell, flag, command] if shell == "bash" && matches!(flag.as_str(), "-c" | "-lc") => {
+        },
+        "cmd" => match argv {
+            [_, flag, command]
+                if flag.eq_ignore_ascii_case("/C") || flag.eq_ignore_ascii_case("/K") =>
+            {
                 Some(command)
             }
             _ => None,
-        }
+        },
+        _ => None,
     }
 }
 

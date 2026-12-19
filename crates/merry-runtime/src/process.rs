@@ -21,7 +21,7 @@ pub use classification::{
     classify_process_action_review_triggers, classify_process_intent,
     extract_shell_path_references, host_shell_chain_separator, host_shell_has_unix_utilities,
     host_shell_name, is_low_risk_process_action_intent, is_read_only_shell_process_action_intent,
-    shell_command_for_argv, summarize_action_review_triggers,
+    shell_command_for_argv, shell_command_from_argv, summarize_action_review_triggers,
 };
 pub use contracts::{
     AcceptedLocalWorkspaceProcessAdmission, DEFAULT_PROCESS_WAIT_TIMEOUT_SECS,
