@@ -1,7 +1,7 @@
 //! Runtime session state and state-before-event helpers.
 
 use crate::{
-    context::{CompactedCheckpoint, ContextEntry, ProjectRules, TaskAnchor},
+    context::{CompactedCheckpoint, ContextEntry, GlobalInstructions, ProjectRules, TaskAnchor},
     memory::{ActivatedMemory, MemoryStore},
     plan::PlanSessionState,
     skill::SkillCatalog,
@@ -63,6 +63,7 @@ pub(crate) struct SessionState {
     session_started: bool,
     memory_store: MemoryStore,
     skill_catalog: Option<SkillCatalog>,
+    global_instructions: Option<GlobalInstructions>,
     project_rules: Option<ProjectRules>,
     task_anchor: Option<TaskAnchor>,
     compacted_checkpoint: Option<CompactedCheckpoint>,
@@ -107,6 +108,7 @@ impl SessionState {
             session_started: false,
             memory_store: MemoryStore::new(),
             skill_catalog: None,
+            global_instructions: None,
             project_rules: None,
             task_anchor: None,
             compacted_checkpoint: None,

@@ -298,6 +298,7 @@ fn example_config_toml_matches_current_schema_and_resolves_user_defaults() {
         .expect("example config should be present");
 
     assert_eq!(config.profile(), Some("default"));
+    assert_eq!(config.global_instructions_inline(), None);
     assert!(config.update_check_enabled());
     assert_eq!(
         config.cli_defaults().expect("example cli defaults"),

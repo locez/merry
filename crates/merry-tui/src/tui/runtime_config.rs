@@ -193,6 +193,7 @@ pub(crate) async fn start_tui_runtime_session_with_config(
             max_parallel_tool_calls,
             skill_roots: Vec::new(),
             skill_catalog: None,
+            global_instructions: None,
             host_path_policy,
             coding_subagents,
             permission_review_rules: PermissionReviewRules::default(),

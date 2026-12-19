@@ -3,7 +3,7 @@ use super::RuntimeRoleProviderConfig;
 use super::process::{ActionProcessBackend, ActionProcessBackendOptions, SandboxMode};
 use crate::{
     cli_error::{CliError, unexpected},
-    config::{MerryConfig, SubagentsConfig, XdgPaths},
+    config::{MerryConfig, SubagentsConfig, XdgPaths, load_global_instructions_async},
     mcp_tools::discover_configured_mcp_tools,
     model_cards::ModelCardRegistry,
     preferences::{TuiPermissionPreferences, TuiPreferences},
@@ -19,7 +19,8 @@ use merry::FileSessionStore;
 #[cfg(not(any(test, feature = "test-utils")))]
 use merry::coding::{CodingModelRoleConfig, RuntimeModelRole};
 use merry::coding::{
-    CodingPermissionPolicy, CodingRuntimeInput, CodingSessionBuilder, SkillCatalog,
+    CodingPermissionPolicy, CodingRuntimeInput, CodingSessionBuilder, GlobalInstructions,
+    SkillCatalog,
 };
 #[cfg(any(test, feature = "test-utils"))]
 use merry::coding::{CodingRuntime as SharedCodingRuntime, CodingRuntimeBuilder};
@@ -63,6 +64,7 @@ pub struct HeadlessCodingRuntimeInput<'a> {
     pub catalog_context_window: Option<merry::coding::CatalogContextWindowHint>,
     pub skill_roots: Vec<PathBuf>,
     pub skill_catalog: Option<SkillCatalog>,
+    pub global_instructions: Option<GlobalInstructions>,
     pub host_path_policy: merry::paths::HostPathPolicy,
     pub subagents: super::CodingSubagentsConfig,
     pub workspace_tool_limits: Option<merry::profiles::WorkspaceToolLimits>,
@@ -100,6 +102,7 @@ pub struct PreparedWorkspaceInputs {
     pub skill_roots: Vec<PathBuf>,
     pub skill_catalog: Option<SkillCatalog>,
     pub skill_sandbox_rules: Vec<PathAccessRule>,
+    pub global_instructions: Option<GlobalInstructions>,
     pub permission_review_rules: PermissionReviewRules,
 }
 
@@ -127,8 +130,9 @@ pub async fn prepare_configured_workspace_inputs(
     let workspace_permissions = workspace_permissions_store
         .load_for_workspace_async(workspace_root.to_path_buf())
         .await?;
-    let host_path_policy = host_path_policy_with_extra_denied(merry_config, denied_secret_paths)
-        .map_err(unexpected)?;
+    let host_path_policy =
+        host_path_policy_with_extra_denied(merry_config, Some(paths), denied_secret_paths)
+            .map_err(unexpected)?;
     let mut backend_options = prepared_action_process_backend_options_with_overrides(
         merry_config,
         sandbox_mode,
@@ -177,6 +181,8 @@ pub async fn prepare_configured_workspace_inputs(
         skill_sandbox_readonly_rules(skill_catalog.as_ref(), &host_path_policy, workspace_root);
     backend_options =
         apply_symlinked_skill_rules_to_backend_options(backend_options, &skill_sandbox_rules);
+    let global_instructions =
+        load_global_instructions_async(merry_config, paths, &host_path_policy).await?;
     let permission_review_rules = merry_config
         .map(MerryConfig::permission_review_rules)
         .transpose()
@@ -192,6 +198,7 @@ pub async fn prepare_configured_workspace_inputs(
         skill_roots,
         skill_catalog,
         skill_sandbox_rules,
+        global_instructions,
         permission_review_rules,
     })
 }
@@ -294,6 +301,7 @@ pub fn build_coding_runtime(
         catalog_context_window: None,
         skill_roots: options.skill_roots,
         skill_catalog: None,
+        global_instructions: None,
         host_path_policy: merry::paths::HostPathPolicy::new(),
         subagents: options.subagents,
         workspace_tool_limits: options.workspace_tool_limits,
@@ -329,6 +337,9 @@ fn build_coding_runtime_input(
     }
     if let Some(catalog) = input.skill_catalog {
         coding_input = coding_input.with_skill_catalog(catalog);
+    }
+    if let Some(global_instructions) = input.global_instructions {
+        coding_input = coding_input.with_global_instructions(global_instructions);
     }
     if let Some(limit) = max_parallel_tool_calls {
         coding_input = coding_input.with_max_parallel_tool_calls(limit);

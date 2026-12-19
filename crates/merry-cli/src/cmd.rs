@@ -1,7 +1,7 @@
 use crate::cli::CliProviderOverrideArgs;
 use crate::cli_error::{CliError, stdout_error, unexpected, usage_error};
 use crate::coding::RuntimeRoleProviderConfig;
-use crate::config::{EnvProviderConfig, MerryConfig, XdgPaths};
+use crate::config::{EnvProviderConfig, MerryConfig, XdgPaths, load_global_instructions_async};
 use crate::provider_config::{RuntimePrimaryProviderConfig, RuntimeProviderBundle};
 use crate::runtime_config::host_path_policy_with_extra_denied;
 use crate::runtime_selection::{
@@ -125,6 +125,11 @@ pub(crate) async fn run(args: &Args, merry_config: Option<&MerryConfig>) -> Resu
     )?;
     let RuntimePrimaryProviderConfig { provider, model } = primary;
     let environment = CommandGenerationEnvironment::detect(&root);
+    let host_path_policy =
+        host_path_policy_with_extra_denied(merry_config, Some(&paths), &denied_secret_paths)
+            .map_err(unexpected)?;
+    let global_instructions =
+        load_global_instructions_async(merry_config, &paths, &host_path_policy).await?;
     let session_id = default_cmd_session_id();
     let runtime = build_runtime(RuntimeInput {
         session_id: session_id.as_str(),
@@ -142,8 +147,8 @@ pub(crate) async fn run(args: &Args, merry_config: Option<&MerryConfig>) -> Resu
             .transpose()
             .map_err(unexpected)?
             .unwrap_or_default(),
-        host_path_policy: host_path_policy_with_extra_denied(merry_config, &denied_secret_paths)
-            .map_err(unexpected)?,
+        global_instructions,
+        host_path_policy,
     })?;
     let plan = generate_command_plan(&runtime, &args.request, &environment, generation).await?;
     if args.json {
@@ -227,6 +232,7 @@ pub(crate) struct RuntimeInput<'a> {
     pub(crate) context_window_tokens: Option<std::num::NonZeroU64>,
     pub(crate) catalog_context_window: Option<merry::coding::CatalogContextWindowHint>,
     pub(crate) skill_roots: Vec<PathBuf>,
+    pub(crate) global_instructions: Option<merry::coding::GlobalInstructions>,
     pub(crate) host_path_policy: merry::paths::HostPathPolicy,
 }
 
@@ -305,6 +311,9 @@ pub(crate) fn build_runtime(input: RuntimeInput<'_>) -> Result<Runtime, CliError
             .with_skill_roots(input.skill_roots)
             .with_host_path_policy(input.host_path_policy)
             .with_extra_tools([cmd_check_command_tool(input.environment)?]);
+    if let Some(global_instructions) = input.global_instructions {
+        coding_input = coding_input.with_global_instructions(global_instructions);
+    }
     if let Some(role_provider) = input.context_compaction {
         coding_input = coding_input.with_model_role(role_provider);
     }

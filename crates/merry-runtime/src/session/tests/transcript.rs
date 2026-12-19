@@ -470,6 +470,7 @@ fn provider_transcript_projection_skips_blank_assistant_items_and_compiles() {
             prompt_profile: &PromptProfile::default(),
             progress_commentary: false,
             skill_catalog: None,
+            global_instructions: None,
             project_rules: None,
         },
         dynamic_slots: DynamicContextSlots {

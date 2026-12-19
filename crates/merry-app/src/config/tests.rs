@@ -1,4 +1,5 @@
 mod cli;
+mod global_instructions;
 mod loading;
 mod paths;
 mod permissions;

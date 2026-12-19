@@ -345,6 +345,7 @@ async fn tool_result_images_persist_preserve_failures_and_drop_when_collapsed() 
             prompt_profile: &prompt_profile,
             progress_commentary: false,
             skill_catalog: None,
+            global_instructions: None,
             project_rules: None,
         },
         dynamic_slots: DynamicContextSlots {

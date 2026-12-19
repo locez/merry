@@ -123,8 +123,12 @@ impl RuntimeBuilder {
             &self.prompt_profile,
             self.progress_commentary,
             self.skill_catalog.as_ref(),
+            self.global_instructions.as_ref(),
             self.project_rules.as_ref(),
         );
+        if let Some(global_instructions) = self.global_instructions {
+            session.set_global_instructions(global_instructions);
+        }
         if let Some(project_rules) = self.project_rules {
             session.set_project_rules(project_rules);
         }

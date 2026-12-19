@@ -108,6 +108,7 @@ async fn runtime_process_stays_running_and_animates_until_the_backend_completes(
             catalog_context_window: None,
             skill_roots: Vec::new(),
             skill_catalog: None,
+            global_instructions: None,
             subagents: CodingSubagentsConfig::default(),
             workspace_tool_limits: None,
             workspace_writable: true,

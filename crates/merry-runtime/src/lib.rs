@@ -95,10 +95,10 @@ pub use context::{
     AUTO_COMPACT_THRESHOLD_PERCENT, CatalogContextWindowHint, CheckpointDecision,
     CompactedCheckpoint, CompactedCheckpointSummary, CompiledContext, CompiledContextSection,
     ContextBudget, ContextCompiler, ContextEntry, ContextError, ContextSummary,
-    DEFAULT_CONTEXT_WINDOW_FALLBACK_TOKENS, ProjectRules, ResolvedContextWindow,
-    SessionContextSnapshot, TaskAnchor, bundled_model_context_window, decide_checkpoint,
-    resolve_context_window, resolve_effective_context_window,
-    resolve_effective_context_window_with_hint,
+    DEFAULT_CONTEXT_WINDOW_FALLBACK_TOKENS, GlobalInstructionSection, GlobalInstructions,
+    MAX_GLOBAL_INSTRUCTIONS_BYTES, ProjectRules, ResolvedContextWindow, SessionContextSnapshot,
+    TaskAnchor, bundled_model_context_window, decide_checkpoint, resolve_context_window,
+    resolve_effective_context_window, resolve_effective_context_window_with_hint,
 };
 pub use durable_memory::{DurableMemory, DurableMemoryError, MemoryLayout, MemoryWriteKind};
 pub use error::RuntimeError;

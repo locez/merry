@@ -151,6 +151,142 @@ impl ContextSummary {
     }
 }
 
+fn check_byte_limit(field: &'static str, len: usize, max_bytes: usize) -> Result<(), ContextError> {
+    if len > max_bytes {
+        return Err(ContextError::PayloadTooLarge { field, max_bytes });
+    }
+    Ok(())
+}
+
+/// Hard maximum UTF-8 byte length across all global instruction sections.
+pub const MAX_GLOBAL_INSTRUCTIONS_BYTES: usize = 64 * 1024;
+
+const GLOBAL_INSTRUCTIONS_PREAMBLE: &str = "User-configured global instructions apply across workspaces unless overridden by stricter repository rules in `merry_project_rules` or the user's current request.";
+
+/// One logical source section of user-trusted global instructions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlobalInstructionSection {
+    source: String,
+    text: String,
+    content_hash: String,
+}
+
+impl GlobalInstructionSection {
+    /// Creates a validated global instruction section.
+    pub fn new(source: impl Into<String>, text: impl Into<String>) -> Result<Self, ContextError> {
+        let source = source.into();
+        validate_non_blank("global instructions source", &source)?;
+        if source.chars().any(char::is_control) {
+            return Err(ContextError::InvalidControlCharacter {
+                field: "global instructions source",
+            });
+        }
+        let text = sanitize_context_text("global instructions text", text.into())?;
+        check_byte_limit(
+            "global instructions text",
+            text.len(),
+            MAX_GLOBAL_INSTRUCTIONS_BYTES,
+        )?;
+        let content_hash = stable_content_hash(text.as_bytes());
+        Ok(Self {
+            source,
+            text,
+            content_hash,
+        })
+    }
+
+    /// Logical source label for this section (for example `AGENTS.md` or `config.toml`).
+    #[must_use]
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    /// Sanitized global instruction text for this section.
+    #[must_use]
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+}
+
+/// User-trusted global instructions projected into the cacheable stable request prefix.
+///
+/// Global instructions are loaded per run and never persisted in saved session state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlobalInstructions {
+    sections: Vec<GlobalInstructionSection>,
+    content_hash: String,
+}
+
+impl GlobalInstructions {
+    /// Creates validated global instructions from one or more sections.
+    pub fn new(sections: Vec<GlobalInstructionSection>) -> Result<Self, ContextError> {
+        if sections.is_empty() {
+            return Err(ContextError::BlankField {
+                field: "global instructions",
+            });
+        }
+        let mut total_bytes: usize = 0;
+        let mut hash_input = Vec::new();
+        for section in &sections {
+            total_bytes = total_bytes.saturating_add(section.text.len());
+            check_byte_limit(
+                "global instructions",
+                total_bytes,
+                MAX_GLOBAL_INSTRUCTIONS_BYTES,
+            )?;
+            hash_input.extend_from_slice(section.source.as_bytes());
+            hash_input.push(0);
+            hash_input.extend_from_slice(section.content_hash.as_bytes());
+            hash_input.push(0);
+        }
+        Ok(Self {
+            sections,
+            content_hash: stable_content_hash(&hash_input),
+        })
+    }
+
+    /// Creates single-section global instructions.
+    pub fn single(
+        source: impl Into<String>,
+        text: impl Into<String>,
+    ) -> Result<Self, ContextError> {
+        Self::new(vec![GlobalInstructionSection::new(source, text)?])
+    }
+
+    /// Ordered global instruction sections.
+    #[must_use]
+    pub fn sections(&self) -> &[GlobalInstructionSection] {
+        &self.sections
+    }
+
+    /// Deterministic fingerprint across all section sources and content hashes.
+    #[must_use]
+    pub fn content_hash(&self) -> &str {
+        &self.content_hash
+    }
+
+    /// Combined UTF-8 byte length across all section texts.
+    #[must_use]
+    pub fn total_bytes(&self) -> usize {
+        self.sections.iter().map(|section| section.text.len()).sum()
+    }
+
+    /// Renders the exact provider-neutral global-instructions stable-prefix block.
+    #[must_use]
+    pub fn to_stable_prefix_message_text(&self) -> String {
+        let mut rendered = String::from(GLOBAL_INSTRUCTIONS_PREAMBLE);
+        for section in &self.sections {
+            rendered.push_str("\n\nglobal-instructions-source:");
+            rendered.push_str(&section.source);
+            rendered.push_str("\nglobal-instructions-content-hash:");
+            rendered.push_str(&section.content_hash);
+            rendered.push('\n');
+            rendered.push_str(&section.text);
+        }
+        rendered
+    }
+}
+
 /// Stable project instructions explicitly loaded by runtime construction.
 ///
 /// Project rules are durable prompt policy such as `AGENTS.md`. They are not

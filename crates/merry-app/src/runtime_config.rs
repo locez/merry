@@ -22,6 +22,9 @@ pub fn validate_loaded_config(
     config: Option<&MerryConfig>,
     paths: &XdgPaths,
 ) -> Result<(), config::ConfigError> {
+    let env_denied = config::EnvProviderConfig::denied_secret_paths_from_env(paths.home(), None);
+    let policy = host_path_policy_with_extra_denied(config, Some(paths), &env_denied)?;
+    let _ = config::load_global_instructions(config, paths, &policy)?;
     let Some(config) = config else {
         return Ok(());
     };
@@ -105,7 +108,7 @@ fn action_process_backend_options(
                 PathBuf::from("/home/merry")
             }
         });
-    let policy = host_path_policy_with_extra_denied(config, extra_denied_paths)?;
+    let policy = host_path_policy_with_extra_denied(config, None, extra_denied_paths)?;
     let mut options = ActionProcessBackendOptions::new().with_default_development_baseline(&home);
     if let Some(config) = config {
         options = options.extend_path_rules(config.trusted_global_path_rules()?);
@@ -149,15 +152,18 @@ fn action_process_backend_options(
 pub fn host_path_policy(
     config: Option<&MerryConfig>,
 ) -> Result<HostPathPolicy, config::ConfigError> {
-    host_path_policy_with_extra_denied(config, &[])
+    host_path_policy_with_extra_denied(config, None, &[])
 }
 
 pub fn host_path_policy_with_extra_denied(
     config: Option<&MerryConfig>,
+    paths: Option<&XdgPaths>,
     extra_denied_paths: &[PathBuf],
 ) -> Result<HostPathPolicy, config::ConfigError> {
     let base = if let Some(config) = config {
         config.host_path_policy()?
+    } else if let Some(paths) = paths {
+        paths.host_path_policy()
     } else {
         XdgPaths::from_env()?.host_path_policy()
     };

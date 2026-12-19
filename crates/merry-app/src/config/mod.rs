@@ -12,6 +12,7 @@ use thiserror::Error;
 
 mod cli;
 pub(crate) mod env_provider;
+mod global_instructions;
 pub(crate) mod managed_provider;
 mod mcp;
 mod paths;
@@ -26,6 +27,7 @@ mod ui;
 pub use cli::CliDefaults;
 use cli::CliToml;
 pub use env_provider::EnvProviderConfig;
+pub use global_instructions::{load_global_instructions, load_global_instructions_async};
 pub use managed_provider::{
     ChatGptPlanSettingPatch, ManagedProviderDefinition, ManagedProviderStore,
     ManagedProviderStoreError, ProviderAlias, UpsertChatGptPlanOutcome, derive_provider_alias,
@@ -82,6 +84,11 @@ impl MerryConfig {
     /// Returns the absolute host home used to resolve user configuration.
     pub fn home(&self) -> &Path {
         self.paths.home()
+    }
+
+    /// Returns the resolved XDG paths associated with this configuration.
+    pub fn paths(&self) -> &XdgPaths {
+        &self.paths
     }
 
     pub fn load_optional(paths: &XdgPaths) -> Result<Option<Self>, ConfigError> {
@@ -160,6 +167,11 @@ impl MerryConfig {
 
     pub fn profile(&self) -> Option<&str> {
         self.raw.global.profile.as_deref()
+    }
+
+    /// Returns optional inline global instructions configured under `[global].instructions`.
+    pub fn global_instructions_inline(&self) -> Option<&str> {
+        self.raw.global.instructions.as_deref()
     }
 
     /// Returns whether background update checks are enabled for interactive
@@ -499,6 +511,7 @@ struct MerryConfigToml {
 #[serde(deny_unknown_fields)]
 struct GlobalToml {
     profile: Option<String>,
+    instructions: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone, PartialEq, Eq)]

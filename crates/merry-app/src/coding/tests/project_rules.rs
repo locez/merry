@@ -8,6 +8,7 @@ use crate::{
     testing::{FakeProcessRunner, ScriptedProvider, model_name},
 };
 use merry::FileSessionStore;
+use merry::coding::GlobalInstructions;
 use merry::events::SessionId;
 use merry::process::{PermissionedProcessRunnerFactory, ProcessRunner};
 use merry::providers::{FinishReason, ModelEvent, ModelOutput, ModelResponse};
@@ -106,6 +107,10 @@ async fn read_only_workspace_does_not_load_agents_md() {
         factory,
     );
     input.workspace_writable = false;
+    input.global_instructions = Some(
+        GlobalInstructions::single("AGENTS.md", "Read-only workspace keeps global sentinel.")
+            .expect("valid global instructions"),
+    );
     let runtime = build_headless_coding(input).expect("runtime should build");
 
     collect_runtime_step_events(
@@ -125,6 +130,8 @@ async fn read_only_workspace_does_not_load_agents_md() {
         .join("\n");
     assert!(!text.contains("Read only workspace must hide this sentinel."));
     assert!(!text.contains("project-rules-source:AGENTS.md"));
+    assert!(text.contains("<merry_global_instructions>"));
+    assert!(text.contains("Read-only workspace keeps global sentinel."));
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -199,14 +206,16 @@ async fn resumed_coding_reloads_current_root_agents() {
             None,
         ),
     })]]);
-    let first_runtime = build_headless_coding(headless_input(
+    let mut first_input = headless_input(
         "headless-resume-reloads-project-rules",
         &workspace,
         Arc::new(first_provider.clone()),
         Arc::clone(&runner),
         Arc::clone(&permissioned_factory),
-    ))
-    .expect("first runtime should build");
+    );
+    first_input.global_instructions =
+        Some(GlobalInstructions::single("AGENTS.md", "Global instruction V1.").expect("v1"));
+    let first_runtime = build_headless_coding(first_input).expect("first runtime should build");
     collect_runtime_step_events(
         &first_runtime,
         StepInput::user_text("Inspect rule A.").expect("valid input"),
@@ -229,18 +238,18 @@ async fn resumed_coding_reloads_current_root_agents() {
             None,
         ),
     })]]);
-    let resumed_runtime = resume_headless_coding(
-        headless_input(
-            "headless-resume-reloads-project-rules",
-            &workspace,
-            Arc::new(resumed_provider.clone()),
-            runner,
-            permissioned_factory,
-        ),
-        store,
-    )
-    .await
-    .expect("runtime should resume");
+    let mut resumed_input = headless_input(
+        "headless-resume-reloads-project-rules",
+        &workspace,
+        Arc::new(resumed_provider.clone()),
+        runner,
+        permissioned_factory,
+    );
+    resumed_input.global_instructions =
+        Some(GlobalInstructions::single("AGENTS.md", "Global instruction V2.").expect("v2"));
+    let resumed_runtime = resume_headless_coding(resumed_input, store)
+        .await
+        .expect("runtime should resume");
     collect_runtime_step_events(
         &resumed_runtime,
         StepInput::user_text("Inspect current rules.").expect("valid input"),
@@ -259,6 +268,8 @@ async fn resumed_coding_reloads_current_root_agents() {
         .join("\n");
     assert!(resumed_stable_text.contains("Use current project rule B."));
     assert!(!resumed_stable_text.contains("Use saved project rule A."));
+    assert!(resumed_stable_text.contains("Global instruction V2."));
+    assert!(!resumed_stable_text.contains("Global instruction V1."));
     assert_ne!(
         resumed_request.stable_prefix_hash(),
         &first_stable_prefix_hash

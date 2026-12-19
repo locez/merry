@@ -486,6 +486,7 @@ async fn run_with_status(
         skill_roots,
         skill_catalog,
         skill_sandbox_rules: _,
+        global_instructions,
         permission_review_rules,
     } = prepare_configured_workspace_inputs(
         ConfiguredWorkspaceRequest {
@@ -528,6 +529,7 @@ async fn run_with_status(
         catalog_context_window,
         skill_roots,
         skill_catalog,
+        global_instructions,
         host_path_policy: resolved_host_path_policy.clone(),
         subagents: coding_subagents,
         workspace_tool_limits: None,

@@ -20,7 +20,8 @@ pub use budget::{
     resolve_effective_context_window, resolve_effective_context_window_with_hint,
 };
 pub use input::{
-    CompactedCheckpoint, CompactedCheckpointSummary, ContextEntry, ContextSummary, ProjectRules,
+    CompactedCheckpoint, CompactedCheckpointSummary, ContextEntry, ContextSummary,
+    GlobalInstructionSection, GlobalInstructions, MAX_GLOBAL_INSTRUCTIONS_BYTES, ProjectRules,
     SessionContextSnapshot, TaskAnchor,
 };
 pub(crate) use projection::compacted_checkpoint_wrapper_token_ceiling;
@@ -71,6 +72,15 @@ pub enum ContextError {
     MemoryWithoutEvidence {
         /// Memory identifier that failed provenance validation.
         memory_id: String,
+    },
+
+    /// A bounded context payload exceeded its maximum byte limit.
+    #[error("{field} exceeds maximum size of {max_bytes} bytes")]
+    PayloadTooLarge {
+        /// Name of the oversized field.
+        field: &'static str,
+        /// Inclusive maximum size in UTF-8 bytes.
+        max_bytes: usize,
     },
 }
 

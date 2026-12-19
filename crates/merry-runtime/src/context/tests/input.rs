@@ -1,4 +1,7 @@
-use crate::{CompactedCheckpoint, ContextError, ProjectRules, TaskAnchor};
+use crate::{
+    CompactedCheckpoint, ContextError, GlobalInstructionSection, GlobalInstructions,
+    MAX_GLOBAL_INSTRUCTIONS_BYTES, ProjectRules, TaskAnchor,
+};
 
 #[test]
 fn project_rules_validate_fields_and_hash_text() {
@@ -34,6 +37,89 @@ fn project_rules_validate_fields_and_hash_text() {
             field: "project rules text"
         })
     ));
+}
+
+#[test]
+fn global_instructions_validate_sections_size_cap_and_rendering() {
+    let max_body = "x".repeat(MAX_GLOBAL_INSTRUCTIONS_BYTES);
+    let over_body = format!("{max_body}x");
+    for (src, body, expected) in [
+        (
+            "  ",
+            "body",
+            ContextError::BlankField {
+                field: "global instructions source",
+            },
+        ),
+        (
+            "AGENTS\n.md",
+            "body",
+            ContextError::InvalidControlCharacter {
+                field: "global instructions source",
+            },
+        ),
+        (
+            "AGENTS.md",
+            "\u{7}\0  ",
+            ContextError::BlankField {
+                field: "global instructions text",
+            },
+        ),
+        (
+            "AGENTS.md",
+            over_body.as_str(),
+            ContextError::PayloadTooLarge {
+                field: "global instructions text",
+                max_bytes: MAX_GLOBAL_INSTRUCTIONS_BYTES,
+            },
+        ),
+    ] {
+        assert_eq!(GlobalInstructionSection::new(src, body), Err(expected));
+    }
+    assert_eq!(
+        GlobalInstructions::new(Vec::new()),
+        Err(ContextError::BlankField {
+            field: "global instructions"
+        })
+    );
+    assert_eq!(
+        GlobalInstructions::single("AGENTS.md", &max_body)
+            .unwrap()
+            .total_bytes(),
+        MAX_GLOBAL_INSTRUCTIONS_BYTES
+    );
+
+    let half_plus = "a".repeat(MAX_GLOBAL_INSTRUCTIONS_BYTES / 2 + 1);
+    assert_eq!(
+        GlobalInstructions::new(vec![
+            GlobalInstructionSection::new("AGENTS.md", &half_plus).unwrap(),
+            GlobalInstructionSection::new("config.toml", &half_plus).unwrap(),
+        ]),
+        Err(ContextError::PayloadTooLarge {
+            field: "global instructions",
+            max_bytes: MAX_GLOBAL_INSTRUCTIONS_BYTES
+        })
+    );
+
+    let file_s = GlobalInstructionSection::new("AGENTS.md", "Use Nix.\r\nNo secrets.\0").unwrap();
+    let toml_s = GlobalInstructionSection::new("config.toml", "Be concise.").unwrap();
+    assert_eq!(file_s.text(), "Use Nix.\nNo secrets.");
+    let combined = GlobalInstructions::new(vec![file_s, toml_s]).unwrap();
+    assert!(combined.content_hash().starts_with("fnv1a64:"));
+    let rendered = combined.to_stable_prefix_message_text();
+    assert!(
+        rendered
+            .find("global-instructions-source:AGENTS.md")
+            .unwrap()
+            < rendered
+                .find("global-instructions-source:config.toml")
+                .unwrap()
+    );
+    assert!(
+        rendered.contains("merry_project_rules")
+            && rendered.contains("Use Nix.\nNo secrets.")
+            && rendered.contains("Be concise.")
+    );
 }
 
 #[test]

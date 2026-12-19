@@ -21,6 +21,12 @@
 
 [global]
 profile = "default"
+# Optional user-trusted global instructions injected into the cacheable stable
+# prefix across workspaces (combined cap with $XDG_CONFIG_HOME/merry/AGENTS.md
+# is 64 KiB). Omit or keep commented out when unused; blank strings are rejected.
+# instructions = """
+# Prefer concise, direct answers.
+# """
 
 [cli]
 # sandbox = "workspace" or "off". Omitted means "workspace" on Linux/macOS

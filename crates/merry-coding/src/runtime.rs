@@ -18,8 +18,9 @@ use merry_llm::{ModelName, ModelProvider, ModelRetryPolicy, ReasoningEffort};
 use merry_process::ProcessBackend;
 use merry_runtime::{
     AgentLoopConfig, AgentLoopConfigError, CompactionConfig, DurableMemory, FileSessionStore,
-    HistoryRetention, LoadedSession, PermissionReviewRules, RegisteredTool, Runtime, RuntimeError,
-    RuntimeHookHandler, RuntimeModelRole, SkillCatalog, SkillError, SubagentConfig, SubagentError,
+    GlobalInstructions, HistoryRetention, LoadedSession, PermissionReviewRules, RegisteredTool,
+    Runtime, RuntimeError, RuntimeHookHandler, RuntimeModelRole, SkillCatalog, SkillError,
+    SubagentConfig, SubagentError,
 };
 use merry_tools::{BrowserProcessLauncher, WorkspaceToolLimits};
 pub use permission_policy::{
@@ -201,6 +202,7 @@ pub struct CodingRuntimeInput {
     model_roles: Vec<CodingModelRoleConfig>,
     skill_roots: Vec<PathBuf>,
     skill_catalog: Option<SkillCatalog>,
+    global_instructions: Option<GlobalInstructions>,
     host_path_policy: HostPathPolicy,
     subagents: CodingSubagentsConfig,
     workspace_tool_limits: WorkspaceToolLimits,
@@ -241,6 +243,7 @@ impl CodingRuntimeInput {
             model_roles: Vec::new(),
             skill_roots: Vec::new(),
             skill_catalog: None,
+            global_instructions: None,
             host_path_policy: HostPathPolicy::new(),
             subagents: CodingSubagentsConfig::default(),
             workspace_tool_limits: WorkspaceToolLimits::default(),
@@ -306,6 +309,7 @@ impl CodingRuntimeInput {
             model_roles: Vec::new(),
             skill_roots: Vec::new(),
             skill_catalog: None,
+            global_instructions: None,
             host_path_policy: HostPathPolicy::new(),
             subagents: CodingSubagentsConfig::default(),
             workspace_tool_limits: WorkspaceToolLimits::default(),
@@ -409,6 +413,14 @@ impl CodingRuntimeInput {
     #[must_use]
     pub fn with_skill_catalog(mut self, catalog: SkillCatalog) -> Self {
         self.skill_catalog = Some(catalog);
+        self
+    }
+
+    /// Attaches user-trusted global instructions inherited by parent and child
+    /// runtimes (including read-only workspaces).
+    #[must_use]
+    pub fn with_global_instructions(mut self, global_instructions: GlobalInstructions) -> Self {
+        self.global_instructions = Some(global_instructions);
         self
     }
 
@@ -629,6 +641,7 @@ impl CodingRuntimeBuilder {
             model_roles,
             skill_roots,
             skill_catalog,
+            global_instructions,
             host_path_policy,
             subagents,
             workspace_tool_limits,
@@ -689,6 +702,23 @@ impl CodingRuntimeBuilder {
             );
         }
 
+        if let Some(instructions) = global_instructions.as_ref() {
+            let sources: Vec<&str> = instructions
+                .sections()
+                .iter()
+                .map(|section| section.source())
+                .collect();
+            tracing::info!(
+                event = "runtime.global_instructions.load",
+                session_id = %session_id,
+                sources = ?sources,
+                section_count = instructions.sections().len(),
+                total_bytes = instructions.total_bytes(),
+                content_hash = instructions.content_hash(),
+                "runtime global instructions loaded"
+            );
+        }
+
         let (subagent_config, subagent_install) = if full_coding && subagents.is_installed() {
             let subagent_config = subagents.limits().with_model_turn_bounds(
                 MIN_CODING_SUBAGENT_MODEL_TURNS,
@@ -720,6 +750,7 @@ impl CodingRuntimeBuilder {
             parent_process_permissions: None,
             skill_roots,
             skill_catalog,
+            global_instructions,
             project_rules,
             host_path_policy,
             workspace_tool_limits,

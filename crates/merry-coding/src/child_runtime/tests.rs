@@ -247,8 +247,16 @@ async fn child_uses_dedicated_subagent_prompt_handoff_and_shared_role_cache_key(
         Ok(completed_text("done 1")),
         Ok(completed_text("done 2")),
     ]));
+    let mut host = (*host_for_test(temp.path(), SubagentRoleCatalog::builtin(), 1)).clone();
+    host.global_instructions = Some(
+        merry_runtime::GlobalInstructions::single(
+            "AGENTS.md",
+            "Inherited subagent global sentinel.",
+        )
+        .expect("valid global instructions"),
+    );
     let factory = CodingChildAgentFactory {
-        host: host_for_test(temp.path(), SubagentRoleCatalog::builtin(), 1),
+        host: Arc::new(host),
     };
     let env = live_env_for(
         temp.path(),
@@ -304,6 +312,8 @@ async fn child_uses_dedicated_subagent_prompt_handoff_and_shared_role_cache_key(
     assert!(!system_text.contains("<merry_runtime_instructions>"));
     assert!(!system_text.contains("<merry_task_anchor>"));
     assert!(system_text.contains("<merry_subagent_role>"));
+    assert!(system_text.contains("<merry_global_instructions>"));
+    assert!(system_text.contains("Inherited subagent global sentinel."));
 
     let full_input = requests[0]
         .input()
@@ -321,6 +331,10 @@ async fn child_uses_dedicated_subagent_prompt_handoff_and_shared_role_cache_key(
 
     let prefix_len = requests[0].stable_prefix_item_count();
     assert_eq!(prefix_len, requests[1].stable_prefix_item_count());
+    assert_eq!(
+        requests[0].stable_prefix_hash(),
+        requests[1].stable_prefix_hash()
+    );
     assert_eq!(
         &requests[0].input()[..prefix_len],
         &requests[1].input()[..prefix_len]

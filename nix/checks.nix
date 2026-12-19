@@ -133,6 +133,40 @@ let
     }
   ];
 
+  mergedInstructionsCfg = evalCase pkgs [
+    self.homeManagerModules.default
+    {
+      programs.merry = {
+        enable = true;
+        instructions = "Line from base module.";
+      };
+    }
+    { programs.merry.instructions = "Line from host module."; }
+  ];
+
+  maxInstructionsChunk = lib.concatStrings (builtins.genList (_: "a") 65536);
+  instructionFailuresFor =
+    attrs:
+    failedMessages (
+      evalCase pkgs [
+        self.homeManagerModules.default
+        {
+          programs.merry = {
+            enable = true;
+          }
+          // attrs;
+        }
+      ]
+    );
+  oversizedInstructionsMessages = instructionFailuresFor {
+    instructions = "${maxInstructionsChunk}x";
+  };
+  combinedOversizedInstructionsMessages = instructionFailuresFor {
+    instructions = maxInstructionsChunk;
+    settings.global.instructions = "x";
+  };
+  blankInstructionsMessages = instructionFailuresFor { instructions = "   \n\t  "; };
+
   longAlias = lib.concatStrings (builtins.genList (_: "a") 65);
   invalidMessages = failedMessages (
     evalCase pkgs [
@@ -218,6 +252,22 @@ let
     assert lib.assertMsg (
       disabledCfg.assertions == [ ] && disabledCfg.home.packages == [ ]
     ) "disabled Home Manager module should emit no assertions or packages";
+    assert lib.assertMsg (
+      !(builtins.hasAttr "merry/AGENTS.md" validCfg.xdg.configFile)
+    ) "empty programs.merry.instructions should leave merry/AGENTS.md unmanaged";
+    assert lib.assertMsg (
+      failedMessages mergedInstructionsCfg == [ ]
+      && builtins.hasAttr "merry/AGENTS.md" mergedInstructionsCfg.xdg.configFile
+    ) "valid merged programs.merry.instructions should pass and manage merry/AGENTS.md";
+    assert lib.assertMsg
+      (hasMessage "programs.merry.instructions must be at most 65536 bytes (64 KiB)." oversizedInstructionsMessages)
+      "oversized programs.merry.instructions should fail assertion";
+    assert lib.assertMsg
+      (hasMessage "programs.merry.instructions and programs.merry.settings.global.instructions must be at most 65536 bytes (64 KiB) combined." combinedOversizedInstructionsMessages)
+      "combined oversized instructions should fail assertion";
+    assert lib.assertMsg
+      (hasMessage "programs.merry.instructions must not be blank or whitespace-only when set." blankInstructionsMessages)
+      "whitespace-only programs.merry.instructions should fail assertion";
     assert lib.assertMsg (builtins.all (needle: hasMessage needle invalidMessages)
       expectedFailures
     ) "missing expected Home Manager assertion failure(s); got: ${builtins.toJSON invalidMessages}";
@@ -234,9 +284,12 @@ in
     pkgs.runCommand "merry-home-manager-module-check" { } ''
       config_file=${validCfg.xdg.configFile."merry/config.toml".source}
       providers_file=${validCfg.xdg.dataFile."merry/providers/providers.toml".source}
+      instructions_file=${mergedInstructionsCfg.xdg.configFile."merry/AGENTS.md".source}
 
       grep -Fq 'permission_mode = "auto"' "$config_file"
       grep -Fq 'provider = "openai"' "$config_file"
+      grep -Fq 'Line from base module.' "$instructions_file"
+      grep -Fq 'Line from host module.' "$instructions_file"
       grep -Fq 'version = 1' "$providers_file"
       grep -Fq '[providers.openai]' "$providers_file"
       grep -Fq '[providers.openai.headers]' "$providers_file"

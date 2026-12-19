@@ -124,6 +124,10 @@ impl XdgPaths {
         &self.config_file
     }
 
+    pub fn global_instructions_file(&self) -> PathBuf {
+        self.config_dir.join("AGENTS.md")
+    }
+
     pub fn state_dir(&self) -> &Path {
         &self.state_dir
     }

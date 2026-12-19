@@ -45,10 +45,10 @@ use merry_core::{CoreError, HostPathPolicy, ToolName};
 use merry_llm::ModelRetryPolicy;
 use merry_process::ProcessSession;
 use merry_runtime::{
-    AgentLoopConfig, DurableMemory, PermissionAdmissionError, ProcessCommandToolError,
-    ProcessRunner, ProjectRules, PromptBlock, PromptError, PromptProfile, RegisteredTool,
-    RuntimeBuilder, RuntimeError, RuntimeProfile, RuntimeProfileError, SkillCatalog, TaskAnchor,
-    Tool, ToolBuildError,
+    AgentLoopConfig, DurableMemory, GlobalInstructions, PermissionAdmissionError,
+    ProcessCommandToolError, ProcessRunner, ProjectRules, PromptBlock, PromptError, PromptProfile,
+    RegisteredTool, RuntimeBuilder, RuntimeError, RuntimeProfile, RuntimeProfileError,
+    SkillCatalog, TaskAnchor, Tool, ToolBuildError,
 };
 pub use merry_tools::{
     BrowserLaunchSpec, BrowserLauncherFuture, BrowserProcessHandle, BrowserProcessLauncher,
@@ -65,8 +65,7 @@ use profile_hash::coding_agent_profile_hash;
 pub const CODING_AGENT_PROFILE_ID: &str = "coding-agent-profile";
 
 /// Stable provider-prefix layout owned by the runtime coding composition.
-pub const CODING_AGENT_STABLE_PREFIX_LAYOUT: &str =
-    "runtime-instructions|progress-commentary|skill-catalog|project-rules|tools";
+pub const CODING_AGENT_STABLE_PREFIX_LAYOUT: &str = "runtime-instructions|progress-commentary|skill-catalog|global-instructions|project-rules|tools";
 
 /// Dynamic provider-context layout owned by the runtime coding composition.
 pub const CODING_AGENT_DYNAMIC_CONTEXT_LAYOUT: &str =
@@ -230,6 +229,7 @@ pub struct CodingAgentProfileBuilder {
     run_policy: CodingAgentRunPolicy,
     allow_bridge_tools: bool,
     skill_catalog: Option<SkillCatalog>,
+    global_instructions: Option<GlobalInstructions>,
     project_rules: Option<ProjectRules>,
     task_anchor: Option<TaskAnchor>,
     prompt_profile_override: Option<PromptProfile>,
@@ -247,6 +247,7 @@ impl CodingAgentProfileBuilder {
             run_policy: CodingAgentRunPolicy::default(),
             allow_bridge_tools: false,
             skill_catalog: None,
+            global_instructions: None,
             project_rules: None,
             task_anchor: None,
             prompt_profile_override: None,
@@ -430,6 +431,13 @@ impl CodingAgentProfileBuilder {
         self
     }
 
+    /// Adds user-trusted global instructions to the stable prefix.
+    #[must_use]
+    pub fn global_instructions(mut self, global_instructions: GlobalInstructions) -> Self {
+        self.global_instructions = Some(global_instructions);
+        self
+    }
+
     /// Adds the stable project rules projection.
     #[must_use]
     pub fn project_rules(mut self, project_rules: ProjectRules) -> Self {
@@ -501,6 +509,7 @@ impl CodingAgentProfileBuilder {
             run_policy,
             allow_bridge_tools,
             skill_catalog,
+            global_instructions,
             project_rules,
             task_anchor,
             prompt_profile_override,
@@ -551,6 +560,9 @@ impl CodingAgentProfileBuilder {
         }
         if let Some(skill_catalog) = skill_catalog {
             builder = builder.skill_catalog(skill_catalog);
+        }
+        if let Some(global_instructions) = global_instructions {
+            builder = builder.global_instructions(global_instructions);
         }
         if let Some(project_rules) = project_rules {
             builder = builder.project_rules(project_rules);

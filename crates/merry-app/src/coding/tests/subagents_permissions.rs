@@ -109,6 +109,13 @@ async fn child_permission_request_carries_subagent_actor_attribution() {
             catalog_context_window: None,
             skill_roots: Vec::new(),
             skill_catalog: None,
+            global_instructions: Some(
+                merry::coding::GlobalInstructions::single(
+                    "AGENTS.md",
+                    "Approval reviewer must never see global sentinel.",
+                )
+                .expect("valid global instructions"),
+            ),
             subagents: CodingSubagentsConfig::enabled(
                 SubagentConfig::new(2, 1)
                     .expect("valid subagent config")
@@ -305,6 +312,13 @@ async fn subagent_inherits_parent_session_review_guidance_for_ai_reviewer() {
             catalog_context_window: None,
             skill_roots: Vec::new(),
             skill_catalog: None,
+            global_instructions: Some(
+                merry::coding::GlobalInstructions::single(
+                    "AGENTS.md",
+                    "Approval reviewer must never see global sentinel.",
+                )
+                .expect("valid global instructions"),
+            ),
             subagents: CodingSubagentsConfig::enabled(
                 SubagentConfig::new(2, 1)
                     .expect("valid subagent config")
@@ -367,4 +381,17 @@ async fn subagent_inherits_parent_session_review_guidance_for_ai_reviewer() {
         child_harness_msg.contains("Parent note: allow docs fetches for subagents too"),
         "child AI reviewer must see parent's user guidance note: {child_harness_msg}"
     );
+    for review_request in &recorded {
+        let all_text = review_request
+            .messages()
+            .iter()
+            .map(|msg| msg.content().as_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !all_text.contains("Approval reviewer must never see global sentinel.")
+                && !all_text.contains("merry_global_instructions"),
+            "approval_review requests must never include global instructions: {all_text}"
+        );
+    }
 }

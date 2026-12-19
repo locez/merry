@@ -4,8 +4,8 @@ use crate::memory::{MemoryError, MemoryItem};
 use crate::{
     RuntimeError,
     context::{
-        ContextCompiler, ContextEntry, ContextError, ContextSummary, ProjectRules,
-        SessionContextSnapshot, TaskAnchor,
+        ContextCompiler, ContextEntry, ContextError, ContextSummary, GlobalInstructions,
+        ProjectRules, SessionContextSnapshot, TaskAnchor,
     },
     memory::{ActivatedMemory, MemoryStore},
     skill::SkillCatalog,
@@ -44,6 +44,14 @@ impl SessionState {
         self.context_entries = candidate_entries;
         self.construction_context_ids.insert(id.to_owned());
         Ok(())
+    }
+
+    pub(crate) fn set_global_instructions(&mut self, global_instructions: GlobalInstructions) {
+        self.global_instructions = Some(global_instructions);
+    }
+
+    pub(crate) fn global_instructions(&self) -> Option<GlobalInstructions> {
+        self.global_instructions.clone()
     }
 
     pub(crate) fn set_project_rules(&mut self, project_rules: ProjectRules) {

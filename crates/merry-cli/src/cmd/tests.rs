@@ -107,6 +107,31 @@ fn command_generation_prompt_treats_file_search_as_recursive_by_default() {
     assert!(prompt.contains("prefer a single shell pipeline"));
 }
 
+fn build_cmd_runtime(
+    session_id: &str,
+    root: &Path,
+    environment: CommandGenerationEnvironment,
+    provider: ScriptedProvider,
+    global_instructions: Option<merry::coding::GlobalInstructions>,
+) -> merry::runtime::Runtime {
+    build_runtime(RuntimeInput {
+        session_id,
+        root,
+        environment,
+        provider: Arc::new(provider),
+        model: ModelName::new("debug-model").expect("valid model name"),
+        automatic_compaction: merry::CompactionConfig::disabled(),
+        retry_policy: None,
+        context_compaction: None,
+        context_window_tokens: None,
+        catalog_context_window: None,
+        skill_roots: Vec::new(),
+        global_instructions,
+        host_path_policy: merry::paths::HostPathPolicy::new(),
+    })
+    .expect("runtime should build")
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn command_generation_runtime_is_read_only_workspace_only() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -116,21 +141,16 @@ async fn command_generation_runtime_is_read_only_workspace_only() {
         response: ModelResponse::new(vec![ModelOutput::text("done")], FinishReason::Stop, None),
     })]]);
 
-    let runtime = build_runtime(RuntimeInput {
-        session_id: "cmd-generation-runtime",
-        root: &workspace,
-        environment: CommandGenerationEnvironment::detect(&workspace),
-        provider: Arc::new(provider.clone()),
-        model: ModelName::new("debug-model").expect("valid model name"),
-        automatic_compaction: merry::CompactionConfig::disabled(),
-        retry_policy: None,
-        context_compaction: None,
-        context_window_tokens: None,
-        catalog_context_window: None,
-        skill_roots: Vec::new(),
-        host_path_policy: merry::paths::HostPathPolicy::new(),
-    })
-    .expect("runtime should build");
+    let runtime = build_cmd_runtime(
+        "cmd-generation-runtime",
+        &workspace,
+        CommandGenerationEnvironment::detect(&workspace),
+        provider.clone(),
+        Some(
+            merry::coding::GlobalInstructions::single("AGENTS.md", "Prefer fd over find on NixOS.")
+                .expect("valid global instructions"),
+        ),
+    );
 
     collect_runtime_step_events(
         &runtime,
@@ -150,6 +170,14 @@ async fn command_generation_runtime_is_read_only_workspace_only() {
     assert!(tool_names.contains(&CHECK_COMMAND_TOOL_NAME));
     assert!(!tool_names.contains(&APPLY_PATCH_TOOL));
     assert!(!tool_names.contains(&CODING_LOOP_PROCESS_TOOL));
+    let stable_text = request
+        .stable_prefix_messages()
+        .iter()
+        .map(|msg| msg.content().as_text())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(stable_text.contains("<merry_global_instructions>"));
+    assert!(stable_text.contains("Prefer fd over find on NixOS."));
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -178,21 +206,13 @@ async fn generate_command_plan_reads_structured_final_output() {
         ],
     )
     .expect("final output call should build"))]]);
-    let runtime = build_runtime(RuntimeInput {
-        session_id: "cmd-final-output",
-        root: &workspace,
-        environment: CommandGenerationEnvironment::detect(&workspace),
-        provider: Arc::new(provider),
-        model: ModelName::new("debug-model").expect("valid model name"),
-        automatic_compaction: merry::CompactionConfig::disabled(),
-        retry_policy: None,
-        context_compaction: None,
-        context_window_tokens: None,
-        catalog_context_window: None,
-        skill_roots: Vec::new(),
-        host_path_policy: merry::paths::HostPathPolicy::new(),
-    })
-    .expect("runtime should build");
+    let runtime = build_cmd_runtime(
+        "cmd-final-output",
+        &workspace,
+        CommandGenerationEnvironment::detect(&workspace),
+        provider,
+        None,
+    );
 
     let plan = generate_command_plan(
         &runtime,
@@ -244,21 +264,13 @@ async fn cmd_check_command_tool_reports_path_availability() {
         arguments,
     )
     .expect("check command tool call should build"))]]);
-    let runtime = build_runtime(RuntimeInput {
-        session_id: "cmd-check-command-tool",
-        root: temp.path(),
+    let runtime = build_cmd_runtime(
+        "cmd-check-command-tool",
+        temp.path(),
         environment,
-        provider: Arc::new(provider),
-        model: ModelName::new("debug-model").expect("valid model name"),
-        automatic_compaction: merry::CompactionConfig::disabled(),
-        retry_policy: None,
-        context_compaction: None,
-        context_window_tokens: None,
-        catalog_context_window: None,
-        skill_roots: Vec::new(),
-        host_path_policy: merry::paths::HostPathPolicy::new(),
-    })
-    .expect("runtime should build");
+        provider,
+        None,
+    );
     let events = collect_runtime_step_events(
         &runtime,
         StepInput::user_text("check commands").expect("valid input"),

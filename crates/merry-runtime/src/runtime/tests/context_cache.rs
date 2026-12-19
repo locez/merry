@@ -1,6 +1,6 @@
 use crate::{
-    CheckpointDecision, CitationCompactionPolicy, CompactedCheckpoint, RuntimeModelRole,
-    StepContext,
+    CheckpointDecision, CitationCompactionPolicy, CompactedCheckpoint, GlobalInstructions,
+    RuntimeModelRole, StepContext,
     runtime::{
         CompactionConfig, Runtime, request_context_budget,
         tests::support::{
@@ -334,6 +334,10 @@ async fn compaction_request_reuses_the_step_stable_prefix_and_appends_the_direct
             Arc::new(compactor.clone()),
             named_model("fake/prefix-reuse-compactor"),
         )
+        .global_instructions(
+            GlobalInstructions::single("AGENTS.md", "Compaction global sentinel.")
+                .expect("valid global instructions"),
+        )
         // The compaction config owns the reasoning level and must override
         // whatever the primary model asks for.
         .automatic_compaction(CompactionConfig::disabled().with_reasoning_effort(Some(
@@ -404,6 +408,14 @@ async fn compaction_request_reuses_the_step_stable_prefix_and_appends_the_direct
     assert_eq!(
         compaction_request.stable_prefix_hash(),
         primary_request.stable_prefix_hash()
+    );
+    assert!(
+        compaction_request.stable_prefix_input().iter().any(|item| {
+            let text = message_text(item);
+            text.contains("<merry_global_instructions>")
+                && text.contains("Compaction global sentinel.")
+        }),
+        "compaction must preserve <merry_global_instructions> verbatim in the stable prefix"
     );
     let directive = message_text(compaction_request.input().last().expect("tail directive"));
     assert!(directive.contains("1. Primary Request and Intent:"));

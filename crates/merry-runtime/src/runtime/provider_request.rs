@@ -1,6 +1,7 @@
 use crate::{
-    CheckpointDecision, ContextBudget, ContextCompiler, ProjectRules, PromptProfile,
-    ResolvedContextWindow, RuntimeError, SessionContextSnapshot, SkillCatalog, TaskAnchor,
+    CheckpointDecision, ContextBudget, ContextCompiler, GlobalInstructions, ProjectRules,
+    PromptProfile, ResolvedContextWindow, RuntimeError, SessionContextSnapshot, SkillCatalog,
+    TaskAnchor,
     context::{DEFAULT_EFFECTIVE_CONTEXT_WINDOW_PERCENT, resolve_model_context_window},
     decide_checkpoint,
     session::{SessionState, TranscriptItemSnapshot},
@@ -94,6 +95,7 @@ pub(super) fn trace_provider_request_budget_unavailable(
 pub(super) struct StepRequestInputs {
     snapshot: SessionContextSnapshot,
     skill_catalog: Option<SkillCatalog>,
+    global_instructions: Option<GlobalInstructions>,
     project_rules: Option<ProjectRules>,
     task_anchor: Option<TaskAnchor>,
     plan_control: Option<String>,
@@ -110,6 +112,7 @@ impl StepRequestInputs {
         Self {
             snapshot: session.context_snapshot(),
             skill_catalog: session.skill_catalog(),
+            global_instructions: session.global_instructions(),
             project_rules: session.project_rules(),
             task_anchor: session.task_anchor(),
             plan_control: session.dynamic_plan_and_todo_context(workspace_writable),
@@ -132,6 +135,7 @@ impl StepRequestInputs {
             prompt_profile,
             progress_commentary,
             skill_catalog: self.skill_catalog.as_ref(),
+            global_instructions: self.global_instructions.as_ref(),
             project_rules: self.project_rules.as_ref(),
         }
     }

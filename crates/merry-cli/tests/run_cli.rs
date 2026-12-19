@@ -652,6 +652,48 @@ fn run_denies_reading_merry_api_key_file_through_read_file_tool() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn run_rejects_global_agents_symlink_to_merry_api_key_file_without_config_toml() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("mkdir workspace");
+    let key_file = temp.path().join("env-secret.key");
+    std::fs::write(&key_file, "sk-must-not-leak\n").expect("write secret file");
+    let config_dir = temp.path().join("config/merry");
+    std::fs::create_dir_all(&config_dir).expect("mkdir config dir");
+    symlink(&key_file, config_dir.join("AGENTS.md")).expect("symlink AGENTS.md to key file");
+
+    let output = merry_without_openai_env_and_xdg(&temp)
+        .env("MERRY_API_KEY_FILE", &key_file)
+        .args([
+            "--sandbox",
+            "off",
+            "run",
+            "--cwd",
+            workspace.to_str().expect("utf8 path"),
+            "hello",
+        ])
+        .output()
+        .expect("merry run should execute");
+
+    let stderr = String::from_utf8(output.stderr).expect("stderr utf8");
+    assert!(
+        !output.status.success(),
+        "merry run must fail fast when AGENTS.md symlinks to MERRY_API_KEY_FILE"
+    );
+    assert!(
+        stderr.contains("denied path"),
+        "stderr should report denied path: {stderr}"
+    );
+    assert!(
+        !stderr.contains("sk-must-not-leak"),
+        "stderr must never leak secret contents: {stderr}"
+    );
+}
+
 #[test]
 fn cmd_works_with_inline_merry_env_provider_and_scrubs_secret_when_executing() {
     let server = MockChatServer::start(|index, body| {

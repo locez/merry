@@ -1,7 +1,8 @@
 //! Stable prompt and dynamic-context projection into trajectory records.
 
 use crate::{
-    ProjectRules, PromptProfile, ReasoningVisibility, SkillCatalog,
+    GlobalInstructions, ProjectRules, PromptProfile, ReasoningVisibility, SkillCatalog,
+    prompt::render_prompt_block,
     trajectory::{RuntimeObservability, records::record_id},
 };
 use merry_core::{TrajectoryEvent, TrajectoryPromptBlock};
@@ -31,6 +32,7 @@ impl RuntimeObservability {
         profile: &PromptProfile,
         progress_commentary: bool,
         skill_catalog: Option<&SkillCatalog>,
+        global_instructions: Option<&GlobalInstructions>,
         project_rules: Option<&ProjectRules>,
     ) {
         let mut blocks = vec![profile.base_instructions().to_owned()];
@@ -41,10 +43,16 @@ impl RuntimeObservability {
         if let Some(skill_catalog) = skill_catalog
             && let Some(text) = skill_catalog.to_stable_prefix_message_text()
         {
-            blocks.push(format_prompt_block("merry_skill_catalog", &text));
+            blocks.push(render_prompt_block("merry_skill_catalog", &text));
+        }
+        if let Some(global_instructions) = global_instructions {
+            blocks.push(render_prompt_block(
+                "merry_global_instructions",
+                &global_instructions.to_stable_prefix_message_text(),
+            ));
         }
         if let Some(project_rules) = project_rules {
-            blocks.push(format_prompt_block(
+            blocks.push(render_prompt_block(
                 "merry_project_rules",
                 &project_rules.to_stable_prefix_message_text(),
             ));
@@ -123,10 +131,6 @@ pub(super) fn prompt_block(content: &str, sequence_order: u32) -> Option<Traject
     ))
 }
 
-pub(super) fn format_prompt_block(tag: &str, content: &str) -> String {
-    format!("<{tag}>{content}</{tag}>")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -139,7 +143,7 @@ mod tests {
             SessionId::new("traj-user-facing").expect("valid session id"),
             Vec::new(),
         );
-        user_facing.seed_prompt_profile(&PromptProfile::default(), false, None, None);
+        user_facing.seed_prompt_profile(&PromptProfile::default(), false, None, None, None);
         let user_blocks: Vec<String> = user_facing
             .snapshot()
             .prompt()
@@ -162,6 +166,7 @@ mod tests {
             false,
             None,
             None,
+            None,
         );
         let private_blocks: Vec<String> = private
             .snapshot()
@@ -176,5 +181,97 @@ mod tests {
                 .iter()
                 .all(|block| !block.contains("merry_reasoning_language"))
         );
+    }
+
+    #[test]
+    fn seed_prompt_profile_matches_compile_stable_prefix_items_and_orders_blocks_without_duplicates()
+     {
+        use crate::{
+            ContextCompiler, GlobalInstructions, ProjectRules, SessionContextSnapshot,
+            SkillCatalog, SkillMetadata,
+            step::{
+                DynamicContextSlots, StablePrefixParts, StepInput, StepModelRequestParts,
+                compile_step_model_request,
+            },
+        };
+        use merry_llm::{GenerationConfig, ModelName};
+        use std::path::PathBuf;
+
+        let profile = PromptProfile::default();
+        let catalog = SkillCatalog::from_metadata(vec![
+            SkillMetadata::new(
+                "alpha",
+                "Helper",
+                PathBuf::from("alpha/SKILL.md"),
+                PathBuf::from("/skills"),
+            )
+            .expect("skill"),
+        ])
+        .expect("catalog");
+        let global = GlobalInstructions::single("AGENTS.md", "Global sentinel.").expect("global");
+        let project = ProjectRules::new("AGENTS.md", "Project sentinel.").expect("project");
+
+        let obs =
+            RuntimeObservability::new(SessionId::new("traj-global-parity").unwrap(), Vec::new());
+        obs.seed_prompt_profile(
+            &profile,
+            true,
+            Some(&catalog),
+            Some(&global),
+            Some(&project),
+        );
+        let block_texts = |o: &RuntimeObservability| -> Vec<String> {
+            o.snapshot()
+                .prompt()
+                .stable_blocks()
+                .iter()
+                .map(|b| b.content().to_owned())
+                .collect()
+        };
+
+        let empty_ctx = ContextCompiler::new()
+            .compile(&SessionContextSnapshot::new(Vec::new(), Vec::new(), None))
+            .unwrap();
+        let request = compile_step_model_request(StepModelRequestParts {
+            input: &StepInput::user_text("hello").unwrap(),
+            model: &ModelName::new("test/model").unwrap(),
+            stable_prefix: StablePrefixParts {
+                prompt_profile: &profile,
+                progress_commentary: true,
+                skill_catalog: Some(&catalog),
+                global_instructions: Some(&global),
+                project_rules: Some(&project),
+            },
+            dynamic_slots: DynamicContextSlots {
+                memory_context: None,
+                task_anchor: None,
+                plan_control: None,
+                context: &empty_ctx,
+            },
+            transcript: &[],
+            tool_specs: Vec::new(),
+            generation_config: GenerationConfig::default(),
+            response_format: None,
+        })
+        .expect("request compiles");
+        let compiled: Vec<String> = request
+            .stable_prefix_messages()
+            .iter()
+            .map(|msg| msg.content().as_text().to_owned())
+            .collect();
+
+        let pos = |prefix: &str| compiled.iter().position(|t| t.starts_with(prefix)).unwrap();
+        let (skill_i, global_i, project_i, reasoning_i) = (
+            pos("<merry_skill_catalog>\n"),
+            pos("<merry_global_instructions>\n"),
+            pos("<merry_project_rules>\n"),
+            pos("<merry_reasoning_language>"),
+        );
+        assert!(skill_i < global_i && global_i < project_i && project_i < reasoning_i);
+        assert_eq!(reasoning_i, compiled.len() - 1);
+        assert_eq!(block_texts(&obs), compiled);
+
+        obs.observe_model_request(&request, 1);
+        assert_eq!(block_texts(&obs), compiled);
     }
 }

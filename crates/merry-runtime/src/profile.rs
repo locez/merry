@@ -1,9 +1,10 @@
 //! Runtime capability policy and complete runtime profiles.
 
 use crate::{
-    AcceptedLocalWorkspaceProcessAdmission, BackgroundProcessControl, PermissionAdmissionSource,
-    PermissionReviewMode, PermissionedProcessRunnerFactory, ProcessRunner, ProjectRules,
-    PromptProfile, RegisteredTool, RuntimeTrustLevel, SkillCatalog, SubagentManager, TaskAnchor,
+    AcceptedLocalWorkspaceProcessAdmission, BackgroundProcessControl, GlobalInstructions,
+    PermissionAdmissionSource, PermissionReviewMode, PermissionedProcessRunnerFactory,
+    ProcessRunner, ProjectRules, PromptProfile, RegisteredTool, RuntimeTrustLevel, SkillCatalog,
+    SubagentManager, TaskAnchor,
 };
 use merry_core::ToolName;
 use merry_llm::ModelRetryPolicy;
@@ -270,6 +271,7 @@ pub struct RuntimeProfile {
     session_permissions: Option<crate::ProcessSessionPermissions>,
     background_process_control: Option<Arc<dyn BackgroundProcessControl>>,
     skill_catalog: Option<SkillCatalog>,
+    global_instructions: Option<GlobalInstructions>,
     project_rules: Option<ProjectRules>,
     task_anchor: Option<TaskAnchor>,
     subagent_manager: Option<SubagentManager>,
@@ -396,6 +398,12 @@ impl RuntimeProfile {
         self.skill_catalog.as_ref()
     }
 
+    /// Returns the profile global instructions.
+    #[must_use]
+    pub const fn global_instructions(&self) -> Option<&GlobalInstructions> {
+        self.global_instructions.as_ref()
+    }
+
     /// Returns the profile project rules.
     #[must_use]
     pub const fn project_rules(&self) -> Option<&ProjectRules> {
@@ -435,6 +443,7 @@ impl RuntimeProfile {
             session_permissions: self.session_permissions,
             background_process_control: self.background_process_control,
             skill_catalog: self.skill_catalog,
+            global_instructions: self.global_instructions,
             project_rules: self.project_rules,
             task_anchor: self.task_anchor,
             subagent_manager: self.subagent_manager,
@@ -464,6 +473,7 @@ pub(crate) struct RuntimeProfileParts {
     pub(crate) session_permissions: Option<crate::ProcessSessionPermissions>,
     pub(crate) background_process_control: Option<Arc<dyn BackgroundProcessControl>>,
     pub(crate) skill_catalog: Option<SkillCatalog>,
+    pub(crate) global_instructions: Option<GlobalInstructions>,
     pub(crate) project_rules: Option<ProjectRules>,
     pub(crate) task_anchor: Option<TaskAnchor>,
     pub(crate) subagent_manager: Option<SubagentManager>,
@@ -490,6 +500,7 @@ pub struct RuntimeProfileBuilder {
     session_permissions: Option<crate::ProcessSessionPermissions>,
     background_process_control: Option<Arc<dyn BackgroundProcessControl>>,
     skill_catalog: Option<SkillCatalog>,
+    global_instructions: Option<GlobalInstructions>,
     project_rules: Option<ProjectRules>,
     task_anchor: Option<TaskAnchor>,
     subagent_manager: Option<SubagentManager>,
@@ -519,6 +530,7 @@ impl RuntimeProfileBuilder {
             session_permissions: None,
             background_process_control: None,
             skill_catalog: None,
+            global_instructions: None,
             project_rules: None,
             task_anchor: None,
             subagent_manager: None,
@@ -678,6 +690,13 @@ impl RuntimeProfileBuilder {
         self
     }
 
+    /// Sets profile global instructions.
+    #[must_use]
+    pub fn global_instructions(mut self, global_instructions: GlobalInstructions) -> Self {
+        self.global_instructions = Some(global_instructions);
+        self
+    }
+
     /// Sets profile project rules.
     #[must_use]
     pub fn project_rules(mut self, project_rules: ProjectRules) -> Self {
@@ -732,6 +751,7 @@ impl RuntimeProfileBuilder {
             session_permissions: self.session_permissions,
             background_process_control: self.background_process_control,
             skill_catalog: self.skill_catalog,
+            global_instructions: self.global_instructions,
             project_rules: self.project_rules,
             task_anchor: self.task_anchor,
             subagent_manager: self.subagent_manager,

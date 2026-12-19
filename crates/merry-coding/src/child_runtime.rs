@@ -17,7 +17,7 @@ use merry_process::{ProcessBackend, ProcessSessionRequest};
 use merry_runtime::{
     Agent, AgentConfig, BuiltChildAgent, CatalogContextWindowHint, ChildAgentFactory,
     ChildAgentInput, ChildWorkspaceScope, CompactionConfig, DurableMemory, FileSessionStore,
-    HistoryRetention, LiveAgentEnv, LivePermissionGovernance, LoadedSession,
+    GlobalInstructions, HistoryRetention, LiveAgentEnv, LivePermissionGovernance, LoadedSession,
     LocalWorkspaceProcessSandboxProfile, PermissionActor, PermissionReviewRules,
     ProcessSessionPermissionView, ProjectRules, PromptBlock, PromptProfile, RegisteredTool,
     Runtime, RuntimeBuilder, RuntimeError, RuntimeHookHandler, RuntimeModelRole,
@@ -45,6 +45,7 @@ pub(crate) struct CodingAssemblyHost {
     pub(crate) parent_process_permissions: Option<ProcessSessionPermissionView>,
     pub(crate) skill_roots: Vec<PathBuf>,
     pub(crate) skill_catalog: Option<SkillCatalog>,
+    pub(crate) global_instructions: Option<GlobalInstructions>,
     pub(crate) project_rules: Option<ProjectRules>,
     pub(crate) host_path_policy: HostPathPolicy,
     pub(crate) workspace_tool_limits: WorkspaceToolLimits,
@@ -409,6 +410,9 @@ pub(crate) fn assemble_coding_runtime(
         .host_path_policy(spec.host.host_path_policy.clone())
         .limits(spec.host.workspace_tool_limits.clone())
         .register_tools(extra_tools);
+    if let Some(global_instructions) = spec.host.global_instructions.clone() {
+        profile_builder = profile_builder.global_instructions(global_instructions);
+    }
     if let Some(project_rules) = spec.host.project_rules.clone() {
         profile_builder = profile_builder.project_rules(project_rules);
     }

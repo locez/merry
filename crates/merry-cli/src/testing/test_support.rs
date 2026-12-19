@@ -250,6 +250,12 @@ fn build_test_coding_runtime_input(
     if !input.extra_tools.is_empty() {
         coding_input = coding_input.with_extra_tools(input.extra_tools);
     }
+    if let Some(catalog) = input.skill_catalog {
+        coding_input = coding_input.with_skill_catalog(catalog);
+    }
+    if let Some(global_instructions) = input.global_instructions {
+        coding_input = coding_input.with_global_instructions(global_instructions);
+    }
     if let Some(tokens) = input.context_window_tokens {
         coding_input = coding_input.with_context_window_tokens(tokens);
     }

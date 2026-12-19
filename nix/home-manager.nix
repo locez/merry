@@ -252,6 +252,36 @@ let
       }
     ]) cfg.providers
   );
+
+  maxGlobalInstructionsBytes = 65536;
+
+  inlineGlobalInstructions =
+    if
+      builtins.isAttrs (cfg.settings.global or null)
+      && builtins.isString (cfg.settings.global.instructions or null)
+    then
+      cfg.settings.global.instructions
+    else
+      null;
+
+  instructionAssertions = [
+    {
+      assertion = builtins.stringLength cfg.instructions <= maxGlobalInstructionsBytes;
+      message = "programs.merry.instructions must be at most 65536 bytes (64 KiB).";
+    }
+    {
+      assertion = cfg.instructions == "" || lib.strings.trim cfg.instructions != "";
+      message = "programs.merry.instructions must not be blank or whitespace-only when set.";
+    }
+    {
+      assertion =
+        inlineGlobalInstructions == null
+        ||
+          builtins.stringLength cfg.instructions + builtins.stringLength inlineGlobalInstructions
+          <= maxGlobalInstructionsBytes;
+      message = "programs.merry.instructions and programs.merry.settings.global.instructions must be at most 65536 bytes (64 KiB) combined.";
+    }
+  ];
 in
 {
   options.programs.merry = {
@@ -286,6 +316,23 @@ in
       '';
     };
 
+    instructions = mkOption {
+      type = types.lines;
+      default = "";
+      description = ''
+        Optional user-trusted global instructions written to
+        `$XDG_CONFIG_HOME/merry/AGENTS.md` (maximum 64 KiB combined with
+        `programs.merry.settings.global.instructions`). Multiple Home Manager
+        modules may contribute lines that merge automatically. Do not embed
+        secrets or tokens here because Nix Home Manager writes this file into
+        the world-readable Nix store. Leaving this empty leaves
+        `merry/AGENTS.md` unmanaged.
+      '';
+      example = ''
+        Prefer explicit verification before reporting completion.
+      '';
+    };
+
     providers = mkOption {
       type = types.attrsOf providerType;
       default = { };
@@ -310,12 +357,16 @@ in
   };
 
   config = mkIf cfg.enable {
-    assertions = providerAssertions;
+    assertions = providerAssertions ++ instructionAssertions;
 
     home.packages = mkIf (cfg.package != null) [ cfg.package ];
 
     xdg.configFile."merry/config.toml" = mkIf (cfg.settings != { }) {
       source = tomlFormat.generate "merry-config.toml" cfg.settings;
+    };
+
+    xdg.configFile."merry/AGENTS.md" = mkIf (cfg.instructions != "") {
+      source = pkgs.writeText "merry-AGENTS.md" cfg.instructions;
     };
 
     xdg.dataFile."merry/providers/providers.toml" = mkIf (cfg.providers != { }) {

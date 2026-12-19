@@ -6,8 +6,8 @@
 
 pub use crate::user_input::StepInput;
 use crate::{
-    CompiledContext, FinalOutputContract, ProjectRules, PromptProfile, ReasoningVisibility,
-    SkillCatalog, TaskAnchor, UserImageInput, UserMessageInput,
+    CompiledContext, FinalOutputContract, GlobalInstructions, ProjectRules, PromptProfile,
+    ReasoningVisibility, SkillCatalog, TaskAnchor, UserImageInput, UserMessageInput,
     final_output::ResolvedFinalOutputContract, prompt::render_prompt_block,
     session::TranscriptItemSnapshot,
 };
@@ -163,6 +163,7 @@ pub(crate) struct StablePrefixParts<'a> {
     pub(crate) prompt_profile: &'a PromptProfile,
     pub(crate) progress_commentary: bool,
     pub(crate) skill_catalog: Option<&'a SkillCatalog>,
+    pub(crate) global_instructions: Option<&'a GlobalInstructions>,
     pub(crate) project_rules: Option<&'a ProjectRules>,
 }
 
@@ -170,10 +171,10 @@ pub(crate) struct StablePrefixParts<'a> {
 ///
 /// The order is part of the provider-visible cache contract: base runtime
 /// instructions, optional progress commentary instructions, profile stable
-/// blocks, available skill metadata, project rules, then the reasoning-language
-/// rule. Callers that append further items must not rewrite or reorder these
-/// messages. The language rule stays last so later English policy text does
-/// not reopen another thinking language.
+/// blocks, available skill metadata, global instructions, project rules, then
+/// the reasoning-language rule. Callers that append further items must not
+/// rewrite or reorder these messages. The language rule stays last so later
+/// English policy text does not reopen another thinking language.
 pub(crate) fn compile_stable_prefix_items(
     parts: StablePrefixParts<'_>,
 ) -> Result<Vec<ModelInputItem>, merry_llm::ModelError> {
@@ -181,6 +182,7 @@ pub(crate) fn compile_stable_prefix_items(
         prompt_profile,
         progress_commentary,
         skill_catalog,
+        global_instructions,
         project_rules,
     } = parts;
     let include_reasoning_language =
@@ -189,6 +191,7 @@ pub(crate) fn compile_stable_prefix_items(
         1 + usize::from(progress_commentary)
             + prompt_profile.stable_blocks().len()
             + usize::from(skill_catalog.is_some())
+            + usize::from(global_instructions.is_some())
             + usize::from(project_rules.is_some())
             + usize::from(include_reasoning_language),
     );
@@ -220,6 +223,16 @@ pub(crate) fn compile_stable_prefix_items(
         items.push(ModelInputItem::Message(ModelMessage::new(
             ModelMessageRole::System,
             ModelContent::text(&skill_metadata_text)?,
+        )?));
+    }
+
+    if let Some(global_instructions) = global_instructions {
+        let global_instructions_text = global_instructions.to_stable_prefix_message_text();
+        let global_instructions_text =
+            render_prompt_block("merry_global_instructions", &global_instructions_text);
+        items.push(ModelInputItem::Message(ModelMessage::new(
+            ModelMessageRole::System,
+            ModelContent::text(&global_instructions_text)?,
         )?));
     }
 
@@ -654,6 +667,7 @@ mod tests {
                 prompt_profile: profile,
                 progress_commentary: false,
                 skill_catalog: None,
+                global_instructions: None,
                 project_rules: None,
             })
             .expect("stable prefix should compile")

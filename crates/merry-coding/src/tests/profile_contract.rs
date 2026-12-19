@@ -6,7 +6,9 @@ use crate::{
 use merry_core::ToolName;
 use merry_llm::ModelRetryPolicy;
 use merry_process::TokioProcessRunner;
-use merry_runtime::{AcceptedLocalWorkspaceProcessAdmission, DurableMemory, MemoryLayout};
+use merry_runtime::{
+    AcceptedLocalWorkspaceProcessAdmission, DurableMemory, GlobalInstructions, MemoryLayout,
+};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -165,9 +167,22 @@ fn coding_agent_profile_hash_is_deterministic_and_tracks_stable_material() {
         .build()
         .expect("coding-agent profile should build");
 
+    let with_global = |text: &str| {
+        coding_agent(temp.path())
+            .global_instructions(GlobalInstructions::single("AGENTS.md", text).unwrap())
+            .project_rules(ProjectRules::new("AGENTS.md", "Use the project rules.").unwrap())
+            .task_anchor(TaskAnchor::new("First task").unwrap())
+            .build()
+            .unwrap()
+    };
+    let global_added = with_global("Use global instructions.");
+    let global_changed = with_global("Changed global instructions.");
+
     assert_eq!(first.profile_hash(), dynamic_change.profile_hash());
     assert_ne!(first.profile_hash(), stable_change.profile_hash());
     assert_ne!(first.profile_hash(), retry_change.profile_hash());
+    assert_ne!(first.profile_hash(), global_added.profile_hash());
+    assert_ne!(global_added.profile_hash(), global_changed.profile_hash());
     assert!(first.profile_hash().as_str().starts_with("fnv1a64:"));
 }
 

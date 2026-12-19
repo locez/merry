@@ -249,6 +249,7 @@ pub(crate) async fn start_tui_runtime_session(
         skill_roots,
         skill_catalog,
         skill_sandbox_rules,
+        global_instructions,
         permission_review_rules,
     } = prepare_configured_workspace_inputs(
         ConfiguredWorkspaceRequest {
@@ -306,6 +307,7 @@ pub(crate) async fn start_tui_runtime_session(
             max_parallel_tool_calls,
             skill_roots,
             skill_catalog,
+            global_instructions,
             host_path_policy,
             coding_subagents,
             permission_review_rules,

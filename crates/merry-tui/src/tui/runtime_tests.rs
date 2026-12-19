@@ -71,6 +71,7 @@ async fn open_test_coding_session(
             catalog_context_window: None,
             skill_roots: Vec::new(),
             skill_catalog: None,
+            global_instructions: None,
             host_path_policy: merry::paths::HostPathPolicy::new(),
             subagents: CodingSubagentsConfig::default(),
             workspace_tool_limits: None,

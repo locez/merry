@@ -3,9 +3,9 @@ use super::config::{CompactionConfig, HistoryRetention};
 use super::state::AcceptedLocalWorkspaceProcessRunner;
 use crate::{
     AcceptedLocalWorkspaceProcessAdmission, CompactedCheckpoint, FileSessionStore,
-    LivePermissionGovernance, LoadedSession, ProcessRunner, ProjectRules, PromptProfile,
-    RuntimeCapabilities, RuntimeError, RuntimeModelRole, RuntimeProfile, SkillCatalog, TaskAnchor,
-    ToolAdmission,
+    GlobalInstructions, LivePermissionGovernance, LoadedSession, ProcessRunner, ProjectRules,
+    PromptProfile, RuntimeCapabilities, RuntimeError, RuntimeModelRole, RuntimeProfile,
+    SkillCatalog, TaskAnchor, ToolAdmission,
     memory::{MemoryActivationSource, StoredMemoryActivationSource},
     model_config::RuntimeModelConfigs,
     permission::{
@@ -60,6 +60,7 @@ pub struct RuntimeBuilder {
     session_handoff_supported: bool,
     initial_context_summaries: BTreeMap<String, String>,
     skill_catalog: Option<SkillCatalog>,
+    global_instructions: Option<GlobalInstructions>,
     project_rules: Option<ProjectRules>,
     task_anchor: Option<TaskAnchor>,
     compacted_checkpoint: Option<CompactedCheckpoint>,
@@ -122,6 +123,7 @@ impl RuntimeBuilder {
             session_handoff_supported: false,
             initial_context_summaries: BTreeMap::new(),
             skill_catalog: None,
+            global_instructions: None,
             project_rules: None,
             task_anchor: None,
             compacted_checkpoint: None,
@@ -472,6 +474,9 @@ impl RuntimeBuilder {
         if let Some(catalog) = parts.skill_catalog {
             self = self.skill_catalog(catalog);
         }
+        if let Some(global_instructions) = parts.global_instructions {
+            self = self.global_instructions(global_instructions);
+        }
         if let Some(project_rules) = parts.project_rules {
             self = self.project_rules(project_rules);
         }
@@ -506,6 +511,16 @@ impl RuntimeBuilder {
     pub fn initial_context_summary(mut self, id: &str, text: &str) -> Self {
         self.initial_context_summaries
             .insert(id.to_owned(), text.to_owned());
+        self
+    }
+
+    /// Adds user-trusted global instructions to the cacheable stable request prefix.
+    ///
+    /// Global instructions are loaded per run and are never persisted inside
+    /// saved session state.
+    #[must_use]
+    pub fn global_instructions(mut self, global_instructions: GlobalInstructions) -> Self {
+        self.global_instructions = Some(global_instructions);
         self
     }
 

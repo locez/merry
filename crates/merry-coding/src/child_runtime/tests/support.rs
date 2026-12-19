@@ -63,6 +63,7 @@ pub(super) fn host_for_test(
         parent_process_permissions: None,
         skill_roots: Vec::new(),
         skill_catalog: None,
+        global_instructions: None,
         project_rules: None,
         host_path_policy: HostPathPolicy::new(),
         workspace_tool_limits: WorkspaceToolLimits::default(),

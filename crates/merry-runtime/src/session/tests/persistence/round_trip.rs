@@ -1,6 +1,6 @@
 use crate::{
     CompactedCheckpoint, ContextCompiler, ContextEntry, ContextSummary, FileSessionStore,
-    ProjectRules, SkillCatalog, TaskAnchor,
+    GlobalInstructions, ProjectRules, SkillCatalog, TaskAnchor,
     session::tests::{
         ModelTurnStatus, SessionState, SessionStateTestExt, pending_tool_call,
         persistence::persisted_image_message, session_id, tool_call_id,
@@ -203,6 +203,10 @@ async fn session_state_saved_document_omits_construction_context_and_memory_stor
     let temp = tempfile::tempdir().expect("tempdir");
     let store = FileSessionStore::new(temp.path());
     let mut session = SessionState::new(session_id());
+    session.set_global_instructions(
+        GlobalInstructions::single("AGENTS.md", "global non-persisted sentinel")
+            .expect("global instructions"),
+    );
     session.set_project_rules(ProjectRules::new("AGENTS.md", "private rules").expect("rules"));
     session.set_skill_catalog(SkillCatalog::from_metadata(Vec::new()).expect("empty catalog"));
     session.set_task_anchor(TaskAnchor::new("resume task").expect("task anchor"));
@@ -214,6 +218,8 @@ async fn session_state_saved_document_omits_construction_context_and_memory_stor
         .expect("state reads");
     let json = String::from_utf8(bytes).expect("state is utf8 json");
 
+    assert!(!json.contains("global_instructions"));
+    assert!(!json.contains("global non-persisted sentinel"));
     assert!(!json.contains("project_rules"));
     assert!(!json.contains("skill_catalog"));
     assert!(!json.contains("memory_store"));

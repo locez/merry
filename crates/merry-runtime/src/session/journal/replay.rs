@@ -285,6 +285,7 @@ pub(crate) async fn session_from_journal(
         session_started,
         memory_store: crate::memory::MemoryStore::new(),
         skill_catalog: None,
+        global_instructions: None,
         project_rules: None,
         task_anchor: None,
         compacted_checkpoint,

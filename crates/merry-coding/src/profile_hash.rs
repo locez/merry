@@ -129,6 +129,18 @@ pub(crate) fn coding_agent_profile_hash(
         append_hash_field(&mut material, "initial-context-id", id);
         append_hash_field(&mut material, "initial-context-text", text);
     }
+    if let Some(global_instructions) = profile.global_instructions() {
+        append_hash_field(
+            &mut material,
+            "global-instructions-hash",
+            global_instructions.content_hash(),
+        );
+        append_hash_field(
+            &mut material,
+            "global-instructions-stable-text",
+            &global_instructions.to_stable_prefix_message_text(),
+        );
+    }
     if let Some(project_rules) = profile.project_rules() {
         append_hash_field(
             &mut material,
