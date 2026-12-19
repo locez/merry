@@ -712,6 +712,16 @@ fn chat_timeline_adds_reply_chrome_breathing_room_and_skips_gap_on_copy() {
     assert_eq!(user1.x, 3);
     assert_eq!(thought.x, 3);
     assert_eq!(buffer[(1, user1.y)].symbol(), "❯");
+    let user_bg = TuiTheme::default()
+        .bg_color(crate::tui::theme::SemanticColor::UserBackground)
+        .expect("default theme should define UserBackground");
+    let canvas_bg = TuiTheme::default()
+        .bg_color(crate::tui::theme::SemanticColor::Background)
+        .expect("default theme should define Background");
+    assert_eq!(buffer[(0, user1.y)].bg, user_bg);
+    assert_eq!(buffer[(size.width - 1, user1.y)].bg, user_bg);
+    assert_eq!(buffer[(0, answer1.y)].bg, canvas_bg);
+    assert_eq!(buffer[(size.width - 1, answer1.y)].bg, canvas_bg);
     let top_rule_y = size.height - 4;
     let composer_y = size.height - 3;
     let bottom_rule_y = size.height - 2;

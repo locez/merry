@@ -70,6 +70,7 @@ pub(crate) fn render_timeline_pane(
         resolved.body_scroll,
     );
     paint_sticky_header(frame, header, &split);
+    paint_sticky_user_band_bleed(frame, state, region, content_region, header, &split);
     render_activity_docks(frame, state, docks, profile);
     let body = docks.body;
     if body.is_empty() {
@@ -93,6 +94,15 @@ pub(crate) fn render_timeline_pane(
         let comments = comment_overlay(state, selection_timeline, content_region.width);
         let folds = command_fold_marks(selection_timeline, body, selection_scroll);
         selection.render_rows(frame.buffer_mut());
+        paint_body_user_band_bleed(
+            frame,
+            state,
+            region,
+            content_region,
+            body,
+            selection_timeline,
+            selection_scroll,
+        );
         paint_activity(frame, state, body, selection_timeline, selection_scroll);
         paint_command_folds(frame, state, body, &folds);
         paint_comment_overlay(
@@ -115,6 +125,15 @@ pub(crate) fn render_timeline_pane(
             .wrap(Wrap { trim: false })
             .scroll((viewport.scroll, 0)),
         body,
+    );
+    paint_body_user_band_bleed(
+        frame,
+        state,
+        region,
+        content_region,
+        body,
+        &timeline,
+        body_scroll,
     );
     paint_activity(frame, state, body, &timeline, body_scroll);
     paint_command_folds(frame, state, body, &folds);
@@ -727,6 +746,82 @@ fn pad_row_bg(line: &mut Line<'static>, width: u16, bg_style: Style) {
     let current = line.width();
     if columns > current {
         line.push_span(Span::styled(" ".repeat(columns - current), bg_style));
+    }
+}
+
+fn paint_user_band_row_margins(
+    buffer: &mut ratatui::buffer::Buffer,
+    region: Rect,
+    content_region: Rect,
+    y: u16,
+    user_bg: ratatui::style::Color,
+) {
+    for x in region.x..content_region.x {
+        buffer[(x, y)].set_bg(user_bg);
+    }
+    for x in content_region.right()..region.right() {
+        buffer[(x, y)].set_bg(user_bg);
+    }
+}
+
+fn paint_sticky_user_band_bleed(
+    frame: &mut Frame<'_>,
+    state: &TuiState,
+    region: Rect,
+    content_region: Rect,
+    header: Rect,
+    split: &super::sticky::TimelineScrollSplit,
+) {
+    let Some(user_bg) = state.theme().bg_color(SemanticColor::UserBackground) else {
+        return;
+    };
+    let height = split.content_rows.min(header.height);
+    if height == 0 || split.lines.is_empty() {
+        return;
+    }
+    let buffer = frame.buffer_mut();
+    for dy in 0..height {
+        paint_user_band_row_margins(buffer, region, content_region, header.y + dy, user_bg);
+    }
+}
+
+fn paint_body_user_band_bleed(
+    frame: &mut Frame<'_>,
+    state: &TuiState,
+    region: Rect,
+    content_region: Rect,
+    body: Rect,
+    timeline: &super::timeline_cache::TimelineLayoutSnapshot,
+    scroll: usize,
+) {
+    let Some(user_bg) = state.theme().bg_color(SemanticColor::UserBackground) else {
+        return;
+    };
+    if body.is_empty() || timeline.user_prompts.is_empty() {
+        return;
+    }
+    let visible_end = scroll.saturating_add(usize::from(body.height));
+    let first = timeline
+        .user_prompts
+        .partition_point(|prompt| prompt.y.saturating_add(prompt.content_height) <= scroll);
+    let buffer = frame.buffer_mut();
+    for prompt in &timeline.user_prompts[first..] {
+        if prompt.y >= visible_end {
+            break;
+        }
+        let start = prompt.y.max(scroll);
+        let end = prompt
+            .y
+            .saturating_add(prompt.content_height)
+            .min(visible_end);
+        for doc_row in start..end {
+            let y = body
+                .y
+                .saturating_add(u16::try_from(doc_row - scroll).unwrap_or(0));
+            if y < body.bottom() {
+                paint_user_band_row_margins(buffer, region, content_region, y, user_bg);
+            }
+        }
     }
 }
 
