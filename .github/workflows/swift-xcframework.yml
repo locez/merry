@@ -75,18 +75,25 @@ jobs:
         working-directory: sdks/swift
         run: swift test
 
-  swift-xcframework:
-    name: Apple XCFramework build & audit (iOS + Catalyst + visionOS + macOS)
+  swift-xcframework-slices:
+    name: Apple XCFramework slice (${{ matrix.slice }})
     runs-on: macos-26
-    timeout-minutes: 60
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        slice:
+          # Start the two universal (2-arch) slices first so single-arch slices
+          # backfill once runner slots free up.
+          - maccatalyst
+          - macos
+          - ios
+          - ios-sim
+          - visionos
+          - visionos-sim
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
-
-      - name: Show Xcode and installed Apple SDKs
-        run: |
-          xcodebuild -version
-          xcodebuild -showsdks
 
       - name: Install Rust nightly with rust-src
         uses: dtolnay/rust-toolchain@nightly
@@ -96,12 +103,54 @@ jobs:
       - name: Restore Rust build cache
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "merry-uniffi-xcframework-apple-v2"
+          shared-key: "merry-uniffi-xcframework-${{ matrix.slice }}-v2"
 
-      - name: Build and audit MerryFFI.xcframework (RootShell preset + macOS)
+      - name: Build slice (${{ matrix.slice }})
+        env:
+          MERRY_XCFRAMEWORK_SLICES: ${{ matrix.slice }}
+        run: bash sdks/swift/scripts/build-xcframework.sh --preset rootshell --build-only
+
+      - name: Upload slice staticlib
+        uses: actions/upload-artifact@v7
+        with:
+          name: merry-xcframework-slice-${{ matrix.slice }}
+          path: sdks/swift/build/slices
+          retention-days: 1
+          if-no-files-found: error
+
+  swift-xcframework:
+    name: Apple XCFramework build & audit (iOS + Catalyst + visionOS + macOS)
+    needs: swift-xcframework-slices
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Show Xcode and installed Apple SDKs
+        run: |
+          xcodebuild -version
+          xcodebuild -showsdks
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore Rust build cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "merry-uniffi-xcframework-package-v2"
+
+      - name: Download built slices
+        uses: actions/download-artifact@v8
+        with:
+          pattern: merry-xcframework-slice-*
+          merge-multiple: true
+          path: sdks/swift/build/slices
+
+      - name: Package and audit MerryFFI.xcframework (RootShell preset + macOS)
         env:
           MERRY_XCFRAMEWORK_SLICES: "ios,ios-sim,maccatalyst,visionos,visionos-sim,macos"
-        run: bash sdks/swift/scripts/build-xcframework.sh --preset rootshell
+        run: bash sdks/swift/scripts/build-xcframework.sh --preset rootshell --package-only
 
       - name: Run Swift SDK tests against packaged XCFramework
         working-directory: sdks/swift

@@ -42,17 +42,23 @@ die() {
 
 usage() {
   cat <<'EOF'
-Usage: build-xcframework.sh [--preset default|rootshell]
+Usage: build-xcframework.sh [--preset default|rootshell] [--build-only | --package-only]
 
 Presets:
   default    Tier 2 slices (ios,ios-sim,macos), iOS 17.0+, macOS 14.0+, universal iOS Simulator.
   rootshell  5 slices (ios,ios-sim,maccatalyst,visionos,visionos-sim), arm64 iOS Simulator,
              iOS 18.0+, Mac Catalyst 18.0+ universal, visionOS 26.0+ device & simulator
              (uses Rust nightly + rust-src + -Z build-std).
+
+Modes:
+  --build-only    Compile and stage selected slices into <out>/slices/ without packaging.
+  --package-only  Package, audit, and zip prebuilt slices from <out>/slices/ without compiling.
 EOF
 }
 
 PRESET="${MERRY_XCFRAMEWORK_PRESET:-default}"
+BUILD_ONLY=0
+PACKAGE_ONLY=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --preset)
@@ -64,6 +70,14 @@ while [[ $# -gt 0 ]]; do
       PRESET="${1#--preset=}"
       shift
       ;;
+    --build-only)
+      BUILD_ONLY=1
+      shift
+      ;;
+    --package-only)
+      PACKAGE_ONLY=1
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -73,6 +87,10 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+if [[ "${BUILD_ONLY}" == "1" && "${PACKAGE_ONLY}" == "1" ]]; then
+  die "--build-only and --package-only cannot be used together"
+fi
 
 case "${PRESET}" in
   default)
@@ -191,7 +209,12 @@ esac
 
 CARGO_TOOLCHAIN_ARGS=()
 BUILD_STD_ARGS=()
-if [[ "${USE_BUILD_STD}" == "1" ]]; then
+if [[ "${PACKAGE_ONLY}" == "1" ]]; then
+  if [[ -n "${RUST_TOOLCHAIN}" ]]; then
+    command -v rustup >/dev/null 2>&1 || die "rustup is required when MERRY_RUST_TOOLCHAIN='${RUST_TOOLCHAIN}' is set"
+    CARGO_TOOLCHAIN_ARGS=("+${RUST_TOOLCHAIN}")
+  fi
+elif [[ "${USE_BUILD_STD}" == "1" ]]; then
   if [[ -n "${RUST_TOOLCHAIN}" ]]; then
     CARGO_TOOLCHAIN_ARGS=("+${RUST_TOOLCHAIN}")
   elif ! rustc --version | grep -q "nightly"; then
@@ -223,7 +246,8 @@ elif [[ -n "${RUST_TOOLCHAIN}" ]]; then
   CARGO_TOOLCHAIN_ARGS=("+${RUST_TOOLCHAIN}")
 fi
 
-# Resolve only the Apple SDKs required by the selected slices.
+# Resolve only the Apple SDKs required by the selected slices (compilation only;
+# audit-xcframework.sh resolves SDKs independently during packaging/audit).
 SDKROOT_IOS=""
 SDKROOT_IOS_SIM=""
 SDKROOT_MACOS=""
@@ -238,20 +262,22 @@ resolve_sdk() {
   printf '%s\n' "${path}"
 }
 
-if has_slice "ios"; then
-  SDKROOT_IOS="$(resolve_sdk iphoneos)"
-fi
-if has_slice "ios-sim"; then
-  SDKROOT_IOS_SIM="$(resolve_sdk iphonesimulator)"
-fi
-if has_slice "maccatalyst" || has_slice "macos"; then
-  SDKROOT_MACOS="$(resolve_sdk macosx)"
-fi
-if has_slice "visionos"; then
-  SDKROOT_XROS="$(resolve_sdk xros)"
-fi
-if has_slice "visionos-sim"; then
-  SDKROOT_XROS_SIM="$(resolve_sdk xrsimulator)"
+if [[ "${PACKAGE_ONLY}" != "1" ]]; then
+  if has_slice "ios"; then
+    SDKROOT_IOS="$(resolve_sdk iphoneos)"
+  fi
+  if has_slice "ios-sim"; then
+    SDKROOT_IOS_SIM="$(resolve_sdk iphonesimulator)"
+  fi
+  if has_slice "maccatalyst" || has_slice "macos"; then
+    SDKROOT_MACOS="$(resolve_sdk macosx)"
+  fi
+  if has_slice "visionos"; then
+    SDKROOT_XROS="$(resolve_sdk xros)"
+  fi
+  if has_slice "visionos-sim"; then
+    SDKROOT_XROS_SIM="$(resolve_sdk xrsimulator)"
+  fi
 fi
 
 version_gt() {
@@ -406,7 +432,7 @@ build_target() {
 stage_thin_lib() {
   local src="$1"
   local slice_dir="$2"
-  local dest="${WORK_DIR}/slices/${slice_dir}/libmerry_uniffi.a"
+  local dest="${SLICE_STAGE_ROOT}/${slice_dir}/libmerry_uniffi.a"
   mkdir -p "$(dirname "${dest}")"
   cp "${src}" "${dest}"
   printf '%s\n' "${dest}"
@@ -416,73 +442,132 @@ stage_universal_lib() {
   local src_a="$1"
   local src_b="$2"
   local slice_dir="$3"
-  local dir="${WORK_DIR}/slices/${slice_dir}"
+  local dir="${SLICE_STAGE_ROOT}/${slice_dir}"
   local dest="${dir}/libmerry_uniffi.a"
   mkdir -p "${dir}"
   lipo -create "${src_a}" "${src_b}" -output "${dest}"
   printf '%s\n' "${dest}"
 }
 
+require_prebuilt_slice() {
+  local slice_dir="$1"
+  local dest="${SLICE_STAGE_ROOT}/${slice_dir}/libmerry_uniffi.a"
+  [[ -f "${dest}" ]] || die "missing prebuilt slice library for --package-only: ${dest}"
+  printf '%s\n' "${dest}"
+}
+
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "${WORK_DIR}"' EXIT
+
+if [[ "${BUILD_ONLY}" == "1" || "${PACKAGE_ONLY}" == "1" ]]; then
+  SLICE_STAGE_ROOT="${OUT_DIR}/slices"
+else
+  SLICE_STAGE_ROOT="${WORK_DIR}/slices"
+fi
 
 BINDGEN_SOURCE=""
 STAGED_LIBS=()
 
 if has_slice "ios"; then
-  build_target "aarch64-apple-ios"
-  IOS_RAW="${REPO_ROOT}/target/aarch64-apple-ios/${TARGET_SUBDIR}/libmerry_uniffi.a"
-  BINDGEN_SOURCE="${BINDGEN_SOURCE:-${IOS_RAW}}"
-  STAGED_LIBS+=("$(stage_thin_lib "${IOS_RAW}" "ios-arm64")")
+  if [[ "${PACKAGE_ONLY}" == "1" ]]; then
+    IOS_STAGED="$(require_prebuilt_slice "ios-arm64")"
+    BINDGEN_SOURCE="${BINDGEN_SOURCE:-${IOS_STAGED}}"
+  else
+    build_target "aarch64-apple-ios"
+    IOS_RAW="${REPO_ROOT}/target/aarch64-apple-ios/${TARGET_SUBDIR}/libmerry_uniffi.a"
+    BINDGEN_SOURCE="${BINDGEN_SOURCE:-${IOS_RAW}}"
+    IOS_STAGED="$(stage_thin_lib "${IOS_RAW}" "ios-arm64")"
+  fi
+  STAGED_LIBS+=("${IOS_STAGED}")
 fi
 
 if has_slice "ios-sim"; then
-  build_target "aarch64-apple-ios-sim"
-  IOS_SIM_ARM64="${REPO_ROOT}/target/aarch64-apple-ios-sim/${TARGET_SUBDIR}/libmerry_uniffi.a"
-  BINDGEN_SOURCE="${BINDGEN_SOURCE:-${IOS_SIM_ARM64}}"
   if [[ "${IOS_SIM_UNIVERSAL}" == "1" ]]; then
-    build_target "x86_64-apple-ios"
-    IOS_SIM_X64="${REPO_ROOT}/target/x86_64-apple-ios/${TARGET_SUBDIR}/libmerry_uniffi.a"
-    STAGED_LIBS+=("$(stage_universal_lib "${IOS_SIM_ARM64}" "${IOS_SIM_X64}" "ios-arm64_x86_64-simulator")")
+    IOS_SIM_SLICE_DIR="ios-arm64_x86_64-simulator"
   else
-    STAGED_LIBS+=("$(stage_thin_lib "${IOS_SIM_ARM64}" "ios-arm64-simulator")")
+    IOS_SIM_SLICE_DIR="ios-arm64-simulator"
   fi
+  if [[ "${PACKAGE_ONLY}" == "1" ]]; then
+    IOS_SIM_STAGED="$(require_prebuilt_slice "${IOS_SIM_SLICE_DIR}")"
+    BINDGEN_SOURCE="${BINDGEN_SOURCE:-${IOS_SIM_STAGED}}"
+  else
+    build_target "aarch64-apple-ios-sim"
+    IOS_SIM_ARM64="${REPO_ROOT}/target/aarch64-apple-ios-sim/${TARGET_SUBDIR}/libmerry_uniffi.a"
+    BINDGEN_SOURCE="${BINDGEN_SOURCE:-${IOS_SIM_ARM64}}"
+    if [[ "${IOS_SIM_UNIVERSAL}" == "1" ]]; then
+      build_target "x86_64-apple-ios"
+      IOS_SIM_X64="${REPO_ROOT}/target/x86_64-apple-ios/${TARGET_SUBDIR}/libmerry_uniffi.a"
+      IOS_SIM_STAGED="$(stage_universal_lib "${IOS_SIM_ARM64}" "${IOS_SIM_X64}" "${IOS_SIM_SLICE_DIR}")"
+    else
+      IOS_SIM_STAGED="$(stage_thin_lib "${IOS_SIM_ARM64}" "${IOS_SIM_SLICE_DIR}")"
+    fi
+  fi
+  STAGED_LIBS+=("${IOS_SIM_STAGED}")
 fi
 
 if has_slice "maccatalyst"; then
-  build_target "aarch64-apple-ios-macabi"
-  build_target "x86_64-apple-ios-macabi"
-  CATALYST_ARM64="${REPO_ROOT}/target/aarch64-apple-ios-macabi/${TARGET_SUBDIR}/libmerry_uniffi.a"
-  CATALYST_X64="${REPO_ROOT}/target/x86_64-apple-ios-macabi/${TARGET_SUBDIR}/libmerry_uniffi.a"
-  BINDGEN_SOURCE="${BINDGEN_SOURCE:-${CATALYST_ARM64}}"
-  STAGED_LIBS+=("$(stage_universal_lib "${CATALYST_ARM64}" "${CATALYST_X64}" "ios-arm64_x86_64-maccatalyst")")
+  if [[ "${PACKAGE_ONLY}" == "1" ]]; then
+    CATALYST_STAGED="$(require_prebuilt_slice "ios-arm64_x86_64-maccatalyst")"
+    BINDGEN_SOURCE="${BINDGEN_SOURCE:-${CATALYST_STAGED}}"
+  else
+    build_target "aarch64-apple-ios-macabi"
+    build_target "x86_64-apple-ios-macabi"
+    CATALYST_ARM64="${REPO_ROOT}/target/aarch64-apple-ios-macabi/${TARGET_SUBDIR}/libmerry_uniffi.a"
+    CATALYST_X64="${REPO_ROOT}/target/x86_64-apple-ios-macabi/${TARGET_SUBDIR}/libmerry_uniffi.a"
+    BINDGEN_SOURCE="${BINDGEN_SOURCE:-${CATALYST_ARM64}}"
+    CATALYST_STAGED="$(stage_universal_lib "${CATALYST_ARM64}" "${CATALYST_X64}" "ios-arm64_x86_64-maccatalyst")"
+  fi
+  STAGED_LIBS+=("${CATALYST_STAGED}")
 fi
 
 if has_slice "visionos"; then
-  build_target "aarch64-apple-visionos"
-  XROS_RAW="${REPO_ROOT}/target/aarch64-apple-visionos/${TARGET_SUBDIR}/libmerry_uniffi.a"
-  BINDGEN_SOURCE="${BINDGEN_SOURCE:-${XROS_RAW}}"
-  STAGED_LIBS+=("$(stage_thin_lib "${XROS_RAW}" "xros-arm64")")
+  if [[ "${PACKAGE_ONLY}" == "1" ]]; then
+    XROS_STAGED="$(require_prebuilt_slice "xros-arm64")"
+    BINDGEN_SOURCE="${BINDGEN_SOURCE:-${XROS_STAGED}}"
+  else
+    build_target "aarch64-apple-visionos"
+    XROS_RAW="${REPO_ROOT}/target/aarch64-apple-visionos/${TARGET_SUBDIR}/libmerry_uniffi.a"
+    BINDGEN_SOURCE="${BINDGEN_SOURCE:-${XROS_RAW}}"
+    XROS_STAGED="$(stage_thin_lib "${XROS_RAW}" "xros-arm64")"
+  fi
+  STAGED_LIBS+=("${XROS_STAGED}")
 fi
 
 if has_slice "visionos-sim"; then
-  build_target "aarch64-apple-visionos-sim"
-  XROS_SIM_RAW="${REPO_ROOT}/target/aarch64-apple-visionos-sim/${TARGET_SUBDIR}/libmerry_uniffi.a"
-  BINDGEN_SOURCE="${BINDGEN_SOURCE:-${XROS_SIM_RAW}}"
-  STAGED_LIBS+=("$(stage_thin_lib "${XROS_SIM_RAW}" "xros-arm64-simulator")")
+  if [[ "${PACKAGE_ONLY}" == "1" ]]; then
+    XROS_SIM_STAGED="$(require_prebuilt_slice "xros-arm64-simulator")"
+    BINDGEN_SOURCE="${BINDGEN_SOURCE:-${XROS_SIM_STAGED}}"
+  else
+    build_target "aarch64-apple-visionos-sim"
+    XROS_SIM_RAW="${REPO_ROOT}/target/aarch64-apple-visionos-sim/${TARGET_SUBDIR}/libmerry_uniffi.a"
+    BINDGEN_SOURCE="${BINDGEN_SOURCE:-${XROS_SIM_RAW}}"
+    XROS_SIM_STAGED="$(stage_thin_lib "${XROS_SIM_RAW}" "xros-arm64-simulator")"
+  fi
+  STAGED_LIBS+=("${XROS_SIM_STAGED}")
 fi
 
 if has_slice "macos"; then
-  build_target "aarch64-apple-darwin"
-  build_target "x86_64-apple-darwin"
-  MACOS_ARM64="${REPO_ROOT}/target/aarch64-apple-darwin/${TARGET_SUBDIR}/libmerry_uniffi.a"
-  MACOS_X64="${REPO_ROOT}/target/x86_64-apple-darwin/${TARGET_SUBDIR}/libmerry_uniffi.a"
-  BINDGEN_SOURCE="${BINDGEN_SOURCE:-${MACOS_ARM64}}"
-  STAGED_LIBS+=("$(stage_universal_lib "${MACOS_ARM64}" "${MACOS_X64}" "macos-arm64_x86_64")")
+  if [[ "${PACKAGE_ONLY}" == "1" ]]; then
+    MACOS_STAGED="$(require_prebuilt_slice "macos-arm64_x86_64")"
+    BINDGEN_SOURCE="${BINDGEN_SOURCE:-${MACOS_STAGED}}"
+  else
+    build_target "aarch64-apple-darwin"
+    build_target "x86_64-apple-darwin"
+    MACOS_ARM64="${REPO_ROOT}/target/aarch64-apple-darwin/${TARGET_SUBDIR}/libmerry_uniffi.a"
+    MACOS_X64="${REPO_ROOT}/target/x86_64-apple-darwin/${TARGET_SUBDIR}/libmerry_uniffi.a"
+    BINDGEN_SOURCE="${BINDGEN_SOURCE:-${MACOS_ARM64}}"
+    MACOS_STAGED="$(stage_universal_lib "${MACOS_ARM64}" "${MACOS_X64}" "macos-arm64_x86_64")"
+  fi
+  STAGED_LIBS+=("${MACOS_STAGED}")
 fi
 
 if [[ -z "${BINDGEN_SOURCE}" || "${#STAGED_LIBS[@]}" -eq 0 ]]; then
   die "MERRY_XCFRAMEWORK_SLICES selected no slices (${SLICES})"
+fi
+
+if [[ "${BUILD_ONLY}" == "1" ]]; then
+  echo "==> Staged slices (${SLICES}) under ${SLICE_STAGE_ROOT}"
+  exit 0
 fi
 
 echo "==> Generating Swift UniFFI headers from ${BINDGEN_SOURCE}..."
