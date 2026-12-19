@@ -250,7 +250,15 @@ impl WorkspaceCodingProfileBuilder {
         // The environment facts name what this host actually provides so the
         // static summary can keep asking for modern search tools without
         // promising a tool the sandbox does not have.
-        let search_tools = SearchToolAvailability::probe_action_path();
+        let extra_commands = match &self.process_runner {
+            Some(WorkspaceProcessRunnerConfig::ReadOnly(runner)) => runner.extra_commands(),
+            Some(
+                WorkspaceProcessRunnerConfig::ReadOnlySession(session)
+                | WorkspaceProcessRunnerConfig::Accepted(session),
+            ) => session.runner().extra_commands(),
+            None => Vec::new(),
+        };
+        let search_tools = SearchToolAvailability::probe_action_path(&extra_commands);
         tracing::debug!(
             event = "coding.search_tools.probe",
             availability = ?search_tools,

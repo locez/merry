@@ -251,3 +251,37 @@ async fn foreground_timeout_retains_in_background_supervisor_with_list_read_stop
         "dropping supervisor must cancel remaining running host processes"
     );
 }
+
+#[test]
+fn callback_runner_forwards_executor_extra_commands() {
+    struct ExtraCommandsExecutor(Vec<String>);
+
+    impl CallbackProcessExecutor for ExtraCommandsExecutor {
+        fn start(&self, _request: CallbackProcessRequest, responder: CallbackProcessResponder) {
+            responder.cancel();
+        }
+
+        fn cancel(&self, _request_id: String) {}
+
+        fn extra_commands(&self) -> Vec<String> {
+            self.0.clone()
+        }
+    }
+
+    let default_executor = Arc::new(ScriptedExecutor::new(
+        Arc::new(Mutex::new(Vec::new())),
+        |_req, responder| responder.cancel(),
+    ));
+    let default_runner = CallbackProcessRunner::new(default_executor);
+    assert!(default_runner.extra_commands().is_empty());
+
+    let custom_runner = CallbackProcessRunner::new(Arc::new(ExtraCommandsExecutor(vec![
+        "rg".to_owned(),
+        "fd".to_owned(),
+        "jq".to_owned(),
+    ])));
+    assert_eq!(
+        custom_runner.extra_commands(),
+        vec!["rg".to_owned(), "fd".to_owned(), "jq".to_owned()]
+    );
+}

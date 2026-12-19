@@ -64,12 +64,19 @@ impl TuiOutputSink for OutputCapture {
 #[derive(Clone)]
 struct MockTuiServer {
     replies: Arc<Mutex<VecDeque<String>>>,
+    requests: Arc<Mutex<Vec<String>>>,
 }
 
 impl MockTuiServer {
     async fn start(replies: Vec<String>) -> String {
+        Self::start_recording(replies).await.0
+    }
+
+    async fn start_recording(replies: Vec<String>) -> (String, Arc<Mutex<Vec<String>>>) {
+        let requests = Arc::new(Mutex::new(Vec::new()));
         let state = Self {
             replies: Arc::new(Mutex::new(VecDeque::from(replies))),
+            requests: Arc::clone(&requests),
         };
         let app = Router::new()
             .route("/chat/completions", post(handle_chat))
@@ -81,7 +88,7 @@ impl MockTuiServer {
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-        format!("http://{addr}")
+        (format!("http://{addr}"), requests)
     }
 }
 
@@ -99,6 +106,11 @@ async fn handle_chat(State(state): State<MockTuiServer>, body_text: String) -> R
     let body = if !has_tools {
         sse_text("Mock TUI Title")
     } else {
+        state
+            .requests
+            .lock()
+            .expect("requests lock")
+            .push(body_text);
         state
             .replies
             .lock()
@@ -307,46 +319,58 @@ async fn two_concurrent_tui_sessions_support_concurrent_wait_input_resize_and_cl
     assert!(cap_b.snapshot().contains("\x1b]7501;state=clear\x1b\\"));
 }
 
-#[tokio::test]
-async fn tui_session_delegates_shell_tool_to_host_process_runner_without_os_spawn() {
-    struct RecordingHostRunner {
-        commands: Mutex<Vec<Vec<String>>>,
-    }
+struct RecordingHostRunner {
+    commands: Mutex<Vec<Vec<String>>>,
+    extra_commands: Vec<String>,
+}
 
-    impl HostProcessRunner for RecordingHostRunner {
-        fn start(&self, request: HostProcessRequest, responder: Arc<ProcessExecutionResponder>) {
-            self.commands
-                .lock()
-                .expect("commands lock")
-                .push(request.argv);
-            responder.emit_output(
-                HostProcessOutputStream::Stdout,
-                b"HOST_RUNNER_BRIDGED_OUTPUT\n".to_vec(),
-            );
-            responder.complete(HostProcessOutput {
-                status: HostProcessTerminalStatus::Exited { code: 0 },
-                stdout: Vec::new(),
-                stdout_truncated: false,
-                stderr: Vec::new(),
-                stderr_truncated: false,
-            });
+impl RecordingHostRunner {
+    fn new(extra_commands: Vec<String>) -> Self {
+        Self {
+            commands: Mutex::new(Vec::new()),
+            extra_commands,
         }
+    }
+}
 
-        fn cancel(&self, _request_id: String) {}
+impl HostProcessRunner for RecordingHostRunner {
+    fn start(&self, request: HostProcessRequest, responder: Arc<ProcessExecutionResponder>) {
+        self.commands
+            .lock()
+            .expect("commands lock")
+            .push(request.argv);
+        responder.emit_output(
+            HostProcessOutputStream::Stdout,
+            b"HOST_RUNNER_BRIDGED_OUTPUT\n".to_vec(),
+        );
+        responder.complete(HostProcessOutput {
+            status: HostProcessTerminalStatus::Exited { code: 0 },
+            stdout: Vec::new(),
+            stdout_truncated: false,
+            stderr: Vec::new(),
+            stderr_truncated: false,
+        });
     }
 
+    fn cancel(&self, _request_id: String) {}
+
+    fn extra_commands(&self) -> Vec<String> {
+        self.extra_commands.clone()
+    }
+}
+
+async fn run_host_callback_turn(
+    extra_commands: Vec<String>,
+    replies: Vec<String>,
+    input: &[u8],
+    expected_output: &str,
+) -> (Vec<Vec<String>>, Vec<String>) {
     let ws = TempDir::new().expect("ws");
     let state = TempDir::new().expect("state");
-    let base_url = MockTuiServer::start(vec![
-        sse_run_process("uname -a"),
-        sse_text("HOST_SHELL_DONE"),
-    ])
-    .await;
+    let (base_url, requests) = MockTuiServer::start_recording(replies).await;
 
     let capture = Arc::new(OutputCapture::default());
-    let runner = Arc::new(RecordingHostRunner {
-        commands: Mutex::new(Vec::new()),
-    });
+    let runner = Arc::new(RecordingHostRunner::new(extra_commands));
     let session = MerryTuiSession::spawn(
         base_tui_config(&ws, &state, base_url, TuiProcessMode::HostCallback),
         terminal_options(100, 30),
@@ -357,12 +381,28 @@ async fn tui_session_delegates_shell_tool_to_host_process_runner_without_os_spaw
     .expect("spawn tui with host process runner");
 
     capture.wait_until_contains("\x1b]7501;state=idle").await;
-    session
-        .send_input(b"run uname\r".to_vec())
-        .expect("send prompt");
-    capture.wait_until_contains("HOST_SHELL_DONE").await;
+    session.send_input(input.to_vec()).expect("send prompt");
+    capture.wait_until_contains(expected_output).await;
 
-    let recorded = runner.commands.lock().expect("commands").clone();
+    let recorded_argv = runner.commands.lock().expect("commands").clone();
+    let recorded_requests = requests.lock().expect("requests lock").clone();
+
+    session.shutdown();
+    session.wait().await.expect("clean shutdown");
+
+    (recorded_argv, recorded_requests)
+}
+
+#[tokio::test]
+async fn tui_session_delegates_shell_tool_to_host_process_runner_without_os_spawn() {
+    let (recorded, _requests) = run_host_callback_turn(
+        Vec::new(),
+        vec![sse_run_process("uname -a"), sse_text("HOST_SHELL_DONE")],
+        b"run uname\r",
+        "HOST_SHELL_DONE",
+    )
+    .await;
+
     assert!(
         !recorded.is_empty(),
         "HostProcessRunner must have received the shell tool call"
@@ -373,9 +413,51 @@ async fn tui_session_delegates_shell_tool_to_host_process_runner_without_os_spaw
             .any(|argv| argv.iter().any(|arg| arg.contains("uname"))),
         "expected uname command in host runner argv, got {recorded:?}"
     );
+}
 
-    session.shutdown();
-    session.wait().await.expect("clean shutdown");
+#[tokio::test]
+async fn tui_session_propagates_host_runner_extra_commands_into_model_capabilities() {
+    let (_recorded_argv, recorded_requests) = run_host_callback_turn(
+        vec![
+            "rootshell_custom_cmd".to_owned(),
+            "rg".to_owned(),
+            "fd".to_owned(),
+        ],
+        vec![sse_text("EXTRA_COMMANDS_SEEN")],
+        b"inspect tools\r",
+        "EXTRA_COMMANDS_SEEN",
+    )
+    .await;
+
+    assert!(
+        !recorded_requests.is_empty(),
+        "expected at least one agent chat request"
+    );
+    let request_json: serde_json::Value =
+        serde_json::from_str(&recorded_requests[0]).expect("valid chat request JSON");
+    let prompt_text = request_json["messages"]
+        .as_array()
+        .expect("messages array")
+        .iter()
+        .filter_map(|msg| msg.get("content").and_then(serde_json::Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    assert!(
+        prompt_text.contains("Coding file capabilities:"),
+        "expected project-capabilities in model request: {prompt_text}"
+    );
+    assert!(
+        prompt_text.contains(
+            "Host shell extra commands (not managed by `PATH`): `fd`, `rg`, `rootshell_custom_cmd`."
+        ),
+        "expected normalized HostProcessRunner extra_commands in model prompt: {prompt_text}"
+    );
+    assert!(
+        prompt_text.contains("without checking `which` or `PATH`")
+            || prompt_text.contains("without checking `Get-Command` or `PATH`"),
+        "expected direct-invocation guidance in model prompt: {prompt_text}"
+    );
 }
 
 #[test]

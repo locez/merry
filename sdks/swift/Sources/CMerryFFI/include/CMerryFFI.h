@@ -278,6 +278,13 @@ typedef void (*UniffiCallbackInterfaceHostProcessRunnerMethod1)(uint64_t, RustBu
     );
 
 #endif
+#ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_HOST_PROCESS_RUNNER_METHOD2
+#define UNIFFI_FFIDEF_CALLBACK_INTERFACE_HOST_PROCESS_RUNNER_METHOD2
+typedef void (*UniffiCallbackInterfaceHostProcessRunnerMethod2)(uint64_t, RustBuffer* _Nonnull, 
+        RustCallStatus *_Nonnull uniffiCallStatus
+    );
+
+#endif
 #ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_TUI_OUTPUT_SINK_METHOD0
 #define UNIFFI_FFIDEF_CALLBACK_INTERFACE_TUI_OUTPUT_SINK_METHOD0
 typedef void (*UniffiCallbackInterfaceTuiOutputSinkMethod0)(uint64_t, RustBuffer, void* _Nonnull, 
@@ -311,6 +318,7 @@ typedef struct UniffiVTableCallbackInterfaceHostProcessRunner {
     UniffiCallbackInterfaceClone _Nonnull uniffiClone;
     UniffiCallbackInterfaceHostProcessRunnerMethod0 _Nonnull start;
     UniffiCallbackInterfaceHostProcessRunnerMethod1 _Nonnull cancel;
+    UniffiCallbackInterfaceHostProcessRunnerMethod2 _Nonnull extraCommands;
 } UniffiVTableCallbackInterfaceHostProcessRunner;
 
 #endif
@@ -696,6 +704,11 @@ void uniffi_merry_uniffi_fn_method_hostprocessrunner_start(uint64_t ptr, RustBuf
 #ifndef UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_FN_METHOD_HOSTPROCESSRUNNER_CANCEL
 #define UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_FN_METHOD_HOSTPROCESSRUNNER_CANCEL
 void uniffi_merry_uniffi_fn_method_hostprocessrunner_cancel(uint64_t ptr, RustBuffer request_id, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_FN_METHOD_HOSTPROCESSRUNNER_EXTRA_COMMANDS
+#define UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_FN_METHOD_HOSTPROCESSRUNNER_EXTRA_COMMANDS
+RustBuffer uniffi_merry_uniffi_fn_method_hostprocessrunner_extra_commands(uint64_t ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_FN_CLONE_PROCESSEXECUTIONRESPONDER
@@ -1410,6 +1423,12 @@ uint16_t uniffi_merry_uniffi_checksum_method_hostprocessrunner_start(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_CHECKSUM_METHOD_HOSTPROCESSRUNNER_CANCEL
 #define UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_CHECKSUM_METHOD_HOSTPROCESSRUNNER_CANCEL
 uint16_t uniffi_merry_uniffi_checksum_method_hostprocessrunner_cancel(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_CHECKSUM_METHOD_HOSTPROCESSRUNNER_EXTRA_COMMANDS
+#define UNIFFI_FFIDEF_UNIFFI_MERRY_UNIFFI_CHECKSUM_METHOD_HOSTPROCESSRUNNER_EXTRA_COMMANDS
+uint16_t uniffi_merry_uniffi_checksum_method_hostprocessrunner_extra_commands(void
     
 );
 #endif

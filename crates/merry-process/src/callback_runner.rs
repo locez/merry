@@ -107,6 +107,12 @@ pub trait CallbackProcessExecutor: Send + Sync {
     /// Requests cooperative cancellation for an in-flight `request_id`
     /// (foreground interrupt, `/tasks` stop, or session teardown).
     fn cancel(&self, request_id: String);
+
+    /// Returns optional command names directly invocable through this host
+    /// executor outside the filesystem `PATH`.
+    fn extra_commands(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -682,6 +688,10 @@ impl ProcessRunner for CallbackProcessRunner {
 
     fn background_control(&self) -> Option<Arc<dyn BackgroundProcessControl>> {
         Some(Arc::clone(&self.supervisor) as Arc<dyn BackgroundProcessControl>)
+    }
+
+    fn extra_commands(&self) -> Vec<String> {
+        self.executor.extra_commands()
     }
 }
 

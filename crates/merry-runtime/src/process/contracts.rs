@@ -312,6 +312,16 @@ pub trait ProcessRunner: Send + Sync {
     fn background_control(&self) -> Option<Arc<dyn BackgroundProcessControl>> {
         None
     }
+
+    /// Returns optional command names directly invocable through this runner
+    /// outside the host filesystem `PATH` (for example in-process host shell
+    /// builtins or virtual commands).
+    ///
+    /// This list is advisory rather than an allowlist; runners that rely solely
+    /// on the host `PATH` leave it empty.
+    fn extra_commands(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// Factory for runners created from approved permission requests.

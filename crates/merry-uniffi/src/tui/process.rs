@@ -1,9 +1,10 @@
 //! UniFFI host-process callback adapter over [`merry::process::CallbackProcessRunner`].
 //!
-//! Foreign hosts implement only simple asynchronous command execution (`start` +
-//! `cancel`) and report terminal results plus optional live output chunks. All
-//! settle-window, timeout-to-background, bounded capture, and
-//! [`BackgroundProcessControl`] supervision live in `merry-process`.
+//! Foreign hosts implement asynchronous command execution (`start` + `cancel`),
+//! optional non-`PATH` command discovery (`extra_commands`), and report
+//! terminal results plus optional live output chunks. All settle-window,
+//! timeout-to-background, bounded capture, and [`BackgroundProcessControl`]
+//! supervision live in `merry-process`.
 
 use merry::{
     events::ToolOutputStream,
@@ -121,6 +122,15 @@ pub trait HostProcessRunner: Send + Sync {
     /// Requests cooperative cancellation for an in-flight `request_id`
     /// (foreground interrupt, `/tasks` stop, or session teardown).
     fn cancel(&self, request_id: String);
+
+    /// Returns optional command names directly invocable through this host
+    /// runner outside the filesystem `PATH`.
+    ///
+    /// Called synchronously during profile composition, so implementations must
+    /// return promptly without blocking the calling Tokio worker thread. The
+    /// returned list is advisory (not an allowlist) and should remain stable
+    /// for the lifetime of this runner to preserve prompt-cache reuse.
+    fn extra_commands(&self) -> Vec<String>;
 }
 
 /// Completion and live-output handle passed to [`HostProcessRunner::start`].
@@ -177,6 +187,10 @@ impl CallbackProcessExecutor for FfiCallbackExecutor {
     fn cancel(&self, request_id: String) {
         self.host_runner.cancel(request_id);
     }
+
+    fn extra_commands(&self) -> Vec<String> {
+        self.host_runner.extra_commands()
+    }
 }
 
 /// Adapts a foreign [`HostProcessRunner`] into Merry's [`ProcessRunner`] and
@@ -205,5 +219,9 @@ impl ProcessRunner for HostProcessRunnerAdapter {
 
     fn background_control(&self) -> Option<Arc<dyn BackgroundProcessControl>> {
         self.runner.background_control()
+    }
+
+    fn extra_commands(&self) -> Vec<String> {
+        self.runner.extra_commands()
     }
 }

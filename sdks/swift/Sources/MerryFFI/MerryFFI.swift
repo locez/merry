@@ -1324,6 +1324,17 @@ public protocol HostProcessRunner: AnyObject, Sendable {
      */
     func cancel(requestId: String) 
     
+    /**
+     * Returns optional command names directly invocable through this host
+     * runner outside the filesystem `PATH`.
+     *
+     * Called synchronously during profile composition, so implementations must
+     * return promptly without blocking the calling Tokio worker thread. The
+     * returned list is advisory (not an allowlist) and should remain stable
+     * for the lifetime of this runner to preserve prompt-cache reuse.
+     */
+    func extraCommands()  -> [String]
+    
 }
 /**
  * Foreign callback interface for executing validated shell/process actions on the host.
@@ -1409,6 +1420,24 @@ open func cancel(requestId: String)  {try! rustCall() {
 }
 }
     
+    /**
+     * Returns optional command names directly invocable through this host
+     * runner outside the filesystem `PATH`.
+     *
+     * Called synchronously during profile composition, so implementations must
+     * return promptly without blocking the calling Tokio worker thread. The
+     * returned list is advisory (not an allowlist) and should remain stable
+     * for the lifetime of this runner to preserve prompt-cache reuse.
+     */
+open func extraCommands() -> [String]  {
+    return try!  FfiConverterSequenceString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_merry_uniffi_fn_method_hostprocessrunner_extra_commands(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
 
     
 }
@@ -1485,6 +1514,29 @@ fileprivate struct UniffiCallbackInterfaceHostProcessRunner {
 
             
             let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        extraCommands: { (
+            uniffiHandle: UInt64,
+            uniffiOutReturn: UnsafeMutablePointer<RustBuffer>,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+
+            let makeCall: @Sendable () throws -> [String] = {
+                () throws -> [String] in
+                guard let uniffiObj = try? FfiConverterTypeHostProcessRunner.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.extraCommands(
+                )
+            }
+
+            
+            let writeReturn = { uniffiOutReturn.pointee = FfiConverterSequenceString.lower($0) }
             uniffiTraitInterfaceCall(
                 callStatus: uniffiCallStatus,
                 makeCall: makeCall,
@@ -8392,6 +8444,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_merry_uniffi_checksum_method_hostprocessrunner_cancel() != 39172) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_merry_uniffi_checksum_method_hostprocessrunner_extra_commands() != 29284) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_merry_uniffi_checksum_method_processexecutionresponder_cancel() != 32787) {

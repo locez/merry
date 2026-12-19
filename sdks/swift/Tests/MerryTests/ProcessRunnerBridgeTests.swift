@@ -137,4 +137,25 @@ struct ProcessRunnerBridgeTests {
         let outcome = await responder.waitForOutcome()
         #expect(outcome == .failed("ssh transport disconnected"))
     }
+
+    @Test func forwardsDefaultAndCustomExtraCommands() {
+        struct DefaultRunner: ProcessRunner {
+            func run(_ request: ProcessRequest, output: ProcessOutputPipe) async throws -> ProcessOutput {
+                .exited(0)
+            }
+        }
+        struct CustomCommandsRunner: ProcessRunner {
+            var extraCommands: [String] { ["rg", "fd", "jq"] }
+
+            func run(_ request: ProcessRequest, output: ProcessOutputPipe) async throws -> ProcessOutput {
+                .exited(0)
+            }
+        }
+
+        let defaultBridge = ProcessRunnerBridge(runner: DefaultRunner())
+        #expect(defaultBridge.extraCommands().isEmpty)
+
+        let customBridge = ProcessRunnerBridge(runner: CustomCommandsRunner())
+        #expect(customBridge.extraCommands() == ["rg", "fd", "jq"])
+    }
 }

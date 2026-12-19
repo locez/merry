@@ -189,6 +189,20 @@ public struct ProcessOutput: Sendable, Equatable, Hashable {
 /// timeout handoff, bounded capture, and `/tasks` cancellation.
 public protocol ProcessRunner: Sendable {
     func run(_ request: ProcessRequest, output: ProcessOutputPipe) async throws -> ProcessOutput
+
+    /// Optional command names directly invocable through this runner outside
+    /// the filesystem `PATH` (for example in-process host shell builtins or
+    /// virtual commands).
+    ///
+    /// Queried synchronously during session profile composition: return
+    /// promptly without blocking. The list is advisory (not an allowlist) and
+    /// should remain stable for the lifetime of this runner to preserve prompt
+    /// cache reuse.
+    var extraCommands: [String] { get }
+}
+
+public extension ProcessRunner {
+    var extraCommands: [String] { [] }
 }
 
 internal protocol ProcessExecutionResponding: Sendable {
@@ -298,6 +312,10 @@ internal final class ProcessRunnerBridge: MerryFFI.HostProcessRunner, Sendable {
             }
         }
         taskToCancel?.cancel()
+    }
+
+    internal func extraCommands() -> [String] {
+        runner.extraCommands
     }
 
     private func attachTask(requestID: String, task: Task<Void, Never>) {
