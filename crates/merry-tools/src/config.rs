@@ -40,6 +40,7 @@ pub struct WorkspaceToolsConfig {
     pub(crate) root: PathBuf,
     pub(crate) default_working_dir: Option<PathBuf>,
     pub(crate) readonly_resource_roots: Vec<PathBuf>,
+    pub(crate) readonly_resource_symlink_targets: Vec<PathBuf>,
     pub(crate) limits: WorkspaceToolLimits,
     pub(crate) read_scope: Option<Vec<PathBuf>>,
     pub(crate) patch_write_scope: Option<Vec<PathBuf>>,
@@ -62,6 +63,7 @@ impl WorkspaceToolsConfig {
             root: root.into(),
             default_working_dir: None,
             readonly_resource_roots: Vec::new(),
+            readonly_resource_symlink_targets: Vec::new(),
             limits: WorkspaceToolLimits::default(),
             read_scope: None,
             patch_write_scope: None,
@@ -122,6 +124,21 @@ impl WorkspaceToolsConfig {
     #[must_use]
     pub fn with_readonly_resource_roots(mut self, roots: Vec<PathBuf>) -> Self {
         self.readonly_resource_roots = roots;
+        self
+    }
+
+    /// Returns startup-snapshotted canonical symlink targets belonging to
+    /// validated skills under [`Self::readonly_resource_roots`].
+    #[must_use]
+    pub fn readonly_resource_symlink_targets(&self) -> &[PathBuf] {
+        &self.readonly_resource_symlink_targets
+    }
+
+    /// Sets startup-snapshotted canonical symlink targets belonging to
+    /// validated skills under [`Self::readonly_resource_roots`].
+    #[must_use]
+    pub fn with_readonly_resource_symlink_targets(mut self, targets: Vec<PathBuf>) -> Self {
+        self.readonly_resource_symlink_targets = targets;
         self
     }
 

@@ -42,10 +42,11 @@ pub use merry_runtime::{
     BackgroundProcessSummary, CatalogContextWindowHint, CitationCompactionPolicy,
     DEFAULT_CONTEXT_WINDOW_FALLBACK_TOKENS, DEFAULT_FOREGROUND_WAIT_BUDGET_SECS, DurableMemory,
     FileSessionStore, HandoffDistillOutcome, InputDelivery, InterruptReason, MemoryLayout,
-    RuntimeError, RuntimeModelRole, SessionStoreError, SessionTranscriptItem, SkillMetadata,
-    SubagentActivityReceiver, SubagentConfig, SubagentInspectSession, SubagentLimitBehavior,
-    SubagentStatusView, TurnBudget, TurnRequest, WaitSubagentsOutput,
-    resolve_effective_context_window, resolve_effective_context_window_with_hint,
+    RuntimeError, RuntimeModelRole, SessionStoreError, SessionTranscriptItem, SkillCatalog,
+    SkillError, SkillLoadWarning, SkillMetadata, SubagentActivityReceiver, SubagentConfig,
+    SubagentInspectSession, SubagentLimitBehavior, SubagentStatusView, TurnBudget, TurnRequest,
+    WaitSubagentsOutput, resolve_effective_context_window,
+    resolve_effective_context_window_with_hint,
 };
 use std::path::{Path, PathBuf};
 pub use surface::*;

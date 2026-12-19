@@ -24,7 +24,10 @@ use crate::{
         ERROR_INVALID_ARGUMENTS, ERROR_NOT_FILE, ERROR_READ_FAILED, failed_outcome,
     },
     file::read_bounded,
-    path::{ValidatedToolPath, open_file_for_read, resolve_existing_path},
+    path::{
+        ResolvedReadPath, ValidatedToolPath, open_file_for_read, resolve_existing_path,
+        resolve_readonly_resource_absolute, resolve_readonly_resource_relative,
+    },
     state::WorkspaceToolState,
     trace::{
         WorkspaceTraceFinish, WorkspaceTracePath, WorkspaceTraceTarget, invalid_arguments_outcome,
@@ -233,94 +236,31 @@ fn read_file_blocking_checked(
             Some(relative.display),
         ));
     }
-    let resolved = if state.default_working_dir.is_some()
-        && !state.readonly_resource_roots.is_empty()
-        && !Path::new(&args.path).is_absolute()
-        && merry_core::host_paths::expand_home_tilde_path(&args.path).is_none()
-    {
-        match resolve_existing_path(&relative, std::iter::once(&state.root)) {
-            Ok(Some(resolved)) => resolved,
-            Ok(None) => {
-                let raw_has_parent_dir = Path::new(&args.path)
-                    .components()
-                    .any(|component| matches!(component, std::path::Component::ParentDir));
-                let resource_hit = if raw_has_parent_dir {
-                    Ok(None)
-                } else {
-                    match crate::path::validate_workspace_path_argument(
-                        &args.path,
-                        &state.root,
-                        None,
-                    ) {
-                        Ok(resource_relative)
-                            if !resource_relative
-                                .components
-                                .iter()
-                                .any(|component| component == "..") =>
-                        {
-                            resolve_existing_path(
-                                &resource_relative,
-                                state.readonly_resource_roots.iter(),
-                            )
-                            .map(|found| found.map(|path| (resource_relative, path)))
-                        }
-                        Ok(_) | Err(_) => Ok(None),
-                    }
-                };
-                match resource_hit {
-                    Ok(Some((resource_relative, resolved))) => {
-                        relative = resource_relative;
-                        resolved
-                    }
-                    Ok(None) => {
-                        return Ok(failed_outcome(
-                            READ_FILE_TOOL,
-                            ERROR_FILE_NOT_FOUND,
-                            "workspace file was not found",
-                            Some(relative.display),
-                        ));
-                    }
-                    Err(error) => {
-                        return Ok(failed_outcome(
-                            READ_FILE_TOOL,
-                            error.code,
-                            error.message,
-                            Some(relative.display),
-                        ));
-                    }
-                }
-            }
-            Err(error) => {
-                return Ok(failed_outcome(
-                    READ_FILE_TOOL,
-                    error.code,
-                    error.message,
-                    Some(relative.display),
-                ));
-            }
+    let ResolvedReadPath {
+        canonical: resolved,
+        workspace_scope_override,
+    } = match resolve_read_path(state, &args.path, &mut relative) {
+        Ok(Some(found)) => found,
+        Ok(None) => {
+            return Ok(failed_outcome(
+                READ_FILE_TOOL,
+                ERROR_FILE_NOT_FOUND,
+                "workspace file was not found",
+                Some(relative.display),
+            ));
         }
-    } else {
-        match resolve_existing_path(&relative, state.read_roots()) {
-            Ok(Some(resolved)) => resolved,
-            Ok(None) => {
-                return Ok(failed_outcome(
-                    READ_FILE_TOOL,
-                    ERROR_FILE_NOT_FOUND,
-                    "workspace file was not found",
-                    Some(relative.display),
-                ));
-            }
-            Err(error) => {
-                return Ok(failed_outcome(
-                    READ_FILE_TOOL,
-                    error.code,
-                    error.message,
-                    Some(relative.display),
-                ));
-            }
+        Err(error) => {
+            return Ok(failed_outcome(
+                READ_FILE_TOOL,
+                error.code,
+                error.message,
+                Some(relative.display),
+            ));
         }
     };
-    if let Err(error) = state.validate_read_boundary(&relative, &resolved) {
+    if let Err(error) =
+        state.validate_read_boundary(&relative, &resolved, workspace_scope_override.as_deref())
+    {
         return Ok(failed_outcome(
             READ_FILE_TOOL,
             error.code,
@@ -370,6 +310,61 @@ fn read_file_blocking_checked(
             Some(relative.display),
         )),
     }
+}
+
+fn resolve_read_path(
+    state: &WorkspaceToolState,
+    raw_path: &str,
+    relative: &mut ValidatedToolPath,
+) -> Result<Option<ResolvedReadPath>, DomainError> {
+    if relative.relative_spelling().is_none() {
+        if let Some(found) =
+            resolve_readonly_resource_absolute(state, Path::new(&relative.display))?
+        {
+            return Ok(found);
+        }
+        return resolve_existing_path(relative, std::iter::once(&state.root)).map(|found| {
+            found.map(|canonical| ResolvedReadPath {
+                canonical,
+                workspace_scope_override: None,
+            })
+        });
+    }
+
+    if let Some(canonical) = resolve_existing_path(relative, std::iter::once(&state.root))? {
+        return Ok(Some(ResolvedReadPath {
+            canonical,
+            workspace_scope_override: None,
+        }));
+    }
+
+    if state.readonly_resource_roots.is_empty()
+        || Path::new(raw_path)
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return Ok(None);
+    }
+
+    let resource_relative = if state.default_working_dir.is_some()
+        && !Path::new(raw_path).is_absolute()
+        && merry_core::host_paths::expand_home_tilde_path(raw_path).is_none()
+    {
+        match crate::path::validate_workspace_path_argument(raw_path, &state.root, None) {
+            Ok(candidate) if !candidate.components.iter().any(|c| c == "..") => candidate,
+            Ok(_) | Err(_) => return Ok(None),
+        }
+    } else if !relative.components.iter().any(|c| c == "..") {
+        relative.clone()
+    } else {
+        return Ok(None);
+    };
+
+    if let Some(found) = resolve_readonly_resource_relative(state, &resource_relative)? {
+        *relative = resource_relative;
+        return Ok(Some(found));
+    }
+    Ok(None)
 }
 
 struct ReadFileOptions<'a> {

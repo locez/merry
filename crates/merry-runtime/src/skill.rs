@@ -6,11 +6,13 @@
 //! `frontmatter` submodule, which reads only `name` and `description`.
 
 use std::{
-    collections::{BTreeMap, btree_map::Entry},
-    fmt, fs,
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    ffi::OsString,
+    fmt, fs, io,
     path::{Path, PathBuf},
 };
 
+use merry_core::host_paths::{BroadDirChecker, HostPathPolicy, canonicalize_clean};
 use thiserror::Error;
 
 use crate::text;
@@ -139,6 +141,8 @@ impl SkillMetadata {
 pub struct SkillCatalog {
     skills: Vec<SkillMetadata>,
     warnings: Vec<SkillLoadWarning>,
+    external_symlink_dirs: Vec<PathBuf>,
+    external_symlink_files: Vec<PathBuf>,
 }
 
 impl SkillCatalog {
@@ -147,12 +151,36 @@ impl SkillCatalog {
     where
         I: IntoIterator<Item = PathBuf>,
     {
-        let mut skills = Vec::new();
-        let mut warnings = Vec::new();
+        Self::load_from_roots_with_policy(roots, &HostPathPolicy::new())
+    }
+
+    /// Loads skill metadata by scanning configured roots while enforcing
+    /// `policy` on symlink targets and snapshotting safe external symlink
+    /// targets for winning skills.
+    pub fn load_from_roots_with_policy<I>(
+        roots: I,
+        policy: &HostPathPolicy,
+    ) -> Result<Self, SkillError>
+    where
+        I: IntoIterator<Item = PathBuf>,
+    {
+        let broad_dirs = BroadDirChecker::from_env();
+        Self::load_from_roots_with_policy_and_checker(roots, policy, &broad_dirs)
+    }
+
+    fn load_from_roots_with_policy_and_checker<I>(
+        roots: I,
+        policy: &HostPathPolicy,
+        broad_dirs: &BroadDirChecker,
+    ) -> Result<Self, SkillError>
+    where
+        I: IntoIterator<Item = PathBuf>,
+    {
+        let mut scanner = SkillScanner::new(policy, broad_dirs);
         for root in roots {
-            scan_root(&root, &mut skills, &mut warnings)?;
+            scanner.scan_root(&root)?;
         }
-        Self::from_loaded_metadata(skills, warnings)
+        Ok(scanner.into_catalog())
     }
 
     /// Creates a deterministic catalog from metadata.
@@ -175,32 +203,8 @@ impl SkillCatalog {
         Ok(Self {
             skills: by_key.into_values().collect(),
             warnings: Vec::new(),
-        })
-    }
-
-    fn from_loaded_metadata(
-        skills: Vec<SkillMetadata>,
-        mut warnings: Vec<SkillLoadWarning>,
-    ) -> Result<Self, SkillError> {
-        let mut by_key: BTreeMap<String, SkillMetadata> = BTreeMap::new();
-        for skill in skills {
-            let key = normalized_skill_name(skill.name());
-            match by_key.entry(key) {
-                Entry::Vacant(entry) => {
-                    entry.insert(skill);
-                }
-                Entry::Occupied(_) => warnings.push(SkillLoadWarning::new(
-                    skill.skill_md_path.clone(),
-                    SkillLoadWarningReason::DuplicateName {
-                        name: skill.name().to_owned(),
-                    },
-                )),
-            }
-        }
-
-        Ok(Self {
-            skills: by_key.into_values().collect(),
-            warnings,
+            external_symlink_dirs: Vec::new(),
+            external_symlink_files: Vec::new(),
         })
     }
 
@@ -220,6 +224,35 @@ impl SkillCatalog {
     #[must_use]
     pub fn warnings(&self) -> &[SkillLoadWarning] {
         &self.warnings
+    }
+
+    /// Sorted unique canonical external directories snapshotted from winning
+    /// symlinked skills.
+    #[must_use]
+    pub fn external_symlink_dirs(&self) -> &[PathBuf] {
+        &self.external_symlink_dirs
+    }
+
+    /// Sorted unique canonical external files snapshotted from winning
+    /// symlinked skills.
+    #[must_use]
+    pub fn external_symlink_files(&self) -> &[PathBuf] {
+        &self.external_symlink_files
+    }
+
+    /// Combined sorted unique canonical external targets (directories and files)
+    /// snapshotted from winning symlinked skills.
+    #[must_use]
+    pub fn external_symlink_targets(&self) -> Vec<PathBuf> {
+        let mut targets: Vec<PathBuf> = self
+            .external_symlink_dirs
+            .iter()
+            .chain(&self.external_symlink_files)
+            .cloned()
+            .collect();
+        targets.sort();
+        targets.dedup();
+        targets
     }
 
     pub(crate) fn find_by_skill_md_path(&self, path: &str) -> Option<&SkillMetadata> {
@@ -312,6 +345,18 @@ pub enum SkillLoadWarningReason {
         /// Duplicate skill name.
         name: String,
     },
+    /// A directory symlink formed a cycle while scanning skill roots.
+    #[error("symlink cycle at `{target}` was skipped")]
+    SymlinkCycle {
+        /// Canonical directory target that caused the cycle.
+        target: String,
+    },
+    /// A symlink resolved to a path denied by host security policy or overly broad.
+    #[error("symlink target `{target}` is denied by security policy")]
+    DeniedTarget {
+        /// Rejected canonical target path.
+        target: String,
+    },
 }
 
 fn validate_single_line(field: &'static str, value: &str) -> Result<(), SkillError> {
@@ -348,88 +393,360 @@ fn normalized_skill_path_str(path: &str) -> String {
 const SKILLS_FILENAME: &str = "SKILL.md";
 const MAX_SCAN_DEPTH: usize = 6;
 const MAX_SKILL_DIRS_PER_ROOT: usize = 2_000;
+const MAX_EXTERNAL_TARGET_WALK_DEPTH: usize = 6;
+const MAX_EXTERNAL_TARGET_WALK_ENTRIES: usize = 512;
 
-fn scan_root(
-    root: &Path,
-    skills: &mut Vec<SkillMetadata>,
-    warnings: &mut Vec<SkillLoadWarning>,
-) -> Result<(), SkillError> {
-    if !root.exists() {
-        return Ok(());
-    }
-    if !root.is_dir() {
-        return Err(SkillError::RootNotDirectory {
-            root: root.display().to_string(),
-        });
-    }
-
-    let mut scanned_dirs = 0usize;
-    scan_dir(
-        root,
-        root,
-        Path::new(""),
-        0,
-        &mut scanned_dirs,
-        skills,
-        warnings,
-    )
+struct SkillScanner<'a> {
+    policy: &'a HostPathPolicy,
+    broad_dirs: &'a BroadDirChecker,
+    by_key: BTreeMap<String, SkillMetadata>,
+    warnings: Vec<SkillLoadWarning>,
+    external_symlink_dirs: BTreeSet<PathBuf>,
+    external_symlink_files: BTreeSet<PathBuf>,
+    root: PathBuf,
+    canonical_root: PathBuf,
+    scanned_dirs: usize,
+    ancestors: Vec<PathBuf>,
 }
 
-fn scan_dir(
-    root: &Path,
-    dir: &Path,
-    relative_dir: &Path,
-    depth: usize,
-    scanned_dirs: &mut usize,
-    skills: &mut Vec<SkillMetadata>,
-    warnings: &mut Vec<SkillLoadWarning>,
-) -> Result<(), SkillError> {
-    if depth > MAX_SCAN_DEPTH || *scanned_dirs >= MAX_SKILL_DIRS_PER_ROOT {
-        return Ok(());
-    }
-    *scanned_dirs += 1;
-
-    let skill_md = dir.join(SKILLS_FILENAME);
-    if skill_md.is_file() {
-        let relative_skill_md = relative_dir.join(SKILLS_FILENAME);
-        match parse_skill_file(&skill_md, &relative_skill_md, root) {
-            Ok(metadata) => skills.push(metadata),
-            Err(reason) => warnings.push(SkillLoadWarning::new(skill_md, reason)),
+impl<'a> SkillScanner<'a> {
+    fn new(policy: &'a HostPathPolicy, broad_dirs: &'a BroadDirChecker) -> Self {
+        Self {
+            policy,
+            broad_dirs,
+            by_key: BTreeMap::new(),
+            warnings: Vec::new(),
+            external_symlink_dirs: BTreeSet::new(),
+            external_symlink_files: BTreeSet::new(),
+            root: PathBuf::new(),
+            canonical_root: PathBuf::new(),
+            scanned_dirs: 0,
+            ancestors: Vec::new(),
         }
     }
 
-    let entries = fs::read_dir(dir).map_err(|source| SkillError::RootRead {
+    fn into_catalog(self) -> SkillCatalog {
+        SkillCatalog {
+            skills: self.by_key.into_values().collect(),
+            warnings: self.warnings,
+            external_symlink_dirs: self.external_symlink_dirs.into_iter().collect(),
+            external_symlink_files: self.external_symlink_files.into_iter().collect(),
+        }
+    }
+
+    fn warn_read(&mut self, path: PathBuf, source: impl fmt::Display) {
+        self.warnings.push(SkillLoadWarning::new(
+            path,
+            SkillLoadWarningReason::Read {
+                message: source.to_string(),
+            },
+        ));
+    }
+
+    fn warn_denied(&mut self, path: PathBuf, canonical: &Path) {
+        self.warnings.push(SkillLoadWarning::new(
+            path,
+            SkillLoadWarningReason::DeniedTarget {
+                target: canonical.display().to_string(),
+            },
+        ));
+    }
+
+    fn is_denied_dir(&self, canonical: &Path) -> bool {
+        self.policy.overlaps_denied_resolved(canonical)
+            || self.broad_dirs.is_overly_broad(canonical)
+    }
+
+    fn scan_root(&mut self, root: &Path) -> Result<(), SkillError> {
+        let lmeta = match fs::symlink_metadata(root) {
+            Ok(meta) => meta,
+            Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(source) => return Err(root_read_error(root, source)),
+        };
+        let root_is_symlink = lmeta.file_type().is_symlink();
+        let canonical_root = match canonicalize_clean(root) {
+            Ok(canonical) => canonical,
+            Err(source) if root_is_symlink => {
+                self.warn_read(root.to_path_buf(), source);
+                return Ok(());
+            }
+            Err(source) => return Err(root_read_error(root, source)),
+        };
+        let is_dir = match target_matches(&canonical_root, &lmeta, fs::Metadata::is_dir) {
+            Ok(is_dir) => is_dir,
+            Err(source) => {
+                self.warn_read(root.to_path_buf(), source);
+                return Ok(());
+            }
+        };
+        if !is_dir {
+            return Err(SkillError::RootNotDirectory {
+                root: root.display().to_string(),
+            });
+        }
+        if self.policy.overlaps_denied_resolved(&canonical_root)
+            || (root_is_symlink && self.broad_dirs.is_overly_broad(&canonical_root))
+        {
+            self.warn_denied(root.to_path_buf(), &canonical_root);
+            return Ok(());
+        }
+
+        self.root = root.to_path_buf();
+        self.canonical_root = canonical_root.clone();
+        self.scanned_dirs = 0;
+        self.ancestors.clear();
+        self.ancestors.push(canonical_root);
+        self.scan_dir(root, Path::new(""), 0)
+    }
+
+    fn scan_dir(
+        &mut self,
+        dir: &Path,
+        relative_dir: &Path,
+        depth: usize,
+    ) -> Result<(), SkillError> {
+        if depth > MAX_SCAN_DEPTH || self.scanned_dirs >= MAX_SKILL_DIRS_PER_ROOT {
+            return Ok(());
+        }
+        self.scanned_dirs += 1;
+        self.inspect_skill_md(dir, relative_dir);
+        if depth == MAX_SCAN_DEPTH || self.scanned_dirs >= MAX_SKILL_DIRS_PER_ROOT {
+            return Ok(());
+        }
+
+        let entries = match read_sorted_entries(dir) {
+            Ok(entries) => entries,
+            Err(err) if depth == 0 => return Err(root_read_error(&self.root, err)),
+            Err(err) => {
+                self.warn_read(dir.to_path_buf(), err);
+                return Ok(());
+            }
+        };
+        for (file_name, entry_path, file_type) in entries {
+            if file_type.is_dir() {
+                self.enter_child_dir(entry_path, &relative_dir.join(&file_name), depth, false)?;
+            } else if file_type.is_symlink() && file_name != SKILLS_FILENAME {
+                match fs::metadata(&entry_path) {
+                    Ok(meta) if meta.is_dir() => {
+                        self.enter_child_dir(
+                            entry_path,
+                            &relative_dir.join(&file_name),
+                            depth,
+                            true,
+                        )?;
+                    }
+                    Ok(_) => {}
+                    Err(source) => self.warn_read(entry_path, source),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn enter_child_dir(
+        &mut self,
+        entry_path: PathBuf,
+        child_relative: &Path,
+        depth: usize,
+        is_symlink: bool,
+    ) -> Result<(), SkillError> {
+        let canonical = match canonicalize_clean(&entry_path) {
+            Ok(canonical) => canonical,
+            Err(source) => {
+                self.warn_read(entry_path, source);
+                return Ok(());
+            }
+        };
+        if is_symlink && self.is_denied_dir(&canonical) {
+            self.warn_denied(entry_path, &canonical);
+            return Ok(());
+        }
+        if self.ancestors.contains(&canonical) {
+            self.warnings.push(SkillLoadWarning::new(
+                entry_path,
+                SkillLoadWarningReason::SymlinkCycle {
+                    target: canonical.display().to_string(),
+                },
+            ));
+            return Ok(());
+        }
+        self.ancestors.push(canonical);
+        let result = self.scan_dir(&entry_path, child_relative, depth.saturating_add(1));
+        self.ancestors.pop();
+        result
+    }
+
+    fn inspect_skill_md(&mut self, dir: &Path, relative_dir: &Path) {
+        let skill_md = dir.join(SKILLS_FILENAME);
+        let lmeta = match fs::symlink_metadata(&skill_md) {
+            Ok(meta) => meta,
+            Err(source) if source.kind() == io::ErrorKind::NotFound => return,
+            Err(source) => {
+                self.warn_read(skill_md, source);
+                return;
+            }
+        };
+        let canonical_skill_md = match canonicalize_clean(&skill_md) {
+            Ok(canonical) => canonical,
+            Err(source) => {
+                self.warn_read(skill_md, source);
+                return;
+            }
+        };
+        let is_file = match target_matches(&canonical_skill_md, &lmeta, fs::Metadata::is_file) {
+            Ok(is_file) => is_file,
+            Err(source) => {
+                self.warn_read(skill_md, source);
+                return;
+            }
+        };
+        if !is_file {
+            return;
+        }
+        if self.policy.is_denied_for_read_resolved(&canonical_skill_md) {
+            self.warn_denied(skill_md, &canonical_skill_md);
+            return;
+        }
+        let metadata =
+            match parse_skill_file(&skill_md, &relative_dir.join(SKILLS_FILENAME), &self.root) {
+                Ok(metadata) => metadata,
+                Err(reason) => {
+                    self.warnings.push(SkillLoadWarning::new(skill_md, reason));
+                    return;
+                }
+            };
+        match self.by_key.entry(normalized_skill_name(metadata.name())) {
+            Entry::Occupied(_) => self.warnings.push(SkillLoadWarning::new(
+                metadata.skill_md_path,
+                SkillLoadWarningReason::DuplicateName {
+                    name: metadata.name,
+                },
+            )),
+            Entry::Vacant(entry) => {
+                entry.insert(metadata);
+                self.snapshot_skill_external_targets(dir);
+            }
+        }
+    }
+
+    fn snapshot_skill_external_targets(&mut self, skill_dir: &Path) {
+        let Ok(canonical_dir) = canonicalize_clean(skill_dir) else {
+            return;
+        };
+        if !canonical_dir.starts_with(&self.canonical_root) && !self.is_denied_dir(&canonical_dir) {
+            self.external_symlink_dirs.insert(canonical_dir.clone());
+        }
+        let pushed = if !self.ancestors.contains(&canonical_dir) {
+            self.ancestors.push(canonical_dir.clone());
+            true
+        } else {
+            false
+        };
+        let mut visited = 0usize;
+        self.walk_skill_companions(skill_dir, &canonical_dir, 0, &mut visited);
+        if pushed {
+            self.ancestors.pop();
+        }
+    }
+
+    fn walk_skill_companions(
+        &mut self,
+        current_dir: &Path,
+        canonical_skill_dir: &Path,
+        depth: usize,
+        visited: &mut usize,
+    ) {
+        if depth > MAX_EXTERNAL_TARGET_WALK_DEPTH || *visited >= MAX_EXTERNAL_TARGET_WALK_ENTRIES {
+            return;
+        }
+        let Ok(entries) = read_sorted_entries(current_dir) else {
+            return;
+        };
+        for (_, entry_path, file_type) in entries {
+            if *visited >= MAX_EXTERNAL_TARGET_WALK_ENTRIES {
+                return;
+            }
+            *visited += 1;
+            let is_external = |canon: &Path| {
+                !canon.starts_with(&self.canonical_root) && !canon.starts_with(canonical_skill_dir)
+            };
+            if file_type.is_symlink() {
+                let Ok(canon) = canonicalize_clean(&entry_path) else {
+                    continue;
+                };
+                let Ok(meta) = fs::metadata(&canon) else {
+                    continue;
+                };
+                if meta.is_file() {
+                    if is_external(&canon) && !self.policy.is_denied_for_read_resolved(&canon) {
+                        self.external_symlink_files.insert(canon);
+                    }
+                } else if meta.is_dir()
+                    && !self.is_denied_dir(&canon)
+                    && fs::symlink_metadata(entry_path.join(SKILLS_FILENAME)).is_err()
+                {
+                    if is_external(&canon) {
+                        self.external_symlink_dirs.insert(canon.clone());
+                    }
+                    self.recurse_companion(&entry_path, canon, canonical_skill_dir, depth, visited);
+                }
+            } else if file_type.is_dir()
+                && fs::symlink_metadata(entry_path.join(SKILLS_FILENAME)).is_err()
+                && let Ok(canon) = canonicalize_clean(&entry_path)
+            {
+                self.recurse_companion(&entry_path, canon, canonical_skill_dir, depth, visited);
+            }
+        }
+    }
+
+    fn recurse_companion(
+        &mut self,
+        entry_path: &Path,
+        canonical_sub: PathBuf,
+        canonical_skill_dir: &Path,
+        depth: usize,
+        visited: &mut usize,
+    ) {
+        if depth < MAX_EXTERNAL_TARGET_WALK_DEPTH && !self.ancestors.contains(&canonical_sub) {
+            self.ancestors.push(canonical_sub);
+            self.walk_skill_companions(
+                entry_path,
+                canonical_skill_dir,
+                depth.saturating_add(1),
+                visited,
+            );
+            self.ancestors.pop();
+        }
+    }
+}
+
+fn target_matches(
+    canonical: &Path,
+    lmeta: &fs::Metadata,
+    predicate: impl FnOnce(&fs::Metadata) -> bool,
+) -> io::Result<bool> {
+    if lmeta.file_type().is_symlink() {
+        fs::metadata(canonical).map(|meta| predicate(&meta))
+    } else {
+        Ok(predicate(lmeta))
+    }
+}
+
+fn read_sorted_entries(dir: &Path) -> io::Result<Vec<(OsString, PathBuf, fs::FileType)>> {
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        entries.push((entry.file_name(), entry.path(), entry.file_type()?));
+    }
+    entries.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(entries)
+}
+
+fn root_read_error(root: &Path, source: io::Error) -> SkillError {
+    SkillError::RootRead {
         root: root.display().to_string(),
         message: source.to_string(),
-    })?;
-    let mut child_dirs = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|source| SkillError::RootRead {
-            root: root.display().to_string(),
-            message: source.to_string(),
-        })?;
-        let file_type = entry.file_type().map_err(|source| SkillError::RootRead {
-            root: root.display().to_string(),
-            message: source.to_string(),
-        })?;
-        if file_type.is_dir() {
-            child_dirs.push((entry.path(), relative_dir.join(entry.file_name())));
-        }
     }
-    child_dirs.sort();
-    for (child_dir, child_relative_dir) in child_dirs {
-        scan_dir(
-            root,
-            &child_dir,
-            &child_relative_dir,
-            depth.saturating_add(1),
-            scanned_dirs,
-            skills,
-            warnings,
-        )?;
-    }
-
-    Ok(())
 }
 
 /// Reads one skill file and turns its frontmatter into validated metadata.

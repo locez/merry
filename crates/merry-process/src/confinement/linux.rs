@@ -4,7 +4,7 @@ use landlock::{
     ABI, Access, AccessFs, CompatLevel, Compatible, Ruleset, RulesetAttr, RulesetCreatedAttr,
     RulesetStatus, Scope,
 };
-use merry_core::host_paths::resolve_path_with_existing_ancestor;
+use merry_core::host_paths::{BroadDirChecker, paths_overlap, resolve_path_with_existing_ancestor};
 use merry_runtime::{PathAccess, PathAccessRule, PathAccessRuleSource, ProcessRunnerError};
 use seccompiler::{
     SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter, SeccompRule,
@@ -70,12 +70,14 @@ pub(crate) fn safe_existing_parent_for_landlock(
         .skip(1)
         .find(|ancestor| ancestor.is_dir())?;
     let resolved_parent = resolve_path_with_existing_ancestor(existing_parent);
-    if is_overly_broad_landlock_parent(&resolved_parent, environment.home_path()) {
+    if BroadDirChecker::from_env_with_home(Some(environment.home_path()))
+        .is_overly_broad(&resolved_parent)
+    {
         return None;
     }
     if requested_write && !workspace_writable {
         let resolved_workspace = resolve_path_with_existing_ancestor(cwd_root);
-        if super::paths_overlap(&resolved_parent, &resolved_workspace) {
+        if paths_overlap(&resolved_parent, &resolved_workspace) {
             return None;
         }
     }
@@ -92,42 +94,9 @@ pub(crate) fn safe_existing_parent_for_landlock(
         if !is_protected {
             return false;
         }
-        super::paths_overlap(&resolved_parent, &rule_path)
+        paths_overlap(&resolved_parent, &rule_path)
     });
     (!conflicts_with_policy).then_some(resolved_parent)
-}
-
-fn is_overly_broad_landlock_parent(candidate: &Path, home: &Path) -> bool {
-    if candidate == Path::new("/") {
-        return true;
-    }
-    let resolved_home = resolve_path_with_existing_ancestor(home);
-    let broad_roots = [
-        resolved_home.clone(),
-        resolved_home.join(".config"),
-        resolved_home.join(".local"),
-        resolved_home.join(".local/share"),
-        resolved_home.join(".local/state"),
-        resolved_home.join(".cache"),
-    ];
-    if broad_roots.iter().any(|root| candidate == root) {
-        return true;
-    }
-    for var in [
-        "XDG_CONFIG_HOME",
-        "XDG_DATA_HOME",
-        "XDG_STATE_HOME",
-        "XDG_CACHE_HOME",
-    ] {
-        if let Some(value) = std::env::var_os(var)
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            && candidate == resolve_path_with_existing_ancestor(&value)
-        {
-            return true;
-        }
-    }
-    false
 }
 
 pub(super) fn probe() -> Result<(), String> {

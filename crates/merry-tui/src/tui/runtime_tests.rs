@@ -70,6 +70,7 @@ async fn open_test_coding_session(
             context_window_tokens: None,
             catalog_context_window: None,
             skill_roots: Vec::new(),
+            skill_catalog: None,
             host_path_policy: merry::paths::HostPathPolicy::new(),
             subagents: CodingSubagentsConfig::default(),
             workspace_tool_limits: None,
@@ -207,6 +208,7 @@ async fn test_tui_runtime_session(
                 &TuiPermissionPreferences::default(),
             ),
             sandbox_config_dirty: false,
+            skill_sandbox_rules: Vec::new(),
         }),
         host_path_policy: merry::paths::HostPathPolicy::new(),
         workspace_permissions_store:

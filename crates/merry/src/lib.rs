@@ -134,9 +134,10 @@ pub mod runtime {
         DEFAULT_FOREGROUND_WAIT_BUDGET_SECS, DurableMemory, FinalOutputContract, LoadedSession,
         MemoryLayout, ProjectRules, RegisteredTool, Runtime, RuntimeBuilder, RuntimeError,
         RuntimeModelRole, RuntimeProfile, RuntimeProfileBuilder, SessionReservation,
-        SessionStoreError, StepContext, StepInput, StructuredOutputConfig, StructuredOutputMode,
-        SubagentConfig, SubagentLimitBehavior, ToolExecutionContext, ToolExecutionError,
-        ToolExecutionOutcome, ToolExecutor, ToolExecutorFuture, TurnBudget, TurnRequest,
+        SessionStoreError, SkillCatalog, SkillError, SkillLoadWarning, StepContext, StepInput,
+        StructuredOutputConfig, StructuredOutputMode, SubagentConfig, SubagentLimitBehavior,
+        ToolExecutionContext, ToolExecutionError, ToolExecutionOutcome, ToolExecutor,
+        ToolExecutorFuture, TurnBudget, TurnRequest,
     };
 }
 /// Rust-only lifetime-bearing adapter types for advanced hosts.

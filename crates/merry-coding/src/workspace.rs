@@ -57,6 +57,7 @@ pub(crate) struct WorkspaceCodingProfileBuilder {
     pub(crate) root: PathBuf,
     pub(crate) default_working_dir: Option<PathBuf>,
     pub(crate) readonly_resource_roots: Vec<PathBuf>,
+    pub(crate) readonly_resource_symlink_targets: Vec<PathBuf>,
     pub(crate) limits: WorkspaceToolLimits,
     pub(crate) read_scope: Option<Vec<PathBuf>>,
     pub(crate) patch_write_scope: Option<Vec<PathBuf>>,
@@ -77,6 +78,7 @@ impl WorkspaceCodingProfileBuilder {
             root: root.into(),
             default_working_dir: None,
             readonly_resource_roots: Vec::new(),
+            readonly_resource_symlink_targets: Vec::new(),
             limits: WorkspaceToolLimits::default(),
             read_scope: None,
             patch_write_scope: None,
@@ -112,6 +114,15 @@ impl WorkspaceCodingProfileBuilder {
         P: Into<PathBuf>,
     {
         self.readonly_resource_roots = roots.into_iter().map(Into::into).collect();
+        self
+    }
+
+    pub(crate) fn readonly_resource_symlink_targets<I, P>(mut self, targets: I) -> Self
+    where
+        I: IntoIterator<Item = P>,
+        P: Into<PathBuf>,
+    {
+        self.readonly_resource_symlink_targets = targets.into_iter().map(Into::into).collect();
         self
     }
 
@@ -233,6 +244,7 @@ impl WorkspaceCodingProfileBuilder {
         let mut config = WorkspaceToolsConfig::new(self.root.clone())
             .with_default_working_dir(self.default_working_dir)
             .with_readonly_resource_roots(self.readonly_resource_roots)
+            .with_readonly_resource_symlink_targets(self.readonly_resource_symlink_targets)
             .with_limits(self.limits)
             .with_read_scope(self.read_scope)
             .with_patch_write_scope(self.patch_write_scope)
@@ -389,6 +401,13 @@ impl WorkspaceCodingProfileBuilder {
                 &mut material,
                 "readonly-resource-root",
                 &root.to_string_lossy(),
+            );
+        }
+        for target in &self.readonly_resource_symlink_targets {
+            append_hash_field(
+                &mut material,
+                "readonly-resource-symlink-target",
+                &target.to_string_lossy(),
             );
         }
         append_hash_field(

@@ -24,6 +24,8 @@ pub(crate) struct WorkspaceToolState {
     pub(crate) root: PathBuf,
     pub(crate) default_working_dir: Option<Vec<String>>,
     pub(crate) readonly_resource_roots: Vec<PathBuf>,
+    pub(crate) readonly_resource_roots_lexical: Vec<(PathBuf, PathBuf)>,
+    pub(crate) readonly_resource_symlink_targets: Vec<PathBuf>,
     pub(crate) limits: WorkspaceToolLimits,
     pub(crate) read_scope: Option<Vec<String>>,
     pub(crate) patch_write_scope: Option<Vec<String>>,
@@ -53,11 +55,32 @@ impl WorkspaceToolState {
             .transpose()?
             .flatten();
         let mut readonly_resource_roots = Vec::with_capacity(config.readonly_resource_roots.len());
+        let mut readonly_resource_roots_lexical = Vec::new();
+        let mut push_lexical_alias = |alias: PathBuf, canonical: &PathBuf| {
+            if alias != *canonical
+                && !readonly_resource_roots_lexical
+                    .iter()
+                    .any(|(existing, _)| existing == &alias)
+            {
+                readonly_resource_roots_lexical.push((alias, canonical.clone()));
+            }
+        };
         for resource_root in config.readonly_resource_roots {
-            if let Some(canonical) = canonical_optional_root(resource_root)?
+            if let Some(canonical) = canonical_optional_root(resource_root.clone())?
                 && canonical != root
             {
-                readonly_resource_roots.push(canonical);
+                if !readonly_resource_roots.contains(&canonical) {
+                    readonly_resource_roots.push(canonical.clone());
+                }
+                if resource_root.is_absolute() {
+                    push_lexical_alias(normalize_path_lexically(&resource_root), &canonical);
+                    if let (Some(parent), Some(name)) =
+                        (resource_root.parent(), resource_root.file_name())
+                        && let Ok(canonical_parent) = fs::canonicalize(parent)
+                    {
+                        push_lexical_alias(canonical_parent.join(name), &canonical);
+                    }
+                }
             }
         }
 
@@ -102,10 +125,28 @@ impl WorkspaceToolState {
             ))
             .with_product_writable_config(normalize_host_paths(writable_product_roots));
 
+        // Drop targets that are denied or fall inside `root` so opening a
+        // user's own skills repo as the workspace preserves child `read_scope`
+        // and `read_forbidden_paths`.
+        let mut readonly_resource_symlink_targets = Vec::new();
+        for target in config.readonly_resource_symlink_targets {
+            let Ok(canonical) = fs::canonicalize(&target) else {
+                continue;
+            };
+            if canonical.starts_with(&root) || host_path_policy.is_denied_for_read(&canonical) {
+                continue;
+            }
+            if !readonly_resource_symlink_targets.contains(&canonical) {
+                readonly_resource_symlink_targets.push(canonical);
+            }
+        }
+
         Ok(Self {
             root,
             default_working_dir,
             readonly_resource_roots,
+            readonly_resource_roots_lexical,
+            readonly_resource_symlink_targets,
             limits: config.limits,
             read_scope,
             patch_write_scope,
@@ -130,17 +171,19 @@ impl WorkspaceToolState {
 
     /// Returns whether `path` is denied for reads by Merry's host path policy.
     ///
-    /// Evaluates both the lexical spelling and the existing-ancestor canonical
-    /// path against [`HostPathPolicy::is_denied_for_read`] so a symlink under a
-    /// read-only product subtree cannot escape into a denied directory.
+    /// Checks both lexical and existing-ancestor canonical forms against the
+    /// pre-normalized `host_path_policy` built in [`Self::new`], avoiding
+    /// per-read policy cloning or repeated prefix canonicalization.
     pub(crate) fn is_denied_for_read(&self, path: &std::path::Path) -> bool {
         if self.host_path_policy.denied().is_empty() {
             return false;
         }
         let lexical = normalize_path_lexically(path);
+        if self.host_path_policy.is_denied_for_read(&lexical) {
+            return true;
+        }
         let resolved = resolve_path_with_existing_ancestor(&lexical);
-        self.host_path_policy.is_denied_for_read(&lexical)
-            || self.host_path_policy.is_denied_for_read(&resolved)
+        resolved != lexical && self.host_path_policy.is_denied_for_read(&resolved)
     }
 
     /// Returns whether Merry's `product_readonly` protection (`config.toml`,
@@ -188,13 +231,13 @@ impl WorkspaceToolState {
             && self.host_path_policy.is_product_readonly(&resolved)
     }
 
-    /// Returns the workspace root followed by every read-only resource root.
-    ///
-    /// A relative argument is looked up in this order, so the workspace stays
-    /// the primary namespace and a skill's own relative `SKILL.md` path still
-    /// resolves. An absolute argument names one path and ignores this order.
-    pub(crate) fn read_roots(&self) -> impl Iterator<Item = &PathBuf> {
-        std::iter::once(&self.root).chain(self.readonly_resource_roots.iter())
+    /// Returns whether `resolved` belongs to a configured read-only resource
+    /// root or a startup-snapshotted external skill symlink target.
+    pub(crate) fn is_readonly_resource_path(&self, resolved: &std::path::Path) -> bool {
+        self.readonly_resource_roots
+            .iter()
+            .chain(self.readonly_resource_symlink_targets.iter())
+            .any(|root| resolved.starts_with(root))
     }
 
     /// Returns whether this tool state is wired to a runtime permission review
@@ -272,10 +315,7 @@ impl WorkspaceToolState {
             return Ok(());
         }
         if self.is_readonly_product_path(resolved)
-            || self
-                .readonly_resource_roots
-                .iter()
-                .any(|root| resolved.starts_with(root))
+            || self.is_readonly_resource_path(resolved)
             || self
                 .external_tree_policy
                 .as_ref()
@@ -354,6 +394,7 @@ impl WorkspaceToolState {
         &self,
         path: &ValidatedToolPath,
         resolved: &std::path::Path,
+        scope_override: Option<&str>,
     ) -> Result<(), DomainError> {
         if !self.has_runtime_permission_review() && self.is_denied_for_read(resolved) {
             return Err(DomainError::new(
@@ -364,11 +405,7 @@ impl WorkspaceToolState {
         if self.is_readonly_product_path(resolved) {
             return Ok(());
         }
-        if self
-            .readonly_resource_roots
-            .iter()
-            .any(|root| resolved.starts_with(root))
-        {
+        if self.is_readonly_resource_path(resolved) {
             return Ok(());
         }
         if let Some(policy) = &self.external_tree_policy
@@ -377,7 +414,7 @@ impl WorkspaceToolState {
             return Ok(());
         }
 
-        let scope_path = path.relative_spelling();
+        let scope_path = scope_override.or_else(|| path.relative_spelling());
         if let Some(scope_path) = scope_path
             && matches_any_scope_path(scope_path, &self.read_forbidden_paths)
         {

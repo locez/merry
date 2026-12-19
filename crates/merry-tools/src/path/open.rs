@@ -6,17 +6,32 @@
 //! also passes `O_NOFOLLOW`, so a symlink swapped into the leaf between
 //! resolution and open cannot redirect the operation.
 
-use std::{fs, io, path::Path, path::PathBuf};
+use std::{
+    fs, io,
+    path::{Component, Path, PathBuf},
+};
 
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 
-use crate::errors::{
-    DomainError, ERROR_FILE_ALREADY_EXISTS, ERROR_NOT_DIRECTORY, ERROR_PATH_DENIED,
-    ERROR_READ_FAILED, ERROR_WRITE_FAILED,
+use crate::{
+    errors::{
+        DomainError, ERROR_FILE_ALREADY_EXISTS, ERROR_NOT_DIRECTORY, ERROR_PATH_DENIED,
+        ERROR_READ_FAILED, ERROR_WRITE_FAILED,
+    },
+    state::WorkspaceToolState,
 };
 
 use super::validate::ValidatedToolPath;
+
+/// Canonical filesystem path resolved for `read_file`, plus an optional
+/// workspace-relative scope spelling when a skill symlink resolves back inside
+/// the workspace root.
+#[derive(Debug)]
+pub(crate) struct ResolvedReadPath {
+    pub(crate) canonical: PathBuf,
+    pub(crate) workspace_scope_override: Option<String>,
+}
 
 /// Resolves a validated tool path to the file it names, when that file exists.
 ///
@@ -70,6 +85,201 @@ fn walk_existing_path(
     }
 
     Ok(Some(current))
+}
+
+/// Resolves a relative path below configured read-only resource roots,
+/// following symlinks only when they land inside an authorized startup-snapshotted
+/// skill target, a configured resource root, or the workspace root (with
+/// workspace-relative scope enforcement preserved).
+pub(crate) fn resolve_readonly_resource_relative(
+    state: &WorkspaceToolState,
+    path: &ValidatedToolPath,
+) -> Result<Option<ResolvedReadPath>, DomainError> {
+    let tail: PathBuf = path.components.iter().collect();
+    for resource_root in &state.readonly_resource_roots {
+        if let Some(resolved) = walk_readonly_resource_path(state, resource_root, &tail)? {
+            return Ok(Some(resolved));
+        }
+    }
+    Ok(None)
+}
+
+/// Resolves an absolute path when it falls under a configured read-only
+/// resource root (lexical or canonical) or a startup-snapshotted external skill
+/// symlink target.
+///
+/// Returns `Ok(None)` when `abs_path` is not anchored under any configured
+/// resource root or symlink target, `Ok(Some(None))` when anchored but missing,
+/// and `Ok(Some(Some(found)))` when resolved and authorized.
+pub(crate) fn resolve_readonly_resource_absolute(
+    state: &WorkspaceToolState,
+    abs_path: &Path,
+) -> Result<Option<Option<ResolvedReadPath>>, DomainError> {
+    if state.readonly_resource_roots.is_empty()
+        && state.readonly_resource_symlink_targets.is_empty()
+    {
+        return Ok(None);
+    }
+    let lexical_match = state
+        .readonly_resource_roots
+        .iter()
+        .chain(&state.readonly_resource_symlink_targets)
+        .map(|root| (root.as_path(), root.as_path()))
+        .chain(
+            state
+                .readonly_resource_roots_lexical
+                .iter()
+                .map(|(lex, canon)| (lex.as_path(), canon.as_path())),
+        )
+        .filter_map(|(prefix, canon)| {
+            abs_path
+                .strip_prefix(prefix)
+                .ok()
+                .map(|tail| (prefix.components().count(), canon, tail.to_path_buf()))
+        })
+        .max_by_key(|(depth, _, _)| *depth)
+        .map(|(_, canon, tail)| (canon, tail));
+    let Some((anchor, tail)) =
+        lexical_match.or_else(|| find_canonical_resource_anchor(state, abs_path))
+    else {
+        return Ok(None);
+    };
+    walk_readonly_resource_path(state, anchor, &tail).map(Some)
+}
+
+fn find_canonical_resource_anchor<'a>(
+    state: &'a WorkspaceToolState,
+    abs_path: &Path,
+) -> Option<(&'a Path, PathBuf)> {
+    let mut prefix = PathBuf::new();
+    let mut iter = abs_path.components();
+    while let Some(comp) = iter.next() {
+        prefix.push(comp);
+        if !matches!(comp, Component::Normal(_)) {
+            continue;
+        }
+        let Ok(canon) = fs::canonicalize(&prefix) else {
+            return None;
+        };
+        let mut anchors = state
+            .readonly_resource_roots
+            .iter()
+            .chain(&state.readonly_resource_symlink_targets);
+        if let Some(anchor) = anchors.find(|anchor| anchor.as_path() == canon.as_path()) {
+            return Some((anchor.as_path(), iter.as_path().to_path_buf()));
+        }
+        let could_match_deeper = state
+            .readonly_resource_roots
+            .iter()
+            .chain(&state.readonly_resource_symlink_targets)
+            .any(|anchor| anchor.starts_with(&canon));
+        if !could_match_deeper {
+            return None;
+        }
+    }
+    None
+}
+
+fn canonicalize_optional(path: &Path) -> Result<Option<PathBuf>, DomainError> {
+    match fs::canonicalize(path) {
+        Ok(canonical) => Ok(Some(canonical)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(DomainError::new(
+            ERROR_READ_FAILED,
+            "could not inspect workspace path",
+        )),
+    }
+}
+
+fn walk_readonly_resource_path(
+    state: &WorkspaceToolState,
+    anchor: &Path,
+    tail: &Path,
+) -> Result<Option<ResolvedReadPath>, DomainError> {
+    let mut current = anchor.to_path_buf();
+    let mut saw_symlink = false;
+    let mut walked_any = false;
+    for component in tail.components() {
+        let part = match component {
+            Component::Normal(part) => part,
+            Component::CurDir => continue,
+            _ => {
+                return Err(DomainError::new(
+                    ERROR_PATH_DENIED,
+                    "workspace path uses a disallowed path segment",
+                ));
+            }
+        };
+        walked_any = true;
+        current.push(part);
+        if !saw_symlink {
+            match fs::symlink_metadata(&current) {
+                Ok(meta) => saw_symlink = meta.file_type().is_symlink(),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(_) => {
+                    return Err(DomainError::new(
+                        ERROR_READ_FAILED,
+                        "could not inspect workspace path",
+                    ));
+                }
+            }
+        }
+    }
+    if !saw_symlink {
+        if !walked_any {
+            return canonicalize_optional(&current)?
+                .map(|c| authorize_skill_canonical_target(state, c))
+                .transpose();
+        }
+        return Ok(Some(ResolvedReadPath {
+            canonical: current,
+            workspace_scope_override: None,
+        }));
+    }
+    match canonicalize_optional(&current)? {
+        Some(canonical) => authorize_skill_canonical_target(state, canonical).map(Some),
+        None => {
+            let ancestor = merry_core::host_paths::resolve_path_with_existing_ancestor(&current);
+            authorize_skill_canonical_target(state, ancestor)?;
+            Ok(None)
+        }
+    }
+}
+
+fn authorize_skill_canonical_target(
+    state: &WorkspaceToolState,
+    canonical: PathBuf,
+) -> Result<ResolvedReadPath, DomainError> {
+    if state.is_denied_for_read(&canonical) {
+        return Err(DomainError::new(
+            ERROR_PATH_DENIED,
+            "path is denied by Merry security policy",
+        ));
+    }
+    if let Ok(rel) = canonical.strip_prefix(&state.root) {
+        let rel_str = rel
+            .to_str()
+            .ok_or_else(|| DomainError::new(ERROR_PATH_DENIED, "workspace path must be UTF-8"))?;
+        let workspace_scope_override = Some(if rel_str.is_empty() {
+            ".".to_owned()
+        } else {
+            rel_str.replace('\\', "/")
+        });
+        return Ok(ResolvedReadPath {
+            canonical,
+            workspace_scope_override,
+        });
+    }
+    if state.is_readonly_resource_path(&canonical) {
+        return Ok(ResolvedReadPath {
+            canonical,
+            workspace_scope_override: None,
+        });
+    }
+    Err(DomainError::new(
+        ERROR_PATH_DENIED,
+        "workspace path uses an unauthorized symlink",
+    ))
 }
 
 #[derive(Debug)]

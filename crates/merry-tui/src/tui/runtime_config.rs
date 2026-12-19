@@ -17,7 +17,10 @@ use crate::{
     coding::{CodingRuntimeError, CodingSubagentsConfig, SandboxMode},
     config::MerryConfig,
     provider_config::{RuntimePrimaryProviderConfig, RuntimeProviderBundle, SiwcStorePool},
-    runtime_config::prepared_action_process_backend_options_with_overrides,
+    runtime_config::{
+        apply_symlinked_skill_rules_to_backend_options,
+        prepared_action_process_backend_options_with_overrides,
+    },
     runtime_selection::{
         ResolvedConfigProviderSelection, automatic_compaction_with_preferences,
         context_window_tokens_with_preferences, effective_retry_policy_with_preferences,
@@ -189,6 +192,7 @@ pub(crate) async fn start_tui_runtime_session_with_config(
             history_retention: merry::HistoryRetention::default(),
             max_parallel_tool_calls,
             skill_roots: Vec::new(),
+            skill_catalog: None,
             host_path_policy,
             coding_subagents,
             permission_review_rules: PermissionReviewRules::default(),
@@ -455,29 +459,37 @@ impl TuiRuntimeSession {
         let backend_arc;
         let prepared = match self.local_process.as_ref() {
             Some(controller) => {
-                let (live_process_backend, active_sandbox, needs_replace, direct_base_options) =
-                    match controller {
-                        LocalProcessController::CliConfig {
-                            live_process_backend,
-                            active_sandbox,
-                            sandbox_config_dirty,
-                        } => (
-                            live_process_backend,
-                            *active_sandbox,
-                            *sandbox_config_dirty || next_sandbox != *active_sandbox,
-                            None,
-                        ),
-                        LocalProcessController::Direct {
-                            live_process_backend,
-                            base_options,
-                            active_sandbox,
-                        } => (
-                            live_process_backend,
-                            *active_sandbox,
-                            next_sandbox != *active_sandbox,
-                            Some(base_options.as_ref()),
-                        ),
-                    };
+                let (
+                    live_process_backend,
+                    active_sandbox,
+                    needs_replace,
+                    direct_base_options,
+                    skill_sandbox_rules,
+                ) = match controller {
+                    LocalProcessController::CliConfig {
+                        live_process_backend,
+                        active_sandbox,
+                        sandbox_config_dirty,
+                        skill_sandbox_rules,
+                    } => (
+                        live_process_backend,
+                        *active_sandbox,
+                        *sandbox_config_dirty || next_sandbox != *active_sandbox,
+                        None,
+                        skill_sandbox_rules.as_slice(),
+                    ),
+                    LocalProcessController::Direct {
+                        live_process_backend,
+                        base_options,
+                        active_sandbox,
+                    } => (
+                        live_process_backend,
+                        *active_sandbox,
+                        next_sandbox != *active_sandbox,
+                        Some(base_options.as_ref()),
+                        &[][..],
+                    ),
+                };
                 if needs_replace {
                     let previous_sandbox = active_sandbox.sandbox_mode;
                     let (writable, transition_notice) =
@@ -500,7 +512,7 @@ impl TuiRuntimeSession {
                             &self.workspace_permissions,
                         ),
                         None => {
-                            let mut options =
+                            let mut options = apply_symlinked_skill_rules_to_backend_options(
                                 prepared_action_process_backend_options_with_overrides(
                                     merry_config,
                                     effective_sandbox,
@@ -508,7 +520,9 @@ impl TuiRuntimeSession {
                                     &preferences.permissions,
                                     &self.denied_secret_paths,
                                 )
-                                .await?;
+                                .await?,
+                                skill_sandbox_rules,
+                            );
                             if !next_workspace_writable {
                                 options = options.read_only_workspace();
                             }
@@ -685,17 +699,21 @@ impl TuiRuntimeSession {
                 Some(LocalProcessController::CliConfig {
                     live_process_backend,
                     active_sandbox,
+                    skill_sandbox_rules,
                     ..
                 }),
             ) => {
-                let mut backend_options = prepared_action_process_backend_options_with_overrides(
-                    Some(merry_config),
-                    active_sandbox.sandbox_mode,
-                    Some(workspace_permissions),
-                    &self.last_applied_preferences.permissions,
-                    &self.denied_secret_paths,
-                )
-                .await?;
+                let mut backend_options = apply_symlinked_skill_rules_to_backend_options(
+                    prepared_action_process_backend_options_with_overrides(
+                        Some(merry_config),
+                        active_sandbox.sandbox_mode,
+                        Some(workspace_permissions),
+                        &self.last_applied_preferences.permissions,
+                        &self.denied_secret_paths,
+                    )
+                    .await?,
+                    skill_sandbox_rules,
+                );
                 if !workspace_writable {
                     backend_options = backend_options.read_only_workspace();
                 }

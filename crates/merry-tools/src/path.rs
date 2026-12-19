@@ -21,7 +21,8 @@ mod open;
 mod validate;
 
 pub(crate) use open::{
-    NewWorkspacePath, open_file_for_patch, open_file_for_patch_create_new, open_file_for_read,
-    resolve_existing_path, resolve_new_file_path,
+    NewWorkspacePath, ResolvedReadPath, open_file_for_patch, open_file_for_patch_create_new,
+    open_file_for_read, resolve_existing_path, resolve_new_file_path,
+    resolve_readonly_resource_absolute, resolve_readonly_resource_relative,
 };
 pub(crate) use validate::{ValidatedToolPath, validate_workspace_path_argument};

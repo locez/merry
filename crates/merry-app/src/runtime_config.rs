@@ -2,12 +2,21 @@ use crate::cli_error::{CliError, unexpected};
 use crate::coding::ActionProcessBackendOptions;
 use crate::config::{self, EffectiveLogSettings, MerryConfig, XdgPaths};
 use crate::program_resume::OSC7577_ISOLATED_ENV_VARS;
-use merry::coding::MemoryLayout;
-use merry::paths::{HostPathPolicy, user_home_dir};
-use merry::permissions::{CapabilityPolicy, HostIntegration};
+use merry::coding::{MemoryLayout, SkillCatalog};
+use merry::paths::{
+    BroadDirChecker, HostPathPolicy, paths_overlap, resolve_path_with_existing_ancestor,
+    user_home_dir,
+};
+use merry::permissions::{
+    CapabilityPolicy, HostIntegration, PathAccess, PathAccessRule, PathAccessRuleSource,
+};
 use merry::process::{GpgAgentSockets, ProcessEnvIsolation};
 use merry::{CompactionConfig, HistoryRetention};
-use std::{env, ffi::OsString, path::PathBuf};
+use std::{
+    env,
+    ffi::OsString,
+    path::{Path, PathBuf},
+};
 
 pub fn validate_loaded_config(
     config: Option<&MerryConfig>,
@@ -225,6 +234,86 @@ pub fn apply_permission_layers_to_backend_options(
         }
     }
     options
+}
+
+/// Builds read-only sandbox [`PathAccessRule`] entries for safe startup-snapshotted
+/// external symlink targets belonging to validated skills (both directories and
+/// single files; OS baseline deduplication happens inside sandbox confinement).
+#[must_use]
+pub fn skill_sandbox_readonly_rules(
+    catalog: Option<&SkillCatalog>,
+    host_path_policy: &HostPathPolicy,
+    workspace_root: &Path,
+) -> Vec<PathAccessRule> {
+    let Some(catalog) = catalog else {
+        return Vec::new();
+    };
+    let resolved_workspace = resolve_path_with_existing_ancestor(workspace_root);
+    let broad_dirs = BroadDirChecker::from_env();
+    let writable_roots: Vec<PathBuf> = host_path_policy
+        .product_writable_config()
+        .iter()
+        .map(|path| resolve_path_with_existing_ancestor(path))
+        .collect();
+    let is_safe = |resolved: &Path| {
+        resolved.is_absolute()
+            && !host_path_policy.overlaps_denied_resolved(resolved)
+            && !paths_overlap(resolved, &resolved_workspace)
+            && !writable_roots.iter().any(|root| resolved.starts_with(root))
+    };
+
+    let mut included_dirs: Vec<PathBuf> = Vec::new();
+    let mut rules = Vec::new();
+    for dir in catalog.external_symlink_dirs() {
+        let resolved = resolve_path_with_existing_ancestor(dir);
+        if is_safe(&resolved) && !broad_dirs.is_overly_broad(&resolved) {
+            included_dirs.push(resolved.clone());
+            rules.push(PathAccessRule::new(
+                resolved,
+                PathAccess::ReadOnly,
+                PathAccessRuleSource::ProductConfig,
+            ));
+        }
+    }
+    for file in catalog.external_symlink_files() {
+        let resolved = resolve_path_with_existing_ancestor(file);
+        if is_safe(&resolved) && !included_dirs.iter().any(|dir| resolved.starts_with(dir)) {
+            rules.push(PathAccessRule::new(
+                resolved,
+                PathAccess::ReadOnly,
+                PathAccessRuleSource::ProductConfig,
+            ));
+        }
+    }
+    rules
+}
+
+/// Attaches startup-snapshotted read-only symlinked skill rules onto
+/// [`ActionProcessBackendOptions`], skipping any rule conflicting with an
+/// existing `Deny` rule.
+#[must_use]
+pub fn apply_symlinked_skill_rules_to_backend_options(
+    options: ActionProcessBackendOptions,
+    rules: &[PathAccessRule],
+) -> ActionProcessBackendOptions {
+    if rules.is_empty() {
+        return options;
+    }
+    let denied: Vec<PathBuf> = options
+        .path_rules()
+        .iter()
+        .filter(|rule| rule.access() == PathAccess::Deny)
+        .map(|rule| resolve_path_with_existing_ancestor(rule.path()))
+        .collect();
+    let safe_rules: Vec<_> = rules
+        .iter()
+        .filter(|rule| {
+            let resolved = resolve_path_with_existing_ancestor(rule.path());
+            !denied.iter().any(|d| paths_overlap(&resolved, d))
+        })
+        .cloned()
+        .collect();
+    options.extend_path_rules(safe_rules)
 }
 
 pub async fn prepared_action_process_backend_options_with_overrides(

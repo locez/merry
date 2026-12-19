@@ -148,11 +148,51 @@ impl HostPathPolicy {
     /// `product_readonly`.
     #[must_use]
     pub fn is_denied_for_read(&self, path: &Path) -> bool {
-        let Some(denied_depth) = deepest_matching_prefix_depth(&self.denied, path) else {
+        is_denied_for_read_in(&self.denied, &self.product_readonly, path)
+    }
+
+    /// Returns whether `path` is denied for reads after resolving symlinks on
+    /// both `path` and the policy's configured prefixes.
+    ///
+    /// Checks both lexical and existing-ancestor canonical forms without
+    /// cloning policy prefix vectors so symlinked host prefixes (such as macOS
+    /// `/var` → `/private/var` or Fedora Silverblue `/home` → `/var/home`) and
+    /// symlinks rooted inside a denied subtree cannot bypass read denial.
+    #[must_use]
+    pub fn is_denied_for_read_resolved(&self, path: &Path) -> bool {
+        if self.denied.is_empty() {
             return false;
-        };
-        let readonly_depth = deepest_matching_prefix_depth(&self.product_readonly, path);
-        !matches!(readonly_depth, Some(depth) if depth > denied_depth)
+        }
+        let lexical = normalize_path_lexically(path);
+        if is_denied_for_read_resolved_for(&self.denied, &self.product_readonly, &lexical) {
+            return true;
+        }
+        let resolved = resolve_path_with_existing_ancestor(&lexical);
+        resolved != lexical
+            && is_denied_for_read_resolved_for(&self.denied, &self.product_readonly, &resolved)
+    }
+
+    /// Returns whether `path` bidirectionally overlaps any `denied` entry
+    /// (`candidate.starts_with(denied) || denied.starts_with(candidate)`) in
+    /// either lexical or existing-ancestor canonical form.
+    ///
+    /// Blocks both targeting a denied path directly and targeting an ancestor
+    /// of a denied directory (which allow-list sandboxes such as Linux Landlock
+    /// cannot subtract from an allowed parent).
+    #[must_use]
+    pub fn overlaps_denied_resolved(&self, path: &Path) -> bool {
+        if self.denied.is_empty() {
+            return false;
+        }
+        let lexical = normalize_path_lexically(path);
+        let resolved = resolve_path_with_existing_ancestor(&lexical);
+        self.denied.iter().any(|denied| {
+            let resolved_denied = resolve_path_with_existing_ancestor(denied);
+            paths_overlap(&lexical, denied)
+                || paths_overlap(&lexical, &resolved_denied)
+                || paths_overlap(&resolved, denied)
+                || paths_overlap(&resolved, &resolved_denied)
+        })
     }
 
     /// Returns whether `path` falls inside an effective `product_readonly`
@@ -201,12 +241,126 @@ impl HostPathPolicy {
     }
 }
 
+fn is_denied_for_read_in(denied: &[PathBuf], product_readonly: &[PathBuf], path: &Path) -> bool {
+    let Some(denied_depth) = deepest_matching_prefix_depth(denied, path) else {
+        return false;
+    };
+    let readonly_depth = deepest_matching_prefix_depth(product_readonly, path);
+    !matches!(readonly_depth, Some(depth) if depth > denied_depth)
+}
+
+fn is_denied_for_read_resolved_for(
+    denied: &[PathBuf],
+    product_readonly: &[PathBuf],
+    path: &Path,
+) -> bool {
+    let Some(denied_depth) = deepest_matching_prefix_depth_resolved(denied, path) else {
+        return false;
+    };
+    let readonly_depth = deepest_matching_prefix_depth_resolved(product_readonly, path);
+    !matches!(readonly_depth, Some(depth) if depth > denied_depth)
+}
+
+/// Returns whether two paths overlap (one is equal to or an ancestor of the other).
+#[must_use]
+pub fn paths_overlap(left: &Path, right: &Path) -> bool {
+    left.starts_with(right) || right.starts_with(left)
+}
+
 fn deepest_matching_prefix_depth(prefixes: &[PathBuf], path: &Path) -> Option<usize> {
     prefixes
         .iter()
         .filter(|prefix| path.starts_with(prefix))
         .map(|prefix| prefix.components().count())
         .max()
+}
+
+fn deepest_matching_prefix_depth_resolved(prefixes: &[PathBuf], path: &Path) -> Option<usize> {
+    prefixes
+        .iter()
+        .filter_map(|prefix| {
+            let lex = path
+                .starts_with(prefix)
+                .then(|| prefix.components().count());
+            let resolved = resolve_path_with_existing_ancestor(prefix);
+            let res = path
+                .starts_with(&resolved)
+                .then(|| resolved.components().count());
+            lex.max(res)
+        })
+        .max()
+}
+
+/// Pre-resolved checker for overly broad directory roots (`/`, filesystem roots,
+/// `$HOME`, standard XDG base directories under `$HOME`, and configured
+/// `$XDG_{CONFIG,DATA,STATE,CACHE}_HOME`) that must not be granted broadly for
+/// symlinked skills or sandbox parent suggestions.
+#[derive(Debug, Clone)]
+pub struct BroadDirChecker {
+    broad_roots: Vec<PathBuf>,
+}
+
+impl BroadDirChecker {
+    /// Builds a checker from process environment `HOME` and XDG base directories.
+    #[must_use]
+    pub fn from_env() -> Self {
+        Self::from_env_with_home(user_home_dir().as_deref())
+    }
+
+    /// Builds a checker from an explicit `home` plus process environment XDG bases.
+    #[must_use]
+    pub fn from_env_with_home(home: Option<&Path>) -> Self {
+        let xdg_bases: Vec<PathBuf> = [
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_STATE_HOME",
+            "XDG_CACHE_HOME",
+        ]
+        .into_iter()
+        .filter_map(env::var_os)
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .collect();
+        Self::from_bases(home, &xdg_bases)
+    }
+
+    /// Builds a checker from explicit `home` and `xdg_bases` without reading
+    /// process environment variables (concurrent-test safe).
+    #[must_use]
+    pub fn from_bases(home: Option<&Path>, xdg_bases: &[PathBuf]) -> Self {
+        let mut broad_roots = Vec::new();
+        let mut push_resolved = |path: &Path| {
+            let resolved = resolve_path_with_existing_ancestor(path);
+            if !broad_roots.contains(&resolved) {
+                broad_roots.push(resolved);
+            }
+        };
+        if let Some(home) = home {
+            let resolved_home = resolve_path_with_existing_ancestor(home);
+            for sub in [
+                "",
+                ".config",
+                ".local",
+                ".local/share",
+                ".local/state",
+                ".cache",
+            ] {
+                push_resolved(&resolved_home.join(sub));
+            }
+        }
+        for base in xdg_bases.iter().filter(|base| base.is_absolute()) {
+            push_resolved(base);
+        }
+        Self { broad_roots }
+    }
+
+    /// Returns whether `candidate` resolves to a filesystem root or any
+    /// pre-resolved overly broad directory root.
+    #[must_use]
+    pub fn is_overly_broad(&self, candidate: &Path) -> bool {
+        let resolved = resolve_path_with_existing_ancestor(candidate);
+        resolved.parent().is_none() || self.broad_roots.contains(&resolved)
+    }
 }
 
 fn clean_unique_absolute_paths(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {

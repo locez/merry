@@ -650,6 +650,7 @@ async fn subagent_emits_journal_events_rolls_up_usage_persists_and_resumes_with_
         context_window_tokens: None,
         catalog_context_window: None,
         skill_roots: Vec::new(),
+        skill_catalog: None,
         subagents: CodingSubagentsConfig::enabled(
             SubagentConfig::new(2, 1)
                 .expect("valid subagent config")

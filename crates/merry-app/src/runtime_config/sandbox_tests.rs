@@ -34,17 +34,41 @@ fn is_baseline_write_path(path: &Path) -> bool {
     .any(|root| path == Path::new(root) || path.starts_with(root))
 }
 
+fn fixture_xdg_paths(root: &Path) -> XdgPaths {
+    XdgPaths::from_parts(
+        root.to_path_buf(),
+        Some(root.join("config")),
+        Some(root.join("state")),
+    )
+    .with_data_home(root.join("data"))
+}
+
+async fn run_sandbox_cmd(
+    session: &merry::process::ProcessSession,
+    argv: &[&str],
+) -> merry::process::ProcessRunnerOutput {
+    use merry::process::{ProcessActionIntent, ProcessEnvPolicy, ProcessRunnerContext};
+    let intent = ProcessActionIntent::new(
+        argv.iter().map(|s| (*s).to_owned()).collect(),
+        None,
+        ProcessEnvPolicy::empty(),
+        None,
+        1024,
+        1024,
+    )
+    .unwrap();
+    session
+        .runner()
+        .run(intent, ProcessRunnerContext::new(Default::default()))
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
 async fn product_private_paths_are_not_inherited_as_task_grants() {
     use merry::process::{LocalProcessBackend, ProcessBackend, ProcessBackendMode};
-    use merry::process::{ProcessActionIntent, ProcessEnvPolicy, ProcessRunnerContext};
     let fixture = temp_home_outside_baseline_writes();
-    let paths = XdgPaths::from_parts(
-        fixture.path().to_path_buf(),
-        Some(fixture.path().join("config")),
-        Some(fixture.path().join("state")),
-    )
-    .with_data_home(fixture.path().join("data"));
+    let paths = fixture_xdg_paths(fixture.path());
     let custom_skills = fixture.path().join("custom-skills");
     fs::create_dir_all(paths.config_dir().join("skills")).unwrap();
     fs::create_dir_all(&custom_skills).unwrap();
@@ -100,46 +124,24 @@ api_key_file = "secrets/test.key"
         (default_skill.clone(), "default skill fixture"),
         (custom_skill.clone(), "custom skill fixture"),
     ] {
-        let intent = ProcessActionIntent::new(
-            vec!["/bin/cat".into(), path.to_str().unwrap().into()],
-            None,
-            ProcessEnvPolicy::empty(),
-            None,
-            1024,
-            1024,
-        )
-        .unwrap();
-        let output = session
-            .runner()
-            .run(intent, ProcessRunnerContext::new(Default::default()))
-            .await
-            .unwrap();
+        let output = run_sandbox_cmd(&session, &["/bin/cat", path.to_str().unwrap()]).await;
         assert_eq!(output.stdout_text(), expected, "{output:?}");
     }
     for writable in [
         paths.config_dir().join("skills/added.md"),
         custom_skills.join("added.md"),
     ] {
-        let intent = ProcessActionIntent::new(
-            vec![
-                "/bin/sh".into(),
-                "-c".into(),
-                "printf 'ok' > \"$1\"".into(),
-                "sh".into(),
-                writable.to_str().unwrap().into(),
+        let output = run_sandbox_cmd(
+            &session,
+            &[
+                "/bin/sh",
+                "-c",
+                "printf 'ok' > \"$1\"",
+                "sh",
+                writable.to_str().unwrap(),
             ],
-            None,
-            ProcessEnvPolicy::empty(),
-            None,
-            1024,
-            1024,
         )
-        .unwrap();
-        let output = session
-            .runner()
-            .run(intent, ProcessRunnerContext::new(Default::default()))
-            .await
-            .unwrap();
+        .await;
         assert_eq!(output.status().exit_code(), Some(0), "{output:?}");
         assert_eq!(fs::read_to_string(&writable).unwrap(), "ok");
     }
@@ -147,26 +149,17 @@ api_key_file = "secrets/test.key"
         paths.config_file().to_path_buf(),
         paths.config_dir().join("agent-note.toml"),
     ] {
-        let intent = ProcessActionIntent::new(
-            vec![
-                "/bin/sh".into(),
-                "-c".into(),
-                "printf 'tampered' > \"$1\"".into(),
-                "sh".into(),
-                readonly_config_target.to_str().unwrap().into(),
+        let output = run_sandbox_cmd(
+            &session,
+            &[
+                "/bin/sh",
+                "-c",
+                "printf 'tampered' > \"$1\"",
+                "sh",
+                readonly_config_target.to_str().unwrap(),
             ],
-            None,
-            ProcessEnvPolicy::empty(),
-            None,
-            1024,
-            1024,
         )
-        .unwrap();
-        let output = session
-            .runner()
-            .run(intent, ProcessRunnerContext::new(Default::default()))
-            .await
-            .unwrap();
+        .await;
         assert_ne!(output.status().exit_code(), Some(0), "{output:?}");
     }
     assert_eq!(
@@ -178,23 +171,11 @@ api_key_file = "secrets/test.key"
     // Merry's non-secret data subtrees (`sessions/`, `input-history/`,
     // `settings/`) and `logs/` are readable while staying strictly
     // non-writable.
-    let list_sessions = ProcessActionIntent::new(
-        vec![
-            "/bin/ls".into(),
-            paths.sessions_dir().to_str().unwrap().into(),
-        ],
-        None,
-        ProcessEnvPolicy::empty(),
-        None,
-        1024,
-        1024,
+    let list_output = run_sandbox_cmd(
+        &session,
+        &["/bin/ls", paths.sessions_dir().to_str().unwrap()],
     )
-    .unwrap();
-    let list_output = session
-        .runner()
-        .run(list_sessions, ProcessRunnerContext::new(Default::default()))
-        .await
-        .unwrap();
+    .await;
     assert_eq!(list_output.status().exit_code(), Some(0), "{list_output:?}");
     assert!(list_output.stdout_text().contains("s1"), "{list_output:?}");
 
@@ -204,20 +185,7 @@ api_key_file = "secrets/test.key"
         (state_log.clone(), "{\"level\":\"INFO\"}\n"),
         (state_trust.clone(), "{\"trusted\":true}\n"),
     ] {
-        let intent = ProcessActionIntent::new(
-            vec!["/bin/cat".into(), path.to_str().unwrap().into()],
-            None,
-            ProcessEnvPolicy::empty(),
-            None,
-            1024,
-            1024,
-        )
-        .unwrap();
-        let output = session
-            .runner()
-            .run(intent, ProcessRunnerContext::new(Default::default()))
-            .await
-            .unwrap();
+        let output = run_sandbox_cmd(&session, &["/bin/cat", path.to_str().unwrap()]).await;
         assert_eq!(output.stdout_text(), expected, "{output:?}");
     }
 
@@ -227,26 +195,17 @@ api_key_file = "secrets/test.key"
         paths.sessions_dir().join("tampered.txt"),
         paths.logs_dir().join("tampered.txt"),
     ] {
-        let write_state = ProcessActionIntent::new(
-            vec![
-                "/bin/sh".into(),
-                "-c".into(),
-                "printf 'tampered' > \"$1\"".into(),
-                "sh".into(),
-                readonly_target.to_str().unwrap().into(),
+        let output = run_sandbox_cmd(
+            &session,
+            &[
+                "/bin/sh",
+                "-c",
+                "printf 'tampered' > \"$1\"",
+                "sh",
+                readonly_target.to_str().unwrap(),
             ],
-            None,
-            ProcessEnvPolicy::empty(),
-            None,
-            1024,
-            1024,
         )
-        .unwrap();
-        let output = session
-            .runner()
-            .run(write_state, ProcessRunnerContext::new(Default::default()))
-            .await
-            .unwrap();
+        .await;
         assert_ne!(output.status().exit_code(), Some(0), "{output:?}");
     }
     assert_eq!(
@@ -259,23 +218,8 @@ api_key_file = "secrets/test.key"
 
     // The `$XDG_DATA_HOME/merry` root itself must not be listable so sibling
     // `providers/` credentials are never exposed under Landlock.
-    let list_data_root = ProcessActionIntent::new(
-        vec!["/bin/ls".into(), paths.data_dir().to_str().unwrap().into()],
-        None,
-        ProcessEnvPolicy::empty(),
-        None,
-        1024,
-        1024,
-    )
-    .unwrap();
-    let list_data_output = session
-        .runner()
-        .run(
-            list_data_root,
-            ProcessRunnerContext::new(Default::default()),
-        )
-        .await
-        .unwrap();
+    let list_data_output =
+        run_sandbox_cmd(&session, &["/bin/ls", paths.data_dir().to_str().unwrap()]).await;
     assert_ne!(
         list_data_output.status().exit_code(),
         Some(0),
@@ -288,45 +232,98 @@ api_key_file = "secrets/test.key"
 
     // Managed provider credentials remain strictly unreadable and unwritable.
     for path in [paths.managed_providers_file(), credential.clone()] {
-        let intent = ProcessActionIntent::new(
-            vec!["/bin/cat".into(), path.to_str().unwrap().into()],
-            None,
-            ProcessEnvPolicy::empty(),
-            None,
-            1024,
-            1024,
-        )
-        .unwrap();
-        let output = session
-            .runner()
-            .run(intent, ProcessRunnerContext::new(Default::default()))
-            .await
-            .unwrap();
+        let output = run_sandbox_cmd(&session, &["/bin/cat", path.to_str().unwrap()]).await;
         assert_eq!(output.stdout_text(), "", "{output:?}");
     }
-    let write_secret = ProcessActionIntent::new(
-        vec![
-            "/bin/sh".into(),
-            "-c".into(),
-            "printf 'tampered' > \"$1\"".into(),
-            "sh".into(),
-            credential.to_str().unwrap().into(),
+    let output = run_sandbox_cmd(
+        &session,
+        &[
+            "/bin/sh",
+            "-c",
+            "printf 'tampered' > \"$1\"",
+            "sh",
+            credential.to_str().unwrap(),
         ],
-        None,
-        ProcessEnvPolicy::empty(),
-        None,
-        1024,
-        1024,
     )
-    .unwrap();
-    let output = session
-        .runner()
-        .run(write_secret, ProcessRunnerContext::new(Default::default()))
-        .await
-        .unwrap();
+    .await;
     assert_ne!(output.status().exit_code(), Some(0), "{output:?}");
     assert_eq!(
         fs::read_to_string(&credential).unwrap(),
         "synthetic credential fixture"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sandbox_allows_readonly_access_to_symlinked_skill_dirs_and_single_files() {
+    use super::{apply_symlinked_skill_rules_to_backend_options, skill_sandbox_readonly_rules};
+    use merry::coding::SkillCatalog;
+    use merry::process::{LocalProcessBackend, ProcessBackend, ProcessBackendMode};
+    use std::os::unix::fs::symlink;
+
+    let fixture = temp_home_outside_baseline_writes();
+    let paths = fixture_xdg_paths(fixture.path());
+    let workspace = fixture.path().join("workspace");
+    let skills_root = paths.config_dir().join("skills");
+    let ext_dir = fixture.path().join("agents/skills/dir-skill");
+    let ext_file = fixture.path().join("dotfiles/skills/file-skill/SKILL.md");
+    for d in [
+        &workspace,
+        &skills_root,
+        &ext_dir,
+        ext_file.parent().unwrap(),
+    ] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let ext_dir_doc = ext_dir.join("SKILL.md");
+    fs::write(
+        &ext_dir_doc,
+        "---\nname: dir-skill\ndescription: A.\n---\npattern-a\n",
+    )
+    .unwrap();
+    symlink(&ext_dir, skills_root.join("dir-skill")).unwrap();
+    fs::write(
+        &ext_file,
+        "---\nname: file-skill\ndescription: B.\n---\npattern-b\n",
+    )
+    .unwrap();
+    fs::create_dir_all(skills_root.join("file-skill")).unwrap();
+    symlink(&ext_file, skills_root.join("file-skill/SKILL.md")).unwrap();
+
+    fs::write(paths.config_file(), "[skills]\nroots = [\"skills\"]\n").unwrap();
+    let config = MerryConfig::load_optional(&paths).unwrap().unwrap();
+    let host_policy = config.host_path_policy().unwrap();
+    let catalog =
+        SkillCatalog::load_from_roots_with_policy(config.skill_roots().unwrap(), &host_policy)
+            .unwrap();
+    let skill_rules = skill_sandbox_readonly_rules(Some(&catalog), &host_policy, &workspace);
+    assert_eq!(skill_rules.len(), 2, "{skill_rules:?}");
+
+    let options = apply_symlinked_skill_rules_to_backend_options(
+        action_process_backend_options(Some(&config), &[]).unwrap(),
+        &skill_rules,
+    );
+    let session = LocalProcessBackend::new(&workspace, ProcessBackendMode::Isolated, options)
+        .unwrap()
+        .new_session();
+
+    for (path, expected) in [(&ext_dir_doc, "pattern-a"), (&ext_file, "pattern-b")] {
+        let out = run_sandbox_cmd(&session, &["/bin/cat", path.to_str().unwrap()]).await;
+        assert_eq!(out.status().exit_code(), Some(0), "{out:?}");
+        assert!(out.stdout_text().contains(expected), "{out:?}");
+    }
+    for target in [ext_dir.join("tampered.txt"), ext_file.clone()] {
+        let out = run_sandbox_cmd(
+            &session,
+            &[
+                "/bin/sh",
+                "-c",
+                "printf 'bad' > \"$1\"",
+                "sh",
+                target.to_str().unwrap(),
+            ],
+        )
+        .await;
+        assert_ne!(out.status().exit_code(), Some(0), "{out:?}");
+    }
 }

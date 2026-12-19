@@ -25,7 +25,10 @@ use crate::{
 };
 use merry::{
     AgentModelSelection, AgentProcessExecutionUpdate, AgentSettingsUpdate,
-    coding::{CodingSessionOpenError, CodingSessionOpenMode, CodingSessionRun, RuntimeModelRole},
+    coding::{
+        CodingSessionOpenError, CodingSessionOpenMode, CodingSessionRun, RuntimeModelRole,
+        SkillCatalog,
+    },
     events::SessionId,
     permissions::{CapabilityPolicy, PermissionReviewChannel, PermissionReviewRequest},
     process::{
@@ -65,6 +68,7 @@ pub(super) struct PreparedSessionStart {
     pub(super) history_retention: merry::HistoryRetention,
     pub(super) max_parallel_tool_calls: Option<std::num::NonZeroUsize>,
     pub(super) skill_roots: Vec<PathBuf>,
+    pub(super) skill_catalog: Option<SkillCatalog>,
     pub(super) host_path_policy: merry::paths::HostPathPolicy,
     pub(super) coding_subagents: crate::coding::CodingSubagentsConfig,
     pub(super) permission_review_rules: merry::permissions::PermissionReviewRules,
@@ -111,6 +115,7 @@ pub(super) async fn open_tui_runtime_session(
         history_retention,
         max_parallel_tool_calls,
         skill_roots,
+        skill_catalog,
         host_path_policy,
         coding_subagents,
         permission_review_rules,
@@ -165,6 +170,7 @@ pub(super) async fn open_tui_runtime_session(
         context_window_tokens,
         catalog_context_window,
         skill_roots,
+        skill_catalog,
         host_path_policy: host_path_policy.clone(),
         subagents: coding_subagents,
         workspace_tool_limits: None,

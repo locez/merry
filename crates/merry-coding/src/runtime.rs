@@ -200,6 +200,7 @@ pub struct CodingRuntimeInput {
     retry_policy: Option<ModelRetryPolicy>,
     model_roles: Vec<CodingModelRoleConfig>,
     skill_roots: Vec<PathBuf>,
+    skill_catalog: Option<SkillCatalog>,
     host_path_policy: HostPathPolicy,
     subagents: CodingSubagentsConfig,
     workspace_tool_limits: WorkspaceToolLimits,
@@ -239,6 +240,7 @@ impl CodingRuntimeInput {
             retry_policy: None,
             model_roles: Vec::new(),
             skill_roots: Vec::new(),
+            skill_catalog: None,
             host_path_policy: HostPathPolicy::new(),
             subagents: CodingSubagentsConfig::default(),
             workspace_tool_limits: WorkspaceToolLimits::default(),
@@ -303,6 +305,7 @@ impl CodingRuntimeInput {
             retry_policy: None,
             model_roles: Vec::new(),
             skill_roots: Vec::new(),
+            skill_catalog: None,
             host_path_policy: HostPathPolicy::new(),
             subagents: CodingSubagentsConfig::default(),
             workspace_tool_limits: WorkspaceToolLimits::default(),
@@ -397,6 +400,15 @@ impl CodingRuntimeInput {
         P: Into<PathBuf>,
     {
         self.skill_roots = roots.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Supplies a preloaded skill catalog (for example scanned on a blocking
+    /// worker pool at startup) so composition reuses the startup snapshot
+    /// without re-scanning disk.
+    #[must_use]
+    pub fn with_skill_catalog(mut self, catalog: SkillCatalog) -> Self {
+        self.skill_catalog = Some(catalog);
         self
     }
 
@@ -616,6 +628,7 @@ impl CodingRuntimeBuilder {
             retry_policy,
             model_roles,
             skill_roots,
+            skill_catalog,
             host_path_policy,
             subagents,
             workspace_tool_limits,
@@ -648,10 +661,13 @@ impl CodingRuntimeBuilder {
         } else {
             None
         };
-        let skill_catalog = if skill_roots.is_empty() {
-            None
-        } else {
-            Some(SkillCatalog::load_from_roots(skill_roots.clone())?)
+        let skill_catalog = match skill_catalog {
+            Some(catalog) => Some(catalog),
+            None if skill_roots.is_empty() => None,
+            None => Some(SkillCatalog::load_from_roots_with_policy(
+                skill_roots.clone(),
+                &host_path_policy,
+            )?),
         };
         if let Some(catalog) = skill_catalog.as_ref() {
             const MAX_LOGGED_SKILL_NAMES: usize = 64;

@@ -108,6 +108,7 @@ async fn child_permission_request_carries_subagent_actor_attribution() {
             context_window_tokens: None,
             catalog_context_window: None,
             skill_roots: Vec::new(),
+            skill_catalog: None,
             subagents: CodingSubagentsConfig::enabled(
                 SubagentConfig::new(2, 1)
                     .expect("valid subagent config")
@@ -303,6 +304,7 @@ async fn subagent_inherits_parent_session_review_guidance_for_ai_reviewer() {
             context_window_tokens: None,
             catalog_context_window: None,
             skill_roots: Vec::new(),
+            skill_catalog: None,
             subagents: CodingSubagentsConfig::enabled(
                 SubagentConfig::new(2, 1)
                     .expect("valid subagent config")

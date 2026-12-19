@@ -35,7 +35,9 @@ use merry::coding::{
 use merry::events::{SessionId, SessionTranscriptItem, SkillMetadata};
 use merry::mcp::McpServerDiagnostic;
 use merry::observability::SubagentActivityReceiver;
-use merry::permissions::{ChannelPermissionAdmissionSource, PermissionReviewRequest};
+use merry::permissions::{
+    ChannelPermissionAdmissionSource, PathAccessRule, PermissionReviewRequest,
+};
 use merry::process::LiveProcessBackend;
 use std::{collections::VecDeque, path::PathBuf, sync::Arc};
 use tokio::sync::mpsc;
@@ -78,6 +80,7 @@ enum LocalProcessController {
         live_process_backend: Arc<LiveProcessBackend>,
         active_sandbox: ActiveSandboxSnapshot,
         sandbox_config_dirty: bool,
+        skill_sandbox_rules: Vec<PathAccessRule>,
     },
     Direct {
         live_process_backend: Arc<LiveProcessBackend>,
@@ -244,6 +247,8 @@ pub(crate) async fn start_tui_runtime_session(
         mcp_tools,
         coding_subagents,
         skill_roots,
+        skill_catalog,
+        skill_sandbox_rules,
         permission_review_rules,
     } = prepare_configured_workspace_inputs(
         ConfiguredWorkspaceRequest {
@@ -300,6 +305,7 @@ pub(crate) async fn start_tui_runtime_session(
             history_retention,
             max_parallel_tool_calls,
             skill_roots,
+            skill_catalog,
             host_path_policy,
             coding_subagents,
             permission_review_rules,
@@ -312,6 +318,7 @@ pub(crate) async fn start_tui_runtime_session(
                     &preferences.permissions,
                 ),
                 sandbox_config_dirty: false,
+                skill_sandbox_rules,
             }),
             workspace_permissions_store,
             workspace_permissions,

@@ -24,7 +24,7 @@ use std::{
 };
 
 use crate::process_runner::{WorkspaceProcessEnvironment, process_current_dir};
-use merry_core::host_paths::resolve_path_with_existing_ancestor;
+use merry_core::host_paths::{paths_overlap, resolve_path_with_existing_ancestor};
 
 mod browser;
 mod os_baseline;
@@ -526,6 +526,12 @@ fn filesystem_grants(
                 }
                 push_path(&mut read_write, &path);
             }
+            PathAccess::ReadOnly
+                if rule.source() == PathAccessRuleSource::ProductConfig
+                    && read_only
+                        .iter()
+                        .chain(&read_write)
+                        .any(|base| path.starts_with(base)) => {}
             PathAccess::ReadOnly => push_path(&mut read_only, &path),
             PathAccess::Deny => {}
         }
@@ -547,10 +553,6 @@ fn filesystem_grants(
         }
     }
     (read_only, read_write)
-}
-
-fn paths_overlap(left: &Path, right: &Path) -> bool {
-    left == right || left.starts_with(right) || right.starts_with(left)
 }
 
 fn blocked_by_policy(path: &Path, rules: &[PathAccessRule]) -> bool {

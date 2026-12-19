@@ -288,4 +288,235 @@ mod loader {
         assert!(catalog.is_empty());
         assert!(catalog.warnings().is_empty());
     }
+
+    #[cfg(unix)]
+    mod symlinks {
+        use super::*;
+        use merry_core::host_paths::BroadDirChecker;
+        use std::os::unix::fs::symlink;
+
+        fn mk_skill(dir: &Path, name: &str, desc: &str) {
+            write(
+                &dir.join("SKILL.md"),
+                &format!("---\nname: {name}\ndescription: {desc}\n---\n# {name}\n"),
+            );
+        }
+
+        fn mk_link(target: &Path, link: &Path) {
+            if let Some(parent) = link.parent() {
+                fs::create_dir_all(parent).expect("mkdir link parent");
+            }
+            symlink(target, link).expect("symlink");
+        }
+
+        #[test]
+        fn discovers_symlink_patterns_a_b_c_d_and_snapshots_external_targets() {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let skills_root = temp.path().join("config/skills");
+
+            let ext_a = temp.path().join("agents/skills/alpha");
+            mk_skill(&ext_a, "alpha", "Pattern A.");
+            mk_link(&ext_a, &skills_root.join("alpha"));
+
+            let store_b = temp.path().join("store");
+            write(
+                &store_b.join("h1-SKILL.md"),
+                "---\nname: beta\ndescription: Pattern B.\n---\n# Beta\n",
+            );
+            write(&store_b.join("h2-guide.md"), "guide\n");
+            mk_link(
+                &store_b.join("h1-SKILL.md"),
+                &skills_root.join("beta/SKILL.md"),
+            );
+            mk_link(
+                &store_b.join("h2-guide.md"),
+                &skills_root.join("beta/references/guide.md"),
+            );
+
+            let ext_team = temp.path().join("team-skills");
+            mk_skill(&ext_team.join("gamma"), "gamma", "Pattern D gamma.");
+            mk_skill(&ext_team.join("delta"), "delta", "Pattern D delta.");
+            mk_link(&ext_team, &skills_root.join("team"));
+
+            let ext_root_real = temp.path().join("dotfiles/merry-skills");
+            mk_skill(&ext_root_real.join("epsilon"), "epsilon", "Pattern C.");
+            let root_c = temp.path().join("config/linked-skills");
+            mk_link(&ext_root_real, &root_c);
+
+            let catalog =
+                SkillCatalog::load_from_roots([skills_root, root_c]).expect("loads patterns");
+            assert!(catalog.warnings().is_empty(), "{:?}", catalog.warnings());
+            let names: Vec<&str> = catalog.skills().iter().map(SkillMetadata::name).collect();
+            assert_eq!(names, vec!["alpha", "beta", "delta", "epsilon", "gamma"]);
+            assert_eq!(
+                catalog.external_symlink_dirs(),
+                &[
+                    canonicalize_clean(&ext_a).expect("canon a"),
+                    canonicalize_clean(&ext_team.join("delta")).expect("canon delta"),
+                    canonicalize_clean(&ext_team.join("gamma")).expect("canon gamma"),
+                ]
+            );
+            assert_eq!(
+                catalog.external_symlink_files(),
+                &[
+                    canonicalize_clean(&store_b.join("h1-SKILL.md")).expect("canon h1"),
+                    canonicalize_clean(&store_b.join("h2-guide.md")).expect("canon h2"),
+                ]
+            );
+        }
+
+        #[test]
+        fn distinguishes_true_symlink_cycles_from_dag_aliases_and_keeps_winning_targets_only() {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let root = temp.path().join("skills");
+
+            let cyc = root.join("cyc");
+            mk_skill(&cyc, "cyclic", "Valid skill with cycles.");
+            mk_link(&cyc, &cyc.join("self_loop"));
+            mk_link(&root, &cyc.join("to_root"));
+
+            let shared = temp.path().join("shared-skill");
+            mk_skill(&shared, "shared", "Shared DAG skill.");
+            mk_link(&shared, &root.join("a-alias"));
+            let b_extra = temp.path().join("b-extra.md");
+            write(&b_extra, "should not widen targets");
+            mk_link(&shared.join("SKILL.md"), &root.join("b-dup/SKILL.md"));
+            mk_link(&b_extra, &root.join("b-dup/extra.md"));
+            mk_link(&shared, &root.join("c-alias"));
+
+            let catalog = SkillCatalog::load_from_roots([root]).expect("loads catalog");
+            let names: Vec<&str> = catalog.skills().iter().map(SkillMetadata::name).collect();
+            assert_eq!(names, vec!["cyclic", "shared"]);
+            assert_eq!(
+                catalog
+                    .warnings()
+                    .iter()
+                    .filter(|w| matches!(w.reason(), SkillLoadWarningReason::SymlinkCycle { .. }))
+                    .count(),
+                2,
+                "{:?}",
+                catalog.warnings()
+            );
+            assert_eq!(
+                catalog
+                    .warnings()
+                    .iter()
+                    .filter(|w| matches!(w.reason(), SkillLoadWarningReason::DuplicateName { .. }))
+                    .count(),
+                2,
+                "{:?}",
+                catalog.warnings()
+            );
+            assert!(
+                !catalog
+                    .external_symlink_targets()
+                    .contains(&canonicalize_clean(&b_extra).expect("canon extra")),
+                "skipped duplicate must not widen external symlink targets"
+            );
+        }
+
+        #[test]
+        fn isolates_dangling_unreadable_denied_broad_and_invalid_targets() {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let fake_home = temp.path().join("home");
+            let providers = fake_home.join(".local/share/merry/providers");
+            let root = fake_home.join(".config/merry/skills");
+            fs::create_dir_all(&providers).expect("providers");
+
+            // Healthy skill alongside broken/denied entries.
+            mk_skill(&root.join("healthy"), "healthy", "Valid skill.");
+            mk_link(&temp.path().join("missing-dir"), &root.join("broken-dir"));
+            mk_link(
+                &temp.path().join("missing-skill.md"),
+                &root.join("broken-file/SKILL.md"),
+            );
+
+            // Denied dir, denied SKILL.md, overly broad $HOME, Pattern C denied root, and invalid frontmatter.
+            mk_skill(&providers.join("leaked"), "leaked", "Denied.");
+            mk_link(&providers.join("leaked"), &root.join("denied-dir"));
+            mk_link(
+                &providers.join("leaked/SKILL.md"),
+                &root.join("denied-file/SKILL.md"),
+            );
+            mk_link(&fake_home, &root.join("broad-home"));
+            let denied_root = temp.path().join("denied-root");
+            mk_link(&providers, &denied_root);
+            let broken_ext = temp.path().join("broken-ext");
+            write(&broken_ext.join("SKILL.md"), "# no frontmatter\n");
+            let nested_secret = temp.path().join("nested-secret.txt");
+            write(&nested_secret, "do not expose");
+            mk_link(&nested_secret, &broken_ext.join("nested.txt"));
+            mk_link(&broken_ext, &root.join("broken-ext"));
+
+            // Unreadable deep subdir inside symlinked external tree must warn, not abort startup.
+            let ext_unreadable = temp.path().join("ext-unreadable/locked");
+            fs::create_dir_all(&ext_unreadable).expect("mkdir locked");
+            mk_link(
+                ext_unreadable.parent().unwrap(),
+                &root.join("ext-unreadable"),
+            );
+            #[cfg(unix)]
+            let chmod_enforced = {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&ext_unreadable, fs::Permissions::from_mode(0o000)).is_ok()
+                    && fs::read_dir(&ext_unreadable).is_err()
+            };
+
+            let policy = HostPathPolicy::new().with_denied([providers]);
+            let checker = BroadDirChecker::from_bases(Some(&fake_home), &[]);
+            let catalog = SkillCatalog::load_from_roots_with_policy_and_checker(
+                [root, denied_root],
+                &policy,
+                &checker,
+            )
+            .expect("loads healthy skill despite unreadable/denied entries");
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&ext_unreadable, fs::Permissions::from_mode(0o755));
+            }
+
+            assert_eq!(catalog.skills().len(), 1);
+            assert_eq!(catalog.skills()[0].name(), "healthy");
+            assert!(
+                catalog.external_symlink_targets().is_empty(),
+                "{:?}",
+                catalog.external_symlink_targets()
+            );
+            assert_eq!(
+                catalog
+                    .warnings()
+                    .iter()
+                    .filter(|w| matches!(w.reason(), SkillLoadWarningReason::DeniedTarget { .. }))
+                    .count(),
+                4,
+                "{:?}",
+                catalog.warnings()
+            );
+            let read_warning_paths: Vec<_> = catalog
+                .warnings()
+                .iter()
+                .filter(|w| matches!(w.reason(), SkillLoadWarningReason::Read { .. }))
+                .map(|w| w.path())
+                .collect();
+            assert!(
+                read_warning_paths.iter().any(|p| p.ends_with("broken-dir"))
+                    && read_warning_paths
+                        .iter()
+                        .any(|p| p.ends_with("broken-file/SKILL.md")),
+                "{:?}",
+                catalog.warnings()
+            );
+            if chmod_enforced {
+                assert!(
+                    read_warning_paths
+                        .iter()
+                        .any(|p| p.ends_with("ext-unreadable/locked")),
+                    "{:?}",
+                    catalog.warnings()
+                );
+            }
+        }
+    }
 }

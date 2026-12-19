@@ -313,4 +313,82 @@ mod unix_ancestor_resolution {
                 .join("dangling")
         );
     }
+
+    #[test]
+    fn resolved_host_path_policy_handles_symlinked_prefixes_and_bidirectional_overlap() {
+        let scratch = ScratchDir::new();
+        let real_prefix = scratch.0.join("private_var");
+        let link_prefix = scratch.0.join("var");
+        let real_merry = real_prefix.join("alice/.local/share/merry");
+        let real_providers = real_merry.join("providers");
+        let real_sessions = real_merry.join("sessions");
+        fs::create_dir_all(&real_providers).expect("providers dir");
+        fs::create_dir_all(&real_sessions).expect("sessions dir");
+        fs::write(real_providers.join("openai.key"), "secret").expect("secret");
+        symlink(&real_prefix, &link_prefix).expect("symlink prefix");
+
+        let link_merry = link_prefix.join("alice/.local/share/merry");
+        let link_providers = link_merry.join("providers");
+        let link_sessions = link_merry.join("sessions");
+
+        let policy = HostPathPolicy::new()
+            .with_denied([link_providers.clone()])
+            .with_product_readonly([link_merry.clone()]);
+        let canonical_key = fs::canonicalize(real_providers.join("openai.key")).expect("canon key");
+        let canonical_session = fs::canonicalize(&real_sessions).expect("canon sessions");
+
+        assert!(policy.is_denied_for_read_resolved(&canonical_key));
+        assert!(policy.is_denied_for_read_resolved(&link_providers.join("openai.key")));
+        assert!(!policy.is_denied_for_read_resolved(&canonical_session));
+        assert!(!policy.is_denied_for_read_resolved(&link_sessions));
+
+        // Bidirectional overlap blocks both targeting a denied path and
+        // targeting an ancestor of a denied path (Landlock ancestor leak).
+        assert!(policy.overlaps_denied_resolved(&canonical_key));
+        assert!(policy.overlaps_denied_resolved(&fs::canonicalize(&real_merry).expect("canon")));
+        assert!(policy.overlaps_denied_resolved(&link_prefix.join("alice")));
+        assert!(!policy.overlaps_denied_resolved(&canonical_session));
+
+        // Product readonly deeper than denied overrides read denial in resolved space.
+        let nested_policy = HostPathPolicy::new()
+            .with_denied([link_merry.clone()])
+            .with_product_readonly([link_sessions.clone()]);
+        assert!(!nested_policy.is_denied_for_read_resolved(&canonical_session.join("s1")));
+        assert!(nested_policy.is_denied_for_read_resolved(&canonical_key));
+    }
+
+    #[test]
+    fn overly_broad_directory_guard_uses_explicit_home_and_xdg_bases() {
+        let scratch = ScratchDir::new();
+        let home = scratch.0.join("home");
+        let xdg_cfg = scratch.0.join("xdg-config");
+        let skill_dir = home.join(".agents/skills/my-skill");
+        for dir in [
+            home.join(".config"),
+            home.join(".local/share"),
+            xdg_cfg.clone(),
+            skill_dir.clone(),
+        ] {
+            fs::create_dir_all(dir).expect("mkdir");
+        }
+
+        let checker = BroadDirChecker::from_bases(Some(&home), std::slice::from_ref(&xdg_cfg));
+        for broad in [
+            PathBuf::from("/"),
+            home.clone(),
+            home.join(".config"),
+            home.join(".local"),
+            home.join(".local/share"),
+            home.join(".local/state"),
+            home.join(".cache"),
+            xdg_cfg,
+        ] {
+            assert!(
+                checker.is_overly_broad(&broad),
+                "expected `{}` to be rejected as overly broad",
+                broad.display()
+            );
+        }
+        assert!(!checker.is_overly_broad(&skill_dir));
+    }
 }

@@ -296,6 +296,18 @@ impl CodingAgentProfileBuilder {
         self
     }
 
+    /// Adds startup-snapshotted canonical symlink targets belonging to
+    /// validated skills under [`Self::readonly_resource_roots`].
+    #[must_use]
+    pub fn readonly_resource_symlink_targets<I, P>(mut self, targets: I) -> Self
+    where
+        I: IntoIterator<Item = P>,
+        P: Into<PathBuf>,
+    {
+        self.workspace = self.workspace.readonly_resource_symlink_targets(targets);
+        self
+    }
+
     /// Sets workspace tool limits.
     #[must_use]
     pub fn limits(mut self, limits: WorkspaceToolLimits) -> Self {

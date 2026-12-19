@@ -413,7 +413,9 @@ pub(crate) fn assemble_coding_runtime(
         profile_builder = profile_builder.project_rules(project_rules);
     }
     if let Some(skill_catalog) = spec.host.skill_catalog.clone() {
-        profile_builder = profile_builder.skill_catalog(skill_catalog);
+        profile_builder = profile_builder
+            .readonly_resource_symlink_targets(skill_catalog.external_symlink_targets())
+            .skill_catalog(skill_catalog);
     }
     if let Some(retry_policy) = spec.retry_policy {
         profile_builder = profile_builder.retry_policy(retry_policy);

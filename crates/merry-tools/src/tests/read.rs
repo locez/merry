@@ -525,3 +525,191 @@ pub(super) fn read_text_range_outcome(
         },
     )
 }
+
+#[cfg(unix)]
+mod symlinked_skills {
+    use super::*;
+    use crate::patch::{ApplyPatchInput, apply_patch_blocking};
+
+    fn link(target: std::path::PathBuf, dst: std::path::PathBuf) {
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        symlink(target, dst).unwrap();
+    }
+
+    fn assert_denied(tools: &WorkspaceTools, path: &str) {
+        let outcome = read_outcome(tools, path);
+        assert_eq!(outcome.status(), ToolCallResultStatus::Failed, "{path}");
+        assert_eq!(
+            outcome.diagnostic().expect("diagnostic").code(),
+            ERROR_PATH_DENIED,
+            "{path}: {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn reads_symlinked_skills_across_relative_config_and_target_paths_preserving_logical_display() {
+        let workspace = TempWorkspace::new("symlink-skills-ws");
+        workspace.write_text("sub/local.txt", "local\n");
+        let skills_root = TempWorkspace::new("symlink-skills-root");
+        let external = TempWorkspace::new("symlink-skills-ext");
+        let p = |path: std::path::PathBuf| path.to_str().expect("utf8").to_owned();
+
+        external.write_text("agents/foo/SKILL.md", "# Foo\n");
+        external.write_text("shared/guide.md", "linked guide\n");
+        link(
+            external.path().join("shared/guide.md"),
+            external.path().join("agents/foo/references/guide.md"),
+        );
+        link(
+            external.path().join("agents/foo"),
+            skills_root.path().join("foo"),
+        );
+
+        external.write_text("store/h1-SKILL.md", "# Nix\n");
+        link(
+            external.path().join("store/h1-SKILL.md"),
+            skills_root.path().join("nix-skill/SKILL.md"),
+        );
+
+        external.write_text("team/bar/SKILL.md", "# Bar\n");
+        external.write_text("team/unrelated.txt", "not a skill\n");
+        link(
+            external.path().join("team"),
+            skills_root.path().join("team"),
+        );
+
+        let tools = WorkspaceTools::new(
+            WorkspaceToolsConfig::new(workspace.path())
+                .with_default_working_dir(Some(std::path::PathBuf::from("sub")))
+                .with_read_scope(Some(vec![std::path::PathBuf::from("sub")]))
+                .with_readonly_resource_roots(vec![skills_root.path().to_path_buf()])
+                .with_readonly_resource_symlink_targets(vec![
+                    external.path().join("agents/foo"),
+                    external.path().join("shared/guide.md"),
+                    external.path().join("store/h1-SKILL.md"),
+                    external.path().join("team/bar"),
+                ]),
+        )
+        .expect("tools should build");
+
+        let cfg_foo = p(skills_root.path().join("foo/SKILL.md"));
+        let ext_guide = p(external.path().join("agents/foo/references/guide.md"));
+        for (input, expected_content) in [
+            ("foo/SKILL.md", "# Foo\n"),
+            (cfg_foo.as_str(), "# Foo\n"),
+            (ext_guide.as_str(), "linked guide\n"),
+            ("team/bar/SKILL.md", "# Bar\n"),
+            ("nix-skill/SKILL.md", "# Nix\n"),
+        ] {
+            let outcome = read_outcome(&tools, input);
+            assert_eq!(
+                outcome.status(),
+                ToolCallResultStatus::Succeeded,
+                "{input}: {outcome:?}"
+            );
+            let payload = json_content(&outcome);
+            assert_eq!(payload["path"], input);
+            assert_eq!(payload["content"], expected_content);
+            assert!(!outcome.content().as_str().contains("h1-SKILL.md"));
+        }
+        assert_denied(&tools, "team/unrelated.txt");
+    }
+
+    #[test]
+    fn blocks_runtime_injected_workspace_and_noncanonical_prefix_escape_symlinks() {
+        let workspace = TempWorkspace::new("symlink-sec-ws");
+        let skills_root = TempWorkspace::new("symlink-sec-skills");
+        let base = TempWorkspace::new("symlink-sec-base");
+        base.write_text("real/agents/foo/SKILL.md", "# Foo\n");
+        base.write_text("outside/secret.txt", "private\n");
+        link(base.path().join("real"), base.path().join("var"));
+        link(
+            base.path().join("outside/secret.txt"),
+            workspace.path().join("evil.txt"),
+        );
+        // Unauthorized intermediate symlink inside an authorized skill target.
+        link(
+            base.path().join("outside"),
+            base.path().join("real/agents/foo/evil_dir"),
+        );
+
+        let tools = WorkspaceTools::new(
+            WorkspaceToolsConfig::new(workspace.path())
+                .with_readonly_resource_roots(vec![skills_root.path().to_path_buf()])
+                .with_readonly_resource_symlink_targets(vec![base.path().join("real/agents/foo")]),
+        )
+        .expect("tools should build");
+
+        link(
+            base.path().join("outside"),
+            skills_root.path().join("late-leak"),
+        );
+        let abs_late = skills_root.path().join("late-leak/secret.txt");
+        let abs_prefix_escape = base.path().join("var/agents/foo/evil_dir/secret.txt");
+        let abs_prefix_oracle = base.path().join("var/agents/foo/evil_dir/nonexistent.txt");
+        for denied in [
+            "evil.txt",
+            "late-leak/secret.txt",
+            abs_late.to_str().unwrap(),
+            abs_prefix_escape.to_str().unwrap(),
+            abs_prefix_oracle.to_str().unwrap(),
+        ] {
+            assert_denied(&tools, denied);
+        }
+    }
+
+    #[test]
+    fn skills_repo_as_workspace_keeps_writes_allowed_and_enforces_child_read_scope() {
+        let workspace = TempWorkspace::new("skills-repo-ws");
+        workspace.write_text("allowed/ok.txt", "ok\n");
+        workspace.write_text("foo/SKILL.md", "initial\n");
+        workspace.write_text("forbidden/SKILL.md", "forbidden\n");
+        let skills_root = TempWorkspace::new("skills-repo-config");
+        link(workspace.path().join("foo"), skills_root.path().join("foo"));
+        link(
+            workspace.path().join("forbidden"),
+            skills_root.path().join("alias-forbidden"),
+        );
+
+        let base_cfg = || {
+            WorkspaceToolsConfig::new(workspace.path())
+                .with_readonly_resource_roots(vec![skills_root.path().to_path_buf()])
+                .with_readonly_resource_symlink_targets(vec![
+                    workspace.path().join("foo"),
+                    workspace.path().join("forbidden"),
+                ])
+        };
+
+        let parent_tools = WorkspaceTools::new(base_cfg()).expect("parent tools");
+        let patch_outcome = apply_patch_blocking(
+            &parent_tools.state,
+            ApplyPatchInput {
+                patch: "*** Begin Patch\n*** Update File: foo/SKILL.md\n@@\n-initial\n+updated\n*** End Patch\n".to_owned(),
+            },
+        );
+        assert_eq!(patch_outcome.status(), ToolCallResultStatus::Succeeded);
+
+        let child_tools = WorkspaceTools::new(
+            base_cfg()
+                .with_read_scope(Some(vec![std::path::PathBuf::from("allowed")]))
+                .with_forbidden_paths(vec![std::path::PathBuf::from("forbidden")]),
+        )
+        .expect("child tools");
+        assert_eq!(
+            read_outcome(&child_tools, "allowed/ok.txt").status(),
+            ToolCallResultStatus::Succeeded
+        );
+        let abs_foo = skills_root.path().join("foo/SKILL.md");
+        let abs_forb = skills_root.path().join("alias-forbidden/SKILL.md");
+        for blocked in [
+            "foo/SKILL.md",
+            abs_foo.to_str().unwrap(),
+            "alias-forbidden/SKILL.md",
+            abs_forb.to_str().unwrap(),
+        ] {
+            assert_denied(&child_tools, blocked);
+        }
+    }
+}

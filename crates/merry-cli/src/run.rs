@@ -484,6 +484,8 @@ async fn run_with_status(
         mcp_tools: mcp,
         coding_subagents,
         skill_roots,
+        skill_catalog,
+        skill_sandbox_rules: _,
         permission_review_rules,
     } = prepare_configured_workspace_inputs(
         ConfiguredWorkspaceRequest {
@@ -525,6 +527,7 @@ async fn run_with_status(
         context_window_tokens,
         catalog_context_window,
         skill_roots,
+        skill_catalog,
         host_path_policy: resolved_host_path_policy.clone(),
         subagents: coding_subagents,
         workspace_tool_limits: None,

@@ -8,9 +8,38 @@ use crate::{
 };
 use merry::events::ToolCallResultStatus;
 use merry::providers::{FinishReason, ModelEvent, ModelOutput, ModelResponse};
-use merry::runtime::{StepContext, StepInput, ToolExecutionContext};
+use merry::runtime::{Runtime, StepContext, StepInput, ToolExecutionContext};
 use merry::tools::READ_FILE_TOOL;
-use std::sync::Arc;
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+fn coding_runtime_with_skills(
+    session_id: &str,
+    workspace: &Path,
+    provider: &ScriptedProvider,
+    skill_roots: Vec<PathBuf>,
+) -> Runtime {
+    build_coding_runtime(
+        session_id,
+        workspace,
+        Arc::new(provider.clone()),
+        model_name(),
+        CodingRuntimeOptions {
+            approval_review: None,
+            automatic_compaction: merry::CompactionConfig::disabled(),
+            retry_policy: None,
+            context_compaction: None,
+            process_backend: test_process_backend(),
+            extra_tools: Vec::new(),
+            skill_roots,
+            subagents: CodingSubagentsConfig::default(),
+            workspace_tool_limits: None,
+        },
+    )
+    .expect("runtime should build")
+}
 
 #[tokio::test(flavor = "current_thread")]
 async fn projects_skill_metadata_without_body() {
@@ -28,24 +57,12 @@ async fn projects_skill_metadata_without_body() {
     let provider = ScriptedProvider::new(vec![vec![Ok(ModelEvent::Completed {
         response: ModelResponse::new(vec![ModelOutput::text("done")], FinishReason::Stop, None),
     })]]);
-    let runtime = build_coding_runtime(
+    let runtime = coding_runtime_with_skills(
         "coding-loop-skill-prefix",
         &workspace,
-        Arc::new(provider.clone()),
-        model_name(),
-        CodingRuntimeOptions {
-            approval_review: None,
-            automatic_compaction: merry::CompactionConfig::disabled(),
-            retry_policy: None,
-            context_compaction: None,
-            process_backend: test_process_backend(),
-            extra_tools: Vec::new(),
-            skill_roots: vec![skill_root.clone()],
-            subagents: CodingSubagentsConfig::default(),
-            workspace_tool_limits: None,
-        },
-    )
-    .expect("runtime should build");
+        &provider,
+        vec![skill_root],
+    );
 
     collect_runtime_step_events(
         &runtime,
@@ -103,24 +120,12 @@ async fn includes_skill_roots_in_workspace_read_tools() {
         )],
     )
     .expect("workspace read call should build"))]]);
-    let runtime = build_coding_runtime(
+    let runtime = coding_runtime_with_skills(
         "coding-loop-skill-root-read",
         &workspace,
-        Arc::new(provider.clone()),
-        model_name(),
-        CodingRuntimeOptions {
-            approval_review: None,
-            automatic_compaction: merry::CompactionConfig::disabled(),
-            retry_policy: None,
-            context_compaction: None,
-            process_backend: test_process_backend(),
-            extra_tools: Vec::new(),
-            skill_roots: vec![skill_root.clone()],
-            subagents: CodingSubagentsConfig::default(),
-            workspace_tool_limits: None,
-        },
-    )
-    .expect("runtime should build");
+        &provider,
+        vec![skill_root],
+    );
 
     let events = collect_runtime_step_events(
         &runtime,
@@ -148,24 +153,12 @@ async fn allows_missing_default_skill_root() {
     let provider = ScriptedProvider::new(vec![vec![Ok(ModelEvent::Completed {
         response: ModelResponse::new(vec![ModelOutput::text("done")], FinishReason::Stop, None),
     })]]);
-    let runtime = build_coding_runtime(
+    let runtime = coding_runtime_with_skills(
         "coding-loop-missing-default-skill-root",
         &workspace,
-        Arc::new(provider.clone()),
-        model_name(),
-        CodingRuntimeOptions {
-            approval_review: None,
-            automatic_compaction: merry::CompactionConfig::disabled(),
-            retry_policy: None,
-            context_compaction: None,
-            process_backend: test_process_backend(),
-            extra_tools: Vec::new(),
-            skill_roots: vec![missing_skill_root],
-            subagents: CodingSubagentsConfig::default(),
-            workspace_tool_limits: None,
-        },
-    )
-    .expect("missing default skill root should not block runtime");
+        &provider,
+        vec![missing_skill_root],
+    );
 
     collect_runtime_step_events(
         &runtime,
@@ -181,5 +174,69 @@ async fn allows_missing_default_skill_root() {
             .stable_prefix_messages()
             .iter()
             .all(|message| !message.content().as_text().contains("## Skills"))
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn coding_runtime_wires_symlinked_skill_targets_into_read_file() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let workspace = temp.path().join("workspace");
+    let skill_root = temp.path().join("config/skills");
+    let external_skill = temp.path().join("agents/linked-skill");
+    std::fs::create_dir_all(&workspace).expect("workspace");
+    std::fs::create_dir_all(&skill_root).expect("skill root");
+    std::fs::create_dir_all(&external_skill).expect("external skill");
+    std::fs::write(
+        external_skill.join("SKILL.md"),
+        "---\nname: linked-skill\ndescription: Symlinked skill.\n---\n# Linked Skill\n",
+    )
+    .expect("write SKILL.md");
+    symlink(&external_skill, skill_root.join("linked-skill")).expect("symlink skill");
+
+    let provider = ScriptedProvider::new(vec![vec![Ok(workspace_tool_call(
+        "call-read-linked-skill",
+        READ_FILE_TOOL,
+        [(
+            "path",
+            serde_json::Value::String("linked-skill/SKILL.md".to_owned()),
+        )],
+    )
+    .expect("read call"))]]);
+    let runtime = coding_runtime_with_skills(
+        "coding-loop-symlinked-skill",
+        &workspace,
+        &provider,
+        vec![skill_root],
+    );
+    let events = collect_runtime_step_events(
+        &runtime,
+        StepInput::user_text("Read linked skill.").expect("input"),
+        StepContext::default(),
+    )
+    .await
+    .expect("step");
+    let pending = first_pending_tool_call(&events).expect("pending call");
+    let exec = runtime
+        .execute_tool_call(pending.id(), ToolExecutionContext::default())
+        .await
+        .expect("execute read");
+    assert_eq!(
+        resolved_tool_result(&exec).status(),
+        ToolCallResultStatus::Succeeded
+    );
+    let output = runtime
+        .read_tool_output(pending.id())
+        .await
+        .expect("read tool output")
+        .expect("recorded output");
+    assert!(output.as_str().contains("# Linked Skill"));
+    assert!(
+        provider.recorded_requests()[0]
+            .stable_prefix_messages()
+            .iter()
+            .any(|msg| msg.content().as_text().contains("linked-skill/SKILL.md"))
     );
 }

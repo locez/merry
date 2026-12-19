@@ -9,7 +9,8 @@ use crate::{
     preferences::{TuiPermissionPreferences, TuiPreferences},
     provider_config::{CodingSubagentsBuildContext, SiwcStorePool, build_coding_subagents_config},
     runtime_config::{
-        host_path_policy_with_extra_denied, prepared_action_process_backend_options_with_overrides,
+        apply_symlinked_skill_rules_to_backend_options, host_path_policy_with_extra_denied,
+        prepared_action_process_backend_options_with_overrides, skill_sandbox_readonly_rules,
     },
     workspace_permissions::{WorkspacePermissions, WorkspacePermissionsStore},
 };
@@ -17,10 +18,12 @@ use crate::{
 use merry::FileSessionStore;
 #[cfg(not(any(test, feature = "test-utils")))]
 use merry::coding::{CodingModelRoleConfig, RuntimeModelRole};
-use merry::coding::{CodingPermissionPolicy, CodingRuntimeInput, CodingSessionBuilder};
+use merry::coding::{
+    CodingPermissionPolicy, CodingRuntimeInput, CodingSessionBuilder, SkillCatalog,
+};
 #[cfg(any(test, feature = "test-utils"))]
 use merry::coding::{CodingRuntime as SharedCodingRuntime, CodingRuntimeBuilder};
-use merry::permissions::PermissionReviewRules;
+use merry::permissions::{PathAccessRule, PermissionReviewRules};
 use merry::providers::{ModelName, ModelProvider, ModelRetryPolicy};
 use merry::runtime::RegisteredTool;
 #[cfg(any(test, feature = "test-utils"))]
@@ -59,6 +62,7 @@ pub struct HeadlessCodingRuntimeInput<'a> {
     pub context_window_tokens: Option<std::num::NonZeroU64>,
     pub catalog_context_window: Option<merry::coding::CatalogContextWindowHint>,
     pub skill_roots: Vec<PathBuf>,
+    pub skill_catalog: Option<SkillCatalog>,
     pub host_path_policy: merry::paths::HostPathPolicy,
     pub subagents: super::CodingSubagentsConfig,
     pub workspace_tool_limits: Option<merry::profiles::WorkspaceToolLimits>,
@@ -94,6 +98,8 @@ pub struct PreparedWorkspaceInputs {
     pub mcp_tools: merry::mcp::McpToolset,
     pub coding_subagents: super::CodingSubagentsConfig,
     pub skill_roots: Vec<PathBuf>,
+    pub skill_catalog: Option<SkillCatalog>,
+    pub skill_sandbox_rules: Vec<PathAccessRule>,
     pub permission_review_rules: PermissionReviewRules,
 }
 
@@ -154,6 +160,23 @@ pub async fn prepare_configured_workspace_inputs(
         .transpose()
         .map_err(unexpected)?
         .unwrap_or_default();
+    let skill_catalog = if skill_roots.is_empty() {
+        None
+    } else {
+        let scan_roots = skill_roots.clone();
+        let scan_policy = host_path_policy.clone();
+        let catalog = tokio::task::spawn_blocking(move || {
+            SkillCatalog::load_from_roots_with_policy(scan_roots, &scan_policy)
+        })
+        .await
+        .map_err(unexpected)?
+        .map_err(unexpected)?;
+        Some(catalog)
+    };
+    let skill_sandbox_rules =
+        skill_sandbox_readonly_rules(skill_catalog.as_ref(), &host_path_policy, workspace_root);
+    backend_options =
+        apply_symlinked_skill_rules_to_backend_options(backend_options, &skill_sandbox_rules);
     let permission_review_rules = merry_config
         .map(MerryConfig::permission_review_rules)
         .transpose()
@@ -167,6 +190,8 @@ pub async fn prepare_configured_workspace_inputs(
         mcp_tools,
         coding_subagents,
         skill_roots,
+        skill_catalog,
+        skill_sandbox_rules,
         permission_review_rules,
     })
 }
@@ -268,6 +293,7 @@ pub fn build_coding_runtime(
         context_window_tokens: None,
         catalog_context_window: None,
         skill_roots: options.skill_roots,
+        skill_catalog: None,
         host_path_policy: merry::paths::HostPathPolicy::new(),
         subagents: options.subagents,
         workspace_tool_limits: options.workspace_tool_limits,
@@ -300,6 +326,9 @@ fn build_coding_runtime_input(
     .with_permission_review_rules(review_rules);
     if !input.extra_tools.is_empty() {
         coding_input = coding_input.with_extra_tools(input.extra_tools);
+    }
+    if let Some(catalog) = input.skill_catalog {
+        coding_input = coding_input.with_skill_catalog(catalog);
     }
     if let Some(limit) = max_parallel_tool_calls {
         coding_input = coding_input.with_max_parallel_tool_calls(limit);
